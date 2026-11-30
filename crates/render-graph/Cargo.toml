@@ -29,6 +29,8 @@ lactose-rhi-null.workspace = true
 # The device the `device` tests run the graph on, under `cargo xtask gpu`'s drivers and
 # validation (decision 5.17 of the milestone 2 plan); a plain run ignores them.
 lactose-rhi-vulkan.workspace = true
+# `conformance::LagRate`, which sizes the `device` tests' lags by time on their device.
+lactose-rhi-api = { workspace = true, features = ["conformance"] }
 
 # The integration tests as one test binary, whose root declares the others as modules
 # (D150).

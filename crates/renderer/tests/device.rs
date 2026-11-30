@@ -11,10 +11,10 @@
 //! `Readback` buffer invalidated before the host reads it. A frame held in flight is held
 //! in two ways: behind a `ready` point of its target's import, which the host signals once
 //! the later frame's writes are made, so the GPU starts the held frame after them; and
-//! behind a dispatch at the head of the frame that runs for about a second (the conformance
-//! suite's `store.slang` with a lag), so the GPU runs the frame while the host writes, with
-//! the next frame's plan compiled first so that none of the host's work waits for it
-//! (`holding`, `warm`).
+//! behind a dispatch at the head of the frame that runs for about a second on any GPU (the
+//! conformance suite's `store.slang` with a lag, its rounds timed on the device first), so
+//! the GPU runs the frame while the host writes, with the next frame's plan compiled first
+//! so that none of the host's work waits for it (`holding`, `warm`).
 //! The barrier mutations, which need the GPU made to lag inside a frame, are the desktop's.
 //!
 //! Each image is compared with a reference the test computes on the CPU, never with an image
@@ -40,6 +40,7 @@ use lactose_renderer::{
     CameraData, CameraLatch, FrameStats, FrameView, InstanceRecord, LatchedCamera, Opened,
     Projection, Renderer, RendererDesc, ScatterEntry, Shaders, shader,
 };
+use lactose_rhi_api::conformance::LagRate;
 use lactose_rhi_api::{
     BufferCopy, BufferDesc, BufferHandle, BufferImageCopy, BufferReach, BufferState,
     BufferTransition, BufferUsage, ComputePass, ComputePipelineDesc, ComputePipelineHandle,
@@ -169,19 +170,19 @@ impl Shot {
     }
 }
 
-/// A dispatch that holds the GPU for about a second on the M1: one thread of the
-/// conformance suite's `store.slang`, which writes a word through its block's address after
-/// `LAG_ROUNDS` rounds of arithmetic or more, into `scratch`, which the frame's copy pass then
-/// copies into `back`. The copy keeps the dispatch on the graphics queue, ahead of the
-/// frame's passes.
+/// A dispatch that holds the GPU for about a second: one thread of the conformance suite's
+/// `store.slang`, which writes a word through its block's address after the rounds that
+/// last [`LAG`] on the device under test ([`Parts::lag_rounds`]), or more, into `scratch`,
+/// which the frame's copy pass then copies into `back`. The copy keeps the dispatch on the
+/// graphics queue, ahead of the frame's passes.
 struct Lag {
     pipeline: ComputePipelineHandle,
     scratch: BufferHandle,
     back: BufferHandle,
 }
 
-/// `store.slang`'s rounds, as rhi-vulkan's lagging submits give it: [`Lag`]'s first.
-const LAG_ROUNDS: u32 = 1 << 25;
+/// How long [`Lag`]'s dispatch runs at its first try, as rhi-vulkan's lagging submits run.
+const LAG: Duration = Duration::from_secs(1);
 
 /// The times [`holding`] runs a lag again, with twice the rounds, when it did not hold.
 const LAG_RETRIES: u32 = 3;
@@ -454,6 +455,12 @@ impl Parts {
                 Opened::Unsubmitted => panic!("no frame of a device test is torn"),
             }
         }
+    }
+
+    /// `store.slang`'s rounds that last [`LAG`] on the graphics queue, timed there under the
+    /// test's own validation: a count sized on the M1 runs in milliseconds on a desktop GPU.
+    fn lag_rounds(&self) -> u32 {
+        LagRate::store(&**self.device(), self.lag.pipeline, QueueRole::Graphics).rounds(LAG)
     }
 
     fn reached(&self, point: TimelinePoint) {
@@ -743,9 +750,10 @@ enum Hold {
 
 /// Runs `check` over [`held`]'s frames, each try in a session of its own. Behind a gate
 /// frame 1 is held by construction; behind a lag only while the lag outlasts the host's
-/// work, which a fast device or a slow host can undo, so a lag that did not hold is run
-/// again with twice the rounds, [`LAG_RETRIES`] times at most, and the test fails if none
-/// held. Each retry is printed.
+/// work. The lag's rounds are timed on the device in the first session, so a fast device
+/// does not undo it, but a slow host can, so a lag that did not hold is run again with
+/// twice the rounds, [`LAG_RETRIES`] times at most, and the test fails if none held. Each
+/// retry is printed.
 ///
 /// Frame 1's lag gives it a shape of its own, so frame 2's plan, with its depth image,
 /// would be compiled while frame 1 runs; lavapipe's queue thread holds the lock that an
@@ -758,15 +766,21 @@ enum Hold {
 /// `retrying`, so that `cargo xtask gpu` keeps it in its report, which keeps no other line
 /// of a test that passed.
 fn holding(test: &str, desc: Desc, hold: Hold, check: impl Fn(&mut Gpu, Held)) {
-    let mut rounds = LAG_ROUNDS;
+    // Timed in the first session behind a lag, and doubled at each retry.
+    let mut lag = None;
     for retry in 0..=LAG_RETRIES {
         let mut was_held = false;
         session(desc, |gpu| {
+            let rounds = match hold {
+                Hold::Lag => *lag.get_or_insert_with(|| gpu.lag_rounds()),
+                Hold::Gate => 0,
+            };
             if let Some(held) = held(gpu, hold, rounds) {
                 was_held = true;
                 check(gpu, held);
             }
         });
+        let rounds = lag.unwrap_or(0);
         if was_held {
             if retry > 0 {
                 eprintln!(
@@ -784,7 +798,7 @@ fn holding(test: &str, desc: Desc, hold: Hold, check: impl Fn(&mut Gpu, Held)) {
             return;
         }
         eprintln!("{test}: {hold:?} at {rounds} rounds was reached before the release: retrying");
-        rounds *= 2;
+        lag = Some(rounds.saturating_mul(2));
     }
     panic!("{test}: {hold:?} never held frame 1 in flight through the host's work");
 }

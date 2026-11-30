@@ -13,12 +13,16 @@
 //! with `lactose-rhi-null`, the output cases' with `lactose-rhi-vulkan`. The output cases'
 //! shader sources are `shaders/conformance/`'s, cooked before a run and given by
 //! [`Harness::shader`]. `README.md`, "The conformance suite", says what each case holds.
+//!
+//! Beside the suite, [`LagRate`] sizes a lag by time on the device under test, for the
+//! device tests that hold work in flight behind one.
 
 mod buffers;
 mod encoders;
 mod heap;
 mod images;
 mod kit;
+mod lag;
 mod outputs;
 mod passes;
 mod queues;
@@ -36,6 +40,8 @@ use crate::device::Device;
 use crate::message::MessageSink;
 use crate::rule::Rule;
 use crate::shader::{CookedShader, ShaderStage};
+
+pub use lag::LagRate;
 
 /// Which backends can pass a case.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

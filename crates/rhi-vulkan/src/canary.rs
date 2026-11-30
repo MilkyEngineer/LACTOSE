@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
+use lactose_rhi_api::conformance::LagRate;
 use lactose_rhi_api::{
     BufferDesc, BufferReach, BufferState, BufferTransition, BufferUsage, ComputePass,
     ComputePipelineDesc, CookedShader, Device, DeviceRequest, HEAP_SLOTS_DEFAULT, MemoryClass,
@@ -21,8 +22,10 @@ use crate::VulkanDevice;
 /// machine for the wait to have begun, and well inside the lagging dispatch's run.
 const PAUSE: Duration = Duration::from_millis(300);
 
-/// The lagging dispatch's rounds at its first try: about two seconds on the M1.
-const LAG: u32 = 1 << 26;
+/// How long the lagging dispatch runs at its first try, its rounds timed on the device first:
+/// past the pause three times over, and under the two seconds after which Windows resets a
+/// GPU that has not finished its work.
+const LAG: Duration = Duration::from_secs(1);
 
 /// How many times the lag is doubled where it ended before the pause, as it may on a CPU
 /// driver.
@@ -32,7 +35,7 @@ const DOUBLINGS: u32 = 4;
 const THREAD_SAFETY_CANARY: &str = "UNASSIGNED-Threading-MultipleThreads-Write";
 
 /// How long the canary may take, its device's making and teardown included, before its
-/// watchdog ends the process: about two seconds on the M1.
+/// watchdog ends the process: about a second on the M1.
 const WATCHDOG: Duration = Duration::from_secs(30);
 
 /// The messages a device sends, each printed as `cargo xtask gpu` reads them.
@@ -47,13 +50,15 @@ impl MessageSink for Heard {
 }
 
 /// The thread-safety validator's canary: the graphics queue waited idle on one thread with
-/// no lock, under a dispatch that runs for about two seconds, while another thread submits
+/// no lock, under a dispatch that runs for about a second, while another thread submits
 /// to it through the safe API, a breach of the queue's external synchronisation. The wait
 /// lasts until the dispatch ends, so the two calls are inside the layer at once; a driver
 /// that serialises its queue holds the submit until then. The submit is made only while the
 /// dispatch is still pending: where it ended before the pause, the lag is doubled and the
-/// race tried again, up to [`DOUBLINGS`] times, so that a fast driver fails the canary as
-/// "the lag ended before the pause", not as a validator unheard.
+/// race tried again, up to [`DOUBLINGS`] times, so that a lag that does not hold fails the
+/// canary as "the lag ended before the pause", not as a validator unheard. Its rounds are
+/// timed on the device first, under the canary's own validation, since a count sized on the
+/// M1 runs in milliseconds on a desktop GPU.
 ///
 /// The misuse is undefined behaviour for the driver, which may instead deadlock: after
 /// [`WATCHDOG`] a watchdog thread says so and aborts the process, which `cargo xtask gpu`
@@ -91,6 +96,7 @@ fn canary_thread_safety_validation_reports_a_queue_used_on_two_threads() {
     let pipeline = device
         .create_compute_pipeline(&ComputePipelineDesc { label: "canary", stage })
         .expect("a compute pipeline");
+    let rounds = LagRate::store(&device, pipeline, QueueRole::Graphics).rounds(LAG);
     let timeline = device.create_timeline(0).expect("a timeline");
     let on = |state| StateOn { state, queue: QueueRole::Graphics };
     // Each submit's encoder is kept until its try ends: a drop waits for its submit.
@@ -105,7 +111,7 @@ fn canary_thread_safety_validation_reports_a_queue_used_on_two_threads() {
     let queue = shared.queue(shared.queue_of(QueueRole::Graphics)).queue;
     let mut raced = false;
     for doubling in 0..=DOUBLINGS {
-        let lag = LAG << doubling;
+        let lag = rounds.saturating_mul(1 << doubling);
         let scratch = device
             .create_buffer(&BufferDesc {
                 label: "canary",
@@ -162,7 +168,8 @@ fn canary_thread_safety_validation_reports_a_queue_used_on_two_threads() {
     drop(device);
     // A send fails only where the watchdog has already ended the process.
     let _ = done.send(());
-    assert!(raced, "the lag ended before the pause, at {} rounds", LAG << DOUBLINGS);
+    let last = rounds.saturating_mul(1 << DOUBLINGS);
+    assert!(raced, "the lag ended before the pause, at {last} rounds");
     let texts = heard.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
     eprintln!("the canary heard: {texts:?}");
     assert!(!texts.is_empty(), "the canary {THREAD_SAFETY_CANARY} was not heard");

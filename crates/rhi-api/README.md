@@ -63,7 +63,7 @@ included: a change that breaks one is a signature change to list.
 | `MessageSink`, `Message`, `MessageSource`, `Severity` | Where validation and driver messages go |
 | `Rule`, `Refusal` | The rules a backend checks, by name, and the value a refused call returns |
 | `HEAP_SLOTS_DEFAULT`, `SAMPLERS_DEFAULT`, `OFFSCREEN_TARGET_IMAGES_MIN` | The heap's and the sampler table's capacities milestone 2's shaders are cooked for, and the least images of an offscreen target |
-| `conformance` (feature `conformance`) | The suite's shape: `CASES`, `Case`, `CaseKind`, `Harness`, `run`, `Outcome` |
+| `conformance` (feature `conformance`) | The suite's shape: `CASES`, `Case`, `CaseKind`, `Harness`, `run`, `Outcome`; and `LagRate`, a lag sized by time on the device under test |
 
 Hidden plumbing: none. `kind` holds the markers the handle aliases are told apart by; `Any`
 is a supertrait of `Encoder` so a backend recovers its own type in a submit.
@@ -81,7 +81,7 @@ is a supertrait of `Encoder` so a backend recovers its own type in a submit.
 | `lactose-renderer` (`renderer`, `renderer-impl`) | The staging ring written in place and never read; the scatter writing through an address; the latched camera; an indexed indirect draw; heap slots for textures | `Device::write_buffer` on `MemoryClass::Upload`; `push_address`, `BufferReach`; `draw_indexed_indirect`, `IndexedIndirectArgs`; `write_heap_slot`, `push_slot` |
 | `lactose-app` (`frame-design`) and `lactose-app-client` | To drive the render side through `dyn` objects and name no backend; to learn of a device loss as a value | `Arc<dyn Device>`, `Box<dyn Encoder>`, `Box<dyn Swapchain>`; `ErrorKind::DeviceLost`, `Device::is_lost` |
 | `tools/cook` (`slang`) | One format to write for every backend, which names the heap's form and its capacities without a device to ask; what to check in what Slang emitted | `CookedShader::encode`, `HeapUse`, `HEAP_SET`, `HeapForm::FixedArray`, `HEAP_SLOTS_DEFAULT`, `SAMPLERS_DEFAULT`; "Pipelines and the cooked shader format" |
-| `cargo xtask gpu` and every device test | Every message counted; the suite by case name | `MessageSink`; `conformance::CASES` and `run` |
+| `cargo xtask gpu` and every device test | Every message counted; the suite by case name; a lag that holds on any GPU | `MessageSink`; `conformance::CASES` and `run`; `conformance::LagRate` |
 
 ## Behaviour the signatures cannot express
 
@@ -1227,6 +1227,18 @@ each case, named after it. There are 186: 158 contract cases and 28 output cases
   (`destroy_after_an_unobserved_submit_is_refused` and
   `timeline_signalled_from_two_queues_before_the_first_is_seen_is_refused`), since a
   device's pending is completion and its refusal there depends on timing.
+
+Beside the suite, `conformance::LagRate` sizes a lag by time on the device under test, for
+the device tests of `vulkan`, `render-graph` and `renderer` that hold work in flight behind
+`store.slang`'s rounds. `LagRate::store` times one invocation on a queue, each run a submit
+of its own under the test's own validation, doubling from 2^16 rounds, about 2 ms on the M1,
+until a run takes 50 ms; `LagRate::time` times any work the same way, and `rounds` gives the
+rounds of a time. A count sized on the M1, where 2^25 rounds take about a second, did not
+hold on a desktop GPU under GPU-assisted validation. `LACTOSE_LAG_FIRST_ROUNDS` starts the
+timing from another count, which `cargo xtask gpu` never sets; started from one round, the
+lags hold as from the usual start. The suite's own cases keep their fixed lags: none checks
+that its lag held, and a lag that ends early leaves a case passing that a mutation it is
+there to catch might also pass.
 
 The refusal cases a device backend also runs are those of the rules table's "Every backend"
 column, one or more for each of its clauses, 69 in all: `unreported_capability_is_refused`,

@@ -775,7 +775,12 @@ On devices, by class of hazard (decision 5.17), the `device` tests run under `ca
 gpu`, each in a process of its own, under the Khronos layer's core, thread-safety and
 synchronisation validation and, under MoltenVK, Metal's API and shader validation, whose
 canaries the run hears first. A test passes only where neither the layer, the driver nor
-Metal speaks, and each test that makes the GPU lag checks that the lag held:
+Metal speaks, and each test that makes the GPU lag checks that the lag held. A lag is a
+time, about a second, a quarter of one in the figure of the waits across queues: its rounds of
+`store.slang` are timed on the device first, under the test's own validation (rhi-api's
+`conformance::LagRate`). A count of rounds, 2^25 for about a second on the M1, did not hold
+on the desktop's RX 9060 XT under GPU-assisted validation, in the torn frame's test and the
+figure of the waits:
 - Frames on both queues read back what each pass wrote: words written on the compute
   queue, where it has one of its own, and read on the graphics queue in the next frame,
   and a target filled in a colour of its frame's and read, its readback ending each frame

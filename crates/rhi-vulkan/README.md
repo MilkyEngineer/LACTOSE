@@ -320,9 +320,14 @@ KosmicKrisp read that pass in every layout tried, and around a dispatch it read 
 with both writes in the dispatch's encoder. The layout the device test holds to a lagging
 dispatch and to 16 rounds of a lagging render pass under both drivers, each within 0.9 of the
 least host time less 2 ms, is each write in an encoder submitted alone, the work's submit between
-them, each submit waiting on the one before. The pair then reads the work with the queue's
-handoffs between the three submits, about 0.4 ms under MoltenVK and 0.7 ms under KosmicKrisp
-around an empty pass on the M1, and `gpu-cost` writes its pair that way and reads a pass with its
+them, each submit waiting on the one before. The render pass lasts about 50 ms on any GPU,
+its rounds timed on the device first, under the test's own validation, whose last run warms
+the GPU's clock; a timestamp latched a quarter of the pass early or late falls under the band
+once the pass lasts 13.3 ms. Fixed at about 21 ms on the M1, it ran in 4.3 to 7.5 ms on the
+desktop's RX 9060 XT under GPU-assisted validation, and the fastest round fell under the band
+the first and slowest set. The pair then reads the work with the queue's handoffs between the
+three submits, about 0.4 ms under MoltenVK and 0.7 ms under KosmicKrisp around an empty pass
+on the M1, and `gpu-cost` writes its pair that way and reads a pass with its
 clear alone as well. The encoder holds the pool until its submit has completed or, unwinding with
 it pending, leaks it with the device. `read` asks the driver for every timestamp with its
 availability and waits for nothing: a timestamp is `None` until its write has completed and the
@@ -381,7 +386,9 @@ drivers: MoltenVK under Metal API and shader validation as well, and KosmicKrisp
   which the run reports and goes past; and the drops while a thread unwinds: a last holder
   with a submit pending leaks the device and keeps its messengers' sink, one with nothing
   pending destroys everything, and an encoder dropped with its submit pending hands its pools
-  to the last holder.
+  to the last holder. A lagging submit's dispatch lasts about a second, its rounds timed on
+  the device first under the test's own validation, and each test that needs it in flight,
+  the canaries across queues and across submits among them, checks that it held.
 - Each validator's canary, a misuse whose message alone the run must hear. In
   `tests/device.rs`: core, an image declared in a state it is not in; synchronisation, two
   copies into one range; its load-after-store check, a target stored by one render pass and
@@ -395,7 +402,8 @@ drivers: MoltenVK under Metal API and shader validation as well, and KosmicKrisp
   standard error `cargo xtask gpu` must hear. In `src/canary.rs`, a unit test since its
   misuse is a driver call no safe call makes: thread safety, the graphics queue waited idle
   with no lock on one thread under a lagging dispatch while another submits to it, made only
-  while the dispatch is pending (its lag doubled up to four times where it ended first), with
+  while the dispatch is pending (its lag about a second, its rounds timed on the device first,
+  and doubled up to four times where it ended first), with
   a watchdog that aborts the process after 30 seconds should the driver hang.
 - `src/wait.rs`, unit tests with a driver's wait played by a closure, needing no device: a
   `VK_TIMEOUT` returned early, twice, waited again with what is left and the third call's
