@@ -9,15 +9,18 @@
 //! directory `DUMP`, and holds the last frame to the CPU reference. `DIR` for `--shaders` is
 //! the cooked shaders' directory, which `cargo xtask gpu` writes under `target/gpu/shaders`.
 //! The cache file is `pipeline-cache.bin` in the working directory unless named. In either
-//! mode `--extra-present-passes N`, a test and measurement knob, makes each present draw its
-//! image `N` more times (`Options::extra_present_passes`). A flag given twice, a paced
-//! mode's flag with `--fixed`, or a time scale of zero is refused with the usage, as is an
-//! unknown flag.
+//! mode `--adapter NAME` makes the device on the adapter whose name contains `NAME`, the
+//! loader's first where it is not given, and `--extra-present-passes N`, a test and
+//! measurement knob, makes each present draw its image `N` more times
+//! (`Options::extra_present_passes`). A flag given twice, a paced mode's flag with `--fixed`,
+//! an empty adapter name or a time scale of zero is refused with the usage, as is an unknown
+//! flag.
 //!
-//! Prints the outcome and exits 0; exits 1 with the error, or 1 where a validator sent any
-//! message. A panic aborts through `lactose-app`'s crash hook, which writes its report to
-//! stderr and to the directory `LACTOSE_CRASH_DIR` names, `crash` in the working directory
-//! where it is unset or empty.
+//! Prints the outcome and exits 0; exits 1 with the error, the backend's `NotFound` for an
+//! adapter no device's name contains among them, or 1 where a validator sent any message. A
+//! panic aborts through `lactose-app`'s crash hook, which writes its report to stderr and to
+//! the directory `LACTOSE_CRASH_DIR` names, `crash` in the working directory where it is
+//! unset or empty.
 
 #![forbid(unsafe_code)]
 
@@ -30,7 +33,7 @@ use lactose_sim::TimeScale;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: lactose-app-client --shaders DIR [--packs DIR] [--cache FILE] \
+        "usage: lactose-app-client --shaders DIR [--packs DIR] [--cache FILE] [--adapter NAME] \
          [--extra-present-passes N] [[--seconds N] [--time-scale THOUSANDTHS] [--minimised] \
          [--stamps FILE] | --fixed FRAMES DUMP]"
     );
@@ -38,7 +41,7 @@ fn usage() -> ExitCode {
 }
 
 /// The options, or `None` for an unknown flag, a flag without its values, a flag given
-/// twice, a paced mode's flag with `--fixed`, or a time scale of zero.
+/// twice, a paced mode's flag with `--fixed`, an empty adapter name, or a time scale of zero.
 fn parse(mut args: impl Iterator<Item = String>) -> Option<Options> {
     let mut shaders = None;
     let mut packs = None;
@@ -49,6 +52,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Option<Options> {
     let mut stamps = None;
     let mut fixed = None;
     let mut extra = None;
+    let mut adapter = None;
     // Each flag is set once: a second sets nothing and fails the parse.
     fn once<T>(slot: &mut Option<T>, value: T) -> Option<()> {
         slot.replace(value).is_none().then_some(())
@@ -58,6 +62,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Option<Options> {
             "--shaders" => once(&mut shaders, PathBuf::from(args.next()?))?,
             "--packs" => once(&mut packs, PathBuf::from(args.next()?))?,
             "--cache" => once(&mut cache, PathBuf::from(args.next()?))?,
+            // An empty name is a part of every adapter's, so it would choose none.
+            "--adapter" => once(&mut adapter, args.next().filter(|name| !name.is_empty())?)?,
             "--seconds" => once(&mut seconds, args.next()?.parse().ok()?)?,
             "--time-scale" => {
                 let thousandths = args.next()?.parse().ok().filter(|&n: &u32| n > 0)?;
@@ -83,6 +89,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Option<Options> {
         shaders: shaders?,
         packs,
         cache: cache.unwrap_or_else(|| PathBuf::from("pipeline-cache.bin")),
+        adapter,
         mode,
         extra_present_passes: extra.unwrap_or(0),
     })
@@ -158,6 +165,18 @@ mod tests {
             ["--shaders", "s", "--extra-present-passes", "1", "--extra-present-passes", "2"];
         assert!(parsed(&twice).is_none());
         assert!(parsed(&["--shaders", "s", "--extra-present-passes", "many"]).is_none());
+    }
+
+    #[test]
+    fn the_adapter_is_taken_in_both_modes_and_none_unless_given() {
+        assert_eq!(parsed(&["--shaders", "s"]).expect("the defaults").adapter, None);
+        let paced = parsed(&["--shaders", "s", "--adapter", "Radeon(TM)", "--seconds", "3"]);
+        assert_eq!(paced.and_then(|paced| paced.adapter).as_deref(), Some("Radeon(TM)"));
+        let fixed = parsed(&["--fixed", "6", "d", "--adapter", "RTX 4070", "--shaders", "s"]);
+        assert_eq!(fixed.and_then(|fixed| fixed.adapter).as_deref(), Some("RTX 4070"));
+        assert!(parsed(&["--shaders", "s", "--adapter", "a", "--adapter", "b"]).is_none());
+        assert!(parsed(&["--shaders", "s", "--adapter", ""]).is_none(), "an empty name");
+        assert!(parsed(&["--shaders", "s", "--adapter"]).is_none(), "no name");
     }
 
     #[test]

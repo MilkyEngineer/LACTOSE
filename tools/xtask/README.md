@@ -603,7 +603,12 @@ standard error as it comes.
   a line logged at warn or above. The file records each canary's word, the `Outcome`'s
   figures and the criterion, and the measurement fails after writing it where the criterion
   is not met. It presents: the screen must be unlocked and the display awake. On Windows it
-  runs under `--driver system`, with the SDK the pin names installed.
+  runs under `--driver system`, with the SDK the pin names installed. With `--adapter <name>`
+  the binary is given `--adapter <name>`, which the canaries' tests take as
+  `LACTOSE_GPU_ADAPTER`, and its run is held to it: where the binary logs no `DeviceInfo` line,
+  or one whose adapter's name does not contain `<name>` (`measure::adapter_refusal`), the
+  measurement fails, says which device the binary made, and writes no file for that driver, so
+  that no other adapter's figures are filed under the machine name given for this one.
 - `frame-pace` is not a test either (section "frame-pace" below).
 - `rhi-conformance` is criterion 2's file, not a test: it runs this binary's own `gpu --driver
   <name> --only vulkan` (section "GPU runs" below) under each of the host's drivers, as
@@ -705,7 +710,9 @@ unlocked and the display awake (`caffeinate -d` on macOS).
   times is a multiple of the refresh. A floor run that swept fewer than twice is recorded as
   no floor, nothing is read against it, and it is run again (`floor_again`) at the scale from
   its own fitted refresh. On Windows the real-time run is made again minimised
-  (`--minimised`).
+  (`--minimised`). With `--adapter <name>` each run gives the binary `--adapter <name>` and is
+  held to it as `triangle`'s is: a run whose `DeviceInfo` line is missing or names another
+  adapter fails the measurement, and no file is written for that driver.
 - **The reading** (`src/pace.rs`). A display report earlier than its present's return is no
   display and is dropped and counted (`display.dropped_before_return`); a present with no
   report kept is counted (`display.missing`), those dropped by order and the last calls' among them,
@@ -922,7 +929,8 @@ writes its report.
      MoltenVK's or KosmicKrisp's in the SDK's `share/vulkan/icd.d/`; under `system`, on Windows
      the only driver a run takes, the loader's own search, and `--adapter <name>` selects the
      device by a part of its name
-     (`LACTOSE_GPU_ADAPTER`, which the tests' request reads);
+     (`LACTOSE_GPU_ADAPTER`, which the tests' request reads, and the client's own `--adapter`,
+     step 7);
    - the validators are core, synchronisation (with its check of a load after a store) and
      thread-safety validation; with `--gpu-assisted`, GPU-assisted validation and
      thread-safety validation, with core and synchronisation validation off, as the layer
@@ -1005,7 +1013,10 @@ writes its report.
    (`crates/app-client/README.md`, "What proves it"): these runs do. Each runs in a process of its
    own for `CLIENT_SECONDS` (5) from its first frame, in `target/gpu/client/`, with the deadline of
    a device test past them, and is judged as one is, the client exiting 1 on any validator's
-   message. It runs twice under each driver: plain, as shipped, and lagged, with
+   message. With `--adapter <name>` the client is given `--adapter <name>`, and a run whose
+   `DeviceInfo` line is missing or names an adapter whose name does not contain `<name>`
+   (`measure::adapter_refusal`) fails, its entry saying which device it made and recording no
+   figure of it. It runs twice under each driver: plain, as shipped, and lagged, with
    `--extra-present-passes` from `client_lag` in `src/main.rs`, which draws each present's image
    that many times more, so that the GPU runs behind the present thread. The present side logs at
    its close how many calls it took, how many of them found their oldest read unreached at their

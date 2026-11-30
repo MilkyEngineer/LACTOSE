@@ -94,6 +94,10 @@ pub struct Options {
     pub packs: Option<PathBuf>,
     /// The pipeline cache file.
     pub cache: PathBuf,
+    /// The adapter the device is made on, by a part of its name (`DeviceRequest::adapter`),
+    /// or `None` for the loader's first. A name no adapter's contains fails the run with the
+    /// backend's `NotFound`.
+    pub adapter: Option<String>,
     /// How the frames run.
     pub mode: Mode,
     /// The passes each present adds over its image, each loading and storing the whole
@@ -366,7 +370,7 @@ fn drive(
         let asked = window_size(&options.mode);
         let fallback = Extent { width: asked.width, height: asked.height };
         let request = DeviceRequest {
-            adapter: None,
+            adapter: options.adapter.clone(),
             surface: None,
             // The capacities the cooked shaders' heap arrays are compiled for
             // (`lactose.heap`).

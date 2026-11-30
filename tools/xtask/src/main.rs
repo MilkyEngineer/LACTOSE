@@ -695,7 +695,8 @@ fn run_vulkan(
                 locked += 1;
                 continue;
             }
-            let (mut entry, failure) = run_client(binary, &run, &shaders, &dir, driver, passes)?;
+            let (mut entry, failure) =
+                run_client(binary, &run, &shaders, &dir, driver, args.adapter, passes)?;
             // A lock during the run's seconds stops its presents: it is named beside the
             // run's verdict, which stands.
             let locked_after = screen_locked()?;
@@ -857,25 +858,37 @@ fn client_arm(passes: u32) -> String {
 
 /// One run of the release client `binary` on a window, in a process of its own, under
 /// `run`'s environment, for [`CLIENT_SECONDS`], each present adding `passes` passes
-/// (`--extra-present-passes`): as shipped for none, lagged otherwise. It passes by decision
-/// 5.10's rule as a device test does, the binary exiting 1 on any validator's message, with
-/// its present side's figure logged and no reset of a reached encoder refused; a lagged run
-/// passes only where a call began with its oldest read pending, which shows the lag reached
-/// the case it is for. Returns its entry in the report, and its name where it failed.
+/// (`--extra-present-passes`): as shipped for none, lagged otherwise, on the adapter `adapter`
+/// names where it names one (`--adapter`). It passes by decision 5.10's rule as a device test
+/// does, the binary exiting 1 on any validator's message, with its device the adapter named
+/// ([`measure::adapter_refusal`]), its present side's figure logged and no reset of a reached
+/// encoder refused; a lagged run passes only where a call began with its oldest read pending,
+/// which shows the lag reached the case it is for. Returns its entry in the report, which
+/// records no figure of a run on another adapter than the one named, and its name where it
+/// failed.
 fn run_client(
     binary: &Path,
     run: &vulkan::Run,
     shaders: &Path,
     dir: &Path,
     driver: vulkan::Driver,
+    adapter: Option<&str>,
     passes: u32,
 ) -> Result<(String, Option<String>), String> {
     let arm = client_arm(passes);
     let name = format!("client, {arm}");
     let cache = dir.join(format!("{}-{passes}.cache", driver.name()));
     let mut command = Command::new(binary);
-    run.apply(&mut command)
-        .args(["--shaders", &shaders.to_string_lossy(), "--cache", &cache.to_string_lossy()])
+    run.apply(&mut command).args([
+        "--shaders",
+        &shaders.to_string_lossy(),
+        "--cache",
+        &cache.to_string_lossy(),
+    ]);
+    if let Some(adapter) = adapter {
+        command.args(["--adapter", adapter]);
+    }
+    command
         .args(["--seconds", &CLIENT_SECONDS.to_string()])
         .args(["--extra-present-passes", &passes.to_string()])
         .current_dir(dir)
@@ -885,8 +898,14 @@ fn run_client(
     let ended = vulkan::run_bounded(&mut command, deadline)
         .map_err(|e| format!("cannot run {}: {e}", binary.display()))?;
     let mut verdict = vulkan::judge_ended(CLIENT, &ended, None, run.metal);
+    let mislabelled = adapter.and_then(|asked| measure::adapter_refusal(&ended.text(), asked));
     let figure = present_figure(&ended.stderr);
-    if verdict.failure.is_none() {
+    if let Some(why) = &mislabelled {
+        verdict.failure = Some(match verdict.failure.take() {
+            Some(failure) => format!("{why}; {failure}"),
+            None => why.clone(),
+        });
+    } else if verdict.failure.is_none() {
         verdict.failure = match &figure {
             None => Some("its present side logged no figure at its close".to_owned()),
             Some(PresentFigure { calls: 0, .. }) => {
@@ -902,15 +921,14 @@ fn run_client(
             Some(_) => None,
         };
     }
-    let shown = figure.map_or_else(
-        || "no figure".to_owned(),
-        |PresentFigure { calls, pending, refused }| {
-            format!(
-                "{pending} of {calls} calls began with their oldest read pending, {refused} \
-                 resets of a reached encoder refused"
-            )
-        },
-    );
+    let shown = match (&mislabelled, figure) {
+        (Some(_), _) => "no figure recorded: the run is not the adapter's".to_owned(),
+        (None, None) => "no figure".to_owned(),
+        (None, Some(PresentFigure { calls, pending, refused })) => format!(
+            "{pending} of {calls} calls began with their oldest read pending, {refused} resets \
+             of a reached encoder refused"
+        ),
+    };
     eprintln!("gpu: {CLIENT} under {}, {arm}: {shown}", driver.name());
     let mut entry = vulkan::entry(CLIENT, &arm, &verdict, &ended);
     entry.push_str(&format!("  {shown}\n"));

@@ -2437,6 +2437,56 @@ pub fn triangle_failures(output: &str) -> Vec<String> {
     failures
 }
 
+/// The adapter of each `DeviceInfo` line the client binary logged in `output`, in order, as
+/// its `Debug` prints the name: the escapes of a quote and of a backslash undone, and no other.
+fn logged_adapters(output: &str) -> impl Iterator<Item = String> + '_ {
+    const KEY: &str = "adapter: \"";
+    output.lines().filter_map(|line| {
+        let info = &line[line.find("DeviceInfo { ")?..];
+        let mut chars = info[info.find(KEY)? + KEY.len()..].chars();
+        let mut name = String::new();
+        loop {
+            match chars.next()? {
+                '"' => return Some(name),
+                '\\' => match chars.next()? {
+                    escaped @ ('"' | '\\') => name.push(escaped),
+                    other => name.extend(['\\', other]),
+                },
+                c => name.push(c),
+            }
+        }
+    })
+}
+
+/// The adapter the client binary's first `DeviceInfo` line names in `output`, the run's
+/// output, where it logged one.
+#[must_use]
+pub fn client_adapter(output: &str) -> Option<String> {
+    logged_adapters(output).next()
+}
+
+/// Why a run of the client binary given `--adapter <asked>`, whose output is `output`, is not
+/// that adapter's, so that no figure of it may be written under the adapter's name: it logged
+/// no `DeviceInfo` line, or one whose adapter's name does not contain `asked`, the test by
+/// which `lactose-rhi-vulkan` chooses an adapter. `None` where every line it logged names one
+/// that does.
+#[must_use]
+pub fn adapter_refusal(output: &str, asked: &str) -> Option<String> {
+    let logged: Vec<String> = logged_adapters(output).collect();
+    if logged.is_empty() {
+        return Some(format!(
+            "the client logged no `DeviceInfo` line, so nothing shows its device is the adapter \
+             `--adapter {asked}` names"
+        ));
+    }
+    logged.iter().find(|name| !name.contains(asked)).map(|name| {
+        format!(
+            "the client's device is `{name}`, whose name does not contain `{asked}`, the \
+             adapter `--adapter` names"
+        )
+    })
+}
+
 /// `triangle`: under each driver, the layer's canaries, Metal's API validation's canary under
 /// MoltenVK, then the client binary's fixed-frame run, each in a process of its own under the
 /// environment `cargo xtask gpu` gives its tests; each driver's pair of files named for it.
@@ -2538,16 +2588,21 @@ fn run_triangle(
         fs::create_dir_all(&run_dir).map_err(|e| format!("{}: {e}", run_dir.display()))?;
         run.refuse_overrides(&run_dir)?;
         let (cache, dump) = (run_dir.join("pipeline-cache.bin"), run_dir.join("dump"));
-        let run_args: Vec<String> = [
+        let mut run_args: Vec<String> = [
             "--shaders".to_owned(),
             shaders.to_string_lossy().into_owned(),
             "--cache".to_owned(),
             cache.to_string_lossy().into_owned(),
+        ]
+        .to_vec();
+        if let Some(adapter) = &options.adapter {
+            run_args.extend(["--adapter".to_owned(), adapter.clone()]);
+        }
+        run_args.extend([
             "--fixed".to_owned(),
             TRIANGLE_FRAMES.to_owned(),
             dump.to_string_lossy().into_owned(),
-        ]
-        .to_vec();
+        ]);
         let mut command = Command::new(&binary);
         run.apply(&mut command).args(&run_args).current_dir(&run_dir).stdin(Stdio::null());
         pass_workers(&mut command, machine);
@@ -2557,6 +2612,18 @@ fn run_triangle(
         let load = sampler.stop();
         let ended = ended.map_err(|e| format!("cannot run {}: {e}", binary.display()))?;
         let text = ended.text();
+        // A run on another adapter than the one asked would be filed under its name.
+        if let Some(why) =
+            options.adapter.as_deref().and_then(|asked| adapter_refusal(&text, asked))
+        {
+            eprint!(
+                "measure: triangle under {}: {why}: no file is written\n{}",
+                driver.name(),
+                vulkan::output(CLIENT, &ended)
+            );
+            failed.push(format!("under {}: no file is written, as {why}", driver.name()));
+            continue;
+        }
         let verdict = vulkan::judge_ended(CLIENT, &ended, None, run.metal);
         let mut run_failures: Vec<String> = verdict.failure.iter().cloned().collect();
         run_failures.extend(triangle_failures(&text));
@@ -2579,11 +2646,7 @@ fn run_triangle(
         let mut header =
             header(options, machine, m, "release", default_workers(machine), ran, load);
         header.variant = Some(driver.name());
-        let adapter = text.lines().find_map(|line| {
-            let at = line.find("adapter: \"")? + "adapter: \"".len();
-            line[at..].split('"').next().map(str::to_owned)
-        });
-        header.notes.extend(device_notes(&device.setting, adapter.as_deref()));
+        header.notes.extend(device_notes(&device.setting, client_adapter(&text).as_deref()));
         let environment: Vec<String> = run
             .set
             .iter()
@@ -2784,12 +2847,15 @@ struct PaceRun<'a> {
     machine: &'a Machine,
     dir: &'a Path,
     shaders: &'a Path,
+    /// `--adapter`, passed on to the binary, whose device each run is held to.
+    adapter: Option<&'a str>,
 }
 
 impl PaceRun<'_> {
-    /// Runs the binary paced for `seconds` at `scale`, minimised or not, its stamps written
-    /// to `<label>.stamps`; returns them, the command as the header shows it and the run's
-    /// output, with the load before and after.
+    /// Runs the binary paced for `seconds` at `scale`, minimised or not, on the adapter asked
+    /// where one is, its stamps written to `<label>.stamps`; returns them, the command as the
+    /// header shows it and the run's output, with the load before and after. A run whose
+    /// device is not the adapter asked fails ([`adapter_refusal`]).
     fn run(
         &self,
         root: &Path,
@@ -2804,9 +2870,11 @@ impl PaceRun<'_> {
             self.shaders.to_string_lossy().into_owned(),
             "--cache".to_owned(),
             self.dir.join("pipeline-cache.bin").to_string_lossy().into_owned(),
-            "--seconds".to_owned(),
-            seconds.to_string(),
         ];
+        if let Some(adapter) = self.adapter {
+            args.extend(["--adapter".to_owned(), adapter.to_owned()]);
+        }
+        args.extend(["--seconds".to_owned(), seconds.to_string()]);
         if let Some(scale) = scale {
             args.extend(["--time-scale".to_owned(), scale.to_string()]);
         }
@@ -2829,6 +2897,11 @@ impl PaceRun<'_> {
             "{label}: `{ran}`, load {before} before, {after} after\n{}",
             vulkan::output(CLIENT, &ended)
         );
+        if let Some(why) = self.adapter.and_then(|asked| adapter_refusal(&ended.text(), asked)) {
+            return Err(format!(
+                "the {label} run is refused, and no file is written: {why}:\n{output}"
+            ));
+        }
         if !ended.succeeded {
             return Err(format!("the {label} run ended with {}:\n{output}", ended.status));
         }
@@ -2870,7 +2943,14 @@ fn run_frame_pace(
         let dir = workspace.target_dir.join("measure").join("frame-pace").join(driver.name());
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let runner = PaceRun { binary: &binary, device, machine, dir: &dir, shaders: &shaders };
+        let runner = PaceRun {
+            binary: &binary,
+            device,
+            machine,
+            dir: &dir,
+            shaders: &shaders,
+            adapter: options.adapter.as_deref(),
+        };
         let mut output = String::new();
         let mut found = vec![("display.rate".to_owned(), rate.source.clone())];
         let sampler = Sampler::start();
@@ -2939,11 +3019,7 @@ fn run_frame_pace(
         let mut header =
             header(options, machine, m, "release", default_workers(machine), ran, load);
         header.variant = Some(driver.name());
-        let adapter = output.lines().find_map(|line| {
-            let at = line.find("adapter: \"")? + "adapter: \"".len();
-            line[at..].split('"').next().map(str::to_owned)
-        });
-        header.notes.extend(device_notes(&device.setting, adapter.as_deref()));
+        header.notes.extend(device_notes(&device.setting, client_adapter(&output).as_deref()));
         for (name, value) in &mut header.notes {
             if name == "Presentation" {
                 *value = format!(
@@ -4010,6 +4086,41 @@ mod tests {
         }
         // A word in a message is not a level.
         assert!(triangle_failures(&format!("the WARN word\n{OUTCOME}")).is_empty());
+    }
+
+    /// The client's `DeviceInfo` line as the work desktop's run logged it on its discrete GPU.
+    const DISCRETE: &str = "2026-12-01T08:50:00.000000Z  INFO lactose_app_client: DeviceInfo { \
+                            backend: \"vulkan\", adapter: \"AMD Radeon RX 9060 XT\", driver: \
+                            \"AMD proprietary driver 26.11.2 (LLPC)\" }";
+
+    #[test]
+    fn a_client_run_is_held_to_the_adapter_asked() {
+        let started = "2026-12-01T08:50:00.000000Z  INFO lactose_app_client: started";
+        let output = format!("{started}\n{DISCRETE}\n{OUTCOME}\n");
+        assert_eq!(client_adapter(&output).as_deref(), Some("AMD Radeon RX 9060 XT"));
+        // A match: a part of the name, as `lactose-rhi-vulkan` chooses by.
+        assert_eq!(adapter_refusal(&output, "RX 9060"), None);
+        assert_eq!(adapter_refusal(&output, "AMD Radeon RX 9060 XT"), None);
+        // A mismatch: the integrated GPU asked, the discrete one made (the pin run's E3).
+        let why = adapter_refusal(&output, "(TM)").expect("another adapter");
+        assert!(why.contains("`AMD Radeon RX 9060 XT`") && why.contains("`(TM)`"), "{why}");
+        assert!(adapter_refusal(&output, "rx 9060").is_some(), "the test is case-sensitive");
+        // A missing line: a run that made no device, or a binary that logs none.
+        let refused = "lactose-app-client: NotFound: no adapter named like `(TM)`; the loader \
+                       offers [\"AMD Radeon RX 9060 XT\"]";
+        for output in [refused, started, ""] {
+            let why = adapter_refusal(output, "(TM)").expect("no line");
+            assert!(why.starts_with("the client logged no `DeviceInfo` line"), "{why}");
+            assert_eq!(client_adapter(output), None, "{output}");
+        }
+        // Every line is held to it, and the name is read to its closing quote alone.
+        let integrated = DISCRETE.replace("RX 9060 XT", "Radeon(TM) Graphics");
+        assert_eq!(adapter_refusal(&integrated, "(TM)"), None);
+        assert!(adapter_refusal(&format!("{integrated}\n{DISCRETE}"), "(TM)").is_some());
+        let quoted = DISCRETE.replace("RX 9060 XT", r#"\"Q\" \\ RX"#);
+        assert_eq!(client_adapter(&quoted).as_deref(), Some(r#"AMD Radeon "Q" \ RX"#));
+        assert_eq!(adapter_refusal(&quoted, "Q\" \\ RX"), None);
+        assert!(adapter_refusal(&quoted, "LLPC").is_some(), "the driver's field is not the name");
     }
 
     #[test]
