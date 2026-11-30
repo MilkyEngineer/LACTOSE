@@ -172,7 +172,7 @@ impl Shot {
 
 /// A dispatch that holds the GPU for about a second: one thread of the conformance suite's
 /// `store.slang`, which writes a word through its block's address after the rounds that
-/// last [`LAG`] on the device under test ([`Parts::lag_rounds`]), or more, into `scratch`,
+/// last [`LAG`] on the device under test ([`Parts::lag_rate`]), or more, into `scratch`,
 /// which the frame's copy pass then copies into `back`. The copy keeps the dispatch on the
 /// graphics queue, ahead of the frame's passes.
 struct Lag {
@@ -184,7 +184,7 @@ struct Lag {
 /// How long [`Lag`]'s dispatch runs at its first try, as rhi-vulkan's lagging submits run.
 const LAG: Duration = Duration::from_secs(1);
 
-/// The times [`holding`] runs a lag again, with twice the rounds, when it did not hold.
+/// The times [`holding`] runs a lag again, at [`LagRate::LONGEST`], when it did not hold.
 const LAG_RETRIES: u32 = 3;
 
 /// The word `store.slang` writes after its rounds.
@@ -457,10 +457,11 @@ impl Parts {
         }
     }
 
-    /// `store.slang`'s rounds that last [`LAG`] on the graphics queue, timed there under the
-    /// test's own validation: a count sized on the M1 runs in milliseconds on a desktop GPU.
-    fn lag_rounds(&self) -> u32 {
-        LagRate::store(&**self.device(), self.lag.pipeline, QueueRole::Graphics).rounds(LAG)
+    /// How fast `store.slang`'s rounds run on the graphics queue, timed there under the
+    /// test's own validation: on the desktop under GPU-assisted validation, a count sized on
+    /// the M1 did not outlast the validator's cost at a host wait.
+    fn lag_rate(&self) -> LagRate {
+        LagRate::store(&**self.device(), self.lag.pipeline, QueueRole::Graphics)
     }
 
     fn reached(&self, point: TimelinePoint) {
@@ -751,9 +752,10 @@ enum Hold {
 /// Runs `check` over [`held`]'s frames, each try in a session of its own. Behind a gate
 /// frame 1 is held by construction; behind a lag only while the lag outlasts the host's
 /// work. The lag's rounds are timed on the device in the first session, so a fast device
-/// does not undo it, but a slow host can, so a lag that did not hold is run again with
-/// twice the rounds, [`LAG_RETRIES`] times at most, and the test fails if none held. Each
-/// retry is printed.
+/// does not undo it, but a slow host can, so a lag that did not hold is run again at
+/// [`LagRate::LONGEST`], under the 2 s after which Windows resets a GPU, [`LAG_RETRIES`]
+/// times at most, and the test fails if none held. Each retry is printed, with the lag and
+/// how long frame 1 took to be reached.
 ///
 /// Frame 1's lag gives it a shape of its own, so frame 2's plan, with its depth image,
 /// would be compiled while frame 1 runs; lavapipe's queue thread holds the lock that an
@@ -766,26 +768,30 @@ enum Hold {
 /// `retrying`, so that `cargo xtask gpu` keeps it in its report, which keeps no other line
 /// of a test that passed.
 fn holding(test: &str, desc: Desc, hold: Hold, check: impl Fn(&mut Gpu, Held)) {
-    // Timed in the first session behind a lag, and doubled at each retry.
-    let mut lag = None;
+    // Timed in the first session behind a lag.
+    let mut rate = None;
     for retry in 0..=LAG_RETRIES {
-        let mut was_held = false;
+        let lasting = if retry == 0 { LAG } else { LagRate::LONGEST };
+        let mut lag = None;
+        let mut reached = String::new();
         session(desc, |gpu| {
             let rounds = match hold {
-                Hold::Lag => *lag.get_or_insert_with(|| gpu.lag_rounds()),
+                Hold::Lag => {
+                    let rate = *rate.get_or_insert_with(|| gpu.lag_rate());
+                    lag.insert(rate.lag(lasting)).rounds()
+                }
                 Hold::Gate => 0,
             };
-            if let Some(held) = held(gpu, hold, rounds) {
-                was_held = true;
-                check(gpu, held);
+            match held(gpu, hold, rounds) {
+                Ok(held) => check(gpu, held),
+                Err(figures) => reached = figures,
             }
         });
-        let rounds = lag.unwrap_or(0);
-        if was_held {
+        let rounds = lag.map_or(0, |lag| lag.rounds());
+        let lag = lag.map_or_else(|| "no lag".to_owned(), |lag| lag.to_string());
+        if reached.is_empty() {
             if retry > 0 {
-                eprintln!(
-                    "{test}: {hold:?} held frame 1 at {rounds} rounds, after {retry} retries"
-                );
+                eprintln!("{test}: {hold:?} held frame 1 at {lag}, after {retry} retries");
             }
             return;
         }
@@ -797,8 +803,7 @@ fn holding(test: &str, desc: Desc, hold: Hold, check: impl Fn(&mut Gpu, Held)) {
             );
             return;
         }
-        eprintln!("{test}: {hold:?} at {rounds} rounds was reached before the release: retrying");
-        lag = Some(rounds.saturating_mul(2));
+        eprintln!("{test}: {hold:?} at {lag} was reached before the release, {reached}: retrying");
     }
     panic!("{test}: {hold:?} never held frame 1 in flight through the host's work");
 }
@@ -897,19 +902,21 @@ fn warm(gpu: &mut Gpu, row: RenderTransform) {
 }
 
 /// Instance 1 at `x = 0` in frame 1, which looks at it from the origin's cell, and nothing
-/// new in frame 2, which looks from 50 metres along `+X`, where nothing is. `None` where a
+/// new in frame 2, which looks from 50 metres along `+X`, where nothing is. An error where a
 /// lag of `rounds` let frame 1's point be reached before the host's work for frame 2 was
-/// done, so that the frames show nothing of a frame in flight. That frame 1's point was not
+/// done, so that the frames show nothing of a frame in flight: how long from frame 1's start
+/// it was seen reached, and the timeline's value against its point. That frame 1's point was not
 /// reached shows the frame in flight, not that its scatter and triangle pass had not run:
 /// that rests on the mask each [`Hold`] relies on, the gate's every-command wait or the
 /// `Undefined` imports' every-command source behind the lag. Frame 2 compiles no plan: its
 /// plan is [`warm`]'s.
-fn held(gpu: &mut Gpu, hold: Hold, rounds: u32) -> Option<Held> {
+fn held(gpu: &mut Gpu, hold: Hold, rounds: u32) -> Result<Held, String> {
     let row = placement([0; 3], [0.0; 3], 0.3);
     warm(gpu, row);
     world_pass(&gpu.renderer, WorldKind::Server, Tick(2), true, &[moved(1, row)]);
     let gate = matches!(hold, Hold::Gate).then(|| gpu.gate());
     let lag = matches!(hold, Hold::Lag).then_some(rounds);
+    let started = Instant::now();
     let first = gpu.frame(Shot { held: gate, lag, ..Shot::at(pivot([0.0; 3])) });
     gpu.open();
     let compiles = gpu.graph.stats().compiles;
@@ -919,6 +926,7 @@ fn held(gpu: &mut Gpu, hold: Hold, rounds: u32) -> Option<Held> {
     // Into frame 1's region, were it reopened: the same indices, another placement.
     world_pass(&gpu.renderer, WorldKind::Server, Tick(3), true, &[moved(1, placed(-1.0))]);
     let value = gpu.device().timeline_value(first.point.timeline).expect("the value");
+    let checked = started.elapsed();
     let in_flight = value < first.point.value;
     assert!(in_flight || lag.is_some(), "the gate held frame 1 until the writes were made");
     if let Some(gate) = gate {
@@ -931,7 +939,13 @@ fn held(gpu: &mut Gpu, hold: Hold, rounds: u32) -> Option<Held> {
         gpu.read(gpu.lag.back, 4, |bytes| word.copy_from_slice(bytes));
         assert_eq!(u32::from_le_bytes(word), LAG_WORD, "the lag ran");
     }
-    in_flight.then_some(Held { first, second, opened, row })
+    if !in_flight {
+        let point = first.point.value;
+        return Err(format!(
+            "seen {checked:?} after frame 1 began, the timeline at {value}, the point {point}"
+        ));
+    }
+    Ok(Held { first, second, opened, row })
 }
 
 /// With the GPU made to lag, the ring never overwrites a region a frame in flight reads:

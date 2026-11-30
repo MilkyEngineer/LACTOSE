@@ -1,6 +1,6 @@
 [package]
 name = "lactose-rhi-api"
-description = "The render hardware interface: capabilities, queues by role, buffers, images, the bindless heap, pipelines from cooked shaders, encoders, resource states, timelines, the swapchain and the conformance suite's shape."
+description = "The render hardware interface: capabilities, queues by role, buffers, images, the bindless heap, pipelines from cooked shaders, encoders, resource states, timelines, the swapchain, and the conformance suite's shape with a lag sized on the device under test."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,7 +11,7 @@ autotests = false
 
 [features]
 # The conformance suite every backend runs: its cases by name, and the harness a backend
-# gives it. For `[dev-dependencies]` only: nothing that ships compiles the suite. `cargo
+# gives it; and `LagRate`, which sizes a device test's lag by time on its device. For `[dev-dependencies]` only: nothing that ships compiles the suite. `cargo
 # xtask tiers` holds it there once `[dev_only_features]` in crate-tiers.toml lists it.
 conformance = []
 

@@ -63,7 +63,7 @@ included: a change that breaks one is a signature change to list.
 | `MessageSink`, `Message`, `MessageSource`, `Severity` | Where validation and driver messages go |
 | `Rule`, `Refusal` | The rules a backend checks, by name, and the value a refused call returns |
 | `HEAP_SLOTS_DEFAULT`, `SAMPLERS_DEFAULT`, `OFFSCREEN_TARGET_IMAGES_MIN` | The heap's and the sampler table's capacities milestone 2's shaders are cooked for, and the least images of an offscreen target |
-| `conformance` (feature `conformance`) | The suite's shape: `CASES`, `Case`, `CaseKind`, `Harness`, `run`, `Outcome`; and `LagRate`, a lag sized by time on the device under test |
+| `conformance` (feature `conformance`) | The suite's shape: `CASES`, `Case`, `CaseKind`, `Harness`, `run`, `Outcome`; and `LagRate` and `Lag`, a lag sized by time on the device under test |
 
 Hidden plumbing: none. `kind` holds the markers the handle aliases are told apart by; `Any`
 is a supertrait of `Encoder` so a backend recovers its own type in a submit.
@@ -81,7 +81,7 @@ is a supertrait of `Encoder` so a backend recovers its own type in a submit.
 | `lactose-renderer` (`renderer`, `renderer-impl`) | The staging ring written in place and never read; the scatter writing through an address; the latched camera; an indexed indirect draw; heap slots for textures | `Device::write_buffer` on `MemoryClass::Upload`; `push_address`, `BufferReach`; `draw_indexed_indirect`, `IndexedIndirectArgs`; `write_heap_slot`, `push_slot` |
 | `lactose-app` (`frame-design`) and `lactose-app-client` | To drive the render side through `dyn` objects and name no backend; to learn of a device loss as a value | `Arc<dyn Device>`, `Box<dyn Encoder>`, `Box<dyn Swapchain>`; `ErrorKind::DeviceLost`, `Device::is_lost` |
 | `tools/cook` (`slang`) | One format to write for every backend, which names the heap's form and its capacities without a device to ask; what to check in what Slang emitted | `CookedShader::encode`, `HeapUse`, `HEAP_SET`, `HeapForm::FixedArray`, `HEAP_SLOTS_DEFAULT`, `SAMPLERS_DEFAULT`; "Pipelines and the cooked shader format" |
-| `cargo xtask gpu` and every device test | Every message counted; the suite by case name; a lag that holds on any GPU | `MessageSink`; `conformance::CASES` and `run`; `conformance::LagRate` |
+| `cargo xtask gpu` and every device test | Every message counted; the suite by case name; a lag that holds on any GPU | `MessageSink`; `conformance::CASES` and `run`; `conformance::LagRate` and `Lag` |
 
 ## Behaviour the signatures cannot express
 
@@ -1232,11 +1232,19 @@ Beside the suite, `conformance::LagRate` sizes a lag by time on the device under
 the device tests of `vulkan`, `render-graph` and `renderer` that hold work in flight behind
 `store.slang`'s rounds. `LagRate::store` times one invocation on a queue, each run a submit
 of its own under the test's own validation, doubling from 2^16 rounds, about 2 ms on the M1,
-until a run takes 50 ms; `LagRate::time` times any work the same way, and `rounds` gives the
-rounds of a time. A count sized on the M1, where 2^25 rounds take about a second, did not
-hold on a desktop GPU under GPU-assisted validation. `LACTOSE_LAG_FIRST_ROUNDS` starts the
-timing from another count, which `cargo xtask gpu` never sets; started from one round, the
-lags hold as from the usual start. The suite's own cases keep their fixed lags: none checks
+until a run takes 50 ms and at least 1.5 times the run before. Both runs are made again, and
+the rate is the difference of the shorter of each, so a cost every run pays, or the first
+alone, such as a validator's at the host's wait or a pipeline's first use, does not shorten a
+lag, nor does a stall the host makes in one run; a run that reaches 400 ms
+without growing so ends the timing at its own rate, which errs short. `LagRate::time` times
+any work the same way and prints each run and the rate. `LagRate::lag` gives the `Lag` of a
+time, at most `LagRate::LONGEST`, 1.5 s, under the 2 s after which Windows resets a GPU: its
+rounds and, where a test checks that it held, the rate and time it was sized for, and where
+the rounds a word holds were too few it says so. On the desktop under GPU-assisted
+validation, a count sized on the M1, 2^25 rounds for about a second there, did not outlast
+the validator's cost at a host wait. `LACTOSE_LAG_FIRST_ROUNDS` starts the timing from
+another count, for a run by hand, and `cargo xtask gpu` clears it; started from one round,
+the lags hold as from the usual start. The suite's own cases keep their fixed lags: none checks
 that its lag held, and a lag that ends early leaves a case passing that a mutation it is
 there to catch might also pass.
 

@@ -11,10 +11,10 @@
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lactose_core::ErrorKind;
-use lactose_rhi_api::conformance::LagRate;
+use lactose_rhi_api::conformance::{Lag, LagRate};
 use lactose_rhi_api::{
     AddressMode, BufferCopy, BufferDesc, BufferHandle, BufferImageCopy, BufferReach, BufferState,
     BufferTransition, BufferUsage, CacheStart, ColourAttachment, ColourTargetDesc, ComputePass,
@@ -302,8 +302,8 @@ fn canary_synchronisation_validation_reports_a_race_across_queues() {
             sharing: Sharing::Exclusive,
         })
         .expect("an image");
-    let rounds = lag_rounds(&device, QueueRole::Graphics);
-    let mut graphics = lagging(&device, QueueRole::Graphics, rounds);
+    let lag = lag_of(&device, QueueRole::Graphics, LAG);
+    let mut graphics = lagging(&device, QueueRole::Graphics, lag.rounds());
     graphics.transition_images(&[ImageTransition {
         image,
         range: ImageRange::FIRST,
@@ -334,6 +334,7 @@ fn canary_synchronisation_validation_reports_a_race_across_queues() {
     let timeline = device.create_timeline(0).expect("a timeline");
     let done = TimelinePoint { timeline, value: 1 };
     let mut first = [graphics];
+    let submitted = Instant::now();
     device
         .submit(QueueRole::Graphics, Submit { encoders: &mut first, waits: &[], signals: &[done] })
         .expect("the graphics submit");
@@ -341,8 +342,8 @@ fn canary_synchronisation_validation_reports_a_race_across_queues() {
     device
         .submit(QueueRole::Compute, Submit { encoders: &mut second, waits: &[], signals: &[] })
         .expect("the compute submit");
-    let pending = !device.wait_timeline(done, Duration::ZERO).expect("a wait of no time");
-    assert!(pending, "the lag held: the graphics submit was in flight at the compute one");
+    let at_compute = "the graphics submit was in flight at the compute one";
+    lag_held(&device, done, lag, submitted, at_compute);
     assert!(device.wait_timeline(done, PATIENCE).expect("the wait"), "the work did not complete");
     drop((first, second));
     drop(device);
@@ -366,8 +367,8 @@ fn canary_synchronisation_validation_reports_a_race_across_submits() {
     let source = buffer(&device, BufferUsage::COPY_SOURCE, MemoryClass::Upload);
     let target = buffer(&device, BufferUsage::COPY_DESTINATION, MemoryClass::Device);
     let all = [BufferCopy { source_offset: 0, destination_offset: 0, size: 4096 }];
-    let rounds = lag_rounds(&device, QueueRole::Graphics);
-    let mut first = lagging(&device, QueueRole::Graphics, rounds);
+    let lag = lag_of(&device, QueueRole::Graphics, LAG);
+    let mut first = lagging(&device, QueueRole::Graphics, lag.rounds());
     first.transition_buffers(&[
         BufferTransition {
             buffer: source,
@@ -392,6 +393,7 @@ fn canary_synchronisation_validation_reports_a_race_across_submits() {
     let lagged = TimelinePoint { timeline, value: 1 };
     let done = TimelinePoint { timeline, value: 2 };
     let mut first = [first];
+    let submitted = Instant::now();
     device
         .submit(
             QueueRole::Graphics,
@@ -402,8 +404,8 @@ fn canary_synchronisation_validation_reports_a_race_across_submits() {
     device
         .submit(QueueRole::Graphics, Submit { encoders: &mut second, waits: &[], signals: &[done] })
         .expect("the second submit");
-    let pending = !device.wait_timeline(lagged, Duration::ZERO).expect("a wait of no time");
-    assert!(pending, "the lag held: the first submit was in flight at the second");
+    let at_second = "the first submit was in flight at the second";
+    lag_held(&device, lagged, lag, submitted, at_second);
     assert!(device.wait_timeline(done, PATIENCE).expect("the wait"), "the work did not complete");
     drop((first, second));
     drop(device);
@@ -413,16 +415,33 @@ fn canary_synchronisation_validation_reports_a_race_across_submits() {
 /// How long [`lagging`]'s dispatch runs where a test needs it in flight.
 const LAG: Duration = Duration::from_secs(1);
 
-/// `store.slang`'s rounds that last [`LAG`] on `role`'s queue, timed there under the test's own
-/// validation: a count sized on the M1 runs in milliseconds on a desktop GPU, which a
-/// validator's host work at a submit outlasts. Nothing may be pending on the queue.
-fn lag_rounds(device: &VulkanDevice, role: QueueRole) -> u32 {
-    LagRate::store(device, kernel(device, "store.cs_main"), role).rounds(LAG)
+/// `store.slang`'s lag that lasts `lasting` on `role`'s queue, its rounds timed there under
+/// the test's own validation: on the desktop under GPU-assisted validation, a count sized on
+/// the M1 did not outlast the validator's cost at a host wait. Nothing may be pending on the
+/// queue.
+fn lag_of(device: &VulkanDevice, role: QueueRole, lasting: Duration) -> Lag {
+    LagRate::store(device, kernel(device, "store.cs_main"), role).lag(lasting)
+}
+
+/// Checks that `point`, behind `lag`, whose submit began at `submitted`, is pending: that the
+/// lag held when `what`. Prints the lag, the host's time from its submit to the check, and
+/// the timeline's value against the point, whether it held or not, and fails with them where
+/// it did not.
+fn lag_held(device: &VulkanDevice, point: TimelinePoint, lag: Lag, submitted: Instant, what: &str) {
+    let checked = submitted.elapsed();
+    let pending = !device.wait_timeline(point, Duration::ZERO).expect("a wait of no time");
+    let value = device.timeline_value(point.timeline).expect("the timeline's value");
+    let figures = format!(
+        "{lag}; {checked:?} from its submit to the check; the timeline at {value}, the point {}",
+        point.value
+    );
+    eprintln!("a lag checked, held {pending}: {what}; {figures}");
+    assert!(pending, "the lag held: {what}; {figures}");
 }
 
 /// An encoder of `role` whose first command is a dispatch of `rounds` of `store.slang`'s
-/// (from [`lag_rounds`] for a lag), so that what it records after is in flight when its
-/// submit returns.
+/// (from [`lag_of`] for a lag), so that what it records after is in flight when its submit
+/// returns.
 fn lagging(device: &VulkanDevice, role: QueueRole, rounds: u32) -> Box<dyn Encoder> {
     let pipeline = kernel(device, "store.cs_main");
     let scratch = buffer(device, BufferUsage::DEVICE_ADDRESS, MemoryClass::Device);
@@ -468,13 +487,14 @@ fn signal_beside_another_queues_promise_in_flight_is_refused() {
     }
     let timeline = device.create_timeline(0).expect("a timeline");
     let at = |value| TimelinePoint { timeline, value };
-    let rounds = lag_rounds(&device, QueueRole::Compute);
-    let mut first = [lagging(&device, QueueRole::Compute, rounds)];
+    let lag = lag_of(&device, QueueRole::Compute, LAG);
+    let mut first = [lagging(&device, QueueRole::Compute, lag.rounds())];
     // A timeline of the lag's own, which neither signal below can move: a submit reads the
     // driver's values, so the lag must outlast both.
     let lagged =
         TimelinePoint { timeline: device.create_timeline(0).expect("a timeline"), value: 1 };
     let signals = [at(1), lagged];
+    let submitted = Instant::now();
     device
         .submit(QueueRole::Compute, Submit { encoders: &mut first, waits: &[], signals: &signals })
         .expect("the lagging submit");
@@ -483,8 +503,7 @@ fn signal_beside_another_queues_promise_in_flight_is_refused() {
     };
     let beside = signal(&[at(2)]);
     let above = device.signal_timeline(at(2));
-    let pending = !device.wait_timeline(lagged, Duration::ZERO).expect("a wait of no time");
-    assert!(pending, "the lag held: the promise was in flight at both signals");
+    lag_held(&device, lagged, lag, submitted, "the promise was in flight at both signals");
     let refused = beside.expect_err("a signal beside the promise in flight");
     assert_eq!(Rule::of(&refused), Some(Rule::Timeline), "{refused}");
     let refused = above.expect_err("a host signal above the promise");
@@ -765,17 +784,21 @@ fn unwritable_cache_directory_is_reported_and_the_run_goes_on() {
     assert_eq!(sink.count(), 0, "{:?}", sink.texts());
 }
 
-/// GPU-assisted validation's canary: a shader's read one word past the end of a buffer it
-/// reaches through its address, which no check before the driver can see. Run by
+/// GPU-assisted validation's canary: a shader's read across the end of a buffer it reaches
+/// through its address, which no check before the driver can see. Run by
 /// `cargo xtask gpu --gpu-assisted` alone: without that validator the read is the driver's
-/// to make, of bytes past the buffer.
+/// to make, of bytes past the buffer. Where it is not heard, the test prints where the
+/// buffers lay.
 #[test]
 #[ignore = "needs GPU-assisted validation: cargo xtask gpu --gpu-assisted"]
 fn canary_gpu_assisted_validation_reports_a_read_past_a_buffer() {
     let sink = Arc::new(Counting::default());
     let device = device(&sink);
-    read_past_a_buffer(&device);
+    let placed = read_past_a_buffer(&device);
     drop(device);
+    if sink.count() == 0 {
+        eprintln!("{placed}");
+    }
     heard_alone(&sink, GPU_ASSISTED_CANARY);
 }
 
@@ -787,14 +810,28 @@ fn canary_gpu_assisted_validation_reports_a_read_past_a_buffer() {
 fn canary_metal_shader_validation_reports_a_read_past_a_buffer() {
     let sink = Arc::new(Counting::default());
     let device = device(&sink);
-    read_past_a_buffer(&device);
+    // Printed whatever was heard: the run, not the test, hears Metal's report.
+    eprintln!("{}", read_past_a_buffer(&device));
     drop(device);
     assert_eq!(sink.count(), 0, "{:?}", sink.texts());
 }
 
-/// Runs a dispatch of `copy.slang` that reads one word past the end of a buffer of 64 words.
-fn read_past_a_buffer(device: &VulkanDevice) {
+/// Runs a dispatch of `copy.slang` whose last read, of word 64, begins inside a buffer of 64
+/// words and 2 bytes and ends past it, and gives where the buffers lay.
+///
+/// GPU-assisted validation (layer 1.4.363, `inst_buffer_device_address_range` in
+/// `buffer_device_address.comp`) holds an access to the ranges it keeps of the buffers whose
+/// addresses were asked for, each `[address, address + size)` by the buffer's created size and
+/// not its memory's, no two overlapping: an access is valid only inside one range, and one that
+/// begins in a range and ends past it is refused whatever range follows. A read of the whole
+/// word past a buffer of whole words is not: where an allocator places the next buffer at its
+/// end, the read lies in that buffer's range and is valid, the likely reason a run on an AMD
+/// integrated GPU did not hear it. Metal's shader validation hears the same read under
+/// MoltenVK, at offset 256.
+fn read_past_a_buffer(device: &VulkanDevice) -> String {
     const WORDS: u32 = 64;
+    // Two bytes short of a word more: the read of word `WORDS` straddles the buffer's end.
+    const SIZE: u64 = WORDS as u64 * 4 + 2;
     let pipeline = kernel(device, "copy.cs_main");
     let desc = |size| BufferDesc {
         label: "canary",
@@ -803,8 +840,23 @@ fn read_past_a_buffer(device: &VulkanDevice) {
         memory: MemoryClass::Device,
         sharing: Sharing::Exclusive,
     };
-    let from = device.create_buffer(&desc(u64::from(WORDS * 4))).expect("a buffer");
-    let to = device.create_buffer(&desc(u64::from(WORDS * 8))).expect("a buffer");
+    let from = device.create_buffer(&desc(SIZE)).expect("a buffer");
+    let to_size = u64::from(WORDS * 8);
+    let to = device.create_buffer(&desc(to_size)).expect("a buffer");
+    let address = |buffer| device.buffer_address(buffer).expect("an address");
+    let (from_at, to_at) = (address(from), address(to));
+    let read = from_at + u64::from(WORDS) * 4;
+    let placed = format!(
+        "the read of [{read:#x}, {:#x}), from `from` at {from_at:#x}, {SIZE} bytes; `to` at \
+         {to_at:#x}, {to_size} bytes",
+        read + 4
+    );
+    // Neither buffer holds the whole read: `from` by its size, `to` wherever it was placed.
+    let holds = |at: u64, size: u64| at <= read && read + 4 <= at + size;
+    assert!(
+        !holds(from_at, SIZE) && !holds(to_at, to_size),
+        "a buffer the test made holds the read: {placed}"
+    );
     let on = |state| StateOn { state, queue: QueueRole::Graphics };
     let mut encoder = device.create_encoder(QueueRole::Graphics, "canary").expect("an encoder");
     encoder.transition_buffers(&[
@@ -828,7 +880,8 @@ fn read_past_a_buffer(device: &VulkanDevice) {
         reach: PassReach { slots: &[], buffers: &declared },
     });
     encoder.bind_compute_pipeline(pipeline);
-    // `copy.slang`'s block: one word more than `from` holds, each copied with nothing added.
+    // `copy.slang`'s block: one word more than `from` holds whole, each copied with nothing
+    // added.
     encoder.push_address(0, from, 0);
     encoder.push_address(8, to, 0);
     encoder.push_bytes(16, &(WORDS + 1).to_le_bytes());
@@ -836,6 +889,7 @@ fn read_past_a_buffer(device: &VulkanDevice) {
     encoder.dispatch([2, 1, 1]);
     encoder.end_pass();
     run(device, encoder);
+    placed
 }
 
 /// What GPU-assisted validation's canary must say.
@@ -1067,17 +1121,24 @@ fn chained(
 }
 
 /// Holds each round's GPU time between two timestamps, paired with the host's time for the
-/// round's submits and wait, to the work between them: no more than the round's host time,
-/// and no less than 0.9 of the least host time of the rounds less 2 ms. The least, since a
-/// loaded host stretches a round's own with time the GPU did not spend on the work; the 2 ms
-/// and the tenth for the host's submits and its wake from the wait. A timestamp latched a
-/// quarter of the work early or late (0.75 or 0.25 of the host's time, as MoltenVK did in
-/// other layouts) falls below the band once the work lasts more than 13.3 ms.
-fn within_the_lag(rounds: &[(Duration, Duration)]) {
-    let least = rounds.iter().map(|&(_, host)| host).min().expect("a round");
-    let floor = least.mul_f64(0.9).saturating_sub(Duration::from_millis(2));
+/// round's submits and wait, to the work between them, `lag` of it: no more than the round's
+/// host time, and no less than 0.8 of it less 2 ms, the 2 ms and the fifth for the host's
+/// submits, its wake from the wait and a stall of the host's in the round. The floor is each
+/// round's own: a floor the fastest round set lets a slower round read a quarter short. A
+/// timestamp latched a quarter of the work early or late (0.75 or 0.25 of the host's time, as
+/// MoltenVK did in other layouts) falls under the floor once the round lasts more than 40 ms on
+/// the host, which each round is held to first, so that a lag that fell short fails as one.
+/// A floor of 0.9 of the host's time less 2 ms failed a round of 109 ms on the GPU and 124 ms
+/// on the host under MoltenVK, with another lane's build loading the M1 to 37.
+fn within_the_lag(rounds: &[(Duration, Duration)], lag: Lag) {
     for (round, &(gpu, host)) in rounds.iter().enumerate() {
         eprintln!("round {round}: {gpu:?} on the GPU and {host:?} on the host");
+        let floor = host.mul_f64(0.8).saturating_sub(Duration::from_millis(2));
+        assert!(
+            floor > host.mul_f64(0.75),
+            "the lag held: round {round} lasted {host:?} on the host, too short for the band to \
+             tell a timestamp latched a quarter of it early or late; {lag}"
+        );
         assert!(gpu <= host, "round {round}: {gpu:?} on the GPU, past the host's {host:?}");
         assert!(gpu >= floor, "round {round}: {gpu:?} on the GPU, under the band's {floor:?}");
     }
@@ -1109,17 +1170,17 @@ fn timestamps_around_a_lagging_dispatch_read_its_lag() {
     assert_eq!(refused_by(stamps.write(&mut *first, 0)), encoding, "a write inside a pass");
     first.end_pass();
 
-    let lag = lag_rounds(&device, QueueRole::Graphics);
+    let lag = lag_of(&device, QueueRole::Graphics, PASS);
     let mut earlier = None;
     let mut kept = Some(first);
     let mut rounds = Vec::new();
     for round in 0..2 {
         let mut first = kept.take().expect("the first encoder, reset");
         stamps.write(&mut *first, 0).expect("the first write");
-        let lag = lagging(&device, QueueRole::Graphics, lag);
+        let work = lagging(&device, QueueRole::Graphics, lag.rounds());
         let mut last = device.create_encoder(QueueRole::Graphics, "last").expect("an encoder");
         stamps.write(&mut *last, 1).expect("the write after the lag");
-        let (mut done, host) = chained(&device, vec![vec![first], vec![lag], vec![last]]);
+        let (mut done, host) = chained(&device, vec![vec![first], vec![work], vec![last]]);
         let again = stamps.write(&mut *done[0][0], 0);
         assert_eq!(refused_by(again), encoding, "a write into a submitted encoder");
         let read = written(&stamps, 2);
@@ -1141,7 +1202,7 @@ fn timestamps_around_a_lagging_dispatch_read_its_lag() {
         kept = Some(first);
     }
     if !rounds.is_empty() {
-        within_the_lag(&rounds);
+        within_the_lag(&rounds, lag);
     }
     drop(kept);
     drop(stamps);
@@ -1225,21 +1286,21 @@ impl LagPass {
     }
 }
 
-/// How long the render pass of each round of
-/// [`timestamps_in_submits_around_a_lagging_render_pass_read_its_lag`] runs. A timestamp
-/// latched a quarter of the pass early or late falls under [`within_the_lag`]'s band once the
-/// pass lasts 13.3 ms; at 50 ms the band's tenth and 2 ms also take the host's submits and
-/// wake, and a round the GPU ran faster than another as its clock changed.
-const PASS: Duration = Duration::from_millis(50);
+/// How long the work of each round of the timestamps tests runs, the dispatch of
+/// [`timestamps_around_a_lagging_dispatch_read_its_lag`] and the render pass of
+/// [`timestamps_in_submits_around_a_lagging_render_pass_read_its_lag`]. A timestamp latched a
+/// quarter of the work early or late falls under [`within_the_lag`]'s band once a round lasts
+/// 40 ms on the host; at 100 ms the band's fifth and 2 ms take a stall of the host's of up to
+/// 22 ms in a round.
+const PASS: Duration = Duration::from_millis(100);
 
 /// Timestamps in submits of their own on either side of a lagging render pass's submit, each
-/// submit waiting on the one before, read the pass in each of 16 rounds of about 50 ms
+/// submit waiting on the one before, read the pass in each of 16 rounds of about 100 ms
 /// ([`PASS`]) on any GPU, within [`within_the_lag`]'s band: the layout `gpu-cost` writes its
 /// pair in. The pass's rounds are timed on the device first, under the test's own
-/// validation, and the timing's last run, of 50 ms or more, raises the GPU's clock before
-/// the first round. A count sized on the M1, about 21 ms there, ran in 4.3 to 7.5 ms on a
-/// desktop GPU under GPU-assisted validation, and the fastest round fell under the band the
-/// slowest, the first, set.
+/// validation. A count sized on the M1, about 21 ms there, ran in 4.3 to 7.5 ms on a desktop
+/// GPU under GPU-assisted validation, where a band too narrow to tell a quarter-point latch
+/// failed its fastest round against the floor its first round set.
 ///
 /// It is the one layout that held under both M1 drivers. MoltenVK writes a timestamp as a
 /// Metal pass of its own, and with the second written in the render pass's encoder after the
@@ -1256,7 +1317,7 @@ fn timestamps_in_submits_around_a_lagging_render_pass_read_its_lag() {
     let work = LagPass::new(&device);
     let rate =
         LagRate::time(1 << 12, |lag| chained(&device, vec![vec![work.encoder(&device, lag)]]).1);
-    let lag = rate.rounds(PASS);
+    let lag = rate.lag(PASS);
     let stamps = device.create_timestamps(QueueRole::Graphics, 2).expect("a timestamp pool");
     let mut rounds = Vec::new();
     for round in 0..16 {
@@ -1264,7 +1325,7 @@ fn timestamps_in_submits_around_a_lagging_render_pass_read_its_lag() {
         stamps.write(&mut *first, 0).expect("the first write");
         let mut last = device.create_encoder(QueueRole::Graphics, "last").expect("an encoder");
         stamps.write(&mut *last, 1).expect("the second write");
-        let body = work.encoder(&device, lag);
+        let body = work.encoder(&device, lag.rounds());
         let (_, host) = chained(&device, vec![vec![first], vec![body], vec![last]]);
         let read = written(&stamps, 2);
         if stamps.valid_bits() == 0 {
@@ -1277,7 +1338,7 @@ fn timestamps_in_submits_around_a_lagging_render_pass_read_its_lag() {
         rounds.push((stamps.elapsed(start, end), host));
     }
     if !rounds.is_empty() {
-        within_the_lag(&rounds);
+        within_the_lag(&rounds, lag);
     }
     drop(stamps);
     drop(device);

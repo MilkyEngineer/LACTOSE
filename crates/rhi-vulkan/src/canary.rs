@@ -28,7 +28,9 @@ const PAUSE: Duration = Duration::from_millis(300);
 const LAG: Duration = Duration::from_secs(1);
 
 /// How many times the lag is doubled where it ended before the pause, as it may on a CPU
-/// driver.
+/// driver. A doubling follows only a lag that ended inside the pause, so the next runs for
+/// less than twice the pause whatever its rounds were timed at, inside the two seconds after
+/// which Windows resets a GPU.
 const DOUBLINGS: u32 = 4;
 
 /// What the canary must say.
@@ -57,8 +59,8 @@ impl MessageSink for Heard {
 /// dispatch is still pending: where it ended before the pause, the lag is doubled and the
 /// race tried again, up to [`DOUBLINGS`] times, so that a lag that does not hold fails the
 /// canary as "the lag ended before the pause", not as a validator unheard. Its rounds are
-/// timed on the device first, under the canary's own validation, since a count sized on the
-/// M1 runs in milliseconds on a desktop GPU.
+/// timed on the device first, under the canary's own validation, since a count sized on one
+/// GPU is no time on another.
 ///
 /// The misuse is undefined behaviour for the driver, which may instead deadlock: after
 /// [`WATCHDOG`] a watchdog thread says so and aborts the process, which `cargo xtask gpu`
@@ -96,7 +98,7 @@ fn canary_thread_safety_validation_reports_a_queue_used_on_two_threads() {
     let pipeline = device
         .create_compute_pipeline(&ComputePipelineDesc { label: "canary", stage })
         .expect("a compute pipeline");
-    let rounds = LagRate::store(&device, pipeline, QueueRole::Graphics).rounds(LAG);
+    let lag = LagRate::store(&device, pipeline, QueueRole::Graphics).lag(LAG);
     let timeline = device.create_timeline(0).expect("a timeline");
     let on = |state| StateOn { state, queue: QueueRole::Graphics };
     // Each submit's encoder is kept until its try ends: a drop waits for its submit.
@@ -110,8 +112,8 @@ fn canary_thread_safety_validation_reports_a_queue_used_on_two_threads() {
     let shared = device.shared();
     let queue = shared.queue(shared.queue_of(QueueRole::Graphics)).queue;
     let mut raced = false;
+    let mut rounds = lag.rounds();
     for doubling in 0..=DOUBLINGS {
-        let lag = rounds.saturating_mul(1 << doubling);
         let scratch = device
             .create_buffer(&BufferDesc {
                 label: "canary",
@@ -133,10 +135,10 @@ fn canary_thread_safety_validation_reports_a_queue_used_on_two_threads() {
             reach: PassReach { slots: &[], buffers: &declared },
         });
         lagging.bind_compute_pipeline(pipeline);
-        // `store.slang`'s block: one word of 7, after `lag` rounds.
+        // `store.slang`'s block: one word of 7, after `rounds` rounds.
         lagging.push_address(0, scratch, 0);
         lagging.push_bytes(8, &1u32.to_le_bytes());
-        lagging.push_bytes(12, &lag.to_le_bytes());
+        lagging.push_bytes(12, &rounds.to_le_bytes());
         lagging.push_bytes(16, &7u32.to_le_bytes());
         lagging.dispatch([1, 1, 1]);
         lagging.end_pass();
@@ -163,13 +165,23 @@ fn canary_thread_safety_validation_reports_a_queue_used_on_two_threads() {
         if raced {
             break;
         }
-        eprintln!("the canary's lag of {lag} rounds ended before the pause: doubled");
+        if rounds == u32::MAX {
+            eprintln!(
+                "the canary's lag of {rounds} rounds, the most a word holds, ended before the \
+                 pause: not doubled"
+            );
+            break;
+        }
+        if doubling == DOUBLINGS {
+            break;
+        }
+        eprintln!("the canary's lag of {rounds} rounds ended before the pause: doubled");
+        rounds = rounds.saturating_mul(2);
     }
     drop(device);
     // A send fails only where the watchdog has already ended the process.
     let _ = done.send(());
-    let last = rounds.saturating_mul(1 << DOUBLINGS);
-    assert!(raced, "the lag ended before the pause, at {last} rounds");
+    assert!(raced, "the lag ended before the pause, at {rounds} rounds, from {lag}");
     let texts = heard.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
     eprintln!("the canary heard: {texts:?}");
     assert!(!texts.is_empty(), "the canary {THREAD_SAFETY_CANARY} was not heard");

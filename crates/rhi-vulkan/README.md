@@ -318,15 +318,16 @@ pass's encoder after the pass, in one submit or with the first in a submit of it
 the second at a quarter point of a 21 ms pass in some rounds (0.24 or 0.75 of the host's time).
 KosmicKrisp read that pass in every layout tried, and around a dispatch it read under 0.12 ms
 with both writes in the dispatch's encoder. The layout the device test holds to a lagging
-dispatch and to 16 rounds of a lagging render pass under both drivers, each within 0.9 of the
-least host time less 2 ms, is each write in an encoder submitted alone, the work's submit between
-them, each submit waiting on the one before. The render pass lasts about 50 ms on any GPU,
-its rounds timed on the device first, under the test's own validation, whose last run warms
-the GPU's clock; a timestamp latched a quarter of the pass early or late falls under the band
-once the pass lasts 13.3 ms. Fixed at about 21 ms on the M1, it ran in 4.3 to 7.5 ms on the
-desktop's RX 9060 XT under GPU-assisted validation, and the fastest round fell under the band
-the first and slowest set. The pair then reads the work with the queue's handoffs between the
-three submits, about 0.4 ms under MoltenVK and 0.7 ms under KosmicKrisp around an empty pass
+dispatch and to 16 rounds of a lagging render pass under both drivers, each round within 0.8 of
+its own host time less 2 ms, is each write in an encoder submitted alone, the work's submit
+between them, each submit waiting on the one before. The dispatch and the render pass last
+about 100 ms on any GPU, their rounds timed on the device first under the test's own
+validation; a timestamp latched a quarter of the work early or late falls under the band once
+a round lasts 40 ms on the host, and each round is held to that first, so that a lag that
+fell short fails as one. Fixed at about 21 ms on the M1, the pass ran in 4.3 to 7.5 ms on the
+desktop's RX 9060 XT under GPU-assisted validation, and with a band the first and slowest
+round set the fastest fell under it. The pair then reads the work with the queue's handoffs
+between the three submits, about 0.4 ms under MoltenVK and 0.7 ms under KosmicKrisp around an empty pass
 on the M1, and `gpu-cost` writes its pair that way and reads a pass with its
 clear alone as well. The encoder holds the pool until its submit has completed or, unwinding with
 it pending, leaks it with the device. `read` asks the driver for every timestamp with its
@@ -388,7 +389,8 @@ drivers: MoltenVK under Metal API and shader validation as well, and KosmicKrisp
   pending destroys everything, and an encoder dropped with its submit pending hands its pools
   to the last holder. A lagging submit's dispatch lasts about a second, its rounds timed on
   the device first under the test's own validation, and each test that needs it in flight,
-  the canaries across queues and across submits among them, checks that it held.
+  the canaries across queues and across submits among them, checks that it held, printing
+  the lag and the host's time from its submit to the check at each check.
 - Each validator's canary, a misuse whose message alone the run must hear. In
   `tests/device.rs`: core, an image declared in a state it is not in; synchronisation, two
   copies into one range; its load-after-store check, a target stored by one render pass and
@@ -396,14 +398,17 @@ drivers: MoltenVK under Metal API and shader validation as well, and KosmicKrisp
   graphics submit stores and a compute submit takes from `Undefined` with no semaphore, skipped
   where compute shares the graphics queue; synchronisation across two submits of one queue,
   which every device runs, a buffer a lagging submit copies into and a second submit takes
-  from a state it is not in; GPU-assisted, a shader's read past a buffer, and a draw that
+  from a state it is not in; GPU-assisted, a shader's read that begins inside a buffer of
+  64 words and 2 bytes and ends past it, so that no buffer the allocator placed after it
+  holds the read whole and the validator refuses it (`read_past_a_buffer`), and a draw that
   samples slot `heap_slots` through push bytes, both run by `--gpu-assisted` alone; and
   Metal's shader validation under MoltenVK, the same read past a buffer, whose report on
   standard error `cargo xtask gpu` must hear. In `src/canary.rs`, a unit test since its
   misuse is a driver call no safe call makes: thread safety, the graphics queue waited idle
   with no lock on one thread under a lagging dispatch while another submits to it, made only
   while the dispatch is pending (its lag about a second, its rounds timed on the device first,
-  and doubled up to four times where it ended first), with
+  and doubled up to four times where it ended inside the 300 ms pause, so that no doubled lag
+  runs past 600 ms, and not past the rounds a word holds), with
   a watchdog that aborts the process after 30 seconds should the driver hang.
 - `src/wait.rs`, unit tests with a driver's wait played by a closure, needing no device: a
   `VK_TIMEOUT` returned early, twice, waited again with what is left and the third call's

@@ -778,9 +778,11 @@ canaries the run hears first. A test passes only where neither the layer, the dr
 Metal speaks, and each test that makes the GPU lag checks that the lag held. A lag is a
 time, about a second, a quarter of one in the figure of the waits across queues: its rounds of
 `store.slang` are timed on the device first, under the test's own validation (rhi-api's
-`conformance::LagRate`). A count of rounds, 2^25 for about a second on the M1, did not hold
-on the desktop's RX 9060 XT under GPU-assisted validation, in the torn frame's test and the
-figure of the waits:
+`conformance::LagRate`). On the desktop under GPU-assisted validation, a count sized on the
+M1, 2^25 rounds for about a second there, did not outlast the validator's cost at a host
+wait, in the torn frame's test and the figure of the waits; each check that a lag held
+prints the lag, the host's time from its submit to the check and the timeline's value, and
+after a host wait that wait's length and the time since it returned:
 - Frames on both queues read back what each pass wrote: words written on the compute
   queue, where it has one of its own, and read on the graphics queue in the next frame,
   and a target filled in a colour of its frame's and read, its readback ending each frame

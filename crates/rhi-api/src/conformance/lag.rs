@@ -2,10 +2,17 @@
 //! `lactose-render-graph` and `lactose-renderer` hold work in flight behind a shader's rounds
 //! of a dependent multiply-add, and check that the lag held. A count of rounds sized on one
 //! GPU is no time on another: the M1 takes 2^25 of `store.slang`'s rounds in about a second,
-//! and a desktop GPU, whose compiler may also fold several rounds into one, in milliseconds,
-//! which a validator's host work at a submit outlasts. A test times the rounds on its own
-//! device first, under its own validation, and asks for a time.
+//! and on a desktop GPU under GPU-assisted validation that count did not outlast the
+//! validator's cost at a host wait. A test times the rounds on its own device first, under
+//! its own validation, and asks for a time.
+//!
+//! The rate is the slope of two runs, one of twice the other's rounds, so that a cost every
+//! run pays (the submit, a validator's work there, the wake from the wait) and a first run's
+//! own (a queue's first submit) cancel, and the lag is the work's time alone. Both runs are
+//! made twice and the shorter of each kept: the difference takes all of a stall the host
+//! makes in one run, and a stall in the later run alone halved a lag on a loaded M1.
 
+use std::fmt;
 use std::time::{Duration, Instant};
 
 use super::kit::PATIENCE;
@@ -15,58 +22,108 @@ use crate::{
     TimelinePoint,
 };
 
-/// The least time a timed run must take: the host's submit, its wake from the wait and a
-/// validator's work beside them, a few milliseconds, are then a small part of it.
+/// The least time the later run of the two the rate is taken from must take, so that the
+/// host's jitter of a few milliseconds is a small part of their difference.
 const TIMED: Duration = Duration::from_millis(50);
+
+/// How much longer than the run before it the later run must take: a run that grew less
+/// than this with twice the rounds is mostly a cost that is not the work's, such as a slow
+/// first submit, and the timing goes on.
+const GROWTH: f64 = 1.5;
+
+/// The run that ends the timing whether or not it grew, the first among them: past it a run
+/// comes nearer the 2 s after which Windows resets a GPU that has not finished its work. Its
+/// rate is its own rounds against its whole time, which counts the host's share as the
+/// work's, so the lag is short rather than long.
+const LONGEST_RUN: Duration = Duration::from_millis(400);
 
 /// The rounds [`LagRate::store`] times from: about 2 ms on the M1.
 const STORE_FIRST: u32 = 1 << 16;
 
 /// The variable that names the rounds a timed run starts from in place of the caller's, so
-/// that a run can start from a lag far too short on any machine. `cargo xtask gpu` never
-/// sets it.
+/// that a run can start from a lag far too short on any machine. `cargo xtask gpu` clears
+/// it.
 const FIRST_VARIABLE: &str = "LACTOSE_LAG_FIRST_ROUNDS";
 
-/// How long a lagging work's rounds took on the device under test, in one run the host
-/// timed from its submit to the end of its wait: what a lag of a given time takes there
-/// ([`rounds`](Self::rounds)).
+/// How fast a lagging work's rounds run on the device under test: `rounds` more of them took
+/// `took` longer, from one run to a run of twice its rounds, each timed by the host from its
+/// submit to the end of its wait. Printed as `R rounds in T`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct LagRate {
     rounds: u32,
     took: Duration,
 }
 
+/// The rounds of a lag that last a time at a [`LagRate`] ([`LagRate::lag`]), with what they
+/// were sized from, for a check of the lag to print. Printed as `N rounds for T at R rounds
+/// in T'`, and where the rounds a word holds were too few, with what they last.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Lag {
+    rounds: u32,
+    lasting: Duration,
+    rate: LagRate,
+    capped: bool,
+}
+
 impl LagRate {
+    /// The longest lag a test asks for: under the 2 s after which Windows resets a GPU that
+    /// has not finished its work, with a margin for a rate timed at a higher clock than the
+    /// lag runs at.
+    pub const LONGEST: Duration = Duration::from_millis(1500);
+
     /// Times `run`, which submits the work at the rounds it is given, waits for it and
     /// returns the host's time from the submit to the wait's end: from `first` rounds, or
-    /// the rounds `LACTOSE_LAG_FIRST_ROUNDS` names, doubled until a run takes 50 ms or the
-    /// rounds pass `u32::MAX / 2`. Prints the run it keeps.
+    /// the rounds `LACTOSE_LAG_FIRST_ROUNDS` names, doubled until a run takes 50 ms and 1.5
+    /// times the run before it. Both are then run again, and the difference of the shorter of
+    /// each is the rate, or where it is none, the later's own. A run of 400 ms that
+    /// is not such a run ends the timing at its own rate, and so does a run past
+    /// `u32::MAX / 2` rounds. Prints each run and the rate.
     ///
     /// # Panics
     ///
     /// Where `first` is zero, or `LACTOSE_LAG_FIRST_ROUNDS` is set and is not a count of
     /// rounds above zero.
-    pub fn time(first: u32, run: impl FnMut(u32) -> Duration) -> Self {
+    pub fn time(first: u32, mut run: impl FnMut(u32) -> Duration) -> Self {
+        assert!(first > 0, "a lag is timed from one round or more");
         let first = match std::env::var(FIRST_VARIABLE) {
             Ok(text) => match text.parse::<u32>() {
                 Ok(rounds) if rounds > 0 => rounds,
                 _ => panic!("{FIRST_VARIABLE}={text}: not a count of rounds above zero"),
             },
-            Err(_) => first,
+            Err(std::env::VarError::NotPresent) => first,
+            Err(std::env::VarError::NotUnicode(text)) => {
+                panic!("{FIRST_VARIABLE}={text:?}: not a count of rounds above zero")
+            }
         };
-        assert!(first > 0, "a lag is timed from one round or more");
-        let rate = Self::time_from(first, run);
-        eprintln!("a lag's rounds timed from {first}: {} in {:?}", rate.rounds, rate.took);
+        let rate = Self::time_from(first, |rounds| {
+            let took = run(rounds);
+            eprintln!("a lag's timing run: {rounds} rounds in {took:?}");
+            took
+        });
+        eprintln!("a lag's rounds timed from {first}: {rate}");
         rate
     }
 
     fn time_from(first: u32, mut run: impl FnMut(u32) -> Duration) -> Self {
         let mut rounds = first;
+        let mut before: Option<Duration> = None;
         loop {
             let took = run(rounds);
-            if took >= TIMED || rounds > u32::MAX / 2 {
+            if let Some(before) = before
+                && took >= TIMED
+                && took >= before.mul_f64(GROWTH)
+            {
+                let short = before.min(run(rounds / 2));
+                let long = took.min(run(rounds));
+                if long <= short {
+                    return Self { rounds, took: long };
+                }
+                return Self { rounds: rounds / 2, took: long - short };
+            }
+            if took >= LONGEST_RUN || rounds > u32::MAX / 2 {
                 return Self { rounds, took };
             }
+            before = Some(took);
             rounds *= 2;
         }
     }
@@ -129,13 +186,62 @@ impl LagRate {
         rate
     }
 
-    /// The rounds that last `lasting` at this rate, at least one and at most `u32::MAX`, the
-    /// most a push block's word holds. The rate counts the host's submit and wake as the
-    /// work's, so the lag is shorter than asked by their share of the timed run.
-    pub fn rounds(self, lasting: Duration) -> u32 {
-        let took = self.took.as_nanos().max(1);
-        let rounds = (u128::from(self.rounds) * lasting.as_nanos()).div_ceil(took);
-        u32::try_from(rounds).unwrap_or(u32::MAX).max(1)
+    /// The lag of the rounds that last `lasting` at this rate: at least one round, and at
+    /// most `u32::MAX`, the most a push block's word holds, which it says where it binds.
+    ///
+    /// # Panics
+    ///
+    /// Where `lasting` is past [`LONGEST`](Self::LONGEST).
+    pub fn lag(self, lasting: Duration) -> Lag {
+        assert!(
+            lasting <= Self::LONGEST,
+            "a lag of {lasting:?} is past the longest a test asks for, {:?}",
+            Self::LONGEST
+        );
+        let wanted = self.rounds_for(lasting);
+        let rounds = u32::try_from(wanted).unwrap_or(u32::MAX).max(1);
+        let lag = Lag { rounds, lasting, rate: self, capped: wanted > u128::from(u32::MAX) };
+        if lag.capped {
+            eprintln!("a lag's rounds capped: {lag}");
+        }
+        lag
+    }
+
+    fn rounds_for(self, lasting: Duration) -> u128 {
+        (u128::from(self.rounds) * lasting.as_nanos()).div_ceil(self.took.as_nanos().max(1))
+    }
+}
+
+impl fmt::Display for LagRate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} rounds in {:?}", self.rounds, self.took)
+    }
+}
+
+impl Lag {
+    /// The rounds to push.
+    #[must_use]
+    pub fn rounds(self) -> u32 {
+        self.rounds
+    }
+
+    /// Whether the rounds a word holds were too few for the time asked, so the lag is
+    /// shorter.
+    #[must_use]
+    pub fn capped(self) -> bool {
+        self.capped
+    }
+}
+
+impl fmt::Display for Lag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} rounds for {:?} at {}", self.rounds, self.lasting, self.rate)?;
+        if self.capped {
+            let wanted = self.rate.rounds_for(self.lasting);
+            let lasting = self.lasting.mul_f64(f64::from(u32::MAX) / wanted as f64);
+            write!(f, ", the most a word holds: about {lasting:?}")?;
+        }
+        Ok(())
     }
 }
 
@@ -143,47 +249,128 @@ impl LagRate {
 mod tests {
     use super::*;
 
-    /// A device whose rounds take `per_round` each.
-    fn device(per_round: Duration) -> impl FnMut(u32) -> Duration {
-        move |rounds| per_round * rounds
+    /// A device whose rounds take `picoseconds` each, every run paying `each` more and the
+    /// first run `first` more again.
+    fn device(picoseconds: u64, each: Duration, first: Duration) -> impl FnMut(u32) -> Duration {
+        let mut cold = true;
+        move |rounds| {
+            let extra = if std::mem::take(&mut cold) { first } else { Duration::ZERO };
+            each + extra + Duration::from_nanos(u64::from(rounds) * picoseconds / 1000)
+        }
     }
+
+    /// The work of `lag`'s rounds on a device of `picoseconds` a round.
+    fn work(lag: Lag, picoseconds: u64) -> Duration {
+        Duration::from_nanos(u64::from(lag.rounds()) * picoseconds / 1000)
+    }
+
+    /// The M1's rate under either driver, about 30 ns a round, and a GPU a hundred times it.
+    const M1: u64 = 30_000;
+    const HUNDREDFOLD: u64 = 300;
 
     #[test]
     fn a_run_too_short_to_time_is_doubled_until_it_is_timed() {
         let mut tried = Vec::new();
-        let mut run = device(Duration::from_nanos(30));
+        let mut run = device(M1, Duration::ZERO, Duration::ZERO);
         let rate = LagRate::time_from(1, |rounds| {
             tried.push(rounds);
             run(rounds)
         });
         assert_eq!(tried.first(), Some(&1));
-        assert!(tried.windows(2).all(|pair| pair[1] == 2 * pair[0]), "{tried:?}");
-        assert!(rate.took >= TIMED && rate.took < 2 * TIMED, "{rate:?}");
+        let (doubled, again) = tried.split_at(tried.len() - 2);
+        assert!(doubled.windows(2).all(|pair| pair[1] == 2 * pair[0]), "{tried:?}");
+        let last = doubled.last().copied().expect("a run");
+        assert_eq!(again, [last / 2, last], "the last two runs made again");
+        assert_eq!(rate.rounds, last / 2, "the rate is the last two runs' difference");
+        assert!(rate.took >= TIMED / 2 && rate.took < TIMED, "{rate:?}");
     }
 
     #[test]
     fn a_rate_timed_from_one_round_sizes_a_lag_as_one_timed_from_the_usual_start() {
-        // A GPU that takes a round in 0.3 ns, a hundred times the M1's.
-        let fast = |first| LagRate::time_from(first, device(Duration::from_nanos(3) / 10));
         let second = Duration::from_secs(1);
-        let (usual, short) = (fast(STORE_FIRST).rounds(second), fast(1).rounds(second));
-        assert!(usual.abs_diff(short) <= usual / 100, "{usual} and {short}");
-        assert!(short >= 3_000_000_000, "{short}");
+        let fast = |first| {
+            LagRate::time_from(first, device(HUNDREDFOLD, Duration::ZERO, Duration::ZERO))
+                .lag(second)
+        };
+        let (usual, short) = (fast(STORE_FIRST), fast(1));
+        assert!(!usual.capped() && !short.capped(), "{usual} and {short}");
+        for lag in [usual, short] {
+            let work = work(lag, HUNDREDFOLD);
+            assert!(work.abs_diff(second) <= second / 100, "{lag}: {work:?} of work");
+        }
+    }
+
+    #[test]
+    fn a_cost_of_every_run_or_of_the_first_does_not_shorten_the_lag() {
+        let second = Duration::from_secs(1);
+        let costly = Duration::from_millis(60);
+        for picoseconds in [M1, HUNDREDFOLD] {
+            for (each, first) in [(costly, Duration::ZERO), (Duration::ZERO, costly)] {
+                let lag = LagRate::time_from(STORE_FIRST, device(picoseconds, each, first));
+                let lag = lag.lag(second);
+                let work = work(lag, picoseconds);
+                let what = format!("{picoseconds} ps a round, {each:?} a run, {first:?} first");
+                assert!(work.abs_diff(second) <= second / 50, "{what}: {lag}, {work:?} of work");
+            }
+        }
+    }
+
+    /// As a loaded M1 did: one run 34 ms longer than its work, the later of the two the
+    /// rate is taken from, or the earlier.
+    #[test]
+    fn a_stall_in_one_run_does_not_move_the_lag() {
+        let second = Duration::from_secs(1);
+        for stalled in [1 << 20, 1 << 21] {
+            let mut run = device(M1, Duration::ZERO, Duration::ZERO);
+            let mut stall = Some(Duration::from_millis(34));
+            let rate = LagRate::time_from(STORE_FIRST, |rounds| {
+                let took = run(rounds);
+                if rounds == stalled { took + stall.take().unwrap_or_default() } else { took }
+            });
+            let lag = rate.lag(second);
+            let work = work(lag, M1);
+            assert!(work.abs_diff(second) <= second / 50, "{stalled}: {lag}, {work:?} of work");
+        }
+    }
+
+    #[test]
+    fn a_long_run_that_did_not_grow_ends_the_timing_at_its_own_rate() {
+        let rate = LagRate::time_from(STORE_FIRST, |_| LONGEST_RUN);
+        assert_eq!(rate, LagRate { rounds: STORE_FIRST, took: LONGEST_RUN });
+        let mut runs = 0;
+        let rate = LagRate::time_from(STORE_FIRST, |_| {
+            runs += 1;
+            if runs == 1 { Duration::from_millis(300) } else { LONGEST_RUN }
+        });
+        assert_eq!(rate, LagRate { rounds: 2 * STORE_FIRST, took: LONGEST_RUN });
     }
 
     #[test]
     fn a_lag_is_sized_by_time() {
         let rate = LagRate { rounds: 1 << 21, took: Duration::from_millis(64) };
-        assert_eq!(rate.rounds(Duration::from_millis(64)), 1 << 21);
-        assert_eq!(rate.rounds(Duration::from_millis(1024)), 1 << 25);
-        assert_eq!(rate.rounds(Duration::ZERO), 1, "at least one round");
-        assert_eq!(rate.rounds(Duration::from_secs(1 << 20)), u32::MAX, "at most a word");
+        assert_eq!(rate.lag(Duration::from_millis(64)).rounds(), 1 << 21);
+        assert_eq!(rate.lag(Duration::from_millis(1024)).rounds(), 1 << 25);
+        assert_eq!(rate.lag(Duration::ZERO).rounds(), 1, "at least one round");
+        let text = rate.lag(Duration::from_millis(64)).to_string();
+        assert_eq!(text, "2097152 rounds for 64ms at 2097152 rounds in 64ms");
     }
 
     #[test]
-    fn a_device_that_ends_every_count_at_once_stops_at_the_cap() {
+    #[should_panic(expected = "past the longest a test asks for")]
+    fn a_lag_past_the_longest_is_refused() {
+        let rate = LagRate { rounds: 1 << 21, took: Duration::from_millis(64) };
+        let _ = rate.lag(Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_device_that_ends_every_count_at_once_stops_at_the_cap_and_says_so() {
         let rate = LagRate::time_from(1, |_| Duration::from_micros(10));
         assert!(rate.rounds > u32::MAX / 2, "{rate:?}");
-        assert_eq!(rate.rounds(Duration::from_secs(1)), u32::MAX);
+        let lag = rate.lag(Duration::from_secs(1));
+        assert_eq!(lag.rounds(), u32::MAX);
+        assert!(lag.capped(), "{lag}");
+        assert!(lag.to_string().contains("the most a word holds: about"), "{lag}");
+        let fits = LagRate { rounds: 1 << 21, took: Duration::from_millis(64) };
+        assert!(!fits.lag(Duration::from_secs(1)).capped());
     }
 }
