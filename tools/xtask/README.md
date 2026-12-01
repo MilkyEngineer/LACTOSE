@@ -623,8 +623,10 @@ standard error as it comes.
   runs under `--driver system`, with the SDK the pin names installed. With `--adapter <name>`
   the binary is given `--adapter <name>`, which the canaries' tests take as
   `LACTOSE_GPU_ADAPTER`; the canaries log no device, so nothing holds them to it, and they
-  take the device chosen where their loader enumerates in the order `vulkaninfo` listed, as one
-  loader with the same drivers does. The run is held to it (`measure::adapter_refusal`): a run that
+  take the device chosen where their loader enumerates in the order `vulkaninfo` listed. The
+  listing and the canaries load one loader on macOS and Windows; on Linux under `--driver
+  system` the listing loads the system's and the canaries the pinned SDK's, so there the order
+  is assumed of two loaders. The run is held to it (`measure::adapter_refusal`): a run that
   logged a `DeviceInfo` line naming another device, by a name that does not contain `<name>` or,
   where `<name>` is the chosen device's whole name, by any other, is refused, and the file keeps
   that line and the run's exit status alone; one that ended with a failure before it
@@ -644,7 +646,8 @@ standard error as it comes.
   removed before the run so that no earlier one is read, is written out as
   `rhi-conformance-<driver>[-gpu-assisted]-<machine>-<date>.md`, under a header of its own,
   since the run is validated and no timed one: the CPU, the commit, the command and what it
-  ran, the load, the adapter (`DeviceInfo`'s, and whether `--adapter` chose it), the device as
+  ran, the load, the adapter (`DeviceInfo`'s, and whether it is the device `--adapter` chose,
+  which the gate fails where it is not), the device as
   `DeviceInfo` reports it, the driver, the shaders, and the Validation row, the layer's version
   and its library with the validators' and Metal's settings, then the rest of the environment
   and the inherited variables cleared. Then the plan's four contents: the cases run, counted by
@@ -846,10 +849,13 @@ layer, by the rule a measurement's is held to (`measure::listed_choice`, "Measur
 name that chooses no device, a part of none's name or of two's that is neither's whole name
 listed first, exits 2 having run nothing. Each test and client run is given the chosen name
 alone, and a step that `--adapter` reached with no choice fails (`measure::held`). A client run
-is held to the device chosen, whole where a whole name was given. The device tests log no
-device this tool reads, so nothing holds them to it: they take the device chosen where the
-loader enumerates in the order `vulkaninfo` listed, as one loader with the same drivers does,
-the validation layer reordering none. Two GPUs of one name are refused whatever part or whole
+is held to the device chosen, whole where a whole name was given. The device tests are held
+through one of them, `device_reports_its_driver_and_sends_nothing_when_clean`, whose
+`DeviceInfo` line the report keeps: where it names another device, or the test logs none or
+does not run, the step fails (`measure::logged_refusal`). Each device test makes its own
+device in a process of its own under the step's one environment, so the others are held to
+the same device only by the loader enumerating alike in each, as one loader with the same
+drivers and the validation layer does. Two GPUs of one name are refused whatever part or whole
 of it is given; on the M1 under `--driver system` MoltenVK's and KosmicKrisp's devices are both
 `Apple M1`, so there `--adapter` chooses none. Every step runs before a failure fails the run,
 so each writes its report.

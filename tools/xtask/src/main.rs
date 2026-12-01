@@ -629,9 +629,10 @@ fn run_metal(
 
 /// The Vulkan step: every device test of [`DEVICE_TESTS`] in a process of its own, under the
 /// pinned layer and `driver`, on the device of `chosen`, [`chosen_adapters`]'s, it is held to
-/// ([`driver_choice`]), each judged by decision 5.10's rule; the run's validators' canaries first; then, given the release
-/// `client`, its runs on a window ([`run_client`]): plain, lagged, and given an adapter no
-/// device has ([`ClientArm`]).
+/// ([`driver_choice`]) by [`DEVICE_INFO_TEST`]'s `DeviceInfo` line ([`kept_device`]), each
+/// judged by decision 5.10's rule; the run's validators' canaries first; then, given the
+/// release `client`, its runs on a window ([`run_client`]): plain, lagged, and given an adapter
+/// no device has ([`ClientArm`]).
 /// Its report is `<out>/<driver>-vulkan[-gpu-assisted].txt`, and a failed test or run fails
 /// the run, a client run among them that a locked screen kept from running, the lock read
 /// before each and again after it: such runs alone make the step's failure
@@ -674,6 +675,7 @@ fn run_vulkan(
     let mut heard = Vec::new();
     let mut answered = Vec::new();
     let mut locked = 0;
+    let mut reported = false;
     for (package, target, prefix) in DEVICE_TESTS {
         let binary = vulkan::test_binary(&context.cargo, &context.root, package, target)?;
         let mut tests = vulkan::ignored_tests(&binary)?;
@@ -699,14 +701,14 @@ fn run_vulkan(
                 .map_err(|e| format!("cannot run {}: {e}", binary.display()))?;
             let text = ended.text();
             let verdict = vulkan::judge_ended(test, &ended, expected, run.metal);
-            if test.ends_with("device_reports_its_driver_and_sends_nothing_when_clean") {
-                lines.extend(
-                    text.lines()
-                        .filter(|line| {
-                            line.starts_with("DeviceInfo") || line.starts_with("Capabilities")
-                        })
-                        .map(|line| format!("{line}\n")),
-                );
+            if let Some((kept, refused)) = kept_device(test, &text, chosen) {
+                lines.extend(kept);
+                reported = true;
+                if let Some(why) = refused {
+                    eprintln!("gpu: {test}: {why}");
+                    lines.push(format!("{test}: FAILED, {why}\n"));
+                    failed.push(format!("{test} (not the adapter's device)"));
+                }
             }
             if expected.is_some() && verdict.failure.is_none() {
                 answered.push(test.to_owned());
@@ -722,6 +724,16 @@ fn run_vulkan(
             }
             lines.push(entry);
         }
+    }
+    if let (Some(chosen), false) = (chosen, reported) {
+        let why = format!(
+            "no test binary holds {DEVICE_INFO_TEST}, by which the step is held to \
+                           the adapter `--adapter {}` names",
+            chosen.asked
+        );
+        eprintln!("gpu: {why}");
+        lines.push(format!("{DEVICE_INFO_TEST}: FAILED, {why}\n"));
+        failed.push(format!("{DEVICE_INFO_TEST} (not run)"));
     }
     // Decision 5.10's "one case for each validator" holds of the run, not of the test
     // binary: a listed canary the binaries do not hold, or that ran and was not heard, fails.
@@ -789,6 +801,30 @@ fn run_vulkan(
     fs::write(&file, written).map_err(|e| format!("{}: {e}", file.display()))?;
     eprintln!("gpu: the report is {}", file.display());
     vulkan_verdict(&failed, locked)
+}
+
+/// The device test whose `DeviceInfo` and `Capabilities` lines the Vulkan step's report keeps.
+const DEVICE_INFO_TEST: &str = "device_reports_its_driver_and_sends_nothing_when_clean";
+
+/// What the Vulkan step keeps of the device test `test` that printed `text`, where it is
+/// [`DEVICE_INFO_TEST`]: its `DeviceInfo` and `Capabilities` lines for the report and, where
+/// `--adapter` chose the device `chosen`, why the test ran on another or logged none
+/// ([`measure::logged_refusal`]). Every device test runs in a process of its own under the
+/// step's one environment, so this test's device is each one's, and the step fails on it.
+fn kept_device(
+    test: &str,
+    text: &str,
+    chosen: Option<&measure::Chosen>,
+) -> Option<(Vec<String>, Option<String>)> {
+    if !test.ends_with(DEVICE_INFO_TEST) {
+        return None;
+    }
+    let kept = text
+        .lines()
+        .filter(|line| line.starts_with("DeviceInfo") || line.starts_with("Capabilities"))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    Some((kept, chosen.and_then(|chosen| measure::logged_refusal(text, chosen))))
 }
 
 /// The Vulkan step's verdict on `failed`, its failed tests and runs, the last `locked` of
@@ -1367,8 +1403,8 @@ fn heavy(args: &[&str]) -> Result<i32, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ClientArm, DEVICE_TESTS, Failed, GpuArgs, NO_ADAPTER, PresentFigure, locked_alone,
-        locked_in, measure, present_figure, vulkan, vulkan_verdict,
+        ClientArm, DEVICE_INFO_TEST, DEVICE_TESTS, Failed, GpuArgs, NO_ADAPTER, PresentFigure,
+        kept_device, locked_alone, locked_in, measure, present_figure, vulkan, vulkan_verdict,
     };
     use lactose_xtask::vulkan::{METAL_CANARIES, said};
     use std::path::Path;
@@ -1530,6 +1566,36 @@ mod tests {
         assert!(lost.starts_with("`--adapter (TM)` reached a run with no"), "{lost}");
         let unasked = super::driver_choice(&both, vulkan::Driver::System, &args(&[]));
         assert!(unasked.unwrap_err().contains("reached a run given no `--adapter`"));
+    }
+
+    /// The Vulkan step held to the device chosen by the one device test that logs its
+    /// `DeviceInfo`: its device's twin, a device a part name does not name, and no line fail it.
+    #[test]
+    fn the_vulkan_step_is_held_to_the_adapter_chosen_by_its_device_test() {
+        let test = format!("device::{DEVICE_INFO_TEST}");
+        let native = "NVIDIA GeForce RTX 4070 Laptop GPU";
+        let info = |adapter: &str| {
+            format!(
+                "DeviceInfo {{ backend: \"vulkan\", adapter: \"{adapter}\", driver: \"d\" }}\n\
+                 Capabilities {{ multi_draw_indirect: true }}\ntest ... ok\n"
+            )
+        };
+        let whole = measure::Chosen { asked: native.to_owned(), whole: true };
+        let (kept, refused) = kept_device(&test, &info(native), Some(&whole)).unwrap();
+        assert_eq!((kept.len(), refused), (2, None));
+        let twin = format!("Microsoft Direct3D12 ({native})");
+        let (kept, refused) = kept_device(&test, &info(&twin), Some(&whole)).unwrap();
+        assert!(kept[0].contains(&twin));
+        let refused = refused.expect("the twin");
+        assert!(refused.contains(&format!("whose name is not `{native}`")), "{refused}");
+        let part = measure::Chosen { asked: "(TM)".to_owned(), whole: false };
+        let refused = kept_device(&test, &info(native), Some(&part)).unwrap().1.unwrap();
+        assert!(refused.contains("does not contain `(TM)`"), "{refused}");
+        let silent = kept_device(&test, "test ... ok\n", Some(&whole)).unwrap().1.unwrap();
+        assert!(silent.contains("logged no `DeviceInfo` line"), "{silent}");
+        // With none chosen, the line is kept and holds nothing; another test keeps nothing.
+        assert_eq!(kept_device(&test, &info(&twin), None).unwrap().1, None);
+        assert_eq!(kept_device("device::another", &info(&twin), Some(&whole)), None);
     }
 
     #[test]

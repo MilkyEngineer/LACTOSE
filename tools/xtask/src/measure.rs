@@ -1366,6 +1366,7 @@ fn replace_dir(text: &str, dir: &str, name: &str) -> String {
 }
 
 /// What a file of `rhi-conformance` says of its run, beside the gate's report.
+#[derive(Clone)]
 struct ConformanceHeader {
     /// The driver's flag, `-gpu-assisted` after it for that run.
     variant: String,
@@ -1378,8 +1379,8 @@ struct ConformanceHeader {
     command: String,
     ran: String,
     load: Load,
-    /// `--adapter`, where one was given.
-    adapter: Option<String>,
+    /// The device `--adapter` chose, where one was given.
+    adapter: Option<Chosen>,
     /// The rows of [`device_notes`] named in [`DEVICE_ROWS`], for the device the gate's
     /// report names.
     device: Vec<(String, String)>,
@@ -1424,7 +1425,16 @@ fn conformance_markdown(
     let (load_name, load) = load_text(&header.load);
     let device = report.device.as_deref();
     let adapter = match (reported_adapter(report), &header.adapter) {
-        (Some(name), Some(given)) => format!("{name}, chosen by `--adapter {given}`"),
+        (Some(name), Some(chosen)) if chosen.is(&name) => {
+            format!("{name}, chosen by `--adapter {}`", chosen.asked)
+        }
+        // The gate fails such a run; its file says so as well.
+        (Some(name), Some(chosen)) => format!(
+            "{name}, whose name {} `{}`: not the device `--adapter {}` chose",
+            chosen.test(),
+            chosen.asked,
+            chosen.asked
+        ),
         (Some(name), None) => format!("{name}, the loader's first device (no `--adapter`)"),
         (None, _) => "unreported: no case printed the device".to_owned(),
     };
@@ -2678,6 +2688,28 @@ fn logged_adapters(output: &str) -> impl Iterator<Item = String> + '_ {
     })
 }
 
+/// Why the device test whose output is `text`, one that logs its `DeviceInfo`, ran on no
+/// device `chosen`: a `DeviceInfo` line names another ([`Chosen::is`]), or none is logged.
+/// `None` where every line it logged names the device chosen.
+#[must_use]
+pub fn logged_refusal(text: &str, chosen: &Chosen) -> Option<String> {
+    let asked = &chosen.asked;
+    let logged: Vec<String> = logged_adapters(text).collect();
+    if let Some(name) = logged.iter().find(|name| !chosen.is(name)) {
+        let test = chosen.test();
+        return Some(format!(
+            "the test's device is `{name}`, whose name {test} `{asked}`, the adapter `--adapter` \
+             names"
+        ));
+    }
+    logged.is_empty().then(|| {
+        format!(
+            "the test logged no `DeviceInfo` line, so nothing shows its device is the adapter \
+             `--adapter {asked}` names"
+        )
+    })
+}
+
 /// The adapter the client binary's first `DeviceInfo` line names in `output`, the run's
 /// output, where it logged one.
 #[must_use]
@@ -3918,7 +3950,7 @@ fn run_conformance(
                 command: options.command(),
                 ran,
                 load,
-                adapter: options.adapter.clone(),
+                adapter: device.chosen.clone(),
                 device: device_notes(&device.setting, reported_adapter(&report).as_deref())
                     .into_iter()
                     .filter(|(name, _)| DEVICE_ROWS.contains(&name.as_str()))
@@ -5226,7 +5258,12 @@ mod tests {
         assert!(!text.contains(&*home.to_string_lossy()), "{text}");
         assert!(!text.contains("retrying") && !text.contains("ended with"), "{text}");
         assert!(!text.contains("| Driver | `--driver"), "{text}");
-        let given = ConformanceHeader { adapter: Some("Apple M1".into()), ..header };
+        let other = ConformanceHeader { adapter: Some(part("M2")), ..header.clone() };
+        let text = conformance_markdown(m, &other, &report, &cut);
+        let row = "| Adapter | Apple M1, whose name does not contain `M2`: not the device \
+                   `--adapter M2` chose |";
+        assert!(text.contains(row), "{text}");
+        let given = ConformanceHeader { adapter: Some(whole("Apple M1")), ..header };
         let text = conformance_markdown(m, &given, &report, &cut);
         assert!(text.contains("| Adapter | Apple M1, chosen by `--adapter Apple M1` |"));
         let bare = ConformanceHeader { device: Vec::new(), ..given };
