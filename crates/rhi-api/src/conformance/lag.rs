@@ -13,8 +13,16 @@
 //! of the 50 ms the later run was accepted at, or the doubling goes on: a stall the host
 //! makes in one run is in neither shorter time, and a run accepted only for a stall, early
 //! where the work is a few milliseconds, gives a difference too small to size a lag from.
-//! On a loaded M1, a stall in the later run alone had halved a lag; in an early run, before
-//! this hold, it could size one past 2 s.
+//! A stall in both of the shorter run's times is in its shorter time, and shortens the
+//! difference by itself; the run of half the shorter one's rounds is made twice too, and the
+//! rate is the longer of the two slopes, above the shorter run and twice the one below it,
+//! so that such a stall, which lengthens the slope below by twice itself, errs the lag short.
+//! A lag errs long only where the host stalls all four times of the two lower runs, the
+//! lowest more: past 2 s for the longest lag, both of the shorter run's by more than a
+//! quarter of its work (about 8 ms on the M1) and both of the lowest by more than that and
+//! an eighth of the work again (about 12 ms). On a loaded M1, a stall in the later run alone
+//! had halved a lag; in an early run, before the hold, it could size one past 2 s, and in
+//! both times of the shorter run, before the slope below it, it did.
 
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -78,11 +86,13 @@ impl LagRate {
     /// Times `run`, which submits the work at the rounds it is given, waits for it and
     /// returns the host's time from the submit to the wait's end: from `first` rounds, or
     /// the rounds `LACTOSE_LAG_FIRST_ROUNDS` names, doubled until a run takes 50 ms and 1.5
-    /// times the run before it. Both are then run again, and the difference of the shorter of
-    /// each is the rate where it is at least a third of 50 ms; otherwise the doubling goes on
-    /// from the later run's shorter time. A run of 400 ms that is not such a run ends the
-    /// timing at its own rate, and so does a run past `u32::MAX / 2` rounds. Prints each run
-    /// and the rate.
+    /// times the run before it. Both are then run again, and where the difference of the
+    /// shorter time of each is at least a third of 50 ms, the run of half the earlier's
+    /// rounds is run again too, and the rate is the longer of that difference and twice the
+    /// difference below it, of the earlier run's shorter time and the half run's; otherwise
+    /// the doubling goes on from the later run's shorter time. A run of 400 ms that is not
+    /// such a run ends the timing at its own rate, and so does a run past `u32::MAX / 2`
+    /// rounds. Prints each run and the rate.
     ///
     /// # Panics
     ///
@@ -111,9 +121,12 @@ impl LagRate {
 
     fn time_from(first: u32, mut run: impl FnMut(u32) -> Duration) -> Self {
         let mut rounds = first;
+        // The times of the two runs before this one: of half its rounds, and of a quarter.
         let mut before: Option<Duration> = None;
+        let mut earlier: Option<Duration> = None;
         loop {
             let mut took = run(rounds);
+            let mut prior = before;
             if let Some(before) = before
                 && took >= TIMED
                 && took >= before.mul_f64(GROWTH)
@@ -121,17 +134,30 @@ impl LagRate {
                 let short = before.min(run(rounds / 2));
                 let long = took.min(run(rounds));
                 if long > short && long - short >= TIMED / 3 {
-                    return Self { rounds: rounds / 2, took: long - short };
+                    // A stall in both of the shorter run's times shortens the slope above it
+                    // by the stall and lengthens twice the slope below it by twice that, so
+                    // the longer of the two errs short. The run below is made again, so that
+                    // one stall in it does not make that slope the shorter.
+                    let earlier = (rounds >= 4).then(|| {
+                        let again = run(rounds / 4);
+                        earlier.map_or(again, |earlier: Duration| earlier.min(again))
+                    });
+                    let below = earlier.filter(|&earlier| short > earlier);
+                    let work = below
+                        .map_or(long - short, |earlier| (long - short).max((short - earlier) * 2));
+                    return Self { rounds: rounds / 2, took: work };
                 }
                 // The run was accepted for a stall the host made in it or the run before:
                 // made again, the two differ by less than the acceptance implied, a
                 // difference the host's jitter is too large a part of. The timing goes on
                 // from the later run's shorter time.
                 took = long;
+                prior = Some(short);
             }
             if took >= LONGEST_RUN || rounds > u32::MAX / 2 {
                 return Self { rounds, took };
             }
+            earlier = prior;
             before = Some(took);
             rounds *= 2;
         }
@@ -286,10 +312,10 @@ mod tests {
             run(rounds)
         });
         assert_eq!(tried.first(), Some(&1));
-        let (doubled, again) = tried.split_at(tried.len() - 2);
+        let (doubled, again) = tried.split_at(tried.len() - 3);
         assert!(doubled.windows(2).all(|pair| pair[1] == 2 * pair[0]), "{tried:?}");
         let last = doubled.last().copied().expect("a run");
-        assert_eq!(again, [last / 2, last], "the last two runs made again");
+        assert_eq!(again, [last / 2, last, last / 4], "the last three runs made again");
         assert_eq!(rate.rounds, last / 2, "the rate is the last two runs' difference");
         assert!(rate.took >= TIMED / 2 && rate.took < TIMED, "{rate:?}");
     }
@@ -369,48 +395,95 @@ mod tests {
         assert!(work.abs_diff(second) <= second / 20, "{lag}, {work:?} of work");
     }
 
-    /// One stall in any run, of a host that pays 1 ms and up to 2 ms of jitter a run, at the
-    /// M1's rate and at ten and a hundred times it: no lag of [`LagRate::LONGEST`] is work of
-    /// 2 s, and a stall of up to 350 ms, as the review's model put 55 ms in the early runs,
-    /// moves no lag of a second by more than 15 %. A longer one in the first run ends the
-    /// timing at that run's own rate, and the lag is short.
+    /// As the review's model and an M1 found: a stall in both of the times of the shorter run
+    /// the rate is taken from, which the slope above it loses, and another in the first time
+    /// of the later run, at the M1's rate and at ten times it. No lag of
+    /// [`LagRate::LONGEST`] is longer than the time asked; before the slope below the shorter
+    /// run was taken, one was 2.2 s of work, and on the M1 one ran past 2 s.
     #[test]
-    fn a_stall_in_any_run_keeps_the_longest_lag_under_two_seconds() {
+    fn stalls_in_both_times_of_one_run_make_a_lag_short_never_long() {
+        for picoseconds in [M1, M1 / 10] {
+            for shift in 16..31 {
+                let stalled = 1u32 << shift;
+                for stall in [1, 2, 5, 8, 10, 15, 20].map(Duration::from_millis) {
+                    for later in [0, 20, 55].map(Duration::from_millis) {
+                        let mut run = device(picoseconds, Duration::from_millis(1), Duration::ZERO);
+                        let mut first_later = true;
+                        let rate = LagRate::time_from(STORE_FIRST, |rounds| {
+                            let took = run(rounds);
+                            if rounds == stalled {
+                                took + stall
+                            } else if rounds == 2 * stalled && std::mem::take(&mut first_later) {
+                                took + later
+                            } else {
+                                took
+                            }
+                        });
+                        let lag = rate.lag(LagRate::LONGEST);
+                        let work = work(lag, picoseconds);
+                        let what = format!(
+                            "{picoseconds} ps, {stall:?} on {stalled} rounds, {later:?} on the next"
+                        );
+                        assert!(work <= LagRate::LONGEST.mul_f64(1.001), "{what}: {lag}, {work:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// One stall in any run, or two in any two, of a host that pays 1 ms and up to 2 ms of
+    /// jitter a run, at the M1's rate and at ten and a hundred times it: no lag of
+    /// [`LagRate::LONGEST`] is work of 2 s, and no lag of a second is more than 15 % long. One
+    /// stall of up to 350 ms, as the review's model put 55 ms in the early runs, leaves a lag
+    /// of a second within 0.8 and 1.15 s: the longer of two slopes, each with the host's
+    /// jitter, errs short. A longer one in the first run ends the timing at that run's own
+    /// rate, and the lag is short; two can make a lag short, never long.
+    #[test]
+    fn one_or_two_stalls_in_any_runs_keep_the_longest_lag_under_two_seconds() {
         let second = Duration::from_secs(1);
         let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
         let mut jitter = move || {
             seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
             Duration::from_nanos((seed >> 33) % 2_000_001)
         };
+        let single = (0..24).map(|at| (at, None));
+        let pairs = (0..24).flat_map(|at| (at + 1..24).map(move |next| (at, Some(next))));
+        let placings: Vec<_> = single.chain(pairs).collect();
         for picoseconds in [M1, M1 / 10, HUNDREDFOLD] {
-            for stall in [20, 55, 150, 350, 450].map(Duration::from_millis) {
-                let (mut low, mut high) = (f64::MAX, 0.0f64);
-                for at in 0..24 {
-                    for _ in 0..20 {
+            for stall in [8, 10, 20, 55, 150, 350, 450].map(Duration::from_millis) {
+                let mut seen = [(f64::MAX, 0.0f64); 2];
+                for &(at, next) in &placings {
+                    for _ in 0..if next.is_none() { 20 } else { 4 } {
                         let mut run = device(picoseconds, Duration::from_millis(1), Duration::ZERO);
                         let mut runs = 0;
                         let rate = LagRate::time_from(STORE_FIRST, |rounds| {
                             let mut took = run(rounds) + jitter();
-                            if runs == at {
+                            if runs == at || Some(runs) == next {
                                 took += stall;
                             }
                             runs += 1;
                             took
                         });
                         let longest = rate.lag(LagRate::LONGEST);
-                        let what = format!("{picoseconds} ps, {stall:?} at run {at}");
+                        let what = format!("{picoseconds} ps, {stall:?} at runs {at} and {next:?}");
                         let most = work(longest, picoseconds);
                         assert!(most < Duration::from_secs(2), "{what}: {longest}, {most:?}");
                         let lag = rate.lag(second);
                         let ratio = work(lag, picoseconds).as_secs_f64();
-                        if stall < LONGEST_RUN {
-                            assert!((0.85..=1.15).contains(&ratio), "{what}: {lag}");
+                        assert!(ratio <= 1.15, "{what}: {lag}");
+                        if next.is_none() && stall < LONGEST_RUN {
+                            assert!(ratio >= 0.8, "{what}: {lag}");
                         }
-                        low = low.min(ratio);
-                        high = high.max(ratio);
+                        let (low, high) = &mut seen[usize::from(next.is_some())];
+                        *low = low.min(ratio);
+                        *high = high.max(ratio);
                     }
                 }
-                eprintln!("{picoseconds} ps, {stall:?}: a second's lag {low:.3} s to {high:.3} s");
+                let [(low, high), (low_two, high_two)] = seen;
+                eprintln!(
+                    "{picoseconds} ps, {stall:?}: a second's lag {low:.3} s to {high:.3} s after \
+                     one stall, {low_two:.3} s to {high_two:.3} s after two"
+                );
             }
         }
     }
