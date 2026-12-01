@@ -144,12 +144,14 @@ host's drivers: a real-time run, and where the swapchain reports display times t
 at a time scale whose frames are a thousandth slower than half the display's rate, rounded
 down to whole thousandths (`tools/xtask/README.md`, "frame-pace").
 
-Both, and `cargo xtask gpu --client`, given `--adapter`, first refuse a name that is a part of
-no device's name `vulkaninfo` lists, or of more than one's, so that the name chooses one device:
-two GPUs of one name, which no name tells apart, are refused too. They then pass the binary
-`--adapter` and hold each run to it: a run that logged no `DeviceInfo` line, or one naming an
-adapter whose name does not contain the one asked, fails, and no figure of it is recorded
-(`tools/xtask/README.md`).
+Both, and `cargo xtask gpu --client`, given `--adapter`, first refuse a name that chooses no
+device `vulkaninfo` lists: the name chooses the device whose name alone contains it, or the
+device whose whole name it is where that device is listed before every other whose name
+contains it, as a native device is before its D3D12-layered twin. Two GPUs of one name, which
+no name tells apart, are refused. They then pass the binary `--adapter` and hold each run to
+it: a run that logged no `DeviceInfo` line, or one naming another adapter, by a name that does
+not contain the one asked or, for a whole name, by any other, fails, and no figure of it is
+recorded (`tools/xtask/README.md`).
 
 ## Stamps
 

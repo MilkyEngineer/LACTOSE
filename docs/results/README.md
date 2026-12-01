@@ -54,11 +54,12 @@ named for the runner, and discards the rest.
 
 A measurement on a Vulkan device (`extract-50k`, `remote-upload-5k`, `gpu-cost`; `triangle` below)
 runs under the driver `--driver` names (`moltenvk`, the default on macOS, `kosmickrisp`, `lavapipe`,
-or `system`, the default elsewhere) on the adapter `--adapter` names (refused before anything runs
-where it is a part of no listed device's name or of more than one's, two GPUs of one name among
-them) or the loader's first, with no
+or `system`, the default elsewhere) on the adapter `--adapter` names or the loader's first, with no
 layer: the loader's implicit and explicit layer paths are one empty directory, so that no layer the
-machine registers loads, and no Metal validation is set. Its header adds the device's
+machine registers loads, and no Metal validation is set. A name chooses the listed device whose
+name alone contains it, or the one whose whole name it is where that device is listed before
+every other whose name contains it, as a native device is before its D3D12-layered twin; one that
+chooses none, two GPUs of one name among them, is refused before anything runs. Its header adds the device's
 identity as `vulkaninfo` reports it under the same environment: the device's name and vendor
 and device ids, the driver's name, information and version, the device's and the instance's
 API versions, the loader (the pinned SDK's, or the system's with its instance version), the
@@ -84,8 +85,8 @@ and 20 s and marks its files short; its full runs are a minute each. Its reading
 `tools/xtask/README.md`, "frame-pace".
 
 Both give the client binary `--adapter <name>` where the command names one, and hold each run
-to it: a run that logged no `DeviceInfo` line, or one naming an adapter whose name does not
-contain the one asked, fails the measurement, and no figure of it is written: `triangle`'s file
+to it: a run that logged no `DeviceInfo` line, or one naming another device, by a name that does
+not contain the one asked or, for a whole name, by any other, fails the measurement, and no figure of it is written: `triangle`'s file
 keeps that driver's canaries and the run's exit status, and `frame-pace` writes no file.
 
 `rhi-conformance` is criterion 2's record, not a measurement of time: it runs the gate's Vulkan

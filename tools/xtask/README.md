@@ -26,7 +26,7 @@ of a manifest it writes under the target directory.
 | `heavy` | nothing: it bounds how many heavy commands run at once on one machine (below) |
 | `measure` | nothing: it runs the milestone measurements and writes their result files (below) |
 | `slang` | nothing: it installs the pinned Slang release under the target directory and prints its `slangc` (below) |
-| `gpu [--driver <name>] [--adapter <name>] [--only <metal\|vulkan>] [--gpu-assisted] [--cooked <dir>] [--client]` | the GPU run's rule of decision 5.10 of the milestone 2 plan: the Metal step on macOS and the Vulkan step (below); with no `--driver`, the M1's gate, under MoltenVK and KosmicKrisp; with `--client`, the release client on a window under each driver, plain and lagged |
+| `gpu [--driver <name>] [--adapter <name>] [--only <metal\|vulkan>] [--gpu-assisted] [--cooked <dir>] [--client]` | the GPU run's rule of decision 5.10 of the milestone 2 plan: the Metal step on macOS and the Vulkan step (below); with no `--driver`, the M1's gate, under MoltenVK and KosmicKrisp; with `--client`, the release client on a window under each driver, plain, lagged and given an adapter no device has |
 
 Findings are printed to standard output as `path: message`, one per line, and nothing else
 is printed there. The exit status is 0 for none, 1 for findings and 2 when a check could not
@@ -580,13 +580,17 @@ standard error as it comes.
   the same environment before the first of them, and the run is refused where it does not
   start, runs past its deadline, exits with a failure, lists an instance layer or prints no
   list this tool reads. It is refused too, before anything runs on the driver, where
-  `--adapter <name>` is a part of no listed device's name, or of more than one's
-  (`measure::adapter_choice`): `lactose-rhi-vulkan` takes the loader's first adapter whose name
-  contains the one asked, so only a name one device's name alone contains chooses that device.
-  Two GPUs of one name, as MoltenVK's and KosmicKrisp's `Apple M1` under `--driver system` on
-  the M1, are refused whatever part of it is given. Each file's header adds the rows of the
-  device its test named in
-  `device.adapter`: its name and vendor and device ids, the driver's name, information and
+  `--adapter <name>` chooses no listed device (`measure::adapter_choice`).
+  `lactose-rhi-vulkan` takes the loader's first adapter whose name contains the one asked, and
+  `vulkaninfo` lists them in the loader's order, so a name chooses the device whose name alone
+  contains it, or the device whose whole name it is where that device is listed before every
+  other whose name contains it. The loader lists a D3D12-layered device, `Microsoft
+  Direct3D12 (<name>)`, after its native one, so the native device's whole name chooses it, and
+  a run is then held to that name whole: its `DeviceInfo` line must name the device by it, not by
+  one containing it. A part of two devices' names is refused, the refusal naming the whole names
+  that would choose one. Two GPUs of one name, as MoltenVK's and KosmicKrisp's `Apple M1` under
+  `--driver system` on the M1, are refused whatever part or whole of it is given. Each file's
+  header adds the rows of the device its test named in `device.adapter`: its name and vendor and device ids, the driver's name, information and
   version, the device's and the instance's API versions, the loader (the pinned SDK's by its
   version, or the system's with the instance version `vulkaninfo` reports), the validation
   (off), the presentation (none: no surface, so no present mode or refresh
@@ -612,14 +616,16 @@ standard error as it comes.
   runs under `--driver system`, with the SDK the pin names installed. With `--adapter <name>`
   the binary is given `--adapter <name>`, which the canaries' tests take as
   `LACTOSE_GPU_ADAPTER`, and its run is held to it (`measure::adapter_refusal`): a run that
-  logged a `DeviceInfo` line whose adapter's name does not contain `<name>` is refused, and the
-  file keeps that line and the run's exit status alone; one that ended with a failure before it
+  logged a `DeviceInfo` line naming another device, by a name that does not contain `<name>` or,
+  where `<name>` is the chosen device's whole name, by any other, is refused, and the file keeps
+  that line and the run's exit status alone; one that ended with a failure before it
   logged its device, its exit status and its last lines, the binary's error among them; one
   that ended well and logged none, its exit status. A refused run's figures and output are
   not written, its header's device is the one listed device `<name>` names, the one the
-  canaries ran on, whose words stand, and the criterion is not met. With the refusal of a name
-  more than one device's name contains (above), no other adapter's figures are filed under the
-  machine name given for this one.
+  canaries ran on, whose words stand, and the criterion is not met; standard error has the
+  run's exit status, the refusal and its whole output. With the refusal of a name that chooses
+  no one device (above), no other adapter's figures are filed under the machine name given for
+  this one.
 - `frame-pace` is not a test either (section "frame-pace" below).
 - `rhi-conformance` is criterion 2's file, not a test: it runs this binary's own `gpu --driver
   <name> --only vulkan` (section "GPU runs" below) under each of the host's drivers, as
@@ -827,11 +833,12 @@ a run names its driver, and on Windows it is `system` alone. `--driver <name>` r
 development, and `--adapter`
 goes with `--driver system` alone, given once and not empty. Before anything runs, the Vulkan
 step's `--adapter <name>` is held to the devices `vulkaninfo` lists under the driver with no
-layer, as a measurement's is (`measure::adapter_listed`, "Measurements"): a name that is a part
-of no device's name, or of more than one's, exits 2 having run nothing, so that every test and
-client run takes the one device the name chooses. Two GPUs of one name are refused whatever
-part of it is given; on the M1 under `--driver system` MoltenVK's and KosmicKrisp's devices are
-both `Apple M1`, so there `--adapter` chooses none. Every step runs before a failure fails the
+layer, by the rule a measurement's is held to (`measure::listed_choice`, "Measurements"): a
+name that chooses no device, a part of none's name or of two's that is neither's whole name
+listed first, exits 2 having run nothing, so that every test and client run takes the one
+device the name chooses, and a client run given a whole name is held to it whole. Two GPUs of
+one name are refused whatever part or whole of it is given; on the M1 under `--driver system`
+MoltenVK's and KosmicKrisp's devices are both `Apple M1`, so there `--adapter` chooses none. Every step runs before a failure fails the
 run, so each writes its report.
 
 1. It installs the pinned Slang as `slang` does, and cooks `shaders/` with `ricotta --slangc
@@ -1033,8 +1040,8 @@ run, so each writes its report.
    a device test past them, and is judged as one is, the client exiting 1 on any validator's
    message. With `--adapter <name>` the client is given `--adapter <name>`, and a run refused
    as not that adapter's (`measure::adapter_refusal`) fails: one that logged a `DeviceInfo`
-   line naming an adapter whose name does not contain `<name>`, whose entry keeps that line and
-   its exit status alone, and records no figure of it; one that ended with a failure before it
+   line naming another device, as `triangle`'s is held, whose entry keeps that line and its exit
+   status alone, and records no figure of it; one that ended with a failure before it
    logged its device, whose entry keeps its exit status and last lines; and one that ended well
    and logged none, whose entry keeps its exit status. Each driver's third run gives the client
    an adapter no device has, `--adapter 'no device is named this'`: it passes only where the

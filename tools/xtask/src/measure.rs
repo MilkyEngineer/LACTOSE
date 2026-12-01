@@ -696,25 +696,75 @@ fn device_names(info: &VulkanInfo) -> Vec<&str> {
     info.gpus.iter().filter_map(|gpu| gpu.get("deviceName")).collect()
 }
 
-/// Refuses `--adapter <asked>` unless the name of exactly one device `info` lists contains
-/// it. `lactose-rhi-vulkan` takes the loader's first adapter whose name contains the one
-/// asked, and a run's `DeviceInfo` line names its device by that name alone, so where two
-/// devices' names contain it the line cannot show which of them was meant: two GPUs of one
-/// name, as both drivers' `Apple M1` under `--driver system` on the M1, are refused too.
-fn adapter_choice(info: &VulkanInfo, asked: &str) -> Result<(), String> {
-    let names = device_names(info);
-    let matched: Vec<&str> = names.iter().copied().filter(|name| name.contains(asked)).collect();
-    match matched.len() {
-        1 => Ok(()),
-        0 => Err(format!(
-            "`--adapter {asked}` is a part of no device's name `vulkaninfo` lists, {names:?}"
-        )),
-        n => Err(format!(
-            "`--adapter {asked}` is a part of {n} devices' names, {matched:?}, of which the \
-             backend would take the loader's first: give a part of one device's name that no \
-             other's contains"
-        )),
+/// The device an `--adapter` name chose ([`adapter_choice`]), and so how a run's `DeviceInfo`
+/// line is held to it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Chosen {
+    /// The name `--adapter` gave.
+    pub asked: String,
+    /// Whether it is the chosen device's whole name, which a device listed after it may
+    /// contain, as a D3D12-layered driver's `Microsoft Direct3D12 (<name>)` does: a run's
+    /// device must then have that name whole, not one containing it.
+    pub whole: bool,
+}
+
+impl Chosen {
+    /// Whether a device named `name` is the one chosen.
+    #[must_use]
+    pub fn is(&self, name: &str) -> bool {
+        if self.whole { name == self.asked } else { name.contains(&self.asked) }
     }
+}
+
+/// Whether `asked` chooses one of the devices `matched`, those of a listing whose names
+/// contain it, in its order: the one whose name alone contains it, or the one whose whole
+/// name it is where that device is listed first of them and no other has the same name.
+fn chooses_one(matched: &[&str], asked: &str) -> bool {
+    match matched {
+        [_] => true,
+        [first, rest @ ..] => *first == asked && !rest.contains(&asked),
+        [] => false,
+    }
+}
+
+/// The device `--adapter <asked>` chooses of those `info` lists ([`chooses_one`]), refused
+/// where it chooses none. `lactose-rhi-vulkan` takes the loader's first adapter whose name
+/// contains the one asked, `vulkaninfo` lists them in the loader's order under the same
+/// environment, and a run's `DeviceInfo` line names its device by that name alone: where two
+/// devices' names contain it and it is neither's whole name, listed first, the line cannot
+/// show which was meant. Two GPUs of one name, as both drivers' `Apple M1` under `--driver
+/// system` on the M1, are refused whatever is given. The loader lists a D3D12-layered device
+/// after its native one, so the native one's whole name chooses it.
+fn adapter_choice(info: &VulkanInfo, asked: &str) -> Result<Chosen, String> {
+    let names = device_names(info);
+    let containing = |part: &str| -> Vec<&str> {
+        names.iter().copied().filter(|name| name.contains(part)).collect()
+    };
+    let matched = containing(asked);
+    if chooses_one(&matched, asked) {
+        return Ok(Chosen { asked: asked.to_owned(), whole: matched.first() == Some(&asked) });
+    }
+    if matched.is_empty() {
+        return Err(format!(
+            "`--adapter {asked}` is a part of no device's name `vulkaninfo` lists, {names:?}"
+        ));
+    }
+    let wholes: Vec<&str> =
+        matched.iter().copied().filter(|name| chooses_one(&containing(name), name)).collect();
+    let instead = if wholes.is_empty() {
+        "; no whole name of them chooses one either".to_owned()
+    } else {
+        format!(
+            ", or the whole name of one listed before every other whose name contains it, \
+             {wholes:?}"
+        )
+    };
+    Err(format!(
+        "`--adapter {asked}` is a part of {} devices' names, {matched:?}, of which the backend \
+         would take the loader's first: give a part of one device's name that no other's \
+         contains{instead}",
+        matched.len()
+    ))
 }
 
 /// What `vulkaninfo` reports: the instance's version and every device.
@@ -2042,6 +2092,8 @@ fn short_env(options: &Options) -> Vec<(&'static str, String)> {
 struct OnDevice {
     run: vulkan::Run,
     setting: DeviceSetting,
+    /// The device `--adapter` chose, where it names one.
+    chosen: Option<Chosen>,
 }
 
 /// How long `vulkaninfo` may run.
@@ -2082,9 +2134,8 @@ impl Devices {
 /// The environment of `driver`, the pinned SDK's loader where the driver is the SDK's or the
 /// host has no loader of its own (macOS), and `vulkaninfo`'s report under it: the SDK's copy
 /// on the Mac, elsewhere the one on the path. It refuses a run that [`vulkan::Run::refuse_overrides`]
-/// refuses, one whose `vulkaninfo` [`listed_info`] refuses, and an `--adapter` that is not a
-/// part of exactly one listed device's name ([`adapter_choice`]), before anything runs on the
-/// driver.
+/// refuses, and one whose `vulkaninfo` or `--adapter` [`listed_device`] refuses, before
+/// anything runs on the driver.
 fn on_device(
     workspace: &Workspace,
     options: &Options,
@@ -2108,10 +2159,7 @@ fn on_device(
     )?;
     run.refuse_overrides(&workspace.root)?;
     let root = sdk.as_ref().map(|(_, sdk)| sdk.root.as_path());
-    let info = listed_info(run_vulkaninfo(&run, root))?;
-    if let Some(asked) = options.adapter.as_deref() {
-        adapter_choice(&info, asked)?;
-    }
+    let (info, chosen) = listed_device(run_vulkaninfo(&run, root), options.adapter.as_deref())?;
     let environment = run
         .set
         .iter()
@@ -2123,7 +2171,18 @@ fn on_device(
         environment,
         info,
     };
-    Ok(OnDevice { run, setting })
+    Ok(OnDevice { run, setting, chosen })
+}
+
+/// What `vulkaninfo` reported where [`listed_info`] takes it, and the device of those it lists
+/// that `asked`, `--adapter`'s name, chooses ([`adapter_choice`]), where one is asked.
+fn listed_device(
+    ended: std::io::Result<vulkan::Ended>,
+    asked: Option<&str>,
+) -> Result<(VulkanInfo, Option<Chosen>), String> {
+    let info = listed_info(ended)?;
+    let chosen = asked.map(|asked| adapter_choice(&info, asked)).transpose()?;
+    Ok((info, chosen))
 }
 
 /// Runs `vulkaninfo` under `run`: the copy in the SDK at `sdk_root` on the Mac, elsewhere the
@@ -2139,28 +2198,34 @@ fn run_vulkaninfo(run: &vulkan::Run, sdk_root: Option<&Path>) -> std::io::Result
     vulkan::run_bounded(&mut command, VULKANINFO_DEADLINE)
 }
 
-/// `cargo xtask gpu`'s refusal of `--adapter <asked>` under `driver`, before anything runs:
-/// the devices `vulkaninfo` lists under the driver's environment with no layer at all, the
-/// loader `sdk`'s and empty layer paths at `no_layers` ([`vulkan::Run::measured`]), held to
-/// [`adapter_choice`] as a measurement's are.
+/// `vulkaninfo`'s listing under `driver`'s environment with no layer at all, the loader
+/// `sdk`'s and empty layer paths at `no_layers` ([`vulkan::Run::measured`]), from which
+/// `cargo xtask gpu` chooses the device `--adapter` names ([`listed_choice`]) before anything
+/// runs.
 ///
 /// # Errors
 ///
-/// `vulkaninfo` does not run, or ends with a failure, or the name is a part of no listed
-/// device's name or of more than one's.
-pub fn adapter_listed(
+/// The environment cannot be made, or `vulkaninfo` does not run.
+pub fn listing(
     driver: vulkan::Driver,
     sdk: &vulkan::Sdk,
     no_layers: &Path,
-    asked: &str,
-) -> Result<(), String> {
+) -> Result<vulkan::Ended, String> {
     let run = vulkan::Run::measured(driver, Some(sdk), no_layers, None)?;
-    let ended = run_vulkaninfo(&run, Some(&sdk.root))
-        .map_err(|e| format!("`vulkaninfo` did not run: {e}"))?;
-    if !ended.succeeded {
-        return Err(format!("`vulkaninfo` ended with {}", ended.status));
+    run_vulkaninfo(&run, Some(&sdk.root)).map_err(|e| format!("`vulkaninfo` did not run: {e}"))
+}
+
+/// The device `--adapter <asked>` chooses of those `listing`, `vulkaninfo`'s, lists, held to
+/// [`adapter_choice`] as a measurement's is.
+///
+/// # Errors
+///
+/// `vulkaninfo` ended with a failure, or the name chooses no device.
+pub fn listed_choice(listing: &vulkan::Ended, asked: &str) -> Result<Chosen, String> {
+    if !listing.succeeded {
+        return Err(format!("`vulkaninfo` ended with {}", listing.status));
     }
-    adapter_choice(&vulkaninfo(&ended.stdout), asked)
+    adapter_choice(&vulkaninfo(&listing.stdout), asked)
 }
 
 /// What `vulkaninfo` reported, where it ran, ended with success and listed no instance
@@ -2561,19 +2626,22 @@ impl Refusal {
     }
 }
 
-/// Why the run of the client binary given `--adapter <asked>` that `ended` is not that
-/// adapter's: it logged a `DeviceInfo` line whose adapter's name does not contain `asked`, the
-/// test by which `lactose-rhi-vulkan` chooses an adapter, or none. `None` where every line it
-/// logged names one that does.
+/// Why the run of the client binary given `--adapter` that `ended` is not the device it
+/// `chosen`: it logged a `DeviceInfo` line naming another ([`Chosen::is`]: by a name that does
+/// not contain the one asked, the test by which `lactose-rhi-vulkan` chooses an adapter, or,
+/// where the one asked is a whole name, by any other), or none. `None` where every line it
+/// logged names the device chosen.
 #[must_use]
-pub fn adapter_refusal(ended: &vulkan::Ended, asked: &str) -> Option<Refusal> {
+pub fn adapter_refusal(ended: &vulkan::Ended, chosen: &Chosen) -> Option<Refusal> {
     let text = ended.text();
+    let asked = &chosen.asked;
     let logged: Vec<String> = logged_adapters(&text).collect();
-    if let Some(name) = logged.iter().find(|name| !name.contains(asked)) {
+    if let Some(name) = logged.iter().find(|name| !chosen.is(name)) {
+        let test = if chosen.whole { "is not" } else { "does not contain" };
         return Some(Refusal {
             why: format!(
-                "the client's device is `{name}`, whose name does not contain `{asked}`, the \
-                 adapter `--adapter` names"
+                "the client's device is `{name}`, whose name {test} `{asked}`, the adapter \
+                 `--adapter` names"
             ),
             lines: text
                 .lines()
@@ -2653,18 +2721,18 @@ struct TriangleRun {
     /// The adapter its `DeviceInfo` line names, where it is the one asked: the header's
     /// device.
     adapter: Option<String>,
-    /// Whether it is refused as not the adapter's.
-    refused: bool,
+    /// Where it is refused as not the adapter's, what standard error shows of it, which the
+    /// file does not: how it ended, why, and its whole output.
+    refused: Option<String>,
 }
 
-/// Judges `triangle`'s fixed-frame run that `ended` under `options`, `metal` where Metal's
-/// validation was on. A run refused as not the adapter's ([`adapter_refusal`]) records how it
-/// ended and the refusal's lines alone, and fails the criterion; the driver's canaries, judged
-/// on the adapter named, stand beside it.
-fn triangle_run(options: &Options, ended: &vulkan::Ended, metal: bool) -> TriangleRun {
-    let refusal = options.adapter.as_deref().and_then(|asked| adapter_refusal(ended, asked));
-    if let Some(refusal) = refusal {
-        let kept = refusal.kept(ended);
+/// Judges `triangle`'s fixed-frame run that `ended`, on the device `chosen` where `--adapter`
+/// chose one, `metal` where Metal's validation was on. A run refused as not the adapter's
+/// ([`adapter_refusal`]) records how it ended and the refusal's lines alone, and fails the
+/// criterion; the driver's canaries, judged on the adapter named, stand beside it.
+fn triangle_run(chosen: Option<&Chosen>, ended: vulkan::Ended, metal: bool) -> TriangleRun {
+    if let Some(refusal) = chosen.and_then(|chosen| adapter_refusal(&ended, chosen)) {
+        let kept = refusal.kept(&ended);
         let mut verdict = vulkan::judge_ended(CLIENT, &kept, None, metal);
         verdict.failure = Some(refusal.why.clone());
         let mut output = vulkan::entry(CLIENT, "--fixed", &verdict, &kept);
@@ -2674,26 +2742,58 @@ fn triangle_run(options: &Options, ended: &vulkan::Ended, metal: bool) -> Triang
             failures: vec![format!("the run: {} (no figure of it is recorded)", refusal.why)],
             output,
             adapter: None,
-            refused: true,
+            refused: Some(format!(
+                "the run ended with {} and is refused: {}\n{}",
+                ended.status,
+                refusal.why,
+                vulkan::output(CLIENT, &ended)
+            )),
         };
     }
     let text = ended.text();
-    let verdict = vulkan::judge_ended(CLIENT, ended, None, metal);
+    let verdict = vulkan::judge_ended(CLIENT, &ended, None, metal);
     let mut failures: Vec<String> = verdict.failure.iter().cloned().collect();
     failures.extend(triangle_failures(&text));
     let mut found = vec![("run".to_owned(), ended.status.clone())];
     found.extend(text.lines().find_map(outcome_figures).unwrap_or_default());
     found.push(("validator_messages".to_owned(), verdict.messages.len().to_string()));
     found.push(("driver_lines".to_owned(), verdict.driver.len().to_string()));
-    let mut output = vulkan::entry(CLIENT, "--fixed", &verdict, ended);
-    output.push_str(&vulkan::output(CLIENT, ended));
+    let mut output = vulkan::entry(CLIENT, "--fixed", &verdict, &ended);
+    output.push_str(&vulkan::output(CLIENT, &ended));
     TriangleRun {
         found,
         failures: failures.iter().map(|why| format!("the run: {why}")).collect(),
         output,
         adapter: client_adapter(&text),
-        refused: false,
+        refused: None,
     }
+}
+
+/// The rows, failures and output of one driver's `triangle` file.
+#[derive(Debug, Default)]
+struct TriangleRecord {
+    found: Vec<(String, String)>,
+    failures: Vec<String>,
+    output: String,
+}
+
+/// One driver's `triangle` record: its `canaries`' rows, failures and output, then the
+/// fixed-frame run's as [`triangle_run`] judged it, a refused run's figures and output
+/// among none of them, then the criterion.
+fn triangle_record(canaries: TriangleRecord, client: TriangleRun) -> TriangleRecord {
+    let TriangleRecord { mut found, mut failures, mut output } = canaries;
+    found.extend(client.found);
+    failures.extend(client.failures);
+    found.push((
+        "criterion".to_owned(),
+        if failures.is_empty() {
+            "met".to_owned()
+        } else {
+            format!("not met: {}", failures.join("; "))
+        },
+    ));
+    output.push_str(&client.output);
+    TriangleRecord { found, failures, output }
 }
 
 /// `triangle`: under each driver, the layer's canaries, Metal's API validation's canary under
@@ -2743,9 +2843,8 @@ fn run_triangle(
         )?;
         // The canaries run in the repository's root, the client in a directory of its own.
         run.refuse_overrides(&workspace.root)?;
-        let mut found = Vec::new();
-        let mut output = String::new();
-        let mut failures = Vec::new();
+        let mut canaries = TriangleRecord::default();
+        let TriangleRecord { found, failures, output } = &mut canaries;
         // The canaries first: a layer that did not load reports nothing, and the run after
         // would pass for clean.
         for (canary, ids) in &run.canaries {
@@ -2806,39 +2905,25 @@ fn run_triangle(
         let ended = vulkan::run_bounded(&mut command, TRIANGLE_DEADLINE);
         let load = sampler.stop();
         let ended = ended.map_err(|e| format!("cannot run {}: {e}", binary.display()))?;
-        let client = triangle_run(options, &ended, run.metal);
-        if client.refused {
+        let client = triangle_run(device.chosen.as_ref(), ended, run.metal);
+        if let Some(refused) = &client.refused {
             // Refused: the file keeps none of its output, the log all of it.
-            eprint!(
-                "measure: triangle under {}: {}\n{}",
-                driver.name(),
-                client.failures.join("; "),
-                vulkan::output(CLIENT, &ended)
-            );
+            eprint!("measure: triangle under {}: {refused}", driver.name());
         }
-        found.extend(client.found);
-        failures.extend(client.failures);
-        found.push((
-            "criterion".to_owned(),
-            if failures.is_empty() {
-                "met".to_owned()
-            } else {
-                format!("not met: {}", failures.join("; "))
-            },
-        ));
+        // A refused run's device is not the header's: the one listed device the name asked
+        // chose is, which the canaries ran on.
+        let named = client.adapter.clone().or_else(|| {
+            let chosen = device.chosen.as_ref()?;
+            let names = device_names(&device.setting.info);
+            names.into_iter().find(|name| chosen.is(name)).map(str::to_owned)
+        });
+        let TriangleRecord { found, failures, output } = triangle_record(canaries, client);
         let shown: Vec<String> =
             run_args.iter().map(|arg| shown_path(&workspace.root, Path::new(arg))).collect();
         let ran = shell_line(&[], &format!("target/release/{CLIENT}"), &shown);
         let mut header =
             header(options, machine, m, "release", default_workers(machine), ran, load);
         header.variant = Some(driver.name());
-        // A refused run's device is not the header's: the one listed device the name asked
-        // is a part of is, which the canaries ran on.
-        let named = client.adapter.or_else(|| {
-            let asked = options.adapter.as_deref()?;
-            let names = device_names(&device.setting.info);
-            names.into_iter().find(|name| name.contains(asked)).map(str::to_owned)
-        });
         header.notes.extend(device_notes(&device.setting, named.as_deref()));
         let environment: Vec<String> = run
             .set
@@ -2875,7 +2960,6 @@ fn run_triangle(
              criterion 1 reads none of them"
                 .to_owned(),
         ));
-        output.push_str(&client.output);
         written.extend(write(out, &header, &found, &output)?);
         if !failures.is_empty() {
             failed.push(format!("under {}: {}", driver.name(), failures.join("; ")));
@@ -3034,7 +3118,8 @@ const READINGS: &str = "the lateness is the first tick's start against the deadl
 
 /// What `frame-pace`'s runs of the client binary share, and what each is given and judged by.
 struct PaceClient<'a> {
-    options: &'a Options,
+    /// The device `--adapter` chose, where it names one.
+    chosen: Option<&'a Chosen>,
     shaders: &'a Path,
     /// The driver's directory: the pipeline cache, and each run's stamps.
     dir: &'a Path,
@@ -3045,7 +3130,8 @@ impl PaceClient<'_> {
     /// adapter `--adapter` names where it names one, and the stamps to `<label>.stamps`.
     fn args(&self, label: &str, seconds: u32, scale: Option<u32>, minimised: bool) -> Vec<String> {
         let cache = self.dir.join("pipeline-cache.bin");
-        let mut args = client_args(self.shaders, &cache, self.options.adapter.as_deref());
+        let asked = self.chosen.map(|chosen| chosen.asked.as_str());
+        let mut args = client_args(self.shaders, &cache, asked);
         args.extend(["--seconds".to_owned(), seconds.to_string()]);
         if let Some(scale) = scale {
             args.extend(["--time-scale".to_owned(), scale.to_string()]);
@@ -3058,12 +3144,17 @@ impl PaceClient<'_> {
         args
     }
 
-    /// Judges the run `label` that `ended`, whose log is `output`: it fails where it is not
-    /// the adapter's ([`adapter_refusal`]), so that no file is written of it, and where it
-    /// ended with a failure.
-    fn judge(&self, label: &str, ended: &vulkan::Ended, output: &str) -> Result<(), String> {
-        let asked = self.options.adapter.as_deref();
-        if let Some(refusal) = asked.and_then(|asked| adapter_refusal(ended, asked)) {
+    /// The stamps of the run `label` that `ended`, whose log is `output`, read from
+    /// `<label>.stamps` once it is judged: it fails where it is not the adapter's
+    /// ([`adapter_refusal`]), so that no file is written of it, and where it ended with a
+    /// failure, whatever stamps it left.
+    fn stamps(
+        &self,
+        label: &str,
+        ended: &vulkan::Ended,
+        output: &str,
+    ) -> Result<pace::Stamps, String> {
+        if let Some(refusal) = self.chosen.and_then(|chosen| adapter_refusal(ended, chosen)) {
             return Err(format!(
                 "the {label} run is refused, and no file is written: {}:\n{output}",
                 refusal.why
@@ -3072,7 +3163,7 @@ impl PaceClient<'_> {
         if !ended.succeeded {
             return Err(format!("the {label} run ended with {}:\n{output}", ended.status));
         }
-        Ok(())
+        pace::Stamps::parse(&read_file(&self.dir.join(format!("{label}.stamps")))?)
     }
 }
 
@@ -3088,7 +3179,7 @@ impl PaceRun<'_> {
     /// Runs the binary paced for `seconds` at `scale`, minimised or not, on the adapter asked
     /// where one is, its stamps written to `<label>.stamps`; returns them, the command as the
     /// header shows it and the run's output, with the load before and after. A run whose
-    /// device is not the adapter asked fails ([`PaceClient::judge`]).
+    /// device is not the adapter asked fails ([`PaceClient::stamps`]).
     fn run(
         &self,
         root: &Path,
@@ -3114,8 +3205,7 @@ impl PaceRun<'_> {
             "{label}: `{ran}`, load {before} before, {after} after\n{}",
             vulkan::output(CLIENT, &ended)
         );
-        self.client.judge(label, &ended, &output)?;
-        let stamps = pace::Stamps::parse(&read_file(&dir.join(format!("{label}.stamps")))?)?;
+        let stamps = self.client.stamps(label, &ended, &output)?;
         Ok((stamps, ran, output))
     }
 }
@@ -3157,7 +3247,7 @@ fn run_frame_pace(
             binary: &binary,
             device,
             machine,
-            client: PaceClient { options, shaders: &shaders, dir: &dir },
+            client: PaceClient { chosen: device.chosen.as_ref(), shaders: &shaders, dir: &dir },
         };
         let mut output = String::new();
         let mut found = vec![("display.rate".to_owned(), rate.source.clone())];
@@ -4316,6 +4406,16 @@ mod tests {
     const NOT_FOUND: &str = "lactose-app-client: NotFound: no adapter named like `(TM)`; the \
                              loader offers [\"AMD Radeon RX 9060 XT\"]";
 
+    /// The device chosen by `asked`, a part of its name alone.
+    fn part(asked: &str) -> Chosen {
+        Chosen { asked: asked.to_owned(), whole: false }
+    }
+
+    /// The device chosen by `asked`, its whole name.
+    fn whole(asked: &str) -> Chosen {
+        Chosen { asked: asked.to_owned(), whole: true }
+    }
+
     #[test]
     fn a_client_run_is_held_to_the_adapter_asked() {
         let started = "2026-12-01T08:50:00.000000Z  INFO lactose_app_client: started";
@@ -4323,21 +4423,21 @@ mod tests {
         let ran = client_ended(0, &output);
         assert_eq!(client_adapter(&output).as_deref(), Some("AMD Radeon RX 9060 XT"));
         // A match: a part of the name, as `lactose-rhi-vulkan` chooses by.
-        assert_eq!(adapter_refusal(&ran, "RX 9060"), None);
-        assert_eq!(adapter_refusal(&ran, "AMD Radeon RX 9060 XT"), None);
+        assert_eq!(adapter_refusal(&ran, &part("RX 9060")), None);
+        assert_eq!(adapter_refusal(&ran, &part("AMD Radeon RX 9060 XT")), None);
         // A mismatch: the integrated GPU asked, the discrete one made (the pin run's E3). Its
         // record keeps the device's line and how it ended, and no figure.
-        let refusal = adapter_refusal(&ran, "(TM)").expect("another adapter");
+        let refusal = adapter_refusal(&ran, &part("(TM)")).expect("another adapter");
         let why = &refusal.why;
         assert!(why.contains("`AMD Radeon RX 9060 XT`") && why.contains("`(TM)`"), "{why}");
         assert_eq!(refusal.lines, [DISCRETE]);
         let kept = refusal.kept(&ran);
         assert_eq!((kept.stdout.as_str(), kept.status.as_str()), ("", "exit status: 0"));
         assert!(!kept.text().contains("Outcome {"), "{kept:?}");
-        assert!(adapter_refusal(&ran, "rx 9060").is_some(), "the test is case-sensitive");
+        assert!(adapter_refusal(&ran, &part("rx 9060")).is_some(), "the test is case-sensitive");
         // No line from a run that ended before its device: its status and its last lines.
         let early = client_ended(1, &format!("{started}\n{NOT_FOUND}\n"));
-        let refusal = adapter_refusal(&early, "(TM)").expect("no line");
+        let refusal = adapter_refusal(&early, &part("(TM)")).expect("no line");
         assert!(
             refusal.why.starts_with("the client ended with exit status: 1 before"),
             "{refusal:?}"
@@ -4346,29 +4446,47 @@ mod tests {
         assert!(!refusal.why.contains("logged no"), "{refusal:?}");
         assert_eq!(refusal.lines, [started, NOT_FOUND]);
         let many: String = (0..20).map(|n| format!("line {n}\n")).collect();
-        let lines = adapter_refusal(&client_ended(101, &many), "(TM)").expect("no line").lines;
+        let lines =
+            adapter_refusal(&client_ended(101, &many), &part("(TM)")).expect("no line").lines;
         assert_eq!(lines.len(), REFUSED_LINES);
         assert_eq!(lines.last().map(String::as_str), Some("line 19"));
         let killed = vulkan::Ended { killed_at: Some(Duration::from_secs(9)), ..early.clone() };
-        let refusal = adapter_refusal(&killed, "(TM)").expect("no line");
+        let refusal = adapter_refusal(&killed, &part("(TM)")).expect("no line");
         assert!(refusal.why.contains("killed at its deadline of 9 s"), "{refusal:?}");
         // No line from a run that ended well: it logged none, and its output is not kept.
         for output in [started.to_owned(), String::new(), format!("{started}\n{OUTCOME}\n")] {
-            let refusal = adapter_refusal(&client_ended(0, &output), "(TM)").expect("no line");
+            let refusal =
+                adapter_refusal(&client_ended(0, &output), &part("(TM)")).expect("no line");
             assert!(refusal.why.contains("logged no `DeviceInfo` line"), "{refusal:?}");
             assert!(refusal.lines.is_empty(), "{refusal:?}");
             assert_eq!(client_adapter(&output), None, "{output}");
         }
         // Every line is held to it, and the name is read to its closing quote alone.
         let integrated = DISCRETE.replace("RX 9060 XT", "Radeon(TM) Graphics");
-        assert_eq!(adapter_refusal(&client_ended(0, &integrated), "(TM)"), None);
+        assert_eq!(adapter_refusal(&client_ended(0, &integrated), &part("(TM)")), None);
         let both = client_ended(0, &format!("{integrated}\n{DISCRETE}"));
-        assert_eq!(adapter_refusal(&both, "(TM)").expect("one is another's").lines.len(), 2);
+        assert_eq!(adapter_refusal(&both, &part("(TM)")).expect("one is another's").lines.len(), 2);
         let quoted = DISCRETE.replace("RX 9060 XT", r#"\"Q\" \\ RX"#);
         assert_eq!(client_adapter(&quoted).as_deref(), Some(r#"AMD Radeon "Q" \ RX"#));
         let quoted = client_ended(0, &quoted);
-        assert_eq!(adapter_refusal(&quoted, "Q\" \\ RX"), None);
-        assert!(adapter_refusal(&quoted, "LLPC").is_some(), "the driver's field is not the name");
+        assert_eq!(adapter_refusal(&quoted, &part("Q\" \\ RX")), None);
+        assert!(
+            adapter_refusal(&quoted, &part("LLPC")).is_some(),
+            "the driver's field is not the name"
+        );
+        // A whole name is held whole: its D3D12-layered twin, whose name contains it, is
+        // another device.
+        let native =
+            DISCRETE.replace("AMD Radeon RX 9060 XT", "NVIDIA GeForce RTX 4070 Laptop GPU");
+        let twin = native.replace(
+            "NVIDIA GeForce RTX 4070 Laptop GPU",
+            "Microsoft Direct3D12 (NVIDIA GeForce RTX 4070 Laptop GPU)",
+        );
+        let asked = whole("NVIDIA GeForce RTX 4070 Laptop GPU");
+        assert_eq!(adapter_refusal(&client_ended(0, &native), &asked), None);
+        let refusal = adapter_refusal(&client_ended(0, &twin), &asked).expect("the twin");
+        assert!(refusal.why.contains("whose name is not `NVIDIA"), "{refusal:?}");
+        assert_eq!(adapter_refusal(&client_ended(0, &twin), &part("RTX 4070")), None);
     }
 
     /// `vulkaninfo`'s devices, each `GPU<n>:` with its name alone.
@@ -4384,28 +4502,105 @@ mod tests {
     #[test]
     fn an_adapter_is_a_part_of_exactly_one_listed_device_s_name() {
         let laptop = listed(&["Intel(R) UHD Graphics 770", "NVIDIA GeForce RTX 4070 Laptop GPU"]);
-        assert_eq!(adapter_choice(&laptop, "Intel"), Ok(()));
-        assert_eq!(adapter_choice(&laptop, "RTX 4070"), Ok(()));
+        assert_eq!(adapter_choice(&laptop, "Intel"), Ok(part("Intel")));
+        assert_eq!(adapter_choice(&laptop, "RTX 4070"), Ok(part("RTX 4070")));
         let none = adapter_choice(&laptop, "RX 9060").unwrap_err();
         assert!(none.contains("no device's name") && none.contains("UHD Graphics 770"), "{none}");
         // The work desktop's two GPUs: `Radeon` is a part of both names, `(TM)` of one.
         let desktop = listed(&["AMD Radeon RX 9060 XT", "AMD Radeon(TM) Graphics"]);
-        assert_eq!(adapter_choice(&desktop, "(TM)"), Ok(()));
-        assert_eq!(adapter_choice(&desktop, "RX 9060"), Ok(()));
+        assert_eq!(adapter_choice(&desktop, "(TM)"), Ok(part("(TM)")));
+        assert_eq!(adapter_choice(&desktop, "RX 9060"), Ok(part("RX 9060")));
         let two = adapter_choice(&desktop, "Radeon").unwrap_err();
         assert!(two.contains("2 devices' names") && two.contains("Radeon(TM) Graphics"), "{two}");
-        // A name that is a part of another's: `XT` of `XTX`.
+        // Each whole name chooses its device too, and is said so in the refusal.
+        assert!(two.contains(r#"whole name of one listed before every other whose name contains it, ["AMD Radeon RX 9060 XT", "AMD Radeon(TM) Graphics"]"#), "{two}");
+        assert_eq!(
+            adapter_choice(&desktop, "AMD Radeon RX 9060 XT"),
+            Ok(whole("AMD Radeon RX 9060 XT"))
+        );
+        // A name that is a part of another's: `XT` of `XTX`, whose whole name chooses it where
+        // it is listed first, as the backend takes the first.
         let xt = listed(&["AMD Radeon RX 7900 XTX", "AMD Radeon RX 7900 XT"]);
         assert!(adapter_choice(&xt, "AMD Radeon RX 7900 XT").is_err());
-        assert_eq!(adapter_choice(&xt, "XTX"), Ok(()));
-        // Two GPUs of one name, as both drivers' under `--driver system` on the M1: refused.
+        assert_eq!(adapter_choice(&xt, "XTX"), Ok(part("XTX")));
+        let tx = listed(&["AMD Radeon RX 7900 XT", "AMD Radeon RX 7900 XTX"]);
+        assert_eq!(
+            adapter_choice(&tx, "AMD Radeon RX 7900 XT"),
+            Ok(whole("AMD Radeon RX 7900 XT"))
+        );
+        // Two GPUs of one name, as both drivers' under `--driver system` on the M1: refused,
+        // whatever part or whole is given, and no whole name offered.
         let m1 = listed(&["Apple M1", "Apple M1"]);
-        assert!(adapter_choice(&m1, "Apple M1").unwrap_err().contains("2 devices' names"));
-        assert_eq!(adapter_choice(&listed(&["Apple M1"]), "M1"), Ok(()));
+        for asked in ["Apple M1", "M1"] {
+            let refused = adapter_choice(&m1, asked).unwrap_err();
+            assert!(refused.contains("2 devices' names"), "{refused}");
+            assert!(refused.ends_with("no whole name of them chooses one either"), "{refused}");
+        }
+        assert_eq!(adapter_choice(&listed(&["Apple M1"]), "M1"), Ok(part("M1")));
+        assert_eq!(adapter_choice(&listed(&["Apple M1"]), "Apple M1"), Ok(whole("Apple M1")));
         // The name is read whole, its parenthesised part too, and nothing else is a name.
         let lavapipe = listed(&["llvmpipe (LLVM 17.0.6, 256 bits)"]);
-        assert_eq!(adapter_choice(&lavapipe, "(LLVM 17"), Ok(()));
+        assert_eq!(adapter_choice(&lavapipe, "(LLVM 17"), Ok(part("(LLVM 17")));
         assert!(adapter_choice(&vulkaninfo(VULKANINFO), "Metal").is_err(), "a layered API's name");
+    }
+
+    /// The review's m1: a native device beside its D3D12-layered twin, whose name contains the
+    /// native one's whole, with the integrated GPU's twin and WARP beside them.
+    #[test]
+    fn a_native_device_is_chosen_by_its_whole_name_where_it_is_listed_before_its_twin() {
+        let native = "NVIDIA GeForce RTX 4070 Laptop GPU";
+        let layered = "Microsoft Direct3D12 (NVIDIA GeForce RTX 4070 Laptop GPU)";
+        let igpu = "Intel(R) UHD Graphics";
+        let igpu_layered = "Microsoft Direct3D12 (Intel(R) UHD Graphics)";
+        let warp = "Microsoft Direct3D12 (Microsoft Basic Render Driver)";
+        // The loader's order: each native device before its twin.
+        let loader = listed(&[native, layered, igpu, igpu_layered, warp]);
+        assert_eq!(adapter_choice(&loader, native), Ok(whole(native)));
+        assert_eq!(adapter_choice(&loader, igpu), Ok(whole(igpu)));
+        assert_eq!(adapter_choice(&loader, layered), Ok(whole(layered)));
+        assert_eq!(adapter_choice(&loader, "Direct3D12 (N"), Ok(part("Direct3D12 (N")));
+        // A part both contain stays refused, and the refusal names the whole names to give.
+        for asked in ["RTX 4070", "Laptop GPU", "Intel", "UHD"] {
+            let refused = adapter_choice(&loader, asked).unwrap_err();
+            assert!(refused.contains("2 devices' names"), "{refused}");
+            assert!(
+                refused.contains("listed before every other whose name contains it"),
+                "{refused}"
+            );
+        }
+        let refused = adapter_choice(&loader, "RTX 4070").unwrap_err();
+        assert!(refused.ends_with(&format!("{:?}", [native, layered])), "{refused}");
+        // The twin listed first: the backend would take it, so the native whole name is
+        // refused, and only the twin's whole name is offered.
+        let twin_first = listed(&[layered, native, igpu_layered, igpu, warp]);
+        for asked in [native, igpu, "RTX 4070", "UHD"] {
+            assert!(adapter_choice(&twin_first, asked).is_err(), "{asked}");
+        }
+        let refused = adapter_choice(&twin_first, native).unwrap_err();
+        assert!(refused.ends_with(&format!("{:?}", [layered])), "{refused}");
+        assert_eq!(adapter_choice(&twin_first, layered), Ok(whole(layered)));
+    }
+
+    /// `measure`'s listing: what `listed_info` takes, and the device `--adapter` chooses of it,
+    /// refused before anything runs where it chooses none.
+    #[test]
+    fn a_measurement_s_listing_chooses_its_adapter_before_anything_runs() {
+        let text = "Layers: count = 0\n=======\nGPU0:\n\tdeviceName = Apple M1\n\
+                    GPU1:\n\tdeviceName = Apple M1\n";
+        let listing = || Ok(vulkan::Ended { stdout: text.to_owned(), ..client_ended(0, "") });
+        let (info, chosen) = listed_device(listing(), None).expect("no adapter asked");
+        assert_eq!((device_names(&info), chosen), (vec!["Apple M1", "Apple M1"], None));
+        let refused = listed_device(listing(), Some("M1")).unwrap_err();
+        assert!(refused.contains("2 devices' names"), "{refused}");
+        let one = text.replace("GPU1:\n\tdeviceName = Apple M1\n", "");
+        let listing = vulkan::Ended { stdout: one, ..client_ended(0, "") };
+        let (_, chosen) = listed_device(Ok(listing.clone()), Some("M1")).expect("one device");
+        assert_eq!(chosen, Some(part("M1")));
+        // `gpu`'s: the same choice, and a listing that failed refused.
+        assert_eq!(listed_choice(&listing, "Apple M1"), Ok(whole("Apple M1")));
+        assert!(listed_choice(&listing, "RX 9060").unwrap_err().contains("no device's name"));
+        let failed = vulkan::Ended { succeeded: false, ..listing };
+        assert!(listed_choice(&failed, "M1").unwrap_err().contains("`vulkaninfo` ended with"));
     }
 
     #[test]
@@ -4449,31 +4644,67 @@ mod tests {
         assert!(!triangle_args(&plain, shaders, dir).iter().any(|arg| arg == "--adapter"));
         // The adapter's own run: its figures.
         let ran = client_ended(0, &format!("{DISCRETE}\n{OUTCOME}\n"));
-        let own = triangle_run(&named, &ran, false);
-        assert!(!own.refused && own.failures.is_empty(), "{own:?}");
+        let own = triangle_run(Some(&part("RX 9060")), ran.clone(), false);
+        assert!(own.refused.is_none() && own.failures.is_empty(), "{own:?}");
         assert_eq!(own.adapter.as_deref(), Some("AMD Radeon RX 9060 XT"));
         assert!(own.found.iter().any(|(key, _)| key == "counts.drawn"), "{own:?}");
-        // Another's: refused, how it ended alone, and none of its figures or output.
-        let other = parse(&["triangle", "--adapter", "(TM)"]).unwrap();
-        let refused = triangle_run(&other, &ran, false);
-        assert!(refused.refused && refused.adapter.is_none(), "{refused:?}");
+        // Another's: refused, how it ended alone, and none of its figures or output; its
+        // whole output and how it ended go to standard error.
+        let refused = triangle_run(Some(&part("(TM)")), ran.clone(), false);
+        assert!(refused.adapter.is_none(), "{refused:?}");
         assert_eq!(refused.found, [("run".to_owned(), "exit status: 0".to_owned())]);
         assert!(refused.failures[0].contains("`AMD Radeon RX 9060 XT`"), "{refused:?}");
         assert!(!refused.output.contains("Outcome {"), "{}", refused.output);
         assert!(refused.output.contains(DISCRETE), "{}", refused.output);
+        let shown = refused.refused.as_deref().expect("refused");
+        assert!(shown.starts_with("the run ended with exit status: 0 and is refused: "), "{shown}");
+        assert!(shown.contains("Outcome {"), "{shown}");
         // One that made no device: how it ended, and the binary's error.
-        let early = triangle_run(&other, &client_ended(1, &format!("{NOT_FOUND}\n")), false);
-        assert!(early.refused && early.failures[0].contains("exit status: 1"), "{early:?}");
+        let early = client_ended(1, &format!("{NOT_FOUND}\n"));
+        let early = triangle_run(Some(&part("(TM)")), early, false);
+        assert!(early.refused.is_some() && early.failures[0].contains("exit status: 1"));
         assert!(early.output.contains(NOT_FOUND), "{}", early.output);
         // With no adapter named, any device's run is its own.
-        assert!(!triangle_run(&plain, &ran, false).refused);
+        assert!(triangle_run(None, ran, false).refused.is_none());
+    }
+
+    /// What `triangle` writes of a driver: the canaries beside the run, and of a refused run
+    /// how it ended and no figure, its criterion not met.
+    #[test]
+    fn a_refused_triangle_run_s_file_keeps_its_canaries_and_no_figure() {
+        let canaries = || TriangleRecord {
+            found: vec![("canary.core".to_owned(), "heard 1".to_owned())],
+            failures: Vec::new(),
+            output: "canary entry\n".to_owned(),
+        };
+        let ran = client_ended(0, &format!("{DISCRETE}\n{OUTCOME}\n"));
+        let own = triangle_run(Some(&part("RX 9060")), ran.clone(), false);
+        let own = triangle_record(canaries(), own);
+        assert_eq!(own.found[0], ("canary.core".to_owned(), "heard 1".to_owned()));
+        assert!(own.found.iter().any(|(key, _)| key == "counts.drawn"), "{own:?}");
+        assert_eq!(own.found.last().unwrap(), &("criterion".to_owned(), "met".to_owned()));
+        assert!(own.output.starts_with("canary entry\n") && own.output.contains("Outcome {"));
+        let refused = triangle_record(canaries(), triangle_run(Some(&part("(TM)")), ran, false));
+        let keys: Vec<&str> = refused.found.iter().map(|(key, _)| key.as_str()).collect();
+        assert_eq!(keys, ["canary.core", "run", "criterion"]);
+        let (_, criterion) = refused.found.last().unwrap();
+        assert!(criterion.starts_with("not met: the run: the client's device is"), "{criterion}");
+        assert!(criterion.ends_with("(no figure of it is recorded)"), "{criterion}");
+        assert!(refused.output.starts_with("canary entry\n"), "{}", refused.output);
+        assert!(!refused.output.contains("Outcome {"), "{}", refused.output);
+        assert_eq!(refused.failures.len(), 1, "{refused:?}");
     }
 
     #[test]
     fn each_frame_pace_run_passes_the_adapter_and_is_refused_on_another() {
-        let (shaders, dir) = (Path::new("shaders"), Path::new("run"));
-        let named = parse(&["frame-pace", "--adapter", "RX 9060"]).unwrap();
-        let client = PaceClient { options: &named, shaders, dir };
+        let shaders = Path::new("shaders");
+        let dir = std::env::temp_dir().join(format!("measure-frame-pace-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        for label in ["real", "floor"] {
+            fs::write(dir.join(format!("{label}.stamps")), "info frame_worker_count 3\n").unwrap();
+        }
+        let named = part("RX 9060");
+        let client = PaceClient { chosen: Some(&named), shaders, dir: &dir };
         // The real run, and the floor run at its scale.
         for (label, scale) in [("real", None), ("floor", Some(499))] {
             let args = client.args(label, 12, scale, false);
@@ -4483,18 +4714,21 @@ mod tests {
             assert!(args.last().unwrap().ends_with(&format!("{label}.stamps")), "{args:?}");
         }
         let own = client_ended(0, &format!("{DISCRETE}\n"));
-        assert_eq!(client.judge("real", &own, "log"), Ok(()));
-        let failed = client.judge("floor", &client_ended(1, &format!("{DISCRETE}\n")), "log");
+        let stamps = client.stamps("real", &own, "log").expect("its stamps");
+        assert_eq!(stamps, pace::Stamps::parse("info frame_worker_count 3\n").unwrap());
+        // A run that failed, or ran on another adapter, is read for no stamps it left.
+        let failed = client.stamps("floor", &client_ended(1, &format!("{DISCRETE}\n")), "log");
         assert!(failed.unwrap_err().starts_with("the floor run ended with exit status: 1"));
-        let other = parse(&["frame-pace", "--adapter", "(TM)"]).unwrap();
-        let client = PaceClient { options: &other, shaders, dir };
-        let refused = client.judge("floor", &own, "log").unwrap_err();
+        let other = part("(TM)");
+        let client = PaceClient { chosen: Some(&other), shaders, dir: &dir };
+        let refused = client.stamps("floor", &own, "log").unwrap_err();
         assert!(refused.starts_with("the floor run is refused, and no file is written"));
         assert!(refused.contains("`AMD Radeon RX 9060 XT`"), "{refused}");
-        let plain = parse(&["frame-pace"]).unwrap();
-        let client = PaceClient { options: &plain, shaders, dir };
+        let client = PaceClient { chosen: None, shaders, dir: &dir };
         assert!(!client.args("real", 12, None, false).iter().any(|arg| arg == "--adapter"));
-        assert_eq!(client.judge("real", &own, "log"), Ok(()));
+        assert!(client.stamps("real", &own, "log").is_ok());
+        assert!(client.stamps("missing", &own, "log").is_err(), "no stamps, no run");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
