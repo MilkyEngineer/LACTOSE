@@ -16,13 +16,16 @@
 //! A stall in both of the shorter run's times is in its shorter time, and shortens the
 //! difference by itself; the run of half the shorter one's rounds is made twice too, and the
 //! rate is the longer of the two slopes, above the shorter run and twice the one below it,
-//! so that such a stall, which lengthens the slope below by twice itself, errs the lag short.
-//! A lag errs long only where the host stalls all four times of the two lower runs, the
-//! lowest more: past 2 s for the longest lag, both of the shorter run's by more than a
-//! quarter of its work (about 8 ms on the M1) and both of the lowest by more than that and
-//! an eighth of the work again (about 12 ms). On a loaded M1, a stall in the later run alone
-//! had halved a lag; in an early run, before the hold, it could size one past 2 s, and in
-//! both times of the shorter run, before the slope below it, it did.
+//! so that such a stall, which lengthens the slope below by twice itself, errs the lag
+//! short. Nor is the rate slower than the least time a round of any run of 1 ms or more: the
+//! host's time holds the work's, so that floor lengthens only a lag shorter than its work,
+//! where a run accepted for a stall, and stalled again when made again, sized a second's lag
+//! at a few hundredths of one. A lag errs long only where the host stalls all four times of
+//! the two lower runs, the lowest more: past 2 s for the longest lag, both of the shorter
+//! run's by more than a quarter of its work (about 8 ms on the M1) and both of the lowest by
+//! more than that and an eighth of the work again (about 12 ms). On a loaded M1, a stall in
+//! the later run alone had halved a lag; in an early run, before the hold, it could size one
+//! past 2 s, and in both times of the shorter run, before the slope below it, it did.
 
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -48,6 +51,10 @@ const GROWTH: f64 = 1.5;
 /// rate is its own rounds against its whole time, which counts the host's share as the
 /// work's, so the lag is short rather than long.
 const LONGEST_RUN: Duration = Duration::from_millis(400);
+
+/// The least time of a run the floor on a rate counts, so that the clock's resolution is no
+/// part of a run's time a round that matters.
+const FLOORED: Duration = Duration::from_millis(1);
 
 /// The rounds [`LagRate::store`] times from: about 2 ms on the M1.
 const STORE_FIRST: u32 = 1 << 16;
@@ -92,7 +99,8 @@ impl LagRate {
     /// difference below it, of the earlier run's shorter time and the half run's; otherwise
     /// the doubling goes on from the later run's shorter time. A run of 400 ms that is not
     /// such a run ends the timing at its own rate, and so does a run past `u32::MAX / 2`
-    /// rounds. Prints each run and the rate.
+    /// rounds. The rate is no slower than the least time a round of any run of 1 ms or more.
+    /// Prints each run and the rate.
     ///
     /// # Panics
     ///
@@ -120,6 +128,35 @@ impl LagRate {
     }
 
     fn time_from(first: u32, mut run: impl FnMut(u32) -> Duration) -> Self {
+        // The host's time holds the work's, so the least time a round of any run is never
+        // under the work's own: a rate no slower than it is never a lag longer than the work.
+        let mut least: Option<Self> = None;
+        let rate = Self::slope_from(first, |rounds| {
+            let took = run(rounds);
+            let timed = Self { rounds, took };
+            if took >= FLOORED && least.is_none_or(|least| timed.faster_than(least)) {
+                least = Some(timed);
+            }
+            took
+        });
+        match least {
+            Some(least) if least.faster_than(rate) => {
+                let nanos =
+                    least.took.as_nanos() * u128::from(rate.rounds) / u128::from(least.rounds);
+                let took = Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX));
+                Self { rounds: rate.rounds, took }
+            }
+            _ => rate,
+        }
+    }
+
+    /// Whether this rate's time a round is less than `other`'s.
+    fn faster_than(self, other: Self) -> bool {
+        self.took.as_nanos() * u128::from(other.rounds)
+            < other.took.as_nanos() * u128::from(self.rounds)
+    }
+
+    fn slope_from(first: u32, mut run: impl FnMut(u32) -> Duration) -> Self {
         let mut rounds = first;
         // The times of the two runs before this one: of half its rounds, and of a quarter.
         let mut before: Option<Duration> = None;
@@ -299,6 +336,33 @@ mod tests {
         Duration::from_nanos(u64::from(lag.rounds()) * picoseconds / 1000)
     }
 
+    /// The rate [`LagRate::time_from`] times from `run` on a device of `picoseconds` a round,
+    /// checked against the rate the same runs give without the floor: where the floor binds,
+    /// it lengthens a lag, and to no more than the work of the time asked.
+    fn floored(first: u32, picoseconds: u64, mut run: impl FnMut(u32) -> Duration) -> LagRate {
+        let mut runs = Vec::new();
+        let rate = LagRate::time_from(first, |rounds| {
+            let took = run(rounds);
+            runs.push((rounds, took));
+            took
+        });
+        let mut again = runs.iter();
+        let slope = LagRate::slope_from(first, |rounds| {
+            let &(made, took) = again.next().expect("the same runs");
+            assert_eq!(made, rounds, "the same runs");
+            took
+        });
+        if rate != slope {
+            for lasting in [Duration::from_secs(1), LagRate::LONGEST] {
+                let (lag, unfloored) = (rate.lag(lasting), slope.lag(lasting));
+                assert!(lag.rounds() >= unfloored.rounds(), "{lag} against {unfloored}");
+                let most = lasting + Duration::from_micros(1);
+                assert!(work(lag, picoseconds) <= most, "{lag} against {unfloored}");
+            }
+        }
+        rate
+    }
+
     /// The M1's rate under either driver, about 30 ns a round, and a GPU a hundred times it.
     const M1: u64 = 30_000;
     const HUNDREDFOLD: u64 = 300;
@@ -399,9 +463,33 @@ mod tests {
     /// the rate is taken from, which the slope above it loses, and another in the first time
     /// of the later run, at the M1's rate and at ten times it. No lag of
     /// [`LagRate::LONGEST`] is longer than the time asked; before the slope below the shorter
-    /// run was taken, one was 2.2 s of work, and on the M1 one ran past 2 s.
+    /// run was taken, one was 2.2 s of work, and on the M1 one ran past 2 s. Nor is one where
+    /// the run below the shorter is stalled too, in its first time alone, by more again: made
+    /// once, its time would shorten the slope below as well.
     #[test]
     fn stalls_in_both_times_of_one_run_make_a_lag_short_never_long() {
+        for (picoseconds, shorter) in [(M1, 1u32 << 20), (M1 / 10, 1 << 23)] {
+            let each = Duration::from_millis(1);
+            let shorter_work = Duration::from_nanos(u64::from(shorter) * picoseconds / 1000);
+            let stall = shorter_work / 4;
+            let below = stall + shorter_work / 8 + Duration::from_millis(2);
+            let mut run = device(picoseconds, each, Duration::ZERO);
+            let mut first_below = true;
+            let rate = floored(STORE_FIRST, picoseconds, |rounds| {
+                let took = run(rounds);
+                if rounds == shorter {
+                    took + stall
+                } else if rounds == shorter / 2 && std::mem::take(&mut first_below) {
+                    took + below
+                } else {
+                    took
+                }
+            });
+            assert_eq!(rate.rounds, shorter, "{rate}");
+            let lag = rate.lag(LagRate::LONGEST);
+            let most = LagRate::LONGEST.mul_f64(1.001);
+            assert!(work(lag, picoseconds) <= most, "{picoseconds} ps: {lag}");
+        }
         for picoseconds in [M1, M1 / 10] {
             for shift in 16..31 {
                 let stalled = 1u32 << shift;
@@ -409,7 +497,7 @@ mod tests {
                     for later in [0, 20, 55].map(Duration::from_millis) {
                         let mut run = device(picoseconds, Duration::from_millis(1), Duration::ZERO);
                         let mut first_later = true;
-                        let rate = LagRate::time_from(STORE_FIRST, |rounds| {
+                        let rate = floored(STORE_FIRST, picoseconds, |rounds| {
                             let took = run(rounds);
                             if rounds == stalled {
                                 took + stall
@@ -435,9 +523,10 @@ mod tests {
     /// jitter a run, at the M1's rate and at ten and a hundred times it: no lag of
     /// [`LagRate::LONGEST`] is work of 2 s, and no lag of a second is more than 15 % long. One
     /// stall of up to 350 ms, as the review's model put 55 ms in the early runs, leaves a lag
-    /// of a second within 0.8 and 1.15 s: the longer of two slopes, each with the host's
-    /// jitter, errs short. A longer one in the first run ends the timing at that run's own
-    /// rate, and the lag is short; two can make a lag short, never long.
+    /// of a second within 0.9 and 1.15 s: the longer of two slopes, each with the host's
+    /// jitter, errs short, as far as the least time a round of a run allows. A longer one in
+    /// the first run ends the timing at that run's own rate, and the lag is short; two can make
+    /// a lag short, never long.
     #[test]
     fn one_or_two_stalls_in_any_runs_keep_the_longest_lag_under_two_seconds() {
         let second = Duration::from_secs(1);
@@ -456,7 +545,7 @@ mod tests {
                     for _ in 0..if next.is_none() { 20 } else { 4 } {
                         let mut run = device(picoseconds, Duration::from_millis(1), Duration::ZERO);
                         let mut runs = 0;
-                        let rate = LagRate::time_from(STORE_FIRST, |rounds| {
+                        let rate = floored(STORE_FIRST, picoseconds, |rounds| {
                             let mut took = run(rounds) + jitter();
                             if runs == at || Some(runs) == next {
                                 took += stall;
@@ -472,7 +561,7 @@ mod tests {
                         let ratio = work(lag, picoseconds).as_secs_f64();
                         assert!(ratio <= 1.15, "{what}: {lag}");
                         if next.is_none() && stall < LONGEST_RUN {
-                            assert!(ratio >= 0.8, "{what}: {lag}");
+                            assert!(ratio >= 0.9, "{what}: {lag}");
                         }
                         let (low, high) = &mut seen[usize::from(next.is_some())];
                         *low = low.min(ratio);
@@ -485,6 +574,48 @@ mod tests {
                      one stall, {low_two:.3} s to {high_two:.3} s after two"
                 );
             }
+        }
+    }
+
+    /// The short side's mechanism, the mirror of an early stall: a stall of 55 ms in both
+    /// times of the 2^17 run, which the doubling accepts for it, so that the difference passes
+    /// the hold and the slope is the stall. Without the floor a lag of a second is under a
+    /// quarter of one; with it, no shorter than the least time a round of any run gives, at
+    /// the M1's rate and at ten and a hundred times it.
+    #[test]
+    fn a_rate_is_no_slower_than_the_least_time_a_round_of_any_run() {
+        let second = Duration::from_secs(1);
+        for picoseconds in [M1, M1 / 10, HUNDREDFOLD] {
+            let stalled_device = || {
+                let mut run = device(picoseconds, Duration::from_millis(1), Duration::ZERO);
+                move |rounds| {
+                    let took = run(rounds);
+                    if rounds == 2 * STORE_FIRST { took + Duration::from_millis(55) } else { took }
+                }
+            };
+            let mut runs = Vec::new();
+            let mut stalled = stalled_device();
+            let rate = floored(STORE_FIRST, picoseconds, |rounds| {
+                let took = stalled(rounds);
+                runs.push((rounds, took));
+                took
+            });
+            let slope = LagRate::slope_from(STORE_FIRST, stalled_device());
+            let unfloored = work(slope.lag(second), picoseconds);
+            assert!(unfloored < second / 4, "{picoseconds} ps: {}", slope.lag(second));
+            let bound = runs
+                .iter()
+                .filter(|&&(_, took)| took >= FLOORED)
+                .map(|&(rounds, took)| {
+                    let work = Duration::from_nanos(u64::from(rounds) * picoseconds / 1000);
+                    work.as_secs_f64() / took.as_secs_f64()
+                })
+                .fold(0.0, f64::max);
+            let lag = rate.lag(second);
+            let floored = work(lag, picoseconds).as_secs_f64();
+            assert!(floored >= bound * 0.999_999, "{picoseconds} ps: {lag}, under {bound:.3} s");
+            let unfloored = unfloored.as_secs_f64();
+            eprintln!("{picoseconds} ps: a second's lag {unfloored:.3} s, floored {floored:.3} s");
         }
     }
 
