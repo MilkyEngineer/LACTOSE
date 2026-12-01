@@ -915,7 +915,9 @@ writes its report.
      `VK_ADD_LAYER_PATH`, `VK_IMPLICIT_LAYER_PATH`, `VK_ADD_IMPLICIT_LAYER_PATH`,
      `DYLD_LIBRARY_PATH`,
      `METAL_DEVICE_WRAPPER_TYPE` (which turns Metal's API validation on, as `MTL_DEBUG_LAYER`
-     does), `LACTOSE_VALIDATION_OFF`, `LACTOSE_GPU_ADAPTER` and `LACTOSE_GPU_SHADERS`. It
+     does), `LACTOSE_VALIDATION_OFF`, `LACTOSE_GPU_ADAPTER`, `LACTOSE_GPU_SHADERS` and
+     `LACTOSE_LAG_FIRST_ROUNDS` (which starts every lag's timing elsewhere, for a run by
+     hand). It
      names each it removed in its file. A driver's other variables are not cleared. What a
      run needs of them it takes as an argument, or sets itself after the removal;
    - the driver is `VK_DRIVER_FILES`: lavapipe's manifest in `/usr/share/vulkan/icd.d/`,
@@ -957,8 +959,8 @@ writes its report.
    validation's (`METAL_CANARY`: a dispatch's read past a buffer, which must write `Invalid
    load in 'device' or 'constant' address space` from the test's own process, and which the
    layer hears nothing of); with
-   `--gpu-assisted`, GPU-assisted validation's alone (a shader's read past a buffer through
-   its address, `VUID-RuntimeSpirv-PhysicalStorageBuffer64-11819`, and a draw that samples
+   `--gpu-assisted`, GPU-assisted validation's alone (a shader's read across a buffer's end
+   through its address, `VUID-RuntimeSpirv-PhysicalStorageBuffer64-11819`, and a draw that samples
    slot `heap_slots`, one past the heap, by an index in push bytes,
    `VUID-vkCmdDraw-None-10068`). A canary passes when its test passes and every message it
    sent is one of its identifiers, each heard, or when it says why it is skipped. After every
@@ -991,7 +993,10 @@ writes its report.
    messages and driver lines it printed, then
    each line of its output that ends in `retrying`, so that a test that passed only on a
    retry says so (the renderer's device tests print one where a held frame was reached
-   before its release, `crates/renderer/README.md`, "Proof"). Under a
+   before its release, `crates/renderer/README.md`, "Proof"), and each line that begins
+   `a lag's rounds ` (`LAG_LINE` in `src/vulkan.rs`), the rate a device test timed its lag
+   at and a lag the rounds a word holds capped, so that a run that passed records its
+   device's rate (rhi-api's `conformance::LagRate`). Under a
    failed test it writes how its process ended, its exit status or on unix the signal that
    killed it, and the last lines of its standard output and of its standard error, 40 at
    most between them (`TAIL_LINES` in `src/vulkan.rs`), so a process that died silently still

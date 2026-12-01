@@ -744,10 +744,11 @@ fn printed(program: &str, args: &[&str], absent: Option<i32>) -> Result<Option<S
 }
 
 /// Variables a run removes from the environment it inherits, before it sets its own: each
-/// would change which layers or drivers load, Metal's validation, or the tests' device.
-/// `METAL_DEVICE_WRAPPER_TYPE`, which Xcode sets, turns Metal's API validation on as
-/// `MTL_DEBUG_LAYER` does.
-const CLEARED: [&str; 12] = [
+/// would change which layers or drivers load, Metal's validation, or the tests' device or
+/// lags. `METAL_DEVICE_WRAPPER_TYPE`, which Xcode sets, turns Metal's API validation on as
+/// `MTL_DEBUG_LAYER` does; `LACTOSE_LAG_FIRST_ROUNDS` starts every lag's timing from other
+/// rounds (rhi-api's `conformance::LagRate`), for a run by hand.
+const CLEARED: [&str; 13] = [
     "DYLD_LIBRARY_PATH",
     "VK_INSTANCE_LAYERS",
     "VK_ICD_FILENAMES",
@@ -760,6 +761,7 @@ const CLEARED: [&str; 12] = [
     "LACTOSE_VALIDATION_OFF",
     "LACTOSE_GPU_ADAPTER",
     "LACTOSE_GPU_SHADERS",
+    "LACTOSE_LAG_FIRST_ROUNDS",
 ];
 
 /// Every family of variables a run removes: the layer's settings under both their names
@@ -1251,6 +1253,19 @@ pub fn judge(
 /// skip's `skipped, `, which is the case's word.
 pub const PART: &str = "skipped in part, ";
 
+/// How a device test's line of a lag's rate begins: rhi-api's `conformance::LagRate` prints
+/// one where it times a lag, `a lag's rounds timed from <first>: <rounds> rounds in <time>`,
+/// and one where the rounds a word holds were too few, `a lag's rounds capped: <lag>`. An
+/// entry keeps them for a test that passed, as the rate of the run's device.
+pub const LAG_LINE: &str = "a lag's rounds ";
+
+/// Whether a line of a device test's output is one an [`entry`] keeps for a test that
+/// passed: a retry's, which ends in `retrying`, or a lag's rate ([`LAG_LINE`]).
+#[must_use]
+pub fn kept(line: &str) -> bool {
+    line.ends_with("retrying") || line.starts_with(LAG_LINE)
+}
+
 /// How long one device test's process may run before the run kills it and records it
 /// failed. The longest device test on the M1 takes under three seconds under either
 /// driver, so this is a margin of forty times, for a loaded machine and for a CPU driver
@@ -1343,9 +1358,10 @@ pub const TAIL_LINES: usize = 40;
 
 /// The entry of the device test `test` of `package` in its run's report: its name and word,
 /// then each part of itself it says it skipped ([`PART`]), each message, report and driver
-/// line it printed, then each line of its output that
-/// ends in `retrying`, which a device test prints where it ran a step again and still
-/// passed (`crates/renderer/tests/device.rs`, `held`); for a failed test, how its process
+/// line it printed, then each line of its output that [`kept`] keeps: one that ends in
+/// `retrying`, which a device test prints where it ran a step again and still passed
+/// (`crates/renderer/tests/device.rs`, `held`), and a lag's rate; for a failed test, how its
+/// process
 /// ended and the last lines of its standard output and of its standard error, [`TAIL_LINES`]
 /// at most between them, each half of them and a share one leaves to the other. The run
 /// prints a failed test's entry to standard error too, then its [`output`] in full.
@@ -1359,7 +1375,7 @@ pub fn entry(package: &str, test: &str, verdict: &Verdict, ended: &Ended) -> Str
         entry.push_str(&format!("  {line}\n"));
     }
     let output = ended.stdout.lines().chain(ended.stderr.lines()).map(str::trim_end);
-    for line in output.filter(|line| line.ends_with("retrying")) {
+    for line in output.filter(|line| kept(line)) {
         entry.push_str(&format!("  {line}\n"));
     }
     if verdict.failure.is_none() {
@@ -2098,6 +2114,20 @@ mod tests {
             "a-package device::a_canary: passed\n  device::a_canary: Lag at 2 rounds was \
              reached before the release: retrying\n"
         );
+        // And so is the rate of each lag it timed, and a lag the rounds a word holds capped,
+        // but not each timing run.
+        let timed = ended(
+            "exit status: 0",
+            "test device::a_canary ... ok\n",
+            "a lag's timing run: 65536 rounds in 2ms\na lag's rounds timed from 65536: 1048576 \
+             rounds in 31ms\na lag's rounds capped: 4294967295 rounds for 1s\n",
+        );
+        let verdict = judge_ended(test, &timed, None, false);
+        assert_eq!(
+            entry("a-package", test, &verdict, &timed),
+            "a-package device::a_canary: passed\n  a lag's rounds timed from 65536: 1048576 \
+             rounds in 31ms\n  a lag's rounds capped: 4294967295 rounds for 1s\n"
+        );
         // A message fails a case whose process succeeded: its entry has the tail too.
         let sent = ended("exit status: 0", &format!("{CLEAN}{}", message("VUID-x")), "");
         let verdict = judge_ended("conformance::a_case", &sent, None, false);
@@ -2226,11 +2256,13 @@ mod tests {
             "MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS",
             "MESA_DEBUG",
             "METAL_DEVICE_WRAPPER_TYPE",
+            "LACTOSE_LAG_FIRST_ROUNDS",
             "HOME",
         ];
         assert_eq!(
             cleared(inherited.map(str::to_owned)),
             [
+                "LACTOSE_LAG_FIRST_ROUNDS",
                 "LACTOSE_VALIDATION_OFF",
                 "MESA_DEBUG",
                 "METAL_DEVICE_WRAPPER_TYPE",

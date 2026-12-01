@@ -19,6 +19,7 @@ use lactose_render_graph::{
     BufferAccess, BufferImport, BufferUse, ComputePassDecl, CopyPassDecl, DepthUse, FrameDecl,
     GraphDesc, ImageImport, RenderGraph, RenderPassDecl, TransientImage, TransientMemory,
 };
+use lactose_rhi_api::conformance::{Lag, LagRate};
 use lactose_rhi_api::{
     BufferCopy, BufferDesc, BufferHandle, BufferState, BufferTransition, BufferUsage,
     ColourAttachment, ColourTargetDesc, Compare, ComputePipelineDesc, ComputePipelineHandle,
@@ -36,8 +37,9 @@ use crate::common::{
     in_job, on, reached, reads, writes,
 };
 
-/// `store.slang`'s rounds for a lag of about a second on the M1, as rhi-vulkan's tests lag.
-const LAG: u32 = 1 << 25;
+/// How long a lagging pass runs, as rhi-vulkan's tests lag: `store.slang`'s rounds for it are
+/// timed on the device under test ([`lag_of`]).
+const LAG: Duration = Duration::from_secs(1);
 
 /// The words a test writes and reads back.
 const WORDS: u32 = 64;
@@ -97,6 +99,87 @@ fn passed(test: &str, device: Arc<dyn Device>, sink: &Kept) {
 /// Whether `point` is not yet reached: the lag of the work that signals it held.
 fn pending(device: &dyn Device, point: TimelinePoint) -> bool {
     device.timeline_value(point.timeline).expect("the timeline's value") < point.value
+}
+
+/// `store.slang`'s lag that lasts `lasting` on `role`'s queue of `device`, its rounds timed
+/// there under the test's own validation: on the desktop under GPU-assisted validation, a
+/// count sized on the M1 did not outlast the validator's cost at a host wait. `store` is the
+/// suite's `store` pipeline.
+fn lag_of(
+    device: &dyn Device,
+    store: ComputePipelineHandle,
+    role: QueueRole,
+    lasting: Duration,
+) -> Lag {
+    LagRate::store(device, store, role).lag(lasting)
+}
+
+/// [`frame`], with the instant its submit began.
+fn lagging_frame(
+    graph: &mut RenderGraph,
+    ctx: &mut lactose_task::JobContext<'_>,
+    decl: FrameDecl<'_>,
+) -> lactose_core::Result<(TimelinePoint, Instant)> {
+    let compiled = graph.compile(decl)?;
+    let recorded = graph.record(compiled, ctx)?;
+    let submitted = Instant::now();
+    Ok((graph.submit(recorded)?, submitted))
+}
+
+/// A wait for a point, timed: when it returned, and how long it took.
+#[derive(Clone, Copy)]
+struct Waited {
+    returned: Instant,
+    took: Duration,
+}
+
+/// [`reached`], timed.
+fn waited(device: &dyn Device, point: TimelinePoint) -> Waited {
+    let start = Instant::now();
+    reached(device, point);
+    Waited { returned: Instant::now(), took: start.elapsed() }
+}
+
+/// What a check of a lag that did not hold prints: the lag, the host's time from its submit
+/// (`submitted`) to the check (`checked`) and, where a wait came before the check, from
+/// that wait's return and the wait's own length, and the timeline's value against `point`.
+fn lag_figures(
+    device: &dyn Device,
+    point: TimelinePoint,
+    lag: Lag,
+    (submitted, checked): (Instant, Instant),
+    wait: Option<Waited>,
+) -> String {
+    let value = device.timeline_value(point.timeline).expect("the timeline's value");
+    let mut figures =
+        format!("{lag}; {:?} from its submit to the check", checked.duration_since(submitted));
+    if let Some(wait) = wait {
+        let after = checked.saturating_duration_since(wait.returned);
+        figures.push_str(&format!(
+            ", {after:?} from the return of the wait before it, which took {:?}",
+            wait.took
+        ));
+    }
+    figures.push_str(&format!("; the timeline at {value}, the point {}", point.value));
+    figures
+}
+
+/// Checks that `point`, behind `lag`, submitted at `submitted`, is pending: that the lag
+/// held when `what`. Prints [`lag_figures`] whether it held or not, and fails with them where
+/// it did not.
+fn lag_held(
+    device: &dyn Device,
+    point: TimelinePoint,
+    lag: Lag,
+    submitted: Instant,
+    wait: Option<Waited>,
+    what: &str,
+) {
+    let checked = Instant::now();
+    let held = pending(device, point);
+    let figures = lag_figures(device, point, lag, (submitted, checked), wait);
+    eprintln!("a lag checked, held {held}: {what}; {figures}");
+    assert!(held, "the lag held: {what}; {figures}");
 }
 
 /// The conformance suite's cooked shader `<source>.<entry>`, which `cargo xtask gpu` cooks
@@ -501,6 +584,7 @@ fn a_host_write_under_a_pending_reader_is_read_and_one_after_the_frame_point_is_
     let upload_back = readback(&*device, "upload back", 16);
     let lagged_back = readback(&*device, "lagged back", 4);
     write_words(&*device, upload, &[1, 2, 3, 4]);
+    let lag = lag_of(&*device, store_pipeline, G, LAG);
     let shared = Arc::clone(&device);
     in_job(move |ctx| {
         let mut graph = graph(&shared, 1);
@@ -515,7 +599,7 @@ fn a_host_write_under_a_pending_reader_is_read_and_one_after_the_frame_point_is_
                 state(BufferState::CopySource),
                 on(BufferState::CopySource, G),
             ));
-            let lag = decl.import_buffer(&moved(
+            let lagging = decl.import_buffer(&moved(
                 "lagged",
                 lagged,
                 state(BufferState::CopySource),
@@ -529,27 +613,29 @@ fn a_host_write_under_a_pending_reader_is_read_and_one_after_the_frame_point_is_
                     on(BufferState::HostRead, G),
                 ))
             });
-            store(&mut decl, "lag", store_pipeline, lag, (1, LAG, 7));
+            store(&mut decl, "lag", store_pipeline, lagging, (1, lag.rounds(), 7));
             decl.copy_pass(
                 &CopyPassDecl {
                     label: "read",
                     image_sources: &[],
                     image_destinations: &[],
-                    buffer_sources: &[source, lag],
+                    buffer_sources: &[source, lagging],
                     buffer_destinations: &outs,
                 },
                 move |pass| {
                     let copy = |size| BufferCopy { source_offset: 0, destination_offset: 0, size };
                     pass.copy_buffer(source, outs[0], &[copy(16)]);
-                    pass.copy_buffer(lag, outs[1], &[copy(4)]);
+                    pass.copy_buffer(lagging, outs[1], &[copy(4)]);
                 },
             );
-            let point = frame(&mut graph, ctx, decl).expect("the frame");
+            let (point, submitted) = lagging_frame(&mut graph, ctx, decl).expect("the frame");
             let device = &**graph.device();
-            assert!(pending(device, point), "the lag held: frame {at} is pending at its submit");
+            let at_submit = format!("frame {at} is pending at its submit");
+            lag_held(device, point, lag, submitted, None, &at_submit);
             if first {
                 write_words(device, upload, &[9, 9, 9, 9]);
-                assert!(pending(device, point), "the lag held: the write is under the reader");
+                let under = "the write is under the reader";
+                lag_held(device, point, lag, submitted, None, under);
             } else {
                 reached(device, point);
                 write_words(device, upload, &[5, 5, 5, 5]);
@@ -581,6 +667,7 @@ fn a_host_read_under_a_pending_writer_is_refused() {
     let store_pipeline = kernel(&*device, "store");
     let usage = BufferUsage::DEVICE_ADDRESS;
     let out = buffer(&*device, "out", 4, usage, MemoryClass::Readback);
+    let lag = lag_of(&*device, store_pipeline, home, LAG);
     let shared = Arc::clone(&device);
     in_job(move |ctx| {
         let mut graph = graph(&shared, 1);
@@ -591,15 +678,17 @@ fn a_host_read_under_a_pending_writer_is_refused() {
             on(BufferState::Undefined, home),
             on(BufferState::HostRead, G),
         ));
-        store(&mut decl, "lag", store_pipeline, id, (1, LAG, 7));
-        let point = frame(&mut graph, ctx, decl).expect("the frame");
+        store(&mut decl, "lag", store_pipeline, id, (1, lag.rounds(), 7));
+        let (point, submitted) = lagging_frame(&mut graph, ctx, decl).expect("the frame");
         let device = &**graph.device();
-        assert!(pending(device, point), "the lag held: the frame is pending at its submit");
+        let at_submit = "the frame is pending at its submit";
+        lag_held(device, point, lag, submitted, None, at_submit);
         let refused = device.read_buffer(out, 0, 4, &mut |_| {}).expect_err("a read under it");
         assert_eq!(Rule::of(&refused), Some(Rule::Pending), "{refused}");
         let refused = device.invalidate_buffer(out, 0, 4).expect_err("an invalidate under it");
         assert_eq!(Rule::of(&refused), Some(Rule::Pending), "{refused}");
-        assert!(pending(device, point), "the lag held: the refusals were under the writer");
+        let under = "the refusals were under the writer";
+        lag_held(device, point, lag, submitted, None, under);
         reached(device, point);
         assert_eq!(read_words(device, out, 1), [7], "the pass's write, after the point");
     });
@@ -690,14 +779,15 @@ fn a_frames_encoders_are_reset_only_after_its_point() {
     let store_pipeline = kernel(&*device, "store");
     let lagged = written(&*device, "lagged");
     let target = image(&*device, "target", Sharing::Exclusive);
+    let lag = lag_of(&*device, store_pipeline, home, LAG);
     let shared = Arc::clone(&device);
     in_job(move |ctx| {
         let mut graph = graph(&shared, 1);
-        let lagging = |lag| {
+        let lagging = |rounds| {
             let mut decl = FrameDecl::new(1);
             let id =
                 decl.import_buffer(&fresh_buffer("lagged", lagged, home, BufferState::ShaderWrite));
-            store(&mut decl, "lag", store_pipeline, id, (1, lag, 7));
+            store(&mut decl, "lag", store_pipeline, id, (1, rounds, 7));
             decl
         };
         let clear = || {
@@ -711,13 +801,14 @@ fn a_frames_encoders_are_reset_only_after_its_point() {
             decl.render_pass(&draws("clear", &[colour(drawn, Load::Clear([0.0; 4]))]), |_| {});
             decl
         };
-        let first = frame(&mut graph, ctx, lagging(LAG)).expect("the lagging frame");
+        let (first, submitted) =
+            lagging_frame(&mut graph, ctx, lagging(lag.rounds())).expect("the lagging frame");
         let mut last = first;
         for _ in 0..2 {
             last = frame(&mut graph, ctx, clear()).expect("a frame behind it");
         }
         let device = &**graph.device();
-        assert!(pending(device, first), "the lag held: the lagging frame is pending");
+        lag_held(device, first, lag, submitted, None, "the lagging frame is pending");
         assert_eq!(graph.stats().encoders, 3, "every frame's encoder held, none freed");
         reached(device, last);
         assert!(!pending(device, first), "the lagging frame's point, before the last");
@@ -750,13 +841,14 @@ fn a_frame_after_one_that_ended_on_the_compute_queue_is_ordered_after_its_point(
     let store_pipeline = kernel(&*device, "store");
     let lagged = written(&*device, "lagged");
     let target = image(&*device, "target", Sharing::Exclusive);
+    let lag = lag_of(&*device, store_pipeline, C, LAG);
     let shared = Arc::clone(&device);
     in_job(move |ctx| {
         let mut graph = graph(&shared, 1);
         let mut decl = FrameDecl::new(1);
         let id = decl.import_buffer(&fresh_buffer("lagged", lagged, C, BufferState::ShaderWrite));
-        store(&mut decl, "lag", store_pipeline, id, (1, LAG, 7));
-        let first = frame(&mut graph, ctx, decl).expect("the compute frame");
+        store(&mut decl, "lag", store_pipeline, id, (1, lag.rounds(), 7));
+        let (first, submitted) = lagging_frame(&mut graph, ctx, decl).expect("the compute frame");
         let mut decl = FrameDecl::new(1);
         let drawn = decl.import_image(&image_import(
             "target",
@@ -767,7 +859,8 @@ fn a_frame_after_one_that_ended_on_the_compute_queue_is_ordered_after_its_point(
         decl.render_pass(&draws("clear", &[colour(drawn, Load::Clear([0.0; 4]))]), |_| {});
         let second = frame(&mut graph, ctx, decl).expect("the graphics frame");
         let device = &**graph.device();
-        assert!(pending(device, first), "the lag held: the second frame came under the first");
+        let under = "the second frame came under the first";
+        lag_held(device, first, lag, submitted, None, under);
         assert_eq!(second.timeline, first.timeline, "one frame timeline");
         assert_eq!(second.value, first.value + 1, "the frame timeline's values grow");
         reached(device, second);
@@ -799,14 +892,15 @@ fn a_torn_frame_is_finished_by_the_next_and_its_point_is_reached() {
     let out = written(&*device, "out");
     let targets =
         [image(&*device, "a", Sharing::Exclusive), image(&*device, "b", Sharing::Exclusive)];
+    let lag = lag_of(&*device, store_pipeline, C, LAG);
     let shared = Arc::clone(&device);
     in_job(move |ctx| {
         let mut graph = graph(&shared, 1);
         let mut decl = FrameDecl::new(1);
         let id = decl.import_buffer(&fresh_buffer("lagged", lagged, C, BufferState::ShaderWrite));
-        store(&mut decl, "lag", store_pipeline, id, (1, LAG, 7));
-        let first = frame(&mut graph, ctx, decl).expect("the lagging frame");
-        let declare = |breach: bool, lag: u32| {
+        store(&mut decl, "lag", store_pipeline, id, (1, lag.rounds(), 7));
+        let (first, submitted) = lagging_frame(&mut graph, ctx, decl).expect("the lagging frame");
+        let declare = |breach: bool, rounds: u32| {
             let mut decl = FrameDecl::new(1);
             let draw = |decl: &mut FrameDecl<'_>, label: &'static str, at: usize| {
                 let target = decl.import_image(&image_import(
@@ -825,7 +919,7 @@ fn a_torn_frame_is_finished_by_the_next_and_its_point_is_reached() {
                     pass.bind_pipeline(store_pipeline);
                     pass.push_address(0, id, 0);
                     pass.push_bytes(8, &1u32.to_le_bytes());
-                    pass.push_bytes(12, &lag.to_le_bytes());
+                    pass.push_bytes(12, &rounds.to_le_bytes());
                     pass.push_bytes(16, &7u32.to_le_bytes());
                     if breach {
                         pass.push_slot(20, HeapSlot(7));
@@ -839,19 +933,21 @@ fn a_torn_frame_is_finished_by_the_next_and_its_point_is_reached() {
         let refused = frame(&mut graph, ctx, declare(true, 0)).expect_err("the slot is refused");
         assert_eq!(Rule::of(&refused), Some(Rule::Undeclared), "{refused}");
         let device = &**graph.device();
-        assert!(pending(device, first), "the lag held: the frame tore under the first");
+        lag_held(device, first, lag, submitted, None, "the frame tore under the first");
         let torn = TimelinePoint { timeline: first.timeline, value: first.value + 1 };
         // The lagging frame's encoder and the torn frame's made one, pending, and the two of
         // its submits never made, free.
         let held = graph.stats().encoders;
-        let third = frame(&mut graph, ctx, declare(false, LAG)).expect("the frame after");
-        assert!(pending(&**graph.device(), first), "the lag held: no encoder was reclaimed");
+        let (third, third_submitted) =
+            lagging_frame(&mut graph, ctx, declare(false, lag.rounds())).expect("the frame after");
+        let device = &**graph.device();
+        lag_held(device, first, lag, submitted, None, "no encoder was reclaimed");
         assert_eq!(graph.stats().encoders, held + 1, "the two free ones taken, one more made");
         assert_eq!(third.timeline, first.timeline, "one frame timeline");
         assert_eq!(third.value, first.value + 2, "the torn frame's point, then the next's");
-        reached(&**graph.device(), torn);
-        let lagging = pending(&**graph.device(), third);
-        assert!(lagging, "the lag held: the torn point is its replacement's, not the next frame's");
+        let wait = waited(&**graph.device(), torn);
+        let replaced = "the torn point is its replacement's, not the next frame's";
+        lag_held(&**graph.device(), third, lag, third_submitted, Some(wait), replaced);
         reached(&**graph.device(), third);
         let fourth = frame(&mut graph, ctx, declare(false, 0)).expect("a frame after the torn one");
         assert_eq!(graph.stats().encoders, held + 1, "reused once the torn point is reached");
@@ -875,7 +971,8 @@ fn a_torn_frame_is_finished_by_the_next_and_its_point_is_reached() {
 #[ignore = "needs a Vulkan driver: cargo xtask gpu"]
 fn the_waits_across_the_queues_are_measured() {
     const FRAMES: u32 = 6;
-    const COST_LAG: u32 = 1 << 23;
+    // A quarter of `LAG`: each figure is six frames of it.
+    const COST_LAG: Duration = Duration::from_millis(250);
     let test = "the_waits_across_the_queues_are_measured";
     let sink = Arc::new(Kept::default());
     let device = vulkan(&sink);
@@ -887,6 +984,7 @@ fn the_waits_across_the_queues_are_measured() {
     let on_compute = written(&*device, "on compute");
     let on_graphics = written(&*device, "on graphics");
     let target = image(&*device, "target", Sharing::Exclusive);
+    let lag = lag_of(&*device, store_pipeline, C, COST_LAG);
     let shared = Arc::clone(&device);
     in_job(move |ctx| {
         // `apart` runs each queue's work on a graph of its own, which has used no other
@@ -905,7 +1003,7 @@ fn the_waits_across_the_queues_are_measured() {
                     C,
                     BufferState::ShaderWrite,
                 ));
-                store(&mut decl, "compute lag", store_pipeline, id, (1, COST_LAG, 7));
+                store(&mut decl, "compute lag", store_pipeline, id, (1, lag.rounds(), 7));
             }
             if graphics {
                 let id = decl.import_buffer(&fresh_buffer(
@@ -914,7 +1012,7 @@ fn the_waits_across_the_queues_are_measured() {
                     G,
                     BufferState::ShaderRead,
                 ));
-                store(&mut decl, "graphics lag", store_pipeline, id, (1, COST_LAG, 7));
+                store(&mut decl, "graphics lag", store_pipeline, id, (1, lag.rounds(), 7));
                 let drawn = decl.import_image(&image_import(
                     "target",
                     target,
@@ -942,13 +1040,17 @@ fn the_waits_across_the_queues_are_measured() {
                      frames: u32|
          -> Duration {
             let start = Instant::now();
-            let mut steps: Vec<Vec<TimelinePoint>> = Vec::new();
+            let mut steps: Vec<Vec<(TimelinePoint, Instant)>> = Vec::new();
+            // The last wait before a check: the step before last's.
+            let mut wait = None;
             for at in 0..frames as usize {
                 let mut points = Vec::new();
                 for (graph, compute, graphics) in graphs.iter_mut() {
-                    let point = frame(graph, ctx, declare(*compute, *graphics)).expect("a frame");
-                    assert!(pending(&**graph.device(), point), "the lag held: frame {at}");
-                    points.push(point);
+                    let decl = declare(*compute, *graphics);
+                    let (point, submitted) = lagging_frame(graph, ctx, decl).expect("a frame");
+                    let at_submit = format!("frame {at}");
+                    lag_held(&**graph.device(), point, lag, submitted, None, &at_submit);
+                    points.push((point, submitted));
                 }
                 steps.push(points);
                 // The frame before is still running once this one is recorded and submitted:
@@ -956,14 +1058,24 @@ fn the_waits_across_the_queues_are_measured() {
                 // graphs, a device that overlaps queues and lags one less than the other may
                 // have finished the lesser's frame by then; the greater's is still pending.
                 if at >= 1 {
-                    let held = steps[at - 1].iter().any(|&point| pending(&*shared, point));
-                    assert!(held, "the lag held: frame {} at frame {at}'s submit", at - 1);
-                    for &point in &steps[at - 1] {
-                        reached(&*shared, point);
+                    let checked = Instant::now();
+                    let held = steps[at - 1].iter().any(|&(point, _)| pending(&*shared, point));
+                    let figures = steps[at - 1]
+                        .iter()
+                        .map(|&(point, submitted)| {
+                            lag_figures(&*shared, point, lag, (submitted, checked), wait)
+                        })
+                        .collect::<Vec<_>>()
+                        .join("; and ");
+                    let what = format!("frame {} at frame {at}'s submit", at - 1);
+                    eprintln!("a lag checked, held {held}: {what}; {figures}");
+                    assert!(held, "the lag held: {what}; {figures}");
+                    for &(point, _) in &steps[at - 1] {
+                        wait = Some(waited(&*shared, point));
                     }
                 }
             }
-            for &point in steps.last().expect("a step") {
+            for &(point, _) in steps.last().expect("a step") {
                 reached(&*shared, point);
             }
             start.elapsed()

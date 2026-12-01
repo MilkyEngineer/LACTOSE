@@ -53,6 +53,8 @@ lactose-physics-api.workspace = true
 # The device the `device` tests run the renderer on, under `cargo xtask gpu`'s drivers and
 # validation; a plain run ignores them.
 lactose-rhi-vulkan.workspace = true
+# `conformance::LagRate`, which sizes the `device` tests' lags by time on their device.
+lactose-rhi-api = { workspace = true, features = ["conformance"] }
 
 [[test]]
 name = "integration"

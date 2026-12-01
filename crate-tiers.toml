@@ -72,7 +72,8 @@ crates = ["lactose-rhi-null", "lactose-rhi-vulkan"]
 # key is a crate; a feature of it that turns a listed one on is held to the same rule.
 # asset-api's `conformance` builds the store conformance suite and its `ReferenceStore`.
 "lactose-asset-api" = ["conformance"]
-# rhi-api's `conformance` builds the backend conformance suite: its cases and its harness.
+# rhi-api's `conformance` builds the backend conformance suite: its cases and its harness;
+# and `LagRate` and `Lag`, a device test's lag sized by time on its device.
 "lactose-rhi-api" = ["conformance"]
 # rhi-vulkan's swapchain-copies adds copies to a swapchain image's usage, for a window test's readback.
 "lactose-rhi-vulkan" = ["swapchain-copies"]

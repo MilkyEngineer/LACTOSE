@@ -10452,8 +10452,10 @@ process state; the nightly Miri filters name modules that Miri compiles** (§20,
     work's submit between them, each submit waiting on the one before; the device tests
     `timestamps_around_a_lagging_dispatch_read_its_lag` and
     `timestamps_in_submits_around_a_lagging_render_pass_read_its_lag` hold it under both
-    drivers, the second over 16 rounds of a pass of about 21 ms, each read between 0.9 of the
-    least host time less 2 ms and its own host time, a band a quarter-point latch fails. The
+    drivers, both around work timed on the device to last about 100 ms (lane `lag-hold`), the
+    second over 16 rounds, each read between 0.8 of its own round's host time less 2 ms and
+    that host time, a band a quarter-point latch fails once a round lasts 40 ms on the host,
+    which each round is held to first. The
     pair reads the work with the queue's handoffs between the three submits, which
     `gpu-cost`'s `clear` set, a render pass with its clear alone, reads by itself. MoltenVK
     makes a result available in the command buffer's completion handler, about 1.6 ms after a

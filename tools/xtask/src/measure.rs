@@ -1132,7 +1132,7 @@ fn gate_report(text: &str) -> Result<GateReport, String> {
             // Every line before it is one the verdict heard, a driver's that the driver
             // indented among them; the output's tail, indented further, comes after it.
             ended |= heard.starts_with("ended with ");
-            if ended || heard.ends_with("retrying") {
+            if ended || vulkan::kept(heard) {
                 continue;
             }
             match heard.strip_prefix(vulkan::PART) {
@@ -4238,6 +4238,7 @@ mod tests {
              lactose-rhi-vulkan conformance::address_is_read_in_a_shader: passed\n\
              \x20 skipped in part, a read past 4 GiB\n\
              \x20 conformance::address_is_read_in_a_shader: Lag at 2 rounds: retrying\n\
+             \x20 a lag's rounds timed from 65536: 1048576 rounds in 31ms\n\
              DeviceInfo {{ backend: \"vulkan\", adapter: \"Apple M1\", driver: \"MoltenVK 1.4.2\" }}\n\
              Capabilities {{ multi_draw_indirect: true, queues: QueueLayout {{ compute: Own, \
              present: Shared }}, compute_groups: [1, 2, 3] }}\n\
@@ -4258,7 +4259,8 @@ mod tests {
     }
 
     /// The gate's report reads: its fields, its environment, the device's lines, and each
-    /// entry with what it heard, a retry's line and a failed test's tail left out.
+    /// entry with what it heard, a retry's line, a lag's rate and a failed test's tail left
+    /// out.
     #[test]
     fn the_gate_s_report_reads_as_its_entries() {
         let root = std::env::temp_dir().join("repository");

@@ -63,7 +63,7 @@ included: a change that breaks one is a signature change to list.
 | `MessageSink`, `Message`, `MessageSource`, `Severity` | Where validation and driver messages go |
 | `Rule`, `Refusal` | The rules a backend checks, by name, and the value a refused call returns |
 | `HEAP_SLOTS_DEFAULT`, `SAMPLERS_DEFAULT`, `OFFSCREEN_TARGET_IMAGES_MIN` | The heap's and the sampler table's capacities milestone 2's shaders are cooked for, and the least images of an offscreen target |
-| `conformance` (feature `conformance`) | The suite's shape: `CASES`, `Case`, `CaseKind`, `Harness`, `run`, `Outcome` |
+| `conformance` (feature `conformance`) | The suite's shape: `CASES`, `Case`, `CaseKind`, `Harness`, `run`, `Outcome`; and `LagRate` and `Lag`, a lag sized by time on the device under test |
 
 Hidden plumbing: none. `kind` holds the markers the handle aliases are told apart by; `Any`
 is a supertrait of `Encoder` so a backend recovers its own type in a submit.
@@ -81,7 +81,7 @@ is a supertrait of `Encoder` so a backend recovers its own type in a submit.
 | `lactose-renderer` (`renderer`, `renderer-impl`) | The staging ring written in place and never read; the scatter writing through an address; the latched camera; an indexed indirect draw; heap slots for textures | `Device::write_buffer` on `MemoryClass::Upload`; `push_address`, `BufferReach`; `draw_indexed_indirect`, `IndexedIndirectArgs`; `write_heap_slot`, `push_slot` |
 | `lactose-app` (`frame-design`) and `lactose-app-client` | To drive the render side through `dyn` objects and name no backend; to learn of a device loss as a value | `Arc<dyn Device>`, `Box<dyn Encoder>`, `Box<dyn Swapchain>`; `ErrorKind::DeviceLost`, `Device::is_lost` |
 | `tools/cook` (`slang`) | One format to write for every backend, which names the heap's form and its capacities without a device to ask; what to check in what Slang emitted | `CookedShader::encode`, `HeapUse`, `HEAP_SET`, `HeapForm::FixedArray`, `HEAP_SLOTS_DEFAULT`, `SAMPLERS_DEFAULT`; "Pipelines and the cooked shader format" |
-| `cargo xtask gpu` and every device test | Every message counted; the suite by case name | `MessageSink`; `conformance::CASES` and `run` |
+| `cargo xtask gpu` and every device test | Every message counted; the suite by case name; a lag that holds on any GPU | `MessageSink`; `conformance::CASES` and `run`; `conformance::LagRate` and `Lag` |
 
 ## Behaviour the signatures cannot express
 
@@ -1227,6 +1227,46 @@ each case, named after it. There are 186: 158 contract cases and 28 output cases
   (`destroy_after_an_unobserved_submit_is_refused` and
   `timeline_signalled_from_two_queues_before_the_first_is_seen_is_refused`), since a
   device's pending is completion and its refusal there depends on timing.
+
+Beside the suite, `conformance::LagRate` sizes a lag by time on the device under test, for
+the device tests of `vulkan`, `render-graph` and `renderer` that hold work in flight behind
+`store.slang`'s rounds. `LagRate::store` times one invocation on a queue, each run a submit
+of its own under the test's own validation, doubling from 2^16 rounds, about 2 ms on the M1,
+until a run takes 50 ms and at least 1.5 times the run before. Both runs are made again, and
+the rate is the difference of the shorter of each, so a cost every run pays, or the first
+alone, such as a validator's at the host's wait or a pipeline's first use, does not shorten a
+lag. That difference must reach a third of 50 ms, or the doubling goes on: a run accepted
+only for a stall the host made in it, early where the work is a few milliseconds, would
+otherwise size a lag from a difference the host's jitter is most of, and on a fast GPU past
+2 s. A stall in both times of the shorter run is in its shorter time and shortens that
+difference by itself, which on the M1 ran a lag of 1.5 s past 2 s; so the run of half its
+rounds is made twice too, and the rate is the longer of the difference above the shorter
+run and twice the one below it, which such a stall lengthens. A lag then errs long only
+where the host stalls all four times of the two lower runs, the lower run's more. Modelled
+with one stall of up to 350 ms in any run, or two in any two, at the M1's rate and ten and
+a hundred times it, no lag of 1.5 s is 2 s of work, and after one stall a lag of a second is
+0.92 to 1.04 s of work; with random stalls of up to 30 ms in 40 % of all runs, 8 of 20 000
+timings over those rates and 60 ns a round sized a lag of 1.5 s past 2 s of work, each of
+them the four-stall pattern, and none at 20 %. The rate is no slower than the least time a
+round of any run of 1 ms or more, which holds the work's time, so it lengthens only a lag
+shorter than its work: a run accepted for a stall, and stalled again when made again, the
+mirror of the early stall, sized a second's lag at a few hundredths of one. Modelled at
+those three rates with a cost of 1 or 10 ms a run and stalls of up to 30 ms in 20 or 40 % of
+runs, a second's lag fell under 0.25 s in 1 of 60 000 timings, against 88 without the floor,
+and under 0.5 s in at most 3.5 % of a row's, against 5.9 %; no lag of 1.5 s moved. A cost
+near 25 ms a run with such stalls, or stalls of up to 100 ms, still sizes some lags of a
+second under 0.1 s: there the least time a round is mostly the cost. A run that reaches
+400 ms without growing so ends the timing at its own rate, which errs short. `LagRate::time`
+times any work the same way and prints each run and the rate. `LagRate::lag` gives the `Lag`
+of a time, at most `LagRate::LONGEST`, 1.5 s, under the 2 s after which Windows resets a
+GPU: its rounds and, where a test checks that it held, the rate and time it was sized for,
+and where the rounds a word holds were too few it says so. On the desktop under GPU-assisted
+validation, a count sized on the M1, 2^25 rounds for about a second there, did not outlast
+the validator's cost at a host wait. `LACTOSE_LAG_FIRST_ROUNDS` starts the timing from
+another count, for a run by hand, and `cargo xtask gpu` clears it; started from one round,
+the lags hold as from the usual start. The suite's own cases keep their fixed lags: none
+checks that its lag held, and a lag that ends early leaves a case passing that a mutation it
+is there to catch might also pass.
 
 The refusal cases a device backend also runs are those of the rules table's "Every backend"
 column, one or more for each of its clauses, 69 in all: `unreported_capability_is_refused`,
