@@ -54,7 +54,9 @@ named for the runner, and discards the rest.
 
 A measurement on a Vulkan device (`extract-50k`, `remote-upload-5k`, `gpu-cost`; `triangle` below)
 runs under the driver `--driver` names (`moltenvk`, the default on macOS, `kosmickrisp`, `lavapipe`,
-or `system`, the default elsewhere) on the adapter `--adapter` names or the loader's first, with no
+or `system`, the default elsewhere) on the adapter `--adapter` names (refused before anything runs
+where it is a part of no listed device's name or of more than one's, two GPUs of one name among
+them) or the loader's first, with no
 layer: the loader's implicit and explicit layer paths are one empty directory, so that no layer the
 machine registers loads, and no Metal validation is set. Its header adds the device's
 identity as `vulkaninfo` reports it under the same environment: the device's name and vendor
@@ -82,9 +84,9 @@ and 20 s and marks its files short; its full runs are a minute each. Its reading
 `tools/xtask/README.md`, "frame-pace".
 
 Both give the client binary `--adapter <name>` where the command names one, and hold each run
-to it: a run whose `DeviceInfo` line is missing, or names an adapter whose name does not
-contain the one asked, fails the measurement, and no file is written for it, so no adapter's
-figures are filed under another's name.
+to it: a run that logged no `DeviceInfo` line, or one naming an adapter whose name does not
+contain the one asked, fails the measurement, and no figure of it is written: `triangle`'s file
+keeps that driver's canaries and the run's exit status, and `frame-pace` writes no file.
 
 `rhi-conformance` is criterion 2's record, not a measurement of time: it runs the gate's Vulkan
 step, `cargo xtask gpu --only vulkan`, on the host's drivers as `gpu-cost` does, and again under

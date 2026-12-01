@@ -399,7 +399,12 @@ impl<'a> GpuArgs<'a> {
                     tail
                 }
                 ("--adapter", [name, tail @ ..]) => {
-                    parsed.adapter = Some(name);
+                    // An empty name is a part of every adapter's, so it would choose none.
+                    if name.is_empty() || parsed.adapter.replace(name).is_some() {
+                        return Err("`--adapter` takes one name, given once, and not an empty \
+                                    one"
+                        .to_owned());
+                    }
                     tail
                 }
                 ("--cooked", [dir, tail @ ..]) => {
@@ -478,6 +483,17 @@ fn run_gpu(args: &[&str]) -> Checked {
     let pin = slang::Pin::parse(&read(slang::PIN_FILE)?)?;
     let out = context.target_dir.join("gpu");
     fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+    if let Some(asked) = args.adapter.filter(|_| args.vulkan) {
+        // Before anything runs: a name two devices' names contain chooses the loader's first,
+        // which no run's `DeviceInfo` line could tell from the one meant.
+        let pin = vulkan::Pin::parse(&read(vulkan::PIN_FILE)?)?;
+        let sdk = vulkan::sdk(&pin, &context.target_dir)?;
+        let no_layers = vulkan::no_layer_dir(&out)?;
+        for &driver in &args.drivers {
+            measure::adapter_listed(driver, &sdk, &no_layers, asked)
+                .map_err(|why| format!("under {}: {why}", driver.name()))?;
+        }
+    }
     let (code, cooked_by) = match args.cooked {
         Some(dir) => (PathBuf::from(dir), format!("cooked elsewhere, in {dir}")),
         None => (cook_engine_shaders(&context, &pin, &out)?, format!("Slang {}", pin.version)),
@@ -578,7 +594,8 @@ fn run_metal(
 
 /// The Vulkan step: every device test of [`DEVICE_TESTS`] in a process of its own, under the
 /// pinned layer and `driver`, each judged by decision 5.10's rule; the run's validators'
-/// canaries first; then, given the release `client`, its runs on a window ([`run_client`]).
+/// canaries first; then, given the release `client`, its runs on a window ([`run_client`]):
+/// plain, lagged, and given an adapter no device has ([`ClientArm`]).
 /// Its report is `<out>/<driver>-vulkan[-gpu-assisted].txt`, and a failed test or run fails
 /// the run, a client run among them that a locked screen kept from running, the lock read
 /// before each and again after it: such runs alone make the step's failure
@@ -682,8 +699,10 @@ fn run_vulkan(
         let dir = context.root.join(out).join("client");
         fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         run.refuse_overrides(&dir)?;
-        for passes in [0, client_lag(driver)] {
-            let arm = client_arm(passes);
+        for client_arm in
+            [ClientArm::Paced(0), ClientArm::Paced(client_lag(driver)), ClientArm::Unnamed]
+        {
+            let arm = client_arm.name();
             if screen_locked()? {
                 eprintln!(
                     "gpu: {CLIENT} under {}, {arm}: the screen is locked, so no window \
@@ -696,7 +715,7 @@ fn run_vulkan(
                 continue;
             }
             let (mut entry, failure) =
-                run_client(binary, &run, &shaders, &dir, driver, args.adapter, passes)?;
+                run_client(binary, &run, [&shaders, &dir], driver, args, client_arm)?;
             // A lock during the run's seconds stops its presents: it is named beside the
             // run's verdict, which stands.
             let locked_after = screen_locked()?;
@@ -851,86 +870,160 @@ fn present_figure(stderr: &str) -> Option<PresentFigure> {
     })
 }
 
-/// The name of `gpu --client`'s run whose presents each add `passes` passes.
-fn client_arm(passes: u32) -> String {
-    if passes == 0 { "plain".to_owned() } else { format!("lagged by {passes} passes") }
+/// The adapter `gpu --client`'s [`ClientArm::Unnamed`] run names: a part of no device's name.
+const NO_ADAPTER: &str = "no device is named this";
+
+/// One of `gpu --client`'s runs of the client under a driver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClientArm {
+    /// On the adapter `--adapter` names, or the loader's first, each present adding this many
+    /// passes (`--extra-present-passes`): as shipped for none, lagged otherwise.
+    Paced(u32),
+    /// Given [`NO_ADAPTER`], which the binary must refuse with the backend's `NotFound` and
+    /// exit 1, before its first frame.
+    Unnamed,
+}
+
+impl ClientArm {
+    /// The run's name in the report.
+    fn name(self) -> String {
+        match self {
+            Self::Paced(0) => "plain".to_owned(),
+            Self::Paced(passes) => format!("lagged by {passes} passes"),
+            Self::Unnamed => "given an adapter no device has".to_owned(),
+        }
+    }
+
+    /// The run's arguments under `args`, with the shaders in `shaders` and the pipeline cache
+    /// at `cache`.
+    fn args(self, args: &GpuArgs<'_>, shaders: &Path, cache: &Path) -> Vec<String> {
+        let adapter = match self {
+            Self::Paced(_) => args.adapter,
+            Self::Unnamed => Some(NO_ADAPTER),
+        };
+        let mut list = measure::client_args(shaders, cache, adapter);
+        list.extend(["--seconds".to_owned(), CLIENT_SECONDS.to_string()]);
+        if let Self::Paced(passes) = self {
+            list.extend(["--extra-present-passes".to_owned(), passes.to_string()]);
+        }
+        list
+    }
+
+    /// Judges the run that `ended` under `args`, `metal` where Metal's validation was on: its
+    /// verdict, the figure the report shows, and the run as the report records it.
+    ///
+    /// A paced run passes by decision 5.10's rule as a device test does, the binary exiting 1
+    /// on any validator's message, with its device the adapter named where one is
+    /// ([`measure::adapter_refusal`]), its present side's figure logged and no reset of a
+    /// reached encoder refused; a lagged run only where a call began with its oldest read
+    /// pending, which shows the lag reached the case it is for. A run on another adapter is
+    /// recorded with its refusal's lines alone, and no figure of it. The unnamed run passes
+    /// where the binary ended with 1 on the backend's `NotFound` for [`NO_ADAPTER`], and no
+    /// validator or driver said anything.
+    fn judge(
+        self,
+        args: &GpuArgs<'_>,
+        ended: &vulkan::Ended,
+        metal: bool,
+    ) -> (vulkan::Verdict, String, vulkan::Ended) {
+        let passes = match self {
+            Self::Unnamed => return unnamed_judged(ended, metal),
+            Self::Paced(passes) => passes,
+        };
+        if let Some(refusal) = args.adapter.and_then(|asked| measure::adapter_refusal(ended, asked))
+        {
+            let kept = refusal.kept(ended);
+            let mut verdict = vulkan::judge_ended(CLIENT, &kept, None, metal);
+            verdict.failure = Some(refusal.why);
+            let shown = "no figure recorded: the run is not the adapter's".to_owned();
+            return (verdict, shown, kept);
+        }
+        let mut verdict = vulkan::judge_ended(CLIENT, ended, None, metal);
+        let figure = present_figure(&ended.stderr);
+        if verdict.failure.is_none() {
+            verdict.failure = match &figure {
+                None => Some("its present side logged no figure at its close".to_owned()),
+                Some(PresentFigure { calls: 0, .. }) => {
+                    Some("its present side took no call".to_owned())
+                }
+                Some(PresentFigure { refused: 1.., .. }) => Some(
+                    "the device refused a reset of an encoder its present side read as reached"
+                        .to_owned(),
+                ),
+                Some(PresentFigure { pending: 0, .. }) if passes > 0 => Some(
+                    "no call began with its oldest read pending: the lag is too light here"
+                        .to_owned(),
+                ),
+                Some(_) => None,
+            };
+        }
+        let shown = figure.map_or_else(
+            || "no figure".to_owned(),
+            |PresentFigure { calls, pending, refused }| {
+                format!(
+                    "{pending} of {calls} calls began with their oldest read pending, {refused} \
+                     resets of a reached encoder refused"
+                )
+            },
+        );
+        (verdict, shown, ended.clone())
+    }
+}
+
+/// [`ClientArm::judge`] of the unnamed run.
+fn unnamed_judged(ended: &vulkan::Ended, metal: bool) -> (vulkan::Verdict, String, vulkan::Ended) {
+    let refused = format!("NotFound: no adapter named like `{NO_ADAPTER}`");
+    // Its exit of 1 is the case's; what the validators and the driver said is judged as of a
+    // run that ended well.
+    let mut verdict = vulkan::judge(CLIENT, true, &ended.text(), None, metal);
+    let failure = if let Some(deadline) = ended.killed_at {
+        Some(format!("past its deadline of {} s", deadline.as_secs_f64()))
+    } else if !ended.stderr.contains(&refused) {
+        Some(format!("it did not end on the backend's `{refused}`"))
+    } else if !ended.status.ends_with(": 1") {
+        Some(format!("it ended with {}, where the binary exits 1 on an error", ended.status))
+    } else {
+        verdict.failure.take()
+    };
+    let shown = if failure.is_none() {
+        format!("refused, as asked: `{refused}`, {}", ended.status)
+    } else {
+        "not refused as asked".to_owned()
+    };
+    verdict.failure = failure;
+    (verdict, shown, ended.clone())
 }
 
 /// One run of the release client `binary` on a window, in a process of its own, under
-/// `run`'s environment, for [`CLIENT_SECONDS`], each present adding `passes` passes
-/// (`--extra-present-passes`): as shipped for none, lagged otherwise, on the adapter `adapter`
-/// names where it names one (`--adapter`). It passes by decision 5.10's rule as a device test
-/// does, the binary exiting 1 on any validator's message, with its device the adapter named
-/// ([`measure::adapter_refusal`]), its present side's figure logged and no reset of a reached
-/// encoder refused; a lagged run passes only where a call began with its oldest read pending,
-/// which shows the lag reached the case it is for. Returns its entry in the report, which
-/// records no figure of a run on another adapter than the one named, and its name where it
-/// failed.
+/// `run`'s environment and `args`, for [`CLIENT_SECONDS`], as `arm` asks, judged by
+/// [`ClientArm::judge`]. Returns its entry in the report, and its name where it failed.
 fn run_client(
     binary: &Path,
     run: &vulkan::Run,
-    shaders: &Path,
-    dir: &Path,
+    dirs: [&Path; 2],
     driver: vulkan::Driver,
-    adapter: Option<&str>,
-    passes: u32,
+    args: &GpuArgs<'_>,
+    arm: ClientArm,
 ) -> Result<(String, Option<String>), String> {
-    let arm = client_arm(passes);
-    let name = format!("client, {arm}");
-    let cache = dir.join(format!("{}-{passes}.cache", driver.name()));
+    let [shaders, dir] = dirs;
+    let arm_name = arm.name();
+    let name = format!("client, {arm_name}");
+    let cache = match arm {
+        ClientArm::Paced(passes) => dir.join(format!("{}-{passes}.cache", driver.name())),
+        ClientArm::Unnamed => dir.join(format!("{}-unnamed.cache", driver.name())),
+    };
     let mut command = Command::new(binary);
-    run.apply(&mut command).args([
-        "--shaders",
-        &shaders.to_string_lossy(),
-        "--cache",
-        &cache.to_string_lossy(),
-    ]);
-    if let Some(adapter) = adapter {
-        command.args(["--adapter", adapter]);
-    }
-    command
-        .args(["--seconds", &CLIENT_SECONDS.to_string()])
-        .args(["--extra-present-passes", &passes.to_string()])
+    run.apply(&mut command)
+        .args(arm.args(args, shaders, &cache))
         .current_dir(dir)
         .stdin(Stdio::null());
-    eprintln!("gpu: {CLIENT} under {}, {arm}, {CLIENT_SECONDS} s", driver.name());
+    eprintln!("gpu: {CLIENT} under {}, {arm_name}, {CLIENT_SECONDS} s", driver.name());
     let deadline = std::time::Duration::from_secs(CLIENT_SECONDS.into()) + vulkan::DEADLINE;
     let ended = vulkan::run_bounded(&mut command, deadline)
         .map_err(|e| format!("cannot run {}: {e}", binary.display()))?;
-    let mut verdict = vulkan::judge_ended(CLIENT, &ended, None, run.metal);
-    let mislabelled = adapter.and_then(|asked| measure::adapter_refusal(&ended.text(), asked));
-    let figure = present_figure(&ended.stderr);
-    if let Some(why) = &mislabelled {
-        verdict.failure = Some(match verdict.failure.take() {
-            Some(failure) => format!("{why}; {failure}"),
-            None => why.clone(),
-        });
-    } else if verdict.failure.is_none() {
-        verdict.failure = match &figure {
-            None => Some("its present side logged no figure at its close".to_owned()),
-            Some(PresentFigure { calls: 0, .. }) => {
-                Some("its present side took no call".to_owned())
-            }
-            Some(PresentFigure { refused: 1.., .. }) => Some(
-                "the device refused a reset of an encoder its present side read as reached"
-                    .to_owned(),
-            ),
-            Some(PresentFigure { pending: 0, .. }) if passes > 0 => Some(
-                "no call began with its oldest read pending: the lag is too light here".to_owned(),
-            ),
-            Some(_) => None,
-        };
-    }
-    let shown = match (&mislabelled, figure) {
-        (Some(_), _) => "no figure recorded: the run is not the adapter's".to_owned(),
-        (None, None) => "no figure".to_owned(),
-        (None, Some(PresentFigure { calls, pending, refused })) => format!(
-            "{pending} of {calls} calls began with their oldest read pending, {refused} resets \
-             of a reached encoder refused"
-        ),
-    };
-    eprintln!("gpu: {CLIENT} under {}, {arm}: {shown}", driver.name());
-    let mut entry = vulkan::entry(CLIENT, &arm, &verdict, &ended);
+    let (verdict, shown, recorded) = arm.judge(args, &ended, run.metal);
+    eprintln!("gpu: {CLIENT} under {}, {arm_name}: {shown}", driver.name());
+    let mut entry = vulkan::entry(CLIENT, &arm_name, &verdict, &recorded);
     entry.push_str(&format!("  {shown}\n"));
     let failed = verdict.failure.is_some().then(|| {
         eprint!("gpu: {entry}{}", vulkan::output(&name, &ended));
@@ -1234,10 +1327,11 @@ fn heavy(args: &[&str]) -> Result<i32, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEVICE_TESTS, Failed, GpuArgs, PresentFigure, locked_alone, locked_in, present_figure,
-        vulkan, vulkan_verdict,
+        ClientArm, DEVICE_TESTS, Failed, GpuArgs, NO_ADAPTER, PresentFigure, locked_alone,
+        locked_in, present_figure, vulkan, vulkan_verdict,
     };
     use lactose_xtask::vulkan::{METAL_CANARIES, said};
+    use std::path::Path;
 
     #[test]
     fn with_no_driver_the_mac_gates_on_both_and_gpu_assisted_on_kosmickrisp() {
@@ -1276,6 +1370,102 @@ mod tests {
             let metal = client(&[&driver[..], &["--only", "metal", "--client"]].concat());
             assert!(metal.unwrap_err().contains("Vulkan step"));
         }
+    }
+
+    #[test]
+    fn an_adapter_is_one_name_given_once() {
+        let system = ["--only", "vulkan", "--driver", "system"];
+        let with = |more: &[&'static str]| {
+            GpuArgs::parse(&[&system[..], more].concat()).map(|parsed| parsed.adapter)
+        };
+        assert_eq!(with(&["--adapter", "RX 9060"]).unwrap(), Some("RX 9060"));
+        assert_eq!(with(&[]).unwrap(), None);
+        // An empty name is a part of every adapter's, so it would choose none.
+        assert!(with(&["--adapter", ""]).unwrap_err().contains("not an empty one"));
+        assert!(with(&["--adapter", "a", "--adapter", "b"]).unwrap_err().contains("given once"));
+        assert!(with(&["--adapter"]).is_err());
+    }
+
+    /// A run of the client binary that ended with `status` and wrote `stderr`.
+    fn client_ended(status: i32, stderr: &str) -> vulkan::Ended {
+        vulkan::Ended {
+            succeeded: status == 0,
+            status: format!("exit status: {status}"),
+            stdout: String::new(),
+            stderr: stderr.to_owned(),
+            killed_at: None,
+        }
+    }
+
+    #[test]
+    fn each_client_run_passes_its_adapter_and_is_held_to_it() {
+        let named =
+            GpuArgs::parse(&["--only", "vulkan", "--driver", "system", "--adapter", "(TM)"])
+                .unwrap();
+        let plain = GpuArgs::parse(&["--only", "vulkan", "--driver", "system"]).unwrap();
+        let (shaders, cache) = (Path::new("shaders"), Path::new("cache"));
+        let adapter = |args: &[String]| {
+            let at = args.iter().position(|arg| arg == "--adapter")?;
+            args.get(at + 1).cloned()
+        };
+        for arm in [ClientArm::Paced(0), ClientArm::Paced(200)] {
+            assert_eq!(adapter(&arm.args(&named, shaders, cache)).as_deref(), Some("(TM)"));
+            assert_eq!(adapter(&arm.args(&plain, shaders, cache)), None);
+        }
+        for args in [&named, &plain] {
+            let unnamed = ClientArm::Unnamed.args(args, shaders, cache);
+            assert_eq!(adapter(&unnamed).as_deref(), Some(NO_ADAPTER));
+        }
+        let close = "2026-12-01T08:50:00.000000Z  INFO lactose_app_client: the present side's \
+                     close: 312 calls, 7 of them began with their oldest read pending, 0 resets \
+                     of a reached encoder refused";
+        let line = |adapter: &str| {
+            format!(
+                "2026-12-01T08:50:00.000000Z  INFO lactose_app_client: DeviceInfo {{ backend: \
+                 \"vulkan\", adapter: \"{adapter}\", driver: \"d\" }}"
+            )
+        };
+        // On the adapter named: its figure.
+        let own = client_ended(0, &format!("{}\n{close}\n", line("AMD Radeon(TM) Graphics")));
+        let (verdict, shown, recorded) = ClientArm::Paced(200).judge(&named, &own, false);
+        assert_eq!(verdict.failure, None);
+        assert!(shown.starts_with("7 of 312 calls"), "{shown}");
+        assert_eq!(recorded, own);
+        // On another: refused, and neither the report's figure nor its close line recorded.
+        let discrete = line("AMD Radeon RX 9060 XT");
+        let other = client_ended(0, &format!("{discrete}\n{close}\n"));
+        let (verdict, shown, recorded) = ClientArm::Paced(0).judge(&named, &other, false);
+        assert!(verdict.failure.unwrap().contains("`AMD Radeon RX 9060 XT`"));
+        assert_eq!(shown, "no figure recorded: the run is not the adapter's");
+        assert_eq!(recorded.text(), format!("{discrete}\n"));
+        // With none named, the same run is the loader's first's, and its figure stands.
+        let (verdict, ..) = ClientArm::Paced(0).judge(&plain, &other, false);
+        assert_eq!(verdict.failure, None);
+    }
+
+    #[test]
+    fn the_unnamed_run_passes_on_the_backend_s_not_found_and_exit_1_alone() {
+        let args = GpuArgs::parse(&["--only", "vulkan", "--driver", "system"]).unwrap();
+        let judged = |ended: &vulkan::Ended| ClientArm::Unnamed.judge(&args, ended, false);
+        let refused = format!(
+            "lactose-app-client: NotFound: no adapter named like `{NO_ADAPTER}`; the loader offers \
+             [\"Apple M1\"]\n"
+        );
+        let (verdict, shown, _) = judged(&client_ended(1, &refused));
+        assert_eq!(verdict.failure, None, "{shown}");
+        assert!(shown.starts_with("refused, as asked"), "{shown}");
+        let failure = |ended: &vulkan::Ended| judged(ended).0.failure.unwrap_or_default();
+        assert!(failure(&client_ended(0, "ran")).contains("did not end on the backend's"));
+        assert!(failure(&client_ended(101, &refused)).contains("exit status: 101"));
+        let other = refused.replace(NO_ADAPTER, "Apple");
+        assert!(failure(&client_ended(1, &other)).contains("did not end on the backend's"));
+        let message = format!("message: Message {{ id: \"VUID-x\" }}\n{refused}");
+        assert!(failure(&client_ended(1, &message)).contains("message"));
+        let killed = vulkan::Ended {
+            killed_at: Some(std::time::Duration::from_secs(125)),
+            ..client_ended(1, &refused)
+        };
+        assert!(failure(&killed).contains("past its deadline"));
     }
 
     /// Each count is read, the refused resets' among them, and a close line without the
