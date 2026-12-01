@@ -504,12 +504,14 @@ fn run_gpu(args: &[&str]) -> Checked {
     }
     if args.vulkan {
         for &driver in &args.drivers {
-            let chosen = chosen.iter().find(|(by, _)| *by == driver).map(|(_, chosen)| chosen);
-            let client = client.as_deref().map(|binary| (binary, chosen));
+            let client = client.as_deref();
             failures.extend(
-                run_vulkan(&context, &args, driver, client, &cooked_by, &out).err().map(|failed| {
-                    Failed { text: format!("under {}: {}", driver.name(), failed.text), ..failed }
-                }),
+                run_vulkan(&context, &args, driver, &chosen, client, &cooked_by, &out).err().map(
+                    |failed| Failed {
+                        text: format!("under {}: {}", driver.name(), failed.text),
+                        ..failed
+                    },
+                ),
             );
         }
     }
@@ -546,6 +548,21 @@ fn chosen_adapters(
                 .map_err(|why| format!("under {}: {why}", driver.name()))
         })
         .collect()
+}
+
+/// The device of `chosen`, [`chosen_adapters`]'s, that the Vulkan step under `driver` is held
+/// to, where `--adapter` names one ([`measure::held`]).
+///
+/// # Errors
+///
+/// `--adapter` names an adapter and none was chosen under `driver`.
+fn driver_choice<'c>(
+    chosen: &'c [(vulkan::Driver, measure::Chosen)],
+    driver: vulkan::Driver,
+    args: &GpuArgs<'_>,
+) -> Result<Option<&'c measure::Chosen>, String> {
+    let found = chosen.iter().find(|(by, _)| *by == driver).map(|(_, chosen)| chosen);
+    measure::held(args.adapter, found)
 }
 
 /// The Metal step: makes a Metal pipeline state from each cooked MSL and metallib, through
@@ -611,10 +628,10 @@ fn run_metal(
 }
 
 /// The Vulkan step: every device test of [`DEVICE_TESTS`] in a process of its own, under the
-/// pinned layer and `driver`, each judged by decision 5.10's rule; the run's validators'
-/// canaries first; then, given the release `client` and the device `--adapter` chose, its runs
-/// on a window ([`run_client`]): plain, lagged, and given an adapter no device has
-/// ([`ClientArm`]).
+/// pinned layer and `driver`, on the device of `chosen`, [`chosen_adapters`]'s, it is held to
+/// ([`driver_choice`]), each judged by decision 5.10's rule; the run's validators' canaries first; then, given the release
+/// `client`, its runs on a window ([`run_client`]): plain, lagged, and given an adapter no
+/// device has ([`ClientArm`]).
 /// Its report is `<out>/<driver>-vulkan[-gpu-assisted].txt`, and a failed test or run fails
 /// the run, a client run among them that a locked screen kept from running, the lock read
 /// before each and again after it: such runs alone make the step's failure
@@ -623,10 +640,12 @@ fn run_vulkan(
     context: &Context,
     args: &GpuArgs<'_>,
     driver: vulkan::Driver,
-    client: Option<(&Path, Option<&measure::Chosen>)>,
+    chosen: &[(vulkan::Driver, measure::Chosen)],
+    client: Option<&Path>,
     cooked_by: &str,
     out: &Path,
 ) -> Result<(), Failed> {
+    let chosen = driver_choice(chosen, driver, args)?;
     let pin = vulkan::Pin::parse(&read(vulkan::PIN_FILE)?)?;
     let sdk = vulkan::sdk(&pin, &context.target_dir)?;
     let [layers, no_layers] = vulkan::layer_dirs(&sdk, &context.root.join(out))?;
@@ -636,7 +655,7 @@ fn run_vulkan(
         &sdk,
         [&layers, &no_layers, &shaders],
         args.validators,
-        args.adapter,
+        chosen.map(|chosen| chosen.asked.as_str()),
     )?;
     // The device tests run in the repository's root, the working directory.
     run.refuse_overrides(&context.root)?;
@@ -714,7 +733,7 @@ fn run_vulkan(
             failed.push((*canary).to_owned());
         }
     }
-    if let Some((binary, chosen)) = client {
+    if let Some(binary) = client {
         let dir = context.root.join(out).join("client");
         fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         run.refuse_overrides(&dir)?;
@@ -734,7 +753,7 @@ fn run_vulkan(
                 continue;
             }
             let (mut entry, failure) =
-                run_client(binary, &run, [&shaders, &dir], driver, args, chosen, client_arm)?;
+                run_client(binary, &run, [&shaders, &dir], driver, chosen, client_arm)?;
             // A lock during the run's seconds stops its presents: it is named beside the
             // run's verdict, which stands.
             let locked_after = screen_locked()?;
@@ -913,11 +932,12 @@ impl ClientArm {
         }
     }
 
-    /// The run's arguments under `args`, with the shaders in `shaders` and the pipeline cache
-    /// at `cache`.
-    fn args(self, args: &GpuArgs<'_>, shaders: &Path, cache: &Path) -> Vec<String> {
+    /// The run's arguments on the device `chosen`, where `--adapter` chose one, with the
+    /// shaders in `shaders` and the pipeline cache at `cache`: the adapter given is the name
+    /// the run is held to ([`judge`](Self::judge)), so that neither is without the other.
+    fn args(self, chosen: Option<&measure::Chosen>, shaders: &Path, cache: &Path) -> Vec<String> {
         let adapter = match self {
-            Self::Paced(_) => args.adapter,
+            Self::Paced(_) => chosen.map(|chosen| chosen.asked.as_str()),
             Self::Unnamed => Some(NO_ADAPTER),
         };
         let mut list = measure::client_args(shaders, cache, adapter);
@@ -1014,15 +1034,14 @@ fn unnamed_judged(ended: &vulkan::Ended, metal: bool) -> (vulkan::Verdict, Strin
 }
 
 /// One run of the release client `binary` on a window, in a process of its own, under
-/// `run`'s environment and `args`, for [`CLIENT_SECONDS`], as `arm` asks, judged by
-/// [`ClientArm::judge`] against the device `--adapter` chose, where it chose one. Returns its
+/// `run`'s environment, for [`CLIENT_SECONDS`], as `arm` asks, given and judged by
+/// [`ClientArm::judge`] against the device `chosen` where `--adapter` chose one. Returns its
 /// entry in the report, and its name where it failed.
 fn run_client(
     binary: &Path,
     run: &vulkan::Run,
     dirs: [&Path; 2],
     driver: vulkan::Driver,
-    args: &GpuArgs<'_>,
     chosen: Option<&measure::Chosen>,
     arm: ClientArm,
 ) -> Result<(String, Option<String>), String> {
@@ -1035,7 +1054,7 @@ fn run_client(
     };
     let mut command = Command::new(binary);
     run.apply(&mut command)
-        .args(arm.args(args, shaders, &cache))
+        .args(arm.args(chosen, shaders, &cache))
         .current_dir(dir)
         .stdin(Stdio::null());
     eprintln!("gpu: {CLIENT} under {}, {arm_name}, {CLIENT_SECONDS} s", driver.name());
@@ -1420,21 +1439,19 @@ mod tests {
 
     #[test]
     fn each_client_run_passes_its_adapter_and_is_held_to_it() {
-        let named =
-            GpuArgs::parse(&["--only", "vulkan", "--driver", "system", "--adapter", "(TM)"])
-                .unwrap();
-        let plain = GpuArgs::parse(&["--only", "vulkan", "--driver", "system"]).unwrap();
+        let chosen = measure::Chosen { asked: "(TM)".to_owned(), whole: false };
+        let named = Some(&chosen);
         let (shaders, cache) = (Path::new("shaders"), Path::new("cache"));
         let adapter = |args: &[String]| {
             let at = args.iter().position(|arg| arg == "--adapter")?;
             args.get(at + 1).cloned()
         };
         for arm in [ClientArm::Paced(0), ClientArm::Paced(200)] {
-            assert_eq!(adapter(&arm.args(&named, shaders, cache)).as_deref(), Some("(TM)"));
-            assert_eq!(adapter(&arm.args(&plain, shaders, cache)), None);
+            assert_eq!(adapter(&arm.args(named, shaders, cache)).as_deref(), Some("(TM)"));
+            assert_eq!(adapter(&arm.args(None, shaders, cache)), None);
         }
-        for args in [&named, &plain] {
-            let unnamed = ClientArm::Unnamed.args(args, shaders, cache);
+        for chosen in [named, None] {
+            let unnamed = ClientArm::Unnamed.args(chosen, shaders, cache);
             assert_eq!(adapter(&unnamed).as_deref(), Some(NO_ADAPTER));
         }
         let close = "2026-12-01T08:50:00.000000Z  INFO lactose_app_client: the present side's \
@@ -1446,8 +1463,6 @@ mod tests {
                  \"vulkan\", adapter: \"{adapter}\", driver: \"d\" }}"
             )
         };
-        let chosen = measure::Chosen { asked: "(TM)".to_owned(), whole: false };
-        let named = Some(&chosen);
         // On the adapter named: its figure.
         let own = client_ended(0, &format!("{}\n{close}\n", line("AMD Radeon(TM) Graphics")));
         let (verdict, shown, recorded) = ClientArm::Paced(200).judge(named, &own, false);
@@ -1494,7 +1509,7 @@ mod tests {
         let desktop = |_| Ok(listing(&["AMD Radeon RX 9060 XT", "AMD Radeon(TM) Graphics"]));
         let chosen = super::chosen_adapters(&args(&["--adapter", "(TM)"]), desktop).unwrap();
         let tm = measure::Chosen { asked: "(TM)".to_owned(), whole: false };
-        assert_eq!(chosen, [(vulkan::Driver::System, tm)]);
+        assert_eq!(chosen, [(vulkan::Driver::System, tm.clone())]);
         let two = super::chosen_adapters(&args(&["--adapter", "Radeon"]), desktop).unwrap_err();
         assert!(two.starts_with("under system: `--adapter Radeon` is a part of 2"), "{two}");
         let m1 = |_| Ok(listing(&["Apple M1", "Apple M1"]));
@@ -1502,6 +1517,19 @@ mod tests {
         let failed = |_| Err("`vulkaninfo` did not run".to_owned());
         let failed = super::chosen_adapters(&args(&["--adapter", "(TM)"]), failed).unwrap_err();
         assert_eq!(failed, "under system: `vulkaninfo` did not run");
+        // Each driver's step is held to its own choice, and one given `--adapter` that no
+        // choice reached fails rather than run unheld.
+        let named = args(&["--adapter", "(TM)"]);
+        let both = [
+            (vulkan::Driver::MoltenVk, measure::Chosen { asked: "(TM)".to_owned(), whole: true }),
+            (vulkan::Driver::System, tm.clone()),
+        ];
+        assert_eq!(super::driver_choice(&both, vulkan::Driver::System, &named), Ok(Some(&tm)));
+        assert_eq!(super::driver_choice(&[], vulkan::Driver::System, &args(&[])), Ok(None));
+        let lost = super::driver_choice(&both[..1], vulkan::Driver::System, &named).unwrap_err();
+        assert!(lost.starts_with("`--adapter (TM)` reached a run with no"), "{lost}");
+        let unasked = super::driver_choice(&both, vulkan::Driver::System, &args(&[]));
+        assert!(unasked.unwrap_err().contains("reached a run given no `--adapter`"));
     }
 
     #[test]

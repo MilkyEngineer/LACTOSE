@@ -147,11 +147,12 @@ down to whole thousandths (`tools/xtask/README.md`, "frame-pace").
 Both, and `cargo xtask gpu --client`, given `--adapter`, first refuse a name that chooses no
 device `vulkaninfo` lists: the name chooses the device whose name alone contains it, or the
 device whose whole name it is where that device is listed before every other whose name
-contains it, as a native device is before its D3D12-layered twin. Two GPUs of one name, which
-no name tells apart, are refused. They then pass the binary `--adapter` and hold each run to
-it: a run that logged no `DeviceInfo` line, or one naming another adapter, by a name that does
-not contain the one asked or, for a whole name, by any other, fails, and no figure of it is
-recorded (`tools/xtask/README.md`).
+contains it, as a native device is before its D3D12-layered twin where its driver reports
+`VK_MSFT_layered_driver`. Two GPUs of one name, which no name tells apart, are refused. They
+then pass the binary the chosen name as `--adapter` and hold each run to it: a run that
+logged no `DeviceInfo` line, or one naming another adapter, by a name that does not contain
+the one asked or, for a whole name, by any other, fails, and no figure of it is recorded
+(`tools/xtask/README.md`).
 
 ## Stamps
 

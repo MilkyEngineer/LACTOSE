@@ -58,8 +58,10 @@ or `system`, the default elsewhere) on the adapter `--adapter` names or the load
 layer: the loader's implicit and explicit layer paths are one empty directory, so that no layer the
 machine registers loads, and no Metal validation is set. A name chooses the listed device whose
 name alone contains it, or the one whose whole name it is where that device is listed before
-every other whose name contains it, as a native device is before its D3D12-layered twin; one that
-chooses none, two GPUs of one name among them, is refused before anything runs. Its header adds the device's
+every other whose name contains it, as a native device is before its D3D12-layered twin where
+its driver reports `VK_MSFT_layered_driver`; one that chooses none, two GPUs of one name among
+them, is refused before anything runs. A test whose `device.adapter` is not the device chosen,
+or that prints none, fails, and its file is not written. Its header adds the device's
 identity as `vulkaninfo` reports it under the same environment: the device's name and vendor
 and device ids, the driver's name, information and version, the device's and the instance's
 API versions, the loader (the pinned SDK's, or the system's with its instance version), the
@@ -86,8 +88,9 @@ and 20 s and marks its files short; its full runs are a minute each. Its reading
 
 Both give the client binary `--adapter <name>` where the command names one, and hold each run
 to it: a run that logged no `DeviceInfo` line, or one naming another device, by a name that does
-not contain the one asked or, for a whole name, by any other, fails the measurement, and no figure of it is written: `triangle`'s file
-keeps that driver's canaries and the run's exit status, and `frame-pace` writes no file.
+not contain the one asked or, for a whole name, by any other, fails the measurement, and no
+figure of it is written: `triangle`'s file keeps that driver's canaries and the run's exit
+status, and `frame-pace` writes no file.
 
 `rhi-conformance` is criterion 2's record, not a measurement of time: it runs the gate's Vulkan
 step, `cargo xtask gpu --only vulkan`, on the host's drivers as `gpu-cost` does, and again under

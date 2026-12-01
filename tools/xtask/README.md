@@ -584,14 +584,21 @@ standard error as it comes.
   `lactose-rhi-vulkan` takes the loader's first adapter whose name contains the one asked, and
   `vulkaninfo` lists them in the loader's order, so a name chooses the device whose name alone
   contains it, or the device whose whole name it is where that device is listed before every
-  other whose name contains it. The loader lists a D3D12-layered device, `Microsoft
-  Direct3D12 (<name>)`, after its native one, so the native device's whole name chooses it, and
-  a run is then held to that name whole: its `DeviceInfo` line must name the device by it, not by
-  one containing it. A part of two devices' names is refused, the refusal naming the whole names
-  that would choose one. Two GPUs of one name, as MoltenVK's and KosmicKrisp's `Apple M1` under
-  `--driver system` on the M1, are refused whatever part or whole of it is given. Each file's
-  header adds the rows of the device its test named in `device.adapter`: its name and vendor and device ids, the driver's name, information and
-  version, the device's and the instance's API versions, the loader (the pinned SDK's by its
+  other whose name contains it. Where its driver reports `VK_MSFT_layered_driver`, the loader
+  lists a D3D12-layered device, `Microsoft Direct3D12 (<name>)`, after its native one, so the
+  native device's whole name chooses it; where the layered one is listed first, the native
+  name is refused. A run given a whole name is held to it whole: the device it names must have
+  that name, not one containing it. A part of two devices' names is refused, the refusal naming
+  the whole names that would choose one. Two GPUs of one name, as MoltenVK's and KosmicKrisp's
+  `Apple M1` under `--driver system` on the M1, are refused whatever part or whole of it is
+  given. A run is given the chosen name alone, as `LACTOSE_GPU_ADAPTER` or the client's
+  `--adapter`, and one that `--adapter` reached with no choice fails (`measure::held`). The
+  backend takes the device chosen only where its loader enumerates in the order `vulkaninfo`
+  listed, so each test's `device.adapter` is held to it as a client run is: a test that names
+  another device, or none, fails, and its file is not written. Each file's header adds the rows
+  of the device its test named in `device.adapter`: its name and vendor and device ids, the
+  driver's name, information and version, the device's and the instance's API versions, the
+  loader (the pinned SDK's by its
   version, or the system's with the instance version `vulkaninfo` reports), the validation
   (off), the presentation (none: no surface, so no present mode or refresh
   rate), the memory type `lactose-rhi-vulkan` chooses for `MemoryClass::Upload`, the ring's,
@@ -615,7 +622,9 @@ standard error as it comes.
   is not met. It presents: the screen must be unlocked and the display awake. On Windows it
   runs under `--driver system`, with the SDK the pin names installed. With `--adapter <name>`
   the binary is given `--adapter <name>`, which the canaries' tests take as
-  `LACTOSE_GPU_ADAPTER`, and its run is held to it (`measure::adapter_refusal`): a run that
+  `LACTOSE_GPU_ADAPTER`; the canaries log no device, so nothing holds them to it, and they
+  take the device chosen where their loader enumerates in the order `vulkaninfo` listed, as one
+  loader with the same drivers does. The run is held to it (`measure::adapter_refusal`): a run that
   logged a `DeviceInfo` line naming another device, by a name that does not contain `<name>` or,
   where `<name>` is the chosen device's whole name, by any other, is refused, and the file keeps
   that line and the run's exit status alone; one that ended with a failure before it
@@ -835,11 +844,15 @@ goes with `--driver system` alone, given once and not empty. Before anything run
 step's `--adapter <name>` is held to the devices `vulkaninfo` lists under the driver with no
 layer, by the rule a measurement's is held to (`measure::listed_choice`, "Measurements"): a
 name that chooses no device, a part of none's name or of two's that is neither's whole name
-listed first, exits 2 having run nothing, so that every test and client run takes the one
-device the name chooses, and a client run given a whole name is held to it whole. Two GPUs of
-one name are refused whatever part or whole of it is given; on the M1 under `--driver system`
-MoltenVK's and KosmicKrisp's devices are both `Apple M1`, so there `--adapter` chooses none. Every step runs before a failure fails the
-run, so each writes its report.
+listed first, exits 2 having run nothing. Each test and client run is given the chosen name
+alone, and a step that `--adapter` reached with no choice fails (`measure::held`). A client run
+is held to the device chosen, whole where a whole name was given. The device tests log no
+device this tool reads, so nothing holds them to it: they take the device chosen where the
+loader enumerates in the order `vulkaninfo` listed, as one loader with the same drivers does,
+the validation layer reordering none. Two GPUs of one name are refused whatever part or whole
+of it is given; on the M1 under `--driver system` MoltenVK's and KosmicKrisp's devices are both
+`Apple M1`, so there `--adapter` chooses none. Every step runs before a failure fails the run,
+so each writes its report.
 
 1. It installs the pinned Slang as `slang` does, and cooks `shaders/` with `ricotta --slangc
    <it> --code target/gpu/code --shaders target/gpu/shaders` into
