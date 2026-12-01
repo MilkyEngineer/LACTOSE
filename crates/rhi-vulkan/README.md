@@ -327,9 +327,9 @@ a round lasts 40 ms on the host, and each round is held to that first, so that a
 fell short fails as one. Fixed at about 21 ms on the M1, the pass ran in 4.3 to 7.5 ms on the
 desktop's RX 9060 XT under GPU-assisted validation, and with a band the first and slowest
 round set the fastest fell under it. The pair then reads the work with the queue's handoffs
-between the three submits, about 0.4 ms under MoltenVK and 0.7 ms under KosmicKrisp around an empty pass
-on the M1, and `gpu-cost` writes its pair that way and reads a pass with its
-clear alone as well. The encoder holds the pool until its submit has completed or, unwinding with
+between the three submits, about 0.4 ms under MoltenVK and 0.7 ms under KosmicKrisp around an
+empty pass on the M1, and `gpu-cost` writes its pair that way and reads a pass with its clear
+alone as well. The encoder holds the pool until its submit has completed or, unwinding with
 it pending, leaks it with the device. `read` asks the driver for every timestamp with its
 availability and waits for nothing: a timestamp is `None` until its write has completed and the
 driver has made it available, which MoltenVK does in the command buffer's completion handler, up

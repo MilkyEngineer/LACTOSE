@@ -11,8 +11,9 @@ autotests = false
 
 [features]
 # The conformance suite every backend runs: its cases by name, and the harness a backend
-# gives it; and `LagRate`, which sizes a device test's lag by time on its device. For `[dev-dependencies]` only: nothing that ships compiles the suite. `cargo
-# xtask tiers` holds it there once `[dev_only_features]` in crate-tiers.toml lists it.
+# gives it; and `LagRate`, which sizes a device test's lag by time on its device. For
+# `[dev-dependencies]` only: nothing that ships compiles the suite. `cargo xtask tiers` holds
+# it there once `[dev_only_features]` in crate-tiers.toml lists it.
 conformance = []
 
 [dependencies]

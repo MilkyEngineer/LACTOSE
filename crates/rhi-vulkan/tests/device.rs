@@ -1140,7 +1140,10 @@ fn within_the_lag(rounds: &[(Duration, Duration)], lag: Lag) {
              tell a timestamp latched a quarter of it early or late; {lag}"
         );
         assert!(gpu <= host, "round {round}: {gpu:?} on the GPU, past the host's {host:?}");
-        assert!(gpu >= floor, "round {round}: {gpu:?} on the GPU, under the band's {floor:?}");
+        assert!(
+            gpu >= floor,
+            "round {round}: {gpu:?} on the GPU, under the band's {floor:?}; {lag}"
+        );
     }
 }
 

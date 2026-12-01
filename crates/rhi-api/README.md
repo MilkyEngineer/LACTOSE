@@ -1235,7 +1235,11 @@ of its own under the test's own validation, doubling from 2^16 rounds, about 2 m
 until a run takes 50 ms and at least 1.5 times the run before. Both runs are made again, and
 the rate is the difference of the shorter of each, so a cost every run pays, or the first
 alone, such as a validator's at the host's wait or a pipeline's first use, does not shorten a
-lag, nor does a stall the host makes in one run; a run that reaches 400 ms
+lag. That difference must reach a third of 50 ms, or the doubling goes on: a run accepted
+only for a stall the host made in it, early where the work is a few milliseconds, would
+otherwise size a lag from a difference the host's jitter is most of, and on a fast GPU past
+2 s. Modelled with one stall of up to 350 ms in any run, at the M1's rate and ten and a
+hundred times it, a lag of a second is 0.91 to 1.09 s of work. A run that reaches 400 ms
 without growing so ends the timing at its own rate, which errs short. `LagRate::time` times
 any work the same way and prints each run and the rate. `LagRate::lag` gives the `Lag` of a
 time, at most `LagRate::LONGEST`, 1.5 s, under the 2 s after which Windows resets a GPU: its
