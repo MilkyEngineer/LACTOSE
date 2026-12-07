@@ -1,6 +1,6 @@
 # LACTOSE
 
-Revision marker: architecture 3.4. At task start run `git show HEAD:CLAUDE.md | head -3` and
+Revision marker: architecture 3.5. At task start run `git show HEAD:CLAUDE.md | head -3` and
 confirm the marker matches this text; if not, read the file on disk, not this copy.
 
 Rust game engine. Read `docs/architecture.md` before any task. It is binding. `docs/decisions-log.md`

@@ -11410,3 +11410,119 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
   `crates/rhi-vulkan/README.md`, `VulkanDevice::new`'s "its sink takes every warning and error of
   the validation layer, the loader and the driver through the debug messenger"; in the plan's
   decision 5.10, "What is counted", "Every message from four sources: the Vulkan debug messenger".
+
+**D169. Architecture revision 3.5: the Apple path, the present thread and the crash report as the milestone 2 plan ruled them, and how milestone 3's criteria are read** (§2 Graphics, §3, §5.1, §8.1, §12.1, §14, §20, §22, §22.1, `CLAUDE.md`, `docs/plans/milestone-2.md`, `docs/plans/milestone-3.md`)
+- Why: the milestone 2 plan left its rulings to reach the architecture in revision 3.5, a
+  planner's pass that did not run, so at `3fc0413` section 2 still called MoltenVK and
+  KosmicKrisp spikes to come, section 12.1 said the same, section 5.1 gave the present thread
+  one duty of its two, sections 3 and 5.1 promised a crash dump the binaries do not write,
+  section 20 named a GPU runner nobody hosts, section 22's table still placed the scatter, the
+  cell-plus-offset format and the client binary a milestone late, and section 22.1 still owed
+  crash reporting at milestone 2. Milestone 3's lanes read those sentences. This entry writes
+  in D153, D154 and D155 where they touch them, section 14's sentence on textures as D170
+  re-gates it, and section 22's paragraph on how milestone 3's criteria are read (D170).
+  - *The revision is cut short of the milestone 2 plan's section 8.* The sentences that wait for
+    a figure or a record of milestone 2's exit go out with that exit, as the next revision.
+    Rules out an architecture that states a milestone 2 figure before its file exists.
+  - *The marker moves with the status and section 8.1's sentence, as one unit.*
+- Driven by: `docs/plans/milestone-2.md`, section 8; `docs/plans/milestone-3.md`, section 6;
+  D153's and D155's "Replaced", which leave these sentences to this revision.
+- Replaced: section 2's and section 12.1's "spiked in milestone 2"; sections 3's and 5.1's
+  "crash dump", and section 5.1's "The binaries" where the cooker keeps its own hook; section
+  20's "on a GPU runner nightly"; section 22's placing of the scatter and the cell-plus-offset
+  format wholly in milestone 3 and of the client binary wholly in milestone 4, by the paragraph
+  under the table; section 14's "block-compressed textures" as the cooker's output before
+  milestone 5 (D170); section 22.1's crash reporting at milestone 2.
+
+**D170. The milestone 3 plan: how its criteria are read, which machine proves each, what stands in for an RTX 3060, the order the GPU scene, native Metal, streaming and the world are built in, and what is re-gated** (§5.3, §9.4, §10, §12.1, §12.4, §12.5, §13, §14, §15, §19, §20, §22, §22.1, `docs/plans/milestone-3.md`)
+- Why: section 22 gives milestone 3 four proofs and names no scene, no triangle count, no light
+  count and no reading of "GPU"; it names a class of GPU of which no part was on hand; section
+  22.1 owes memory budgets by this milestone; 32 verification rows gated it at `3fc0413`.
+  `docs/plans/milestone-3.md` is the map and gives each decision's reasons; these are the
+  decisions.
+  - *The criterion's scene is `field-500k`, at 1,000,000 triangles a station*: 500,000
+    instances, 450,000 static cooked instances from IO and 50,000 rows moved every tick through
+    extract and the scatter, 64 meshes of three authored levels of detail chosen by projected
+    size, three camera stations of which two draw 1,000,000 triangles within a tenth and one
+    draws none. The weight is the scene generator's parameters. A native Metal sketch of the
+    first draft's 2,000,000 triangles read about 5.0 to 5.1 ms on the M1 under load, and no
+    weight was measured inside 4 ms. The weight stands while the frame reads 2.0 to 3.6 ms on
+    Metal at each drawing station; a reading outside that band is the owner's, with the curve.
+    Rules out a criterion met with every instance outside the frustum, or with none moving, and
+    a count tuned after a miss with nobody asked.
+  - *The GPU time is the frame's with no light in the scene*: the scatter, the cull, the
+    compaction, the G-buffer's draws and the lighting pass over an empty grid, at 2560 by 1440
+    offscreen, the median of sixty frames at each station. The lighting pass is inside because
+    it is the engine's frame. The frame under 256 lights is recorded. Rules out a figure for
+    the cull alone and one from a frame that stores the G-buffer.
+  - *"RTX 3060-class" is read on the Windows laptop's RTX 4070 Laptop GPU at an 85 W power
+    limit, as a stand-in, at 2 ms, and the class's own figure is carried at milestone 5.* The
+    stand-in has more shader cores than a desktop RTX 3060 12 GB, half its power, and about
+    256 GB/s of memory bandwidth against about 360, and its standing against the class was not
+    measured. A pass does not show the class, and a miss is the owner's to rule on. The M1's
+    file is an 8-core part's, and the 7-core part's figure is carried in the same row. Rules out
+    a budget scaled by a ratio nobody measured.
+  - *Vulkan is read on a discrete GPU and Metal on the M1.* The M1's frame under MoltenVK and
+    KosmicKrisp is recorded and meets no criterion, and both drivers stay in the M1's merge gate
+    through milestone 3: KosmicKrisp alone catches a removed barrier between two dispatches
+    there, and the cull is a run of dispatches (D154's addendum). Rules out 4 ms read under a
+    Vulkan driver.
+  - *One draw for each pipeline is counted through a test-side wrapper over null, and the
+    compacted buffers are compared as multisets with a reference cull on the host*, which
+    computes in f64 and classifies with a margin the renderer's facade derives, over a buffer
+    filled with a canary. Four logic mutations fail the comparison. Seven barrier mutations
+    cover the cull's chain, and each is run with the GPU made to lag, under KosmicKrisp on the
+    M1 and on the discrete GPU. Rules out a count read off a capture, a set that passes a
+    triangle written twice, and a barrier held proven on a driver that orders the work itself.
+  - *Culling is stage one.* No shader declares 64-bit atomics; a workgroup adds up its survivors
+    and makes one 32-bit atomic add for each pipeline; the 32-bit bound is checked at load. A
+    compacted buffer has a fixed capacity, and an overflow is clamped, counted and reported.
+    Every slot below the drawn count is written in that frame. Rules out a GPU fault as the
+    overflow's signal, and an overflow that draws an earlier frame's indices.
+  - *Static cooked instances arrive as a region's block of slots and never pass through
+    `Renderer::prepare`; the compacted index names a surviving cluster and a vertex within it;
+    the cull reads at most one 64-byte line for each instance; `fullDrawIndexUint32` joins the
+    required set; the cull's outputs are one set with a barrier across frames.* All are
+    recommendations to the renderer's facade, which decides them.
+  - *Milestone 3's renderer has no shadow, one view, no transparent pass, no decal, no GPU VFX,
+    uncompressed textures and authored levels of detail.* All 48 graphics pipelines are created
+    at load.
+  - *A region persists when its persistent columns, compared key by key after an unload and a
+    reload through the store, equal those before*, in a recorded session whose region holds each
+    overlay record kind and a migrated resident, with a control session that hashes equal.
+  - *Streaming runs in the headless binary and the client's local world.* The hold at a region
+    boundary is milestone 4's.
+  - *A kind the binary has no loader for is published from the pack's index*, an `asset-api`
+    amendment. Rules out a server that decodes client art.
+  - *A region's static collision is one immutable cooked asset bound into a solver by
+    reference*, shared with the boom's query; a snapshot carries the reference; the bound of 64
+    stays for `Collider` rows. A recommendation to `physics-api`'s facade, which decides it and
+    writes sections 9.4's and 10's amendment.
+  - *The memory budgets' shape is fixed now and their numbers by a planner's decision from
+    result file `memory-m3`*, against a floor of a Mac with 8 GB of unified memory, and a PC
+    with 16 GB of RAM and an 8 GB discrete card. No 8 GB Mac was on hand, so its floor holds by
+    accounting. Each budget has a refusal a test provokes.
+  - *Test content is generated in the tree by `cargo xtask scene`.* Rules out a third-party
+    model in a public repository.
+  - *`lactose-rhi-metal` starts from `rhi-api` as merged, has no facade lane and is built as two
+    lanes; its device tests join the Metal step of `cargo xtask gpu`*, in two passes, the second
+    under Metal API validation alone, since shader validation hides a dropped fence.
+  - *Each backend reads GPU time itself, on frames submitted one at a time.* On Metal the
+    frame's time runs from the earliest GPU start to the latest GPU end over its command
+    buffers. On Vulkan it is read from timestamps written inside the frame's submit on a driver
+    that passes both timestamp tests so, and otherwise from row 247's bracket with the empty
+    frame's floor recorded beside it. A criterion reads the raw figure. Rules out a figure
+    taken with frames in flight, and a floor subtracted on an assumption.
+  - *Six facades come first*: the renderer's GPU scene, the renderer's lighting, `asset-api`'s
+    residency, streaming over `sim`, `persist`, `app` and `bundle`, `physics-api`'s collision
+    mesh, and `terrain`.
+  - *Artist surfaces are decided after the lighting lane, on a spike's file.*
+  - *Re-gated*: 64-bit atomics to milestone 5, with culling's stage three; the re-homing pass
+    after a rebase, the streaming pack writer, block-compressed textures and a mesh simplifier
+    to milestone 5.
+- Driven by: architecture section 22 and the milestone 2 plan's exit step 8; D154's addendum,
+  D158, D160, D161, D164 to D167; `docs/results/spike-metal-apple-m1-2026-11-17.md`; the plan's
+  two first reviews and the GPU review's native Metal sketch of 8 December 2026, which is
+  steering and in no result file; the machines on hand that day.
+- Replaced: section 14's block-compressed textures as the cooker's output at milestone 3, which
+  revision 3.5 restates (D169). Section 22's row 3 stands as written.

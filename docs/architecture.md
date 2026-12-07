@@ -4,11 +4,13 @@ LACTOSE: Lock-free Asynchronous Chunked Task-Oriented Simulation Engine.
 Its deterministic simulation core is CURD: Concurrent Unified Runtime, Deterministic.
 LACTOSE sets the CURD.
 
-Status: design baseline, revision 3.4, after three adversarial reviews and an editorial pass;
+Status: design baseline, revision 3.5, after three adversarial reviews and an editorial pass;
 revision 3.3 settles what the whole-project review of milestone 1 found against this document
 and writes in the rulings of `docs/plans/milestone-1.md`: how milestone 1's criteria are read,
 what moves to later milestones, and the workflow in force; revision 3.4 follows milestone 1's
-exit and states where what a world registers may be declared (D152). Every section is a decision,
+exit and states where what a world registers may be declared (D152); revision 3.5 writes in the
+Apple path, the present thread and the crash report as the milestone 2 plan ruled them (D153 to
+D155) and how milestone 3's criteria are read (D170). Every section is a decision,
 not a suggestion. Change a decision by editing this file in the same change that implements it, and record why
 in `docs/decisions-log.md`.
 This file states what is decided. `docs/decisions-log.md` records why, which review finding
@@ -54,7 +56,7 @@ server sharding.
 | Identity | Process-local entity IDs never leave the process. Every reference, ordering rule and RNG key uses a `StableKey`: the server-assigned network ID, or the prediction key for a spawn the server has not confirmed. The server records a predicted spawn's prediction key as its permanent origin key, so binding changes nothing semantic. Network IDs double as persistent IDs. |
 | World coordinates | Simulation scalar is a `math` newtype with no inherent float methods, 64-bit: milestone 1's precision test at x = 6 km decided it, with the 64-bit rollback loop measured beside it (section 16). Switching would be a Rapier crate switch, not a one-line change. GPU scene stores grid cell plus 32-bit offset. |
 | Physics | Rapier through `physics-api`, pinned exactly. One physics world per server process, one prediction world per client. Rapier's determinism and parallel features together. |
-| Graphics | Thin RHI. Vulkan 1.3 backend first (Windows, Linux CI). Native Metal backend in milestone 3 for Apple Silicon. MoltenVK and KosmicKrisp spiked in milestone 2 as interim Apple paths. DX12 when Xbox matters. A null backend for tests. |
+| Graphics | Thin RHI. Vulkan 1.3 backend first (Windows, Linux CI). Native Metal backend in milestone 3 for Apple Silicon. Until it lands the Apple path is MoltenVK, with KosmicKrisp measured beside it (D154). DX12 when Xbox matters. A null backend for tests. |
 | Shaders | Slang. The cooker emits SPIR-V for Vulkan and MSL plus metallib for Metal. Mac shaders cook on a macOS runner. Driver pipeline caches are persisted. No runtime source compilation. |
 | Lighting | Deferred with a G-buffer held in tile memory on tile-based GPUs. Visibility buffer when meshlets arrive. |
 | Draw submission | GPU culling compacts surviving clusters into one 32-bit index buffer per pipeline over a global vertex pool, drawn with one indexed indirect draw per pipeline. Vertex reuse is preserved and no backend needs multi-draw or indirect-count. |
@@ -121,8 +123,8 @@ it runs (`tests/sour.rs`, `benches/whisk.rs`), and nothing declared inside one d
 **Everything is data.** Components are padding-free plain data registered with the reflection
 registry. Entity and asset references in components are typed fields the registry knows about.
 
-**Errors are values.** A panic means a broken invariant and aborts the process after a crash
-dump. Recoverable conditions (missing asset, network drop, disk full, device lost) return
+**Errors are values.** A panic means a broken invariant and aborts the process after a text
+report (D155). Recoverable conditions (missing asset, network drop, disk full, device lost) return
 `Result` and are handled by policy in `app`. Inside the boundary, failures that affect
 simulation become tick-stamped events so both server and client see the same input. Section 19
 gives the details.
@@ -270,7 +272,11 @@ owns its data and may be cancelled by drop. Waiting is an `.await`.
 - IO threads (`ThreadClass::Io`, the pool in `io`) run at utility QoS, half the cores on client and
   server (section 9.7), separate from the background workers.
 - The platform thread pumps OS events. A dedicated present thread calls present so a blocking
-  `nextDrawable` or FIFO present never stalls the event pump or a worker.
+  `nextDrawable` or FIFO present never stalls the event pump or a worker. It also submits every
+  command that reads or writes a swapchain image, on a present queue no other thread submits to
+  where the device offers a family that can draw and present, and on the graphics queue
+  otherwise. The frame renders into one of two or more offscreen targets, never the one the
+  present thread holds (D153).
 
 **Scheduling mechanics.**
 
@@ -309,8 +315,10 @@ owns its data and may be cancelled by drop. Waiting is an `.await`.
   setup and their QoS class through the safe `core::thread_class` helper.
 
 **Panics abort, unconditionally, in shipped binaries.** An abort-on-unwind guard surrounds
-every job and every join wait. The binaries install a panic hook that writes a crash dump and
-calls `abort`. Tests do not install the hook, so `#[should_panic]` and property-test shrinking
+every job and every join wait. The engine's binaries install `lactose-app`'s panic hook, which
+writes a text report and calls `abort`, and the cooker keeps a hook of its own, since a tool
+does not link `lactose-app`; minidumps are decided at milestone 5 (D155). Tests do not install
+the hook, so `#[should_panic]` and property-test shrinking
 keep working; a test that expects an abort runs the binary in a subprocess and asserts on the
 exit status. Tests run under `cargo-nextest` with one process per test and timeouts. `task`
 exposes no general blocking wait; calling one on a worker is a debug assertion.
@@ -594,7 +602,7 @@ to other bytes than its export read (D142).
 
 ### 8.1 The boundary
 
-Inside: the `[boundary]` list in `crate-tiers.toml`, which is authoritative. At revision 3.4
+Inside: the `[boundary]` list in `crate-tiers.toml`, which is authoritative. At revision 3.5
 that is `core`, `math`, `ecs`, `sim`, `anim`, `predict`, `nav-query`, `physics-api`,
 `physics-rapier`, `bundle`, `input`, `net-api`, `game-sim`, `game-ai` and `game-content`. Gameplay
 particles that
@@ -1052,7 +1060,9 @@ prediction world's solver outside the per-tick snapshot, and what replaces the b
 
 ### 12.1 Render hardware interface
 
-Thin, explicit, modern, with every claimed common feature verified in the milestone 2 spike.
+Thin, explicit, modern, with every claimed common feature verified by the RHI spike under
+MoltenVK and by the native Metal spike before the facade was written, and held on each backend
+by `lactose-rhi-api`'s conformance suite (D153, D158).
 
 - device, queues, swapchain
 - buffers with device addresses, images, samplers
@@ -1071,9 +1081,12 @@ Thin, explicit, modern, with every claimed common feature verified in the milest
 - a null backend for tests and graph unit tests; the server binary links no RHI backend, the
   null one included (section 4)
 
-Apple path: MoltenVK encodes one Metal draw per multi-draw-indirect command on the CPU, so it
-cannot carry the GPU-driven path. Milestone 2 spikes MoltenVK and KosmicKrisp and records
-indirect-draw behaviour and pipeline creation cost. Native Metal lands in milestone 3.
+Apple path: MoltenVK encodes one Metal draw per multi-draw-indirect command on the CPU, and its
+local read restarts the Metal pass, so it does not carry the GPU-driven path as the product's.
+It is the interim path, with KosmicKrisp measured beside it: KosmicKrisp is built on Metal 4,
+which needs macOS 26 or later (D154). Native Metal lands in milestone 3 as `lactose-rhi-metal`
+and is the client's backend on macOS from then. Both Vulkan drivers stay in the development
+Mac's merge gate through milestone 3 (D170).
 
 ### 12.2 Shader toolchain
 
@@ -1151,8 +1164,9 @@ and ragdoll bodies.
 
 ## 14. Assets and streaming
 
-- The cooker emits runtime formats only: cluster-ready mesh pools, block-compressed textures,
-  resolved material blocks, compiled shaders, collision, region bundles. A region's cooked
+- The cooker emits runtime formats only: cluster-ready mesh pools, textures, block-compressed
+  from milestone 5 and uncompressed until then (D170), resolved material blocks, compiled
+  shaders, collision, region bundles. A region's cooked
   baseline is an asset of `asset`'s region-baseline kind, named by its content hash (D136).
 - Assets are versioned and immutable after publish. A version is the content hash of the
   cooked header and bytes, so an asset ID and version name the same content on every machine
@@ -1412,8 +1426,10 @@ The policy is in section 3.
 - Every interface crate a backend implements ships a conformance suite that each backend
   passes: `physics-api`, `asset-api`, `rhi-api`, and `net-host` for `net`'s transports, due
   with `net` at milestone 4. An interface crate no backend implements, such as `net-api`,
-  ships none. RHI conformance runs under lavapipe on Linux CI and
-  on a GPU runner nightly.
+  ships none. RHI conformance runs under lavapipe on Linux CI on every pull
+  request. No GPU runner is hosted: hardware runs are the development Mac's at every merge of a
+  GPU crate, the Windows laptop's after each such push, and the desktop's at the measurement
+  commit (D153). From milestone 3 the Mac's runs include `lactose-rhi-metal` (D170).
 - Each crate's `README.md` states responsibility, tier, boundary status and unsafe status.
 - Agents: `.claude/agents/` defines the standard set and `docs/agents.md` the process. `lane`
   implements one crate or fix round in its own worktree against a brief; `architect` writes a
@@ -1526,6 +1542,31 @@ scalar's rule is read at x = 6 km, D59's figure, since no document states the ma
 and its SOUR half is run only if its precision half passes, which it did not (section 16,
 D146).
 
+The table's rows 3 and 4 are read with two placings moved (D153). The scatter and the
+cell-plus-offset format are milestone 2's, with the minimal renderer, and the GPU scene they
+feed is milestone 3's. The client binary is milestone 2's, with a local world, and the networked
+client and the server binary are milestone 4's.
+
+Milestone 3's criteria are read as follows (D170). The 500,000 instances are those of one cooked
+scene: 450,000 static cooked instances, which reach the GPU scene from IO, and 50,000 rows that
+move every tick and reach it through extract and the scatter. The GPU time is the frame's with
+no light in the scene: the scatter, the cull, the compaction, the G-buffer's draws and the
+lighting pass over an empty light grid, into a 2560 by 1440 offscreen target. It is read on the
+device's own clock, on frames submitted one at a time, as the median of sixty frames at each of
+three camera stations, two of which draw a triangle count the plan fixes and the result file
+records. The same frame under 256 lights is recorded and meets no budget. Metal is
+`lactose-rhi-metal` on an Apple M1, held to 4 ms. Vulkan is `lactose-rhi-vulkan` on a discrete
+GPU under Windows, held to 2 ms. No RTX 3060-class part was on hand: the figure is an RTX 4070
+Laptop GPU's at an 85 W power limit, whose standing against the class was not measured, and the
+class's own figure is carried in `docs/verification.md`. The M1's figure is an 8-core part's,
+and a 7-core part's is carried with it. The frame under MoltenVK and KosmicKrisp is recorded and
+meets no criterion. One indexed indirect draw for each pipeline is counted on the null backend,
+and the compacted buffers are compared as multisets with a reference cull on the host. A region
+persists when its persistent columns, compared after an unload and a reload through the store,
+equal those before, in a recorded session whose region holds each kind of overlay record.
+Skinned characters on terrain are 256 characters walking a cooked terrain's collision in a
+recorded session, drawn through the skinning pre-pass.
+
 ### 22.1 Decided later, by milestone
 
 | Decision | By |
@@ -1533,7 +1574,7 @@ D146).
 | Simulation scalar precision | 1 |
 | Allocator tagging scheme for budgets | 0 |
 | Build-time mitigation if over budget: at milestone 1 only if the floor of section 18 is over thirty seconds, and asked again on the game crates | 1 and 5 |
-| Crash reporting: minidumps and symbol upload | 2 |
+| Crash reporting: minidumps and symbol upload (D155) | 5 |
 | Memory budgets per region, GPU, streaming, including the baseline-resident cost of overlay diffing | 3 |
 | Apple interim path (MoltenVK or KosmicKrisp) until native Metal | 2 |
 | Audio thread model and event bridge | 5 |
