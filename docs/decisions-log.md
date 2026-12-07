@@ -11095,3 +11095,157 @@ gate's wake is read from two debug spans** (§5.1, §20, §21, §22, `lactose-ta
   nightly" and step 4's "every row of section 2"; in D162's addendum of `measure-m2`, round two, the
   two forms of a stamp it names, two process-wide hooks and the same behind a cargo feature; in
   `tools/xtask`'s runs, `VK_ADD_IMPLICIT_LAYER_PATH` and `VK_LOADER_LAYERS_DISABLE=~implicit~`.
+- Addendum (lane `laptop-gate`, 2026-12-07; as fix rounds one and two and its last commit leave it):
+  *the gate's first runs on NVIDIA's Windows driver, and CI's lavapipe at Mesa 26.2.4, found four
+  failures: three were the tests' and one the engine's.* The laptop's early runs at `81e979b`,
+  steering on its RTX 4070 under NVIDIA's driver 610.78, heard every canary and failed three tests
+  of the gate under the plain validators and five under GPU-assisted validation. CI's lavapipe jobs
+  failed two tests from 3 December 2026. The lane (head `827b035`) fixes the four causes, and two
+  decisions of the coordinator's are recorded with them:
+  - *A rounding tie in the local read's cases.* `conformance::local_read_sees_what_the_pass_wrote`
+    and `conformance::memoryless_g_buffer_is_lit_in_its_pass` read 127 on NVIDIA's driver where they
+    expect 128. `shaders/conformance/gbuffer.slang` wrote 0.5 into an 8-bit UNORM target, which is
+    127.5, a tie a driver may round either way. The shader now writes 128/255. The defect was the
+    tests'.
+  - *A pipeline cache case that was invalid usage.* `device::cache_that_fails_a_check_starts_empty`
+    sealed garbage behind the driver's own header as a good cache and handed it to the driver, and
+    NVIDIA's driver warned through the messenger ("PipelineCache: unable to load pipeline cache
+    entry"). A cache's initial data must be bytes `vkGetPipelineCacheData` returned, at the size it
+    returned (VUID-VkPipelineCacheCreateInfo-initialDataSize-00768 and -00769), and the layer checks
+    neither. The case is removed, not excused: every case left hands the driver nothing or its own
+    bytes, and a message heard in the test fails it. No test hands a driver bytes it did not write.
+    The defect was the test's.
+  - *A pipeline cache's header cut short, which the engine refused.* lavapipe of Mesa 26.2.4 to
+    26.2.6 returns 20 bytes of its 32-byte header (Mesa `ec071eb2`); `2e189872` fixes it, picked as
+    `0a7188e8` for 26.2.7 and as `d04517d8` for 26.3.0. `lactose-rhi-vulkan` refused a payload
+    shorter than the header, so a cache the driver itself had returned started empty, as `Rejected`,
+    and `conformance::sealed_cache_round_trips` and `device::cache_that_fails_a_check_starts_empty`
+    failed under lavapipe. The header is now checked as far as the payload holds it: its stated
+    length, its version, its vendor and its device whole, and its cache identifier over the bytes
+    held. The driver is handed only bytes that pass the seal's checksum under its own identity and
+    whose header, as far as the payload holds it, names the device. The defect was the engine's.
+    Unit tests hold the check; its run on the driver is the lavapipe jobs' first after the lane's
+    merge (row 179).
+  - *The seal's checksum is no secret.* Bytes framed as a seal by hand, or through
+    `lactose_rhi_api::seal_cache`, which is public, pass it and reach the driver once their header
+    names it, and only they can break 00768 or 00769 (`crates/rhi-vulkan/SAFETY.md`). Closing that
+    needs a keyed seal, which is not built (row 256).
+  - *GPU-assisted validation holds a host's wait behind later work on a device that is not
+    integrated.* With its post-processing of descriptor indexing on
+    (`gpuav_post_process_descriptor_indexing`; the Khronos layer at `vulkan-sdk-1.4.363.1`), the
+    layer follows each command buffer on such a device with a submit of its own and a fence. It
+    retires a submit only once every such fence of its queue has signalled, a later submit's among
+    them (`QueueSubState::Retire`), and it returns from a host's wait or read of a timeline only
+    once the submit that reached the value is retired (`Semaphore::RetireWait`). So a host's wait
+    returns there only after work submitted after its point has run, and no lag can be seen to hold
+    after one. `lactose-render-graph`'s
+    `device::a_torn_frame_is_finished_by_the_next_and_its_point_is_reached` and
+    `device::the_waits_across_the_queues_are_measured` failed so on the RTX 4070, under GPU-assisted
+    validation alone and with their lags sized on the device: a wait lasted 1.95 s behind a lag
+    sized at 1 s. The work desktop's RX 9060 XT failed both at `08f1fb7`, before lane `lag-hold`
+    sized the lags, where its integrated Radeon passed both; it has not run them since. On the M1,
+    whose GPU is integrated, the review of `lag-hold` found no such hold. The defect was the tests'.
+  - *The two tests probe the host's waits.* Two lagging submits of the wait's queue, the second
+    behind the first's point, and at once a wait for the first; then, both reached, the lag alone
+    and a wait for it, which times one lag on the device as it runs. The waits are held by later
+    work where the second point is reached when the host reads it and the wait lasted one and a half
+    times the lag alone or more. The lag is measured, not taken as sized: on the RTX 4070 a wait
+    held behind lags sized at 250 ms lasted 416 ms. A fast GPU or a lag sized short moves neither
+    side of the rule; a loaded host or the GPU's own variance moves it, within the bounds
+    `crates/render-graph/README.md` gives ("Proof").
+  - *A check is skipped in part under GPU-assisted validation alone.* Where a check after a wait
+    finds a lag not held, the probe finds the waits held, and the layer's
+    `VK_KHRONOS_VALIDATION_GPUAV_ENABLE` is `true`, the test says it skipped that check in part,
+    with both figures. `cargo xtask gpu` sets that variable, `true` or `false`, for every Vulkan
+    run, which a unit test of `tools/xtask` holds. Where the probe finds the waits not held, or held
+    with GPU-assisted validation off, the test fails: a hold with it off is the engine's or the
+    driver's, and an over-wait the review injected fails both tests under the plain validators on
+    the M1. The torn frame's test probes on every run. The figure of the waits probes a queue only
+    where a check after a wait on it fails, once for each queue, and leaves the probes' time out of
+    its figures.
+  - *Post-processing stays on in the gate.* The coordinator's decision. It runs core validation's
+    descriptor checks on each heap slot a shader used (`ValidateBindingDynamic`): the view's type
+    and format against the shader's use, its layout, and the sampler's fit to the image. Core
+    validation leaves a binding that is partially bound or updated after bind, as the heap's are, to
+    GPU-assisted validation (`ValidateBindingOnGPU`). A slot's bounds, and that it was written and
+    its resource not destroyed, are instrumented apart from it (`descriptor_checks`) and are caught
+    without it. Turned off for a whole run, it would end the hold and lose those checks of a slot on
+    every device. Turned off for the two tests alone, which sample no heap slot, it would lose
+    nothing and leave no part to skip. That needs validator settings of one test in the gate, which
+    applies one set to every test of a run: about 15 to 25 lines of `tools/xtask`, considered and
+    not built. It is the fallback if the probe misreads on the RTX 4070 or the RX 9060 XT at the
+    measurement commit, where the probe's held branch runs for the first time (row 255): on the M1
+    GPU-assisted validation runs under KosmicKrisp alone, where compute shares the graphics queue
+    and both tests skip, as they do on lavapipe's one queue.
+  - *CI's lavapipe is not pinned, on purpose.* The coordinator's decision. The lavapipe jobs name
+    their runner as ubuntu-26.04 and install the archive's current `mesa-vulkan-drivers`, whatever
+    it is; the nightly's probe and each run's file name the Mesa that ran. Ubuntu's package went
+    from 26.0.8-1ubuntu0.3 to 26.2.4-1ubuntu1~26.04.1 between the nightly of 1 December 2026 (run
+    46735890208, green) and that of 3 December (run 47011710642), on one version of the image,
+    20261122.9.1. The nightlies of 3 to 6 December failed `gpu (lavapipe, GPU-assisted)` on the two
+    cache tests at `81e979b`, and the three pushes of 7 December failed `gpu (lavapipe)` on them.
+    The move found a defect of the engine's that a pinned package would have kept from CI. The log
+    holds no rule for the package's next move, and this addendum adds none: the move is read from
+    the probe, and a run it fails at the measurement commit ends the hold, as any failed run does
+    (D165).
+  - Rules out: a device test that hands a driver bytes it did not write; a check after a host's wait
+    excused with GPU-assisted validation off, or where the probe does not find the waits held;
+    post-processing turned off for a whole run of the gate; a pin of `mesa-vulkan-drivers` in the
+    lavapipe jobs.
+
+**D166. The laptop's Intel UHD Graphics lacks the Vulkan backend's required set and leaves milestone
+2: the laptop's record is its RTX 4070's alone** (§12.1, §20, §22, `lactose-rhi-vulkan`,
+`docs/plans/milestone-2.md`, `docs/verification.md`)
+- Why: the plan gave the laptop two GPUs, an RTX 4070 and an Intel integrated one it expected and
+  had not seen. The second had a gate run, four measurements under a machine name of its own and a
+  client run in the laptop's session, as the first run of `lactose-rhi-vulkan` on Intel's Windows
+  driver (the plan's section 4; D165). The laptop's early runs of 7 December 2026 at `81e979b`,
+  steering, were the first look at it, and the owner ruled the same day.
+  - *The backend refuses the device, as its contract says.* It is an Intel UHD Graphics on Intel's
+    driver 101.4255, which reports Vulkan 1.3.240 and does not offer
+    `VK_KHR_dynamic_rendering_local_read`; `vulkaninfo` lists the extension for the RTX 4070 alone.
+    The local read is in the required set, and a device that lacks the required set is not created
+    (D158; `crates/rhi-api/README.md`, "Capabilities"; `crates/rhi-vulkan/README.md`, "The adapter";
+    section 12.1). Under `cargo xtask gpu --driver system` with `--adapter` naming it, no device was
+    made: 200 device tests failed under the plain validators and 194 under GPU-assisted validation,
+    on the backend's `Unsupported`, "Intel(R) UHD Graphics lacks
+    VK_KHR_dynamic_rendering_local_read", and no canary was heard. The refusal names the native
+    device, not its Direct3D 12 twin.
+  - *It leaves milestone 2, and the required set stands.* The owner's ruling of 7 December 2026. No
+    gate run, measurement or client run of milestone 2 is made on it, and no file is written for it.
+    The machine name `laptop-windows-intel` is not used. The laptop's session runs its RTX 4070
+    alone. Wherever a decision, the plan or a row says the laptop's devices, its GPUs or each of
+    them, it now reads the RTX 4070. The plan's sections 3, 4, 5 and 10 and the rows are edited to
+    say so. `docs/proposals/milestone-2-sittings.md` and the plan's section 6 are records and stay
+    as they were written.
+  - *No criterion loses its proof.* Criterion 1's proof on Windows was always the RTX 4070's
+    `triangle` file (the owner's answer 2), and the integrated GPU's files were labelled data. What
+    milestone 2 no longer has is a run on Intel's Windows driver, and an integrated GPU on Windows
+    in the record. No row waits for either. An integrated GPU still runs under GPU-assisted
+    validation on the M1, and on the work desktop's integrated Radeon as steering, which this
+    decision does not touch.
+  - *Every run on the laptop names the RTX 4070.* The loader still lists the Intel. With no adapter
+    named, `lactose-rhi-vulkan` takes the loader's first device and refuses where it lacks the
+    required set; it does not pass on to the next. So `cargo xtask gpu` and `cargo xtask measure`
+    take `--adapter` there, as they did, and a device test run by `cargo nextest`, as
+    `lactose-platform`'s window cases are, takes `LACTOSE_GPU_ADAPTER`. Which device the laptop's
+    loader lists first is not recorded. Whether the backend, asked for no adapter, should pass over
+    a device it refuses is a design question this decision does not take (row 259).
+  - Rules out: a gate run, a measurement, a client run or a file of milestone 2 on the laptop's
+    Intel UHD Graphics, or on its Direct3D 12 twin in its place; the machine name
+    `laptop-windows-intel`; the required set lowered, or a path without the local read, to admit it;
+    a driver of Intel's installed on the laptop to bring it into milestone 2's record; its refusal
+    counted as a failure of the laptop's gate, which is the RTX 4070's; a run on the laptop that
+    makes a device and names no adapter.
+- Driven by: the laptop's early runs of 7 December 2026 at `81e979b`, its third message; the owner's
+  ruling of the same day.
+- Replaced: in D165, "only NVIDIA's or Intel's driver shows", which reads NVIDIA's driver alone, and
+  the laptop's "devices" in what its sitting records; in the plan's section 3, lane `vulkan`'s suite
+  "on each of the laptop's devices", `gpu-probe`'s `vulkaninfo` "for each of its devices" and the
+  laptop's gate "on each of its devices" after a push; in its section 4, the laptop's "RTX 4070
+  laptop GPU and, it is expected, an Intel integrated one", the gate "on each GPU chosen by
+  `--adapter`" as "the first run of `lactose-rhi-vulkan` on NVIDIA's and on Intel's Windows driver",
+  "the same four again on the integrated GPU under a machine name of its own" and `cargo xtask gpu
+  --client` "on each GPU"; in its decisions 5.13 and 5.17, "the laptop's devices"; in its section
+  10, the laptop's second device as expected and not listed; in the rows, "each of the laptop's
+  GPUs", "the laptop's devices" and the layer's check "on NVIDIA's driver and Intel's".
