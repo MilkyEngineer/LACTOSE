@@ -74,9 +74,13 @@ impl Shedder {
 
     /// Frames until a call has been queued for each of `reports`, failing past four frames
     /// a report: a rule that sheds every frame queues no call, and would loop for ever.
+    /// `reports` are scripted once every call queued before them has returned: a frame's
+    /// join does not wait for the call the frame queued, and a call not yet run would take
+    /// the first of them in place of the answer it was queued with.
     fn run(&mut self, reports: &[Rep]) {
         let until = self.calls + reports.len();
         let cap = 4 * reports.len();
+        self.rig.settle();
         self.rig.script.report_answers(reports.iter().map(|rep| report(*rep)));
         for _ in 0..cap {
             if self.calls >= until {
@@ -169,7 +173,7 @@ fn a_rise_sheds_one_frame(shared: bool) {
     // A report below and a later one at the depth shed again.
     shedder.run(&[At(1), At(SHED_DEPTH)]);
     shedder.tail();
-    assert_eq!(shedder.shed_by, vec![2, 13]);
+    assert_eq!(shedder.shed_by, vec![2, 13], "shared: {shared}");
     let stats = shedder.rig.stats();
     assert_eq!((stats.shed, stats.held), (2, 0));
     assert_eq!(stats.drawn - stats.queued, 2);
