@@ -795,7 +795,17 @@ a lag of the wait's return, the host's waits are held by later work. Where a che
 wait finds a lag not held and the probe finds the waits held so, the test says it skipped
 that check in part, with both figures; where the probe finds them not held, it fails. The
 torn frame's test probes on every run, so that each device and validator checks the probe;
-the figure of the waits probes only where a check fails, and once. The tests:
+the figure of the waits probes only where a check fails, and once. The submit and fence are
+the layer's post-processing of descriptor indexing (`gpuav_post_process_descriptor_indexing`),
+which copies the indexes a shader used to the host on a device that is not integrated, and
+on every device validates the descriptors they name. It alone validates the bindless heap's
+slots: at a draw, core validation leaves a binding that is partially bound or updated after
+bind, as the heap's are, to it (`DescriptorSet::ValidateBindingOnGPU`). The gate keeps it
+on. Turned off, no submit follows a command buffer and both GPU-assisted canaries are still
+heard (on the M1 under KosmicKrisp, and by the layer's source on any device, their checks
+and error buffer being apart from it), but no gate would then validate a slot a shader
+samples, written or not; the part skipped here is a check that the plain gate makes on the
+same device in full. The tests:
 - Frames on both queues read back what each pass wrote: words written on the compute
   queue, where it has one of its own, and read on the graphics queue in the next frame,
   and a target filled in a colour of its frame's and read, its readback ending each frame
