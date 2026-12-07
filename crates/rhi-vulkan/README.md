@@ -118,7 +118,12 @@ images are colour attachments and nothing else, and nothing that ships turns it 
   pipeline's feedback valid and zeroes every stage's, so it counts no stage.
 - **The pipeline cache** is sealed with `lactose-rhi-api`'s seal under the vendor, the device
   and the driver's cache UUID. Where the sealed bytes are kept is the caller's. A payload that fails the seal, whose Vulkan header names
-  another device, or that the driver refuses, starts the cache empty and `Rejected`.
+  another device, or that the driver refuses, starts the cache empty and `Rejected`. So the
+  driver is handed only bytes that passed the seal's checksum under its own identity: the
+  payload it gave the seal, unless the bytes were made to pass. A payload it did not write
+  is the driver's to judge and to speak of through the messenger, as any of its messages:
+  NVIDIA's 610.78 warns "PipelineCache: unable to load pipeline cache entry" of garbage
+  sealed under its own header.
 - **The encoder** owns a command pool and one primary command buffer on its queue's family.
   It records as the caller calls, after every check of the "Every backend" column a command
   can be refused by while recording; the first breach stops the recording, and its submit is
@@ -383,8 +388,10 @@ drivers: MoltenVK under Metal API and shader validation as well, and KosmicKrisp
   queue; a heap and sampler table past the driver's support refused
   `Unsupported`, and one within it made; a buffer and a block past the device's size refused
   `ResourceExhausted`; a cache that fails a check (a corrupt payload, a truncated file, a
-  wrong checksum, a stale header) starting empty; a cache whose directory cannot be written,
-  which the run reports and goes past; and the drops while a thread unwinds: a last holder
+  wrong checksum, a stale header) starting empty; garbage sealed under the driver's own
+  header making a device, the layer saying nothing, and the driver's word on it, which is
+  its own, printed apart from the messages the run counts; a cache whose directory cannot
+  be written, which the run reports and goes past; and the drops while a thread unwinds: a last holder
   with a submit pending leaks the device and keeps its messengers' sink, one with nothing
   pending destroys everything, and an encoder dropped with its submit pending hands its pools
   to the last holder. A lagging submit's dispatch lasts about a second, its rounds timed on
