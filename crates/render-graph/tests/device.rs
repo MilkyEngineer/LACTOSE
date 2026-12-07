@@ -215,11 +215,15 @@ fn gpu_assisted() -> bool {
 /// The lag alone is measured rather than taken as sized, since a lag's rounds, timed in
 /// time on the device, can run short of their time (rhi-api's `conformance::LagRate`), and
 /// a held wait of two short lags would read under one and a half sized ones. So a fast GPU
-/// or a lag sized short moves neither side of the rule. A loaded host moves it only by its
-/// own lateness: a wait held so reads not held only where the host woke from the lag
-/// alone's wait a third of a lag late, and one that returned with its point reads held only
-/// where the host read the second point a whole lag after the first was reached, half of
-/// it inside the wait.
+/// or a lag sized short moves neither side of the rule; a loaded host or the GPU's own
+/// variance moves it. A wait held so reads not held only where the lag alone's wait ran a
+/// third of a lag longer than a lag, the host waking late or the GPU running the lag alone
+/// slower (its clock, or the other queue's frames), and one that returned with its point
+/// reads held only where the host read the second point a whole lag after the first was
+/// reached. Where no work runs ahead of the probe on its queue, as in the torn frame's
+/// test, half of that lag falls inside the wait; with work ahead, as in the figure of the
+/// waits, the wait can pass one and a half lags with no lateness at all, and the second
+/// point alone guards it.
 ///
 /// GPU-assisted validation holds the host's waits so on a device that is not integrated
 /// (`StagingBuffer::CanDeviceEverStage` in the Khronos layer). There its post-processing of

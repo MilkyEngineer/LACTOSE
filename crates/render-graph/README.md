@@ -799,23 +799,30 @@ half times the lag alone or more. The lag is measured, not taken as sized, since
 rounds can run short of their time (rhi-api's README, `LagRate`), and on the laptop's RTX
 4070 a test's wait held behind lags sized at 250 ms lasted 416 ms, 1.66 of them, too near
 one and a half for a rule of sized lags. So a fast GPU or a lag sized short moves neither
-side of the rule, and a loaded host moves it only by its own lateness: a held wait reads not
-held only where the host woke from the lag alone's wait a third of a lag late, and a wait
-that returned with its point reads held only where the host read the second point a whole
-lag after the first was reached, half of it inside the wait. Where a check after a wait
-finds a lag not held, the probe finds the waits held, and the run's validators include
-GPU-assisted validation (the layer's `VK_KHRONOS_VALIDATION_GPUAV_ENABLE` is `true`, which
-`cargo xtask gpu` sets, `true` or `false`, for every Vulkan run), the test says it skipped
-that check in part, with both figures. Where the probe finds the waits not held, or held
-with GPU-assisted validation off, the test fails: a hold with it off is the engine's or the
-driver's, and the plain run on the same device fails on it. The torn frame's test probes on
-every run, so that each device and validator checks the probe; the figure of the waits
-probes a queue only where a check after a wait on it fails, once for each queue, and excuses
-the check only where every queue waited before it holds its waits, its figures leaving out
-the probe's time. The submit and fence are the layer's post-processing of descriptor
-indexing (`gpuav_post_process_descriptor_indexing`), which on a device that is not
-integrated copies the indexes a shader used to the host after each command buffer, and on
-every device runs core validation's descriptor checks
+side of the rule; a loaded host or the GPU's own variance moves it: a held wait reads not
+held only where the lag alone's wait ran a third of a lag longer than a lag, the host waking
+late or the GPU running the lag alone slower (its clock, or the other queue's frames), and a
+wait that returned with its point reads held only where the host read the second point a
+whole lag after the first was reached. Where no work runs ahead of the probe on its queue,
+as in the torn frame's test, half of that lag falls inside the wait; with work ahead, as in
+the figure of the waits, the wait can pass one and a half lags with no lateness at all, and
+the second point alone guards it. Where a check after a wait finds a lag not held, the probe
+finds the waits held, and the run's validators include GPU-assisted validation (the layer's
+`VK_KHRONOS_VALIDATION_GPUAV_ENABLE` is `true`, which `cargo xtask gpu` sets, `true` or
+`false`, for every Vulkan run), the test says it skipped that check in part, with both
+figures. Where the probe finds the waits not held, or held with GPU-assisted validation off,
+the test fails: a hold with it off is the engine's or the driver's, and the plain run on the
+same device fails on it. The torn frame's test probes on every run, so that each device and
+validator checks the probe; the figure of the waits probes a queue only where a check after
+a wait on it fails, once for each queue, and excuses the check only where every queue waited
+before it holds its waits, its figures leaving out the probe's time. That time holds what
+was left of the frame in flight on the probed queue, so under GPU-assisted validation on a
+device that is not integrated, compute alone and graphics alone can each lose up to one
+frame's lag of their six, and the serialised figure up to two; the figure of both on two
+graphs, both on one graph and their ratio are not touched. The submit and fence are the
+layer's post-processing of descriptor indexing (`gpuav_post_process_descriptor_indexing`),
+which on a device that is not integrated copies the indexes a shader used to the host after
+each command buffer, and on every device runs core validation's descriptor checks
 (`DescriptorValidator::ValidateBindingDynamic`) on each slot a shader used: the image view's
 type and format against the shader's use, its layout, and the sampler's fit to the image.
 Core validation leaves a binding that is partially bound or updated after bind, as the
@@ -862,8 +869,9 @@ run makes on the same device in full. The tests:
 - Under several queues, a frame after one that ended on the compute queue waits for its
   point, and a torn frame is finished by the next: the frame timeline's values grow by one
   a frame, the torn point is reached while the next frame lags, so by the submit made in
-  its place, where the host's waits are not held by later work, and its encoders are held
-  until it.
+  its place, and its encoders are held until it. That the next frame still lags when the
+  host looks is skipped in part only under GPU-assisted validation, where the probe finds
+  the host's waits held by later work, and is checked in full everywhere else.
 - A buffer moved into `HostRead` or out of it between two families: `rhi-vulkan` recorded
   the transfer into `HostRead` with the host's stage as its acquire's destination, and the
   one out of it with the host's stage as its release's source, which Vulkan forbids
