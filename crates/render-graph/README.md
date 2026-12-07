@@ -788,8 +788,10 @@ submit's among them, and returns from a host's wait or read of a timeline only o
 submit that reached it is retired (`QueueSubState::Retire` and `Semaphore::RetireWait` at
 `vulkan-sdk-1.4.363.1`). Under it the torn frame's test and the figure of the waits found
 the lag not held after a wait, whatever its length, on the desktop's RX 9060 XT and the
-laptop's RTX 4070, and passed on the M1 and, at `08f1fb7`, on the desktop's integrated
-Radeon. So the host's waits are probed: two lagging submits of the wait's queue, the second
+laptop's RTX 4070, and passed, at `08f1fb7`, on the desktop's integrated Radeon. On the M1
+both skip under it. GPU-assisted validation runs there under KosmicKrisp alone, where
+compute shares the graphics queue: one queue never tears a frame, and no wait crosses
+queues. So the host's waits are probed: two lagging submits of the wait's queue, the second
 behind the first's point, and at once a wait for the first; then, both reached, the lag
 alone and a wait for it, which times one lag on the device as it runs. A wait that returns
 as its point is reached lasts about one lag, and the second still lags when the host reads
