@@ -47,6 +47,11 @@ game-sim.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
+# The pipeline cache file's open: `O_NOFOLLOW` and `O_NONBLOCK` for the target
+# (`src/shaders.rs`).
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 # `remote-upload-5k`'s slots, and the interpolation buffer it samples.
 lactose-net-api.workspace = true

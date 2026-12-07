@@ -3,7 +3,12 @@
 //! `shaders/`, one file `<source>.<entry>.spirv` each, in the directory the binary is given:
 //! `cargo xtask gpu` writes it under `target/gpu/shaders`.
 
+use std::collections::hash_map::RandomState;
+use std::fs::{File, OpenOptions};
+use std::hash::BuildHasher;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use lactose_core::{Error, ErrorKind, Result};
 use lactose_rhi_api::CookedShader;
@@ -46,9 +51,33 @@ impl CookedShaders {
     }
 }
 
+/// The most bytes the cache file holds: 64 MiB. A file past it loads as none, and bytes past
+/// it are not stored. The cache of 96 pipelines was 1,500,043 bytes under MoltenVK and 835,897
+/// under KosmicKrisp (`docs/verification.md`, the row on MoltenVK and KosmicKrisp), so the
+/// bound holds some 4,000 pipelines at MoltenVK's rate.
+const MOST_BYTES: u64 = 64 << 20;
+
+/// `FILE_FLAG_OPEN_REPARSE_POINT` (`WinBase.h`): the open takes a reparse point itself, not
+/// what it names. The Windows SDK's value, as `windows-sys` carries it under its feature
+/// `Win32_Storage_FileSystem`, which is not named here: it would give `windows-sys` a feature
+/// in this binary's boundary tree that `lactose-app-headless`'s lacks (`cargo xtask features`).
+#[cfg(windows)]
+const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+/// `FILE_ATTRIBUTE_REPARSE_POINT` (`winnt.h`), from the same header as [`OPEN_REPARSE_POINT`]
+/// and for the same reason.
+#[cfg(windows)]
+const REPARSE_POINT: u32 = 0x0400;
+
 /// The pipeline cache file: last run's bytes for the device's constructor, and the device's
 /// bytes written back after the pipelines are made. The backend checks what it is handed and
 /// starts empty from bytes it rejects (`PipelineStats::cache`).
+///
+/// The file's bytes reach the driver as its own once the seal passes, so it is to rest where
+/// only the user can write (D167), which this type does not check. Another who can write
+/// its directory chooses the bytes the driver is handed and gets no more: `load` reads a
+/// regular file alone, opened without following a link or waiting on a FIFO, and `store`
+/// writes through a file it creates new.
 pub struct PipelineCache {
     path: PathBuf,
 }
@@ -60,28 +89,354 @@ impl PipelineCache {
         Self { path: path.into() }
     }
 
-    /// The file's bytes: empty where there is no file, or it cannot be read.
+    /// The file's bytes: empty where there is no file, it cannot be read, or what the path
+    /// names is not a regular file of at most 64 MiB. The open follows no link at the path's
+    /// last component and does not wait on a FIFO; the type and the length checked are the
+    /// opened file's.
     #[must_use]
     pub fn load(&self) -> Vec<u8> {
-        std::fs::read(&self.path).unwrap_or_default()
+        read_bounded(&self.path).unwrap_or_default()
     }
 
     /// Writes `bytes` to the file, through a file beside it renamed over it, so that a run
-    /// cut short leaves the old bytes or the new and never a mixture.
+    /// cut short leaves the old bytes or the new and never a mixture. The file beside it is
+    /// created new, under a name drawn for the call; a run cut short may leave it behind.
     ///
     /// # Errors
     ///
-    /// The file system's.
+    /// More than 64 MiB of `bytes`; a path that names no file; the file system's, among
+    /// them a name beside the file that is already taken, a link included.
     pub fn store(&self, bytes: &[u8]) -> Result<()> {
-        let io = |error: std::io::Error| {
-            Error::new(ErrorKind::Io, format!("{}: {error}", self.path.display()))
-        };
-        if let Some(parent) = self.path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent).map_err(io)?;
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MOST_BYTES {
+            return Err(Error::new(
+                ErrorKind::ResourceExhausted,
+                format!("{}: {} bytes, past {MOST_BYTES}", self.path.display(), bytes.len()),
+            ));
         }
-        let mut partial = self.path.clone().into_os_string();
-        partial.push(".partial");
-        std::fs::write(&partial, bytes).map_err(io)?;
-        std::fs::rename(&partial, &self.path).map_err(io)
+        if let Some(parent) = self.path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|error| io(&self.path, &error))?;
+        }
+        self.store_through(&self.partial()?, bytes)
+    }
+
+    /// The name `store` writes through: the file's own with a suffix of 64 bits that
+    /// differ for each call and that another process cannot predict, keyed by the
+    /// process's random hasher keys.
+    fn partial(&self) -> Result<PathBuf> {
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        let mut name = self
+            .path
+            .file_name()
+            .ok_or_else(|| {
+                Error::new(
+                    ErrorKind::InvalidData,
+                    format!("{}: names no file", self.path.display()),
+                )
+            })?
+            .to_os_string();
+        let drawn = RandomState::new().hash_one(CALLS.fetch_add(1, Ordering::Relaxed));
+        name.push(format!(".{drawn:016x}.partial"));
+        Ok(self.path.with_file_name(name))
+    }
+
+    /// `store` through the file `partial`, which this creates new and removes again on any
+    /// failure after that. The tests fix `partial` through it.
+    fn store_through(&self, partial: &Path, bytes: &[u8]) -> Result<()> {
+        // `create_new` refuses a name that is taken, a link at it dangling or not, so
+        // nothing a writer of the directory planted there is written through.
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(partial)
+            .map_err(|error| io(partial, &error))?;
+        let written = file.write_all(bytes);
+        // Closed before the rename, which Windows refuses for an open file.
+        drop(file);
+        written.and_then(|()| std::fs::rename(partial, &self.path)).map_err(|error| {
+            let _ = std::fs::remove_file(partial);
+            io(&self.path, &error)
+        })
+    }
+}
+
+/// The bytes of the regular file at `path`, of at most [`MOST_BYTES`]; `None` for anything
+/// else.
+fn read_bounded(path: &Path) -> Option<Vec<u8>> {
+    let file = open_unfollowed(path).ok()?;
+    // The opened file's type and length: a check of the path before the open races with a
+    // writer that swaps a FIFO or a link in after it.
+    let metadata = file.metadata().ok()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & REPARSE_POINT != 0 {
+            return None;
+        }
+    }
+    let length = metadata.len();
+    if !metadata.is_file() || length > MOST_BYTES {
+        return None;
+    }
+    // Read to the length the open saw, so a file that grows after it is not read on.
+    let mut bytes = Vec::with_capacity(usize::try_from(length).ok()?);
+    file.take(length).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// `path` opened to read, without following a link at its last component and without
+/// waiting on a FIFO. On Unix the flags are `libc`'s for the target. On Windows a reparse
+/// point stands for a link, and is opened itself and refused by its attribute; a named pipe
+/// lives in the pipe file system's namespace (`\\.\pipe\`), never at a path in a disk
+/// volume's directory, and a link to one is refused unfollowed, so no flag stands for
+/// `O_NONBLOCK`.
+fn open_unfollowed(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(OPEN_REPARSE_POINT);
+    }
+    options.open(path)
+}
+
+/// A file system error at `path`.
+fn io(path: &Path, error: &std::io::Error) -> Error {
+    Error::new(ErrorKind::Io, format!("{}: {error}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use lactose_core::ErrorKind;
+
+    use super::{MOST_BYTES, PipelineCache};
+
+    /// A directory of the test's own, made empty.
+    fn directory(test: &str) -> PathBuf {
+        let directory = std::env::temp_dir()
+            .join(format!("lactose-app-client-cache-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).expect("the test's directory");
+        directory
+    }
+
+    /// A link at `at` to `target`; false where Windows refuses the caller one (with neither
+    /// the privilege nor developer mode), and the test then has nothing to plant.
+    fn link(target: &Path, at: &Path) -> bool {
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, at).expect("a link");
+        #[cfg(windows)]
+        if let Err(error) = std::os::windows::fs::symlink_file(target, at) {
+            // ERROR_PRIVILEGE_NOT_HELD.
+            assert_eq!(error.raw_os_error(), Some(1314), "a link: {error}");
+            eprintln!("no link planted: {error}");
+            return false;
+        }
+        true
+    }
+
+    /// The names in `directory`, sorted.
+    fn names(directory: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(directory)
+            .expect("the directory's entries")
+            .map(|entry| entry.expect("an entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A link planted at the very name the store opens, to a file of the user's outside the
+    /// cache's directory, is not written through: the store fails, the file keeps its bytes,
+    /// the link stays as planted and no cache is made. The name is fixed through the seam,
+    /// so the store passes by how it opens the name, not by which name it draws.
+    #[test]
+    fn a_link_at_the_temporary_name_is_not_written_through() {
+        let root = directory("store-link");
+        let (shared, private) = (root.join("shared"), root.join("private"));
+        std::fs::create_dir_all(&shared).expect("the cache's directory");
+        std::fs::create_dir_all(&private).expect("the user's directory");
+        let victim = private.join("victim.txt");
+        std::fs::write(&victim, b"the user's own file").expect("the user's file");
+        let partial = shared.join("pipeline-cache.bin.partial");
+        if !link(&victim, &partial) {
+            return;
+        }
+        let cache = PipelineCache::at(shared.join("pipeline-cache.bin"));
+        let stored = cache.store_through(&partial, b"the device's bytes");
+        let kept = std::fs::read_to_string(&victim).expect("the user's file");
+        assert_eq!(kept, "the user's own file", "the store wrote through the link");
+        let error = stored.expect_err("a link at the temporary name is refused");
+        assert_eq!(error.kind(), ErrorKind::Io);
+        assert_eq!(std::fs::read_link(&partial).expect("the planted link"), victim);
+        assert_eq!(names(&shared), ["pipeline-cache.bin.partial"]);
+        std::fs::remove_dir_all(&root).expect("the test's directory removed");
+    }
+
+    /// A dangling link at the name the store opens is not followed to make its target.
+    #[test]
+    fn a_dangling_link_at_the_temporary_name_is_not_followed() {
+        let root = directory("store-dangling");
+        let absent = root.join("absent.txt");
+        let partial = root.join("pipeline-cache.bin.partial");
+        if !link(&absent, &partial) {
+            return;
+        }
+        let cache = PipelineCache::at(root.join("pipeline-cache.bin"));
+        assert!(cache.store_through(&partial, b"the device's bytes").is_err());
+        assert!(!absent.exists(), "the link's target was made");
+        assert_eq!(names(&root), ["pipeline-cache.bin.partial"]);
+        std::fs::remove_dir_all(&root).expect("the test's directory removed");
+    }
+
+    /// A regular file already at the name the store opens is refused and left as it was.
+    #[test]
+    fn a_taken_temporary_name_is_refused_and_left_alone() {
+        let root = directory("store-taken");
+        let partial = root.join("pipeline-cache.bin.partial");
+        std::fs::write(&partial, b"another's file").expect("the file at the name");
+        let cache = PipelineCache::at(root.join("pipeline-cache.bin"));
+        assert!(cache.store_through(&partial, b"the device's bytes").is_err());
+        assert_eq!(std::fs::read(&partial).expect("the file at the name"), b"another's file");
+        assert_eq!(names(&root), ["pipeline-cache.bin.partial"]);
+        std::fs::remove_dir_all(&root).expect("the test's directory removed");
+    }
+
+    /// A rename that fails, over a directory at the cache's path, removes the temporary file
+    /// the store made.
+    #[test]
+    fn a_failed_store_removes_its_temporary_file() {
+        let root = directory("store-removes");
+        let path = root.join("pipeline-cache.bin");
+        std::fs::create_dir_all(path.join("inside")).expect("a directory at the cache's path");
+        let error = PipelineCache::at(&path).store(b"the device's bytes").expect_err("a rename");
+        assert_eq!(error.kind(), ErrorKind::Io);
+        assert_eq!(names(&root), ["pipeline-cache.bin"]);
+        std::fs::remove_dir_all(&root).expect("the test's directory removed");
+    }
+
+    /// Each call draws a name of its own beside the cache.
+    #[test]
+    fn each_store_draws_its_own_temporary_name() {
+        let cache = PipelineCache::at(Path::new("caches").join("pipeline-cache.bin"));
+        let (first, second) = (cache.partial().expect("a name"), cache.partial().expect("a name"));
+        assert_ne!(first, second);
+        for name in [&first, &second] {
+            assert_eq!(name.parent(), Some(Path::new("caches")));
+            let name = name.file_name().expect("a file name").to_string_lossy();
+            assert!(name.starts_with("pipeline-cache.bin.") && name.ends_with(".partial"));
+        }
+        assert!(PipelineCache::at("").partial().is_err());
+    }
+
+    /// Bytes a store wrote load back byte for byte, a second store replaces them, and no
+    /// temporary file is left.
+    #[test]
+    fn a_stored_file_loads_back_byte_for_byte() {
+        let root = directory("round-trip");
+        let cache = PipelineCache::at(root.join("made").join("pipeline-cache.bin"));
+        assert!(cache.load().is_empty(), "no file loads no bytes");
+        let first: Vec<u8> = (0..1_500_043_u32).flat_map(u32::to_le_bytes).collect();
+        cache.store(&first).expect("the first store");
+        assert_eq!(cache.load(), first);
+        cache.store(b"the second run's bytes").expect("the second store");
+        assert_eq!(cache.load(), b"the second run's bytes");
+        assert_eq!(names(&root.join("made")), ["pipeline-cache.bin"]);
+        std::fs::remove_dir_all(&root).expect("the test's directory removed");
+    }
+
+    /// Bytes past the bound are not stored, and nothing is made.
+    #[test]
+    fn bytes_past_the_bound_are_not_stored() {
+        let root = directory("store-bound");
+        let cache = PipelineCache::at(root.join("pipeline-cache.bin"));
+        let past = vec![0; usize::try_from(MOST_BYTES).expect("the bound") + 1];
+        let error = cache.store(&past).expect_err("bytes past the bound");
+        assert_eq!(error.kind(), ErrorKind::ResourceExhausted);
+        assert!(names(&root).is_empty());
+        std::fs::remove_dir_all(&root).expect("the test's directory removed");
+    }
+
+    /// A file at the bound loads whole; one byte past it loads none.
+    #[test]
+    fn a_file_past_the_bound_loads_no_bytes() {
+        let root = directory("load-bound");
+        let path = root.join("pipeline-cache.bin");
+        let file = std::fs::File::create(&path).expect("the cache file");
+        file.set_len(MOST_BYTES).expect("the file at the bound");
+        let loaded = PipelineCache::at(&path).load();
+        assert_eq!(u64::try_from(loaded.len()).expect("a length"), MOST_BYTES);
+        file.set_len(MOST_BYTES + 1).expect("the file past the bound");
+        drop(file);
+        assert!(PipelineCache::at(&path).load().is_empty());
+        std::fs::remove_dir_all(&root).expect("the test's directory removed");
+    }
+
+    /// A directory at the cache's path loads no bytes.
+    #[test]
+    fn a_directory_at_the_cache_loads_no_bytes() {
+        let root = directory("load-directory");
+        let path = root.join("pipeline-cache.bin");
+        std::fs::create_dir_all(&path).expect("a directory at the cache's path");
+        assert!(PipelineCache::at(&path).load().is_empty());
+        std::fs::remove_dir_all(&root).expect("the test's directory removed");
+    }
+
+    /// A link at the cache's path loads no bytes, though what it names is a regular file of
+    /// a cache's bytes.
+    #[test]
+    fn a_link_at_the_cache_loads_no_bytes() {
+        let root = directory("load-link");
+        let target = root.join("elsewhere.bin");
+        std::fs::write(&target, b"a cache's bytes").expect("the link's target");
+        let path = root.join("pipeline-cache.bin");
+        if !link(&target, &path) {
+            return;
+        }
+        assert!(PipelineCache::at(&path).load().is_empty());
+        std::fs::remove_dir_all(&root).expect("the test's directory removed");
+    }
+
+    /// A link at the cache's path to an endless device loads no bytes and returns.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_an_endless_device_loads_no_bytes() {
+        let root = directory("load-device");
+        let path = root.join("pipeline-cache.bin");
+        assert!(link(Path::new("/dev/zero"), &path));
+        assert!(PipelineCache::at(&path).load().is_empty());
+        std::fs::remove_dir_all(&root).expect("the test's directory removed");
+    }
+
+    /// A FIFO at the cache's path loads no bytes, at once: the open does not wait for a
+    /// writer. A load that blocks fails the test after ten seconds, and is then released.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_at_the_cache_loads_no_bytes_at_once() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let root = directory("load-fifo");
+        let path = root.join("pipeline-cache.bin");
+        let made = std::process::Command::new("mkfifo").arg(&path).status().expect("mkfifo");
+        assert!(made.success(), "mkfifo: {made}");
+        let (sender, receiver) = mpsc::channel();
+        let cache = PipelineCache::at(&path);
+        std::thread::spawn(move || sender.send(cache.load()).expect("the test waits"));
+        match receiver.recv_timeout(Duration::from_secs(10)) {
+            Ok(bytes) => assert!(bytes.is_empty()),
+            Err(error) => {
+                // A writer's open ends the load's, so the thread does not outlive the test.
+                let _ = std::fs::OpenOptions::new().write(true).open(&path);
+                panic!("the load on a FIFO had not returned after ten seconds: {error}");
+            }
+        }
+        std::fs::remove_dir_all(&root).expect("the test's directory removed");
     }
 }
