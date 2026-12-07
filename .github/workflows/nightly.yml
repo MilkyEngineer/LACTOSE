@@ -332,7 +332,10 @@ jobs:
   # (tools/xtask/README.md, "GPU runs"). Assumed from the layer's documentation until the
   # `gpu-probe` below records it: GPU-assisted validation loads on lavapipe, whose features
   # cover what its instrumentation needs, as it does under KosmicKrisp on the M1. On the image
-  # the pull request's job pins.
+  # the pull request's job pins, with the Mesa its comment names: since 6 December 2026 the
+  # probe records 26.2.4, whose lavapipe is a CPU device, a type that is not integrated, so
+  # GPU-assisted validation follows each command buffer there with a submit and a fence of its
+  # own, as on a discrete GPU (lactose-render-graph's README, "Proof").
   gpu-assisted:
     name: gpu (lavapipe, GPU-assisted)
     runs-on: ubuntu-26.04

@@ -200,9 +200,15 @@ rhi-null makes them. Two residuals are accepted (D158) and are not this crate's 
   sink's own calls of the device would take.
 - A shader module lives through the one creation that uses it (`Modules`), and is destroyed
   when that creation returns, however it returns.
-- The pipeline cache is created from a payload whose seal names this device's identity and
-  whose Vulkan header names this device; the driver checks the rest. It is destroyed with the
-  device, after every creation that used it.
+- The pipeline cache is created from no data, or from a payload whose seal names this
+  device's identity and passes its checksum, and whose Vulkan header, as far as the payload
+  holds it, names this device: the bytes `vkGetPipelineCacheData` returned, at the size it
+  returned (VUID-VkPipelineCacheCreateInfo-initialDataSize-00768 and -00769). A header is
+  checked from its length to the device's id at least, since lavapipe of Mesa 26.2.4 to
+  26.2.6 returns 20 bytes of its 32-byte header. The seal's checksum is no secret: bytes a
+  caller frames as a seal by hand, or through `lactose_rhi_api::seal_cache`, which is public,
+  reach the driver once their header names it, and only they can break 00768 or 00769. It
+  is destroyed with the device, after every creation that used it.
 
 - A timestamp query pool (`timestamps.rs`) is created with its count above zero and reset
   from the host (`hostQueryReset`, which the pool is refused without) before any command can

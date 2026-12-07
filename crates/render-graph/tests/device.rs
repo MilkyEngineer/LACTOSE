@@ -6,11 +6,12 @@
 //! on, and the builds that drop one fail them by its message. Under rhi-api the layer's
 //! synchronisation validation tracks no shader access (the crate README, "Proof"), so a
 //! barrier of a shader's buffer is held by null's state rule and by a readback, not by the
-//! layer. A host access under pending work, a reset of a pending
-//! encoder's pool and a frame point's lost wait are held with the GPU made to lag, and each
-//! test that lags checks that the lag held: the point it lags is not reached when the test
-//! looks. Where the device has one queue, a test of the several-queue path says it is
-//! skipped and why.
+//! layer. A host access under pending work, a reset of a pending encoder's pool and a frame
+//! point's lost wait are held with the GPU made to lag, and each test that lags checks that
+//! the lag held: the point it lags is not reached when the test looks, or, after a host wait
+//! that returns only once later work has run, under GPU-assisted validation alone, says it
+//! could not look (`wait_held_by_later_work`). Where the device has one queue, a test of the
+//! several-queue path says it is skipped and why.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -21,10 +22,10 @@ use lactose_render_graph::{
 };
 use lactose_rhi_api::conformance::{Lag, LagRate};
 use lactose_rhi_api::{
-    BufferCopy, BufferDesc, BufferHandle, BufferState, BufferTransition, BufferUsage,
-    ColourAttachment, ColourTargetDesc, Compare, ComputePipelineDesc, ComputePipelineHandle,
-    CookedShader, Cull, DepthDesc, Device, DeviceRequest, Encoder, Extent, Format,
-    GraphicsPipelineDesc, GraphicsPipelineHandle, HEAP_SLOTS_DEFAULT, HeapSlot, ImageDesc,
+    BufferCopy, BufferDesc, BufferHandle, BufferReach, BufferState, BufferTransition, BufferUsage,
+    ColourAttachment, ColourTargetDesc, Compare, ComputePass, ComputePipelineDesc,
+    ComputePipelineHandle, CookedShader, Cull, DepthDesc, Device, DeviceRequest, Encoder, Extent,
+    Format, GraphicsPipelineDesc, GraphicsPipelineHandle, HEAP_SLOTS_DEFAULT, HeapSlot, ImageDesc,
     ImageHandle, ImageMemory, ImageRange, ImageState, ImageTransition, ImageUsage, Load,
     MemoryBlockDesc, MemoryClass, Message, MessageSink, PassReach, QueuePath, QueueRole,
     RenderPass, Rule, SAMPLERS_DEFAULT, Sharing, StageDesc, StateOn, Store, Submit, Target,
@@ -102,9 +103,8 @@ fn pending(device: &dyn Device, point: TimelinePoint) -> bool {
 }
 
 /// `store.slang`'s lag that lasts `lasting` on `role`'s queue of `device`, its rounds timed
-/// there under the test's own validation: on the desktop under GPU-assisted validation, a
-/// count sized on the M1 did not outlast the validator's cost at a host wait. `store` is the
-/// suite's `store` pipeline.
+/// there under the test's own validation, since a count sized on one GPU is no time on
+/// another (rhi-api's `conformance::LagRate`). `store` is the suite's `store` pipeline.
 fn lag_of(
     device: &dyn Device,
     store: ComputePipelineHandle,
@@ -164,9 +164,24 @@ fn lag_figures(
     figures
 }
 
-/// Checks that `point`, behind `lag`, submitted at `submitted`, is pending: that the lag
-/// held when `what`. Prints [`lag_figures`] whether it held or not, and fails with them where
-/// it did not.
+/// Whether `point`, behind `lag`, submitted at `submitted`, is pending: whether the lag held
+/// when `what`. Prints [`lag_figures`] whether it held or not, and returns them.
+fn lag_checked(
+    device: &dyn Device,
+    point: TimelinePoint,
+    lag: Lag,
+    submitted: Instant,
+    wait: Option<Waited>,
+    what: &str,
+) -> (bool, String) {
+    let checked = Instant::now();
+    let held = pending(device, point);
+    let figures = lag_figures(device, point, lag, (submitted, checked), wait);
+    eprintln!("a lag checked, held {held}: {what}; {figures}");
+    (held, figures)
+}
+
+/// [`lag_checked`], failing with the figures where the lag did not hold.
 fn lag_held(
     device: &dyn Device,
     point: TimelinePoint,
@@ -175,11 +190,133 @@ fn lag_held(
     wait: Option<Waited>,
     what: &str,
 ) {
-    let checked = Instant::now();
-    let held = pending(device, point);
-    let figures = lag_figures(device, point, lag, (submitted, checked), wait);
-    eprintln!("a lag checked, held {held}: {what}; {figures}");
+    let (held, figures) = lag_checked(device, point, lag, submitted, wait, what);
     assert!(held, "the lag held: {what}; {figures}");
+}
+
+/// Whether the run's validators include GPU-assisted validation: the Khronos layer's
+/// setting, which `cargo xtask gpu` sets, `true` or `false`, for every Vulkan run. Unset, as
+/// where no layer is loaded, it is off.
+fn gpu_assisted() -> bool {
+    std::env::var("VK_KHRONOS_VALIDATION_GPUAV_ENABLE").is_ok_and(|on| on == "true")
+}
+
+/// Whether the host's wait for a point of `role`'s queue returns only once the work submitted
+/// there after the point has run, with the figures that say so. Two submits of `store`'s
+/// `lag`, the second behind the first's point, so that it lags only once the first is done
+/// even on a device that overlaps two submits of one queue; then the host waits for the
+/// first, at once; then, both reached, one more submit of the lag alone, and the host's wait
+/// for it, which times one lag on this device as it runs now. A wait that returns as its
+/// point is reached lasts about one lag, and the second still lags when the host reads it
+/// after the wait; a wait held by the later work lasts about two, and the second is reached
+/// by then. So the waits are held where the second is reached when the host reads it and
+/// the wait lasted at least one and a half times the lag alone, midway between the two.
+///
+/// The lag alone is measured rather than taken as sized, since a lag's rounds, timed in
+/// time on the device, can run short of their time (rhi-api's `conformance::LagRate`), and
+/// a held wait of two short lags would read under one and a half sized ones. So a fast GPU
+/// or a lag sized short moves neither side of the rule; a loaded host or the GPU's own
+/// variance moves it. A wait held so reads not held only where the lag alone's wait ran a
+/// third of a lag longer than a lag, the host waking late or the GPU running the lag alone
+/// slower (its clock, or the other queue's frames), and one that returned with its point
+/// reads held only where the host read the second point a whole lag after the first was
+/// reached. Where no work runs ahead of the probe on its queue, as in the torn frame's
+/// test, half of that lag falls inside the wait; with work ahead, as in the figure of the
+/// waits, the wait can pass one and a half lags with no lateness at all, and the second
+/// point alone guards it.
+///
+/// GPU-assisted validation holds the host's waits so on a device that is not integrated
+/// (`StagingBuffer::CanDeviceEverStage` in the Khronos layer). There its post-processing of
+/// descriptor indexing follows each command buffer with a submit of its own and a fence,
+/// and its queue thread retires a submit only once every such fence of the queue has
+/// signalled, a later submit's among them (`QueueSubState::Retire`). A host's wait or read
+/// of a timeline returns only once the submit that reached the value is retired
+/// (`Semaphore::RetireWait`). Both are at `vulkan-sdk-1.4.363.1`, under
+/// `layers/gpuav/resources/` and `layers/state_tracker/`.
+fn wait_held_by_later_work(
+    device: &dyn Device,
+    store: ComputePipelineHandle,
+    role: QueueRole,
+    lag: Lag,
+) -> (bool, String) {
+    let timeline = device.create_timeline(0).expect("the probe's timeline");
+    let points = [1, 2, 3].map(|value| TimelinePoint { timeline, value });
+    let buffers =
+        ["probe first", "probe second", "probe alone"].map(|label| written(device, label));
+    let lagging = |buffer: BufferHandle| {
+        let mut encoder = device.create_encoder(role, "probe").expect("an encoder");
+        encoder.transition_buffers(&[BufferTransition {
+            buffer,
+            from: on(BufferState::Undefined, role),
+            to: on(BufferState::ShaderWrite, role),
+        }]);
+        let declared = [BufferReach { buffer, state: BufferState::ShaderWrite }];
+        encoder.begin_compute_pass(&ComputePass {
+            label: "probe",
+            reach: PassReach { slots: &[], buffers: &declared },
+        });
+        encoder.bind_compute_pipeline(store);
+        // `store.slang`'s block: one word of 7, after the lag's rounds.
+        encoder.push_address(0, buffer, 0);
+        encoder.push_bytes(8, &1u32.to_le_bytes());
+        encoder.push_bytes(12, &lag.rounds().to_le_bytes());
+        encoder.push_bytes(16, &7u32.to_le_bytes());
+        encoder.dispatch([1, 1, 1]);
+        encoder.end_pass();
+        [encoder]
+    };
+    let (mut first, mut second) = (lagging(buffers[0]), lagging(buffers[1]));
+    let submitted = Instant::now();
+    let submit = Submit { encoders: &mut first, waits: &[], signals: &points[..1] };
+    device.submit(role, submit).expect("the probe's first submit");
+    let submit = Submit { encoders: &mut second, waits: &points[..1], signals: &points[1..2] };
+    device.submit(role, submit).expect("the probe's second submit");
+    let wait = waited(device, points[0]);
+    let checked = Instant::now();
+    let later_reached = !pending(device, points[1]);
+    let figures = lag_figures(device, points[1], lag, (submitted, checked), Some(wait));
+    reached(device, points[1]);
+    let mut alone = lagging(buffers[2]);
+    let submit = Submit { encoders: &mut alone, waits: &[], signals: &points[2..] };
+    device.submit(role, submit).expect("the probe's lag alone");
+    let one = waited(device, points[2]).took;
+    drop((first, second, alone));
+    for buffer in buffers {
+        device.destroy_buffer(buffer).expect("the probe's buffer destroyed");
+    }
+    device.destroy_timeline(timeline).expect("the probe's timeline destroyed");
+    let lags = wait.took.as_secs_f64() / one.as_secs_f64();
+    let held = later_reached && lags >= 1.5;
+    let figures = format!(
+        "the second point reached {later_reached} after a wait of {lags:.2} lags, the lag alone \
+         waited {one:?}; {figures}"
+    );
+    eprintln!("a wait probed, held by later work {held}: {figures}");
+    (held, figures)
+}
+
+/// Ends a check made after a host wait that found the lag not held (`what`, with its
+/// `figures`), given what [`wait_held_by_later_work`] found of the host's waits on the
+/// queues waited before it. Where they are held by later work and the run's validators
+/// include GPU-assisted validation, which holds them so, the check could not see the lag
+/// hold: `test` says it skipped the check, with both figures, and goes on. Otherwise the test
+/// fails: where the waits are held with GPU-assisted validation off, the engine or the driver
+/// holds them, and the plain run checks every such check in full.
+fn not_held_after_wait(test: &str, (held, probed): (bool, String), what: &str, figures: &str) {
+    assert!(
+        held,
+        "the lag held: {what}; {figures}; the host's waits are not held by later work: {probed}"
+    );
+    assert!(
+        gpu_assisted(),
+        "the lag held: {what}; {figures}; the host's wait was held by later work with \
+         GPU-assisted validation off: {probed}"
+    );
+    eprintln!(
+        "{test}: skipped in part, the lag's checks after a host wait: the host's wait returns \
+         only once the work submitted after its point has run, as GPU-assisted validation's \
+         does on a device that is not integrated; {what}: {figures}; probed: {probed}"
+    );
 }
 
 /// The conformance suite's cooked shader `<source>.<entry>`, which `cargo xtask gpu` cooks
@@ -945,10 +1082,18 @@ fn a_torn_frame_is_finished_by_the_next_and_its_point_is_reached() {
         assert_eq!(graph.stats().encoders, held + 1, "the two free ones taken, one more made");
         assert_eq!(third.timeline, first.timeline, "one frame timeline");
         assert_eq!(third.value, first.value + 2, "the torn frame's point, then the next's");
-        let wait = waited(&**graph.device(), torn);
+        let wait = waited(device, torn);
         let replaced = "the torn point is its replacement's, not the next frame's";
-        lag_held(&**graph.device(), third, lag, third_submitted, Some(wait), replaced);
-        reached(&**graph.device(), third);
+        let (lagging, figures) =
+            lag_checked(device, third, lag, third_submitted, Some(wait), replaced);
+        reached(device, third);
+        // The torn point is signalled by the graphics queue: the torn frame's last planned
+        // submit is the draw into `b`. The probe runs whether or not the lag held, so that
+        // every device and validator of the run checks it.
+        let probed = wait_held_by_later_work(device, store_pipeline, G, lag);
+        if !lagging {
+            not_held_after_wait(test, probed, replaced, &figures);
+        }
         let fourth = frame(&mut graph, ctx, declare(false, 0)).expect("a frame after the torn one");
         assert_eq!(graph.stats().encoders, held + 1, "reused once the torn point is reached");
         reached(&**graph.device(), fourth);
@@ -1033,16 +1178,24 @@ fn the_waits_across_the_queues_are_measured() {
             }
             decl
         };
+        // What `wait_held_by_later_work` found of each queue's host waits, probed once a
+        // check after a wait on it finds a lag not held.
+        let mut probes: Vec<(QueueRole, (bool, String))> = Vec::new();
         // Each step submits one frame of each graph it names, then reaches the step before
         // last's points: two frames in flight on each graph.
-        let timed = |ctx: &mut lactose_task::JobContext<'_>,
-                     graphs: &mut [(&mut RenderGraph, bool, bool)],
-                     frames: u32|
+        let mut timed = |ctx: &mut lactose_task::JobContext<'_>,
+                         graphs: &mut [(&mut RenderGraph, bool, bool)],
+                         frames: u32|
          -> Duration {
             let start = Instant::now();
-            let mut steps: Vec<Vec<(TimelinePoint, Instant)>> = Vec::new();
-            // The last wait before a check: the step before last's.
-            let mut wait = None;
+            // The probes' time, which is no frame's.
+            let mut probing = Duration::ZERO;
+            let mut steps: Vec<Vec<(TimelinePoint, Instant, QueueRole)>> = Vec::new();
+            // The last wait before a check, the step before last's, and the queues of the
+            // points that step waited for: a frame's point is its last submit's, the graphics
+            // queue's where it draws.
+            let mut wait: Option<Waited> = None;
+            let mut waited_on: Vec<QueueRole> = Vec::new();
             for at in 0..frames as usize {
                 let mut points = Vec::new();
                 for (graph, compute, graphics) in graphs.iter_mut() {
@@ -1050,7 +1203,7 @@ fn the_waits_across_the_queues_are_measured() {
                     let (point, submitted) = lagging_frame(graph, ctx, decl).expect("a frame");
                     let at_submit = format!("frame {at}");
                     lag_held(&**graph.device(), point, lag, submitted, None, &at_submit);
-                    points.push((point, submitted));
+                    points.push((point, submitted, if *graphics { G } else { C }));
                 }
                 steps.push(points);
                 // The frame before is still running once this one is recorded and submitted:
@@ -1059,26 +1212,63 @@ fn the_waits_across_the_queues_are_measured() {
                 // have finished the lesser's frame by then; the greater's is still pending.
                 if at >= 1 {
                     let checked = Instant::now();
-                    let held = steps[at - 1].iter().any(|&(point, _)| pending(&*shared, point));
+                    let held = steps[at - 1].iter().any(|&(point, ..)| pending(&*shared, point));
                     let figures = steps[at - 1]
                         .iter()
-                        .map(|&(point, submitted)| {
+                        .map(|&(point, submitted, _)| {
                             lag_figures(&*shared, point, lag, (submitted, checked), wait)
                         })
                         .collect::<Vec<_>>()
                         .join("; and ");
                     let what = format!("frame {} at frame {at}'s submit", at - 1);
                     eprintln!("a lag checked, held {held}: {what}; {figures}");
-                    assert!(held, "the lag held: {what}; {figures}");
-                    for &(point, _) in &steps[at - 1] {
+                    match wait {
+                        Some(_) if held => {}
+                        // Each queue waited before the check holds its waits, or the check
+                        // fails.
+                        Some(_) => {
+                            let mut found = Vec::new();
+                            for &role in &waited_on {
+                                let probed = match probes.iter().find(|(on, _)| *on == role) {
+                                    Some((_, probed)) => probed.clone(),
+                                    None => {
+                                        let begun = Instant::now();
+                                        let probed = wait_held_by_later_work(
+                                            &*shared,
+                                            store_pipeline,
+                                            role,
+                                            lag,
+                                        );
+                                        probing += begun.elapsed();
+                                        probes.push((role, probed.clone()));
+                                        probed
+                                    }
+                                };
+                                found.push(probed);
+                            }
+                            let held = found.iter().all(|(held, _)| *held);
+                            let probed = found
+                                .into_iter()
+                                .map(|(_, probed)| probed)
+                                .collect::<Vec<_>>()
+                                .join("; and ");
+                            not_held_after_wait(test, (held, probed), &what, &figures);
+                        }
+                        None => assert!(held, "the lag held: {what}; {figures}"),
+                    }
+                    waited_on.clear();
+                    for &(point, _, role) in &steps[at - 1] {
                         wait = Some(waited(&*shared, point));
+                        if !waited_on.contains(&role) {
+                            waited_on.push(role);
+                        }
                     }
                 }
             }
-            for &(point, _) in steps.last().expect("a step") {
+            for &(point, ..) in steps.last().expect("a step") {
                 reached(&*shared, point);
             }
-            start.elapsed()
+            start.elapsed() - probing
         };
         // One frame of each first, so that every plan is compiled before what is timed.
         timed(ctx, &mut [(&mut graph, true, true)], 1);

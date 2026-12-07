@@ -2280,6 +2280,23 @@ mod tests {
         );
     }
 
+    /// The render-graph device tests skip a check in part only where this reads `true`, and
+    /// fail where it is not: every run states it, and a run clears an inherited one.
+    #[test]
+    fn every_run_states_whether_gpu_assisted_validation_is_on() {
+        const ENABLE: &str = "VK_KHRONOS_VALIDATION_GPUAV_ENABLE";
+        for (validators, on) in [(Validators::Plain, "false"), (Validators::GpuAssisted, "true")] {
+            let stated: Vec<&str> = validators
+                .settings()
+                .iter()
+                .filter(|(name, _)| *name == ENABLE)
+                .map(|(_, value)| *value)
+                .collect();
+            assert_eq!(stated, [on], "{validators:?}");
+        }
+        assert_eq!(cleared([ENABLE.to_owned()]), [ENABLE]);
+    }
+
     #[test]
     fn every_canary_is_known_as_one() {
         assert!(is_canary("device::canary_core_validation_reports_a_wrong_layout"));

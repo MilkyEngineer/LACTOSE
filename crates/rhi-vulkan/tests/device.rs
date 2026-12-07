@@ -642,7 +642,7 @@ fn resource_past_the_devices_size_is_refused() {
     assert_eq!(sink.count(), 0, "{:?}", sink.texts());
 }
 
-/// A device's cache start from `bytes`.
+/// A device's cache start from `bytes`, which sends nothing.
 fn start(bytes: Vec<u8>) -> CacheStart {
     let sink = Arc::new(Counting::default());
     let request = DeviceRequest { pipeline_cache: bytes, ..request(Arc::clone(&sink) as _) };
@@ -653,6 +653,11 @@ fn start(bytes: Vec<u8>) -> CacheStart {
     start
 }
 
+/// The driver's own sealed bytes load, and bytes that fail one of the checks made before the
+/// driver is handed them start the cache empty, each check failed alone; nothing is heard.
+/// The driver may be handed only bytes it returned, at the size it returned
+/// (VUID-VkPipelineCacheCreateInfo-initialDataSize-00768 and -00769), so no case seals
+/// bytes it did not write as a good cache.
 #[test]
 #[ignore = "needs a Vulkan driver: cargo xtask gpu"]
 fn cache_that_fails_a_check_starts_empty() {
@@ -671,22 +676,16 @@ fn cache_that_fails_a_check_starts_empty() {
     let inside = sealed.len() - 8 - 16;
     corrupt[inside] ^= 0x5a;
     assert_eq!(start(corrupt), CacheStart::Rejected, "a corrupt payload");
-    // The payload's own header is the 32 bytes before the trailing checksum's payload: a
-    // sealed cache of a payload whose header names another device is stale.
+    // The payload starts with the driver's own header, 32 bytes where the driver returns it
+    // whole (lavapipe of Mesa 26.2.4 to 26.2.6 returns 20): a sealed cache of a payload whose
+    // header names another device is stale.
     let payload = lactose_rhi_api::open_cache(&sealed, identity(&sealed)).expect("the payload");
+    let stated = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+    eprintln!("the driver's payload is {} bytes, its header stating {stated}", payload.len());
     let mut stale = payload.to_vec();
     stale[8] ^= 0xff;
     let resealed = lactose_rhi_api::seal_cache(identity(&sealed), &stale).expect("a seal");
     assert_eq!(start(resealed), CacheStart::Rejected, "a stale header");
-    // Garbage after the driver's own header, sealed as a good cache: what the driver makes of
-    // it is the driver's, and recorded. The device is made and sends nothing either way.
-    let mut garbage = payload.to_vec();
-    garbage.truncate(32);
-    garbage.extend_from_slice(&[0xa5; 64]);
-    let resealed = lactose_rhi_api::seal_cache(identity(&sealed), &garbage).expect("a seal");
-    let garbage_start = start(resealed);
-    eprintln!("garbage sealed under the driver's header starts the cache {garbage_start:?}");
-    assert_ne!(garbage_start, CacheStart::Empty);
     assert_eq!(sink.count(), 0, "{:?}", sink.texts());
 }
 

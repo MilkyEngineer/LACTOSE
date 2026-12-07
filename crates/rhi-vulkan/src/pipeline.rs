@@ -71,12 +71,17 @@ impl Cache {
         } else {
             open_cache(bytes, CacheIdentity(&identity))
                 .ok()
-                .filter(|payload| header_matches(raw, payload))
+                .filter(|payload| header_matches(&raw.properties, payload))
         };
         let make = |data: &[u8]| {
             let info = vk::PipelineCacheCreateInfo::default().initial_data(data);
-            // SAFETY: the device is live; the data is the payload a seal of this device's
-            // identity framed, whose header names this device, and the driver checks the rest.
+            // SAFETY: the device is live. The data is empty, or the payload a seal of this
+            // device's identity framed, which passed the seal's checksum and whose header, as
+            // far as it holds one, names this device: the bytes `seal` took from
+            // `vkGetPipelineCacheData`, at the size it returned, as
+            // VUID-VkPipelineCacheCreateInfo-initialDataSize-00768 and -00769 ask, a header
+            // cut short where the driver returned it so (lavapipe of Mesa 26.2.4 to 26.2.6).
+            // The checksum is no secret: bytes framed so by hand are outside this.
             unsafe { raw.device.create_pipeline_cache(&info, None) }
         };
         let (cache, start) = match payload {
@@ -110,20 +115,26 @@ impl Drop for Cache {
 }
 
 /// Whether a payload's own header is version one's and names this device: a stale one is
-/// never handed to the driver.
-fn header_matches(raw: &Raw, payload: &[u8]) -> bool {
-    if payload.len() < DRIVER_HEADER {
+/// never handed to the driver. A payload that holds its header's length, version, vendor
+/// and device but only the start of its cache identifier passes where the bytes it holds
+/// match: lavapipe of Mesa 26.2.4 to 26.2.6 returns 20 bytes of the 32-byte header it
+/// writes (Mesa `ec071eb2`, fixed by `2e189872` in 26.2.7 and 26.3.0), and a caller may hand
+/// back exactly the bytes `vkGetPipelineCacheData` returned, which the seal's checksum keeps.
+fn header_matches(properties: &vk::PhysicalDeviceProperties, payload: &[u8]) -> bool {
+    // The header's length, version, vendor and device, before its cache identifier.
+    const FIELDS: usize = 16;
+    if payload.len() < FIELDS {
         return false;
     }
     let word = |at: usize| {
         u32::from_le_bytes([payload[at], payload[at + 1], payload[at + 2], payload[at + 3]])
     };
-    let properties = &raw.properties;
+    let held = payload.len().min(DRIVER_HEADER);
     word(0) as usize >= DRIVER_HEADER
         && word(4) == vk::PipelineCacheHeaderVersion::ONE.as_raw() as u32
         && word(8) == properties.vendor_id
         && word(12) == properties.device_id
-        && payload[16..32] == properties.pipeline_cache_uuid
+        && payload[FIELDS..held] == properties.pipeline_cache_uuid[..held - FIELDS]
 }
 
 /// Adds a creation to the counts.
@@ -671,5 +682,64 @@ mod tests {
         assert_eq!(specialisation(ConstantValue::Int(-3)), (-3i32).to_le_bytes());
         assert_eq!(specialisation(ConstantValue::Uint(7)), [7, 0, 0, 0]);
         assert_eq!(specialisation(ConstantValue::Float(1.5)), 1.5f32.to_le_bytes());
+    }
+
+    /// A device as lavapipe reports itself, Mesa's vendor and device 0, and the whole
+    /// version-one header its cache's bytes start with.
+    fn device_and_header() -> (vk::PhysicalDeviceProperties, Vec<u8>) {
+        let properties = vk::PhysicalDeviceProperties {
+            vendor_id: 0x1_0005,
+            device_id: 0,
+            pipeline_cache_uuid: core::array::from_fn(|at| at as u8 + 1),
+            ..Default::default()
+        };
+        let mut header = Vec::new();
+        for word in [DRIVER_HEADER as u32, 1, properties.vendor_id, properties.device_id] {
+            header.extend_from_slice(&word.to_le_bytes());
+        }
+        header.extend_from_slice(&properties.pipeline_cache_uuid);
+        (properties, header)
+    }
+
+    #[test]
+    fn a_header_that_names_the_device_matches_with_or_without_data_after_it() {
+        let (properties, header) = device_and_header();
+        assert!(header_matches(&properties, &header));
+        let mut longer = header.clone();
+        longer.extend_from_slice(&[0xa5; 64]);
+        assert!(header_matches(&properties, &longer));
+    }
+
+    /// Lavapipe of Mesa 26.2.4 to 26.2.6 returns 20 bytes of its 32-byte header: as far as
+    /// they go, they name the device.
+    #[test]
+    fn a_header_cut_inside_its_identifier_matches_as_far_as_it_holds() {
+        let (properties, header) = device_and_header();
+        assert!(header_matches(&properties, &header[..20]));
+        assert!(header_matches(&properties, &header[..16]), "the fields before the identifier");
+        let mut other = header[..20].to_vec();
+        other[19] ^= 1;
+        assert!(!header_matches(&properties, &other), "another identifier's start");
+        assert!(!header_matches(&properties, &header[..15]), "cut inside the device");
+    }
+
+    #[test]
+    fn a_header_of_another_device_version_or_length_does_not_match() {
+        let (properties, header) = device_and_header();
+        let mut short = header.clone();
+        short[0] = DRIVER_HEADER as u8 - 1;
+        assert!(!header_matches(&properties, &short), "a length under the header's");
+        for (at, what) in [
+            (4, "another version"),
+            (8, "another vendor"),
+            (12, "another device"),
+            (16, "another identifier"),
+            (31, "another identifier's last byte"),
+        ] {
+            let mut changed = header.clone();
+            changed[at] ^= 0x7f;
+            assert!(!header_matches(&properties, &changed), "{what}");
+        }
+        assert!(!header_matches(&properties, &[]), "no header");
     }
 }

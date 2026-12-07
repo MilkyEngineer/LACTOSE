@@ -458,8 +458,8 @@ impl Parts {
     }
 
     /// How fast `store.slang`'s rounds run on the graphics queue, timed there under the
-    /// test's own validation: on the desktop under GPU-assisted validation, a count sized on
-    /// the M1 did not outlast the validator's cost at a host wait.
+    /// test's own validation, since a count sized on one GPU is no time on another (rhi-api's
+    /// `conformance::LagRate`).
     fn lag_rate(&self) -> LagRate {
         LagRate::store(&**self.device(), self.lag.pipeline, QueueRole::Graphics)
     }
