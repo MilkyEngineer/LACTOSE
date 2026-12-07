@@ -778,11 +778,24 @@ canaries the run hears first. A test passes only where neither the layer, the dr
 Metal speaks, and each test that makes the GPU lag checks that the lag held. A lag is a
 time, about a second, a quarter of one in the figure of the waits across queues: its rounds of
 `store.slang` are timed on the device first, under the test's own validation (rhi-api's
-`conformance::LagRate`). On the desktop under GPU-assisted validation, a count sized on the
-M1, 2^25 rounds for about a second there, did not outlast the validator's cost at a host
-wait, in the torn frame's test and the figure of the waits; each check that a lag held
-prints the lag, the host's time from its submit to the check and the timeline's value, and
-after a host wait that wait's length and the time since it returned:
+`conformance::LagRate`). Each check that a lag held prints the lag, the host's time from its
+submit to the check and the timeline's value, and after a host wait that wait's length and
+the time since it returned. No lag holds through a host wait that returns only once the work
+submitted after its point has run, as GPU-assisted validation's does on a device that is not
+integrated: the Khronos layer then follows each command buffer with a submit of its own and
+a fence, retires a submit only once every such fence of its queue has signalled, a later
+submit's among them, and returns from a host's wait or read of a timeline only once the
+submit that reached it is retired (`QueueSubState::Retire` and `Semaphore::RetireWait` at
+`vulkan-sdk-1.4.363.1`). Under it the torn frame's test and the figure of the waits found
+the lag not held after a wait, whatever its length, on the desktop's RX 9060 XT and the
+laptop's RTX 4070, and passed on the M1 and, at `08f1fb7`, on the desktop's integrated
+Radeon. So the host's waits are probed: two lagging submits of the wait's queue, the second
+behind the first's point, and a wait for the first; where the second is reached within half
+a lag of the wait's return, the host's waits are held by later work. Where a check after a
+wait finds a lag not held and the probe finds the waits held so, the test says it skipped
+that check in part, with both figures; where the probe finds them not held, it fails. The
+torn frame's test probes on every run, so that each device and validator checks the probe;
+the figure of the waits probes only where a check fails, and once. The tests:
 - Frames on both queues read back what each pass wrote: words written on the compute
   queue, where it has one of its own, and read on the graphics queue in the next frame,
   and a target filled in a colour of its frame's and read, its readback ending each frame
@@ -814,7 +827,8 @@ after a host wait that wait's length and the time since it returned:
 - Under several queues, a frame after one that ended on the compute queue waits for its
   point, and a torn frame is finished by the next: the frame timeline's values grow by one
   a frame, the torn point is reached while the next frame lags, so by the submit made in
-  its place, and its encoders are held until it.
+  its place, where the host's waits are not held by later work, and its encoders are held
+  until it.
 - A buffer moved into `HostRead` or out of it between two families: `rhi-vulkan` recorded
   the transfer into `HostRead` with the host's stage as its acquire's destination, and the
   one out of it with the host's stage as its release's source, which Vulkan forbids

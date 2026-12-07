@@ -2,9 +2,9 @@
 //! `lactose-render-graph` and `lactose-renderer` hold work in flight behind a shader's rounds
 //! of a dependent multiply-add, and check that the lag held. A count of rounds sized on one
 //! GPU is no time on another: the M1 takes 2^25 of `store.slang`'s rounds in about a second,
-//! and on a desktop GPU under GPU-assisted validation that count did not outlast the
-//! validator's cost at a host wait. A test times the rounds on its own device first, under
-//! its own validation, and asks for a time.
+//! an RTX 4070 Laptop GPU about a tenth of one, and GPU-assisted validation slows them
+//! sixteen times there. A test times the rounds on its own device first, under its own
+//! validation, and asks for a time.
 //!
 //! The rate is the slope of two runs, one of twice the other's rounds, so that a cost every
 //! run pays (the submit, a validator's work there, the wake from the wait) and a first run's
