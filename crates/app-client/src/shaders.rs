@@ -75,9 +75,11 @@ const REPARSE_POINT: u32 = 0x0400;
 ///
 /// The file's bytes reach the driver as its own once the seal passes, so it is to rest where
 /// only the user can write (D167), which this type does not check. Another who can write
-/// its directory chooses the bytes the driver is handed and gets no more: `load` reads a
-/// regular file alone, opened without following a link or waiting on a FIFO, and `store`
-/// writes through a file it creates new.
+/// its directory chooses the bytes the driver is handed: `load` reads a regular file alone,
+/// opened without following a link or waiting on a FIFO, and `store` writes through a file
+/// it creates new. On Windows that writer can still stall `load`'s open, and perhaps
+/// `store`'s rename, without bound, by an oplock it holds on the file it planted; std offers
+/// no flag against it, and it is verification row 256's to close.
 pub struct PipelineCache {
     path: PathBuf,
 }
@@ -92,7 +94,8 @@ impl PipelineCache {
     /// The file's bytes: empty where there is no file, it cannot be read, or what the path
     /// names is not a regular file of at most 64 MiB. The open follows no link at the path's
     /// last component and does not wait on a FIFO; the type and the length checked are the
-    /// opened file's.
+    /// opened file's. On Windows the open can still wait without bound on an oplock another
+    /// holds on the file ([`PipelineCache`]).
     #[must_use]
     pub fn load(&self) -> Vec<u8> {
         read_bounded(&self.path).unwrap_or_default()
@@ -187,8 +190,11 @@ fn read_bounded(path: &Path) -> Option<Vec<u8>> {
 /// waiting on a FIFO. On Unix the flags are `libc`'s for the target. On Windows a reparse
 /// point stands for a link, and is opened itself and refused by its attribute; a named pipe
 /// lives in the pipe file system's namespace (`\\.\pipe\`), never at a path in a disk
-/// volume's directory, and a link to one is refused unfollowed, so no flag stands for
-/// `O_NONBLOCK`.
+/// volume's directory, and a link to one is refused unfollowed. The open still waits, with
+/// no timeout, for the holder of an oplock on the file to acknowledge its break, and a
+/// writer of the directory can hold one on a file it planted. `FILE_COMPLETE_IF_OPLOCKED`,
+/// which would refuse the wait, is an `NtCreateFile` option that `custom_flags` cannot pass;
+/// verification row 256 owns the residual.
 fn open_unfollowed(path: &Path) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
@@ -234,8 +240,10 @@ mod tests {
         std::os::unix::fs::symlink(target, at).expect("a link");
         #[cfg(windows)]
         if let Err(error) = std::os::windows::fs::symlink_file(target, at) {
-            // ERROR_PRIVILEGE_NOT_HELD.
+            // ERROR_PRIVILEGE_NOT_HELD. A run by hand may skip; CI may not, since a skip
+            // passes unseen there.
             assert_eq!(error.raw_os_error(), Some(1314), "a link: {error}");
+            assert!(std::env::var_os("CI").is_none(), "no link privilege in CI: {error}");
             eprintln!("no link planted: {error}");
             return false;
         }

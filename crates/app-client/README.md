@@ -50,10 +50,12 @@ the driver's own once the seal passes, so the file is to rest where only the use
 This crate does not yet see to that: the file rests in the working directory or where `--cache`
 puts it, and the crate checks neither the directory's owner nor who else can write it (D167;
 verification row 256). A writer of that directory still chooses the bytes the driver is
-handed, and what it plants there does no more than that: the crate reads a regular file alone, of at most 64 MiB, opened without following a link at the
-path or waiting on a FIFO, and checked as opened; and it writes through a file it creates new
-beside the cache, under a name drawn for each store, and renames that over the cache (the row
-on `PipelineCache`).
+handed. The crate reads a regular file alone, of at most 64 MiB, opened without following a
+link at the path or waiting on a FIFO, and checked as opened; and it writes through a file it
+creates new beside the cache, under a name drawn for each store, and renames that over the
+cache (the row on `PipelineCache`). On Windows that writer can still stall the read's open,
+and perhaps the rename, without bound, by an oplock it holds on the file it planted; std
+offers no flag against it, and row 256 owns it.
 Paced, the run ends when the
 window is closed or after `N` seconds. `--time-scale` sets the world's time scale in
 thousandths before the first frame (`Server::set_time_scale`): each frame starts at a tick's
