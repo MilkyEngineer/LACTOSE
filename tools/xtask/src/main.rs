@@ -1533,15 +1533,21 @@ mod tests {
 
     /// `gpu`'s refusal of an `--adapter` before anything runs: under each driver, of the
     /// devices listed under it, and nothing listed where none is named or no Vulkan step runs.
+    /// Off macOS, where no Metal step runs, `--only metal` leaves no step and is refused.
     #[test]
     fn gpu_chooses_its_adapter_of_the_listed_devices_before_anything_runs() {
-        let args = |more: &[&'static str]| {
-            GpuArgs::parse(&[&["--driver", "system"][..], more].concat()).unwrap()
-        };
+        let parsed =
+            |more: &[&'static str]| GpuArgs::parse(&[&["--driver", "system"][..], more].concat());
+        let args = |more: &[&'static str]| parsed(more).unwrap();
         let unlisted = |_| -> Result<vulkan::Ended, String> { panic!("nothing is listed") };
         assert_eq!(super::chosen_adapters(&args(&[]), unlisted), Ok(Vec::new()));
-        let metal = args(&["--only", "metal", "--adapter", "M1"]);
-        assert_eq!(super::chosen_adapters(&metal, unlisted), Ok(Vec::new()));
+        let metal = parsed(&["--only", "metal", "--adapter", "M1"]);
+        if cfg!(target_os = "macos") {
+            let metal = metal.unwrap();
+            assert_eq!(super::chosen_adapters(&metal, unlisted), Ok(Vec::new()));
+        } else {
+            assert_eq!(metal.err().as_deref(), Some("no step to run"));
+        }
         let desktop = |_| Ok(listing(&["AMD Radeon RX 9060 XT", "AMD Radeon(TM) Graphics"]));
         let chosen = super::chosen_adapters(&args(&["--adapter", "(TM)"]), desktop).unwrap();
         let tm = measure::Chosen { asked: "(TM)".to_owned(), whole: false };
