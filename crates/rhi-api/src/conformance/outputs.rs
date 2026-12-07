@@ -1301,7 +1301,7 @@ fn local_read(ctx: &Ctx<'_>, device: &dyn Device, written: ImageHandle) -> Vec<[
     pixels(ctx, device, out)
 }
 
-/// What `gbuffer.slang` leaves at pixel `(x, y)`: its written half, then its coordinates,
+/// What `gbuffer.slang` leaves at pixel `(x, y)`: its written blue, then its coordinates,
 /// swizzled.
 fn lit(x: u32, y: u32) -> Option<[u8; 4]> {
     Some([128, y as u8, x as u8, 255])
