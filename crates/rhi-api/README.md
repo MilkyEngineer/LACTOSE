@@ -1262,11 +1262,11 @@ of a time, at most `LagRate::LONGEST`, 1.5 s, under the 2 s after which Windows 
 GPU: its rounds and, where a test checks that it held, the rate and time it was sized for,
 and where the rounds a word holds were too few it says so. A count sized on the M1, 2^25
 rounds for about a second there, lasts about a tenth of one on an RTX 4070 Laptop GPU, and
-GPU-assisted validation slows the rounds sixteen times there. `LACTOSE_LAG_FIRST_ROUNDS` starts the timing from
-another count, for a run by hand, and `cargo xtask gpu` clears it; started from one round,
-the lags hold as from the usual start. The suite's own cases keep their fixed lags: none
-checks that its lag held, and a lag that ends early leaves a case passing that a mutation it
-is there to catch might also pass.
+GPU-assisted validation slows the rounds sixteen times there. `LACTOSE_LAG_FIRST_ROUNDS`
+starts the timing from another count, for a run by hand, and `cargo xtask gpu` clears it;
+started from one round, the lags hold as from the usual start. The suite's own cases keep
+their fixed lags: none checks that its lag held, and a lag that ends early leaves a case
+passing that a mutation it is there to catch might also pass.
 
 The refusal cases a device backend also runs are those of the rules table's "Every backend"
 column, one or more for each of its clauses, 69 in all: `unreported_capability_is_refused`,

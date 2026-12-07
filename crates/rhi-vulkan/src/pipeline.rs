@@ -75,9 +75,13 @@ impl Cache {
         };
         let make = |data: &[u8]| {
             let info = vk::PipelineCacheCreateInfo::default().initial_data(data);
-            // SAFETY: the device is live; the data is the payload a seal of this device's
-            // identity framed, whose header, as far as it holds one, names this device, and
-            // the driver checks the rest.
+            // SAFETY: the device is live. The data is empty, or the payload a seal of this
+            // device's identity framed, which passed the seal's checksum and whose header, as
+            // far as it holds one, names this device: the bytes `seal` took from
+            // `vkGetPipelineCacheData`, at the size it returned, as
+            // VUID-VkPipelineCacheCreateInfo-initialDataSize-00768 and -00769 ask, a header
+            // cut short where the driver returned it so (lavapipe of Mesa 26.2.4 to 26.2.6).
+            // The checksum is no secret: bytes framed so by hand are outside this.
             unsafe { raw.device.create_pipeline_cache(&info, None) }
         };
         let (cache, start) = match payload {
@@ -113,9 +117,9 @@ impl Drop for Cache {
 /// Whether a payload's own header is version one's and names this device: a stale one is
 /// never handed to the driver. A payload that holds its header's length, version, vendor
 /// and device but only the start of its cache identifier passes where the bytes it holds
-/// match: lavapipe of Mesa 26.2.4 returns 20 bytes of the 32-byte header it writes (Mesa
-/// `ec071eb2`, fixed by `2e189872`), and a caller may hand back exactly the bytes
-/// `vkGetPipelineCacheData` returned, which the seal's checksum keeps.
+/// match: lavapipe of Mesa 26.2.4 to 26.2.6 returns 20 bytes of the 32-byte header it
+/// writes (Mesa `ec071eb2`, fixed by `2e189872` in 26.2.7 and 26.3.0), and a caller may hand
+/// back exactly the bytes `vkGetPipelineCacheData` returned, which the seal's checksum keeps.
 fn header_matches(properties: &vk::PhysicalDeviceProperties, payload: &[u8]) -> bool {
     // The header's length, version, vendor and device, before its cache identifier.
     const FIELDS: usize = 16;
@@ -706,8 +710,8 @@ mod tests {
         assert!(header_matches(&properties, &longer));
     }
 
-    /// Mesa 26.2.4's lavapipe returns 20 bytes of its 32-byte header: as far as they go,
-    /// they name the device.
+    /// Lavapipe of Mesa 26.2.4 to 26.2.6 returns 20 bytes of its 32-byte header: as far as
+    /// they go, they name the device.
     #[test]
     fn a_header_cut_inside_its_identifier_matches_as_far_as_it_holds() {
         let (properties, header) = device_and_header();

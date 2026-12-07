@@ -10,7 +10,7 @@
 
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lactose_core::ErrorKind;
@@ -21,9 +21,9 @@ use lactose_rhi_api::{
     ComputePipelineDesc, ComputePipelineHandle, Constant, ConstantValue, CookedShader, Cull,
     Device, DeviceRequest, Encoder, Extent, Filter, Format, GraphicsPipelineDesc,
     GraphicsPipelineHandle, ImageDesc, ImageHandle, ImageMemory, ImageRange, ImageState,
-    ImageTransition, ImageUsage, Load, MemoryBlockDesc, MemoryClass, Message, MessageSink,
-    MessageSource, PassReach, QueuePath, QueueRole, Rect, RenderPass, Rule, SamplerDesc, Sharing,
-    StageDesc, StateOn, Store, Submit, Target, TimelinePoint, WriteMask,
+    ImageTransition, ImageUsage, Load, MemoryBlockDesc, MemoryClass, PassReach, QueuePath,
+    QueueRole, Rect, RenderPass, Rule, SamplerDesc, Sharing, StageDesc, StateOn, Store, Submit,
+    Target, TimelinePoint, WriteMask,
 };
 use lactose_rhi_vulkan::{Timestamps, VulkanDevice};
 
@@ -642,45 +642,22 @@ fn resource_past_the_devices_size_is_refused() {
     assert_eq!(sink.count(), 0, "{:?}", sink.texts());
 }
 
-/// A device's cache start from `bytes`, its messages sent to `sink` until it is dropped.
-fn start_to(bytes: Vec<u8>, sink: Arc<dyn MessageSink>) -> CacheStart {
-    let request = DeviceRequest { pipeline_cache: bytes, ..request(sink) };
-    let device = VulkanDevice::new(request).expect("a device, whatever its cache's bytes");
-    let start = device.pipeline_stats().cache;
-    drop(device);
-    start
-}
-
 /// A device's cache start from `bytes`, which sends nothing.
 fn start(bytes: Vec<u8>) -> CacheStart {
     let sink = Arc::new(Counting::default());
-    let start = start_to(bytes, Arc::clone(&sink) as _);
+    let request = DeviceRequest { pipeline_cache: bytes, ..request(Arc::clone(&sink) as _) };
+    let device = VulkanDevice::new(request).expect("a device, whatever its cache's bytes");
+    let start = device.pipeline_stats().cache;
+    drop(device);
     assert_eq!(sink.count(), 0, "{:?}", sink.texts());
     start
 }
 
-/// The sink of a device whose cache the driver was handed garbage for: the driver's own
-/// messages are its word on what it was handed, and are kept and printed in a line of their
-/// own, which `cargo xtask gpu` does not count; every other message, the layer's, is
-/// counted and printed as the run's judge counts it.
-#[derive(Default)]
-struct Handed {
-    others: Counting,
-    driver: Mutex<Vec<String>>,
-}
-
-impl MessageSink for Handed {
-    fn message(&self, message: &Message<'_>) {
-        if message.source == MessageSource::Driver {
-            let said = format!("{:?} {:?}: {:?}", message.severity, message.id, message.text);
-            eprintln!("the driver on the cache it was handed: {said}");
-            self.driver.lock().unwrap_or_else(PoisonError::into_inner).push(said);
-        } else {
-            self.others.message(message);
-        }
-    }
-}
-
+/// The driver's own sealed bytes load, and bytes that fail one of the checks made before the
+/// driver is handed them start the cache empty, each check failed alone; nothing is heard.
+/// The driver may be handed only bytes it returned, at the size it returned
+/// (VUID-VkPipelineCacheCreateInfo-initialDataSize-00768 and -00769), so no case seals
+/// bytes it did not write as a good cache.
 #[test]
 #[ignore = "needs a Vulkan driver: cargo xtask gpu"]
 fn cache_that_fails_a_check_starts_empty() {
@@ -700,7 +677,8 @@ fn cache_that_fails_a_check_starts_empty() {
     corrupt[inside] ^= 0x5a;
     assert_eq!(start(corrupt), CacheStart::Rejected, "a corrupt payload");
     // The payload starts with the driver's own header, 32 bytes where the driver returns it
-    // whole: a sealed cache of a payload whose header names another device is stale.
+    // whole (lavapipe of Mesa 26.2.4 to 26.2.6 returns 20): a sealed cache of a payload whose
+    // header names another device is stale.
     let payload = lactose_rhi_api::open_cache(&sealed, identity(&sealed)).expect("the payload");
     let stated = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
     eprintln!("the driver's payload is {} bytes, its header stating {stated}", payload.len());
@@ -708,39 +686,8 @@ fn cache_that_fails_a_check_starts_empty() {
     stale[8] ^= 0xff;
     let resealed = lactose_rhi_api::seal_cache(identity(&sealed), &stale).expect("a seal");
     assert_eq!(start(resealed), CacheStart::Rejected, "a stale header");
-    if payload.len() < HEADER {
-        // Lavapipe of Mesa 26.2.4 returns 20 bytes of its 32-byte header.
-        eprintln!(
-            "cache_that_fails_a_check_starts_empty: skipped in part, garbage after the \
-             driver's header: the driver's payload is {} bytes, short of the {HEADER}-byte \
-             header",
-            payload.len()
-        );
-        assert_eq!(sink.count(), 0, "{:?}", sink.texts());
-        return;
-    }
-    // Garbage after the driver's own header, sealed as a good cache: what the driver makes of
-    // it is the driver's, and recorded, and so is what it says of it: NVIDIA's 610.78 warns
-    // "PipelineCache: unable to load pipeline cache entry", where MoltenVK, KosmicKrisp and
-    // AMD's 26.11.2 say nothing. The device is made either way, and the layer says nothing.
-    let mut garbage = payload.to_vec();
-    garbage.truncate(HEADER);
-    garbage.extend_from_slice(&[0xa5; 64]);
-    let resealed = lactose_rhi_api::seal_cache(identity(&sealed), &garbage).expect("a seal");
-    let handed = Arc::new(Handed::default());
-    let garbage_start = start_to(resealed, Arc::clone(&handed) as _);
-    let said = handed.driver.lock().unwrap_or_else(PoisonError::into_inner).len();
-    eprintln!(
-        "garbage sealed under the driver's header starts the cache {garbage_start:?}, the \
-         driver saying {said} thing(s) of it"
-    );
-    assert_ne!(garbage_start, CacheStart::Empty);
-    assert_eq!(handed.others.count(), 0, "{:?}", handed.others.texts());
     assert_eq!(sink.count(), 0, "{:?}", sink.texts());
 }
-
-/// The bytes of a Vulkan pipeline cache's own header, version one.
-const HEADER: usize = 32;
 
 /// The identity a sealed cache carries: the bytes after its magic, version and length.
 fn identity(sealed: &[u8]) -> lactose_rhi_api::CacheIdentity<'_> {
