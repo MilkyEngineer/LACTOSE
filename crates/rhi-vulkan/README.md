@@ -117,10 +117,13 @@ images are colour attachments and nothing else, and nothing that ships turns it 
   and one it does not mark valid counts neither way: lavapipe (Mesa 26.0.8) marks the
   pipeline's feedback valid and zeroes every stage's, so it counts no stage.
 - **The pipeline cache** is sealed with `lactose-rhi-api`'s seal under the vendor, the device
-  and the driver's cache UUID. Where the sealed bytes are kept is the caller's. A payload that fails the seal, whose Vulkan header names
-  another device, or that the driver refuses, starts the cache empty and `Rejected`. So the
-  driver is handed only bytes that passed the seal's checksum under its own identity: the
-  payload it gave the seal, unless the bytes were made to pass. A payload it did not write
+  and the driver's cache UUID. Where the sealed bytes are kept is the caller's. A payload that
+  fails the seal, whose Vulkan header names another device, or that the driver refuses, starts
+  the cache empty and `Rejected`. A header is checked as far as the payload holds it, from its
+  length to the device's id at least: lavapipe of Mesa 26.2.4 returns 20 bytes of the 32-byte
+  header it writes (Mesa `ec071eb2`, fixed by `2e189872`), and those bytes, its own, load. So
+  the driver is handed only bytes that passed the seal's checksum under its own identity:
+  the payload it gave the seal, unless the bytes were made to pass. A payload it did not write
   is the driver's to judge and to speak of through the messenger, as any of its messages:
   NVIDIA's 610.78 warns "PipelineCache: unable to load pipeline cache entry" of garbage
   sealed under its own header.
@@ -390,8 +393,9 @@ drivers: MoltenVK under Metal API and shader validation as well, and KosmicKrisp
   `ResourceExhausted`; a cache that fails a check (a corrupt payload, a truncated file, a
   wrong checksum, a stale header) starting empty; garbage sealed under the driver's own
   header making a device, the layer saying nothing, and the driver's word on it, which is
-  its own, printed apart from the messages the run counts; a cache whose directory cannot
-  be written, which the run reports and goes past; and the drops while a thread unwinds: a last holder
+  its own, printed apart from the messages the run counts, skipped in part where the
+  driver's payload is shorter than its header; a cache whose directory cannot be written,
+  which the run reports and goes past; and the drops while a thread unwinds: a last holder
   with a submit pending leaks the device and keeps its messengers' sink, one with nothing
   pending destroys everything, and an encoder dropped with its submit pending hands its pools
   to the last holder. A lagging submit's dispatch lasts about a second, its rounds timed on
@@ -498,9 +502,12 @@ drivers: MoltenVK under Metal API and shader validation as well, and KosmicKrisp
   `cargo xtask gpu` does not run them; the window run does, on the driver the loader finds.
 - Unit tests in `src/pipeline.rs`: the workgroup a module states for an entry point, no size,
   two sizes or the built-in state no workgroup, an entry declared by its name and its stage's
-  execution model, a `Bool` widened to four bytes and `Int64Atomics` refused unless enabled.
-  In `src/convert.rs`: the re-take from `Undefined`, the transfer within a family as one
-  layout change, the transfer between families as a release and an acquire of equal values,
+  execution model, a `Bool` widened to four bytes and `Int64Atomics` refused unless enabled; a
+  cache's header that names the device matching, whole or followed by data, and cut at or
+  inside its identifier as Mesa 26.2.4's lavapipe cuts it, and one of another version, vendor,
+  device or identifier, stating a length under 32 bytes or cut inside the device's id not
+  matching. In `src/convert.rs`: the re-take from `Undefined`, the transfer within a family as
+  one layout change, the transfer between families as a release and an acquire of equal values,
   no barrier between two families naming the host, the host's barrier after an acquire into
   `HostRead` on the acquiring family alone, a family without `GRAPHICS`, and two writes in
   one writing state. In `src/encoder.rs`: `buffer_calls` puts the host barrier after an

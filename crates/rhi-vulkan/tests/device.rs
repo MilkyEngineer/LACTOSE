@@ -699,19 +699,32 @@ fn cache_that_fails_a_check_starts_empty() {
     let inside = sealed.len() - 8 - 16;
     corrupt[inside] ^= 0x5a;
     assert_eq!(start(corrupt), CacheStart::Rejected, "a corrupt payload");
-    // The payload's own header is the 32 bytes before the trailing checksum's payload: a
-    // sealed cache of a payload whose header names another device is stale.
+    // The payload starts with the driver's own header, 32 bytes where the driver returns it
+    // whole: a sealed cache of a payload whose header names another device is stale.
     let payload = lactose_rhi_api::open_cache(&sealed, identity(&sealed)).expect("the payload");
+    let stated = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+    eprintln!("the driver's payload is {} bytes, its header stating {stated}", payload.len());
     let mut stale = payload.to_vec();
     stale[8] ^= 0xff;
     let resealed = lactose_rhi_api::seal_cache(identity(&sealed), &stale).expect("a seal");
     assert_eq!(start(resealed), CacheStart::Rejected, "a stale header");
+    if payload.len() < HEADER {
+        // Lavapipe of Mesa 26.2.4 returns 20 bytes of its 32-byte header.
+        eprintln!(
+            "cache_that_fails_a_check_starts_empty: skipped in part, garbage after the \
+             driver's header: the driver's payload is {} bytes, short of the {HEADER}-byte \
+             header",
+            payload.len()
+        );
+        assert_eq!(sink.count(), 0, "{:?}", sink.texts());
+        return;
+    }
     // Garbage after the driver's own header, sealed as a good cache: what the driver makes of
     // it is the driver's, and recorded, and so is what it says of it: NVIDIA's 610.78 warns
     // "PipelineCache: unable to load pipeline cache entry", where MoltenVK, KosmicKrisp and
     // AMD's 26.11.2 say nothing. The device is made either way, and the layer says nothing.
     let mut garbage = payload.to_vec();
-    garbage.truncate(32);
+    garbage.truncate(HEADER);
     garbage.extend_from_slice(&[0xa5; 64]);
     let resealed = lactose_rhi_api::seal_cache(identity(&sealed), &garbage).expect("a seal");
     let handed = Arc::new(Handed::default());
@@ -725,6 +738,9 @@ fn cache_that_fails_a_check_starts_empty() {
     assert_eq!(handed.others.count(), 0, "{:?}", handed.others.texts());
     assert_eq!(sink.count(), 0, "{:?}", sink.texts());
 }
+
+/// The bytes of a Vulkan pipeline cache's own header, version one.
+const HEADER: usize = 32;
 
 /// The identity a sealed cache carries: the bytes after its magic, version and length.
 fn identity(sealed: &[u8]) -> lactose_rhi_api::CacheIdentity<'_> {

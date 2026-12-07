@@ -334,11 +334,14 @@ jobs:
   # Decision 5.10 of the milestone 2 plan: every device test under lavapipe, the pinned Khronos
   # validation layer and its canaries (`cargo xtask gpu`, tools/xtask/README.md, "GPU runs").
   # The image is pinned, since a runner image change is a driver change. On ubuntu-26.04 the
-  # nightly `gpu-probe` recorded (22 November 2026): Ubuntu's `mesa-vulkan-drivers` is Mesa
-  # 26.0.8, whose lavapipe offers Vulkan 1.4.335 with `VK_KHR_dynamic_rendering_local_read`,
+  # nightly `gpu-probe` recorded (6 December 2026): Ubuntu's `mesa-vulkan-drivers` is Mesa
+  # 26.2.4 from resolute-updates (26.0.8 on 1 December), whose lavapipe, on LLVM 22.1.2, is
+  # a CPU device offering Vulkan 1.4.354 with `VK_KHR_dynamic_rendering_local_read`,
   # synchronization2, timeline semaphores and buffer device addresses (`bufferDeviceAddress`),
   # and installs one manifest, `lvp_icd.json` in /usr/share/vulkan/icd.d/; it has one queue
-  # family of one queue, so compute shares the graphics queue. `mesa-vulkan-drivers` itself is
+  # family of one queue, so compute shares the graphics queue. Its pipeline cache's bytes are
+  # 20 of the 32-byte header it writes (Mesa `ec071eb2`, fixed on main by `2e189872`), which
+  # lactose-rhi-vulkan checks as far as they go. `mesa-vulkan-drivers` itself is
   # not pinned: the step installs the archive's current one, and the run's file names the Mesa
   # that ran (`DeviceInfo`'s driver). The loader and the layer are the pinned SDK's, whose
   # archive is cached by the pin.
