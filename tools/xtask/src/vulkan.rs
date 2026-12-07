@@ -573,35 +573,58 @@ pub struct Run {
     pub canaries: Vec<(&'static str, &'static [&'static str])>,
 }
 
+/// The loader's variable, and its glob, that keep Mesa's Dozen, the Vulkan driver layered on
+/// Direct3D 12, out of a run under `system` on Windows. Dozen ships in Microsoft's Direct3D
+/// mapping layers package, which the loader searches for drivers beside the registry, and
+/// lists a D3D12 device of each adapter and of WARP; on a Windows laptop it wrote
+/// `MESA: error: ID3D12DeviceFactory::CreateDevice failed` into a device test that passed.
+/// The loader compares the glob, ignoring case, with each driver manifest's file name
+/// (`LoaderInterfaceArchitecture.md` and `loader_icd_scan`, loader 1.4.363), which is
+/// `dzn_icd.<arch>.json` on every architecture Mesa builds Dozen for. A loader older than
+/// 1.3.234 ignores the variable and lists Dozen. The loader warns of each manifest the glob
+/// disables, through the debug messenger chained at instance creation.
+const NO_DOZEN: (&str, &str) = ("VK_LOADER_DRIVERS_DISABLE", "*dzn_icd.*");
+
 /// The variables that load `sdk`'s loader, where the host takes the SDK's, and, but under
-/// `system`, pin `driver`'s manifest as the SDK, or on Linux the system, ships it.
-fn loader_and_driver(driver: Driver, sdk: &Sdk) -> Result<Vec<(String, String)>, String> {
+/// `system`, pin `driver`'s manifest as the SDK, or on Linux the system, ships it. With no
+/// SDK, which `system` alone takes, the loader and the drivers are the system's. Under
+/// `system` on Windows (`windows`) they keep Dozen out ([`NO_DOZEN`]).
+fn loader_and_driver(
+    driver: Driver,
+    sdk: Option<&Sdk>,
+    windows: bool,
+) -> Result<Vec<(String, String)>, String> {
     let path = |path: &Path| path.to_string_lossy().into_owned();
     // On macOS the fallback path: `DYLD_LIBRARY_PATH` would also redirect a driver the
     // loader opens by its absolute path to the SDK's copy of the same name, which the
     // loader reports as a message under `system`, where the drivers are the system's.
     let library_path =
         if cfg!(target_os = "macos") { "DYLD_FALLBACK_LIBRARY_PATH" } else { "LD_LIBRARY_PATH" };
+    let loader = sdk.and_then(|sdk| sdk.loader.as_ref());
     let mut set: Vec<(String, String)> =
-        sdk.loader.iter().map(|loader| (library_path.to_owned(), path(loader))).collect();
-    let icd = match (driver, &sdk.icds) {
+        loader.map(|loader| (library_path.to_owned(), path(loader))).into_iter().collect();
+    let icd = match (driver, sdk.map(|sdk| &sdk.icds)) {
         (Driver::System, _) => None,
-        (_, None) => {
+        (_, None) => return Err(format!("the driver {} is the pinned SDK's", driver.name())),
+        (_, Some(None)) => {
             return Err(format!(
                 "the driver {} is not this host's: a run here takes the system's drivers, \
                  `--driver system`",
                 driver.name()
             ));
         }
-        (Driver::Lavapipe, Some(icds)) => Some(lavapipe_icd(icds)?),
-        (Driver::MoltenVk, Some(icds)) => Some(icds.join("MoltenVK_icd.json")),
-        (Driver::KosmicKrisp, Some(icds)) => Some(icds.join("libkosmickrisp_icd.json")),
+        (Driver::Lavapipe, Some(Some(icds))) => Some(lavapipe_icd(icds)?),
+        (Driver::MoltenVk, Some(Some(icds))) => Some(icds.join("MoltenVK_icd.json")),
+        (Driver::KosmicKrisp, Some(Some(icds))) => Some(icds.join("libkosmickrisp_icd.json")),
     };
     if let Some(icd) = icd {
         if !icd.is_file() {
             return Err(format!("{}: no such driver manifest", icd.display()));
         }
         set.push(("VK_DRIVER_FILES".to_owned(), path(&icd)));
+    }
+    if windows && driver == Driver::System {
+        set.push((NO_DOZEN.0.to_owned(), NO_DOZEN.1.to_owned()));
     }
     Ok(set)
 }
@@ -632,8 +655,8 @@ fn layer_paths(implicit: &Path, no_layers: &Path) -> [(String, String); 2] {
 /// directories, which no variable moves, it reads too.
 const XDG: [&str; 4] = ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CONFIG_DIRS", "XDG_DATA_DIRS"];
 
-fn settings_dirs(driver: Driver, no_layers: &Path) -> Vec<(String, String)> {
-    if cfg!(windows) {
+fn settings_dirs(driver: Driver, no_layers: &Path, windows: bool) -> Vec<(String, String)> {
+    if windows {
         return Vec::new();
     }
     let kept = |name: &str| driver == Driver::System && name == "XDG_DATA_DIRS";
@@ -792,7 +815,8 @@ impl Run {
     /// `layers`, the loader's only implicit layer path, an empty directory at `no_layers`, its
     /// explicit layer path, `validators` on, Metal's validation
     /// where the driver runs under it, the suite's shaders in `shaders` and, under `system`,
-    /// the device `adapter` names.
+    /// the device `adapter` names. Under `system` on Windows the loader disables Mesa's Dozen
+    /// (`VK_LOADER_DRIVERS_DISABLE`).
     ///
     /// # Errors
     /// When the driver's manifest is not where this host keeps it.
@@ -803,12 +827,25 @@ impl Run {
         validators: Validators,
         adapter: Option<&str>,
     ) -> Result<Self, String> {
+        Self::environment_on(cfg!(windows), driver, sdk, dirs, validators, adapter)
+    }
+
+    /// [`environment`](Self::environment) as Windows sets it where `windows`, and as another
+    /// host does where not, whichever host this is.
+    fn environment_on(
+        windows: bool,
+        driver: Driver,
+        sdk: &Sdk,
+        dirs: [&Path; 3],
+        validators: Validators,
+        adapter: Option<&str>,
+    ) -> Result<Self, String> {
         let [layers, no_layers, shaders] = dirs;
         let path = |path: &Path| path.to_string_lossy().into_owned();
         let mut set: Vec<(String, String)> = Vec::new();
-        set.extend(loader_and_driver(driver, sdk)?);
+        set.extend(loader_and_driver(driver, Some(sdk), windows)?);
         set.extend(layer_paths(layers, no_layers));
-        set.extend(settings_dirs(driver, no_layers));
+        set.extend(settings_dirs(driver, no_layers, windows));
         for (name, value) in validators.settings() {
             set.push(((*name).to_owned(), (*value).to_owned()));
         }
@@ -837,7 +874,8 @@ impl Run {
     /// Metal validation, so the figures are the driver's alone. The loader is `sdk`'s where one
     /// is given, and the driver's manifest is the SDK's, as
     /// [`environment`](Self::environment) pins it; under `system` with no SDK the system's
-    /// loader finds the system's drivers (Windows, where a measurement needs no layer).
+    /// loader finds the system's drivers (Windows, where a measurement needs no layer), and
+    /// on Windows disables Mesa's Dozen among them, as there.
     /// MoltenVK's warnings and errors still reach standard error, where the measurement's own
     /// sink fails on any message the device sends.
     ///
@@ -850,13 +888,21 @@ impl Run {
         no_layers: &Path,
         adapter: Option<&str>,
     ) -> Result<Self, String> {
-        let mut set = match sdk {
-            Some(sdk) => loader_and_driver(driver, sdk)?,
-            None if driver == Driver::System => Vec::new(),
-            None => return Err(format!("the driver {} is the pinned SDK's", driver.name())),
-        };
+        Self::measured_on(cfg!(windows), driver, sdk, no_layers, adapter)
+    }
+
+    /// [`measured`](Self::measured) as Windows sets it where `windows`, and as another host
+    /// does where not, whichever host this is.
+    fn measured_on(
+        windows: bool,
+        driver: Driver,
+        sdk: Option<&Sdk>,
+        no_layers: &Path,
+        adapter: Option<&str>,
+    ) -> Result<Self, String> {
+        let mut set = loader_and_driver(driver, sdk, windows)?;
         set.extend(layer_paths(no_layers, no_layers));
-        set.extend(settings_dirs(driver, no_layers));
+        set.extend(settings_dirs(driver, no_layers, windows));
         set.push(("MVK_CONFIG_LOG_LEVEL".to_owned(), "2".to_owned()));
         set.push(("MESA_VK_IGNORE_CONFORMANCE_WARNING".to_owned(), "1".to_owned()));
         if let Some(adapter) = adapter {
@@ -1605,7 +1651,92 @@ mod tests {
         }
     }
 
-    /// Where each host's SDK is: `VULKAN_SDK` first on the hosts an installer serves, the
+    /// The owner's ruling of 8 December 2026: every run under `system` on Windows, gated or
+    /// measured, with the SDK or without it, has the loader disable Mesa's Dozen and still
+    /// names no driver manifest; no run of another driver, or on another host, disables a
+    /// driver. Each host's set is asked for on this one.
+    #[test]
+    fn under_system_on_windows_a_run_disables_dozen_alone() {
+        let root = scratch("dozen");
+        let [layers, no_layers] = [root.join("layers"), no_layer_dir(&root).unwrap()];
+        let dirs = [layers.as_path(), no_layers.as_path(), root.as_path()];
+        let disabled = |run: &Run| value(run, "VK_LOADER_DRIVERS_DISABLE");
+        let dozen = Some("*dzn_icd.*".to_owned());
+        let windows = Sdk::at(Host::Windows, root.clone());
+        let mut on_windows = Vec::new();
+        for validators in [Validators::Plain, Validators::GpuAssisted] {
+            let adapter = Some("NVIDIA");
+            let gated =
+                Run::environment_on(true, Driver::System, &windows, dirs, validators, adapter);
+            on_windows.push(gated.unwrap());
+        }
+        for sdk in [None, Some(&windows)] {
+            on_windows.push(Run::measured_on(true, Driver::System, sdk, &no_layers, None).unwrap());
+        }
+        for run in &on_windows {
+            assert_eq!(disabled(run), dozen, "{:?}", run.set);
+            for name in XDG.iter().chain(&["VK_DRIVER_FILES", "LD_LIBRARY_PATH"]) {
+                assert_eq!(value(run, name), None, "{name} in {:?}", run.set);
+            }
+        }
+        let icds = root.join("icd.d");
+        fs::create_dir_all(&icds).unwrap();
+        for icd in ["MoltenVK_icd.json", "libkosmickrisp_icd.json", "lvp_icd.x86_64.json"] {
+            fs::write(icds.join(icd), "{}").unwrap();
+        }
+        let mut elsewhere = vec![Run::measured_on(false, Driver::System, None, &no_layers, None)];
+        for host in [Host::MacOs, Host::Linux] {
+            let sdk = Sdk { icds: Some(icds.clone()), ..Sdk::at(host, root.clone()) };
+            for driver in [Driver::Lavapipe, Driver::MoltenVk, Driver::KosmicKrisp, Driver::System]
+            {
+                for validators in [Validators::Plain, Validators::GpuAssisted] {
+                    elsewhere
+                        .push(Run::environment_on(false, driver, &sdk, dirs, validators, None));
+                    if driver != Driver::System {
+                        // A driver the SDK pins is the run's one driver, on any host.
+                        elsewhere
+                            .push(Run::environment_on(true, driver, &sdk, dirs, validators, None));
+                    }
+                }
+                elsewhere.push(Run::measured_on(false, driver, Some(&sdk), &no_layers, None));
+            }
+        }
+        for run in elsewhere {
+            let run = run.unwrap();
+            assert_eq!(disabled(&run), None, "{:?}", run.set);
+        }
+        // The forms the tool calls take this host's set.
+        let measured = Run::measured(Driver::System, None, &no_layers, None).unwrap();
+        assert_eq!(disabled(&measured).is_some(), cfg!(windows));
+        // The loader takes a glob starred at both ends as a part of the manifest's file name,
+        // compared without regard to case: Dozen's on each architecture, and no other driver's.
+        let part = NO_DOZEN.1.strip_prefix('*').and_then(|glob| glob.strip_suffix('*')).unwrap();
+        assert!(!part.contains('*') && !part.contains(','), "{part}");
+        let named = |file: &str| file.to_ascii_lowercase().contains(&part.to_ascii_lowercase());
+        for file in
+            ["dzn_icd.x64.json", "dzn_icd.x86.json", "dzn_icd.x86_64.json", "dzn_icd.aarch64.json"]
+        {
+            assert!(named(file), "{file}");
+        }
+        let others = [
+            "nv-vk64.json",
+            "nv-vk32.json",
+            "igvk64.json",
+            "igvk32.json",
+            "amd-vulkan64.json",
+            "intel_icd.x86_64.json",
+            "radeon_icd.x86_64.json",
+            "lvp_icd.x86_64.json",
+            "MoltenVK_icd.json",
+            "libkosmickrisp_icd.json",
+        ];
+        for file in others {
+            assert!(!named(file), "{file}");
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Where each host's SDK is:`VULKAN_SDK` first on the hosts an installer serves, the
     /// installer's own place without it; on Linux the unpacked archive whatever is set.
     #[test]
     fn the_sdk_is_where_its_host_keeps_it() {

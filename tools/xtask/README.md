@@ -587,7 +587,10 @@ standard error as it comes.
   other whose name contains it. Where its driver reports `VK_MSFT_layered_driver`, the loader
   lists a D3D12-layered device, `Microsoft Direct3D12 (<name>)`, after its native one, so the
   native device's whole name chooses it; where the layered one is listed first, the native
-  name is refused. A run given a whole name is held to it whole: the device it names must have
+  name is refused. On Windows that driver has been Mesa's Dozen, which a run under `system`
+  has the loader disable (`VK_LOADER_DRIVERS_DISABLE`, under "GPU runs"), so the loader lists
+  the native devices alone; the rule stands for a loader older than 1.3.234, which ignores the
+  variable and lists Dozen's, and for another layered driver. A run given a whole name is held to it whole: the device it names must have
   that name, not one containing it. A part of two devices' names is refused, the refusal naming
   the whole names that would choose one. Two GPUs of one name, as MoltenVK's and KosmicKrisp's
   `Apple M1` under `--driver system` on the M1, are refused whatever part or whole of it is
@@ -973,8 +976,16 @@ so each writes its report.
      run needs of them it takes as an argument, or sets itself after the removal;
    - the driver is `VK_DRIVER_FILES`: lavapipe's manifest in `/usr/share/vulkan/icd.d/`,
      MoltenVK's or KosmicKrisp's in the SDK's `share/vulkan/icd.d/`; under `system`, on Windows
-     the only driver a run takes, the loader's own search, and `--adapter <name>` selects the
-     device by a part of its name
+     the only driver a run takes, the loader's own search, which every process of a Windows
+     run, `vulkaninfo`'s among them, narrows by `VK_LOADER_DRIVERS_DISABLE=*dzn_icd.*`:
+     the loader then loads no Mesa Dozen, the Vulkan driver on Direct3D 12 that it finds in
+     Microsoft's Direct3D mapping layers package, which lists a D3D12 device of each adapter
+     and of WARP, and wrote `MESA: error: ID3D12DeviceFactory::CreateDevice failed` into a
+     laptop's device test that passed. The loader compares the glob, ignoring case, with each
+     driver manifest's file name, `dzn_icd.<arch>.json` on every architecture; it honours the
+     variable from 1.3.234, and warns of each manifest it disables through the debug
+     messenger chained at instance creation (loader 1.4.363, `loader_icd_scan`). Under
+     `system` `--adapter <name>` selects the device by a part of its name
      (`LACTOSE_GPU_ADAPTER`, which the tests' request reads, and the client's own `--adapter`,
      step 7);
    - the validators are core, synchronisation (with its check of a load after a store) and
