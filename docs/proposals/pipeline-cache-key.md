@@ -29,7 +29,7 @@ whether `seal_cache` and `open_cache` freeze as they are or take a key.
 This proposal decides three things and defers one. The facade takes no key, and the two functions
 freeze as they are. A cache's payload becomes a stated residual whose guard is a duty of the
 caller's. A key kept in a file is never built. Whether the client's file takes a key that the
-operating system holds is decided before a build runs on a machine that is not the owner's.
+operating system holds is decided before a build leaves the owner's machines.
 
 ## What the seal is today
 
@@ -117,7 +117,7 @@ saves seconds of start-up and no stutter in play: 96 pipelines cost 1.3 s cold u
 an author from promising a gain. Whether players of this engine would place such a file is not
 established, and the first version's claim that such a player would as readily replace a shader or
 a library had nothing in the tree behind it. The decision does not rest on either guess. It is
-taken when a build reaches players, with that build's facts.
+taken before a build leaves the owner's machines, with that build's facts.
 
 **What a key does not do.**
 
@@ -148,9 +148,9 @@ Recommended.** The hazard is written where D158's other two residuals are:
 `crates/rhi-api/README.md`, "The rules" and "The pipeline cache", and `crates/rhi-vulkan/SAFETY.md`.
 A cache's payload is trusted as the driver's own once the seal, the identity and the header pass,
 as a shader's code is trusted as the cook's. The guard is stated as a duty of the caller's, and
-`lactose-app-client` is named as not yet meeting it. Before a build runs on a machine that is not
-the owner's, the client hardens how it keeps the file, and the owner decides whether the file takes
-a key the operating system holds.
+`lactose-app-client` is named as not yet meeting it. Before a build leaves the owner's machines,
+the client hardens how it keeps the file, and the owner decides whether the file takes a key the
+operating system holds.
 
 **B. Narrow `seal_cache`, with no key.** There are three ways, and none closes anything.
 
@@ -202,7 +202,7 @@ binary, so that is worth nothing yet. Every key worth building is C2's.
 | `lactose-rhi-null` | Nothing | Nothing under a lint; it joins section 21's table if the function is `unsafe` | As Vulkan, over its stage keys | Nothing |
 | `lactose-rhi-metal`, later | Seals and opens as the README says; it names its private copy's directory itself | As A | Two calls take the key; the private copy's directory is still owed | As A |
 | The conformance suite | Nothing; its cache cases stand | Named in the lint's list | The harness passes a key to every device it makes; two cases added; the thirty construction sites of `DeviceRequest` in seven crates gain a field where they spell every field | Nothing |
-| The caller | Two file defects fixed after the hold; the file's keeping hardened before a build runs on a machine that is not the owner's | As A | Makes, stores and reads the key; the per-user directory is built now | The same as C1, and the tag |
+| The caller | Two file defects fixed after the hold; the file's keeping hardened before a build leaves the owner's machines | As A | Makes, stores and reads the key; the per-user directory is built now | The same as C1, and the tag |
 | New dependencies | None | None | `hmac` and `sha2` in `lactose-rhi-api`, which `lactose-app` and so the server link; `getrandom` in the client | A key in a file: `hmac`, `sha2` and `getrandom` in `lactose-app-client`. A key in the store: the store's bindings in `lactose-platform`, which is FFI |
 | What it adds over today | The residual is written down, its guard has an owner, and the one key that would matter has a date | Nothing against a file | A writer who cannot read the key is refused before the driver | The same as C1; with the store's key, a downloaded cache is refused too |
 
@@ -272,7 +272,7 @@ amendment, and this proposal is that pass. So the choice is when, not whether it
 
 | | Amend before the freeze decision (C1 after the hold) | Freeze now, amend later if a fact calls for it |
 |---|---|---|
-| Agent runs | 8 to 10: the lane, `reviewer` and `reviewer-gpu`, two or three fix rounds each with its `reviewer-diff`, and `merger`. Seven crates and device runs make one fix round unlikely | None now. Later, the same lane, and `lactose-rhi-metal`'s two calls and `SAFETY.md` with it |
+| Agent runs | 14 to 21. The facade's 8 to 10: the lane, `reviewer` and `reviewer-gpu`, two or three fix rounds each with its `reviewer-diff`, and `merger`; seven crates and device runs make one fix round unlikely. The key's home in the client: `cache-key-file`'s 6 or 11 | None now. Later, the same lane, and `lactose-rhi-metal`'s two calls and `SAFETY.md` with it |
 | The exit | Exit step 5 waits for it. It cannot merge while the hold stands, and the freeze decision cannot be written until it has | Step 5 is free. The freeze decision cites D167 |
 | The records | It changes measured inputs after the measurement commit: the sources of the facade, both backends and the client, the request sites of three more crates, and `Cargo.lock`. Its runs of `rhi-conformance`, `gpu-cost` and `triangle` are steering (plan, section 3). The freeze decision is written from the conformance files of record under lavapipe, MoltenVK and the laptop's RTX 4070, which would predate the seal it freezes unless the owner sits those machines again | Untouched |
 | The lock | `hmac` and `subtle` enter `Cargo.lock`, in a push made alone with its Windows check (D125) | None now |
@@ -283,7 +283,7 @@ Freezing now loses nothing. The format carries a version, and `open_cache` answe
 before it reads the checksum, so a keyed version 2 stays open at the cost of one cold start. A key
 has a home that never touches the facade, which is C2. The review adds a third route: a
 process-wide key that the two functions read, which changes no backend either. Amending first
-spends eight runs or more and the exit's time on a key that stops no writer C2 does not.
+spends fourteen runs or more and the exit's time on a key that stops no writer C2 does not.
 
 ## The recommendation
 
@@ -295,14 +295,14 @@ shader's code. Its guard is a duty of the caller's, and four pieces of work carr
 - after the hold, a small lane mends the two defects of the client's file handling (a new row,
   milestone 3);
 - `lactose-rhi-metal`'s lane names its private copy's directory itself (a new row, milestone 3);
-- before a build runs on a machine that is not the owner's, `lactose-app-client` hardens how it
-  keeps the file (row 256, milestone 5, where D155's per-user directory is also owed);
+- before a build leaves the owner's machines, `lactose-app-client` hardens how it keeps the file
+  (row 256, milestone 5, where D155's per-user directory is also owed);
 - before that same build, the owner decides whether the client's file takes a key the operating
   system holds (row 256, milestone 5).
 
 **The key at the client's file is re-gated, not refused.** The review's choice was between
-recording "no key" with "a build that reaches players" as what reopens it, and re-gating the key.
-A build that reaches players is the project's own plan. A decision whose reopening is certain is a
+recording "no key" with a build that leaves the owner's machines as what reopens it, and re-gating
+the key. Such a build is the project's own plan. A decision whose reopening is certain is a
 deferral written as a decision, so D167 says what it is: the facade's question is closed, and the
 client's is milestone 5's. A key in a file is closed too, as not worth building. What is deferred
 is the one key that stops a writer nothing else stops.
@@ -316,10 +316,10 @@ milestone's plan reads before it decides. It is not decided now because its inpu
 which platforms ship, whether the macOS build is signed with the hardened runtime, where a shipped
 build keeps its shaders and who may choose them.
 
-Two facts would change the recommendation itself. The first is a build that is to reach players
-before milestone 5: the milestone-5 items then come forward with it. The second is a second caller
-of the facade that stores caches of its own, which would make a key below the caller worth its
-cost.
+Two facts would change the recommendation itself. The first is a build that is to leave the
+owner's machines before milestone 5: the milestone-5 items then come forward with it. The second
+is a second caller of the facade that stores caches of its own, which would make a key below the
+caller worth its cost.
 
 ## The lanes
 
@@ -347,10 +347,10 @@ edits `crates/rhi-api/src/pipeline.rs` or `src/caps.rs` after milestone 2's exit
 
 | Lane | What it does | Needs | Proof it owes | Runs |
 |---|---|---|---|---|
-| `cache-file`: recommended, and the coordinator's to route | In `lactose-app-client`'s `src/shaders.rs` and its README. `store` makes its temporary file new, under a name of its own choosing, and renames it. `load` opens without following a link, refuses what is not a regular file, and reads no more than a bound the lane states against row 15's sizes | The hold ended | A test for each in a directory the test makes: a link at the old partial's name is not written through; a link, a FIFO and a file past the bound at the cache's path each give `load` no bytes and return. On Windows the lane says what stands for a link and a FIFO, or that nothing does. Every merge gate of `docs/agents.md`; the push alone if a manifest changes (D125) | 5: a small lane |
-| `cache-key-store` (C2, the store's key): the planner's leaning for milestone 5, not for now | `lactose-platform` gains a per-user protect and unprotect over DPAPI and the Keychain, with section 21's entry for `platform` amended; `lactose-app-client`'s `PipelineCache` calls it, and the default path and the client's checks of row 256 come with it | The hold ended. Milestone 5's facts, or the owner's ruling to build without them | Tests in both crates: a file protected under another user's or another machine's key gives `load` no bytes and the device starts `Empty`; a missing key is made and the cache starts empty; no store runs with no cache and no error. The Windows half runs in CI's Windows job or on the owner's machines. The cost at start-up, measured. Every merge gate; the lock's push alone if a crate is added (D125) | 11 to 13: a lane in `lactose-platform` of 5 to 7, then the client's 6 |
+| `cache-file`: recommended, and the coordinator's to route | In `lactose-app-client`'s `src/shaders.rs` and its README. `store` makes its temporary file new, under a name of its own choosing, and renames it. `load` opens with the platform's no-follow and non-blocking flags, then checks the type and the length of the file it opened, never the path before the open, and reads no more than a bound the lane states against row 15's sizes | The hold ended | A test for each in a directory the test makes. The store's test plants its link at the name the store will open, through a seam that fixes that name, so that the old `std::fs::write` fails it by writing through the link and a mere change of name does not pass it. A link, a FIFO and a file past the bound at the cache's path each give `load` no bytes and return. On Windows the lane says what stands for a link and a FIFO, or that nothing does. Every merge gate of `docs/agents.md`; the push alone if a manifest changes (D125) | 5: a small lane |
+| `cache-key-store` (C2, the store's key): the planner's leaning for milestone 5, not for now | `lactose-platform` gains a per-user protect and unprotect over DPAPI and the Keychain, with section 21's entry for `platform` amended; Linux has no store in this lane and loads its cache as today; `lactose-app-client`'s `PipelineCache` calls it, and the default path and the client's checks of row 256 come with it | The hold ended. Milestone 5's facts, or the owner's ruling to build without them | Tests in both crates: a file protected under another user's or another machine's key gives `load` no bytes and the device starts `Empty`; a missing key is made and the cache starts empty; no store runs with no cache and no error. The Windows half runs in CI's Windows job or on the owner's machines. The cost at start-up, measured. Every merge gate; the lock's push alone (D125) | 13 to 17: 2 to 4 for section 21's amendment, a planner pass and its review; a lane in `lactose-platform` of 5 to 7; then the client's 6 |
 | `cache-key-file` (C2, a key in a file): not recommended | In `lactose-app-client`: `src/shaders.rs`, `src/main.rs`, `Cargo.toml`, the README, the workspace manifest and `Cargo.lock`. `PipelineCache` gains the key's file, the tag on `store` and its check on `load`, and the default path and the key move to a per-user directory | The hold ended. The owner's answer on where the per-user directory is resolved | Tests in the crate: a file sealed under another key gives `load` no bytes, so the device starts `Empty` and the driver sees none; a missing key is made and the cache starts empty; a key that cannot be written runs with no cache and no error. The cost at start-up, measured. Every merge gate, with `cargo deny check` on the new entries; the lock's push alone (D125) | 6 where the client resolves the directory from the environment: a small lane's 5, and 1 for `reviewer-gpu`. 11 where `lactose-platform` does: a lane there of 5 first. The lock's push alone either way |
-| `cache-key` (C1): not recommended | The signatures above in `crates/rhi-api/src/pipeline.rs` and `src/caps.rs`; the suite's harness and cases; `lactose-rhi-null`'s and `lactose-rhi-vulkan`'s `pipeline.rs`, READMEs and `SAFETY.md`; the request sites of seven crates; and all of `cache-key-file` but its tag | The same, and it merges before the freeze decision is written | The same tests, and two suite cases on every backend: a cache sealed under another key starts `Rejected` with no message, refused before the driver; a device made with no key starts `Empty` and returns no cache. `cargo xtask gpu` under MoltenVK and KosmicKrisp on the M1 under the GPU lock, lavapipe in CI, and the Windows machines as the owner rules | 8 to 10, and the lock's push alone |
+| `cache-key` (C1): not recommended | The signatures above in `crates/rhi-api/src/pipeline.rs` and `src/caps.rs`; the suite's harness and cases; `lactose-rhi-null`'s and `lactose-rhi-vulkan`'s `pipeline.rs`, READMEs and `SAFETY.md`; the request sites of seven crates; and all of `cache-key-file` but its tag | The same, and it merges before the freeze decision is written | The same tests, and two suite cases on every backend: a cache sealed under another key starts `Rejected` with no message, refused before the driver; a device made with no key starts `Empty` and returns no cache. `cargo xtask gpu` under MoltenVK and KosmicKrisp on the M1 under the GPU lock, lavapipe in CI, and the Windows machines as the owner rules | 14 to 21: 8 to 10 for the facade, and `cache-key-file`'s 6 or 11 for the key's home. The lock's push alone |
 
 Where the per-user directory is resolved has a recommendation of its own: `lactose-platform`. The
 client's checks of row 256 need to know who the user is and whether the process is elevated, and
@@ -370,11 +370,11 @@ The new rows name each other by subject and by D167, never by a row number.
 OLD:
 | The pipeline cache's seal is a checksum and no key (D158; D165's addendum of lane `laptop-gate`; `reviewer-gpu`'s G5 there). `lactose-rhi-vulkan` hands the driver only a payload that passes the seal under the device's identity and whose Vulkan header, as far as the payload holds it, names the device, which keeps a corrupt, a truncated or a stale file from the driver. Bytes framed as a seal by hand, or through `lactose_rhi_api::seal_cache`, which is public and safe, pass both checks and reach `vkCreatePipelineCache` through `DeviceRequest::pipeline_cache`, and a driver handed bytes it did not write is outside valid usage (VUID-VkPipelineCacheCreateInfo-initialDataSize-00768 and -00769), which the layer checks for neither. `crates/rhi-vulkan/SAFETY.md` states it. No code of the engine's does it: `seal_cache`'s callers are the two backends, which seal what the device returned, the conformance suite, under an identity of its own, and one device test's stale case, which the header's check refuses before the driver. **Open**: closing it needs a keyed seal, a MAC under a secret the installation holds, since narrowing `seal_cache` stops no bytes written to the cache's file. A key changes `seal_cache` and `open_cache`. Owed at the exit: the decision on `rhi-api`'s freeze (plan decision 5.13) says whether the two freeze as they are or take a key. The seal itself is a lane's after the hold | 2 |
 NEW:
-| The pipeline cache's seal is a checksum and no key (D158; D165's addendum of lane `laptop-gate`; `reviewer-gpu`'s G5 there). `lactose-rhi-vulkan` hands the driver only a payload that passes the seal under the device's identity and whose Vulkan header, as far as the payload holds it, names the device, which keeps a corrupt, a truncated or a stale file from the driver. Bytes framed as a seal by hand, or through `lactose_rhi_api::seal_cache`, which is public and safe, pass both checks and reach `vkCreatePipelineCache` through `DeviceRequest::pipeline_cache`, and a driver handed bytes it did not write is outside valid usage (VUID-VkPipelineCacheCreateInfo-initialDataSize-00768 and -00769), which the layer checks for neither. `crates/rhi-vulkan/SAFETY.md` states it. No code of the engine's does it: `seal_cache`'s callers are the two backends, which seal what the device returned, the conformance suite, under an identity of its own, and one device test's stale case, which the header's check refuses before the driver. **Decided** (D167; `docs/proposals/pipeline-cache-key.md`): `lactose-rhi-api`'s facade takes no key, and `seal_cache` and `open_cache` freeze as they are at seal version 1. A cache's payload is the facade's third stated residual, beside D158's two, trusted as the driver's own once the seal, the identity and the header pass. Its guard is a duty of the caller's. No key that a file alone holds is built: against another account it stops what the file's place stops, and a downloaded cache brings its own. **Open**, both before a build runs on a machine that is not the owner's. First, what `lactose-app-client` does with the file, which is `pipeline-cache.bin` in the working directory unless `--cache` names another, read as it is found. The client is to write through a temporary file that it creates new; open no link, and read only a regular file of bounded length; start empty from a file, or from a directory, that is not the user's or that another can write, `--cache`'s included; keep its default in the user's local cache directory, which neither roams nor syncs, is not Windows's `LocalLow` and holds nothing the game received from others; and read no cache when the process is elevated. The first two are owed sooner, under the row on `PipelineCache`. Who the user is and whether the process is elevated are FFI, so they are `lactose-platform`'s to answer. Second, whether the client's file takes a key that the operating system's per-user store holds (DPAPI, the Keychain, the Secret Service). It is the one key that refuses a cache the player was given and placed: one crafted file passes the seal on every machine with that GPU and driver, since the identity is no secret, and a private directory does not refuse what its owner puts in it. On a macOS build signed with the hardened runtime it would also refuse a same-user program's file, which no directory outside a sandbox container does, for Vulkan's cache and not for `lactose-rhi-metal`'s private copy. Owed for that decision: which platforms ship, whether the macOS build is so signed, where a shipped build keeps its shaders and who may choose them, and how each store binds a secret to a user or to the client, which the proposal's review read in part | 5 |
+| The pipeline cache's seal is a checksum and no key (D158; D165's addendum of lane `laptop-gate`; `reviewer-gpu`'s G5 there). `lactose-rhi-vulkan` hands the driver only a payload that passes the seal under the device's identity and whose Vulkan header, as far as the payload holds it, names the device, which keeps a corrupt, a truncated or a stale file from the driver. Bytes framed as a seal by hand, or through `lactose_rhi_api::seal_cache`, which is public and safe, pass both checks and reach `vkCreatePipelineCache` through `DeviceRequest::pipeline_cache`, and a driver handed bytes it did not write is outside valid usage (VUID-VkPipelineCacheCreateInfo-initialDataSize-00768 and -00769), which the layer checks for neither. `crates/rhi-vulkan/SAFETY.md` states it. No code of the engine's does it: `seal_cache`'s callers are the two backends, which seal what the device returned, the conformance suite, under an identity of its own, and one device test's stale case, which the header's check refuses before the driver. **Decided** (D167; `docs/proposals/pipeline-cache-key.md`): `lactose-rhi-api`'s facade takes no key, and `seal_cache` and `open_cache` freeze as they are at seal version 1. A cache's payload is the facade's third stated residual, beside D158's two, trusted as the driver's own once the seal, the identity and the header pass. Its guard is a duty of the caller's. No key that a file alone holds is built: against another account it stops what the file's place stops, and a downloaded cache brings its own. **Open**, both before a build leaves the owner's machines. First, what `lactose-app-client` does with the file, which is `pipeline-cache.bin` in the working directory unless `--cache` names another, read as it is found. The client is to write through a temporary file that it creates new; open no link, and read only a regular file of bounded length; start empty from a file, or from a directory, that is not the user's or that another can write, `--cache`'s included; keep its default in the user's local cache directory, which neither roams nor syncs, is not Windows's `LocalLow` and holds nothing the game received from others; and read no cache when the process is elevated. The first two are owed sooner, under the row on `PipelineCache`. Who the user is and whether the process is elevated are FFI, so they are `lactose-platform`'s to answer. Second, whether the client's file takes a key that the operating system's per-user store holds (DPAPI, the Keychain, the Secret Service). It is the one key that refuses a cache the player was given and placed: one crafted file passes the seal on every machine with that GPU and driver, since the identity is no secret, and a private directory does not refuse what its owner puts in it. On a macOS build signed with the hardened runtime it would also refuse a same-user program's file, which no directory outside a sandbox container does, for Vulkan's cache and not for `lactose-rhi-metal`'s private copy. Owed for that decision: which platforms ship, whether the macOS build is so signed, where a shipped build keeps its shaders and who may choose them, and how each store binds a secret to a user or to the client, which the proposal's review read in part | 5 |
 
 === docs/verification.md after line 261, the file's last line and the table's last row: two rows added, in this order
 ADD:
-| `lactose-app-client`'s `PipelineCache` trusts the directory its file is in (D167; the review of `docs/proposals/pipeline-cache-key.md`, whose probe linked the shipped type and ran 10 of 10 on macOS). `store` writes the bytes with `std::fs::write` to the fixed name `<cache>.partial` and renames that over the cache (`crates/app-client/src/shaders.rs`). A link planted at that name is written through: `store` returned `Ok`, a file of the user's outside the directory held the cache's bytes, and the cache's path became a link to it. `load` reads whatever is at the path with `std::fs::read`: a FIFO there never returned, so the client's start hangs, and by inspection a link to an endless device reads without bound. A writer of the cache's directory gets both through no driver, and no key changes either. Shown on macOS; Linux runs the same code; Windows was not probed. **Open**: a lane after the hold makes the temporary file new under a name of its own choosing, opens the cache without following a link, refuses what is not a regular file and bounds what it reads against the cache sizes in the row on MoltenVK and KosmicKrisp, with a test for each. It is separate from the directory's move and the client's other duties, which are the seal's row's | 3 |
+| `lactose-app-client`'s `PipelineCache` trusts the directory its file is in (D167; the review of `docs/proposals/pipeline-cache-key.md`, whose probe linked the shipped type and ran 10 of 10 on macOS). `store` writes the bytes with `std::fs::write` to the fixed name `<cache>.partial` and renames that over the cache (`crates/app-client/src/shaders.rs`). A link planted at that name is written through: `store` returned `Ok`, a file of the user's outside the directory held the cache's bytes, and the cache's path became a link to it. `load` reads whatever is at the path with `std::fs::read`: a FIFO there never returned, so the client's start hangs, and by inspection a link to an endless device reads without bound. A writer of the cache's directory gets both through no driver, and no key changes either. Shown on macOS; Linux runs the same code; Windows was not probed. **Open**: a lane after the hold makes the temporary file new under a name of its own choosing; opens the cache with no-follow and non-blocking flags and then checks the type and the length of the file it opened, never the path before the open, since a FIFO blocks in the open itself and a check before it races; and reads no more than a bound set against the cache sizes in the row on MoltenVK and KosmicKrisp. Each has a test, and the store's test plants its link at the name the store will open, so that the old `std::fs::write` fails it and a mere change of name does not pass it. It is separate from the directory's move and the client's other duties, which are the seal's row's | 3 |
 | `lactose-rhi-metal`'s private copy of the pipeline cache (D167). Metal loads a binary archive by URL, so the backend writes the payload it opened to a file of its own and loads that (`crates/rhi-api/README.md`, "The pipeline cache"). Metal reads the path after the backend's check, so a file that another can replace between the two is a payload no check saw, with a key or without one. The backend names the directory itself, and `DeviceRequest` gains no field for it: the per-user temporary directory that the system gives the process, in which the backend creates the file new, under a name of its own choosing, readable and writable by the user alone. That guards against another account. It does not guard against a program running as the same user, from which no directory outside a sandbox container is private; on a macOS build signed with the hardened runtime that is part of the seal's row's second question, and a key the Keychain holds would not cover this copy. **Open**: the lane that builds `lactose-rhi-metal` says in its `SAFETY.md` where the directory is and how it is found, checks its owner and mode in a test, and says whether Metal reads the file after the archive is made, which decides when the copy is removed | 3 |
 ~~~
 
@@ -432,8 +432,8 @@ write is the driver's. No check of a backend's can tell such bytes from the driv
 The guard is a duty of the caller's and no check of the facade's: the caller is to keep the
 file where only the user it runs as can write ("The pipeline cache"). `lactose-app-client`
 does not meet it yet, and whether its file also takes a key that the operating system holds
-is decided before a build runs on a machine that is not the owner's (verification row 256).
-The facade takes no key.
+is decided before a build leaves the owner's machines (verification row 256). The facade
+takes no key.
 ~~~
 
 **`crates/rhi-vulkan/SAFETY.md`.** The third residual, and the cache bullet's pointer to it.
@@ -503,10 +503,12 @@ OLD:
 NEW:
     a safe call that some argument drives into a Vulkan valid-usage violation or a Metal
     API-validation error is unsound whatever its docs ask of the caller; the layer's VUID, or
-    Metal's validation message, is the trigger. The residuals the decisions log states for the
-    facade are the exception (D158's two and D167's): a breach inside one is a finding only
-    where the backend's `SAFETY.md` does not name it, or where the guard it names is neither
-    kept nor held open by a verification row. Each `// SAFETY:` names the valid usage it relies
+    Metal's validation message, is the trigger. D158's two residuals and D167's, and no other,
+    are the exception. A breach is inside one only where the input that reaches it passes every
+    check the residual names, and the backend's `SAFETY.md` names that residual. Where a check
+    the residual names is missing, weakened or skipped, the breach is a finding. So is a breach
+    where the residual's named guard is neither kept nor held open by a verification row whose
+    gate has not passed. Each `// SAFETY:` names the valid usage it relies
 ~~~
 
 **Not edited.** `crates/rhi-vulkan/README.md`'s bullet on the cache already says the checksum is
@@ -528,11 +530,11 @@ approval.
 
 ```json
 {"questions":[
-{"header":"Cache seal","question":"The pipeline cache file is guarded by a checksum, not a secret, so chosen bytes in that file reach the GPU driver (verification row 256). The review found one writer that only a key stops: a cache file a player downloads and places. A private directory does not refuse it, and a key kept in a file does not either, since the download brings its own. A key held by the operating system (DPAPI, the Keychain) does. No key of any kind needs `rhi-api` to change. What is decided now?","multiSelect":false,"options":[
-{"label":"Freeze keyless; key at M5 (Recommended)","description":"`seal_cache` and `open_cache` freeze as they are, and D167 records a cache's bytes as a stated residual whose guard is the client's duty. Documents only, nothing on the exit's path. A small lane after the hold, about 5 agent runs, mends two defects the review found in how the client writes and reads the file. Before a build runs on a machine that is not yours, the client hardens how it keeps the file, and you decide then whether it takes an OS-held key, with the platforms, the signing and the shipped layout known. A key kept in a file is ruled out."},
-{"label":"OS-held key now","description":"After the hold: `lactose-platform` gains a per-user protect and unprotect over DPAPI and the Keychain, which is FFI and amends section 21, and the client seals its file with it. About 11 to 13 agent runs in two lanes, a lockfile push made alone if a crate is added, and its Windows half runs in CI or on your machines. `rhi-api` still freezes as it is. It refuses a downloaded cache from now on, before any build reaches players and before signing and the shipped layout are decided."},
+{"header":"Cache seal","question":"The pipeline cache file is guarded by a checksum, not a secret, so chosen bytes in that file reach the GPU driver (verification row 256). The review found one writer that only a key stops, and two on a signed macOS build: a cache file a player downloads and places, and on that build a program running as the player. A private directory stops neither, and nor does a key kept in a file: the download brings its own, and the program reads it. A key held by the operating system (DPAPI, the Keychain) stops the download, and on that build is expected to stop the program. No key of any kind needs `rhi-api` to change. What is decided now?","multiSelect":false,"options":[
+{"label":"Freeze keyless; M5 decides (Recommended)","description":"`seal_cache` and `open_cache` freeze as they are, and D167 records a cache's bytes as a stated residual whose guard is the client's duty. Documents only, nothing on the exit's path. A small lane after the hold, about 5 agent runs, mends two defects the review found in how the client writes and reads the file. Before a build leaves your machines, the client hardens how it keeps the file, and you decide then whether it takes an OS-held key, with the platforms, the signing and the shipped layout known. A key kept in a file is ruled out."},
+{"label":"OS-held key now","description":"After the hold: `lactose-platform` gains a per-user protect and unprotect over DPAPI and the Keychain, which is FFI and amends section 21, and the client seals its file with it. About 11 to 13 agent runs in two lanes, plus 2 to 4 for section 21's amendment, a planner pass and its review: 13 to 17 in all. A lockfile push made alone, and its Windows half runs in CI or on your machines. `rhi-api` still freezes as it is. On Windows and macOS it refuses a downloaded cache from now on; Linux has no store in this lane and stays as it is. It is built before any build leaves your machines and before signing and the shipped layout are decided."},
 {"label":"File-held key now","description":"After the hold: HMAC-SHA-256 under a key in a per-user file, in `lactose-app-client`. About 6 agent runs if the client resolves the per-user directory itself, about 11 if `lactose-platform` does, and a lockfile push made alone either way for two new entries. `rhi-api` still freezes as it is. Against another account it stops only what a private directory also stops, and a download can bring its own key file."},
-{"label":"Key in the facade","description":"After the hold and before the freeze decision: `seal_cache` and `open_cache` take a key, the device request carries one, and both backends, the suite and about thirty request sites in seven crates change. 8 to 10 agent runs, a lockfile push made alone, the exit waits for it, and the conformance records of the measurement commit would predate the seal they freeze. It stops no writer that a key at the client's file does not."}]}
+{"label":"Key in the facade","description":"After the hold and before the freeze decision: `seal_cache` and `open_cache` take a key, the device request carries one, and both backends, the suite and about thirty request sites in seven crates change. 8 to 10 agent runs for the facade, on top of the 6 or 11 that the file-held key costs for the key's home in the client: 14 to 21 in all. A lockfile push made alone, the exit waits for it, and the conformance records of the measurement commit would predate the seal they freeze. As designed its key is in a file, so it stops only what the file-held key stops, and no downloaded cache."}]}
 ]}
 ```
 
@@ -572,7 +574,7 @@ first option's. Any other answer comes back to the planner: the second needs sec
 - **M7.** Corrected in the README's block and in the rider: `rhi-null`, the suite and the tests
   seal bytes that no driver is handed.
 - **M8.** Each keyed option lists the lock's push made alone. The file-held key is costed for both
-  places the directory could be resolved, and C1 is recosted at 8 to 10.
+  places the directory could be resolved, and C1 is recosted at 14 to 21, the key's home included.
 
 ## What this proposal could not establish
 
@@ -609,10 +611,9 @@ The date in angle brackets is the day of the owner's approval.
 a cache's payload is the third stated residual of `lactose-rhi-api`'s facade, its guard is a duty
 of the caller's that `lactose-app-client` does not yet meet, no key that a file alone holds is
 built, and whether the client's file takes a key the operating system holds is decided before a
-build runs on a machine that is not the owner's** (§3, §12.1, §20, §21, `lactose-rhi-api`,
-`lactose-rhi-null`, `lactose-rhi-vulkan`, `lactose-rhi-metal`, `lactose-app-client`,
-`lactose-platform`, `docs/plans/milestone-2.md`, `docs/verification.md`,
-`.claude/agents/reviewer-gpu.md`)
+build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`, `lactose-rhi-null`,
+`lactose-rhi-vulkan`, `lactose-rhi-metal`, `lactose-app-client`, `lactose-platform`,
+`docs/plans/milestone-2.md`, `docs/verification.md`, `.claude/agents/reviewer-gpu.md`)
 - Why: the seal of D158 is a checksum, and bytes framed to pass it reach the driver, which Vulkan
   allows only for bytes the driver wrote (row 256; D165's addendum of lane `laptop-gate`). The row
   left it to the freeze decision of plan decision 5.13 to say whether `seal_cache` and `open_cache`
@@ -634,10 +635,10 @@ build runs on a machine that is not the owner's** (§3, §12.1, §20, §21, `lac
     with that GPU and driver, since the identity is no secret. A download cannot carry a secret
     that the player's own store holds. On a macOS build signed with the hardened runtime such a key
     would also refuse a same-user program's file, for Vulkan's cache. It is decided before a build
-    runs on a machine that is not the owner's, at the client's file and through `lactose-platform`,
-    with what that build's plan knows and today does not: which platforms ship, whether the macOS
-    build is so signed, where a shipped build keeps its shaders and who may choose them, and how
-    each store binds a secret (row 256).
+    leaves the owner's machines, at the client's file and through `lactose-platform`, with what
+    that build's plan knows and today does not: which platforms ship, whether the macOS build is
+    so signed, where a shipped build keeps its shaders and who may choose them, and how each store
+    binds a secret (row 256).
   - *On Windows, on Linux and under the unsigned macOS development client, a program running as
     the user has more than the cache gives.* It can start the client with shaders and a cache of
     its choosing, and it can have the Vulkan loader load a library into the client. No key and no
@@ -652,12 +653,12 @@ build runs on a machine that is not the owner's** (§3, §12.1, §20, §21, `lac
     `pipeline-cache.bin` in the working directory, or any path `--cache` names, as it finds it.
     Two defects of its file handling are mended by a lane after the hold: `store` writes through a
     link planted at its temporary file's fixed name, and `load` never returns from a FIFO
-    (milestone 3). Before a build runs on a machine that is not the owner's, the client writes
-    through a temporary file it creates new, opens no link, reads only a regular file of bounded
-    length, starts empty from a file or a directory that is not the user's or that another can
-    write, keeps its default in the user's local cache directory, and reads no cache when elevated
-    (row 256, milestone 5, with the per-user directory D155 expects). No document states the guard
-    as met until it is.
+    (milestone 3). Before a build leaves the owner's machines, the client writes through a
+    temporary file it creates new, opens no link, reads only a regular file of bounded length,
+    starts empty from a file or a directory that is not the user's or that another can write,
+    keeps its default in the user's local cache directory, and reads no cache when elevated (row
+    256, milestone 5, with the per-user directory D155 expects). No document states the guard as
+    met until it is.
   - *`lactose-rhi-metal` names its private copy's directory itself.* Metal reads the path after
     the backend's check, so the copy rests in the per-user temporary directory the system gives
     the process, created new and readable by the user alone. `DeviceRequest` gains no field for it:
@@ -669,17 +670,20 @@ build runs on a machine that is not the owner's** (§3, §12.1, §20, §21, `lac
     `DeviceRequest::pipeline_cache`, a public field of bytes, and the file behind it.
   - *A stated residual is no review finding.* `reviewer-gpu`'s item 11 calls a safe call that an
     argument drives into a valid-usage breach unsound whatever its docs ask, which is how G5
-    arose. The item excepts the residuals that D158 and this entry state, where the backend's
-    `SAFETY.md` names them and the named guard is kept or held open by a row. The owner approves
-    that edit of the agent's definition with this entry.
+    arose. The item excepts D158's two residuals and this entry's, and no other. A breach is
+    inside one only where the input that reaches it passes every check the residual names, and
+    the backend's `SAFETY.md` names that residual. A check the residual names that is missing,
+    weakened or skipped is a finding: a residual covers what passes its checks, not the checks
+    failing. So is a guard that is neither kept nor held open by a verification row whose gate
+    has not passed. The owner approves that edit of the agent's definition with this entry.
   - *What reopens the facade's question.* A second caller of the facade that stores caches of its
     own. A cache meant for an installation that did not write it needs a publisher's signature and
     a new decision, not this key.
   - Rules out: a key on `seal_cache` or `open_cache`, or in `DeviceRequest`, at the freeze; a key
-    that a file alone holds; a key compiled into a binary; `unsafe fn seal_cache`; a field of
-    `DeviceRequest` that names `lactose-rhi-metal`'s private directory; a document that states the
-    caller's guard as kept while row 256 is open; in a build that runs on a machine that is not the
-    owner's, a cache file read from a directory another account can write, or read by an elevated
+    that a file alone holds; a secret key compiled into a binary; `unsafe fn seal_cache`; a field
+    of `DeviceRequest` that names `lactose-rhi-metal`'s private directory; a document that states
+    the caller's guard as kept while row 256 is open; in a build that has left the owner's
+    machines, a cache file read from a directory another account can write, or read by an elevated
     client.
 - Driven by: verification row 256; `reviewer-gpu`'s finding G5 on lane `laptop-gate`;
   `docs/proposals/pipeline-cache-key.md` and its review.
