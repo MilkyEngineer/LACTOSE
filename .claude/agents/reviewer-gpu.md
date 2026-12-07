@@ -171,7 +171,12 @@ validation-clean run on one driver is evidence, not proof. Expect defects of tha
     `tools/cook`'s Slang calls is yours: `reviewer-concurrency` excludes FFI. `rhi-api` is safe, so
     a safe call that some argument drives into a Vulkan valid-usage violation or a Metal
     API-validation error is unsound whatever its docs ask of the caller; the layer's VUID, or
-    Metal's validation message, is the trigger. Each `// SAFETY:` names the valid usage it relies
+    Metal's validation message, is the trigger. D158's two residuals and D167's, and no other,
+    are the exception. A breach is inside one only where the input that reaches it passes every
+    check the residual names, and the backend's `SAFETY.md` names that residual. Where a check
+    the residual names is missing, weakened or skipped, the breach is a finding. So is a breach
+    where the residual's named guard is neither kept nor held open by a verification row whose
+    gate has not passed. Each `// SAFETY:` names the valid usage it relies
     on, and the code meets it: create-info chains and slices outlive the call; children are
     destroyed before their parent and after the GPU's last use (item 2); memory the GPU may write is
     read by raw copy after the wait, never through a reference held while the GPU may write it.

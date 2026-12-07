@@ -834,9 +834,20 @@ is a supertrait of `Encoder` so a backend recovers its own type in a submit.
 - A backend hands its driver only what `open_cache` returned for its own identity. Bytes
   that fail it, and bytes the driver then refuses, start the cache empty: the constructor
   never fails for them, sends no message, and reports `CacheStart::Rejected`.
+- The seal keeps a corrupt, a truncated, a stale and a foreign file from the driver, and no
+  more. Its checksum is no secret, and a payload it passes is trusted as the driver's own
+  (the third residual of "The rules"; D167). Keeping other writers from the file is a duty
+  of the caller's and no check of the facade's: the file is to rest where only the user the
+  process runs as can write, and what is read is to be a regular file of the user's own.
+  `lactose-app-client` does not meet that duty yet (verification row 256).
+- `seal_cache` is for backends. A device backend seals what its driver returned and nothing
+  else. `rhi-null` has no driver and seals its stage keys, and the suite's and the tests'
+  cases seal bytes that no driver is handed.
 - `rhi-metal` writes the opened payload to a private file and loads that, since Metal loads
   an archive by URL; it neither loads nor returns a cache while shader validation is on
-  (`pipeline_cache` is then empty).
+  (`pipeline_cache` is then empty). The backend names the private file's directory itself,
+  one that only the user can write, since Metal reads the path after the backend's check.
+  The request carries no path for it (D167).
 - `stage_hits` and `stage_misses` are what the driver says of its cache. They are
   statistics. That a warm cache hits is the suite's case, shown by the driver's own signal
   (Vulkan's creation feedback, Metal's fail-on-miss) and never by time.
@@ -1101,8 +1112,8 @@ a caller passes, no call reaches freed host memory, a freed driver object or one
 submit still uses, or another device's object, through a backend's own code, and no command
 its driver forbids outright reaches the driver's command buffer. The methods are safe Rust,
 and must be: their callers are crates that forbid `unsafe`, which is why no call may reach
-undefined behaviour, not a licence for one to. Two residuals are accepted (D158), and each
-device backend's `SAFETY.md` names both.
+undefined behaviour, not a licence for one to. Three residuals are accepted (D158, D167),
+and each device backend's `SAFETY.md` names them.
 
 The first is the "Null alone" column: the clauses whose breach on a device gives a wrong
 image, wrong pixels, a stale read, a race between two passes. A device backend leaves them
@@ -1127,6 +1138,18 @@ GPU-assisted validation catch it in tests. Every backend checks what the argumen
 it: a `push_slot` or `push_address` the pass did not declare and a declared slot that is
 empty are refused, and a placeholder in every empty slot and free sampler entry turns a
 stale number into a wrong image ("The heap and the sampler table").
+
+The third is a pipeline cache's payload (D167). A backend hands its driver a payload once
+the seal, the backend's identity and the driver's own header pass, and trusts it then as the
+driver's own, as a shader's code is trusted as the cook's: a driver's cache is the compiled
+form of the shaders it was made from. The seal's checksum is no secret, so bytes framed as a
+seal by hand, or through `seal_cache`, pass it, and what a driver does with bytes it did not
+write is the driver's. No check of a backend's can tell such bytes from the driver's own.
+The guard is a duty of the caller's and no check of the facade's: the caller is to keep the
+file where only the user it runs as can write ("The pipeline cache"). `lactose-app-client`
+does not meet it yet, and whether its file also takes a key that the operating system holds
+is decided before a build leaves the owner's machines (verification row 256). The facade
+takes no key.
 
 | Rule | Name | Every backend | Null alone |
 |---|---|---|---|

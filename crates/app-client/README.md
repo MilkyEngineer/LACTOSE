@@ -45,7 +45,11 @@ applier and its mesh is the renderer's one triangle. No test or run here passes 
 the mount is `lactose-asset`'s `pack_set` and `Store::mount`, proven in that crate, and with
 nothing read from a pack no frame here would show it. A flag given twice, a paced mode's
 flag with `--fixed`, or a time scale of zero is refused as malformed. The cache file is
-`pipeline-cache.bin` in the working directory unless named. Paced, the run ends when the
+`pipeline-cache.bin` in the working directory unless named. Its bytes reach the driver as
+the driver's own once the seal passes, so the file is to rest where only the user can write.
+This crate does not yet see to that: it reads whatever is at the path, and it writes through
+a file of a fixed name beside it (D167; verification row 256 and the row on `PipelineCache`).
+Paced, the run ends when the
 window is closed or after `N` seconds. `--time-scale` sets the world's time scale in
 thousandths before the first frame (`Server::set_time_scale`): each frame starts at a tick's
 deadline, so it sets the frames' rate too. `--minimised` asks the window to minimise before

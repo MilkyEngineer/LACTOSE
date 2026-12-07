@@ -11249,3 +11249,97 @@ gate's wake is read from two debug spans** (§5.1, §20, §21, §22, `lactose-ta
   --client` "on each GPU"; in its decisions 5.13 and 5.17, "the laptop's devices"; in its section
   10, the laptop's second device as expected and not listed; in the rows, "each of the laptop's
   GPUs", "the laptop's devices" and the layer's check "on NVIDIA's driver and Intel's".
+
+**D167. The pipeline cache's facade takes no key: `seal_cache` and `open_cache` freeze as they are,
+a cache's payload is the third stated residual of `lactose-rhi-api`'s facade, its guard is a duty
+of the caller's that `lactose-app-client` does not yet meet, no key that a file alone holds is
+built, and whether the client's file takes a key the operating system holds is decided before a
+build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`, `lactose-rhi-null`,
+`lactose-rhi-vulkan`, `lactose-rhi-metal`, `lactose-app-client`, `lactose-platform`,
+`docs/plans/milestone-2.md`, `docs/verification.md`, `.claude/agents/reviewer-gpu.md`)
+- Why: the seal of D158 is a checksum, and bytes framed to pass it reach the driver, which Vulkan
+  allows only for bytes the driver wrote (row 256; D165's addendum of lane `laptop-gate`). The row
+  left it to the freeze decision of plan decision 5.13 to say whether `seal_cache` and `open_cache`
+  take a key. The planner's proposal answers it ahead of the exit, revised after its review
+  (`docs/proposals/pipeline-cache-key.md`), and the owner approved it on 8 December 2026.
+  - *No key needs the facade.* A key at the caller's file changes neither the facade, a backend nor
+    the suite, and it stops every writer a key in the facade would. So `seal_cache`, `open_cache`,
+    `CacheIdentity` and `DeviceRequest::pipeline_cache` freeze as they are, at seal version 1, and
+    the freeze decision cites this entry. The format carries a version, and another version starts
+    a cache empty, so a keyed version 2 stays open to section 20's amendment in the change that
+    needs it, at one cold start. A key does not make the call sound either: safe code that holds
+    it seals what it likes.
+  - *A key that a file alone holds is not built.* Copying the file copies the key. Against another
+    account it stops what the file's place and the client's checks stop. Against a cache the player
+    was given it is friction: the download brings a key file with it.
+  - *A key the operating system holds is milestone 5's decision.* It is the one key that stops a
+    writer nothing else stops. A cache that a player downloads and places passes a private
+    directory, since its owner put it there, and one crafted file passes the seal on every machine
+    with that GPU and driver, since the identity is no secret. A download cannot carry a secret
+    that the player's own store holds. On a macOS build signed with the hardened runtime such a key
+    would also refuse a same-user program's file, for Vulkan's cache. It is decided before a build
+    leaves the owner's machines, at the client's file and through `lactose-platform`, with what
+    that build's plan knows and today does not: which platforms ship, whether the macOS build is
+    so signed, where a shipped build keeps its shaders and who may choose them, and how each store
+    binds a secret (row 256).
+  - *On Windows, on Linux and under the unsigned macOS development client, a program running as
+    the user has more than the cache gives.* It can start the client with shaders and a cache of
+    its choosing, and it can have the Vulkan loader load a library into the client. No key and no
+    directory stops it, and none is asked to.
+  - *A cache's payload is the third residual.* A backend hands its driver a payload once the seal,
+    the backend's identity and the driver's own header pass, and trusts it then as the driver's
+    own, as a shader's code is trusted as the cook's. A driver's cache is the compiled form of
+    those shaders. The seal keeps out what it kept out: a corrupt, a truncated, a stale and a
+    foreign file.
+  - *The guard is a duty of the caller's, and the client does not meet it yet.* The caller is to
+    keep the file where only the user it runs as can write. `lactose-app-client` reads
+    `pipeline-cache.bin` in the working directory, or any path `--cache` names, as it finds it.
+    Two defects of its file handling are mended by a lane after the hold: `store` writes through a
+    link planted at its temporary file's fixed name, and `load` never returns from a FIFO
+    (milestone 3). Before a build leaves the owner's machines, the client writes through a
+    temporary file it creates new, opens no link, reads only a regular file of bounded length,
+    starts empty from a file or a directory that is not the user's or that another can write,
+    keeps its default in the user's local cache directory, and reads no cache when elevated (row
+    256, milestone 5, with the per-user directory D155 expects). No document states the guard as
+    met until it is.
+  - *`lactose-rhi-metal` names its private copy's directory itself.* Metal reads the path after
+    the backend's check, so the copy rests in the per-user temporary directory the system gives
+    the process, created new and readable by the user alone. `DeviceRequest` gains no field for it:
+    the request has thirty construction sites in seven crates and no default. That guards against
+    another account, and not against a same-user program (milestone 3).
+  - *Narrowing `seal_cache` closes nothing.* A lint could hold it to the backends and the suite, as
+    CI holds other rules over named crates, and it cannot be `unsafe` in a crate that forbids
+    `unsafe` (section 21). Neither stops bytes framed by hand. The door is
+    `DeviceRequest::pipeline_cache`, a public field of bytes, and the file behind it.
+  - *A stated residual is no review finding.* `reviewer-gpu`'s item 11 calls a safe call that an
+    argument drives into a valid-usage breach unsound whatever its docs ask, which is how G5
+    arose. The item excepts D158's two residuals and this entry's, and no other. A breach is
+    inside one only where the input that reaches it passes every check the residual names, and
+    the backend's `SAFETY.md` names that residual. A check the residual names that is missing,
+    weakened or skipped is a finding: a residual covers what passes its checks, not the checks
+    failing. So is a guard that is neither kept nor held open by a verification row whose gate
+    has not passed. The owner approves that edit of the agent's definition with this entry.
+  - *What reopens the facade's question.* A second caller of the facade that stores caches of its
+    own. A cache meant for an installation that did not write it needs a publisher's signature and
+    a new decision, not this key.
+  - Rules out: a key on `seal_cache` or `open_cache`, or in `DeviceRequest`, at the freeze; a key
+    that a file alone holds; a secret key compiled into a binary; `unsafe fn seal_cache`; a field
+    of `DeviceRequest` that names `lactose-rhi-metal`'s private directory; a document that states
+    the caller's guard as kept while row 256 is open; in a build that has left the owner's
+    machines, a cache file read from a directory another account can write, or read by an elevated
+    client.
+- Driven by: verification row 256; `reviewer-gpu`'s finding G5 on lane `laptop-gate`;
+  `docs/proposals/pipeline-cache-key.md` and its review.
+- Replaced: in D158's title, "with two stated residuals", and in its text, "Two residuals are
+  accepted, and each device backend's `SAFETY.md` names both", which read three; in D158's "Rules
+  out", the exception to "a safe call that a caller's arguments alone drive into undefined
+  behaviour", which a cache's payload joins as the third residual; in D165's addendum of lane
+  `laptop-gate`, "Closing that needs a keyed seal, which is not built (row 256)"; in row 256,
+  "**Open**: closing it needs a keyed seal, a MAC under a secret the installation holds, since
+  narrowing `seal_cache` stops no bytes written to the cache's file. A key changes `seal_cache`
+  and `open_cache`", "Owed at the exit: the decision on `rhi-api`'s freeze (plan decision 5.13)
+  says whether the two freeze as they are or take a key" and "The seal itself is a lane's after
+  the hold", and its gate, 2, which is 5; in `crates/rhi-api/README.md`, "Two residuals are
+  accepted (D158), and each device backend's `SAFETY.md` names both"; in
+  `crates/rhi-vulkan/SAFETY.md`, "Two residuals are accepted (D158)"; in
+  `.claude/agents/reviewer-gpu.md`, item 11's rule with no exception.

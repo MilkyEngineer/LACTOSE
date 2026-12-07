@@ -13,7 +13,8 @@ The methods of `VulkanDevice` and its encoders are safe, and their callers forbi
 no call they make may reach undefined behaviour through this crate's code. Each driver call is
 reached only after the checks of the contract's "Every backend" column that guard it
 (`crates/rhi-api/README.md`, "The rules"), made against the records (`src/records.rs`) as
-rhi-null makes them. Two residuals are accepted (D158) and are not this crate's to close:
+rhi-null makes them. Three residuals are accepted (D158, D167) and are not this crate's to
+close:
 
 1. **The "Null alone" column.** A breach of a clause that column lists (a resource used in
    another state than the one it is in, a cross-queue use with no transfer, an input read of
@@ -52,6 +53,17 @@ rhi-null makes them. Two residuals are accepted (D158) and are not this crate's 
    gpu`, whose Metal step's canary is a store past a buffer, and whose Vulkan step under
    MoltenVK hears Metal's report of a read past a buffer from the test's own process,
    `canary_metal_shader_validation_reports_a_read_past_a_buffer`).
+3. **A pipeline cache's payload.** A payload that passes the seal under this device's
+   identity, and whose Vulkan header names the device, is handed to `vkCreatePipelineCache`
+   as the driver's own (D167). The seal's checksum is no secret, so bytes framed as a seal
+   by hand, or through `lactose_rhi_api::seal_cache`, pass both checks. They are outside
+   valid usage (VUID-VkPipelineCacheCreateInfo-initialDataSize-00768 and -00769), the layer
+   checks for neither, and what the driver does with them is the driver's. Nothing in this
+   crate guards against them. The guard is a duty of the caller's: it is to keep the file
+   where only the user the process runs as can write (`crates/rhi-api/README.md`, "The
+   pipeline cache"). `lactose-app-client` does not meet that duty yet (verification row
+   256), so it is no precondition that this crate takes as met. No test hands the driver
+   bytes it did not write (D165).
 
 ## The sites, by kind
 
@@ -207,8 +219,8 @@ rhi-null makes them. Two residuals are accepted (D158) and are not this crate's 
   checked from its length to the device's id at least, since lavapipe of Mesa 26.2.4 to
   26.2.6 returns 20 bytes of its 32-byte header. The seal's checksum is no secret: bytes a
   caller frames as a seal by hand, or through `lactose_rhi_api::seal_cache`, which is public,
-  reach the driver once their header names it, and only they can break 00768 or 00769. It
-  is destroyed with the device, after every creation that used it.
+  reach the driver once their header names it, and only they can break 00768 or 00769 (the
+  third residual above). It is destroyed with the device, after every creation that used it.
 
 - A timestamp query pool (`timestamps.rs`) is created with its count above zero and reset
   from the host (`hostQueryReset`, which the pool is refused without) before any command can
