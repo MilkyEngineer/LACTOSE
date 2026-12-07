@@ -203,7 +203,7 @@ a brief is written from: it names every lane whose merge a proof of the row requ
 
 | Lane | What it does | Needs | Proof it owes | Runs |
 |---|---|---|---|---|
-| `measure-m3` | `cargo xtask measure` gains `scene-500k`, `scene-frame`, `region-cycle` and `memory-m3` (section 4), with a file for each driver and `--backend metal` for a measurement that runs on `rhi-metal` (decision 5.18). `scene-500k` reads `field-500k` in its cooked form, through the store. The Vulkan reading's two layouts, with the graph's amendment that lends a caller its submit's first and last encoder (decision 5.17). A header gains the machine's memory, the GPU's dedicated memory, an Apple GPU's core count, and the power and thermal fields of section 4. With `reviewer-gpu` | `cull`, `lighting`, `metal-suite`, `metal-layer`, `stream-impl`, `characters` | Each measurement runs on the M1 and writes a file the checks of `docs/results/README.md` accept. No criterion file is written on battery, where the GPU's reading of time fails its own test, where a frame's interval overlapped another's, or where a thermal or power cap appeared during the run (section 4) | 8 |
+| `measure-m3` | `cargo xtask measure` gains `scene-500k`, `scene-frame`, `region-cycle` and `memory-m3` (section 4), with a file for each driver and `--backend metal` for a measurement that runs on `rhi-metal` (decision 5.18). `scene-500k` reads `field-500k` in its cooked form, through the store. The Vulkan reading's two layouts, with the graph's amendment that lends a caller its submit's first and last encoder (decision 5.17). A header gains the machine's memory, the GPU's dedicated memory, an Apple GPU's core count, and the power and thermal fields of section 4. With `reviewer-gpu` | `cull`, `lighting`, `metal-suite`, `metal-layer`, `stream-impl`, `characters` | Each measurement runs on the M1 and writes a file the checks of `docs/results/README.md` accept. No criterion file is written on battery, where the GPU's reading of time fails its own test, on Metal where a frame's interval overlapped another's, or where any sample taken during the run shows a thermal or power cap that was not active at its start (section 4) | 8 |
 | `budgets` | A planner's decision: section 22.1's budgets as numbers, and rows 119 and 138's rulings | `memory-m3` on the M1 and the laptop | The entry and its amendments, and each budget's refusal named by test | 3 |
 | The exit | Section 7's steps: the files, the criteria review by `reviewer` and `reviewer-gpu`, the project review the owner opted into, and their fix round | Every queue drained | Section 7 | about 12 |
 
@@ -304,7 +304,7 @@ The machines are milestone 2's. No RTX 3060 is among them.
 | Machine | What it can show | What it cannot |
 |---|---|---|
 | The M1: Apple M1, four performance and four efficiency cores, an 8-core GPU, 16 GiB of unified memory, no fan, macOS 27.2.1, with Xcode and the pinned Vulkan SDK's MoltenVK and KosmicKrisp. The memory is in the two spike result files' headers. The GPU's core count and the absence of a fan are the GPU review's read of the machine and are in no file; `measure-m3`'s header gains the count | Criterion 3, on the 8-core part: the smallest M1 has seven GPU cores and 8 GB, and its figure is carried (decision 5.3). `rhi-metal` under Metal API validation and Metal shader validation. A G-buffer in tile memory. A real device loss, from the GPU watchdog. A removed barrier between two dispatches, under KosmicKrisp (D154's addendum). The Vulkan frame under two drivers, as a record. Agents run on it, so every lane's device tests do | A discrete GPU. Timing outside a quiet window, or after it has warmed past its thermal limit. An 8 GB machine. A missing barrier on an index buffer, an indirect buffer or a device address: Metal orders tracked resources itself, MoltenVK's compute encoder is serial, and no layer tracks those three (row 225) |
-| The laptop: Intel i7-12650H, six performance and four efficiency cores, 16 GB of RAM of which Windows sees 15.71 GiB, an RTX 4070 Laptop GPU on NVIDIA's driver 610.78, Windows 11 on its stock Balanced plan, driven through its own agent session. Read on 8 December 2026, idle, on mains. The GPU has 8,188 MiB. Its power limit stood at 85 W, with a default of 80 W and a range of 5 to 105 W. Its memory clock was 8,001 MHz on a 128-bit bus, about 256 GB/s. The laptop is hybrid: the integrated GPU drives the panel, and the RTX renders through it, as in every run so far. The maker's performance mode was not read. The Intel UHD Graphics is refused by the backend and is not run (D166) | Criterion 2, as the stand-in. Vulkan on a discrete GPU. GPU-assisted validation. A removed barrier on an index buffer, an indirect buffer or a device address, with the GPU made to lag. A write-combined ring. Pack reads on Windows (row 128) | The class's own figure. A desktop RTX 3060 12 GB draws 170 W and has a 192-bit bus at 360 GB/s, by third-party spec pages, so the stand-in has more shader cores, half the power and less memory bandwidth. Its standing against the class is unmeasured on any workload of this engine, and this plan quotes no ratio. A figure taken on battery, or under a power or thermal cap. An integrated GPU |
+| The laptop: Intel i7-12650H, six performance and four efficiency cores, 16 GB of RAM of which Windows sees 15.71 GiB, an RTX 4070 Laptop GPU on NVIDIA's driver 610.78, Windows 11 on its stock Balanced plan, driven through its own agent session. Read on 8 December 2026, idle, on mains. The GPU has 8,188 MiB. Its power limit stood at 85 W, with a default of 80 W and a range of 5 to 105 W. Its memory clock was 8,001 MHz, about 256 GB/s (a 128-bit bus, by spec pages). The laptop is hybrid: the integrated GPU drives the panel, and the RTX renders through it, as in every run so far. The maker's performance mode was not read. The Intel UHD Graphics is refused by the backend and is not run (D166) | Criterion 2, as the stand-in. Vulkan on a discrete GPU. GPU-assisted validation. A removed barrier on an index buffer, an indirect buffer or a device address, with the GPU made to lag. A write-combined ring. Pack reads on Windows (row 128) | The class's own figure. A desktop RTX 3060 12 GB draws 170 W and has a 192-bit bus at 360 GB/s, by third-party spec pages, so the stand-in has more shader cores, half the power and less memory bandwidth. Its standing against the class is unmeasured on any workload of this engine, and this plan quotes no ratio. A figure taken on battery, or under a power or thermal cap. An integrated GPU |
 | The work desktop, as D165 admits it: steering alone, under the machine name `work-desktop-windows`, nothing of its checked in, no row closed by it, its reports naming no host, user or domain | The GPU-driven path on a second vendor's Windows driver before the laptop's session, and that session's commands rehearsed | The record. A criterion. A window that is not a remote session's |
 | The desktop: the owner's. Its CPU, its GPU and its second system are unknown until its first sitting (row 169) | Nothing this plan counts on. If its first sitting names a GPU of RTX 3060's class or slower, the carried row of decision 5.3 is its to close | Anything without the owner at it |
 | linux-x64 runner: lavapipe | Criterion 1(b) at 5,000 instances on every pull request. The suite's new case. Criteria 4 and 5(a) | Timing. Tile memory. A vendor's driver |
@@ -364,8 +364,9 @@ fanless M1 both slow under a cap that no frame time names. `measure-m3` adds the
   records it.
 - On the M1, before and after: the thermal state by `pmset -g therm`, and the low-power mode.
 
-No criterion file is written when a thermal or power cap is active at the run's end that was not
-at its start, or when the laptop is on battery. The run is repeated after the machine cools.
+No criterion file is written when any sample taken during the run shows a thermal or power cap
+that was not active at its start, or when the laptop is on battery. The run is repeated after
+the machine cools.
 
 ## 5. Decisions this plan takes
 
@@ -420,15 +421,15 @@ spacing, each level's triangle count and switch threshold, the distance cull's r
 station's pose. `cull` fits the poses and the range to the count under the facade's rule,
 starting from the sketch's values, and checks them in as the generator's defaults. The same
 parameters give the curve: the frame's time at 500,000, 1,000,000, 1,500,000 and 2,000,000
-triangles a station.
+triangles a station, each loaded with its own capacity (decision 5.6).
 
 The weight stands while the frame reads inside a band on Metal on the M1: 2.0 to 3.6 ms at each
 drawing station, from half of criterion 3's budget to nine tenths of it. Under the band the scene
 proves little. Over it the criterion's file has less than a tenth to spare for what a steering
 run does not show. By the line above, the weight sits at the band's top with 128-byte records
 and well inside it with the 64-byte line, which is why decision 5.7 asks for the line. The band
-is read three times, on frames submitted one at a time, and never under a Vulkan driver on the
-M1, whose local read stores the G-buffer (D154).
+is read up to three times, on frames submitted one at a time, and never under a Vulkan driver
+on the M1, whose local read stores the G-buffer (D154).
 
 - At `scene-design`'s first review. `reviewer-gpu` runs the sketch again with the facade's
   record at the plan's weight. It costs no run, and it comes before any lane builds on the
@@ -469,23 +470,25 @@ drawn.
 
 **5.3 "RTX 3060-class" is read on the stand-in, and the class's own figure is carried.** No RTX
 3060 is on hand, and the desktop's GPU is unknown (row 169). The stand-in is an RTX 4070 Laptop
-GPU at an 85 W power limit, with 8 GB on a 128-bit bus at about 256 GB/s (section 4). A desktop
-RTX 3060 12 GB draws 170 W and has about 360 GB/s, by third-party spec pages. So the
-stand-in has more shader cores, half the power and less memory bandwidth, and the sketch's
-cull is bound by memory bandwidth (decision 5.1). Which of the two is faster on
-this frame is not known, and this plan quotes no ratio. So neither outcome on the stand-in
+GPU at an 85 W power limit, with 8 GB at about 256 GB/s (a 128-bit bus, by spec pages), as
+section 4 records. A desktop RTX 3060 12 GB draws 170 W and has about 360 GB/s, by third-party
+spec pages. So the stand-in has more shader cores, half the power and less memory bandwidth,
+and the sketch's cull is bound by memory bandwidth (decision 5.1). Which of the two is faster
+on this frame is not known, and this plan quotes no ratio. So neither outcome on the stand-in
 settles the class. A pass shows the path meets 2 ms on Vulkan on a discrete GPU. A miss is a
 miss on the stand-in: the criterion is not called met, and the owner rules with the figures
 whether it is carried, waits for a card, or the frame is made lighter. Criterion 2 is closed on
 the stand-in's file, labelled with the part and its power limit, as milestone 1 closed on the
 M1's files with its x86 half carried (D151). The same holds on the other side. The M1 on hand
 has eight GPU cores and 16 GiB, and the smallest M1 has seven and 8 GB, so criterion 3's file is
-labelled an 8-core part's. One new row holds both class figures open at milestone 5: an RTX 3060
-or a slower card, and the 7-core M1. The file's header records the power and thermal fields of
-section 4. This rules out a criterion called met for a class no file names, and a budget scaled
-by a ratio taken from elsewhere. What would change it: the desktop's first sitting naming a GPU
-of the class or slower, which then reads criterion 2 itself; or the owner's answer to
-question 1.
+labelled an 8-core part's. Decision 5.1's band is the 8-core part's too: a frame at its top
+there is about 4.1 ms on seven cores for the stages that core count bounds, so the carried row
+may fail on the 7-core part. One new row holds both class figures open at milestone 5: an RTX
+3060 or a slower card, and the 7-core M1. The file's header records the power and thermal
+fields of section 4. This rules out a criterion called met for a class no file names, and a
+budget scaled by a ratio taken from elsewhere. What would change it: the desktop's first
+sitting naming a GPU of the class or slower, which then reads criterion 2 itself; or the
+owner's answer to question 1.
 
 **5.4 "On Vulkan and Metal" is Vulkan on a discrete GPU and Metal on the M1.** Each budget is read
 on the backend its machine ships with. The M1's frame under MoltenVK and under KosmicKrisp is
@@ -564,11 +567,13 @@ the canary, that every drawn triangle is in the reference, that drawn plus repor
 reference's total, and that nothing past the buffer changed.
 
 Until `budgets` merges, the capacity is provisional: the reference's count at the heaviest
-station plus a quarter, set by `cull`. `budgets` sets no capacity under `field-500k`'s recorded
-high-water mark, so the timing files taken before it stand. This rules out a buffer sized by the
-worst case of every instance at its finest level, a GPU fault as the overflow's signal, and an
-overflow that draws an earlier frame's indices. What would change it: the architect choosing an
-allocation in which no cluster can straddle the capacity.
+station plus a quarter, set by `cull`. Each weight of the curve loads with its own reference's
+count plus a quarter, and a point with a non-zero overflow count is void. `budgets` sets no
+capacity under `field-500k`'s recorded high-water mark, so the timing files taken before it
+stand. This rules out a buffer sized by the worst case of every instance at its finest level, a
+GPU fault as the overflow's signal, and an overflow that draws an earlier frame's indices. What
+would change it: the architect choosing an allocation in which no cluster can straddle the
+capacity.
 
 **5.7 Static cooked instances arrive as a region's block, and the index carries the instance.**
 Five questions are `scene-design`'s first, and this plan recommends an answer to each. Static
@@ -725,12 +730,14 @@ for each, and as many command buffers as that gives.
 
 On Metal the frame's time runs from the earliest GPU start to the latest GPU end over the
 command buffers of the submits the caller names. `lactose-rhi-metal` exports that reading, and
-it gives no figure for a frame whose interval overlaps another submit's. The sketch measured
-what an interval holds on macOS 27.2. It leaves out the time queued behind another buffer, on
-the same queue or on a second one. It leaves out a wait for an event at the buffer's start. It
-includes a wait in the buffer's middle. Tile shading is all inside it. Apple documents none of
-this, so the reading has two tests: one times work of a known length, and one submits two
-frames in flight and shows that the reading refuses the overlap.
+it gives no figure for a frame whose interval overlaps another submit's. It compares the
+frame's interval with every command buffer the device committed in that time; another
+process's work is excluded by the quiet window, not by the reading. The sketch measured what an
+interval holds on macOS 27.2. It leaves out the time queued behind another buffer, on the same
+queue or on a second one. It leaves out a wait for an event at the buffer's start. It includes
+a wait in the buffer's middle. Tile shading is all inside it. Apple documents none of this, so
+the reading has two tests: one times work of a known length, and one submits two frames in
+flight and shows that the reading refuses the overlap.
 
 On Vulkan `lactose-rhi-vulkan` exports `Timestamps`, and a driver is read in one of two
 layouts. In the first, both timestamps are written inside the frame's own submit, before its
@@ -770,8 +777,10 @@ sees none in the first pass. The second pass also runs every test that opens a b
 since the spike found an archive unsafe under shader validation. A measurement on `rhi-metal`
 is named by `cargo xtask measure --backend metal`, which `measure-m3` adds. On the M1 the gate
 is the Metal step, then MoltenVK, then KosmicKrisp. `metal-suite` records the gate's wall time
-for each of the three, which no file holds at `3fc0413`. What would change it: nothing this
-plan foresees.
+for each of the three, which no file in the tree holds. The coordinator's merge records put
+each Vulkan driver's step at about 19 to 26 minutes at milestone 2's last merges, and a merge's
+whole gate on the M1 at about three hours. The Metal step's time is not known. What would
+change it: nothing this plan foresees.
 
 **5.19 Re-gated.** Row 36 to milestone 5, with stage three. The re-homing pass after a rebase
 (`crates/persist/README.md`) to milestone 5, with content patches: until then a record the
@@ -1074,8 +1083,9 @@ is recorded and meets no budget." is left out. For question 1's second option th
 "No RTX 3060-class part" reads "No RTX 3060-class part was on hand: the figure is an RTX 4070
 Laptop GPU's at an 85 W power limit, held to 1.5 ms in its place." For its third it reads "No
 RTX 3060-class part was on hand, and the Vulkan figure waits for one." For its fourth it is left
-out and section 22's row 3 names the part. The sentence on the M1's figure stands under every
-answer.
+out, and in section 22's row 3, line 1488, "at most 2 ms GPU on RTX 3060-class and" becomes "at
+most 2 ms GPU on an RTX 4070 Laptop GPU at an 85 W power limit and". The sentence on the M1's
+figure stands under every answer.
 
 **Section 22.1, crash reporting.** Line 1536. OLD:
 
@@ -1220,7 +1230,10 @@ by 3, their numbers by 5 | 3 and 5 |".
 
 The entry's third bullet follows question 1, its first and second question 2, its thirteenth
 question 3 and its fourth question 4. For an answer other than the first, the bullet takes that
-option's words from section 9.
+option's words from section 9. For question 1's fourth option the entry's last sentence,
+"Section 22's row 3 stands as written.", becomes "Section 22's row 3's 'RTX 3060-class', which
+revision 3.5 restates as the part read (D169).", and D169's "Replaced" gains "section 22's row
+3's 'RTX 3060-class' (D170);" before its last item.
 
 ### Verification rows
 
@@ -1233,7 +1246,7 @@ row of section 2 changes when its lane merges.
 5. Re-gated from 3 (D170): no shader of milestone 3 declares 64-bit atomics, the compaction's counters being 32-bit; the row waits for culling's stage three
 
 --- new row ---
-| The classes' own figures for milestone 3's GPU budgets (D170): section 22 holds the GPU-driven path to 2 ms on an RTX 3060-class part and to 4 ms on an M1-class part. No RTX 3060 was on hand, and criterion 2 is closed in result file `scene-500k` on the Windows laptop's RTX 4070 Laptop GPU at an 85 W power limit: 8 GB on a 128-bit bus at about 256 GB/s, against a desktop RTX 3060 12 GB's 170 W and 360 GB/s by third-party spec pages. Which is faster on this frame was not measured, so a pass there does not show the class. Criterion 3 is closed on an M1 with an 8-core GPU and 16 GiB, and the smallest M1 has seven GPU cores and 8 GB. Owed: `scene-500k` on an RTX 3060 or a slower discrete GPU, and on a 7-core M1, by the same command, at the commit of the criterion's files or a later one. The desktop's first sitting says whether its GPU is such a part | 5 |
+| The classes' own figures for milestone 3's GPU budgets (D170): section 22 holds the GPU-driven path to 2 ms on an RTX 3060-class part and to 4 ms on an M1-class part. No RTX 3060 was on hand, and criterion 2 is closed in result file `scene-500k` on the Windows laptop's RTX 4070 Laptop GPU at an 85 W power limit: 8 GB at about 256 GB/s (a 128-bit bus, by spec pages), against a desktop RTX 3060 12 GB's 170 W and 360 GB/s by third-party spec pages. Which is faster on this frame was not measured, so a pass there does not show the class. Criterion 3 is closed on an M1 with an 8-core GPU and 16 GiB, and the smallest M1 has seven GPU cores and 8 GB. Owed: `scene-500k` on an RTX 3060 or a slower discrete GPU, and on a 7-core M1, by the same command, at the commit of the criterion's files or a later one. The desktop's first sitting says whether its GPU is such a part | 5 |
 
 --- new row ---
 | A Metal command buffer's GPU interval with frames in flight (D170): `lactose-rhi-metal` reads a frame's GPU time from the earliest GPU start to the latest GPU end over the frame's command buffers, and milestone 3's criterion on the M1 is read from it. A native Metal sketch on the M1 under macOS 27.2, as steering and in no result file, found that an interval leaves out the time a buffer queued behind another on the same queue or on a second one, leaves out a wait for an event at the buffer's start, includes a wait in its middle, and holds all of a render pass's tile shading: in frames submitted one at a time the first-to-last counter sample at stage boundaries equalled it. With three frames in flight the same frame's interval read 9.67 to 9.74 ms against 5.11 ms one at a time, and the counter samples grew the same way, so a reading taken with frames in flight is about twice the frame. Apple documents none of it. Owed by lane `metal-suite`: the reading gives no figure for a frame whose interval overlaps another submit's; one test times a dispatch and a render pass made to last about 100 ms on the device, and one submits two frames in flight and shows the overlap refused; a criterion file is written only where both pass, from frames submitted one at a time | 3 |
@@ -1248,10 +1261,10 @@ row of section 2 changes when its lane merges.
 | The memory milestone 3 budgets against (D170): the development Mac has 16 GiB, in the two spike result files' headers alone, and no measurement's header records a machine's memory, a GPU's dedicated memory or an Apple GPU's core count at `3fc0413`. The Windows laptop read 15.71 GiB of RAM visible and 8,188 MiB on its RTX 4070 Laptop GPU on 8 December 2026, in no file. No Mac with 8 GB is on hand, so a floor of 8 GB of unified memory holds by accounting and no run shows it. Lane `measure-m3` adds the three fields to the header, `memory-m3` is read against the floor the owner named, and the budgets' decision states the reserve it leaves the system under the Mac's floor | 3 |
 
 --- new row ---
-| The M1's Vulkan drivers on the GPU-driven frame (D170): result file `gpu-cost` drew one indirect draw over a compacted buffer under MoltenVK and under KosmicKrisp, and the pinned MoltenVK encodes it as one Metal indirect draw whose arguments the GPU reads when it executes. Not shown under either: indirect arguments and indices that a compute pass wrote, read by a draw; milestone 3's frame at 500,000 instances; the local read in that frame, with the G-buffer out of tile memory under MoltenVK (D154). Lanes `cull` and `lighting` record, for each driver, each device test it cannot run and why, and `scene-500k` its time. A test a driver cannot run is skipped by name under that driver. Lane `metal-suite` records the wall time of the M1's gate for each of its three steps, which no file holds. The list and the times are read when the interim path's retirement is decided | 3 |
+| The M1's Vulkan drivers on the GPU-driven frame (D170): result file `gpu-cost` drew one indirect draw over a compacted buffer under MoltenVK and under KosmicKrisp, and the pinned MoltenVK encodes it as one Metal indirect draw whose arguments the GPU reads when it executes. Not shown under either: indirect arguments and indices that a compute pass wrote, read by a draw; milestone 3's frame at 500,000 instances; the local read in that frame, with the G-buffer out of tile memory under MoltenVK (D154). Lanes `cull` and `lighting` record, for each driver, each device test it cannot run and why, and `scene-500k` its time. A test a driver cannot run is skipped by name under that driver. Lane `metal-suite` records the wall time of the M1's gate for each of its three steps, which no file in the tree holds: the coordinator's merge records put each Vulkan driver's step at about 19 to 26 minutes at milestone 2's last merges, and the Metal step has not run. The list and the times are read when the interim path's retirement is decided | 3 |
 
 --- new row ---
-| The power and thermal state behind a GPU figure (D170): the stand-in for milestone 3's discrete GPU is a laptop's, and a laptop's GPU and the M1 both slow under a cap that no frame time names. On 8 December 2026 the laptop's GPU read, idle and on mains under NVIDIA's driver 610.78: a power limit of 85 W, the current ceiling, with a default of 80 W and a range of 5 to 105 W; a maximum graphics clock of 3,105 MHz; a memory clock of 8,001 MHz; Windows' stock Balanced plan; the panel driven by the integrated GPU. That driver prints no enforced limit, and a draw read at idle was the query waking the GPU. The maker's performance mode was not read. Lane `measure-m3` records, on the laptop, before a run, through it and after it: the power limits, the draw, the graphics and memory clocks, the performance state, the reasons the clocks were held, and the temperature; once: the power source, the Windows power mode, the maker's performance mode, whether the integrated GPU drives the panel, and the driver's version; on the M1, before and after: the thermal state and the low-power mode. A workload warms up for ten seconds of frames back to back before it reads. No criterion file is written on battery, or when a thermal or power cap is active at the run's end that was not at its start. Not known: whether the limit holds over a run, and which mode the maker's tool was in | 3 |
+| The power and thermal state behind a GPU figure (D170): the stand-in for milestone 3's discrete GPU is a laptop's, and a laptop's GPU and the M1 both slow under a cap that no frame time names. On 8 December 2026 the laptop's GPU read, idle and on mains under NVIDIA's driver 610.78: a power limit of 85 W, the current ceiling, with a default of 80 W and a range of 5 to 105 W; a maximum graphics clock of 3,105 MHz; a memory clock of 8,001 MHz; Windows' stock Balanced plan; the panel driven by the integrated GPU. That driver prints no enforced limit, and a draw read at idle was the query waking the GPU. The maker's performance mode was not read. Lane `measure-m3` records, on the laptop, before a run, through it and after it: the power limits, the draw, the graphics and memory clocks, the performance state, the reasons the clocks were held, and the temperature; once: the power source, the Windows power mode, the maker's performance mode, whether the integrated GPU drives the panel, and the driver's version; on the M1, before and after: the thermal state and the low-power mode. A workload warms up for ten seconds of frames back to back before it reads. No criterion file is written on battery, or when any sample taken during the run shows a thermal or power cap that was not active at its start. Not known: whether the limit holds over a run, and which mode the maker's tool was in | 3 |
 
 --- new row ---
 | The weight of `field-500k` against 4 ms on Metal (D170): no measurement of this engine holds the scene's frame time, and no weight has been measured inside the budget. A native Metal sketch of the plan's first draft, hand-written, on the M1 under load, as steering and in no result file, read frames submitted one at a time at about 5.0 to 5.1 ms with 1,785,648 to 2,250,288 triangles drawn, at 1.76 ms with none drawn, of which the cull was 1.1 ms over 128-byte instance records, and at 7.42 ms with 16 lights in every 16-pixel tile. A straight line between its runs puts 1,000,000 triangles at about 3.3 to 3.6 ms, which is arithmetic and no run. The plan fixes 1,000,000 triangles at each drawing station and holds the weight to a band of 2.0 to 3.6 ms on Metal. The band is read at the first review of lane `scene-design`, by the sketch with the facade's record; at lane `cull` on `lactose-rhi-metal`, where lane `metal-suite` has merged; and at lane `lighting` on the whole frame; never under a Vulkan driver on the M1. A reading outside the band goes to the owner with the frame's time at 500,000, 1,000,000, 1,500,000 and 2,000,000 triangles, and no lane moves the count. Nothing has measured the frame on a discrete GPU, and the laptop's run after lane `cull`'s push reads the same four weights as steering | 3 |
@@ -1266,9 +1279,9 @@ row of section 2 changes when its lane merges.
 For question 1's third or fourth option the first new row keeps its sentences on the M1 alone:
 criterion 2 is then not closed on a stand-in. For question 2's second option the eighth new
 row's "fixes 1,000,000 triangles at each drawing station and holds the weight to" becomes "takes
-as the weight the largest of four that reads inside". For its third, "1,000,000" becomes
-"2,000,000" in that phrase. For question 3's second option the fifth new row's last clause also
-names a 6 GB card.
+as the weight the largest of four that lane `cull`, or lane `lighting` if lane `metal-suite`
+has not merged by then, reads inside". For its third, "1,000,000" becomes "2,000,000" in that
+phrase. For question 3's second option the fifth new row's last clause also names a 6 GB card.
 
 ### Other text
 
@@ -1279,7 +1292,7 @@ one, the streaming pack writer: "milestone 3" becomes "milestone 5".
 leaves decals out, and that sentence changes with `lighting-design`. `crates/rhi-api/README.md`
 cites the recovery row as "verification row 192" in three places, lines 1072, 1231 and 1612 at
 `3fc0413`; the row is 201 there, and `recovery` cites it by its opening words. Branch `no-dozen`
-changes that README in one hunk at line 1090, which holds none of the three. Each of these is a
+changes that README in one hunk at line 1093, which holds none of the three. Each of these is a
 lane's edit or the coordinator's, after the hold.
 
 ## 7. The exit
@@ -1299,8 +1312,9 @@ Milestone 3 exits when these have happened, in this order.
 6. A `reviewer` and a `reviewer-gpu` read each criterion of section 1 against its test and its
    file. They report one verdict for each: met; met as restated, naming the decision; met on the
    stand-in, for criterion 2; met on the 8-core part, for criterion 3; or not met. They check
-   that each timed file was read from frames submitted one at a time, with no cap that appeared
-   during its run, and they re-run what they can on the M1.
+   that each timed file was read from frames submitted one at a time, and that no sample taken
+   during its run shows a thermal or power cap that was not active at its start. They re-run
+   what they can on the M1.
 7. The owner rules on every "not met": another lane, or a restatement recorded in the decisions
    log. A miss on the stand-in is ruled on with the figures, the reading's floor among them
    (decisions 5.3 and 5.17). Whether a project review reads the seams at that commit is asked
@@ -1322,9 +1336,10 @@ Milestone 3 exits when these have happened, in this order.
   measurement, and 2 ms may bind before 4 ms does. The first figure is the laptop's run after
   `cull`'s push.
 - Where the stand-in stands against an RTX 3060. No ratio is quoted. The desktop card's 170 W,
-  its bus and its 360 GB/s, both parts' shader core counts and the 6 GB laptop part are from
-  third-party pages the first review cites. No page of the maker's own was found for the laptop
-  part. The stand-in's other figures are the 8 December read of the machine.
+  its bus and its 360 GB/s, both parts' shader core counts, the stand-in's 128-bit bus and the
+  6 GB laptop part are from third-party pages the first review cites. No page of the maker's
+  own was found for the laptop part. The stand-in's other figures are the 8 December read of
+  the machine, and its 256 GB/s is that read's memory clock on that bus.
 - The laptop maker's performance mode. It was not read, and the owner reads it at the session.
   Whether the 85 W limit holds over a run is not known either.
 - The M1's GPU core count and its lack of a fan. Both are the GPU review's read of the machine,
@@ -1336,8 +1351,9 @@ Milestone 3 exits when these have happened, in this order.
 - Whether `fullDrawIndexUint32` must be enabled to use an index at or above 2^24 on a device
   whose limit already reports 2^32 less one. It is a reading of the specification, and
   `scene-design` settles it.
-- The M1 gate's wall time for each driver. No file holds it. Question 4 says so, and
-  `metal-suite` records it.
+- The Metal step's wall time in the M1's gate. Nothing has run it. Each Vulkan driver's step
+  takes about 19 to 26 minutes by the coordinator's merge records, which no file in the tree
+  holds, and `metal-suite` records all three.
 - The run counts. Milestone 2's actual figure is a count of the coordinator's files and not of
   runs, its exit has not run, and those files are outside the repository. The expected 560 is
   that ratio applied to a floor.
@@ -1370,7 +1386,7 @@ in question 1 are those read on 8 December 2026 (section 4).
   "questions": [
     {
       "header": "3060 class",
-      "question": "Milestone 3 holds the GPU-driven path to 2 ms on an 'RTX 3060-class' GPU at 1440p, but no RTX 3060 is on hand. The only discrete GPU is the Windows laptop's RTX 4070 Laptop GPU. Read on 8 December, its power limit is 85 W (default 80 W, range 5 to 105 W), and it has 8 GB on a 128-bit bus at about 256 GB/s. A desktop RTX 3060 12 GB draws 170 W and has 360 GB/s, by third-party spec pages. So the laptop part has more shader cores, half the power and less memory bandwidth, and nothing has measured which is faster on this frame. The laptop maker's performance mode was not read; you would read it in the maker's app at the session. The same gap exists on the Apple side: the M1 on hand has an 8-core GPU and 16 GB, and the smallest M1 has 7 cores and 8 GB. Your own desktop's GPU is not recorded anywhere in the repository. How should the plan read 'RTX 3060-class'?",
+      "question": "Milestone 3 holds the GPU-driven path to 2 ms on an 'RTX 3060-class' GPU at 1440p, but no RTX 3060 is on hand. The only discrete GPU on hand, the Windows laptop's RTX 4070 Laptop GPU, read on 8 December: an 85 W power limit (range 5 to 105 W), and 8 GB at about 256 GB/s (a 128-bit bus, by spec pages). A desktop RTX 3060 12 GB draws 170 W and has 360 GB/s, by third-party spec pages. So the laptop part has more shader cores, half the power and less memory bandwidth, and nothing has measured which is faster on this frame. The same gap exists on the Apple side: the M1 on hand has an 8-core GPU and 16 GB, and the smallest M1 has 7 cores and 8 GB. Your own desktop's GPU is not recorded anywhere in the repository. How should the plan read 'RTX 3060-class'?",
       "multiSelect": false,
       "options": [
         {
@@ -1393,16 +1409,16 @@ in question 1 are those read on 8 December 2026 (section 4).
     },
     {
       "header": "GPU budget",
-      "question": "The architecture's criterion reads '500k instances through compacted index buffers with one indexed indirect draw per pipeline, at most 2 ms GPU on RTX 3060-class and 4 ms on M1-class at 1440p'. It names no triangle count and no light count. The plan's first draft fixed 2,000,000 drawn triangles. The GPU reviewer then built that frame as a hand-written Metal sketch and ran it on the M1 (8-core GPU) under load. It read about 5.0 to 5.1 ms without lights, 7.4 ms with 16 lights on every pixel, and 1.8 ms with nothing drawn, of which the cull alone is 1.1 ms reading 128-byte records. That is a sketch's figure, not the engine's, and nothing has been measured on a discrete GPU. No weight has been measured inside 4 ms; a straight line between the sketch's runs puts 1,000,000 triangles at about 3.3 to 3.6 ms. What should the 2 ms and 4 ms cover?",
+      "question": "The architecture's criterion reads '500k instances through compacted index buffers with one indexed indirect draw per pipeline, at most 2 ms GPU on RTX 3060-class and 4 ms on M1-class at 1440p'. It names no triangle count and no light count. The plan's first draft fixed 2,000,000 drawn triangles. The GPU reviewer then built that frame as a hand-written Metal sketch and ran it on the M1 (8-core GPU) under load. It read about 5.0 to 5.1 ms without lights, 7.4 ms with 16 lights on every pixel, and 1.8 ms with nothing drawn, of which the cull alone is 1.1 ms reading 128-byte records. That is a sketch's figure, not the engine's, and nothing has been measured on a discrete GPU. No weight has been measured inside 4 ms; a straight line between the sketch's runs puts 1,000,000 triangles at about 3.3 to 3.6 ms, and about 0.7 ms lower if the cull reads one 64-byte line for each instance, which the plan asks of the renderer's design; without it the far station sits at the band's top (3.6 ms). What should the 2 ms and 4 ms cover?",
       "multiSelect": false,
       "options": [
         {
           "label": "Unlit, 1,000,000 triangles (Recommended)",
-          "description": "The frame without lights, at 1,000,000 drawn triangles a station, fixed now. The same frame with 256 lights is recorded under no budget. The weight is checked on Metal three times as the lanes land, and a reading outside 2.0 to 3.6 ms comes back to you with a measured curve."
+          "description": "The frame without lights, at 1,000,000 drawn triangles a station, fixed now. The same frame with 256 lights is recorded under no budget. The weight is checked on Metal up to three times as the lanes land, and a reading outside 2.0 to 3.6 ms comes back to you with a measured curve."
         },
         {
           "label": "Unlit, weight by band",
-          "description": "The frame without lights, with no count fixed now. The cull lane measures 500,000, 1,000,000, 1,500,000 and 2,000,000 triangles on Metal, and the plan takes the largest that reads at or under 3.6 ms. The 4 ms criterion is then met by construction, and what the milestone proves is the count."
+          "description": "The frame without lights, with no count fixed now. The cull lane, or the lighting lane if the Metal backend has not merged by then, measures 500,000, 1,000,000, 1,500,000 and 2,000,000 triangles on Metal, and the plan takes the largest that reads at or under 3.6 ms. The 4 ms criterion is then very likely met, and what the milestone proves is the count."
         },
         {
           "label": "Unlit, 2,000,000 triangles",
@@ -1439,7 +1455,7 @@ in question 1 are those read on 8 December 2026 (section 4).
     },
     {
       "header": "M1 Vulkan",
-      "question": "Once the native Metal backend merges, each merge of a GPU crate would run the device tests three times on the M1, one after another: on Metal, on MoltenVK and on KosmicKrisp. About fourteen such merges are planned. How long each step takes is recorded nowhere; the Metal lane will record it. Both Vulkan drivers are in the M1's gate today for different catches (D154). MoltenVK puts Metal's validators over the Vulkan backend and catches a removed barrier on a pass's local read. KosmicKrisp alone runs GPU-assisted validation there, and it alone catches a removed barrier between two compute dispatches on the M1. Milestone 3's cull is a run of such dispatches. The two are also the only hardware on which an agent can run the Vulkan backend between laptop sessions. Which Vulkan drivers should stay in the M1's gate during milestone 3?",
+      "question": "Once the native Metal backend merges, each merge of a GPU crate would run the device tests three times on the M1, one after another: on Metal, on MoltenVK and on KosmicKrisp. About fourteen such merges are planned. Today each Vulkan driver's step takes about 19 to 26 minutes at a merge, and a merge's whole M1 gate about three hours; the Metal step's time is not known until the Metal lane records it. Both Vulkan drivers are in the M1's gate today for different catches (D154). MoltenVK puts Metal's validators over the Vulkan backend and catches a removed barrier on a pass's local read. KosmicKrisp alone runs GPU-assisted validation there, and it alone catches a removed barrier between two compute dispatches on the M1. Milestone 3's cull is a run of such dispatches. The two are also the only hardware on which an agent can run the Vulkan backend between laptop sessions. Which Vulkan drivers should stay in the M1's gate during milestone 3?",
       "multiSelect": false,
       "options": [
         {
