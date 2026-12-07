@@ -710,7 +710,8 @@ recorded, since a laptop has two. A device test is an ignored test that the comm
 measurement is, so a job with no driver does not run it, and under a named driver a missing
 device fails the run. The rule a run passes by:
 
-- *What is counted.* Every message from four sources: the Vulkan debug messenger; Metal API
+- *What is counted.* Every message from four sources: the Vulkan debug messenger, but the
+  loader's notice of a driver the run disabled (D168); Metal API
   validation's and Metal shader validation's lines on stderr; the driver's own error and warning
   lines, MoltenVK's and, under KosmicKrisp, Mesa's log, recorded in KosmicKrisp's files beside
   MoltenVK's.

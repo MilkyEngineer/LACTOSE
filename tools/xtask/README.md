@@ -984,7 +984,9 @@ so each writes its report.
      laptop's device test that passed. The loader compares the glob, ignoring case, with each
      driver manifest's file name, `dzn_icd.<arch>.json` on every architecture; it honours the
      variable from 1.3.234, and warns of each manifest it disables through the debug
-     messenger chained at instance creation (loader 1.4.363, `loader_icd_scan`). Under
+     messenger chained at instance creation (loader 1.4.363, `loader_icd_scan`).
+     `lactose-rhi-vulkan`'s messenger passes that one notice to no sink (D168), so the run
+     hears nothing of it. Under
      `system` `--adapter <name>` selects the device by a part of its name
      (`LACTOSE_GPU_ADAPTER`, which the tests' request reads, and the client's own `--adapter`,
      step 7);

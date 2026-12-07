@@ -582,7 +582,8 @@ pub struct Run {
 /// (`LoaderInterfaceArchitecture.md` and `loader_icd_scan`, loader 1.4.363), which is
 /// `dzn_icd.<arch>.json` on every architecture Mesa builds Dozen for. A loader older than
 /// 1.3.234 ignores the variable and lists Dozen. The loader warns of each manifest the glob
-/// disables, through the debug messenger chained at instance creation.
+/// disables, through the debug messenger chained at instance creation, and
+/// `lactose-rhi-vulkan`'s messenger sends that notice to no sink (D168).
 const NO_DOZEN: (&str, &str) = ("VK_LOADER_DRIVERS_DISABLE", "*dzn_icd.*");
 
 /// The variables that load `sdk`'s loader, where the host takes the SDK's, and, but under
