@@ -587,30 +587,31 @@ standard error as it comes.
   other whose name contains it. Where its driver reports `VK_MSFT_layered_driver`, the loader
   lists a D3D12-layered device, `Microsoft Direct3D12 (<name>)`, after its native one, so the
   native device's whole name chooses it; where the layered one is listed first, the native
-  name is refused. A run given a whole name is held to it whole: the device it names must have
-  that name, not one containing it. A part of two devices' names is refused, the refusal naming
-  the whole names that would choose one. Two GPUs of one name, as MoltenVK's and KosmicKrisp's
-  `Apple M1` under `--driver system` on the M1, are refused whatever part or whole of it is
-  given. A run is given the chosen name alone, as `LACTOSE_GPU_ADAPTER` or the client's
-  `--adapter`, and one that `--adapter` reached with no choice fails (`measure::held`). The
-  backend takes the device chosen only where its loader enumerates in the order `vulkaninfo`
-  listed, so each test's `device.adapter` is held to it as a client run is: a test that names
-  another device, or none, fails, and its file is not written. Each file's header adds the rows
-  of the device its test named in `device.adapter`: its name and vendor and device ids, the
-  driver's name, information and version, the device's and the instance's API versions, the
-  loader (the pinned SDK's by its
-  version, or the system's with the instance version `vulkaninfo` reports), the validation
-  (off), the presentation (none: no surface, so no present mode or refresh
-  rate), the memory type `lactose-rhi-vulkan` chooses for `MemoryClass::Upload`, the ring's,
-  and the environment set, a path inside the SDK written from `<sdk>`, one inside the
-  repository relative to its root, and any other cut to its file name. A test that
-  hears a message from the device fails. `--no-device` leaves them out of `--all` and refuses
-  one named; the `measure` workflow passes it, since its runners have no device. `cargo xtask
-  gpu` runs them too, short, under its validators. With no `--driver`, `gpu-cost` runs once
-  under each of the host's drivers (MoltenVK, then KosmicKrisp, on macOS), each file named
-  for its driver; before it the engine's shaders are cooked with the pinned Slang into
-  `target/measure/shaders`, once a run, and under each driver a source salted for that run
-  (`salted_source`) is cooked before the test's window opens.
+  name is refused. On Windows that driver has been Mesa's Dozen, which a run under `system`
+  has the loader disable (`VK_LOADER_DRIVERS_DISABLE`, under "GPU runs"), so the loader lists
+  the native devices alone; the rule stands for a loader older than 1.3.234, which ignores the
+  variable and lists Dozen's, and for another layered driver. A run given a whole name is held
+  to it whole: the device it names must have that name, not one containing it. A part of two
+  devices' names is refused, the refusal naming the whole names that would choose one. Two
+  GPUs of one name, as MoltenVK's and KosmicKrisp's `Apple M1` under `--driver system` on the
+  M1, are refused whatever part or whole of it is given. A run is given the chosen name alone, as
+  `LACTOSE_GPU_ADAPTER` or the client's `--adapter`, and one that `--adapter` reached with no choice
+  fails (`measure::held`). The backend takes the device chosen only where its loader enumerates in
+  the order `vulkaninfo` listed, so each test's `device.adapter` is held to it as a client run is: a
+  test that names another device, or none, fails, and its file is not written. Each file's header
+  adds the rows of the device its test named in `device.adapter`: its name and vendor and device
+  ids, the driver's name, information and version, the device's and the instance's API versions, the
+  loader (the pinned SDK's by its version, or the system's with the instance version `vulkaninfo`
+  reports), the validation (off), the presentation (none: no surface, so no present mode or refresh
+  rate), the memory type `lactose-rhi-vulkan` chooses for `MemoryClass::Upload`, the ring's, and the
+  environment set, a path inside the SDK written from `<sdk>`, one inside the repository relative to
+  its root, and any other cut to its file name. A test that hears a message from the device fails.
+  `--no-device` leaves them out of `--all` and refuses one named; the `measure` workflow passes it,
+  since its runners have no device. `cargo xtask gpu` runs them too, short, under its validators.
+  With no `--driver`, `gpu-cost` runs once under each of the host's drivers (MoltenVK, then
+  KosmicKrisp, on macOS), each file named for its driver; before it the engine's shaders are cooked
+  with the pinned Slang into `target/measure/shaders`, once a run, and under each driver a source
+  salted for that run (`salted_source`) is cooked before the test's window opens.
 - `triangle` is criterion 1's file, not a test: under each of the host's drivers it runs
   each canary of `gpu`'s plain validators (`Validators::Plain`), and under MoltenVK Metal
   API validation's through the Metal script, each in a process of its own, then the client
@@ -973,8 +974,18 @@ so each writes its report.
      run needs of them it takes as an argument, or sets itself after the removal;
    - the driver is `VK_DRIVER_FILES`: lavapipe's manifest in `/usr/share/vulkan/icd.d/`,
      MoltenVK's or KosmicKrisp's in the SDK's `share/vulkan/icd.d/`; under `system`, on Windows
-     the only driver a run takes, the loader's own search, and `--adapter <name>` selects the
-     device by a part of its name
+     the only driver a run takes, the loader's own search, which every process of a Windows
+     run, `vulkaninfo`'s among them, narrows by `VK_LOADER_DRIVERS_DISABLE=*dzn_icd.*`:
+     the loader then loads no Mesa Dozen, the Vulkan driver on Direct3D 12 that it finds in
+     Microsoft's Direct3D mapping layers package, which lists a D3D12 device of each adapter
+     and of WARP, and wrote `MESA: error: ID3D12DeviceFactory::CreateDevice failed` into a
+     laptop's device test that passed. The loader compares the glob, ignoring case, with each
+     driver manifest's file name, `dzn_icd.<arch>.json` on every architecture; it honours the
+     variable from 1.3.234, and warns of each manifest it disables through the debug
+     messenger chained at instance creation (loader 1.4.363, `loader_icd_scan`).
+     `lactose-rhi-vulkan`'s messenger passes that one notice to no sink (D168), so the run
+     hears nothing of it. Under
+     `system` `--adapter <name>` selects the device by a part of its name
      (`LACTOSE_GPU_ADAPTER`, which the tests' request reads, and the client's own `--adapter`,
      step 7);
    - the validators are core, synchronisation (with its check of a load after a store) and

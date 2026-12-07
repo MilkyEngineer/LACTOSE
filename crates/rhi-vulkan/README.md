@@ -24,7 +24,7 @@ leaves to the backend.
 
 | Item | What it is |
 |---|---|
-| `VulkanDevice::new(DeviceRequest)` | A device on the adapter whose name contains the request's `adapter`, or on the loader's first; its sink takes every warning and error of the validation layer, the loader and the driver through the debug messenger; its pipeline cache starts from the request's bytes, empty, loaded or rejected; with the request's `surface`, a surface of that window and the present queue |
+| `VulkanDevice::new(DeviceRequest)` | A device on the adapter whose name contains the request's `adapter`, or on the loader's first; its sink takes every warning and error of the validation layer, the loader and the driver through the debug messenger, but the loader's notice of a driver `VK_LOADER_DRIVERS_DISABLE` kept out (D168); its pipeline cache starts from the request's bytes, empty, loaded or rejected; with the request's `surface`, a surface of that window and the present queue |
 | `VulkanDevice::headless(DeviceRequest)` | As `new`, presenting to a surface no window shows (`VK_EXT_headless_surface`), for tests that need a swapchain; `InvalidData` for a request that names a window, the caller's error, and `Unsupported` on a driver with no headless surface |
 | `VulkanDevice::create_timestamps(QueueRole, u32)` | A pool of that many GPU timestamps for the role's encoders, reset on the host ("Timestamps"); `Unsupported` where the device offers no `hostQueryReset` |
 | `Timestamps::write(&mut dyn Encoder, u32)`, `Timestamps::read()`, `Timestamps::valid_bits()` | One timestamp's write into an encoder of the role, outside any pass; each timestamp's nanoseconds once its write has completed; the bits the role's queue keeps |
@@ -42,7 +42,12 @@ images are colour attachments and nothing else, and nothing that ships turns it 
 
 - **The loader** is opened at run time (`ash::Entry::load`), so a process with no Vulkan
   loader gets `Unsupported` from `new`, never a link error. Every driver call goes through
-  `ash` 0.38.
+  `ash` 0.38. The loader's notice that `VK_LOADER_DRIVERS_DISABLE` kept a driver's manifest
+  out reaches no sink (`disabled_driver` in `src/raw.rs`, D168): `cargo xtask` sets the
+  variable under `system` on Windows to keep Mesa's Dozen out, and it is the environment's
+  choice, not a call's fault. Only the exact form loader 1.4.363 sends is dropped, a warning
+  of the general type alone with the id `Loader Message`; a notice worded otherwise reaches
+  the sink and fails a run.
 - **The adapter** must offer Vulkan 1.3 with `VK_KHR_dynamic_rendering_local_read` and the
   features `missing` in `src/raw.rs` lists: dynamic rendering and its local read,
   synchronization2, timeline semaphores, buffer device addresses, descriptors partially bound,

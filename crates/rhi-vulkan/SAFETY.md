@@ -4,10 +4,12 @@ Every `unsafe` block carries a `// SAFETY:` comment. This file states the invari
 comments rely on. Architecture section 21 lists the reason for unsafe here: FFI to the Vulkan
 driver, through `ash`, whose every driver call is an `unsafe fn`. No `unsafe` of this crate
 is anything else: it has no `unsafe` data structure, and its integration tests forbid `unsafe`.
-Two of its unit tests have `unsafe` blocks, each a driver call that breaks a rule on purpose:
-the thread-safety canary's (below), which breaks the queue's external synchronisation, and the
-injected reuse of an acquire semaphore (`src/swapchain.rs`), whose batch waits for the
-semaphore under the queue's lock before the test takes it as free.
+Three of its unit tests have `unsafe` blocks, two of them each a driver call that breaks a rule on
+purpose: the thread-safety canary's (below), which breaks the queue's external synchronisation, and
+the injected reuse of an acquire semaphore (`src/swapchain.rs`), whose batch waits for the semaphore
+under the queue's lock before the test takes it as free. The third, the callback's test in
+`src/raw.rs` (D168), calls no driver: its two blocks call `on_message` with callback data and a
+`Sink` the test makes, and free that sink after the call.
 
 The methods of `VulkanDevice` and its encoders are safe, and their callers forbid `unsafe`, so
 no call they make may reach undefined behaviour through this crate's code. Each driver call is
@@ -310,10 +312,11 @@ Nightly runs the crate's unit tests under Miri with four seeds: the records' fix
 interleavings, a race of host signals and reads on threads over them, the handle table's
 drops outside its entry lock and a race of its generations on threads, the holders' count
 on threads, through its weak memory, and the conversions and module reads. Those are this
-crate's state that has no driver in it. Miri cannot load a driver, so nothing that reaches `ash` runs under it: `Raw`,
-`Mapping`, `on_message`, `leaking` and `lost`, and the encoders. Those run on devices in `cargo xtask
-gpu`, the unwinding drops included, where a data race between two of this crate's threads is
-seen only if a validator or a test's assertion meets it.
+crate's state that has no driver in it. The messenger's callback, `on_message`, runs under Miri too,
+called by its unit test with no driver. Miri cannot load a driver, so nothing that reaches `ash`
+runs under it: `Raw`, `Mapping`, `leaking` and `lost`, and the encoders. Those run on devices in
+`cargo xtask gpu`, the unwinding drops included, where a data race between two of this crate's
+threads is seen only if a validator or a test's assertion meets it.
 
 ## The thread-safety canary
 

@@ -11343,3 +11343,70 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
   accepted (D158), and each device backend's `SAFETY.md` names both"; in
   `crates/rhi-vulkan/SAFETY.md`, "Two residuals are accepted (D158)"; in
   `.claude/agents/reviewer-gpu.md`, item 11's rule with no exception.
+
+**D168. Under `system` on Windows every Vulkan run of `cargo xtask` disables Mesa's Dozen, and
+`lactose-rhi-vulkan`'s messenger sends no sink the loader's notice of a driver so disabled** (§12.1,
+`lactose-rhi-vulkan`, `lactose-rhi-api`, `tools/xtask`, `docs/plans/milestone-2.md`)
+- Why: in a short `measure` run on the Windows laptop at `f26d1b9`,
+  `conformance::pending_encoder_drop_waits_for_its_submit` passed and still failed rhi-conformance's
+  plain gate. Its process wrote `MESA: error: ID3D12DeviceFactory::CreateDevice failed` to standard
+  error, which the gate counts as the driver's message. In the record that fails the fourth of the
+  pin's conditions (D165). The owner ruled on 8 December 2026 that a run goes without the driver
+  that wrote it, and the same day chose, of lane `no-dozen`'s options for the loader's notice, to
+  drop it in the backend's messenger.
+  - *Dozen is not a driver a run asks for.* It is Mesa's Vulkan driver layered on Direct3D 12, in
+    Microsoft's Direct3D mapping layers package, which the loader searches beside the registry. It
+    lists a D3D12 twin of each adapter and of WARP, the twin `--adapter`'s rules work around. Every
+    process a Windows run under `system` starts on the loader, `vulkaninfo`'s among them, now has
+    `VK_LOADER_DRIVERS_DISABLE=*dzn_icd.*`. The loader compares the glob, ignoring case, with each
+    driver manifest's file name, `dzn_icd.<arch>.json` on every architecture Mesa builds Dozen for
+    (`LoaderInterfaceArchitecture.md` and `loader_icd_scan`, loader 1.4.363), and honours it from
+    1.3.234. A manifest the glob matches is skipped before its library is loaded (the scan's
+    `continue` comes before `loader_scanned_icd_add`), so no code of Dozen's runs and it can write
+    no line. With the variable set for one process on the laptop, the loader listed the native
+    devices alone; its 100 enumerations with no `MESA` line tell nothing apart, since 100 without
+    the variable had none as well. An older loader ignores the variable and lists
+    Dozen, so `--adapter`'s rules for a layered device stand. macOS, Linux and every other driver
+    are unchanged.
+  - *The loader announces what it disabled.* At 1.4.363 `loader_icd_scan` logs
+    `Driver "<file>" ignored because it was disabled by env var 'VK_LOADER_DRIVERS_DISABLE'`
+    at its warning level, which reaches a debug-utils messenger as a warning of the general type
+    with the id `Loader Message`. `vkCreateInstance` makes the messengers chained in its `pNext`
+    before it scans for drivers, so the backend's messenger hears the notice once for each
+    manifest the glob matches that the loader has parsed. The parse comes first and skips, with a
+    notice at its info level that a messenger of warnings and errors does not hear, a manifest
+    whose `library_arch` is another width than the process's, so a 64-bit process probably hears
+    one notice, for `dzn_icd.x64.json`, if the package's `dzn_icd.x86.json` names its width; the
+    laptop counts them. The drop holds however many arrive. Every message counts (milestone 2's
+    plan decision 5.10), so the variable alone would fail every device test of a Windows run. On
+    the M1, with KosmicKrisp disabled by the same variable, the case above sent the notice and
+    failed with "1 messages a clean run does not send". For the same reason no run sets
+    `VK_LOADER_LAYERS_DISABLE`.
+  - *This one notice is the environment's choice, not a call's fault.* It reports a variable the
+    harness set before the process began. It is neither a misuse by the code under test nor a fault
+    of a driver that ran, and counting it measures the harness. So `disabled_driver` in
+    `crates/rhi-vulkan/src/raw.rs` keeps it from the sink, and nothing else: a warning of the general
+    type and no other type bit, the id `Loader Message`, and the text exactly as above around a
+    file name with no `"`. Any text a character away reaches the sink, and so does the loader's
+    notice of a driver `VK_LOADER_DRIVERS_SELECT` left out, which no run sets: on the M1 the case
+    above, with `VK_LOADER_DRIVERS_SELECT=*MoltenVK*`, still heard
+    `Driver "libkosmickrisp_icd.json" ignored because not selected by env var 'VK_LOADER_DRIVERS_SELECT'`
+    and failed, while with KosmicKrisp disabled it now passes with no message. Every sink that
+    counts, the gate's, the suite's and the client's, is behind the messenger, so none needs a
+    rule of its own.
+  - *A reworded notice fails runs and hides nothing.* A loader that words the notice otherwise
+    sends it on to the sink. Every Windows run under `system` then fails on a message the report
+    names, and the fix is to this predicate, reviewed. Nothing a validator or a driver sends carries
+    the loader's id and this text, so the drop cannot hide a message about the code under test.
+- Rules out: the variable unset under `system` on Windows; a sink, the gate's judge or a test that
+  discounts the notice by a rule of its own; a drop matched on part of the text, on the id alone,
+  on the variable's name alone or at any severity; dropping the loader's notice of
+  `VK_LOADER_DRIVERS_SELECT` or of a layer; a run that sets `VK_LOADER_LAYERS_DISABLE`; refusing a
+  run whose loader is older than 1.3.234.
+- Driven by: the laptop's early runs at `f26d1b9`, its fourth and fifth messages; the owner's
+  rulings of 8 December 2026; lane `no-dozen`.
+- Replaced: in `crates/rhi-api/README.md`, "Messages", "goes to the request's sink, from the
+  constructor's start to the device's drop", which now excepts the notice; in
+  `crates/rhi-vulkan/README.md`, `VulkanDevice::new`'s "its sink takes every warning and error of
+  the validation layer, the loader and the driver through the debug messenger"; in the plan's
+  decision 5.10, "What is counted", "Every message from four sources: the Vulkan debug messenger".

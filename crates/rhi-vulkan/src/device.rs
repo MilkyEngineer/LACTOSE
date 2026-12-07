@@ -639,7 +639,8 @@ impl VulkanDevice {
     /// Makes a device on the adapter `request` names, or on the loader's first, with a heap
     /// and sampler table of the sizes it asks for and its pipeline cache started from its
     /// bytes. Its sink takes every warning and error the Khronos validation layer, the
-    /// loader and the driver report through the debug messenger.
+    /// loader and the driver report through the debug messenger, but the loader's notice of
+    /// a driver `VK_LOADER_DRIVERS_DISABLE` kept out (D168).
     ///
     /// # Errors
     ///

@@ -1090,8 +1090,9 @@ asks of other crates")
 **Messages** (RHI point 14, Metal point 14, decision 5.10)
 
 - Every warning and error a backend receives from a validator or its driver goes to the
-  request's sink, from the constructor's start to the device's drop. A backend sends
-  nothing of its own, and a clean run sends none.
+  request's sink, from the constructor's start to the device's drop, but the Vulkan loader's
+  notice of a driver the environment disabled (D168). A backend sends nothing of its own,
+  and a clean run sends none.
 - A sink is called inside the backend's driver calls, on the calling thread or a driver's
   own, and a queue's lock or the heap's may be held while it runs: it makes no call to the
   device or to anything the device made, and waits for no thread that may.

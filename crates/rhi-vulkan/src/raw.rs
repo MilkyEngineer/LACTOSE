@@ -253,8 +253,35 @@ pub(crate) struct Opened {
     pub(crate) cache_identity: Vec<u8>,
 }
 
+/// The text of the loader's notice that `VK_LOADER_DRIVERS_DISABLE` kept a driver's manifest
+/// out, before and after the manifest's file name (loader 1.4.363, `loader_icd_scan`).
+const DISABLED_DRIVER: [&str; 2] =
+    ["Driver \"", "\" ignored because it was disabled by env var 'VK_LOADER_DRIVERS_DISABLE'"];
+
+/// Whether a message is the loader's notice of a driver `VK_LOADER_DRIVERS_DISABLE` kept out,
+/// in the exact form the loader sends it: a warning of the general type alone, the loader's id,
+/// and the text around a file name with no `"` (D168). The variable is the environment's
+/// choice, which `cargo xtask` makes on Windows, and no call's fault; a notice another loader
+/// words otherwise is not this one, and reaches the sink.
+fn disabled_driver(
+    severity: vk::DebugUtilsMessageSeverityFlagsEXT,
+    kind: vk::DebugUtilsMessageTypeFlagsEXT,
+    id: &str,
+    text: &str,
+) -> bool {
+    let [head, tail] = DISABLED_DRIVER;
+    severity == vk::DebugUtilsMessageSeverityFlagsEXT::WARNING
+        && kind == vk::DebugUtilsMessageTypeFlagsEXT::GENERAL
+        && id == "Loader Message"
+        && text
+            .strip_prefix(head)
+            .and_then(|rest| rest.strip_suffix(tail))
+            .is_some_and(|file| !file.contains('"'))
+}
+
 /// The messenger's callback: every warning and error of the validation layer, the loader or
-/// a driver that reports through it, sent to the request's sink.
+/// a driver that reports through it, sent to the request's sink, but the loader's notice of a
+/// driver the environment disabled (`disabled_driver`, D168), which is sent nowhere.
 unsafe extern "system" fn on_message(
     severity: vk::DebugUtilsMessageSeverityFlagsEXT,
     kind: vk::DebugUtilsMessageTypeFlagsEXT,
@@ -273,6 +300,9 @@ unsafe extern "system" fn on_message(
         };
         (string(data.p_message_id_name), string(data.p_message))
     };
+    if disabled_driver(severity, kind, &id, &text) {
+        return vk::FALSE;
+    }
     // SAFETY: `user` is the address of the sink in `Raw` or `Partial`, freed only after
     // the instance and its messengers are destroyed, and never while they live (`Sink`).
     let sink = unsafe { &*user.cast::<Arc<dyn MessageSink>>() };
@@ -1015,11 +1045,128 @@ mod tests {
     use ash::vk;
 
     use core::ffi::CStr;
+    use std::sync::{Arc, Mutex};
 
-    use super::{APPLE, KHR_SWAPCHAIN_MAINTENANCE1, bounds, families, swapchain_extensions};
+    use lactose_rhi_api::{Message, MessageSink, MessageSource};
+
+    use super::{
+        APPLE, KHR_SWAPCHAIN_MAINTENANCE1, Sink, bounds, disabled_driver, families, on_message,
+        swapchain_extensions,
+    };
 
     fn family(flags: vk::QueueFlags, count: u32) -> vk::QueueFamilyProperties {
         vk::QueueFamilyProperties { queue_flags: flags, queue_count: count, ..Default::default() }
+    }
+
+    /// A sink that keeps the source and text of each message it takes.
+    #[derive(Default)]
+    struct Kept(Mutex<Vec<(MessageSource, String)>>);
+
+    impl MessageSink for Kept {
+        fn message(&self, message: &Message<'_>) {
+            self.0.lock().unwrap().push((message.source, message.text.to_owned()));
+        }
+    }
+
+    /// Calls the messenger's callback as the loader would, with this sink as its user data,
+    /// and returns what the sink took.
+    fn sent(
+        severity: vk::DebugUtilsMessageSeverityFlagsEXT,
+        kind: vk::DebugUtilsMessageTypeFlagsEXT,
+        id: &CStr,
+        text: &CStr,
+    ) -> Vec<(MessageSource, String)> {
+        let kept = Arc::new(Kept::default());
+        let sink = Sink::new(Arc::clone(&kept) as Arc<dyn MessageSink>);
+        let data =
+            vk::DebugUtilsMessengerCallbackDataEXT::default().message_id_name(id).message(text);
+        // SAFETY: `data` lives for the call and names NUL-terminated strings that do, and
+        // `user` is the address of a live `Sink`, freed only after the call, as the loader
+        // calls it for a living messenger.
+        let result = unsafe { on_message(severity, kind, &data, sink.user()) };
+        assert_eq!(result, vk::FALSE);
+        // SAFETY: no instance or messenger names this sink, and it is freed once.
+        unsafe { sink.free() };
+        Arc::into_inner(kept).unwrap().0.into_inner().unwrap()
+    }
+
+    #[test]
+    fn the_callback_sends_every_message_but_the_disabled_driver_notice() {
+        let warning = vk::DebugUtilsMessageSeverityFlagsEXT::WARNING;
+        let general = vk::DebugUtilsMessageTypeFlagsEXT::GENERAL;
+        let loader = c"Loader Message";
+        // The loader's two notices, in loader 1.4.363's words.
+        let disabled = c"Driver \"dzn_icd.x64.json\" ignored because it was disabled by env var \
+                         'VK_LOADER_DRIVERS_DISABLE'";
+        let unselected = c"Driver \"libkosmickrisp_icd.json\" ignored because not selected by \
+                           env var 'VK_LOADER_DRIVERS_SELECT'";
+        assert_eq!(sent(warning, general, loader, disabled), []);
+        assert_eq!(
+            sent(warning, general, loader, unselected),
+            [(MessageSource::Driver, unselected.to_str().unwrap().to_owned())]
+        );
+        let layout = c"VUID-vkCmdDraw-None-09600";
+        let validation = vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION;
+        assert_eq!(
+            sent(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR, validation, layout, c"a layout"),
+            [(MessageSource::Validation, "a layout".to_owned())]
+        );
+    }
+
+    #[test]
+    fn the_loader_s_disabled_driver_notice_alone_is_dropped() {
+        let warning = vk::DebugUtilsMessageSeverityFlagsEXT::WARNING;
+        let general = vk::DebugUtilsMessageTypeFlagsEXT::GENERAL;
+        let id = "Loader Message";
+        // The loader's text, as loader 1.4.363 printed it on the M1.
+        let notice = |file: &str| {
+            format!(
+                "Driver \"{file}\" ignored because it was disabled by env var \
+                 'VK_LOADER_DRIVERS_DISABLE'"
+            )
+        };
+        for file in ["dzn_icd.x64.json", "dzn_icd.x86.json", "libkosmickrisp_icd.json"] {
+            assert!(disabled_driver(warning, general, id, &notice(file)), "{file}");
+        }
+
+        let dzn = notice("dzn_icd.x64.json");
+        // Another variable's notice of the same kind.
+        let select = dzn.replace("VK_LOADER_DRIVERS_DISABLE", "VK_LOADER_DRIVERS_SELECT");
+        assert!(!disabled_driver(warning, general, id, &select));
+        // The loader's notice of a driver `VK_LOADER_DRIVERS_SELECT` left out, as the M1 heard it.
+        let unselected = "Driver \"libkosmickrisp_icd.json\" ignored because not selected by env \
+                          var 'VK_LOADER_DRIVERS_SELECT'";
+        assert!(!disabled_driver(warning, general, id, unselected));
+        // Another id.
+        assert!(!disabled_driver(warning, general, "Validation", &dzn));
+        assert!(!disabled_driver(warning, general, "", &dzn));
+        // Another type bit, beside the general one or alone.
+        for kind in [
+            general | vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION,
+            general | vk::DebugUtilsMessageTypeFlagsEXT::PERFORMANCE,
+            vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION,
+            vk::DebugUtilsMessageTypeFlagsEXT::PERFORMANCE,
+        ] {
+            assert!(!disabled_driver(warning, kind, id, &dzn), "{kind:?}");
+        }
+        // Another severity.
+        let error = vk::DebugUtilsMessageSeverityFlagsEXT::ERROR;
+        assert!(!disabled_driver(error, general, id, &dzn));
+        assert!(!disabled_driver(warning | error, general, id, &dzn));
+        // A character more or less, at either end or inside.
+        assert!(!disabled_driver(warning, general, id, &format!("{dzn}.")));
+        assert!(!disabled_driver(warning, general, id, &format!(" {dzn}")));
+        assert!(!disabled_driver(warning, general, id, &dzn[..dzn.len() - 1]));
+        assert!(!disabled_driver(warning, general, id, &dzn.replace("ignored", "Ignored")));
+        // A `"` in the file name, which could carry another sentence inside it.
+        assert!(!disabled_driver(warning, general, id, &notice("dzn\"icd.json")));
+        assert!(!disabled_driver(warning, general, id, &notice("\"")));
+        // The prefix and the suffix overlapping on one `"`.
+        let overlap = "Driver \" ignored because it was disabled by env var \
+                       'VK_LOADER_DRIVERS_DISABLE'";
+        assert!(!disabled_driver(warning, general, id, overlap));
+        // An empty text.
+        assert!(!disabled_driver(warning, general, id, ""));
     }
 
     #[test]

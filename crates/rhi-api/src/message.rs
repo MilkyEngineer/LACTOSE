@@ -1,4 +1,4 @@
-//! The message sink: where every validation and driver message a backend receives goes.
+//! The message sink: where the validation and driver messages a backend receives go.
 //!
 //! A message is not an error and changes no call's result. A test counts them and fails
 //! on any it did not provoke (milestone 2 plan, decision 5.10); the client logs them.
@@ -38,7 +38,8 @@ pub struct Message<'a> {
 /// Where a device's messages go. Called from any thread, a driver's own included, at any
 /// time between the constructor's start and the device's drop, and several at once; it
 /// must not call the device. A backend passes on every warning and error its sources
-/// give it and sends nothing of its own.
+/// give it, but the Vulkan loader's notice of a driver the environment disabled (D168),
+/// and sends nothing of its own.
 ///
 /// What reaches a process's standard error alone (Metal's API and shader validation) is
 /// not delivered here: the command that runs the tests reads it there.
