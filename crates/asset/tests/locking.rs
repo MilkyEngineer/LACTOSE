@@ -526,7 +526,15 @@ fn no_queued_read_runs_after_the_drop() {
     drop(store);
     hook.dropped.store(true, Ordering::SeqCst);
     assert!(held.as_mut().poll(&mut unwoken).is_pending(), "the pool's thread held at the drop");
-    drop(std::fs::OpenOptions::new().write(true).open(&fifo).unwrap());
+    // An open for writing waits for a reader: on a thread of its own, so that a pool that
+    // never opens the FIFO fails the test here rather than hanging it.
+    let (opened, writer_opened) = mpsc::channel();
+    let path = fifo.clone();
+    std::thread::spawn(move || {
+        drop(std::fs::OpenOptions::new().write(true).open(&path).unwrap());
+        let _ = opened.send(());
+    });
+    writer_opened.recv_timeout(LIMIT).expect("the pool's thread opened the FIFO for reading");
     env.wait(held).expect("the held open returned");
     // A read submitted now runs after every queued one was run or skipped.
     let after = env.dir.join("after");
