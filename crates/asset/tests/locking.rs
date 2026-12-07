@@ -496,6 +496,10 @@ fn no_unpolled_load_reads_after_the_drop() {
 
 /// The pool's one thread is held opening a FIFO (an open for reading waits for a writer),
 /// five loads' reads queue behind it, and the last handle is dropped: none of them runs.
+///
+/// The hold is an open and never a read: a writer that opens and closes at once ends a
+/// reader's wait in its open, but on macOS a read of the FIFO after that open can miss the
+/// writer's close and block until another writer comes.
 #[cfg(unix)]
 #[test]
 fn no_queued_read_runs_after_the_drop() {
@@ -509,8 +513,9 @@ fn no_queued_read_runs_after_the_drop() {
     let made = std::process::Command::new("mkfifo").arg(&fifo).status().unwrap();
     assert!(made.success(), "mkfifo");
     // Submitted before any load's read: the pool runs its requests in order.
-    let mut held = Box::pin(env.io.read_file(fifo.clone()));
-    assert!(held.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+    let mut held = Box::pin(env.io.open(fifo.clone()));
+    let mut unwoken = Context::from_waker(Waker::noop());
+    assert!(held.as_mut().poll(&mut unwoken).is_pending());
     let before = hook.io_reads();
     for asset in &assets {
         store.request_newest(*asset, NOW);
@@ -520,7 +525,16 @@ fn no_queued_read_runs_after_the_drop() {
     assert_eq!(hook.io_reads() - before, assets.len(), "every load's read submitted");
     drop(store);
     hook.dropped.store(true, Ordering::SeqCst);
-    drop(std::fs::OpenOptions::new().write(true).open(&fifo).unwrap());
+    assert!(held.as_mut().poll(&mut unwoken).is_pending(), "the pool's thread held at the drop");
+    // An open for writing waits for a reader: on a thread of its own, so that a pool that
+    // never opens the FIFO fails the test here rather than hanging it.
+    let (opened, writer_opened) = mpsc::channel();
+    let path = fifo.clone();
+    std::thread::spawn(move || {
+        drop(std::fs::OpenOptions::new().write(true).open(&path).unwrap());
+        let _ = opened.send(());
+    });
+    writer_opened.recv_timeout(LIMIT).expect("the pool's thread opened the FIFO for reading");
     env.wait(held).expect("the held open returned");
     // A read submitted now runs after every queued one was run or skipped.
     let after = env.dir.join("after");
