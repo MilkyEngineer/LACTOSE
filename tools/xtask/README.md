@@ -26,7 +26,7 @@ of a manifest it writes under the target directory.
 | `heavy` | nothing: it bounds how many heavy commands run at once on one machine (below) |
 | `measure` | nothing: it runs the milestone measurements and writes their result files (below) |
 | `slang` | nothing: it installs the pinned Slang release under the target directory and prints its `slangc` (below) |
-| `gpu [--driver <name>] [--adapter <name>] [--only <metal\|vulkan>] [--gpu-assisted] [--cooked <dir>] [--client]` | the GPU run's rule of decision 5.10 of the milestone 2 plan: the Metal step on macOS and the Vulkan step (below); with no `--driver`, the M1's gate, under MoltenVK and KosmicKrisp; with `--client`, the release client on a window under each driver, plain and lagged |
+| `gpu [--driver <name>] [--adapter <name>] [--only <metal\|vulkan>] [--gpu-assisted] [--cooked <dir>] [--client]` | the GPU run's rule of decision 5.10 of the milestone 2 plan: the Metal step on macOS and the Vulkan step (below); with no `--driver`, the M1's gate, under MoltenVK and KosmicKrisp; with `--client`, the release client on a window under each driver, plain, lagged and given an adapter no device has |
 
 Findings are printed to standard output as `path: message`, one per line, and nothing else
 is printed there. The exit status is 0 for none, 1 for findings and 2 when a check could not
@@ -579,9 +579,26 @@ standard error as it comes.
   `vulkaninfo` (the SDK's on macOS, the one on the path elsewhere) runs once under
   the same environment before the first of them, and the run is refused where it does not
   start, runs past its deadline, exits with a failure, lists an instance layer or prints no
-  list this tool reads; each file's header adds the rows of the device its test named in
-  `device.adapter`: its name and vendor and device ids, the driver's name, information and
-  version, the device's and the instance's API versions, the loader (the pinned SDK's by its
+  list this tool reads. It is refused too, before anything runs on the driver, where
+  `--adapter <name>` chooses no listed device (`measure::adapter_choice`).
+  `lactose-rhi-vulkan` takes the loader's first adapter whose name contains the one asked, and
+  `vulkaninfo` lists them in the loader's order, so a name chooses the device whose name alone
+  contains it, or the device whose whole name it is where that device is listed before every
+  other whose name contains it. Where its driver reports `VK_MSFT_layered_driver`, the loader
+  lists a D3D12-layered device, `Microsoft Direct3D12 (<name>)`, after its native one, so the
+  native device's whole name chooses it; where the layered one is listed first, the native
+  name is refused. A run given a whole name is held to it whole: the device it names must have
+  that name, not one containing it. A part of two devices' names is refused, the refusal naming
+  the whole names that would choose one. Two GPUs of one name, as MoltenVK's and KosmicKrisp's
+  `Apple M1` under `--driver system` on the M1, are refused whatever part or whole of it is
+  given. A run is given the chosen name alone, as `LACTOSE_GPU_ADAPTER` or the client's
+  `--adapter`, and one that `--adapter` reached with no choice fails (`measure::held`). The
+  backend takes the device chosen only where its loader enumerates in the order `vulkaninfo`
+  listed, so each test's `device.adapter` is held to it as a client run is: a test that names
+  another device, or none, fails, and its file is not written. Each file's header adds the rows
+  of the device its test named in `device.adapter`: its name and vendor and device ids, the
+  driver's name, information and version, the device's and the instance's API versions, the
+  loader (the pinned SDK's by its
   version, or the system's with the instance version `vulkaninfo` reports), the validation
   (off), the presentation (none: no surface, so no present mode or refresh
   rate), the memory type `lactose-rhi-vulkan` chooses for `MemoryClass::Upload`, the ring's,
@@ -603,7 +620,23 @@ standard error as it comes.
   a line logged at warn or above. The file records each canary's word, the `Outcome`'s
   figures and the criterion, and the measurement fails after writing it where the criterion
   is not met. It presents: the screen must be unlocked and the display awake. On Windows it
-  runs under `--driver system`, with the SDK the pin names installed.
+  runs under `--driver system`, with the SDK the pin names installed. With `--adapter <name>`
+  the binary is given `--adapter <name>`, which the canaries' tests take as
+  `LACTOSE_GPU_ADAPTER`; the canaries log no device, so nothing holds them to it, and they
+  take the device chosen where their loader enumerates in the order `vulkaninfo` listed. The
+  listing and the canaries load one loader on macOS and Windows; on Linux under `--driver
+  system` the listing loads the system's and the canaries the pinned SDK's, so there the order
+  is assumed of two loaders. The run is held to it (`measure::adapter_refusal`): a run that
+  logged a `DeviceInfo` line naming another device, by a name that does not contain `<name>` or,
+  where `<name>` is the chosen device's whole name, by any other, is refused, and the file keeps
+  that line and the run's exit status alone; one that ended with a failure before it
+  logged its device, its exit status and its last lines, the binary's error among them; one
+  that ended well and logged none, its exit status. A refused run's figures and output are
+  not written, its header's device is the one listed device `<name>` names, the one the
+  canaries ran on, whose words stand, and the criterion is not met; standard error has the
+  run's exit status, the refusal and its whole output. With the refusal of a name that chooses
+  no one device (above), no other adapter's figures are filed under the machine name given for
+  this one.
 - `frame-pace` is not a test either (section "frame-pace" below).
 - `rhi-conformance` is criterion 2's file, not a test: it runs this binary's own `gpu --driver
   <name> --only vulkan` (section "GPU runs" below) under each of the host's drivers, as
@@ -613,7 +646,8 @@ standard error as it comes.
   removed before the run so that no earlier one is read, is written out as
   `rhi-conformance-<driver>[-gpu-assisted]-<machine>-<date>.md`, under a header of its own,
   since the run is validated and no timed one: the CPU, the commit, the command and what it
-  ran, the load, the adapter (`DeviceInfo`'s, and whether `--adapter` chose it), the device as
+  ran, the load, the adapter (`DeviceInfo`'s, and whether it is the device `--adapter` chose,
+  which the gate fails where it is not), the device as
   `DeviceInfo` reports it, the driver, the shaders, and the Validation row, the layer's version
   and its library with the validators' and Metal's settings, then the rest of the environment
   and the inherited variables cleared. Then the plan's four contents: the cases run, counted by
@@ -705,7 +739,10 @@ unlocked and the display awake (`caffeinate -d` on macOS).
   times is a multiple of the refresh. A floor run that swept fewer than twice is recorded as
   no floor, nothing is read against it, and it is run again (`floor_again`) at the scale from
   its own fitted refresh. On Windows the real-time run is made again minimised
-  (`--minimised`).
+  (`--minimised`). With `--adapter <name>` each run gives the binary `--adapter <name>` and is
+  held to it as `triangle`'s is: a run refused, for a `DeviceInfo` line that names another
+  adapter or for none, fails the measurement, its output printed, and no file is written for
+  that driver.
 - **The reading** (`src/pace.rs`). A display report earlier than its present's return is no
   display and is dropped and counted (`display.dropped_before_return`); a present with no
   report kept is counted (`display.missing`), those dropped by order and the last calls' among them,
@@ -806,8 +843,22 @@ validation, defects of that driver. `gpu --gpu-assisted` with no `--driver` runs
 alone, since the layer's instrumented shaders fail in MoltenVK's SPIRV-Cross. On another host
 a run names its driver, and on Windows it is `system` alone. `--driver <name>` runs one driver, for
 development, and `--adapter`
-goes with `--driver system` alone. Every step runs before a failure fails the run, so each
-writes its report.
+goes with `--driver system` alone, given once and not empty. Before anything runs, the Vulkan
+step's `--adapter <name>` is held to the devices `vulkaninfo` lists under the driver with no
+layer, by the rule a measurement's is held to (`measure::listed_choice`, "Measurements"): a
+name that chooses no device, a part of none's name or of two's that is neither's whole name
+listed first, exits 2 having run nothing. Each test and client run is given the chosen name
+alone, and a step that `--adapter` reached with no choice fails (`measure::held`). A client run
+is held to the device chosen, whole where a whole name was given. The device tests are held
+through one of them, `device_reports_its_driver_and_sends_nothing_when_clean`, whose
+`DeviceInfo` line the report keeps: where it names another device, or the test logs none or
+does not run, the step fails (`measure::logged_refusal`). Each device test makes its own
+device in a process of its own under the step's one environment, so the others are held to
+the same device only by the loader enumerating alike in each, as one loader with the same
+drivers and the validation layer does. Two GPUs of one name are refused whatever part or whole
+of it is given; on the M1 under `--driver system` MoltenVK's and KosmicKrisp's devices are both
+`Apple M1`, so there `--adapter` chooses none. Every step runs before a failure fails the run,
+so each writes its report.
 
 1. It installs the pinned Slang as `slang` does, and cooks `shaders/` with `ricotta --slangc
    <it> --code target/gpu/code --shaders target/gpu/shaders` into
@@ -924,7 +975,8 @@ writes its report.
      MoltenVK's or KosmicKrisp's in the SDK's `share/vulkan/icd.d/`; under `system`, on Windows
      the only driver a run takes, the loader's own search, and `--adapter <name>` selects the
      device by a part of its name
-     (`LACTOSE_GPU_ADAPTER`, which the tests' request reads);
+     (`LACTOSE_GPU_ADAPTER`, which the tests' request reads, and the client's own `--adapter`,
+     step 7);
    - the validators are core, synchronisation (with its check of a load after a store) and
      thread-safety validation; with `--gpu-assisted`, GPU-assisted validation and
      thread-safety validation, with core and synchronisation validation off, as the layer
@@ -1010,7 +1062,17 @@ writes its report.
    (`crates/app-client/README.md`, "What proves it"): these runs do. Each runs in a process of its
    own for `CLIENT_SECONDS` (5) from its first frame, in `target/gpu/client/`, with the deadline of
    a device test past them, and is judged as one is, the client exiting 1 on any validator's
-   message. It runs twice under each driver: plain, as shipped, and lagged, with
+   message. With `--adapter <name>` the client is given `--adapter <name>`, and a run refused
+   as not that adapter's (`measure::adapter_refusal`) fails: one that logged a `DeviceInfo`
+   line naming another device, as `triangle`'s is held, whose entry keeps that line and its exit
+   status alone, and records no figure of it; one that ended with a failure before it
+   logged its device, whose entry keeps its exit status and last lines; and one that ended well
+   and logged none, whose entry keeps its exit status. Each driver's third run gives the client
+   an adapter no device has, `--adapter 'no device is named this'`: it passes only where the
+   binary exits 1 on the backend's `NotFound: no adapter named like` that name, before its
+   first frame, with no message from a validator or the driver, which shows on every gate that
+   the binary's device is the one its `--adapter` names. The other two run under each driver:
+   plain, as shipped, and lagged, with
    `--extra-present-passes` from `client_lag` in `src/main.rs`, which draws each present's image
    that many times more, so that the GPU runs behind the present thread. The present side logs at
    its close how many calls it took, how many of them found their oldest read unreached at their

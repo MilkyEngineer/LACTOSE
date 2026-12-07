@@ -94,6 +94,11 @@ pub struct Options {
     pub packs: Option<PathBuf>,
     /// The pipeline cache file.
     pub cache: PathBuf,
+    /// The adapter the device is made on, by a part of its name (`DeviceRequest::adapter`),
+    /// or `None` for the loader's first. A name no adapter's contains fails the run with the
+    /// backend's `NotFound`; an empty one, a part of every adapter's, with `InvalidData`
+    /// before the window is made.
+    pub adapter: Option<String>,
     /// How the frames run.
     pub mode: Mode,
     /// The passes each present adds over its image, each loading and storing the whole
@@ -200,14 +205,25 @@ fn extent_of(size: PixelSize) -> Option<Extent> {
     (size.width > 0 && size.height > 0).then_some(Extent { width: size.width, height: size.height })
 }
 
+/// Refuses what no run of `options` could mean: an empty adapter's name, which is a part of
+/// every adapter's and so would choose the loader's first.
+fn checked(options: &Options) -> Result<()> {
+    if options.adapter.as_deref() == Some("") {
+        return Err(Error::new(ErrorKind::InvalidData, "`Options::adapter` names no adapter"));
+    }
+    Ok(())
+}
+
 /// Runs the binary on the main thread, which `main` calls it on: winit needs the main thread
 /// for the window and its events (decision 5.1).
 ///
 /// # Errors
 ///
 /// The window's, the device's, the frame's and the comparison's; `Cancelled` where the
-/// driver thread did not end within its bound after the pump stopped with an error.
+/// driver thread did not end within its bound after the pump stopped with an error;
+/// `InvalidData` for an empty [`Options::adapter`].
 pub fn run(options: Options) -> Result<Outcome> {
+    checked(&options)?;
     crate::present::set_extra_passes(options.extra_present_passes);
     let size = window_size(&options.mode);
     let (main, pump) = event_pump(WindowDesc { title: "LACTOSE".to_owned(), size })?;
@@ -366,7 +382,7 @@ fn drive(
         let asked = window_size(&options.mode);
         let fallback = Extent { width: asked.width, height: asked.height };
         let request = DeviceRequest {
-            adapter: None,
+            adapter: options.adapter.clone(),
             surface: None,
             // The capacities the cooked shaders' heap arrays are compiled for
             // (`lactose.heap`).
@@ -721,9 +737,28 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
+    use lactose_core::ErrorKind;
     use lactose_task::StdPlatform;
 
-    use super::drop_within;
+    use super::{Mode, Options, checked, drop_within};
+
+    /// An empty adapter's name is refused before anything is made; any other is the device's
+    /// to choose by.
+    #[test]
+    fn an_empty_adapter_is_refused_at_the_library_s_boundary() {
+        let options = |adapter: Option<&str>| Options {
+            shaders: "shaders".into(),
+            packs: None,
+            cache: "cache".into(),
+            adapter: adapter.map(str::to_owned),
+            mode: Mode::Paced { seconds: None, scale: None, minimised: false, stamps: None },
+            extra_present_passes: 0,
+        };
+        let empty = checked(&options(Some(""))).unwrap_err();
+        assert_eq!(empty.kind(), ErrorKind::InvalidData);
+        assert!(checked(&options(Some("M1"))).is_ok());
+        assert!(checked(&options(None)).is_ok());
+    }
 
     /// A value whose drop waits for a word on a channel, then says it ended.
     struct Blocking {
