@@ -379,6 +379,10 @@ impl Script {
         self.with(|plan| plan.submits.extend(answers));
     }
 
+    /// Calls take these as they run on the present thread, not as they were queued: a
+    /// frame's join does not wait for the call it queued, so settle first (`Rig::settle`,
+    /// after `Rig::flush` where a paced frame may still be in flight) where the answers are
+    /// for calls not yet queued.
     pub fn report_answers(&self, answers: impl IntoIterator<Item = Result<PresentReport>>) {
         self.with(|plan| plan.reports.extend(answers));
     }

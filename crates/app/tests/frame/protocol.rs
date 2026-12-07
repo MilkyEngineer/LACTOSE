@@ -72,8 +72,10 @@ fn the_protocol_on_a_queue_of_its_own() {
     rig.settle();
     assert_eq!(drew(Some(rig.step(Some(E1)))), (target(0), true, false, false));
     // A call that reports no read keeps nothing: the target's `ready` stays the read before.
-    rig.script.report_answers([Ok(PresentReport { read: None, shown: false, waiting: None })]);
+    // Scripted once the call above has returned, so that the next call, which names target
+    // 1, takes it.
     rig.settle();
+    rig.script.report_answers([Ok(PresentReport { read: None, shown: false, waiting: None })]);
     assert_eq!(drew(Some(rig.step(Some(E1)))), (target(1), true, false, false));
     for _ in 0..3 {
         rig.settle();
@@ -89,6 +91,17 @@ fn the_protocol_on_a_queue_of_its_own() {
         .iter()
         .filter_map(|call| if let Call::Draw(draw) = call { Some(*draw) } else { None })
         .collect();
+    // The call that reported no read is the one scripted for, which named target 1.
+    let no_read: Vec<_> = calls
+        .iter()
+        .filter_map(|call| match call {
+            Call::Returned { finished, report: Some(PresentReport { read: None, .. }) } => {
+                Some(finished.target)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(no_read, vec![target(1)]);
     assert_eq!(draws[7].target, target(1));
     assert!(draws[7].ready.is_some());
     check_protocol(&calls, false);
