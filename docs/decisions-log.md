@@ -11361,19 +11361,26 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
     `VK_LOADER_DRIVERS_DISABLE=*dzn_icd.*`. The loader compares the glob, ignoring case, with each
     driver manifest's file name, `dzn_icd.<arch>.json` on every architecture Mesa builds Dozen for
     (`LoaderInterfaceArchitecture.md` and `loader_icd_scan`, loader 1.4.363), and honours it from
-    1.3.234. With the variable set for one process on the laptop, the loader listed the native
-    devices alone, and 100 enumerations wrote no `MESA` line. An older loader ignores it and lists
+    1.3.234. A manifest the glob matches is skipped before its library is loaded (the scan's
+    `continue` comes before `loader_scanned_icd_add`), so no code of Dozen's runs and it can write
+    no line. With the variable set for one process on the laptop, the loader listed the native
+    devices alone; its 100 enumerations with no `MESA` line tell nothing apart, since 100 without
+    the variable had none as well. An older loader ignores the variable and lists
     Dozen, so `--adapter`'s rules for a layered device stand. macOS, Linux and every other driver
     are unchanged.
   - *The loader announces what it disabled.* At 1.4.363 `loader_icd_scan` logs
     `Driver "<file>" ignored because it was disabled by env var 'VK_LOADER_DRIVERS_DISABLE'`
     at its warning level, which reaches a debug-utils messenger as a warning of the general type
     with the id `Loader Message`. `vkCreateInstance` makes the messengers chained in its `pNext`
-    before it scans for drivers, so the backend's messenger hears the notice, once for each of
-    Dozen's two manifests on the laptop. Every message counts (milestone 2's plan decision
-    5.10), so the variable alone would fail every device test of a Windows run. On the M1, with
-    KosmicKrisp disabled by the same variable, the case above sent the notice and failed with
-    "1 messages a clean run does not send". For the same reason no run sets
+    before it scans for drivers, so the backend's messenger hears the notice once for each
+    manifest the glob matches that the loader has parsed. The parse comes first and skips, with a
+    notice at its info level that a messenger of warnings and errors does not hear, a manifest
+    whose `library_arch` is another width than the process's, so a 64-bit process probably hears
+    one notice, for `dzn_icd.x64.json`, if the package's `dzn_icd.x86.json` names its width; the
+    laptop counts them. The drop holds however many arrive. Every message counts (milestone 2's
+    plan decision 5.10), so the variable alone would fail every device test of a Windows run. On
+    the M1, with KosmicKrisp disabled by the same variable, the case above sent the notice and
+    failed with "1 messages a clean run does not send". For the same reason no run sets
     `VK_LOADER_LAYERS_DISABLE`.
   - *This one notice is the environment's choice, not a call's fault.* It reports a variable the
     harness set before the process began. It is neither a misuse by the code under test nor a fault

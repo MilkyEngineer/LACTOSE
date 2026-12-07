@@ -1709,6 +1709,11 @@ mod tests {
         // The forms the tool calls take this host's set.
         let measured = Run::measured(Driver::System, None, &no_layers, None).unwrap();
         assert_eq!(disabled(&measured).is_some(), cfg!(windows));
+        let here = Sdk::at(Host::this().unwrap(), root.clone());
+        for validators in [Validators::Plain, Validators::GpuAssisted] {
+            let gated = Run::environment(Driver::System, &here, dirs, validators, None).unwrap();
+            assert_eq!(disabled(&gated).is_some(), cfg!(windows), "{:?}", gated.set);
+        }
         // The loader takes a glob starred at both ends as a part of the manifest's file name,
         // compared without regard to case: Dozen's on each architecture, and no other driver's.
         let part = NO_DOZEN.1.strip_prefix('*').and_then(|glob| glob.strip_suffix('*')).unwrap();
@@ -1737,7 +1742,7 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
-    /// Where each host's SDK is:`VULKAN_SDK` first on the hosts an installer serves, the
+    /// Where each host's SDK is: `VULKAN_SDK` first on the hosts an installer serves, the
     /// installer's own place without it; on Linux the unpacked archive whatever is set.
     #[test]
     fn the_sdk_is_where_its_host_keeps_it() {

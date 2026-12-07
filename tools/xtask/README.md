@@ -590,11 +590,11 @@ standard error as it comes.
   name is refused. On Windows that driver has been Mesa's Dozen, which a run under `system`
   has the loader disable (`VK_LOADER_DRIVERS_DISABLE`, under "GPU runs"), so the loader lists
   the native devices alone; the rule stands for a loader older than 1.3.234, which ignores the
-  variable and lists Dozen's, and for another layered driver. A run given a whole name is held to it whole: the device it names must have
-  that name, not one containing it. A part of two devices' names is refused, the refusal naming
-  the whole names that would choose one. Two GPUs of one name, as MoltenVK's and KosmicKrisp's
-  `Apple M1` under `--driver system` on the M1, are refused whatever part or whole of it is
-  given. A run is given the chosen name alone, as `LACTOSE_GPU_ADAPTER` or the client's
+  variable and lists Dozen's, and for another layered driver. A run given a whole name is held
+  to it whole: the device it names must have that name, not one containing it. A part of two
+  devices' names is refused, the refusal naming the whole names that would choose one. Two
+  GPUs of one name, as MoltenVK's and KosmicKrisp's `Apple M1` under `--driver system` on the
+  M1, are refused whatever part or whole of it is given. A run is given the chosen name alone, as `LACTOSE_GPU_ADAPTER` or the client's
   `--adapter`, and one that `--adapter` reached with no choice fails (`measure::held`). The
   backend takes the device chosen only where its loader enumerates in the order `vulkaninfo`
   listed, so each test's `device.adapter` is held to it as a client run is: a test that names

@@ -1045,13 +1045,72 @@ mod tests {
     use ash::vk;
 
     use core::ffi::CStr;
+    use std::sync::{Arc, Mutex};
+
+    use lactose_rhi_api::{Message, MessageSink, MessageSource};
 
     use super::{
-        APPLE, KHR_SWAPCHAIN_MAINTENANCE1, bounds, disabled_driver, families, swapchain_extensions,
+        APPLE, KHR_SWAPCHAIN_MAINTENANCE1, Sink, bounds, disabled_driver, families, on_message,
+        swapchain_extensions,
     };
 
     fn family(flags: vk::QueueFlags, count: u32) -> vk::QueueFamilyProperties {
         vk::QueueFamilyProperties { queue_flags: flags, queue_count: count, ..Default::default() }
+    }
+
+    /// A sink that keeps the source and text of each message it takes.
+    #[derive(Default)]
+    struct Kept(Mutex<Vec<(MessageSource, String)>>);
+
+    impl MessageSink for Kept {
+        fn message(&self, message: &Message<'_>) {
+            self.0.lock().unwrap().push((message.source, message.text.to_owned()));
+        }
+    }
+
+    /// Calls the messenger's callback as the loader would, with this sink as its user data,
+    /// and returns what the sink took.
+    fn sent(
+        severity: vk::DebugUtilsMessageSeverityFlagsEXT,
+        kind: vk::DebugUtilsMessageTypeFlagsEXT,
+        id: &CStr,
+        text: &CStr,
+    ) -> Vec<(MessageSource, String)> {
+        let kept = Arc::new(Kept::default());
+        let sink = Sink::new(Arc::clone(&kept) as Arc<dyn MessageSink>);
+        let data =
+            vk::DebugUtilsMessengerCallbackDataEXT::default().message_id_name(id).message(text);
+        // SAFETY: `data` lives for the call and names NUL-terminated strings that do, and
+        // `user` is the address of a live `Sink`, freed only after the call, as the loader
+        // calls it for a living messenger.
+        let result = unsafe { on_message(severity, kind, &data, sink.user()) };
+        assert_eq!(result, vk::FALSE);
+        // SAFETY: no instance or messenger names this sink, and it is freed once.
+        unsafe { sink.free() };
+        Arc::into_inner(kept).unwrap().0.into_inner().unwrap()
+    }
+
+    #[test]
+    fn the_callback_sends_every_message_but_the_disabled_driver_notice() {
+        let warning = vk::DebugUtilsMessageSeverityFlagsEXT::WARNING;
+        let general = vk::DebugUtilsMessageTypeFlagsEXT::GENERAL;
+        let loader = c"Loader Message";
+        // The loader's two notices, in loader 1.4.363's words.
+        let disabled = c"Driver \"dzn_icd.x64.json\" ignored because it was disabled by env var \
+                         'VK_LOADER_DRIVERS_DISABLE'";
+        let unselected = c"Driver \"libkosmickrisp_icd.json\" ignored because not selected by \
+                           env var 'VK_LOADER_DRIVERS_SELECT'";
+        assert_eq!(sent(warning, general, loader, disabled), []);
+        assert_eq!(
+            sent(warning, general, loader, unselected),
+            [(MessageSource::Driver, unselected.to_str().unwrap().to_owned())]
+        );
+        let layout = c"VUID-vkCmdDraw-None-09600";
+        let validation = vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION;
+        assert_eq!(
+            sent(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR, validation, layout, c"a layout"),
+            [(MessageSource::Validation, "a layout".to_owned())]
+        );
     }
 
     #[test]

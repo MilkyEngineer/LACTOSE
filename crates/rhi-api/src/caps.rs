@@ -190,7 +190,7 @@ pub struct DeviceRequest {
     /// earlier run, or empty. Bytes that fail a check start the cache empty and never fail
     /// the creation ([`CacheStart`](crate::CacheStart)).
     pub pipeline_cache: Vec<u8>,
-    /// Where every validation and driver message goes.
+    /// Where the validation and driver messages go ([`MessageSink`]).
     pub messages: Arc<dyn MessageSink>,
 }
 
