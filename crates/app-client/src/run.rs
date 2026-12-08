@@ -453,7 +453,8 @@ fn run_on(
     let Wired { shown, present, frames, input, .. } =
         wire(executor, &**executor.platform(), device, swapchain, shaders, world, readback)?;
     // Written once the renderer's pipelines are made; a cache that cannot be written costs
-    // the next run its pipelines' time and nothing else.
+    // the next run its pipelines' time and nothing else. How this run's started is logged.
+    tracing::info!(target: LOG_TARGET, "{:?}", device.pipeline_stats());
     if let Err(error) = device.pipeline_cache().and_then(|bytes| cache.store(&bytes)) {
         tracing::warn!(target: LOG_TARGET, "the pipeline cache was not written: {error}");
     }

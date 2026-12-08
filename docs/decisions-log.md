@@ -11343,6 +11343,17 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
   accepted (D158), and each device backend's `SAFETY.md` names both"; in
   `crates/rhi-vulkan/SAFETY.md`, "Two residuals are accepted (D158)"; in
   `.claude/agents/reviewer-gpu.md`, item 11's rule with no exception.
+- Addendum (lane `cache-file`, 2026-12-08; as its fix round one leaves it): `lactose-app-client`'s
+  `store` writes through a file it creates new beside the cache, under a 64-bit name drawn per call
+  from the process's random hasher keys, removes it on failure and renames it over the cache; `load`
+  opens with `O_NOFOLLOW | O_NONBLOCK` (libc's values) on Unix and `FILE_FLAG_OPEN_REPARSE_POINT` on
+  Windows and reads only a regular file, without the reparse-point attribute on Windows, of at most
+  64 MiB, by the opened file's metadata. The bound is set against row 15's 1,500,043 bytes for 96
+  pipelines under MoltenVK. The Windows constants are written in the source, not taken from
+  windows-sys's `Win32_Storage_FileSystem`, which would split the feature roots' boundary trees. The
+  manifest gains libc on Unix, already locked, so the push is made alone (D125). The client now logs
+  its device's `PipelineStats` once the pipelines are made. The directory's owner, its place, the
+  elevated case and the Windows oplock wait on the open and the rename stay row 256's.
 
 **D168. Under `system` on Windows every Vulkan run of `cargo xtask` disables Mesa's Dozen, and
 `lactose-rhi-vulkan`'s messenger sends no sink the loader's notice of a driver so disabled** (§12.1,
