@@ -11192,6 +11192,18 @@ gate's wake is read from two debug spans** (§5.1, §20, §21, §22, `lactose-ta
     excused with GPU-assisted validation off, or where the probe does not find the waits held;
     post-processing turned off for a whole run of the gate; a pin of `mesa-vulkan-drivers` in the
     lavapipe jobs.
+- Addendum (the owner's ruling, 2026-12-08, before the sittings at `dfd276d`; lane `lag-first`):
+  `lactose-rhi-api`'s `LagRate` at `dfd276d` ends its timing on a first run of 400 ms or more, so
+  one stall of the host or the driver in that run sizes a device test's lag short, and the lag can
+  end before the test's check (`gpu (lavapipe)` of `ci` run 47976834015; docs/verification.md, the
+  row of lane `lag-first`). `triangle` and `rhi-conformance` run that code, so the defect is one of
+  a measured input, and its fix merges after the measurement commit. A failure at `dfd276d` with its
+  signature, one line `a lag's timing run: N rounds in T` at the first rounds with T of 400 ms or
+  more followed by `a lag's rounds timed from N: N rounds in T`, is run again once in the same
+  sitting, and the run again stands; both runs and the failing log are recorded in row 250. Any
+  other failure, and a second failure, is this decision's as written. The merge of lane `lag-first`
+  changes a measured input of `triangle` and `rhi-conformance`: a file of either taken at a later
+  commit is the record as `-at-dfd276d` only by the owner's ruling.
 
 **D166. The laptop's Intel UHD Graphics lacks the Vulkan backend's required set and leaves milestone
 2: the laptop's record is its RTX 4070's alone** (§12.1, §20, §22, `lactose-rhi-vulkan`,
