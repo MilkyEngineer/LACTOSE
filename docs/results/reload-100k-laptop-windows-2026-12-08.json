@@ -1,0 +1,33 @@
+{
+  "arch": "x86_64",
+  "command": "cargo xtask measure --all --no-device",
+  "commit": "dfd276d15577",
+  "cpu": "12th Gen Intel(R) Core(TM) i7-12650H",
+  "date": "2026-12-08",
+  "figures": {
+    "bodies": 2000,
+    "frame_workers": 6,
+    "reload.step_us": 661010.1,
+    "reload.sync_us": 202740.7,
+    "reloads": 5,
+    "rows": 100000,
+    "statics": 50001,
+    "tick.step_us": 4558.9,
+    "tick.sync_us": 785.7
+  },
+  "load": {
+    "processor_idle_percent": 77.66666666666667
+  },
+  "machine": "laptop-windows",
+  "measurement": "reload-100k",
+  "notes": {},
+  "os": "windows Microsoft Windows [Version 10.0.26300.9974]",
+  "profile": "release",
+  "ran": "cargo nextest run --locked --cargo-profile release --package lactose-app --test integration --run-ignored only --retries 0 --no-capture --no-tests=fail -E 'test(=cost::cost_of_a_100k_reload)'",
+  "short": false,
+  "topology": {
+    "efficiency": 4,
+    "performance": 6
+  },
+  "workers": "6"
+}
