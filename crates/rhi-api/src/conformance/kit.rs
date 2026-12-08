@@ -1,11 +1,11 @@
 //! What the contract cases share: the context a body runs in, which knows its case and the
 //! capability set it runs under and panics with the case's name; the resources most cases
 //! start from; a gate that holds a submit pending by a wait on a point the host signals
-//! later; and the minimal SPIR-V modules the pipelines are made from. A module here is
-//! well formed and does nothing: null runs no shader, and a device runs these only in
-//! contract cases, which draw no pixel anyone reads.
+//! later; and the stand-in stages the pipelines are made from, minimal SPIR-V modules or MSL
+//! sources by the harness's target. A stand-in is well formed and does nothing: null runs no
+//! shader, and a device runs these only in contract cases, which draw no pixel anyone reads.
 
-use std::fmt::{Debug, Display};
+use std::fmt::{Debug, Display, Write as _};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -217,6 +217,16 @@ impl<'a> Ctx<'a> {
         let shader = self.ok(self.harness.shader(name, stage), "the harness's cooked shader");
         self.check(shader.stage == stage, "a cooked shader of the stage asked for");
         shader
+    }
+
+    /// The target of the harness's stages ([`Harness::shader_target`]).
+    pub(super) fn shader_target(&self) -> ShaderTarget {
+        self.harness.shader_target()
+    }
+
+    /// A stand-in stage of the harness's target ([`cooked_for`]).
+    pub(super) fn stand_in(&self, stage: ShaderStage, inputs: u32, outputs: u32) -> CookedShader {
+        cooked_for(self.shader_target(), stage, inputs, outputs)
     }
 
     /// Fails the case.
@@ -496,8 +506,8 @@ impl<'a> Ctx<'a> {
             .enumerate()
             .filter(|(_, (_, mask))| *mask != WriteMask::NONE)
             .fold(0, |bits, (at, _)| bits | (1 << at));
-        let vertex = cooked(ShaderStage::Vertex, 0, 0);
-        let fragment = cooked(ShaderStage::Fragment, inputs, outputs);
+        let vertex = self.stand_in(ShaderStage::Vertex, 0, 0);
+        let fragment = self.stand_in(ShaderStage::Fragment, inputs, outputs);
         let desc = GraphicsPipelineDesc {
             label: "conformance",
             vertex: StageDesc { shader: &vertex, constants: &[] },
@@ -515,7 +525,7 @@ impl<'a> Ctx<'a> {
     }
 
     pub(super) fn compute(&self, device: &dyn Device) -> ComputePipelineHandle {
-        let shader = cooked(ShaderStage::Compute, 0, 0);
+        let shader = self.stand_in(ShaderStage::Compute, 0, 0);
         let desc = ComputePipelineDesc {
             label: "conformance",
             stage: StageDesc { shader: &shader, constants: &[] },
@@ -710,15 +720,64 @@ pub(super) fn spirv(
     words.iter().flat_map(|word| word.to_le_bytes()).collect()
 }
 
+/// An MSL source of one entry point `main0` for `stage` that does nothing: a vertex stage's
+/// position is the origin; a fragment stage writes zero to each colour target of `outputs`,
+/// and reads each attachment of `inputs` as framebuffer fetch gives it.
+pub(super) fn msl(stage: ShaderStage, inputs: u32, outputs: u32) -> String {
+    let mut source = String::from("#include <metal_stdlib>\nusing namespace metal;\n");
+    let bits = |mask: u32| (0..u32::BITS).filter(move |at| mask & (1 << at) != 0);
+    match stage {
+        ShaderStage::Vertex => {
+            source.push_str("vertex float4 main0() { return float4(0.0, 0.0, 0.0, 1.0); }\n");
+        }
+        ShaderStage::Compute => source.push_str("kernel void main0() {}\n"),
+        ShaderStage::Fragment => {
+            let reads: Vec<String> =
+                bits(inputs).map(|at| format!("float4 in{at} [[color({at})]]")).collect();
+            let reads = reads.join(", ");
+            if outputs == 0 {
+                let _ = writeln!(source, "fragment void main0({reads}) {{}}");
+            } else {
+                source.push_str("struct Out {\n");
+                for at in bits(outputs) {
+                    let _ = writeln!(source, "    float4 out{at} [[color({at})]];");
+                }
+                let _ = writeln!(source, "}};\nfragment Out main0({reads}) {{ return Out {{}}; }}");
+            }
+        }
+    }
+    source
+}
+
 /// A cooked SPIR-V stage with no heap, no constants and no varyings; a compute stage's
 /// workgroup is one invocation, the module's `LocalSize`.
 pub(super) fn cooked(stage: ShaderStage, inputs: u32, outputs: u32) -> CookedShader {
+    cooked_for(ShaderTarget::SpirV, stage, inputs, outputs)
+}
+
+/// A cooked stage of `target`, as [`cooked`] makes one of SPIR-V: [`spirv`]'s module, or
+/// [`msl`]'s source, whose entry point is `main0`.
+///
+/// # Panics
+///
+/// For `MetalLibrary`, which the suite cannot compile.
+pub(super) fn cooked_for(
+    target: ShaderTarget,
+    stage: ShaderStage,
+    inputs: u32,
+    outputs: u32,
+) -> CookedShader {
     let workgroup = (stage == ShaderStage::Compute).then_some([1, 1, 1]);
+    let (entry, code) = match target {
+        ShaderTarget::SpirV => ("main", spirv(stage, workgroup, &[])),
+        ShaderTarget::Msl => ("main0", msl(stage, inputs, outputs).into_bytes()),
+        ShaderTarget::MetalLibrary => panic!("the suite has no stand-in of a Metal library"),
+    };
     CookedShader {
         stage,
-        target: ShaderTarget::SpirV,
-        entry: "main".to_owned(),
-        code: spirv(stage, workgroup, &[]),
+        target,
+        entry: entry.to_owned(),
+        code,
         heap: None,
         constants: Vec::new(),
         push_bytes: 16,

@@ -1238,8 +1238,11 @@ honours by a call the Metal spike made. The Vulkan column is the RHI spike's.
 and `conformance::run` runs one against a `Harness`. The contract cases' bodies were written
 with `rhi-null` and the output cases' with `vulkan`; the output cases' Slang sources are the
 repository's `shaders/conformance/`, cooked before a run by `ricotta --shaders` and read
-through `Harness::shader` by the name `<source>.<entry>`. A backend's tests carry one test for
-each case, named after it. There are 186: 158 contract cases and 28 output cases.
+through `Harness::shader` by the name `<source>.<entry>`. The contract cases make their
+pipelines of stand-in stages that do nothing, which the suite builds for
+`Harness::shader_target`: SPIR-V modules unless the backend names another target, MSL sources
+of an entry point `main0` for `metal`. A backend's tests carry one test for each case, named
+after it. There are 186: 158 contract cases and 28 output cases.
 
 - A **contract** case asserts what the contract says of calls and results. It needs no
   shader to run and no pixel, so null passes it as a device does. A case that names a rule
