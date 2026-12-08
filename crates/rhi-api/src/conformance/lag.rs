@@ -632,9 +632,9 @@ mod tests {
 
     /// As CI's lavapipe did: its first run of 2^16 rounds took 472 ms, at least fifty times its
     /// work and, by the same job's other tests, some six hundred, and a lag of a second sized at
-    /// that run's own rate ended inside a 300 ms pause sixteen times over. A first run that reaches [`LONGEST_RUN`] is made again, and the
-    /// timing goes on from the shorter time, at the M1's rate and at ten and a hundred times
-    /// it.
+    /// that run's own rate ended inside a 300 ms pause sixteen times over. A first run that reaches
+    /// [`LONGEST_RUN`] is made again, and the timing goes on from the shorter time, at the M1's
+    /// rate and at ten and a hundred times it.
     #[test]
     fn a_stall_in_the_first_run_is_made_again_and_does_not_size_the_lag() {
         let second = Duration::from_secs(1);
