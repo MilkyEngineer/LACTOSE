@@ -157,7 +157,11 @@ and list what changed, because `lactose-ecs` is written against this surface.
   from the moment it takes such a job until the closure has returned, whether it is running
   the closure, running a child of one of its scopes, parked on a scope's latch or waiting for
   the gate; and for as long as it runs a child of such a job that it took from elsewhere. A
-  worker with a scope of such work open runs that scope's children itself, under the place it
+  place is left only after its entry has published what it did: the job's value handed to its
+  `JobRun`, or a child's count on its scope's latch. So a second such job never begins before
+  the first's value is held by its `JobRun`, and a thread that has seen a job's result may
+  still find its place, or a child's, held for a moment. A worker with a scope of such work
+  open runs that scope's children itself, under the place it
   holds: while one of them is still to be started it takes that one and does not park, the
   gate letting it run. One that parked and was woken looks for its scope's children again
   before it parks again, whatever woke it. So no child of its scope waits queued while its

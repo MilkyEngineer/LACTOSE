@@ -36,9 +36,12 @@ const JOB: usize = 1 << (usize::BITS - 1);
 /// What a place is taken for.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Place {
-    /// A job of `run_job`, from its start until its closure has returned.
+    /// A job of `run_job`, from its start until its closure has returned and its value is
+    /// handed to its `JobRun`, which happens before the place is left: a second job never
+    /// begins before the first's value is held by its `JobRun`.
     Job,
-    /// One entry of a child of such a job's scope, taken by a worker that holds no place.
+    /// One entry of a child of such a job's scope, taken by a worker that holds no place. It
+    /// is left after the entry has counted down its scope's latch.
     Child,
 }
 
