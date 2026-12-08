@@ -19,6 +19,7 @@ use crate::camera::{CameraData, CameraLatch, LatchedCamera};
 use crate::feature::{FeatureView, RenderFeature};
 use crate::pipeline::{self, DEPTH, Pipelines};
 use crate::scatter::{BatchRange, InstanceRecord, ScatterBatch, ScatterEntry, StagingRow};
+use crate::scene::SceneFrame;
 use crate::shader::{CLEAR, SCATTER_GROUP, Shaders, TRIANGLE};
 use crate::slots::SlotTable;
 use crate::staging::{
@@ -187,6 +188,9 @@ pub struct DeclaredFrame {
     pub scatter: Option<PassId>,
     /// The triangle pass.
     pub triangles: PassId,
+    /// What the frame added for the GPU scene, or `None` on a renderer with none. `None`
+    /// in every frame until `scene-impl` (`README.md`, "The scene").
+    pub scene: Option<SceneFrame>,
 }
 
 /// The minimal renderer of one device (the milestone 2 plan, decision 5.4).
@@ -757,7 +761,7 @@ impl Renderer {
         for feature in &self.features {
             feature.declare(frame, &feature_view);
         }
-        Ok(DeclaredFrame { instances, camera, depth, scatter, triangles })
+        Ok(DeclaredFrame { instances, camera, depth, scatter, triangles, scene: None })
     }
 
     /// The late latch (architecture section 5.3): reads `latch.input` once, computes

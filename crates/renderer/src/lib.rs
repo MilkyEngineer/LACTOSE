@@ -130,14 +130,19 @@
 
 mod batch;
 mod camera;
+mod cooked;
+mod cull;
 mod feature;
 mod frame;
 mod key;
 #[cfg(all(test, feature = "loom"))]
 mod models;
 mod pipeline;
+mod records;
 mod scatter;
+mod scene;
 pub mod shader;
+mod skin;
 mod slots;
 mod staging;
 mod sync;
@@ -155,12 +160,28 @@ pub mod graph {
 }
 
 pub use camera::{CameraData, CameraLatch, LatchedCamera, Projection};
+pub use cooked::{
+    Material, MaterialLoader, MaterialTexture, Mesh, MeshCluster, MeshLevel, MeshLoader, MeshPart,
+    StaticBlock, StaticBlockLoader, StaticInstance, Texture, TextureFormat, TextureLoader,
+    TextureUse,
+};
+pub use cull::{CullCounts, CullReport, ViewData};
 pub use feature::{FeatureView, RenderFeature};
 pub use frame::{DeclaredFrame, FrameStats, FrameView, LOG_TARGET, Opened, Renderer, RendererDesc};
+pub use records::{
+    ClusterRecord, DrawEntry, DrawnInstance, InstancePlace, InstanceTurn, LevelRecord,
+    MaterialRecord, MeshRecord, PartRecord, Pipeline, PipelineRange, SceneInstance, SkinVertex,
+    TagEntry, Vertex,
+};
 pub use scatter::{
     BatchRange, CellTransform, InstanceRecord, ScatterBatch, ScatterEntry, StagingRow,
 };
-pub use shader::Shaders;
+pub use scene::{
+    Admission, CullBuffers, CullFrame, HeapLayout, MemoryReport, Pool, PoolUse, RegionArrival,
+    RegionIter, RegionStatus, SceneDesc, SceneFrame, SceneStats, SlotRun,
+};
+pub use shader::{CullShaders, SceneShaders, Shaders};
+pub use skin::BoneTransform;
 pub use slots::{Slot, SlotHolder, SlotIter, SlotTable};
 pub use staging::{ExtractSink, RemoteWriter};
 
@@ -198,6 +219,7 @@ const _: () = {
         send_sync::<RemoteWriter<'r>>();
         send_sync::<ScatterBatch<'r>>();
         send_sync::<SlotIter<'r>>();
+        send_sync::<RegionIter<'r>>();
     }
     borrowed(std::marker::PhantomData);
 
@@ -221,6 +243,66 @@ const _: () = {
     plain::<Opened>();
     plain::<RendererDesc<'static>>();
     plain::<Shaders<'static>>();
+    // The scene's records, descriptions and reports are plain data too.
+    plain::<Pipeline>();
+    plain::<InstancePlace>();
+    plain::<InstanceTurn>();
+    plain::<SceneInstance>();
+    plain::<DrawnInstance>();
+    plain::<TagEntry>();
+    plain::<MeshRecord>();
+    plain::<LevelRecord>();
+    plain::<PartRecord>();
+    plain::<ClusterRecord>();
+    plain::<DrawEntry>();
+    plain::<MaterialRecord>();
+    plain::<Vertex>();
+    plain::<SkinVertex>();
+    plain::<BoneTransform>();
+    plain::<PipelineRange>();
+    plain::<ViewData>();
+    plain::<CullCounts>();
+    plain::<CullReport>();
+    plain::<HeapLayout>();
+    plain::<SceneDesc<'static>>();
+    plain::<SceneShaders<'static>>();
+    plain::<CullShaders<'static>>();
+    plain::<RegionArrival<'static>>();
+    plain::<Admission>();
+    plain::<RegionStatus>();
+    plain::<SlotRun>();
+    plain::<SceneStats>();
+    plain::<Pool>();
+    plain::<PoolUse>();
+    plain::<MemoryReport>();
+    plain::<SceneFrame>();
+    plain::<CullFrame>();
+    plain::<CullBuffers>();
+    plain::<MeshLevel>();
+    plain::<MeshPart>();
+    plain::<MeshCluster>();
+    plain::<Material>();
+    plain::<MaterialTexture>();
+    plain::<TextureUse>();
+    plain::<TextureFormat>();
+    plain::<StaticInstance>();
+    plain::<MeshLoader>();
+    plain::<MaterialLoader>();
+    plain::<TextureLoader>();
+    plain::<StaticBlockLoader>();
+    // A cooked asset is shared by every reader of the store's table, and a loader runs
+    // on the store's workers: `Asset` and `Loader` ask for both, and naming them here
+    // keeps the four kinds held to it.
+    const fn asset<T: lactose_asset_api::Asset>() {}
+    const fn loader<T: lactose_asset_api::Loader>() {}
+    asset::<Mesh>();
+    asset::<Material>();
+    asset::<Texture>();
+    asset::<StaticBlock>();
+    loader::<MeshLoader>();
+    loader::<MaterialLoader>();
+    loader::<TextureLoader>();
+    loader::<StaticBlockLoader>();
 
     // The formats of `README.md`, "Formats": a placement is forty bytes, and each record
     // is the size the shaders step by.
@@ -230,6 +312,60 @@ const _: () = {
     assert!(ScatterEntry::BYTES == 12);
     assert!(InstanceRecord::BYTES == 3 * 40 + 8);
     assert!(CameraData::BYTES == 64 + 16);
+    // The scene's records, each the size its shaders step by (`README.md`, "The scene's shader
+    // interface"). The
+    // cull reads one line of 64 bytes for an instance (decision 5.7).
+    assert!(InstancePlace::BYTES == 2 * 24 + 4 * 4);
+    assert!(InstancePlace::BYTES == 64);
+    assert!(InstanceTurn::BYTES == 2 * 16);
+    assert!(SceneInstance::BASE_BYTES as usize == size_of::<RenderTransform>());
+    assert!(TagEntry::BYTES == 16);
+    assert!(MeshRecord::BYTES == 16 && LevelRecord::BYTES == 16 && PartRecord::BYTES == 16);
+    assert!(ClusterRecord::BYTES == 6 * 4);
+    assert!(DrawEntry::BYTES == 4 * 4);
+    assert!(MaterialRecord::BYTES == 12 * 4 + 4 * 4 + 2 * 4);
+    assert!(Vertex::BYTES == 8 * 4);
+    assert!(SkinVertex::BYTES == 8);
+    assert!(BoneTransform::BYTES == 12 * 4);
+    assert!(PipelineRange::BYTES == 8);
+    assert!(ViewData::BYTES == CameraData::BYTES + 4 * 4 + 6 * 16 + 4 * 4);
+    assert!(CullCounts::BYTES == (2 * Pipeline::COUNT as u32 + 4) * 4);
+    assert!(CullCounts::ARGUMENT_BYTES == 16 + 16 * 20);
+    assert!(Pipeline::COUNT == 16);
+    // A cluster's triangles are one workgroup of the compaction, its vertices are what an
+    // index's low bits name, and a local index is a byte.
+    assert!(shader::CLUSTER_TRIANGLES <= lactose_rhi_api::WORKGROUP_INVOCATIONS_MAX);
+    assert!(shader::CLUSTER_VERTICES == 1 << shader::INDEX_VERTEX_BITS);
+    assert!(shader::CLUSTER_VERTICES <= 256);
+    assert!(shader::CULL_GROUP <= lactose_rhi_api::WORKGROUP_INVOCATIONS_MAX);
+    assert!(shader::SKIN_GROUP <= lactose_rhi_api::WORKGROUP_INVOCATIONS_MAX);
+    // No compacted index is the restart value, and the compaction's dispatch stays within
+    // the least group count in both dimensions at a full entry table.
+    assert!(DrawEntry::index(shader::ENTRIES_MAX - 1, shader::CLUSTER_VERTICES - 1) < u32::MAX);
+    assert!(shader::COMPACT_ROW <= 65535);
+    assert!(shader::ENTRIES_MAX.div_ceil(shader::COMPACT_ROW) <= 65535);
+    // A texture word holds any heap slot the renderer accepts, and a texture's mips are
+    // its longest side's full chain at most.
+    assert!(MaterialRecord::SLOT_BITS == 24);
+    assert!(Texture::MIPS_MAX == Texture::SIDE_MAX.ilog2() + 1);
+    assert!(Mesh::BONES_MAX == 256);
+    // Every scene push block fits every backend's.
+    assert!(shader::TAG_PUSH_BYTES <= PUSH_BYTES_MAX);
+    assert!(shader::VACATE_PUSH_BYTES <= PUSH_BYTES_MAX);
+    assert!(shader::RESET_PUSH_BYTES <= PUSH_BYTES_MAX);
+    assert!(shader::CULL_PUSH_BYTES <= PUSH_BYTES_MAX);
+    assert!(shader::FINISH_PUSH_BYTES <= PUSH_BYTES_MAX);
+    assert!(shader::COMPACT_PUSH_BYTES <= PUSH_BYTES_MAX);
+    assert!(shader::GEOMETRY_PUSH_BYTES <= PUSH_BYTES_MAX);
+    assert!(shader::SKIN_PUSH_BYTES <= PUSH_BYTES_MAX);
+    // The pipeline axes are distinct bits, and all four make the last pipeline.
+    assert!(
+        Pipeline::ALPHA_TESTED
+            | Pipeline::TWO_SIDED
+            | Pipeline::SKINNED
+            | Pipeline::VERTEX_DEFORMED
+            == Pipeline::COUNT as u32 - 1
+    );
     // Both push blocks fit every backend's.
     assert!(shader::SCATTER_PUSH_BYTES <= PUSH_BYTES_MAX);
     assert!(shader::TRIANGLE_PUSH_BYTES <= PUSH_BYTES_MAX);

@@ -1,0 +1,522 @@
+//! The GPU scene (architecture section 12.4; the milestone 3 plan, decisions 5.6, 5.7 and
+//! 5.14): the pools and tables a renderer is made with, the entry a region's assets and
+//! static instance block arrive and leave through, the heap's layout, what a frame adds to
+//! the declaration, and the memory report.
+//!
+//! **Status: facade.** `README.md`, from "The scene" on, is the full statement; the bodies
+//! are `scene-impl`'s, but [`Renderer::cull_report`] and [`Renderer::cull_buffers`], which
+//! are `cull`'s, and [`Renderer::palette`], which is `skin`'s.
+
+#![allow(
+    dead_code,
+    unused_variables,
+    reason = "facade: every deciding body is `todo!()`; `scene-impl`, `cull` and `skin` remove \
+              this with the module's last one"
+)]
+
+use std::sync::Arc;
+
+use lactose_asset_api::UntypedHandle;
+use lactose_core::{Result, StableKey};
+use lactose_ecs::{RegionId, WorldKind};
+use lactose_render_graph::{BufferId, PassId};
+use lactose_rhi_api::{BufferHandle, Device};
+
+use crate::cull::CullReport;
+use crate::frame::{Renderer, RendererDesc};
+use crate::records::Pipeline;
+use crate::shader::SceneShaders;
+use crate::skin::BoneTransform;
+use crate::slots::Slot;
+
+/// Who holds which slots of the device's bindless heap: the caller's first, then a range
+/// ceded to the render graph for the transients its passes sample, then the scene's
+/// textures (`README.md`, "The heap").
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct HeapLayout {
+    /// The slots from zero that the caller writes and the renderer never does: a client's
+    /// present side holds the first two (`crates/app-client/README.md`).
+    pub caller: u32,
+    /// The slots after those that no texture takes, kept for the render graph to give a
+    /// plan's sampled transients. The renderer writes none of them.
+    pub transients: u32,
+}
+
+impl HeapLayout {
+    /// The first slot of the range kept for the render graph's transients.
+    #[must_use]
+    pub const fn transient_first(self) -> u32 {
+        self.caller
+    }
+
+    /// The first slot the scene's textures take: the renderer's two default textures hold
+    /// this one and the next.
+    #[must_use]
+    pub const fn texture_first(self) -> u32 {
+        self.caller + self.transients
+    }
+}
+
+/// The GPU scene a renderer is made with: every capacity, fixed for the renderer's life
+/// (decision 5.14). Nothing here grows; what does not fit is refused as a value and
+/// counted ([`Pool`]).
+#[derive(Clone, Copy, Debug)]
+pub struct SceneDesc<'a> {
+    /// The slots of static instances: the lines of the place and turn streams after the
+    /// `RendererDesc::instances` dynamic ones.
+    pub static_instances: u32,
+    /// The records of the mesh table. A mesh takes one, one for each level and one for
+    /// each part.
+    pub mesh_records: u32,
+    /// The records of the cluster table.
+    pub clusters: u32,
+    /// The vertices of the vertex pool.
+    pub vertices: u32,
+    /// The bytes of the index pool, a multiple of four: a local index is a byte, and a
+    /// mesh's triangles take three each, rounded up to four bytes a mesh.
+    pub index_bytes: u32,
+    /// The vertices of the skin pool: those of the resident meshes that have bones.
+    pub skin_vertices: u32,
+    /// The records of the material table.
+    pub materials: u32,
+    /// The textures, each a heap slot, the renderer's two defaults among them.
+    pub textures: u32,
+    /// The texel bytes of every texture together (`Texture::bytes`), the defaults' eight
+    /// among them.
+    pub texture_bytes: u64,
+    /// The entries of the cull's entry table, at most
+    /// [`ENTRIES_MAX`](crate::shader::ENTRIES_MAX): the clusters a frame draws.
+    pub entries: u32,
+    /// The triangles of each pipeline's range of the compacted buffer, by
+    /// [`Pipeline::index`]. Zero for a pipeline the scene never draws.
+    pub triangles: [u32; Pipeline::COUNT],
+    /// The vertices of the skinning pre-pass's output: those of every skinned instance
+    /// drawn at once.
+    pub skinned_vertices: u32,
+    /// The bones a frame's palettes hold together, in each region.
+    pub palette_bones: u32,
+    /// The bytes of arrivals a frame carries to the device, a multiple of four: the size
+    /// of each region's arrival buffer, and the most a frame copies into the pools,
+    /// tables, streams and textures.
+    pub arrival_bytes: u32,
+    /// The textures of one mip count a frame carries. The frame declares this many
+    /// destinations for each count from one to `Texture::MIPS_MAX`, whatever arrives
+    /// (`README.md`, "A frame with a scene").
+    pub texture_lanes: u32,
+    /// The heap's layout.
+    pub heap: HeapLayout,
+    /// The scene's cooked stages. `None` makes no pipeline of the scene's: `declare` is
+    /// then refused, as with `RendererDesc::shaders: None`, and everything else stands.
+    pub shaders: Option<SceneShaders<'a>>,
+}
+
+/// A run of consecutive slots: a region's static instances.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct SlotRun {
+    /// The run's first slot. The block's instance at index `i` holds slot `first + i`.
+    pub first: Slot,
+    /// The run's length, the block's instance count.
+    pub count: u32,
+}
+
+/// What [`Renderer::admit`] is given: a region, and its asset set as the store pinned it.
+#[derive(Clone, Copy, Debug)]
+pub struct RegionArrival<'a> {
+    /// The region. One the renderer does not hold.
+    pub region: RegionId,
+    /// The region's asset set, whole. The renderer takes the meshes, the materials, the
+    /// textures and at most one static block, and passes over every other kind. What it
+    /// takes must be closed: every material a mesh names, every texture a material names
+    /// and every mesh the block names is in this slice.
+    pub assets: &'a [UntypedHandle],
+}
+
+/// What an accepted [`Renderer::admit`] took.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Admission {
+    /// The slots the block's instances hold, where the set had a block with an instance.
+    pub block: Option<SlotRun>,
+    /// The bytes the arrival added to what frames have yet to carry: nothing for an
+    /// asset another region already holds.
+    pub bytes: u64,
+}
+
+/// How far a held region's arrival has got.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct RegionStatus {
+    /// The slots the region's static instances hold.
+    pub block: Option<SlotRun>,
+    /// The bytes of the region's arrival that no submitted frame has carried yet. At zero
+    /// everything the region brought is on the device, its static instances are drawn,
+    /// and the renderer holds none of its handles.
+    pub pending: u64,
+}
+
+/// The regions a renderer holds, in ascending [`RegionId`] order.
+#[derive(Clone)]
+pub struct RegionIter<'a> {
+    /// The renderer walked.
+    renderer: &'a Renderer,
+    /// How many regions the walk has passed.
+    passed: u32,
+}
+
+impl Iterator for RegionIter<'_> {
+    type Item = (RegionId, RegionStatus);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        todo!()
+    }
+}
+
+/// What the scene did since the renderer was made, in counts. None is a timing.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct SceneStats {
+    /// The arrivals accepted.
+    pub admitted: u64,
+    /// The arrivals refused, for whatever reason.
+    pub refused: u64,
+    /// The regions released.
+    pub released: u64,
+    /// The bytes of arrivals that submitted frames carried.
+    pub carried: u64,
+    /// The bytes of arrivals no submitted frame has carried yet.
+    pub pending: u64,
+    /// The held dynamic slots whose mesh is not resident, now: instances that are not
+    /// drawn until a region brings their mesh.
+    pub unresolved: u32,
+    /// The held dynamic slots of a mesh with bones that no palette has been skinned for,
+    /// now.
+    pub unskinned: u32,
+    /// The walks of the held dynamic slots a mesh's arrival or departure caused.
+    pub retags: u64,
+    /// The palettes skinned.
+    pub palettes: u64,
+    /// The palettes written and not skinned: for an instance that holds no slot, whose
+    /// mesh is not resident or has another bone count, with no region open, with no room
+    /// in the pre-pass's output, or on a renderer with no pre-pass.
+    pub palettes_dropped: u64,
+    /// The frames whose cull overflowed the entry table or a pipeline's range.
+    pub overflow_frames: u64,
+    /// The triangles those frames reported as not drawn.
+    pub triangles_dropped: u64,
+    /// The clusters those frames found no entry for.
+    pub clusters_dropped: u64,
+}
+
+/// A pool of the scene: one fixed capacity of [`SceneDesc`] or `RendererDesc`, in the unit
+/// its description counts in.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+pub enum Pool {
+    /// `RendererDesc::instances`, in slots.
+    DynamicSlots,
+    /// [`SceneDesc::static_instances`], in slots.
+    StaticSlots,
+    /// [`SceneDesc::mesh_records`], in records.
+    MeshRecords,
+    /// [`SceneDesc::clusters`], in records.
+    Clusters,
+    /// [`SceneDesc::vertices`], in vertices.
+    Vertices,
+    /// [`SceneDesc::index_bytes`], in bytes.
+    IndexBytes,
+    /// [`SceneDesc::skin_vertices`], in vertices.
+    SkinVertices,
+    /// [`SceneDesc::materials`], in records.
+    Materials,
+    /// [`SceneDesc::textures`], in heap slots.
+    Textures,
+    /// [`SceneDesc::texture_bytes`], in bytes of texels.
+    TextureBytes,
+    /// The distinct samplers the scene's materials use, of the 32 a `SamplerDesc` can
+    /// describe.
+    Samplers,
+    /// [`SceneDesc::entries`], in entries. A pool of the frame: `used` is the latest
+    /// cull report's placed entries and `refused` counts the clusters dropped.
+    Entries,
+    /// [`SceneDesc::skinned_vertices`], in vertices.
+    SkinnedVertices,
+    /// [`SceneDesc::palette_bones`], in bones. A pool of the frame: `used` is the last
+    /// prepared frame's.
+    PaletteBones,
+    /// [`SceneDesc::arrival_bytes`], in bytes. A pool of the frame: `used` is what the
+    /// last prepared frame carried. Nothing is refused of it: what does not fit waits.
+    ArrivalBytes,
+}
+
+impl Pool {
+    /// How many pools there are.
+    pub const COUNT: usize = 15;
+
+    /// The pools, in declaration order.
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::DynamicSlots,
+        Self::StaticSlots,
+        Self::MeshRecords,
+        Self::Clusters,
+        Self::Vertices,
+        Self::IndexBytes,
+        Self::SkinVertices,
+        Self::Materials,
+        Self::Textures,
+        Self::TextureBytes,
+        Self::Samplers,
+        Self::Entries,
+        Self::SkinnedVertices,
+        Self::PaletteBones,
+        Self::ArrivalBytes,
+    ];
+}
+
+/// One pool's use.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct PoolUse {
+    /// The pool's capacity.
+    pub capacity: u64,
+    /// What is taken of it now.
+    pub used: u64,
+    /// The most that was ever taken of it.
+    pub peak: u64,
+    /// How many requests it turned away: an arrival counts once in each pool that could
+    /// not hold it.
+    pub refused: u64,
+}
+
+/// The renderer's memory, by pool (decision 5.14), and its device memory by class.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct MemoryReport {
+    /// Each pool's use, by its index in [`Pool::ALL`].
+    pub pools: [PoolUse; Pool::COUNT],
+    /// Each pipeline's range of the compacted buffer, in triangles, by
+    /// [`Pipeline::index`]: `used` is the latest cull report's drawn triangles and
+    /// `refused` counts the triangles dropped.
+    pub compacted: [PoolUse; Pipeline::COUNT],
+    /// The bytes of every `MemoryClass::Device` buffer the renderer made, at the size it
+    /// asked for.
+    pub device_bytes: u64,
+    /// The bytes of every `MemoryClass::Upload` buffer the renderer made, over every
+    /// region.
+    pub upload_bytes: u64,
+    /// The bytes of every `MemoryClass::Readback` buffer the renderer made.
+    pub readback_bytes: u64,
+    /// The texel bytes of every image the renderer holds. What a driver rounds an image
+    /// or a buffer up to is in none of the four.
+    pub image_bytes: u64,
+}
+
+impl MemoryReport {
+    /// One pool's use.
+    #[must_use]
+    pub const fn pool(&self, pool: Pool) -> PoolUse {
+        self.pools[pool as usize]
+    }
+}
+
+/// What a frame's `declare` added for the scene, by ids, so that a test reads any of it
+/// back through a copy pass of its own in the same frame.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct SceneFrame {
+    /// The mesh table.
+    pub meshes: BufferId,
+    /// The cluster table.
+    pub clusters: BufferId,
+    /// The vertex pool.
+    pub vertices: BufferId,
+    /// The index pool.
+    pub indices: BufferId,
+    /// The skin pool.
+    pub skins: BufferId,
+    /// The material table.
+    pub materials: BufferId,
+    /// The skinning pre-pass's output.
+    pub skinned: BufferId,
+    /// The copy pass that carries the frame's arrivals. Declared in every frame.
+    pub arrivals: PassId,
+    /// The skinning pre-pass, where the renderer has its stage.
+    pub skin: Option<PassId>,
+    /// The cull, where the renderer has its stages.
+    pub cull: Option<CullFrame>,
+}
+
+/// What a frame's `declare` added for the cull, by ids.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct CullFrame {
+    /// The counters.
+    pub counters: BufferId,
+    /// The entry table.
+    pub entries: BufferId,
+    /// The arguments: the compaction's dispatch counts and each pipeline's draw.
+    pub arguments: BufferId,
+    /// The compacted index buffer, every pipeline's range of it.
+    pub compacted: BufferId,
+    /// The region's report buffer, which the frame copies the counters to.
+    pub report: BufferId,
+    /// The cull's pass: the reset, the cull's dispatches and the finish.
+    pub cull: PassId,
+    /// The compaction's pass.
+    pub compact: PassId,
+    /// The copy pass that carries the counters to the report.
+    pub reported: PassId,
+}
+
+/// The cull's one set of outputs, as the device's buffers: what a test imports in a frame
+/// of its own to fill them with a canary before a frame of the renderer's. A caller that
+/// writes one outside a test breaks the frame that follows.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct CullBuffers {
+    /// The counters, `CullCounts::BYTES` long.
+    pub counters: BufferHandle,
+    /// The entry table, `SceneDesc::entries` entries and one more that is never written.
+    pub entries: BufferHandle,
+    /// The arguments, `CullCounts::ARGUMENT_BYTES` long.
+    pub arguments: BufferHandle,
+    /// The compacted index buffer: four bytes for each index of every pipeline's range.
+    pub compacted: BufferHandle,
+}
+
+impl Renderer {
+    /// A renderer with a GPU scene: [`Renderer::new`]'s, and every pool, table and stream
+    /// `scene` gives, made once. Nothing is made after it returns but a texture's image
+    /// and a sampler, at an arrival.
+    ///
+    /// # Errors
+    ///
+    /// What [`Renderer::new`] returns. `ErrorKind::InvalidData`, naming the field, for a
+    /// description that contradicts itself: an `index_bytes` or an `arrival_bytes` that
+    /// is not a multiple of four, an `arrival_bytes` of zero, `entries` above
+    /// `ENTRIES_MAX`, textures with no lane or fewer than the two defaults, scene shaders
+    /// with `RendererDesc::shaders: None`, and a cooked stage that does not meet the
+    /// interface. `ErrorKind::Unsupported` for one this device cannot hold: a heap layout
+    /// that with `textures` passes `Capabilities::heap_slots` or reaches `2^24` slots, a
+    /// compacted buffer of `2^32` indices or more, and slots beyond `u32`. What the device
+    /// returns for a buffer. After an error nothing is left made.
+    pub fn with_scene(
+        device: Arc<dyn Device>,
+        desc: &RendererDesc<'_>,
+        scene: &SceneDesc<'_>,
+    ) -> Result<Self> {
+        todo!()
+    }
+
+    /// Takes a region's arrival (decision 5.7): reserves, in every pool at once, what the
+    /// region's meshes, materials, textures and static block need beyond what the
+    /// regions already held have brought, gives the block's instances one run of static
+    /// slots, and queues the bytes for the frames that follow to carry. The region's
+    /// static instances never pass through a world, extract or
+    /// [`prepare`](Self::prepare)'s resolution of rows.
+    ///
+    /// It makes one device call for each texture new to the scene, `create_image`, and
+    /// one for each sampler new to it; it writes no buffer and waits for nothing. Its
+    /// time is proportional to the tables of the assets new to the scene and to the
+    /// block's instance count, not to the vertices, the indices or the texels
+    /// (`README.md`, "Arrival and departure").
+    ///
+    /// # Errors
+    ///
+    /// Each refusal is whole: after an error the renderer is as it was, but for the
+    /// counts and for a sampler the call made, which stays in the device's table.
+    /// `ErrorKind::Unsupported` on a renderer with no scene, for a mesh whose
+    /// largest level could overflow a 32-bit count (decision 5.6), for a material whose
+    /// surface is not zero, for a texture larger than a frame carries, and for a sampler
+    /// the device indexes at 256 or above.
+    /// `ErrorKind::InvalidData` for a region already held, a set that is not closed, an
+    /// asset named twice, two static blocks, a block that names a mesh with bones, and
+    /// an asset its `validate` refuses. `ErrorKind::VersionMismatch` for an
+    /// asset the scene holds at another version. `ErrorKind::ResourceExhausted`, naming
+    /// the first pool in [`Pool::ALL`]'s order that could not hold the arrival, with every
+    /// such pool's `refused` counted. What the device returns for an image or a sampler.
+    pub fn admit(&mut self, arrival: &RegionArrival<'_>) -> Result<Admission> {
+        todo!()
+    }
+
+    /// Lets a region go: its static instances stop being drawn in the next frame
+    /// prepared, its run of slots and the ranges of every asset no other region holds are
+    /// free for the next arrival at once, and what frames had yet to carry for it is
+    /// dropped. A texture's heap slot and its bytes come free later, once every frame
+    /// that listed the slot has reached its point (`README.md`, "Arrival and departure").
+    ///
+    /// # Errors
+    ///
+    /// `ErrorKind::NotFound` for a region the renderer does not hold.
+    pub fn release(&mut self, region: RegionId) -> Result<()> {
+        todo!()
+    }
+
+    /// How far a held region's arrival has got, or `None` for a region not held.
+    #[must_use]
+    pub fn region(&self, region: RegionId) -> Option<RegionStatus> {
+        todo!()
+    }
+
+    /// The regions held, in ascending id order: what a recovery admits again on the
+    /// renderer it makes for a new device.
+    #[must_use]
+    pub fn regions(&self) -> RegionIter<'_> {
+        todo!()
+    }
+
+    /// Hands over the palette an instance is skinned with this frame: one transform for
+    /// each bone of its mesh, written beside the ring into the open region. Called
+    /// between [`open`](Self::open) and [`prepare`](Self::prepare), on the render side's
+    /// job; the last palette a frame is given for an instance is the one skinned. An
+    /// instance given none keeps the vertices its last palette left.
+    ///
+    /// A palette for an instance that holds no slot, whose mesh is not resident or has
+    /// another bone count, given while no region is open, or that finds no room in the
+    /// pre-pass's output or no pre-pass, is accepted here, skinned
+    /// nowhere and counted in `SceneStats::palettes_dropped`.
+    ///
+    /// # Errors
+    ///
+    /// `ErrorKind::Unsupported` on a renderer with no scene. `ErrorKind::InvalidData` for
+    /// no bone or more than `Mesh::BONES_MAX`. `ErrorKind::ResourceExhausted` where the
+    /// region's palettes are full, counted in [`Pool::PaletteBones`].
+    pub fn palette(
+        &mut self,
+        kind: WorldKind,
+        key: StableKey,
+        bones: &[BoneTransform],
+    ) -> Result<()> {
+        todo!()
+    }
+
+    /// Sets the distance cull's range for the frames latched from now on, in metres.
+    ///
+    /// # Errors
+    ///
+    /// `ErrorKind::Unsupported` on a renderer with no scene. `ErrorKind::InvalidData` for
+    /// a range that is not above zero or is NaN. A range above `ViewData::RANGE_MAX` is
+    /// that.
+    pub fn set_range(&mut self, metres: f32) -> Result<()> {
+        todo!()
+    }
+
+    /// What the scene did since the renderer was made. All zero on a renderer with no
+    /// scene.
+    #[must_use]
+    pub fn scene_stats(&self) -> SceneStats {
+        todo!()
+    }
+
+    /// The renderer's memory by pool and by class. Reads counts the renderer keeps and
+    /// calls no device.
+    #[must_use]
+    pub fn memory(&self) -> MemoryReport {
+        todo!()
+    }
+
+    /// The counters of the latest frame whose cull has been read back:
+    /// [`open`](Self::open) reads a region's report once the region's point is reached,
+    /// so the report is of a frame at least one behind the frame being prepared. `None`
+    /// until one has been read, and on a renderer with no cull.
+    #[must_use]
+    pub fn cull_report(&self) -> Option<CullReport> {
+        todo!()
+    }
+
+    /// The cull's outputs as the device's buffers, or `None` on a renderer with no cull.
+    #[must_use]
+    pub fn cull_buffers(&self) -> Option<CullBuffers> {
+        todo!()
+    }
+}

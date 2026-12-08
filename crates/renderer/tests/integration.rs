@@ -11,6 +11,8 @@ mod device;
 mod frames;
 mod graph;
 mod model;
+mod scene_consumers;
+mod scene_values;
 mod sequences;
 mod slots;
 mod values;

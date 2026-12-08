@@ -82,3 +82,121 @@ pub struct Shaders<'a> {
     /// names. The fragment stage writes values a `Rgba8Unorm` target holds exactly.
     pub target: Format,
 }
+
+// The GPU scene's stages (`README.md`, "The scene's shader interface"). **Status: facade.**
+// The numbers are final; the shaders are `scene-impl`'s (`tag`, `vacate`), `cull`'s (`reset`,
+// `cull`, `finish`, `compact`) and `skin`'s, and the geometry stages are `lighting-design`'s
+// over the block [`GEOMETRY_PUSH_BYTES`] fixes the head of.
+
+/// The most triangles a cluster has, and the compaction's workgroup size: a compute stage
+/// of `local_size (64, 1, 1)`, one workgroup for an entry and one invocation for a
+/// triangle of its cluster.
+pub const CLUSTER_TRIANGLES: u32 = 64;
+
+/// The most vertices a cluster has: `2^INDEX_VERTEX_BITS`. The vertex pool and the
+/// skinning pre-pass's output each end with this many vertices no mesh holds, so that a
+/// local index a cook never wrote reads a vertex and no other buffer.
+pub const CLUSTER_VERTICES: u32 = 128;
+
+/// The bits of a compacted index that name a vertex of its cluster. The bits above name
+/// the entry (`DrawEntry::index`).
+pub const INDEX_VERTEX_BITS: u32 = 7;
+
+/// The most entries an entry table holds, so that no compacted index is `u32::MAX`:
+/// `2^(32 - INDEX_VERTEX_BITS) - 1`.
+pub const ENTRIES_MAX: u32 = (1 << (32 - INDEX_VERTEX_BITS)) - 1;
+
+/// The cull's workgroup size: a compute stage of `local_size (64, 1, 1)`, one invocation
+/// for a slot. The group sums its demands in shared memory and makes one atomic add for
+/// the entries and one for each pipeline it has a triangle in (decision 5.6).
+pub const CULL_GROUP: u32 = 64;
+
+/// The width of the compaction's dispatch in workgroups. The finish writes the counts
+/// `(COMPACT_ROW, max(1, ceil(n / COMPACT_ROW)), 1)` for `n` placed entries, so that
+/// neither exceeds 65535, the least `Capabilities::compute_groups`, at
+/// [`ENTRIES_MAX`]; the workgroup `(x, y)` compacts entry `y * COMPACT_ROW + x` and does
+/// nothing where that is `n` or more.
+pub const COMPACT_ROW: u32 = 1024;
+
+/// The skinning pre-pass's workgroup size: a compute stage of `local_size (64, 1, 1)`, one
+/// invocation for a vertex.
+pub const SKIN_GROUP: u32 = 64;
+
+/// The bytes of the tag dispatch's push-constant block: the address of the place stream's
+/// first line (0), the address of the dispatch's first [`TagEntry`](crate::TagEntry) (8),
+/// the dispatch's entry count as a `u32` (16), and four bytes of zero (20). A stage of
+/// workgroup `(SCATTER_GROUP, 1, 1)`.
+pub const TAG_PUSH_BYTES: u32 = 24;
+
+/// The bytes of the vacate dispatch's push-constant block: the address of the place
+/// stream's first line (0), the run's first slot (8) and its length (12), each a `u32`. A
+/// stage of workgroup `(SCATTER_GROUP, 1, 1)`.
+pub const VACATE_PUSH_BYTES: u32 = 16;
+
+/// The bytes of the reset dispatch's push-constant block: the address of the counters (0).
+/// A stage of workgroup `(1, 1, 1)`, dispatched as one group.
+pub const RESET_PUSH_BYTES: u32 = 8;
+
+/// The bytes of the cull dispatch's push-constant block: the addresses of the view (0),
+/// the place stream (8), the mesh table (16), the cluster table (24), the counters (32)
+/// and the entry table (40); the dispatch's first slot (48) and slot count (52), each a
+/// `u32`; the frame's fraction as an `f32` (56); the entry table's capacity as a `u32`
+/// (60). A stage of workgroup `(CULL_GROUP, 1, 1)`.
+pub const CULL_PUSH_BYTES: u32 = 64;
+
+/// The bytes of the finish dispatch's push-constant block: the addresses of the counters
+/// (0), the range table (8) and the arguments (16); the entry table's capacity as a `u32`
+/// (24), and four bytes of zero (28). A stage of workgroup `(1, 1, 1)`, dispatched as one
+/// group.
+pub const FINISH_PUSH_BYTES: u32 = 32;
+
+/// The bytes of the compaction's push-constant block: the addresses of the entry table
+/// (0), the cluster table (8), the index pool (16), the range table (24), the compacted
+/// buffer (32) and the counters (40); the entry table's capacity as a `u32` (48), and four
+/// bytes of zero (52). A stage of workgroup `(CLUSTER_TRIANGLES, 1, 1)`.
+pub const COMPACT_PUSH_BYTES: u32 = 56;
+
+/// The head of the geometry pass's push-constant block, which every pipeline's vertex
+/// stage declares: the addresses of the view (0), the entry table (8), the place stream
+/// (16), the turn stream (24), the vertices (32), the cluster table (40) and the material
+/// table (48); the frame's fraction as an `f32` (56), and four bytes of zero (60). The
+/// vertices are the vertex pool's, or the skinning pre-pass's output for a pipeline with
+/// `Pipeline::SKINNED`. Bytes from here to `PUSH_BYTES_MAX` are `lighting-design`'s.
+pub const GEOMETRY_PUSH_BYTES: u32 = 64;
+
+/// The bytes of the skinning pre-pass's push-constant block: the addresses of the vertex
+/// pool (0), the skin pool (8), the frame's palettes (16) and the pre-pass's output (24);
+/// then, each a `u32`, the dispatch's first vertex in the vertex pool (32), in the skin
+/// pool (36) and in the output (40), its first palette record (44), its vertex count (48),
+/// and four bytes of zero (52). A stage of workgroup `(SKIN_GROUP, 1, 1)`.
+pub const SKIN_PUSH_BYTES: u32 = 56;
+
+/// The cooked compute stages a renderer with a GPU scene is made from, beside
+/// [`Shaders`]. Each is held to its push block's size, to no heap and no constant, and to
+/// its workgroup, as [`Shaders::scatter`] is.
+#[derive(Clone, Copy, Debug)]
+pub struct SceneShaders<'a> {
+    /// The tag dispatch of the scatter's pass: a push block of [`TAG_PUSH_BYTES`].
+    pub tag: &'a CookedShader,
+    /// The vacate dispatch of the scatter's pass: a push block of [`VACATE_PUSH_BYTES`].
+    pub vacate: &'a CookedShader,
+    /// The skinning pre-pass: a push block of [`SKIN_PUSH_BYTES`]. With `None` the frame
+    /// has no pre-pass and no instance of a mesh with bones is drawn.
+    pub skin: Option<&'a CookedShader>,
+    /// The cull and the compaction. With `None` the frame has neither, and the triangle
+    /// pass draws every live slot, static slots among them, as milestone 2 drew them.
+    pub cull: Option<CullShaders<'a>>,
+}
+
+/// The four stages of the cull's two passes.
+#[derive(Clone, Copy, Debug)]
+pub struct CullShaders<'a> {
+    /// The cull pass's first dispatch: a push block of [`RESET_PUSH_BYTES`].
+    pub reset: &'a CookedShader,
+    /// The cull: a push block of [`CULL_PUSH_BYTES`].
+    pub cull: &'a CookedShader,
+    /// The cull pass's last dispatch: a push block of [`FINISH_PUSH_BYTES`].
+    pub finish: &'a CookedShader,
+    /// The compaction: a push block of [`COMPACT_PUSH_BYTES`].
+    pub compact: &'a CookedShader,
+}
