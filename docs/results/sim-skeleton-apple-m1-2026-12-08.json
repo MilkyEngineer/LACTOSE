@@ -1,0 +1,48 @@
+{
+  "arch": "aarch64",
+  "command": "cargo xtask measure --all",
+  "commit": "dfd276d15577",
+  "cpu": "Apple M1",
+  "date": "2026-12-08",
+  "figures": {
+    "a.evaluate_us": 160.2,
+    "b.w1.difference_us": 182.2,
+    "b.w1.with_us": 228.0,
+    "b.w1.without_us": 45.8,
+    "b.w4.difference_us": 96.5,
+    "b.w4.with_us": 135.0,
+    "b.w4.without_us": 38.4,
+    "bones": 16,
+    "c.no_physics.w1.bodies_us": 744.6,
+    "c.no_physics.w1.with_us": 997.2,
+    "c.no_physics.w1.without_us": 252.6,
+    "c.no_physics.w4.bodies_us": 623.1,
+    "c.no_physics.w4.with_us": 765.0,
+    "c.no_physics.w4.without_us": 141.9,
+    "c.test_backend.w1.bodies_us": 2627.0,
+    "c.test_backend.w1.with_us": 2882.3,
+    "c.test_backend.w1.without_us": 255.3,
+    "c.test_backend.w4.bodies_us": 2535.0,
+    "c.test_backend.w4.with_us": 2696.1,
+    "c.test_backend.w4.without_us": 161.1,
+    "characters": 200,
+    "ticks": 1000,
+    "workers": "1 and 4"
+  },
+  "load": {
+    "load_average_after": "5.00 5.43 4.06",
+    "load_average_before": "5.09 5.46 4.06"
+  },
+  "machine": "apple-m1",
+  "measurement": "sim-skeleton",
+  "notes": {},
+  "os": "macos 27.2.1",
+  "profile": "release",
+  "ran": "cargo nextest run --locked --cargo-profile release --package lactose-anim --test integration --run-ignored only --retries 0 --no-capture --no-tests=fail -E 'test(=cost::the_sim_skeleton_budget)'",
+  "short": false,
+  "topology": {
+    "efficiency": 4,
+    "performance": 4
+  },
+  "workers": "1 and 4"
+}

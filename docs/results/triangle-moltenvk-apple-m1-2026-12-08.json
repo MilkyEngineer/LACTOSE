@@ -1,0 +1,59 @@
+{
+  "arch": "aarch64",
+  "command": "cargo xtask measure --all",
+  "commit": "dfd276d15577",
+  "cpu": "Apple M1",
+  "date": "2026-12-08",
+  "figures": {
+    "busy": 0,
+    "canary.canary_core_validation_reports_a_wrong_layout": "heard 1",
+    "canary.canary_load_after_store_validation_reports_a_kept_target": "heard 1",
+    "canary.canary_metal_shader_validation_reports_a_read_past_a_buffer": "heard 1",
+    "canary.canary_synchronisation_validation_reports_a_race": "heard 1",
+    "canary.canary_synchronisation_validation_reports_a_race_across_queues": "heard 1",
+    "canary.canary_synchronisation_validation_reports_a_race_across_submits": "heard 1",
+    "canary.canary_thread_safety_validation_reports_a_queue_used_on_two_threads": "heard 1",
+    "canary.each_validator_reports_its_canary": "heard 2",
+    "canary.metal_api": "heard `missing Buffer binding at index 0`",
+    "counts.clear": 195304,
+    "counts.drawn": 1044,
+    "counts.margin": 260,
+    "criterion": "met",
+    "drew": 66,
+    "driver_lines": 0,
+    "dropped": 534,
+    "frames": 600,
+    "held": 0,
+    "messages": 0,
+    "run": "exit status: 0",
+    "shed": 0,
+    "surely": "227, 213, 43, 135, 249, 144, 33",
+    "validator_messages": 0
+  },
+  "load": {
+    "load_average_after": "5.06 6.72 5.27",
+    "load_average_before": "5.06 6.72 5.27"
+  },
+  "machine": "apple-m1",
+  "measurement": "triangle",
+  "notes": {
+    "Device": "Apple M1, vendor 0x106b, device 0x1b020207",
+    "Driver": "MoltenVK 1.4.2, driver version 0.2.2210, `--driver moltenvk`",
+    "Environment": "`DYLD_FALLBACK_LIBRARY_PATH=<sdk>/lib`, `VK_DRIVER_FILES=<sdk>/share/vulkan/icd.d/MoltenVK_icd.json`, `VK_IMPLICIT_LAYER_PATH=target/measure/triangle/layers`, `VK_LAYER_PATH=target/measure/triangle/no-layers`, `XDG_CONFIG_HOME=target/measure/triangle/no-layers`, `XDG_DATA_HOME=target/measure/triangle/no-layers`, `XDG_CONFIG_DIRS=target/measure/triangle/no-layers`, `XDG_DATA_DIRS=target/measure/triangle/no-layers`, `VK_KHRONOS_VALIDATION_VALIDATE_CORE=true`, `VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true`, `VK_KHRONOS_VALIDATION_SYNCVAL_LOAD_OP_AFTER_STORE_OP_VALIDATION=true`, `VK_KHRONOS_VALIDATION_THREAD_SAFETY=true`, `VK_KHRONOS_VALIDATION_OBJECT_LIFETIME=true`, `VK_KHRONOS_VALIDATION_STATELESS_PARAM=true`, `VK_KHRONOS_VALIDATION_GPUAV_ENABLE=false`, `MTL_DEBUG_LAYER=1`, `MTL_DEBUG_LAYER_WARNING_MODE=nslog`, `MTL_SHADER_VALIDATION=1`, `MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1`, `MVK_CONFIG_LOG_LEVEL=2`, `MESA_VK_IGNORE_CONFORMANCE_WARNING=1`, `LACTOSE_GPU_SHADERS=target/measure/shaders/shaders`",
+    "Loader": "the Vulkan SDK 1.4.363.1's",
+    "Present split": "the frames that drew split between queued (`drew`), `held`, `shed` and `dropped` as this one run's present thread met them: another run splits them otherwise, and criterion 1 reads none of them",
+    "Presentation": "a window, the present thread drawing each frame's offscreen target to the swapchain's image; the display held awake by the caller",
+    "Ring memory": "type 1 of 3, DEVICE_LOCAL + HOST_VISIBLE + HOST_COHERENT + HOST_CACHED (0x000f): the first `lactose-rhi-vulkan` chooses for `MemoryClass::Upload`, the buffer's own memory-type bits unreported",
+    "Validation": "the pinned layer 1.4.363.1's core, synchronisation (with load after store) and thread-safety validation, and Metal's API and shader validation, each canary run in a process of its own first",
+    "Vulkan": "the device's API 1.4.357, the instance's 1.4.363"
+  },
+  "os": "macos 27.2.1",
+  "profile": "release",
+  "ran": "target/release/lactose-app-client --shaders target/measure/shaders/shaders --cache target/measure/triangle/moltenvk/pipeline-cache.bin --fixed 600 target/measure/triangle/moltenvk/dump",
+  "short": false,
+  "topology": {
+    "efficiency": 4,
+    "performance": 4
+  },
+  "workers": "4 frame workers, the default executor's"
+}

@@ -1,0 +1,48 @@
+{
+  "arch": "aarch64",
+  "command": "cargo xtask measure --all",
+  "commit": "dfd276d15577",
+  "cpu": "Apple M1",
+  "date": "2026-12-08",
+  "figures": {
+    "claimed": 51,
+    "entities": 115,
+    "fixed_colliders": 5,
+    "frames": 152,
+    "physics_bytes": 251041,
+    "physics_restore_us": 53.0,
+    "physics_snapshot_us": 61.7,
+    "proxies": 59,
+    "record_bytes": 14892,
+    "record_us": 68.9,
+    "restore_us": 65.3,
+    "ring_bytes_again_us": 0.5,
+    "ring_bytes_first_us": 13334.2,
+    "ring_depth": 60,
+    "ring_physics_bytes": 15062460,
+    "rounds": 200,
+    "snapshot_us": 71.9,
+    "take_us": 140.8,
+    "tick": 157,
+    "workers": 4,
+    "world_bytes": 91988,
+    "world_restore_us": 12.2,
+    "world_snapshot_us": 10.2
+  },
+  "load": {
+    "load_average_after": "11.76 6.26 3.90",
+    "load_average_before": "11.76 6.26 3.90"
+  },
+  "machine": "apple-m1",
+  "measurement": "prediction-slot",
+  "notes": {},
+  "os": "macos 27.2.1",
+  "profile": "release",
+  "ran": "cargo nextest run --locked --cargo-profile release --package lactose-app --test integration --run-ignored only --retries 0 --no-capture --no-tests=fail -E 'test(=spike::cost_of_a_prediction_slot)'",
+  "short": false,
+  "topology": {
+    "efficiency": 4,
+    "performance": 4
+  },
+  "workers": "4"
+}

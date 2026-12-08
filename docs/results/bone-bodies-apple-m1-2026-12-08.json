@@ -1,0 +1,36 @@
+{
+  "arch": "aarch64",
+  "command": "cargo xtask measure --all",
+  "commit": "dfd276d15577",
+  "cpu": "Apple M1",
+  "date": "2026-12-08",
+  "figures": {
+    "bones": 16,
+    "characters": 200,
+    "ticks": 300,
+    "w1.bodies_us": 7233.7,
+    "w1.with_us": 7476.2,
+    "w1.without_us": 242.5,
+    "w4.bodies_us": 5902.5,
+    "w4.with_us": 6088.7,
+    "w4.without_us": 186.2,
+    "warm_up_ticks": 50,
+    "workers": "1 and 4"
+  },
+  "load": {
+    "load_average_after": "11.76 6.26 3.90",
+    "load_average_before": "12.52 6.32 3.91"
+  },
+  "machine": "apple-m1",
+  "measurement": "bone-bodies",
+  "notes": {},
+  "os": "macos 27.2.1",
+  "profile": "release",
+  "ran": "cargo nextest run --locked --cargo-profile release --package lactose-app --test integration --run-ignored only --retries 0 --no-capture --no-tests=fail -E 'test(=cost::cost_of_bone_bodies_on_rapier)'",
+  "short": false,
+  "topology": {
+    "efficiency": 4,
+    "performance": 4
+  },
+  "workers": "1 and 4"
+}

@@ -1,0 +1,38 @@
+{
+  "arch": "aarch64",
+  "command": "cargo xtask measure --all",
+  "commit": "dfd276d15577",
+  "cpu": "Apple M1",
+  "date": "2026-12-08",
+  "figures": {
+    "bodies": 2000,
+    "frame_workers": 4,
+    "phase_us": 1946.8,
+    "plain_rows": 47999,
+    "rows": 100000,
+    "server_step_us": 2019.8,
+    "solver_threads": 3,
+    "statics": 50001,
+    "step_us": 1001.3,
+    "sync_us": 543.5,
+    "ticks": 60,
+    "warm_up_ticks": 30,
+    "write_back_us": 406.9
+  },
+  "load": {
+    "load_average_after": "13.52 6.41 3.93",
+    "load_average_before": "13.52 6.41 3.93"
+  },
+  "machine": "apple-m1",
+  "measurement": "physics-phase",
+  "notes": {},
+  "os": "macos 27.2.1",
+  "profile": "release",
+  "ran": "cargo nextest run --locked --cargo-profile release --package lactose-app --test integration --run-ignored only --retries 0 --no-capture --no-tests=fail -E 'test(=cost::cost_of_the_physics_phase_at_100k_rows)'",
+  "short": false,
+  "topology": {
+    "efficiency": 4,
+    "performance": 4
+  },
+  "workers": "4"
+}

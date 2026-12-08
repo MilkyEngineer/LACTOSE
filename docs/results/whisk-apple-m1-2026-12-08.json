@@ -1,0 +1,37 @@
+{
+  "benchmark": "whisk",
+  "machine": "apple-m1",
+  "cpu": "Apple M1",
+  "os": "macos",
+  "arch": "aarch64",
+  "date": "2026-12-08",
+  "commit": "dfd276d15577",
+  "task_role": "TASK_FOREGROUND_APPLICATION (set returned 0, get returned 0), user-interactive priority 47",
+  "load_average": { "before": "4.84 5.39 4.05", "after": "2.76 4.18 3.99" },
+  "topology": { "performance": 4, "efficiency": 4 },
+  "frame_workers": 4,
+  "background_workers": 4,
+  "calibration": { "iterations_per_nanosecond": 0.523429, "serial_check": 1.0018 },
+  "runs_per_case": 2000,
+  "makespan_ratio": [
+    { "shape": "wide-shallow", "background_zstd_tasks": 0, "samples": 2000, "p50": 1.0757, "p99": 1.1189, "max": 1.1583, "mean": 1.0778, "greedy_p50": 1.0172, "greedy_p99": 1.0443, "longest_first_p50": 1.0165, "longest_first_p99": 1.0469, "mean_makespan_us": 14802.6, "mean_lower_bound_us": 13734.5, "mean_work_us": 54938.1, "mean_cpu_us": 58190.1 },
+    { "shape": "wide-shallow", "background_zstd_tasks": 2, "samples": 2000, "p50": 1.0747, "p99": 1.1246, "max": 1.1661, "mean": 1.0774, "greedy_p50": 1.0172, "greedy_p99": 1.0443, "longest_first_p50": 1.0165, "longest_first_p99": 1.0469, "mean_makespan_us": 14796.7, "mean_lower_bound_us": 13734.5, "mean_work_us": 54938.1, "mean_cpu_us": 102184.0 },
+    { "shape": "deep-chain", "background_zstd_tasks": 0, "samples": 2000, "p50": 1.0040, "p99": 1.0528, "max": 1.0957, "mean": 1.0060, "greedy_p50": 1.0000, "greedy_p99": 1.0000, "longest_first_p50": 1.0000, "longest_first_p99": 1.0000, "mean_makespan_us": 31803.9, "mean_lower_bound_us": 31620.4, "mean_work_us": 34444.2, "mean_cpu_us": 36301.9 },
+    { "shape": "deep-chain", "background_zstd_tasks": 2, "samples": 2000, "p50": 1.0541, "p99": 1.0584, "max": 1.0609, "mean": 1.0542, "greedy_p50": 1.0000, "greedy_p99": 1.0000, "longest_first_p50": 1.0000, "longest_first_p99": 1.0000, "mean_makespan_us": 33334.1, "mean_lower_bound_us": 31620.4, "mean_work_us": 34444.2, "mean_cpu_us": 157958.8 },
+    { "shape": "fan-in-fan-out", "background_zstd_tasks": 0, "samples": 2000, "p50": 1.1154, "p99": 1.1833, "max": 1.2186, "mean": 1.1173, "greedy_p50": 1.0572, "greedy_p99": 1.1213, "longest_first_p50": 1.0024, "longest_first_p99": 1.0376, "mean_makespan_us": 15794.0, "mean_lower_bound_us": 14144.9, "mean_work_us": 31180.3, "mean_cpu_us": 35231.2 },
+    { "shape": "fan-in-fan-out", "background_zstd_tasks": 2, "samples": 2000, "p50": 1.1178, "p99": 1.1854, "max": 1.2251, "mean": 1.1201, "greedy_p50": 1.0572, "greedy_p99": 1.1213, "longest_first_p50": 1.0024, "longest_first_p99": 1.0376, "mean_makespan_us": 15838.4, "mean_lower_bound_us": 14144.9, "mean_work_us": 31180.3, "mean_cpu_us": 87284.0 }
+  ],
+  "wake_latency_ns": { "samples": 5000, "p50": 13750, "p99": 32250, "max": 75500, "mean": 14868, "process_cpu_per_second": 0.03877 },
+  "steal_ns": { "samples": 400000, "p50": 42, "p99": 125, "max": 28000, "mean": 66.8, "clock_pair": 54.0 },
+  "timer_wake_ns": [
+    { "period_us": 2000.0, "samples": 5000, "p50": 2333, "p99": 24500, "max": 60333, "mean": 4206, "over_a_millisecond": 0, "process_cpu_per_second": 0.08152 },
+    { "period_us": 16667.0, "samples": 5000, "p50": 5042, "p99": 31667, "max": 75625, "mean": 8372, "over_a_millisecond": 0, "process_cpu_per_second": 0.01189 }
+  ],
+  "forced_split_worker_ns_per_entry": 434.8,
+  "stall_limits": { "latency_ns": 1000000, "makespan_ratio": 2 },
+  "utc_offset": "+1000",
+  "stalls": [
+  ],
+  "thresholds": { "ratio_p50": 1.25, "ratio_p99": 1.5, "wake_p99_ns": 35000, "timer_wake_at_tick_p99_ns": 50000, "steal_p99_ns": 1000 },
+  "pass": { "makespan_ratio": true, "wake_latency": true, "timer_wake": true, "steal": true }
+}

@@ -1,0 +1,40 @@
+{
+  "arch": "aarch64",
+  "command": "cargo xtask measure --all",
+  "commit": "dfd276d15577",
+  "cpu": "Apple M1",
+  "date": "2026-12-08",
+  "figures": {
+    "archetypes": 5,
+    "hash": "0x11c1a653b85d7d3d",
+    "n": 4,
+    "projection_us": 2164.6,
+    "regions": 16,
+    "rows": 100064,
+    "s_us": 1015.4,
+    "systems": 16,
+    "t1_us": 10209.0,
+    "ticks": 60,
+    "tn_us": 3313.8,
+    "topology.efficiency": 4,
+    "topology.performance": 4,
+    "warm_up_ticks": 10,
+    "workers": "1 and 4"
+  },
+  "load": {
+    "load_average_after": "13.52 6.41 3.93",
+    "load_average_before": "14.61 6.50 3.94"
+  },
+  "machine": "apple-m1",
+  "measurement": "tick-100k",
+  "notes": {},
+  "os": "macos 27.2.1",
+  "profile": "release",
+  "ran": "cargo nextest run --locked --cargo-profile release --package lactose-sim --test integration --run-ignored only --retries 0 --no-capture --no-tests=fail -E 'test(=cost::cost_of_a_tick_at_100k_rows)'",
+  "short": false,
+  "topology": {
+    "efficiency": 4,
+    "performance": 4
+  },
+  "workers": "1 and 4"
+}
