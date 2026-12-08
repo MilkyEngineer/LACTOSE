@@ -1001,9 +1001,10 @@ so each writes its report.
      that a host's wait or read found complete is 60 seconds
      (`VK_QUEUE_THREAD_DEFAULT_TIMEOUT=60`, `LAYER_TIMEOUT` in `src/vulkan.rs`; the layer's
      `GetCondWaitTimeout`, 120 seconds from the wait in a release build by default): a test
-     the layer holds there fails with its `INTERNAL-ERROR-VkSemaphore-state-timeout` warning
-     through the debug messenger, where at the default it was killed at its deadline saying
-     nothing. One
+     the layer holds there in its first minute fails with its
+     `INTERNAL-ERROR-VkSemaphore-state-timeout` warning through the debug messenger, where at
+     the default it was killed at its deadline saying nothing. The deadline counts from the
+     process's start, the layer's wait from each wait. One
      test's process takes a setting of its own beyond the run's (`Validators::test_settings`):
      `conformance::submits_racing_on_one_queue_keep_their_order` runs with the layer's
      post-processing of descriptor indexing off
@@ -1043,7 +1044,8 @@ so each writes its report.
    slot `heap_slots`, one past the heap, by an index in push bytes,
    `VUID-vkCmdDraw-None-10068`). A canary passes when its test passes and every message it
    sent is one of its identifiers, each heard, or when it says why it is skipped. After every
-   test, a listed canary that no binary holds fails the run. Every other test passes when it
+   test, a listed canary that no binary holds fails the run, and so does a test given settings
+   of its own that no binary holds. Every other test passes when it
    passes, its sinks printed no message and the driver wrote no line of its errors or
    warnings: MoltenVK's `[mvk-error]` and `[mvk-warn]`, Mesa's `MESA: error`, `MESA:
    warning` and any `WARNING: ` line. Under Metal's validation Metal must also write no

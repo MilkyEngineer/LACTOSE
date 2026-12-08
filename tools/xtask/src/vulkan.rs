@@ -233,7 +233,8 @@ pub const METAL_CANARY: (&str, &str) = (
 /// read found complete (`GetCondWaitTimeout`, which a release build reads), and the variable
 /// that sets them. Its own default is 120 seconds from the wait, so a test the layer held
 /// there would always reach [`DEADLINE`], counted from the process's start, and be killed
-/// saying nothing. At 60 the layer ends such a wait first and sends
+/// saying nothing. At 60 the layer ends a wait that began in the process's first minute first
+/// and sends
 /// `INTERNAL-ERROR-VkSemaphore-state-timeout` (or `-VkQueue-` or `-VkFence-`) as a warning,
 /// which the test's messenger hears and the judge fails.
 pub const LAYER_TIMEOUT: (&str, &str) = ("VK_QUEUE_THREAD_DEFAULT_TIMEOUT", "60");
@@ -305,11 +306,22 @@ impl Validators {
     /// so the layer deadlocks it (D165). The test samples no heap slot, so it loses no check.
     #[must_use]
     pub fn test_settings(self, test: &str) -> &'static [(&'static str, &'static str)] {
-        let by_test = match self {
+        self.by_test().iter().find(|(name, _)| *name == test).map_or(&[], |(_, settings)| settings)
+    }
+
+    /// The device tests [`test_settings`](Self::test_settings) gives settings of their own. The
+    /// run fails where a test binary holds none of them: a renamed or moved test would
+    /// otherwise run without its settings, saying nothing.
+    pub fn tests_set_alone(self) -> impl Iterator<Item = &'static str> {
+        self.by_test().iter().map(|(name, _)| *name)
+    }
+
+    /// The settings of their own the run's device tests take, by test.
+    fn by_test(self) -> &'static [(&'static str, &'static [(&'static str, &'static str)])] {
+        match self {
             Self::Plain => &[],
             Self::GpuAssisted => GPU_ASSISTED_BY_TEST,
-        };
-        by_test.iter().find(|(name, _)| *name == test).map_or(&[], |(_, settings)| settings)
+        }
     }
 
     /// The canaries the run's validators must each answer: a device test's name, and every
@@ -1340,6 +1352,26 @@ pub const PART: &str = "skipped in part, ";
 /// The words, indented under a case's entry, before each setting its process took beyond the
 /// run's ([`Validators::test_settings`]), `NAME=value`.
 pub const SET_ALONE: &str = "set for it alone, ";
+
+/// Each variable `command` sets, by name and value, that is a device test's setting of its own
+/// under either validators ([`Validators::test_settings`]): what its process was given, for
+/// its [`entry`]. No such name is a run's ([`Run::apply`] clears an inherited one), so each was
+/// set for the test alone.
+#[must_use]
+pub fn set_alone(command: &Command) -> Vec<(&str, &str)> {
+    let alone = |name: &str| {
+        [Validators::Plain, Validators::GpuAssisted]
+            .into_iter()
+            .flat_map(|validators| validators.by_test())
+            .flat_map(|(_, settings)| settings.iter())
+            .any(|(set, _)| *set == name)
+    };
+    command
+        .get_envs()
+        .filter_map(|(name, value)| Some((name.to_str()?, value?.to_str()?)))
+        .filter(|(name, _)| alone(name))
+        .collect()
+}
 
 /// How a device test's line of a lag's rate begins: rhi-api's `conformance::LagRate` prints
 /// one where it times a lag, `a lag's rounds timed from <first>: <rounds> rounds in <time>`,
@@ -2567,7 +2599,7 @@ mod tests {
     }
 
     /// A GPU-assisted run sets the layer's wait below a test's deadline, so a test the layer
-    /// holds fails with the layer's message; the plain run sets none, and neither takes its
+    /// holds in its first minute fails with the layer's message; the plain run sets none, and neither takes its
     /// caller's.
     #[test]
     fn a_gpu_assisted_run_ends_the_layers_wait_before_the_deadline() {

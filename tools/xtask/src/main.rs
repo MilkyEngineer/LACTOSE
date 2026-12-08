@@ -675,12 +675,14 @@ fn run_vulkan(
     let mut failed = Vec::new();
     let mut heard = Vec::new();
     let mut answered = Vec::new();
+    let mut held = Vec::new();
     let mut locked = 0;
     let mut reported = false;
     for (package, target, prefix) in DEVICE_TESTS {
         let binary = vulkan::test_binary(&context.cargo, &context.root, package, target)?;
         let mut tests = vulkan::ignored_tests(&binary)?;
         tests.retain(|test| test.starts_with(prefix));
+        held.extend(tests.iter().cloned());
         // The run's canaries first: a layer that did not load reports nothing, and every
         // verdict after would pass for clean.
         let canaries = &run.canaries;
@@ -692,14 +694,7 @@ fn run_vulkan(
         for test in order {
             let expected = canaries.iter().find(|(name, _)| *name == test).map(|(_, ids)| *ids);
             let own = args.validators.test_settings(test);
-            let mut command = Command::new(&binary);
-            // A measurement among them runs short: its figures under the validators mean
-            // nothing, and the full run's repetitions would only cost time.
-            run.apply(&mut command)
-                .envs(own.iter().copied())
-                .env(measure::SHORT_VAR, "1")
-                .args(["--exact", test, "--ignored", "--nocapture", "--test-threads", "1"])
-                .stdin(Stdio::null());
+            let mut command = test_command(&run, own, &binary, test);
             let ended = vulkan::run_bounded(&mut command, vulkan::DEADLINE)
                 .map_err(|e| format!("cannot run {}: {e}", binary.display()))?;
             let text = ended.text();
@@ -720,7 +715,7 @@ fn run_vulkan(
                     _ => format!("{test} heard {}", verdict.messages.len() + verdict.reports.len()),
                 });
             }
-            let entry = vulkan::entry(package, test, own, &verdict, &ended);
+            let entry = test_entry(package, test, &command, &verdict, &ended);
             if verdict.failure.is_some() {
                 eprint!("gpu: {entry}{}", vulkan::output(test, &ended));
                 failed.push(test.to_owned());
@@ -747,6 +742,15 @@ fn run_vulkan(
             eprintln!("gpu: {canary}: a listed canary no test binary holds");
             failed.push((*canary).to_owned());
         }
+    }
+    // A test given settings of its own that no binary holds was renamed or moved, and its
+    // settings would reach no process.
+    for test in unheld_alone(args.validators, &held) {
+        lines.push(format!(
+            "{test}: FAILED, a test given settings of its own no test binary holds\n"
+        ));
+        eprintln!("gpu: {test}: a test given settings of its own no test binary holds");
+        failed.push(test.to_owned());
     }
     if let Some(binary) = client {
         let dir = context.root.join(out).join("client");
@@ -804,6 +808,40 @@ fn run_vulkan(
     fs::write(&file, written).map_err(|e| format!("{}: {e}", file.display()))?;
     eprintln!("gpu: the report is {}", file.display());
     vulkan_verdict(&failed, locked)
+}
+
+/// The process of the device test `test` of `binary` under `run`, with the settings `own` it
+/// takes beyond the run's ([`vulkan::Validators::test_settings`]).
+fn test_command(run: &vulkan::Run, own: &[(&str, &str)], binary: &Path, test: &str) -> Command {
+    let mut command = Command::new(binary);
+    // A measurement among them runs short: its figures under the validators mean nothing, and
+    // the full run's repetitions would only cost time.
+    run.apply(&mut command)
+        .envs(own.iter().copied())
+        .env(measure::SHORT_VAR, "1")
+        .args(["--exact", test, "--ignored", "--nocapture", "--test-threads", "1"])
+        .stdin(Stdio::null());
+    command
+}
+
+/// The report's entry of the device test `test` of `package` that ran as `command`
+/// ([`vulkan::entry`]), whose settings of its own are read from `command`
+/// ([`vulkan::set_alone`]), so that it states what the process was given.
+fn test_entry(
+    package: &str,
+    test: &str,
+    command: &Command,
+    verdict: &vulkan::Verdict,
+    ended: &vulkan::Ended,
+) -> String {
+    let own = vulkan::set_alone(command);
+    vulkan::entry(package, test, &own, verdict, ended)
+}
+
+/// Each test that `validators` give settings of their own and that is not among the tests
+/// `held` the step's binaries list.
+fn unheld_alone(validators: vulkan::Validators, held: &[String]) -> Vec<&'static str> {
+    validators.tests_set_alone().filter(|test| !held.iter().any(|held| held == test)).collect()
 }
 
 /// The device test whose `DeviceInfo` and `Capabilities` lines the Vulkan step's report keeps.
@@ -1407,10 +1445,88 @@ fn heavy(args: &[&str]) -> Result<i32, String> {
 mod tests {
     use super::{
         ClientArm, DEVICE_INFO_TEST, DEVICE_TESTS, Failed, GpuArgs, NO_ADAPTER, PresentFigure,
-        kept_device, locked_alone, locked_in, measure, present_figure, vulkan, vulkan_verdict,
+        kept_device, locked_alone, locked_in, measure, present_figure, test_command, test_entry,
+        unheld_alone, vulkan, vulkan_verdict,
     };
     use lactose_xtask::vulkan::{METAL_CANARIES, said};
     use std::path::Path;
+    use std::process::Command;
+
+    /// The racing test of rhi-vulkan's conformance tests, and the setting a GPU-assisted run
+    /// gives it alone (D165).
+    const RACING: &str = "conformance::submits_racing_on_one_queue_keep_their_order";
+    const POST: &str = "VK_KHRONOS_VALIDATION_GPUAV_POST_PROCESS_DESCRIPTOR_INDEXING";
+
+    /// The Vulkan step gives the racing test's process its setting under GPU-assisted
+    /// validation alone, over an inherited value the run clears, and no canary's process any;
+    /// the test's entry states the setting as its process's command holds it.
+    #[test]
+    fn a_test_s_own_settings_reach_its_process_and_its_entry_alone() {
+        use vulkan::Validators::{GpuAssisted, Plain};
+        let binary = Path::new("integration");
+        // The command's value of the setting: `None` where the run clears it.
+        let given = |command: &Command| -> Vec<Option<String>> {
+            command
+                .get_envs()
+                .filter(|(name, _)| *name == POST)
+                .map(|(_, value)| value.map(|value| value.to_str().unwrap().to_owned()))
+                .collect()
+        };
+        let passed = vulkan::Ended {
+            succeeded: true,
+            status: "exit status: 0".to_owned(),
+            stdout: String::new(),
+            stderr: String::new(),
+            killed_at: None,
+        };
+        let verdict = vulkan::judge_ended(RACING, &passed, None, false);
+        let head = format!("lactose-rhi-vulkan {RACING}: passed\n");
+        for validators in [Plain, GpuAssisted] {
+            let run = vulkan::Run {
+                set: validators
+                    .settings()
+                    .iter()
+                    .map(|(n, v)| ((*n).to_owned(), (*v).to_owned()))
+                    .collect(),
+                cleared: vec![POST.to_owned()],
+                metal: false,
+                canaries: validators.canaries().to_vec(),
+            };
+            let command = |test| test_command(&run, validators.test_settings(test), binary, test);
+            let entry = |command: &Command| {
+                test_entry("lactose-rhi-vulkan", RACING, command, &verdict, &passed)
+            };
+            let racing = command(RACING);
+            if validators == GpuAssisted {
+                assert_eq!(given(&racing), [Some("false".to_owned())]);
+                assert_eq!(entry(&racing), format!("{head}  set for it alone, {POST}=false\n"));
+            } else {
+                assert_eq!(given(&racing), [None]);
+                assert_eq!(entry(&racing), head);
+            }
+            assert!(!run.canaries.is_empty());
+            for (canary, _) in &run.canaries {
+                assert_eq!(given(&command(canary)), [None], "{validators:?} {canary}");
+                assert_eq!(entry(&command(canary)), head, "{validators:?} {canary}");
+            }
+            // The entry reads the command, not the table: a process not given the setting is
+            // not said to have it.
+            assert_eq!(entry(&test_command(&run, &[], binary, RACING)), head);
+        }
+    }
+
+    /// The step fails on a test given settings of its own that no binary lists under its
+    /// name, as one moved into a module of its own would be.
+    #[test]
+    fn a_test_given_settings_of_its_own_no_binary_holds_fails_the_step() {
+        use vulkan::Validators::{GpuAssisted, Plain};
+        let other = "conformance::a_case".to_owned();
+        let moved = "conformance::racing::submits_racing_on_one_queue_keep_their_order".to_owned();
+        assert_eq!(unheld_alone(GpuAssisted, &[other.clone(), RACING.to_owned()]), [] as [&str; 0]);
+        assert_eq!(unheld_alone(GpuAssisted, &[other.clone(), moved]), [RACING]);
+        assert_eq!(unheld_alone(GpuAssisted, &[]), [RACING]);
+        assert_eq!(unheld_alone(Plain, &[other]), [] as [&str; 0]);
+    }
 
     #[test]
     fn with_no_driver_the_mac_gates_on_both_and_gpu_assisted_on_kosmickrisp() {
