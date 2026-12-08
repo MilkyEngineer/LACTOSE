@@ -229,6 +229,21 @@ pub const METAL_CANARY: (&str, &str) = (
     "Invalid load in 'device' or 'constant' address space",
 );
 
+/// The seconds the layer waits for its queue thread to retire a submit that a host's wait or
+/// read found complete (`GetCondWaitTimeout`, which a release build reads), and the variable
+/// that sets them. Its own default is 120 seconds from the wait, so a test the layer held
+/// there would always reach [`DEADLINE`], counted from the process's start, and be killed
+/// saying nothing. At 60 the layer ends first a wait begun in the process's first minute, and
+/// sends `INTERNAL-ERROR-VkSemaphore-state-timeout` (or `-VkQueue-` or `-VkFence-`) as a
+/// warning, which the test's messenger hears and the judge fails.
+pub const LAYER_TIMEOUT: (&str, &str) = ("VK_QUEUE_THREAD_DEFAULT_TIMEOUT", "60");
+
+/// [`Validators::test_settings`] of a GPU-assisted run, by the device test's name.
+const GPU_ASSISTED_BY_TEST: &[(&str, &[(&str, &str)])] = &[(
+    "conformance::submits_racing_on_one_queue_keep_their_order",
+    &[("VK_KHRONOS_VALIDATION_GPUAV_POST_PROCESS_DESCRIPTOR_INDEXING", "false")],
+)];
+
 /// Which validators a run turns on.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Validators {
@@ -273,7 +288,38 @@ impl Validators {
                 ("VK_KHRONOS_VALIDATION_GPUAV_SAFE_MODE", "true"),
                 ("VK_KHRONOS_VALIDATION_GPUAV_SHADER_SANITIZER", "false"),
                 ("VK_KHRONOS_VALIDATION_MESSAGE_ID_FILTER", "WARNING-Setting-Limit-Adjusted"),
+                LAYER_TIMEOUT,
             ],
+        }
+    }
+
+    /// The settings a device test's process takes beyond the run's [`settings`](Self::settings),
+    /// by test; no canary takes any, so each is heard under the run's settings exactly.
+    ///
+    /// Under GPU-assisted validation, on a device that is not integrated, the layer's
+    /// post-processing of descriptor indexing gives each command buffer a submit and a fence of
+    /// its own, and the layer returns a host's read of a completed submit only once every such
+    /// fence of the queue has signalled (`QueueSubState::Retire`, `Semaphore::RetireWait`), a
+    /// later submit's among them. `submits_racing_on_one_queue_keep_their_order` reads the queue
+    /// while a later submit of it waits for a signal the reading thread makes after the read,
+    /// so the layer deadlocks it (D165). The test samples no heap slot, so it loses no check.
+    #[must_use]
+    pub fn test_settings(self, test: &str) -> &'static [(&'static str, &'static str)] {
+        self.by_test().iter().find(|(name, _)| *name == test).map_or(&[], |(_, settings)| settings)
+    }
+
+    /// The device tests [`test_settings`](Self::test_settings) gives settings of their own. The
+    /// run fails where a test binary holds none of them: a renamed or moved test would
+    /// otherwise run without its settings, saying nothing.
+    pub fn tests_set_alone(self) -> impl Iterator<Item = &'static str> {
+        self.by_test().iter().map(|(name, _)| *name)
+    }
+
+    /// The settings of their own the run's device tests take, by test.
+    fn by_test(self) -> &'static [(&'static str, &'static [(&'static str, &'static str)])] {
+        match self {
+            Self::Plain => &[],
+            Self::GpuAssisted => GPU_ASSISTED_BY_TEST,
         }
     }
 
@@ -771,8 +817,9 @@ fn printed(program: &str, args: &[&str], absent: Option<i32>) -> Result<Option<S
 /// would change which layers or drivers load, Metal's validation, or the tests' device or
 /// lags. `METAL_DEVICE_WRAPPER_TYPE`, which Xcode sets, turns Metal's API validation on as
 /// `MTL_DEBUG_LAYER` does; `LACTOSE_LAG_FIRST_ROUNDS` starts every lag's timing from other
-/// rounds (rhi-api's `conformance::LagRate`), for a run by hand.
-const CLEARED: [&str; 13] = [
+/// rounds (rhi-api's `conformance::LagRate`), for a run by hand; the layer's wait
+/// ([`LAYER_TIMEOUT`]), which a GPU-assisted run sets and no other takes from its caller.
+const CLEARED: [&str; 14] = [
     "DYLD_LIBRARY_PATH",
     "VK_INSTANCE_LAYERS",
     "VK_ICD_FILENAMES",
@@ -786,6 +833,7 @@ const CLEARED: [&str; 13] = [
     "LACTOSE_GPU_ADAPTER",
     "LACTOSE_GPU_SHADERS",
     "LACTOSE_LAG_FIRST_ROUNDS",
+    LAYER_TIMEOUT.0,
 ];
 
 /// Every family of variables a run removes: the layer's settings under both their names
@@ -1300,6 +1348,30 @@ pub fn judge(
 /// skip's `skipped, `, which is the case's word.
 pub const PART: &str = "skipped in part, ";
 
+/// The words, indented under a case's entry, before each setting its process took beyond the
+/// run's ([`Validators::test_settings`]), `NAME=value`.
+pub const SET_ALONE: &str = "set for it alone, ";
+
+/// Each variable `command` sets, by name and value, that is a device test's setting of its own
+/// under either validators ([`Validators::test_settings`]): what its process was given, for
+/// its [`entry`]. No such name is a run's ([`Run::apply`] clears an inherited one), so each was
+/// set for the test alone.
+#[must_use]
+pub fn set_alone(command: &Command) -> Vec<(&str, &str)> {
+    let alone = |name: &str| {
+        [Validators::Plain, Validators::GpuAssisted]
+            .into_iter()
+            .flat_map(|validators| validators.by_test())
+            .flat_map(|(_, settings)| settings.iter())
+            .any(|(set, _)| *set == name)
+    };
+    command
+        .get_envs()
+        .filter_map(|(name, value)| Some((name.to_str()?, value?.to_str()?)))
+        .filter(|(name, _)| alone(name))
+        .collect()
+}
+
 /// How a device test's line of a lag's rate begins: rhi-api's `conformance::LagRate` prints
 /// one where it times a lag, `a lag's rounds timed from <first>: <rounds> rounds in <time>`,
 /// and one where the rounds a word holds were too few, `a lag's rounds capped: <lag>`. An
@@ -1404,7 +1476,8 @@ pub fn judge_ended(test: &str, ended: &Ended, expected: Option<&[&str]>, metal: 
 pub const TAIL_LINES: usize = 40;
 
 /// The entry of the device test `test` of `package` in its run's report: its name and word,
-/// then each part of itself it says it skipped ([`PART`]), each message, report and driver
+/// then each setting `own` its process took beyond the run's ([`SET_ALONE`]), each part of
+/// itself it says it skipped ([`PART`]), each message, report and driver
 /// line it printed, then each line of its output that [`kept`] keeps: one that ends in
 /// `retrying`, which a device test prints where it ran a step again and still passed
 /// (`crates/renderer/tests/device.rs`, `held`), and a lag's rate; for a failed test, how its
@@ -1413,8 +1486,17 @@ pub const TAIL_LINES: usize = 40;
 /// at most between them, each half of them and a share one leaves to the other. The run
 /// prints a failed test's entry to standard error too, then its [`output`] in full.
 #[must_use]
-pub fn entry(package: &str, test: &str, verdict: &Verdict, ended: &Ended) -> String {
+pub fn entry(
+    package: &str,
+    test: &str,
+    own: &[(&str, &str)],
+    verdict: &Verdict,
+    ended: &Ended,
+) -> String {
     let mut entry = format!("{package} {test}: {}\n", verdict.word());
+    for (name, value) in own {
+        entry.push_str(&format!("  {SET_ALONE}{name}={value}\n"));
+    }
     for part in &verdict.parts {
         entry.push_str(&format!("  {PART}{part}\n"));
     }
@@ -2115,7 +2197,7 @@ mod tests {
             killed_at: None,
         };
         assert_eq!(
-            entry("lactose-rhi-vulkan", name, &verdict, &ended),
+            entry("lactose-rhi-vulkan", name, &[], &verdict, &ended),
             "lactose-rhi-vulkan conformance::dispatch_beyond_the_group_limit_is_refused: passed\n  \
              skipped in part, a dispatch past the limit in x\n  skipped in part, x at 4194304\n"
         );
@@ -2222,7 +2304,7 @@ mod tests {
             ended("signal: 11 (SIGSEGV)", "\nrunning 1 test\ntest device::a_canary ... ", "");
         let verdict = judge_ended(test, &died, Some(&["AN-ID"]), false);
         assert_eq!(
-            entry("a-package", test, &verdict, &died),
+            entry("a-package", test, &[], &verdict, &died),
             "a-package device::a_canary: FAILED, the test failed\n  ended with signal: 11 \
              (SIGSEGV)\n  standard output, its last 3 of 3 line(s):\n    \n    running 1 \
              test\n    test device::a_canary ... \n  standard error: nothing\n"
@@ -2230,13 +2312,13 @@ mod tests {
         // Where the system wrote a core, std's wording says so, and the entry keeps it.
         let dumped = ended("signal: 11 (SIGSEGV) (core dumped)", "", "");
         let verdict = judge_ended(test, &dumped, Some(&["AN-ID"]), false);
-        let dumped = entry("a-package", test, &verdict, &dumped);
+        let dumped = entry("a-package", test, &[], &verdict, &dumped);
         assert!(dumped.contains("  ended with signal: 11 (SIGSEGV) (core dumped)\n"), "{dumped}");
         // A passing test's entry is its word and messages alone.
         let passed = ended("exit status: 0", &message("AN-ID"), "");
         let verdict = judge_ended(test, &passed, Some(&["AN-ID"]), false);
         assert_eq!(
-            entry("a-package", test, &verdict, &passed),
+            entry("a-package", test, &[], &verdict, &passed),
             format!("a-package device::a_canary: passed\n  {}", message("AN-ID"))
         );
         // A passing test's retries are kept beside its word, from either stream.
@@ -2247,7 +2329,7 @@ mod tests {
         );
         let verdict = judge_ended(test, &retried, None, false);
         assert_eq!(
-            entry("a-package", test, &verdict, &retried),
+            entry("a-package", test, &[], &verdict, &retried),
             "a-package device::a_canary: passed\n  device::a_canary: Lag at 2 rounds was \
              reached before the release: retrying\n"
         );
@@ -2261,14 +2343,14 @@ mod tests {
         );
         let verdict = judge_ended(test, &timed, None, false);
         assert_eq!(
-            entry("a-package", test, &verdict, &timed),
+            entry("a-package", test, &[], &verdict, &timed),
             "a-package device::a_canary: passed\n  a lag's rounds timed from 65536: 1048576 \
              rounds in 31ms\n  a lag's rounds capped: 4294967295 rounds for 1s\n"
         );
         // A message fails a case whose process succeeded: its entry has the tail too.
         let sent = ended("exit status: 0", &format!("{CLEAN}{}", message("VUID-x")), "");
         let verdict = judge_ended("conformance::a_case", &sent, None, false);
-        let sent = entry("a-package", "conformance::a_case", &verdict, &sent);
+        let sent = entry("a-package", "conformance::a_case", &[], &verdict, &sent);
         assert!(sent.contains("FAILED, 1 message(s)\n  message: Message {"), "{sent}");
         assert!(sent.contains("ended with exit status: 0\n"), "{sent}");
     }
@@ -2303,7 +2385,7 @@ mod tests {
         let tail = |out: usize, err: usize| {
             let failed = ended("exit status: 101", &numbered("out", out), &numbered("err", err));
             let verdict = judge_ended("device::a_case", &failed, None, false);
-            entry("a-package", "device::a_case", &verdict, &failed)
+            entry("a-package", "device::a_case", &[], &verdict, &failed)
         };
         let short_out = tail(2, 100);
         assert!(short_out.contains("standard output, its last 2 of 2 line(s):\n    out 1\n"));
@@ -2332,7 +2414,7 @@ mod tests {
         // ` (core dumped)` follows where the system writes a core.
         assert!(died.status.starts_with("signal: 11 (SIGSEGV)"), "{}", died.status);
         let verdict = judge_ended("device::a_case", &died, None, false);
-        let entry = entry("a-package", "device::a_case", &verdict, &died);
+        let entry = entry("a-package", "device::a_case", &[], &verdict, &died);
         assert!(entry.contains(&format!("  ended with {}\n", died.status)), "{entry}");
     }
 
@@ -2467,5 +2549,67 @@ mod tests {
                 .count();
             assert_eq!(named.len(), listed, "a listed canary is not in {file}: {named:?}");
         }
+    }
+
+    /// D165, lane `ga-postprocess`: a GPU-assisted run turns the layer's post-processing of
+    /// descriptor indexing off for the racing submits' test alone. No canary takes a setting
+    /// of its own, so each is heard under the run's settings exactly, and the plain run gives
+    /// no test any. A test's own setting is none of the run's, and the run clears an inherited
+    /// one, so it reaches no other test's process.
+    #[test]
+    fn a_gpu_assisted_run_turns_post_processing_off_for_one_test_and_no_canary() {
+        const RACING: &str = "conformance::submits_racing_on_one_queue_keep_their_order";
+        const POST: &str = "VK_KHRONOS_VALIDATION_GPUAV_POST_PROCESS_DESCRIPTOR_INDEXING";
+        let both = [Validators::Plain, Validators::GpuAssisted];
+        assert_eq!(Validators::GpuAssisted.test_settings(RACING), [(POST, "false")]);
+        assert_eq!(Validators::Plain.test_settings(RACING), []);
+        // The report shows it on the test's entry, under its word.
+        let own = Validators::GpuAssisted.test_settings(RACING);
+        let passed = ended("exit status: 0", "", "");
+        let verdict = judge_ended(RACING, &passed, None, false);
+        assert_eq!(
+            entry("lactose-rhi-vulkan", RACING, own, &verdict, &passed),
+            format!("lactose-rhi-vulkan {RACING}: passed\n  set for it alone, {POST}=false\n")
+        );
+        let canaries: Vec<&str> = both
+            .iter()
+            .flat_map(|validators| validators.canaries())
+            .map(|(name, _)| *name)
+            .chain([METAL_CANARY.0])
+            .collect();
+        for validators in both {
+            for test in canaries.iter().chain(&["conformance::a_case"]) {
+                assert_eq!(validators.test_settings(test), [], "{validators:?} {test}");
+            }
+        }
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../crates/rhi-vulkan/tests/conformance.rs");
+        let conformance = fs::read_to_string(path).expect("rhi-vulkan's conformance tests");
+        for (test, settings) in GPU_ASSISTED_BY_TEST {
+            assert!(!is_canary(test), "{test}");
+            let name = test.strip_prefix("conformance::").expect("a conformance test");
+            assert!(conformance.lines().any(|line| line.trim() == name), "{test} is not run");
+            for (name, _) in *settings {
+                let run = Validators::GpuAssisted.settings();
+                assert!(run.iter().all(|(set, _)| set != name), "{name} is the run's");
+                assert_eq!(cleared([(*name).to_owned()]), [*name]);
+            }
+        }
+    }
+
+    /// A GPU-assisted run sets the layer's wait below a test's deadline, so a test the layer
+    /// holds in its first minute fails with the layer's message; the plain run sets none, and
+    /// neither takes its caller's.
+    #[test]
+    fn a_gpu_assisted_run_ends_the_layers_wait_before_the_deadline() {
+        let (name, seconds) = LAYER_TIMEOUT;
+        let set = |validators: Validators| {
+            validators.settings().iter().filter(|(set, _)| *set == name).count()
+        };
+        assert_eq!((set(Validators::Plain), set(Validators::GpuAssisted)), (0, 1));
+        assert!(Validators::GpuAssisted.settings().contains(&LAYER_TIMEOUT));
+        let seconds: u64 = seconds.parse().unwrap();
+        assert!(seconds > 0 && seconds < DEADLINE.as_secs(), "{seconds}");
+        assert_eq!(cleared([name.to_owned()]), [name]);
     }
 }

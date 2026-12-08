@@ -1194,6 +1194,9 @@ struct GateEntry {
     /// Each part of itself the case says it skipped, its `skipped in part, <what>` lines'
     /// `<what>`; none of them is a message.
     parts: Vec<String>,
+    /// Each setting its process took beyond the run's, its `set for it alone, NAME=value`
+    /// lines' `NAME=value`; none of them is a message.
+    own: Vec<String>,
 }
 
 impl GateReport {
@@ -1253,9 +1256,12 @@ fn gate_report(text: &str) -> Result<GateReport, String> {
             if ended || vulkan::kept(heard) {
                 continue;
             }
-            match heard.strip_prefix(vulkan::PART) {
-                Some(part) => entry.parts.push(part.to_owned()),
-                None => entry.heard.push(heard.to_owned()),
+            if let Some(part) = heard.strip_prefix(vulkan::PART) {
+                entry.parts.push(part.to_owned());
+            } else if let Some(set) = heard.strip_prefix(vulkan::SET_ALONE) {
+                entry.own.push(set.to_owned());
+            } else {
+                entry.heard.push(heard.to_owned());
             }
         } else if let Some((name, word)) = line.split_once(": ") {
             let (package, test) = match name.split_once(' ') {
@@ -1268,6 +1274,7 @@ fn gate_report(text: &str) -> Result<GateReport, String> {
                 word: word.to_owned(),
                 heard: Vec::new(),
                 parts: Vec::new(),
+                own: Vec::new(),
             });
             ended = false;
         } else if !line.is_empty() {
@@ -1442,8 +1449,11 @@ fn conformance_markdown(
         Some((layer, library)) => (layer.to_owned(), format!(", library `{}`", cut.value(library))),
         None => (field("layer").to_owned(), String::new()),
     };
-    let validating =
-        |name: &str| name.starts_with("VK_KHRONOS_VALIDATION_") || name.starts_with("MTL_");
+    let validating = |name: &str| {
+        name.starts_with("VK_KHRONOS_VALIDATION_")
+            || name.starts_with("MTL_")
+            || name == vulkan::LAYER_TIMEOUT.0
+    };
     let shown = |(name, value): &(String, String)| code(&format!("{name}={}", cut.value(value)));
     let settings: Vec<String> =
         report.environment.iter().filter(|(name, _)| validating(name)).map(shown).collect();
@@ -1502,6 +1512,9 @@ fn conformance_markdown(
     for entry in &report.entries {
         let package = entry.package.as_deref().map_or_else(|| "none".to_owned(), code);
         let mut verdict = entry.word.clone();
+        for set in &entry.own {
+            verdict.push_str(&format!("; {}{}", vulkan::SET_ALONE, code(set)));
+        }
         for part in &entry.parts {
             verdict.push_str(&format!("; skipped in part, {part}"));
         }
@@ -2854,7 +2867,7 @@ fn triangle_run(chosen: Option<&Chosen>, ended: vulkan::Ended, metal: bool) -> T
         let kept = refusal.kept(&ended);
         let mut verdict = vulkan::judge_ended(CLIENT, &kept, None, metal);
         verdict.failure = Some(refusal.why.clone());
-        let mut output = vulkan::entry(CLIENT, "--fixed", &verdict, &kept);
+        let mut output = vulkan::entry(CLIENT, "--fixed", &[], &verdict, &kept);
         output.push_str(&vulkan::output(CLIENT, &kept));
         return TriangleRun {
             found: vec![("run".to_owned(), ended.status.clone())],
@@ -2877,7 +2890,7 @@ fn triangle_run(chosen: Option<&Chosen>, ended: vulkan::Ended, metal: bool) -> T
     found.extend(text.lines().find_map(outcome_figures).unwrap_or_default());
     found.push(("validator_messages".to_owned(), verdict.messages.len().to_string()));
     found.push(("driver_lines".to_owned(), verdict.driver.len().to_string()));
-    let mut output = vulkan::entry(CLIENT, "--fixed", &verdict, &ended);
+    let mut output = vulkan::entry(CLIENT, "--fixed", &[], &verdict, &ended);
     output.push_str(&vulkan::output(CLIENT, &ended));
     TriangleRun {
         found,
@@ -2984,7 +2997,7 @@ fn run_triangle(
             let ended = vulkan::run_bounded(&mut command, vulkan::DEADLINE)
                 .map_err(|e| format!("cannot run {}: {e}", binary.display()))?;
             let verdict = vulkan::judge_ended(canary, &ended, Some(ids), run.metal);
-            output.push_str(&vulkan::entry("lactose-rhi-vulkan", canary, &verdict, &ended));
+            output.push_str(&vulkan::entry("lactose-rhi-vulkan", canary, &[], &verdict, &ended));
             let word = match (&verdict.failure, &verdict.said) {
                 (Some(_), _) => {
                     failures.push(format!("{canary}: {}", verdict.word()));
@@ -5129,6 +5142,7 @@ mod tests {
              \x20 VK_LAYER_PATH={root}/target/gpu/no-layers\n\
              \x20 VK_KHRONOS_VALIDATION_VALIDATE_CORE=true\n\
              \x20 MTL_DEBUG_LAYER=1\n\
+             \x20 VK_QUEUE_THREAD_DEFAULT_TIMEOUT=60\n\
              \x20 MVK_CONFIG_LOG_LEVEL=2\n\
              \x20 LACTOSE_GPU_SHADERS={root}/target/gpu/shaders\n\
              canaries: device::canary_core_validation_reports_a_wrong_layout heard 1\n\
@@ -5137,6 +5151,7 @@ mod tests {
              \x20 message: Message {{ source: Validation, severity: Error, id: \
              \"VUID-vkCmdDraw-None-09600\", text: \"expects VkImage 0x14 in {sdk}/x\" }}\n\
              lactose-rhi-vulkan conformance::address_is_read_in_a_shader: passed\n\
+             \x20 set for it alone, VK_KHRONOS_VALIDATION_GPUAV_POST_PROCESS_DESCRIPTOR_INDEXING=false\n\
              \x20 skipped in part, a read past 4 GiB\n\
              \x20 conformance::address_is_read_in_a_shader: Lag at 2 rounds: retrying\n\
              \x20 a lag's rounds timed from 65536: 1048576 rounds in 31ms\n\
@@ -5169,13 +5184,16 @@ mod tests {
         let report = gate_report(&gate_text(&root, &sdk)).unwrap();
         assert_eq!(report.field("driver"), Some("moltenvk"));
         assert_eq!(report.field("failed"), Some("2"));
-        assert_eq!(report.environment.len(), 8);
-        assert_eq!(report.environment[6], ("MVK_CONFIG_LOG_LEVEL".to_owned(), "2".to_owned()));
+        assert_eq!(report.environment.len(), 9);
+        assert_eq!(report.environment[7], ("MVK_CONFIG_LOG_LEVEL".to_owned(), "2".to_owned()));
         assert!(report.device.as_deref().unwrap().contains("\"Apple M1\""));
         let tests: Vec<&str> = report.entries.iter().map(|entry| entry.test.as_str()).collect();
         assert_eq!(tests.len(), 6, "{tests:?}");
         assert_eq!(report.entries[1].heard, Vec::<String>::new());
         assert_eq!(report.entries[1].parts, ["a read past 4 GiB"]);
+        let own = "VK_KHRONOS_VALIDATION_GPUAV_POST_PROCESS_DESCRIPTOR_INDEXING=false";
+        assert_eq!(report.entries[1].own, [own]);
+        assert!(report.entries.iter().skip(2).all(|entry| entry.own.is_empty()));
         let failed = &report.entries[4];
         assert_eq!(failed.package.as_deref(), Some("lactose-renderer"));
         assert_eq!(failed.word, "FAILED, 2 message(s)");
@@ -5238,14 +5256,17 @@ mod tests {
             "| Validation | VK_LAYER_KHRONOS_validation 1.4.363 of the Vulkan SDK 1.4.363.1, library \
              `<sdk>/lib/libVkLayer_khronos_validation.dylib`, loaded from the implicit layer path \
              alone, no loader or layer settings file in reach: \
-             `VK_KHRONOS_VALIDATION_VALIDATE_CORE=true`, `MTL_DEBUG_LAYER=1` |",
+             `VK_KHRONOS_VALIDATION_VALIDATE_CORE=true`, `MTL_DEBUG_LAYER=1`, \
+             `VK_QUEUE_THREAD_DEFAULT_TIMEOUT=60` |",
             "`VK_IMPLICIT_LAYER_PATH=target/gpu/layers`",
             "`VK_DRIVER_FILES=<sdk>/share/vulkan/icd.d/MoltenVK_icd.json`",
             "| Load average | 1.0 before, 2.0 after |",
             "## Cases run\n\n6 entries, the gate's `failed: 2`: 3 passed; 1 skipped, a case of a \
              check the null backend alone makes; 2 FAILED.",
             "| `lactose-renderer` | `device::a_case` | FAILED, 2 message(s) |",
-            "| `lactose-rhi-vulkan` | `conformance::address_is_read_in_a_shader` | passed; skipped in part, a read past 4 GiB |",
+            "| `lactose-rhi-vulkan` | `conformance::address_is_read_in_a_shader` | passed; set for \
+             it alone, `VK_KHRONOS_VALIDATION_GPUAV_POST_PROCESS_DESCRIPTOR_INDEXING=false`; \
+             skipped in part, a read past 4 GiB |",
             "| `queues` | `QueueLayout { compute: Own, present: Shared }` |",
             "- `device::canary_core_validation_reports_a_wrong_layout`: passed\n  - `message: \
              Message { source: Validation, severity: Error, id: \"VUID-vkCmdDraw-None-09600\", \
@@ -5382,7 +5403,8 @@ mod tests {
             killed_at: None,
         };
         let verdict = vulkan::judge_ended("conformance::a_case", &ended, None, false);
-        let entry = vulkan::entry("lactose-rhi-vulkan", "conformance::a_case", &verdict, &ended);
+        let entry =
+            vulkan::entry("lactose-rhi-vulkan", "conformance::a_case", &[], &verdict, &ended);
         let text = format!(
             "driver: moltenvk\nshaders: s\nlayer: l\ninherited and cleared: none\n\
              environment:\ncanaries: none heard\nfailed: 1\n{entry}"

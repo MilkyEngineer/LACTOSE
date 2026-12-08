@@ -650,8 +650,8 @@ standard error as it comes.
   ran, the load, the adapter (`DeviceInfo`'s, and whether it is the device `--adapter` chose,
   which the gate fails where it is not), the device as
   `DeviceInfo` reports it, the driver, the shaders, and the Validation row, the layer's version
-  and its library with the validators' and Metal's settings, then the rest of the environment
-  and the inherited variables cleared. Then the plan's four contents: the cases run, counted by
+  and its library with the validators' and Metal's settings and the layer's wait, then the rest
+  of the environment and the inherited variables cleared. Then the plan's four contents: the cases run, counted by
   verdict and each with its own; the capabilities the device reports, from `Capabilities`; each
   canary's verdict and every message it heard; and the count of every other message by source,
   `Validation` and `Driver` through the debug messenger and the lines of the driver's or
@@ -969,7 +969,7 @@ so each writes its report.
      `METAL_DEVICE_WRAPPER_TYPE` (which turns Metal's API validation on, as `MTL_DEBUG_LAYER`
      does), `LACTOSE_VALIDATION_OFF`, `LACTOSE_GPU_ADAPTER`, `LACTOSE_GPU_SHADERS` and
      `LACTOSE_LAG_FIRST_ROUNDS` (which starts every lag's timing elsewhere, for a run by
-     hand). It
+     hand) and `VK_QUEUE_THREAD_DEFAULT_TIMEOUT` (the layer's wait, below). It
      names each it removed in its file. A driver's other variables are not cleared. What a
      run needs of them it takes as an argument, or sets itself after the removal;
    - the driver is `VK_DRIVER_FILES`: lavapipe's manifest in `/usr/share/vulkan/icd.d/`,
@@ -997,7 +997,24 @@ so each writes its report.
      and under lavapipe, a CPU driver, the heap canary's slot past the heap is read as a host
      pointer and the process dies before the layer reads its report back (the nightly of 23
      November 2026). The sanitizer, which safe mode would also turn on, is off, so the run
-     checks what it checked before;
+     checks what it checked before. The layer's wait for its queue thread to retire a submit
+     that a host's wait or read found complete is 60 seconds
+     (`VK_QUEUE_THREAD_DEFAULT_TIMEOUT=60`, `LAYER_TIMEOUT` in `src/vulkan.rs`; the layer's
+     `GetCondWaitTimeout`, 120 seconds from the wait in a release build by default): a test
+     the layer holds there in its first minute fails with its
+     `INTERNAL-ERROR-VkSemaphore-state-timeout` warning through the debug messenger, where at
+     the default it was killed at its deadline saying nothing. The deadline counts from the
+     process's start, the layer's wait from each wait. One
+     test's process takes a setting of its own beyond the run's (`Validators::test_settings`):
+     `conformance::submits_racing_on_one_queue_keep_their_order` runs with the layer's
+     post-processing of descriptor indexing off
+     (`VK_KHRONOS_VALIDATION_GPUAV_POST_PROCESS_DESCRIPTOR_INDEXING=false`). On a device that
+     is not integrated the layer returns a host's read of a completed submit only once every
+     later submit of its queue has finished (`QueueSubState::Retire`,
+     `Semaphore::RetireWait`), and the test reads the queue while a later submit waits for a
+     signal the reading thread makes after the read, so the layer deadlocks it (D165, the
+     addendum of lane `ga-postprocess`). The test samples no heap slot, so it loses no check.
+     No canary takes a setting of its own, and the plain run gives no test one;
    - MoltenVK writes its warnings and errors (`MVK_CONFIG_LOG_LEVEL=2`), and Mesa's banner for
      a driver that is not conformant is off (`MESA_VK_IGNORE_CONFORMANCE_WARNING=1`): it is
      no message about a call;
@@ -1027,7 +1044,8 @@ so each writes its report.
    slot `heap_slots`, one past the heap, by an index in push bytes,
    `VUID-vkCmdDraw-None-10068`). A canary passes when its test passes and every message it
    sent is one of its identifiers, each heard, or when it says why it is skipped. After every
-   test, a listed canary that no binary holds fails the run. Every other test passes when it
+   test, a listed canary that no binary holds fails the run, and so does a test given settings
+   of its own that no binary holds. Every test but a canary passes when it
    passes, its sinks printed no message and the driver wrote no line of its errors or
    warnings: MoltenVK's `[mvk-error]` and `[mvk-warn]`, Mesa's `MESA: error`, `MESA:
    warning` and any `WARNING: ` line. Under Metal's validation Metal must also write no
@@ -1050,8 +1068,10 @@ so each writes its report.
    driver, the shaders' Slang, the layer, the inherited variables it cleared (`inherited and
    cleared:`, or `none`), every variable it set, the canaries heard or skipped, the
    device's `DeviceInfo` and `Capabilities`, and each test with `passed`, the suite's
-   `skipped, <why>` or `FAILED, <why>`, under it each part of itself a case says it ran
-   only in part (`skipped in part, <what>`, the conformance kit's `Ctx::skip_part`, kept
+   `skipped, <why>` or `FAILED, <why>`, under it each setting its process took beyond the
+   run's (`set for it alone, NAME=value`, `SET_ALONE` in `src/vulkan.rs`, never read as a
+   message, and written beside the case's verdict by `rhi-conformance`), each part of itself
+   a case says it ran only in part (`skipped in part, <what>`, the conformance kit's `Ctx::skip_part`, kept
    beside a `passed` and never read as a skip of the case or as a message), and the
    messages and driver lines it printed, then
    each line of its output that ends in `retrying`, so that a test that passed only on a

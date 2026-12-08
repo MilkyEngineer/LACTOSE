@@ -837,9 +837,11 @@ run, no submit follows a command buffer and both GPU-assisted canaries are still
 the M1 under KosmicKrisp, and by the layer's source on any device, their checks and error
 buffer being apart from it), but those checks of a slot are lost on every device. Turned off
 for these two tests alone, which sample no heap slot, it would cost nothing and leave no
-part to skip; that needs validator settings of one test in the gate, which applies one set
-to every test of a run, and is not built. The part skipped here is a check that the plain
-run makes on the same device in full. The tests:
+part to skip; that needs post-processing off among the gate's settings of one test
+(`Validators::test_settings` in `tools/xtask`), which hold
+`conformance::submits_racing_on_one_queue_keep_their_order` alone (D165), not these two
+tests. The part skipped here is a check that the plain run makes on the same device in full.
+The tests:
 - Frames on both queues read back what each pass wrote: words written on the compute
   queue, where it has one of its own, and read on the graphics queue in the next frame,
   and a target filled in a colour of its frame's and read, its readback ending each frame
