@@ -630,6 +630,7 @@ fn run_metal(
 /// The Vulkan step: every device test of [`DEVICE_TESTS`] in a process of its own, under the
 /// pinned layer and `driver`, on the device of `chosen`, [`chosen_adapters`]'s, it is held to
 /// ([`driver_choice`]) by [`DEVICE_INFO_TEST`]'s `DeviceInfo` line ([`kept_device`]), each
+/// with the settings of its own the validators give it (`Validators::test_settings`) and
 /// judged by decision 5.10's rule; the run's validators' canaries first; then, given the
 /// release `client`, its runs on a window ([`run_client`]): plain, lagged, and given an adapter
 /// no device has ([`ClientArm`]).
@@ -690,10 +691,12 @@ fn run_vulkan(
             .chain(tests.iter().map(String::as_str).filter(|test| !vulkan::is_canary(test)));
         for test in order {
             let expected = canaries.iter().find(|(name, _)| *name == test).map(|(_, ids)| *ids);
+            let own = args.validators.test_settings(test);
             let mut command = Command::new(&binary);
             // A measurement among them runs short: its figures under the validators mean
             // nothing, and the full run's repetitions would only cost time.
             run.apply(&mut command)
+                .envs(own.iter().copied())
                 .env(measure::SHORT_VAR, "1")
                 .args(["--exact", test, "--ignored", "--nocapture", "--test-threads", "1"])
                 .stdin(Stdio::null());
@@ -717,7 +720,7 @@ fn run_vulkan(
                     _ => format!("{test} heard {}", verdict.messages.len() + verdict.reports.len()),
                 });
             }
-            let entry = vulkan::entry(package, test, &verdict, &ended);
+            let entry = vulkan::entry(package, test, own, &verdict, &ended);
             if verdict.failure.is_some() {
                 eprint!("gpu: {entry}{}", vulkan::output(test, &ended));
                 failed.push(test.to_owned());
@@ -1099,7 +1102,7 @@ fn run_client(
         .map_err(|e| format!("cannot run {}: {e}", binary.display()))?;
     let (verdict, shown, recorded) = arm.judge(chosen, &ended, run.metal);
     eprintln!("gpu: {CLIENT} under {}, {arm_name}: {shown}", driver.name());
-    let mut entry = vulkan::entry(CLIENT, &arm_name, &verdict, &recorded);
+    let mut entry = vulkan::entry(CLIENT, &arm_name, &[], &verdict, &recorded);
     entry.push_str(&format!("  {shown}\n"));
     let failed = verdict.failure.is_some().then(|| {
         eprint!("gpu: {entry}{}", vulkan::output(&name, &ended));
