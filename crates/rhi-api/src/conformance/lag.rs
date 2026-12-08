@@ -46,10 +46,13 @@ const TIMED: Duration = Duration::from_millis(50);
 /// first submit, and the timing goes on.
 const GROWTH: f64 = 1.5;
 
-/// The run that ends the timing whether or not it grew, the first among them: past it a run
-/// comes nearer the 2 s after which Windows resets a GPU that has not finished its work. Its
-/// rate is its own rounds against its whole time, which counts the host's share as the
-/// work's, so the lag is short rather than long.
+/// The run that ends the timing whether or not it grew: past it a run comes nearer the 2 s
+/// after which Windows resets a GPU that has not finished its work. Its rate is its own
+/// rounds against its whole time, which counts the host's share as the work's, so the lag is
+/// short rather than long. The first run, which has no run before it to grow on, is made once
+/// more at its own rounds where it reaches this, and ends the timing only if the shorter of
+/// its two times does, so that a stall in it alone does not size the lag. The remake is no
+/// more work than a run that has ended.
 const LONGEST_RUN: Duration = Duration::from_millis(400);
 
 /// The least time of a run the floor on a rate counts, so that the clock's resolution is no
@@ -99,8 +102,9 @@ impl LagRate {
     /// difference below it, of the earlier run's shorter time and the half run's; otherwise
     /// the doubling goes on from the later run's shorter time. A run of 400 ms that is not
     /// such a run ends the timing at its own rate, and so does a run past `u32::MAX / 2`
-    /// rounds. The rate is no slower than the least time a round of any run of 1 ms or more.
-    /// Prints each run and the rate.
+    /// rounds; the first run, where it takes 400 ms, is made again first, and its shorter
+    /// time is the one that ends the timing or is doubled from. The rate is no slower than
+    /// the least time a round of any run of 1 ms or more. Prints each run and the rate.
     ///
     /// # Panics
     ///
@@ -164,6 +168,12 @@ impl LagRate {
         loop {
             let mut took = run(rounds);
             let mut prior = before;
+            if before.is_none() && took >= LONGEST_RUN {
+                // The first run has no run before it to show that its time is its work's: a
+                // stall the host made in it would end the timing at its rate. It is made once
+                // more, at rounds whose work has already ended once, and the shorter stands.
+                took = took.min(run(rounds));
+            }
             if let Some(before) = before
                 && took >= TIMED
                 && took >= before.mul_f64(GROWTH)
@@ -522,11 +532,12 @@ mod tests {
     /// One stall in any run, or two in any two, of a host that pays 1 ms and up to 2 ms of
     /// jitter a run, at the M1's rate and at ten and a hundred times it: no lag of
     /// [`LagRate::LONGEST`] is work of 2 s, and no lag of a second is more than 15 % long. One
-    /// stall of up to 350 ms, as the review's model put 55 ms in the early runs, leaves a lag
-    /// of a second within 0.9 and 1.15 s: the longer of two slopes, each with the host's
-    /// jitter, errs short, as far as the least time a round of a run allows. A longer one in
-    /// the first run ends the timing at that run's own rate, and the lag is short; two can make
-    /// a lag short, never long.
+    /// stall, as the review's model put 55 ms in the early runs and CI's lavapipe 470 ms in the
+    /// first, leaves a lag of a second within 0.9 and 1.15 s, up to three times
+    /// [`LONGEST_RUN`]: the longer of two slopes, each with the host's jitter, errs short, as
+    /// far as the least time a round of a run allows. Two can make a lag short, never long: two
+    /// of [`LONGEST_RUN`] or more, in the first run and its remake, end the timing at the
+    /// shorter's own rate.
     #[test]
     fn one_or_two_stalls_in_any_runs_keep_the_longest_lag_under_two_seconds() {
         let second = Duration::from_secs(1);
@@ -539,7 +550,7 @@ mod tests {
         let pairs = (0..24).flat_map(|at| (at + 1..24).map(move |next| (at, Some(next))));
         let placings: Vec<_> = single.chain(pairs).collect();
         for picoseconds in [M1, M1 / 10, HUNDREDFOLD] {
-            for stall in [8, 10, 20, 55, 150, 350, 450].map(Duration::from_millis) {
+            for stall in [8, 10, 20, 55, 150, 350, 400, 450, 1200].map(Duration::from_millis) {
                 let mut seen = [(f64::MAX, 0.0f64); 2];
                 for &(at, next) in &placings {
                     for _ in 0..if next.is_none() { 20 } else { 4 } {
@@ -560,7 +571,7 @@ mod tests {
                         let lag = rate.lag(second);
                         let ratio = work(lag, picoseconds).as_secs_f64();
                         assert!(ratio <= 1.15, "{what}: {lag}");
-                        if next.is_none() && stall < LONGEST_RUN {
+                        if next.is_none() {
                             assert!(ratio >= 0.9, "{what}: {lag}");
                         }
                         let (low, high) = &mut seen[usize::from(next.is_some())];
@@ -619,10 +630,42 @@ mod tests {
         }
     }
 
+    /// As CI's lavapipe did: its first run of 2^16 rounds took 472 ms, some fifty times its
+    /// work, and a lag of a second sized at that run's own rate ended inside a 300 ms pause
+    /// sixteen times over. A first run that reaches [`LONGEST_RUN`] is made again, and the
+    /// timing goes on from the shorter time, at the M1's rate and at ten and a hundred times
+    /// it.
+    #[test]
+    fn a_stall_in_the_first_run_is_made_again_and_does_not_size_the_lag() {
+        let second = Duration::from_secs(1);
+        for picoseconds in [M1, M1 / 10, HUNDREDFOLD] {
+            for stall in [400, 450, 1200].map(Duration::from_millis) {
+                let mut run = device(picoseconds, Duration::from_millis(1), Duration::ZERO);
+                let mut runs = Vec::new();
+                let rate = floored(STORE_FIRST, picoseconds, |rounds| {
+                    let took = run(rounds);
+                    runs.push(rounds);
+                    if runs.len() == 1 { took + stall } else { took }
+                });
+                let what = format!("{picoseconds} ps, {stall:?} on the first run");
+                let made_again = [STORE_FIRST, STORE_FIRST, 2 * STORE_FIRST];
+                assert!(runs.starts_with(&made_again), "{what}: runs of {runs:?}, {rate}");
+                let lag = rate.lag(second);
+                let ratio = work(lag, picoseconds).as_secs_f64();
+                assert!((0.9..=1.15).contains(&ratio), "{what}: {lag}, {ratio:.3} s of work");
+            }
+        }
+    }
+
     #[test]
     fn a_long_run_that_did_not_grow_ends_the_timing_at_its_own_rate() {
-        let rate = LagRate::time_from(STORE_FIRST, |_| LONGEST_RUN);
+        let mut runs = 0;
+        let rate = LagRate::time_from(STORE_FIRST, |_| {
+            runs += 1;
+            LONGEST_RUN
+        });
         assert_eq!(rate, LagRate { rounds: STORE_FIRST, took: LONGEST_RUN });
+        assert_eq!(runs, 2, "the first run made again");
         let mut runs = 0;
         let rate = LagRate::time_from(STORE_FIRST, |_| {
             runs += 1;

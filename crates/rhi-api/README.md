@@ -1267,9 +1267,9 @@ difference by itself, which on the M1 ran a lag of 1.5 s past 2 s; so the run of
 rounds is made twice too, and the rate is the longer of the difference above the shorter
 run and twice the one below it, which such a stall lengthens. A lag then errs long only
 where the host stalls all four times of the two lower runs, the lower run's more. Modelled
-with one stall of up to 350 ms in any run, or two in any two, at the M1's rate and ten and
-a hundred times it, no lag of 1.5 s is 2 s of work, and after one stall a lag of a second is
-0.92 to 1.04 s of work; with random stalls of up to 30 ms in 40 % of all runs, 8 of 20 000
+with one stall of up to 1.2 s in any run, or two in any two, at the M1's rate and ten and a
+hundred times it, no lag of 1.5 s is 2 s of work, and after one stall a lag of a second is
+0.92 to 1.05 s of work; with random stalls of up to 30 ms in 40 % of all runs, 8 of 20 000
 timings over those rates and 60 ns a round sized a lag of 1.5 s past 2 s of work, each of
 them the four-stall pattern, and none at 20 %. The rate is no slower than the least time a
 round of any run of 1 ms or more, which holds the work's time, so it lengthens only a lag
@@ -1280,7 +1280,11 @@ runs, a second's lag fell under 0.25 s in 1 of 60 000 timings, against 88 withou
 and under 0.5 s in at most 3.5 % of a row's, against 5.9 %; no lag of 1.5 s moved. A cost
 near 25 ms a run with such stalls, or stalls of up to 100 ms, still sizes some lags of a
 second under 0.1 s: there the least time a round is mostly the cost. A run that reaches
-400 ms without growing so ends the timing at its own rate, which errs short. `LagRate::time`
+400 ms without growing so ends the timing at its own rate, which errs short. The first run
+has no run before it to grow on, so where it reaches 400 ms it is made once more at the same
+rounds, whose work has already ended once, and the shorter time stands: a single stall
+there, as CI's lavapipe once made in a first run of 472 ms, otherwise sized the lag at that
+run's rate, and a canary's lag of a second ended inside its 300 ms pause. `LagRate::time`
 times any work the same way and prints each run and the rate. `LagRate::lag` gives the `Lag`
 of a time, at most `LagRate::LONGEST`, 1.5 s, under the 2 s after which Windows resets a
 GPU: its rounds and, where a test checks that it held, the rate and time it was sized for,
