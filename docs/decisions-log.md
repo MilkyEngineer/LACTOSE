@@ -11176,7 +11176,9 @@ gate's wake is read from two debug spans** (§5.1, §20, §21, §22, `lactose-ta
     not built. It is the fallback if the probe misreads on the RTX 4070 or the RX 9060 XT at the
     measurement commit, where the probe's held branch runs for the first time (row 255): on the M1
     GPU-assisted validation runs under KosmicKrisp alone, where compute shares the graphics queue
-    and both tests skip, as they do on lavapipe's one queue.
+    and both tests skip, as they do on lavapipe's one queue. Lane `ga-postprocess` built those
+    settings, for `conformance::submits_racing_on_one_queue_keep_their_order` alone (the addendum
+    of 2026-12-09 below).
   - *CI's lavapipe is not pinned, on purpose.* The coordinator's decision. The lavapipe jobs name
     their runner as ubuntu-26.04 and install the archive's current `mesa-vulkan-drivers`, whatever
     it is; the nightly's probe and each run's file name the Mesa that ran. Ubuntu's package went
@@ -11204,6 +11206,28 @@ gate's wake is read from two debug spans** (§5.1, §20, §21, §22, `lactose-ta
   other failure, and a second failure, is this decision's as written. The merge of lane `lag-first`
   changes a measured input of `triangle` and `rhi-conformance`: a file of either taken at a later
   commit is the record as `-at-dfd276d` only by the owner's ruling.
+- Addendum (the owner's ruling, 2026-12-09, after part E's sitting at `dfd276d`; lane
+  `ga-postprocess`): the pinned Khronos layer can deadlock `lactose-rhi-vulkan`'s
+  `conformance::submits_racing_on_one_queue_keep_their_order` under GPU-assisted validation on a
+  device that is not integrated, with its post-processing of descriptor indexing on. The layer
+  returns a host's read of a completed submit only once every post-processing fence of its queue
+  has signalled, a later submit's among them (`Semaphore::RetireWait`, `QueueSubState::Retire`),
+  and the test reads the queue while a later submit waits for a signal the reading thread makes
+  after the read (docs/verification.md, the row of lane `ga-postprocess`). The engine's calls are
+  valid usage, but keeping post-processing on for the test is the gate's choice, in `tools/xtask`,
+  so the defect is one of a measured input, and its fix merges after the measurement commit. At
+  `dfd276d` the test hung once in 8 GPU-assisted runs on the laptop's RTX 4070, in part E's gate on
+  8 December 2026. A failure at `dfd276d` with its signature, the test killed past its deadline of
+  120 s under GPU-assisted validation with its standard output ending at `test
+  conformance::submits_racing_on_one_queue_keep_their_order ... ` and its standard error empty, is
+  run again once in the same sitting, and the run again stands; both runs and the failing log are
+  recorded in row 250. The rerun stands for the failed run, so a GPU-assisted gate that passes on
+  it is that part of the record at `dfd276d`: the laptop's, on 9 December 2026, passed with
+  `failed: 0`, both GPU-assisted canaries heard and the test passed. Any other failure, and a
+  second failure, is this decision's as written. The merge of lane `ga-postprocess` changes a
+  measured input of `rhi-conformance`: in a GPU-assisted run that test alone runs with
+  post-processing off, and the layer's wait ends at 60 s (`VK_QUEUE_THREAD_DEFAULT_TIMEOUT`), so a
+  file of it taken at a later commit is the record as `-at-dfd276d` only by the owner's ruling.
 
 **D166. The laptop's Intel UHD Graphics lacks the Vulkan backend's required set and leaves milestone
 2: the laptop's record is its RTX 4070's alone** (§12.1, §20, §22, `lactose-rhi-vulkan`,
