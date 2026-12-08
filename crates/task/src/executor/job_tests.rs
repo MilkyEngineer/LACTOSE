@@ -142,7 +142,10 @@ fn children_beyond_the_width(workers: u32) -> (u32, Vec<u32>) {
     let slot = within("the job", move || blocking.block_on(run)).unwrap();
     assert_eq!(held.ran.load(Ordering::SeqCst), workers + 1);
     assert_eq!(held.most.load(Ordering::SeqCst), width);
-    assert_eq!(executor.owner.shared.wide.width.occupied(), 0);
+    // A worker leaves its place once its entry has run, after the entry published what it
+    // did: the job its result, a child its count on the scope's latch. So the result can be
+    // seen while places are still held.
+    wait_until("every place is left", || executor.owner.shared.wide.width.occupied() == 0);
     executor.shutdown();
     let slots = core::mem::take(&mut *held.slots.lock().unwrap());
     (slot, slots)
