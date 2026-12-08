@@ -1,0 +1,64 @@
+[package]
+name = "lactose-rhi-metal"
+description = "The native Metal backend of the render hardware interface: a device against the required and reported sets on an Apple GPU, every rule of the contract's every-backend column checked before its driver call, the heap as a tier 2 argument buffer, residency from each pass's reach, fences around placed images and timelines over shared events."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+# D150: the integration tests are one binary, whose root declares the others as modules.
+autotests = false
+
+[dependencies]
+# `Error`, `ErrorKind`, `Result` and `Handle`.
+lactose-core.workspace = true
+# The interface this crate implements, and `Rule::refuse` for each refusal.
+lactose-rhi-api.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# `Retained`, `ProtocolObject`, `autoreleasepool` and `msg_send_id!`, for the calls the binding
+# leaves out or types too narrowly (`newLibraryWithData:error:`, and the pipeline states made
+# with their reflection).
+objc2.workspace = true
+# `NSArray`, `NSString`, `NSError` and `NSRange`, which the binding's calls take and return.
+objc2-foundation = { workspace = true, features = ["NSArray", "NSError", "NSRange", "NSString"] }
+# Every driver call. Each feature is a header of the framework the backend calls into.
+objc2-metal = { workspace = true, features = [
+    "MTLArgument",
+    "MTLBlitCommandEncoder",
+    "MTLBuffer",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLCommandQueue",
+    "MTLComputeCommandEncoder",
+    "MTLComputePipeline",
+    "MTLDepthStencil",
+    "MTLDevice",
+    "MTLEvent",
+    "MTLFence",
+    "MTLFunctionConstantValues",
+    "MTLHeap",
+    "MTLLibrary",
+    "MTLPipeline",
+    "MTLPixelFormat",
+    "MTLRenderCommandEncoder",
+    "MTLRenderPass",
+    "MTLRenderPipeline",
+    "MTLResource",
+    "MTLSampler",
+    "MTLStageInputOutputDescriptor",
+    "MTLTexture",
+    "MTLTypes",
+] }
+
+[dev-dependencies]
+# The suite's cases, run against the device by `tests/conformance.rs` when `cargo xtask gpu`
+# selects them. The feature is for dev-dependency edges alone.
+lactose-rhi-api = { workspace = true, features = ["conformance"] }
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
+
+[lints]
+workspace = true
