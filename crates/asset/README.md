@@ -674,7 +674,7 @@ Everything is at target `silo` (`LOG_TARGET`), the store's codename (architectur
 - **Unmounting, and merging packs.** One descriptor and one index per mount until the
   store is dropped; a long dev session's mount count against the process's descriptor
   limit is a verification row.
-- **A streaming pack writer**, for a pack that does not fit in memory (milestone 3, with
+- **A streaming pack writer**, for a pack that does not fit in memory (milestone 5, with
   `io`'s appending writer). The index carries explicit offsets so that it needs no new
   format.
 - **Slicing the version check and the loader** to architecture section 5.1's 0.5 ms

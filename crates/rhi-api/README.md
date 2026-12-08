@@ -1069,7 +1069,7 @@ asks of other crates")
 | Vulkan | `VK_GOOGLE_display_timing`'s `actualPresentTime` under MoltenVK, with `VkPresentTimesInfoGOOGLE` chained to every present and `desiredPresentTime` zero; `VK_EXT_present_timing` where a device offers it, not built while no device here offers it; `VK_KHR_present_id` with `VK_KHR_present_wait` only where a run shows its completion follows the display, which MoltenVK's does not | `None` on every other device, lavapipe and a headless surface among them (`crates/rhi-vulkan/README.md`, "The display-time report") |
 | Metal | `CAMetalDrawable.presentedTime`, zero for a present the display never took, which the backend leaves out. The backend is not built | |
 
-**Device loss** (architecture section 19, verification row 192)
+**Device loss** (architecture section 19; `docs/verification.md`, the row "Device-lost recovery")
 
 - A loss is a value. Any call that reaches the device may return an error of kind
   `ErrorKind::DeviceLost`; from the first that does, `Device::is_lost` is true and stays
@@ -1229,7 +1229,7 @@ honours by a call the Metal spike made. The Vulkan column is the RHI spike's.
 | `create_timeline`, `timeline_value`, `signal_timeline`, `wait_timeline` | A counter and a condition variable | `MTLSharedEvent`: `signaledValue`, a listener, a wait with a timeout | A timeline semaphore | RHI item 8, point 11; Metal item 9, point 11 |
 | `submit` with waits and signals | Checks every command in order, applies the states, completes when its waits are reached; pending until the caller sees its point | Command buffers enqueued in slice order, `encodeWaitForEvent` and `encodeSignalEvent`, the queue's own shared event before the caller's; the handles each names stamped with its point under the queue's lock | `vkQueueSubmit2` with timeline semaphores, the queue's own among the signals; the handles stamped likewise | RHI items 6 and 8; Metal items 8 and 9 |
 | `create_swapchain`, `acquire`, `present`, `resize` | Images with no window; an acquire that can be made to return `None` | A `CAMetalLayer`, its bounds and `contentsScale` the view's; `nextDrawable`, which has its own one-second limit; `present(drawable)` before the commit | A swapchain, with the swapchain maintenance extension's present fence for each present, waited for by `resize` within `acquire`'s bound; an acquire with a finite timeout; `vkQueuePresentKHR` after the submit | Metal item 11, point 17; decision 5.6 |
-| `is_lost`, `DeviceLost` | A flag its own call sets | A command buffer's error status | `VK_ERROR_DEVICE_LOST` | Architecture 19; verification row 192 |
+| `is_lost`, `DeviceLost` | A flag its own call sets | A command buffer's error status | `VK_ERROR_DEVICE_LOST` | Architecture 19; `docs/verification.md`, the row "Device-lost recovery" |
 | `MessageSink` | Never called | The driver's log where it has one; validators write to standard error | The debug messenger | RHI "Validation runs", point 14; Metal "Validation runs", point 14 |
 
 ## The conformance suite
@@ -1610,7 +1610,8 @@ kind section 20 allows, a new field, variant or call, and changes what no call a
 
 - A backend-neutral constructor trait. Each backend exports its own constructor over
   `DeviceRequest`; null's also takes the `Capabilities` it reports. Who makes the device
-  again after a loss is milestone 3's, with the recovery test (verification row 192).
+  again after a loss is milestone 3's, with the recovery test (`docs/verification.md`,
+  the row "Device-lost recovery").
 - Blend factors, stencil, multisampling, depth bias, a read-only depth attachment, lines
   and points, three-dimensional and cube images, block-compressed formats.
 - Views of part of an image in a heap slot, storage images, and buffers placed in a memory

@@ -339,7 +339,7 @@ export:
   within one region is refused at `load_region`, since the cycle lies within the document
   (the cook and the save contradict); one that crosses regions is broken by the load like
   any other (`crates/ecs/README.md`, Regions, "Ownership is a forest"). Neither is repaired
-  by `rebase`; the re-homing pass (milestone 3) is the place to decide it. The re-homing of dropped records to the region whose patched
+  by `rebase`; the re-homing pass (milestone 5) is the place to decide it. The re-homing of dropped records to the region whose patched
   baseline now has the entity is not in this crate yet.
 
 **Migrations** (architecture section 15.4)
@@ -640,7 +640,7 @@ and 15.5; D124, D126)
   are applied to the section of the region whose patched baseline has it, a `Destroy`
   staying a `Destroy` there and an `AddComponent` an `AddComponent`, and a region the save
   lacks gets a new section; records of an entity no patched baseline has are discarded.
-  Milestone 3, with content patches.
+  Milestone 5, with content patches.
 - Migrations with no `MigrateFn` expression, each refused today and additive to
   `Migrations` when a game needs it: a removed type (`NotFound`; a declared drop,
   `Migrations::drop_type`); a renamed type, whose new name is a new key (the old key is
