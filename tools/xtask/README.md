@@ -898,6 +898,28 @@ so each writes its report.
    was heard to say, as the validator wrote it, so a run shows a runner's wording, the
    device's facts, the system's version, one line per pipeline state, and the messages
    counted.
+
+   Then it runs `lactose-rhi-metal`'s device tests, where the step cooked the code itself and
+   the device's facts show that crate's required set (argument buffers tier 2, an Apple GPU
+   family, the Metal 3 family): every ignored test of its `integration` binary
+   (`METAL_TESTS` in `src/main.rs`), each in a process of its own on the system's default
+   Metal device, with `LACTOSE_GPU_SHADERS` naming the cooked shaders and an inherited
+   `LACTOSE_GPU_ADAPTER` cleared, under both validators set as above. Shader validation's
+   canary goes first, `canary_metal_shader_validation_reports_a_read_past_a_buffer`, a read
+   past a buffer through an address in push bytes, whose report (`Invalid load in 'device' or
+   'constant' address space`) the run must hear; a canary the binary does not hold fails the
+   step. Each test is judged as the Vulkan step judges one under Metal's validation (5.): no
+   report of shader validation's but the canary's, no assertion of API validation's, no other
+   line of the system log, and both banners unless it says it skipped. The entries are
+   appended to the report under `tests:`, with the count failed. On another device, such as
+   the hosted runners' paravirtual one (`Metal 3 no`, verification row 188), or with
+   `--cooked`, which brings no cooked shaders, it runs none and the report says why. A test
+   that `METAL_API_ALONE` names runs a second time, after the pass under both, under API
+   validation alone, with shader validation's variables cleared from what it inherits: there
+   API validation's banner alone is asked for, and shader validation's counts as a line. None
+   is named yet; a test whose run under shader validation cannot show what it is for, such as
+   a timing that shader validation's checks slow, is added by name, and a name no binary
+   holds fails the step.
 4. The Vulkan step runs every device test: each ignored test of the test targets
    `DEVICE_TESTS` in `src/main.rs` lists, which are `lactose-rhi-vulkan`'s library's unit
    tests, of its `canary` and `swapchain` modules alone, so that no other ignored unit test
@@ -1139,7 +1161,9 @@ so each writes its report.
 
 The `shaders` CI job runs `gpu --driver system --only metal` on the macOS runner that cooks,
 and the `shaders-oldest` job runs `gpu --driver system --only metal --cooked` on the oldest
-macOS image, on the code the first cooked: the same canaries and count on both. The `gpu
+macOS image, on the code the first cooked: the same canaries and count on both. Neither runs
+`lactose-rhi-metal`'s device tests: the runners' device lacks the Metal 3 family, and the
+second brings no cooked shaders. The `gpu
 (lavapipe)` job runs `gpu --driver lavapipe --only vulkan` on every pull request, and the
 nightly runs `gpu --driver lavapipe --only vulkan --gpu-assisted`. On the M1, `gpu` and
 `gpu --driver kosmickrisp --gpu-assisted` are run by hand: no runner has the M1's drivers.

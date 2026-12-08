@@ -220,6 +220,47 @@ pub const METAL_VALIDATION: [(&str, &str); 4] = [
 pub const METAL_BANNERS: [&str; 2] =
     ["Metal API Validation Enabled", "Metal GPU Validation Enabled"];
 
+/// Metal's validators a process runs under: API and shader validation together, or API
+/// validation alone, which a test whose run under shader validation cannot show what it is for
+/// takes in a pass of its own.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MetalValidators {
+    /// API and shader validation together, every setting of [`METAL_VALIDATION`].
+    Both,
+    /// API validation alone: its two settings, shader validation's cleared.
+    ApiAlone,
+}
+
+impl MetalValidators {
+    /// The variables that turn the validators on, as [`METAL_VALIDATION`] sets them.
+    #[must_use]
+    pub fn settings(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::Both => &METAL_VALIDATION,
+            Self::ApiAlone => &METAL_VALIDATION[..2],
+        }
+    }
+
+    /// The variables cleared from what the process inherits: those of a validator it runs
+    /// without.
+    pub fn cleared(self) -> impl Iterator<Item = &'static str> {
+        let without: &'static [(&str, &str)] = match self {
+            Self::Both => &[],
+            Self::ApiAlone => &METAL_VALIDATION[2..],
+        };
+        without.iter().map(|(name, _)| *name)
+    }
+
+    /// The banners its validators print ([`METAL_BANNERS`]).
+    #[must_use]
+    pub fn banners(self) -> &'static [&'static str] {
+        match self {
+            Self::Both => &METAL_BANNERS,
+            Self::ApiAlone => &METAL_BANNERS[..1],
+        }
+    }
+}
+
 /// The canary of Metal's shader validation in a run under it: a device test whose dispatch
 /// reads past a buffer, and the words of the report it must be heard to write from the test's
 /// own process. The banners show the validators loaded; this shows a report reaching the
@@ -1262,10 +1303,11 @@ fn logged(line: &str) -> bool {
 /// Reads the output of the device test `test`, run alone, and judges it by decision 5.10's
 /// rule: the process succeeded; the driver wrote no error or warning line; and its sinks
 /// printed no message, or, for a canary, at least one of each of `expected` and nothing
-/// else. Under Metal's validation (`metal`), it wrote no report, assertion or other line of
-/// the log, and each of its validators printed its banner, unless the case says it skipped:
-/// a case of the null backend's alone skips before it makes a device, and Metal never loads.
-/// There [`METAL_CANARY`]'s test must write its report, and its report alone.
+/// else. Under Metal's validation (`metal`, both validators), it wrote no report, assertion
+/// or other line of the log, and each of its validators printed its banner, unless the case
+/// says it skipped: a case of the null backend's alone skips before it makes a device, and
+/// Metal never loads. There [`METAL_CANARY`]'s test must write its report, and its report
+/// alone.
 #[must_use]
 pub fn judge(
     test: &str,
@@ -1274,17 +1316,33 @@ pub fn judge(
     expected: Option<&[&str]>,
     metal: bool,
 ) -> Verdict {
+    let banners: &[&str] = if metal { &METAL_BANNERS } else { &[] };
+    judge_under(test, succeeded, output, expected, banners)
+}
+
+/// [`judge`] under Metal's validators whose `banners` the test must print, none for a run
+/// outside Metal's validation; a banner of another of them is a line of the log, which fails.
+fn judge_under(
+    test: &str,
+    succeeded: bool,
+    output: &str,
+    expected: Option<&[&str]>,
+    banners: &[&str],
+) -> Verdict {
+    let metal = !banners.is_empty();
     let messages: Vec<String> = output
         .lines()
         .filter_map(|line| line.find("message: Message {").map(|at| line[at..].to_owned()))
         .collect();
-    let report = (metal && test == METAL_CANARY.0).then_some(METAL_CANARY.1);
+    // Shader validation's report, which a run under API validation alone cannot write.
+    let shader = banners.contains(&METAL_BANNERS[1]);
+    let report = (shader && test == METAL_CANARY.0).then_some(METAL_CANARY.1);
     let reported = |line: &str| report.is_some_and(|words| line.contains(words));
     let metal_line = |line: &str| {
         metal
             && !reported(line)
             && (METAL_LINES.iter().any(|mark| line.contains(mark))
-                || logged(line) && !METAL_BANNERS.iter().any(|banner| line.ends_with(banner)))
+                || logged(line) && !banners.iter().any(|banner| line.ends_with(banner)))
     };
     let reports: Vec<String> =
         output.lines().filter(|line| reported(line)).map(str::to_owned).collect();
@@ -1307,7 +1365,7 @@ pub fn judge(
         })
         .collect();
     let skipped = said.as_deref().is_some_and(|word| word.starts_with("skipped, "));
-    let unloaded = METAL_BANNERS.iter().find(|banner| {
+    let unloaded = banners.iter().find(|banner| {
         metal && !skipped && !output.lines().any(|line| logged(line) && line.ends_with(*banner))
     });
     let failure = if !succeeded {
@@ -1464,7 +1522,24 @@ pub fn run_bounded(command: &mut Command, deadline: Duration) -> io::Result<Ende
 /// [`judge`] of an ended test: one killed at its deadline fails for that, whatever it wrote.
 #[must_use]
 pub fn judge_ended(test: &str, ended: &Ended, expected: Option<&[&str]>, metal: bool) -> Verdict {
-    let mut verdict = judge(test, ended.succeeded, &ended.text(), expected, metal);
+    let banners: &[&str] = if metal { &METAL_BANNERS } else { &[] };
+    judge_ended_under(test, ended, expected, banners)
+}
+
+/// [`judge_ended`] of a test of the Metal step, run under `validators`, with no expected
+/// message: [`METAL_CANARY`]'s test must write its report under both.
+#[must_use]
+pub fn judge_metal(test: &str, ended: &Ended, validators: MetalValidators) -> Verdict {
+    judge_ended_under(test, ended, None, validators.banners())
+}
+
+fn judge_ended_under(
+    test: &str,
+    ended: &Ended,
+    expected: Option<&[&str]>,
+    banners: &[&str],
+) -> Verdict {
+    let mut verdict = judge_under(test, ended.succeeded, &ended.text(), expected, banners);
     if let Some(deadline) = ended.killed_at {
         verdict.failure = Some(format!("past its deadline of {} s", deadline.as_secs_f64()));
     }
