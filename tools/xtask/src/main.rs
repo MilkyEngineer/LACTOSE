@@ -693,8 +693,7 @@ fn run_vulkan(
             .chain(tests.iter().map(String::as_str).filter(|test| !vulkan::is_canary(test)));
         for test in order {
             let expected = canaries.iter().find(|(name, _)| *name == test).map(|(_, ids)| *ids);
-            let own = args.validators.test_settings(test);
-            let mut command = test_command(&run, own, &binary, test);
+            let mut command = test_command(&run, args.validators, &binary, test);
             let ended = vulkan::run_bounded(&mut command, vulkan::DEADLINE)
                 .map_err(|e| format!("cannot run {}: {e}", binary.display()))?;
             let text = ended.text();
@@ -810,9 +809,15 @@ fn run_vulkan(
     vulkan_verdict(&failed, locked)
 }
 
-/// The process of the device test `test` of `binary` under `run`, with the settings `own` it
-/// takes beyond the run's ([`vulkan::Validators::test_settings`]).
-fn test_command(run: &vulkan::Run, own: &[(&str, &str)], binary: &Path, test: &str) -> Command {
+/// The process of the device test `test` of `binary` under `run`, with the settings the run's
+/// `validators` give it beyond the run's ([`vulkan::Validators::test_settings`]).
+fn test_command(
+    run: &vulkan::Run,
+    validators: vulkan::Validators,
+    binary: &Path,
+    test: &str,
+) -> Command {
+    let own = validators.test_settings(test);
     let mut command = Command::new(binary);
     // A measurement among them runs short: its figures under the validators mean nothing, and
     // the full run's repetitions would only cost time.
@@ -1492,7 +1497,7 @@ mod tests {
                 metal: false,
                 canaries: validators.canaries().to_vec(),
             };
-            let command = |test| test_command(&run, validators.test_settings(test), binary, test);
+            let command = |test| test_command(&run, validators, binary, test);
             let entry = |command: &Command| {
                 test_entry("lactose-rhi-vulkan", RACING, command, &verdict, &passed)
             };
@@ -1511,7 +1516,7 @@ mod tests {
             }
             // The entry reads the command, not the table: a process not given the setting is
             // not said to have it.
-            assert_eq!(entry(&test_command(&run, &[], binary, RACING)), head);
+            assert_eq!(entry(&test_command(&run, Plain, binary, RACING)), head);
         }
     }
 

@@ -11216,7 +11216,7 @@ gate's wake is read from two debug spans** (§5.1, §20, §21, §22, `lactose-ta
   after the read (docs/verification.md, the row of lane `ga-postprocess`). The engine's calls are
   valid usage, but keeping post-processing on for the test is the gate's choice, in `tools/xtask`,
   so the defect is one of a measured input, and its fix merges after the measurement commit. The
-  test hung once in 8 GPU-assisted runs on the laptop's RTX 4070 at `dfd276d` or at commits whose
+  test hung once in 9 GPU-assisted runs on the laptop's RTX 4070 at `dfd276d` or at commits whose
   code on its path is the same as `dfd276d`'s, in part E's gate at `dfd276d` on 8 December 2026. A
   failure at `dfd276d` with its signature, the test killed past its deadline of 120 s under
   GPU-assisted validation with its standard output ending at `test

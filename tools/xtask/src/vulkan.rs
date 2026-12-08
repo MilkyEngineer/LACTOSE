@@ -233,10 +233,9 @@ pub const METAL_CANARY: (&str, &str) = (
 /// read found complete (`GetCondWaitTimeout`, which a release build reads), and the variable
 /// that sets them. Its own default is 120 seconds from the wait, so a test the layer held
 /// there would always reach [`DEADLINE`], counted from the process's start, and be killed
-/// saying nothing. At 60 the layer ends a wait that began in the process's first minute first
-/// and sends
-/// `INTERNAL-ERROR-VkSemaphore-state-timeout` (or `-VkQueue-` or `-VkFence-`) as a warning,
-/// which the test's messenger hears and the judge fails.
+/// saying nothing. At 60 the layer ends first a wait begun in the process's first minute, and
+/// sends `INTERNAL-ERROR-VkSemaphore-state-timeout` (or `-VkQueue-` or `-VkFence-`) as a
+/// warning, which the test's messenger hears and the judge fails.
 pub const LAYER_TIMEOUT: (&str, &str) = ("VK_QUEUE_THREAD_DEFAULT_TIMEOUT", "60");
 
 /// [`Validators::test_settings`] of a GPU-assisted run, by the device test's name.
@@ -2599,8 +2598,8 @@ mod tests {
     }
 
     /// A GPU-assisted run sets the layer's wait below a test's deadline, so a test the layer
-    /// holds in its first minute fails with the layer's message; the plain run sets none, and neither takes its
-    /// caller's.
+    /// holds in its first minute fails with the layer's message; the plain run sets none, and
+    /// neither takes its caller's.
     #[test]
     fn a_gpu_assisted_run_ends_the_layers_wait_before_the_deadline() {
         let (name, seconds) = LAYER_TIMEOUT;

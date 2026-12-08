@@ -1045,7 +1045,7 @@ so each writes its report.
    `VUID-vkCmdDraw-None-10068`). A canary passes when its test passes and every message it
    sent is one of its identifiers, each heard, or when it says why it is skipped. After every
    test, a listed canary that no binary holds fails the run, and so does a test given settings
-   of its own that no binary holds. Every other test passes when it
+   of its own that no binary holds. Every test but a canary passes when it
    passes, its sinks printed no message and the driver wrote no line of its errors or
    warnings: MoltenVK's `[mvk-error]` and `[mvk-warn]`, Mesa's `MESA: error`, `MESA:
    warning` and any `WARNING: ` line. Under Metal's validation Metal must also write no
