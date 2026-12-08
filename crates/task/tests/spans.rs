@@ -245,6 +245,18 @@ fn eventually(done: impl Fn() -> bool) -> bool {
     true
 }
 
+/// Polls `found` until it finds something or [`LIMIT`] has passed.
+fn poll<T>(found: impl Fn() -> Option<T>) -> Option<T> {
+    let begun = Instant::now();
+    loop {
+        let seen = found();
+        if seen.is_some() || begun.elapsed() >= LIMIT {
+            return seen;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 type Until = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// Runs one `block_in_place` and then a scope whose opener parks on its latch: its first
@@ -410,6 +422,8 @@ type Parks = HashMap<String, Vec<(Instant, Option<Instant>)>>;
 struct Places {
     idle: Parks,
     latch: Parks,
+    /// Whether the gate's closure found the other frame worker parked before it queued work.
+    settled: bool,
     /// The idle park, by thread and start, that the gate's closure found a frame worker held
     /// in beside work.
     held: Option<(String, Instant)>,
@@ -436,19 +450,30 @@ struct Placement {
 }
 
 impl Placement {
-    /// A frame worker other than `me` whose last idle park began after `since` and has
-    /// lasted [`HELD`], still in progress.
-    fn held_beside_work(&self, me: &str, since: Instant) -> Option<(String, Instant)> {
+    /// A frame worker other than `me` whose last idle park is still in progress and has
+    /// lasted [`HELD`], and whose start `began` accepts.
+    fn parked(&self, me: &str, began: impl Fn(Instant) -> bool) -> Option<(String, Instant)> {
         let places = lock(&self.places);
         places.idle.iter().find_map(|(name, parks)| {
-            let &(began, ended) = parks.last()?;
+            let &(start, ended) = parks.last()?;
             let held = name != me
                 && name.starts_with("whisk-frame-")
-                && began > since
                 && ended.is_none()
-                && began.elapsed() >= HELD;
-            held.then(|| (name.clone(), began))
+                && start.elapsed() >= HELD
+                && began(start);
+            held.then(|| (name.clone(), start))
         })
+    }
+
+    /// A frame worker other than `me` still in the idle park it has been in for [`HELD`], at
+    /// least [`HELD`] after `closing`, whenever that park began.
+    fn parked_through(&self, me: &str, closing: Instant) -> Option<(String, Instant)> {
+        self.parked(me, |_| closing.elapsed() >= HELD)
+    }
+
+    /// A frame worker other than `me` parked for [`HELD`] in a park that began after `since`.
+    fn parked_since(&self, me: &str, since: Instant) -> Option<(String, Instant)> {
+        self.parked(me, |began| began > since)
     }
 
     /// Whether a thread other than `me` has been inside a latch park for [`HELD`].
@@ -551,17 +576,33 @@ fn open_gate_brackets_the_opening_and_a_held_worker_parks_in_a_span() {
         Node::new("spans::held")
             .run(move |_, ctx| {
                 let me = thread_name();
+                let closing = Instant::now();
                 ctx.block_in_place(0, || {
+                    // The other frame worker is parked at the closed gate with nothing queued.
+                    // The closing may wake it, though it frees no permit and need not
+                    // (`Gate::release_idle`): it then finds no permit, looks and parks again.
+                    // Otherwise its park goes on. Once it has been in one park for `HELD`, at
+                    // least `HELD` after the closing, only the job below claims it, so each
+                    // park it begins after `queued` comes after the job's wake, and its look
+                    // saw the job.
+                    //
+                    // Unless the scheduler holds it off twice. If the closing's wake leaves it
+                    // descheduled for `HELD`, this accepts a park whose bit the closing has
+                    // cleared. If it then looks in the microseconds between `queued` and the
+                    // job's push, enters its next span after `queued` and is descheduled for
+                    // `HELD` again, the wait below accepts a park whose look saw nothing. The
+                    // job's claim ends that park as soon as the worker runs, so the test then
+                    // fails at `still_held`, blaming the gate; it passes wrongly only if that
+                    // second deschedule outlasts `PAUSE` and the gate's opening.
+                    let settled = poll(|| placement.parked_through(&me, closing));
+                    lock(&placement.places).settled = settled.is_some();
+                    // Read before the job is queued: the wake inside `run_job` may bring the
+                    // other worker to its look and its next park before `run_job` returns.
+                    let queued = Instant::now();
                     // Queued at a closed gate with no worker reserved: the other frame worker
                     // sees it, can take no permit, and parks beside it.
                     let job = executor.run_job(|_| ());
-                    let queued = Instant::now();
-                    let begun = Instant::now();
-                    let mut held = None;
-                    while held.is_none() && begun.elapsed() < LIMIT {
-                        held = placement.held_beside_work(&me, queued);
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
+                    let held = settled.and_then(|_| poll(|| placement.parked_since(&me, queued)));
                     lock(&placement.places).held = held;
                     drop(job);
                     placement.returned.store(true, Ordering::SeqCst);
@@ -573,6 +614,11 @@ fn open_gate_brackets_the_opening_and_a_held_worker_parks_in_a_span() {
     executor.shutdown();
 
     let places = lock(&placement.places);
+    assert!(
+        places.settled,
+        "no frame worker was parked unbroken in an idle `park` span for {HELD:?} at the closed \
+         gate before the job was queued"
+    );
     let held = places.held.as_ref().unwrap_or_else(|| {
         panic!(
             "no frame worker was inside an idle `park` span for {HELD:?} beside the job queued \
