@@ -182,7 +182,9 @@ pub trait AssetResidency: AssetCatalog {
     /// asks for in that step as the trait states, whether or not a claim keeps the renamed
     /// load going; taking a second hold on the same set asks again, and
     /// retries what failed, and the first can then be released with nothing unloaded or
-    /// cancelled that the second keeps or wants.
+    /// cancelled that the second keeps or wants. The second hold answers `Pending` while
+    /// what it retried is in flight, and never the failure before it
+    /// ([`AssetResidency::pinned`]).
     ///
     /// That is also how a hold's priority is changed. A second hold at a higher priority
     /// raises every waiting load both want, and a release takes back what its hold
@@ -199,6 +201,21 @@ pub trait AssetResidency: AssetCatalog {
     /// since a hold keeps resident everything its table names. While
     /// [`AssetCatalog::generation`] is unchanged and the hold is live, the answer is the
     /// same. A caller looks again when the generation moves.
+    ///
+    /// One case differs from `resolve` (amended with D175; `README.md`, "Residency", *A
+    /// hold's own loads*). A load is the hold's **own** when, at the end of the step that
+    /// took the hold, it was in flight as the load of the version the index names for a
+    /// member that had no current version, whether that step accepted it or found it in
+    /// flight; and when the index renames such a load, the load the store asks for in its
+    /// place on the hold's account is the hold's own in its turn. No load accepted after
+    /// that step is, a later hold's and the store's own included. While a load of the
+    /// hold's own is in flight the answer is `Pending`, whatever failure is recorded for a
+    /// member; [`AssetCatalog::newest`], [`PublishedAssets::get`](crate::PublishedAssets::get)
+    /// and `resolve` keep that failure, as a load in flight changes none of them. So a
+    /// hold taken to retry a failure is `Pending` until its retry ends; a `Failed` answer
+    /// is the outcome of every load the hold waited for, with `newest` `Pending` for no
+    /// member; and a hold taken before a retry was accepted keeps its answer until the
+    /// generation moves.
     fn pinned(&self, hold: HoldId) -> Option<Readiness<PinnedTable>>;
 
     /// Releases `hold`: it stops keeping and wanting, and in the same step every version

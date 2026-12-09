@@ -979,6 +979,85 @@ fn the_resident_budget_refuses_a_load<H: ResidencyHarness>(harness: &H, gate: &G
     }
 }
 
+/// D173 as amended with D175, "A hold's own loads": `pinned` of a hold is `Pending`, never
+/// `Failed`, while a load of the hold's own is in flight.
+///
+/// Held for the lane that brings both stores to the amendment: neither answers so yet, so
+/// the check is in [`run_residency`]'s list for no store. That lane adds it there, takes
+/// this `expect` away, and gives the reference store one broken rule for each message
+/// below (`README.md`, "What holds each rule").
+#[expect(
+    dead_code,
+    reason = "D173's amendment (D175): in `run_residency`'s list once both stores answer so"
+)]
+fn a_hold_is_pending_while_a_load_of_its_own_is_in_flight<H: ResidencyHarness>(
+    harness: &H,
+    gate: &Gate,
+) {
+    let b = offer(harness, B, text("bravo"));
+    // The memory budget refuses B's load, in the step that asked: the hold has no load in
+    // flight, and the refusal is the answer.
+    resident(harness, 1);
+    let refused = hold(harness, [B], 0);
+    harness.settle();
+    assert_eq!(failure_of(pinned(harness, refused)), exhausted(B, b), "a refusal is the answer");
+
+    // There is room now. A second hold asks again; its load is accepted and cannot end.
+    harness.residency().set_budgets(Budgets::UNBOUNDED);
+    let before = generation(harness);
+    let (retry, found, mixed, two);
+    {
+        let _closed = gate.close();
+        retry = hold(harness, [B], 0);
+        assert_eq!(generation(harness), before, "accepting a load moves nothing");
+        let recorded = failure_of(harness.catalog().newest(B));
+        assert_eq!(recorded, exhausted(B, b), "a load in flight leaves `newest` its failure");
+        let resolved = failure_of(harness.catalog().resolve(&set_of([B])));
+        assert_eq!(resolved, exhausted(B, b), "a load in flight leaves `resolve` its failure");
+        assert!(is_pending(&pinned(harness, retry)), "a hold is pending while its retry loads");
+
+        // A hold that accepts nothing, because the load it wants is already in flight.
+        found = hold(harness, [B], 0);
+        let waits = is_pending(&pinned(harness, found));
+        assert!(waits, "a hold that found its load in flight is pending");
+
+        // The hold taken before the retry was accepted has no load of its own.
+        let earlier = failure_of(pinned(harness, refused));
+        assert_eq!(earlier, exhausted(B, b), "an earlier hold keeps its answer");
+        assert_eq!(generation(harness), before, "and nothing has moved");
+
+        // A member that has failed is not answered for while another member's load is in
+        // flight, whichever of the two is the lower.
+        mixed = hold(harness, [B, MISSING], 0);
+        assert!(generation(harness) > before, "the missing member's failure is recorded");
+        let waits = is_pending(&pinned(harness, mixed));
+        assert!(waits, "a hold with a failed member is pending while another member loads");
+
+        // The index names another version of B: the load is renamed, and its replacement
+        // is the load of each hold that had the first as its own.
+        two = offer(harness, B, text("bravo two"));
+        let recorded = failure_of(harness.catalog().newest(B));
+        assert_eq!(recorded, exhausted(B, b), "a renaming leaves `newest` its failure");
+        for held in [retry, found, mixed] {
+            let waits = is_pending(&pinned(harness, held));
+            assert!(waits, "a hold is pending while the replacement of its load is in flight");
+        }
+    }
+    harness.settle();
+
+    let expected = table_of([(B, two)]);
+    for held in [refused, retry, found] {
+        let table = pinned(harness, held).ready().expect("the retry is published");
+        assert_eq!(table.table(), &expected);
+    }
+    let of_missing = failed(MISSING, None, ErrorKind::NotFound);
+    assert_eq!(failure_of(pinned(harness, mixed)), Some(of_missing), "then as `resolve` answers");
+    assert_eq!(newest_text(harness, B), ready_text(two, "bravo two"));
+    for held in [refused, retry, found, mixed] {
+        release(harness, held);
+    }
+}
+
 fn an_accepted_load_is_charged_before_it_ends<H: ResidencyHarness>(harness: &H, gate: &Gate) {
     let a = offer(harness, A, text("alpha"));
     let b = offer(harness, B, text("bravo"));

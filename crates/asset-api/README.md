@@ -141,7 +141,10 @@ and `AssetCatalog::generation` moves in the same step (D136): a change of the pa
 call that accepts a load, a load in flight and a load cancelled change none, so a failure
 stays the answer until a later load's outcome replaces it. A caller that retries a failure
 waits for the generation to move and looks again. Every retry ends in a move, a failed one
-too, so a caller retries on a decision and never on every move. `AssetId::NONE` names no
+too, so a caller retries on a decision and never on every move. One answer is not the
+recorded failure meanwhile: `pinned` of a hold is `Pending` while a load of the hold's own is
+in flight ("Residency", *A hold's own loads*), so a caller that retries through a new hold
+reads the outcome of its retry and never the failure that made it ask. `AssetId::NONE` names no
 asset in any store: a request for it does nothing and a lookup of it is `Failed` with
 `NotFound`.
 
@@ -248,14 +251,56 @@ is never given twice by one store. A hold follows its set: when another version 
 or of a dependency becomes current, the hold keeps that one and not the one it replaced, in
 the same step. `pinned(hold)` is what `resolve` of the set followed by `PinnedTable::pin`
 would answer if no step could come between them: `Failed` and `Pending` by `resolve`'s rule,
-otherwise `Ready`, and the same answer while the generation is unchanged. `None` means the
-name is not a live hold of this store. `release` of such a name is `NotFound` and changes
-nothing.
+otherwise `Ready`, and the same answer while the generation is unchanged. It differs from
+`resolve` in one case, *A hold's own loads* below: where `resolve` is `Failed`, it is
+`Pending` while a load of the hold's own is in flight. `None` means the name is not a live
+hold of this store. `release` of such a name is `NotFound` and changes nothing.
+
+**A hold's own loads (amended with D175).** A load is a hold's **own** when, at the end of
+the step that took the hold, it was in flight as the load of the version the index names for
+a member of the hold's set that had no current version: a load that step accepted, or one
+accepted earlier, by any call, that the hold wants from that step. When the index renames
+such a load, the load the store asks for in its place on the hold's account ("Renaming") is
+the hold's own in its turn. Nothing else is: not a load accepted after the hold was taken,
+by a later hold, by a request or by the store itself, and not the load of a dependency, which
+its dependant's load waits for and answers for.
+
+While a load of a hold's own is in flight, `pinned(hold)` is `Pending`, whatever failure is
+recorded for any member; once none is, it is what `resolve` then `pin` would answer.
+`newest`, `get` and `resolve` are unchanged: a load in flight changes none of them, and each
+keeps the failure recorded before. `pinned` decides both parts from one published state, so
+no step comes between them. Four things follow, and a caller may rely on each.
+
+- *A retry is never answered with the failure before it.* A hold taken after a failure
+  accepts the retry, or finds it in flight, in its own step, so it is `Pending` from its
+  first look until the retry ends, and then answers with the retry's outcome.
+- *A `Failed` from `pinned` is the outcome of the hold's own loads.* A member of a live
+  hold that has no current version, and no load of the hold's own in flight, has a recorded
+  failure: the hold's step accepts a load for such a member, finds one in flight or records
+  a failure; a load ends by a publication or a recorded failure; and a renaming accepts the
+  replacement, makes a version current or records a failure. So when `pinned` is `Failed`,
+  `newest` is `Pending` for no member: every load the hold waited for has ended, and no
+  member below the one named has a load that can still fail.
+- *The answer of a live hold still changes only with the generation.* Which loads are a
+  hold's own is fixed in its step. One ends by a publication, a recorded failure or a
+  refusal, each of which moves the generation; it is not cancelled while its hold is live,
+  except by a renaming, which accepts its replacement, and the hold stays `Pending`, or
+  moves the generation.
+- *A later call's retry does not change an earlier hold's answer.* A hold that answered
+  `Failed` goes on answering it while a retry accepted after its step is in flight, though it
+  wants that load as any live hold on the member does, and takes the retry's outcome when the
+  generation moves. So two holds on one set can answer differently at one generation, each
+  for its own loads, and the rule that a live hold's answer changes only with the generation
+  has no exception: accepting a load moves nothing, and changes no hold's answer.
+
+Both stores are brought to this rule after D173's bodies: until then `pinned` answers by
+`resolve`'s rule alone, and "What holds each rule" names the check that is held for it.
 
 **Two holds on one set.** A second hold shares what the first loaded: a version is loaded
 once and charged once, and stays until the last hold that keeps it is released. A second
-hold is also how a caller asks again: it retries what failed, it asks for a version the index
-has come to name, and at a higher priority it raises the waiting loads both want. A release
+hold is also how a caller asks again: it retries what failed, and is `Pending` until that
+retry ends (*A hold's own loads*); it asks for a version the index has come to name; and at a
+higher priority it raises the waiting loads both want. A release
 takes back what its hold raised. So a caller re-prioritises, or retries, by taking the new
 hold and then releasing the old one, and nothing the new hold keeps or wants is unloaded or
 cancelled in between.
@@ -416,14 +461,17 @@ passes between them is this crate's `UntypedHandle`.
    generation moves. The first look is owed because no move may come: the hold's loads may
    all have ended before its name was recorded, or its set was resident and nothing moved.
    `Ready` carries the region's `PinnedTable`: the set and everything it reaches, each at its
-   current version, in one state of the store.
+   current version, in one state of the store. `Pending` is also the answer of a hold taken
+   to retry, until the retry ends ("Residency", *A hold's own loads*). When a `Failed` is
+   acted on is the driver's rule (`crates/app/README.md`, "Streaming", *Failures*).
 3. `PinnedTable::handles()` is that set as a slice, in ascending `AssetId` order, one handle
    for each entry of the table and closed under declared dependencies. It is what
    `RegionArrival { region, assets }` borrows for `Renderer::admit`. The renderer clones the
    handles it means to keep. A refused admission is that region's alone: the driver keeps
-   the `PinnedTable` it was given and offers the region again in a later frame, with no
-   further `pinned` call, and goes on to the next region in the same one. Which later frame
-   follows the refusal's kind (`crates/app/README.md`, "Streaming", *The scene*, D175).
+   the `PinnedTable` it was given and offers the region again in a later frame, and the
+   refusal costs no `pinned` call; it goes on to the next region in the same frame. Which
+   later frame follows the refusal's kind (`crates/app/README.md`, "Streaming", *The scene*,
+   D175).
 4. When the region leaves, the driver calls `Renderer::release(region)` and
    `AssetResidency::release(hold)`. The two are independent: either order, the same frame or
    different ones.
@@ -446,10 +494,10 @@ taken the new version or left. How a region already admitted takes a reloaded ve
 what is drawn meanwhile, is `crates/app/README.md`, "Streaming", *The scene*.
 
 After a device is lost the driver admits every loaded region again into the renderer made
-anew, from the tables it kept, and asks the store nothing: a refusal holds back that region
-alone, and nothing is loaded twice. An index-only handle reaches a renderer only in a binary
-that lacks a loader for one of its own kinds, and the renderer's typed read of it fails with
-`Unsupported`.
+anew, from the tables it kept, and asks the store nothing: a refusal leaves that region
+alone out of the scene, and nothing is loaded twice. An index-only handle reaches a renderer
+only in a binary that lacks a loader for one of its own kinds, and the renderer's typed read
+of it fails with `Unsupported`.
 
 ### Checking a version in pieces
 
@@ -502,6 +550,7 @@ tests are listed in `crates/asset/README.md`, "Residency".
 | The store keeps nothing of what it unloaded | `unloaded_content_is_dropped_with_its_last_handle` | A store that keeps unloaded content in a table of its own |
 | A request's claim outlives a hold; `unload` withdraws it, and does nothing where there is none | `a_standing_request_outlives_a_hold` | A release that unloads what a request claimed |
 | Two holds share one load and one charge; the last release unloads | `two_holds_share_one_version` | A release that unloads a version another hold keeps |
+| `pinned` of a hold is `Pending`, never `Failed`, while a load of the hold's own is in flight: a hold that accepted a retry, one that found it in flight, a hold with another member already failed, and through a renaming; an earlier hold's `Failed` stands meanwhile, and `newest` and `resolve` keep the failure (amended with D175) | `a_hold_is_pending_while_a_load_of_its_own_is_in_flight`: **owed**. It is written in the suite, and is in `run_residency`'s list for no store until both stores answer so (`docs/verification.md`, the row on a hold's own loads) | Owed with it, one for each message of the check: a `pinned` that answers by `resolve`'s rule alone; one that counts only the loads its own step accepted; one that waits for the failed member's load alone; one that is `Pending` for every hold while any member's load is in flight; one that forgets its loads at a renaming |
 | A dependant keeps its dependencies | `a_dependant_keeps_its_dependencies` | An `unload` that ignores dependants |
 | A wanted load in flight keeps its dependencies' current versions | `a_wanted_load_keeps_its_dependencies` | An `unload` that counts only resident dependants |
 | Keeping starts from claims and holds | `versions_that_keep_only_each_other_are_unloaded` | A store that counts keepers, so that a cycle keeps itself |
