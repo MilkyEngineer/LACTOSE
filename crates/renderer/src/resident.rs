@@ -592,14 +592,23 @@ impl Scene {
         textures.sort_by_key(AssetHandle::id);
         materials.sort_by_key(AssetHandle::id);
         meshes.sort_by_key(AssetHandle::id);
+        // An asset the scene holds at its version was validated when it came, and a version
+        // is immutable: only what is new to the scene is walked.
+        let held = |entry: Option<AssetVersion>, version: AssetVersion| entry == Some(version);
         for texture in &textures {
-            texture.validate()?;
+            if !held(self.textures.get(&texture.id()).map(|e| e.version), texture.version()) {
+                texture.validate()?;
+            }
         }
         for material in &materials {
-            material.validate()?;
+            if !held(self.materials.get(&material.id()).map(|e| e.version), material.version()) {
+                material.validate()?;
+            }
         }
         for mesh in &meshes {
-            mesh.validate()?;
+            if !held(self.meshes.get(&mesh.id()).map(|e| e.version), mesh.version()) {
+                mesh.validate()?;
+            }
         }
         for block in &blocks {
             block.validate()?;
@@ -815,7 +824,9 @@ impl Scene {
                 let (slot, sampler) = match &material.textures[usage.index()] {
                     Some(texture) => {
                         let slot = self.textures[&texture.texture.id()].slot;
-                        let sampler = self.sampler(device, texture.sampler)?;
+                        let sampler = self
+                            .sampler(device, texture.sampler)
+                            .expect("made for each new material before the pools were taken");
                         (slot, sampler)
                     }
                     None => {
@@ -1382,6 +1393,15 @@ impl Scene {
     pub(crate) fn queued(&self) -> usize {
         let holds = |segment: &Segment| !matches!(segment.source, Source::Bytes(_));
         self.queue.iter().filter(|item| item.segments.iter().any(holds)).count()
+    }
+
+    /// The unit of each queued segment a frame carries whole but a texture's, whose bound is
+    /// `arrival_bytes` itself.
+    #[cfg(test)]
+    pub(crate) fn units(&self) -> Vec<u64> {
+        let units = self.queue.iter().flat_map(|item| &item.segments);
+        let units = units.filter(|segment| !matches!(segment.target, Target::Image { .. }));
+        units.map(|segment| segment.unit).collect()
     }
 
     /// The pool's free ranges: how a cycle of regions fragments it.

@@ -27,7 +27,10 @@ use lactose_rhi_api::{
 use crate::cull::{CullCounts, CullReport, ViewData};
 use crate::frame::{Made, Renderer, RendererDesc};
 use crate::pipeline;
-use crate::records::{MaterialRecord, Pipeline, PipelineRange, SkinVertex, Vertex};
+use crate::records::{
+    ClusterRecord, InstancePlace, InstanceTurn, MaterialRecord, MeshRecord, Pipeline,
+    PipelineRange, SkinVertex, Vertex,
+};
 use crate::resident::{
     self, CullObjects, LANE_MIPS, Scene, SceneObjects, SceneParts, SceneRegion, texel_bytes,
 };
@@ -109,9 +112,9 @@ pub struct SceneDesc<'a> {
     pub skinned_vertices: u32,
     /// The bones a frame's palettes hold together, in each region.
     pub palette_bones: u32,
-    /// The bytes of arrivals a frame carries to the device, a multiple of four: the size
-    /// of each region's arrival buffer, and the most a frame copies into the pools,
-    /// tables, streams and textures.
+    /// The bytes of arrivals a frame carries to the device, a multiple of four and at least
+    /// [`SceneDesc::LARGEST_WHOLE_UNIT`]: the size of each region's arrival buffer, and
+    /// the most a frame copies into the pools, tables, streams and textures.
     pub arrival_bytes: u32,
     /// The textures of one mip count a frame carries. The frame declares this many
     /// destinations for each count from one to `Texture::MIPS_MAX`, whatever arrives
@@ -122,6 +125,32 @@ pub struct SceneDesc<'a> {
     /// The scene's cooked stages. `None` makes no pipeline of the scene's: `declare` is
     /// then refused, as with `RendererDesc::shaders: None`, and everything else stands.
     pub shaders: Option<SceneShaders<'a>>,
+}
+
+impl SceneDesc<'_> {
+    /// The largest unit a frame carries whole, in bytes: a static instance's place and turn
+    /// lines, above a material record and each table's and pool's record. A frame never
+    /// splits one, so an `arrival_bytes` below it could never carry one and is refused.
+    /// A texture is carried whole too, and `admit` refuses one above `arrival_bytes`.
+    pub const LARGEST_WHOLE_UNIT: u32 = {
+        let units = [
+            InstancePlace::BYTES + InstanceTurn::BYTES,
+            MaterialRecord::BYTES,
+            MeshRecord::BYTES,
+            ClusterRecord::BYTES,
+            Vertex::BYTES,
+            SkinVertex::BYTES,
+            4,
+        ];
+        let (mut largest, mut at) = (0, 0);
+        while at < units.len() {
+            if units[at] > largest {
+                largest = units[at];
+            }
+            at += 1;
+        }
+        largest
+    };
 }
 
 /// A run of consecutive slots: a region's static instances.
@@ -406,7 +435,8 @@ impl Renderer {
     ///
     /// What [`Renderer::new`] returns. `ErrorKind::InvalidData`, naming the field, for a
     /// description that contradicts itself: an `index_bytes` or an `arrival_bytes` that
-    /// is not a multiple of four, an `arrival_bytes` of zero, `entries` above
+    /// is not a multiple of four, an `arrival_bytes` of zero or below
+    /// [`SceneDesc::LARGEST_WHOLE_UNIT`], `entries` above
     /// `ENTRIES_MAX`, `triangles` of zero for every pipeline, textures with no lane or
     /// fewer than the two defaults, a `texture_bytes` below the defaults' eight, scene
     /// shaders with `RendererDesc::shaders: None`, and a cooked stage that does not meet
@@ -593,6 +623,9 @@ pub(crate) fn check(
     }
     if scene.arrival_bytes == 0 || !scene.arrival_bytes.is_multiple_of(4) {
         return Err(invalid("arrival_bytes", "is zero or not a multiple of four"));
+    }
+    if scene.arrival_bytes < SceneDesc::LARGEST_WHOLE_UNIT {
+        return Err(invalid("arrival_bytes", "is below `SceneDesc::LARGEST_WHOLE_UNIT`"));
     }
     if scene.entries > ENTRIES_MAX {
         return Err(invalid("entries", "is above `shader::ENTRIES_MAX`"));

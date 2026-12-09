@@ -1409,7 +1409,7 @@ mod tests {
         Material, MaterialTexture, Mesh, MeshCluster, MeshLevel, MeshPart, StaticBlock,
         StaticInstance, Texture, TextureFormat, TextureUse,
     };
-    use crate::records::{Pipeline, Vertex};
+    use crate::records::{Pipeline, SkinVertex, Vertex};
     use crate::scene::{HeapLayout, Pool, RegionArrival};
     use crate::shader::{
         SCATTER_PUSH_BYTES, SceneShaders, TAG_PUSH_BYTES, TRIANGLE_PUSH_BYTES, VACATE_PUSH_BYTES,
@@ -1620,6 +1620,39 @@ mod tests {
             assert_eq!(queued(&renderer), ended, "frame {at}, ended");
         }
         assert_eq!(renderer.region(region).map(|status| status.pending), Some(0));
+    }
+
+    #[test]
+    fn no_unit_a_frame_carries_whole_is_above_the_largest() {
+        let (mut renderer, _) = scene_renderer(|scene| scene.skin_vertices = 64);
+        let mut texture = Texture {
+            format: TextureFormat::Rgba8Srgb,
+            width: 2,
+            height: 2,
+            mips: 1,
+            texels: Vec::new(),
+        };
+        texture.texels = vec![9; texture.bytes() as usize];
+        let weight = SkinVertex { joints: [0; 4], weights: [255, 0, 0, 0] };
+        let mut skinned = Mesh { bones: 1, skin: vec![weight; 4], ..mesh("mat", 1) };
+        skinned.parts[0].pipeline = Pipeline::new(Pipeline::SKINNED).expect("an axis");
+        let assets = vec![
+            handle("tex", texture),
+            handle("mat", material(Some("tex"))),
+            handle("skinned", skinned),
+            handle("mesh", mesh("mat", 1)),
+            handle("block", block("mesh", 2)),
+        ];
+        let region = lactose_ecs::RegionId(1);
+        renderer.admit(&RegionArrival { region, assets: &assets }).expect("admitted");
+        let units = renderer.scene.as_ref().expect("a scene").units();
+        // Every kind of segment but a texture's: the index pool's word, a skin vertex, a
+        // mesh table record, a cluster, a vertex, a material record and a static instance.
+        let mut kinds = units.clone();
+        kinds.sort_unstable();
+        kinds.dedup();
+        assert_eq!(kinds, [4, 8, 16, 24, 32, 72, 96]);
+        assert_eq!(units.iter().max(), Some(&u64::from(SceneDesc::LARGEST_WHOLE_UNIT)));
     }
 
     #[test]

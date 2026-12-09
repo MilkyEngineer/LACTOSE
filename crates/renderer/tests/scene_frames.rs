@@ -634,10 +634,12 @@ type EditWith = dyn Fn(&mut SceneDesc<'_>);
 /// device's first create: a refusal after one, even one that destroys what it made, fails.
 #[test]
 fn each_of_with_scenes_refusals_is_its_kind_and_leaves_nothing_made() {
-    let invalid: [(&str, Edit); 8] = [
+    let invalid: [(&str, Edit); 9] = [
         ("index_bytes", |scene| scene.index_bytes = 6),
         ("arrival_bytes", |scene| scene.arrival_bytes = 6),
         ("arrival_bytes", |scene| scene.arrival_bytes = 0),
+        // The multiple of four below the largest unit a frame carries whole.
+        ("arrival_bytes", |scene| scene.arrival_bytes = SceneDesc::LARGEST_WHOLE_UNIT - 4),
         ("entries", |scene| scene.entries = shader::ENTRIES_MAX + 1),
         ("triangles", |scene| scene.triangles = [0; Pipeline::COUNT]),
         ("textures", |scene| scene.textures = 1),
@@ -1144,6 +1146,32 @@ fn the_first_frames_compile_one_plan_and_vacate_every_line_before_the_scatter() 
     });
 }
 
+/// The first frame's seed goes only to a table the frame carries no bytes into: a set of no
+/// texture admitted before the first frame is carried into tables equal to those of the same set
+/// admitted after an empty first frame, whose seed lay under nothing. A seed copied beside
+/// a frame's bytes would zero the first word of the table it shares, the material
+/// record's base colour among them.
+#[test]
+fn the_first_frame_seeds_no_table_it_carries_bytes_into() {
+    run(|ctx| {
+        // Two lanes, so that the defaults' two texels leave room for the set in one frame.
+        let lanes = |scene: &mut SceneDesc<'_>| {
+            roomy(scene);
+            scene.texture_lanes = 2;
+        };
+        let mut early = Rig::new(lanes);
+        ok(early.renderer.admit(&arrival(1, &bare("r1", 2, 2))));
+        // The first frame carries the whole set; its count reaches zero at the next `open`.
+        let carried = early.carry(ctx, 4);
+        let mut late = Rig::new(lanes);
+        ok(late.frame(ctx));
+        ok(late.renderer.admit(&arrival(1, &bare("r1", 2, 2))));
+        let reference = late.carry(ctx, 4).pop().expect("a frame").tables;
+        assert_ne!(word(&reference[MATERIALS], 0), 0, "a first word the seed would clear");
+        assert_eq!(carried[0].tables, reference);
+    });
+}
+
 // ---- Allocation ----
 
 /// A region's closed set with no texture: a material, a mesh and a block.
@@ -1360,6 +1388,31 @@ fn a_shared_mesh_stays_until_its_last_region_leaves_and_comes_again_at_another_v
     });
 }
 
+/// An asset the scene holds at its version is not validated again, nor its bytes read: a
+/// second region's handle of the same id and version is taken as the one held, though
+/// its indices would fail `validate`, which refuses them in an asset new to the scene.
+/// The second arrival queues its block's ninety-six bytes and nothing else.
+#[test]
+fn an_asset_held_at_its_version_is_not_validated_again() {
+    let mut broken = mesh(&["s-mat"], 6, 3.0);
+    broken.indices[0] = 4;
+    let named = |mesh_name: &str, block_name: &str, mesh: Mesh| {
+        vec![
+            handle("s-mat", 1, material(None, None, 0.75)),
+            handle(mesh_name, 1, mesh),
+            handle(block_name, 1, block(&[mesh_name], 1)),
+        ]
+    };
+    let mut rig = Rig::new(roomy);
+    let refused = rig.renderer.admit(&arrival(1, &named("new-mesh", "b0", broken.clone())));
+    let refused = refused.expect_err("refused when new");
+    assert_eq!(refused.kind(), ErrorKind::InvalidData, "{refused}");
+    assert!(refused.to_string().contains("indices"), "{refused}");
+    ok(rig.renderer.admit(&arrival(1, &sharing("s", 1, "b1", 1))));
+    let admitted = ok(rig.renderer.admit(&arrival(2, &named("s-mesh", "b2", broken))));
+    assert_eq!(admitted.bytes, 96, "the block's instance alone");
+}
+
 #[test]
 fn a_release_mid_arrival_keeps_a_shared_assets_rest_for_the_region_that_holds_it() {
     let calls = |rig: &mut Rig| {
@@ -1391,6 +1444,35 @@ fn a_release_mid_arrival_keeps_a_shared_assets_rest_for_the_region_that_holds_it
         }
         assert_eq!(live, [0], "the second's block, of the whole mesh");
         assert_eq!(frames.last().expect("a frame").tables, reference);
+    });
+}
+
+/// Three regions share a mesh and its material, admitted in the order 3, 2, 1, so that the
+/// first admitted brings them. It leaves mid-arrival: what is left of them counts in the
+/// oldest region that holds them, the second admitted, and not in the newest, the lowest
+/// id.
+#[test]
+fn a_release_mid_arrival_gives_a_shared_assets_rest_to_the_oldest_holder() {
+    run(|ctx| {
+        let mut rig = Rig::new(small);
+        for region in [3, 2, 1] {
+            let assets = sharing("s", 1, &format!("b{region}"), 1);
+            ok(rig.renderer.admit(&arrival(region, &assets)));
+        }
+        for _ in 0..3 {
+            ok(rig.frame(ctx));
+        }
+        let pending = |rig: &Rig, region| {
+            rig.renderer.region(RegionId(region)).map(|status| status.pending).expect("held")
+        };
+        let [first, older, newer] = [3, 2, 1].map(|region| pending(&rig, region));
+        assert!(first > 96, "the mesh part carried: {first}");
+        assert_eq!((older, newer), (96, 96), "each later region's block alone");
+        ok(rig.renderer.release(RegionId(3)));
+        assert_eq!(pending(&rig, 2), older + first - 96, "the oldest holder takes the rest");
+        assert_eq!(pending(&rig, 1), newer, "a newer holder does not");
+        rig.carry(ctx, 100);
+        assert_eq!([2, 1].map(|region| pending(&rig, region)), [0, 0]);
     });
 }
 

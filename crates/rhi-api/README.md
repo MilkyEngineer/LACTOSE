@@ -1571,8 +1571,11 @@ Some output cases count as evidence only in the shape, or on the device, named h
   to `2^24 + 5`, one directly and one by an indirect record, neither with a base vertex,
   through a vertex stage that reads each position at its vertex id less `2^24`, and
   compares the image with the reference: a Vulkan device held to a
-  `maxDrawIndexedIndexValue` of `2^24 - 1` need place neither. It is the proof that
-  `fullDrawIndexUint32` is on.
+  `maxDrawIndexedIndexValue` of `2^24 - 1` need place neither. It shows that indices of
+  `2^24` and above reach the shader where the device honours them; it is not the proof
+  that `fullDrawIndexUint32` is on, since a device may honour them with the feature off,
+  as the M1's drivers do. The enable is held by review and by `lactose-rhi-vulkan`'s
+  refusal at creation of a device without the feature.
 - `dispatch_runs_workgroups_of_the_shaders_size` dispatches a stage of workgroup (8, 4, 2)
   over (3, 2, 2) groups into a buffer filled first with a sentinel word no id equals. Each
   invocation whose global id lies inside (24, 8, 4) writes, at the record its global id

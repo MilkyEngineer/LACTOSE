@@ -40,6 +40,10 @@ use crate::common::{PATIENCE, TARGET, executor, in_job, instances, key, world_pa
 /// holds a position to 8 metres.
 const FAR: i32 = 1 << 20;
 
+/// A cell past the integers a 32-bit float holds exactly, `2^24`: `2^25 + 1` rounds to
+/// `2^25` as a float, so the cell and the next one are no longer told apart.
+const EDGE: i32 = (1 << 25) + 1;
+
 /// The heap of every test's scene.
 const HEAP: HeapLayout = HeapLayout { caller: 2, transients: 2 };
 
@@ -661,6 +665,39 @@ fn an_instance_far_from_the_origin_draws_as_one_at_the_origin() {
         compare("far", &far.pixels, &alone(&far, 7, &far.camera.data));
         assert!(origin.pixels == far.pixels, "the far image is the origin's");
         assert!(origin.pixels.iter().any(|&pixel| pixel != CLEAR));
+        rig.finish();
+    });
+}
+
+/// Section 12.4's rule, that the vertex stage subtracts the camera's cell from the
+/// instance's as integers before anything becomes a float: the camera in cell [`EDGE`],
+/// 31.85 metres along `+X`, and a static instance in the next cell, 31.85 metres back,
+/// so the two are 0.3 metres apart, as in the test above. The image is the CPU reference
+/// of `SceneInstance::drawn` for the instance alone. A stage that takes either position
+/// as a float first loses the cells' difference, 64 metres, and draws the instance off
+/// the target. The same-cell test above cannot hold the rule: where the camera and the
+/// instance share a cell, fast math may cancel the two cells' products exactly.
+#[test]
+#[ignore = "needs a Vulkan driver: cargo xtask gpu"]
+fn an_instance_in_the_next_cell_past_a_floats_integers_draws_from_the_cells_difference() {
+    let name =
+        "an_instance_in_the_next_cell_past_a_floats_integers_draws_from_the_cells_difference";
+    run(name, |ctx, device| {
+        let mut rig = Rig::new(device, 7, 1, 4096);
+        let at = placement([EDGE + 1, 0, 0], [-31.85, -0.2, 0.0], 0.4);
+        let assets = set("edge", None, 1, vec![statics(at)]);
+        let admitted = rig
+            .renderer
+            .admit(&RegionArrival { region: RegionId(1), assets: &assets })
+            .expect("admitted");
+        assert_eq!(admitted.block.expect("a block").first.index(), 7);
+        rig.carry(ctx, 8);
+        let eye = RenderPosition { cell: [EDGE, 0, 0], offset: [31.85, 0.0, 0.0] };
+        let read = rig.frame(ctx, eye, None);
+        assert_eq!(read.camera.data.cell, [EDGE, 0, 0]);
+        let expected = reference(&read.records[7..=7], &read.camera.data, 1.0);
+        assert!(surely(&expected, 0) > 100, "the instance is in view");
+        compare("the next cell", &read.pixels, &expected);
         rig.finish();
     });
 }
