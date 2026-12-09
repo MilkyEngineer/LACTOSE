@@ -272,9 +272,10 @@ impl Shared {
 
     /// A holder's drop. The last waits for every queue to complete what it was given, as the
     /// contract's last drop waits for every submit, then for each command buffer it kept to
-    /// end. One made while the thread unwinds a panic with a submit pending leaks the device
-    /// instead, which keeps every object a command buffer in flight may use for the life of
-    /// the process.
+    /// end, then for one committed after all of them on each queue it gave work, so that
+    /// shader validation's report of each is written first ([`Self::end_last`]). One made
+    /// while the thread unwinds a panic with a submit pending leaks the device instead, which
+    /// keeps every object a command buffer in flight may use for the life of the process.
     ///
     /// After a loss it waits for nothing: a command buffer behind the one that failed waits
     /// for an event nothing will signal until the GPU's watchdog fails it too, about five
@@ -303,12 +304,17 @@ impl Shared {
                 break;
             }
             // The queue's event passes a submit as its last command buffer runs its signal,
-            // before that buffer ends. Each kept buffer is waited for to its end, so that
-            // nothing of Metal's for it, shader validation's report of a fault among it, is
-            // left to run after the device's objects go.
+            // before that buffer ends, and a read of the queue lets a buffer go once its
+            // status reads completed, which Metal sets before it writes shader validation's
+            // report of a fault among it. Each kept buffer is waited for to its end, then one
+            // committed after all of them, so that no such report is left to be written after
+            // the device's objects go, or after the process exits.
             for buffer in &self.kept(queue) {
                 // SAFETY: a committed buffer; a wait blocks this thread alone.
                 unsafe { buffer.waitUntilCompleted() };
+            }
+            if received > 0 {
+                self.end_last(queue);
             }
             let _ = self.read_queue(queue);
         }
@@ -320,6 +326,30 @@ impl Shared {
                 core::mem::forget(Arc::clone(self));
             }
         }
+    }
+
+    /// Commits an empty command buffer to `queue` and waits for it to end. Metal ends a
+    /// queue's command buffers one at a time, in the order they were committed: it sets one's
+    /// status, writes shader validation's report of it, runs its completed handlers, and only
+    /// then begins the next, and `waitUntilCompleted` returns once its buffer's handlers have
+    /// run: what the M1 shows, not what Apple documents (`README.md`, "Locks", the drop that
+    /// waits). So once it returns, every command buffer committed to the queue before it has
+    /// ended with its report written, those a read of the queue let go of among them. A queue
+    /// whose bound of command buffers is all still kept gives none to commit; its last
+    /// committed is then among the kept ones the caller waited for, which orders the rest the
+    /// same way.
+    fn end_last(&self, queue: usize) {
+        let _ = self.read_queue(queue);
+        let Ok(buffer) = self.command_buffer(queue) else { return };
+        {
+            // Every commit is made under its queue's lock.
+            let _queue = lock(&self.queues[queue]);
+            buffer.commit();
+        }
+        // SAFETY: a committed buffer; a wait blocks this thread alone.
+        unsafe { buffer.waitUntilCompleted() };
+        drop(buffer);
+        self.give_back(queue, 1);
     }
 
     /// The command buffers `queue` keeps, each counted once more, taken under the records'

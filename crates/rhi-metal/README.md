@@ -165,8 +165,20 @@ the records' lock, copy with none held, and clear the range in a second hold. `S
 
 The drop that waits is the device's last holder's (the device or an encoder): it waits for
 each queue's event to pass its last submit, then for each command buffer it keeps to complete,
-so that shader validation's reports, which Metal writes as a command buffer completes, are
-written before the device's objects go. After a loss it waits for neither, since a command
+then commits an empty command buffer to each queue it gave work and waits for that one to
+complete, so that every report of shader validation's is written before the device's objects
+go and before the process can exit. Metal writes a command buffer's report on the queue's
+completion thread after it sets the buffer's status to completed and before it runs the
+buffer's completed handlers, and `waitUntilCompleted` returns once those have run; a read of
+the queue lets a buffer go as soon as its status reads completed, so a buffer the drop no
+longer keeps may still have its report to write. Metal ends a queue's command buffers one at
+a time, in the order they were committed, so the empty one's end follows every report of the
+queue's. Each is what the M1 shows under both validators (macOS 27.2.1), and none is in
+Apple's documentation, which says only that a completed status comes before the completed
+handlers (`MTLCommandBuffer.h`): an exit right after a status read completed lost the report
+in every run, a wait for the buffer or for one committed after it heard it in every run, and
+a later command buffer's wait on one queue returned only after an earlier one's completed
+handler, held 300 ms, had returned. After a loss it waits for none of these, since a command
 buffer behind the failed one waits for an event nothing signals until the watchdog fails it
 too: the drop reads each kept command buffer's status once and returns. Where one has not
 ended, it leaks the device, every object of it, for the life of the process, since what a

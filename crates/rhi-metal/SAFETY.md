@@ -39,9 +39,13 @@ close:
    `canary_metal_shader_validation_reports_a_read_past_a_buffer` first, a dispatch whose
    address in push bytes reads 4 bytes from offset 256 of a 258-byte buffer, and fails
    where the report `Invalid load in 'device' or 'constant' address space` is not heard.
-   Shader validation writes its report once the command buffer completes, after the queue's
-   event has passed it, so the device's last holder waits for each command buffer it keeps
-   to complete before it lets go (`Shared::let_go`).
+   Metal writes that report on the queue's completion thread after it sets the command
+   buffer's status to completed, which a read of the queue may act on first by letting the
+   buffer go, and it ends a queue's command buffers one at a time in commit order. So the
+   device's last holder waits for each command buffer it keeps to complete, then commits an
+   empty one to each queue it gave work and waits for that one to complete, before it lets
+   go (`Shared::let_go`, `Shared::end_last`; the README's "Locks" gives what the M1 shows of
+   that order, which Apple does not document).
 3. **A pipeline cache's payload.** This backend leaves a cache's payload empty and hands
    Metal no bytes of it: the seal and the identity are checked, and the payload is not read
    (D167). The third residual therefore reaches no driver call of this crate yet. The binary
