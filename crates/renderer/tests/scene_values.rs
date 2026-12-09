@@ -202,6 +202,8 @@ fn the_cull_bounds_keep_every_product_finite() {
     let t = 2.0_f32.powi(39);
     let d2 = t * t + t * t + t * t;
     assert!(d2.is_finite() && d2 < 2.0_f32.powi(80));
+    // At the pinned switch of 16, which is a check of units: finiteness alone would
+    // allow a switch of about 2^23.
     let switch = MeshLevel::SWITCH_MAX;
     assert!(switch * switch * d2 < 2.0_f32.powi(88));
 }

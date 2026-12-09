@@ -118,9 +118,10 @@ impl ViewData {
     /// a view of finite numbers whose eye is within `2^38` metres of its cell and whose
     /// `lod_scale` is below `2^31`, as a `fov_y` of `1e-9` radians or more gives: `s * s`
     /// is at most `2^122`, and `d2` is below `2^80` for any two cells, so `switches[i] *
-    /// switches[i] * d2` is below `2^88` whatever the range and whichever steps a device
-    /// runs. So a device whose compiler fuses or reorders the operations differs from
-    /// this function by rounding alone, which [`margin`](Self::margin) bounds.
+    /// switches[i] * d2` is below `2^88` at that switch's bound, whatever the range and
+    /// whichever steps a device runs. So a device whose compiler fuses or reorders the
+    /// operations differs from this function by rounding alone, which
+    /// [`margin`](Self::margin) bounds.
     ///
     /// That the instance's mesh is resident, and that an instance of a mesh with bones
     /// has been skinned, are the caller's to hold: the shader tests the place's `mesh` and

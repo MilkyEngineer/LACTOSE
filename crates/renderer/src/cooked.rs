@@ -115,9 +115,9 @@ pub struct MeshLevel {
 }
 
 impl MeshLevel {
-    /// The largest switch, a projected size of sixteen times half the view's height, far
-    /// past any level a scene draws: at it every product of the cull's rule is finite
-    /// (`README.md`, "The cull").
+    /// The largest switch, a projected size of sixteen times half the view's height. 16 is
+    /// a check of units, a projected size far past any level, which refuses a switch left
+    /// in pixels; finiteness alone would allow about `2^23` (`README.md`, "The cull").
     pub const SWITCH_MAX: f32 = 16.0;
 }
 

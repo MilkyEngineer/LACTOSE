@@ -34,7 +34,7 @@ evidence for what a device does with each call, cited as **RHI**
 
 **The GPU scene. Status: facade.** Milestone 3's surface for the GPU scene is declared beside
 milestone 2's renderer and built by no body yet (the milestone 3 plan's row `scene-design`,
-decisions 5.1 and 5.5 to 5.8; D171; architecture sections 5.3, 12.4, 12.5 and 14): the cooked
+decisions 5.1 and 5.5 to 5.8; D172; architecture sections 5.3, 12.4, 12.5 and 14): the cooked
 mesh, material, texture and static-block kinds; the pools and tables, and their allocation as
 a region arrives and leaves; the instance record, split so that the cull reads one 64-byte
 line of it; the cull's rule with the bound on its 32-bit error; the cull's outputs and their
@@ -1291,16 +1291,20 @@ the README and this function's doc, in 64-bit floats, by the test).
   resolution, and `scene-gen` states a threshold in pixels by dividing by half the
   height it has in mind.
 - **Every product is finite.** `validate` bounds a mesh's radius at `Mesh::RADIUS_MAX`,
-  `2^20`, a switch at `MeshLevel::SWITCH_MAX`, 16, and a static instance's scale at
-  `StaticInstance::SCALE_MAX`, `2^10`, and a dynamic instance's scale is one. With a view
-  of finite numbers whose eye is within `2^38` metres of its cell and whose `lod_scale`
-  is below `2^31`, which a `fov_y` of `1e-9` radians or more gives, every product of the
-  rule is finite: `s * s` is at most `2^122`; `d2` is below `2^80` for an eye within
-  `2^38` and any two cells, so `switch * switch * d2` is below `2^88` whatever the range;
-  and `range * range` is at most `RANGE_MAX^2`. None of this depends on which steps run,
+  `2^20`, and a static instance's scale at `StaticInstance::SCALE_MAX`, `2^10`, and a
+  dynamic instance's scale is one. With a view of finite numbers whose eye is within
+  `2^38` metres of its cell and whose `lod_scale` is below `2^31`, which a `fov_y` of
+  `1e-9` radians or more gives, every product of the rule is finite: `s * s` is at most
+  `2^122`; `d2` is below `2^80` for an eye within `2^38` and any two cells, so `switch *
+  switch * d2` is finite for a switch below about `2^23`, and below `2^88` at
+  `MeshLevel::SWITCH_MAX`, 16, whatever the range; and `range * range` is at most
+  `RANGE_MAX^2`. None of this depends on which steps run,
   so a device that evaluates a step the rule's order would skip meets no infinity or NaN
   either, which its fast-math mode assumes. A `fov_y` below `1e-9` is outside what this
   bound covers, and is the caller's breach.
+- **A switch is at most `MeshLevel::SWITCH_MAX`, 16.** 16 is a check of units, a
+  projected size far past any level, which refuses a switch left in pixels; finiteness
+  alone would allow about `2^23`.
 - **The view** is `ViewData::orbit` of the latched sample, the range and the frame's
   extent: the same arguments `CameraData::orbit` took, so the camera the cull is held to
   and the one drawn with are one sample (LATTE, architecture section 12.6). A test
@@ -1356,11 +1360,12 @@ device's outcome may differ from it only within `ViewData::margin` of a boundary
   margin of one `ulp(m)` from 64 (`reviewer-gpu` found none differ on the M1), so the
   test adds instances placed in 64-bit floats on a sweep from 0.25 to 2 `ulp(m)` in steps
   of 0.125, on each side of each plane, of the range and of a level's switch. A device
-  whose error at a placed instance exceeds that instance's distance, beyond one
-  `ulp(m)`, fails a build of the margins at `1 * ulp(m)`. The M1's largest error, 1.65
+  that misclassifies a placed instance more than one `ulp(m)` from its boundary, which
+  takes an error at that instance larger than its distance, fails a build of the margins
+  at `1 * ulp(m)`. The M1's largest error, 1.65
   `ulp(m)` for a plane under fast math, is beyond one: the sweep places instances at
   1.125 to 1.625 `ulp(m)`, where an error that size fails that build. If a device needs
-  more than 64, the constant changes here and in D171, not in the test.
+  more than 64, the constant changes here and in D172, not in the test.
 
 ### The cull's outputs
 
@@ -1381,7 +1386,7 @@ makes, for nothing a frame reads.
 - **One buffer, sixteen ranges.** Architecture section 12.4 says "one 32-bit index buffer
   per pipeline". This is one buffer with a range for each pipeline, drawn with the
   range's `first_index`: one address for the compaction to push and one import, where
-  sixteen buffers would take 128 bytes of addresses. D171 proposes the sentence.
+  sixteen buffers would take 128 bytes of addresses. D172 proposes the sentence.
 - **An index names an entry and a vertex.** `DrawEntry::index(entry, vertex)`: the entry
   in the high 25 bits and the cluster's local index in the low 7. A draw's `base_vertex`
   is zero and the vertex stage finds everything through the entry ("A frame with a
@@ -1662,7 +1667,7 @@ the camera are given again by the frames that follow.
 | | `Unsupported` | A heap layout past `Capabilities::heap_slots` or reaching `2^24`; a compacted buffer of `2^32` indices or more; `D + S` beyond `u32` |
 | | The device's | For a buffer, an image or a sampler. After any error nothing is left made |
 | `admit` | `Unsupported` | No scene; a mesh that fails the 32-bit check; a material whose surface is not zero; a texture of more bytes than `arrival_bytes` |
-| | `InvalidData` | A region already held; a set that is not closed; an asset named twice; two static blocks; a block naming a mesh with bones; an asset that fails its `validate`, among them a mesh's radius above `Mesh::RADIUS_MAX`, a level's switch above `MeshLevel::SWITCH_MAX` and a static instance's scale above `StaticInstance::SCALE_MAX` ("Cooked kinds"), the bounds that keep the cull's products finite ("The cull") |
+| | `InvalidData` | A region already held; a set that is not closed; an asset named twice; two static blocks; a block naming a mesh with bones; an asset that fails its `validate`, among them a mesh's radius above `Mesh::RADIUS_MAX` and a static instance's scale above `StaticInstance::SCALE_MAX`, the bounds that keep the cull's products finite, and a level's switch above `MeshLevel::SWITCH_MAX`, a check of units ("Cooked kinds", "The cull") |
 | | `VersionMismatch` | An asset the scene holds at another version |
 | | `ResourceExhausted`, naming the pool | The first pool in `Pool::ALL`'s order that could not hold the arrival; every such pool's `refused` counts |
 | | The device's | For an image or a sampler |
@@ -2200,8 +2205,8 @@ native Metal. The names are the lane's to choose; the mutation is what the lane 
 | The memory report | `scene-impl`, null: each pool's four counts through arrivals, refusals and releases; the classes against the sizes asked for | A `peak` that follows `used` down |
 | `ViewData::orbit` is the camera's sample, and its planes its frustum | `scene-impl`, host: the first 80 bytes against `CameraData::orbit`; the corners of the frustum on each plane | Planes from another sample or the unnarrowed matrix |
 | The cull's rule, by step | `cull`, device against the 64-bit reference, as a multiset of triangles for each pipeline at every station of `field-500k` (criterion 1(b)); the plan's four logic mutations | Each mutation: a frustum plane flipped, the level of detail off by one, a cluster's index base wrong, a pipeline's count dropped |
-| Every product of the rule is finite | This branch: `scene_values::the_cull_bounds_keep_every_product_finite`, which reads `Mesh::RADIUS_MAX`, `StaticInstance::SCALE_MAX` and `MeshLevel::SWITCH_MAX` and takes each product at its worst; `scene-impl`'s refusal just past each bound, in "Each kind's refusals" | A constant changed without the proof; a bound raised past the largest float; a `validate` without the bound or with another |
-| The margin | `cull`, device: every instance whose outcome differs from the reference is within its boundary's `ViewData::margin`, over the station and over instances placed in 64-bit floats on a sweep from 0.25 to 2 `ulp(m)` in steps of 0.125 on each side of each plane, of the range and of a level's switch | Margins of one `ulp` on a device whose error at a placed instance exceeds that instance's distance, beyond one `ulp(m)`; a cull that divides |
+| Every product of the rule is finite | This branch: `scene_values::the_cull_bounds_keep_every_product_finite`, which reads `Mesh::RADIUS_MAX`, `StaticInstance::SCALE_MAX` and `MeshLevel::SWITCH_MAX` and takes each product at its worst, the switch's at its pinned 16; `scene-impl`'s refusal just past each bound, in "Each kind's refusals" | A constant changed without the proof; a bound raised past the largest float; a `validate` without the bound or with another |
+| The margin | `cull`, device: every instance whose outcome differs from the reference is within its boundary's `ViewData::margin`, over the station and over instances placed in 64-bit floats on a sweep from 0.25 to 2 `ulp(m)` in steps of 0.125 on each side of each plane, of the range and of a level's switch | Margins of one `ulp` on a device that misclassifies a placed instance more than one `ulp(m)` from its boundary, which takes an error at that instance larger than its distance; a cull that divides |
 | What the cull passes over | `cull`, device: lines without `LIVE`, with `NO_MESH`, and unskinned among the drawn | A cull that reads a mesh record first |
 | One draw for a pipeline | `cull`, null: a wrapper over the encoder counts one `draw_indexed_indirect` with a count of one for each pipeline with a cluster, and no other draw outside a provider's passes (criterion 1(a)) | A draw for a cluster or an instance |
 | The overflow rule | `cull`, device: the outputs filled with a canary, capacities below the station's count, for the entries and for a range; `drawn + dropped` against the reference | A compaction that does not clip; a count taken before the clip |
