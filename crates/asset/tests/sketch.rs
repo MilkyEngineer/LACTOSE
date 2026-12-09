@@ -18,9 +18,9 @@ use std::collections::BTreeMap;
 use std::future::{Future, poll_fn};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Waker};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
 use lactose_asset::{
@@ -741,6 +741,9 @@ fn the_format_version_and_the_baseline_kind_are_pinned() {
 #[derive(Default)]
 struct Contract {
     state: Mutex<ContractState>,
+    /// Test instrumentation: the next hold waits here, before it takes the state, until
+    /// the test sends.
+    held_back: Mutex<Option<mpsc::Receiver<()>>>,
 }
 
 #[derive(Default)]
@@ -774,6 +777,13 @@ impl Contract {
         if !state.current.contains_key(&id) && !state.loading.contains(&id) {
             state.loading.push(id);
         }
+    }
+
+    /// Holds the next `hold` back until the returned sender sends.
+    fn hold_back(&self) -> mpsc::Sender<()> {
+        let (open, gate) = mpsc::channel();
+        *self.held_back.lock().expect("nothing panics with the lock held") = Some(gate);
+        open
     }
 
     fn publish_all(&self) {
@@ -824,6 +834,10 @@ impl AssetCatalog for Contract {
 
 impl AssetResidency for Contract {
     fn hold(&self, set: &AssetSet, _priority: LoadPriority) -> HoldId {
+        let gate = self.held_back.lock().expect("nothing panics with the lock held").take();
+        if let Some(gate) = gate {
+            gate.recv_timeout(LIMIT).expect("the test lets the hold go");
+        }
         let mut state = self.state();
         for id in set.iter() {
             Self::accept(&mut state, id);
@@ -1073,54 +1087,82 @@ fn live_holds(store: &Contract) -> Vec<u64> {
     store.state().holds.keys().copied().collect()
 }
 
+/// Wakes a flag, so that the test knows a task it polled has ended without taking its result.
+struct Woken(AtomicBool);
+
+impl Wake for Woken {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// One run of a region that leaves while its hold is taken on a `Background` worker, its
+/// hold held back in the store until the order under test is fixed: with `ended`, the hold
+/// task has ended before the region leaves; otherwise the hold is let go only once the
+/// release task has looked at the task, still running, at its first poll. Answers the
+/// release task's first look.
+fn leave_while_holding(executor: &Executor, ended: bool) -> [usize; 2] {
+    let before = first_looks(LEAVING);
+    let store = Arc::new(Contract::default());
+    let mut frames = Frames::new(&store, Vec::new());
+    frames.ask(&store, LEAVING);
+    let residency: Arc<dyn AssetResidency> = store.clone();
+    let mut wanted = frames.regions.remove(&LEAVING).expect("asked for");
+    let baseline = wanted.baseline.to_bits();
+    let set = AssetSet::from_iter([SHARED]);
+    let open = store.hold_back();
+    let holds = [LoadPriority(0), LoadPriority(1)].map(|priority| {
+        let residency = Arc::clone(&residency);
+        let set = set.clone();
+        driver_holds_off_the_frame(
+            executor,
+            residency,
+            &mut wanted,
+            empty_baseline(),
+            set,
+            priority,
+        )
+    });
+    assert_eq!(holds, [true, false], "one hold task for a region, until its name is taken");
+    if ended {
+        // The test's poll finds the task held back, so it takes no result; its waker says
+        // when the task has ended.
+        let woken = Arc::new(Woken(AtomicBool::new(false)));
+        let waker = Waker::from(Arc::clone(&woken));
+        let task = &mut wanted.taking.as_mut().expect("in flight").task;
+        let polled = Pin::new(task).poll(&mut Context::from_waker(&waker));
+        assert!(polled.is_pending(), "the hold is held back");
+        open.send(()).unwrap();
+        wait_until("the hold task ended", || woken.0.load(Ordering::SeqCst));
+    }
+    driver_releases(executor, residency, &mut frames.scene, LEAVING, wanted).expect("not admitted");
+    if !ended {
+        wait_until("the release task looked", || first_looks(LEAVING) != before);
+        open.send(()).unwrap();
+    }
+
+    // The release task lets the baseline's hold go last.
+    wait_until("the detached release ran", || !store.state().holds.contains_key(&baseline));
+    assert_eq!(live_holds(&store), [0_u64; 0], "no hold of the region is left");
+    assert_eq!(store.state().named, 2, "the baseline's hold and the set's, both taken");
+    let after = first_looks(LEAVING);
+    [after[0] - before[0], after[1] - before[1]]
+}
+
 /// A region that leaves while its hold is taken on a background worker: the release task
 /// waits for the hold task and releases the name it yields, with the baseline's, so the
-/// store is left holding nothing of the region whichever task ran first. The run repeats
-/// on two `Background` workers until a release task has found the hold task ended at its
-/// first poll and one has found it still running, and each run is held to the rule.
+/// store is left holding nothing of the region whichever task ran first. Each order is
+/// made, not waited for: the hold task ended at the release task's first poll, on one
+/// `Background` worker; and still running then, which takes two, one held in the hold
+/// while the other runs the release task.
 #[test]
 fn a_region_that_leaves_while_its_hold_is_taken_releases_the_name() {
-    let executor = Executor::builder().background_workers(2).build().expect("an executor");
-    let started = Instant::now();
-    let mut runs = 0;
-    let [ended, waited] = loop {
-        let store = Arc::new(Contract::default());
-        let mut frames = Frames::new(&store, Vec::new());
-        frames.ask(&store, LEAVING);
-        let residency: Arc<dyn AssetResidency> = store.clone();
-        let mut wanted = frames.regions.remove(&LEAVING).expect("asked for");
-        let baseline = wanted.baseline.to_bits();
-        let set = AssetSet::from_iter([SHARED]);
-        let holds = [LoadPriority(0), LoadPriority(1)].map(|priority| {
-            let residency = Arc::clone(&residency);
-            let set = set.clone();
-            driver_holds_off_the_frame(
-                &executor,
-                residency,
-                &mut wanted,
-                empty_baseline(),
-                set,
-                priority,
-            )
-        });
-        assert_eq!(holds, [true, false], "one hold task for a region, until its name is taken");
-        driver_releases(&executor, residency, &mut frames.scene, LEAVING, wanted)
-            .expect("not admitted");
-
-        // The release task lets the baseline's hold go last.
-        wait_until("the detached release ran", || !store.state().holds.contains_key(&baseline));
-        assert_eq!(live_holds(&store), [0_u64; 0], "run {runs}: no hold of the region is left");
-        let named = store.state().named;
-        assert_eq!(named, 2, "run {runs}: the baseline's hold and the set's, both taken");
-        runs += 1;
-        let looks = first_looks(LEAVING);
-        if looks.iter().all(|&seen| seen > 0) || runs == 1000 || started.elapsed() > LIMIT {
-            break looks;
-        }
-    };
-    executor.shutdown();
-    assert!(ended > 0, "in {runs} runs no release task found the hold task ended at first");
-    assert!(waited > 0, "in {runs} runs no release task found the hold task still running");
+    let one = Executor::builder().background_workers(1).build().expect("an executor");
+    assert_eq!(leave_while_holding(&one, true), [1, 0], "the release found the hold ended");
+    one.shutdown();
+    let two = Executor::builder().background_workers(2).build().expect("an executor");
+    assert_eq!(leave_while_holding(&two, false), [0, 1], "the release found the hold running");
+    two.shutdown();
 }
 
 /// A change of priority while a hold task is in flight waits for its name: the second
