@@ -40,6 +40,8 @@ pub(super) enum Rule {
     RenameAsksNothing,
     /// A renaming asks again only where it cancels: not for a load a claim keeps going.
     RenameAsksOnlyWhereItCancels,
+    /// A renaming that leaves a claimed asset named by no source records no failure.
+    UnnamedClaimRecordsNothing,
     /// A release forgets the recorded failures of its members.
     ReleaseForgetsFailures,
     /// A release cancels nothing: its hold's loads run.
@@ -56,6 +58,9 @@ pub(super) enum Rule {
     PriorityNeverFalls,
     /// A dependency waits at the priority of its own asking, never its dependant's.
     DependencyKeepsItsOwnPriority,
+    /// A priority passes from a hold to its members' loads and from a load to its
+    /// dependencies' loads, and never through a current version.
+    PriorityPassesOnlyThroughLoads,
     /// The memory budget is ignored.
     NoMemoryLimit,
     /// A load the memory budget would refuse unloads what is resident to make room.
@@ -139,6 +144,7 @@ mod tests {
         a_priority_kept_from_acceptance: PriorityIsKeptFromAcceptance, "a second hold raises a waiting load";
         a_priority_that_never_falls: PriorityNeverFalls, "the raise went with its hold";
         a_dependency_at_its_own_priority: DependencyKeepsItsOwnPriority, "a dependency waits at its dependant's priority";
+        a_priority_only_through_loads: PriorityPassesOnlyThroughLoads, "the reload waits at the hold's priority";
         no_memory_limit: NoMemoryLimit, "a refusal is recorded in the step that asked";
         unloading_to_make_room: UnloadsToMakeRoom, "a refusal is a value";
         a_refusal_that_keeps_the_generation: RefusalKeepsGeneration, "a refusal is recorded in the step that asked";
@@ -152,5 +158,6 @@ mod tests {
         a_withdrawal_that_unloads: WithdrawalUnloads, "a change of the index changes no answer by itself";
         a_withdrawn_load_run_unrecorded: WithdrawnLoadRunsUnrecorded, "the hold was asked for again";
         a_recurrent_version_that_asks_nothing: RecurrentAsksNothing, "the dependency is current again";
+        an_unnamed_claim_that_records_nothing: UnnamedClaimRecordsNothing, "an asset named by no source answers NotFound";
     }
 }

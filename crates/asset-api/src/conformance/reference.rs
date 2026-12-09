@@ -555,10 +555,18 @@ impl State {
             });
         self.swept = true;
         let claimed = old.is_some_and(|old| self.claims.contains_key(&key_of(id, old)));
-        if !held && !declared
-            || self.breaks(Rule::RenameAsksNothing)
+        if self.breaks(Rule::RenameAsksNothing)
             || claimed && self.breaks(Rule::RenameAsksOnlyWhereItCancels)
         {
+            return;
+        }
+        if !held && !declared {
+            // Named by no source and with no current version, the asset answers `newest`
+            // with the failure a request would record; the claimed load goes on.
+            let unnamed = !self.index.contains_key(&id) && !self.current.contains_key(&id);
+            if unnamed && !self.breaks(Rule::UnnamedClaimRecordsNothing) {
+                self.newest_once(id, priority, false);
+            }
             return;
         }
         match self.index.get(&id) {
@@ -826,21 +834,32 @@ impl State {
             self.count_keepers(&mut kept);
         }
 
-        // Priorities: a wanted load's own, from its claim, the holds whose member it loads
-        // and a renaming, then its dependants', highest first so that each is final once.
+        // Priorities: a wanted load's own, from its claim and a renaming, and a kept
+        // version's claim; then the holds' on what their members reach (the load of the
+        // named version and the current version); then what each load or kept current
+        // version passes to what its dependencies reach, highest first so that each is
+        // final once. Only a load's priority orders anything; a kept version's passes on.
+        let through_versions = !self.breaks(Rule::PriorityPassesOnlyThroughLoads);
         let mut best: BTreeMap<VersionKey, LoadPriority> = BTreeMap::new();
-        for &key in &wanted {
-            let mut priority = self.loads[&key].asked;
+        for &key in wanted.iter().chain(kept.iter().filter(|_| through_versions)) {
+            let mut priority = self.loads.get(&key).map(|load| load.asked).unwrap_or_default();
             if let Some(&claimed) = self.claims.get(&key) {
                 priority = priority.max(claimed);
             }
             best.insert(key, priority);
         }
+        // What an asset reaches that a priority can be given: its named version's load,
+        // and its current version where priorities pass through versions.
+        let reached_by = |state: &Self, id: AssetId| {
+            let current = state.current.get(&id).map(|&version| key_of(id, version));
+            [state.named_load(id), current.filter(|_| through_versions)]
+        };
         for hold in self.holds.values() {
             for member in hold.set.iter() {
-                if let Some(load) = self.named_load(member) {
-                    let priority = best.get_mut(&load).expect("a held load is wanted");
-                    *priority = (*priority).max(hold.priority);
+                for node in reached_by(self, member).into_iter().flatten() {
+                    if let Some(priority) = best.get_mut(&node) {
+                        *priority = (*priority).max(hold.priority);
+                    }
                 }
             }
         }
@@ -855,12 +874,18 @@ impl State {
                 if !inherits || best[&key].0 != level || !done.insert(key) {
                     continue;
                 }
-                for &dependency in self.loads[&key].dependencies() {
-                    if let Some(load) = self.named_load(dependency) {
-                        let priority = best.get_mut(&load).expect("a dependency's load is wanted");
+                let dependencies = match self.loads.get(&key) {
+                    Some(load) => load.dependencies(),
+                    None if self.is_current(key) => &self.resident(key).expect("kept").dependencies,
+                    None => continue,
+                };
+                for &dependency in dependencies {
+                    for node in reached_by(self, dependency).into_iter().flatten() {
+                        // A version a broken rule keeps without reaching has no priority.
+                        let Some(priority) = best.get_mut(&node) else { continue };
                         if priority.0 < level {
                             *priority = LoadPriority(level);
-                            buckets[usize::from(level)].push(load);
+                            buckets[usize::from(level)].push(node);
                         }
                     }
                 }
@@ -885,7 +910,7 @@ impl State {
             self.stats.cancelled += 1;
         }
         for (key, mut priority) in best {
-            let load = &self.loads[&key];
+            let Some(load) = self.loads.get(&key) else { continue };
             if self.breaks(Rule::PriorityIsKeptFromAcceptance) {
                 priority = load.priority;
             } else if self.breaks(Rule::PriorityNeverFalls) {

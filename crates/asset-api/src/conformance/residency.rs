@@ -57,12 +57,12 @@ pub trait ResidencyHarness: Harness {
     /// among those still in the source, or none. By itself this changes no answer and
     /// unloads nothing; a store that reloads by itself may, for an asset somebody has
     /// asked the newest version of, start loading the version the index names now. The
-    /// suite withdraws only what it provided, and never a version whose load a standing
-    /// claim wants while it is in flight: such a load reads on from a retired source in
-    /// one store and finds nothing to read in another, which no check may tell apart. That
-    /// leaves out no case of renaming: a check renames a load, claimed or not, by offering
-    /// a newer version of its asset, which leaves the old one in the source to be read, and
-    /// a load only a hold wants by withdrawing its version.
+    /// suite withdraws only what it provided. A load a standing claim wants that is in
+    /// flight when its version is withdrawn reads on from a retired source in one store
+    /// and finds nothing to read in another, which no check may tell apart: a check that
+    /// withdraws one looks at nothing its end decides. Otherwise a check renames a load,
+    /// claimed or not, by offering a newer version of its asset, which leaves the old one
+    /// in the source to be read, and a load only a hold wants by withdrawing its version.
     fn withdraw(&self, id: AssetId, version: AssetVersion);
 
     /// Whether the store runs its loads on workers of its own, so that a load can be in
@@ -81,7 +81,7 @@ pub trait ResidencyHarness: Harness {
 ///
 /// Panics on the first violated requirement.
 pub fn run_residency<H: ResidencyHarness>(make: impl Fn(Vec<ErasedLoader>) -> H) {
-    let checks: [fn(&H, &Gate); 30] = [
+    let checks: [fn(&H, &Gate); 32] = [
         a_hold_publishes_its_set,
         a_release_unloads_what_only_it_kept,
         unloaded_content_is_dropped_with_its_last_handle,
@@ -102,6 +102,7 @@ pub fn run_residency<H: ResidencyHarness>(make: impl Fn(Vec<ErasedLoader>) -> H)
         a_waiting_load_takes_its_highest_priority,
         a_released_hold_lowers_what_it_raised,
         a_dependency_waits_at_its_dependants_priority,
+        a_held_dependencys_reload_waits_at_the_holds_priority,
         a_waiting_load_is_not_overtaken,
         the_resident_budget_refuses_a_load,
         an_accepted_load_is_charged_before_it_ends,
@@ -111,6 +112,7 @@ pub fn run_residency<H: ResidencyHarness>(make: impl Fn(Vec<ErasedLoader>) -> H)
         a_kind_without_a_loader_is_published_from_the_index,
         a_withdrawn_version_stays_while_kept,
         a_withdrawn_load_a_hold_wanted_is_asked_for_again,
+        a_withdrawn_load_only_a_claim_wanted_runs_on_unnamed,
         a_version_current_again_asks_for_its_dependencies,
     ];
     for check in checks {
@@ -900,6 +902,36 @@ fn a_dependency_waits_at_its_dependants_priority<H: ResidencyHarness>(harness: &
     assert_eq!(gate.entered(), order, "a dependency waits at its dependant's priority");
 }
 
+/// A hold's priority passes through a resident current version to what it declares: the
+/// load of a held asset's dependency that a mount renamed, asked for at the lowest
+/// priority, waits at the hold's, ahead of a lower one that waited first.
+fn a_held_dependencys_reload_waits_at_the_holds_priority<H: ResidencyHarness>(
+    harness: &H,
+    gate: &Gate,
+) {
+    offer(harness, C, text("gamm1"));
+    offer(harness, A, text_with("alpha", [C]));
+    offer(harness, B, text("bravo"));
+    offer(harness, D, text("delta"));
+    hold(harness, [A], 9);
+    harness.settle();
+    let loaded = gate.entered().len();
+    window(harness, 5);
+    {
+        let _closed = gate.close();
+        // B takes the window first in any store; D then waits at five.
+        harness.catalog().request_newest(B, LoadPriority(10));
+        hold(harness, [D], 5);
+        // C is named at another version, which is asked for at nought; the hold reaches it
+        // through A's current version.
+        offer(harness, C, text("gamm2"));
+        harness.catalog().request_newest(C, LoadPriority(0));
+    }
+    harness.settle();
+    let order = ["bravo", "gamm2", "delta"];
+    assert_eq!(gate.entered()[loaded..], order, "the reload waits at the hold's priority");
+}
+
 fn a_waiting_load_is_not_overtaken<H: ResidencyHarness>(harness: &H, gate: &Gate) {
     offer(harness, A, text("alpha"));
     offer(harness, B, text("bravobravo"));
@@ -1220,6 +1252,36 @@ fn a_withdrawn_load_a_hold_wanted_is_asked_for_again<H: ResidencyHarness>(
     let now = stats(harness);
     assert_eq!((now.cancelled, now.resident_bytes, now.charged_bytes), (1, 5, 5));
     release(harness, held);
+}
+
+/// A withdrawal that leaves the index naming no version of an asset that only a claim
+/// asked for renames its load, which the claim keeps going: the asset answers `newest`
+/// with `NotFound` from that step, as `request_newest` would record, and nothing is
+/// cancelled. What the load's end records is not looked at (see
+/// [`ResidencyHarness::withdraw`]); the newest answer stays the failure whatever it is.
+fn a_withdrawn_load_only_a_claim_wanted_runs_on_unnamed<H: ResidencyHarness>(
+    harness: &H,
+    gate: &Gate,
+) {
+    offer(harness, A, text("alpha"));
+    let one = offer(harness, B, text("b one"));
+    window(harness, 5);
+    let unnamed = Some(failed(B, None, ErrorKind::NotFound));
+    {
+        let _closed = gate.close();
+        // B's load waits behind A's, which cannot end, and only its claim wants it.
+        harness.catalog().request_newest(A, LoadPriority(9));
+        harness.catalog().request_newest(B, PRIORITY);
+        let before = generation(harness);
+        harness.withdraw(B, one);
+        let answer = failure_of(harness.catalog().newest(B));
+        assert_eq!(answer, unnamed, "an asset named by no source answers NotFound");
+        assert!(generation(harness) > before, "recorded in the step of the withdrawal");
+        assert_eq!(stats(harness).cancelled, 0, "the claim keeps its load going");
+    }
+    harness.settle();
+    assert_eq!(failure_of(harness.catalog().newest(B)), unnamed, "and no end changes it");
+    assert_eq!(stats(harness).cancelled, 0);
 }
 
 /// A resident version that is not current keeps nothing it declares, so its dependency
