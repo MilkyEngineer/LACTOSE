@@ -806,7 +806,10 @@ holds each sentence)
   registered no `CollisionMeshLoader`, `InvalidData` for an asset of another kind under
   the name); `OverBudget { cooked_len, budget }`; or `Backend(kind)`, `bind_collision`
   failed (`Unsupported` from a backend that binds none, `InvalidData` from one handed a
-  structure it did not build). A `Backend` refusal is kept while the table reads the same
+  structure it did not build). A backend that wraps another forwards both methods or
+  binds no mesh, since the provided bodies answer for it and never reach the backend
+  inside: its regions then hold `Backend(Unsupported)`, which a test over the wrapper
+  sees. A `Backend` refusal is kept while the table reads the same
   version: the backend is asked again when the version changes or the region is loaded
   again, and not every tick. A refusal is state, not an event:
   `Physics::collision_refusal(region)` answers it from the sync that found it until the
