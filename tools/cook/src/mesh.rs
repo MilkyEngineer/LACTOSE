@@ -264,8 +264,8 @@ const IDENTITY: [f32; 16] =
 /// How far from the identity `binds_at_rest` lets an entry of a joint's place times its
 /// inverse bind matrix be: in the linear part, this; in the translation, this times one
 /// plus the joint's farthest coordinate from the origin. An exporter writes both matrices
-/// in `f32`, whose rounding over a chain of 64 joints leaves the product within a sixtieth
-/// of this, and over 256 within a thirty-fourth
+/// in `f32`, whose rounding over a chain of 64 joints leaves the product within about a
+/// sixtieth of this, and over 256 within a thirty-fourth
 /// (`a_bind_at_rest_passes_and_another_pose_does_not`); a mesh bound in another
 /// pose differs by a turn or a shift the eye sees, `1e-2` radians or a millimetre a metre,
 /// a hundred times the tolerance and more. It is a check of the source alone: the radius
@@ -729,8 +729,8 @@ mod tests {
         ]
     }
 
-    /// A chain of 256 joints, a skin's most, as an exporter writes it: each joint's rotation, a unit
-    /// quaternion in `f32`, and translation, up to 8 metres, in `f32`; each inverse bind
+    /// A chain of 256 joints, a skin's most, as an exporter writes it: each joint's rotation, a
+    /// unit quaternion in `f32`, and translation, up to 8 metres, in `f32`; each inverse bind
     /// matrix the inverse of the joint's place composed and inverted in `f32` arithmetic.
     /// The cook's places, composed in `f64` from the same `f32` values, pass; a turn of
     /// `1e-2` radians, or a shift of a millimetre a metre of reach, does not.

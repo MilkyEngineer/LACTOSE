@@ -199,7 +199,7 @@ is written twice, or is neither `null` nor an index, is refused, naming the node
   bottom row, and within `1e-4` times one plus the joint's farthest coordinate on each
   entry of the translation, computed in `f64` with additions, subtractions and products
   alone. An exporter's `f32` rounding over a chain of 64 joints leaves the product within
-  a sixtieth of that, and over 256, a skin's most, within a thirty-fourth; a mesh bound in
+  about a sixtieth of that, and over 256, a skin's most, within a thirty-fourth; a mesh bound in
   another pose misses it by a turn or a shift the eye sees, `1e-2` radians or a millimetre
   a metre. The reader's `1e-6` on a quaternion's unit length is up to `2e-6` a joint,
   since the matrix is built from the quaternion as written, which is `1.3e-4` over 64
@@ -735,7 +735,7 @@ the SPIR-V and MSL of two hosts, and loads the macOS host's metallibs.
 | Weights quantised to sum to 255, ties to the first, each byte its share rounded down or up, over two million sets; clusters within both bounds, each closed at the bound and not before, holding every vertex they name; the least radius | `src/mesh.rs`'s tests |
 | The sRGB curve round trip, and the mips' means, linear and sRGB, on a side of one and an odd side | `src/texture.rs`'s tests |
 | A URI resolved below the sources, percent-decoded, or refused | `src/geometry.rs`, `a_uri_resolves_below_the_sources_or_is_refused` |
-| Row 136: one call of `MeshLoader` on a mesh of three levels of 1,024, 128 and 16 triangles, and of `TextureLoader` on sRGB textures of 512, 1,024 and 2,048 texels a side with their mips, each alone and with the version hash, against the 0.5 ms slice | `tests/mesh.rs`, `the_mesh_kind_loads_against_the_slice`; `tests/texture.rs`, `the_texture_kind_loads_against_the_slice`; with `--run-ignored only --release --no-capture` |
+| Row 136: one call of `MeshLoader` on a mesh of three levels of 1,024, 128 and 16 triangles and on a stated mesh of 65,536 vertices, and of `TextureLoader` on sRGB textures of 512, 1,024, 2,048 and `Texture::SIDE_MAX`, 4,096, texels a side with their mips: the kind's loader's `load` alone, the store's synchronous call, against the 0.5 ms slice | `tests/mesh.rs`, `the_mesh_kind_loads_against_the_slice`; `tests/texture.rs`, `the_texture_kind_loads_against_the_slice`; with `--run-ignored only --release --no-capture` |
 
 ## Proof for milestone 2
 
