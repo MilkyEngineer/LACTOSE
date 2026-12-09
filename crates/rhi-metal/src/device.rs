@@ -397,8 +397,8 @@ impl Shared {
         read
     }
 
-    /// Reads from the driver, with no lock held, the value a timeline has reached, if its
-    /// handle resolves. Every signal of a timeline is the device's, so the value is one a
+    /// Reads from the driver, outside the records' lock, the value a timeline has reached, if
+    /// its handle resolves. Every signal of a timeline is the device's, so the value is one a
     /// submit or a host signal gave it.
     pub(crate) fn read_timeline(&self, timeline: TimelineHandle) -> Option<(TimelineHandle, u64)> {
         let object = self.timelines.resolve(timeline)?;

@@ -911,9 +911,10 @@ so each writes its report.
    report. Shader validation's canary goes second,
    `canary_metal_shader_validation_reports_a_read_past_a_buffer`, a read past a buffer through
    an address in push bytes, whose report (`Invalid load in 'device' or 'constant' address
-   space`) the run must hear; a canary the binary does not hold fails the step. Each test is judged as the Vulkan step judges one under Metal's validation (5.): no
-   report of shader validation's but the canary's, no assertion of API validation's, no other
-   line of the system log, and both banners unless it says it skipped. The entries are
+   space`) the run must hear; a canary the binary does not hold fails the step. Each test is
+   judged as the Vulkan step judges one under Metal's validation (5.): no report of shader
+   validation's but the canary's, no assertion of API validation's, no other line of the
+   system log, and both banners unless it says it skipped. The entries are
    appended to the report under `tests:`, with the count failed. On another device, such as
    the hosted runners' paravirtual one (`Metal 3 no`, verification row 188), or with
    `--cooked`, which brings no cooked shaders, it runs none and the report says why. A test

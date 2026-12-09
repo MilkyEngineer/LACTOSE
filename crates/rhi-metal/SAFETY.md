@@ -87,7 +87,7 @@ close:
   reads its `status` and its `error` alone, properties Metal sets from its completion thread,
   which `MTLCommandBuffer.h` declares atomic (`@property (readonly) MTLCommandBufferStatus
   status;` and `@property (nullable, readonly) NSError *error;`, with no `nonatomic`).
-  `read_queue` reads them with no lock held, on counts it took under the records' lock.
+  `read_queue` reads them outside the records' lock, on counts it took under it.
 - A command encoder's `useResource` does not retain the resource (`MTLRenderCommandEncoder.h`,
   `MTLComputeCommandEncoder.h`), so a submit keeps with its committed command buffers an
   `Arc` of every buffer, image and pipeline its encoders recorded, and its gates and point
@@ -189,7 +189,7 @@ Every lock is a `std::sync::Mutex`, taken through `lock`, which passes a poisoni
 
 | Lock | Holds | Taken by |
 |---|---|---|
-| `Shared::queues[q]` | nothing: the order of a queue's commits | `submit`, from the checks to the last commit |
+| `Shared::queues[q]` | nothing: the order of a queue's commits | `submit`, from its timelines' reads to the last commit |
 | `Shared::heap_state` | the samplers' objects and the retired ones | `write_heap_slot`, `clear_heap_slot`, `create_sampler`, `destroy_sampler`, and the device's making |
 | `Shared::records` (`Held`) | every record, and each queue's kept submits (`in_flight`) | every `Device` method that checks or updates a record; `read_queue`, twice, around its reads of status; `submit`'s checks and stamp, and the hold that keeps its command buffers |
 | a table entry's (`table.rs`) | one handle's object | an insert or a removal, after the records' hold that allocated or freed the handle; each resolve, by a `Device` method or an encoder |
@@ -197,11 +197,17 @@ Every lock is a `std::sync::Mutex`, taken through `lock`, which passes a poisoni
 
 The order is: a queue's lock or the heap's, never both and never two queues'; then the
 records'; then one entry's, a table's or a slot's, never two. An encoder takes one entry's
-lock alone, never the records'. No lock is held across a wait, a status read of a command
-buffer, the release of an object a drop may make last, or the caller's closure; the one driver
-call under a lock is the commit, under the queue's, which returns at once. The count of a
-queue's live command buffers is an atomic (`Shared::live`), so that an encoder's first
-command counts its buffer under no lock.
+lock alone, never the records'. A queue's lock is held across the submit's encoding, its
+reads of its timelines' values (`read_timeline`), its encoders' ending (`close`) and the
+event waits and signals it encodes, and across its commits, which return at once. The heap's
+lock is held across a read of the queues (`read_queues`, or `settled`), which reads each kept
+command buffer's status and each queue's event and drops the submits found ended, and across
+a slot's or a sampler's write into the argument buffer and a sampler's making. No lock is
+held across a wait or the caller's closure, and neither the records' lock nor an entry's or a
+slot's across a driver call, a status read of a command buffer or the release of an object a
+drop may make last: what a hold takes out is dropped after it. The count of a queue's live
+command buffers is an atomic (`Shared::live`), so that an encoder's first command counts its
+buffer under no lock.
 
 ## What Miri covers
 

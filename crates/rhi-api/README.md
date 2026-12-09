@@ -957,15 +957,15 @@ is a supertrait of `Encoder` so a backend recovers its own type in a submit.
 - Each of these is a rule of Vulkan's for a timeline semaphore whose breach is undefined
   behaviour and may hang its waiters. A host signal below a pending promise that waits for
   it is the way the host releases a submit made before its wait is met. On an Apple GPU a
-  submit whose wait the GPU reaches unmet is failed by the GPU's watchdog within five
-  seconds; one held 2 s survives (an M1 under macOS 27.2.1; Apple documents no figure). MoltenVK then loses the
-  device, and `rhi-metal` reports the failed command buffer as a loss. A submit made before
-  its wait is met is released within that time, by its host signal or by the submit whose
-  promise meets it; a stop between them, such as a debugger's, loses the device. On other
-  drivers each device backend's README names the deadline or says there is none. A wait the
-  timeline has already met holds nothing back, and a promise outlives its submit's
-  completion until the timeline reaches it: on Metal the backend's own event, encoded before
-  the caller's signals, completes a submit before its promise lands.
+  submit whose wait the GPU reaches unmet is failed by the GPU's watchdog after about five
+  seconds; one held 2 s survives (an M1 under macOS 27.2.1; Apple documents no figure).
+  MoltenVK then loses the device, and `rhi-metal` reports the failed command buffer as a
+  loss. A submit made before its wait is met is released within that time, by its host
+  signal or by the submit whose promise meets it; a stop between them, such as a debugger's,
+  loses the device. On other drivers each device backend's README names the deadline or says
+  there is none. A wait the timeline has already met holds nothing back, and a promise
+  outlives its submit's completion until the timeline reaches it: on Metal the backend's own
+  event, encoded before the caller's signals, completes a submit before its promise lands.
 - `wait_timeline` blocks until the point is reached or its timeout has passed, and returns
   whether the point was reached; it returns `false` only once the timeout has passed by
   `std::time::Instant`, measured from the call. A device backend whose driver's wait returns
@@ -1145,7 +1145,8 @@ backend makes it ("States").
 
 The second is a shader's code and what a shader reaches through data alone. A shader's code
 is the cook's and is trusted. A backend checks a module's form: its magic and version (on
-Metal the backend checks a metallib's magic, and Metal's loader its version), and on SPIR-V its `OpCapability` and `OpExtension` instructions against what the device enabled
+Metal the backend checks a metallib's magic, and Metal's loader its version), and on SPIR-V
+its `OpCapability` and `OpExtension` instructions against what the device enabled
 (`capability`, every backend that takes SPIR-V; a Metal target declares none, and Metal's
 compiler refuses what the GPU cannot run). What a malformed module does, and what a shader
 reaches through data alone (an address, a slot number or a sampler index in push bytes or in

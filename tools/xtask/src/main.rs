@@ -718,10 +718,10 @@ fn metal_tests_skipped(stdout: &str) -> Result<Option<String>, String> {
 /// The device tests of the Metal step: every ignored test of each binary of [`METAL_TESTS`] in
 /// a process of its own, on the system's default Metal device, under both validators, the
 /// first binary's canaries first ([`vulkan::METAL_API_CANARY`], [`vulkan::METAL_CANARY`]); then
-/// each of [`METAL_API_ALONE`] again under API validation alone ([`metal_test_command`]). Each reads the suite's cooked `shaders` and is
-/// judged by decision 5.10's rule ([`vulkan::judge_metal`]). Returns the report's entries and
-/// the tests that failed; a canary or a test of [`METAL_API_ALONE`] the binary does not hold
-/// is one.
+/// each of [`METAL_API_ALONE`] again under API validation alone ([`metal_test_command`]).
+/// Each reads the suite's cooked `shaders` and is judged by decision 5.10's rule
+/// ([`vulkan::judge_metal`]). Returns the report's entries and the tests that failed; a canary
+/// or a test of [`METAL_API_ALONE`] the binary does not hold is one.
 fn run_metal_tests(
     context: &Context,
     shaders: &Path,

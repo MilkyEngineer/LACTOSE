@@ -107,19 +107,20 @@ readbacks run under shader validation ("Residency" below).
   at its first draw or dispatch, and applies the pass's pipeline, viewport, scissor, push
   bytes and heap at each draw or dispatch where they changed; a render pass with no draw
   makes one at its end only to clear and store an attachment. The copies between two passes
-  share one blit encoder. Metal API validation warns of an encoder with no work and of state no draw
-  uses, and the gate counts every line, so none is made.
+  share one blit encoder. Metal API validation warns of an encoder with no work and of state
+  no draw uses, and the gate counts every line, so none is made.
 - **Residency.** A pass's `PassReach` becomes `useResource` on its command encoder as it is
   made: each declared buffer read or written, and each declared slot's texture read, at the
   pass's stages; the encoder waits for the fence of each block whose image the pass uses. A
   buffer reached through an address no pass declared is not resident (`SAFETY.md`, the second
-  residual). A missing `useResource` shows on the M1 (macOS 27.2) only as zeros read under
-  shader validation, never as a report: the GPU review's mutants that drop one fail a
-  readback under both validators, pass under API validation alone and with none, and write
-  no line on standard error or in the system log. So the output cases' readbacks under
-  shader validation catch it, and the gate's rule on reports does not. The GPU review reads
-  this as D45's premise, that a residency the backend leaves out is reported under shader
-  validation, not holding on macOS 27.2: a finding for the planner.
+  residual). A missing `useResource` shows on the M1 (macOS 27.2) only as a readback
+  mismatch, never as a report: of the GPU review's mutants that drop one, rusetex fails a
+  readback under both validators and passes under API validation alone and with none, and
+  rusebuf fails a lagging-reader readback in every mode; neither writes a line on standard
+  error or in the system log. So the output cases' readbacks catch it, and the gate's rule
+  on reports does not. The GPU review reads this as D45's premise, that a residency the
+  backend leaves out is reported under shader validation, not holding on macOS 27.2: a
+  finding for the planner.
 - **The local read** is framebuffer fetch: a fragment stage reads the attachment at its index
   as `[[color(n)]]`, and `local_read` records nothing. A draw whose pipeline reads an input
   with no attachment of its index marked is refused (`local-map`), which this backend checks
@@ -141,8 +142,12 @@ readbacks run under shader validation ("Residency" below).
   the records know: every value the event holds was given it by a command buffer that ran
   or by a host signal, and a point reached before the loss but not yet folded into the
   records is reached all the same. On the M1 the GPU's watchdog fails a submit whose wait it
-  reaches unmet within five seconds (one held 2 s survives), and the suite's loss cases lose
-  the device so (`lose` in `tests/conformance.rs`).
+  reaches unmet in about five seconds (one held 2 s survives), and the suite's loss cases
+  lose the device so (`lose` in `tests/conformance.rs`). The device's drop after a loss
+  leaks the whole device where a kept command buffer has not ended ("Locks", the drop that
+  waits): every live resource in its tables, once for each device lost, so a process that
+  recovers by making new devices leaks a full set each time. Narrowing the leak to what the
+  unended command buffers may reach is owed by `metal-suite` or later.
 
 ## Locks
 
@@ -150,9 +155,12 @@ readbacks run under shader validation ("Residency" below).
 The order is: a queue's lock or the heap's, never both and never two queues'; then the
 records'; then one entry's, a handle's in a table or a heap slot's. Recording takes one entry's
 lock alone, once for each handle between resets, and never the records'; the count of a
-queue's command buffers is an atomic. No lock is held across a wait, a read of a command
-buffer's status or the caller's closure: a host write and read lend their range under the
-records' lock, copy with none held, and clear the range in a second hold. `SAFETY.md`,
+queue's command buffers is an atomic. A queue's lock is held across a submit's encoding and
+its commits, and the heap's across a read of the queues, which reads command buffers' status
+and drops the submits found ended, and across a sampler's making. No lock is held across a
+wait or the caller's closure, and neither the records' lock nor an entry's across a driver
+call or a read of a command buffer's status: a host write and read lend their range under
+the records' lock, copy with none held, and clear the range in a second hold. `SAFETY.md`,
 "Locks", lists each lock and the calls that take it.
 
 The drop that waits is the device's last holder's (the device or an encoder): it waits for

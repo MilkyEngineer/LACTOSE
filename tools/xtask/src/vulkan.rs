@@ -1479,7 +1479,6 @@ pub struct Ended {
 }
 
 impl Ended {
-    /// Its standard output, then its standard error: what [`judge`] reads.
     #[must_use]
     /// Its standard output, then its standard error, each line whole: a process that
     /// aborted mid-line, as API validation's assertion does, leaves its output's last line

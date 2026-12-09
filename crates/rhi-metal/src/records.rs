@@ -707,8 +707,8 @@ mod tests {
     }
 
     /// A failed submit's promise refuses every submit's signal of its timeline, a later one
-    /// of its own queue's among them, and a host signal of it, until its stamp and its wait are known reached; then it
-    /// leaves, not folded in, and its point is retried.
+    /// of its own queue's among them, and a host signal of it, until its stamp and its wait
+    /// are known reached; then it leaves, not folded in, and its point is retried.
     #[test]
     fn a_failed_submits_promise_is_kept_until_its_stamp_and_waits_are_reached() {
         let mut records = records();
@@ -839,8 +839,8 @@ mod tests {
             self.timelines.push((point.timeline, point.value));
         }
 
-        /// What `Shared::read_timeline` learns, with no lock held: the greatest value the
-        /// timeline is awaited to reach that the driver's has reached.
+        /// What `Shared::read_timeline` learns, outside the records' lock: the greatest value
+        /// the timeline is awaited to reach that the driver's has reached.
         fn read_timeline(
             &self,
             records: &Records,

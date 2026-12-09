@@ -181,8 +181,8 @@ fn command_buffers_past_the_queue_bound_are_refused_without_blocking() {
             (0..HELD).map(|_| copying(&device, QueueRole::Graphics, from, to)).collect();
         step();
         let first = TimelinePoint { timeline: done, value: 1 };
-        // The watchdog fails a submit held past two to five seconds: from here to the host's
-        // signal the steps make no wait.
+        // The watchdog fails a submit held about five seconds (one held 2 s survives): from
+        // here to the host's signal the steps make no wait.
         device
             .submit(
                 QueueRole::Graphics,
