@@ -119,7 +119,8 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
 }
 
 /// The mip below `texels`, a mip of `side`, at `next`: each texel the mean of the two by
-/// two it covers, the last row or column repeated where a side is one or odd. A colour
+/// two at twice its coordinates, the one row or column counted twice where a side is one;
+/// where a side is odd and above one, its last row or column enters no texel below. A colour
 /// channel of an sRGB texture is averaged in linear light and encoded again, rounded to
 /// the nearest; alpha, and every channel of a linear texture, is the integer mean rounded
 /// half up.

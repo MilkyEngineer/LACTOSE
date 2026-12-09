@@ -157,16 +157,7 @@ pub async fn cook(
         }
     }
     assets.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    let mut claimed = BTreeMap::new();
-    let mut ids = Vec::with_capacity(assets.len());
-    for (name, ..) in &assets {
-        ids.push(claim(&mut claimed, name)?);
-    }
-    let graph = assets
-        .iter()
-        .zip(&ids)
-        .map(|((name, cooked, _), &id)| (id, (name.as_str(), cooked.header.dependencies())));
-    acyclic(&graph.collect())?;
+    let ids = identify(assets.iter().map(|(name, cooked, _)| (name.as_str(), cooked)))?;
     let mut builder = PackBuilder::new();
     let mut published = Vec::with_capacity(assets.len());
     let mut code = Vec::new();
@@ -302,6 +293,23 @@ async fn read_listed(
         ));
     }
     io.read_file(sources.join(file)).await.map_err(at(file))
+}
+
+/// The ID of each of `assets`, named and cooked, in order: each name claimed once
+/// ([`claim`]), and the assets refused where their dependencies form a cycle ([`acyclic`]).
+fn identify<'a>(assets: impl Iterator<Item = (&'a str, &'a CookedAsset)>) -> Result<Vec<AssetId>> {
+    let assets: Vec<(&str, &CookedAsset)> = assets.collect();
+    let mut claimed = BTreeMap::new();
+    let mut ids = Vec::with_capacity(assets.len());
+    for (name, _) in &assets {
+        ids.push(claim(&mut claimed, name)?);
+    }
+    let graph = assets
+        .iter()
+        .zip(&ids)
+        .map(|(&(name, cooked), &id)| (id, (name, cooked.header.dependencies())));
+    acyclic(&graph.collect())?;
+    Ok(ids)
 }
 
 /// Refuses assets whose dependencies form a cycle, naming each asset of the first cycle
@@ -526,5 +534,22 @@ mod tests {
         }
         let error = check(&[("a", a, &[b]), ("b", b, &[c]), ("c", c, &[b])]).unwrap_err();
         assert!(error.message().ends_with(": b -> c -> b"), "{error}");
+    }
+
+    /// What the cook runs on its assets before the pack: their IDs by name, and the cycle
+    /// check over the dependencies their headers hold.
+    #[test]
+    fn the_cook_identifies_its_assets_and_refuses_a_cycle_among_them() {
+        let asset = |dependencies: &[&str]| {
+            let dependencies = dependencies.iter().map(|name| AssetId::from_name(name));
+            CookedAsset::new::<lactose_renderer::Texture>(Vec::new(), dependencies)
+        };
+        let chain = [("a.mesh", asset(&["a.material"])), ("a.material", asset(&["outside"]))];
+        let ids = identify(chain.iter().map(|(name, cooked)| (*name, cooked))).unwrap();
+        assert_eq!(ids, [AssetId::from_name("a.mesh"), AssetId::from_name("a.material")]);
+        let cycle = [("a.mesh", asset(&["a.material"])), ("a.material", asset(&["a.mesh"]))];
+        let error = identify(cycle.iter().map(|(name, cooked)| (*name, cooked))).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert!(error.message().contains("its dependencies form a cycle"), "{error}");
     }
 }

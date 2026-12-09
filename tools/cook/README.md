@@ -1,12 +1,14 @@
 # lactose-cook
 
 The asset cooker, binary `ricotta` (architecture sections 2 and 14): a directory of
-authored sources cooked into one pack of SILO's format. It cooks two kinds:
-`lactose-anim`'s sim `Skeleton`, from glTF sources read by the cooker's own reader over
-serde_json, through a `Processor` of `asset-api`; and from milestone 2 `rhi-api`'s
-`CookedShader`, one for each entry point of a Slang source and each target, compiled by the
-pinned Slang release and on macOS by Apple's `metal`, and checked on what they emitted
-("The shader kind"). Both go into one pack through `lactose-asset`'s `PackBuilder`.
+authored sources cooked into one pack of SILO's format. From glTF sources, read by the
+cooker's own reader over serde_json, it cooks `lactose-anim`'s sim `Skeleton`, through a
+`Processor` of `asset-api`, and from milestone 3 `lactose-renderer`'s `Mesh`, `Material`
+and `Texture`, the textures from PNG images, by one rule from a source to its kinds
+("Several kinds from one source"). From milestone 2 it cooks `rhi-api`'s `CookedShader`,
+one for each entry point of a Slang source and each target, compiled by the pinned Slang
+release and on macOS by Apple's `metal`, and checked on what they emitted ("The shader
+kind"). All go into one pack through `lactose-asset`'s `PackBuilder`.
 
 | | |
 |---|---|
@@ -14,10 +16,11 @@ pinned Slang release and on macOS by Apple's `metal`, and checked on what they e
 | Determinism boundary | outside |
 | Unsafe | none, `#![forbid(unsafe_code)]` in the library and the binary; architecture section 21 lists `tools/cook` for the FFI to Slang and compression libraries, and Slang runs as a subprocess instead: `SAFETY.md` |
 
-**Status: two kinds, one pack per run.** The skeleton of milestone 1, and the shader kind
-of milestone 2's `slang` row. This file is the contract of the command line, the source
-schema and the shader checks; the cooked pack set, the rule by which a process mounts what
-the cooker writes, is `lactose-asset`'s ("The cooked pack set" below).
+**Status: five kinds, one pack per run.** The skeleton of milestone 1, the shader kind of
+milestone 2's `slang` row, and the mesh, material and texture kinds of milestone 3's
+`cook-mesh` row. This file is the contract of the command line, the source schema, the rule
+from a source to its kinds, and the shader checks; the cooked pack set, the rule by which a
+process mounts what the cooker writes, is `lactose-asset`'s ("The cooked pack set" below).
 
 ## Surface
 
@@ -43,8 +46,9 @@ without `--slangc` is refused (`InvalidData`).
 
 - **Sources.** Every regular file under the directory `SOURCES`, at any depth, whose name
   ends in `.gltf` is a source, hidden files included (a `._knight.gltf` a copy left behind
-  is one, and fails the cook if it is not a glTF document), and each cooks to one
-  `anim::skeleton`. Other files are ignored. A name that is only an ending, `.gltf` or
+  is one, and fails the cook if it is not a glTF document), and each cooks to the assets
+  "Several kinds from one source" names. Other files are read only where a source's URI
+  names them, a buffer or an image. A name that is only an ending, `.gltf` or
   `.glb` in any case, is refused (`InvalidData`): its asset's file name would be empty. A
   file whose name ends in `.glb` is refused (`Unsupported`), as is an entry that is
   neither a file nor a directory, a symbolic link among them, and a name that is not UTF-8
@@ -54,10 +58,11 @@ without `--slangc` is refused (`InvalidData`).
   system. `.slang` is held to the same rules. A tree with no source is refused
   (`NotFound`).
 - **Asset names.** An asset's name is its source's path below `SOURCES`, its components
-  joined by `/`, with `.gltf` replaced by `.skeleton`: `SOURCES/characters/knight.gltf` is
-  `characters/knight.skeleton`, and its ID is `AssetId::from_name` of that name. Where the
-  sources directory is does not enter a name. Two names with one ID, or a name whose ID is
-  `AssetId::NONE`, are refused.
+  joined by `/`, with `.gltf` replaced by its kind's ending: `SOURCES/characters/knight.gltf`
+  is `characters/knight.skeleton` and `characters/knight.mesh`, and each ID is
+  `AssetId::from_name` of its name. A material's and a texture's names are in "Several
+  kinds from one source". Where the sources directory is does not enter a name. Two names
+  with one ID, or a name whose ID is `AssetId::NONE`, are refused.
 - **Output.** One pack at `PACK`, whose file name must end in `.pack`; its directory is
   created. The pack is written whole by `Io::replace`, so a reader sees the previous pack or
   the new one, and nothing is written unless every source cooks. Every asset is stored as
@@ -68,6 +73,205 @@ without `--slangc` is refused (`InvalidData`).
   path concerned, for a source its path below `SOURCES`, and then names the node), and
   exit status 1. A panic prints a crash report and aborts
   (architecture section 5.1).
+
+## Several kinds from one source
+
+A `.gltf` source cooks to every kind it holds, by one rule. A later kind, `pose`'s render
+skeleton and clips or `terrain-impl`'s heights, joins it as one more reader under the same
+four points, and changes none of them.
+
+- **What a source holds is read from the source alone.** No option, file beside it or
+  listing says which kinds a source cooks to. A source none of whose nodes names a `mesh`
+  cooks exactly as at milestone 1: to its skeleton, by the skeleton's reading, which
+  refuses a source with no bone. It reads no buffer, and no other kind looks at it. A
+  source in which a node names a `mesh` cooks to its mesh, its mesh's materials and their
+  textures ("The mesh kind", "The material kind", "The texture kind"). It also cooks to
+  its skeleton where a node carries the mark under `extras.lactose`, or writes a key there
+  twice, which the skeleton's reading refuses ("The source schema").
+- **Each asset's name, and so its ID.** The source's path below `SOURCES`, its `.gltf`
+  replaced: `.skeleton`; `.mesh`; `.<i>.material` for the glTF material of index `i`, and
+  `.default.material` for glTF's default material, which a primitive with no `material`
+  uses. A texture is named for its image, not for a source: the image's path below
+  `SOURCES` with `.png` replaced by `.srgb.texture` or `.linear.texture`, by the format its
+  use reads it in ("The texture kind"). Two materials, of one source or of two, that use
+  one image in one format name one texture, which the cook writes once. Every ID is
+  `AssetId::from_name` of the name, and a name claimed twice is refused. A later kind
+  takes an ending of its own.
+- **Each kind's bytes are a function of what its own reading reads.** A kind's asset has
+  the same bytes, version and ID whether or not the source holds another kind. The
+  knight's skeleton is the same with its mesh node and without it, and its mesh the same
+  with its marks and without them (`tests/mesh.rs`). The skeleton's reading reads the
+  nodes, their marks and the skins' joints. The mesh's reads the mesh nodes, their
+  meshes, the skin and the buffers. Neither reads what the other writes.
+- **Dependencies, and the cycle check.** A mesh depends on its materials, and a material
+  on its textures, as sets (`crates/renderer/README.md`, "Cooked kinds"). A skeleton and
+  a texture depend on nothing. Each asset is loaded back through its kind's loader, with
+  its dependencies, before it is added, so a value the runtime refuses or reads as another
+  is never cooked. Before the pack is written, the cook refuses assets whose dependencies
+  form a cycle (`InvalidData`): the message names the cycle by its assets' names, found
+  from the asset of lowest ID. A dependency the pack does not hold is not followed; the
+  store resolves it from the mounted set. No kind today can form a cycle. The check is
+  for the kinds that join the rule later.
+
+The collision export of `collision-impl` is no asset of a source (D174, "The collision
+kind"). Under this rule it is the triangles of the mesh nodes the mesh kind reads, read the
+same way, in the source's own space.
+
+## The mesh kind
+
+A source in which a node names a `mesh` cooks to one `lactose-renderer` `Mesh`, named
+`<stem>.mesh`, of `render::mesh` at format version 1 (`crates/renderer/README.md`, "Cooked
+kinds"). Every node that names a mesh is drawn, with every primitive of its mesh, in the
+engine's frame. Each refusal names the source, then the node, the mesh, the primitive, the
+material, the texture, the image, the sampler or the accessor at fault.
+
+- **What is read.** Of each mesh node, its `mesh` and `skin`. Of each mesh, its
+  `primitives` and its `extras`. Of each primitive:
+  - `mode` (4, triangles, alone);
+  - its `attributes` `POSITION` and `NORMAL`, both required;
+  - `TEXCOORD_0`, zero without it;
+  - `JOINTS_0` and `WEIGHTS_0` on a skinned mesh;
+  - `indices`, each vertex in order without them;
+  - `material`.
+
+  Accessors are read whole, through their views' `byteStride`. Positions and normals are
+  `FLOAT`. Texture coordinates and weights are `FLOAT`, or a normalised `UNSIGNED_BYTE` or
+  `UNSIGNED_SHORT`. Joints are an `UNSIGNED_BYTE` or `UNSIGNED_SHORT`, and indices any
+  unsigned type. A primitive of another mode, morph targets, a sparse accessor,
+  `JOINTS_1` or `WEIGHTS_1`, and any entry of `extensionsRequired` are refused
+  (`Unsupported`).
+- **Buffers.** A buffer is the file its `uri` names, percent-decoded and resolved against
+  the source's directory. The file must stay below `SOURCES` (`InvalidData`), and the
+  listing of `SOURCES` must hold it in exactly that case (`NotFound`, on every host). A
+  `data:` URI or another scheme is refused (`Unsupported`), as is a buffer with no `uri`,
+  a binary glTF's. The file must hold the buffer's `byteLength`; bytes past it are not
+  read.
+- **Places.** A mesh node with no skin is placed by its transform in the source's root
+  space: its own composed with every ancestor's, `matrix` or translation, rotation and
+  scale, a scale of any factor allowed. One whose determinant is zero or below, which
+  flattens or mirrors the mesh, is refused. A normal is carried by the transform's
+  cofactor matrix and made unit length again. A skinned mesh's vertices are its bind pose,
+  taken as written: glTF ignores a skinned node's transform. Then the half turn ("The
+  engine's frame"). Each component is rounded once to `f32`, a negative zero written as
+  `+0`. A normal of no direction is refused.
+- **Levels of detail are authored** (decision 5.8): the cook makes none. A source names
+  them by a mark on each glTF mesh object, not on the node:
+
+  ```json
+  "extras": { "lactose": { "level": { "index": 0, "switch": 0.25 } } }
+  ```
+
+  `index` is the level, 0 the finest. `switch` is the level's `MeshLevel::switch`: the
+  least projected size the level is drawn at, the bound's radius over the distance times
+  `1 / tan(fov_y / 2)`. That is a fraction of half the view's height, never pixels
+  (`crates/renderer/README.md`, "The cull"). The meshes the mesh nodes name all carry a
+  mark, or none does; none gives one level of switch 0. The marked levels run from 0 with
+  none missing, at most `Mesh::LEVELS_MAX`, 8. Every mesh of one level gives the same
+  switch, and the switches fall strictly from level 0, each from 0 to
+  `MeshLevel::SWITCH_MAX`, 16. A level is every primitive of the nodes whose meshes are
+  marked with it. The mark is read as a node's is: an object at every level, no unknown
+  key, no key written twice.
+- **Parts and clusters.** A primitive's triangles go to a part of its level by pipeline:
+  its material's axes, `ALPHA_TESTED` for `MASK` and `TWO_SIDED` for `doubleSided`, and
+  `SKINNED` for a skinned mesh. A level's parts ascend by pipeline index. Within a part, the
+  triangles come in the order of the nodes in the tree's preorder, then of the primitives,
+  then as written. They fill clusters greedily, and a cluster closes where the next
+  triangle would take it past `shader::CLUSTER_TRIANGLES`, 64, or
+  `shader::CLUSTER_VERTICES`, 128, vertices. A cluster's vertices are those its triangles
+  name, in the order first named, its indices local bytes. A vertex two clusters use is
+  written once in each, so no cluster shares a vertex with another. A triangle that names
+  one vertex twice covers nothing and is left out; a primitive with none left is refused.
+  Nothing is welded across primitives, and no triangle is reordered.
+- **Materials.** In the order the clusters first name them. A cluster names its
+  primitive's.
+- **Skin.** Every mesh node has one skin, or none does; mixed are refused. `bones` is the
+  skin's joint count, 1 to `Mesh::BONES_MAX`, and a skin vertex's joints index the skin's
+  `joints` in order. The render skeleton of lane `pose` binds them, and its inverse bind
+  matrices, which this kind does not read. Four influences a vertex. The weights are
+  quantised to bytes that sum to 255. Each weight's share of their sum, times 255, is
+  rounded down, and the bytes left over go one each to the shares that lost the most, the
+  first first where two lost alike. All of it is in `f64`. A zero weight's joint is
+  written as 0. A weight below zero, no weight above zero, and a weighted joint at or past
+  the skin's count are refused.
+- **Radius.** For a mesh with no skin, the least `f32` whose square, in `f64`, is at least
+  every vertex's squared distance from the origin, as `Mesh::validate` holds it. For a
+  skinned mesh, at least that and the skin's reach. For each vertex and each joint that
+  weights it, the reach is the vertex's distance from the joint's rest pivot plus the
+  joint's chain. The chain is the rest distances from the joint to its parent's pivot, and
+  so on to the top node, and from the top node's pivot to the origin. That is the farthest
+  any turn of the joints about their pivots carries the vertex, links held at their rest
+  lengths. A clip that moves a joint away from its parent is `pose`'s to bound.
+
+## The material kind
+
+Each material a mesh's clusters name cooks to one `Material`, of `render::material` at format
+version 1, named as "Several kinds from one source" says. It is glTF's metallic-roughness
+material.
+
+- **Factors.** glTF's defaults where a field is absent: base colour 1, metallic 1,
+  roughness 1, `alphaCutoff` 0.5, normal scale 1, emissive 0. `surface` is 0. Each is
+  rounded once to `f32`.
+- **Alpha mode.** `OPAQUE` or `MASK`, which gives the clusters `ALPHA_TESTED`. `BLEND` is
+  refused (`Unsupported`): milestone 3 draws no blended surface (decision 5.8).
+  `doubleSided` gives `TWO_SIDED`.
+- **Textures.** `baseColorTexture` is the base colour texture, and `emissiveTexture` the
+  emissive, each read as `Rgba8Srgb`. `normalTexture` is the normal texture, read as
+  `Rgba8Unorm`, its `scale` the normal scale. `metallicRoughnessTexture` is the surface
+  texture, read as `Rgba8Unorm`: roughness in green and metallic in blue, as glTF has them,
+  and occlusion in red. A texture read through a coordinate other than `TEXCOORD_0` is
+  refused (`Unsupported`).
+- **Occlusion.** `occlusionTexture` is read only as the red of the surface texture, the
+  one image every exporter writes for the two. Its `strength` is `occlusion`, and with no
+  occlusion texture `occlusion` is 0. An occlusion texture of another image, or read
+  through another sampler or coordinate, and one with no metallic-roughness texture, are
+  refused (`Unsupported`), naming the packing to export.
+- **Samplers.** `magFilter` `NEAREST` or `LINEAR`. `minFilter` one of the four
+  `*_MIPMAP_*` filters, its two halves the minifying and the mip filter. `wrapS` and
+  `wrapT` `REPEAT` or `CLAMP_TO_EDGE`. With no sampler, or a field absent, linear and
+  repeating. Every texture is cooked with its mips, so a `minFilter` of `NEAREST` or
+  `LINEAR`, which reads no mip, is refused (`Unsupported`), as is `MIRRORED_REPEAT`, which
+  `rhi-api` has no form of.
+- **Images.** An image is a PNG file below `SOURCES` that its `uri` names, resolved as a
+  buffer's is. A JPEG, by its `mimeType`, by a `.jpg` or `.jpeg` ending, or by its bytes'
+  magic, is refused (`Unsupported`), telling the author to export a PNG (D176). So is an
+  image in a buffer view. An ending in another case, `.PNG`, is refused with its rename,
+  as a source's is.
+
+## The texture kind
+
+Each image a material uses cooks, once for each format its uses read it in, to one
+`Texture`, of `render::texture` at format version 1, uncompressed RGBA with every mip
+(decision 5.8). It is decoded by the `png` crate, 0.18.1, without its default features
+(D176).
+
+- **The PNG forms read.** Every colour type: grey, RGB, palette, grey with alpha, RGBA.
+  Every bit depth PNG allows each: 1, 2, 4 and 8 for grey and palette, 8 and 16 for the
+  others. A grey or palette image of fewer than eight bits is expanded as PNG defines, a
+  grey sample of `n` bits scaled to `255 v / (2^n - 1)`. A `tRNS` chunk gives alpha, and
+  an image with neither alpha nor `tRNS` is opaque. Grey is copied to the three colours.
+  A sixteen-bit sample `v` becomes `(255 v + 32767) / 65535`, the nearest eight-bit value.
+  The texels are rows from the first, as the vertex's `v` runs.
+- **Refused.** An interlaced image (`Unsupported`, telling the author to export it
+  without), an animated one with `acTL` (`Unsupported`), a JPEG (`Unsupported`),
+  anything the decoder refuses (`InvalidData`), and a side above `Texture::SIDE_MAX`,
+  4096, refused before the decoder allocates for it. Among what the decoder refuses is
+  a chunk's CRC or the zlib stream's Adler-32 that does not match, since checksums are
+  checked.
+- **Colour space is the use's, never the file's.** As glTF 2.0 requires, the `gAMA`,
+  `sRGB`, `iCCP` and `cHRM` chunks are not read, and text chunks are skipped. An image
+  used as base colour or emissive is `Rgba8Srgb`: its texels are as written, taken as
+  sRGB-encoded. One used as normal or surface is `Rgba8Unorm`: its texels are as written,
+  taken as linear. An image with an `sRGB` chunk used as a normal map cooks to the same
+  texels as one without.
+- **Mips.** `floor(log2(max(width, height))) + 1` of them, mip `n` of `max(1, width >>
+  n)` by `max(1, height >> n)`. Each texel of a mip is the mean of the two by two texels at
+  twice its coordinates in the mip above. Where a side is one, its one row or column
+  counts twice. Where a side is odd and above one, its last row or column enters no texel
+  below. In an `Rgba8Unorm` texture, and for alpha in either format, the mean is the
+  integer `(a + b + c + d + 2) / 4`. In an `Rgba8Srgb` texture each colour channel is
+  averaged in linear light. Each value is decoded by the sRGB curve, the four summed in
+  one order in `f64`, and the mean encoded again, rounded to the nearest. The curve's
+  power is `libm`'s `pow`.
 
 ## The shader kind
 
@@ -290,14 +494,16 @@ and names the source, the entry and, where one alone is read, the target; nothin
 
 ## The glTF reader
 
-The reader reads the JSON form, `.gltf`, of glTF 2.0 (`asset.version` of major version 2),
-and of it only: each node's `name`, `children`, `translation`, `rotation`, `scale`,
-`matrix` and `extras`, and each skin's `joints`. Every other property is ignored, scenes
-included: every node without a parent is a root of the walk. A source's rest poses are its
-nodes' transforms, so the reader needs no buffer data: inverse bind matrices, meshes and
-animation data are not read, and a source whose `.bin` is missing cooks (the committed
-fixture's is). A binary glTF is refused by its name and, under a `.gltf` name, by its
-magic.
+The reader reads the JSON form, `.gltf`, of glTF 2.0 (`asset.version` of major version 2).
+For the skeleton it reads only each node's `name`, `children`, `translation`, `rotation`,
+`scale`, `matrix` and `extras`, and each skin's `joints`. For a mesh it reads besides
+what "The mesh kind" and "The material kind" list. Every other property is ignored, scenes
+included: every node without a parent is a root of the walk. A skeleton's rest poses are its
+nodes' transforms, so the skeleton's reading needs no buffer data: inverse bind matrices
+and animation data are not read. A source that names no mesh cooks with its `.bin`
+missing. A source that names a mesh reads its buffers. The committed knight's
+`knight.bin` holds its inverse bind matrices, which no kind reads yet, and its mesh. A
+binary glTF is refused by its name and, under a `.gltf` name, by its magic.
 
 Every object the reader reads is read only when written as a JSON object: the document,
 `asset`, each node and each skin, and every object of the mark ("The source schema"). An
@@ -449,12 +655,36 @@ the SPIR-V and MSL of two hosts, and loads the macOS host's metallibs.
   none of them into a fused multiply-add, so a source gives the same bits on every host.
 - **Compression.** zstd at a fixed level on one thread is a function of its input for the
   `zstd` version `Cargo.lock` pins.
+- **Meshes.** Places are composed and applied in `f64` with the operations above, and
+  normals made unit length by a square root. Each value is rounded once to `f32`, and a
+  negative zero is written as `+0`. Clusters are filled in the source's order, a cluster's
+  local indices kept in a `BTreeMap`, and the levels and parts in `BTreeMap`s by level and
+  pipeline. Weights are quantised in `f64` with a stable sort on `total_cmp`, and the
+  radius found by `f64` squares and `f32::next_up`. No step reads a hash map's order or
+  a fused or fast-math operation.
+- **Textures.** The PNG decoder and its inflate are integer arithmetic. A linear mip is
+  integer arithmetic, and an sRGB mip's curve is `libm`'s `pow`, IEEE arithmetic in
+  software, with its sums in one order. Textures are cooked in byte order of their names,
+  each once, from a `BTreeMap`.
+- **How CI checks it.** The golden tests run in the `check` job on Linux, Windows and
+  macOS. Each compares a published version, the hash of the header and the bytes, with
+  bytes written by hand in the test: the knight's mesh and material, and the texture of
+  every committed image (`tests/mesh.rs`, `tests/texture.rs`). A host whose cook writes
+  another byte fails there. `a_mesh_source_cooks_to_the_same_bytes_twice` cooks one tree
+  twice, once written in reverse order, and compares the packs.
 
 ## Not in this crate yet
 
-- The other kinds: clips and state machines from glTF animations and the machine's
-  source, meshes, textures, materials, scenes and collision (architecture section 2's
+- The other kinds: the render skeleton, clips and state machines from glTF skins,
+  animations and the machine's source (lane `pose`), scenes and regions (`cook-region`),
+  collision (`collision-impl`, `cook-collision`) and terrain (architecture section 2's
   list), and `.glb`.
+- Of meshes and textures: generated levels of detail and a mesh simplifier, and
+  block-compressed textures (decision 5.8, D170); JPEG and other image formats (D176);
+  morph targets, sparse accessors, more than four influences, a second texture
+  coordinate, blended materials, and glTF extensions. Each is refused, not ignored.
+  Clustering is greedy in the source's order, with no spatial ordering or vertex cache
+  optimisation.
 - For shaders: a compute shader, which the reader takes and `xtask gpu` makes a pipeline
   of, but which no engine shader is and no test cooks; the varyings, which the format does
   not carry, so a vertex and a fragment entry of different sources are not matched; and the
@@ -462,8 +692,25 @@ the SPIR-V and MSL of two hosts, and loads the macOS host's metallibs.
   checked, not carried: the push block at `[[buffer(0)]]` and the heap at `[[buffer(1)]]`.
 - A processor registry and a choice of processor by anything but the `.gltf` ending.
 - Incremental cooks, a cache, and the directory watch of milestone 3 (D153).
-- Dependencies between assets: a skeleton has none, so the cycle check of
-  `CookedHeader::dependencies` is the clip processor's to add.
+
+## Proof for milestone 3
+
+| Property | Where |
+|---|---|
+| The committed knight cooks to its skeleton, its mesh and its default material. The mesh and the material are golden values worked out by hand from `knight.gltf` and `knight.bin`, compared by version, which hashes the bytes, and loaded from the pack through a store. The mesh has its skin, its weights quantised (0.75 and 0.25 to 191 and 64), its reach and the half turn | `tests/mesh.rs`, `the_knight_cooks_to_its_skeleton_its_mesh_and_its_material` |
+| One source gives its sim skeleton and its mesh, each with the bytes and ID it has alone: the knight without its mesh node gives the same skeleton, reading no buffer, and without its marks the same mesh and material | `tests/mesh.rs`, `a_skeleton_and_a_mesh_have_the_bytes_each_has_alone`; `tests/refusals.rs`, `a_source_with_no_mesh_reads_no_buffer` |
+| Three marked levels, finest first, with their switches. A part for each pipeline, `ALPHA_TESTED` and `TWO_SIDED` from the material. Clusters within the bounds holding the source's triangles in order, each vertex placed by its node's transform, a scale and a half turn among them. Materials in the order of first use, and the least radius | `tests/mesh.rs`, `levels_parts_clusters_and_places_follow_the_source` |
+| A material's factors, its four textures with their samplers, occlusion from the surface texture, and its golden bytes. A mesh depends on its materials and a material on its textures, and the store resolves the mesh to all of them | `tests/mesh.rs`, `a_material_holds_its_factors_textures_and_samplers`, `a_mesh_depends_on_its_materials_and_a_material_on_its_textures` |
+| Each texture's golden bytes from a committed PNG, mips included: RGBA8 with `sRGB` and `gAMA` chunks as sRGB and as linear, a 2-bit palette with `tRNS`, 16-bit RGB, 4-bit grey, and grey with alpha. CI runs it on three hosts. One image two sources use in one format cooks once | `tests/texture.rs`, `each_image_cooks_to_its_golden_bytes`; `tests/mesh.rs`, `a_texture_two_sources_use_is_cooked_once` |
+| Each refusal of the mesh and material reading, on a mutated source, and nothing written. The list: a mode, morph targets, a sparse accessor, a missing `NORMAL`, a component type and a shape, an accessor past its view, ragged indices, an index past the vertices, a mirroring and a flattening transform, a required extension, `BLEND`, `TEXCOORD_1`, `MIRRORED_REPEAT`, a `minFilter` with no mip, occlusion alone and of another image, a `data:` URI, no buffer `uri`, a buffer outside the sources, missing, in another case or short, a JPEG by name and by `mimeType`, an image in a buffer view, `.PNG`, an image in another case, a level mark on one mesh of two, a missing level, two switches for a level, rising switches, a ninth level, an unknown key in the mark, a mark as an array, and no triangle left | `tests/mesh.rs`, `each_refusal_of_a_mutated_mesh_source` |
+| The skin's refusals: `JOINTS_1`, mesh nodes of different skins, a joint past the skin, and weights none above zero | `tests/mesh.rs`, `each_refusal_of_a_mutated_skin` |
+| The PNG refusals: interlaced, animated, a JPEG under a PNG's name, a damaged CRC, a truncated file, bytes that are no PNG, and a side above 4096 | `tests/texture.rs`, `each_refused_image` |
+| A mesh source cooks to the same pack twice and from its tree written in reverse order | `tests/mesh.rs`, `a_mesh_source_cooks_to_the_same_bytes_twice` |
+| Assets whose dependencies form a cycle are refused before the pack, naming the cycle; a dependency outside the pack is not followed | `src/cook.rs`, `dependencies_that_form_a_cycle_are_refused`, `the_cook_identifies_its_assets_and_refuses_a_cycle_among_them` |
+| Weights quantised to sum to 255, ties to the first; clusters within both bounds, holding every vertex they name; the least radius | `src/mesh.rs`'s tests |
+| The sRGB curve round trip, and the mips' means, linear and sRGB, on a side of one and an odd side | `src/texture.rs`'s tests |
+| A URI resolved below the sources, percent-decoded, or refused | `src/geometry.rs`, `a_uri_resolves_below_the_sources_or_is_refused` |
+| Row 136: one call of `MeshLoader` on a mesh of three levels of 1,024, 128 and 16 triangles, and of `TextureLoader` on sRGB textures of 512, 1,024 and 2,048 texels a side with their mips, each alone and with the version hash, against the 0.5 ms slice | `tests/mesh.rs`, `the_mesh_kind_loads_against_the_slice`; `tests/texture.rs`, `the_texture_kind_loads_against_the_slice`; with `--run-ignored only --release --no-capture` |
 
 ## Proof for milestone 2
 
