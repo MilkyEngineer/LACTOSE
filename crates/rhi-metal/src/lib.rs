@@ -25,18 +25,26 @@ mod encoder;
 #[cfg(target_os = "macos")]
 mod heap;
 #[cfg(target_os = "macos")]
-mod holders;
-#[cfg(target_os = "macos")]
 mod pipeline;
 #[cfg(target_os = "macos")]
 mod raw;
 #[cfg(target_os = "macos")]
-mod records;
-#[cfg(target_os = "macos")]
 mod submit;
-#[cfg(target_os = "macos")]
+
+// The state with no driver in it, compiled for tests on every target, so that the nightly
+// Miri job, on Linux, runs their unit tests (`SAFETY.md`, "What Miri covers"). Off macOS only
+// those tests use them.
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "used by the macOS device alone"))]
+mod holders;
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "used by the macOS device alone"))]
+mod records;
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "used by the macOS device alone"))]
 mod table;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "used by the macOS device alone"))]
 mod wait;
 
 #[cfg(target_os = "macos")]
@@ -44,7 +52,7 @@ pub use device::MetalDevice;
 
 /// Takes a lock, through a poisoning: a test that fails while a lock is held reports its
 /// own failure, not a panic in every call after it.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }

@@ -23,7 +23,7 @@ leaves to the backend.
 | Item | What it is |
 |---|---|
 | `MetalDevice::new(DeviceRequest)` | A device on the Metal device whose name contains the request's `adapter`, or on the system's default, with a heap and sampler table of the sizes the request asks for. `Unsupported` for a request with a surface; where there is no Metal device; for a device without tier 2 argument buffers, the Metal 3 family or an Apple GPU family, each one it lacks named; for a heap or a sampler table of no entries, a heap past 500,000 entries (Apple's limit of textures one tier 2 argument buffer reaches), or a sampler table that with its placeholder passes the device's `maxArgumentBufferSamplerCount`. `NotFound` for an adapter no device's name contains. `ResourceExhausted` where Metal makes no queue, event or argument buffer. A pipeline cache that fails a check starts empty and is no error |
-| `MetalDevice::gpu_time(&self, &[TimelinePoint]) -> Result<Option<Duration>>` | The GPU time of a frame (decision 5.17 of the milestone 3 plan): from the earliest GPU start to the latest GPU end over the command buffers of the submits that signal the frame's points, or `None` where that interval overlaps a command buffer of another submit. **Not built:** its body is `todo!()`, no test reaches it, and the body, with the keeping of each submit's command buffers past its completion that it reads, is lane `metal-suite`'s |
+| `MetalDevice::gpu_time(&self, &[TimelinePoint]) -> Result<Option<Duration>>` | The GPU time of a frame (decision 5.17 of the milestone 3 plan): from the earliest GPU start to the latest GPU end over the command buffers of the submits that signal the frame's points, or `None` where that interval overlaps a command buffer of another submit. **Not built:** it returns `Unsupported` on a live device and `DeviceLost` on a lost one, and no test reaches it; the body, with the keeping of each submit's command buffers past its completion that it reads, is lane `metal-suite`'s |
 
 `MetalDevice` is a `Device`; its encoders are `Box<dyn Encoder>`. Its sink is sent nothing:
 Metal API validation and shader validation write to standard error, where `cargo xtask gpu`
@@ -33,9 +33,17 @@ What lane `metal-layer` adds for a surface, named here and not built: `MetalDevi
 taking a request whose `surface` names a window, whose view's `CAMetalLayer` the device
 presents to on the present role, which shares the graphics queue; the swapchain of the
 contract's "The swapchain" over that layer's drawables, with `acquire`, `present` and
-`resize`; and the present thread's rules for the layer, which AppKit changes on the main
-thread alone. Until then `Harness::device` with `presents` and every swapchain case get
-`Unsupported`.
+`resize`; the display-time report, each present's `CAMetalDrawable.presentedTime`, a zero
+one left out (the contract's display-time table); and the present thread's rules for the
+layer, which AppKit changes on the main thread alone. Until then `Harness::device` with
+`presents` and every swapchain case get `Unsupported`.
+
+What lane `metal-suite` owes, named here and not built: the body of `gpu_time`; an output
+case of an aliased image written by a lagging writer, which only the blocks' fences order
+(the GPU review's `probe_alias_fence_orders_a_lagging_writer`), with a pass of it under API
+validation alone or with no validator, through `METAL_API_ALONE` in `tools/xtask`, since
+shader validation serialises the work and hides a missing fence; and residency held by
+readbacks run under shader validation ("Residency" below).
 
 ## What the device makes
 
@@ -44,10 +52,13 @@ thread alone. Until then `Harness::device` with `presents` and every swapchain c
   reported set is fixed by that: memoryless colour and depth, a memoryless attachment that
   survives a local read, coherent host memory; no multi-draw indirect, no indirect count and
   no 64-bit buffer atomics. The limits are Apple's for every Apple family: eight colour
-  attachments, a viewport extent of 16384 and bounds of -16384 to 16383 in x and y
-  (verification row 183, probed by `viewport_at_the_far_bound_draws_in_x_and_in_y`), and
-  2^30 threadgroups a dimension, MoltenVK's figure on the M1, since Apple's tables state no
-  limit below 2^32 - 1. `DeviceInfo` names the backend `metal`, the device and
+  attachments, and a viewport extent of 16384 and bounds of -16384 to 16383 in x and y
+  (verification row 183, probed by `viewport_at_the_far_bound_draws_in_x_and_in_y`). The
+  threadgroups of a dimension are those of the widest workgroup the contract allows there
+  whose threads stay below 2^32: 33554431 in x and in y, of a workgroup 128 wide, and
+  67108863 in z, of one 64 deep. A grid of 2^32 threads or more in a dimension ran nothing
+  on the M1, with no report and no loss; `dispatch_at_the_group_limit_runs_its_last_group_in_each_dimension`
+  runs each limit to its last group. `DeviceInfo` names the backend `metal`, the device and
   `Metal 3, Apple family <n>`, its highest.
 - **Queues by role.** Two `MTLCommandQueue`s: the graphics role's, and the compute role's own
   (`QueuePath::Own`); the present role shares the graphics queue. Command buffers of one
@@ -58,6 +69,18 @@ thread alone. Until then `Harness::device` with `presents` and every swapchain c
   queue's event therefore reaches a stamp once that submit and every submit before it on the
   queue have ended, and what the device counts as pending is completion. Submits commit in
   stamp order under the queue's lock.
+- **The queues' bound.** Each queue is made with `newCommandQueueWithMaxCommandBufferCount:`
+  at 256 command buffers (`COMMAND_BUFFERS_MAX`), four times Metal's default. Metal blocks a
+  thread that asks a queue holding that many for one more, as
+  `metal_blocks_a_command_buffer_past_the_queues_bound` shows on the M1, so the device asks it
+  for none past the bound: it counts each queue's command buffers, an encoder's from its
+  first command and a submit's head, and gives a place back when it releases one uncommitted
+  or reads that a submit's have all ended. Past 256 an encoder's first command fails the
+  encoder with `ResourceExhausted`, which its submit returns, and a submit whose head the
+  queue cannot hold is refused with `ResourceExhausted`, before the queue's lock, changing
+  nothing. A place comes back once a read of the queue sees the command buffer end, which
+  may follow a wait for its submit's point by a moment, so a caller at the bound waits for
+  an earlier submit and retries.
 - **Memory.** A `Device` buffer is of private storage, an `Upload` or `Readback` buffer of
   shared storage, which the host reads and writes through its contents with no flush.
   `buffer_address` is the buffer's `gpuAddress`. A block is a placement `MTLHeap` of private,
@@ -90,7 +113,13 @@ thread alone. Until then `Harness::device` with `presents` and every swapchain c
   made: each declared buffer read or written, and each declared slot's texture read, at the
   pass's stages; the encoder waits for the fence of each block whose image the pass uses. A
   buffer reached through an address no pass declared is not resident (`SAFETY.md`, the second
-  residual).
+  residual). A missing `useResource` shows on the M1 (macOS 27.2) only as zeros read under
+  shader validation, never as a report: the GPU review's mutants that drop one fail a
+  readback under both validators, pass under API validation alone and with none, and write
+  no line on standard error or in the system log. So the output cases' readbacks under
+  shader validation catch it, and the gate's rule on reports does not. The GPU review reads
+  this as D45's premise, that a residency the backend leaves out is reported under shader
+  validation, not holding on macOS 27.2: a finding for the planner.
 - **The local read** is framebuffer fetch: a fragment stage reads the attachment at its index
   as `[[color(n)]]`, and `local_read` records nothing. A draw whose pipeline reads an input
   with no attachment of its index marked is refused (`local-map`), which this backend checks
@@ -104,61 +133,92 @@ thread alone. Until then `Harness::device` with `presents` and every swapchain c
 - **Indirect draws and dispatches** read one record from the buffer at the offset given; a
   count above one is refused (`capability`), since the device reports no multi-draw
   indirect.
-- **Loss** is a value: the device reads each kept command buffer's status as its queue's
-  event passes it, and one that ended in error marks the device lost; every call after is
-  `DeviceLost`.
+- **Loss** is a value, as the contract's "Device loss" states: the device reads each kept
+  command buffer's status as its queue's event passes it, and one that ended in error marks
+  the device lost; every call after is `DeviceLost`, but these. A `wait_timeline` after a
+  loss returns `true` at once for a point the timeline has reached and `DeviceLost` for any
+  other. Reached is the timeline's event's own value, read with no lock held, not the value
+  the records know: every value the event holds was given it by a command buffer that ran
+  or by a host signal, and a point reached before the loss but not yet folded into the
+  records is reached all the same. On the M1 the GPU's watchdog fails a submit whose wait it
+  reaches unmet within five seconds (one held 2 s survives), and the suite's loss cases lose
+  the device so (`lose` in `tests/conformance.rs`).
 
 ## Locks
 
-`Shared::records` holds every record (`src/records.rs`). The order is: a queue's lock or the
-heap's, never both and never two queues'; then the records'; then one entry's, a handle's in a
-table or a heap slot's. Recording takes one entry's lock alone, once for each handle between
-resets, and never the records'. No lock is held across a wait or the caller's closure: a host
-write and read lend their range under the records' lock, copy with none held, and clear the
-range in a second hold.
+`Shared::records` holds every record (`src/records.rs`) and each queue's submits in flight.
+The order is: a queue's lock or the heap's, never both and never two queues'; then the
+records'; then one entry's, a handle's in a table or a heap slot's. Recording takes one entry's
+lock alone, once for each handle between resets, and never the records'; the count of a
+queue's command buffers is an atomic. No lock is held across a wait, a read of a command
+buffer's status or the caller's closure: a host write and read lend their range under the
+records' lock, copy with none held, and clear the range in a second hold. `SAFETY.md`,
+"Locks", lists each lock and the calls that take it.
 
 The drop that waits is the device's last holder's (the device or an encoder): it waits for
 each queue's event to pass its last submit, then for each command buffer it keeps to complete,
 so that shader validation's reports, which Metal writes as a command buffer completes, are
-written before the device's objects go.
+written before the device's objects go. After a loss it waits for neither, since a command
+buffer behind the failed one waits for an event nothing signals until the watchdog fails it
+too: the drop reads each kept command buffer's status once and returns. Where one has not
+ended, it leaks the device, every object of it, for the life of the process, since what a
+command buffer reaches through the heap's argument buffer is the device's and Metal keeps
+none of it for the command buffer.
 
 ## Tests
 
 Every test that makes a device is ignored by a plain run, which may have no Metal device of the
 required set. `cargo xtask gpu`'s Metal step runs every ignored test of the `integration`
-binary in a process of its own, under Metal API validation and shader validation together,
-shader validation's canary first (`tools/xtask/README.md`, "GPU runs"); it runs none on a
-device of another set, such as the hosted runners' (verification row 188), and says so.
+binary and then of the library in a process of its own, under Metal API validation and shader
+validation together, API validation's canary first and shader validation's second
+(`tools/xtask/README.md`, "GPU runs"); it runs none on a device of another set, such as the
+hosted runners' (verification row 188), and says so.
 
 - `tests/conformance.rs`: every case of `lactose-rhi-api`'s suite, one test each, under the
   capabilities the device reports. The contract cases make their pipelines of the suite's
-  MSL stand-ins (`Harness::shader_target`). A case of a check null alone makes, a case that
-  needs a device loss, a window or a SPIR-V module, and the case of compute sharing the
-  graphics queue are skipped and say why. The output cases say they skipped: their shaders
-  cooked for Metal and their readbacks are lane `metal-suite`'s.
+  MSL stand-ins (`Harness::shader_target`), the output cases theirs of the suite's cooked
+  stages. A case of a check null alone makes, a case that needs a window or a SPIR-V module,
+  and the case of compute sharing the graphics queue are skipped and say why, as is the case
+  of the validators' canaries, whose canaries are Vulkan's. The loss cases lose the device by
+  the GPU's watchdog: a submit waits for a point nothing signals, and the harness waits for
+  its signal until the device is lost. The case of a draw that reads an input with no
+  attachment of its index marked runs under a harness that says the backend renders nothing
+  (`RendersNothing`), so that the suite asks for the refusal this backend makes.
 - `tests/device.rs`: the device's facts, sent nothing when clean; a request outside what the
   device offers refused (a heap or a sampler table of no entries, a heap past 500,000, a
   sampler table past the device's, an adapter no device has); the suite's cooked `copy` and
-  `triangles` stages making their pipelines both as MSL and as metallib; the viewport at its
-  bounds in x and in y (row 183); and shader validation's canary, a read past a buffer
-  through an address in push bytes, whose report the Metal step must hear.
+  `triangles` stages making their pipelines both as MSL and as metallib, and a metallib that
+  does not start with `MTLB` refused; the viewport at its bounds in x and in y (row 183); a
+  dispatch at the `compute_groups` limit in each dimension, to its last group; API
+  validation's canary, a dispatch of a kernel that reads a buffer at an index no call binds,
+  whose abort and assertion the Metal step must hear; and shader validation's canary, a read
+  past a buffer through an address in push bytes, whose report the Metal step must hear.
+- `tests/threads.rs`: command buffers released on threads with no autorelease pool, 300
+  encoders each dropped, reset or refused at its submit with none submitted (Metal's
+  autoreleased counts kept each such buffer for the thread's life, and the 65th blocked); a
+  queue held at its bound, whose next encoder and next submit are refused, not blocked, and
+  whose submits are taken again once a place comes back; and 2,000 submits from four threads
+  on both queues, each waiting for a point of the other queue, none lost.
 - In `src/`: the records' checks and fixed interleavings (`records.rs`), the handle table's
   drops outside its entry lock and a race of its generations on threads (`table.rs`), the
   holders' count (`holders.rs`), the waits' slices (`wait.rs`), a constant's size, the write
   mask and the cache's seal (`pipeline.rs`), and a dispatch's limit, an integer clear, a
-  copy's rows and the overlap of two regions (`encoder.rs`). Nightly runs these under Miri
-  ("What Miri covers" in `SAFETY.md`).
+  copy's rows and the overlap of two regions (`encoder.rs`); and on a device, Metal's
+  blocking past a queue's bound and a completed submit's command buffers released on a thread
+  with no pool (`device.rs`). The nightly job runs those of `records.rs`, `table.rs`,
+  `holders.rs` and `wait.rs` under Miri on Linux ("What Miri covers" in `SAFETY.md`).
 
 ## Records
 
-The M1 (macOS 27.2.1, Xcode 27.2), by `cargo xtask gpu --driver system --only metal` and by
-the gate, `cargo xtask gpu`, alike: Metal API validation and shader validation together,
-every line on standard error counted.
+The M1 (macOS 27.2.1, Xcode 27.2), by the gate, `cargo xtask gpu`: Metal API validation and
+shader validation together, every line on standard error counted.
 
 | Tests | Passed | Skipped | Failed |
 |---|---|---|---|
-| The suite's 186 cases | 111 contract cases | 75: 31 null alone, 28 output cases, 9 no window, 4 no loss, 2 SPIR-V, compute sharing the graphics queue | 0 |
-| The device's own 5 | 5 | 0 | 0 |
+| The suite's 186 cases | 141: 116 contract cases, the 4 loss cases among them, and 25 output cases | 45: 30 null alone, 9 no window, 2 SPIR-V, 2 a capability not reported (indirect count, creation feedback), compute sharing the graphics queue, the validators' canaries | 0 |
+| The device's own 7 | 7 | 0 | 0 |
+| The threads' 5 | 5 | 0 | 0 |
+| The library's 2 on a device | 2 | 0 | 0 |
 
 The case of a dispatch at the `compute_groups` limit dispatches 4,194,304 groups in each
 dimension above that, as the suite does on every backend, and says so.

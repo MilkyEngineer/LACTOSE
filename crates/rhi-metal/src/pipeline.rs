@@ -213,6 +213,9 @@ fn specialisation(value: ConstantValue) -> ([u8; 4], MTLDataType) {
     }
 }
 
+/// The first bytes of a Metal library, the `metallib` container `xcrun metallib` writes.
+const METAL_LIBRARY_MAGIC: &[u8] = b"MTLB";
+
 /// Makes the library of a stage's code: MSL source compiled as MSL 3.1, or a Metal library's
 /// bytes.
 fn library(
@@ -229,8 +232,11 @@ fn library(
             .newLibraryWithSource_options_error(&NSString::from_str(source), Some(&options))
             .map_err(|e| refused("newLibraryWithSource:options:error:", &e));
     }
-    if code.is_empty() {
-        return Err(invalid("a Metal library of no bytes"));
+    // A Metal library starts with its magic. Bytes that do not are no library, refused here,
+    // where Metal's loader would read them as one; the version in the header after the magic
+    // is Metal's loader's to check.
+    if !code.starts_with(METAL_LIBRARY_MAGIC) {
+        return Err(invalid("a Metal library that does not start with `MTLB`"));
     }
     // SAFETY: the bytes are live for the call; a null queue and destructor ask libdispatch
     // to copy them, so the object owns its own copy.

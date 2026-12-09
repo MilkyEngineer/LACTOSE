@@ -6,7 +6,9 @@ use core::ops::Deref;
 use core::ptr::NonNull;
 
 use lactose_core::{Error, ErrorKind, Result};
-use lactose_rhi_api::{Capabilities, DeviceInfo, DeviceRequest, QueueLayout, QueuePath};
+use lactose_rhi_api::{
+    Capabilities, DeviceInfo, DeviceRequest, QueueLayout, QueuePath, WORKGROUP_SIZE_MAX,
+};
 use objc2::mutability::IsRetainable;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -18,6 +20,8 @@ use objc2_metal::{
     MTLSamplerState, MTLSharedEvent, MTLTexture,
 };
 
+use crate::device::COMMAND_BUFFERS_MAX;
+
 // `MTLCreateSystemDefaultDevice` returns no device to a process that has not linked
 // CoreGraphics (Apple's documentation of the function), which nothing else here links.
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -27,16 +31,17 @@ unsafe extern "C" {}
 ///
 /// # Safety
 ///
-/// Apple documents the protocol's objects as safe to use from several threads at once: every
-/// method may be called from any thread, concurrently, with no external lock. The objects
-/// this is implemented for are those Apple's "Metal objects and thread safety" list as
-/// thread-safe (`SAFETY.md`, "Shared objects").
+/// The object may be used from any thread, concurrently, with no external lock, by the calls
+/// the backend makes on it. The SDK headers mark most of these protocols `NS_SWIFT_SENDABLE`;
+/// buffers, textures and heaps carry no mark and are argued by the calls made on them
+/// (`SAFETY.md`, "Shared objects").
 pub(crate) unsafe trait Shareable {}
 
 macro_rules! shareable {
     ($($protocol:ident),+ $(,)?) => {
         $(
-            // SAFETY: Apple's thread-safety list names the protocol (`SAFETY.md`).
+            // SAFETY: the SDK header marks the protocol `NS_SWIFT_SENDABLE`, or the backend's
+            // calls on it are argued in `SAFETY.md`, "Shared objects".
             unsafe impl Shareable for ProtocolObject<dyn $protocol> {}
         )+
     };
@@ -203,7 +208,14 @@ pub(crate) fn open(request: &DeviceRequest) -> Result<Opened> {
             u64::from(request.samplers) + 1
         )));
     }
-    let queue = || device.newCommandQueue().map(Mtl::new).ok_or_else(|| none("newCommandQueue"));
+    // Bounded: the device counts each queue's command buffers and refuses one past the bound,
+    // where Metal would block the thread that asked for it (`device::COMMAND_BUFFERS_MAX`).
+    let queue = || {
+        device
+            .newCommandQueueWithMaxCommandBufferCount(COMMAND_BUFFERS_MAX)
+            .map(Mtl::new)
+            .ok_or_else(|| none("newCommandQueueWithMaxCommandBufferCount:"))
+    };
     let event = || device.newSharedEvent().map(Mtl::new).ok_or_else(|| none("newSharedEvent"));
     let queues = [queue()?, queue()?];
     let events = [event()?, event()?];
@@ -219,7 +231,7 @@ pub(crate) fn open(request: &DeviceRequest) -> Result<Opened> {
         heap_slots: request.heap_slots,
         samplers: request.samplers,
         colour_attachments: COLOUR_ATTACHMENTS,
-        compute_groups: [COMPUTE_GROUPS; 3],
+        compute_groups: COMPUTE_GROUPS,
         viewport_extent: [VIEWPORT_EXTENT; 2],
         viewport_bounds: VIEWPORT_BOUNDS,
     };
@@ -234,9 +246,15 @@ pub(crate) fn open(request: &DeviceRequest) -> Result<Opened> {
 /// The colour attachments of a render pass on every Apple family ("Metal feature set tables").
 const COLOUR_ATTACHMENTS: u32 = 8;
 
-/// The threadgroups of a dispatch in each dimension the backend reports: 2^30, MoltenVK's
-/// figure on the M1 under the same driver. Apple's tables state no limit below `2^32 - 1`.
-const COMPUTE_GROUPS: u32 = 1 << 30;
+/// The threadgroups of a dispatch in each dimension the backend reports: as many as keep the
+/// thread position in the grid within 32 bits for the widest workgroup the contract allows in
+/// that dimension, `floor((2^32 - 1) / WORKGROUP_SIZE_MAX[d])`. A shader reads the position as
+/// a `uint`; Apple's tables state no limit on the groups below `2^32 - 1`.
+pub(crate) const COMPUTE_GROUPS: [u32; 3] = [
+    u32::MAX / WORKGROUP_SIZE_MAX[0],
+    u32::MAX / WORKGROUP_SIZE_MAX[1],
+    u32::MAX / WORKGROUP_SIZE_MAX[2],
+];
 
 /// The largest viewport on an Apple family: its largest render target, 16384 texels a side
 /// on Apple3 and later ("Metal feature set tables").

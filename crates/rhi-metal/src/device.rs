@@ -1,9 +1,11 @@
 //! The device: what every handle resolves to, the records and their locks, and the calls of
 //! `Device`.
 
+use core::any::Any;
+use core::ops::{Deref, DerefMut};
 use core::time::Duration;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -27,7 +29,7 @@ use objc2_metal::{
 };
 
 use crate::convert;
-use crate::encoder::MetalEncoder;
+use crate::encoder::{CommandBuffer, Gate, MetalEncoder};
 use crate::heap::{self, Buffer, Heap, Sampler, Texture};
 use crate::holders::Holders;
 use crate::pipeline::{self, Cache, Reads};
@@ -169,19 +171,61 @@ struct HeapState {
     retired: Vec<(Stamps, Mtl<Sampler>)>,
 }
 
-/// One queue's command buffers committed and not known complete, by the stamp of the
-/// submit that committed them: what the device reads a loss from.
-type InFlight = VecDeque<(u64, Vec<Committed>)>;
+/// A submit's command buffers, committed and not seen to end, and what they reach: each
+/// object its encoders resolved, their gates and the events of its points. Kept so that no
+/// destroy, reset or drop releases what a command buffer may still use, a destroy after a
+/// loss among them: `useResource` does not retain what it is given (`MTLRenderCommandEncoder.h`),
+/// and a loss stops no command buffer.
+pub(crate) struct Flight {
+    pub(crate) seq: u64,
+    pub(crate) buffers: Vec<Committed>,
+    #[expect(dead_code, reason = "held for its drop, once the command buffers end")]
+    pub(crate) reached: Vec<Arc<dyn Any + Send + Sync>>,
+    #[expect(dead_code, reason = "held for its drop, once the command buffers end")]
+    pub(crate) gates: Vec<Mtl<Gate>>,
+}
+
+/// One queue's submits not seen to end, in their stamps' order: what the device reads a loss
+/// from.
+type InFlight = VecDeque<Flight>;
+
+/// What the records' lock guards: the records, and each queue's command buffers in flight,
+/// which a submit adds to in its hold after its commits and a read of the queue takes from.
+/// It reads as the records.
+pub(crate) struct Held {
+    records: Records,
+    in_flight: [InFlight; RAW_QUEUES],
+}
+
+impl Deref for Held {
+    type Target = Records;
+
+    fn deref(&self) -> &Records {
+        &self.records
+    }
+}
+
+impl DerefMut for Held {
+    fn deref_mut(&mut self) -> &mut Records {
+        &mut self.records
+    }
+}
+
+/// The most command buffers a command queue holds uncompleted. Each queue is opened with it
+/// (`raw::open`), and the device refuses one more rather than ask Metal for it, which would
+/// block until one completes: three frames in flight, each of up to 85 command buffers on a
+/// queue, a submit's one and one for each of its encoders that recorded a command.
+pub(crate) const COMMAND_BUFFERS_MAX: usize = 256;
 
 /// What a device, its encoders and its submits share.
 ///
 /// The locks, in the one order any call takes them: a queue's (`queues`) or the heap's
 /// (`heap_state`), never both; then the records' (`records`); then one entry's, a handle's
-/// in a table or a heap slot's (`slots`), or a queue's command buffers in flight
-/// (`in_flight`). Recording takes an entry's lock alone. No lock but a queue's or the
-/// heap's is held across a driver call, and none across a wait or the caller's closure. A
-/// destroying call is one: the last count of a driver object is dropped once the records',
-/// entry and slot locks are given up.
+/// in a table or a heap slot's (`slots`). Recording takes an entry's lock alone. No lock but
+/// a queue's or the heap's is held across a driver call, and none across a wait or the
+/// caller's closure. A destroying call is one: the last count of a driver object is dropped
+/// once the records', entry and slot locks are given up. `SAFETY.md`, "Locks", lists the
+/// calls that take each.
 pub(crate) struct Shared {
     pub(crate) device: Mtl<raw::Device>,
     pub(crate) caps: Capabilities,
@@ -190,12 +234,16 @@ pub(crate) struct Shared {
     pub(crate) raw_queues: [Mtl<Queue>; RAW_QUEUES],
     /// Each queue's own event: the stamp of the last submit whose command buffers all ended.
     pub(crate) events: [Mtl<Event>; RAW_QUEUES],
-    in_flight: [Mutex<InFlight>; RAW_QUEUES],
+    /// Each command queue's command buffers the device made and has not given back: counted
+    /// as an encoder's first command or a submit makes one, given back as an encoder lets an
+    /// uncommitted one go, a refused submit lets its first go, or a read of the queue finds a
+    /// submit's all ended. Never past [`COMMAND_BUFFERS_MAX`], so no call blocks in Metal.
+    live: [AtomicUsize; RAW_QUEUES],
     /// Taken by a submit through its checks, its driver calls and its hold after.
     pub(crate) queues: [Mutex<()>; QUEUES],
     heap_state: Mutex<HeapState>,
     pub(crate) heap: Heap,
-    pub(crate) records: Mutex<Records>,
+    pub(crate) records: Mutex<Held>,
     lost: AtomicBool,
     /// The device objects and encoders that hold the device (`hold`).
     holders: Holders,
@@ -212,7 +260,7 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    pub(crate) fn records(&self) -> MutexGuard<'_, Records> {
+    pub(crate) fn records(&self) -> MutexGuard<'_, Held> {
         lock(&self.records)
     }
 
@@ -223,9 +271,17 @@ impl Shared {
     }
 
     /// A holder's drop. The last waits for every queue to complete what it was given, as the
-    /// contract's last drop waits for every submit; one made while the thread unwinds a panic
-    /// with a submit pending leaks the device instead, which keeps every object a command
-    /// buffer in flight may use for the life of the process.
+    /// contract's last drop waits for every submit, then for each command buffer it kept to
+    /// end. One made while the thread unwinds a panic with a submit pending leaks the device
+    /// instead, which keeps every object a command buffer in flight may use for the life of
+    /// the process.
+    ///
+    /// After a loss it waits for nothing: a command buffer behind the one that failed waits
+    /// for an event nothing will signal until the GPU's watchdog fails it too, about five
+    /// seconds a submit. It reads whether every kept command buffer has ended, and where one
+    /// has not, it leaks the device: what a command buffer reaches through the heap's
+    /// argument buffer, the placeholder and the samplers, is the device's, and Metal keeps
+    /// none of it for the command buffer.
     pub(crate) fn let_go(self: &Arc<Self>) {
         if !self.holders.let_go() {
             return;
@@ -243,22 +299,37 @@ impl Shared {
         for queue in 0..RAW_QUEUES {
             let received = self.records().queues[queue].received;
             let _ = self.wait_queue(queue, received, None);
+            if self.records().lost {
+                break;
+            }
             // The queue's event passes a submit as its last command buffer runs its signal,
             // before that buffer ends. Each kept buffer is waited for to its end, so that
             // nothing of Metal's for it, shader validation's report of a fault among it, is
             // left to run after the device's objects go.
-            let left: Vec<Retained<ProtocolObject<dyn MTLCommandBuffer>>> =
-                lock(&self.in_flight[queue])
-                    .iter()
-                    .flat_map(|(_, buffers)| buffers)
-                    .map(|buffer| buffer.0.clone())
-                    .collect();
-            for buffer in &left {
+            for buffer in &self.kept(queue) {
                 // SAFETY: a committed buffer; a wait blocks this thread alone.
                 unsafe { buffer.waitUntilCompleted() };
             }
             let _ = self.read_queue(queue);
         }
+        if self.records().lost {
+            let unended = (0..RAW_QUEUES)
+                .flat_map(|queue| self.kept(queue))
+                .any(|buffer| !ended(buffer.status()));
+            if unended {
+                core::mem::forget(Arc::clone(self));
+            }
+        }
+    }
+
+    /// The command buffers `queue` keeps, each counted once more, taken under the records'
+    /// lock for a driver call made after it.
+    fn kept(&self, queue: usize) -> Vec<Retained<CommandBuffer>> {
+        self.records().in_flight[queue]
+            .iter()
+            .flat_map(|flight| &flight.buffers)
+            .map(|buffer| buffer.0.clone())
+            .collect()
     }
 
     /// The records queue a role's submits go to.
@@ -266,43 +337,54 @@ impl Shared {
         queue_index(self.caps.queues.serving(role))
     }
 
-    /// Reads from the driver, with no lock held but the in-flight list's, the stamp of the
-    /// last submit to `queue` whose command buffers have all ended, and marks the device lost
-    /// where a command buffer it kept ended in error: one of a later submit, whose error
-    /// stops the queue's event short of it, or one of a submit the event has passed. A
-    /// submit's buffers are kept until the event has passed it and each has ended, so that
-    /// the error of one is read wherever it is.
+    /// Reads from the driver the stamp of the last submit to `queue` whose command buffers
+    /// have all ended, and marks the device lost where a command buffer it kept ended in
+    /// error. A submit's buffers are kept until the event has passed it and each has ended,
+    /// so that the error of one is read wherever it is: those read are of the submits the
+    /// event has passed and of the first it has not, whose error stops the event short of
+    /// it. A later submit's error is read once the event reaches the one before it.
+    ///
+    /// No lock is held across a driver call (architecture section 3): the kept buffers are
+    /// counted once more under the records' lock, their status read with none held, and the
+    /// submits found ended taken out in a second hold. Their count is given back after the
+    /// device's last count of each is dropped.
     pub(crate) fn read_queue(&self, queue: usize) -> Option<u64> {
         let value = raw::value(&self.events[queue]);
-        let ended = |buffer: &Committed| {
-            matches!(
-                buffer.0.status(),
-                MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
-            )
-        };
-        let mut done = Vec::new();
-        let left: Vec<Retained<ProtocolObject<dyn MTLCommandBuffer>>> = {
-            let mut in_flight = lock(&self.in_flight[queue]);
-            while in_flight
-                .front()
-                .is_some_and(|(seq, buffers)| *seq <= value && buffers.iter().all(ended))
-            {
-                done.extend(in_flight.pop_front().map(|(_, buffers)| buffers));
+        let kept: Vec<(u64, Vec<Retained<CommandBuffer>>)> = self.records().in_flight[queue]
+            .iter()
+            .take_while(|flight| flight.seq <= value.saturating_add(1))
+            .map(|flight| (flight.seq, flight.buffers.iter().map(|b| b.0.clone()).collect()))
+            .collect();
+        let mut failed = false;
+        let mut through = None;
+        let mut contiguous = true;
+        for (seq, buffers) in &kept {
+            let statuses: Vec<MTLCommandBufferStatus> =
+                buffers.iter().map(|buffer| buffer.status()).collect();
+            failed |= statuses.contains(&MTLCommandBufferStatus::Error);
+            contiguous &= *seq <= value && statuses.into_iter().all(ended);
+            if contiguous {
+                through = Some(*seq);
             }
-            in_flight.iter().flat_map(|(_, buffers)| buffers).map(|b| b.0.clone()).collect()
-        };
-        let failed = |buffer: &ProtocolObject<dyn MTLCommandBuffer>| {
-            buffer.status() == MTLCommandBufferStatus::Error
-        };
-        if done.iter().flatten().any(|buffer| failed(&buffer.0)) || left.iter().any(|b| failed(b)) {
+        }
+        if failed {
             self.mark_lost();
         }
+        if let Some(through) = through {
+            let mut taken = Vec::new();
+            {
+                let mut held = self.records();
+                let in_flight = &mut held.in_flight[queue];
+                while in_flight.front().is_some_and(|flight| flight.seq <= through) {
+                    taken.extend(in_flight.pop_front());
+                }
+            }
+            let count = taken.iter().map(|flight| flight.buffers.len()).sum();
+            drop(taken);
+            drop(kept);
+            self.give_back(queue, count);
+        }
         Some(value)
-    }
-
-    /// Keeps a submit's command buffers, committed, until its stamp is read.
-    pub(crate) fn keep(&self, queue: usize, seq: u64, buffers: Vec<Committed>) {
-        lock(&self.in_flight[queue]).push_back((seq, buffers));
     }
 
     /// Reads every queue's completed value, each queue the layout gives its own once.
@@ -358,21 +440,28 @@ impl Shared {
         )
     }
 
-    /// Waits until `queue` has completed the submit stamped `seq`: as `wait_event`.
+    /// Waits until `queue` has completed the submit stamped `seq`: as `wait_event`, and
+    /// `Some(false)` at once on a device known lost.
     pub(crate) fn wait_queue(
         &self,
         queue: usize,
         seq: u64,
         deadline: Option<Instant>,
     ) -> Option<bool> {
-        if self.records().queues[queue].known >= seq {
-            return Some(true);
+        {
+            let records = self.records();
+            if records.queues[queue].known >= seq {
+                return Some(true);
+            }
+            if records.lost {
+                return Some(false);
+            }
         }
         self.wait_event(&self.events[queue], seq, deadline)
     }
 
     /// The records after the queues' completed values are read and folded in.
-    pub(crate) fn settled(&self) -> MutexGuard<'_, Records> {
+    pub(crate) fn settled(&self) -> MutexGuard<'_, Held> {
         let read = self.read_queues();
         let mut records = self.records();
         records.fold(&read, &[]);
@@ -380,12 +469,13 @@ impl Shared {
     }
 
     /// Takes out the retired samplers no pending submit may read, to be released once the
-    /// records' lock is given up.
+    /// records' lock is given up. After a loss a submit stays pending, and its samplers are
+    /// kept with the device.
     fn reap(state: &mut HeapState, records: &Records) -> Vec<Mtl<Sampler>> {
         let mut reaped = Vec::new();
         let retired = core::mem::take(&mut state.retired);
         for (stamps, sampler) in retired {
-            if records.pending(&stamps) && !records.lost {
+            if records.pending(&stamps) {
                 state.retired.push((stamps, sampler));
             } else {
                 reaped.push(sampler);
@@ -394,13 +484,53 @@ impl Shared {
         reaped
     }
 
-    /// A new command buffer of `queue`.
-    pub(crate) fn command_buffer(
-        &self,
-        queue: usize,
-    ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
-        self.raw_queues[queue].commandBuffer().ok_or_else(|| none("commandBuffer"))
+    /// A new command buffer of `queue`, counted, or `ResourceExhausted` where the device has
+    /// [`COMMAND_BUFFERS_MAX`] of the queue's it has not given back: Metal would block for one
+    /// more until one completes. Made in a pool of its own, so that the count the caller
+    /// holds is the only one and its drop releases the buffer.
+    pub(crate) fn command_buffer(&self, queue: usize) -> Result<Retained<CommandBuffer>> {
+        // AcqRel, and Release in `give_back`: the release of a buffer given back, which Metal
+        // counts out, happens before the call into Metal that its place in the count allows.
+        let counted = self.live[queue]
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |live| {
+                (live < COMMAND_BUFFERS_MAX).then_some(live + 1)
+            })
+            .is_ok();
+        if !counted {
+            return Err(Error::new(
+                ErrorKind::ResourceExhausted,
+                format!(
+                    "the {} command queue holds {COMMAND_BUFFERS_MAX} command buffers the device \
+                     has not seen end",
+                    ["graphics", "compute"][queue]
+                ),
+            ));
+        }
+        let made = objc2::rc::autoreleasepool(|_| self.raw_queues[queue].commandBuffer());
+        made.ok_or_else(|| {
+            self.give_back(queue, 1);
+            none("commandBuffer")
+        })
     }
+
+    /// Gives back `count` command buffers of `queue` the device has let go of: each released
+    /// uncommitted, or seen ended. Called once the device's counts of them are dropped.
+    pub(crate) fn give_back(&self, queue: usize, count: usize) {
+        if count > 0 {
+            self.live[queue].fetch_sub(count, Ordering::Release);
+        }
+    }
+
+    /// Keeps a submit's command buffers, committed, and what they reach, in the hold after
+    /// its commits.
+    pub(crate) fn keep(records: &mut Held, queue: usize, flight: Flight) {
+        records.in_flight[queue].push_back(flight);
+    }
+}
+
+/// Whether a command buffer of `status` has ended, completed or in error.
+fn ended(status: MTLCommandBufferStatus) -> bool {
+    matches!(status, MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error)
 }
 
 /// The error of every call that reaches a lost device.
@@ -450,7 +580,11 @@ impl MetalDevice {
     /// or argument buffer. A pipeline cache that fails a check starts the cache empty and is
     /// no error.
     pub fn new(request: DeviceRequest) -> Result<Self> {
-        let opened = raw::open(&request)?;
+        objc2::rc::autoreleasepool(|_| Self::open(&request))
+    }
+
+    fn open(request: &DeviceRequest) -> Result<Self> {
+        let opened = raw::open(request)?;
         let caps = opened.caps;
         let heap = Heap::new(&opened.device, caps.heap_slots, caps.samplers)?;
         let (cache, start) = Cache::open(&opened.info.adapter, &request.pipeline_cache);
@@ -460,14 +594,17 @@ impl MetalDevice {
             info: opened.info,
             raw_queues: opened.queues,
             events: opened.events,
-            in_flight: [Mutex::new(VecDeque::new()), Mutex::new(VecDeque::new())],
+            live: [AtomicUsize::new(0), AtomicUsize::new(0)],
             queues: [Mutex::new(()), Mutex::new(()), Mutex::new(())],
             heap_state: Mutex::new(HeapState {
                 samplers: (0..caps.samplers).map(|_| None).collect(),
                 retired: Vec::new(),
             }),
             heap,
-            records: Mutex::new(Records::new(caps.heap_slots, caps.samplers, start)),
+            records: Mutex::new(Held {
+                records: Records::new(caps.heap_slots, caps.samplers, start),
+                in_flight: [VecDeque::new(), VecDeque::new()],
+            }),
             lost: AtomicBool::new(false),
             holders: Holders::new(),
             buffers: Table::new(),
@@ -488,19 +625,21 @@ impl MetalDevice {
     /// interval overlaps a command buffer of another submit on either queue, whose time would
     /// be counted in it.
     ///
-    /// Not yet built: its body, and the keeping of each submit's command buffers past its
-    /// completion that it reads, are lane `metal-suite`'s, and no test reaches it.
+    /// Not yet built: its reading, and the keeping of each submit's command buffers past its
+    /// completion that it reads, are lane `metal-suite`'s. Until then every call is refused.
     ///
     /// # Errors
     ///
-    /// `ErrorKind::NotFound` for a point that no kept submit signals; a submit that has not
-    /// completed is refused ([`Rule::Pending`]); `ErrorKind::DeviceLost`.
+    /// `ErrorKind::Unsupported`, from every call until the reading is built. Built, it
+    /// returns `ErrorKind::NotFound` for a point that no kept submit signals, refuses a submit
+    /// that has not completed ([`Rule::Pending`]), and returns `ErrorKind::DeviceLost`.
     pub fn gpu_time(&self, frame: &[TimelinePoint]) -> Result<Option<Duration>> {
-        let _ = (&self.shared, frame);
-        todo!("the GPU-time reading is lane metal-suite's")
+        let _ = frame;
+        alive(&self.records())?;
+        Err(unsupported("the GPU time of a frame: its reading is not built yet"))
     }
 
-    fn records(&self) -> MutexGuard<'_, Records> {
+    fn records(&self) -> MutexGuard<'_, Held> {
         self.shared.records()
     }
 
@@ -596,7 +735,9 @@ impl MetalDevice {
 
 impl Drop for MetalDevice {
     fn drop(&mut self) {
-        self.shared.let_go();
+        objc2::rc::autoreleasepool(|_| {
+            self.shared.let_go();
+        })
     }
 }
 
@@ -661,68 +802,77 @@ impl Device for MetalDevice {
     }
 
     fn create_buffer(&self, desc: &BufferDesc<'_>) -> Result<BufferHandle> {
-        alive(&self.records())?;
-        if desc.size == 0 {
-            return Err(Rule::Usage.refuse("a buffer of no bytes"));
-        }
-        let max = self.shared.device.maxBufferLength() as u64;
-        if desc.size > max {
-            return Err(Error::new(
-                ErrorKind::ResourceExhausted,
-                format!("a buffer of more than the device's {max} bytes"),
-            ));
-        }
-        let options = match desc.memory {
-            MemoryClass::Device => MTLResourceOptions::MTLResourceStorageModePrivate,
-            MemoryClass::Upload | MemoryClass::Readback => {
-                MTLResourceOptions::MTLResourceStorageModeShared
+        objc2::rc::autoreleasepool(|_| {
+            alive(&self.records())?;
+            if desc.size == 0 {
+                return Err(Rule::Usage.refuse("a buffer of no bytes"));
             }
-        };
-        let length = usize::try_from(desc.size).unwrap_or(usize::MAX);
-        let buffer = self
-            .shared
-            .device
-            .newBufferWithLength_options(length, options)
-            .ok_or_else(|| none("newBufferWithLength:options:"))?;
-        let address =
-            if desc.usage.contains(BufferUsage::DEVICE_ADDRESS) { buffer.gpuAddress() } else { 0 };
-        let object =
-            BufferObj { buffer: Mtl::new(buffer), size: desc.size, usage: desc.usage, address };
-        let handle = {
-            let mut records = self.records();
-            alive(&records)?;
-            records.buffers.insert(BufferRec::new(desc.size, desc.memory))?
-        };
-        self.shared.buffers.insert(handle, Arc::new(object));
-        Ok(handle)
+            let max = self.shared.device.maxBufferLength() as u64;
+            if desc.size > max {
+                return Err(Error::new(
+                    ErrorKind::ResourceExhausted,
+                    format!("a buffer of more than the device's {max} bytes"),
+                ));
+            }
+            let options = match desc.memory {
+                MemoryClass::Device => MTLResourceOptions::MTLResourceStorageModePrivate,
+                MemoryClass::Upload | MemoryClass::Readback => {
+                    MTLResourceOptions::MTLResourceStorageModeShared
+                }
+            };
+            let length = usize::try_from(desc.size).unwrap_or(usize::MAX);
+            let buffer = self
+                .shared
+                .device
+                .newBufferWithLength_options(length, options)
+                .ok_or_else(|| none("newBufferWithLength:options:"))?;
+            let address = if desc.usage.contains(BufferUsage::DEVICE_ADDRESS) {
+                buffer.gpuAddress()
+            } else {
+                0
+            };
+            let object =
+                BufferObj { buffer: Mtl::new(buffer), size: desc.size, usage: desc.usage, address };
+            let handle = {
+                let mut records = self.records();
+                alive(&records)?;
+                records.buffers.insert(BufferRec::new(desc.size, desc.memory))?
+            };
+            self.shared.buffers.insert(handle, Arc::new(object));
+            Ok(handle)
+        })
     }
 
     fn destroy_buffer(&self, buffer: BufferHandle) -> Result<()> {
-        let mut records = self.shared.settled();
-        let rec = records.buffers.live(buffer, "a buffer")?;
-        if !records.lost {
-            if !rec.host.is_empty() {
-                return Err(Rule::HostOverlap.refuse("a buffer destroyed during a host access"));
+        objc2::rc::autoreleasepool(|_| {
+            let mut records = self.shared.settled();
+            let rec = records.buffers.live(buffer, "a buffer")?;
+            if !records.lost {
+                if !rec.host.is_empty() {
+                    return Err(Rule::HostOverlap.refuse("a buffer destroyed during a host access"));
+                }
+                if records.pending(&rec.stamps) {
+                    return Err(Rule::Pending.refuse("a buffer destroyed under a pending submit"));
+                }
             }
-            if records.pending(&rec.stamps) {
-                return Err(Rule::Pending.refuse("a buffer destroyed under a pending submit"));
-            }
-        }
-        records.buffers.remove(buffer);
-        drop(records);
-        self.shared.buffers.remove(buffer);
-        Ok(())
+            records.buffers.remove(buffer);
+            drop(records);
+            self.shared.buffers.remove(buffer);
+            Ok(())
+        })
     }
 
     fn buffer_address(&self, buffer: BufferHandle) -> Result<u64> {
-        let records = self.records();
-        alive(&records)?;
-        records.buffers.live(buffer, "a buffer")?;
-        let object = self.shared.buffers.resolve(buffer).ok_or_else(|| stale("a buffer"))?;
-        if !object.usage.contains(BufferUsage::DEVICE_ADDRESS) {
-            return Err(Rule::Usage.refuse("the address of a buffer without DEVICE_ADDRESS"));
-        }
-        Ok(object.address)
+        objc2::rc::autoreleasepool(|_| {
+            let records = self.records();
+            alive(&records)?;
+            records.buffers.live(buffer, "a buffer")?;
+            let object = self.shared.buffers.resolve(buffer).ok_or_else(|| stale("a buffer"))?;
+            if !object.usage.contains(BufferUsage::DEVICE_ADDRESS) {
+                return Err(Rule::Usage.refuse("the address of a buffer without DEVICE_ADDRESS"));
+            }
+            Ok(object.address)
+        })
     }
 
     fn write_buffer(
@@ -732,13 +882,15 @@ impl Device for MetalDevice {
         len: u64,
         fill: &mut dyn FnMut(&mut [u8]),
     ) -> Result<()> {
-        let (object, end) = self.host_access(buffer, offset, len, Access::Write)?;
-        let lend = Lend { shared: &self.shared, buffer, start: offset, end };
-        let mut bytes = vec![0; usize::try_from(len).unwrap_or(usize::MAX)];
-        fill(&mut bytes);
-        object.write(offset, &bytes);
-        drop(lend);
-        Ok(())
+        objc2::rc::autoreleasepool(|_| {
+            let (object, end) = self.host_access(buffer, offset, len, Access::Write)?;
+            let lend = Lend { shared: &self.shared, buffer, start: offset, end };
+            let mut bytes = vec![0; usize::try_from(len).unwrap_or(usize::MAX)];
+            fill(&mut bytes);
+            object.write(offset, &bytes);
+            drop(lend);
+            Ok(())
+        })
     }
 
     fn read_buffer(
@@ -748,321 +900,358 @@ impl Device for MetalDevice {
         len: u64,
         read: &mut dyn FnMut(&[u8]),
     ) -> Result<()> {
-        let (object, end) = self.host_access(buffer, offset, len, Access::Read)?;
-        let lend = Lend { shared: &self.shared, buffer, start: offset, end };
-        let bytes = object.read(offset, len);
-        read(&bytes);
-        drop(lend);
-        Ok(())
+        objc2::rc::autoreleasepool(|_| {
+            let (object, end) = self.host_access(buffer, offset, len, Access::Read)?;
+            let lend = Lend { shared: &self.shared, buffer, start: offset, end };
+            let bytes = object.read(offset, len);
+            read(&bytes);
+            drop(lend);
+            Ok(())
+        })
     }
 
     fn flush_buffer(&self, buffer: BufferHandle, offset: u64, len: u64) -> Result<()> {
-        // Checked as null checks it; shared storage is coherent, so nothing reaches the
-        // driver.
-        self.host_access(buffer, offset, len, Access::Flush).map(drop)
+        objc2::rc::autoreleasepool(|_| {
+            // Checked as null checks it; shared storage is coherent, so nothing reaches the
+            // driver.
+            self.host_access(buffer, offset, len, Access::Flush).map(drop)
+        })
     }
 
     fn invalidate_buffer(&self, buffer: BufferHandle, offset: u64, len: u64) -> Result<()> {
-        self.host_access(buffer, offset, len, Access::Invalidate).map(drop)
+        objc2::rc::autoreleasepool(|_| {
+            self.host_access(buffer, offset, len, Access::Invalidate).map(drop)
+        })
     }
 
     fn create_image(&self, desc: &ImageDesc<'_>) -> Result<ImageHandle> {
-        alive(&self.records())?;
-        Self::check_image(desc)?;
-        let device = &self.shared.device;
-        let memoryless = desc.memory == ImageMemory::Memoryless;
-        let (texture, block) = match desc.memory {
-            ImageMemory::Placed { block, offset } => {
-                let size = {
-                    let records = self.records();
-                    records.blocks.live(block, "a memory block")?.size
-                };
-                let object =
-                    self.shared.blocks.resolve(block).ok_or_else(|| stale("a memory block"))?;
-                let made = Self::placed_descriptor(desc)?;
-                let needs = device.heapTextureSizeAndAlignWithDescriptor(&made);
-                let alignment = needs.align.max(1) as u64;
-                if offset % alignment != 0 {
-                    return Err(Rule::Bounds.refuse(format!(
-                        "a placement at {offset}, not a multiple of {alignment}"
-                    )));
+        objc2::rc::autoreleasepool(|_| {
+            alive(&self.records())?;
+            Self::check_image(desc)?;
+            let device = &self.shared.device;
+            let memoryless = desc.memory == ImageMemory::Memoryless;
+            let (texture, block) = match desc.memory {
+                ImageMemory::Placed { block, offset } => {
+                    let size = {
+                        let records = self.records();
+                        records.blocks.live(block, "a memory block")?.size
+                    };
+                    let object =
+                        self.shared.blocks.resolve(block).ok_or_else(|| stale("a memory block"))?;
+                    let made = Self::placed_descriptor(desc)?;
+                    let needs = device.heapTextureSizeAndAlignWithDescriptor(&made);
+                    let alignment = needs.align.max(1) as u64;
+                    if offset % alignment != 0 {
+                        return Err(Rule::Bounds.refuse(format!(
+                            "a placement at {offset}, not a multiple of {alignment}"
+                        )));
+                    }
+                    range(offset, needs.size as u64, size, "a placement")?;
+                    let at = usize::try_from(offset).unwrap_or(usize::MAX);
+                    // SAFETY: the descriptor is private and untracked, as the placement heap is;
+                    // the range from `offset` of the texture's size is within the heap, at the
+                    // texture's alignment, as checked above.
+                    let texture = unsafe { object.heap.newTextureWithDescriptor_offset(&made, at) }
+                        .ok_or_else(|| none("newTextureWithDescriptor:offset:"))?;
+                    (texture, Some((block, object)))
                 }
-                range(offset, needs.size as u64, size, "a placement")?;
-                let at = usize::try_from(offset).unwrap_or(usize::MAX);
-                // SAFETY: the descriptor is private and untracked, as the placement heap is;
-                // the range from `offset` of the texture's size is within the heap, at the
-                // texture's alignment, as checked above.
-                let texture = unsafe { object.heap.newTextureWithDescriptor_offset(&made, at) }
-                    .ok_or_else(|| none("newTextureWithDescriptor:offset:"))?;
-                (texture, Some((block, object)))
-            }
-            ImageMemory::Own | ImageMemory::Memoryless => {
-                let storage =
-                    if memoryless { MTLStorageMode::Memoryless } else { MTLStorageMode::Private };
-                let made = Self::descriptor(desc, storage)?;
-                let texture = device
-                    .newTextureWithDescriptor(&made)
-                    .ok_or_else(|| none("newTextureWithDescriptor:"))?;
-                (texture, None)
-            }
-        };
-        let view = if desc.usage.contains(ImageUsage::SAMPLED) && desc.layers > 1 {
-            let mips = NSRange::new(0, desc.mips as usize);
-            // SAFETY: the texture is live, of the view's format; the ranges are within it.
-            let view = unsafe {
-                texture.newTextureViewWithPixelFormat_textureType_levels_slices(
-                    texture.pixelFormat(),
-                    MTLTextureType::MTLTextureType2D,
-                    mips,
-                    NSRange::new(0, 1),
-                )
+                ImageMemory::Own | ImageMemory::Memoryless => {
+                    let storage = if memoryless {
+                        MTLStorageMode::Memoryless
+                    } else {
+                        MTLStorageMode::Private
+                    };
+                    let made = Self::descriptor(desc, storage)?;
+                    let texture = device
+                        .newTextureWithDescriptor(&made)
+                        .ok_or_else(|| none("newTextureWithDescriptor:"))?;
+                    (texture, None)
+                }
             };
-            Some(Mtl::new(view.ok_or_else(|| none("newTextureViewWithPixelFormat:..."))?))
-        } else {
-            None
-        };
-        let object = ImageObj {
-            texture: Mtl::new(texture),
-            view,
-            block: block.as_ref().map(|(_, object)| Arc::clone(object)),
-            format: desc.format,
-            extent: desc.extent,
-            mips: desc.mips,
-            layers: desc.layers,
-            usage: desc.usage,
-            memoryless_request: memoryless,
-            memoryless,
-        };
-        let handle = {
-            let mut records = self.records();
-            alive(&records)?;
-            let placed = block.as_ref().map(|(handle, _)| *handle);
-            if let Some(handle) = placed {
-                records.blocks.live_mut(handle, "a memory block")?.images += 1;
-            }
-            records.images.insert(ImageRec { stamps: [0; QUEUES], slots: 0, placed })?
-        };
-        self.shared.images.insert(handle, Arc::new(object));
-        Ok(handle)
+            let view = if desc.usage.contains(ImageUsage::SAMPLED) && desc.layers > 1 {
+                let mips = NSRange::new(0, desc.mips as usize);
+                // SAFETY: the texture is live, of the view's format; the ranges are within it.
+                let view = unsafe {
+                    texture.newTextureViewWithPixelFormat_textureType_levels_slices(
+                        texture.pixelFormat(),
+                        MTLTextureType::MTLTextureType2D,
+                        mips,
+                        NSRange::new(0, 1),
+                    )
+                };
+                Some(Mtl::new(view.ok_or_else(|| none("newTextureViewWithPixelFormat:..."))?))
+            } else {
+                None
+            };
+            let object = ImageObj {
+                texture: Mtl::new(texture),
+                view,
+                block: block.as_ref().map(|(_, object)| Arc::clone(object)),
+                format: desc.format,
+                extent: desc.extent,
+                mips: desc.mips,
+                layers: desc.layers,
+                usage: desc.usage,
+                memoryless_request: memoryless,
+                memoryless,
+            };
+            let handle = {
+                let mut records = self.records();
+                alive(&records)?;
+                let placed = block.as_ref().map(|(handle, _)| *handle);
+                if let Some(handle) = placed {
+                    records.blocks.live_mut(handle, "a memory block")?.images += 1;
+                }
+                records.images.insert(ImageRec { stamps: [0; QUEUES], slots: 0, placed })?
+            };
+            self.shared.images.insert(handle, Arc::new(object));
+            Ok(handle)
+        })
     }
 
     fn destroy_image(&self, image: ImageHandle) -> Result<()> {
-        let mut records = self.shared.settled();
-        let rec = records.images.live(image, "an image")?;
-        if !records.lost {
-            if rec.slots > 0 {
-                return Err(Rule::Pending.refuse("an image a heap slot holds, destroyed"));
+        objc2::rc::autoreleasepool(|_| {
+            let mut records = self.shared.settled();
+            let rec = records.images.live(image, "an image")?;
+            if !records.lost {
+                if rec.slots > 0 {
+                    return Err(Rule::Pending.refuse("an image a heap slot holds, destroyed"));
+                }
+                if records.pending(&rec.stamps) {
+                    return Err(Rule::Pending.refuse("an image destroyed under a pending submit"));
+                }
             }
-            if records.pending(&rec.stamps) {
-                return Err(Rule::Pending.refuse("an image destroyed under a pending submit"));
+            let placed = rec.placed;
+            records.images.remove(image);
+            if let Some(block) = placed.and_then(|block| records.blocks.get_mut(block)) {
+                block.images -= 1;
             }
-        }
-        let placed = rec.placed;
-        records.images.remove(image);
-        if let Some(block) = placed.and_then(|block| records.blocks.get_mut(block)) {
-            block.images -= 1;
-        }
-        drop(records);
-        self.shared.images.remove(image);
-        Ok(())
+            drop(records);
+            self.shared.images.remove(image);
+            Ok(())
+        })
     }
 
     fn image_memoryless(&self, image: ImageHandle) -> Result<bool> {
-        let records = self.records();
-        alive(&records)?;
-        records.images.live(image, "an image")?;
-        let object = self.shared.images.resolve(image).ok_or_else(|| stale("an image"))?;
-        Ok(object.memoryless)
+        objc2::rc::autoreleasepool(|_| {
+            let records = self.records();
+            alive(&records)?;
+            records.images.live(image, "an image")?;
+            let object = self.shared.images.resolve(image).ok_or_else(|| stale("an image"))?;
+            Ok(object.memoryless)
+        })
     }
 
     fn image_placement(&self, desc: &ImageDesc<'_>) -> Result<Placement> {
-        alive(&self.records())?;
-        Self::check_image(desc)?;
-        let made = Self::placed_descriptor(desc)?;
-        let needs = self.shared.device.heapTextureSizeAndAlignWithDescriptor(&made);
-        Ok(Placement { size: needs.size as u64, alignment: needs.align.max(1) as u64 })
+        objc2::rc::autoreleasepool(|_| {
+            alive(&self.records())?;
+            Self::check_image(desc)?;
+            let made = Self::placed_descriptor(desc)?;
+            let needs = self.shared.device.heapTextureSizeAndAlignWithDescriptor(&made);
+            Ok(Placement { size: needs.size as u64, alignment: needs.align.max(1) as u64 })
+        })
     }
 
     fn create_memory_block(&self, desc: &MemoryBlockDesc<'_>) -> Result<MemoryBlockHandle> {
-        alive(&self.records())?;
-        if desc.size == 0 {
-            return Err(Rule::Usage.refuse("a memory block of no bytes"));
-        }
-        // SAFETY: `new` of a descriptor class, whose `init` takes no argument.
-        let made = unsafe { MTLHeapDescriptor::new() };
-        made.setType(MTLHeapType::Placement);
-        made.setStorageMode(MTLStorageMode::Private);
-        made.setHazardTrackingMode(MTLHazardTrackingMode::Untracked);
-        made.setSize(usize::try_from(desc.size).unwrap_or(usize::MAX));
-        let device = &self.shared.device;
-        let heap = device.newHeapWithDescriptor(&made).ok_or_else(|| {
-            Error::new(
-                ErrorKind::ResourceExhausted,
-                format!("newHeapWithDescriptor: no heap of {} bytes", desc.size),
-            )
-        })?;
-        let fence = || device.newFence().map(Mtl::new).ok_or_else(|| none("newFence"));
-        let object = BlockObj { heap: Mtl::new(heap), fences: [fence()?, fence()?] };
-        let handle = {
-            let mut records = self.records();
-            alive(&records)?;
-            records.blocks.insert(BlockRec { size: desc.size, images: 0 })?
-        };
-        self.shared.blocks.insert(handle, Arc::new(object));
-        Ok(handle)
+        objc2::rc::autoreleasepool(|_| {
+            alive(&self.records())?;
+            if desc.size == 0 {
+                return Err(Rule::Usage.refuse("a memory block of no bytes"));
+            }
+            // SAFETY: `new` of a descriptor class, whose `init` takes no argument.
+            let made = unsafe { MTLHeapDescriptor::new() };
+            made.setType(MTLHeapType::Placement);
+            made.setStorageMode(MTLStorageMode::Private);
+            made.setHazardTrackingMode(MTLHazardTrackingMode::Untracked);
+            made.setSize(usize::try_from(desc.size).unwrap_or(usize::MAX));
+            let device = &self.shared.device;
+            let heap = device.newHeapWithDescriptor(&made).ok_or_else(|| {
+                Error::new(
+                    ErrorKind::ResourceExhausted,
+                    format!("newHeapWithDescriptor: no heap of {} bytes", desc.size),
+                )
+            })?;
+            let fence = || device.newFence().map(Mtl::new).ok_or_else(|| none("newFence"));
+            let object = BlockObj { heap: Mtl::new(heap), fences: [fence()?, fence()?] };
+            let handle = {
+                let mut records = self.records();
+                alive(&records)?;
+                records.blocks.insert(BlockRec { size: desc.size, images: 0 })?
+            };
+            self.shared.blocks.insert(handle, Arc::new(object));
+            Ok(handle)
+        })
     }
 
     fn destroy_memory_block(&self, block: MemoryBlockHandle) -> Result<()> {
-        let mut records = self.records();
-        let rec = records.blocks.live(block, "a memory block")?;
-        if !records.lost && rec.images > 0 {
-            return Err(
-                Rule::Pending.refuse("a memory block destroyed while an image is placed in it")
-            );
-        }
-        records.blocks.remove(block);
-        drop(records);
-        self.shared.blocks.remove(block);
-        Ok(())
+        objc2::rc::autoreleasepool(|_| {
+            let mut records = self.records();
+            let rec = records.blocks.live(block, "a memory block")?;
+            if !records.lost && rec.images > 0 {
+                return Err(
+                    Rule::Pending.refuse("a memory block destroyed while an image is placed in it")
+                );
+            }
+            records.blocks.remove(block);
+            drop(records);
+            self.shared.blocks.remove(block);
+            Ok(())
+        })
     }
 
     fn write_heap_slot(&self, slot: HeapSlot, image: ImageHandle) -> Result<()> {
-        self.heap_write(slot, Some(image))
+        objc2::rc::autoreleasepool(|_| self.heap_write(slot, Some(image)))
     }
 
     fn clear_heap_slot(&self, slot: HeapSlot) -> Result<()> {
-        self.heap_write(slot, None)
+        objc2::rc::autoreleasepool(|_| self.heap_write(slot, None))
     }
 
     fn create_sampler(&self, desc: &SamplerDesc) -> Result<SamplerIndex> {
-        let shared = &*self.shared;
-        let mut state = lock(&shared.heap_state);
-        let (index, reaped) = {
-            let records = shared.settled();
-            alive(&records)?;
-            let reaped = Shared::reap(&mut state, &records);
-            (records.samplers.iter().position(|live| !live), reaped)
-        };
-        drop(reaped);
-        let Some(index) = index else {
-            return Err(Error::new(ErrorKind::ResourceExhausted, "the sampler table is full"));
-        };
-        // The table's samplers, those retired that a pending submit may still read, and the
-        // placeholder are all live: Metal's count of samplers an argument buffer may hold
-        // bounds them together.
-        let live = state.samplers.iter().flatten().count() + state.retired.len() + 1;
-        let max = shared.device.maxArgumentBufferSamplerCount();
-        if live >= max {
-            return Err(Error::new(
-                ErrorKind::ResourceExhausted,
-                format!(
-                    "{live} samplers live, the device's {max} at most, until a retired one is reaped"
-                ),
-            ));
-        }
-        let made = MTLSamplerDescriptor::new();
-        made.setMagFilter(convert::filter(desc.magnify));
-        made.setMinFilter(convert::filter(desc.minify));
-        made.setMipFilter(convert::mip_filter(desc.mip));
-        made.setSAddressMode(convert::address(desc.address_u));
-        made.setTAddressMode(convert::address(desc.address_v));
-        made.setRAddressMode(MTLSamplerAddressMode::ClampToEdge);
-        let sampler = Mtl::new(heap::sampler(&shared.device, &made)?);
-        let at = u32::try_from(index).unwrap_or(u32::MAX);
-        // SAFETY: the heap's lock is held, and the sampler lives until its entry is written
-        // again and no submit that may read it is pending (`retired`).
-        unsafe { shared.heap.write_sampler(at, Some(&sampler)) };
-        state.samplers[index] = Some(sampler);
-        self.records().samplers[index] = true;
-        Ok(SamplerIndex(at))
+        objc2::rc::autoreleasepool(|_| {
+            let shared = &*self.shared;
+            let mut state = lock(&shared.heap_state);
+            let (index, reaped) = {
+                let records = shared.settled();
+                alive(&records)?;
+                let reaped = Shared::reap(&mut state, &records);
+                (records.samplers.iter().position(|live| !live), reaped)
+            };
+            drop(reaped);
+            let Some(index) = index else {
+                return Err(Error::new(ErrorKind::ResourceExhausted, "the sampler table is full"));
+            };
+            // The table's samplers, those retired that a pending submit may still read, and the
+            // placeholder are all live: Metal's count of samplers an argument buffer may hold
+            // bounds them together.
+            let live = state.samplers.iter().flatten().count() + state.retired.len() + 1;
+            let max = shared.device.maxArgumentBufferSamplerCount();
+            if live >= max {
+                return Err(Error::new(
+                    ErrorKind::ResourceExhausted,
+                    format!(
+                        "{live} samplers live, the device's {max} at most, until a retired one is reaped"
+                    ),
+                ));
+            }
+            let made = MTLSamplerDescriptor::new();
+            made.setMagFilter(convert::filter(desc.magnify));
+            made.setMinFilter(convert::filter(desc.minify));
+            made.setMipFilter(convert::mip_filter(desc.mip));
+            made.setSAddressMode(convert::address(desc.address_u));
+            made.setTAddressMode(convert::address(desc.address_v));
+            made.setRAddressMode(MTLSamplerAddressMode::ClampToEdge);
+            let sampler = Mtl::new(heap::sampler(&shared.device, &made)?);
+            let at = u32::try_from(index).unwrap_or(u32::MAX);
+            // SAFETY: the heap's lock is held, and the sampler lives until its entry is written
+            // again and no submit that may read it is pending (`retired`).
+            unsafe { shared.heap.write_sampler(at, Some(&sampler)) };
+            state.samplers[index] = Some(sampler);
+            self.records().samplers[index] = true;
+            Ok(SamplerIndex(at))
+        })
     }
 
     fn destroy_sampler(&self, sampler: SamplerIndex) -> Result<()> {
-        let shared = &*self.shared;
-        let mut state = lock(&shared.heap_state);
-        let index = sampler.0 as usize;
-        {
-            let mut records = shared.settled();
-            if !records.samplers.get(index).copied().unwrap_or(false) {
-                return Err(Rule::Destroyed.refuse(format!("sampler {} is not live", sampler.0)));
+        objc2::rc::autoreleasepool(|_| {
+            let shared = &*self.shared;
+            let mut state = lock(&shared.heap_state);
+            let index = sampler.0 as usize;
+            {
+                let mut records = shared.settled();
+                if !records.samplers.get(index).copied().unwrap_or(false) {
+                    return Err(
+                        Rule::Destroyed.refuse(format!("sampler {} is not live", sampler.0))
+                    );
+                }
+                if !records.lost && records.any_pending() {
+                    return Err(
+                        Rule::Pending.refuse("a sampler destroyed while a submit is pending")
+                    );
+                }
+                records.samplers[index] = false;
             }
-            if !records.lost && records.any_pending() {
-                return Err(Rule::Pending.refuse("a sampler destroyed while a submit is pending"));
+            // SAFETY: the heap's lock is held; the placeholder lives as long as the device.
+            unsafe { shared.heap.write_sampler(sampler.0, None) };
+            if let Some(object) = state.samplers[index].take() {
+                // A submit stamped before the entry held the placeholder may read it: it waits
+                // for those, past which every submit reads the placeholder.
+                let reaped = {
+                    let records = self.records();
+                    let stamps = records.next_stamps().map(|next| next - 1);
+                    state.retired.push((stamps, object));
+                    Shared::reap(&mut state, &records)
+                };
+                drop(reaped);
             }
-            records.samplers[index] = false;
-        }
-        // SAFETY: the heap's lock is held; the placeholder lives as long as the device.
-        unsafe { shared.heap.write_sampler(sampler.0, None) };
-        if let Some(object) = state.samplers[index].take() {
-            // A submit stamped before the entry held the placeholder may read it: it waits
-            // for those, past which every submit reads the placeholder.
-            let reaped = {
-                let records = self.records();
-                let stamps = records.next_stamps().map(|next| next - 1);
-                state.retired.push((stamps, object));
-                Shared::reap(&mut state, &records)
-            };
-            drop(reaped);
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn create_graphics_pipeline(
         &self,
         desc: &GraphicsPipelineDesc<'_>,
     ) -> Result<GraphicsPipelineHandle> {
-        alive(&self.records())?;
-        let start = Instant::now();
-        let object = pipeline::graphics(&self.shared, desc)?;
-        let handle = {
-            let mut records = self.records();
-            alive(&records)?;
-            pipeline::count(&mut records.stats, start);
-            records.graphics.insert(PipelineRec::default())?
-        };
-        self.shared.graphics.insert(handle, Arc::new(object));
-        Ok(handle)
+        objc2::rc::autoreleasepool(|_| {
+            alive(&self.records())?;
+            let start = Instant::now();
+            let object = pipeline::graphics(&self.shared, desc)?;
+            let handle = {
+                let mut records = self.records();
+                alive(&records)?;
+                pipeline::count(&mut records.stats, start);
+                records.graphics.insert(PipelineRec::default())?
+            };
+            self.shared.graphics.insert(handle, Arc::new(object));
+            Ok(handle)
+        })
     }
 
     fn create_compute_pipeline(
         &self,
         desc: &ComputePipelineDesc<'_>,
     ) -> Result<ComputePipelineHandle> {
-        alive(&self.records())?;
-        let start = Instant::now();
-        let object = pipeline::compute(&self.shared, desc)?;
-        let handle = {
-            let mut records = self.records();
-            alive(&records)?;
-            pipeline::count(&mut records.stats, start);
-            records.compute.insert(PipelineRec::default())?
-        };
-        self.shared.compute.insert(handle, Arc::new(object));
-        Ok(handle)
+        objc2::rc::autoreleasepool(|_| {
+            alive(&self.records())?;
+            let start = Instant::now();
+            let object = pipeline::compute(&self.shared, desc)?;
+            let handle = {
+                let mut records = self.records();
+                alive(&records)?;
+                pipeline::count(&mut records.stats, start);
+                records.compute.insert(PipelineRec::default())?
+            };
+            self.shared.compute.insert(handle, Arc::new(object));
+            Ok(handle)
+        })
     }
 
     fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineHandle) -> Result<()> {
-        let mut records = self.shared.settled();
-        let rec = records.graphics.live(pipeline, "a graphics pipeline")?;
-        if !records.lost && records.pending(&rec.stamps) {
-            return Err(Rule::Pending.refuse("a pipeline destroyed under a pending submit"));
-        }
-        records.graphics.remove(pipeline);
-        drop(records);
-        self.shared.graphics.remove(pipeline);
-        Ok(())
+        objc2::rc::autoreleasepool(|_| {
+            let mut records = self.shared.settled();
+            let rec = records.graphics.live(pipeline, "a graphics pipeline")?;
+            if !records.lost && records.pending(&rec.stamps) {
+                return Err(Rule::Pending.refuse("a pipeline destroyed under a pending submit"));
+            }
+            records.graphics.remove(pipeline);
+            drop(records);
+            self.shared.graphics.remove(pipeline);
+            Ok(())
+        })
     }
 
     fn destroy_compute_pipeline(&self, pipeline: ComputePipelineHandle) -> Result<()> {
-        let mut records = self.shared.settled();
-        let rec = records.compute.live(pipeline, "a compute pipeline")?;
-        if !records.lost && records.pending(&rec.stamps) {
-            return Err(Rule::Pending.refuse("a pipeline destroyed under a pending submit"));
-        }
-        records.compute.remove(pipeline);
-        drop(records);
-        self.shared.compute.remove(pipeline);
-        Ok(())
+        objc2::rc::autoreleasepool(|_| {
+            let mut records = self.shared.settled();
+            let rec = records.compute.live(pipeline, "a compute pipeline")?;
+            if !records.lost && records.pending(&rec.stamps) {
+                return Err(Rule::Pending.refuse("a pipeline destroyed under a pending submit"));
+            }
+            records.compute.remove(pipeline);
+            drop(records);
+            self.shared.compute.remove(pipeline);
+            Ok(())
+        })
     }
 
     fn pipeline_cache(&self) -> Result<Vec<u8>> {
@@ -1075,122 +1264,156 @@ impl Device for MetalDevice {
     }
 
     fn create_timeline(&self, initial: u64) -> Result<TimelineHandle> {
-        alive(&self.records())?;
-        let event = self.shared.device.newSharedEvent().ok_or_else(|| none("newSharedEvent"))?;
-        // SAFETY: a new event no submit or wait has seen yet.
-        unsafe { event.setSignaledValue(initial) };
-        let object = TimelineObj { event: Mtl::new(event) };
-        let handle = {
-            let mut records = self.records();
-            alive(&records)?;
-            records.timelines.insert(TimelineRec { known: initial, mark: None })?
-        };
-        self.shared.timelines.insert(handle, Arc::new(object));
-        Ok(handle)
+        objc2::rc::autoreleasepool(|_| {
+            alive(&self.records())?;
+            let event =
+                self.shared.device.newSharedEvent().ok_or_else(|| none("newSharedEvent"))?;
+            // SAFETY: a new event no submit or wait has seen yet.
+            unsafe { event.setSignaledValue(initial) };
+            let object = TimelineObj { event: Mtl::new(event) };
+            let handle = {
+                let mut records = self.records();
+                alive(&records)?;
+                records.timelines.insert(TimelineRec { known: initial, mark: None })?
+            };
+            self.shared.timelines.insert(handle, Arc::new(object));
+            Ok(handle)
+        })
     }
 
     fn destroy_timeline(&self, timeline: TimelineHandle) -> Result<()> {
-        let read = self.shared.read_queues();
-        let value = self.shared.read_timeline(timeline);
-        let mut records = self.records();
-        records.fold(&read, value.as_slice());
-        records.timeline(timeline)?;
-        if !records.lost {
-            let named = records.queues.iter().any(|queue| {
-                queue.submits.iter().any(|submit| {
-                    let waits = submit.seq > queue.known
-                        && submit.waits.iter().any(|p| p.timeline == timeline);
-                    let known = records.timelines.get(timeline).map_or(0, |rec| rec.known);
-                    let promises =
-                        submit.signals.iter().any(|p| p.timeline == timeline && p.value > known);
-                    waits || promises
-                })
-            });
-            if named {
-                return Err(Rule::Pending.refuse(
-                    "a timeline destroyed while a pending submit waits for or signals it",
-                ));
+        objc2::rc::autoreleasepool(|_| {
+            let read = self.shared.read_queues();
+            let value = self.shared.read_timeline(timeline);
+            let mut records = self.records();
+            records.fold(&read, value.as_slice());
+            records.timeline(timeline)?;
+            if !records.lost {
+                let named = records.queues.iter().any(|queue| {
+                    queue.submits.iter().any(|submit| {
+                        let waits = submit.seq > queue.known
+                            && submit.waits.iter().any(|p| p.timeline == timeline);
+                        let known = records.timelines.get(timeline).map_or(0, |rec| rec.known);
+                        let promises = submit
+                            .signals
+                            .iter()
+                            .any(|p| p.timeline == timeline && p.value > known);
+                        waits || promises
+                    })
+                });
+                if named {
+                    return Err(Rule::Pending.refuse(
+                        "a timeline destroyed while a pending submit waits for or signals it",
+                    ));
+                }
             }
-        }
-        records.timelines.remove(timeline);
-        drop(records);
-        self.shared.timelines.remove(timeline);
-        Ok(())
+            records.timelines.remove(timeline);
+            drop(records);
+            self.shared.timelines.remove(timeline);
+            Ok(())
+        })
     }
 
     fn timeline_value(&self, timeline: TimelineHandle) -> Result<u64> {
-        let object = {
-            let records = self.records();
-            alive(&records)?;
-            records.timeline(timeline)?;
-            self.shared.timelines.resolve(timeline).ok_or_else(|| stale("a timeline"))?
-        };
-        let value = raw::value(&object.event);
-        let mut records = self.records();
-        if self.shared.timelines.resolve(timeline).is_some_and(|now| Arc::ptr_eq(&now, &object)) {
-            records.fold_timeline(timeline, value);
-            records.settle();
-        }
-        Ok(value)
+        objc2::rc::autoreleasepool(|_| {
+            let object = {
+                let records = self.records();
+                alive(&records)?;
+                records.timeline(timeline)?;
+                self.shared.timelines.resolve(timeline).ok_or_else(|| stale("a timeline"))?
+            };
+            let value = raw::value(&object.event);
+            let mut records = self.records();
+            if self.shared.timelines.resolve(timeline).is_some_and(|now| Arc::ptr_eq(&now, &object))
+            {
+                records.fold_timeline(timeline, value);
+                records.settle();
+            }
+            Ok(value)
+        })
     }
 
     fn signal_timeline(&self, point: TimelinePoint) -> Result<()> {
-        let object = {
-            let read = self.shared.read_timeline(point.timeline);
+        objc2::rc::autoreleasepool(|_| {
+            let object = {
+                let read = self.shared.read_timeline(point.timeline);
+                let mut records = self.records();
+                alive(&records)?;
+                records.fold(&[None; QUEUES], read.as_slice());
+                records.begin_host_signal(point)?;
+                self.shared.timelines.resolve(point.timeline).ok_or_else(|| stale("a timeline"))?
+            };
+            // SAFETY: the count keeps the event alive; the value grows past every value the
+            // timeline has, has been given or been promised, as the first hold checked.
+            unsafe { object.event.setSignaledValue(point.value) };
             let mut records = self.records();
-            alive(&records)?;
-            records.fold(&[None; QUEUES], read.as_slice());
-            records.begin_host_signal(point)?;
-            self.shared.timelines.resolve(point.timeline).ok_or_else(|| stale("a timeline"))?
-        };
-        // SAFETY: the count keeps the event alive; the value grows past every value the
-        // timeline has, has been given or been promised, as the first hold checked.
-        unsafe { object.event.setSignaledValue(point.value) };
-        let mut records = self.records();
-        if self
-            .shared
-            .timelines
-            .resolve(point.timeline)
-            .is_some_and(|now| Arc::ptr_eq(&now, &object))
-        {
-            records.end_host_signal(point, true);
-        }
-        Ok(())
+            if self
+                .shared
+                .timelines
+                .resolve(point.timeline)
+                .is_some_and(|now| Arc::ptr_eq(&now, &object))
+            {
+                records.end_host_signal(point, true);
+            }
+            Ok(())
+        })
     }
 
     fn wait_timeline(&self, point: TimelinePoint, timeout: Duration) -> Result<bool> {
-        let deadline = wait::deadline(timeout);
-        let object = {
-            let records = self.records();
-            records.timeline(point.timeline)?;
-            alive(&records)?;
-            self.shared.timelines.resolve(point.timeline).ok_or_else(|| stale("a timeline"))?
-        };
-        match self.shared.wait_event(&object.event, point.value, deadline) {
-            Some(true) => {
-                let mut records = self.records();
-                if self
+        objc2::rc::autoreleasepool(|_| {
+            let deadline = wait::deadline(timeout);
+            let (object, was_lost) = {
+                let records = self.records();
+                records.timeline(point.timeline)?;
+                let object = self
                     .shared
                     .timelines
                     .resolve(point.timeline)
-                    .is_some_and(|now| Arc::ptr_eq(&now, &object))
-                {
-                    records.fold_timeline(point.timeline, point.value);
-                    records.settle();
-                }
-                Ok(true)
+                    .ok_or_else(|| stale("a timeline"))?;
+                (object, records.lost)
+            };
+            // After a loss a point already reached returns true, at once. Reached is what the
+            // event holds, read with no lock held: every value it holds was given it by a command
+            // buffer that ran or by a host signal, and a point reached before the loss but not yet
+            // folded into the records is reached all the same.
+            if was_lost {
+                return if raw::value(&object.event) >= point.value {
+                    Ok(true)
+                } else {
+                    Err(lost())
+                };
             }
-            // A loss seen during the wait: a point reached before it is still reached.
-            Some(false) if raw::value(&object.event) >= point.value => Ok(true),
-            Some(false) => Err(lost()),
-            None => Ok(false),
-        }
+            match self.shared.wait_event(&object.event, point.value, deadline) {
+                Some(true) => {
+                    let mut records = self.records();
+                    if self
+                        .shared
+                        .timelines
+                        .resolve(point.timeline)
+                        .is_some_and(|now| Arc::ptr_eq(&now, &object))
+                    {
+                        records.fold_timeline(point.timeline, point.value);
+                        records.settle();
+                    }
+                    Ok(true)
+                }
+                // A loss seen during the wait: a point reached before it is still reached.
+                Some(false) if raw::value(&object.event) >= point.value => Ok(true),
+                Some(false) => Err(lost()),
+                None => Ok(false),
+            }
+        })
     }
 
     fn create_encoder(&self, queue: QueueRole, label: &str) -> Result<Box<dyn Encoder>> {
-        alive(&self.records())?;
-        let _ = label;
-        Ok(Box::new(MetalEncoder::new(&self.shared, queue)?))
+        objc2::rc::autoreleasepool(|_| {
+            // Read first: a read gives back the queue's ended command buffers, which the new
+            // encoder's recording may need, and a recording call reads nothing.
+            self.shared.read_queue(self.shared.queue_of(queue));
+            alive(&self.records())?;
+            let _ = label;
+            Ok(Box::new(MetalEncoder::new(&self.shared, queue)?) as Box<dyn Encoder>)
+        })
     }
 
     fn submit(&self, queue: QueueRole, submit: Submit<'_>) -> Result<()> {
@@ -1198,9 +1421,11 @@ impl Device for MetalDevice {
     }
 
     fn create_swapchain(&self, desc: &SwapchainDesc) -> Result<Box<dyn Swapchain>> {
-        alive(&self.records())?;
-        let _ = desc;
-        Err(unsupported("a swapchain of a device made with no surface"))
+        objc2::rc::autoreleasepool(|_| {
+            alive(&self.records())?;
+            let _ = desc;
+            Err(unsupported("a swapchain of a device made with no surface"))
+        })
     }
 }
 
@@ -1275,5 +1500,116 @@ impl Drop for Lend<'_> {
         if let Some(rec) = records.buffers.get_mut(self.buffer) {
             rec.host.remove_one(self.start, self.end);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use lactose_rhi_api::{
+        BufferCopy, BufferDesc, BufferUsage, HEAP_SLOTS_DEFAULT, Message, MessageSink,
+        SAMPLERS_DEFAULT, Sharing,
+    };
+    use objc2::rc::Weak;
+
+    use super::*;
+
+    /// The patience of a step that must return.
+    const PATIENCE: Duration = Duration::from_secs(20);
+
+    struct Silent;
+
+    impl MessageSink for Silent {
+        fn message(&self, message: &Message<'_>) {
+            panic!("the device sent {message:?}");
+        }
+    }
+
+    fn device() -> MetalDevice {
+        MetalDevice::new(DeviceRequest {
+            adapter: std::env::var("LACTOSE_GPU_ADAPTER").ok(),
+            surface: None,
+            heap_slots: HEAP_SLOTS_DEFAULT,
+            samplers: SAMPLERS_DEFAULT,
+            pipeline_cache: Vec::new(),
+            messages: Arc::new(Silent),
+        })
+        .expect("a Metal device of the required set")
+    }
+
+    /// The bound the backend opens its queues with is Metal's: a thread that asks a queue
+    /// holding [`COMMAND_BUFFERS_MAX`] command buffers for one more blocks until one is
+    /// released. The device's count refuses that one before Metal is asked.
+    #[test]
+    #[ignore = "needs a Metal device: cargo xtask gpu"]
+    fn metal_blocks_a_command_buffer_past_the_queues_bound() {
+        let device = device();
+        let shared = Arc::clone(&device.shared);
+        let mut held: Vec<_> = objc2::rc::autoreleasepool(|_| {
+            (0..COMMAND_BUFFERS_MAX)
+                .map(|_| shared.raw_queues[0].commandBuffer().expect("a command buffer"))
+                .collect()
+        });
+        let (made, heard) = mpsc::channel();
+        let asking = Arc::clone(&shared);
+        std::thread::spawn(move || {
+            objc2::rc::autoreleasepool(|_| drop(asking.raw_queues[0].commandBuffer()));
+            let _ = made.send(());
+        });
+        // A second is long past what an unblocked call takes; a loaded machine can only make
+        // the call later, never sooner.
+        let early = heard.recv_timeout(Duration::from_secs(1));
+        assert!(early.is_err(), "Metal made one past the bound of {COMMAND_BUFFERS_MAX}");
+        held.pop();
+        heard.recv_timeout(PATIENCE).expect("Metal made none once one was released");
+        drop(held);
+    }
+
+    /// A completed submit's command buffers are released on a thread with no autorelease
+    /// pool, as an executor's worker has none: once its encoder is dropped and its queue
+    /// read, no count of them is left. Before the backend made its pools, Metal's autoreleased
+    /// counts kept every one alive for the life of such a thread.
+    #[test]
+    #[ignore = "needs a Metal device: cargo xtask gpu"]
+    fn completed_command_buffers_are_released_on_a_bare_thread() {
+        let released = std::thread::spawn(|| {
+            let device = device();
+            let desc = BufferDesc {
+                label: "released",
+                size: 16,
+                usage: BufferUsage::COPY_SOURCE.union(BufferUsage::COPY_DESTINATION),
+                memory: MemoryClass::Device,
+                sharing: Sharing::Exclusive,
+            };
+            let from = device.create_buffer(&desc).expect("a buffer");
+            let to = device.create_buffer(&desc).expect("a buffer");
+            let timeline = device.create_timeline(0).expect("a timeline");
+            let mut encoder =
+                device.create_encoder(QueueRole::Graphics, "released").expect("an encoder");
+            let copy = BufferCopy { source_offset: 0, destination_offset: 0, size: 4 };
+            encoder.copy_buffer(from, to, &[copy]);
+            let weak = {
+                let any: &dyn Any = &*encoder;
+                let metal = any.downcast_ref::<MetalEncoder>().expect("a Metal encoder");
+                let buffer = metal.command_buffer.as_ref().expect("a command buffer");
+                Weak::new(&**buffer)
+            };
+            let done = TimelinePoint { timeline, value: 1 };
+            let mut encoders = [encoder];
+            let submit = Submit { encoders: &mut encoders, waits: &[], signals: &[done] };
+            device.submit(QueueRole::Graphics, submit).expect("the submit");
+            assert!(device.wait_timeline(done, PATIENCE).expect("the wait"));
+            drop(encoders);
+            let start = Instant::now();
+            while weak.load().is_some() && start.elapsed() < PATIENCE {
+                device.shared.read_queues();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            weak.load().is_none()
+        })
+        .join()
+        .expect("the thread");
+        assert!(released, "a completed submit's command buffer is alive on a bare thread");
     }
 }

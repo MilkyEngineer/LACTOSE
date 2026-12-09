@@ -1,21 +1,22 @@
 //! What the Metal device holds beyond the suite's cases: its creation on the Mac's device and
 //! the requests it refuses, the pipelines of the suite's cooked MSL and Metal libraries, the
-//! viewport bounds it reports drawn at in x and in y, and Metal shader validation's canary.
-//! `cargo xtask gpu` runs each in a process of its own under Metal API validation and shader
-//! validation together, and checks that the canary said its report and nothing else did.
+//! viewport bounds it reports drawn at in x and in y, a dispatch at its group limit in each
+//! dimension, and the canaries of Metal API validation and shader validation. `cargo xtask
+//! gpu` runs each in a process of its own under both validators together, and checks that
+//! each canary said its report and nothing else did.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use lactose_core::ErrorKind;
 use lactose_rhi_api::{
-    BufferDesc, BufferHandle, BufferImageCopy, BufferReach, BufferState, BufferTransition,
-    BufferUsage, ColourAttachment, ColourTargetDesc, ComputePass, ComputePipelineDesc,
-    ComputePipelineHandle, CookedShader, Cull, Device, DeviceRequest, Encoder, Extent, Format,
-    GraphicsPipelineDesc, ImageDesc, ImageMemory, ImageRange, ImageState, ImageTransition,
-    ImageUsage, Load, MemoryClass, PassReach, QueueRole, Rect, RenderPass, ShaderStage,
-    ShaderTarget, Sharing, StageDesc, StateOn, Store, Submit, Target, TimelinePoint, Viewport,
-    WriteMask,
+    BufferCopy, BufferDesc, BufferHandle, BufferImageCopy, BufferReach, BufferState,
+    BufferTransition, BufferUsage, ColourAttachment, ColourTargetDesc, ComputePass,
+    ComputePipelineDesc, ComputePipelineHandle, CookedShader, Cull, Device, DeviceRequest, Encoder,
+    Extent, Format, GraphicsPipelineDesc, ImageDesc, ImageMemory, ImageRange, ImageState,
+    ImageTransition, ImageUsage, Load, MemoryClass, PassReach, QueueRole, Rect, RenderPass,
+    ShaderStage, ShaderTarget, Sharing, StageDesc, StateOn, Store, Submit, Target, TimelinePoint,
+    Viewport, WORKGROUP_SIZE_MAX, WriteMask,
 };
 use lactose_rhi_metal::MetalDevice;
 
@@ -45,7 +46,7 @@ fn device_reports_its_driver_and_sends_nothing_when_clean() {
     // `viewport_at_the_far_bound_draws_in_x_and_in_y` probes.
     assert_eq!(caps.viewport_bounds, [-16384, 16383]);
     assert_eq!(caps.viewport_extent, [16384; 2]);
-    assert_eq!(caps.compute_groups, [1 << 30; 3]);
+    assert_eq!(caps.compute_groups, [33_554_431, 33_554_431, 67_108_863]);
     drop(device);
     assert_eq!(sink.count(), 0, "{:?}", sink.texts());
 }
@@ -88,7 +89,8 @@ fn request_outside_what_the_device_offers_is_refused() {
 }
 
 /// The pipelines of the suite's cooked stages, each as MSL source and as a Metal library:
-/// `copy.slang`'s kernel, and `triangles.slang`'s pair writing one target.
+/// `copy.slang`'s kernel, and `triangles.slang`'s pair writing one target. A Metal library
+/// whose first bytes are not its magic is refused as `InvalidData` before Metal reads it.
 #[test]
 #[ignore = "needs a Metal device: cargo xtask gpu"]
 fn cooked_msl_and_metal_libraries_make_their_pipelines() {
@@ -114,6 +116,13 @@ fn cooked_msl_and_metal_libraries_make_their_pipelines() {
             .create_graphics_pipeline(&desc)
             .unwrap_or_else(|e| panic!("a graphics pipeline of {target:?}: {e}"));
     }
+    let mut kernel =
+        suite_shader("copy.cs_main", Cooked::MetalLibrary).expect("the suite's cooked shaders");
+    assert_eq!(kernel.target, ShaderTarget::MetalLibrary);
+    kernel.code[..4].copy_from_slice(b"MTLX");
+    let stage = StageDesc { shader: &kernel, constants: &[] };
+    let refused = device.create_compute_pipeline(&ComputePipelineDesc { label: "device", stage });
+    assert_eq!(refused.map(drop).map_err(|e| e.kind()), Err(ErrorKind::InvalidData));
     drop(device);
     assert_eq!(sink.count(), 0, "{:?}", sink.texts());
 }
@@ -290,6 +299,131 @@ fn canary_metal_shader_validation_reports_a_read_past_a_buffer() {
     let device = device(&sink);
     // Printed whatever was heard: the run, not the test, hears Metal's report.
     eprintln!("{}", read_past_a_buffer(&device));
+    drop(device);
+    assert_eq!(sink.count(), 0, "{:?}", sink.texts());
+}
+
+/// Metal API validation's canary: a dispatch of a kernel that reads a buffer at index 2, which
+/// no call binds. API validation asserts as the dispatch is encoded and aborts the process,
+/// which `cargo xtask gpu` must see, with the assertion on standard error (`METAL_API_CANARY`).
+#[test]
+#[ignore = "needs Metal API validation: cargo xtask gpu"]
+fn canary_metal_api_validation_asserts_on_a_buffer_never_bound() {
+    const UNBOUND: &str = "#include <metal_stdlib>\nusing namespace metal;\n\
+        kernel void main0(device uint* x [[buffer(2)]], uint3 id [[thread_position_in_grid]]) {\n\
+        if (id.x == 0) { x[0] = 1u; }\n}\n";
+    let sink = Arc::new(Counting::default());
+    let device = device(&sink);
+    let shader = msl(ShaderStage::Compute, UNBOUND, 0);
+    let pipeline = device
+        .create_compute_pipeline(&ComputePipelineDesc {
+            label: "canary",
+            stage: StageDesc { shader: &shader, constants: &[] },
+        })
+        .expect("a compute pipeline");
+    let mut encoder = device.create_encoder(QueueRole::Graphics, "canary").expect("an encoder");
+    encoder.begin_compute_pass(&ComputePass { label: "canary", reach: PassReach::NOTHING });
+    encoder.bind_compute_pipeline(pipeline);
+    encoder.dispatch([1, 1, 1]);
+    encoder.end_pass();
+    run(&device, encoder);
+    // Printed whatever was heard: the run, not the test, hears Metal's assertion.
+    eprintln!("the dispatch of a buffer never bound was encoded and ran");
+    drop(device);
+    assert_eq!(sink.count(), 0, "{:?}", sink.texts());
+}
+
+/// A kernel whose last threadgroup in the grid, in whichever dimension has more than one,
+/// writes `0xC0FFEE` through the address in its push block.
+const LAST_GROUP: &str = "#include <metal_stdlib>\nusing namespace metal;\n\
+    struct Push { device uint* out; uint last; };\n\
+    kernel void main0(constant Push& push [[buffer(0)]],\n\
+        uint3 group [[threadgroup_position_in_grid]],\n\
+        uint3 local [[thread_position_in_threadgroup]]) {\n\
+      if (all(local == 0) && max(group.x, max(group.y, group.z)) == push.last) {\n\
+        push.out[0] = 0xC0FFEEu;\n\
+      }\n}\n";
+
+/// A dispatch of as many groups as the device reports in one dimension, of the widest
+/// workgroup the contract allows in it, in each dimension: its last group runs, where the
+/// thread position in the grid stays within 32 bits. A count past that ran nothing on the
+/// M1 once the workgroup was 4 or more wide (the reviewer's G2 of `metal-core`).
+#[test]
+#[ignore = "needs a Metal device: cargo xtask gpu"]
+fn dispatch_at_the_group_limit_runs_its_last_group_in_each_dimension() {
+    let sink = Arc::new(Counting::default());
+    let device = device(&sink);
+    let limit = device.capabilities().compute_groups;
+    for dimension in 0..3 {
+        let mut workgroup = [1; 3];
+        workgroup[dimension] = WORKGROUP_SIZE_MAX[dimension];
+        let mut groups = [1; 3];
+        groups[dimension] = limit[dimension];
+        let shader = CookedShader {
+            push_bytes: 12,
+            workgroup: Some(workgroup),
+            ..msl(ShaderStage::Compute, LAST_GROUP, 0)
+        };
+        let pipeline = device
+            .create_compute_pipeline(&ComputePipelineDesc {
+                label: "groups",
+                stage: StageDesc { shader: &shader, constants: &[] },
+            })
+            .expect("a compute pipeline");
+        let desc = |usage, memory| BufferDesc {
+            label: "groups",
+            size: 4,
+            usage,
+            memory,
+            sharing: Sharing::Exclusive,
+        };
+        let usage = BufferUsage::DEVICE_ADDRESS.union(BufferUsage::COPY_SOURCE);
+        let out = device.create_buffer(&desc(usage, MemoryClass::Device)).expect("a buffer");
+        let readback = device
+            .create_buffer(&desc(BufferUsage::COPY_DESTINATION, MemoryClass::Readback))
+            .expect("a buffer");
+        let buffer_to = |buffer, from, to| BufferTransition { buffer, from: on(from), to: on(to) };
+        let mut encoder = device.create_encoder(QueueRole::Graphics, "groups").expect("an encoder");
+        encoder.transition_buffers(&[
+            buffer_to(out, BufferState::Undefined, BufferState::ShaderWrite),
+            buffer_to(readback, BufferState::Undefined, BufferState::CopyDestination),
+        ]);
+        let declared = [BufferReach { buffer: out, state: BufferState::ShaderWrite }];
+        encoder.begin_compute_pass(&ComputePass {
+            label: "groups",
+            reach: PassReach { slots: &[], buffers: &declared },
+        });
+        encoder.bind_compute_pipeline(pipeline);
+        encoder.push_address(0, out, 0);
+        encoder.push_bytes(8, &(limit[dimension] - 1).to_le_bytes());
+        encoder.dispatch(groups);
+        encoder.end_pass();
+        encoder.transition_buffers(&[buffer_to(
+            out,
+            BufferState::ShaderWrite,
+            BufferState::CopySource,
+        )]);
+        encoder.copy_buffer(
+            out,
+            readback,
+            &[BufferCopy { source_offset: 0, destination_offset: 0, size: 4 }],
+        );
+        encoder.transition_buffers(&[buffer_to(
+            readback,
+            BufferState::CopyDestination,
+            BufferState::HostRead,
+        )]);
+        run(&device, encoder);
+        let mut read = Vec::new();
+        device
+            .read_buffer(readback, 0, 4, &mut |got| read.extend_from_slice(got))
+            .expect("the read");
+        assert_eq!(
+            read,
+            0xC0FFEE_u32.to_le_bytes(),
+            "groups {groups:?} of workgroup {workgroup:?}"
+        );
+    }
     drop(device);
     assert_eq!(sink.count(), 0, "{:?}", sink.texts());
 }

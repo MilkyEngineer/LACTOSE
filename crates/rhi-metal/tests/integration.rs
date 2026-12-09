@@ -10,6 +10,7 @@
 
 mod conformance;
 mod device;
+mod threads;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};

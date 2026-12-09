@@ -11,6 +11,7 @@
 //! an image placed in a block is not, and every command encoder that uses one waits for its
 //! block's fence at its start and updates it at its end (D158).
 
+use core::any::Any;
 use core::ops::Range;
 use core::ptr::NonNull;
 use std::collections::HashMap;
@@ -28,8 +29,8 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
     MTLBlitCommandEncoder, MTLClearColor, MTLCommandBuffer, MTLCommandEncoder,
-    MTLComputeCommandEncoder, MTLDevice, MTLEvent, MTLIndexType, MTLLoadAction, MTLOrigin,
-    MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderStages,
+    MTLComputeCommandEncoder, MTLCullMode, MTLDevice, MTLEvent, MTLIndexType, MTLLoadAction,
+    MTLOrigin, MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderStages,
     MTLResourceUsage, MTLScissorRect, MTLSize, MTLStoreAction, MTLViewport, MTLWinding,
 };
 
@@ -104,6 +105,9 @@ struct Residency {
 #[derive(Default)]
 struct Given {
     pipeline: bool,
+    /// The cull mode set, which a later pipeline of the pass sets again only where it differs:
+    /// Metal API validation reports a redundant `setCullMode`.
+    cull: Option<MTLCullMode>,
     viewport: bool,
     scissor: bool,
     /// The push-constant block's bytes as they are, for the vertex stage and the fragment
@@ -603,7 +607,9 @@ impl MetalEncoder {
         let given = &mut pass.given;
         if !core::mem::replace(&mut given.pipeline, true) {
             encoder.setRenderPipelineState(&pipeline.state);
-            encoder.setCullMode(pipeline.cull);
+            if given.cull.replace(pipeline.cull) != Some(pipeline.cull) {
+                encoder.setCullMode(pipeline.cull);
+            }
             if let Some(state) = &pipeline.depth_state {
                 encoder.setDepthStencilState(Some(state));
             }
@@ -743,12 +749,31 @@ impl MetalEncoder {
     }
 
     /// Forgets what was recorded: the open command encoder ended and the command buffer
-    /// released, never committed or with its submit complete.
+    /// released, never committed.
     fn release(&mut self) {
         self.close();
-        self.command_buffer = None;
+        self.release_buffer();
         // The gate's next generation is past both values this one's submit gave it.
         self.generation += 2;
+    }
+
+    /// Releases the command buffer the encoder holds and gives back its count. One held is
+    /// one no submit took, which takes the command buffers it commits.
+    fn release_buffer(&mut self) {
+        if self.command_buffer.take().is_some() {
+            self.shared.give_back(self.queue, 1);
+        }
+    }
+
+    /// What the encoder's commands reach, each counted once more: its submit keeps them until
+    /// its command buffers end.
+    pub(crate) fn reached(&self) -> Vec<Arc<dyn Any + Send + Sync>> {
+        let mut reached: Vec<Arc<dyn Any + Send + Sync>> = Vec::new();
+        reached.extend(self.buffers.values().map(|(object, _)| Arc::clone(object) as _));
+        reached.extend(self.images.values().map(|object| Arc::clone(object) as _));
+        reached.extend(self.graphics.values().map(|object| Arc::clone(object) as _));
+        reached.extend(self.compute.values().map(|object| Arc::clone(object) as _));
+        reached
     }
 
     /// Whether the submit that took the encoder is not known complete.
@@ -765,19 +790,21 @@ impl MetalEncoder {
 
 impl Drop for MetalEncoder {
     fn drop(&mut self) {
-        if let Some((queue, seq)) = self.pending()
-            && !std::thread::panicking()
-        {
-            // The result is the queue's stamp reached or the device lost: either way nothing
-            // the submit reaches is used after.
-            let _ = self.shared.wait_queue(queue, seq, None);
-        }
-        // Unwinding with its submit pending, the encoder lets its objects go: the tables hold
-        // every one a pending submit reaches, which no destroy takes while it is pending, and
-        // the last holder leaks the device with them.
-        self.close();
-        self.command_buffer = None;
-        self.shared.let_go();
+        objc2::rc::autoreleasepool(|_| {
+            if let Some((queue, seq)) = self.pending()
+                && !std::thread::panicking()
+            {
+                // The result is the queue's stamp reached or the device lost: either way nothing
+                // the submit reaches is used after.
+                let _ = self.shared.wait_queue(queue, seq, None);
+            }
+            // Unwinding with its submit pending, the encoder lets its objects go: the tables hold
+            // every one a pending submit reaches, which no destroy takes while it is pending, and
+            // the last holder leaks the device with them.
+            self.close();
+            self.release_buffer();
+            self.shared.let_go();
+        })
     }
 }
 
@@ -787,89 +814,106 @@ impl Encoder for MetalEncoder {
     }
 
     fn reset(&mut self) -> Result<()> {
-        if self.pending().is_some() {
-            return Err(
-                Rule::Pending.refuse("a reset of an encoder whose submit has not completed")
-            );
-        }
-        self.release();
-        self.breach = None;
-        self.failure = None;
-        self.submitted = None;
-        self.scope = Scope::Outside;
-        self.buffers.clear();
-        self.images.clear();
-        self.graphics.clear();
-        self.compute.clear();
-        self.slots.clear();
-        Ok(())
+        objc2::rc::autoreleasepool(|_| {
+            // Read first: a read gives back the queue's ended command buffers, which the next
+            // recording may need, and a recording call reads nothing.
+            self.shared.read_queue(self.queue);
+            if self.pending().is_some() {
+                return Err(
+                    Rule::Pending.refuse("a reset of an encoder whose submit has not completed")
+                );
+            }
+            self.release();
+            self.breach = None;
+            self.failure = None;
+            self.submitted = None;
+            self.scope = Scope::Outside;
+            self.buffers.clear();
+            self.images.clear();
+            self.graphics.clear();
+            self.compute.clear();
+            self.slots.clear();
+            Ok(())
+        })
     }
 
     fn transition_images(&mut self, transitions: &[ImageTransition]) {
-        if !self.recording() || !self.outside("a transition") {
-            return;
-        }
-        // Metal's hazard tracking and the fences order what a transition orders on Vulkan,
-        // so nothing reaches the driver; the checks are every backend's.
-        for (at, transition) in transitions.iter().enumerate() {
-            let Some(object) = self.image(transition.image) else { return };
-            let range = transition.range;
-            let inside = range.mips > 0
-                && range.layers > 0
-                && range.mip.checked_add(range.mips).is_some_and(|end| end <= object.mips)
-                && range.layer.checked_add(range.layers).is_some_and(|end| end <= object.layers);
-            if !inside {
-                self.fail(Rule::Bounds, "a transition of mips or layers the image does not have");
+        objc2::rc::autoreleasepool(|_| {
+            if !self.recording() || !self.outside("a transition") {
                 return;
             }
-            let needs = state_usage(transition.to.state);
-            if !object.usage.contains(needs) {
-                self.fail(
-                    Rule::Usage,
-                    format!(
-                        "a transition to {:?} of an image without {needs:?}",
-                        transition.to.state
-                    ),
-                );
-                return;
+            // Metal's hazard tracking and the fences order what a transition orders on Vulkan,
+            // so nothing reaches the driver; the checks are every backend's.
+            for (at, transition) in transitions.iter().enumerate() {
+                let Some(object) = self.image(transition.image) else { return };
+                let range = transition.range;
+                let inside = range.mips > 0
+                    && range.layers > 0
+                    && range.mip.checked_add(range.mips).is_some_and(|end| end <= object.mips)
+                    && range
+                        .layer
+                        .checked_add(range.layers)
+                        .is_some_and(|end| end <= object.layers);
+                if !inside {
+                    self.fail(
+                        Rule::Bounds,
+                        "a transition of mips or layers the image does not have",
+                    );
+                    return;
+                }
+                let needs = state_usage(transition.to.state);
+                if !object.usage.contains(needs) {
+                    self.fail(
+                        Rule::Usage,
+                        format!(
+                            "a transition to {:?} of an image without {needs:?}",
+                            transition.to.state
+                        ),
+                    );
+                    return;
+                }
+                let repeats = transitions[..at].iter().any(|earlier| {
+                    earlier.image == transition.image && earlier.range.overlaps(range)
+                });
+                if repeats {
+                    self.fail(Rule::State, "a transition call that names a subresource twice");
+                    return;
+                }
             }
-            let repeats = transitions[..at]
-                .iter()
-                .any(|earlier| earlier.image == transition.image && earlier.range.overlaps(range));
-            if repeats {
-                self.fail(Rule::State, "a transition call that names a subresource twice");
-                return;
-            }
-        }
+        })
     }
 
     fn transition_buffers(&mut self, transitions: &[BufferTransition]) {
-        if !self.recording() || !self.outside("a transition") {
-            return;
-        }
-        for (at, transition) in transitions.iter().enumerate() {
-            if self.buffer(transition.buffer).is_none() {
+        objc2::rc::autoreleasepool(|_| {
+            if !self.recording() || !self.outside("a transition") {
                 return;
             }
-            if transitions[..at].iter().any(|earlier| earlier.buffer == transition.buffer) {
-                self.fail(Rule::State, "a transition call that names a buffer twice");
-                return;
+            for (at, transition) in transitions.iter().enumerate() {
+                if self.buffer(transition.buffer).is_none() {
+                    return;
+                }
+                if transitions[..at].iter().any(|earlier| earlier.buffer == transition.buffer) {
+                    self.fail(Rule::State, "a transition call that names a buffer twice");
+                    return;
+                }
+                self.touch(transition.buffer, false, true);
             }
-            self.touch(transition.buffer, false, true);
-        }
+        })
     }
 
     fn alias(&mut self, image: ImageHandle) {
-        if !self.recording() || !self.outside("an alias call") {
-            return;
-        }
-        let Some(object) = self.image(image) else { return };
-        if !object.placed() {
-            self.fail(Rule::Usage, "an alias call of an image not placed in a block");
-        }
-        // Nothing reaches the driver: every command encoder that uses an image of the block
-        // waits for the block's fence and updates it, so the new image's first use follows
-        // every use of the images it ends (D158).
+        objc2::rc::autoreleasepool(|_| {
+            if !self.recording() || !self.outside("an alias call") {
+                return;
+            }
+            let Some(object) = self.image(image) else { return };
+            if !object.placed() {
+                self.fail(Rule::Usage, "an alias call of an image not placed in a block");
+            }
+            // Nothing reaches the driver: every command encoder that uses an image of the block
+            // waits for the block's fence and updates it, so the new image's first use follows
+            // every use of the images it ends (D158).
+        })
     }
 
     fn copy_buffer(
@@ -878,61 +922,65 @@ impl Encoder for MetalEncoder {
         destination: BufferHandle,
         regions: &[BufferCopy],
     ) {
-        if !self.recording() || !self.outside("a copy") {
-            return;
-        }
-        let Some(from) = self.buffer_for(source, BufferUsage::COPY_SOURCE) else { return };
-        let Some(to) = self.buffer_for(destination, BufferUsage::COPY_DESTINATION) else { return };
-        if source == destination {
-            self.fail(Rule::Usage, "a copy from a buffer to itself");
-            return;
-        }
-        for region in regions {
-            if region.size == 0 {
-                self.fail(Rule::Bounds, "a copy region of no bytes");
+        objc2::rc::autoreleasepool(|_| {
+            if !self.recording() || !self.outside("a copy") {
                 return;
             }
-            let ok = self.bounded(range(
-                region.source_offset,
-                region.size,
-                from.size,
-                "a copy's source",
-            )) && self.bounded(range(
-                region.destination_offset,
-                region.size,
-                to.size,
-                "a copy's destination",
-            ));
-            if !ok {
+            let Some(from) = self.buffer_for(source, BufferUsage::COPY_SOURCE) else { return };
+            let Some(to) = self.buffer_for(destination, BufferUsage::COPY_DESTINATION) else {
+                return;
+            };
+            if source == destination {
+                self.fail(Rule::Usage, "a copy from a buffer to itself");
                 return;
             }
-        }
-        let written: Vec<_> = regions
-            .iter()
-            .map(|region| (region.destination_offset, region.destination_offset + region.size))
-            .collect();
-        if overlap(&written) {
-            self.fail(Rule::Bounds, "two regions of one copy that write one destination byte");
-            return;
-        }
-        self.touch(destination, true, false);
-        if regions.is_empty() {
-            return;
-        }
-        let Some(encoder) = self.blit(&[]) else { return };
-        for region in regions {
-            // SAFETY: recording outside a pass on this encoder's thread; both buffers are held
-            // and each region inside both, the written ones disjoint.
-            unsafe {
-                encoder.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
-                    &from.buffer,
-                    usize::try_from(region.source_offset).unwrap_or(usize::MAX),
-                    &to.buffer,
-                    usize::try_from(region.destination_offset).unwrap_or(usize::MAX),
-                    usize::try_from(region.size).unwrap_or(usize::MAX),
-                );
+            for region in regions {
+                if region.size == 0 {
+                    self.fail(Rule::Bounds, "a copy region of no bytes");
+                    return;
+                }
+                let ok = self.bounded(range(
+                    region.source_offset,
+                    region.size,
+                    from.size,
+                    "a copy's source",
+                )) && self.bounded(range(
+                    region.destination_offset,
+                    region.size,
+                    to.size,
+                    "a copy's destination",
+                ));
+                if !ok {
+                    return;
+                }
             }
-        }
+            let written: Vec<_> = regions
+                .iter()
+                .map(|region| (region.destination_offset, region.destination_offset + region.size))
+                .collect();
+            if overlap(&written) {
+                self.fail(Rule::Bounds, "two regions of one copy that write one destination byte");
+                return;
+            }
+            self.touch(destination, true, false);
+            if regions.is_empty() {
+                return;
+            }
+            let Some(encoder) = self.blit(&[]) else { return };
+            for region in regions {
+                // SAFETY: recording outside a pass on this encoder's thread; both buffers are held
+                // and each region inside both, the written ones disjoint.
+                unsafe {
+                    encoder.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                        &from.buffer,
+                        usize::try_from(region.source_offset).unwrap_or(usize::MAX),
+                        &to.buffer,
+                        usize::try_from(region.destination_offset).unwrap_or(usize::MAX),
+                        usize::try_from(region.size).unwrap_or(usize::MAX),
+                    );
+                }
+            }
+        })
     }
 
     fn copy_buffer_to_image(
@@ -941,37 +989,40 @@ impl Encoder for MetalEncoder {
         destination: ImageHandle,
         regions: &[BufferImageCopy],
     ) {
-        if !self.recording() || !self.outside("a copy") {
-            return;
-        }
-        let Some(buffer) = self.buffer_for(source, BufferUsage::COPY_SOURCE) else { return };
-        let Some(image) = self.image_for(destination, ImageUsage::COPY_DESTINATION) else { return };
-        if image.format.is_depth() && !self.draws("a depth image's copy") {
-            return;
-        }
-        if self.image_regions(&buffer, &image, regions).is_none() {
-            return;
-        }
-        let shared = regions.iter().enumerate().any(|(at, one)| {
-            regions[at + 1..].iter().any(|other| {
-                (one.mip, one.layer) == (other.mip, other.layer) && meet(one.rect, other.rect)
-            })
-        });
-        if shared {
-            self.fail(Rule::Bounds, "two regions of one copy that write one destination texel");
-            return;
-        }
-        if regions.is_empty() {
-            return;
-        }
-        let Some(encoder) = self.blit(&[&image]) else { return };
-        let texel = image.format.texel_bytes() as usize;
-        for region in regions {
-            let (row, size, origin) = copy_shape(region, texel);
-            // SAFETY: recording outside a pass; both are held, every region inside both, its
-            // rows packed at the format's texel size from an offset that is a multiple of it.
-            unsafe {
-                encoder.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+        objc2::rc::autoreleasepool(|_| {
+            if !self.recording() || !self.outside("a copy") {
+                return;
+            }
+            let Some(buffer) = self.buffer_for(source, BufferUsage::COPY_SOURCE) else { return };
+            let Some(image) = self.image_for(destination, ImageUsage::COPY_DESTINATION) else {
+                return;
+            };
+            if image.format.is_depth() && !self.draws("a depth image's copy") {
+                return;
+            }
+            if self.image_regions(&buffer, &image, regions).is_none() {
+                return;
+            }
+            let shared = regions.iter().enumerate().any(|(at, one)| {
+                regions[at + 1..].iter().any(|other| {
+                    (one.mip, one.layer) == (other.mip, other.layer) && meet(one.rect, other.rect)
+                })
+            });
+            if shared {
+                self.fail(Rule::Bounds, "two regions of one copy that write one destination texel");
+                return;
+            }
+            if regions.is_empty() {
+                return;
+            }
+            let Some(encoder) = self.blit(&[&image]) else { return };
+            let texel = image.format.texel_bytes() as usize;
+            for region in regions {
+                let (row, size, origin) = copy_shape(region, texel);
+                // SAFETY: recording outside a pass; both are held, every region inside both, its
+                // rows packed at the format's texel size from an offset that is a multiple of it.
+                unsafe {
+                    encoder.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
                     &buffer.buffer,
                     usize::try_from(region.buffer_offset).unwrap_or(usize::MAX),
                     row,
@@ -982,8 +1033,9 @@ impl Encoder for MetalEncoder {
                     region.mip as usize,
                     origin,
                 );
+                }
             }
-        }
+        })
     }
 
     fn copy_image_to_buffer(
@@ -992,32 +1044,33 @@ impl Encoder for MetalEncoder {
         destination: BufferHandle,
         regions: &[BufferImageCopy],
     ) {
-        if !self.recording() || !self.outside("a copy") {
-            return;
-        }
-        let Some(image) = self.image_for(source, ImageUsage::COPY_SOURCE) else { return };
-        if image.format.is_depth() && !self.draws("a depth image's copy") {
-            return;
-        }
-        let Some(buffer) = self.buffer_for(destination, BufferUsage::COPY_DESTINATION) else {
-            return;
-        };
-        let Some(ranges) = self.image_regions(&buffer, &image, regions) else { return };
-        if overlap(&ranges) {
-            self.fail(Rule::Bounds, "two regions of one copy that write one destination byte");
-            return;
-        }
-        self.touch(destination, true, false);
-        if regions.is_empty() {
-            return;
-        }
-        let Some(encoder) = self.blit(&[&image]) else { return };
-        let texel = image.format.texel_bytes() as usize;
-        for region in regions {
-            let (row, size, origin) = copy_shape(region, texel);
-            // SAFETY: as `copy_buffer_to_image`'s; the written ranges are disjoint.
-            unsafe {
-                encoder.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+        objc2::rc::autoreleasepool(|_| {
+            if !self.recording() || !self.outside("a copy") {
+                return;
+            }
+            let Some(image) = self.image_for(source, ImageUsage::COPY_SOURCE) else { return };
+            if image.format.is_depth() && !self.draws("a depth image's copy") {
+                return;
+            }
+            let Some(buffer) = self.buffer_for(destination, BufferUsage::COPY_DESTINATION) else {
+                return;
+            };
+            let Some(ranges) = self.image_regions(&buffer, &image, regions) else { return };
+            if overlap(&ranges) {
+                self.fail(Rule::Bounds, "two regions of one copy that write one destination byte");
+                return;
+            }
+            self.touch(destination, true, false);
+            if regions.is_empty() {
+                return;
+            }
+            let Some(encoder) = self.blit(&[&image]) else { return };
+            let texel = image.format.texel_bytes() as usize;
+            for region in regions {
+                let (row, size, origin) = copy_shape(region, texel);
+                // SAFETY: as `copy_buffer_to_image`'s; the written ranges are disjoint.
+                unsafe {
+                    encoder.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
                     &image.texture,
                     region.layer as usize,
                     region.mip as usize,
@@ -1028,423 +1081,463 @@ impl Encoder for MetalEncoder {
                     row,
                     row * size.height,
                 );
+                }
             }
-        }
+        })
     }
 
     fn begin_render_pass(&mut self, pass: &RenderPass<'_>) {
-        if !self.recording() || !self.outside("a pass begun") || !self.draws("a render pass") {
-            return;
-        }
-        let limit = self.shared.caps.colour_attachments;
-        if pass.colour.len() > limit as usize {
-            self.fail(Rule::Usage, format!("a pass of more than {limit} colour attachments"));
-            return;
-        }
-        if pass.colour.is_empty() && pass.depth.is_none() {
-            self.fail(Rule::Usage, "a render pass with no attachment");
-            return;
-        }
-        let mut seen = Vec::new();
-        let mut extent = None;
-        let mut attachments = Vec::with_capacity(pass.colour.len() + 1);
-        let mut formats = Vec::with_capacity(pass.colour.len());
-        let mut marked = 0;
-        let mut clears = false;
-        let desc = MTLRenderPassDescriptor::renderPassDescriptor();
-        let colours = desc.colorAttachments();
-        for (at, attachment) in pass.colour.iter().enumerate() {
-            let usage = if attachment.local_read {
-                ImageUsage::COLOUR.union(ImageUsage::INPUT)
-            } else {
-                ImageUsage::COLOUR
-            };
-            let keep = attachment.load == Load::Keep;
-            let store = attachment.store == Store::Store;
-            clears |= store && matches!(attachment.load, Load::Clear(_));
-            let Some(object) =
-                self.attachment(attachment.target, usage, keep || store, &mut seen, &mut extent)
-            else {
+        objc2::rc::autoreleasepool(|_| {
+            if !self.recording() || !self.outside("a pass begun") || !self.draws("a render pass") {
                 return;
-            };
-            formats.push(object.format);
-            if attachment.local_read {
-                marked |= 1 << at;
             }
-            // SAFETY: `at` is below the device's eight colour attachments, as checked.
-            let colour = unsafe { colours.objectAtIndexedSubscript(at) };
-            colour.setTexture(Some(&object.texture));
-            colour.setLevel(attachment.target.mip as usize);
-            colour.setSlice(attachment.target.layer as usize);
-            let (load, clear) = match attachment.load {
-                Load::Clear(value) => (MTLLoadAction::Clear, clear_colour(object.format, value)),
-                Load::DontCare => (MTLLoadAction::DontCare, clear_colour(object.format, [0.0; 4])),
-                Load::Keep => (MTLLoadAction::Load, clear_colour(object.format, [0.0; 4])),
-            };
-            colour.setLoadAction(load);
-            colour.setClearColor(clear);
-            colour.setStoreAction(if store {
-                MTLStoreAction::Store
-            } else {
-                MTLStoreAction::DontCare
-            });
-            attachments.push(object);
-        }
-        let mut depth_format = None;
-        if let Some(attachment) = pass.depth {
-            let keep = attachment.load == Load::Keep;
-            let store = attachment.store == Store::Store;
-            clears |= store && matches!(attachment.load, Load::Clear(_));
-            let Some(object) = self.attachment(
-                attachment.target,
-                ImageUsage::DEPTH,
-                keep || store,
-                &mut seen,
-                &mut extent,
-            ) else {
+            let limit = self.shared.caps.colour_attachments;
+            if pass.colour.len() > limit as usize {
+                self.fail(Rule::Usage, format!("a pass of more than {limit} colour attachments"));
                 return;
+            }
+            if pass.colour.is_empty() && pass.depth.is_none() {
+                self.fail(Rule::Usage, "a render pass with no attachment");
+                return;
+            }
+            let mut seen = Vec::new();
+            let mut extent = None;
+            let mut attachments = Vec::with_capacity(pass.colour.len() + 1);
+            let mut formats = Vec::with_capacity(pass.colour.len());
+            let mut marked = 0;
+            let mut clears = false;
+            let desc = MTLRenderPassDescriptor::renderPassDescriptor();
+            let colours = desc.colorAttachments();
+            for (at, attachment) in pass.colour.iter().enumerate() {
+                let usage = if attachment.local_read {
+                    ImageUsage::COLOUR.union(ImageUsage::INPUT)
+                } else {
+                    ImageUsage::COLOUR
+                };
+                let keep = attachment.load == Load::Keep;
+                let store = attachment.store == Store::Store;
+                clears |= store && matches!(attachment.load, Load::Clear(_));
+                let Some(object) = self.attachment(
+                    attachment.target,
+                    usage,
+                    keep || store,
+                    &mut seen,
+                    &mut extent,
+                ) else {
+                    return;
+                };
+                formats.push(object.format);
+                if attachment.local_read {
+                    marked |= 1 << at;
+                }
+                // SAFETY: `at` is below the device's eight colour attachments, as checked.
+                let colour = unsafe { colours.objectAtIndexedSubscript(at) };
+                colour.setTexture(Some(&object.texture));
+                colour.setLevel(attachment.target.mip as usize);
+                colour.setSlice(attachment.target.layer as usize);
+                let (load, clear) = match attachment.load {
+                    Load::Clear(value) => {
+                        (MTLLoadAction::Clear, clear_colour(object.format, value))
+                    }
+                    Load::DontCare => {
+                        (MTLLoadAction::DontCare, clear_colour(object.format, [0.0; 4]))
+                    }
+                    Load::Keep => (MTLLoadAction::Load, clear_colour(object.format, [0.0; 4])),
+                };
+                colour.setLoadAction(load);
+                colour.setClearColor(clear);
+                colour.setStoreAction(if store {
+                    MTLStoreAction::Store
+                } else {
+                    MTLStoreAction::DontCare
+                });
+                attachments.push(object);
+            }
+            let mut depth_format = None;
+            if let Some(attachment) = pass.depth {
+                let keep = attachment.load == Load::Keep;
+                let store = attachment.store == Store::Store;
+                clears |= store && matches!(attachment.load, Load::Clear(_));
+                let Some(object) = self.attachment(
+                    attachment.target,
+                    ImageUsage::DEPTH,
+                    keep || store,
+                    &mut seen,
+                    &mut extent,
+                ) else {
+                    return;
+                };
+                depth_format = Some(object.format);
+                let depth = desc.depthAttachment();
+                depth.setTexture(Some(&object.texture));
+                depth.setLevel(attachment.target.mip as usize);
+                depth.setSlice(attachment.target.layer as usize);
+                let (load, clear) = match attachment.load {
+                    Load::Clear(value) => (MTLLoadAction::Clear, f64::from(value)),
+                    Load::DontCare => (MTLLoadAction::DontCare, 1.0),
+                    Load::Keep => (MTLLoadAction::Load, 1.0),
+                };
+                depth.setLoadAction(load);
+                depth.setClearDepth(clear);
+                depth.setStoreAction(if store {
+                    MTLStoreAction::Store
+                } else {
+                    MTLStoreAction::DontCare
+                });
+                attachments.push(object);
+            }
+            let Some((slots, buffers)) = self.reach(&pass.reach) else { return };
+            let Some(extent) = extent else { return };
+            let residency = Residency {
+                blocks: self.blocks(&attachments, &slots),
+                declared: self.declared_buffers(&pass.reach),
             };
-            depth_format = Some(object.format);
-            let depth = desc.depthAttachment();
-            depth.setTexture(Some(&object.texture));
-            depth.setLevel(attachment.target.mip as usize);
-            depth.setSlice(attachment.target.layer as usize);
-            let (load, clear) = match attachment.load {
-                Load::Clear(value) => (MTLLoadAction::Clear, f64::from(value)),
-                Load::DontCare => (MTLLoadAction::DontCare, 1.0),
-                Load::Keep => (MTLLoadAction::Load, 1.0),
-            };
-            depth.setLoadAction(load);
-            depth.setClearDepth(clear);
-            depth.setStoreAction(if store {
-                MTLStoreAction::Store
-            } else {
-                MTLStoreAction::DontCare
-            });
-            attachments.push(object);
-        }
-        let Some((slots, buffers)) = self.reach(&pass.reach) else { return };
-        let Some(extent) = extent else { return };
-        let residency = Residency {
-            blocks: self.blocks(&attachments, &slots),
-            declared: self.declared_buffers(&pass.reach),
-        };
-        // Ends a run of copies: the pass's commands follow them on the command buffer.
-        self.close();
-        self.push = [0; PUSH_BYTES_MAX as usize];
-        self.scope = Scope::Render(Box::new(RenderScope {
-            extent,
-            formats,
-            depth: depth_format,
-            marked,
-            slots,
-            buffers,
-            pipeline: None,
-            index: None,
-            desc: Owned::new(desc),
-            clears,
-            residency,
-            viewport: MTLViewport {
-                originX: 0.0,
-                originY: 0.0,
-                width: f64::from(extent.width),
-                height: f64::from(extent.height),
-                znear: 0.0,
-                zfar: 1.0,
-            },
-            scissor: MTLScissorRect {
-                x: 0,
-                y: 0,
-                width: extent.width as usize,
-                height: extent.height as usize,
-            },
-            given: Given::default(),
-        }));
+            // Ends a run of copies: the pass's commands follow them on the command buffer.
+            self.close();
+            self.push = [0; PUSH_BYTES_MAX as usize];
+            self.scope = Scope::Render(Box::new(RenderScope {
+                extent,
+                formats,
+                depth: depth_format,
+                marked,
+                slots,
+                buffers,
+                pipeline: None,
+                index: None,
+                desc: Owned::new(desc),
+                clears,
+                residency,
+                viewport: MTLViewport {
+                    originX: 0.0,
+                    originY: 0.0,
+                    width: f64::from(extent.width),
+                    height: f64::from(extent.height),
+                    znear: 0.0,
+                    zfar: 1.0,
+                },
+                scissor: MTLScissorRect {
+                    x: 0,
+                    y: 0,
+                    width: extent.width as usize,
+                    height: extent.height as usize,
+                },
+                given: Given::default(),
+            }));
+        })
     }
 
     fn begin_compute_pass(&mut self, pass: &ComputePass<'_>) {
-        if !self.recording() || !self.outside("a pass begun") {
-            return;
-        }
-        let Some((slots, buffers)) = self.reach(&pass.reach) else { return };
-        let residency = Residency {
-            blocks: self.blocks(&[], &slots),
-            declared: self.declared_buffers(&pass.reach),
-        };
-        self.close();
-        self.push = [0; PUSH_BYTES_MAX as usize];
-        self.scope = Scope::Compute(ComputeScope {
-            slots,
-            buffers,
-            pipeline: None,
-            residency,
-            given: Given::default(),
-        });
+        objc2::rc::autoreleasepool(|_| {
+            if !self.recording() || !self.outside("a pass begun") {
+                return;
+            }
+            let Some((slots, buffers)) = self.reach(&pass.reach) else { return };
+            let residency = Residency {
+                blocks: self.blocks(&[], &slots),
+                declared: self.declared_buffers(&pass.reach),
+            };
+            self.close();
+            self.push = [0; PUSH_BYTES_MAX as usize];
+            self.scope = Scope::Compute(ComputeScope {
+                slots,
+                buffers,
+                pipeline: None,
+                residency,
+                given: Given::default(),
+            });
+        })
     }
 
     fn end_pass(&mut self) {
-        if !self.recording() {
-            return;
-        }
-        if matches!(self.scope, Scope::Outside) {
-            self.fail(Rule::Encoding, "a pass ended with none open");
-            return;
-        }
-        if matches!(&self.scope, Scope::Render(pass) if pass.clears) {
-            // A failure to make it is kept for the submit.
-            let _ = self.render_encoder();
-        }
-        self.close();
-        self.scope = Scope::Outside;
+        objc2::rc::autoreleasepool(|_| {
+            if !self.recording() {
+                return;
+            }
+            if matches!(self.scope, Scope::Outside) {
+                self.fail(Rule::Encoding, "a pass ended with none open");
+                return;
+            }
+            if matches!(&self.scope, Scope::Render(pass) if pass.clears) {
+                // A failure to make it is kept for the submit.
+                let _ = self.render_encoder();
+            }
+            self.close();
+            self.scope = Scope::Outside;
+        })
     }
 
     fn set_viewport(&mut self, viewport: Viewport) {
-        if !self.recording() {
-            return;
-        }
-        if !matches!(self.scope, Scope::Render(_)) {
-            self.fail(Rule::Encoding, "a viewport set outside a render pass");
-            return;
-        }
-        let caps = &self.shared.caps;
-        let Viewport { x, y, width, height, near, far } = viewport;
-        let fields = [x, y, width, height, near, far];
-        let (low, high) = (f64::from(caps.viewport_bounds[0]), f64::from(caps.viewport_bounds[1]));
-        let ok = fields.iter().all(|field| field.is_finite())
-            && width > 0.0
-            && height > 0.0
-            && f64::from(width) <= f64::from(caps.viewport_extent[0])
-            && f64::from(height) <= f64::from(caps.viewport_extent[1])
-            && f64::from(x) >= low
-            && f64::from(y) >= low
-            && f64::from(x) + f64::from(width) <= high
-            && f64::from(y) + f64::from(height) <= high
-            && (0.0..=1.0).contains(&near)
-            && (0.0..=1.0).contains(&far);
-        if !ok {
-            self.fail(Rule::Bounds, format!("a viewport outside its rules: {viewport:?}"));
-            return;
-        }
-        if let Scope::Render(pass) = &mut self.scope {
-            // Metal's clip space and framebuffer are the contract's: no flip.
-            pass.viewport = MTLViewport {
-                originX: f64::from(x),
-                originY: f64::from(y),
-                width: f64::from(width),
-                height: f64::from(height),
-                znear: f64::from(near),
-                zfar: f64::from(far),
-            };
-            pass.given.viewport = false;
-        }
+        objc2::rc::autoreleasepool(|_| {
+            if !self.recording() {
+                return;
+            }
+            if !matches!(self.scope, Scope::Render(_)) {
+                self.fail(Rule::Encoding, "a viewport set outside a render pass");
+                return;
+            }
+            let caps = &self.shared.caps;
+            let Viewport { x, y, width, height, near, far } = viewport;
+            let fields = [x, y, width, height, near, far];
+            let (low, high) =
+                (f64::from(caps.viewport_bounds[0]), f64::from(caps.viewport_bounds[1]));
+            let ok = fields.iter().all(|field| field.is_finite())
+                && width > 0.0
+                && height > 0.0
+                && f64::from(width) <= f64::from(caps.viewport_extent[0])
+                && f64::from(height) <= f64::from(caps.viewport_extent[1])
+                && f64::from(x) >= low
+                && f64::from(y) >= low
+                && f64::from(x) + f64::from(width) <= high
+                && f64::from(y) + f64::from(height) <= high
+                && (0.0..=1.0).contains(&near)
+                && (0.0..=1.0).contains(&far);
+            if !ok {
+                self.fail(Rule::Bounds, format!("a viewport outside its rules: {viewport:?}"));
+                return;
+            }
+            if let Scope::Render(pass) = &mut self.scope {
+                // Metal's clip space and framebuffer are the contract's: no flip.
+                pass.viewport = MTLViewport {
+                    originX: f64::from(x),
+                    originY: f64::from(y),
+                    width: f64::from(width),
+                    height: f64::from(height),
+                    znear: f64::from(near),
+                    zfar: f64::from(far),
+                };
+                pass.given.viewport = false;
+            }
+        })
     }
 
     fn set_scissor(&mut self, scissor: Rect) {
-        if !self.recording() {
-            return;
-        }
-        let Scope::Render(pass) = &mut self.scope else {
-            self.fail(Rule::Encoding, "a scissor set outside a render pass");
-            return;
-        };
-        let extent = pass.extent;
-        let inside = scissor
-            .x
-            .checked_add(scissor.extent.width)
-            .is_some_and(|end| end <= extent.width)
-            && scissor.y.checked_add(scissor.extent.height).is_some_and(|end| end <= extent.height);
-        if !inside {
-            self.fail(Rule::Bounds, "a scissor outside the attachments");
-            return;
-        }
-        pass.scissor = MTLScissorRect {
-            x: scissor.x as usize,
-            y: scissor.y as usize,
-            width: scissor.extent.width as usize,
-            height: scissor.extent.height as usize,
-        };
-        pass.given.scissor = false;
+        objc2::rc::autoreleasepool(|_| {
+            if !self.recording() {
+                return;
+            }
+            let Scope::Render(pass) = &mut self.scope else {
+                self.fail(Rule::Encoding, "a scissor set outside a render pass");
+                return;
+            };
+            let extent = pass.extent;
+            let inside =
+                scissor.x.checked_add(scissor.extent.width).is_some_and(|end| end <= extent.width)
+                    && scissor
+                        .y
+                        .checked_add(scissor.extent.height)
+                        .is_some_and(|end| end <= extent.height);
+            if !inside {
+                self.fail(Rule::Bounds, "a scissor outside the attachments");
+                return;
+            }
+            pass.scissor = MTLScissorRect {
+                x: scissor.x as usize,
+                y: scissor.y as usize,
+                width: scissor.extent.width as usize,
+                height: scissor.extent.height as usize,
+            };
+            pass.given.scissor = false;
+        })
     }
 
     fn bind_graphics_pipeline(&mut self, pipeline: GraphicsPipelineHandle) {
-        if !self.recording() {
-            return;
-        }
-        if !matches!(self.scope, Scope::Render(_)) {
-            self.fail(Rule::Encoding, "a graphics pipeline bound outside a render pass");
-            return;
-        }
-        let object = match self.graphics.get(&pipeline) {
-            Some(object) => Arc::clone(object),
-            None => {
-                let Some(object) = self.shared.graphics.resolve(pipeline) else {
-                    self.fail(
-                        Rule::Destroyed,
-                        "a graphics pipeline that is destroyed or of another device",
-                    );
-                    return;
-                };
-                self.graphics.insert(pipeline, Arc::clone(&object));
-                object
+        objc2::rc::autoreleasepool(|_| {
+            if !self.recording() {
+                return;
             }
-        };
-        let Scope::Render(pass) = &mut self.scope else { return };
-        if object.colour != pass.formats || object.depth != pass.depth {
-            self.fail(Rule::Usage, "a pipeline of other formats than its pass's attachments");
-            return;
-        }
-        pass.pipeline = Some(object);
-        pass.given.pipeline = false;
+            if !matches!(self.scope, Scope::Render(_)) {
+                self.fail(Rule::Encoding, "a graphics pipeline bound outside a render pass");
+                return;
+            }
+            let object = match self.graphics.get(&pipeline) {
+                Some(object) => Arc::clone(object),
+                None => {
+                    let Some(object) = self.shared.graphics.resolve(pipeline) else {
+                        self.fail(
+                            Rule::Destroyed,
+                            "a graphics pipeline that is destroyed or of another device",
+                        );
+                        return;
+                    };
+                    self.graphics.insert(pipeline, Arc::clone(&object));
+                    object
+                }
+            };
+            let Scope::Render(pass) = &mut self.scope else { return };
+            if object.colour != pass.formats || object.depth != pass.depth {
+                self.fail(Rule::Usage, "a pipeline of other formats than its pass's attachments");
+                return;
+            }
+            pass.pipeline = Some(object);
+            pass.given.pipeline = false;
+        })
     }
 
     fn bind_compute_pipeline(&mut self, pipeline: ComputePipelineHandle) {
-        if !self.recording() {
-            return;
-        }
-        if !matches!(self.scope, Scope::Compute(_)) {
-            self.fail(Rule::Encoding, "a compute pipeline bound outside a compute pass");
-            return;
-        }
-        let object = match self.compute.get(&pipeline) {
-            Some(object) => Arc::clone(object),
-            None => {
-                let Some(object) = self.shared.compute.resolve(pipeline) else {
-                    self.fail(
-                        Rule::Destroyed,
-                        "a compute pipeline that is destroyed or of another device",
-                    );
-                    return;
-                };
-                self.compute.insert(pipeline, Arc::clone(&object));
-                object
+        objc2::rc::autoreleasepool(|_| {
+            if !self.recording() {
+                return;
             }
-        };
-        if let Scope::Compute(pass) = &mut self.scope {
-            pass.pipeline = Some(object);
-            pass.given.pipeline = false;
-        }
+            if !matches!(self.scope, Scope::Compute(_)) {
+                self.fail(Rule::Encoding, "a compute pipeline bound outside a compute pass");
+                return;
+            }
+            let object = match self.compute.get(&pipeline) {
+                Some(object) => Arc::clone(object),
+                None => {
+                    let Some(object) = self.shared.compute.resolve(pipeline) else {
+                        self.fail(
+                            Rule::Destroyed,
+                            "a compute pipeline that is destroyed or of another device",
+                        );
+                        return;
+                    };
+                    self.compute.insert(pipeline, Arc::clone(&object));
+                    object
+                }
+            };
+            if let Scope::Compute(pass) = &mut self.scope {
+                pass.pipeline = Some(object);
+                pass.given.pipeline = false;
+            }
+        })
     }
 
     fn bind_index_buffer(&mut self, buffer: BufferHandle, offset: u64) {
-        if !self.recording() {
-            return;
-        }
-        if !matches!(self.scope, Scope::Render(_)) {
-            self.fail(Rule::Encoding, "an index buffer bound outside a render pass");
-            return;
-        }
-        let Some(object) = self.buffer_for(buffer, BufferUsage::INDEX) else { return };
-        if !offset.is_multiple_of(4) || offset >= object.size {
-            self.fail(
-                Rule::Bounds,
-                format!("an index buffer bound at {offset}, unaligned or outside"),
-            );
-            return;
-        }
-        // Metal binds no index buffer: each indexed draw names it.
-        if let Scope::Render(pass) = &mut self.scope {
-            pass.index = Some((object, offset));
-        }
+        objc2::rc::autoreleasepool(|_| {
+            if !self.recording() {
+                return;
+            }
+            if !matches!(self.scope, Scope::Render(_)) {
+                self.fail(Rule::Encoding, "an index buffer bound outside a render pass");
+                return;
+            }
+            let Some(object) = self.buffer_for(buffer, BufferUsage::INDEX) else { return };
+            if !offset.is_multiple_of(4) || offset >= object.size {
+                self.fail(
+                    Rule::Bounds,
+                    format!("an index buffer bound at {offset}, unaligned or outside"),
+                );
+                return;
+            }
+            // Metal binds no index buffer: each indexed draw names it.
+            if let Scope::Render(pass) = &mut self.scope {
+                pass.index = Some((object, offset));
+            }
+        })
     }
 
     fn push_bytes(&mut self, offset: u32, bytes: &[u8]) {
-        if !self.recording() {
-            return;
-        }
-        if self.declared().is_none() {
-            self.fail(Rule::Encoding, "a push outside a pass");
-            return;
-        }
-        self.push(offset, bytes);
+        objc2::rc::autoreleasepool(|_| {
+            if !self.recording() {
+                return;
+            }
+            if self.declared().is_none() {
+                self.fail(Rule::Encoding, "a push outside a pass");
+                return;
+            }
+            self.push(offset, bytes);
+        })
     }
 
     fn push_address(&mut self, offset: u32, buffer: BufferHandle, byte_offset: u64) {
-        if !self.recording() {
-            return;
-        }
-        let Some(declared) = self.declared().map(|(_, buffers)| buffers.contains(&buffer)) else {
-            self.fail(Rule::Encoding, "a push outside a pass");
-            return;
-        };
-        let Some(object) = self.buffer(buffer) else { return };
-        if !declared {
-            self.fail(Rule::Undeclared, "an address of a buffer the pass did not declare");
-            return;
-        }
-        if byte_offset >= object.size {
-            self.fail(Rule::Bounds, "an address past the end of its buffer");
-            return;
-        }
-        self.push(offset, &(object.address + byte_offset).to_le_bytes());
+        objc2::rc::autoreleasepool(|_| {
+            if !self.recording() {
+                return;
+            }
+            let Some(declared) = self.declared().map(|(_, buffers)| buffers.contains(&buffer))
+            else {
+                self.fail(Rule::Encoding, "a push outside a pass");
+                return;
+            };
+            let Some(object) = self.buffer(buffer) else { return };
+            if !declared {
+                self.fail(Rule::Undeclared, "an address of a buffer the pass did not declare");
+                return;
+            }
+            if byte_offset >= object.size {
+                self.fail(Rule::Bounds, "an address past the end of its buffer");
+                return;
+            }
+            self.push(offset, &(object.address + byte_offset).to_le_bytes());
+        })
     }
 
     fn push_slot(&mut self, offset: u32, slot: HeapSlot) {
-        if !self.recording() {
-            return;
-        }
-        let Some(declared) =
-            self.declared().map(|(slots, _)| slots.iter().any(|(declared, _)| *declared == slot))
-        else {
-            self.fail(Rule::Encoding, "a push outside a pass");
-            return;
-        };
-        if !declared {
-            self.fail(
-                Rule::Undeclared,
-                format!("slot {} pushed and not declared by the pass", slot.0),
-            );
-            return;
-        }
-        self.push(offset, &slot.0.to_le_bytes());
+        objc2::rc::autoreleasepool(|_| {
+            if !self.recording() {
+                return;
+            }
+            let Some(declared) = self
+                .declared()
+                .map(|(slots, _)| slots.iter().any(|(declared, _)| *declared == slot))
+            else {
+                self.fail(Rule::Encoding, "a push outside a pass");
+                return;
+            };
+            if !declared {
+                self.fail(
+                    Rule::Undeclared,
+                    format!("slot {} pushed and not declared by the pass", slot.0),
+                );
+                return;
+            }
+            self.push(offset, &slot.0.to_le_bytes());
+        })
     }
 
     fn local_read(&mut self) {
-        if !self.recording() {
-            return;
-        }
-        if !matches!(self.scope, Scope::Render(_)) {
-            self.fail(Rule::Encoding, "a local read outside a render pass");
-        }
-        // Framebuffer fetch reads what the draws before it wrote to the pixel, in their
-        // order: nothing reaches the driver.
+        objc2::rc::autoreleasepool(|_| {
+            if !self.recording() {
+                return;
+            }
+            if !matches!(self.scope, Scope::Render(_)) {
+                self.fail(Rule::Encoding, "a local read outside a render pass");
+            }
+            // Framebuffer fetch reads what the draws before it wrote to the pixel, in their
+            // order: nothing reaches the driver.
+        })
     }
 
     fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>) {
-        if !self.recording() || vertices.is_empty() || instances.is_empty() {
-            return;
-        }
-        let Some(encoder) = self.draw_checks(false) else { return };
-        // SAFETY: recording inside a render pass with a pipeline of its formats bound.
-        unsafe {
-            encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
-                MTLPrimitiveType::Triangle,
-                vertices.start as usize,
-                vertices.len(),
-                instances.len(),
-                instances.start as usize,
-            );
-        }
+        objc2::rc::autoreleasepool(|_| {
+            if !self.recording() || vertices.is_empty() || instances.is_empty() {
+                return;
+            }
+            let Some(encoder) = self.draw_checks(false) else { return };
+            // SAFETY: recording inside a render pass with a pipeline of its formats bound.
+            unsafe {
+                encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                    MTLPrimitiveType::Triangle,
+                    vertices.start as usize,
+                    vertices.len(),
+                    instances.len(),
+                    instances.start as usize,
+                );
+            }
+        })
     }
 
     fn draw_indexed(&mut self, indices: Range<u32>, base_vertex: i32, instances: Range<u32>) {
-        if !self.recording() || indices.is_empty() || instances.is_empty() {
-            return;
-        }
-        if let Scope::Render(pass) = &self.scope
-            && let Some((object, offset)) = &pass.index
-            && offset + u64::from(indices.end) * 4 > object.size
-        {
-            self.fail(Rule::Bounds, "an indexed draw that reads past its index buffer");
-            return;
-        }
-        let Some(encoder) = self.draw_checks(true) else { return };
-        let Scope::Render(pass) = &self.scope else { return };
-        let Some((index, offset)) = &pass.index else { return };
-        let at = offset + u64::from(indices.start) * 4;
-        // SAFETY: as `draw`'s, with an index buffer whose indices read are inside it, at an
-        // offset that is a multiple of four.
-        unsafe {
-            encoder.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount_baseVertex_baseInstance(
+        objc2::rc::autoreleasepool(|_| {
+            if !self.recording() || indices.is_empty() || instances.is_empty() {
+                return;
+            }
+            if let Scope::Render(pass) = &self.scope
+                && let Some((object, offset)) = &pass.index
+                && offset + u64::from(indices.end) * 4 > object.size
+            {
+                self.fail(Rule::Bounds, "an indexed draw that reads past its index buffer");
+                return;
+            }
+            let Some(encoder) = self.draw_checks(true) else { return };
+            let Scope::Render(pass) = &self.scope else { return };
+            let Some((index, offset)) = &pass.index else { return };
+            let at = offset + u64::from(indices.start) * 4;
+            // SAFETY: as `draw`'s, with an index buffer whose indices read are inside it, at an
+            // offset that is a multiple of four.
+            unsafe {
+                encoder.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount_baseVertex_baseInstance(
                 MTLPrimitiveType::Triangle,
                 indices.len(),
                 MTLIndexType::UInt32,
@@ -1454,7 +1547,8 @@ impl Encoder for MetalEncoder {
                 base_vertex as isize,
                 instances.start as usize,
             );
-        }
+            }
+        })
     }
 
     fn draw_indexed_indirect(
@@ -1464,30 +1558,31 @@ impl Encoder for MetalEncoder {
         count: u32,
         stride: u32,
     ) {
-        if !self.recording() || count == 0 {
-            return;
-        }
-        if count > 1 && !self.shared.caps.multi_draw_indirect {
-            self.fail(Rule::Capability, "a count above one with no multi_draw_indirect");
-            return;
-        }
-        if !matches!(self.scope, Scope::Render(_)) {
-            self.fail(Rule::Encoding, "a draw outside a render pass");
-            return;
-        }
-        let Some(object) = self.buffer_for(arguments, BufferUsage::INDIRECT) else { return };
-        if !self.records_inside(offset, count, stride, count > 1, object.size) {
-            return;
-        }
-        let Some(encoder) = self.draw_checks(true) else { return };
-        let Scope::Render(pass) = &self.scope else { return };
-        let Some((index, index_offset)) = &pass.index else { return };
-        // `MTLDrawIndexedPrimitivesIndirectArguments` is the contract's record of 20 bytes,
-        // its first index counted from the index buffer's offset given here.
-        // SAFETY: as `draw_indexed`'s; the record is inside the buffer at an offset that is a
-        // multiple of four, and the device reports no `multi_draw_indirect`, so it is one.
-        unsafe {
-            encoder.drawIndexedPrimitives_indexType_indexBuffer_indexBufferOffset_indirectBuffer_indirectBufferOffset(
+        objc2::rc::autoreleasepool(|_| {
+            if !self.recording() || count == 0 {
+                return;
+            }
+            if count > 1 && !self.shared.caps.multi_draw_indirect {
+                self.fail(Rule::Capability, "a count above one with no multi_draw_indirect");
+                return;
+            }
+            if !matches!(self.scope, Scope::Render(_)) {
+                self.fail(Rule::Encoding, "a draw outside a render pass");
+                return;
+            }
+            let Some(object) = self.buffer_for(arguments, BufferUsage::INDIRECT) else { return };
+            if !self.records_inside(offset, count, stride, count > 1, object.size) {
+                return;
+            }
+            let Some(encoder) = self.draw_checks(true) else { return };
+            let Scope::Render(pass) = &self.scope else { return };
+            let Some((index, index_offset)) = &pass.index else { return };
+            // `MTLDrawIndexedPrimitivesIndirectArguments` is the contract's record of 20 bytes,
+            // its first index counted from the index buffer's offset given here.
+            // SAFETY: as `draw_indexed`'s; the record is inside the buffer at an offset that is a
+            // multiple of four, and the device reports no `multi_draw_indirect`, so it is one.
+            unsafe {
+                encoder.drawIndexedPrimitives_indexType_indexBuffer_indexBufferOffset_indirectBuffer_indirectBufferOffset(
                 MTLPrimitiveType::Triangle,
                 MTLIndexType::UInt32,
                 &index.buffer,
@@ -1495,7 +1590,8 @@ impl Encoder for MetalEncoder {
                 &object.buffer,
                 usize::try_from(offset).unwrap_or(usize::MAX),
             );
-        }
+            }
+        })
     }
 
     fn draw_indexed_indirect_count(
@@ -1507,59 +1603,68 @@ impl Encoder for MetalEncoder {
         max_count: u32,
         stride: u32,
     ) {
-        if !self.recording() {
-            return;
-        }
-        // The device reports no `indirect_count`: Metal has no draw that reads its count.
-        let _ = (arguments, offset, count, count_offset, max_count, stride);
-        self.fail(Rule::Capability, "an indirect count draw with no indirect_count");
+        objc2::rc::autoreleasepool(|_| {
+            if !self.recording() {
+                return;
+            }
+            // The device reports no `indirect_count`: Metal has no draw that reads its count.
+            let _ = (arguments, offset, count, count_offset, max_count, stride);
+            self.fail(Rule::Capability, "an indirect count draw with no indirect_count");
+        })
     }
 
     fn dispatch(&mut self, groups: [u32; 3]) {
-        if !self.recording() || groups.contains(&0) {
-            return;
-        }
-        let limit = self.shared.caps.compute_groups;
-        if beyond(groups, limit) {
-            self.fail(Rule::Bounds, format!("a dispatch of {groups:?} groups, above {limit:?}"));
-            return;
-        }
-        let Some((encoder, workgroup)) = self.dispatch_checks() else { return };
-        let [x, y, z] = groups;
-        // Each count within the device's limit, as checked; the workgroup is the pipeline's,
-        // within its `maxTotalThreadsPerThreadgroup` (`pipeline::compute`).
-        encoder.dispatchThreadgroups_threadsPerThreadgroup(
-            MTLSize { width: x as usize, height: y as usize, depth: z as usize },
-            workgroup,
-        );
+        objc2::rc::autoreleasepool(|_| {
+            if !self.recording() || groups.contains(&0) {
+                return;
+            }
+            let limit = self.shared.caps.compute_groups;
+            if beyond(groups, limit) {
+                self.fail(
+                    Rule::Bounds,
+                    format!("a dispatch of {groups:?} groups, above {limit:?}"),
+                );
+                return;
+            }
+            let Some((encoder, workgroup)) = self.dispatch_checks() else { return };
+            let [x, y, z] = groups;
+            // Each count within the device's limit, as checked; the workgroup is the pipeline's,
+            // within its `maxTotalThreadsPerThreadgroup` (`pipeline::compute`).
+            encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                MTLSize { width: x as usize, height: y as usize, depth: z as usize },
+                workgroup,
+            );
+        })
     }
 
     fn dispatch_indirect(&mut self, arguments: BufferHandle, offset: u64) {
-        if !self.recording() {
-            return;
-        }
-        if !matches!(self.scope, Scope::Compute(_)) {
-            self.fail(Rule::Encoding, "a dispatch outside a compute pass");
-            return;
-        }
-        let Some(object) = self.buffer_for(arguments, BufferUsage::INDIRECT) else { return };
-        if !offset.is_multiple_of(4)
-            || !self.bounded(range(offset, 12, object.size, "a dispatch's counts"))
-        {
-            self.fail(Rule::Bounds, "a dispatch's counts unaligned or outside their buffer");
-            return;
-        }
-        let Some((encoder, workgroup)) = self.dispatch_checks() else { return };
-        // SAFETY: as `dispatch`'s; the counts are inside the buffer at an offset that is a
-        // multiple of four. What they hold is the second residual (`SAFETY.md`).
-        unsafe {
-            encoder
+        objc2::rc::autoreleasepool(|_| {
+            if !self.recording() {
+                return;
+            }
+            if !matches!(self.scope, Scope::Compute(_)) {
+                self.fail(Rule::Encoding, "a dispatch outside a compute pass");
+                return;
+            }
+            let Some(object) = self.buffer_for(arguments, BufferUsage::INDIRECT) else { return };
+            if !offset.is_multiple_of(4)
+                || !self.bounded(range(offset, 12, object.size, "a dispatch's counts"))
+            {
+                self.fail(Rule::Bounds, "a dispatch's counts unaligned or outside their buffer");
+                return;
+            }
+            let Some((encoder, workgroup)) = self.dispatch_checks() else { return };
+            // SAFETY: as `dispatch`'s; the counts are inside the buffer at an offset that is a
+            // multiple of four. What they hold is the second residual (`SAFETY.md`).
+            unsafe {
+                encoder
                 .dispatchThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerThreadgroup(
                     &object.buffer,
                     usize::try_from(offset).unwrap_or(usize::MAX),
                     workgroup,
                 );
-        }
+            }
+        })
     }
 }
 
@@ -1678,9 +1783,10 @@ mod tests {
 
     #[test]
     fn a_dispatch_at_the_limit_is_taken_and_one_past_it_is_not() {
-        let limit = [1 << 30; 3];
-        assert!(!beyond([1 << 30, 1, 1], limit));
-        assert!(beyond([1, (1 << 30) + 1, 1], limit));
+        let limit = crate::raw::COMPUTE_GROUPS;
+        assert!(!beyond(limit, limit));
+        assert!(beyond([limit[0] + 1, 1, 1], limit));
+        assert!(beyond([1, 1, limit[2] + 1], limit));
     }
 
     #[test]

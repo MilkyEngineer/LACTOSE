@@ -5,18 +5,22 @@
 //! validation together.
 //!
 //! The contract cases make their pipelines of the suite's MSL stand-ins
-//! (`Harness::shader_target`). The output cases need the suite's shaders cooked for Metal and
-//! the readbacks that hold them, which are lane `metal-suite`'s: until then each test of one
-//! says it skipped, and why. The swapchain's cases are skipped by the suite, as a device with
-//! no surface makes them (`ErrorKind::Unsupported`).
+//! (`Harness::shader_target`), and the output cases of the suite's shaders cooked as MSL.
+//! The swapchain's cases are skipped by the suite, as a device with no surface makes them
+//! (`ErrorKind::Unsupported`). The case of the validators' canaries is Vulkan's, and its test
+//! says it skipped, and why: the Metal step of `cargo xtask gpu` runs Metal's canaries
+//! itself. One case the suite gives a backend that renders nothing alone, the refusal of an
+//! input read of another attachment, runs here too, through a harness that says the device
+//! renders nothing: it holds for this backend, which refuses that read as null does.
 
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use lactose_core::{Error, ErrorKind, Result};
 use lactose_rhi_api::conformance::{self, CASES, Case, CaseKind, Harness, Outcome};
 use lactose_rhi_api::{
-    Capabilities, CookedShader, Device, DeviceRequest, Message, MessageSink, ShaderStage,
-    ShaderTarget,
+    Capabilities, CookedShader, Device, DeviceRequest, Message, MessageSink, QueueRole,
+    ShaderStage, ShaderTarget, Submit, TimelinePoint,
 };
 use lactose_rhi_metal::MetalDevice;
 
@@ -89,8 +93,8 @@ impl Harness for Metal {
         ShaderTarget::Msl
     }
 
-    fn lose(&self, _: &dyn Device) -> bool {
-        false
+    fn lose(&self, device: &dyn Device) -> bool {
+        lose(device)
     }
 
     fn stall(&self, _: &dyn Device, _: bool) -> bool {
@@ -98,30 +102,118 @@ impl Harness for Metal {
     }
 }
 
+/// Loses `device` by the GPU's watchdog: a submit that waits for a point nothing signals, and
+/// a wait for what it signals, which the loss ends. The watchdog fails a command buffer
+/// stalled past a bound of seconds (`lactose-rhi-api`, "Device loss"), as a driver would on a
+/// hang.
+fn lose(device: &dyn Device) -> bool {
+    let (Ok(gate), Ok(done)) = (device.create_timeline(0), device.create_timeline(0)) else {
+        return false;
+    };
+    let submitted = device.submit(
+        QueueRole::Graphics,
+        Submit {
+            encoders: &mut [],
+            waits: &[TimelinePoint { timeline: gate, value: 1 }],
+            signals: &[TimelinePoint { timeline: done, value: 1 }],
+        },
+    );
+    if submitted.is_err() {
+        return false;
+    }
+    // The wait's bound is past the watchdog's: it returns at the loss.
+    let waited =
+        device.wait_timeline(TimelinePoint { timeline: done, value: 1 }, Duration::from_secs(20));
+    eprintln!("the watchdog's loss: the wait returned {waited:?}");
+    device.is_lost()
+}
+
+/// The harness of a backend that renders nothing, for the one case the suite gives such a
+/// backend alone that this one honours too.
+struct RendersNothing;
+
+impl Harness for RendersNothing {
+    fn sets(&self) -> Vec<Capabilities> {
+        Metal.sets()
+    }
+
+    fn device(
+        &self,
+        set: &Capabilities,
+        messages: Arc<dyn MessageSink>,
+        presents: bool,
+    ) -> Result<Box<dyn Device>> {
+        Metal.device(set, messages, presents)
+    }
+
+    fn device_with_cache(
+        &self,
+        set: &Capabilities,
+        messages: Arc<dyn MessageSink>,
+        cache: Vec<u8>,
+    ) -> Result<Box<dyn Device>> {
+        Metal.device_with_cache(set, messages, cache)
+    }
+
+    fn renders(&self) -> bool {
+        false
+    }
+
+    fn shader(&self, name: &str, stage: ShaderStage) -> Result<CookedShader> {
+        Metal.shader(name, stage)
+    }
+
+    fn shader_target(&self) -> ShaderTarget {
+        Metal.shader_target()
+    }
+
+    fn lose(&self, device: &dyn Device) -> bool {
+        Metal.lose(device)
+    }
+
+    fn stall(&self, device: &dyn Device, on: bool) -> bool {
+        Metal.stall(device, on)
+    }
+}
+
 fn case(name: &str) -> &'static Case {
     CASES.iter().find(|case| case.name == name).unwrap_or_else(|| panic!("no case `{name}`"))
 }
 
-/// Runs a case of `kind`: it passes, or is skipped for the reason the suite gives, which
-/// the run's output carries for the record.
-fn run(name: &str, kind: CaseKind) {
+/// Runs a case of `kind` under `harness`: it passes, or is skipped for the reason the suite
+/// gives, which the run's output carries for the record.
+fn run_under(harness: &dyn Harness, name: &str, kind: CaseKind) {
     let case = case(name);
     assert_eq!(case.kind, kind, "{name} is of another kind");
-    match conformance::run(&Metal, case) {
+    match conformance::run(harness, case) {
         Outcome::Passed => eprintln!("{name}: passed"),
         Outcome::Skipped(why) => eprintln!("{name}: skipped, {why}"),
     }
+}
+
+fn run(name: &str, kind: CaseKind) {
+    run_under(&Metal, name, kind);
 }
 
 fn contract(name: &str) {
     run(name, CaseKind::Contract);
 }
 
-/// An output case, which says it skipped: its shaders cooked for Metal and its readbacks are
-/// lane `metal-suite`'s.
 fn output(name: &str) {
+    run(name, CaseKind::Output);
+}
+
+/// A contract case the suite gives a backend that renders nothing alone.
+fn renders_nothing(name: &str) {
+    run_under(&RendersNothing, name, CaseKind::Contract);
+}
+
+/// The case of the validators' canaries, which says it skipped: its canaries are Vulkan's,
+/// a validation layer's report and a fault in a SPIR-V shader. The Metal step of `cargo xtask
+/// gpu` runs Metal's own, an API assertion and a shader-validation fault, and judges each.
+fn canaries(name: &str) {
     assert_eq!(case(name).kind, CaseKind::Output, "{name} is of another kind");
-    eprintln!("{name}: skipped, an output case, which the Metal backend's tests do not run yet");
+    eprintln!("{name}: skipped, its canaries are Vulkan's; the Metal step runs Metal's");
 }
 
 /// One test for each case named, which runs it by `$check`, and the list of their names.
@@ -140,7 +232,8 @@ macro_rules! cases {
 
 #[test]
 fn every_case_of_the_suite_has_one_test() {
-    let mut tested: Vec<&str> = CONTRACT.iter().chain(OUTPUT).copied().collect();
+    let mut tested: Vec<&str> =
+        CONTRACT.iter().chain(RENDERS_NOTHING).chain(OUTPUT).chain(CANARIES).copied().collect();
     let mut cases: Vec<&str> = CASES.iter().map(|case| case.name).collect();
     tested.sort_unstable();
     cases.sort_unstable();
@@ -284,7 +377,6 @@ cases! {
     destroyed_after_recording_is_refused_at_submit
     handle_of_another_device_is_refused
     input_read_without_a_local_read_is_refused
-    input_read_of_another_attachment_is_refused
     attachments_of_unequal_extent_are_refused
     scissor_outside_the_attachments_is_refused
     viewport_outside_its_rules_is_refused
@@ -338,5 +430,14 @@ cases! {
     dispatch_writes_through_an_address
     dispatches_of_one_pass_see_each_others_writes
     dispatch_indirect_reads_its_counts
+}
+
+cases! {
+    RENDERS_NOTHING, renders_nothing:
+    input_read_of_another_attachment_is_refused
+}
+
+cases! {
+    CANARIES, canaries:
     each_validator_reports_its_canary
 }

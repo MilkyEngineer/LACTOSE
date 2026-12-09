@@ -3,9 +3,11 @@
 //! stamped in the same hold; then its command buffers chained and committed, under the
 //! queue's lock, in the order the stamps give.
 //!
-//! A submit's command buffers are its head, made before the checks, and each encoder's
-//! that recorded a command. The command buffers of one queue may run at once (the native
-//! Metal spike), so the chain is made of events:
+//! A submit's command buffers are its head, made and counted before the queue's lock, so that
+//! a queue holding as many command buffers as its bound refuses the submit and never blocks
+//! in Metal (`Shared::command_buffer`), and each encoder's that recorded a command. The
+//! command buffers of one queue may run at once (the native Metal spike), so the chain is
+//! made of events:
 //!
 //! - the head waits for the submit's points, then signals each encoder's gate, which its
 //!   command buffer's first command waits for;
@@ -26,10 +28,10 @@ use lactose_rhi_api::{QueueRole, Rule, Submit, TimelinePoint};
 use objc2::rc::Retained;
 use objc2_metal::MTLCommandBuffer;
 
-use crate::device::{Shared, TimelineObj, alive, lost};
+use crate::device::{Flight, Shared, TimelineObj, alive, lost};
 use crate::encoder::{CommandBuffer, MetalEncoder};
 use crate::lock;
-use crate::raw::{Committed, as_event, retain};
+use crate::raw::{Committed, Mtl, as_event, retain};
 use crate::records::{Records, stale};
 
 /// The encoders of `submit` as Metal's, `None` for one of another backend.
@@ -141,8 +143,35 @@ fn events(shared: &Shared, points: &[TimelinePoint]) -> Result<Vec<(Arc<Timeline
         .collect()
 }
 
-/// Submits to the queue that serves `role`.
+/// A submit's head, counted among its queue's command buffers: given back where the submit
+/// is refused and the head released uncommitted.
+struct Head<'a> {
+    shared: &'a Shared,
+    queue: usize,
+    buffer: Option<Retained<CommandBuffer>>,
+}
+
+impl Head<'_> {
+    fn buffer(&self) -> &CommandBuffer {
+        self.buffer.as_deref().expect("a head is taken once, at its commit")
+    }
+}
+
+impl Drop for Head<'_> {
+    fn drop(&mut self) {
+        if self.buffer.take().is_some() {
+            self.shared.give_back(self.queue, 1);
+        }
+    }
+}
+
+/// Submits to the queue that serves `role`. In a pool of its own: nothing Metal returns
+/// autoreleased outlives the call (`SAFETY.md`, "Autorelease").
 pub(crate) fn submit(shared: &Shared, role: QueueRole, submit: Submit<'_>) -> Result<()> {
+    objc2::rc::autoreleasepool(|_| submit_pooled(shared, role, submit))
+}
+
+fn submit_pooled(shared: &Shared, role: QueueRole, submit: Submit<'_>) -> Result<()> {
     if role == QueueRole::Present {
         alive(&shared.records())?;
         return Err(Rule::PresentQueue
@@ -150,11 +179,14 @@ pub(crate) fn submit(shared: &Shared, role: QueueRole, submit: Submit<'_>) -> Re
     }
     let mut submit = submit;
     let queue = shared.queue_of(role);
-    let _queue = lock(&shared.queues[queue]);
-    // Made before the checks, so that nothing after the stamp can fail: a refused submit
-    // releases it uncommitted.
-    let head = shared.command_buffer(queue)?;
+    // Read before the head is counted: a read gives back the queue's ended command buffers.
     let read = shared.read_queues();
+    alive(&shared.records())?;
+    // Made and counted before the queue's lock and the checks: past the queue's bound it is
+    // refused here, so that no submit blocks in Metal, under the lock least of all; and
+    // nothing after the stamp can fail. A refused submit releases it uncommitted.
+    let mut head = Head { shared, queue, buffer: Some(shared.command_buffer(queue)?) };
+    let _queue = lock(&shared.queues[queue]);
     let points: Vec<_> = submit
         .waits
         .iter()
@@ -174,23 +206,27 @@ pub(crate) fn submit(shared: &Shared, role: QueueRole, submit: Submit<'_>) -> Re
         (seq, waits, signals)
     };
     for (object, value) in &waits {
-        head.encodeWaitForEvent_value(as_event(&object.event), *value);
+        head.buffer().encodeWaitForEvent_value(as_event(&object.event), *value);
     }
     // The encoders that recorded a command, in the submit's order, each with its command
-    // encoder ended: their command buffers are the submit's after the head.
+    // encoder ended and its command buffer taken: their command buffers are the submit's
+    // after the head, and their counts the submit's.
     let mut chain: Vec<(Retained<CommandBuffer>, &MetalEncoder)> = Vec::new();
+    let mut reached: Vec<Arc<dyn Any + Send + Sync>> = Vec::new();
+    let mut gates = Vec::new();
     for encoder in submit.encoders.iter_mut() {
         let any: &mut dyn Any = &mut **encoder;
         let Some(encoder) = any.downcast_mut::<MetalEncoder>() else { continue };
         encoder.close();
-        if let Some(buffer) = &encoder.command_buffer {
-            let buffer = retain(buffer);
-            head.encodeSignalEvent_value(&encoder.gate, encoder.generation);
-            chain.push((buffer, &*encoder));
+        reached.extend(encoder.reached());
+        gates.push(Mtl::new(retain(&encoder.gate)));
+        if let Some(buffer) = encoder.command_buffer.take() {
+            head.buffer().encodeSignalEvent_value(&encoder.gate, encoder.generation);
+            chain.push((retain(&buffer), &*encoder));
         }
     }
     let own = as_event(&shared.events[queue]);
-    let last = chain.last().map_or(&*head, |(buffer, _)| &**buffer);
+    let last = chain.last().map_or(head.buffer(), |(buffer, _)| &**buffer);
     for (at, (buffer, encoder)) in chain.iter().enumerate() {
         if let Some((_, before)) = at.checked_sub(1).map(|before| &chain[before]) {
             buffer.encodeWaitForEvent_value(&before.gate, before.generation + 1);
@@ -204,20 +240,21 @@ pub(crate) fn submit(shared: &Shared, role: QueueRole, submit: Submit<'_>) -> Re
     for (object, value) in &signals {
         last.encodeSignalEvent_value(as_event(&object.event), *value);
     }
+    for (object, _) in waits.into_iter().chain(signals) {
+        reached.push(object);
+    }
     // Committed in the stamps' order under the queue's lock: Metal's hazard tracking and the
     // blocks' fences follow the order of commits on a queue.
-    let mut committed = Vec::with_capacity(chain.len() + 1);
+    let head = head.buffer.take().expect("a head is taken once, at its commit");
+    let mut buffers = Vec::with_capacity(chain.len() + 1);
     head.commit();
-    committed.push(Committed(retain(&head)));
-    for (buffer, _) in &chain {
+    buffers.push(Committed(head));
+    for (buffer, _) in chain {
         buffer.commit();
-        committed.push(Committed(retain(buffer)));
+        buffers.push(Committed(buffer));
     }
-    drop(chain);
-    drop(waits);
-    drop(signals);
-    shared.keep(queue, seq, committed);
     let mut records = shared.records();
+    Shared::keep(&mut records, queue, Flight { seq, buffers, reached, gates });
     records.received(queue, seq, false);
     if records.lost {
         return Err(lost());
