@@ -1,0 +1,227 @@
+# Unsafe in lactose-rhi-metal
+
+Every `unsafe` block carries a `// SAFETY:` comment. This file states the invariants those
+comments rely on. Architecture section 21 lists the reason for unsafe here: FFI to the Metal
+framework, through `objc2-metal` 0.2.2 under `objc2` 0.5.3, whose driver calls that take a
+pointer, an index or a count are `unsafe fn`, and two libdispatch calls the binding does not
+declare. No `unsafe` of this crate is anything else: it has no `unsafe` data structure, its
+unit tests have no `unsafe`, and its integration tests forbid it. On every target but macOS
+the crate is empty and forbids `unsafe`.
+
+The methods of `MetalDevice` and its encoders are safe, and their callers forbid `unsafe`, so
+no call they make may reach undefined behaviour through this crate's code. Each driver call is
+reached only after the checks of the contract's "Every backend" column that guard it
+(`crates/rhi-api/README.md`, "The rules"), made against the records (`src/records.rs`) as
+rhi-null makes them. Three residuals are accepted (D158, D167) and are not this crate's to
+close:
+
+1. **The "Null alone" column.** A breach of a clause that column lists reaches the driver
+   unchecked, but one: a draw that reads an input with no attachment of its index marked
+   (`local-map`) is refused here too, since framebuffer fetch reads whatever attachment is
+   at the index. A state has no counterpart in Metal: a transition records nothing, Metal's
+   hazard tracking orders the uses of a tracked resource between the command encoders of one
+   queue, and an image placed in a block, which is untracked, is ordered on its queue by the
+   block's fence (D158). So a use in another state than the one recorded, a missing local
+   read and a read of undefined contents give a wrong value, not a fault. Across queues only
+   the caller's waits order a use; a use with no wait (`no-qfot`) races the other queue's,
+   and what that gives is a wrong value or a torn image. rhi-null refuses each in every
+   consumer's tests. On the M1, `cargo xtask gpu` runs every device test under Metal API
+   validation and shader validation together, and fails on any line either writes; neither
+   is a hazard checker, no canary shows a race between passes reported by either, and this
+   crate claims no hazard proof. For those uses rhi-null is the check.
+2. **A shader's code, and what a shader reaches through data alone.** An MSL source is
+   compiled by Metal at run time and a metallib loaded by it, each refused as a value where
+   Metal refuses it; the code is the cook's and is trusted. An address, a slot or sampler
+   index in push bytes or a buffer, an indirect record's contents or a dispatch's counts may
+   read or write past a resource, reach a buffer no pass declared, which is not resident
+   (`useResource` is called for the declared ones alone), or race a host access. Metal shader
+   validation reports such an access in tests: the Metal step of `cargo xtask gpu` runs
+   `canary_metal_shader_validation_reports_a_read_past_a_buffer` first, a dispatch whose
+   address in push bytes reads 4 bytes from offset 256 of a 258-byte buffer, and fails
+   where the report `Invalid load in 'device' or 'constant' address space` is not heard.
+   Metal writes that report on the queue's completion thread after it sets the command
+   buffer's status to completed, which a read of the queue may act on first by letting the
+   buffer go, and it ends a queue's command buffers one at a time in commit order. So the
+   device's last holder waits for each command buffer it keeps to complete, then commits an
+   empty one to each queue it gave work and waits for that one to complete, before it lets
+   go (`Shared::let_go`, `Shared::end_last`; the README's "Locks" gives what the M1 shows of
+   that order, which Apple does not document).
+3. **A pipeline cache's payload.** This backend leaves a cache's payload empty and hands
+   Metal no bytes of it: the seal and the identity are checked, and the payload is not read
+   (D167). The third residual therefore reaches no driver call of this crate yet. The binary
+   archive (verification row 263) is lane `metal-archive`'s; when it loads one from a file,
+   the bytes Metal is given are this residual, and the guard is the caller's duty the
+   contract names (`crates/rhi-api/README.md`, "The pipeline cache").
+
+## The sites, by kind
+
+### Shared objects (`raw.rs`)
+
+- `Shareable` is an `unsafe trait`, implemented for the protocols the backend uses from
+  several threads at once with no external lock. `Mtl<T>` is `Send` and `Sync` for those
+  alone; every count of one is atomic. The SDK's headers (macOS 27.2 SDK, `Metal.framework`)
+  mark `NS_SWIFT_SENDABLE` the protocols `MTLDevice` (`MTLDevice.h`), `MTLCommandQueue`,
+  `MTLEvent`, which `MTLSharedEvent` extends, `MTLFence`, `MTLLibrary`, `MTLFunction`
+  (`MTLLibrary.h`), `MTLSamplerState`, `MTLRenderPipelineState`, `MTLComputePipelineState`
+  and `MTLDepthStencilState`.
+- `MTLBuffer`, `MTLTexture` and `MTLHeap` carry no mark, and are argued by the calls made on
+  them once shared. On a buffer: `contents`, `gpuAddress` and `gpuResourceID`, properties
+  fixed at its making, and the host copies through `contents` the records keep apart ("Objects
+  and their memory"). On a texture: `gpuResourceID`, and
+  `newTextureViewWithPixelFormat:textureType:levels:slices:`, which makes a new object and
+  leaves the texture as it was. On a heap, which is a placement heap, untracked:
+  `newTextureWithDescriptor:offset:`, at an offset the records placed under their lock, so two
+  calls at once make textures over disjoint ranges. A placement heap keeps no allocation of
+  its own to update, which is the argument; Apple's documentation states no lock for it
+  either way, and no test shows a race of two such calls. Every other call on one of the three
+  is made before it is shared, or by an encoder, as an argument.
+- `retain` adds a count to a live object a reference borrows; `MTLCreateSystemDefaultDevice`
+  and `MTLCopyAllDevices` return +1, which `Retained::from_raw` takes over once.
+
+### Objects of one thread at a time (`raw.rs`, `encoder.rs`, `submit.rs`)
+
+- A command buffer, a command encoder and a render pass's descriptor are `Owned`, which is
+  `Send` and not `Sync`: Apple lets one move between threads while one thread at a time uses
+  it. Each is reached through `&mut` of the encoder that made it, or under the queue's lock
+  at a submit, never from two threads at once.
+
+### Committed command buffers (`raw.rs`, `submit.rs`, `device.rs`)
+
+- A committed command buffer is `Committed`, `Send`: it is encoded no more, and the backend
+  reads its `status` and its `error` alone, properties Metal sets from its completion thread,
+  which `MTLCommandBuffer.h` declares atomic (`@property (readonly) MTLCommandBufferStatus
+  status;` and `@property (nullable, readonly) NSError *error;`, with no `nonatomic`).
+  `read_queue` reads them outside the records' lock, on counts it took under it.
+- A command encoder's `useResource` does not retain the resource (`MTLRenderCommandEncoder.h`,
+  `MTLComputeCommandEncoder.h`), so a submit keeps with its committed command buffers an
+  `Arc` of every buffer, image and pipeline its encoders recorded, and its gates and point
+  events (`Flight`), until each of its command buffers has ended. A destroy after a loss,
+  which no `pending` check refuses, releases the table's count alone.
+- The device's last holder calls `waitUntilCompleted` on each command buffer it still keeps,
+  committed, after waiting for each queue's event; the wait blocks that thread alone. After a
+  loss it waits for neither: it reads each kept command buffer's status, and where one has
+  not ended it leaks the device (`mem::forget` of one count), so that the heap's argument
+  buffer, its placeholder, the samplers and the queues, which a command buffer still on the
+  GPU may reach and Metal keeps none of for it, live for the process.
+
+### Events (`raw.rs`, `device.rs`)
+
+- `signaledValue` is read, and `waitUntilSignaledValue:timeoutMS:` called, on an event a
+  count keeps alive; a wait blocks the calling thread alone, for the bound it is given.
+- `setSignaledValue` is called on a new event before any submit or wait has seen it, and as a
+  host signal whose value the records have checked grows past every value the timeline was
+  signalled to and is below every pending promise (`timeline`).
+
+### The heap and the sampler table (`heap.rs`, `device.rs`)
+
+- The heap is a tier 2 argument buffer of shared storage, an array of `MTLResourceID`
+  entries, the slots' and then the samplers'. `Heap::write` writes one entry at an index
+  inside it. `write_slot` and `write_sampler` are `unsafe fn`: the caller holds the device's
+  heap lock, which serialises every write of the buffer, the texture or sampler written lives
+  until its entry is written again and no submit that may read it is pending, and the
+  records refused a write of a slot a pending submit declares (`uuwp-used`). A sampler's
+  entry is written back to the placeholder's only once every submit made before its destroy
+  has completed, and its sampler retired then.
+- Every sampler is made with `supportArgumentBuffers`, so its `gpuResourceID` may be written.
+  The placeholder texture and sampler, written into every empty entry at the device's making
+  before any submit, live as long as the device.
+- A texture descriptor's sizes, mips and layers are counts above zero within the device's
+  limits, which `check_image` checked for a caller's image.
+
+### Objects and their memory (`device.rs`)
+
+- A buffer's host write and read copy through `contents()` of a buffer of shared storage,
+  host memory of its length for its life, inside a range the caller bounded by its size,
+  while the records hold that range as a host access no other overlaps (`host-overlap`), and
+  after they refused a pending submit that writes the buffer (`pending`). No reference into
+  the contents outlives a copy.
+- An image placed in a block is made by `newTextureWithDescriptor:offset:` with a private,
+  untracked descriptor, as the placement heap is, at an offset the records placed inside the
+  block with the texture's size and alignment. A view is made of a live texture, of a format
+  the view's description allows, over ranges inside it.
+- An object is released in the drop of its last count: a table's entry, and an encoder's
+  `Arc` for each object it recorded, kept until its submit is seen complete. A destroy while a
+  submit that names the object is pending is refused (`pending`), so the GPU is done with
+  each object before its release.
+
+### Pipelines (`pipeline.rs`)
+
+- A metallib's bytes are copied by `dispatch_data_create`, given a null queue and
+  destructor, and the data object is handed to `newLibraryWithData:error:` through
+  `msg_send_id!`, which the binding does not declare, then released once.
+- The render and compute pipeline states are made through `msg_send_id!` with a reflection
+  out-parameter, which the binding types too narrowly: the descriptor or function and the
+  options are live through the call, the reflection is written back as an owned object or
+  none, and an error is returned as one. Each `MTLBinding` getter is called on a binding the
+  reflection's array holds alive.
+- A function constant's value points at a value of its type's size, and its index is the
+  constant's own.
+- An attachment's descriptor is taken at an index below the device's eight colour
+  attachments, checked first.
+
+### Recording (`encoder.rs`)
+
+- Each command is recorded after the checks its rules name, in the scope it needs (a render
+  encoder inside a render pass, with a pipeline of the pass's formats bound; a compute
+  encoder inside a compute pass, with a pipeline bound; a blit encoder outside a pass), with
+  every resource it names held by the encoder and every range inside its resource.
+- `setBytes` is given the pass's push bytes, at most `PUSH_BYTES_MAX`, live for the call;
+  `setBuffer` the heap's argument buffer, which lives as long as the device. They are set
+  for a stage only where the pipeline's reflection reads them.
+- An indexed draw reads indices the checks bounded inside the index buffer; an indirect draw
+  or dispatch reads one record inside its buffer at an offset of the alignment Metal asks. What
+  the records hold is the second residual.
+- A copy's regions are inside both resources, and two regions of one copy do not write one
+  byte or texel twice.
+
+## Autorelease pools
+
+Metal returns many objects autoreleased, the command buffers of `commandBuffer` among them, and
+a thread of the caller's, such as an executor's worker, may have no pool, so an autoreleased
+count would live as long as the thread. Every public entry point that calls the driver drains
+a pool of its own (`objc2::rc::autoreleasepool`): `MetalDevice::new`, every method of
+`Device` but those that call no driver, every method of an encoder and its drop, and the
+submit. A command buffer is made in a pool of its own (`Shared::command_buffer`), so that the
+count its maker holds is its only one and the buffer is released with it. No `Retained`
+made inside a pool is autoreleased into it by this crate, so none outlives its drain unowned.
+The threads tests (`tests/threads.rs`) and `completed_command_buffers_are_released_on_a_bare_thread`
+make and drop command buffers on threads with no pool and fail where one is kept.
+
+## Locks
+
+Every lock is a `std::sync::Mutex`, taken through `lock`, which passes a poisoning.
+
+| Lock | Holds | Taken by |
+|---|---|---|
+| `Shared::queues[q]` | nothing: the order of a queue's commits | `submit`, from its timelines' reads to the last commit |
+| `Shared::heap_state` | the samplers' objects and the retired ones | `write_heap_slot`, `clear_heap_slot`, `create_sampler`, `destroy_sampler`, and the device's making |
+| `Shared::records` (`Held`) | every record, and each queue's kept submits (`in_flight`) | every `Device` method that checks or updates a record; `read_queue`, twice, around its reads of status; `submit`'s checks and stamp, and the hold that keeps its command buffers |
+| a table entry's (`table.rs`) | one handle's object | an insert or a removal, after the records' hold that allocated or freed the handle; each resolve, by a `Device` method or an encoder |
+| a heap slot's (`Shared::slots`) | one slot's image | a heap write, after its first records' hold; a pass that declares the slot, as it begins |
+
+The order is: a queue's lock or the heap's, never both and never two queues'; then the
+records'; then one entry's, a table's or a slot's, never two. An encoder takes one entry's
+lock alone, never the records'. A queue's lock is held across the submit's encoding, its
+reads of its timelines' values (`read_timeline`), its encoders' ending (`close`) and the
+event waits and signals it encodes, and across its commits, which return at once. The heap's
+lock is held across a read of the queues (`read_queues`, or `settled`), which reads each kept
+command buffer's status and each queue's event and drops the submits found ended, and across
+a slot's or a sampler's write into the argument buffer and a sampler's making. No lock is
+held across a wait or the caller's closure, and neither the records' lock nor an entry's or a
+slot's across a driver call, a status read of a command buffer or the release of an object a
+drop may make last: what a hold takes out is dropped after it. The count of a queue's live
+command buffers is an atomic (`Shared::live`), so that an encoder's first command counts its
+buffer under no lock.
+
+## What Miri covers
+
+The nightly job runs the crate's unit tests under Miri on Linux (`rhi-metal-lib` in
+`.github/workflows/nightly.yml`), where the modules with no driver in them are compiled for
+tests: the records' fixed interleavings and their checks, the handle table's drops outside
+its entry lock and a race of its generations on threads, the holders' count on threads,
+through its weak memory, and the waits' slices. Miri cannot load Metal, so nothing that
+reaches `objc2` runs under it: `Mtl`, `Owned`, `Committed`, the heap's writes, the host
+copies, the encoders, and the helpers of `pipeline.rs` and `encoder.rs`, which are compiled on
+macOS alone. Those run on the M1 in `cargo xtask gpu`, under Metal API validation and shader
+validation, where a data race between two of this crate's threads is seen only if a validator
+or a test's assertion meets it.

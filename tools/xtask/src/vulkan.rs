@@ -220,6 +220,47 @@ pub const METAL_VALIDATION: [(&str, &str); 4] = [
 pub const METAL_BANNERS: [&str; 2] =
     ["Metal API Validation Enabled", "Metal GPU Validation Enabled"];
 
+/// Metal's validators a process runs under: API and shader validation together, or API
+/// validation alone, which a test whose run under shader validation cannot show what it is for
+/// takes in a pass of its own.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MetalValidators {
+    /// API and shader validation together, every setting of [`METAL_VALIDATION`].
+    Both,
+    /// API validation alone: its two settings, shader validation's cleared.
+    ApiAlone,
+}
+
+impl MetalValidators {
+    /// The variables that turn the validators on, as [`METAL_VALIDATION`] sets them.
+    #[must_use]
+    pub fn settings(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::Both => &METAL_VALIDATION,
+            Self::ApiAlone => &METAL_VALIDATION[..2],
+        }
+    }
+
+    /// The variables cleared from what the process inherits: those of a validator it runs
+    /// without.
+    pub fn cleared(self) -> impl Iterator<Item = &'static str> {
+        let without: &'static [(&str, &str)] = match self {
+            Self::Both => &[],
+            Self::ApiAlone => &METAL_VALIDATION[2..],
+        };
+        without.iter().map(|(name, _)| *name)
+    }
+
+    /// The banners its validators print ([`METAL_BANNERS`]).
+    #[must_use]
+    pub fn banners(self) -> &'static [&'static str] {
+        match self {
+            Self::Both => &METAL_BANNERS,
+            Self::ApiAlone => &METAL_BANNERS[..1],
+        }
+    }
+}
+
 /// The canary of Metal's shader validation in a run under it: a device test whose dispatch
 /// reads past a buffer, and the words of the report it must be heard to write from the test's
 /// own process. The banners show the validators loaded; this shows a report reaching the
@@ -227,6 +268,15 @@ pub const METAL_BANNERS: [&str; 2] =
 pub const METAL_CANARY: (&str, &str) = (
     "device::canary_metal_shader_validation_reports_a_read_past_a_buffer",
     "Invalid load in 'device' or 'constant' address space",
+);
+
+/// The canary of Metal's API validation in a run under it: a device test of
+/// `lactose-rhi-metal` whose dispatch reads a buffer at an index no call binds, and the words
+/// of the assertion it must be heard to abort on, in the test's own process. Xcode 26.6 and
+/// 27.2 write `Buffer`; [`said`] ignores ASCII case, as the script's canary's phrasing needs.
+pub const METAL_API_CANARY: (&str, &str) = (
+    "device::canary_metal_api_validation_asserts_on_a_buffer_never_bound",
+    "missing Buffer binding at index 2",
 );
 
 /// The seconds the layer waits for its queue thread to retire a submit that a host's wait or
@@ -1071,13 +1121,23 @@ fn lavapipe_icd(dir: &Path) -> Result<PathBuf, String> {
 /// The Swift script of the Metal step.
 pub const METAL_SCRIPT: &str = "tools/xtask/metal/pipelines.swift";
 /// Builds the test target `target` of `package`, or its library's unit tests for `None`, and
-/// returns its binary.
+/// returns its binary, linked into `bin` to run from there.
+///
+/// A process that makes a Metal device, as each of the GPU runs' tests does, MoltenVK's and
+/// KosmicKrisp's included, reads every entry of its binary's directory: on macOS 27.2,
+/// `MTLCreateSystemDefaultDevice` asks IOSurface for the GPU's policies, which reads the main
+/// bundle's info dictionary, which for a binary outside a bundle lists that directory for
+/// localisations. A target's `deps` directory gathers every build's files and is never
+/// pruned, so on the M1 one of 685,550 entries cost each test 4 to 10 s before its device,
+/// against milliseconds from a directory that holds a few binaries.
 ///
 /// # Errors
-/// If cargo cannot run, the build fails, or it builds no such binary.
+/// If cargo cannot run, the build fails, it builds no such binary, or it cannot be put in
+/// `bin`.
 pub fn test_binary(
     cargo: &str,
     root: &Path,
+    bin: &Path,
     package: &str,
     target: Option<&str>,
 ) -> Result<PathBuf, String> {
@@ -1097,12 +1157,32 @@ pub fn test_binary(
             output.status
         ));
     }
-    String::from_utf8_lossy(&output.stdout)
+    let built = String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .filter(|message| message["target"]["name"] == target.as_str())
         .find_map(|message| message["executable"].as_str().map(PathBuf::from))
-        .ok_or_else(|| format!("cargo built no binary of {package}'s {target} tests"))
+        .ok_or_else(|| format!("cargo built no binary of {package}'s {target} tests"))?;
+    placed(&built, bin)
+}
+
+/// `binary` hard-linked into `dir` under its own name, or copied where it cannot be linked,
+/// over any file of that name there.
+fn placed(binary: &Path, dir: &Path) -> Result<PathBuf, String> {
+    let name = binary.file_name().ok_or_else(|| format!("{}: no file name", binary.display()))?;
+    let at = dir.join(name);
+    fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    match fs::remove_file(&at) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            return Err(format!("{}: {e}", at.display()));
+        }
+        _ => {}
+    }
+    if fs::hard_link(binary, &at).is_err() {
+        fs::copy(binary, &at)
+            .map_err(|e| format!("{} to {}: {e}", binary.display(), at.display()))?;
+    }
+    Ok(at)
 }
 
 /// The ignored tests of a libtest binary, by name.
@@ -1233,7 +1313,8 @@ pub struct Verdict {
     /// Every line in which the driver, or Metal's validation under it, reported an error or
     /// a warning.
     pub driver: Vec<String>,
-    /// Every line of the report [`METAL_CANARY`] must be heard to write, in its run.
+    /// Every line of the report [`METAL_CANARY`] must be heard to write, in its run, or of the
+    /// assertion [`METAL_API_CANARY`] must abort on.
     pub reports: Vec<String>,
     /// Why the test fails the rule, or `None` where it passes.
     pub failure: Option<String>,
@@ -1262,10 +1343,11 @@ fn logged(line: &str) -> bool {
 /// Reads the output of the device test `test`, run alone, and judges it by decision 5.10's
 /// rule: the process succeeded; the driver wrote no error or warning line; and its sinks
 /// printed no message, or, for a canary, at least one of each of `expected` and nothing
-/// else. Under Metal's validation (`metal`), it wrote no report, assertion or other line of
-/// the log, and each of its validators printed its banner, unless the case says it skipped:
-/// a case of the null backend's alone skips before it makes a device, and Metal never loads.
-/// There [`METAL_CANARY`]'s test must write its report, and its report alone.
+/// else. Under Metal's validation (`metal`, both validators), it wrote no report, assertion
+/// or other line of the log, and each of its validators printed its banner, unless the case
+/// says it skipped: a case of the null backend's alone skips before it makes a device, and
+/// Metal never loads. There [`METAL_CANARY`]'s test must write its report, and its report
+/// alone.
 #[must_use]
 pub fn judge(
     test: &str,
@@ -1274,17 +1356,33 @@ pub fn judge(
     expected: Option<&[&str]>,
     metal: bool,
 ) -> Verdict {
+    let banners: &[&str] = if metal { &METAL_BANNERS } else { &[] };
+    judge_under(test, succeeded, output, expected, banners)
+}
+
+/// [`judge`] under Metal's validators whose `banners` the test must print, none for a run
+/// outside Metal's validation; a banner of another of them is a line of the log, which fails.
+fn judge_under(
+    test: &str,
+    succeeded: bool,
+    output: &str,
+    expected: Option<&[&str]>,
+    banners: &[&str],
+) -> Verdict {
+    let metal = !banners.is_empty();
     let messages: Vec<String> = output
         .lines()
         .filter_map(|line| line.find("message: Message {").map(|at| line[at..].to_owned()))
         .collect();
-    let report = (metal && test == METAL_CANARY.0).then_some(METAL_CANARY.1);
+    // Shader validation's report, which a run under API validation alone cannot write.
+    let shader = banners.contains(&METAL_BANNERS[1]);
+    let report = (shader && test == METAL_CANARY.0).then_some(METAL_CANARY.1);
     let reported = |line: &str| report.is_some_and(|words| line.contains(words));
     let metal_line = |line: &str| {
         metal
             && !reported(line)
             && (METAL_LINES.iter().any(|mark| line.contains(mark))
-                || logged(line) && !METAL_BANNERS.iter().any(|banner| line.ends_with(banner)))
+                || logged(line) && !banners.iter().any(|banner| line.ends_with(banner)))
     };
     let reports: Vec<String> =
         output.lines().filter(|line| reported(line)).map(str::to_owned).collect();
@@ -1307,7 +1405,7 @@ pub fn judge(
         })
         .collect();
     let skipped = said.as_deref().is_some_and(|word| word.starts_with("skipped, "));
-    let unloaded = METAL_BANNERS.iter().find(|banner| {
+    let unloaded = banners.iter().find(|banner| {
         metal && !skipped && !output.lines().any(|line| logged(line) && line.ends_with(*banner))
     });
     let failure = if !succeeded {
@@ -1411,10 +1509,13 @@ pub struct Ended {
 }
 
 impl Ended {
-    /// Its standard output, then its standard error: what [`judge`] reads.
     #[must_use]
+    /// Its standard output, then its standard error, each line whole: a process that
+    /// aborted mid-line, as API validation's assertion does, leaves its output's last line
+    /// open, and the error's first line starts a line of its own.
     pub fn text(&self) -> String {
-        format!("{}{}", self.stdout, self.stderr)
+        let gap = if self.stdout.is_empty() || self.stdout.ends_with('\n') { "" } else { "\n" };
+        format!("{}{gap}{}", self.stdout, self.stderr)
     }
 }
 
@@ -1464,7 +1565,60 @@ pub fn run_bounded(command: &mut Command, deadline: Duration) -> io::Result<Ende
 /// [`judge`] of an ended test: one killed at its deadline fails for that, whatever it wrote.
 #[must_use]
 pub fn judge_ended(test: &str, ended: &Ended, expected: Option<&[&str]>, metal: bool) -> Verdict {
-    let mut verdict = judge(test, ended.succeeded, &ended.text(), expected, metal);
+    let banners: &[&str] = if metal { &METAL_BANNERS } else { &[] };
+    judge_ended_under(test, ended, expected, banners)
+}
+
+/// [`judge_ended`] of a test of the Metal step, run under `validators`, with no expected
+/// message: [`METAL_CANARY`]'s test must write its report under both, and
+/// [`METAL_API_CANARY`]'s abort on its assertion ([`judge_api_canary`]).
+#[must_use]
+pub fn judge_metal(test: &str, ended: &Ended, validators: MetalValidators) -> Verdict {
+    if test == METAL_API_CANARY.0 {
+        return judge_api_canary(ended, validators);
+    }
+    judge_ended_under(test, ended, None, validators.banners())
+}
+
+/// The verdict of [`METAL_API_CANARY`]'s test: it must end on `SIGABRT`, API validation's
+/// abort, with a line of its assertion that names the canary's misuse, which is its report.
+/// What else it wrote is held to the rule of a test that completed: its validators' banners,
+/// no message, and no other line of Metal's or of the driver's.
+fn judge_api_canary(ended: &Ended, validators: MetalValidators) -> Verdict {
+    let text = ended.text();
+    let asserted = |line: &str| {
+        line.contains("failed assertion") && said(&[METAL_API_CANARY.1], line).is_some()
+    };
+    let rest: String =
+        text.lines().filter(|line| !asserted(line)).map(|line| format!("{line}\n")).collect();
+    let mut verdict = judge_under(METAL_API_CANARY.0, true, &rest, None, validators.banners());
+    verdict.reports = text.lines().filter(|line| asserted(line)).map(str::to_owned).collect();
+    if verdict.failure.is_none() {
+        verdict.failure = if let Some(deadline) = ended.killed_at {
+            Some(format!("past its deadline of {} s", deadline.as_secs_f64()))
+        } else if ended.succeeded {
+            Some("API validation's canary completed: is API validation loaded?".to_owned())
+        } else if !ended.status.contains("SIGABRT") {
+            Some(format!("it ended with {}, not API validation's abort", ended.status))
+        } else if verdict.reports.is_empty() {
+            Some(format!(
+                "API validation's assertion `{}` was not heard: does it reach standard error?",
+                METAL_API_CANARY.1
+            ))
+        } else {
+            None
+        };
+    }
+    verdict
+}
+
+fn judge_ended_under(
+    test: &str,
+    ended: &Ended,
+    expected: Option<&[&str]>,
+    banners: &[&str],
+) -> Verdict {
+    let mut verdict = judge_under(test, ended.succeeded, &ended.text(), expected, banners);
     if let Some(deadline) = ended.killed_at {
         verdict.failure = Some(format!("past its deadline of {} s", deadline.as_secs_f64()));
     }
@@ -1602,6 +1756,27 @@ mod tests {
         remove(&dir).unwrap();
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// A test binary is run from a directory of its own: the binary's bytes under its name,
+    /// over whatever an earlier build left there, and the directory made where there is none.
+    #[test]
+    fn a_test_binary_is_placed_over_an_earlier_one_in_its_own_directory() {
+        let root = scratch("placed");
+        let deps = root.join("deps");
+        fs::create_dir_all(&deps).unwrap();
+        let built = deps.join("integration-0123");
+        fs::write(&built, b"the second build").unwrap();
+        let bin = root.join("gpu").join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("integration-0123"), b"the first build").unwrap();
+        let at = placed(&built, &bin).unwrap();
+        assert_eq!(at, bin.join("integration-0123"));
+        assert_eq!(fs::read(&at).unwrap(), b"the second build");
+        let fresh = root.join("fresh");
+        assert_eq!(fs::read(placed(&built, &fresh).unwrap()).unwrap(), b"the second build");
+        assert_eq!(fs::read_dir(&fresh).unwrap().count(), 1);
+        remove(&root).unwrap();
     }
 
     /// A measurement's environment loads no layer and sets no validation, and pins the
@@ -2437,6 +2612,47 @@ mod tests {
         // The layer hears nothing of it.
         let sent = format!("{report}{}", message("VUID-x"));
         assert!(judge(test, true, &sent, Some(&[]), true).failure.is_some());
+    }
+
+    /// The API canary passes on its abort with its assertion alone: a run that completes, ends
+    /// otherwise, asserts on something else, or says more, fails it.
+    #[test]
+    fn metals_api_canary_passes_on_its_abort_and_assertion_alone() {
+        let (test, words) = METAL_API_CANARY;
+        // The abort ends the process before libtest ends the test's line.
+        let start = &format!("\nrunning 1 test\ntest {test} ... ");
+        let assertion = format!(
+            "-[MTLDebugComputeCommandEncoder validateCommonDrawErrors:]:5970: failed assertion \
+             `Compute Function(main0): {}.'\n",
+            words.replace("Buffer", "buffer")
+        );
+        let abort = "signal: 6 (SIGABRT)";
+        let both = MetalValidators::Both;
+        let judged =
+            |status: &str, stderr: &str| judge_metal(test, &ended(status, start, stderr), both);
+        let heard = judged(abort, &format!("{BANNERS}{assertion}"));
+        assert_eq!(heard.failure, None);
+        assert_eq!((heard.reports.len(), heard.driver.len()), (1, 0));
+        let completed = judged("exit status: 0", BANNERS).failure.unwrap();
+        assert!(completed.contains("completed"), "{completed}");
+        let silent = judged(abort, BANNERS).failure.unwrap();
+        assert!(silent.contains("was not heard"), "{silent}");
+        let panicked =
+            judged("exit status: 101", &format!("{BANNERS}{assertion}")).failure.unwrap();
+        assert!(panicked.contains("not API validation's abort"), "{panicked}");
+        let other = "-[MTLDebugRenderCommandEncoder x:]:1: failed assertion `another'\n";
+        assert!(judged(abort, &format!("{BANNERS}{other}")).failure.is_some());
+        assert!(judged(abort, &format!("{BANNERS}{assertion}{other}")).failure.is_some());
+        assert!(judged(abort, &format!("{BANNERS}{assertion}{}", message("x"))).failure.is_some());
+        // Its validators' banners must be printed, as any test's.
+        assert!(judged(abort, &assertion).failure.is_some());
+        // Another test's assertion is no report of its own.
+        let another = judge_metal(
+            "device::a_case",
+            &ended(abort, start, &format!("{BANNERS}{assertion}")),
+            both,
+        );
+        assert!(another.failure.is_some());
     }
 
     #[test]

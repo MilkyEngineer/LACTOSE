@@ -11588,3 +11588,125 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
   steering and in no result file; the machines on hand that day.
 - Replaced: section 14's block-compressed textures as the cooker's output at milestone 3, which
   revision 3.5 restates (D169). Section 22's row 3 stands as written.
+
+**D171. `lactose-rhi-metal` without a window, and its device tests in the Metal step of `cargo xtask gpu`** (§3, §12.1, §20, §21, `lactose-rhi-metal`, `lactose-rhi-api`, `tools/xtask`, `crate-tiers.toml`, `tools/xtask/ci-policy.toml`, `.github/workflows/nightly.yml`)
+- Why: the milestone 3 plan's lane `metal-core`, under its decisions 5.16, 5.18 and 5.20, D158
+  and D167, and its three first reviews.
+  - *The binding is `objc2-metal` =0.2.2 under `objc2` 0.5.3*, which `Cargo.lock` already held
+    through `objc2-quartz-core`, so the lock gains no third-party crate. The calls the binding
+    leaves out or types too narrowly, `newLibraryWithData:error:` and the pipeline states made
+    with their reflection, go through `msg_send_id!`; the crate declares `dispatch_data_create`
+    and `dispatch_release`. A move to 0.3 is `objc2` 0.6 across the workspace, a change of its
+    own.
+  - *The required set is tier 2 argument buffers, the Metal 3 family and an Apple GPU family*,
+    and a device without one is `Unsupported`, naming each it lacks. The reported set follows
+    from it: memoryless colour and depth, a memoryless attachment that survives a local read,
+    since framebuffer fetch reads the tile; coherent host memory; no multi-draw indirect,
+    indirect count or 64-bit buffer atomics. The limits are Apple's for every Apple family.
+    `compute_groups` is, in each dimension, the groups of the widest workgroup the contract
+    allows there whose threads stay below 2^32: 33554431 in x and y, 67108863 in z (row 183).
+    A grid of 2^32 threads or more ran nothing on the M1, with no report, and a dispatch's
+    counts read from a buffer cannot be checked on the host, so the limit is reported lower
+    rather than checked at the dispatch.
+  - *Two queues*: the graphics role's and the compute role's own; present shares the graphics
+    queue until `metal-layer` gives it a surface.
+  - *A submit chains its command buffers with events*, since the command buffers of one queue
+    may run at once (the native Metal spike): each encoder's waits for a gate the submit's
+    head signals once its waits are met, and for the one before it to end; the last waits for
+    the queue's shared event to reach the stamp before its own and signals it to its own. The
+    queue's event reaches a stamp once that submit and every one before it have ended, so what
+    the device counts as pending is completion, and submits commit in stamp order under the
+    queue's lock.
+  - *Each queue holds at most 256 command buffers, and past them the device refuses*: Metal
+    blocks a thread that asks a queue at its bound for one more until one completes, which,
+    under a lock or on an executor's worker, is a deadlock or a stall. The queues are made
+    with `newCommandQueueWithMaxCommandBufferCount:` at 256, and the device counts each
+    queue's command buffers in an atomic, an encoder's from its first command, which takes no
+    lock, and a submit's head, made before the queue's lock. Past the bound an encoder fails
+    with `ResourceExhausted`, which its submit returns, and a submit whose head the queue
+    cannot hold is refused with `ResourceExhausted`. The contract states the bound as a
+    backend's and adds no `Capabilities` field: a caller at it waits for an earlier submit and
+    retries.
+  - *Every public entry point that calls the driver drains an autorelease pool of its own*,
+    and a command buffer is made in a pool of its own: Metal returns command buffers and
+    encoders autoreleased, and a caller's thread, an executor's worker, may have none, where
+    each such count lived as long as the thread and the 65th command buffer of a queue
+    blocked.
+  - *The submits in flight are kept under the records' lock, and their status read outside
+    it*: a read counts the kept command buffers once more under the lock, reads each one's
+    status, an atomic property, outside it, and takes out the submits found ended in a second
+    hold. A queue's lock is held across a submit's encoding and commits, and the heap's across
+    a read of the queues and a sampler's making; neither the records' lock nor an entry's is
+    held across a driver call. No lock section 3 does not name is added.
+  - *Command encoders are made at their first use, and a pass's state applied at each draw or
+    dispatch where it changed*: Metal API validation warns of an encoder with no work, of a
+    viewport or scissor no draw uses, of a buffer binding no stage reads and of a cull mode set
+    again, and the gate fails on every line. A pipeline is made with its reflection and keeps,
+    for each stage, whether it reads the push bytes (buffer index 0) or the heap (index 1), by
+    `MTLBinding`'s `isUsed`; a render pass with no draw makes an encoder only to clear and
+    store.
+  - *Residency is `useResource` from each pass's `PassReach`*, made as the pass's encoder is: a
+    buffer reached through an address no pass declared is not resident, part of the second
+    residual. A placed image is untracked, and each block has a fence for each queue that every
+    encoder of that queue using one of its images waits for and updates (D158).
+    `useResource` does not retain, so a submit keeps every object its encoders recorded until
+    its command buffers end. A missing `useResource` shows on macOS 27.2 only as a readback
+    mismatch, never as a report (row 18): rusetex passes under API validation alone and with
+    none, and rusebuf fails a lagging-reader readback in every mode. The GPU review reads this
+    as D45's premise not holding, a finding for the planner.
+  - *`local-map` is checked by this backend too*, though the contract leaves it to null: the
+    framebuffer fetch reads whatever attachment is at the index.
+  - *A loss is read from a failed command buffer's status*, and the suite's loss cases lose the
+    device by the GPU's watchdog, which fails a submit whose wait it reaches unmet in about five
+    seconds on the M1; one held 2 s survives. After a loss `wait_timeline` returns `true` for
+    a point the timeline's event has reached and `DeviceLost` for any other.
+  - *The device's last holder waits for each kept command buffer to complete, then for an
+    empty one it commits to each queue it gave work*: on the M1 Metal writes shader
+    validation's report on the queue's completion thread after it sets the command buffer's
+    status to completed and before its completed handlers, and ends a queue's command buffers
+    one at a time in commit order, none of which Apple documents. A read of the queue lets a
+    buffer go once its status reads completed, so a wait for the kept buffers alone missed
+    one a read had let go of, and the process exited before the report was written: the gate
+    once heard nothing from the canary. A read injected where the drop begins lost the report
+    in 10 runs of 10 without the empty command buffer and in none with it. After a loss it
+    waits for nothing, and where a kept command buffer has not
+    ended it leaks the device for the process's life, since Metal keeps nothing the command
+    buffer reaches through the heap's argument buffer: every live resource in its tables, once
+    for each device lost, so a process that recovers by making new devices leaks a full set
+    each time. Narrowing the leak is owed by `metal-suite` or later.
+  - *A pipeline cache's payload is left empty and never read*: the seal and the identity are
+    checked, and the binary archive, with the third residual's bytes, is `metal-archive`'s
+    (row 263). A metallib that does not start with `MTLB` is refused as `InvalidData`; Metal's
+    loader checks its version, which the contract now says.
+  - *The suite's contract cases run on Metal through `Harness::shader_target`*, a provided
+    method of `lactose-rhi-api`'s harness (`SpirV` by default) by which the suite builds its
+    stand-in stages as MSL sources of an entry `main0`; its output cases run on the cooked
+    Metal stages.
+  - *The Metal step runs the crate's device tests* where it cooked the code and the device's
+    facts show the required set: each ignored test of the `integration` binary and then of the
+    library in a process of its own, under both validators, API validation's canary first,
+    whose abort with its assertion is its report, then shader validation's. A test that
+    `METAL_API_ALONE` names runs again under API validation alone, which asks API
+    validation's banner alone and counts shader validation's as a line; it names none yet.
+    The hosted runners' device lacks the Metal 3 family (row 188), so CI runs none. Each
+    test binary of the GPU runs, the Vulkan step's and `measure`'s canaries' too, runs from a
+    hard link (a copy where the file system cannot link) in `target/gpu/bin/`
+    (`target/measure/bin/`): `MTLCreateSystemDefaultDevice` asks IOSurface for the GPU's
+    policies, which reads the main bundle's info dictionary, which for a binary outside a
+    bundle lists the binary's directory for localisations, and the main checkout's
+    `target/debug/deps` held 685,550 entries, which cost each test 4 to 10 s before its
+    device and the merger's Metal step 18 minutes (macOS 27.2.1, the M1).
+  - *The crate's state with no driver in it is compiled for tests on every target*, so the
+    nightly job's Miri entry `rhi-metal-lib`, on Linux, runs its records, handle table,
+    holders and waits under four seeds.
+  - *The crate is in `[test_support]`* (row 202's first half) *and in the check group `base`*,
+    by the group rule: none of its normal dependencies reaches `lactose-physics-api`. It is
+    empty off macOS, and on macOS its third-party dependencies are `lactose-platform`'s.
+- Rules out: an encoder made at a pass's beginning, binds made for every stage, a submit's
+  command buffers left unordered on their queue, a call that may block in Metal for a command
+  buffer, a driver call that leaves an autoreleased count on the caller's thread, and a device
+  that reads a cache's payload before the archive's lane.
+- Driven by: the milestone 3 plan's lane `metal-core` and decisions 5.16, 5.18 and 5.20; D45,
+  D158, D163, D167; `docs/results/spike-metal-apple-m1-2026-11-17.md`; the reviews of
+  `metal-core` (reviewer, reviewer-gpu, reviewer-concurrency); verification rows 18, 183, 188
+  and 202.

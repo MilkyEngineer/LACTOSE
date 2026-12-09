@@ -1152,6 +1152,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "lactose-rhi-metal"
+version = "0.0.0"
+dependencies = [
+ "lactose-core",
+ "lactose-rhi-api",
+ "objc2",
+ "objc2-foundation",
+ "objc2-metal",
+]
+
+[[package]]
 name = "lactose-rhi-null"
 version = "0.0.0"
 dependencies = [

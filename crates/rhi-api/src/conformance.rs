@@ -39,7 +39,7 @@ use crate::caps::Capabilities;
 use crate::device::Device;
 use crate::message::MessageSink;
 use crate::rule::Rule;
-use crate::shader::{CookedShader, ShaderStage};
+use crate::shader::{CookedShader, ShaderStage, ShaderTarget};
 
 pub use lag::{Lag, LagRate};
 
@@ -132,6 +132,13 @@ pub trait Harness {
     ///
     /// `ErrorKind::NotFound` when the shaders were not cooked before the run.
     fn shader(&self, name: &str, stage: ShaderStage) -> Result<CookedShader>;
+
+    /// The target of the stages the contract cases make their pipelines of: stand-ins that
+    /// do nothing, built by the suite for it. `SpirV` unless the backend runs no SPIR-V; the
+    /// stand-ins of `Msl` are source, and the suite builds none of `MetalLibrary`.
+    fn shader_target(&self) -> ShaderTarget {
+        ShaderTarget::SpirV
+    }
 
     /// Makes `device` lost, as a driver would, and returns `true`; or returns `false`
     /// where the backend cannot, and the cases that need a loss are skipped. Null can.

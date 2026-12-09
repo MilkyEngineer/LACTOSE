@@ -318,6 +318,17 @@ const DEVICE_TESTS: [(&str, Option<&str>, &str); 8] = [
     ("lactose-app-client", Some("integration"), "gpu::"),
 ];
 
+/// The device tests the Metal step runs: every ignored test of `lactose-rhi-metal`'s one
+/// integration binary (D150), which holds the canaries, then of its library, whose tests read
+/// the device's own objects; each needs a Metal device of the required set.
+const METAL_TESTS: (&str, [Option<&str>; 2]) = ("lactose-rhi-metal", [Some("integration"), None]);
+
+/// The device tests of [`METAL_TESTS`] the Metal step runs a second time, under API validation
+/// alone, after its pass under both validators: a test whose run under shader validation
+/// cannot show what it is for, such as one that times work shader validation's checks slow,
+/// is named here. None is yet.
+const METAL_API_ALONE: &[&str] = &[];
+
 /// The client binary `gpu --client` runs.
 const CLIENT: &str = "lactose-app-client";
 
@@ -497,9 +508,16 @@ fn run_gpu(args: &[&str]) -> Checked {
     let mut failures = Vec::new();
     if args.metal {
         failures.extend(
-            run_metal(&context.root, args.drivers[0].name(), &code, &cooked_by, &out)
-                .err()
-                .map(Failed::from),
+            run_metal(
+                &context,
+                args.drivers[0].name(),
+                &code,
+                &cooked_by,
+                args.cooked.is_none(),
+                &out,
+            )
+            .err()
+            .map(Failed::from),
         );
     }
     if args.vulkan {
@@ -566,15 +584,20 @@ fn driver_choice<'c>(
 }
 
 /// The Metal step: makes a Metal pipeline state from each cooked MSL and metallib, through
-/// the Swift script run by the command line tools' `swift`, its canaries first. The driver
-/// selects nothing here; it is recorded. Its report is `<out>/<driver>-metal.txt`.
+/// the Swift script run by the command line tools' `swift`, its canaries first; then runs the
+/// device tests of `lactose-rhi-metal` ([`run_metal_tests`]) where the step cooked the
+/// shaders itself (`cooked_here`) and the script's device is of the backend's required set
+/// ([`metal_tests_skipped`]). The driver selects nothing here; it is recorded. Its report is
+/// `<out>/<driver>-metal.txt`, and a failure of the script fails the step before its tests run.
 fn run_metal(
-    root: &Path,
+    context: &Context,
     driver: &str,
     code: &Path,
     cooked_by: &str,
+    cooked_here: bool,
     out: &Path,
 ) -> Result<(), String> {
+    let root = &context.root;
     eprintln!("gpu: the Metal step, under driver {driver}, with Metal's validation on");
     // The canaries first, each in a process of its own: a layer that did not load reports
     // nothing. API validation's aborts the process; shader validation's lets it complete.
@@ -606,7 +629,7 @@ fn run_metal(
         .filter(|line| !vulkan::METAL_BANNERS.iter().any(|on| line.ends_with(on)))
         .collect();
     let file = out.join(format!("{driver}-metal.txt"));
-    let written = format!(
+    let mut written = format!(
         "driver: {driver}\ncode: {cooked_by}\nvalidation: api and shader, canaries {}\n{}messages: \
          {}\n{}",
         heard.join(", "),
@@ -614,8 +637,10 @@ fn run_metal(
         counted.len(),
         counted.iter().map(|line| format!("{line}\n")).collect::<String>()
     );
-    fs::write(&file, written).map_err(|e| format!("{}: {e}", file.display()))?;
+    let write =
+        |written: &str| fs::write(&file, written).map_err(|e| format!("{}: {e}", file.display()));
     if !step.status.success() || !counted.is_empty() {
+        write(&written)?;
         return Err(format!(
             "the Metal step ended with {} and {} message(s) on standard error:\n{}",
             step.status,
@@ -623,8 +648,175 @@ fn run_metal(
             counted.join("\n")
         ));
     }
+    let skipped = if cooked_here {
+        metal_tests_skipped(&step.stdout)?
+    } else {
+        Some(
+            "the code was cooked on another runner, and the step holds no cooked shaders"
+                .to_owned(),
+        )
+    };
+    if let Some(why) = skipped {
+        written.push_str(&format!("tests: {}, not run: {why}\n", METAL_TESTS.0));
+        write(&written)?;
+        eprintln!("gpu: the Metal step's device tests are not run: {why}");
+        eprintln!("gpu: the report is {}", file.display());
+        return Ok(());
+    }
+    let (lines, failed) = run_metal_tests(context, &root.join(out).join("shaders"))?;
+    written.push_str(&format!(
+        "tests: {}\nfailed: {}\n{}",
+        METAL_TESTS.0,
+        failed.len(),
+        lines.concat()
+    ));
+    write(&written)?;
     eprintln!("gpu: the report is {}", file.display());
+    if failed.is_empty() {
+        return Ok(());
+    }
+    Err(format!("{} device test(s) of the Metal step failed: {}", failed.len(), failed.join(", ")))
+}
+
+/// Why the Metal step runs no device test, read from the `device:` line of the script's
+/// `stdout`, or `None` where it runs them: a device without argument buffers tier 2, the
+/// Metal 3 family or an Apple GPU family is one `MetalDevice::new` refuses, as the hosted
+/// runners' paravirtual device is (verification row 188), and the step records that it ran
+/// none. The script's device is the first `MTLCopyAllDevices` lists and the tests' the
+/// system's default, one device on a Mac of one GPU.
+///
+/// # Errors
+/// The script printed no `device:` line of the form its `--device` prints.
+fn metal_tests_skipped(stdout: &str) -> Result<Option<String>, String> {
+    let facts = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("device: "))
+        .ok_or("the Metal script printed no `device:` line")?;
+    let field = |name: &str| {
+        facts
+            .rsplit(", ")
+            .find_map(|part| part.strip_prefix(name))
+            .ok_or(format!("the Metal script's device line `{facts}` has no `{name}`"))
+    };
+    let lacks: Vec<&str> = [
+        (field("argument buffers tier ")? != "2", "argument buffers tier 2"),
+        (field("Apple family ")? == "none", "an Apple GPU family"),
+        (field("Metal 3 ")? != "yes", "the Metal 3 family"),
+    ]
+    .into_iter()
+    .filter_map(|(lacking, what)| lacking.then_some(what))
+    .collect();
+    if lacks.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "the device ({facts}) lacks {}, which lactose-rhi-metal requires",
+        lacks.join(" and ")
+    )))
+}
+
+/// The device tests of the Metal step: every ignored test of each binary of [`METAL_TESTS`] in
+/// a process of its own, on the system's default Metal device, under both validators, the
+/// first binary's canaries first ([`vulkan::METAL_API_CANARY`], [`vulkan::METAL_CANARY`]); then
+/// each of [`METAL_API_ALONE`] again under API validation alone ([`metal_test_command`]).
+/// Each reads the suite's cooked `shaders` and is judged by decision 5.10's rule
+/// ([`vulkan::judge_metal`]). Returns the report's entries and the tests that failed; a canary
+/// or a test of [`METAL_API_ALONE`] the binary does not hold is one.
+fn run_metal_tests(
+    context: &Context,
+    shaders: &Path,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let (package, targets) = METAL_TESTS;
+    let bin = context.target_dir.join("gpu").join("bin");
+    let mut lines = Vec::new();
+    let mut failed = Vec::new();
+    for (at, target) in targets.into_iter().enumerate() {
+        let binary = vulkan::test_binary(&context.cargo, &context.root, &bin, package, target)?;
+        let tests = vulkan::ignored_tests(&binary)?;
+        let order = if at == 0 { metal_order(&tests) } else { metal_rest(&tests) };
+        run_metal_binary(&binary, &tests, order, shaders, &mut lines, &mut failed)?;
+    }
+    Ok((lines, failed))
+}
+
+/// Runs `order`'s tests of `binary`, which holds `tests`, adding each one's entry to `lines`
+/// and each that failed to `failed`.
+fn run_metal_binary(
+    binary: &Path,
+    tests: &[String],
+    order: Vec<(vulkan::MetalValidators, &str)>,
+    shaders: &Path,
+    lines: &mut Vec<String>,
+    failed: &mut Vec<String>,
+) -> Result<(), String> {
+    let package = METAL_TESTS.0;
+    for (validators, test) in order {
+        if !tests.iter().any(|held| held == test) {
+            lines.push(format!(
+                "{test}: FAILED, a test the Metal step names no test binary holds\n"
+            ));
+            eprintln!("gpu: {test}: a test the Metal step names no test binary holds");
+            failed.push(test.to_owned());
+            continue;
+        }
+        let mut command = metal_test_command(binary, test, validators, shaders);
+        let ended = vulkan::run_bounded(&mut command, vulkan::DEADLINE)
+            .map_err(|e| format!("cannot run {}: {e}", binary.display()))?;
+        let verdict = vulkan::judge_metal(test, &ended, validators);
+        let under = match validators {
+            vulkan::MetalValidators::Both => package.to_owned(),
+            vulkan::MetalValidators::ApiAlone => format!("{package}, API validation alone,"),
+        };
+        let entry = vulkan::entry(&under, test, &[], &verdict, &ended);
+        if verdict.failure.is_some() {
+            eprint!("gpu: {entry}{}", vulkan::output(test, &ended));
+            failed.push(test.to_owned());
+        }
+        lines.push(entry);
+    }
     Ok(())
+}
+
+/// The order the Metal step runs the first binary's `tests` in, each with its validators: API
+/// validation's canary, then shader validation's, then the others, under both; then each of
+/// [`METAL_API_ALONE`] under API validation alone. Each canary is named whether `tests` holds
+/// it or not, so that a run without it fails.
+fn metal_order(tests: &[String]) -> Vec<(vulkan::MetalValidators, &str)> {
+    let canaries = [vulkan::METAL_API_CANARY.0, vulkan::METAL_CANARY.0];
+    let both = canaries
+        .into_iter()
+        .chain(tests.iter().map(String::as_str).filter(|test| !canaries.contains(test)))
+        .map(|test| (vulkan::MetalValidators::Both, test));
+    let alone = METAL_API_ALONE.iter().map(|test| (vulkan::MetalValidators::ApiAlone, *test));
+    both.chain(alone).collect()
+}
+
+/// The order the Metal step runs a later binary's `tests` in: each once, under both
+/// validators.
+fn metal_rest(tests: &[String]) -> Vec<(vulkan::MetalValidators, &str)> {
+    tests.iter().map(|test| (vulkan::MetalValidators::Both, test.as_str())).collect()
+}
+
+/// The process of the Metal step's device test `test` of `binary`, under `validators`, with the
+/// cooked `shaders`, on the system's default device: an inherited adapter's name and a variable
+/// of a validator it runs without are cleared.
+fn metal_test_command(
+    binary: &Path,
+    test: &str,
+    validators: vulkan::MetalValidators,
+    shaders: &Path,
+) -> Command {
+    let mut command = Command::new(binary);
+    command
+        .env_remove("LACTOSE_GPU_ADAPTER")
+        .envs(validators.settings().iter().copied())
+        .env("LACTOSE_GPU_SHADERS", shaders)
+        .args(["--exact", test, "--ignored", "--nocapture", "--test-threads", "1"])
+        .stdin(Stdio::null());
+    for name in validators.cleared() {
+        command.env_remove(name);
+    }
+    command
 }
 
 /// The Vulkan step: every device test of [`DEVICE_TESTS`] in a process of its own, under the
@@ -678,8 +870,9 @@ fn run_vulkan(
     let mut held = Vec::new();
     let mut locked = 0;
     let mut reported = false;
+    let bin = context.target_dir.join("gpu").join("bin");
     for (package, target, prefix) in DEVICE_TESTS {
-        let binary = vulkan::test_binary(&context.cargo, &context.root, package, target)?;
+        let binary = vulkan::test_binary(&context.cargo, &context.root, &bin, package, target)?;
         let mut tests = vulkan::ignored_tests(&binary)?;
         tests.retain(|test| test.starts_with(prefix));
         held.extend(tests.iter().cloned());
@@ -1449,13 +1642,121 @@ fn heavy(args: &[&str]) -> Result<i32, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ClientArm, DEVICE_INFO_TEST, DEVICE_TESTS, Failed, GpuArgs, NO_ADAPTER, PresentFigure,
-        kept_device, locked_alone, locked_in, measure, present_figure, test_command, test_entry,
-        unheld_alone, vulkan, vulkan_verdict,
+        ClientArm, DEVICE_INFO_TEST, DEVICE_TESTS, Failed, GpuArgs, METAL_API_ALONE, METAL_TESTS,
+        NO_ADAPTER, PresentFigure, kept_device, locked_alone, locked_in, measure, metal_order,
+        metal_rest, metal_test_command, metal_tests_skipped, present_figure, test_command,
+        test_entry, unheld_alone, vulkan, vulkan_verdict,
     };
     use lactose_xtask::vulkan::{METAL_CANARIES, said};
     use std::path::Path;
     use std::process::Command;
+
+    /// The Metal step runs API validation's canary, then shader validation's, first, each
+    /// named whether the binary holds it or not, then every other test once under both
+    /// validators, then the API-alone pass; then the library's tests, each once under both.
+    #[test]
+    fn the_metal_step_runs_its_canaries_first_and_each_test_once_under_both() {
+        let (api, shader) = (vulkan::METAL_API_CANARY.0, vulkan::METAL_CANARY.0);
+        let tests = ["conformance::a_case", shader, api, "device::a_test"].map(str::to_owned);
+        let both = vulkan::MetalValidators::Both;
+        let alone = METAL_API_ALONE.iter().map(|test| (vulkan::MetalValidators::ApiAlone, *test));
+        let expected: Vec<_> =
+            [(both, api), (both, shader), (both, "conformance::a_case"), (both, "device::a_test")]
+                .into_iter()
+                .chain(alone.clone())
+                .collect();
+        assert_eq!(metal_order(&tests), expected);
+        let without = ["device::a_test".to_owned()];
+        let expected: Vec<_> = [(both, api), (both, shader), (both, "device::a_test")]
+            .into_iter()
+            .chain(alone)
+            .collect();
+        assert_eq!(metal_order(&without), expected);
+        let library = ["device::tests::a_test".to_owned()];
+        assert_eq!(metal_rest(&library), [(both, "device::tests::a_test")]);
+        assert_eq!(METAL_TESTS, ("lactose-rhi-metal", [Some("integration"), None]));
+    }
+
+    /// The Metal step runs its device tests on the M1's device and none on the hosted runners'
+    /// paravirtual one, naming what it lacks; a script that printed no device line fails it.
+    #[test]
+    fn the_metal_step_runs_its_tests_on_a_device_of_the_required_set_alone() {
+        let m1 = "device: Apple M1, argument buffers tier 2, Apple family 7, Metal 3 yes\n";
+        assert_eq!(metal_tests_skipped(m1), Ok(None));
+        let runner = "device: Apple Paravirtual device, argument buffers tier 2, Apple family 5, Metal 3 no\n";
+        let why = metal_tests_skipped(runner).expect("a device line").expect("skipped");
+        assert!(
+            why.ends_with("lacks the Metal 3 family, which lactose-rhi-metal requires"),
+            "{why}"
+        );
+        let none = "device: Some GPU, argument buffers tier 1, Apple family none, Metal 3 no\n";
+        let why = metal_tests_skipped(none).expect("a device line").expect("skipped");
+        assert!(
+            why.contains("lacks argument buffers tier 2 and an Apple GPU family and the Metal 3"),
+            "{why}"
+        );
+        assert!(metal_tests_skipped("msl conformance/copy cs_main ok\n").is_err());
+        assert!(metal_tests_skipped("device: Apple M1, Metal 3 yes\n").is_err());
+    }
+
+    /// A test of the API-alone pass runs with API validation's two settings, shader
+    /// validation's cleared from what it inherits, and is judged clean without shader
+    /// validation's banner, which a run under both must print; shader validation's banner
+    /// there is a line of the log, which fails it.
+    #[test]
+    fn the_api_alone_pass_clears_shader_validation_and_does_not_ask_its_banner() {
+        let shaders = Path::new("shaders");
+        let alone = vulkan::MetalValidators::ApiAlone;
+        let command =
+            metal_test_command(Path::new("integration"), "device::a_test", alone, shaders);
+        let envs: Vec<(String, Option<String>)> = command
+            .get_envs()
+            .map(|(name, value)| {
+                let text = |text: &std::ffi::OsStr| text.to_string_lossy().into_owned();
+                (text(name), value.map(text))
+            })
+            .collect();
+        let set = |name: &str| envs.iter().find(|(set, _)| set == name).map(|(_, v)| v.clone());
+        assert_eq!(set("MTL_DEBUG_LAYER"), Some(Some("1".to_owned())));
+        assert_eq!(set("MTL_DEBUG_LAYER_WARNING_MODE"), Some(Some("nslog".to_owned())));
+        assert_eq!(set("MTL_SHADER_VALIDATION"), Some(None));
+        assert_eq!(set("MTL_SHADER_VALIDATION_REPORT_TO_STDERR"), Some(None));
+        assert_eq!(set("LACTOSE_GPU_ADAPTER"), Some(None));
+        assert_eq!(set("LACTOSE_GPU_SHADERS"), Some(Some("shaders".to_owned())));
+        let both = metal_test_command(
+            Path::new("integration"),
+            "device::a_test",
+            vulkan::MetalValidators::Both,
+            shaders,
+        );
+        let shader_set = both.get_envs().any(|(name, value)| {
+            name == "MTL_SHADER_VALIDATION" && value.is_some_and(|v| v == "1")
+        });
+        assert!(shader_set);
+        let log = |words: &str| format!("2026-12-09 09:00:00.000 integration[1:2] {words}\n");
+        let api = log(vulkan::METAL_BANNERS[0]);
+        let gpu = log(vulkan::METAL_BANNERS[1]);
+        let ended = |stderr: String| vulkan::Ended {
+            succeeded: true,
+            status: "exit status: 0".to_owned(),
+            stdout: "a_test: passed\n".to_owned(),
+            stderr,
+            killed_at: None,
+        };
+        let api_only = ended(api.clone());
+        assert_eq!(vulkan::judge_metal("device::a_test", &api_only, alone).failure, None);
+        assert!(
+            vulkan::judge_metal("device::a_test", &api_only, vulkan::MetalValidators::Both)
+                .failure
+                .is_some()
+        );
+        let with_gpu = ended(format!("{api}{gpu}"));
+        assert!(vulkan::judge_metal("device::a_test", &with_gpu, alone).failure.is_some());
+        assert_eq!(
+            vulkan::judge_metal("device::a_test", &with_gpu, vulkan::MetalValidators::Both).failure,
+            None
+        );
+    }
 
     /// The racing test of rhi-vulkan's conformance tests, and the setting a GPU-assisted run
     /// gives it alone (D165).

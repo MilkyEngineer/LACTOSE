@@ -74,30 +74,32 @@ fn rich(ctx: &Ctx<'_>) -> CookedShader {
             Varying { location: 3, component: ComponentType::Uint, count: 1 },
             Varying { location: VARYING_LOCATIONS - 1, component: ComponentType::Int, count: 4 },
         ],
-        ..cooked(ShaderStage::Fragment, 0b10, 0b101)
+        ..ctx.stand_in(ShaderStage::Fragment, 0b10, 0b101)
     }
 }
 
-/// A compute stage whose workgroup is `size`, its module's `LocalSize`.
-fn group(size: [u32; 3]) -> CookedShader {
-    CookedShader {
-        code: spirv(ShaderStage::Compute, Some(size), &[]),
-        workgroup: Some(size),
-        ..cooked(ShaderStage::Compute, 0, 0)
-    }
+/// A compute stage whose workgroup is `size`: a SPIR-V module's `LocalSize`; MSL takes it at
+/// the dispatch.
+fn group(ctx: &Ctx<'_>, size: [u32; 3]) -> CookedShader {
+    let shader = ctx.stand_in(ShaderStage::Compute, 0, 0);
+    let code = match shader.target {
+        ShaderTarget::SpirV => spirv(ShaderStage::Compute, Some(size), &[]),
+        _ => shader.code.clone(),
+    };
+    CookedShader { code, workgroup: Some(size), ..shader }
 }
 
 /// Varyings, each a location, a component type and a count.
 type Reads = &'static [(u32, ComponentType, u32)];
 
 /// A vertex or fragment stage of `varyings`.
-fn varying(stage: ShaderStage, varyings: Reads) -> CookedShader {
+fn varying(ctx: &Ctx<'_>, stage: ShaderStage, varyings: Reads) -> CookedShader {
     let varyings = varyings
         .iter()
         .map(|&(location, component, count)| Varying { location, component, count })
         .collect();
     let outputs = u32::from(stage == ShaderStage::Fragment);
-    CookedShader { varyings, ..cooked(stage, 0, outputs) }
+    CookedShader { varyings, ..ctx.stand_in(stage, 0, outputs) }
 }
 
 /// A graphics pipeline of `vertex` and `fragment` writing one `Rgba8Unorm` target.
@@ -129,12 +131,16 @@ fn cooked_shader_round_trips(ctx: &Ctx<'_>) -> Applies {
     let shaders = [
         rich(ctx),
         cooked(ShaderStage::Vertex, 0, 0),
-        varying(ShaderStage::Vertex, &[(1, ComponentType::Float, 4), (2, ComponentType::Int, 3)]),
+        varying(
+            ctx,
+            ShaderStage::Vertex,
+            &[(1, ComponentType::Float, 4), (2, ComponentType::Int, 3)],
+        ),
         cooked(ShaderStage::Compute, 0, 0),
-        group([64, 2, 1]),
-        group([most[0], 1, 1]),
-        group([1, most[1], 1]),
-        group([1, 2, most[2]]),
+        group(ctx, [64, 2, 1]),
+        group(ctx, [most[0], 1, 1]),
+        group(ctx, [1, most[1], 1]),
+        group(ctx, [1, 2, most[2]]),
     ];
     for shader in shaders {
         let bytes = ctx.ok(shader.encode(), "an encode");
@@ -184,13 +190,16 @@ fn cooked_shader_round_trips(ctx: &Ctx<'_>) -> Applies {
             "a workgroup in the fragment stage",
             CookedShader { workgroup: Some([1, 1, 1]), ..rich(ctx) },
         ),
-        ("a workgroup of no invocations in x", group([0, 1, 1])),
-        ("a workgroup of no invocations in z", group([64, 1, 0])),
-        ("a workgroup past the most in x", group([most[0] + 1, 1, 1])),
-        ("a workgroup past the most in y", group([1, most[1] + 1, 1])),
-        ("a workgroup past the most in z", group([1, 1, most[2] + 1])),
-        ("a workgroup of more invocations than the most", group([WORKGROUP_INVOCATIONS_MAX, 2, 1])),
-        ("a workgroup whose product wraps", group([u32::MAX, u32::MAX, 1])),
+        ("a workgroup of no invocations in x", group(ctx, [0, 1, 1])),
+        ("a workgroup of no invocations in z", group(ctx, [64, 1, 0])),
+        ("a workgroup past the most in x", group(ctx, [most[0] + 1, 1, 1])),
+        ("a workgroup past the most in y", group(ctx, [1, most[1] + 1, 1])),
+        ("a workgroup past the most in z", group(ctx, [1, 1, most[2] + 1])),
+        (
+            "a workgroup of more invocations than the most",
+            group(ctx, [WORKGROUP_INVOCATIONS_MAX, 2, 1]),
+        ),
+        ("a workgroup whose product wraps", group(ctx, [u32::MAX, u32::MAX, 1])),
         (
             "varyings in the compute stage",
             CookedShader { varyings: rich(ctx).varyings, ..cooked(ShaderStage::Compute, 0, 0) },
@@ -198,6 +207,7 @@ fn cooked_shader_round_trips(ctx: &Ctx<'_>) -> Applies {
         (
             "varyings out of order",
             varying(
+                ctx,
                 ShaderStage::Vertex,
                 &[(2, ComponentType::Float, 1), (1, ComponentType::Float, 1)],
             ),
@@ -205,21 +215,22 @@ fn cooked_shader_round_trips(ctx: &Ctx<'_>) -> Applies {
         (
             "a location twice",
             varying(
+                ctx,
                 ShaderStage::Vertex,
                 &[(1, ComponentType::Float, 1), (1, ComponentType::Uint, 1)],
             ),
         ),
         (
             "a location from VARYING_LOCATIONS",
-            varying(ShaderStage::Fragment, &[(VARYING_LOCATIONS, ComponentType::Float, 1)]),
+            varying(ctx, ShaderStage::Fragment, &[(VARYING_LOCATIONS, ComponentType::Float, 1)]),
         ),
         (
             "a varying of no components",
-            varying(ShaderStage::Vertex, &[(0, ComponentType::Float, 0)]),
+            varying(ctx, ShaderStage::Vertex, &[(0, ComponentType::Float, 0)]),
         ),
         (
             "a varying of five components",
-            varying(ShaderStage::Vertex, &[(0, ComponentType::Int, 5)]),
+            varying(ctx, ShaderStage::Vertex, &[(0, ComponentType::Int, 5)]),
         ),
     ];
     for (what, shader) in breaches {
@@ -281,9 +292,9 @@ fn cooked_shader_forged_under_a_valid_checksum_is_refused(ctx: &Ctx<'_>) -> Appl
     // the vertex stage's with no workgroup and one varying.
     let compute = CookedShader {
         constants: vec![ConstantSlot { id: 1, ty: ConstantType::Float }],
-        ..group([8, 4, 2])
+        ..group(ctx, [8, 4, 2])
     };
-    let vertex = varying(ShaderStage::Vertex, &[(3, ComponentType::Int, 2)]);
+    let vertex = varying(ctx, ShaderStage::Vertex, &[(3, ComponentType::Int, 2)]);
     type Forge = fn(&mut Vec<u8>);
     let forged: [(&str, &CookedShader, Forge); 15] = [
         ("a compute stage without a workgroup", &compute, |body| {
@@ -352,7 +363,7 @@ fn shader_for_another_heap_is_refused(ctx: &Ctx<'_>) -> Applies {
         for array in heap.arrays.iter_mut().filter(|array| array.kind == kind) {
             array.capacity += 1;
         }
-        let shader = CookedShader { heap: Some(heap), ..cooked(ShaderStage::Compute, 0, 0) };
+        let shader = CookedShader { heap: Some(heap), ..ctx.stand_in(ShaderStage::Compute, 0, 0) };
         ctx.fails(
             compute(&*device, &shader, &[]),
             ErrorKind::InvalidData,
@@ -360,7 +371,7 @@ fn shader_for_another_heap_is_refused(ctx: &Ctx<'_>) -> Applies {
         );
     }
     let shader =
-        CookedShader { heap: Some(heap_of(&ctx.set)), ..cooked(ShaderStage::Compute, 0, 0) };
+        CookedShader { heap: Some(heap_of(&ctx.set)), ..ctx.stand_in(ShaderStage::Compute, 0, 0) };
     ctx.ok(compute(&*device, &shader, &[]), "the device's own heap");
     Ok(())
 }
@@ -386,7 +397,7 @@ fn constant_the_shader_does_not_declare_is_refused(ctx: &Ctx<'_>) -> Applies {
     let device = ctx.device();
     let shader = CookedShader {
         constants: vec![ConstantSlot { id: 2, ty: ConstantType::Uint }],
-        ..cooked(ShaderStage::Compute, 0, 0)
+        ..ctx.stand_in(ShaderStage::Compute, 0, 0)
     };
     let one = Constant { id: 2, value: ConstantValue::Uint(1) };
     let undeclared = [Constant { id: 7, value: ConstantValue::Uint(1) }];
@@ -410,7 +421,7 @@ fn constant_of_another_type_is_refused(ctx: &Ctx<'_>) -> Applies {
             ConstantSlot { id: 3, ty: ConstantType::Uint },
             ConstantSlot { id: 4, ty: ConstantType::Float },
         ],
-        ..cooked(ShaderStage::Compute, 0, 0)
+        ..ctx.stand_in(ShaderStage::Compute, 0, 0)
     };
     // Each value is one whose bits another type holds as well: the type alone refuses it.
     let refused = [
@@ -441,22 +452,23 @@ fn workgroup_outside_its_stage_or_bounds_is_refused(ctx: &Ctx<'_>) -> Applies {
     let refused = [
         (
             "a compute stage without a workgroup",
-            CookedShader { workgroup: None, ..group([1, 1, 1]) },
+            CookedShader { workgroup: None, ..group(ctx, [1, 1, 1]) },
         ),
-        ("a workgroup of no invocations in y", group([1, 0, 1])),
-        ("a workgroup past the most in x", group([most[0] + 1, 1, 1])),
-        ("a workgroup of more invocations than the most", group([most[0], most[1], 1])),
+        ("a workgroup of no invocations in y", group(ctx, [1, 0, 1])),
+        ("a workgroup past the most in x", group(ctx, [most[0] + 1, 1, 1])),
+        ("a workgroup of more invocations than the most", group(ctx, [most[0], most[1], 1])),
         (
             "varyings in the compute stage",
-            CookedShader { varyings: rich(ctx).varyings, ..group([1, 1, 1]) },
+            CookedShader { varyings: rich(ctx).varyings, ..group(ctx, [1, 1, 1]) },
         ),
     ];
     for (what, shader) in refused {
         ctx.fails(compute(&*device, &shader, &[]), ErrorKind::InvalidData, what);
     }
-    ctx.ok(compute(&*device, &group([8, 4, 2]), &[]), "a workgroup within the bounds");
-    let vertex = CookedShader { workgroup: Some([1, 1, 1]), ..cooked(ShaderStage::Vertex, 0, 0) };
-    let fragment = cooked(ShaderStage::Fragment, 0, 1);
+    ctx.ok(compute(&*device, &group(ctx, [8, 4, 2]), &[]), "a workgroup within the bounds");
+    let vertex =
+        CookedShader { workgroup: Some([1, 1, 1]), ..ctx.stand_in(ShaderStage::Vertex, 0, 0) };
+    let fragment = ctx.stand_in(ShaderStage::Fragment, 0, 1);
     ctx.fails(
         device.create_graphics_pipeline(&pair(&vertex, &fragment)),
         ErrorKind::InvalidData,
@@ -468,7 +480,7 @@ fn workgroup_outside_its_stage_or_bounds_is_refused(ctx: &Ctx<'_>) -> Applies {
 fn varying_the_vertex_stage_does_not_write_is_refused(ctx: &Ctx<'_>) -> Applies {
     use ComponentType::{Float, Int, Uint};
     let device = ctx.device();
-    let vertex = varying(ShaderStage::Vertex, &[(0, Float, 2), (1, Uint, 1), (2, Int, 3)]);
+    let vertex = varying(ctx, ShaderStage::Vertex, &[(0, Float, 2), (1, Uint, 1), (2, Int, 3)]);
     let refused: [(&str, Reads); 5] = [
         ("a read of more components than are written", &[(0, Float, 4)]),
         ("a read of fewer components than are written", &[(2, Int, 2)]),
@@ -477,7 +489,7 @@ fn varying_the_vertex_stage_does_not_write_is_refused(ctx: &Ctx<'_>) -> Applies 
         ("a read of a location not written", &[(0, Float, 2), (5, Float, 1)]),
     ];
     for (what, read) in refused {
-        let fragment = varying(ShaderStage::Fragment, read);
+        let fragment = varying(ctx, ShaderStage::Fragment, read);
         ctx.fails(
             device.create_graphics_pipeline(&pair(&vertex, &fragment)),
             ErrorKind::InvalidData,
@@ -488,7 +500,7 @@ fn varying_the_vertex_stage_does_not_write_is_refused(ctx: &Ctx<'_>) -> Applies 
     let read: [Reads; 3] =
         [&[], &[(0, Float, 2), (2, Int, 3)], &[(0, Float, 2), (1, Uint, 1), (2, Int, 3)]];
     for read in read {
-        let fragment = varying(ShaderStage::Fragment, read);
+        let fragment = varying(ctx, ShaderStage::Fragment, read);
         ctx.ok(
             device.create_graphics_pipeline(&pair(&vertex, &fragment)),
             "a read of what is written",
@@ -500,6 +512,9 @@ fn varying_the_vertex_stage_does_not_write_is_refused(ctx: &Ctx<'_>) -> Applies 
 fn shader_needing_an_unenabled_capability_is_refused(ctx: &Ctx<'_>) -> Applies {
     if ctx.set.buffer_atomics_64 {
         return Err("64-bit buffer atomics are reported");
+    }
+    if ctx.shader_target() != ShaderTarget::SpirV {
+        return Err("a SPIR-V module's capability, on a backend that runs no SPIR-V");
     }
     let device = ctx.device();
     let shader = CookedShader {
@@ -557,8 +572,8 @@ fn pipeline_of_other_formats_than_its_pass_is_refused(ctx: &Ctx<'_>) -> Applies 
     let refused =
         device.submit(queue, Submit { encoders: &mut [encoder], waits: &[], signals: &[] });
     ctx.refused(refused, "a pipeline with depth in a pass with none");
-    let vertex = cooked(ShaderStage::Vertex, 0, 0);
-    let fragment = cooked(ShaderStage::Fragment, 0, 1);
+    let vertex = ctx.stand_in(ShaderStage::Vertex, 0, 0);
+    let fragment = ctx.stand_in(ShaderStage::Fragment, 0, 1);
     let desc = GraphicsPipelineDesc {
         label: "conformance",
         vertex: StageDesc { shader: &vertex, constants: &[] },
@@ -573,7 +588,7 @@ fn pipeline_of_other_formats_than_its_pass_is_refused(ctx: &Ctx<'_>) -> Applies 
         "a colour target of a depth format",
     );
     // A pipeline of more colour targets than a pass may have: Vulkan's VUID 09533.
-    let fragment = cooked(ShaderStage::Fragment, 0, 0);
+    let fragment = ctx.stand_in(ShaderStage::Fragment, 0, 0);
     let unwritten = ColourTargetDesc { format: Format::Rgba8Unorm, write_mask: WriteMask::NONE };
     let colour = vec![unwritten; ctx.set.colour_attachments as usize + 1];
     let desc = GraphicsPipelineDesc {
