@@ -617,15 +617,18 @@ impl Texture {
     pub const MIPS_MAX: u32 = 13;
 
     /// The bytes of the texture's texels, over every mip: what its image takes of the
-    /// texture pool's budget, and what an arrival carries for it.
+    /// texture pool's budget, and what an arrival carries for it. Defined for any header:
+    /// a count past `u64::MAX` saturates to `u64::MAX`, which no texels match.
     #[must_use]
     pub fn bytes(&self) -> u64 {
-        let side = |side: u32, mip: u32| u64::from((side >> mip).max(1));
+        let side = |side: u32, mip: u32| u128::from((side >> mip).max(1));
         // Past the 32nd mip of any side every mip is one texel, so a count `validate`
-        // refuses costs no loop of its length.
+        // refuses costs no loop of its length. In `u128`, which holds the sum of any
+        // header's chain.
         let shifted = self.mips.min(u32::BITS);
         let chain = (0..shifted).map(|mip| side(self.width, mip) * side(self.height, mip));
-        4 * (chain.sum::<u64>() + u64::from(self.mips - shifted))
+        let bytes = 4 * (chain.sum::<u128>() + u128::from(self.mips - shifted));
+        u64::try_from(bytes).unwrap_or(u64::MAX)
     }
 
     /// Holds the texture to `README.md`, "Cooked kinds": `InvalidData`, naming the field.
@@ -670,8 +673,8 @@ impl Texture {
         };
         let [width, height, mips] = [bytes.u32()?, bytes.u32()?, bytes.u32()?];
         let mut texture = Self { format, width, height, mips, texels: Vec::new() };
-        // `Texture::bytes` is defined for any header, and costs no loop of the mip count's
-        // length.
+        // `Texture::bytes` is defined for any header, saturating, and costs no loop of the
+        // mip count's length.
         bytes.rest(texture.bytes())?;
         texture.texels = bytes.into_rest().to_vec();
         texture.validate()?;

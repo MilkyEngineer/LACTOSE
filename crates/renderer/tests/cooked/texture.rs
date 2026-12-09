@@ -106,6 +106,40 @@ fn bytes_of_a_texture_validate_refuses_are_refused() {
     assert_refused(Texture::decode(&bytes), ErrorKind::InvalidData, "width");
 }
 
+/// Headers whose texels would number past `u64::MAX` bytes, or near it: `Texture::bytes`
+/// saturates, so `decode` and the loader refuse each by its length, with no overflow in a
+/// build of either profile.
+#[test]
+fn a_header_of_any_sides_is_refused_without_a_panic() {
+    let huge = [
+        (u32::MAX, u32::MAX, 1),
+        (0x8000_0000, 0x8000_0000, 32),
+        (0x8000_0000, 0x8000_0000, 1),
+        (0x4000_0000, 0x4000_0000, 1),
+        (u32::MAX, 1, u32::MAX),
+        (4097, 4097, 13),
+    ];
+    for (width, height, mips) in huge {
+        let bytes = [word(1), word(1), word(width), word(height), word(mips)].concat();
+        assert_refused(Texture::decode(&bytes), ErrorKind::InvalidData, "bytes");
+        assert_refused(TextureLoader.load(&bytes, &[]), ErrorKind::InvalidData, "bytes");
+    }
+    let texture = |width, height, mips| Texture {
+        format: TextureFormat::Rgba8Unorm,
+        width,
+        height,
+        mips,
+        texels: Vec::new(),
+    };
+    assert_eq!(texture(u32::MAX, u32::MAX, 1).bytes(), u64::MAX);
+    // `4 * 2^62`, `u64::MAX + 1`: saturated; and below it, counts that are not.
+    assert_eq!(texture(0x8000_0000, 0x8000_0000, 1).bytes(), u64::MAX);
+    assert_eq!(texture(0x8000_0000, 0x4000_0000, 1).bytes(), 1 << 63);
+    assert_eq!(texture(0x4000_0000, 0x4000_0000, 1).bytes(), 1 << 62);
+    // Every mip one texel: four bytes for each.
+    assert_eq!(texture(1, 1, u32::MAX).bytes(), 4 * u64::from(u32::MAX));
+}
+
 #[test]
 fn the_loader_takes_no_dependency() {
     let golden = golden();

@@ -20,6 +20,9 @@ const TWO: [u8; 4] = [0, 0, 0, 0x40];
 const COLOUR: u64 = 0x0102_0304_0506_0708;
 const SURFACE: u64 = 0x21;
 
+/// A surface other than zero, each byte distinct: valid bytes, which `admit` refuses.
+const SURFACE_NUMBER: u32 = 0x0403_0201;
+
 /// The offset of the first texture word: the version, the surface and twelve factors.
 const TEXTURES: usize = 4 + 4 + 12 * 4;
 
@@ -51,7 +54,7 @@ fn material() -> Material {
         sampler: sampler(linear, linear, linear, repeat, repeat),
     });
     Material {
-        surface: 0,
+        surface: SURFACE_NUMBER,
         base_colour: [1.0, 0.5, 0.25, 0.75],
         emissive: [2.0, 0.0, 0.5],
         alpha_cutoff: 0.25,
@@ -67,7 +70,7 @@ fn material() -> Material {
 fn golden() -> Vec<u8> {
     [
         &word(1)[..],                                   // the format version
-        &word(0),                                       // surface
+        &word(SURFACE_NUMBER),                          // surface
         &[ONE, HALF, QUARTER, THREE_QUARTERS].concat(), // base colour
         &[TWO, ZERO, HALF].concat(),                    // emissive
         &QUARTER,                                       // alpha cut-off
