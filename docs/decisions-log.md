@@ -11243,6 +11243,59 @@ gate's wake is read from two debug spans** (§5.1, §20, §21, §22, `lactose-ta
   failed with "the lag is too light here", 0 of 300 calls. Neither the signature of a lag's
   stalled first timing run nor the racing test's hang of the addendum above occurred in the
   sitting.
+- Addendum (the owner's ruling, 2026-12-09, after session C at `dfd276d`): two findings of session
+  C's do not move the commit.
+  - *The integrated Radeon's GPU-assisted gate failed, and stays in the record as failed.* On
+    `desktop-windows-igpu`, `lactose-rhi-vulkan`'s
+    `device::canary_gpu_assisted_validation_reports_a_read_past_a_buffer` heard nothing under
+    GPU-assisted validation, so the gate failed by decision 5.10's rule
+    (`docs/results/rhi-conformance-system-gpu-assisted-desktop-windows-igpu-2026-12-09.md`). The
+    heap's canary was heard there in the same run and the plain gate passed. The same canary was
+    heard on the RX 9060 XT under the same driver package, on the laptop's RTX 4070 and under
+    KosmicKrisp on the M1. The read begins 256 bytes into a buffer of 258 and enters no other
+    buffer of the test's. The pinned layer holds a buffer's range by its created size and refuses a
+    read that straddles a range's end whatever follows, so a driver that rounds the allocation up
+    does not explain it, and the read at `dfd276d` already holds lane `lag-hold`'s change of it
+    (`81e979b`). The desktop's diagnostics D1 and D1c of 9 December 2026 at `dfd276d`, labelled data
+    and not files of record, which are not in docs/results, ran the canary alone in a process of its
+    own under the gate's environment. On the integrated Radeon, under AMD's driver 26.11.2
+    (2.0.353), the layer's buffer-device-address check reported no read: neither the canary's read
+    across the buffer's end, nor, in a scratch copy whose dispatch read 64 words from the buffer's
+    end on, reads wholly past the buffer and in no buffer, the latter under the gate's environment
+    alone. The canary's own read was unheard with GPU-AV's safe mode on and off, with the message
+    filter off and the layer's own log at information level, and with the same instrumentation of
+    the shader and the same enabled checks as the RX 9060 XT: the layer's log made the same
+    adjustments on both devices and named no check turned off on the integrated Radeon alone, and
+    both devices report `shaderInt64` and `bufferDeviceAddress`. The RX 9060 XT, under the same
+    driver package, reported both kinds of read. The heap's canary was heard on the integrated
+    Radeon, so GPU-AV's reports reach the layer there. So the silence is that check's on that device
+    and driver, not the test's read, and no change of the read fixes it. No criterion and no row
+    waits for the integrated Radeon, the pin's four conditions are the RX 9060 XT's and hold there,
+    and the failure puts no figure and no pass of another device in doubt.
+    The file is read as: on that device GPU-assisted validation's check of a device address is not
+    shown to listen, and its other cases' silence is no evidence for a device address there. A
+    skip of that one canary merges after the measurement commit (lane `igpu-canary`). The canary
+    runs its read on every device, and a read heard alone passes. It is skipped only where that
+    device hears nothing under the `DeviceInfo::driver` string
+    `AMD proprietary driver 26.11.2 (AMD proprietary shader compiler)`, by a reason that names the
+    device, by its name, vendor and device, and that driver string. It changes a measured input of
+    `rhi-conformance`, so a file of it taken at a later commit is the record as `-at-dfd276d` only
+    by the owner's ruling.
+  - *The client's lag is the tool's, and no measurement reads it.* `cargo xtask gpu --client` lags
+    the client's present by a count of extra passes that `tools/xtask` fixes for each driver, set
+    on the M1 and taken unsized by `system`. On the RX 9060 XT the run lagged by 200 passes began
+    no present call with a read pending, 0 of 300, and the tool failed it as too light, as it is
+    written to. The run as shipped passed, 0 of 301 pending and none refused, an unnamed adapter
+    was refused as asked, and present has a queue of its own there. `tools/xtask/src/measure.rs`
+    passes no lag, so no file at `dfd276d` reads one. Row 244's lagged half is not shown on the
+    desktop. Its fix sizes the lag on the device and merges after the measurement commit. The half
+    closes by `cargo xtask gpu --client` on the desktop at the commit it runs at, or is re-gated to
+    milestone 3 if the desktop is out of reach. A heavier lag run by hand on the desktop is owed
+    as labelled data, to size the lag for lane `client-lag`.
+  - *The SOUR digest stands*, by the owner's ruling: the desktop's file at `a539d60` is recorded
+    by its SHA-256 and length, equal to the linux-x64 file of nightly 44067232715 at `a539d60`.
+  - Rules out: a labelled device's failed canary read as a pass or left out of the record; a lag
+    counted in passes that another GPU sized.
 
 **D166. The laptop's Intel UHD Graphics lacks the Vulkan backend's required set and leaves milestone
 2: the laptop's record is its RTX 4070's alone** (§12.1, §20, §22, `lactose-rhi-vulkan`,
@@ -11588,6 +11641,22 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
   steering and in no result file; the machines on hand that day.
 - Replaced: section 14's block-compressed textures as the cooker's output at milestone 3, which
   revision 3.5 restates (D169). Section 22's row 3 stands as written.
+- Addendum (reviewer-gpu's review of lane `metal-core`, G4; 2026-12-09): *a missing residency call
+  on Metal is proven by a readback under Metal shader validation, not by its report.* Through
+  `lactose-rhi-metal` on macOS 27.2.1, a texture's or a declared buffer's `useResource` dropped
+  from an encoder drew no report from shader validation and no command buffer error: the shader
+  read zeros, and the output cases that read the resource failed by their readback under both
+  validators, three of them there alone and a fourth, which follows a writer made to lag, under
+  every setting. The native Metal spike's program drew the report for a heap slot and for an
+  address on the same macOS (`docs/results/spike-metal-apple-m1-2026-11-17.md`, item 2), so the
+  report is not made for every shape, and why is not known. The plan's rule "A residency call on
+  Metal: Metal shader validation. Without it the stale read shows in some runs only, so a readback
+  is not evidence of it (row 18)" becomes: a residency call on Metal is proven by its mutation
+  failing an output case by readback in the Metal step's first pass, under both validators, where
+  every value the case expects from the resource is nonzero; a report of shader validation's,
+  where one is made, still fails the run. Decision 5.18's "the pass in which a missing residency
+  call fails" is read so, and so is the proof of rows 219 and 225 on Metal. D45 and architecture
+  section 12.1 stand: they rest on what Metal tracks, not on what a validator reports.
 
 **D171. `lactose-rhi-metal` without a window, and its device tests in the Metal step of `cargo xtask gpu`** (§3, §12.1, §20, §21, `lactose-rhi-metal`, `lactose-rhi-api`, `tools/xtask`, `crate-tiers.toml`, `tools/xtask/ci-policy.toml`, `.github/workflows/nightly.yml`)
 - Why: the milestone 3 plan's lane `metal-core`, under its decisions 5.16, 5.18 and 5.20, D158
