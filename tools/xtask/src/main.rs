@@ -319,8 +319,9 @@ const DEVICE_TESTS: [(&str, Option<&str>, &str); 8] = [
 ];
 
 /// The device tests the Metal step runs: every ignored test of `lactose-rhi-metal`'s one
-/// integration binary (D150), each of which needs a Metal device of the required set.
-const METAL_TESTS: (&str, &str) = ("lactose-rhi-metal", "integration");
+/// integration binary (D150), which holds the canaries, then of its library, whose tests read
+/// the device's own objects; each needs a Metal device of the required set.
+const METAL_TESTS: (&str, [Option<&str>; 2]) = ("lactose-rhi-metal", [Some("integration"), None]);
 
 /// The device tests of [`METAL_TESTS`] the Metal step runs a second time, under API validation
 /// alone, after its pass under both validators: a test whose run under shader validation
@@ -714,10 +715,10 @@ fn metal_tests_skipped(stdout: &str) -> Result<Option<String>, String> {
     )))
 }
 
-/// The device tests of the Metal step: every ignored test of [`METAL_TESTS`] in a process of
-/// its own, on the system's default Metal device, under both validators, shader validation's
-/// canary first ([`vulkan::METAL_CANARY`]); then each of [`METAL_API_ALONE`] again under API
-/// validation alone ([`metal_test_command`]). Each reads the suite's cooked `shaders` and is
+/// The device tests of the Metal step: every ignored test of each binary of [`METAL_TESTS`] in
+/// a process of its own, on the system's default Metal device, under both validators, the
+/// first binary's canaries first ([`vulkan::METAL_API_CANARY`], [`vulkan::METAL_CANARY`]); then
+/// each of [`METAL_API_ALONE`] again under API validation alone ([`metal_test_command`]). Each reads the suite's cooked `shaders` and is
 /// judged by decision 5.10's rule ([`vulkan::judge_metal`]). Returns the report's entries and
 /// the tests that failed; a canary or a test of [`METAL_API_ALONE`] the binary does not hold
 /// is one.
@@ -725,12 +726,30 @@ fn run_metal_tests(
     context: &Context,
     shaders: &Path,
 ) -> Result<(Vec<String>, Vec<String>), String> {
-    let (package, target) = METAL_TESTS;
-    let binary = vulkan::test_binary(&context.cargo, &context.root, package, Some(target))?;
-    let tests = vulkan::ignored_tests(&binary)?;
+    let (package, targets) = METAL_TESTS;
     let mut lines = Vec::new();
     let mut failed = Vec::new();
-    for (validators, test) in metal_order(&tests) {
+    for (at, target) in targets.into_iter().enumerate() {
+        let binary = vulkan::test_binary(&context.cargo, &context.root, package, target)?;
+        let tests = vulkan::ignored_tests(&binary)?;
+        let order = if at == 0 { metal_order(&tests) } else { metal_rest(&tests) };
+        run_metal_binary(&binary, &tests, order, shaders, &mut lines, &mut failed)?;
+    }
+    Ok((lines, failed))
+}
+
+/// Runs `order`'s tests of `binary`, which holds `tests`, adding each one's entry to `lines`
+/// and each that failed to `failed`.
+fn run_metal_binary(
+    binary: &Path,
+    tests: &[String],
+    order: Vec<(vulkan::MetalValidators, &str)>,
+    shaders: &Path,
+    lines: &mut Vec<String>,
+    failed: &mut Vec<String>,
+) -> Result<(), String> {
+    let package = METAL_TESTS.0;
+    for (validators, test) in order {
         if !tests.iter().any(|held| held == test) {
             lines.push(format!(
                 "{test}: FAILED, a test the Metal step names no test binary holds\n"
@@ -739,7 +758,7 @@ fn run_metal_tests(
             failed.push(test.to_owned());
             continue;
         }
-        let mut command = metal_test_command(&binary, test, validators, shaders);
+        let mut command = metal_test_command(binary, test, validators, shaders);
         let ended = vulkan::run_bounded(&mut command, vulkan::DEADLINE)
             .map_err(|e| format!("cannot run {}: {e}", binary.display()))?;
         let verdict = vulkan::judge_metal(test, &ended, validators);
@@ -754,19 +773,27 @@ fn run_metal_tests(
         }
         lines.push(entry);
     }
-    Ok((lines, failed))
+    Ok(())
 }
 
-/// The order the Metal step runs `tests` in, each with its validators: shader validation's
-/// canary, then the others, under both; then each of [`METAL_API_ALONE`] under API validation
-/// alone. The canary is named whether `tests` holds it or not, so that a run without it fails.
+/// The order the Metal step runs the first binary's `tests` in, each with its validators: API
+/// validation's canary, then shader validation's, then the others, under both; then each of
+/// [`METAL_API_ALONE`] under API validation alone. Each canary is named whether `tests` holds
+/// it or not, so that a run without it fails.
 fn metal_order(tests: &[String]) -> Vec<(vulkan::MetalValidators, &str)> {
-    let canary = vulkan::METAL_CANARY.0;
-    let both = core::iter::once(canary)
-        .chain(tests.iter().map(String::as_str).filter(|test| *test != canary))
+    let canaries = [vulkan::METAL_API_CANARY.0, vulkan::METAL_CANARY.0];
+    let both = canaries
+        .into_iter()
+        .chain(tests.iter().map(String::as_str).filter(|test| !canaries.contains(test)))
         .map(|test| (vulkan::MetalValidators::Both, test));
     let alone = METAL_API_ALONE.iter().map(|test| (vulkan::MetalValidators::ApiAlone, *test));
     both.chain(alone).collect()
+}
+
+/// The order the Metal step runs a later binary's `tests` in: each once, under both
+/// validators.
+fn metal_rest(tests: &[String]) -> Vec<(vulkan::MetalValidators, &str)> {
+    tests.iter().map(|test| (vulkan::MetalValidators::Both, test.as_str())).collect()
 }
 
 /// The process of the Metal step's device test `test` of `binary`, under `validators`, with the
@@ -1615,32 +1642,37 @@ mod tests {
     use super::{
         ClientArm, DEVICE_INFO_TEST, DEVICE_TESTS, Failed, GpuArgs, METAL_API_ALONE, METAL_TESTS,
         NO_ADAPTER, PresentFigure, kept_device, locked_alone, locked_in, measure, metal_order,
-        metal_test_command, metal_tests_skipped, present_figure, test_command, test_entry,
-        unheld_alone, vulkan, vulkan_verdict,
+        metal_rest, metal_test_command, metal_tests_skipped, present_figure, test_command,
+        test_entry, unheld_alone, vulkan, vulkan_verdict,
     };
     use lactose_xtask::vulkan::{METAL_CANARIES, said};
     use std::path::Path;
     use std::process::Command;
 
-    /// The Metal step runs shader validation's canary first, named whether the binary holds it
-    /// or not, then every other test once under both validators, then the API-alone pass.
+    /// The Metal step runs API validation's canary, then shader validation's, first, each
+    /// named whether the binary holds it or not, then every other test once under both
+    /// validators, then the API-alone pass; then the library's tests, each once under both.
     #[test]
-    fn the_metal_step_runs_its_canary_first_and_each_test_once_under_both() {
-        let canary = vulkan::METAL_CANARY.0;
-        let tests = ["conformance::a_case", canary, "device::a_test"].map(str::to_owned);
+    fn the_metal_step_runs_its_canaries_first_and_each_test_once_under_both() {
+        let (api, shader) = (vulkan::METAL_API_CANARY.0, vulkan::METAL_CANARY.0);
+        let tests = ["conformance::a_case", shader, api, "device::a_test"].map(str::to_owned);
         let both = vulkan::MetalValidators::Both;
         let alone = METAL_API_ALONE.iter().map(|test| (vulkan::MetalValidators::ApiAlone, *test));
         let expected: Vec<_> =
-            [(both, canary), (both, "conformance::a_case"), (both, "device::a_test")]
+            [(both, api), (both, shader), (both, "conformance::a_case"), (both, "device::a_test")]
                 .into_iter()
                 .chain(alone.clone())
                 .collect();
         assert_eq!(metal_order(&tests), expected);
         let without = ["device::a_test".to_owned()];
-        let expected: Vec<_> =
-            [(both, canary), (both, "device::a_test")].into_iter().chain(alone).collect();
+        let expected: Vec<_> = [(both, api), (both, shader), (both, "device::a_test")]
+            .into_iter()
+            .chain(alone)
+            .collect();
         assert_eq!(metal_order(&without), expected);
-        assert_eq!(METAL_TESTS, ("lactose-rhi-metal", "integration"));
+        let library = ["device::tests::a_test".to_owned()];
+        assert_eq!(metal_rest(&library), [(both, "device::tests::a_test")]);
+        assert_eq!(METAL_TESTS, ("lactose-rhi-metal", [Some("integration"), None]));
     }
 
     /// The Metal step runs its device tests on the M1's device and none on the hosted runners'

@@ -270,6 +270,15 @@ pub const METAL_CANARY: (&str, &str) = (
     "Invalid load in 'device' or 'constant' address space",
 );
 
+/// The canary of Metal's API validation in a run under it: a device test of
+/// `lactose-rhi-metal` whose dispatch reads a buffer at an index no call binds, and the words
+/// of the assertion it must be heard to abort on, in the test's own process. Xcode 26.6 and
+/// 27.2 write `Buffer`; [`said`] ignores ASCII case, as the script's canary's phrasing needs.
+pub const METAL_API_CANARY: (&str, &str) = (
+    "device::canary_metal_api_validation_asserts_on_a_buffer_never_bound",
+    "missing Buffer binding at index 2",
+);
+
 /// The seconds the layer waits for its queue thread to retire a submit that a host's wait or
 /// read found complete (`GetCondWaitTimeout`, which a release build reads), and the variable
 /// that sets them. Its own default is 120 seconds from the wait, so a test the layer held
@@ -1274,7 +1283,8 @@ pub struct Verdict {
     /// Every line in which the driver, or Metal's validation under it, reported an error or
     /// a warning.
     pub driver: Vec<String>,
-    /// Every line of the report [`METAL_CANARY`] must be heard to write, in its run.
+    /// Every line of the report [`METAL_CANARY`] must be heard to write, in its run, or of the
+    /// assertion [`METAL_API_CANARY`] must abort on.
     pub reports: Vec<String>,
     /// Why the test fails the rule, or `None` where it passes.
     pub failure: Option<String>,
@@ -1471,8 +1481,12 @@ pub struct Ended {
 impl Ended {
     /// Its standard output, then its standard error: what [`judge`] reads.
     #[must_use]
+    /// Its standard output, then its standard error, each line whole: a process that
+    /// aborted mid-line, as API validation's assertion does, leaves its output's last line
+    /// open, and the error's first line starts a line of its own.
     pub fn text(&self) -> String {
-        format!("{}{}", self.stdout, self.stderr)
+        let gap = if self.stdout.is_empty() || self.stdout.ends_with('\n') { "" } else { "\n" };
+        format!("{}{gap}{}", self.stdout, self.stderr)
     }
 }
 
@@ -1527,10 +1541,46 @@ pub fn judge_ended(test: &str, ended: &Ended, expected: Option<&[&str]>, metal: 
 }
 
 /// [`judge_ended`] of a test of the Metal step, run under `validators`, with no expected
-/// message: [`METAL_CANARY`]'s test must write its report under both.
+/// message: [`METAL_CANARY`]'s test must write its report under both, and
+/// [`METAL_API_CANARY`]'s abort on its assertion ([`judge_api_canary`]).
 #[must_use]
 pub fn judge_metal(test: &str, ended: &Ended, validators: MetalValidators) -> Verdict {
+    if test == METAL_API_CANARY.0 {
+        return judge_api_canary(ended, validators);
+    }
     judge_ended_under(test, ended, None, validators.banners())
+}
+
+/// The verdict of [`METAL_API_CANARY`]'s test: it must end on `SIGABRT`, API validation's
+/// abort, with a line of its assertion that names the canary's misuse, which is its report.
+/// What else it wrote is held to the rule of a test that completed: its validators' banners,
+/// no message, and no other line of Metal's or of the driver's.
+fn judge_api_canary(ended: &Ended, validators: MetalValidators) -> Verdict {
+    let text = ended.text();
+    let asserted = |line: &str| {
+        line.contains("failed assertion") && said(&[METAL_API_CANARY.1], line).is_some()
+    };
+    let rest: String =
+        text.lines().filter(|line| !asserted(line)).map(|line| format!("{line}\n")).collect();
+    let mut verdict = judge_under(METAL_API_CANARY.0, true, &rest, None, validators.banners());
+    verdict.reports = text.lines().filter(|line| asserted(line)).map(str::to_owned).collect();
+    if verdict.failure.is_none() {
+        verdict.failure = if let Some(deadline) = ended.killed_at {
+            Some(format!("past its deadline of {} s", deadline.as_secs_f64()))
+        } else if ended.succeeded {
+            Some("API validation's canary completed: is API validation loaded?".to_owned())
+        } else if !ended.status.contains("SIGABRT") {
+            Some(format!("it ended with {}, not API validation's abort", ended.status))
+        } else if verdict.reports.is_empty() {
+            Some(format!(
+                "API validation's assertion `{}` was not heard: does it reach standard error?",
+                METAL_API_CANARY.1
+            ))
+        } else {
+            None
+        };
+    }
+    verdict
 }
 
 fn judge_ended_under(
@@ -2512,6 +2562,47 @@ mod tests {
         // The layer hears nothing of it.
         let sent = format!("{report}{}", message("VUID-x"));
         assert!(judge(test, true, &sent, Some(&[]), true).failure.is_some());
+    }
+
+    /// The API canary passes on its abort with its assertion alone: a run that completes, ends
+    /// otherwise, asserts on something else, or says more, fails it.
+    #[test]
+    fn metals_api_canary_passes_on_its_abort_and_assertion_alone() {
+        let (test, words) = METAL_API_CANARY;
+        // The abort ends the process before libtest ends the test's line.
+        let start = &format!("\nrunning 1 test\ntest {test} ... ");
+        let assertion = format!(
+            "-[MTLDebugComputeCommandEncoder validateCommonDrawErrors:]:5970: failed assertion \
+             `Compute Function(main0): {}.'\n",
+            words.replace("Buffer", "buffer")
+        );
+        let abort = "signal: 6 (SIGABRT)";
+        let both = MetalValidators::Both;
+        let judged =
+            |status: &str, stderr: &str| judge_metal(test, &ended(status, start, stderr), both);
+        let heard = judged(abort, &format!("{BANNERS}{assertion}"));
+        assert_eq!(heard.failure, None);
+        assert_eq!((heard.reports.len(), heard.driver.len()), (1, 0));
+        let completed = judged("exit status: 0", BANNERS).failure.unwrap();
+        assert!(completed.contains("completed"), "{completed}");
+        let silent = judged(abort, BANNERS).failure.unwrap();
+        assert!(silent.contains("was not heard"), "{silent}");
+        let panicked =
+            judged("exit status: 101", &format!("{BANNERS}{assertion}")).failure.unwrap();
+        assert!(panicked.contains("not API validation's abort"), "{panicked}");
+        let other = "-[MTLDebugRenderCommandEncoder x:]:1: failed assertion `another'\n";
+        assert!(judged(abort, &format!("{BANNERS}{other}")).failure.is_some());
+        assert!(judged(abort, &format!("{BANNERS}{assertion}{other}")).failure.is_some());
+        assert!(judged(abort, &format!("{BANNERS}{assertion}{}", message("x"))).failure.is_some());
+        // Its validators' banners must be printed, as any test's.
+        assert!(judged(abort, &assertion).failure.is_some());
+        // Another test's assertion is no report of its own.
+        let another = judge_metal(
+            "device::a_case",
+            &ended(abort, start, &format!("{BANNERS}{assertion}")),
+            both,
+        );
+        assert!(another.failure.is_some());
     }
 
     #[test]

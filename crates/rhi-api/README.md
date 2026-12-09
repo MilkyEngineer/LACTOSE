@@ -120,9 +120,14 @@ is a supertrait of `Encoder` so a backend recovers its own type in a submit.
   at least 65535, Vulkan's least, which `Capabilities::LEAST` holds: so null, under `LEAST`,
   refuses on the M1 a dispatch that only a device at the least would break (MoltenVK reports
   2^30). A `dispatch` above it is refused (`bounds`, every backend). Metal publishes no
-  limit; `rhi-metal` reports what MoltenVK reports for the same GPU, which hands the counts
-  to Metal unchanged, and a probe of the facade's GPU review ran 2^30 groups in each of x, y
-  and z on the M1, under Metal API validation, each to its last group.
+  limit on the groups alone; its threads a grid holds in a dimension are below 2^32, so
+  `rhi-metal` reports in each dimension the groups of the widest workgroup it allows there
+  that stay below it, (2^32 - 1) / 128 in x and y and (2^32 - 1) / 64 in z: 33554431,
+  33554431 and 67108863. Its device test dispatches that many groups of a 128-wide
+  workgroup in x and y, and of a 64-deep one in z, on the M1 under Metal API and shader
+  validation, each to its last group. MoltenVK's 2^30 holds for a workgroup at most 3 wide:
+  on the M1, 2^30 groups of a workgroup 4 wide ran nothing, with no report, no error and no
+  loss (the backend's GPU review).
 - `viewport_extent` and `viewport_bounds` are the driver's limits on a viewport: its largest
   width and height, and the range its edges lie in, Vulkan's `maxViewportDimensions` and
   `viewportBoundsRange` rounded inward. Vulkan's least, 4096 and -8192 to 8191, is what
@@ -174,6 +179,16 @@ is a supertrait of `Encoder` so a backend recovers its own type in a submit.
   queue's submits strictly in order; a driver may let a later one pass. So a submit never
   waits for a point that only a later submit to its own queue signals: on null, and on any
   driver that holds the queue, neither completes, and no backend detects it.
+- A device backend may bound the command buffers a queue holds at once: those of the
+  encoders that have recorded a command and of the submits the device has not seen end.
+  Metal blocks a thread that asks a queue for one past its bound
+  (`newCommandQueueWithMaxCommandBufferCount:`). Past its bound a backend refuses and never
+  blocks: an encoder's first command fails the encoder with `ResourceExhausted`, which its
+  submit returns, and a submit whose own command buffer the queue cannot hold is refused
+  with `ResourceExhausted` and changes nothing. `rhi-metal` bounds each queue at 256; null
+  and Vulkan have no bound. A place comes back once the device has seen its command buffer
+  end, which may follow by a moment the point a caller waited for, so a caller at the bound
+  waits for an earlier submit and retries.
 - A submit is pending until it completes. For every rule that names a pending submit
   (`pending`, `uuwp-used`, `no-qfot`, a host access under a writer), null counts a submit as
   pending until the caller has seen a point that it, a later submit to its queue, or a
@@ -731,7 +746,8 @@ is a supertrait of `Encoder` so a backend recovers its own type in a submit.
   renderer selects one by `buffer_atomics_64`, and the cooked format gains a field that
   names the capability.
 - A shader's code is the cook's and is trusted. A backend checks a module's form: its magic
-  and version are its target's (`InvalidData`); on SPIR-V, its `OpCapability` and
+  and version are its target's (`InvalidData`), and on Metal the backend checks a metallib's
+  magic, `MTLB`, and Metal's loader its version; on SPIR-V, its `OpCapability` and
   `OpExtension` instructions are among the list above and `SPV_KHR_physical_storage_buffer`,
   each of which the device enabled (`capability`, every backend that takes SPIR-V). A Metal
   target declares none, and Metal's compiler refuses one the GPU cannot run (`InvalidData`).
@@ -941,8 +957,8 @@ is a supertrait of `Encoder` so a backend recovers its own type in a submit.
 - Each of these is a rule of Vulkan's for a timeline semaphore whose breach is undefined
   behaviour and may hang its waiters. A host signal below a pending promise that waits for
   it is the way the host releases a submit made before its wait is met. On an Apple GPU a
-  submit whose wait the GPU reaches unmet is failed by the GPU's watchdog after about five
-  seconds (an M1 under macOS 27.2.1; Apple documents no figure). MoltenVK then loses the
+  submit whose wait the GPU reaches unmet is failed by the GPU's watchdog within five
+  seconds; one held 2 s survives (an M1 under macOS 27.2.1; Apple documents no figure). MoltenVK then loses the
   device, and `rhi-metal` reports the failed command buffer as a loss. A submit made before
   its wait is met is released within that time, by its host signal or by the submit whose
   promise meets it; a stop between them, such as a debugger's, loses the device. On other
@@ -1067,7 +1083,7 @@ asks of other crates")
 |---|---|---|
 | Null | None: nothing shows its images | `None` |
 | Vulkan | `VK_GOOGLE_display_timing`'s `actualPresentTime` under MoltenVK, with `VkPresentTimesInfoGOOGLE` chained to every present and `desiredPresentTime` zero; `VK_EXT_present_timing` where a device offers it, not built while no device here offers it; `VK_KHR_present_id` with `VK_KHR_present_wait` only where a run shows its completion follows the display, which MoltenVK's does not | `None` on every other device, lavapipe and a headless surface among them (`crates/rhi-vulkan/README.md`, "The display-time report") |
-| Metal | `CAMetalDrawable.presentedTime`, zero for a present the display never took, which the backend leaves out. The backend is not built | |
+| Metal | `CAMetalDrawable.presentedTime`, zero for a present the display never took, which the backend leaves out | Nothing yet: `rhi-metal` makes no swapchain until lane `metal-layer` builds it (`crates/rhi-metal/README.md`) |
 
 **Device loss** (architecture section 19; `docs/verification.md`, the row "Device-lost recovery")
 
@@ -1128,8 +1144,8 @@ device loss", and the closed drivers say nothing. Its check keeps no state, so e
 backend makes it ("States").
 
 The second is a shader's code and what a shader reaches through data alone. A shader's code
-is the cook's and is trusted. A backend checks a module's form: its magic and version, and
-on SPIR-V its `OpCapability` and `OpExtension` instructions against what the device enabled
+is the cook's and is trusted. A backend checks a module's form: its magic and version (on
+Metal the backend checks a metallib's magic, and Metal's loader its version), and on SPIR-V its `OpCapability` and `OpExtension` instructions against what the device enabled
 (`capability`, every backend that takes SPIR-V; a Metal target declares none, and Metal's
 compiler refuses what the GPU cannot run). What a malformed module does, and what a shader
 reaches through data alone (an address, a slot number or a sampler index in push bytes or in

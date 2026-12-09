@@ -901,14 +901,17 @@ so each writes its report.
 
    Then it runs `lactose-rhi-metal`'s device tests, where the step cooked the code itself and
    the device's facts show that crate's required set (argument buffers tier 2, an Apple GPU
-   family, the Metal 3 family): every ignored test of its `integration` binary
-   (`METAL_TESTS` in `src/main.rs`), each in a process of its own on the system's default
-   Metal device, with `LACTOSE_GPU_SHADERS` naming the cooked shaders and an inherited
-   `LACTOSE_GPU_ADAPTER` cleared, under both validators set as above. Shader validation's
-   canary goes first, `canary_metal_shader_validation_reports_a_read_past_a_buffer`, a read
-   past a buffer through an address in push bytes, whose report (`Invalid load in 'device' or
-   'constant' address space`) the run must hear; a canary the binary does not hold fails the
-   step. Each test is judged as the Vulkan step judges one under Metal's validation (5.): no
+   family, the Metal 3 family): every ignored test of its `integration` binary, then of its
+   library (`METAL_TESTS` in `src/main.rs`), each in a process of its own on the system's
+   default Metal device, with `LACTOSE_GPU_SHADERS` naming the cooked shaders and an inherited
+   `LACTOSE_GPU_ADAPTER` cleared, under both validators set as above. API validation's canary
+   goes first, `canary_metal_api_validation_asserts_on_a_buffer_never_bound`, a dispatch of a
+   kernel that reads a buffer at an index no call binds: it must end on `SIGABRT` with API
+   validation's assertion (`missing Buffer binding at index 2`, in either case), which is its
+   report. Shader validation's canary goes second,
+   `canary_metal_shader_validation_reports_a_read_past_a_buffer`, a read past a buffer through
+   an address in push bytes, whose report (`Invalid load in 'device' or 'constant' address
+   space`) the run must hear; a canary the binary does not hold fails the step. Each test is judged as the Vulkan step judges one under Metal's validation (5.): no
    report of shader validation's but the canary's, no assertion of API validation's, no other
    line of the system log, and both banners unless it says it skipped. The entries are
    appended to the report under `tests:`, with the count failed. On another device, such as

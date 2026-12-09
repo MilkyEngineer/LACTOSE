@@ -97,6 +97,14 @@ jobs:
             key: rhi-vulkan-lib
             args: -p lactose-rhi-vulkan --lib
             miriflags: -Zmiri-many-seeds=0..4
+          # The Metal backend's unit tests on Linux, where its modules with no driver in them are
+          # compiled for tests alone: its records' fixed interleavings and their race, its
+          # holders' count, its handle table and its waits' slices. The device's own paths run on
+          # the M1 in `cargo xtask gpu`.
+          - name: rhi-metal, unit tests
+            key: rhi-metal-lib
+            args: -p lactose-rhi-metal --lib
+            miriflags: -Zmiri-many-seeds=0..4
           # The render graph's recording jobs: their encoders and recorders lent by job from one
           # frame's slices, the jobs forked on frame-critical workers, chaos and the bounded
           # rendezvous, on null under four seeds. Its other tests record through the same paths,
