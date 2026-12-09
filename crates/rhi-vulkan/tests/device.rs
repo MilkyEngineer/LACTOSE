@@ -5,7 +5,8 @@
 //! from bytes that fail each check and a cache directory that cannot be written, the drops
 //! while a thread unwinds, timestamps around a lagging dispatch and a lagging render pass, and
 //! each validator's canary but thread safety's, which is a unit test (`src/canary.rs`), and
-//! the one device and driver on which GPU-assisted validation's address canary skips.
+//! the one device and driver on which GPU-assisted validation's address canary skips where
+//! its read is not heard.
 //! `cargo xtask gpu` runs every canary in a process of its own and checks that it said its
 //! known message and nothing else.
 
@@ -683,6 +684,12 @@ fn cache_that_fails_a_check_starts_empty() {
     let payload = lactose_rhi_api::open_cache(&sealed, identity(&sealed)).expect("the payload");
     let stated = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
     eprintln!("the driver's payload is {} bytes, its header stating {stated}", payload.len());
+    // The address canary's skip reads the vendor and the device from the identity.
+    assert_eq!(
+        identity(&sealed).0.get(..8),
+        payload.get(8..16),
+        "the identity's vendor and device"
+    );
     let mut stale = payload.to_vec();
     stale[8] ^= 0xff;
     let resealed = lactose_rhi_api::seal_cache(identity(&sealed), &stale).expect("a seal");
@@ -788,22 +795,27 @@ fn unwritable_cache_directory_is_reported_and_the_run_goes_on() {
 /// through its address, which no check before the driver can see. Run by
 /// `cargo xtask gpu --gpu-assisted` alone: without that validator the read is the driver's
 /// to make, of bytes past the buffer. Where it is not heard, the test prints where the
-/// buffers lay. It skips, before the read, on the one device and driver where the check is
-/// known to report no read ([`address_check_is_silent`]).
+/// buffers lay. The read runs on every device, and a read that is heard passes as heard
+/// wherever it ran, so that a fix in the layer or the driver shows. The test skips only where
+/// nothing was heard, on the one device and driver where the check is known to report no
+/// read ([`address_check_is_silent`]); any other message still fails it.
 #[test]
 #[ignore = "needs GPU-assisted validation: cargo xtask gpu --gpu-assisted"]
 fn canary_gpu_assisted_validation_reports_a_read_past_a_buffer() {
     let sink = Arc::new(Counting::default());
     let device = device(&sink);
-    if let Some(why) = address_check_skip(&device) {
-        drop(device);
-        eprintln!("canary_gpu_assisted_validation_reports_a_read_past_a_buffer: skipped, {why}");
-        return;
-    }
+    let silent = address_check_skip(&device);
     let placed = read_past_a_buffer(&device);
     drop(device);
     if sink.count() == 0 {
         eprintln!("{placed}");
+        if let Some(why) = silent {
+            eprintln!(
+                "canary_gpu_assisted_validation_reports_a_read_past_a_buffer: skipped, not heard \
+                 where {why}"
+            );
+            return;
+        }
     }
     heard_alone(&sink, GPU_ASSISTED_CANARY);
 }
@@ -912,12 +924,14 @@ const ADDRESS_CHECK_SILENT: (u32, u32, &str) =
 /// `device` of `vendor` under `driver`, `DeviceInfo::driver`: on that device under that
 /// driver alone. The driver's string, its name and its information, is matched whole: its
 /// numeric version is not on the backend's surface, and a package of another number, or
-/// another compiler, is another driver, under which the canary must run and be heard again.
+/// another compiler, is another driver, under which the canary must be heard. Under this one
+/// the read still runs, and is heard if the layer or the driver hears it.
 fn address_check_is_silent(vendor: u32, device: u32, driver: &str) -> bool {
     (vendor, device, driver) == ADDRESS_CHECK_SILENT
 }
 
-/// Why the address canary skips on `device`, where [`address_check_is_silent`] holds of it.
+/// Why the address canary skips on `device` where its read was not heard, if
+/// [`address_check_is_silent`] holds of it.
 /// The vendor and the device are read from the identity the sealed cache carries
 /// (`src/raw.rs`, `cache_identity`: each a little-endian word, from the device's
 /// properties), and only under that driver, so that on every other the canary makes no call

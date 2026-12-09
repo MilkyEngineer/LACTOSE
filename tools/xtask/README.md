@@ -1040,11 +1040,12 @@ so each writes its report.
    load in 'device' or 'constant' address space` from the test's own process, and which the
    layer hears nothing of); with
    `--gpu-assisted`, GPU-assisted validation's alone (a shader's read across a buffer's end
-   through its address, `VUID-RuntimeSpirv-PhysicalStorageBuffer64-11819`, which says
-   `skipped, the layer's check of a device address reports no read on <adapter> (vendor
-   0x1002 device 0x13c0) under AMD proprietary driver 26.11.2 (AMD proprietary shader
-   compiler)` on that device under that driver alone (D165, `crates/rhi-vulkan/README.md`),
-   and a draw that samples slot `heap_slots`, one past the heap, by an index in push bytes,
+   through its address, `VUID-RuntimeSpirv-PhysicalStorageBuffer64-11819`, whose read runs on
+   every device and which, where nothing was heard on one device under one driver alone,
+   says `skipped, not heard where the layer's check of a device address reports no read on
+   <adapter> (vendor 0x1002 device 0x13c0) under AMD proprietary driver 26.11.2 (AMD
+   proprietary shader compiler)` (D165, `crates/rhi-vulkan/README.md`), and a draw that
+   samples slot `heap_slots`, one past the heap, by an index in push bytes,
    `VUID-vkCmdDraw-None-10068`). A canary passes when its test passes and every message it
    sent is one of its identifiers, each heard, or when it says why it is skipped, and sent
    nothing; a skipped canary is written with its reason on the report's `canaries:` line, is
