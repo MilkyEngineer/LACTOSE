@@ -59,9 +59,47 @@ fn small_steps(held: usize) -> [u64; 5] {
     [hold, release, request, unload, mount]
 }
 
+/// The work of three steps in a store that holds `held` assets that all declare one
+/// shared dependency, under one hold: a hold of one more asset that declares it too, its
+/// release, and a mount that renames every held asset, each of which declares the shared
+/// one again and is reloaded.
+fn shared_steps(held: usize) -> [u64; 3] {
+    let env = Env::new(&format!("keeping_shared_{held}")).unchecked();
+    let (loaders, _) = test_loaders();
+    let store = env.store(loaders);
+    let shared = id("shared");
+    let name = |at: usize| id(&format!("sharing {at}"));
+    let mut assets: Vec<(AssetId, CookedAsset)> = vec![(shared, text(b"shared", []))];
+    for at in 0..held {
+        assets.push((name(at), text(format!("sharing {at}").as_bytes(), [shared])));
+    }
+    let extra = id("sharing extra");
+    assets.push((extra, text(b"sharing extra", [shared])));
+    env.provide(&store, &assets);
+    let set: AssetSet = (0..held).map(name).collect();
+    let all = store.hold(&set, NOW);
+    env.settle(&store);
+
+    let mut one = None;
+    let hold = work(&env, &store, || one = Some(store.hold(&set_of([extra]), NOW)));
+    let release = work(&env, &store, || store.release(one.unwrap()).unwrap());
+    let again: Vec<(AssetId, CookedAsset)> = (0..held)
+        .map(|at| (name(at), text(format!("sharing {at}, again").as_bytes(), [shared])))
+        .collect();
+    let pack = env.pack(&again, Storage::Raw);
+    let mount = work(&env, &store, || env.mount(&store, pack).unwrap());
+    store.release(all).unwrap();
+    env.shutdown();
+    [hold, release, mount]
+}
+
 /// Five small steps cost the same in a store that holds 100 assets and in one that holds
-/// 1,000, and little: the keeping looks below what each step changed. A keeping that
-/// sweeps the store at every step does work that follows what is held, and fails here.
+/// 1,000, and little: the keeping looks below what each step changed. So do a hold and a
+/// release of one more asset that declares a dependency 100 or 1,000 held assets share,
+/// and a mount that renames all of those, each reloaded, costs no more for each than for
+/// one. A keeping that sweeps the store at every step does work that follows what is held,
+/// and one that walks every dependant of a shared dependency does work that follows how
+/// many share it, and each fails here.
 #[test]
 fn a_steps_keeping_follows_what_it_changes_not_what_the_store_holds() {
     const BOUND: u64 = 64;
@@ -71,4 +109,85 @@ fn a_steps_keeping_follows_what_it_changes_not_what_the_store_holds() {
     for (step, work) in ["hold", "release", "request", "unload", "mount"].iter().zip(large) {
         assert!(work <= BOUND, "a {step}'s keeping visited {work} items");
     }
+
+    let [hold, release, mount] = shared_steps(100);
+    let [large_hold, large_release, large_mount] = shared_steps(1_000);
+    assert_eq!(
+        [hold, release],
+        [large_hold, large_release],
+        "a hold and a release among those that share a dependency cost the same however many do"
+    );
+    assert!(hold <= BOUND && release <= BOUND, "the hold visited {hold}, the release {release}");
+    assert!(
+        large_mount <= 10 * mount,
+        "renaming ten times as many sharers visited {large_mount} items against {mount}"
+    );
+}
+
+/// The keeping's own count of what a load passes on includes what a renaming asked of it
+/// (`asked`), above what reaches it. A held asset `x` is loading at priority 9 under a
+/// second hold when a mount renames it: its new load is asked for at 9, and declares a
+/// dependency that `h` declares too. With the hold at 9 released, the new load is reached
+/// at 0 and still passes 9 on; a hold of `h` at 5 and its release then find what reaches
+/// the shared dependency from the count less what `h` passed. The check after every step
+/// fails if the count passed the load's reach without what was asked.
+#[test]
+fn a_renamed_loads_asked_priority_reaches_a_shared_dependency_after_a_release() {
+    let env = Env::new("keeping_asked");
+    let (loaders, gate) = test_loaders();
+    let store = env.store(loaders);
+    let (x, shared, h) = (id("asked x"), id("asked shared"), id("asked h"));
+    env.provide(
+        &store,
+        &[
+            (shared, text(b"asked shared", [])),
+            (x, gated(b"asked x", [])),
+            (h, text(b"asked h", [shared])),
+        ],
+    );
+    gate.hold(b"asked x");
+    gate.hold(b"asked x, again");
+    let low = store.hold(&set_of([x]), LoadPriority(0));
+    let high = store.hold(&set_of([x]), LoadPriority(9));
+    gate.wait_entered(b"asked x");
+    let pack = env.pack(&[(x, gated(b"asked x, again", [shared]))], Storage::Raw);
+    env.mount(&store, pack).unwrap();
+    store.release(high).unwrap();
+    let other = store.hold(&set_of([h]), LoadPriority(5));
+    eventually("h is current", || store.newest(h).ready().is_some());
+    store.release(other).unwrap();
+    assert!(store.newest(x).ready().is_none(), "the renamed load is still in flight");
+    gate.open_all();
+    env.settle(&store);
+    store.release(low).unwrap();
+    env.settle(&store);
+    env.shutdown();
+}
+
+/// The checked twin of `tests/memory.rs`'s "50 holds released at once": a hold of a set
+/// that a small window loads one member at a time, released at once, fifty times on four
+/// background workers, with the check after every step. Each hold accepts a load of every
+/// member, which its release either cancels or, once published, unloads.
+#[test]
+fn fifty_holds_released_at_once_keep_what_the_sweep_keeps() {
+    const MEMBERS: u64 = 32;
+    let env = Env::with_background_workers("keeping_fifty", 4);
+    let (loaders, _) = test_loaders();
+    let store = env.store(loaders);
+    let assets: Vec<(AssetId, CookedAsset)> = (0..MEMBERS)
+        .map(|at| (id(&format!("fifty {at}")), text(format!("fifty {at:04}").as_bytes(), [])))
+        .collect();
+    env.provide(&store, &assets);
+    window(&store, 10);
+    let set: AssetSet = assets.iter().map(|(asset, _)| *asset).collect();
+    for _ in 0..50 {
+        let held = store.hold(&set, NOW);
+        std::thread::yield_now();
+        store.release(held).unwrap();
+    }
+    env.settle(&store);
+    let now = stats(&store);
+    assert_eq!(now.cancelled + now.unloaded, 50 * MEMBERS, "each load cancelled or unloaded");
+    assert_eq!((now.charged_bytes, now.holds), (0, 0), "nothing is left charged or held");
+    env.shutdown();
 }

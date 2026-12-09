@@ -8,8 +8,8 @@
 //! marks the slot it wants before it waits for the slot's write lock, and a lookup passes a
 //! marked slot as it passes one whose lock it cannot take. So a lookup never waits for a
 //! step, and a writer waits at a slot only for the reads under way there when it marked
-//! it: at most one answer on each thread that reads, however the lock orders readers and
-//! writers. The values a step takes out of the slots are dropped in its effects.
+//! it and for a read that loaded the mark just before it was set: at most one answer on
+//! each thread that reads, however the lock orders readers and writers. The values a step takes out of the slots are dropped in its effects.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};

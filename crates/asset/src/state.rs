@@ -258,6 +258,99 @@ impl Reach {
     }
 }
 
+/// The reaches an asset's dependants pass on to it, counted: so that what reaches it from
+/// outside a region is what is counted less what the region passes, read without a walk
+/// of its dependants.
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+struct Incoming {
+    /// Each priority passed on, ascending, with how many pass it; no count is zero.
+    priorities: Vec<(LoadPriority, u32)>,
+    /// How many of them a hold reaches.
+    held: u32,
+}
+
+impl Incoming {
+    fn add(&mut self, reach: Reach) {
+        match self.priorities.binary_search_by_key(&reach.priority, |&(priority, _)| priority) {
+            Ok(at) => self.priorities[at].1 += 1,
+            Err(at) => self.priorities.insert(at, (reach.priority, 1)),
+        }
+        self.held += u32::from(reach.held);
+    }
+
+    /// Takes away one `reach` that `add` counted; whether nothing is left.
+    fn take(&mut self, reach: Reach) -> bool {
+        let at = self
+            .priorities
+            .binary_search_by_key(&reach.priority, |&(priority, _)| priority)
+            .expect("a reach taken away was counted");
+        self.priorities[at].1 -= 1;
+        if self.priorities[at].1 == 0 {
+            self.priorities.remove(at);
+        }
+        self.held -= u32::from(reach.held);
+        self.priorities.is_empty()
+    }
+
+    fn count(&self, priority: LoadPriority) -> u32 {
+        self.priorities
+            .binary_search_by_key(&priority, |&(priority, _)| priority)
+            .map_or(0, |at| self.priorities[at].1)
+    }
+
+    /// The join of what is counted less `taken`, which it counted: a look at no more
+    /// priorities than `taken` holds, and one.
+    fn join_less(&self, taken: Option<&Incoming>) -> Option<Reach> {
+        let Some(taken) = taken else {
+            let &(priority, _) = self.priorities.last()?;
+            return Some(Reach { priority, held: self.held > 0 });
+        };
+        let &(priority, _) = self
+            .priorities
+            .iter()
+            .rev()
+            .find(|&&(priority, count)| count > taken.count(priority))?;
+        Some(Reach { priority, held: self.held > taken.held })
+    }
+}
+
+/// The dependencies `key` reaches if something reaches it: a load's, and a current
+/// version's; a version that is not current reaches none.
+fn reaches<'s>(
+    loads: &'s BTreeMap<Key, Load>,
+    published: &'s Published,
+    key: Key,
+) -> Option<&'s [AssetId]> {
+    match loads.get(&key) {
+        Some(load) => Some(load.dependencies()),
+        None if published.current(key.0).map(AssetVersion::to_bits) == Some(key.1) => {
+            published.resident(key).map(|(dependencies, _)| &**dependencies)
+        }
+        None => None,
+    }
+}
+
+/// What `key`, reached by `reach`, passes on to its dependencies: a load its reach at its
+/// own priority, which counts what a renaming asked; a current version its reach.
+fn passed(loads: &BTreeMap<Key, Load>, key: Key, reach: Reach) -> Reach {
+    match loads.get(&key) {
+        Some(load) => Reach { priority: reach.priority.max(load.asked), ..reach },
+        None => reach,
+    }
+}
+
+/// What `key`, reached by `reach`, passes on and to which assets, if it reaches any: what
+/// [`Incoming`] counts for it.
+fn contribution<'s>(
+    loads: &'s BTreeMap<Key, Load>,
+    published: &'s Published,
+    key: Key,
+    reach: Reach,
+) -> Option<(Reach, &'s [AssetId])> {
+    let dependencies = reaches(loads, published, key)?;
+    Some((passed(loads, key, reach), dependencies))
+}
+
 /// Where the keeping looks again from: an asset, which reaches its current version and
 /// the load of its named version, or a load or a resident version.
 #[derive(Clone, Copy, Debug)]
@@ -365,7 +458,12 @@ pub(crate) struct State {
     held: BTreeMap<AssetId, BTreeSet<(LoadPriority, HoldId)>>,
     /// What reaches each wanted load and each kept version: its claim, and its asset's
     /// reach where it is the asset's current version or the load of its named version.
+    /// Changed only through `put_reach`, which keeps `incoming`.
     reach: BTreeMap<Key, Reach>,
+    /// For each asset, what the reached loads and current versions that declare it pass
+    /// on (`contribution`), counted. Kept wherever a reach, a load, what a renaming asked
+    /// of a load, or a current version changes, through `tally`.
+    incoming: BTreeMap<AssetId, Incoming>,
     /// What reaches each asset a live hold names or a reached load or current version
     /// declares: the holds that name it, and what those dependants pass on.
     asset_reach: BTreeMap<AssetId, Reach>,
@@ -478,28 +576,65 @@ impl State {
         [self.published.current(id).map(|version| key(id, version)), self.named_load(id)]
     }
 
-    /// The dependencies `key` reaches if something reaches it: a load's, and a current
-    /// version's; a version that is not current reaches none.
     fn reaches(&self, key: Key) -> Option<&[AssetId]> {
-        match self.loads.get(&key) {
-            Some(load) => Some(load.dependencies()),
-            None if self.is_current(key) => {
-                self.published.resident(key).map(|(dependencies, _)| &**dependencies)
-            }
-            None => None,
-        }
+        reaches(&self.loads, &self.published, key)
     }
 
-    /// What `key`, reached by `reach`, passes on to its dependencies: a load its reach at
-    /// its own priority, which counts what a renaming asked; a current version its reach.
     fn passed(&self, key: Key, reach: Reach) -> Reach {
-        match self.loads.get(&key) {
-            Some(load) => Reach { priority: reach.priority.max(load.asked), ..reach },
-            None => reach,
+        passed(&self.loads, key, reach)
+    }
+
+    /// What `key` passes on and to which assets, as `incoming` counts it.
+    fn contribution(&self, key: Key) -> Option<(Reach, &[AssetId])> {
+        contribution(&self.loads, &self.published, key, *self.reach.get(&key)?)
+    }
+
+    /// Counts what `key` passes on into `incoming`, or takes it away. A change to what
+    /// `contribution` gives for `key` takes it away before and counts it after.
+    fn tally(&mut self, key: Key, counted: bool) {
+        let Some(&reach) = self.reach.get(&key) else { return };
+        let Some((passed, dependencies)) = contribution(&self.loads, &self.published, key, reach)
+        else {
+            return;
+        };
+        for &dependency in dependencies {
+            if counted {
+                self.incoming.entry(dependency).or_default().add(passed);
+            } else {
+                let incoming = self.incoming.get_mut(&dependency).expect("counted");
+                if incoming.take(passed) {
+                    self.incoming.remove(&dependency);
+                }
+            }
         }
     }
 
-    /// The loads and current versions that declare `id`.
+    /// Records what reaches `key`, or that nothing does.
+    fn put_reach(&mut self, key: Key, reach: Option<Reach>) {
+        if self.reach.get(&key).copied() == reach {
+            return;
+        }
+        self.tally(key, false);
+        match reach {
+            Some(reach) => self.reach.insert(key, reach),
+            None => self.reach.remove(&key),
+        };
+        self.tally(key, true);
+    }
+
+    /// Adds to the count of the keeping's work, which only the feature `test-hooks` keeps.
+    fn count(&mut self, work: u64) {
+        #[cfg(feature = "test-hooks")]
+        {
+            self.work += work;
+        }
+        #[cfg(not(feature = "test-hooks"))]
+        let _ = work;
+    }
+
+    /// The loads and current versions that declare `id`: the check's alone, since the
+    /// keeping reads what they pass on from `incoming`.
+    #[cfg(feature = "test-hooks")]
     fn dependants(&self, id: AssetId) -> impl Iterator<Item = Key> + '_ {
         let loads = self.waiters.get(&id).into_iter().flatten().copied();
         let versions = self.declarers.get(&id).into_iter().flatten().map(|&declarer| {
@@ -640,6 +775,12 @@ impl<'a> Step<'a> {
         if old == version {
             return;
         }
+        // The version that stops being current stops passing on its reach, and the one
+        // that becomes current starts.
+        let keys = [old, version].map(|at| at.map(|at| key(id, at)));
+        for &at in keys.iter().flatten() {
+            self.state.tally(at, false);
+        }
         if let Some(old) = old {
             let (dependencies, _) = self.state.published.resident(key(id, old)).expect("current");
             for dependency in dependencies.iter() {
@@ -660,6 +801,9 @@ impl<'a> Step<'a> {
         entry.current = version;
         if version.is_some() {
             entry.newest_failure = None;
+        }
+        for &at in keys.iter().flatten() {
+            self.state.tally(at, true);
         }
     }
 
@@ -893,7 +1037,9 @@ impl<'a> Step<'a> {
             asked: LoadPriority::default(),
             priority,
         };
+        self.state.tally(key, false);
         self.state.loads.insert(key, load);
+        self.state.tally(key, true);
         self.raised.push(Seed::Node(key));
     }
 
@@ -1143,8 +1289,11 @@ impl<'a> Step<'a> {
         }
         self.newest(id, priority, "rename", false);
         let key = key(id, version);
-        if let Some(load) = self.state.loads.get_mut(&key) {
+        if self.state.loads.contains_key(&key) {
+            self.state.tally(key, false);
+            let load = self.state.loads.get_mut(&key).expect("in flight");
             load.asked = load.asked.max(priority);
+            self.state.tally(key, true);
             self.raised.push(Seed::Node(key));
         }
     }
@@ -1560,7 +1709,9 @@ impl<'a> Step<'a> {
 
     /// Takes the load `key` out of the loads, the queue, the window and the waits.
     fn remove_load(&mut self, key: Key) -> Load {
+        self.state.tally(key, false);
         let load = self.state.loads.remove(&key).expect("an ending load is in flight");
+        self.state.tally(key, true);
         match load.own {
             Own::Waiting => {
                 self.state.waiting.remove(&(Reverse(load.priority), load.seq, key));
@@ -1647,7 +1798,7 @@ impl<'a> Step<'a> {
         };
         let stats = &mut self.out().stats;
         stats.charged_bytes -= size;
-        self.state.reach.remove(&key);
+        self.state.put_reach(key, None);
         self.lowered.extend(entry.header.dependencies().iter().copied().map(Seed::Asset));
         let failure = AssetFailure { id, version: Some(version), kind };
         self.record(key, Answer::Failed { failure, cause });
@@ -1715,7 +1866,7 @@ impl<'a> Step<'a> {
 
     /// Records what reaches `key`; a load waits at its new priority.
     fn set_reach(&mut self, key: Key, reach: Reach) {
-        self.state.reach.insert(key, reach);
+        self.state.put_reach(key, Some(reach));
         self.reprioritise(key);
     }
 
@@ -1791,10 +1942,7 @@ impl<'a> Step<'a> {
                 }
             }
         }
-        #[cfg(feature = "test-hooks")]
-        {
-            self.state.work += work;
-        }
+        self.state.count(work);
         let unreached = seeds.into_iter().filter(|seed| match *seed {
             Seed::Node(key) => self.state.is_node(key) && !self.state.reach.contains_key(&key),
             Seed::Asset(_) => false,
@@ -1805,16 +1953,17 @@ impl<'a> Step<'a> {
 
     /// Finds again what reaches everything below what the step may have taken a reach
     /// from: the region below the seeds is walked once; what reaches it from outside is
-    /// read from its assets' dependants outside it, its loads' and versions' claims and the
-    /// holds that name its assets, and passed down inside it. Each load nothing reaches
-    /// now is cancelled and each version nothing reaches is unloaded, and the generation
-    /// moves once if anything was. The work follows the region and its assets' dependants.
+    /// what its assets' dependants pass on, counted, less what the region's own loads and
+    /// versions pass, with its loads' and versions' claims and the holds that name its
+    /// assets, and is passed down inside it. Each load nothing reaches now is cancelled and
+    /// each version nothing reaches is unloaded, and the generation moves once if anything
+    /// was. The work follows the region alone, however many dependants an asset in it has.
     fn lower(&mut self) {
         let mut stack = std::mem::take(&mut self.lowered);
         if stack.is_empty() {
             return;
         }
-        let mut work = 0;
+        let mut work = 0_u64;
         let (mut assets, mut nodes) = (BTreeSet::new(), BTreeSet::new());
         while let Some(seed) = stack.pop() {
             work += 1;
@@ -1834,19 +1983,22 @@ impl<'a> Step<'a> {
         }
 
         let state = &*self.state;
+        // What the region passes on, to take away from what is counted; every asset it
+        // passes to is in the region.
+        let mut taken: BTreeMap<AssetId, Incoming> = BTreeMap::new();
+        for &key in &nodes {
+            let Some((passed, dependencies)) = state.contribution(key) else { continue };
+            for &dependency in dependencies {
+                work += 1;
+                taken.entry(dependency).or_default().add(passed);
+            }
+        }
         let mut found_assets: BTreeMap<AssetId, Reach> = BTreeMap::new();
         let mut found: BTreeMap<Key, Reach> = BTreeMap::new();
         for &id in &assets {
-            let mut reach = state.held_reach(id);
-            for dependant in state.dependants(id) {
-                work += 1;
-                if !nodes.contains(&dependant)
-                    && let Some(&outside) = state.reach.get(&dependant)
-                {
-                    reach = Reach::join(reach, Some(state.passed(dependant, outside)));
-                }
-            }
-            if let Some(reach) = reach {
+            let outside =
+                state.incoming.get(&id).and_then(|counted| counted.join_less(taken.get(&id)));
+            if let Some(reach) = Reach::join(state.held_reach(id), outside) {
                 found_assets.insert(id, reach);
             }
         }
@@ -1889,10 +2041,7 @@ impl<'a> Step<'a> {
             }
         }
 
-        #[cfg(feature = "test-hooks")]
-        {
-            self.state.work += work;
-        }
+        self.state.count(work);
         for id in assets {
             match found_assets.get(&id) {
                 Some(&reach) => self.state.asset_reach.insert(id, reach),
@@ -1904,7 +2053,7 @@ impl<'a> Step<'a> {
             match found.get(&key) {
                 Some(&reach) => self.set_reach(key, reach),
                 None => {
-                    self.state.reach.remove(&key);
+                    self.state.put_reach(key, None);
                     if self.state.loads.contains_key(&key) {
                         unwanted.push(key);
                     } else {
@@ -2017,6 +2166,16 @@ impl<'a> Step<'a> {
             .map(|(&id, reach)| (id, (reach.priority, reach.held)))
             .collect();
         assert_eq!(found, assets, "what reaches each asset, and whether a hold does");
+
+        let mut counted: BTreeMap<AssetId, Incoming> = BTreeMap::new();
+        for &key in state.reach.keys() {
+            if let Some((passed, dependencies)) = state.contribution(key) {
+                for &dependency in dependencies {
+                    counted.entry(dependency).or_default().add(passed);
+                }
+            }
+        }
+        assert_eq!(state.incoming, counted, "what each asset's dependants pass on, counted");
     }
 
     /// Takes a resident version out of the answers; its content is dropped after the lock
