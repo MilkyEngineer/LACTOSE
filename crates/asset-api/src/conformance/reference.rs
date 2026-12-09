@@ -312,13 +312,14 @@ impl State {
         if pending {
             return Readiness::Pending;
         }
-        // Every member has a current version, and a current version's dependencies have
-        // one too, so the walk below finds a version for everything.
+        // Every member has a current version. A current version's dependencies have one
+        // too, unless one was unloaded while the version was not current and the version
+        // was made current again: that dependency is asked for again, and is pending.
         let mut table = VersionTable::new();
         let mut reached: BTreeSet<AssetId> = set.iter().collect();
         let mut queue: Vec<AssetId> = set.iter().collect();
         while let Some(id) = queue.pop() {
-            let version = self.current[&id];
+            let Some(&version) = self.current.get(&id) else { return Readiness::Pending };
             table.set(id, version);
             let resident = self.resident(key_of(id, version)).expect("a current version");
             for &dependency in &resident.dependencies {
@@ -431,10 +432,20 @@ impl State {
         if claim {
             self.claim(key, priority);
         }
-        if self.resident(key).is_some() {
+        if let Some(resident) = self.resident(key) {
+            // A dependency unloaded while the version was not current is asked for again.
+            let missing: Vec<AssetId> = resident
+                .dependencies
+                .iter()
+                .copied()
+                .filter(|dependency| !self.current.contains_key(dependency))
+                .collect();
             // Only a request for the newest version makes a published one current: the
             // index may have come back to a version that was published earlier.
             if self.current.insert(id, version) != Some(version) {
+                if !self.breaks(Rule::RecurrentAsksNothing) {
+                    self.asks.extend(missing.into_iter().map(|id| Ask { id, priority, claim }));
+                }
                 self.newest_failure.remove(&id);
                 self.generation += 1;
                 self.swept = true;

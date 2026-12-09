@@ -511,6 +511,7 @@ thread, the row names the SILO test and mutation instead. SILO's own tests are l
 | A kind with no loader is published from the index, unread and unhashed, and a read of it fails where it is made | `a_kind_without_a_loader_is_published_from_the_index` | A store that fails such a kind with `Unsupported`, which is the rule before D173; a store that hashes what it publishes from the index |
 | A withdrawn version stays while kept, and is `NotFound` by exact request once unloaded | `a_withdrawn_version_stays_while_kept` | A store that unloads a version when its source goes |
 | A withdrawal renames a load a hold wanted by the renaming rule: it is cancelled, and the hold is asked for again, which records the failure of an asset the index names no more | `a_withdrawn_load_a_hold_wanted_is_asked_for_again` | A store that lets a hold's load whose version is withdrawn run to its end and records nothing, as it may for a load only a claim wanted |
+| A version made current again asks for each dependency that has no current version, since one may have been unloaded while it was not current; `resolve` is `Pending` until that dependency is current | `a_version_current_again_asks_for_its_dependencies` | A store that makes a resident version current and asks for nothing, so `resolve` stays `Pending` (the reference store's `resolve` panicked there before `residency-impl`) |
 | A check fed in pieces is the whole check | `pipeline::tests::a_check_in_pieces_is_the_whole_check` | Mutation: a `finish` that drops the carried bytes |
 | `load_checked` is `load` less the hash | `pipeline::tests::a_checked_load_skips_the_hash_and_nothing_else` | Mutation: a `load_checked` that skips the cooked format check |
 | The type-level promises | the static assertions in `lib.rs` and in `crates/asset/src/lib.rs` | A store that is not `Sync`, or a `HoldId` that can be zero, does not compile |
@@ -527,7 +528,7 @@ is given the suite's loaders and must build a store that starts with `Budgets::U
 `Harness` is unchanged by D173, and so is `conformance::run` but for one check:
 `mismatched_cooked_data_is_refused` expects a kind with no loader to be published from the
 index, where it expected `Unsupported`. `ResidencyHarness` and `run_residency` stand beside
-them with twenty-nine checks.
+them with thirty checks.
 `run_residency` needs loads to stay in flight in a store that loads on workers, so its
 loaders wait inside their calls while the check holds the suite's gate closed, and record the
 order in which calls began. With the window set to one load's size, the load that entered

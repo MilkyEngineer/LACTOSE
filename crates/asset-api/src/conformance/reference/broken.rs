@@ -80,6 +80,8 @@ pub(super) enum Rule {
     WithdrawalUnloads,
     /// A withdrawal lets a hold's load run to its end and records nothing.
     WithdrawnLoadRunsUnrecorded,
+    /// A version made current again asks for none of its dependencies.
+    RecurrentAsksNothing,
 }
 
 /// The broken rule, and what breaking some of them needs the store to remember.
@@ -149,5 +151,6 @@ mod tests {
         index_only_hashed: HashesIndexOnly, "a set that names art is published";
         a_withdrawal_that_unloads: WithdrawalUnloads, "a change of the index changes no answer by itself";
         a_withdrawn_load_run_unrecorded: WithdrawnLoadRunsUnrecorded, "the hold was asked for again";
+        a_recurrent_version_that_asks_nothing: RecurrentAsksNothing, "the dependency is current again";
     }
 }

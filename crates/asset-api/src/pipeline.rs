@@ -388,7 +388,7 @@ mod tests {
         assert_eq!(kind_of(good, &[0xFF]), ErrorKind::InvalidData);
     }
 
-    /// Held for `residency-impl`: however the content is cut, the check ends with the
+    /// However the content is cut, the check ends with the
     /// version `version_of` gives, and refuses any other.
     #[test]
     fn a_check_in_pieces_is_the_whole_check() {

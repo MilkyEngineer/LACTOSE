@@ -81,7 +81,7 @@ pub trait ResidencyHarness: Harness {
 ///
 /// Panics on the first violated requirement.
 pub fn run_residency<H: ResidencyHarness>(make: impl Fn(Vec<ErasedLoader>) -> H) {
-    let checks: [fn(&H, &Gate); 29] = [
+    let checks: [fn(&H, &Gate); 30] = [
         a_hold_publishes_its_set,
         a_release_unloads_what_only_it_kept,
         unloaded_content_is_dropped_with_its_last_handle,
@@ -111,6 +111,7 @@ pub fn run_residency<H: ResidencyHarness>(make: impl Fn(Vec<ErasedLoader>) -> H)
         a_kind_without_a_loader_is_published_from_the_index,
         a_withdrawn_version_stays_while_kept,
         a_withdrawn_load_a_hold_wanted_is_asked_for_again,
+        a_version_current_again_asks_for_its_dependencies,
     ];
     for check in checks {
         let gate = Arc::new(Gate::default());
@@ -1219,4 +1220,38 @@ fn a_withdrawn_load_a_hold_wanted_is_asked_for_again<H: ResidencyHarness>(
     let now = stats(harness);
     assert_eq!((now.cancelled, now.resident_bytes, now.charged_bytes), (1, 5, 5));
     release(harness, held);
+}
+
+/// A resident version that is not current keeps nothing it declares, so its dependency
+/// can be unloaded meanwhile. A `request_newest` that makes it current again asks for
+/// that dependency again: `resolve` is `Pending` until the dependency is current, never a
+/// table without it, and then `Ready` with both.
+fn a_version_current_again_asks_for_its_dependencies<H: ResidencyHarness>(
+    harness: &H,
+    gate: &Gate,
+) {
+    let c = offer(harness, C, text("gamma"));
+    let one = offer(harness, A, text_with("one", [C]));
+    harness.catalog().request_newest(A, PRIORITY);
+    harness.settle();
+    let two = offer(harness, A, text("two"));
+    harness.catalog().request_newest(A, PRIORITY);
+    harness.settle();
+    assert_eq!(newest_text(harness, A), ready_text(two, "two"));
+
+    // A's first version stays, claimed, and keeps nothing: C goes with its claim.
+    harness.residency().unload(C, c);
+    assert!(is_pending(&harness.catalog().get(C, c)), "nothing keeps the dependency");
+    assert_eq!(text_at(harness, A, one), Readiness::Ready("one".into()), "claimed, so resident");
+    {
+        let _closed = gate.close();
+        harness.withdraw(A, two);
+        harness.catalog().request_newest(A, PRIORITY);
+        assert_eq!(newest_text(harness, A), ready_text(one, "one"), "current again");
+        let set = set_of([A]);
+        assert!(is_pending(&harness.catalog().resolve(&set)), "its dependency is pending");
+    }
+    harness.settle();
+    let table = harness.catalog().resolve(&set_of([A])).ready();
+    assert_eq!(table, Some(table_of([(A, one), (C, c)])), "the dependency is current again");
 }
