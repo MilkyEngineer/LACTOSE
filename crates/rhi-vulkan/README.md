@@ -52,8 +52,8 @@ images are colour attachments and nothing else, and nothing that ships turns it 
   features `missing` in `src/raw.rs` lists: dynamic rendering and its local read,
   synchronization2, timeline semaphores, buffer device addresses, descriptors partially bound,
   updated after bind and while unused by pending submits, non-uniform indexing of sampled
-  images, independent blend, `shaderInt64`, storage image reads without a format and indirect
-  draws' first instance. Its limits must be at or above `Capabilities::LEAST`'s, and at or
+  images, independent blend, `shaderInt64`, storage image reads without a format, indirect
+  draws' first instance and full 32-bit draw indices. Its limits must be at or above `Capabilities::LEAST`'s, and at or
   above the heap and sampler table the request asks for: the update-after-bind sampled
   images and samplers, per stage and per set, `maxPerStageUpdateAfterBindResources` against
   the heap, the table and a pass's attachments together, and `maxSamplerAllocationCount`

@@ -757,6 +757,8 @@ fn the_engine_shader_cooks_to_what_its_code_declares_and_loads_from_the_pack() {
         "conformance/store.cs_main",
         "conformance/triangles.fs_main",
         "conformance/triangles.vs_main",
+        "conformance/wide.fs_main",
+        "conformance/wide.vs_main",
         "conformance/workgroup.cs_main",
         "measure/cost.fs_main",
         "measure/cost.vs_main",
