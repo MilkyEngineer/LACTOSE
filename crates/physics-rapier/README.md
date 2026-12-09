@@ -337,8 +337,8 @@ to this backend, and the lane owes:
   its extent, at most 0.1 m (`parry3d-f64` 0.31.1,
   `src/query/contact_manifolds/contact_manifolds_trimesh_shape.rs`). It keeps a manifold
   for each triangle listed. So a body whose box is 1 m across reaches 1.24 m, which the
-  cube holds, and has at most 32 manifolds against one region; a body that turns has a
-  wider box. No bind here reads the rule.
+  cube holds, and has at most 32 manifolds against one region; the box of a body that is
+  no ball widens as the body turns, and its reach with it. No bind here reads the rule.
   Lane `cook-collision` holds it and its count, and owes the test in this crate that
   ties the cook's count to the solver's: a ball of radius 0.5 m on a mesh at the rule's
   limit holds no more manifolds than the figure. The two figures are provisional, and
