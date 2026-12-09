@@ -10,10 +10,16 @@
 //! `stream-impl`'s to add beside these. The tests of the scene's turn over the renderer
 //! itself are its to add in `lactose-app-client`, whose tests name the null backend the
 //! renderer runs on there and this crate's do not (README, "Proof for D175").
+//!
+//! Two things delay a load here, and they are not the same. A [`Gate`] answers `Pending`
+//! in the store's place: the store behind it has finished, and the test decides when the
+//! driver hears of it. [`Loads`] keeps the store's own loads from ending, so every answer
+//! is the store's own for a load in flight: what the test of the store's refusal needs,
+//! since the answer it is about is the one a store gives a hold taken to try again.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
 use lactose_app::{
@@ -22,8 +28,8 @@ use lactose_app::{
 };
 use lactose_asset_api::{
     Asset, AssetCatalog, AssetFailure, AssetId, AssetKind, AssetResidency, AssetSet, AssetVersion,
-    Budgets, ErasedLoader, HoldId, LoadPriority, PinnedTable, PublishedAssets, Readiness,
-    ResidencyStats, UntypedHandle, VersionTable,
+    Budgets, ErasedLoader, HoldId, LoadPriority, MemoryBudget, PinnedTable, PublishedAssets,
+    Readiness, ResidencyStats, UntypedHandle, VersionTable,
 };
 use lactose_bundle::{Baseline, ComponentData};
 use lactose_core::{AllocTag, ComponentKey, Error, ErrorKind, Result, Tick};
@@ -40,8 +46,8 @@ const C: RegionId = RegionId(3);
 /// A store in front of another, whose holds answer `Pending` while an asset of their set
 /// is closed here: how a test delays one asset, and ends two regions' loads in either
 /// order. Opening moves the generation, as a store's own publish does. Its lookups agree
-/// with each other as a store's do: a closed asset is `Pending` to `newest` as well, and a
-/// refused one `Failed`.
+/// with each other as a store's do: a closed asset is `Pending` to `newest` as well. It
+/// refuses nothing: a refusal in these tests is the store's own.
 struct Gate {
     inner: Arc<dyn AssetResidency>,
     state: Mutex<Gated>,
@@ -56,7 +62,6 @@ struct Gated {
     /// was not `Pending`.
     returned: Vec<AssetSet>,
     moves: u64,
-    refuse: Option<AssetFailure>,
 }
 
 impl Gate {
@@ -74,12 +79,9 @@ impl Gate {
         state.moves += 1;
     }
 
-    /// Makes `failure.id` fail as the store's memory budget refuses it, for every hold
-    /// whose set names it, or with `None` lets it load again.
-    fn refuse(&self, failure: Option<AssetFailure>) {
-        let mut state = self.state();
-        state.refuse = failure;
-        state.moves += 1;
+    /// The live holds whose set names `asset`.
+    fn naming(&self, asset: AssetId) -> usize {
+        self.state().sets.values().filter(|(set, _)| set.contains(asset)).count()
     }
 
     /// The sets of the holds that have answered, in the order they first did.
@@ -104,14 +106,9 @@ impl AssetCatalog for Gate {
     }
 
     fn newest(&self, id: AssetId) -> Readiness<UntypedHandle> {
-        let state = self.state();
-        if let Some(failure) = state.refuse.filter(|failure| failure.id == id) {
-            return Readiness::Failed(failure);
-        }
-        if state.closed.contains(&id) {
+        if self.state().closed.contains(&id) {
             return Readiness::Pending;
         }
-        drop(state);
         self.inner.newest(id)
     }
 
@@ -134,14 +131,9 @@ impl AssetResidency for Gate {
     fn pinned(&self, hold: HoldId) -> Option<Readiness<PinnedTable>> {
         let mut state = self.state();
         let (set, _) = state.sets.get(&hold.to_bits())?;
-        let failed = state.refuse.filter(|failure| set.contains(failure.id));
         let closed = set.iter().any(|asset| state.closed.contains(&asset));
         drop(state);
-        let answer = match failed {
-            Some(failure) => Readiness::Failed(failure),
-            None if closed => Readiness::Pending,
-            None => self.inner.pinned(hold)?,
-        };
+        let answer = if closed { Readiness::Pending } else { self.inner.pinned(hold)? };
         if !matches!(answer, Readiness::Pending) {
             state = self.state();
             let state = &mut *state;
@@ -173,10 +165,52 @@ impl AssetResidency for Gate {
     }
 }
 
+/// What keeps the store's own loads in flight. While it is closed the loader `content`
+/// registers for the blob kind does not return, so a blob's load that the store accepted
+/// stays accepted, charged and unpublished, and every lookup answers as the store does for
+/// a load in flight. A [`Gate`] cannot stand in for it: a hold the gate delays is `Pending`
+/// by the gate's own rule, whatever the store behind it would say.
+#[derive(Default)]
+struct Loads {
+    closed: Mutex<bool>,
+    opened: Condvar,
+}
+
+impl Loads {
+    fn closed(&self) -> std::sync::MutexGuard<'_, bool> {
+        self.closed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn close(&self) {
+        *self.closed() = true;
+    }
+
+    fn open(&self) {
+        *self.closed() = false;
+        self.opened.notify_all();
+    }
+
+    /// Returns once the loads are open: the first thing the blob kind's loader does.
+    #[expect(dead_code, reason = "facade: the loader `content` registers calls it (`stream-impl`)")]
+    fn wait(&self) {
+        let mut closed = self.closed();
+        while *closed {
+            closed = self.opened.wait(closed).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+/// The length of each blob `content` cooks: many times an empty baseline's cooked bytes, so
+/// that a memory budget with half of it to spare admits a region's baseline and refuses
+/// the region's own blob.
+const BLOB_BYTES: u64 = 64 * 1024;
+
 /// A cooked world in a gated store, and what a driver over it is built with.
 struct Content {
     cooked: CookedWorld,
     gate: Arc<Gate>,
+    /// Open unless a test closes it.
+    loads: Arc<Loads>,
     schemas: Arc<SchemaTable>,
     migrations: Arc<Migrations>,
     /// Each region's baseline, as cooked.
@@ -214,7 +248,9 @@ fn unloadable() -> AssetId {
 /// whose set is `asset_of` it and `shared`, with `stray` and `unloadable` published beside
 /// them and no `missing` asset named anywhere; the layout names every region; the store
 /// over the pack is behind a [`Gate`], its index fixed before the first hold and its
-/// memory budget unbounded, as `Lockstep` asks. Schemas of an empty registry.
+/// memory budget unbounded, as `Lockstep` asks. Each `asset_of`, `shared` and `stray` is a
+/// blob of the kind `stream_test/blob`, [`BLOB_BYTES`] long, whose loader waits for
+/// [`Content::loads`] before it returns. Schemas of an empty registry.
 fn content(regions: &[RegionId]) -> Content {
     todo!(
         "stream-impl: cook {regions:?} into a `lactose-asset` store, which this crate \
@@ -313,6 +349,17 @@ fn wait(driver: &mut Streamer, input: &mut TickInput, frames: u32) {
         assert!(frame.refusals.is_empty(), "{:?}", frame.refusals);
         std::thread::sleep(Duration::from_millis(1));
     }
+}
+
+/// Polls into `input`, a millisecond apart and with nothing to report, until `done`.
+fn wait_until(driver: &mut Streamer, input: &mut TickInput, done: impl Fn() -> bool) {
+    for _ in 0..5_000 {
+        if done() {
+            return;
+        }
+        wait(driver, input, 1);
+    }
+    panic!("what the test waited for did not come");
 }
 
 fn near(distance: u32) -> RegionUrgency {
@@ -564,36 +611,70 @@ fn the_region_budget_refuses_by_tag() {
 }
 
 /// A store's own budget refusal is a hold's failure: reported to the world once, as
-/// architecture section 14's event, and a refusal the driver tries again when it has let
-/// another region go.
+/// architecture section 14's event, and tried again when the driver has let another
+/// region go, and not before.
+///
+/// The refusal is the store's own, by its memory budget; the gate delays and refuses
+/// nothing. The retried load is then kept in flight inside the store over many polls,
+/// where `newest` still answers the failure of the try before. The region enters only
+/// over a store that answers a hold taken to try again `Pending` (D173 as amended with
+/// D175, "A hold's own loads"): over one that answers `pinned` by `resolve`'s rule alone
+/// the driver reads the old failure as the retry's and releases, and the store cancels
+/// the retry.
 #[test]
-#[ignore = "facade: `Streamer` is `todo!()` until `stream-impl` (D175)"]
+#[ignore = "facade: `Streamer` is `todo!()` until `stream-impl`, and a store answers a retried \
+            hold `Pending` only once it meets D173's amendment (D175)"]
 fn a_stores_refusal_is_reported_once_and_tried_again() {
     let content = content(&[A, B]);
     let executor = executor();
     let mut driver = driver(&executor, &content, StreamBudget::UNBOUNDED, None, StreamPace::Free);
+    let store = &content.cooked.store;
     driver.request(B, near(1));
     let mut input = TickInput::default();
     settle(&mut driver, &mut input);
     accept(&mut driver, &input);
 
-    let failure =
-        AssetFailure { id: asset_of(A), version: None, kind: ErrorKind::ResourceExhausted };
-    content.gate.refuse(Some(failure));
+    // Room for what B keeps and for A's baseline, and none for A's own blob.
+    let room = store.stats().charged_bytes + BLOB_BYTES / 2;
+    let memory = MemoryBudget { resident_bytes: room };
+    store.set_budgets(Budgets { memory, ..Budgets::UNBOUNDED });
     driver.request(A, near(1));
     let mut input = TickInput::default();
     let frame = settle(&mut driver, &mut input);
-    assert_eq!(frame.refusals, [StreamRefusal::Store { region: A, failure }]);
+    let [StreamRefusal::Store { region: A, failure }] = frame.refusals[..] else {
+        panic!("{:?}", frame.refusals);
+    };
+    assert_eq!((failure.id, failure.kind), (asset_of(A), ErrorKind::ResourceExhausted));
     assert_eq!(input.failures, [failure]);
-    assert_eq!(driver.stats().refused_store, 1);
+    assert_eq!((driver.stats().refused_store, store.stats().refused_resident), (1, 1));
 
-    // B goes; the store has room; A is held again and enters.
-    content.gate.refuse(None);
+    // The store has room now, and the driver has let nothing go: the refused load's own
+    // release starts no try, and a raised budget is nothing the driver sees.
+    store.set_budgets(Budgets::UNBOUNDED);
+    let mut input = TickInput::default();
+    wait(&mut driver, &mut input, 50);
+    assert!(input.loaded.is_empty() && driver.settled(), "nothing was let go");
+    assert_eq!((content.gate.naming(asset_of(A)), store.stats().refused_resident), (0, 1));
+
+    // B goes while the store's loads are kept from ending. A is held again: its blob is
+    // accepted and stays in flight, the store's `newest` still answers the refusal, and
+    // the new hold does not.
+    content.loads.close();
+    let cancelled = store.stats().cancelled;
     driver.unloaded(export_of(B, &content.baselines[&B]));
     let mut input = TickInput::default();
+    wait_until(&mut driver, &mut input, || content.gate.naming(asset_of(A)) == 1);
+    wait(&mut driver, &mut input, 50);
+    assert!(matches!(store.newest(asset_of(A)), Readiness::Failed(old) if old == failure));
+    assert!(input.loaded.is_empty() && !driver.settled(), "the retry is still loading");
+    assert_eq!(store.stats().cancelled, cancelled, "the retry was not given up");
+    assert_eq!(content.gate.naming(asset_of(A)), 1, "by the one hold that waits for it");
+
+    content.loads.open();
     let frame = settle(&mut driver, &mut input);
-    assert_eq!(frame.entered, [A]);
+    assert_eq!((frame.entered, frame.refusals), (vec![A], vec![]));
     assert!(input.failures.is_empty(), "a failure enters once");
+    assert_eq!((driver.stats().refused_store, store.stats().refused_resident), (1, 1));
 }
 
 /// Verification, the row on loaders: a table with an index-only handle of a simulation
