@@ -1,0 +1,30 @@
+{
+  "arch": "x86_64",
+  "command": "cargo xtask measure --all --no-device",
+  "commit": "dfd276d15577",
+  "cpu": "AMD Ryzen 9 9950X 16-Core Processor",
+  "date": "2026-12-09",
+  "figures": {
+    "frames": 158,
+    "per_tick_us": 237.7,
+    "resimulated": 7,
+    "rollback_us": 1664.0,
+    "rollbacks": 20,
+    "workers": 4
+  },
+  "load": {
+    "processor_idle_percent": null
+  },
+  "machine": "desktop-windows",
+  "measurement": "rollback-seven-ticks",
+  "notes": {},
+  "os": "windows Microsoft Windows [Version 10.0.26200.9974]",
+  "profile": "release",
+  "ran": "cargo nextest run --locked --cargo-profile release --package lactose-app --test integration --run-ignored only --retries 0 --no-capture --no-tests=fail -E 'test(=spike::cost_of_a_seven_tick_rollback)'",
+  "short": false,
+  "topology": {
+    "efficiency": 0,
+    "performance": 15
+  },
+  "workers": "4"
+}

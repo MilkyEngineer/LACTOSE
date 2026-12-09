@@ -1,0 +1,38 @@
+{
+  "benchmark": "whisk",
+  "machine": "desktop-windows",
+  "cpu": "AMD Ryzen 9 9950X 16-Core Processor",
+  "os": "windows",
+  "arch": "x86_64",
+  "date": "2026-12-09",
+  "commit": "a539d60461a8",
+  "task_role": "not applicable",
+  "load_average": { "before": "unknown", "after": "unknown" },
+  "topology": { "performance": 15, "efficiency": 0 },
+  "frame_workers": 15,
+  "background_workers": 2,
+  "calibration": { "iterations_per_nanosecond": 0.954481, "serial_check": 1.0011 },
+  "runs_per_case": 2000,
+  "makespan_ratio": [
+    { "shape": "wide-shallow", "background_zstd_tasks": 0, "samples": 2000, "p50": 1.2913, "p99": 1.5092, "max": 1.6965, "mean": 1.3008, "greedy_p50": 1.1255, "greedy_p99": 1.2050, "longest_first_p50": 1.1349, "longest_first_p99": 1.2163, "mean_makespan_us": 4761.0, "mean_lower_bound_us": 3662.5, "mean_work_us": 54938.1, "mean_cpu_us": 62779.9 },
+    { "shape": "wide-shallow", "background_zstd_tasks": 2, "samples": 2000, "p50": 1.3394, "p99": 1.5470, "max": 1.7267, "mean": 1.3471, "greedy_p50": 1.1255, "greedy_p99": 1.2050, "longest_first_p50": 1.1349, "longest_first_p99": 1.2163, "mean_makespan_us": 4930.1, "mean_lower_bound_us": 3662.5, "mean_work_us": 54938.1, "mean_cpu_us": 75970.7 },
+    { "shape": "deep-chain", "background_zstd_tasks": 0, "samples": 2000, "p50": 1.0665, "p99": 1.1364, "max": 1.1819, "mean": 1.0719, "greedy_p50": 1.0000, "greedy_p99": 1.0000, "longest_first_p50": 1.0000, "longest_first_p99": 1.0000, "mean_makespan_us": 33893.5, "mean_lower_bound_us": 31620.4, "mean_work_us": 34444.2, "mean_cpu_us": 38847.0 },
+    { "shape": "deep-chain", "background_zstd_tasks": 2, "samples": 2000, "p50": 1.1080, "p99": 1.1843, "max": 1.2260, "mean": 1.1083, "greedy_p50": 1.0000, "greedy_p99": 1.0000, "longest_first_p50": 1.0000, "longest_first_p99": 1.0000, "mean_makespan_us": 35039.6, "mean_lower_bound_us": 31620.4, "mean_work_us": 34444.2, "mean_cpu_us": 109135.4 },
+    { "shape": "fan-in-fan-out", "background_zstd_tasks": 0, "samples": 2000, "p50": 1.1721, "p99": 1.2782, "max": 1.3334, "mean": 1.1752, "greedy_p50": 1.0424, "greedy_p99": 1.0766, "longest_first_p50": 1.0000, "longest_first_p99": 1.0000, "mean_makespan_us": 20719.6, "mean_lower_bound_us": 17629.5, "mean_work_us": 106918.0, "mean_cpu_us": 131816.3 },
+    { "shape": "fan-in-fan-out", "background_zstd_tasks": 2, "samples": 2000, "p50": 1.2524, "p99": 1.3746, "max": 1.4117, "mean": 1.2554, "greedy_p50": 1.0424, "greedy_p99": 1.0766, "longest_first_p50": 1.0000, "longest_first_p99": 1.0000, "mean_makespan_us": 22132.5, "mean_lower_bound_us": 17629.5, "mean_work_us": 106918.0, "mean_cpu_us": 182526.7 }
+  ],
+  "wake_latency_ns": { "samples": 5000, "p50": 7800, "p99": 29100, "max": 73600, "mean": 9954, "process_cpu_per_second": 0.03204 },
+  "steal_ns": { "samples": 400000, "p50": 100, "p99": 100, "max": 6500, "mean": 55.6, "clock_pair": 50.1 },
+  "timer_wake_ns": [
+    { "period_us": 2000.0, "samples": 5000, "p50": 400, "p99": 17900, "max": 573300, "mean": 2328, "over_a_millisecond": 0, "process_cpu_per_second": 0.24136 },
+    { "period_us": 16667.0, "samples": 5000, "p50": 1700, "p99": 225900, "max": 1163000, "mean": 40480, "over_a_millisecond": 1, "process_cpu_per_second": 0.01550 }
+  ],
+  "forced_split_worker_ns_per_entry": 275.2,
+  "stall_limits": { "latency_ns": 1000000, "makespan_ratio": 2 },
+  "utc_offset": null,
+  "stalls": [
+    { "phase": "timer wake every 16.667 ms", "ended_utc": "2026-12-09T04:59:16.296196Z", "measured_us": 1163.0, "lower_bound_us": null }
+  ],
+  "thresholds": { "ratio_p50": 1.25, "ratio_p99": 1.5, "wake_p99_ns": 35000, "timer_wake_at_tick_p99_ns": 1000000, "steal_p99_ns": 1000 },
+  "pass": { "makespan_ratio": false, "wake_latency": true, "timer_wake": true, "steal": true }
+}

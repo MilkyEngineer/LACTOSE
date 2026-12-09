@@ -1,0 +1,47 @@
+{
+  "arch": "x86_64",
+  "command": "cargo xtask measure --all --no-device",
+  "commit": "dfd276d15577",
+  "cpu": "AMD Ryzen 9 9950X 16-Core Processor",
+  "date": "2026-12-09",
+  "figures": {
+    "claimed": 51,
+    "entities": 115,
+    "fixed_colliders": 5,
+    "frames": 152,
+    "physics_bytes": 251041,
+    "physics_restore_us": 59.5,
+    "physics_snapshot_us": 78.2,
+    "proxies": 59,
+    "record_bytes": 14892,
+    "record_us": 59.7,
+    "restore_us": 71.7,
+    "ring_bytes_again_us": 0.5,
+    "ring_bytes_first_us": 12579.8,
+    "ring_depth": 60,
+    "ring_physics_bytes": 15062460,
+    "rounds": 200,
+    "snapshot_us": 91.4,
+    "take_us": 151.1,
+    "tick": 157,
+    "workers": 4,
+    "world_bytes": 91988,
+    "world_restore_us": 12.4,
+    "world_snapshot_us": 13.2
+  },
+  "load": {
+    "processor_idle_percent": null
+  },
+  "machine": "desktop-windows",
+  "measurement": "prediction-slot",
+  "notes": {},
+  "os": "windows Microsoft Windows [Version 10.0.26200.9974]",
+  "profile": "release",
+  "ran": "cargo nextest run --locked --cargo-profile release --package lactose-app --test integration --run-ignored only --retries 0 --no-capture --no-tests=fail -E 'test(=spike::cost_of_a_prediction_slot)'",
+  "short": false,
+  "topology": {
+    "efficiency": 0,
+    "performance": 15
+  },
+  "workers": "4"
+}

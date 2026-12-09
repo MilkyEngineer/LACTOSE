@@ -1,0 +1,47 @@
+{
+  "arch": "x86_64",
+  "command": "cargo xtask measure --all",
+  "commit": "a539d60461a8",
+  "cpu": "AMD Ryzen 9 9950X 16-Core Processor",
+  "date": "2026-12-09",
+  "figures": {
+    "a.evaluate_us": 64.1,
+    "b.w1.difference_us": 80.0,
+    "b.w1.with_us": 99.7,
+    "b.w1.without_us": 19.7,
+    "b.w4.difference_us": 27.8,
+    "b.w4.with_us": 43.9,
+    "b.w4.without_us": 16.1,
+    "bones": 16,
+    "c.no_physics.w1.bodies_us": 622.4,
+    "c.no_physics.w1.with_us": 751.5,
+    "c.no_physics.w1.without_us": 129.1,
+    "c.no_physics.w4.bodies_us": 689.0,
+    "c.no_physics.w4.with_us": 771.4,
+    "c.no_physics.w4.without_us": 82.4,
+    "c.test_backend.w1.bodies_us": 1964.3,
+    "c.test_backend.w1.with_us": 2084.6,
+    "c.test_backend.w1.without_us": 120.3,
+    "c.test_backend.w4.bodies_us": 2395.7,
+    "c.test_backend.w4.with_us": 2483.3,
+    "c.test_backend.w4.without_us": 87.6,
+    "characters": 200,
+    "ticks": 1000,
+    "workers": "1 and 4"
+  },
+  "load": {
+    "processor_idle_percent": 92.4
+  },
+  "machine": "desktop-windows",
+  "measurement": "sim-skeleton",
+  "notes": {},
+  "os": "windows Microsoft Windows [Version 10.0.26200.9974]",
+  "profile": "release",
+  "ran": "cargo nextest run --locked --cargo-profile release --package lactose-anim --test integration --run-ignored only --retries 0 --no-capture --no-tests=fail -E 'test(=cost::the_sim_skeleton_budget)'",
+  "short": false,
+  "topology": {
+    "efficiency": 0,
+    "performance": 15
+  },
+  "workers": "1 and 4"
+}

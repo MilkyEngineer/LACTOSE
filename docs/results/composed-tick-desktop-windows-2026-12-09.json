@@ -1,0 +1,38 @@
+{
+  "arch": "x86_64",
+  "command": "cargo xtask measure --all --no-device",
+  "commit": "dfd276d15577",
+  "cpu": "AMD Ryzen 9 9950X 16-Core Processor",
+  "date": "2026-12-09",
+  "figures": {
+    "bodies": 2000,
+    "n": 8,
+    "projection_us": 2813.5,
+    "rows": 100064,
+    "s_us": 1782.1,
+    "t1_us": 10033.6,
+    "ticks": 60,
+    "tn_us": 2813.5,
+    "w1.physics_us": 2148.6,
+    "w1.step_us": 10033.6,
+    "w8.physics_us": 1254.4,
+    "w8.step_us": 2813.5,
+    "warm_up_ticks": 10,
+    "workers": "1 and 8"
+  },
+  "load": {
+    "processor_idle_percent": null
+  },
+  "machine": "desktop-windows",
+  "measurement": "composed-tick",
+  "notes": {},
+  "os": "windows Microsoft Windows [Version 10.0.26200.9974]",
+  "profile": "release",
+  "ran": "cargo nextest run --locked --cargo-profile release --package lactose-app --test integration --run-ignored only --retries 0 --no-capture --no-tests=fail -E 'test(=cost::composed::cost_of_the_composed_tick)'",
+  "short": false,
+  "topology": {
+    "efficiency": 0,
+    "performance": 15
+  },
+  "workers": "1 and 8"
+}

@@ -1,0 +1,36 @@
+{
+  "arch": "x86_64",
+  "command": "cargo xtask measure --all",
+  "commit": "a539d60461a8",
+  "cpu": "AMD Ryzen 9 9950X 16-Core Processor",
+  "date": "2026-12-09",
+  "figures": {
+    "app_function.median_s": 2.05,
+    "app_function.runs_s": "2.05, 2.03, 2.05, 2.09, 2.06",
+    "copy_target_gib": 2.9,
+    "sketch_system.median_s": 1.5,
+    "sketch_system.runs_s": "1.49, 1.50, 1.51, 1.49, 1.51",
+    "slower_median_s": 2.05
+  },
+  "load": {
+    "processor_idle_percent": 69.93548387096774
+  },
+  "machine": "desktop-windows",
+  "measurement": "edit-to-playing",
+  "notes": {
+    "Copy": "the worktree is removed after the run; its target directory, `measure/edit-to-playing/target` under the workspace's, 2.9 GiB, is kept for the next run's warm build",
+    "Edit `app_function`": "`crates/app/src/runtime.rs`, after `let mut builder = Executor::builder();`",
+    "Edit `sketch_system`": "`crates/app-headless/src/main.rs`, after `counter.0 = counter.0.wrapping_add(1);`",
+    "Local changes": "not measured: the loop runs on `HEAD` as committed",
+    "Loop": "in a detached worktree of `HEAD` at `measure/edit-to-playing/tree` under the target directory: one warm build before each site, then 5 one-line edits there, each timed from its save to the report line"
+  },
+  "os": "windows Microsoft Windows [Version 10.0.26200.9974]",
+  "profile": "dev",
+  "ran": "cargo run --locked --target-dir ../target -p lactose-app-headless -- 1",
+  "short": false,
+  "topology": {
+    "efficiency": 0,
+    "performance": 15
+  },
+  "workers": "15 frame workers, the default executor's"
+}

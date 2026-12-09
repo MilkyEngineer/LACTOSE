@@ -1,0 +1,28 @@
+{
+  "arch": "x86_64",
+  "command": "cargo xtask measure --all",
+  "commit": "a539d60461a8",
+  "cpu": "AMD Ryzen 9 9950X 16-Core Processor",
+  "date": "2026-12-09",
+  "figures": {
+    "behind": 0,
+    "frames": 121,
+    "hash": "0x92ff315464f84575",
+    "ticks": 120
+  },
+  "load": {
+    "processor_idle_percent": 98.0
+  },
+  "machine": "desktop-windows",
+  "measurement": "headless-120",
+  "notes": {},
+  "os": "windows Microsoft Windows [Version 10.0.26200.9974]",
+  "profile": "dev",
+  "ran": "cargo run --locked -p lactose-app-headless -- 120",
+  "short": false,
+  "topology": {
+    "efficiency": 0,
+    "performance": 15
+  },
+  "workers": "15 frame workers, the default executor's"
+}
