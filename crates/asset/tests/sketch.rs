@@ -6,18 +6,22 @@
 //! `persist` calls for a baseline. Type-checked and never run: the store's behaviour is
 //! proved by the other tests of this directory, two tests pin the log target, the format
 //! version and the baseline kind's key, three run the driver's poll against a store
-//! reduced to what the poll relies on, and one a region's release while its hold is still
-//! being taken. A change that breaks a sketch is a signature change to list.
+//! reduced to what the poll relies on, and three run the driver's hold and release tasks
+//! against it: a region's release while its hold is still being taken, a second hold
+//! asked for while one is in flight, and a hold task that ended in a failure. A change
+//! that breaks a sketch is a signature change to list.
 
 #![forbid(unsafe_code)]
 #![allow(dead_code, unused_variables, missing_docs)]
 
 use std::collections::BTreeMap;
-use std::future::Future;
+use std::future::{Future, poll_fn};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
 
 use lactose_asset::{
     LOG_TARGET, Mount, PACK_FORMAT_VERSION, PackBuilder, RegionBaseline, RegionBaselineLoader,
@@ -35,6 +39,8 @@ use lactose_ecs::{RegionId, RegionMode, World};
 use lactose_io::Io;
 use lactose_sim::{RegionBundle, TickInput};
 use lactose_task::{Executor, Task, WorkerClass};
+use tracing::span::{Attributes, Id, Record};
+use tracing::{Event, Level, Metadata, Subscriber};
 
 // ---- 0. Two asset kinds, as the crates that own them define them ----
 
@@ -304,17 +310,25 @@ fn driver_holds_set(
 /// keeps the task, in the region's `Wanted::taking`, until it has taken its result: a
 /// dropped task is cancelled, and one dropped after its hold was taken loses the name,
 /// and the hold with it, for the store's life.
+///
+/// It does nothing, and answers `false`, while the region has a hold task in flight or a
+/// set hold recorded: `driver_holds_again` is the call for a region that has one.
 fn driver_holds_off_the_frame(
     executor: &Executor,
     residency: Arc<dyn AssetResidency>,
+    wanted: &mut Wanted,
     baseline: Arc<Baseline>,
     set: AssetSet,
     priority: LoadPriority,
-) -> Taking {
+) -> bool {
+    if wanted.taking.is_some() || wanted.set.is_some() {
+        return false;
+    }
     let holding = set.clone();
     let task = executor
         .spawn(WorkerClass::Background, async move { Ok(residency.hold(&holding, priority)) });
-    Taking { task, baseline, set }
+    wanted.taking = Some(Taking { task, baseline, set });
+    true
 }
 
 fn driver_takes_the_name(taking: &mut Task<Result<HoldId>>) -> Option<Result<HoldId>> {
@@ -461,10 +475,16 @@ fn driver_poll(
 /// both calls the same way.
 ///
 /// The release task is detached: the driver keeps nothing of the region, and a release
-/// fails only for a name that is not live, which the map rules out. A region that leaves
-/// while a hold task is in flight hands that task to the release task, which waits for it
-/// and releases the name it yields in place of the set hold the region recorded: a hold
-/// task that holds again releases the recorded name itself.
+/// fails only for a name that is not live, which the map rules out. A region has at most
+/// one hold task in flight, and one from `driver_holds_off_the_frame` only while it has no
+/// set hold; a retry or a change of priority that comes meanwhile waits until
+/// `driver_takes_names` has taken the name. A region that leaves while a hold task is in
+/// flight hands that task to the release task, which waits for it and releases the name
+/// it yields in place of the set hold the region recorded: a hold task that holds again
+/// releases the recorded name itself. A hold task that ended in a failure yields no name,
+/// and the release task releases the recorded one instead: a hold task cancelled at the
+/// executor's shutdown made no hold and released nothing, and a `NotFound` there says the
+/// recorded name was not live, which is ignored.
 fn driver_releases(
     executor: &Executor,
     residency: Arc<dyn AssetResidency>,
@@ -473,24 +493,48 @@ fn driver_releases(
     wanted: Wanted,
 ) -> Result<()> {
     let Wanted { set, baseline, taking, admitted, .. } = wanted;
-    let set = set.map(|held| held.hold);
+    let recorded = set.map(|held| held.hold);
     let taking = taking.map(|taking| taking.task);
     executor
         .spawn(WorkerClass::Background, async move {
             let set = match taking {
-                Some(taking) => taking.await.and_then(|named| named).map(Some),
-                None => Ok(set),
-            };
-            let set = match set {
-                Ok(Some(hold)) => residency.release(hold),
-                Ok(None) => Ok(()),
-                Err(error) => Err(error),
+                Some(mut taking) => {
+                    let first = poll_fn(|cx| Poll::Ready(Pin::new(&mut taking).poll(cx))).await;
+                    count_first_look(region, first.is_ready());
+                    let taken = match first {
+                        Poll::Ready(taken) => taken,
+                        Poll::Pending => taking.await,
+                    };
+                    match taken.and_then(|named| named) {
+                        Ok(hold) => residency.release(hold),
+                        Err(_) => recorded.map_or(Ok(()), |hold| match residency.release(hold) {
+                            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+                            released => released,
+                        }),
+                    }
+                }
+                None => recorded.map_or(Ok(()), |hold| residency.release(hold)),
             };
             let baseline = residency.release(baseline);
             set.and(baseline)
         })
         .detach();
     if admitted { scene.release(region) } else { Ok(()) }
+}
+
+/// Test instrumentation, not the driver's: for each region, how many release tasks found
+/// at their first poll the hold task they took over ended (`[0]`) and still running
+/// (`[1]`). Keyed by region so that tests sharing a process count apart.
+static FIRST_LOOKS: Mutex<BTreeMap<RegionId, [usize; 2]>> = Mutex::new(BTreeMap::new());
+
+fn count_first_look(region: RegionId, ended: bool) {
+    let mut looks = FIRST_LOOKS.lock().expect("nothing panics with the lock held");
+    looks.entry(region).or_default()[usize::from(!ended)] += 1;
+}
+
+fn first_looks(region: RegionId) -> [usize; 2] {
+    let looks = FIRST_LOOKS.lock().expect("nothing panics with the lock held");
+    looks.get(&region).copied().unwrap_or_default()
 }
 
 /// Policy decided a failed set is worth another try (room was made under the budget, a
@@ -500,23 +544,33 @@ fn driver_releases(
 /// one task on a background worker, the hold first. The driver keeps the task in the
 /// region's `Wanted::taking` until it has taken its result, which `driver_takes_names`
 /// takes and records with `driver_records`, in a `Held` with the same baseline and set: a
-/// task dropped after its hold was taken loses the name, and the hold with it. The first name answers nothing from the release on, which a
-/// poll in between passes over. A release fails only for a name that is not live, which
-/// the driver's map rules out. The retry ends in a publication or a recorded failure, and
-/// either moves the generation; the look `driver_records` marks covers a retry that ended
-/// before the name was recorded.
+/// task dropped after its hold was taken loses the name, and the hold with it. The first
+/// name answers nothing from the release on, which a poll in between passes over. A
+/// release fails only for a name that is not live, which the driver's map rules out. The
+/// retry ends in a publication or a recorded failure, and either moves the generation;
+/// the look `driver_records` marks covers a retry that ended before the name was
+/// recorded.
+///
+/// It does nothing, and answers `false`, while the region has a hold task in flight, whose
+/// name the policy waits for before it asks again, or has no set hold to hold again.
 fn driver_holds_again(
     executor: &Executor,
     residency: Arc<dyn AssetResidency>,
-    held: &Held,
+    wanted: &mut Wanted,
     priority: LoadPriority,
-) -> Taking {
+) -> bool {
+    let Some(held) = &wanted.set else { return false };
+    if wanted.taking.is_some() {
+        return false;
+    }
     let (set, first) = (held.set.clone(), held.hold);
     let task = executor.spawn(WorkerClass::Background, async move {
         let again = residency.hold(&set, priority);
         residency.release(first).map(|()| again)
     });
-    Taking { task, baseline: Arc::clone(&held.baseline), set: held.set.clone() }
+    let baseline = Arc::clone(&held.baseline);
+    wanted.taking = Some(Taking { task, baseline, set: held.set.clone() });
+    true
 }
 
 /// A renderer made anew for a new device is told of every region again: each region the
@@ -926,9 +980,37 @@ fn a_hold_whose_loads_ended_before_its_name_was_taken_is_looked_at() {
     assert_eq!(frames.entered(), [SECOND]);
 }
 
+/// Counts the `WARN` events of the thread it is the default subscriber of.
+struct Warnings(Arc<AtomicUsize>);
+
+impl Subscriber for Warnings {
+    fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _span: &Attributes<'_>) -> Id {
+        Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &Id, _values: &Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+
+    fn event(&self, event: &Event<'_>) {
+        if *event.metadata().level() == Level::WARN {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn enter(&self, _span: &Id) {}
+
+    fn exit(&self, _span: &Id) {}
+}
+
 /// One region's refused admission is that region's alone: the regions after it are
 /// looked at in the same poll, and it is looked at again in the next, with the generation
-/// standing still, and admitted once the renderer takes it.
+/// standing still, and admitted once the renderer takes it. Two refused frames log one
+/// warning.
 #[test]
 fn a_refused_admission_is_looked_at_again() {
     let store = Contract::default();
@@ -942,13 +1024,19 @@ fn a_refused_admission_is_looked_at_again() {
     }
     store.publish_all();
 
-    assert_eq!(frames.poll(&store, 1), [(FIRST, ErrorKind::VersionMismatch)]);
+    let warnings = Arc::new(AtomicUsize::new(0));
+    let counted = Warnings(Arc::clone(&warnings));
+    let refused_twice = tracing::subscriber::with_default(counted, || {
+        let first = frames.poll(&store, 1);
+        let second = frames.poll(&store, 1);
+        (first, second)
+    });
+    let refused = vec![(FIRST, ErrorKind::VersionMismatch)];
+    assert_eq!(refused_twice, (refused.clone(), refused), "returned in each refused frame");
+    assert_eq!(warnings.load(Ordering::Relaxed), 1, "two refused frames log one warning");
     assert_eq!(frames.scene.admitted, [SECOND], "the next region is looked at all the same");
     assert_eq!(frames.entered(), [SECOND], "a refused region does not enter the world");
     assert!(frames.regions[&FIRST].refusal_logged);
-    let refused = [(FIRST, ErrorKind::VersionMismatch)];
-    assert_eq!(frames.poll(&store, 1), refused, "returned again in the next frame");
-    assert!(frames.regions[&FIRST].refusal_logged, "and not logged again");
     let standing = store.generation();
     assert!(frames.poll(&store, 3).is_empty());
     assert_eq!(store.generation(), standing);
@@ -957,34 +1045,167 @@ fn a_refused_admission_is_looked_at_again() {
     assert!(!frames.regions[&FIRST].refusal_logged, "a later refusal is logged again");
 }
 
+// ---- The driver's hold and release tasks, run ----
+
+/// The longest a test waits for a task of the executor. A correct sketch never takes it.
+const LIMIT: Duration = Duration::from_secs(30);
+
+/// The region only the test of both orders uses, so that its count of first looks is its
+/// own when tests share a process.
+const LEAVING: RegionId = RegionId(3);
+
+fn empty_baseline() -> Arc<Baseline> {
+    Arc::new(Baseline::from_rows(AssetSet::new(), [], []).expect("an empty baseline"))
+}
+
+/// Yields until `done`, failing with `what` after `LIMIT`.
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + LIMIT;
+    while !done() {
+        assert!(Instant::now() < deadline, "{what}");
+        std::thread::yield_now();
+    }
+}
+
+/// The holds the store has live, by name.
+fn live_holds(store: &Contract) -> Vec<u64> {
+    store.state().holds.keys().copied().collect()
+}
+
 /// A region that leaves while its hold is taken on a background worker: the release task
 /// waits for the hold task and releases the name it yields, with the baseline's, so the
-/// store is left holding nothing of the region whichever task ran first.
+/// store is left holding nothing of the region whichever task ran first. The run repeats
+/// on two `Background` workers until a release task has found the hold task ended at its
+/// first poll and one has found it still running, and each run is held to the rule.
 #[test]
 fn a_region_that_leaves_while_its_hold_is_taken_releases_the_name() {
+    let executor = Executor::builder().background_workers(2).build().expect("an executor");
+    let started = Instant::now();
+    let mut runs = 0;
+    let [ended, waited] = loop {
+        let store = Arc::new(Contract::default());
+        let mut frames = Frames::new(&store, Vec::new());
+        frames.ask(&store, LEAVING);
+        let residency: Arc<dyn AssetResidency> = store.clone();
+        let mut wanted = frames.regions.remove(&LEAVING).expect("asked for");
+        let baseline = wanted.baseline.to_bits();
+        let set = AssetSet::from_iter([SHARED]);
+        let holds = [LoadPriority(0), LoadPriority(1)].map(|priority| {
+            let residency = Arc::clone(&residency);
+            let set = set.clone();
+            driver_holds_off_the_frame(
+                &executor,
+                residency,
+                &mut wanted,
+                empty_baseline(),
+                set,
+                priority,
+            )
+        });
+        assert_eq!(holds, [true, false], "one hold task for a region, until its name is taken");
+        driver_releases(&executor, residency, &mut frames.scene, LEAVING, wanted)
+            .expect("not admitted");
+
+        // The release task lets the baseline's hold go last.
+        wait_until("the detached release ran", || !store.state().holds.contains_key(&baseline));
+        assert_eq!(live_holds(&store), [0_u64; 0], "run {runs}: no hold of the region is left");
+        let named = store.state().named;
+        assert_eq!(named, 2, "run {runs}: the baseline's hold and the set's, both taken");
+        runs += 1;
+        let looks = first_looks(LEAVING);
+        if looks.iter().all(|&seen| seen > 0) || runs == 1000 || started.elapsed() > LIMIT {
+            break looks;
+        }
+    };
+    executor.shutdown();
+    assert!(ended > 0, "in {runs} runs no release task found the hold task ended at first");
+    assert!(waited > 0, "in {runs} runs no release task found the hold task still running");
+}
+
+/// A change of priority while a hold task is in flight waits for its name: the second
+/// call starts nothing, the first task's name is recorded, and the store holds nothing of
+/// the region once it has left. A region with a set hold takes no second one off the
+/// frame either.
+#[test]
+fn a_second_hold_waits_until_the_first_task_is_taken() {
     let executor = Executor::builder().background_workers(1).build().expect("an executor");
     let store = Arc::new(Contract::default());
     let mut frames = Frames::new(&store, Vec::new());
     frames.ask(&store, FIRST);
-    let residency: Arc<dyn AssetResidency> = store.clone();
-    let empty = Baseline::from_rows(AssetSet::new(), [], []).expect("an empty baseline");
     let set = AssetSet::from_iter([SHARED]);
-    let taking = driver_holds_off_the_frame(
+    let first = store.hold(&set, LoadPriority(0));
+    frames.record(FIRST, set.clone(), first);
+    let residency: Arc<dyn AssetResidency> = store.clone();
+
+    let wanted = frames.regions.get_mut(&FIRST).expect("asked for");
+    assert!(driver_holds_again(&executor, Arc::clone(&residency), wanted, LoadPriority(1)));
+    // The task has held again and released the first name, and its name is not taken yet.
+    wait_until("the hold task ran", || !store.state().holds.contains_key(&first.to_bits()));
+    let wanted = frames.regions.get_mut(&FIRST).expect("asked for");
+    let again = driver_holds_again(&executor, Arc::clone(&residency), wanted, LoadPriority(2));
+    let in_flight = driver_holds_off_the_frame(
         &executor,
         Arc::clone(&residency),
-        Arc::new(empty),
-        set,
-        LoadPriority(0),
+        wanted,
+        empty_baseline(),
+        set.clone(),
+        LoadPriority(2),
     );
-    let mut wanted = frames.regions.remove(&FIRST).expect("asked for");
-    wanted.taking = Some(taking);
+    let mut failed = Vec::new();
+    wait_until("the name was taken", || {
+        failed.extend(driver_takes_names(&mut frames.regions));
+        frames.regions[&FIRST].taking.is_none()
+    });
+    let wanted = frames.regions.get_mut(&FIRST).expect("asked for");
+    let held = driver_holds_off_the_frame(
+        &executor,
+        Arc::clone(&residency),
+        wanted,
+        empty_baseline(),
+        set,
+        LoadPriority(2),
+    );
+    let wanted = frames.regions.remove(&FIRST).expect("asked for");
+    let baseline = wanted.baseline.to_bits();
     driver_releases(&executor, residency, &mut frames.scene, FIRST, wanted).expect("not admitted");
-
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while !store.state().holds.is_empty() {
-        assert!(std::time::Instant::now() < deadline, "the detached release ran");
-        std::thread::yield_now();
-    }
-    assert_eq!(store.state().named, 2, "the baseline's hold and the set's, both released");
+    wait_until("the detached release ran", || !store.state().holds.contains_key(&baseline));
+    let (live, named) = (live_holds(&store), store.state().named);
     executor.shutdown();
+
+    assert_eq!(live, [0_u64; 0], "no hold of the region is left after it left");
+    assert_eq!(named, 3, "the baseline's, the set's, and one hold again");
+    assert!(!again, "the second change of priority waits for the first task's name");
+    assert!(!in_flight, "a region with a hold task takes no other");
+    assert!(!held, "a region with a set hold takes no other off the frame");
+    let failed: Vec<_> = failed.iter().map(|(region, error)| (*region, error.kind())).collect();
+    assert!(failed.is_empty(), "the first task's name was taken: {failed:?}");
+}
+
+/// A hold task that ends in a failure yields no name: one spawned on an executor that has
+/// shut down is cancelled before it holds or releases anything. The region leaves, and
+/// its release task releases the set hold the region recorded.
+#[test]
+fn a_failed_hold_task_leaves_the_recorded_hold_to_the_release() {
+    let executor = Executor::builder().background_workers(1).build().expect("an executor");
+    let stopped = Executor::builder().background_workers(1).build().expect("an executor");
+    let spawner = stopped.clone();
+    stopped.shutdown();
+    let store = Arc::new(Contract::default());
+    let mut frames = Frames::new(&store, Vec::new());
+    frames.ask(&store, FIRST);
+    let set = AssetSet::from_iter([SHARED]);
+    let first = store.hold(&set, LoadPriority(0));
+    frames.record(FIRST, set, first);
+    let residency: Arc<dyn AssetResidency> = store.clone();
+
+    let mut wanted = frames.regions.remove(&FIRST).expect("asked for");
+    assert!(driver_holds_again(&spawner, Arc::clone(&residency), &mut wanted, LoadPriority(1)));
+    let baseline = wanted.baseline.to_bits();
+    driver_releases(&executor, residency, &mut frames.scene, FIRST, wanted).expect("not admitted");
+    wait_until("the detached release ran", || !store.state().holds.contains_key(&baseline));
+    let (live, named) = (live_holds(&store), store.state().named);
+    executor.shutdown();
+
+    assert_eq!(live, [0_u64; 0], "the recorded set hold is released");
+    assert_eq!(named, 2, "the cancelled task held nothing");
 }

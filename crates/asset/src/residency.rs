@@ -72,11 +72,16 @@ impl Store {
     /// not a mounted pack still holds it. In the same step the store asks again, as
     /// `request_newest` does and at `LoadPriority::default()`, for every followed asset
     /// the retirement left named at another version, unless that version is current or
-    /// loading; an asset it left named by no pack is not asked for and records nothing.
-    /// What a hold or a dependant wanted of a renamed asset is asked for again in the same
-    /// step, as `AssetResidency` states, whether or not a claim keeps the old load going.
+    /// loading. What a live hold, a wanted load or a kept version wanted of a renamed asset
+    /// is asked for again in the same step, as `AssetResidency` states, and that renaming
+    /// rule wins over the rest of this paragraph and the next: its load is cancelled unless
+    /// a claim also wants it, and the store asks again as `request_newest` does, which for
+    /// an asset the retirement left named by no pack records that failure, `NotFound`.
+    /// Only for a load nothing but a claim wanted is an asset left named by no pack not
+    /// asked for: that load runs to its end and records nothing.
     ///
-    /// A load in flight that reads from a retired pack runs to its end from it. A request
+    /// A load in flight that reads from a retired pack and is not cancelled runs to its
+    /// end from it. A request
     /// by exact version made afterwards finds only what the remaining packs hold, so a
     /// version that only a retired pack held is `NotFound` once it is unloaded. The
     /// pack's descriptor closes, and its decoded index is freed, when the last read on it

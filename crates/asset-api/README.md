@@ -18,8 +18,8 @@ every signature is final and these have their bodies: the values (`HoldId`, `Res
 `PinnedTable::handles` and `from_handles`, `PublishedAssets::pin_table`'s provided body and
 `PinnedTable::pin`'s check of its answer, `ErasedLoader::load_checked`, `CheckedVersion`,
 and the static assertions in `lib.rs`. These are `todo!()` until lane `residency-impl`:
-`VersionCheck`'s three bodies, and the reference store's `AssetResidency` and `ResidencyHarness`. No test
-that runs reaches one; "Conformance" says how.
+`VersionCheck`'s three bodies, and the reference store's `AssetResidency` and
+`ResidencyHarness`. No test that runs reaches one; "Conformance" says how.
 
 Three rules below are stated ahead of the stores, which `residency-impl` brings to them:
 a kind with no loader is published from the index (both stores still fail it with
@@ -336,7 +336,7 @@ load or for a loader.
 | Call | Is a | Takes | May wait behind | Called from |
 |---|---|---|---|---|
 | `get`, `newest`, `resolve`, `generation`, `pinned`, `stats`; the typed forms; `PinnedTable::pin`, through `pin_table`, which reads the state once for the whole table | lookup | a read lock of one of the published state's two slots, tried and never waited for, held for the lookup's read of the state | nothing: a try that fails moves to the other slot, and a lookup tries again only while the step's writer moves between the slots; never a step, a load, IO or a loader | any thread: the frame thread and frame-critical work outside systems, a tick driver at a sync point, a background task. Never a system, which reads through its region's `PinnedTable` |
-| `request`, `request_newest`, `hold`, `release`, `unload`, `set_budgets` | step | the store's lock for the whole step, then each slot's write lock in turn, to put in place the state the step built | another step, whose length follows what it accepts or ends; at a slot, the read of one lookup under way, as long as its answer | setup and teardown: the driver's background task, a tool, a test, and a frame thread only where no frame deadline holds. Never a system or a frame-critical job |
+| `request`, `request_newest`, `hold`, `release`, `unload`, `set_budgets` | step | the store's lock for the whole step, then each slot's write lock in turn, to put in place the state the step built | another step, whose length follows what it accepts or ends; at a slot, until the slot has no reader while the writer runs: every read under way when it arrives, and any read that takes the slot between its wake-up and its run, so lookups that overlap from several threads can hold it longer than one answer | setup and teardown: the driver's background task, a tool, a test, and a frame thread only where no frame deadline holds. Never a system or a frame-critical job |
 | A store's own steps: a load's start and its end, and in SILO a mount's indexing and `Store::retire` | step | as a step | another step | the store's background tasks; the watch loop or a tool |
 | A read through an `AssetHandle`, an `UntypedHandle` or a `PinnedTable` | neither | nothing | nothing | any thread, systems included |
 
@@ -365,16 +365,19 @@ load or for a loader.
   one at a time: a lookup is lock-free, not wait-free, and repeats only while steps end
   around it. A writer preempted inside a slot holds that slot alone, and the other answers.
 - The cost is the writer's. A step's writer, on a `Background` worker and under the store's
-  lock, can wait at a slot for the read of one lookup under way there, which is as long as
-  that lookup's answer: one entry, or a table's closure for `resolve`, `pinned` and
-  `pin_table`; while it waits, other steps wait behind the store's lock. A frame thread
-  preempted inside its read holds the writer up for that time, and a reader's unlock may
-  make a wake call when the writer waits. Neither is a frame's hazard: no lookup waits.
+  lock, waits at a slot until the slot has no reader while the writer runs: every read under
+  way when it arrives, and any read that takes the slot between its wake-up and its run, so
+  lookups that overlap from several threads can hold it longer than one answer: the
+  standard library's lock, in its futex and its queue forms, does not hand the slot to a
+  writer it wakes. A read is one entry, or a table's closure for `resolve`, `pinned` and
+  `pin_table`; while the writer waits, other steps wait behind the store's lock. A frame
+  thread preempted inside its read holds the writer up for that time, and a reader's unlock
+  may make a wake call when the writer waits. Neither is a frame's hazard: no lookup waits.
 - The two slots are the locks a store puts on the per-frame path, of the class architecture
   section 3 permits there outside systems: held for a constant-time exchange of one
   reference, or for one lookup's read of one state, never across a wait, IO, a loader, the
   dropping of a state or of content, or code a caller supplies. A frame thread only tries
-  them; their other holder is the step's writer, on a `Background` worker or a tool's
+  them; their other holder is a step of the store, on a `Background` worker or a tool's
   thread. D173 proposes the sentence that names them, with the per-frame bound of the
   driver's poll: one `generation` and one `stats`, then one `pinned` for each hold it
   looks at.
@@ -384,11 +387,12 @@ load or for a loader.
   state, since it never holds one. So content, and every published state a step replaced,
   is dropped by a step's effects, or by the last handle outside the store.
 - Long steps are not split. A driver with a frame deadline makes its steps from a
-  `WorkerClass::Background` task and reads the results with lookups; `crates/asset/tests/sketch.rs`
-  shows it. A hold or a release of a region's set is such a step: its length follows the set's
-  closure, and on a `Background` worker it is one call longer than architecture section 5.1's
-  0.5 ms slice, as a loader's call is (D173). The driver takes the step's result, a
-  `HoldId` or a release's `Result`, from the task's completion slot with one poll a frame:
+  `WorkerClass::Background` task and reads the results with lookups;
+  `crates/asset/tests/sketch.rs` shows it. A hold or a release of a region's set is such a
+  step: its length follows the set's closure, and on a `Background` worker it is one call
+  longer than architecture section 5.1's 0.5 ms slice, as a loader's call is (D173). The
+  driver takes the step's result, a `HoldId` or a release's `Result`, from the task's
+  completion slot with one poll a frame:
   a lock the frame thread takes, not tries, held only to store or take the output or to
   clone the waker, never across a wake, whose other holder is the `Background` worker that
   ends the task, of the class D159 names.
@@ -505,7 +509,7 @@ tests are listed in `crates/asset/README.md`, "Residency".
 | A release leaves recorded failures | `a_release_keeps_recorded_failures` | A release that forgets the failures of its set |
 | A load nothing wants is cancelled: it never starts, records nothing, gives back its charge, and can be asked again | `a_released_hold_cancels_what_only_it_wanted` | A release that lets its hold's loads run |
 | A release cancels a dependency's load that only that hold's dependant wanted | `a_release_cancels_what_only_its_dependants_wanted` | A release that cancels only its members' loads |
-| A cancelled load that had started publishes nothing, charges nothing at its end, and its result is dropped | `a_cancelled_load_that_had_started_publishes_nothing`: in a store whose `ResidencyHarness::loads_on_workers` is `true`, it waits until the load is inside its loader's call before the release, and after opening the gate waits until the call's result is dropped; in one whose answer is `false`, it checks that no loader's call began before the release or after `settle`. Its `settle` returns only once no load task of the store runs, the cancelled load's included, so a late step is always seen | The reference store starts nothing before `settle`, so it cannot break this. SILO under the suite, with the mutation that publishes a load whose cancellation came during its loader's call (the result stays alive and the generation moves), and with the mutation that drops the result and moves the generation in a later step (the generation has moved at `settle`) |
+| A cancelled load that had started publishes nothing, charges nothing at its end, and its result is dropped | `a_cancelled_load_that_had_started_publishes_nothing`: in a store whose `ResidencyHarness::loads_on_workers` is `true`, it waits until the load is inside its loader's call before the release, and after opening the gate waits until the call's result is dropped; in one whose answer is `false`, it checks that no loader's call began before the release or after `settle`. Its `settle` also waits until the task of every load accepted before the call, a cancelled one's included, has ended, and the cancelled load was accepted at the hold, before `settle`, so a late step it makes is always seen | The reference store starts nothing before `settle`, so it cannot break this. SILO under the suite, with the mutation that publishes a load whose cancellation came during its loader's call (the result stays alive and the generation moves), and with the mutation that drops the result and moves the generation in a later step (the generation has moved at `settle`) |
 | `unload` cancels the load of a claimed version, unless a hold wants it | `an_unload_cancels_a_standing_load` | An `unload` that cancels a load a hold wants |
 | Waiting loads start highest priority first, equals in the order accepted | `the_window_starts_the_highest_priority_first` | A store that starts loads in the order it accepted them |
 | A load's priority is the highest among those that want it | `a_waiting_load_takes_its_highest_priority` | A load that keeps the priority it was accepted at |
@@ -519,6 +523,7 @@ tests are listed in `crates/asset/README.md`, "Residency".
 | A smaller window refuses what can no longer start, in the step, which moves the generation | `a_smaller_window_refuses_what_can_no_longer_start` | A `set_budgets` that leaves waiting loads alone |
 | A kind with no loader is published from the index, unread and unhashed, and a read of it fails where it is made | `a_kind_without_a_loader_is_published_from_the_index` | A store that fails such a kind with `Unsupported`, which is the rule before D173; a store that hashes what it publishes from the index |
 | A withdrawn version stays while kept, and is `NotFound` by exact request once unloaded | `a_withdrawn_version_stays_while_kept` | A store that unloads a version when its source goes |
+| A withdrawal renames a load a hold wanted by the renaming rule: it is cancelled, and the hold is asked for again, which records the failure of an asset the index names no more | `a_withdrawn_load_a_hold_wanted_is_asked_for_again` | A store that lets a hold's load whose version is withdrawn run to its end and records nothing, as it may for a load only a claim wanted |
 | A check fed in pieces is the whole check | `pipeline::tests::a_check_in_pieces_is_the_whole_check` (ignored until the bodies exist) | Mutation: a `finish` that drops the carried bytes |
 | `load_checked` is `load` less the hash | `pipeline::tests::a_checked_load_skips_the_hash_and_nothing_else`, which runs today | Mutation: a `load_checked` that skips the cooked format check |
 | The type-level promises | the static assertions in `lib.rs` and in `crates/asset/src/lib.rs` | A store that is not `Sync`, or a `HoldId` that can be zero, does not compile |
@@ -533,7 +538,7 @@ A backend lists `lactose-asset-api` with the `conformance` feature under
 is given the suite's loaders and must build a store that starts with `Budgets::UNBOUNDED`.
 
 `conformance::run` and `Harness` are unchanged by D173, so every store passes them as
-before; `ResidencyHarness` and `run_residency` stand beside them with twenty-eight checks.
+before; `ResidencyHarness` and `run_residency` stand beside them with twenty-nine checks.
 `run_residency` needs loads to stay in flight in a store that loads on workers, so its
 loaders wait inside their calls while the check holds the suite's gate closed, and record the
 order in which calls began. With the window set to one load's size, the load that entered
@@ -568,9 +573,10 @@ other:
   `the_store_conforms_to_residency_over_raw_and_compressed_packs`: `#[ignore]`d.
 - `pipeline::tests::a_check_in_pieces_is_the_whole_check`: `#[ignore]`d.
 - `crates/asset/tests/sketch.rs`: functions that are type-checked and never called. Its
-  three tests of the driver's poll, and its test of a region's release while its hold is
-  still being taken, run against a store of their own, which implements the traits whole,
-  and reach no `todo!()`.
+  three tests of the driver's poll, and its three of the driver's hold and release tasks (a
+  region's release while its hold is still being taken, a second hold asked for while one
+  is in flight, and a hold task that ended in a failure), run against a store of their
+  own, which implements the traits whole, and reach no `todo!()`.
 
 An ignored test is compiled and not run by `cargo nextest run` or `cargo test`. No workflow
 and no `cargo xtask` command runs the ignored tests of these two crates: CI's one

@@ -700,8 +700,10 @@ cloning only the handles it answers with. No slot is held across a wait, IO, a l
 waker, a tracing callback or the drop of a value or of content: the values a step took out
 of the slots are dropped in its effects, after every lock is let go, with the content of
 what it unloaded that no handle outside the store holds. A lookup drops nothing but what it
-hands its caller. The writer can wait at a slot for one lookup's read, as long as that
-lookup's answer, and other steps wait behind it on the store's lock; no lookup waits. A
+hands its caller. The writer waits at a slot until the slot has no reader while the writer
+runs: every read under way when it arrives, and any read that takes the slot between its
+wake-up and its run, so lookups that overlap from several threads can hold it longer than
+one answer; other steps wait behind it on the store's lock, and no lookup waits. A
 step's cost follows what it changes, not what the store holds: the value shares what a step
 leaves alone with the value before it. `resolve`, `pinned` and `pin_table` each read one
 value, so their tables are consistent, and their cost follows the set's closure.
@@ -713,13 +715,18 @@ definition says, to the version in the latest remaining pack that holds each ass
 none. Renaming changes no answer, as at a mount: a resident version stays resident, and
 current, while something keeps it, whether or not a mounted pack still holds it. In the
 same step the store asks again, as at a mount, for every followed asset the retirement
-left named at another version, unless that version is current or loading; an asset it left
-named by no pack is not asked for and records nothing. What a hold or a dependant wanted
-of a renamed asset is asked for again in that step, as `crates/asset-api/README.md`,
-"Renaming", states, whether or not a claim keeps the old load going. A load in flight that
-reads from a retired pack runs to its end from it. A request by exact version made afterwards finds
-only what the remaining packs hold, so a version only a retired pack held is `NotFound`
-once it is unloaded. The pack's descriptor closes, and its decoded index is freed, when
+left named at another version, unless that version is current or loading. What a live
+hold, a wanted load or a kept version wanted of a renamed asset is asked for again in that
+step, as `crates/asset-api/README.md`, "Renaming", states, and that renaming rule wins over
+the rest: its load is cancelled unless a claim also wants it, and the store asks again as
+`request_newest` does, which for an asset the retirement left named by no pack records that
+failure, `NotFound` (the residency check
+`a_withdrawn_load_a_hold_wanted_is_asked_for_again`). Only for a load nothing but a claim
+wanted is an asset left named by no pack not asked for: that load runs to its end and
+records nothing. A load in flight that reads from a retired pack and is not cancelled runs
+to its end from it. A request by exact version made afterwards finds only what the
+remaining packs hold, so a version only a retired pack held is `NotFound` once it is
+unloaded. The pack's descriptor closes, and its decoded index is freed, when
 the last read on it has ended. `NotFound` if no pack is mounted from `path`, which a mount
 still in flight is not; nothing changes then. The step's cost follows the retired packs'
 indexes, as a mount's follows the mounted one's. One pack is replaced by mounting the new
@@ -748,10 +755,12 @@ replacement, may need a primitive here that replaces a set of packs in one step,
   kept.
 - "Failures": the row `Unsupported`, which no load of this store reports any more.
 - "Settling, cancellation and shutdown": a cancelled load has ended, and `settled()` also
-  waits until no load task of the store runs, a cancelled load's included, so that a test
-  that settles sees every step a late result could make (`ResidencyHarness`, in the
-  conformance suite); one request's load is cancelled by `unload` or a release; a retired
-  pack's descriptor closes after its last read.
+  waits until the task of every load accepted before its first poll, a cancelled one's
+  included, has ended, so that a test that settles after a cancellation sees every step a
+  late result of it could make (`ResidencyHarness`, in the conformance suite); a load
+  accepted later is not waited for, so a driver that goes on accepting loads does not hold
+  it off; one request's load is cancelled by `unload` or a release; a retired pack's
+  descriptor closes after its last read.
 - "Not in this crate yet": the entries on residency, the bound on loads in flight, a kind
   with no loader, unmounting and slicing the version check.
 - `tests/failures.rs`, `a_kind_without_a_loader_is_unsupported_and_costs_no_read`: the
@@ -763,7 +772,7 @@ change, a rule may not go unheld.
 | Rule | Test | Mutation it must catch |
 |---|---|---|
 | Everything `asset-api` states of a store with residency | `tests/conformance.rs`, `the_store_conforms_to_residency_over_raw_and_compressed_packs`, its `ignore` removed | Each of that suite's rules; for the two the reference store cannot break, a load published though it was cancelled inside its loader's call, and a waiting load started ahead of one before it |
-| A lookup waits behind no step and drops no content | `tests/locking.rs`, with each call made through its `returns`, which ends the test by exiting when a call has not returned within `STUCK`, so the test is deterministic and bounded on a loaded machine. Three cases: a step of a test-only kind whose change closure blocks, once under the store's lock before either slot is written and once holding the first slot's write lock, while each lookup returns, and which once panics holding that lock, after which each lookup still answers through the poisoned slot; a release whose unloaded asset's `Drop` makes every lookup on the dropping thread, each of which returns, and after which the drop count shows the content was dropped by the release's effects and not under a slot; and each of `get`, `newest`, `resolve`, `generation`, `pinned`, `pin_table` and `stats` in each shape of its answer, `Ready`, `Pending` and `Failed`, `pinned` and `pin_table` over several entries | Any one lookup read under the store's lock; a slot waited for and not tried; a poisoned slot counted as a failed try; content or a replaced state dropped under a slot or by a lookup |
+| A lookup waits behind no step and drops no content | `tests/locking.rs`, with each call made through its `returns`, which ends the test by exiting when a call has not returned within `STUCK`, so the test is deterministic and bounded on a loaded machine. Four cases. (1) A step of a test-only kind whose change closure blocks, once under the store's lock before either slot is written and once holding the first slot's write lock, while each lookup returns; it once panics holding that lock, and then blocks again holding the second slot's write lock, while each lookup returns and answers through the poisoned first slot. (2) A release whose unloaded asset's `Drop` makes every lookup and one step, a `request` of an id no pack holds, on the dropping thread, each of which returns, and after which the drop count shows the content was dropped by the release's effects. (3) Each of `get`, `newest`, `resolve`, `generation`, `pinned`, `pin_table` and `stats` in each shape of its answer, `Ready`, `Pending` and `Failed`, `pinned` and `pin_table` over several entries. (4) A lookup held at a pause point inside its read, a test-only hook behind a feature of this crate that `crate-tiers.toml` lists under `[dev_only_features]` and only this crate's dev-dependency on itself turns on (`cfg(test)` does not reach the library from an integration test), while a release that unloads content runs on another thread: the lookup is let go once the release has returned or after a grace of about a second, and the content's `Drop` runs on the release's thread after the lookup was let go. The design passes whatever the grace; the mutant is caught when its release ends within it | Any one lookup read under the store's lock (1); a slot waited for and not tried (1); a poisoned slot counted as a failed try, which spins in case 1's second block until `STUCK` (1); content or a replaced state dropped under a slot or under the store's lock, which leaves case 2's step stuck (2); content dropped by a lookup (2, 4); a lookup that clones the state's `Arc` and reads it with no lock held, which lets the release return while the lookup is paused and leaves the content's last reference to the lookup, whose thread drops it (4) |
 | Answers and the generation change together, with unloading | `tests/generation.rs`, `readers_never_see_two_answers_under_one_generation`, with versions unloaded and loaded again under the readers, and a reader of `pinned` that is never `Pending` once `Ready` while its hold is live | The generation moved apart from the value (the mutation mgen of row 145); `pinned` built from two values |
 | A cancelled load that had not started reads nothing | A test over `io`'s spans: no read is submitted for it | A cancelled load's task spawned |
 | The window bounds what is submitted | A test over `io`'s spans with the suite's gate and a hold and release loop: the decoded lengths of the reads submitted for loads in the window and not ended never pass the window, and the reads of cancelled loads still running never number more than the pool's threads | A task spawned at acceptance |

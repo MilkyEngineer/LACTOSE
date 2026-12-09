@@ -78,9 +78,9 @@ impl Harness for OnDisk {
         self.mounted.lock().expect("no check panics with it held").push((id, version, path));
     }
 
-    /// Under the residency checks this also waits until no load task of the store runs,
-    /// as `ResidencyHarness` requires: `residency-impl` makes `Store::settled` wait for the
-    /// tasks of cancelled loads too.
+    /// Under the residency checks this also waits until the task of every load accepted
+    /// before the call, a cancelled one's included, has ended, as `ResidencyHarness`
+    /// requires: `residency-impl` makes `Store::settled` wait for those tasks.
     fn settle(&self) {
         wait_on(&self.executor, self.store.settled(), LIMIT);
     }

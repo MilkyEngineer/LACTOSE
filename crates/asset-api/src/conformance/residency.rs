@@ -40,12 +40,13 @@ const LIMIT: Duration = Duration::from_secs(30);
 
 /// What the residency checks need around a store under test, beyond [`Harness`].
 ///
-/// Under these checks [`Harness::settle`] returns only once, besides every accepted load
-/// having ended, no load task of the store runs: the task of a cancelled load included,
-/// which may still be in its loader's call when the load ends at its cancellation. A
-/// check that settles then sees every step a late result could make, so a store that
-/// moves the generation for a cancelled load's result is caught every time and not when
-/// the task happens to be quick.
+/// Under these checks [`Harness::settle`] also waits until the task of every load accepted
+/// before the call, a cancelled one's included, has ended: a cancelled load's task may
+/// still be in its loader's call when the load ends at its cancellation. It waits for no
+/// task of a load accepted later, so it returns while a driver goes on accepting loads. A
+/// check that settles after a cancellation then sees every step a late result of the
+/// cancelled load could make, so a store that moves the generation for that result is
+/// caught every time and not when the task happens to be quick.
 pub trait ResidencyHarness: Harness {
     /// The store under test: the store [`Harness::catalog`] gives, as its residency view.
     fn residency(&self) -> &dyn AssetResidency;
@@ -59,7 +60,8 @@ pub trait ResidencyHarness: Harness {
     /// claim wants while it is in flight: such a load reads on from a retired source in
     /// one store and finds nothing to read in another, which no check may tell apart. That
     /// leaves out no case of renaming: a check renames a load, claimed or not, by offering
-    /// a newer version of its asset, which leaves the old one in the source to be read.
+    /// a newer version of its asset, which leaves the old one in the source to be read, and
+    /// a load only a hold wants by withdrawing its version.
     fn withdraw(&self, id: AssetId, version: AssetVersion);
 
     /// Whether the store runs its loads on workers of its own, so that a load can be in
@@ -78,7 +80,7 @@ pub trait ResidencyHarness: Harness {
 ///
 /// Panics on the first violated requirement.
 pub fn run_residency<H: ResidencyHarness>(make: impl Fn(Vec<ErasedLoader>) -> H) {
-    let checks: [fn(&H, &Gate); 28] = [
+    let checks: [fn(&H, &Gate); 29] = [
         a_hold_publishes_its_set,
         a_release_unloads_what_only_it_kept,
         unloaded_content_is_dropped_with_its_last_handle,
@@ -107,6 +109,7 @@ pub fn run_residency<H: ResidencyHarness>(make: impl Fn(Vec<ErasedLoader>) -> H)
         a_smaller_window_refuses_what_can_no_longer_start,
         a_kind_without_a_loader_is_published_from_the_index,
         a_withdrawn_version_stays_while_kept,
+        a_withdrawn_load_a_hold_wanted_is_asked_for_again,
     ];
     for check in checks {
         let gate = Arc::new(Gate::default());
@@ -1176,4 +1179,37 @@ fn a_withdrawn_version_stays_while_kept<H: ResidencyHarness>(harness: &H, gate: 
     release(harness, second);
     let unnamed = Some(failed(A, None, ErrorKind::NotFound));
     assert_eq!(failure_of(harness.catalog().newest(A)), unnamed, "the index names none");
+}
+
+/// A withdrawal that leaves the index naming no version of an asset renames a hold's load
+/// of it, and the renaming rule decides, not the rule a store may have for a load that
+/// nothing but a claim wanted: the load is cancelled, and the hold is asked for again as
+/// `request_newest` asks, which records the failure of an asset the index does not name.
+fn a_withdrawn_load_a_hold_wanted_is_asked_for_again<H: ResidencyHarness>(
+    harness: &H,
+    gate: &Gate,
+) {
+    offer(harness, A, text("alpha"));
+    let one = offer(harness, B, text("b one"));
+    window(harness, 5);
+    let start = generation(harness);
+    let held;
+    {
+        let _closed = gate.close();
+        // B's load waits behind A's, which cannot end, and only the hold wants it. Then
+        // the index names no version of B.
+        harness.catalog().request_newest(A, LoadPriority(9));
+        held = hold(harness, [B], 0);
+        harness.withdraw(B, one);
+    }
+    harness.settle();
+    let unnamed = Some(failed(B, None, ErrorKind::NotFound));
+    assert_eq!(failure_of(pinned(harness, held)), unnamed, "the hold was asked for again");
+    assert_eq!(failure_of(harness.catalog().newest(B)), unnamed, "and its failure recorded");
+    assert!(generation(harness) > start, "which moves the generation");
+    assert!(is_pending(&harness.catalog().get(B, one)), "the cancelled load records nothing");
+    assert_eq!(gate.entered(), ["alpha"], "and never started");
+    let now = stats(harness);
+    assert_eq!((now.cancelled, now.resident_bytes, now.charged_bytes), (1, 5, 5));
+    release(harness, held);
 }
