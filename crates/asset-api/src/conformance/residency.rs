@@ -986,6 +986,17 @@ fn the_resident_budget_refuses_a_load<H: ResidencyHarness>(harness: &H, gate: &G
 /// the check is in [`run_residency`]'s list for no store. That lane adds it there, takes
 /// this `expect` away, and gives the reference store one broken rule for each message
 /// below (`README.md`, "What holds each rule").
+///
+/// The check holds the rule for a member's load. One case is described here and not
+/// written, since no store on the branch that wrote the check can run it: a dependency's
+/// load. A's first version declares C, is resident by a claim and is not current, A's later
+/// version being the current one, and C is unloaded. C is then given a recorded failure and
+/// no current version: the memory budget refuses a request for it, and the budget is
+/// lifted. With the gate closed, A's later version is withdrawn and a hold is taken on A,
+/// whose step makes the first version current and accepts C's load. `resolve` of the set is
+/// then `Failed` with C's refusal, and `pinned` of the hold must be `Pending`; with the gate
+/// open it is `Ready` with both versions. The lane writes it, with a store that counts the
+/// loads of members alone to break it.
 #[expect(
     dead_code,
     reason = "D173's amendment (D175): in `run_residency`'s list once both stores answer so"

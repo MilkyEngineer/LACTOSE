@@ -204,14 +204,15 @@ pub trait AssetResidency: AssetCatalog {
     ///
     /// One case differs from `resolve` (amended with D175; `README.md`, "Residency", *A
     /// hold's own loads*). A load is the hold's **own** when, at the end of the step that
-    /// took the hold, it was in flight as the load of the version the index names for a
-    /// member that had no current version, whether that step accepted it or found it in
-    /// flight; and when the index renames such a load, the load the store asks for in its
-    /// place on the hold's account is the hold's own in its turn. No load accepted after
-    /// that step is, a later hold's and the store's own included. While a load of the
-    /// hold's own is in flight the answer is `Pending`, whatever failure is recorded for a
-    /// member; [`AssetCatalog::newest`], [`PublishedAssets::get`](crate::PublishedAssets::get)
-    /// and `resolve` keep that failure, as a load in flight changes none of them. So a
+    /// took the hold, it was in flight as the load of the version the index names for an
+    /// asset that had no current version, a member of the set or a dependency the set
+    /// reaches, whether that step accepted it or found it in flight; and when the index
+    /// renames such a load, what the store accepts in that step on the hold's account is
+    /// the hold's own in its turn. No load accepted after the hold's step is, a later
+    /// hold's and the store's own included. While a load of the hold's own is in flight the
+    /// answer is `Pending`, whatever failure is recorded for a member or a dependency;
+    /// [`AssetCatalog::newest`], [`PublishedAssets::get`](crate::PublishedAssets::get) and
+    /// `resolve` keep that failure, as a load in flight changes none of them. So a
     /// hold taken to retry a failure is `Pending` until its retry ends; a `Failed` answer
     /// is the outcome of every load the hold waited for, with `newest` `Pending` for no
     /// member; and a hold taken before a retry was accepted keeps its answer until the

@@ -258,40 +258,55 @@ hold of this store. `release` of such a name is `NotFound` and changes nothing.
 
 **A hold's own loads (amended with D175).** A load is a hold's **own** when, at the end of
 the step that took the hold, it was in flight as the load of the version the index names for
-a member of the hold's set that had no current version: a load that step accepted, or one
-accepted earlier, by any call, that the hold wants from that step. When the index renames
-such a load, the load the store asks for in its place on the hold's account ("Renaming") is
-the hold's own in its turn. Nothing else is: not a load accepted after the hold was taken,
-by a later hold, by a request or by the store itself, and not the load of a dependency, which
-its dependant's load waits for and answers for.
+an asset that had no current version, and that asset is a member of the hold's set or a
+dependency the set reaches, through the dependencies its current versions and its loads in
+flight declare. The step accepted the load, or found it in flight, accepted earlier by any
+call. When the index renames such a load, what the store accepts in that step on the hold's
+account ("Renaming") is the hold's own in its turn: the load of the newly named version, or,
+where that version is published and is made current, the load of each dependency of it that
+has no current version. Nothing else is: no load accepted after the hold's step is its own,
+whether a later hold, a request or the store itself asked for it.
 
 While a load of a hold's own is in flight, `pinned(hold)` is `Pending`, whatever failure is
-recorded for any member; once none is, it is what `resolve` then `pin` would answer.
-`newest`, `get` and `resolve` are unchanged: a load in flight changes none of them, and each
-keeps the failure recorded before. `pinned` decides both parts from one published state, so
-no step comes between them. Four things follow, and a caller may rely on each.
+recorded for a member or for a dependency; once none is, it is what `resolve` then `pin`
+would answer. `newest`, `get` and `resolve` are unchanged: a load in flight changes none of
+them, and each keeps the failure recorded before. `pinned` decides both parts from one
+published state, so no step comes between them. Four things follow, and a caller may rely on
+each.
 
 - *A retry is never answered with the failure before it.* A hold taken after a failure
   accepts the retry, or finds it in flight, in its own step, so it is `Pending` from its
-  first look until the retry ends, and then answers with the retry's outcome.
+  first look until the retry ends, and then answers with the retry's outcome. That holds for
+  a dependency's failure as for a member's, where the hold's step asks for the dependency
+  again or finds its load in flight.
 - *A `Failed` from `pinned` is the outcome of the hold's own loads.* A member of a live
   hold that has no current version, and no load of the hold's own in flight, has a recorded
   failure: the hold's step accepts a load for such a member, finds one in flight or records
-  a failure; a load ends by a publication or a recorded failure; and a renaming accepts the
-  replacement, makes a version current or records a failure. So when `pinned` is `Failed`,
-  `newest` is `Pending` for no member: every load the hold waited for has ended, and no
-  member below the one named has a load that can still fail.
+  a failure; a member's load ends by a publication or a recorded failure; and a renaming
+  accepts the replacement, makes a version current or records a failure. So when `pinned` is
+  `Failed`, `newest` is `Pending` for no member: every load the hold's step asked for or
+  found has ended, and no member below the one named has a load that can still fail.
 - *The answer of a live hold still changes only with the generation.* Which loads are a
   hold's own is fixed in its step. One ends by a publication, a recorded failure or a
-  refusal, each of which moves the generation; it is not cancelled while its hold is live,
-  except by a renaming, which accepts its replacement, and the hold stays `Pending`, or
-  moves the generation.
+  refusal, each of which moves the generation. While its hold is live it is cancelled only
+  in a step that ends what wanted it: a renaming, or the end of the load or of the current
+  version that declared its asset. Such a step moves the generation, or accepts in the
+  cancelled load's place, or in its dependant's, a load that is the hold's own, and the hold
+  stays `Pending`.
 - *A later call's retry does not change an earlier hold's answer.* A hold that answered
   `Failed` goes on answering it while a retry accepted after its step is in flight, though it
   wants that load as any live hold on the member does, and takes the retry's outcome when the
   generation moves. So two holds on one set can answer differently at one generation, each
   for its own loads, and the rule that a live hold's answer changes only with the generation
   has no exception: accepting a load moves nothing, and changes no hold's answer.
+
+One case is left outside. When another call's step makes a version current for a member of a
+live hold, an older version that a claim kept resident, a store asks for each dependency of
+it that has no current version (both stores do, from D173's bodies), and that load is not
+the hold's own. Where a failure is recorded for the dependency, the hold answers with it
+from the generation that step moved to until the load's outcome moves it again. A caller
+that must not act on a failure recorded before a load takes a new hold, whose step finds the
+load in flight.
 
 Both stores are brought to this rule after D173's bodies: until then `pinned` answers by
 `resolve`'s rule alone, and "What holds each rule" names the check that is held for it.
@@ -550,7 +565,7 @@ tests are listed in `crates/asset/README.md`, "Residency".
 | The store keeps nothing of what it unloaded | `unloaded_content_is_dropped_with_its_last_handle` | A store that keeps unloaded content in a table of its own |
 | A request's claim outlives a hold; `unload` withdraws it, and does nothing where there is none | `a_standing_request_outlives_a_hold` | A release that unloads what a request claimed |
 | Two holds share one load and one charge; the last release unloads | `two_holds_share_one_version` | A release that unloads a version another hold keeps |
-| `pinned` of a hold is `Pending`, never `Failed`, while a load of the hold's own is in flight: a hold that accepted a retry, one that found it in flight, a hold with another member already failed, and through a renaming; an earlier hold's `Failed` stands meanwhile, and `newest` and `resolve` keep the failure (amended with D175) | `a_hold_is_pending_while_a_load_of_its_own_is_in_flight`: **owed**. It is written in the suite, and is in `run_residency`'s list for no store until both stores answer so (`docs/verification.md`, the row on a hold's own loads) | Owed with it, one for each message of the check: a `pinned` that answers by `resolve`'s rule alone; one that counts only the loads its own step accepted; one that waits for the failed member's load alone; one that is `Pending` for every hold while any member's load is in flight; one that forgets its loads at a renaming |
+| `pinned` of a hold is `Pending`, never `Failed`, while a load of the hold's own is in flight: a hold that accepted a retry, one that found it in flight, a hold with another member already failed, and through a renaming; an earlier hold's `Failed` stands meanwhile, and `newest` and `resolve` keep the failure (amended with D175) | `a_hold_is_pending_while_a_load_of_its_own_is_in_flight`: **owed**. It is written in the suite for a member's load, and is in `run_residency`'s list for no store until both stores answer so; the case of a dependency's load, which the check's comment describes, is owed with it (`docs/verification.md`, the row on a hold's own loads) | Owed with it, one for each message of the check: a `pinned` that answers by `resolve`'s rule alone; one that counts only the loads its own step accepted; one that waits for the failed member's load alone; one that is `Pending` for every hold while any member's load is in flight; one that forgets its loads at a renaming; one that counts the loads of members alone |
 | A dependant keeps its dependencies | `a_dependant_keeps_its_dependencies` | An `unload` that ignores dependants |
 | A wanted load in flight keeps its dependencies' current versions | `a_wanted_load_keeps_its_dependencies` | An `unload` that counts only resident dependants |
 | Keeping starts from claims and holds | `versions_that_keep_only_each_other_are_unloaded` | A store that counts keepers, so that a cycle keeps itself |
