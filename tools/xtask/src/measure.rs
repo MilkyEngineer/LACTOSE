@@ -2956,8 +2956,14 @@ fn run_triangle(
         .join(format!("{CLIENT}{}", std::env::consts::EXE_SUFFIX));
     let mut canary_binaries = Vec::new();
     for target in CANARY_BINARIES {
-        let binary =
-            vulkan::test_binary(&workspace.cargo, &workspace.root, "lactose-rhi-vulkan", target)?;
+        let bin = workspace.target_dir.join("measure").join("bin");
+        let binary = vulkan::test_binary(
+            &workspace.cargo,
+            &workspace.root,
+            &bin,
+            "lactose-rhi-vulkan",
+            target,
+        )?;
         let tests = vulkan::ignored_tests(&binary)?;
         canary_binaries.push((binary, tests));
     }

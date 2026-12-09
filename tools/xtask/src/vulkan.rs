@@ -1121,13 +1121,23 @@ fn lavapipe_icd(dir: &Path) -> Result<PathBuf, String> {
 /// The Swift script of the Metal step.
 pub const METAL_SCRIPT: &str = "tools/xtask/metal/pipelines.swift";
 /// Builds the test target `target` of `package`, or its library's unit tests for `None`, and
-/// returns its binary.
+/// returns its binary, linked into `bin` to run from there.
+///
+/// A process that makes a Metal device, as each of the GPU runs' tests does, MoltenVK's and
+/// KosmicKrisp's included, reads every entry of its binary's directory: on macOS 27.2,
+/// `MTLCreateSystemDefaultDevice` asks IOSurface for the GPU's policies, which reads the main
+/// bundle's info dictionary, which for a binary outside a bundle lists that directory for
+/// localisations. A target's `deps` directory gathers every build's files and is never
+/// pruned, so on the M1 one of 685,550 entries cost each test 4 to 10 s before its device,
+/// against milliseconds from a directory that holds a few binaries.
 ///
 /// # Errors
-/// If cargo cannot run, the build fails, or it builds no such binary.
+/// If cargo cannot run, the build fails, it builds no such binary, or it cannot be put in
+/// `bin`.
 pub fn test_binary(
     cargo: &str,
     root: &Path,
+    bin: &Path,
     package: &str,
     target: Option<&str>,
 ) -> Result<PathBuf, String> {
@@ -1147,12 +1157,32 @@ pub fn test_binary(
             output.status
         ));
     }
-    String::from_utf8_lossy(&output.stdout)
+    let built = String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .filter(|message| message["target"]["name"] == target.as_str())
         .find_map(|message| message["executable"].as_str().map(PathBuf::from))
-        .ok_or_else(|| format!("cargo built no binary of {package}'s {target} tests"))
+        .ok_or_else(|| format!("cargo built no binary of {package}'s {target} tests"))?;
+    placed(&built, bin)
+}
+
+/// `binary` hard-linked into `dir` under its own name, or copied where it cannot be linked,
+/// over any file of that name there.
+fn placed(binary: &Path, dir: &Path) -> Result<PathBuf, String> {
+    let name = binary.file_name().ok_or_else(|| format!("{}: no file name", binary.display()))?;
+    let at = dir.join(name);
+    fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    match fs::remove_file(&at) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            return Err(format!("{}: {e}", at.display()));
+        }
+        _ => {}
+    }
+    if fs::hard_link(binary, &at).is_err() {
+        fs::copy(binary, &at)
+            .map_err(|e| format!("{} to {}: {e}", binary.display(), at.display()))?;
+    }
+    Ok(at)
 }
 
 /// The ignored tests of a libtest binary, by name.
@@ -1726,6 +1756,27 @@ mod tests {
         remove(&dir).unwrap();
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// A test binary is run from a directory of its own: the binary's bytes under its name,
+    /// over whatever an earlier build left there, and the directory made where there is none.
+    #[test]
+    fn a_test_binary_is_placed_over_an_earlier_one_in_its_own_directory() {
+        let root = scratch("placed");
+        let deps = root.join("deps");
+        fs::create_dir_all(&deps).unwrap();
+        let built = deps.join("integration-0123");
+        fs::write(&built, b"the second build").unwrap();
+        let bin = root.join("gpu").join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("integration-0123"), b"the first build").unwrap();
+        let at = placed(&built, &bin).unwrap();
+        assert_eq!(at, bin.join("integration-0123"));
+        assert_eq!(fs::read(&at).unwrap(), b"the second build");
+        let fresh = root.join("fresh");
+        assert_eq!(fs::read(placed(&built, &fresh).unwrap()).unwrap(), b"the second build");
+        assert_eq!(fs::read_dir(&fresh).unwrap().count(), 1);
+        remove(&root).unwrap();
     }
 
     /// A measurement's environment loads no layer and sets no validation, and pins the

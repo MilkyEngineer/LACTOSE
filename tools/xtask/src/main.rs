@@ -727,10 +727,11 @@ fn run_metal_tests(
     shaders: &Path,
 ) -> Result<(Vec<String>, Vec<String>), String> {
     let (package, targets) = METAL_TESTS;
+    let bin = context.target_dir.join("gpu").join("bin");
     let mut lines = Vec::new();
     let mut failed = Vec::new();
     for (at, target) in targets.into_iter().enumerate() {
-        let binary = vulkan::test_binary(&context.cargo, &context.root, package, target)?;
+        let binary = vulkan::test_binary(&context.cargo, &context.root, &bin, package, target)?;
         let tests = vulkan::ignored_tests(&binary)?;
         let order = if at == 0 { metal_order(&tests) } else { metal_rest(&tests) };
         run_metal_binary(&binary, &tests, order, shaders, &mut lines, &mut failed)?;
@@ -869,8 +870,9 @@ fn run_vulkan(
     let mut held = Vec::new();
     let mut locked = 0;
     let mut reported = false;
+    let bin = context.target_dir.join("gpu").join("bin");
     for (package, target, prefix) in DEVICE_TESTS {
-        let binary = vulkan::test_binary(&context.cargo, &context.root, package, target)?;
+        let binary = vulkan::test_binary(&context.cargo, &context.root, &bin, package, target)?;
         let mut tests = vulkan::ignored_tests(&binary)?;
         tests.retain(|test| test.starts_with(prefix));
         held.extend(tests.iter().cloned());
