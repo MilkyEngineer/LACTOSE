@@ -384,7 +384,6 @@ fn a_second_source_reads_nothing_for_a_failure_the_bytes_did_not_cause() {
     let cases = [
         ("the loader refuses the bytes", gated(b"refuse these", [])),
         ("another cooked format", stale_text(b"stale")),
-        ("no loader for the kind", unloadable(b"unloadable", [])),
     ];
     for (what, cooked) in cases {
         let (loaders, _) = test_loaders();
@@ -471,7 +470,8 @@ fn a_dependency_renamed_back_to_a_version_in_flight_repairs_its_dependant() {
     let good = gated(b"hold the good one", []);
     let first = env
         .pack(&[(dependant, text(b"a", [dependency])), (dependency, good.clone())], Storage::Raw);
-    let bad = env.pack(&[(dependency, unloadable(b"of a kind with no loader", []))], Storage::Raw);
+    let bad = env
+        .pack(&[(dependency, stale_text(b"of a format its loader does not read"))], Storage::Raw);
     let back = env.pack(&[(dependency, good.clone())], Storage::Raw);
 
     env.mount(&store, first.clone()).unwrap();
@@ -533,8 +533,8 @@ fn newer_source_with_another_header(
 }
 
 /// Another kind: the damaged entry names the text kind, the intact one a kind with no
-/// loader. The load ends, and the newest is asked for again from the intact entry:
-/// `Unsupported`, with no loader call.
+/// loader. The load ends, and the newest is asked for again from the intact entry, which
+/// is published from the index once `held` is.
 #[test]
 fn a_newer_source_of_another_kind_ends_the_load_and_asks_again() {
     let (held, a) = (id("held"), id("of another kind"));
@@ -544,12 +544,8 @@ fn a_newer_source_of_another_kind_ends_the_load_and_asks_again() {
     let answer = newer_source_with_another_header("mounts_newer_kind", &assets, &assets, a, {
         move |bytes, entry| bytes[entry + 16..entry + 24].copy_from_slice(&text_kind)
     });
-    let failure = AssetFailure {
-        id: a,
-        version: Some(assets.iter().find(|(id, _)| *id == a).unwrap().1.version()),
-        kind: ErrorKind::Unsupported,
-    };
-    assert_eq!(answer, Readiness::Failed(failure));
+    let version = assets.iter().find(|(id, _)| *id == a).unwrap().1.version();
+    assert_eq!(answer, Readiness::Ready(version));
 }
 
 /// Another dependency list: the damaged entry declares `held` alone under the intact

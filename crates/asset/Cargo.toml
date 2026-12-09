@@ -29,7 +29,16 @@ tracing.workspace = true
 # (README, "The pack format"). The store itself decodes nothing: `io` does.
 zstd.workspace = true
 
+[features]
+# The pause points of `tests/locking.rs`: a hook a step calls under the store's lock and
+# holding each slot's write lock, and one the next lookup calls holding its slot's read
+# lock. Only this crate's dev-dependency on itself turns it on (`[dev_only_features]` in
+# crate-tiers.toml); `cfg(test)` does not reach the library from an integration test.
+lookup-pause = []
+
 [dev-dependencies]
+# Itself, with the pause points of `tests/locking.rs`.
+lactose-asset = { workspace = true, features = ["lookup-pause"] }
 # The conformance suite every store must pass (architecture section 20), run against this
 # store in `tests/conformance.rs`. The feature is for dev-dependency edges alone.
 lactose-asset-api = { workspace = true, features = ["conformance"] }
@@ -56,6 +65,12 @@ path = "tests/drop.rs"
 [[test]]
 name = "index"
 path = "tests/index.rs"
+
+# A binary of its own ([test_targets] in tools/xtask/ci-policy.toml): its `#[global_allocator]`
+# would count every other test's allocations too in the package's one binary.
+[[test]]
+name = "memory"
+path = "tests/memory.rs"
 
 # Binaries of their own ([test_targets] in tools/xtask/ci-policy.toml): each installs the
 # process's tracing subscriber, which every test of one binary shares under `cargo test`

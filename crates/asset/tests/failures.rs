@@ -16,7 +16,8 @@ use common::format::index_range;
 use common::*;
 use lactose_asset::{Storage, Store};
 use lactose_asset_api::{
-    AssetCatalog, AssetId, AssetSet, CookedAsset, LoadPriority, PublishedAssets, Readiness,
+    AssetCatalog, AssetId, AssetResidency, AssetSet, CookedAsset, LoadPriority, PublishedAssets,
+    Readiness,
 };
 use lactose_core::ErrorKind;
 use lactose_task::WorkerClass;
@@ -128,7 +129,7 @@ fn loads_queued_behind_a_held_loader_are_cancelled_at_shutdown() {
 }
 
 #[test]
-fn a_kind_without_a_loader_is_unsupported_and_costs_no_read() {
+fn a_kind_without_a_loader_is_published_and_costs_no_read() {
     let capture = capture();
     let env = Env::new("failures_unsupported");
     let (loaders, _) = test_loaders();
@@ -138,7 +139,9 @@ fn a_kind_without_a_loader_is_unsupported_and_costs_no_read() {
     let from = capture.span_count();
     store.request_newest(x, NOW);
     env.settle(&store);
-    assert_eq!(failed_kind(&store, x), Some(ErrorKind::Unsupported));
+    let handle = store.newest(x).ready().expect("published from the index");
+    assert!(handle.is_index_only(), "an index-only handle");
+    assert_eq!(AssetResidency::stats(&store).charged_bytes, 0, "it charges nothing");
     assert!(capture.named(from, "io.read").is_empty());
     env.shutdown();
 }
@@ -227,16 +230,16 @@ fn a_dependants_own_failure_yields_to_its_failed_dependency() {
     let (loaders, _) = test_loaders();
     let store = env.store(loaders);
     let missing = id("missing");
-    let (corrupt, unsupported) = (id("corrupt"), id("unsupported"));
+    let (corrupt, refused) = (id("corrupt"), id("refused"));
     let mut bytes = pack(&[(corrupt, text(b"corrupt", [missing]))], Storage::Raw);
     damage(&mut bytes);
     env.mount(&store, env.write(bytes)).unwrap();
-    env.provide(&store, &[(unsupported, unloadable(b"no loader", [missing]))]);
+    env.provide(&store, &[(refused, gated(b"refuse these", [missing]))]);
     store.request_newest(corrupt, NOW);
-    store.request_newest(unsupported, NOW);
+    store.request_newest(refused, NOW);
     env.settle(&store);
     assert_eq!(failed_kind(&store, corrupt), Some(ErrorKind::NotFound));
-    assert_eq!(failed_kind(&store, unsupported), Some(ErrorKind::NotFound));
+    assert_eq!(failed_kind(&store, refused), Some(ErrorKind::NotFound));
     env.shutdown();
 }
 

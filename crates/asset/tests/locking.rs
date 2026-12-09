@@ -12,6 +12,10 @@
 //! recorded), or a step at a `silo.publish` or at a recorded failure's `warn`, and counts
 //! the loads accepted, the reads made and the loads published after the test dropped its
 //! last handle.
+//!
+//! The four cases of "Lookups off the store's lock" hold a step, or a lookup, at the pause
+//! points of the feature `lookup-pause`, which this crate's dev-dependency on itself turns
+//! on.
 
 #![forbid(unsafe_code)]
 
@@ -24,13 +28,16 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
 use common::format::{entry_at, reseal};
 use common::*;
+use lactose_asset::pause::StepPoint;
 use lactose_asset::{Settled, Storage, Store};
 use lactose_asset_api::{
-    Asset, AssetCatalog, AssetId, AssetKind, CookedAsset, ErasedLoader, LoadPriority, Loader,
-    Readiness, SimulationAsset,
+    Asset, AssetCatalog, AssetId, AssetKind, AssetResidency, AssetVersion, CookedAsset,
+    ErasedLoader, HoldId, LoadPriority, Loader, PublishedAssets, Readiness, SimulationAsset,
+    VersionTable,
 };
 use lactose_core::Result;
 use lactose_task::WorkerClass;
@@ -415,8 +422,8 @@ impl Loader for CallsOnDropLoader {
     }
 }
 
-/// `a` loads, but its dependency is of a kind with no loader: `a` fails for it, and the
-/// asset its loader made is dropped by the step that ends it.
+/// `a` loads, but no pack holds its dependency: `a` fails for it, and the asset its loader
+/// made is dropped by the step that ends it.
 #[test]
 fn an_asset_a_failure_lets_go_of_is_dropped_outside_the_lock() {
     let env = Env::new("locking_asset_drop");
@@ -424,7 +431,7 @@ fn an_asset_a_failure_lets_go_of_is_dropped_outside_the_lock() {
     let store = Store::new(env.executor.clone(), env.io.clone(), loaders).unwrap();
     let (a, b) = (id("a"), id("b"));
     let cooked = CookedAsset::new::<CallsOnDrop>(b"a".to_vec(), [b]);
-    env.provide(&store, &[(a, cooked), (b, unloadable(b"b", []))]);
+    env.provide(&store, &[(a, cooked)]);
     let _ = CALLS_ON_DROP.set(store.clone());
     let (executor, requester) = (env.executor.clone(), store.clone());
     returns("a request whose load drops an asset that calls the store", move || {
@@ -754,5 +761,410 @@ fn a_lookup_returns_while_the_subscriber_is_told_of_a_publish() {
     });
     keeper.release();
     env.settle(&store);
+    env.shutdown();
+}
+
+// ---- Lookups off the store's lock ----
+//
+// The four cases of `README.md`, "What `residency-impl` proves": a lookup waits behind no
+// step and drops no content. Steps are held at the pause points of the feature
+// `lookup-pause`, which this crate's dev-dependency on itself turns on.
+
+/// Each lookup of the store, by name, on `store`.
+type Lookup = (&'static str, fn(&Store));
+
+fn lookups() -> [Lookup; 7] {
+    fn x() -> (AssetId, AssetVersion) {
+        (id("looked up"), AssetVersion::from_bits(1).unwrap())
+    }
+    [
+        ("get", |store| drop(store.get(x().0, x().1))),
+        ("newest", |store| drop(store.newest(x().0))),
+        ("resolve", |store| drop(store.resolve(&set_of([x().0])))),
+        ("generation", |store| {
+            let _ = store.generation();
+        }),
+        ("pinned", |store| drop(store.pinned(HoldId::from_bits(1).unwrap()))),
+        ("pin_table", |store| {
+            let mut table = VersionTable::new();
+            table.set(x().0, x().1);
+            drop(store.pin_table(&table));
+        }),
+        ("stats", |store| {
+            let _ = stats(store);
+        }),
+    ]
+}
+
+/// Makes every lookup through [`returns`], `when` naming the moment.
+fn every_lookup_returns(store: &Store, when: &str) {
+    for (name, lookup) in lookups() {
+        let store = store.clone();
+        returns(&format!("{name} {when}"), move || lookup(&store));
+    }
+}
+
+/// What a scripted step does at a pause point.
+enum Act {
+    /// Waits there until the test lets it go.
+    Block,
+    /// Panics there.
+    Panic,
+}
+
+/// A step hook that runs a script: at each point the script names next, in order, it acts;
+/// at any other point it does nothing.
+struct Script {
+    acts: Mutex<std::collections::VecDeque<(StepPoint, Act)>>,
+    arrived: Mutex<mpsc::Sender<StepPoint>>,
+    go: Mutex<mpsc::Receiver<()>>,
+}
+
+impl Script {
+    fn install(store: &Store) -> (Arc<Script>, mpsc::Receiver<StepPoint>, mpsc::Sender<()>) {
+        let (arrived, arrivals) = mpsc::channel();
+        let (go, going) = mpsc::channel();
+        let script = Arc::new(Script {
+            acts: Mutex::default(),
+            arrived: Mutex::new(arrived),
+            go: Mutex::new(going),
+        });
+        let hook = Arc::clone(&script);
+        store.pause_steps(Some(Arc::new(move |point| hook.at(point))));
+        (script, arrivals, go)
+    }
+
+    fn then(&self, point: StepPoint, act: Act) {
+        self.acts.lock().unwrap().push_back((point, act));
+    }
+
+    fn at(&self, point: StepPoint) {
+        let act = {
+            let mut acts = self.acts.lock().unwrap();
+            let next = acts.front().is_some_and(|(at, _)| *at == point);
+            if next { acts.pop_front().map(|(_, act)| act) } else { None }
+        };
+        match act {
+            None => {}
+            Some(Act::Block) => {
+                self.arrived.lock().unwrap().send(point).unwrap();
+                let go = self.go.lock().unwrap().recv_timeout(LIMIT);
+                go.expect("the test lets the step go");
+            }
+            Some(Act::Panic) => panic!("a step that panics holding the first slot"),
+        }
+    }
+}
+
+/// A step that publishes, on a thread of its own: a request of an asset no pack holds,
+/// which records its failure and moves the generation.
+fn step_on_a_thread(store: &Store, name: &str) -> std::thread::JoinHandle<()> {
+    let (store, asset) = (store.clone(), id(name));
+    std::thread::spawn(move || store.request_newest(asset, NOW))
+}
+
+/// Case 1: a step held under the store's lock, then holding the first slot's write lock,
+/// leaves every lookup free to return; a step that panics holding the first slot poisons
+/// it, and with the next step held at the second slot, every lookup returns and answers
+/// through the poisoned first.
+#[test]
+fn every_lookup_returns_while_a_step_is_held() {
+    let env = Env::new("locking_held_step");
+    let (loaders, _) = test_loaders();
+    let store = env.store(loaders);
+    let (script, arrivals, go) = Script::install(&store);
+    let wait = |point: StepPoint| {
+        let arrived = arrivals.recv_timeout(LIMIT).expect("the step reached its pause");
+        assert_eq!(arrived, point);
+    };
+
+    for point in [StepPoint::Locked, StepPoint::FirstSlot] {
+        script.then(point, Act::Block);
+        let step = step_on_a_thread(&store, &format!("held at {point:?}"));
+        wait(point);
+        every_lookup_returns(&store, &format!("while a step is held at {point:?}"));
+        go.send(()).unwrap();
+        step.join().unwrap();
+    }
+
+    let before = store.generation();
+    script.then(StepPoint::FirstSlot, Act::Panic);
+    let panicked = step_on_a_thread(&store, "panics holding the first slot").join();
+    assert!(panicked.is_err(), "the step panicked");
+
+    let last = id("held at the second slot");
+    script.then(StepPoint::SecondSlot, Act::Block);
+    let step = step_on_a_thread(&store, "held at the second slot");
+    wait(StepPoint::SecondSlot);
+    every_lookup_returns(&store, "through the poisoned first slot");
+    let (reader, answered) = (store.clone(), mpsc::channel());
+    returns("a lookup through the poisoned first slot", move || {
+        let answers = (reader.generation(), matches!(reader.newest(last), Readiness::Failed(_)));
+        answered.0.send(answers).unwrap();
+    });
+    let (generation, failed) = answered.1.recv().unwrap();
+    assert_eq!(generation, before + 2, "the held step's value, from the first slot");
+    assert!(failed, "the held step's failure, from the first slot");
+    go.send(()).unwrap();
+    step.join().unwrap();
+    store.pause_steps(None);
+    env.shutdown();
+}
+
+static LOOKS_UP_STORE: OnceLock<Store> = OnceLock::new();
+static LOOKED_UP: AtomicU64 = AtomicU64::new(0);
+
+/// An asset whose destructor makes every lookup and one step on the dropping thread, as a
+/// GPU resource's might call into a renderer that reads and requests from the store.
+struct LooksUp;
+
+impl Asset for LooksUp {
+    const KIND: AssetKind = AssetKind::from_name("test.looks_up");
+    const FORMAT_VERSION: u32 = 1;
+}
+
+impl SimulationAsset for LooksUp {}
+
+impl Drop for LooksUp {
+    fn drop(&mut self) {
+        if let Some(store) = LOOKS_UP_STORE.get() {
+            for (_, lookup) in lookups() {
+                lookup(store);
+            }
+            store.request(id("held by no pack"), AssetVersion::from_bits(1).unwrap(), NOW);
+        }
+        LOOKED_UP.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+struct LooksUpLoader;
+
+impl Loader for LooksUpLoader {
+    type Asset = LooksUp;
+
+    fn load(&self, _: &[u8], _: &[AssetId]) -> Result<LooksUp> {
+        Ok(LooksUp)
+    }
+}
+
+/// Case 2: the content a release unloads is dropped by the release's effects, after every
+/// lock is let go: its destructor's lookups and step return, on the releasing thread.
+#[test]
+fn content_a_release_unloads_is_dropped_outside_every_lock() {
+    let env = Env::new("locking_release_drop");
+    let loaders = vec![ErasedLoader::new(LooksUpLoader)];
+    let store = Store::new(env.executor.clone(), env.io.clone(), loaders).unwrap();
+    let x = id("looks up");
+    env.provide(&store, &[(x, CookedAsset::new::<LooksUp>(b"x".to_vec(), []))]);
+    let _ = LOOKS_UP_STORE.set(store.clone());
+    let held = store.hold(&set_of([x]), NOW);
+    env.settle(&store);
+    assert!(matches!(store.pinned(held), Some(Readiness::Ready(_))));
+    assert_eq!(LOOKED_UP.load(Ordering::SeqCst), 0);
+
+    let (releaser, dropped) = (store.clone(), mpsc::channel());
+    returns("a release whose unloaded content calls the store as it drops", move || {
+        releaser.release(held).unwrap();
+        dropped.0.send(LOOKED_UP.load(Ordering::SeqCst)).unwrap();
+    });
+    assert_eq!(dropped.1.recv().unwrap(), 1, "dropped by the release, before it returned");
+    assert_eq!(stats(&store).unloaded, 1);
+    env.shutdown();
+}
+
+/// Case 3: each lookup in each shape of its answer, read from the published value, also
+/// while a step holds the first slot (the value before the step) and the second (the
+/// step's value, from the first).
+#[test]
+fn every_lookup_answers_in_each_shape() {
+    let env = Env::with_background_workers("locking_shapes", 2);
+    let (loaders, gate) = test_loaders();
+    let store = env.store(loaders);
+    let (a, b, c, slow, missing) = (id("a"), id("b"), id("c"), id("slow"), id("missing"));
+    let cooked = [
+        (a, text(b"a", [b])),
+        (b, text(b"b", [])),
+        (c, text(b"c", [])),
+        (slow, gated(b"slow", [])),
+    ];
+    env.provide(&store, &cooked);
+    let versions: Vec<AssetVersion> = cooked.iter().map(|(_, cooked)| cooked.version()).collect();
+    let version = move |at: usize| versions[at];
+    let absent = AssetVersion::from_bits(1).unwrap();
+    let ready = store.hold(&set_of([a, c]), NOW);
+    env.settle(&store);
+    gate.hold(b"slow");
+    let pending = store.hold(&set_of([a, slow]), NOW);
+    gate.wait_entered(b"slow");
+    let failed = store.hold(&set_of([a, missing]), NOW);
+    let released = store.hold(&set_of([c]), NOW);
+    store.release(released).unwrap();
+    store.request(missing, absent, NOW);
+    let table = |entries: &[(AssetId, AssetVersion)]| {
+        let mut table = VersionTable::new();
+        for &(id, version) in entries {
+            table.set(id, version);
+        }
+        table
+    };
+    let tables = [
+        table(&[(a, version(0)), (b, version(1)), (c, version(2))]),
+        table(&[(a, version(0)), (slow, version(3))]),
+        table(&[(a, version(0)), (missing, absent)]),
+    ];
+
+    fn shape<T>(answer: &Readiness<T>, entries: impl Fn(&T) -> usize) -> String {
+        match answer {
+            Readiness::Ready(ready) => format!("Ready {}", entries(ready)),
+            Readiness::Pending => "Pending".to_owned(),
+            Readiness::Failed(failure) => format!("Failed {:?}", failure.kind),
+        }
+    }
+    let shapes = Arc::new(move |store: &Store| -> (Vec<String>, u64) {
+        let mut shapes = Vec::new();
+        for (id, version) in [(a, version(0)), (slow, version(3)), (missing, absent)] {
+            shapes.push(format!("get {}", shape(&store.get(id, version), |_| 1)));
+        }
+        for id in [a, slow, missing] {
+            shapes.push(format!("newest {}", shape(&store.newest(id), |_| 1)));
+        }
+        for set in [[a, c], [a, slow], [a, missing]] {
+            let resolved = store.resolve(&set_of(set));
+            shapes.push(format!("resolve {}", shape(&resolved, VersionTable::len)));
+        }
+        for hold in [ready, pending, failed, released] {
+            let pinned = store.pinned(hold);
+            let pinned = pinned.map(|answer| shape(&answer, |table| table.table().len()));
+            shapes.push(format!("pinned {pinned:?}"));
+        }
+        for table in &tables {
+            let pinned = store.pin_table(table);
+            shapes.push(format!("pin_table {}", shape(&pinned, |table| table.table().len())));
+        }
+        let now = stats(store);
+        shapes.push(format!("stats {} {}", now.holds, now.resident_bytes));
+        (shapes, store.generation())
+    });
+    let expected = [
+        "get Ready 1",
+        "get Pending",
+        "get Failed NotFound",
+        "newest Ready 1",
+        "newest Pending",
+        "newest Failed NotFound",
+        "resolve Ready 3",
+        "resolve Pending",
+        "resolve Failed NotFound",
+        "pinned Some(\"Ready 3\")",
+        "pinned Some(\"Pending\")",
+        "pinned Some(\"Failed NotFound\")",
+        "pinned None",
+        "pin_table Ready 3",
+        "pin_table Pending",
+        "pin_table Failed NotFound",
+        "stats 3 3",
+    ];
+    let (seen, generation) = shapes(&store);
+    assert_eq!(seen, expected);
+
+    let (script, arrivals, go) = Script::install(&store);
+    for (point, moved) in [(StepPoint::FirstSlot, 0), (StepPoint::SecondSlot, 2)] {
+        script.then(point, Act::Block);
+        let step = step_on_a_thread(&store, &format!("held at {point:?}"));
+        assert_eq!(arrivals.recv_timeout(LIMIT).expect("the step reached its pause"), point);
+        let (reader, answered, shapes) = (store.clone(), mpsc::channel(), Arc::clone(&shapes));
+        returns(&format!("every lookup while a step is held at {point:?}"), move || {
+            answered.0.send(shapes(&reader)).unwrap();
+        });
+        let (seen, now) = answered.1.recv().unwrap();
+        assert_eq!(seen, expected, "while a step is held at {point:?}");
+        assert_eq!(now, generation + moved, "the value of the slot read at {point:?}");
+        go.send(()).unwrap();
+        step.join().unwrap();
+    }
+    store.pause_steps(None);
+    gate.open_all();
+    env.settle(&store);
+    env.shutdown();
+}
+
+static DROPS_WHERE: Mutex<Vec<(std::thread::ThreadId, bool)>> = Mutex::new(Vec::new());
+static LET_GO: AtomicBool = AtomicBool::new(false);
+
+/// An asset that records, as it drops, the thread it drops on and whether the paused
+/// lookup of case 4 had been let go.
+struct DropsWhere;
+
+impl Asset for DropsWhere {
+    const KIND: AssetKind = AssetKind::from_name("test.drops_where");
+    const FORMAT_VERSION: u32 = 1;
+}
+
+impl SimulationAsset for DropsWhere {}
+
+impl Drop for DropsWhere {
+    fn drop(&mut self) {
+        let let_go = LET_GO.load(Ordering::SeqCst);
+        DROPS_WHERE.lock().unwrap().push((std::thread::current().id(), let_go));
+    }
+}
+
+struct DropsWhereLoader;
+
+impl Loader for DropsWhereLoader {
+    type Asset = DropsWhere;
+
+    fn load(&self, _: &[u8], _: &[AssetId]) -> Result<DropsWhere> {
+        Ok(DropsWhere)
+    }
+}
+
+/// Case 4: a lookup paused inside its read holds its slot, which a writer is refused; a
+/// release that unloads content meanwhile waits at that slot, and the content drops on
+/// the release's thread after the lookup was let go, never on the lookup's.
+#[test]
+fn a_paused_lookup_holds_its_slot_and_drops_nothing() {
+    let env = Env::new("locking_paused_lookup");
+    let loaders = vec![ErasedLoader::new(DropsWhereLoader)];
+    let store = Store::new(env.executor.clone(), env.io.clone(), loaders).unwrap();
+    let x = id("drops where");
+    env.provide(&store, &[(x, CookedAsset::new::<DropsWhere>(b"x".to_vec(), []))]);
+    let held = store.hold(&set_of([x]), NOW);
+    env.settle(&store);
+    assert!(matches!(store.pinned(held), Some(Readiness::Ready(_))));
+
+    let (paused, pause) = mpsc::channel();
+    let (go, going) = mpsc::channel::<()>();
+    let reader = store.clone();
+    let lookup = std::thread::spawn(move || {
+        reader.pause_next_lookup(Box::new(move |refused| {
+            paused.send(refused()).unwrap();
+            let _ = going.recv_timeout(LIMIT);
+        }));
+        let _ = reader.generation();
+    });
+    let refused = pause.recv_timeout(LIMIT).expect("the lookup reached its pause");
+    assert!(refused, "the paused lookup holds its slot: a writer of it is refused");
+
+    let (releaser, released) = (store.clone(), mpsc::channel());
+    std::thread::spawn(move || {
+        let me = std::thread::current().id();
+        releaser.release(held).unwrap();
+        released.0.send(me).unwrap();
+    });
+    // The release waits at the paused lookup's slot; the grace bounds that wait.
+    let early = released.1.recv_timeout(Duration::from_secs(1)).ok();
+    LET_GO.store(true, Ordering::SeqCst);
+    go.send(()).unwrap();
+    lookup.join().unwrap();
+    let releasing = match early {
+        Some(releasing) => releasing,
+        None => {
+            let releasing = released.1.recv_timeout(STUCK);
+            releasing.expect("the release returned once the lookup was let go")
+        }
+    };
+    let drops = DROPS_WHERE.lock().unwrap().clone();
+    assert_eq!(drops, [(releasing, true)], "dropped once, by the release, after the lookup");
     env.shutdown();
 }

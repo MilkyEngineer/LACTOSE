@@ -14,10 +14,10 @@
 //! Implemented (D136): the store, the pack format and the region baseline do what
 //! `README.md` says, proved by the tests its "Proof for milestone 1" lists.
 //!
-//! **Facade (D173):** the store is declared a `lactose_asset_api::AssetResidency`, and
-//! [`Store::retire`] is declared, with every body `todo!()` until `residency-impl`.
-//! `README.md`, "Residency", states what they will do and which sentences of the sections
-//! before it that lane replaces; until then the store does what those sections say.
+//! Residency (D173): the store is a `lactose_asset_api::AssetResidency`, with holds,
+//! unloading, cancelling and the two budgets, and [`Store::retire`] takes a pack out of the
+//! mount order. Lookups read a published value off the store's lock. `README.md`,
+//! "Residency", states what the store adds to the trait.
 //!
 //! # Where to start
 //!
@@ -77,7 +77,12 @@
 #![forbid(unsafe_code)]
 
 mod baseline;
+mod map;
 mod pack;
+#[cfg(feature = "lookup-pause")]
+#[doc(hidden)]
+pub mod pause;
+mod published;
 mod residency;
 mod state;
 mod store;

@@ -14,7 +14,7 @@ use std::task::{Context, Poll, Wake, Waker};
 
 use common::*;
 use lactose_asset::Settled;
-use lactose_asset_api::{AssetCatalog, AssetSet, LoadPriority, Readiness};
+use lactose_asset_api::{AssetCatalog, AssetResidency, AssetSet, LoadPriority, Readiness};
 use lactose_core::AllocTag;
 
 const NOW: LoadPriority = LoadPriority(0);
@@ -196,4 +196,35 @@ fn a_wait_is_woken_by_the_publish_that_ends_it() {
 #[test]
 fn a_wait_is_woken_by_the_failure_that_ends_it() {
     assert_eq!(woken_when("settling_woken_failure", b"refuse"), (1, false));
+}
+
+/// A load cancelled inside its loader's call has left the window and every answer, but
+/// `settled()` waits for its task: the call returns and its result is dropped, and only
+/// then does the wait end (`README.md`, "Settling").
+#[test]
+fn settled_waits_for_the_task_of_a_load_cancelled_inside_its_call() {
+    let env = Env::with_background_workers("settling_cancelled", 2);
+    let (loaders, gate) = test_loaders();
+    let store = env.store(loaders);
+    let x = id("cancelled in its call");
+    env.provide(&store, &[(x, gated(b"cancelled", []))]);
+    gate.hold(b"cancelled");
+    let held = store.hold(&set_of([x]), NOW);
+    gate.wait_entered(b"cancelled");
+    store.release(held).unwrap();
+    let now = stats(&store);
+    assert_eq!((now.cancelled, now.in_flight_bytes), (1, 0), "cancelled, out of the window");
+
+    let mut settled = pin!(store.settled());
+    for _ in 0..3 {
+        assert_eq!(poll(settled.as_mut()), Poll::Pending, "the cancelled call is still held");
+        std::thread::yield_now();
+    }
+    assert!(gate.returned().is_empty());
+    gate.open(b"cancelled");
+    env.wait(settled);
+    assert_eq!(gate.returned(), [b"cancelled".to_vec()], "settled after the call returned");
+    assert_eq!(store.newest(x).map(|_| ()), Readiness::Pending, "published nothing");
+    assert_eq!(stats(&store).resident_bytes, 0);
+    env.shutdown();
 }

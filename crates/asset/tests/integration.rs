@@ -10,6 +10,8 @@ mod common;
 mod baseline;
 mod conformance;
 mod generation;
+mod measure;
 mod pack_set;
+mod retire;
 mod settling;
 mod sketch;

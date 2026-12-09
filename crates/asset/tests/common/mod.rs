@@ -19,7 +19,8 @@ use std::time::{Duration, Instant};
 
 use lactose_asset::{PackBuilder, Storage, Store};
 use lactose_asset_api::{
-    Asset, AssetId, AssetKind, CookedAsset, CookedHeader, ErasedLoader, Loader, SimulationAsset,
+    Asset, AssetId, AssetKind, AssetResidency, AssetSet, Budgets, CookedAsset, CookedHeader,
+    ErasedLoader, IoBudget, Loader, MemoryBudget, ResidencyStats, SimulationAsset,
 };
 use lactose_core::{AllocTag, Error, ErrorKind, Result};
 use lactose_io::{Io, IoConfig};
@@ -519,4 +520,26 @@ impl Drop for Opener {
             self.0.open_all();
         }
     }
+}
+
+// ---- Residency ----
+
+/// The set of `ids`.
+pub fn set_of(ids: impl IntoIterator<Item = AssetId>) -> AssetSet {
+    let mut set = AssetSet::new();
+    for id in ids {
+        set.insert(id);
+    }
+    set
+}
+
+/// Sets the window to `bytes` and leaves the memory budget unbounded.
+pub fn window(store: &Store, bytes: u64) {
+    let io = IoBudget { in_flight_bytes: bytes };
+    store.set_budgets(Budgets { memory: MemoryBudget::UNBOUNDED, io });
+}
+
+/// The store's residency reading.
+pub fn stats(store: &Store) -> ResidencyStats {
+    AssetResidency::stats(store)
 }
