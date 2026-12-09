@@ -5,12 +5,6 @@
 //! store that is an [`AssetResidency`](crate::AssetResidency) implements
 //! [`ResidencyHarness`] as well and calls [`run_residency`].
 //!
-//! **Facade (D173):** the residency checks are held for `residency-impl`. Until it lands,
-//! every test that calls [`run_residency`] is `#[ignore]`d, [`run`] is what it was, and
-//! its one check of a kind with no loader, `mismatched_cooked_data_is_refused`, still
-//! expects the failure `Unsupported` that the amendment replaces with publication from
-//! the index.
-//!
 //! This module exists only under the `conformance` feature, which is for
 //! `[dev-dependencies]` alone: nothing that ships may be able to name [`ReferenceStore`].
 
@@ -296,10 +290,16 @@ fn mismatched_cooked_data_is_refused<H: Harness>(harness: &H) {
     let failure = Some(failed(A, Some(a), ErrorKind::VersionMismatch));
     assert_eq!(failure_of(harness.catalog().get(A, a)), failure);
 
-    let no_loader = CookedHeader::new(AssetKind::from_name("conformance.unregistered"), 1, []);
+    // A kind with no loader is not refused: it is published from the index alone.
+    let unregistered = AssetKind::from_name("conformance.unregistered");
+    let no_loader = CookedHeader::new(unregistered, 1, []);
     let b = publish(harness, B, CookedAsset { header: no_loader, bytes: Vec::new() });
-    let failure = Some(failed(B, Some(b), ErrorKind::Unsupported));
-    assert_eq!(failure_of(harness.catalog().get(B, b)), failure);
+    let handle = harness.catalog().get(B, b).ready().expect("published from the index");
+    assert!(handle.is_index_only());
+    assert_eq!((handle.id(), handle.version(), handle.kind()), (B, b, unregistered));
+    // A read of it as another kind fails as for a loaded asset.
+    let typed = harness.catalog().get_typed(AssetRef::<Text>::new(B), b);
+    assert_eq!(failure_of(typed), Some(failed(B, Some(b), ErrorKind::InvalidData)));
 
     // Content stored under a version it does not hash to, as after disk corruption.
     let claimed = text("what the index promised").version();

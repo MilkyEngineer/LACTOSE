@@ -1,9 +1,9 @@
 //! Residency: what keeps a published version in a store, what lets it go, and the budgets
 //! a store applies (the milestone 3 plan, decisions 5.11 and 5.14; D173).
 //!
-//! **Status: facade.** `README.md`, "Residency", is the full statement. The trait is
-//! declared beside [`AssetCatalog`] and not as new methods of it, so that a store written
-//! against the two earlier traits builds unchanged and unloads nothing.
+//! `README.md`, "Residency", is the full statement. The trait is declared beside
+//! [`AssetCatalog`] and not as new methods of it, so that a store written against the two
+//! earlier traits builds unchanged and unloads nothing.
 
 use core::num::NonZeroU64;
 

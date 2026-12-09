@@ -64,17 +64,23 @@ impl CookedHeader {
     /// copied to be hashed.
     #[must_use]
     pub fn version_of(&self, bytes: &[u8]) -> AssetVersion {
-        let mut hashed = Vec::with_capacity(24 + 8 * self.dependencies.len());
-        hashed.extend_from_slice(&self.kind.0.to_le_bytes());
-        hashed.extend_from_slice(&self.format_version.to_le_bytes());
-        let count = u32::try_from(self.dependencies.len()).expect("fewer than 2^32 dependencies");
-        hashed.extend_from_slice(&count.to_le_bytes());
-        for dependency in &self.dependencies {
-            hashed.extend_from_slice(&dependency.to_bits().to_le_bytes());
-        }
-        hashed.extend_from_slice(&xxh64(bytes, 0).to_le_bytes());
-        AssetVersion::from_hash(xxh64(&hashed, 0))
+        version_with(self, xxh64(bytes, 0))
     }
+}
+
+/// [`CookedHeader::version_of`] for content whose xxh64 is `content`, however it was
+/// hashed.
+pub(crate) fn version_with(header: &CookedHeader, content: u64) -> AssetVersion {
+    let mut hashed = Vec::with_capacity(24 + 8 * header.dependencies.len());
+    hashed.extend_from_slice(&header.kind.0.to_le_bytes());
+    hashed.extend_from_slice(&header.format_version.to_le_bytes());
+    let count = u32::try_from(header.dependencies.len()).expect("fewer than 2^32 dependencies");
+    hashed.extend_from_slice(&count.to_le_bytes());
+    for dependency in &header.dependencies {
+        hashed.extend_from_slice(&dependency.to_bits().to_le_bytes());
+    }
+    hashed.extend_from_slice(&content.to_le_bytes());
+    AssetVersion::from_hash(xxh64(&hashed, 0))
 }
 
 /// The output of a [`Processor`]: cooked bytes and their header.
@@ -385,7 +391,6 @@ mod tests {
     /// Held for `residency-impl`: however the content is cut, the check ends with the
     /// version `version_of` gives, and refuses any other.
     #[test]
-    #[ignore = "facade: `VersionCheck` is `todo!()` until `residency-impl` (D173)"]
     fn a_check_in_pieces_is_the_whole_check() {
         let header = CookedHeader::new(Text::KIND, 3, [ID]);
         let content: Vec<u8> = (0..1000_u32).map(|n| (n * 7 + 3) as u8).collect();

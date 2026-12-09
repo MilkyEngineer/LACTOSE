@@ -1,25 +1,8 @@
 //! The reference store as an [`AssetResidency`] and a [`ResidencyHarness`] (D173).
-//!
-//! **Status: facade.** `residency-impl` writes these bodies, and with them the reference
-//! store's part of the amendment that needs no new signature: holds and standing claims in
-//! its state; its loads accepted, and charged or refused, in the step of the call that
-//! asks, where today a request is only queued; the accepted loads run by `settle` one at
-//! a time in the order `LoadPriority` gives; a version of a kind with no loader published
-//! from the index; and a source that remembers the order its versions were provided in,
-//! so that a withdrawal names the one behind. Until then nothing that runs reaches them:
-//! the one caller is `conformance::run_residency`, and every test that calls it is
-//! ignored.
-
-#![allow(
-    dead_code,
-    unused_variables,
-    reason = "facade: every deciding body is `todo!()`; `residency-impl` removes this with \
-              the module's last one"
-)]
 
 use lactose_core::Result;
 
-use super::ReferenceStore;
+use super::{ReferenceStore, key_of};
 use crate::budget::{Budgets, LoadPriority};
 use crate::conformance::ResidencyHarness;
 use crate::handle::PinnedTable;
@@ -30,27 +13,39 @@ use crate::version::{AssetSet, AssetVersion};
 
 impl AssetResidency for ReferenceStore {
     fn hold(&self, set: &AssetSet, priority: LoadPriority) -> HoldId {
-        todo!()
+        let mut state = self.state();
+        let hold = state.hold(set, priority);
+        state.finish_step();
+        hold
     }
 
     fn pinned(&self, hold: HoldId) -> Option<Readiness<PinnedTable>> {
-        todo!()
+        let state = self.state();
+        let set = &state.holds.get(&hold)?.set;
+        Some(state.pinned(set))
     }
 
     fn release(&self, hold: HoldId) -> Result<()> {
-        todo!()
+        let mut state = self.state();
+        state.release(hold)?;
+        state.finish_step();
+        Ok(())
     }
 
     fn unload(&self, id: AssetId, version: AssetVersion) {
-        todo!()
+        let mut state = self.state();
+        state.unload(key_of(id, version));
+        state.finish_step();
     }
 
     fn set_budgets(&self, budgets: Budgets) {
-        todo!()
+        let mut state = self.state();
+        state.set_budgets(budgets);
+        state.finish_step();
     }
 
     fn stats(&self) -> ResidencyStats {
-        todo!()
+        self.state().stats()
     }
 }
 
@@ -59,8 +54,11 @@ impl ResidencyHarness for ReferenceStore {
         self
     }
 
+    /// The index falls back to the version provided last of those the source still holds.
     fn withdraw(&self, id: AssetId, version: AssetVersion) {
-        todo!()
+        let mut state = self.state();
+        state.withdraw(id, version);
+        state.finish_step();
     }
 
     /// Its loads run only inside `settle`, on the caller's thread.

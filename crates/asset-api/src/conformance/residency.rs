@@ -2,9 +2,9 @@
 //! publication of a kind with no loader, and a version withdrawn from the store's source
 //! (D173).
 //!
-//! The checks are written against the contract and are held for `residency-impl`: no
-//! store passes them before it, the [`ReferenceStore`](super::ReferenceStore) included,
-//! whose residency is `todo!()`.
+//! The checks are written against the contract: the
+//! [`ReferenceStore`](super::ReferenceStore) passes them, and `tests/conformance.rs` runs
+//! them against stores that break one rule each, to show each check notices its rule.
 //!
 //! Loads end when they please in a store that loads on workers, so a check that needs a
 //! load to stay in flight closes the suite's [`Gate`]: the loaders the suite hands the
@@ -693,7 +693,7 @@ fn a_released_hold_cancels_what_only_it_wanted<H: ResidencyHarness>(harness: &H,
         let held = hold(harness, [B], 0);
         release(harness, held);
         assert_eq!(generation(harness), start, "a cancelled load moves nothing");
-        assert_eq!(stats(harness).cancelled, 1);
+        assert_eq!(stats(harness).cancelled, 1, "cancelled in the step of the release");
     }
     harness.settle();
     assert_eq!(gate.entered(), ["alpha"], "a cancelled load that had not started never runs");
@@ -808,7 +808,7 @@ fn an_unload_cancels_a_standing_load<H: ResidencyHarness>(harness: &H, gate: &Ga
         let held = hold(harness, [C], 0);
         harness.residency().unload(B, b);
         harness.residency().unload(C, c);
-        assert_eq!(stats(harness).cancelled, 1);
+        assert_eq!(stats(harness).cancelled, 1, "a load a hold wants stays");
         release(harness, held);
         assert_eq!(stats(harness).cancelled, 2, "now nothing wants C's load");
     }
@@ -857,7 +857,8 @@ fn a_waiting_load_takes_its_highest_priority<H: ResidencyHarness>(harness: &H, g
         hold(harness, [D], 2);
     }
     harness.settle();
-    assert_eq!(gate.entered(), ["alpha", "delta", "bravo", "gamma"]);
+    let order = ["alpha", "delta", "bravo", "gamma"];
+    assert_eq!(gate.entered(), order, "a second hold raises a waiting load");
 }
 
 fn a_released_hold_lowers_what_it_raised<H: ResidencyHarness>(harness: &H, gate: &Gate) {
@@ -876,7 +877,7 @@ fn a_released_hold_lowers_what_it_raised<H: ResidencyHarness>(harness: &H, gate:
         assert_eq!(stats(harness).cancelled, 0, "the other hold still wants it");
     }
     harness.settle();
-    assert_eq!(gate.entered(), ["alpha", "bravo", "delta"]);
+    assert_eq!(gate.entered(), ["alpha", "bravo", "delta"], "the raise went with its hold");
 }
 
 fn a_dependency_waits_at_its_dependants_priority<H: ResidencyHarness>(harness: &H, gate: &Gate) {
@@ -894,7 +895,8 @@ fn a_dependency_waits_at_its_dependants_priority<H: ResidencyHarness>(harness: &
         hold(harness, [D], 3);
     }
     harness.settle();
-    assert_eq!(gate.entered(), ["alpha", "gamma", "delta", "bravo"]);
+    let order = ["alpha", "gamma", "delta", "bravo"];
+    assert_eq!(gate.entered(), order, "a dependency waits at its dependant's priority");
 }
 
 fn a_waiting_load_is_not_overtaken<H: ResidencyHarness>(harness: &H, gate: &Gate) {
@@ -1049,7 +1051,11 @@ fn a_load_larger_than_the_window_is_refused<H: ResidencyHarness>(harness: &H, ga
     let both = hold(harness, [B], 0);
     harness.settle();
     let now = stats(harness);
-    assert_eq!((now.refused_resident, now.refused_in_flight), (1, 1));
+    assert_eq!(
+        (now.refused_resident, now.refused_in_flight),
+        (1, 1),
+        "the memory budget refuses, once"
+    );
 
     harness.residency().set_budgets(Budgets::UNBOUNDED);
     let again = hold(harness, [B], 0);
