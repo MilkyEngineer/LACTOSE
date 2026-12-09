@@ -328,8 +328,21 @@ to this backend, and the lane owes:
   the copy and the step grow with the triangles within the bodies' reach: 128 manifolds
   and 61 kB of narrow phase under 32 bodies on 2 m cells, 19,718 and 3.26 MB on 62 mm
   cells, in the first review's probe (`physics-api`'s README, "What a bound collision
-  costs", has the table and the load). What bounds the density is the rule the
-  milestone's plan names (D174).
+  costs", has the table and the load). What bounds the density is the cook's density
+  rule (D174; the milestone 3 plan's decision 5.12): the cook refuses a region's
+  collision of which a cube of edge 1.25 m, placed anywhere, meets more than 32
+  triangles' bounding boxes. parry lists a body's triangles by bounding box: the body's
+  axis-aligned box, loosened by the prediction distance, 0.02 m with no contact skin and
+  no soft CCD, which this crate sets on no collider, and grown on each side by a tenth of
+  its extent, at most 0.1 m (`parry3d-f64` 0.31.1,
+  `src/query/contact_manifolds/contact_manifolds_trimesh_shape.rs`). It keeps a manifold
+  for each triangle listed. So a body whose box is 1 m across reaches 1.24 m, which the
+  cube holds, and has at most 32 manifolds against one region; a body that turns has a
+  wider box. No bind here reads the rule.
+  Lane `cook-collision` holds it and its count, and owes the test in this crate that
+  ties the cook's count to the solver's: a ball of radius 0.5 m on a mesh at the rule's
+  limit holds no more manifolds than the figure. The two figures are provisional, and
+  `budgets` sets them.
 - **`structure_hash`** is over a byte image this file states once it exists: the
   vertices and the triangles as stored and every node of the tree, bounds and links, in
   storage order, so that a difference in any float the build computed changes it.
@@ -340,7 +353,12 @@ to this backend, and the lane owes:
   presentation, and nothing moves the free off a frame (`physics-api`'s README, "Who
   holds it"), which is accepted at the cost below and is not yet known for an allocator
   that hands the memory back to the system at once. And, on a quiet machine into a full
-  ring, a slot's take and the step over a mesh at the density the plan's rule allows.
+  ring, a slot's take and the step over a mesh at the limit of the cook's density rule,
+  32 triangles' bounding boxes in a cube of edge 1.25 m: fifty bodies at rest on a flat
+  sheet at 0.5 m, which is at that limit, beside the same bodies on a primitive (the
+  milestone 3 plan's row `collision-impl`). `budgets` sets the rule's two figures from
+  that reading; the rule and its count are lane `cook-collision`'s, and the reading needs
+  no count from the cook.
   The concurrency review's probe gives the figures to expect (one flat grid a row, built
   and dropped on a performance core of an Apple M1 at a load average of about 20; a
   reviewer's probe on a loaded machine, which the lane's own measurement replaces):

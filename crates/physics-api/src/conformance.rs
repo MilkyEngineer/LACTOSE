@@ -1301,7 +1301,7 @@ pub fn region_collision(
 /// does not normalise, a `max_distance` that is NaN, infinite or negative, a radius that
 /// is NaN, infinite, zero or negative), which must answer nothing.
 ///
-/// Fails with `InvalidData` naming the first row answered otherwise.
+/// Fails with `InvalidData` naming the first row, in the order asked, answered otherwise.
 #[expect(unused_variables, reason = "facade: `collision-impl` writes the body")]
 pub fn mesh_queries(mesh: &CollisionMesh, first: usize) -> Result<u64> {
     todo!("collision-impl")
@@ -1319,8 +1319,8 @@ pub fn mesh_queries(mesh: &CollisionMesh, first: usize) -> Result<u64> {
 /// infinite and negative, no triangle, a vertex with a NaN (in a NaN's other encoding
 /// too) and with an infinite component, an index equal to the vertex count, a triangle
 /// that repeats an index, and one that names two equal vertices (`InvalidData`); and the
-/// terrain's bytes with the sign bit set in one zero scalar, of a vertex's component, of
-/// the friction and of the restitution, each refused by the decode, naming the field
+/// terrain's bytes with one scalar written as `-0.0`, in turn a vertex's zero component,
+/// the friction and the restitution, each refused by the decode, naming the field
 /// (`InvalidData`): the cooked form holds no `-0.0`.
 ///
 /// Accepted, built, and answering a ray onto them with a finite hit: a single triangle;

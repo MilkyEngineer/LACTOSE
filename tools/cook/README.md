@@ -133,15 +133,19 @@ dependency.
 
 **Declared, not cooked** (D174). `lactose-physics-api` declares the kind's shape
 (`crates/physics-api/README.md`, "A region's collision"). Nothing in this crate writes the
-kind today. Two pieces of work write it, and they are not one lane's by this text:
+kind today. Two lanes write it, by the milestone 3 plan's rows of their names:
 
 - **What lane `collision-impl` writes**: the kind, its encoding and a source's export.
   The export is, under `cook-mesh`'s rule from a source to its kinds, one mesh source's
   triangles as a `MeshSource` in the source's own space, which needs no region and no
   placement.
-- **Assembling a region's mesh** (the two bullets "One asset a region" and "What goes in
-  it" below) is the cook's, under the row the plan names: it needs the region's
-  placements, which are the output of the cook's region step.
+- **What lane `cook-collision` writes**: the assembly of a region's one mesh (the two
+  bullets "One asset a region" and "What goes in it" below), and the density rule with
+  its count ("Its density" below). The assembly is a module under the step from a scene
+  source to its regions, which lane `cook-region` owns, and it takes its parts from the
+  cook modules that register one: the scenery's, from `collision-impl`'s export, and
+  later the terrain's. It follows both lanes, since it needs the region's placements,
+  which are the region step's output, and the encoding and a source's export.
 
 What both are held to:
 
@@ -168,9 +172,20 @@ What both are held to:
   `MeshSurface`s differ are refused (`InvalidData`).
 - **Its size.** The length of the bytes written is the figure the region collision budget
   reads at run time (`PhysicsConfig::region_collision_bytes`), and the pack's index holds
-  it. That figure bounds how much mesh a region has, not how finely it is cut: what
-  bounds the density of its triangles is the rule the milestone's plan names (D174), and
-  where that rule is the cook's, it is checked where the mesh is assembled.
+  it. That figure bounds how much mesh a region has, not how finely it is cut.
+- **Its density.** How finely a region's collision is cut is bounded by the cook's
+  density rule (D174; the milestone 3 plan's decision 5.12): the cook refuses a region's
+  collision of which a cube of edge 1.25 m, placed anywhere, meets more than 32
+  triangles' bounding boxes. The rule is checked on the region's assembled mesh, so
+  triangles that different parts stack or lay across one another are counted together,
+  and a region over it fails the cook. The cube holds the reach of a body up to 1 m
+  across, and the solver keeps a manifold for each triangle whose box meets a body's
+  reach, so such a body holds at most 32 against one region (`lactose-physics-rapier`'s
+  README, "What grows with a mesh", has the reach); the cook's count is never below the
+  solver's. The rule and its count are lane `cook-collision`'s. The two figures are
+  provisional, and `budgets` sets them. No loader and no bind reads them, so the rule is
+  no input to a simulation, and it is not one of the mesh rules of
+  `MeshSource::validate`.
 
 ## The checks
 

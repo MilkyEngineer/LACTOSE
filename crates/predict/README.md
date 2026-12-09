@@ -251,7 +251,13 @@ step and rebuilds the world there ("Reconciliation" below).
   bodies' reach, about one manifold a triangle, as the step does, so a slot's take over a
   finely cut mesh is a cost the 100 µs budget has not been measured against
   (`crates/physics-api/README.md`, "A region's collision", what a bound collision costs),
-  and the density is bounded by the rule the milestone's plan names. On a quiet Apple M1
+  and the density is bounded at the cook and by nothing here: the cook's density rule
+  refuses a region's collision of which a cube of edge 1.25 m, placed anywhere, meets more
+  than 32 triangles' bounding boxes. Lane `cook-collision` holds the rule, and its two
+  figures are provisional until `budgets` sets them. The rule bounds a body's share and
+  not a world's, so what a slot over a mesh is held to is `budgets`' to state from
+  `collision-impl`'s reading of a slot's take over a mesh at the rule's limit. On a quiet
+  Apple M1
   the slot of the spike's thrown scene at that count, its physics part as the backend's bytes,
   took 140.8 µs to snapshot, 135.2 µs of it the physics snapshot, and 193.0 µs to restore
   (the byte form's first quiet window,
