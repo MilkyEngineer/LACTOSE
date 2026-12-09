@@ -22,8 +22,8 @@ use crate::records::{
 };
 use crate::scatter::ScatterEntry;
 use crate::scene::{
-    Admission, HeapLayout, MemoryReport, Pool, PoolUse, RegionArrival, RegionStatus, SceneStats,
-    SlotRun,
+    Admission, HeapLayout, MemoryReport, Pool, PoolUse, RegionArrival, RegionStatus, SceneDesc,
+    SceneStats, SlotRun,
 };
 use crate::slots::{Slot, SlotTable};
 
@@ -935,6 +935,13 @@ impl Scene {
             queue.push((Of::Block(region), vec![segment]));
         }
         for (of, segments) in queue {
+            // A frame never splits a unit, and `with_scene` holds `arrival_bytes` to this
+            // bound alone; a texture's is `arrival_bytes` itself, checked above.
+            debug_assert!(
+                segments.iter().all(|segment| matches!(segment.target, Target::Image { .. })
+                    || segment.unit <= u64::from(SceneDesc::LARGEST_WHOLE_UNIT)),
+                "a unit carried whole above `SceneDesc::LARGEST_WHOLE_UNIT`"
+            );
             let total = segments.iter().map(|segment| segment.len).sum();
             bytes += total;
             let id = self.next_item;

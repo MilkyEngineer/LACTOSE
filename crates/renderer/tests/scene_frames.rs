@@ -1150,7 +1150,8 @@ fn the_first_frames_compile_one_plan_and_vacate_every_line_before_the_scatter() 
 /// texture admitted before the first frame is carried into tables equal to those of the same set
 /// admitted after an empty first frame, whose seed lay under nothing. A seed copied beside
 /// a frame's bytes would zero the first word of the table it shares, the material
-/// record's base colour among them.
+/// record's base colour among them, or, on null, is refused earlier as an overlapping
+/// copy.
 #[test]
 fn the_first_frame_seeds_no_table_it_carries_bytes_into() {
     run(|ctx| {
