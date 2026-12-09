@@ -12232,6 +12232,37 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
   every lookup and the generation are read under the store's one lock; `LoadPriority` is
   recorded and orders nothing; the version check and the loader are one call. Section 3,
   section 5.1 and section 4's line for `asset-api` are amended with this entry.
+- Addendum (lane `residency-impl`, its two fix rounds and their reviews; 2026-12-10): *the
+  stores' bodies: the hooks a test holds, the version check's piece, a keeping that follows
+  what a step changed, and lookups that pass a slot a writer wants.* The hooks a test holds
+  are behind the feature `test-hooks`, which only the crate's dev-dependency on itself turns
+  on: a step hook at three points, a lookup hook, a hook between a load's version check and
+  its second check, the writer's slot timing, and the keeping's check and work count;
+  `silo.load` gains the causes `hold`, `rename` and `retire`; the version check's piece is
+  256 KiB from the measured hash rate; the reference store and SILO ask, when they make a
+  version current again, for each dependency with no current version (thirtieth residency
+  check). Fix round 1: SILO's keeping is incremental. A hold, a claim, an acceptance and a
+  publication raise what lies below what they name; a release, an `unload`, a cancellation, a
+  renaming and a load's end lower it, checking only the region below again against what
+  reaches it from outside; so a step's keeping follows what it changed, not what the store
+  holds. A walk of the whole store from its claims and holds stays as a test-only oracle,
+  checked after every step of the crate's tests and of the conformance suite, and a count of
+  the keeping's work holds the bound. A hold's priority reaches every load its walk reaches,
+  through a current version's dependencies as through a load's (thirty-first check). An asset
+  a retirement or a withdrawal leaves named by no version and with no current version answers
+  `NotFound` from that step whatever wanted its load, and a load only a claim wanted is not
+  cancelled: it ends resident and not current, an answer for `get` alone (thirty-second check;
+  the facade's definition of `Pending` amended). Each lookup slot carries the writer's mark,
+  an `AtomicBool` set before the writer waits for the slot's write lock and cleared once it
+  holds it, both `Relaxed`; a lookup passes a marked slot as it passes `WouldBlock`, so a
+  step's writer waits for at most one answer on each thread that reads, where `std`'s lock let
+  lookups that overlap on several threads keep it out for as long as they overlapped. Fix
+  round 2: what reaches a region's asset from outside it is read from a count the store keeps
+  for each asset, of the reaches that the loads and current versions declaring it pass on,
+  kept wherever a reach, a load, a renaming's asked priority or a current version changes,
+  less what the region's own loads and versions pass; the oracle recounts it after every step,
+  and checked tests hold its count of holds and its keeping where a renaming asks more of a
+  load (`tests/keeping.rs`).
 
 **D174. A region's static collision is one cooked `CollisionMesh`, bound into each world's solver by reference and with no row: no `ShapeKind::Mesh`, a name derived from the region, the structure built by the loader inside the boundary, a bind at the physics sync point from the region's table alone, a snapshot that carries an `Arc` and sixteen bytes and no part of the mesh, a bound in cooked bytes inside the boundary, and the route to `acos` closed by what is never computed** (§5.3, §8.2, §9.4, §10, §13, §14, §15.5, §16, `lactose-physics-api`, `lactose-physics-rapier`, `lactose-predict`, `tools/cook`, `tools/xtask`, `docs/plans/milestone-3.md`, `docs/verification.md`)
 - Why: the milestone 3 plan's row `collision-design` and its decisions 5.12 and 5.14 fix what

@@ -2,9 +2,8 @@
 //! store: the harness that turns the suite's `provide` into a pack on disk and a mount,
 //! and its `settle` into [`Store::settled`].
 //!
-//! The residency checks (D173) are held for `residency-impl`: the store's residency and
-//! [`Store::retire`] are `todo!()`, so the test that runs them is ignored. The harness's
-//! `withdraw` is a pack retired by the path it was mounted from.
+//! The residency checks (D173) run too: the harness's `withdraw` is a pack retired by the
+//! path it was mounted from.
 
 #![forbid(unsafe_code)]
 
@@ -48,6 +47,8 @@ impl OnDisk {
         let created = wait_on(executor, io.create_dir_all(dir.clone()), LIMIT);
         created.expect("the check's directory");
         let store = Store::new(executor.clone(), io.clone(), loaders).expect("one loader per kind");
+        // Every step's keeping is checked against a sweep from the claims and holds.
+        store.check_residency();
         Self {
             executor: executor.clone(),
             io: io.clone(),
@@ -78,9 +79,9 @@ impl Harness for OnDisk {
         self.mounted.lock().expect("no check panics with it held").push((id, version, path));
     }
 
-    /// Under the residency checks this also waits until the task of every load accepted
-    /// before the call, a cancelled one's included, has ended, as `ResidencyHarness`
-    /// requires: `residency-impl` makes `Store::settled` wait for those tasks.
+    /// This also waits until the task of every load accepted before the call, a cancelled
+    /// one's included, has ended, as `ResidencyHarness` requires: `Store::settled` waits
+    /// for those tasks.
     fn settle(&self) {
         wait_on(&self.executor, self.store.settled(), LIMIT);
     }
@@ -159,10 +160,7 @@ fn the_store_conforms_over_raw_and_compressed_packs() {
     executor.shutdown();
 }
 
-/// Held for `residency-impl`, which removes the `ignore` with the store's last `todo!()`.
-/// Ignored, it is compiled and never run, so no test that runs reaches one.
 #[test]
-#[ignore = "facade: the store's residency is `todo!()` until `residency-impl` (D173)"]
 fn the_store_conforms_to_residency_over_raw_and_compressed_packs() {
     let executor = Executor::builder().build().expect("an executor");
     let platform = executor.platform().as_ref();

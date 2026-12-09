@@ -120,9 +120,10 @@ packages = ["lactose-ecs", "lactose-rhi-null"]
 separate = [
   # A binary has one `#[global_allocator]`. Each of these installs its own to count
   # allocations, which in the package's one binary would count every other test too (and
-  # `lactose-asset`'s two could not share it).
+  # `lactose-asset`'s three could not share it).
   "lactose-asset::drop",
   "lactose-asset::index",
+  "lactose-asset::memory",
   "lactose-ecs::alloc",
   "lactose-input::lookup",
   "lactose-io::requests",

@@ -7,10 +7,10 @@
 //! at least one of them: the first fails two, a store whose generation stands still at a
 //! cook and one whose generation moves.
 //!
-//! The residency checks (D173) are held for `residency-impl`: the reference store's
-//! residency is `todo!()`, so the one test that runs them is ignored, and the stores that
-//! break one residency rule each are that lane's, listed in `README.md`, "What holds each
-//! rule".
+//! The residency checks (D173) run here against the reference store. The stores that break
+//! one residency rule each break it inside a step, where a wrapper like [`Broken`] cannot
+//! reach, so they are the reference store's own, tested in
+//! `src/conformance/reference/broken.rs` (`README.md`, "What holds each rule").
 
 #![forbid(unsafe_code)]
 
@@ -29,10 +29,7 @@ fn reference_store_conforms() {
     conformance::run(ReferenceStore::new);
 }
 
-/// Held for `residency-impl`, which removes the `ignore` with the reference store's last
-/// `todo!()`. Ignored, it is compiled and never run, so no test that runs reaches one.
 #[test]
-#[ignore = "facade: the reference store's residency is `todo!()` until `residency-impl` (D173)"]
 fn reference_store_conforms_to_residency() {
     conformance::run_residency(ReferenceStore::new);
 }

@@ -9,12 +9,14 @@ use crate::common;
 use std::future::Future;
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::task::{Context, Poll, Wake, Waker};
 
 use common::*;
 use lactose_asset::Settled;
-use lactose_asset_api::{AssetCatalog, AssetSet, LoadPriority, Readiness};
+use lactose_asset_api::{
+    AssetCatalog, AssetResidency, AssetSet, LoadPriority, PublishedAssets, Readiness,
+};
 use lactose_core::AllocTag;
 
 const NOW: LoadPriority = LoadPriority(0);
@@ -196,4 +198,143 @@ fn a_wait_is_woken_by_the_publish_that_ends_it() {
 #[test]
 fn a_wait_is_woken_by_the_failure_that_ends_it() {
     assert_eq!(woken_when("settling_woken_failure", b"refuse"), (1, false));
+}
+
+/// A load cancelled inside its loader's call has left the window and every answer, but
+/// `settled()` waits for its task: the call returns and its result is dropped, and only
+/// then does the wait end (`README.md`, "Settling").
+#[test]
+fn settled_waits_for_the_task_of_a_load_cancelled_inside_its_call() {
+    let env = Env::with_background_workers("settling_cancelled", 2);
+    let (loaders, gate) = test_loaders();
+    let store = env.store(loaders);
+    let x = id("cancelled in its call");
+    env.provide(&store, &[(x, gated(b"cancelled", []))]);
+    gate.hold(b"cancelled");
+    let held = store.hold(&set_of([x]), NOW);
+    gate.wait_entered(b"cancelled");
+    store.release(held).unwrap();
+    let now = stats(&store);
+    assert_eq!((now.cancelled, now.in_flight_bytes), (1, 0), "cancelled, out of the window");
+
+    let mut settled = pin!(store.settled());
+    for _ in 0..3 {
+        assert_eq!(poll(settled.as_mut()), Poll::Pending, "the cancelled call is still held");
+        std::thread::yield_now();
+    }
+    assert!(gate.returned().is_empty());
+    gate.open(b"cancelled");
+    env.wait(settled);
+    assert_eq!(gate.returned(), [b"cancelled".to_vec()], "settled after the call returned");
+    assert_eq!(store.newest(x).map(|_| ()), Readiness::Pending, "published nothing");
+    assert_eq!(stats(&store).resident_bytes, 0);
+    env.shutdown();
+}
+
+/// The run comparison of a load's end ("Settling, cancellation and shutdown"): the result of
+/// a cancelled run that arrives while a later run of the same version is in flight is
+/// dropped, and the later run reads and calls its loader. The one worker is held in the
+/// first run's loader's call while the version is cancelled and accepted again, so the
+/// second run has started, in the window, and waits for the worker when the first ends.
+#[test]
+fn a_stale_runs_result_is_dropped_while_a_later_run_of_its_version_is_in_flight() {
+    let env = Env::with_background_workers("settling_stale_run", 1);
+    let (loaders, gate) = test_loaders();
+    let store = env.store(loaders);
+    let (x, y) = (id("stale x"), id("stale y"));
+    env.provide(&store, &[(x, gated(b"xxxxx", [])), (y, gated(b"yyyyy", []))]);
+    window(&store, 5);
+    gate.hold(b"xxxxx");
+    let first = store.hold(&set_of([x]), NOW);
+    gate.wait_entered(b"xxxxx");
+    store.release(first).unwrap();
+    let second = store.hold(&set_of([x]), NOW);
+    // Y waits for the window the second run of X holds.
+    let other = store.hold(&set_of([y]), NOW);
+    assert_eq!(store.stats().cancelled, 1);
+    gate.open(b"xxxxx");
+    env.settle(&store);
+    let order = [b"xxxxx".to_vec(), b"xxxxx".to_vec(), b"yyyyy".to_vec()];
+    assert_eq!(gate.entered(), order, "the second run read and loaded before the window let Y in");
+    assert!(store.pinned(second).unwrap().ready().is_some());
+    for hold in [second, other] {
+        store.release(hold).unwrap();
+    }
+    env.shutdown();
+}
+
+/// The second check of a load's run ("Settling, cancellation and shutdown"): a load
+/// cancelled once its run has passed its version check calls no loader, though the store
+/// is open. The run is held there by the store's load hook while the hold is released.
+#[test]
+fn a_load_cancelled_after_its_version_check_calls_no_loader() {
+    let env = Env::new("settling_second_check");
+    let (loaders, gate) = test_loaders();
+    let store = env.store(loaders);
+    let x = id("checked, then cancelled");
+    let cooked = gated(b"never loaded", []);
+    let version = cooked.version();
+    env.provide(&store, &[(x, cooked)]);
+    let (arrived, at_hook) = mpsc::channel();
+    let (go, resume) = mpsc::channel::<()>();
+    let resume = Mutex::new(resume);
+    store.pause_loads(Some(Arc::new(move |asset| {
+        if asset == x {
+            arrived.send(()).unwrap();
+            let resume = resume.lock().unwrap();
+            resume.recv_timeout(LIMIT).expect("the test lets the run go on");
+        }
+    })));
+    let held = store.hold(&set_of([x]), NOW);
+    at_hook.recv_timeout(LIMIT).expect("the run passed its version check");
+    store.release(held).unwrap();
+    assert_eq!(store.stats().cancelled, 1, "cancelled in the release's step");
+    go.send(()).unwrap();
+    env.settle(&store);
+    store.pause_loads(None);
+    assert!(gate.entered().is_empty(), "no loader's call begins for a cancelled load");
+    assert!(matches!(store.get(x, version), Readiness::Pending), "and nothing is recorded");
+    env.shutdown();
+}
+
+/// The cancellation that wakes ("Settling, cancellation and shutdown"): a wait whose last
+/// load is cancelled before it started, so that no run of it ends to wake the wait, is
+/// woken by the step that cancels it. One load holds the window; a load of a lower priority
+/// is accepted, the wait first polled, and a load of a higher priority accepted after that
+/// starts first once the window frees. Releasing the waiting load then ends the wait.
+#[test]
+fn a_wait_is_woken_by_the_cancellation_of_a_load_that_never_started() {
+    let env = Env::new("settling_cancel_wakes");
+    let (loaders, gate) = test_loaders();
+    let store = env.store(loaders);
+    let (z, y, w) = (id("wake z"), id("wake y"), id("wake w"));
+    let cooked = [(z, gated(b"zzzzz", [])), (y, gated(b"yyyyy", [])), (w, gated(b"wwwww", []))];
+    env.provide(&store, &cooked);
+    window(&store, 5);
+    gate.hold(b"zzzzz");
+    gate.hold(b"wwwww");
+    let first = store.hold(&set_of([z]), NOW);
+    gate.wait_entered(b"zzzzz");
+    let low = store.hold(&set_of([y]), LoadPriority(0));
+    let mut settled = pin!(store.settled());
+    let woken = Arc::new(Counting::default());
+    let waker = Waker::from(Arc::clone(&woken));
+    let mut cx = Context::from_waker(&waker);
+    assert!(settled.as_mut().poll(&mut cx).is_pending(), "Z and Y are in flight");
+    let high = store.hold(&set_of([w]), LoadPriority(10));
+    gate.open(b"zzzzz");
+    // W starts only once Z's end has freed the window, and that step woke the wait.
+    gate.wait_entered(b"wwwww");
+    assert!(settled.as_mut().poll(&mut cx).is_pending(), "Y waits behind W");
+    let before = woken.0.load(Ordering::SeqCst);
+    store.release(low).unwrap();
+    assert!(woken.0.load(Ordering::SeqCst) > before, "the cancelling step woke the wait");
+    assert_eq!(settled.as_mut().poll(&mut cx), Poll::Ready(()), "and it is over");
+    assert!(!gate.entered().iter().any(|bytes| bytes == b"yyyyy"), "Y never started");
+    gate.open(b"wwwww");
+    env.settle(&store);
+    for hold in [first, high] {
+        store.release(hold).unwrap();
+    }
+    env.shutdown();
 }

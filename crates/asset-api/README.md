@@ -10,23 +10,7 @@ and what the code that drives streaming asks of a store. The store behind it is 
 | Determinism boundary | outside; boundary crates may use its types (architecture section 8.2), so its `clippy.toml` carries the boundary's bans on files, the environment, subprocesses, the network and the standard library's thread creation; the conformance suite's one threaded check lifts the thread ban on its one item, and the `conformance` feature that compiles the suite is library code that `[dev_only_features]` in `crate-tiers.toml` holds to dev-dependency edges, which `cargo xtask tiers` checks |
 | Unsafe | none, `#![forbid(unsafe_code)]`. `AssetRef<T>` is plain data through `lactose_core::typed_plain_data!`, whose `unsafe impl`s are justified in `crates/core/SAFETY.md` |
 
-**Status: implemented, with the residency amendment a facade (D173).** What this crate held
-before milestone 3 is implemented and tested: identity, versions, handles, loaders, the two
-earlier store traits, `conformance::run` and the reference store behind it. Of the amendment,
-every signature is final and these have their bodies: the values (`HoldId`, `ResidencyStats`,
-`Budgets`, `IoBudget`), `UntypedHandle::from_index` and `is_index_only`,
-`PinnedTable::handles` and `from_handles`, `PublishedAssets::pin_table`'s provided body and
-`PinnedTable::pin`'s check of its answer, `ErasedLoader::load_checked`, `CheckedVersion`,
-and the static assertions in `lib.rs`. These are `todo!()` until lane `residency-impl`:
-`VersionCheck`'s three bodies, and the reference store's `AssetResidency` and
-`ResidencyHarness`. No test that runs reaches one; "Conformance" says how.
-
-Three rules below are stated ahead of the stores, which `residency-impl` brings to them:
-a kind with no loader is published from the index (both stores still fail it with
-`Unsupported`, and `conformance::run` still expects that); a lookup waits behind no step
-(SILO still reads every lookup under its one lock); and a load is accepted in the step of
-the call that asks (the reference store still queues a request and decides it in `settle`).
-Each is marked **(ahead)** where it is stated.
+**Status: implemented**, the residency amendment (D173) included.
 
 Amending a signature is allowed in the change that needs it. Say so in the change description
 and list what changed, because `ecs`, `sim`, `bundle`, `asset`, `app`, the renderer and the
@@ -68,7 +52,7 @@ what gives it, with no workaround.
 
 | Consumer | Needs | Gets |
 |---|---|---|
-| `residency-impl` (`lactose-asset`, and this crate's reference store) | Every rule as a sentence a test can fail, and the list of what it replaces | "Behaviour the signatures cannot express", "What holds each rule", and "What `residency-impl` replaces" under "Conformance" |
+| `residency-impl` (`lactose-asset`, and this crate's reference store) | Every rule as a sentence a test can fail | "Behaviour the signatures cannot express" and "What holds each rule" |
 | `stream-design`, `stream-impl`: the streaming driver in `lactose-app` | To keep a region's set resident at a priority that follows its anchor; to learn when the set is published, as one table it can journal and pin; to let the set go when the region unloads; a refusal as a value and a counter; row 132's pin | `hold(set, priority)` and its `HoldId`, which the driver keeps in its own map under the `RegionId`. `pinned(hold)`: `Ready` carries the `PinnedTable`, whose `table()` is what `TickInput::assets` journals and whose handles need no second trip to the store, so the pin that replaces `Cooked::pin` cannot lose a race with an unloading. `release(hold)`. A second hold at the new priority, then a release of the first, to follow the anchor. `Readiness::Failed(AssetFailure)` from `pinned`, with `ErrorKind::ResourceExhausted` for a budget's refusal, which is the failure that reaches both ends; `ResidencyStats` for the counters. `RegionBaseline::lookup` in `lactose-asset` takes the catalogue a `&dyn AssetResidency` coerces to |
 | The renderer's entry for a region (`Renderer::admit`, `Renderer::release`, branch `scene-design`) | A region's assets whole, as the store pinned them, without naming the store; and no promise extracted from it at a release | `PinnedTable::handles()`: the slice `RegionArrival::assets` borrows. "A region's set reaching a renderer and leaving it" |
 | `io-measure` (rows 127 to 129) | To vary the pool and the bound on loads in flight independently, and read the peak | `IoBudget::in_flight_bytes` through `set_budgets`; `ResidencyStats::in_flight_peak`. `lactose-io` is unchanged: its queue stays first in, first out, and a request carries no priority, since the store submits a read only when the window admits its load |
@@ -149,7 +133,11 @@ asset in any store: a request for it does nothing and a lookup of it is `Failed`
 for a version a store has unloaded, and for one whose load was cancelled before any load of
 it had ended. An asset whose current version was unloaded has none: `newest` of it is
 `Pending`, or the failure its rule gives if a load of a version the index named has failed
-since the unloaded one was published.
+since the unloaded one was published. An asset that a change of the index leaves named by
+no version, with no current version, while a load of the version it named is in flight, is
+not `Pending`: `newest` of it is `Failed` with `NotFound` from the step of that change, as
+`request_newest` would record, whatever wanted the load; a load that a claim keeps going
+then ends as an answer for `get` alone.
 
 **What the store decides.** Which loads a store starts beyond the ones a request or a hold
 names: whether and when it reloads an asset whose newest version was asked for once the
@@ -164,7 +152,7 @@ comparable data that reuses `lactose_core::ErrorKind`, with a fixed 17-byte enco
 the event of architecture section 14. It converts into `lactose_core::Error`. A budget's
 refusal is one of these, with `ErrorKind::ResourceExhausted`, and is retried like any other.
 
-### A kind with no loader **(ahead)**
+### A kind with no loader
 
 A version whose kind the store has no loader for is published from the store's index alone
 (plan decision 5.11). Its handle is index-only: it carries the identity, the version and the
@@ -204,7 +192,7 @@ The words, as `AssetResidency`'s doc comment defines them.
   asset. A load that nothing wants is **cancelled** in the step that ends its last wanting,
   and what a change of the index renames is asked for again ("Renaming").
 - A store **accepts** a load in the step of the call that asks for it, a dependency's in the
-  step that accepts its dependant's **(ahead)**. A load **starts** when the store lets it
+  step that accepts its dependant's. A load **starts** when the store lets it
   into the window, and **ends** when it is published, fails, is refused or is cancelled.
   Every accepted load ends, and nothing waits on a cancelled load: a dependant that waited
   for one waits for its replacement ("Renaming") or is cancelled with it.
@@ -313,7 +301,8 @@ past both limits is refused by it and counted once.
 highest `LoadPriority` first and, among equals, the one it accepted first. It starts none
 ahead of one before it in that order, also not a smaller one that would fit. A load's
 priority is the highest among the requests and holds that want it when the store picks, and
-a dependency is wanted at its dependant's. Priority decides nothing else.
+a dependency is wanted at its dependant's, a resident current version's as a load's.
+Priority decides nothing else.
 
 **Setting the budgets.** The new limits apply to every load accepted or started from that
 step on. Nothing is unloaded or cancelled, and nothing started is stopped. A memory limit
@@ -328,7 +317,7 @@ fall with the state; the four counts are of the store's whole life, and the two 
 highest values their gauges have had, and neither ever falls. They change with steps that
 leave every other answer alone, so the generation does not say when to read them again.
 
-### Lookups and steps **(ahead)**
+### Lookups and steps
 
 Every method of the three traits may be called from any thread, and none waits for IO, for a
 load or for a loader.
@@ -336,7 +325,7 @@ load or for a loader.
 | Call | Is a | Takes | May wait behind | Called from |
 |---|---|---|---|---|
 | `get`, `newest`, `resolve`, `generation`, `pinned`, `stats`; the typed forms; `PinnedTable::pin`, through `pin_table`, which reads the state once for the whole table | lookup | a read lock of one of the published state's two slots, tried and never waited for, held for the lookup's read of the state | nothing: a try that fails moves to the other slot, and a lookup tries again only while the step's writer moves between the slots; never a step, a load, IO or a loader | any thread: the frame thread and frame-critical work outside systems, a tick driver at a sync point, a background task. Never a system, which reads through its region's `PinnedTable` |
-| `request`, `request_newest`, `hold`, `release`, `unload`, `set_budgets` | step | the store's lock for the whole step, then each slot's write lock in turn, to put in place the state the step built | another step, whose length follows what it accepts or ends; at a slot, until the slot has no reader while the writer runs: every read under way when it arrives, and any read that takes the slot between its wake-up and its run, so lookups that overlap from several threads can hold it longer than one answer | setup and teardown: the driver's background task, a tool, a test, and a frame thread only where no frame deadline holds. Never a system or a frame-critical job |
+| `request`, `request_newest`, `hold`, `release`, `unload`, `set_budgets` | step | the store's lock for the whole step, then each slot's write lock in turn, to put in place the state the step built | another step, whose length follows what it accepts or ends; at a slot, the reads under way there when it marks the slot: at most one answer on each thread that reads | setup and teardown: the driver's background task, a tool, a test, and a frame thread only where no frame deadline holds. Never a system or a frame-critical job |
 | A store's own steps: a load's start and its end, and in SILO a mount's indexing and `Store::retire` | step | as a step | another step | the store's background tasks; the watch loop or a tool |
 | A read through an `AssetHandle`, an `UntypedHandle` or a `PinnedTable` | neither | nothing | nothing | any thread, systems included |
 
@@ -348,31 +337,37 @@ load or for a loader.
   A step, under the store's lock, puts the state it built into the first slot and then into
   the second, each with `mem::replace` under that slot's write lock, held for the exchange
   and no longer, and never both at once; the states it took out are dropped in the step's
-  effects, after every lock is let go, so no slot is held across a drop. A lookup
-  `try_read`s the first slot, then the second if that try fails, and starts again with the
-  first if both fail. It reads the state through the slot's read guard for its whole read,
-  clones only the handles it returns, never clones the `Arc` of the state, and never waits
-  on a slot. Only `TryLockError::WouldBlock` is a failed try: a poisoned slot is read
-  through `PoisonError::into_inner`, since the state in it is whole, every exchange being
-  one assignment.
+  effects, after every lock is let go, so no slot is held across a drop. Each slot carries
+  a mark, an `AtomicBool` the writer sets before it waits for that slot's write lock and
+  clears once it holds it, both `Relaxed`: the mark carries no data, and what a lookup
+  reads is ordered by the lock alone. A lookup passes a slot whose mark it sees set, and
+  otherwise `try_read`s it: the first slot, then the second if that try fails, and again
+  the first if both fail. It reads the state through the slot's read guard for its whole
+  read, clones only the handles it returns, never clones the `Arc` of the state, and never
+  waits on a slot. Only a mark seen set and `TryLockError::WouldBlock` are failed tries: a
+  poisoned slot is read through `PoisonError::into_inner`, since the state in it is whole,
+  every exchange being one assignment.
 - A lookup is linearisable. A step takes effect when its writer's release of the first slot
   returns. The writer is the only one that writes, one step at a time, so a try of a slot
-  fails only while the writer holds that slot or waits for it; then the other slot holds the
-  state before the step being written or a later one, and every state a lookup reads was
-  the latest at some instant within the lookup. Both tries fail only if the writer left the
-  slot tried first and reached the other in between, so each round a lookup repeats is paid
-  for by a slot write that ended during the lookup, two for each step, and steps are made
-  one at a time: a lookup is lock-free, not wait-free, and repeats only while steps end
-  around it. A writer preempted inside a slot holds that slot alone, and the other answers.
+  fails only while the writer has marked that slot, waits for it or holds it, or just after,
+  for a mark seen late; then the other slot holds the state before the step being written or
+  a later one, since the writer clears a mark before it lets the slot go, and every state a
+  lookup reads was the latest at some instant within the lookup. Both tries fail only if the
+  writer left the slot tried first and reached the other in between, so each round a lookup
+  repeats is paid for by a slot write that ended during the lookup, two for each step, and
+  steps are made one at a time: a lookup is lock-free, not wait-free, and repeats only while
+  steps end around it. A writer preempted inside a slot holds that slot alone, and the other
+  answers.
 - The cost is the writer's. A step's writer, on a `Background` worker and under the store's
-  lock, waits at a slot until the slot has no reader while the writer runs: every read under
-  way when it arrives, and any read that takes the slot between its wake-up and its run, so
-  lookups that overlap from several threads can hold it longer than one answer: the
-  standard library's lock, in its futex and its queue forms, does not hand the slot to a
-  writer it wakes. A read is one entry, or a table's closure for `resolve`, `pinned` and
-  `pin_table`; while the writer waits, other steps wait behind the store's lock. A frame
-  thread preempted inside its read holds the writer up for that time, and a reader's unlock
-  may make a wake call when the writer waits. Neither is a frame's hazard: no lookup waits.
+  lock, waits at a slot for the reads under way there when it marks it, and for a read that
+  had loaded the mark just before: at most one answer on each thread that reads. Without the
+  mark, lookups that overlap from several threads could keep the writer out for as long as
+  they overlap, since the standard library's lock, in its futex and its queue forms, does
+  not hand the slot to a writer it wakes. A read is one entry, or a table's closure for
+  `resolve`, `pinned` and `pin_table`; while the writer waits, other steps wait behind the
+  store's lock. A frame thread preempted inside its read holds the writer up for that time,
+  and a reader's unlock may make a wake call when the writer waits. Neither is a frame's
+  hazard: no lookup waits.
 - The two slots are the locks a store puts on the per-frame path, of the class architecture
   section 3 permits there outside systems: held for a constant-time exchange of one
   reference, or for one lookup's read of one state, never across a wait, IO, a loader, the
@@ -487,11 +482,14 @@ until then.
 ## What holds each rule
 
 Each rule above is held by a check of `conformance::run_residency` that fails when a store
-drops it, and `residency-impl` adds to `tests/conformance.rs`, beside the twelve stores that
-break one earlier rule each, a store that breaks each rule here and fails that check on its
-own message. Where the reference store cannot break a rule, because it runs one load at a
-time on the caller's thread, the row names the SILO test and mutation instead. SILO's own
-tests are listed in `crates/asset/README.md`, "Residency".
+drops it. For each rule a store here breaks, the reference store with that one rule broken
+fails the check on the check's own message: the tests in `src/conformance/reference/broken.rs`,
+one per store in the last column. A rule breaks inside a step, where a wrapper around the
+traits such as the twelve of `tests/conformance.rs` cannot reach, so the switch is the
+reference store's own and private, and `ReferenceStore::new` breaks nothing. Where the
+reference store cannot break a rule, because it runs one load at a time on the caller's
+thread, the row names the SILO test and mutation instead. SILO's own tests are listed in
+`crates/asset/README.md`, "Residency".
 
 | Rule | Check in `run_residency` | The store that breaks it |
 |---|---|---|
@@ -515,6 +513,7 @@ tests are listed in `crates/asset/README.md`, "Residency".
 | A load's priority is the highest among those that want it | `a_waiting_load_takes_its_highest_priority` | A load that keeps the priority it was accepted at |
 | A release takes back what its hold raised | `a_released_hold_lowers_what_it_raised` | A load that keeps the highest priority it ever had |
 | A dependency is wanted at its dependant's priority | `a_dependency_waits_at_its_dependants_priority` | A dependency left at the priority of its own request |
+| A hold's priority passes through a resident current version to what it declares: a held asset's dependency that a mount renames is reloaded at the hold's priority | `a_held_dependencys_reload_waits_at_the_holds_priority` | A store whose priorities pass from a hold to its members' loads and from a load to its dependencies' loads only, never through a current version |
 | No load starts ahead of one before it in the order | `a_waiting_load_is_not_overtaken` | The reference store has one load in its window at a time, so it cannot break this. SILO under the suite, with the mutation that starts any waiting load that fits |
 | The memory budget refuses at acceptance, in the step that asked, which moves the generation, as a value and a counter, with no loader run; a dependant fails with it; nothing is retried by itself; a budget below the charge unloads nothing | `the_resident_budget_refuses_a_load` | A store with no memory limit; a store that unloads to make room; a refusal recorded without a move of the generation |
 | An accepted load is charged before it ends, and the order of the calls decides the refusal, which moves the generation in its step | `an_accepted_load_is_charged_before_it_ends` | A store that charges a load when it is published |
@@ -523,9 +522,11 @@ tests are listed in `crates/asset/README.md`, "Residency".
 | A smaller window refuses what can no longer start, in the step, which moves the generation | `a_smaller_window_refuses_what_can_no_longer_start` | A `set_budgets` that leaves waiting loads alone |
 | A kind with no loader is published from the index, unread and unhashed, and a read of it fails where it is made | `a_kind_without_a_loader_is_published_from_the_index` | A store that fails such a kind with `Unsupported`, which is the rule before D173; a store that hashes what it publishes from the index |
 | A withdrawn version stays while kept, and is `NotFound` by exact request once unloaded | `a_withdrawn_version_stays_while_kept` | A store that unloads a version when its source goes |
-| A withdrawal renames a load a hold wanted by the renaming rule: it is cancelled, and the hold is asked for again, which records the failure of an asset the index names no more | `a_withdrawn_load_a_hold_wanted_is_asked_for_again` | A store that lets a hold's load whose version is withdrawn run to its end and records nothing, as it may for a load only a claim wanted |
-| A check fed in pieces is the whole check | `pipeline::tests::a_check_in_pieces_is_the_whole_check` (ignored until the bodies exist) | Mutation: a `finish` that drops the carried bytes |
-| `load_checked` is `load` less the hash | `pipeline::tests::a_checked_load_skips_the_hash_and_nothing_else`, which runs today | Mutation: a `load_checked` that skips the cooked format check |
+| A withdrawal renames a load a hold wanted by the renaming rule: it is cancelled, and the hold is asked for again, which records the failure of an asset the index names no more | `a_withdrawn_load_a_hold_wanted_is_asked_for_again` | A store that lets a hold's load whose version is withdrawn run to its end and records nothing |
+| A withdrawal that leaves an asset only a claim asked for named by no version records `NotFound` for `newest` in its step, and cancels nothing | `a_withdrawn_load_only_a_claim_wanted_runs_on_unnamed` | A store that records nothing there, so `newest` stays `Pending` |
+| A version made current again asks for each dependency that has no current version, since one may have been unloaded while it was not current; `resolve` is `Pending` until that dependency is current | `a_version_current_again_asks_for_its_dependencies` | A store that makes a resident version current and asks for nothing, so `resolve` stays `Pending` |
+| A check fed in pieces is the whole check | `pipeline::tests::a_check_in_pieces_is_the_whole_check` | Mutation: a `finish` that drops the carried bytes |
+| `load_checked` is `load` less the hash | `pipeline::tests::a_checked_load_skips_the_hash_and_nothing_else` | Mutation: a `load_checked` that skips the cooked format check |
 | The type-level promises | the static assertions in `lib.rs` and in `crates/asset/src/lib.rs` | A store that is not `Sync`, or a `HoldId` that can be zero, does not compile |
 | A lookup waits behind no step and drops no content; answers and the generation change together | SILO's, in `crates/asset/README.md`: the lock-rule test of three cases, and `readers_never_see_two_answers_under_one_generation` re-run with unloading | Mutation: one lookup read under the store's lock; a slot waited for; content dropped by a lookup |
 
@@ -537,8 +538,10 @@ A backend lists `lactose-asset-api` with the `conformance` feature under
 `conformance::ResidencyHarness` as well and calls `conformance::run_residency`, whose `make`
 is given the suite's loaders and must build a store that starts with `Budgets::UNBOUNDED`.
 
-`conformance::run` and `Harness` are unchanged by D173, so every store passes them as
-before; `ResidencyHarness` and `run_residency` stand beside them with twenty-nine checks.
+`Harness` is unchanged by D173, and so is `conformance::run` but for one check:
+`mismatched_cooked_data_is_refused` expects a kind with no loader to be published from the
+index, where it expected `Unsupported`. `ResidencyHarness` and `run_residency` stand beside
+them with thirty checks.
 `run_residency` needs loads to stay in flight in a store that loads on workers, so its
 loaders wait inside their calls while the check holds the suite's gate closed, and record the
 order in which calls began. With the window set to one load's size, the load that entered
@@ -553,46 +556,19 @@ was reached is asserted only of a store that says, through
 admits it.
 
 `ReferenceStore` is the in-memory store the suite is tested against, and a stand-in for tests
-of crates that need a store. It is not a backend: no IO, no workers, one lock. Where the
-traits leave a choice to the store it makes the smallest: it never reloads by itself and
-stops at an asset's first failing dependency. The suite, not the reference store, is the
-statement of the contract: `tests/conformance.rs` runs it against twelve stores that each
-break one rule, to show it notices. The five oldest break broad rules and fail several
-checks. The seven that break a rule D136 added each fail exactly one check, on that check's
-own message, and each of the six checks D136 added fails at least one of them; the first of
-the six fails two, a store whose generation stands still at a cook and one whose generation
-moves.
-
-**No test that runs today reaches a `todo!()`.** The bodies that are `todo!()` are
-`VersionCheck`'s three, the reference store's `AssetResidency` and `ResidencyHarness`, and
-`lactose-asset`'s `AssetResidency` and `Store::retire`. Their callers are these, and no
-other:
-
-- `tests/conformance.rs`, `reference_store_conforms_to_residency`: `#[ignore]`d.
-- `crates/asset/tests/conformance.rs`,
-  `the_store_conforms_to_residency_over_raw_and_compressed_packs`: `#[ignore]`d.
-- `pipeline::tests::a_check_in_pieces_is_the_whole_check`: `#[ignore]`d.
-- `crates/asset/tests/sketch.rs`: functions that are type-checked and never called. Its
-  three tests of the driver's poll, and its three of the driver's hold and release tasks (a
-  region's release while its hold is still being taken, a second hold asked for while one
-  is in flight, and a hold task that ended in a failure), run against a store of their
-  own, which implements the traits whole, and reach no `todo!()`.
-
-An ignored test is compiled and not run by `cargo nextest run` or `cargo test`. No workflow
-and no `cargo xtask` command runs the ignored tests of these two crates: CI's one
-`--run-ignored` names `lactose-cook`, and each `cargo xtask` command that passes `--ignored`
-or `--run-ignored` runs one test it names, of another crate. `conformance::run` calls none of
-the new bodies.
-
-**What `residency-impl` replaces.** In this crate: the three bodies of `VersionCheck`, over
-a streaming form of the xxh64 in `lactose-core`; the reference store's residency, with its
-loads accepted, charged or refused in the step of the call that asks and run by `settle` one
-at a time in the order `LoadPriority` gives, where today a request is queued and decided in
-`settle`; the reference store's publication of a kind with no loader, and with it the
-`Unsupported` that `run`'s `mismatched_cooked_data_is_refused` expects for such a kind; the
-stores that break one rule each, as "What holds each rule" lists them; the three `ignore`s;
-the two `allow`s marked `facade`; and the three **(ahead)** marks and the status paragraph of
-this file. In `lactose-asset`: `crates/asset/README.md`, "Residency", lists it.
+of crates that need a store. It is not a backend: no IO, no workers, one lock, and its
+accepted loads run one at a time inside `settle`, highest priority first. Where the traits
+leave a choice to the store it makes the smallest: it never reloads by itself, and asks for a
+declared dependency only when the dependency has no current version. Its residency is found
+again whole, from the claims and holds, at the end of every step that can change it: a
+statement of the contract more than a fast one. The suite, not the reference store, is the
+statement of the contract: `tests/conformance.rs` runs `run` against twelve stores that each
+break one rule, to show it notices, and the reference store's own tests run `run_residency`
+against thirty-five ("What holds each rule"). The five oldest break broad rules and fail
+several checks. The seven that break a rule D136 added each fail exactly one check, on that
+check's own message, and each of the six checks D136 added fails at least one of them; the
+first of the six fails two, a store whose generation stands still at a cook and one whose
+generation moves.
 
 The feature is for dev-dependencies only. No normal or build dependency edge may enable it,
 so that nothing which ships can name `ReferenceStore`.
@@ -609,6 +585,6 @@ Named so that nobody builds on them by accident. None has a signature here.
 | Shedding host copies once a renderer has carried them | The renderer's handles keep the content it carries; what the store keeps resident for a region is the region's set whole. Splitting host and GPU residency is a renderer and budget question for `budgets` |
 | Eviction by the store | A store refuses and never unloads to make room. Which region gives way is the driver's decision, which knows the anchors |
 | Bytes charged to one hold | `ResidencyStats` is the store's whole. A region's budget by `AllocTag` is `stream-design`'s and `budgets`' (plan decision 5.14), from the allocator's tags |
-| A slice entry for the decode | `Loader::load` stays one call. `residency-impl` measures the baseline's load against the slice with the hash sliced; a decode that still exceeds it is sliced in that loader, behind this surface |
+| A slice entry for the decode | `Loader::load` stays one call. `residency-impl` measures the baseline's load against the slice with the hash sliced; whether a decode that still exceeds it needs one is reopened by row 136 (`residency-impl`'s figure) |
 | `ErasedLoader::format_version` | A store that slices the hash learns of a cooked format mismatch after hashing, from `load_checked`. An accessor would let it refuse first; nothing needs the order |
 | A table shared between `pinned` answers | `pinned` builds its table for each call. A driver asks once for each move of the generation and each hold whose `resolve` changed; if `region-cycle` shows the cost, the table is shared behind `PinnedTable` with no change of signature |

@@ -37,6 +37,7 @@ pub enum Storage {
 }
 
 /// One entry of a pack index, as `README.md` lays it out. Hidden and changeable.
+#[derive(Clone)]
 pub(crate) struct Entry {
     pub(crate) id: AssetId,
     pub(crate) version: AssetVersion,

@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll};
 
 use lactose_asset_api::{
-    AssetCatalog, AssetFailure, AssetId, AssetSet, AssetVersion, ErasedLoader, LoadPriority,
-    PublishedAssets, Readiness, UntypedHandle, VersionTable,
+    AssetCatalog, AssetId, AssetSet, AssetVersion, ErasedLoader, LoadPriority, PinnedTable,
+    PublishedAssets, Readiness, UntypedHandle, VersionCheck, VersionTable,
 };
 use lactose_core::{AllocTag, Error, ErrorKind, Result};
 use lactose_io::{Encoding, EntryKind, Io};
@@ -18,7 +18,8 @@ use lactose_task::{Executor, WorkerClass, yield_now};
 use tracing::Instrument;
 use tracing::field::{Empty, debug};
 
-use crate::state::{Cause, Effects, Hex, Key, Leftover, Loaders, Pack, Spawn, State, Step, key};
+use crate::published::{Published, Slots};
+use crate::state::{Cause, Effects, Hex, Key, Loaders, Pack, Spawn, State, Step, key};
 use crate::{LOG_TARGET, RegionBaselineLoader, pack};
 
 /// A handle to the asset store: `Clone`, one store per process, every clone the same store.
@@ -74,12 +75,14 @@ impl Drop for Handle {
 
 /// What the handles and the load tasks share. Hidden and changeable: the packs, the loads
 /// and the published versions the implementation keeps beside these are its own.
-struct Inner {
+pub(crate) struct Inner {
     executor: Executor,
     io: Io,
     /// Shared with the load tasks, which call a loader without holding the store.
     loaders: Arc<Loaders>,
     state: Mutex<State>,
+    /// What lookups read, which a step puts here before it releases `state`.
+    pub(crate) published: Slots,
 }
 
 impl Store {
@@ -110,11 +113,12 @@ impl Store {
             }
         }
         let state = Mutex::new(State::default());
-        let inner = Arc::new(Inner { executor, io, loaders: Arc::new(indexed), state });
+        let loaders = Arc::new(indexed);
+        let inner = Arc::new(Inner { executor, io, loaders, state, published: Slots::default() });
         Ok(Self { handle: Arc::new(Handle { inner }) })
     }
 
-    fn inner(&self) -> &Arc<Inner> {
+    pub(crate) fn inner(&self) -> &Arc<Inner> {
         &self.handle.inner
     }
 
@@ -166,7 +170,7 @@ impl Store {
     #[must_use = "a mount does nothing until polled"]
     pub fn mount(&self, path: impl Into<PathBuf>) -> Mount {
         let path = path.into();
-        let place = self.inner().lock().take_place();
+        let place = self.inner().lock().take_place(path.clone());
         Mount { run: Box::pin(mount(Arc::clone(&self.handle), place, path)) }
     }
 
@@ -273,10 +277,12 @@ impl PublishedAssets for Store {
     /// `Pending` otherwise. A retry in flight leaves a recorded failure the answer until
     /// the retry ends.
     fn get(&self, id: AssetId, version: AssetVersion) -> Readiness<UntypedHandle> {
-        if id.is_none() {
-            return Readiness::Failed(no_asset());
-        }
-        self.inner().lock().get(id, version)
+        self.inner().lookup(|published| published.get(id, version))
+    }
+
+    /// One lookup for the whole table, so the handles are of one published value.
+    fn pin_table(&self, table: &VersionTable) -> Readiness<PinnedTable> {
+        self.inner().lookup(|published| published.pin(table))
     }
 }
 
@@ -291,7 +297,7 @@ impl AssetCatalog for Store {
     /// 1. A request for `AssetId::NONE` does nothing.
     fn request_newest(&self, id: AssetId, priority: LoadPriority) {
         if !id.is_none() {
-            self.inner().step(|step| step.newest(id, priority, "newest"));
+            self.inner().step(|step| step.newest(id, priority, "newest", true));
         }
     }
 
@@ -303,10 +309,7 @@ impl AssetCatalog for Store {
     /// the asset. A request and a load in flight leave the answer as it was, and so does a
     /// mount but for the published version it may make current.
     fn newest(&self, id: AssetId) -> Readiness<UntypedHandle> {
-        if id.is_none() {
-            return Readiness::Failed(no_asset());
-        }
-        self.inner().lock().newest(id)
+        self.inner().lookup(|published| published.newest(id))
     }
 
     /// The table of the trait, taken in one critical section: `Failed` with the failure of
@@ -314,7 +317,7 @@ impl AssetCatalog for Store {
     /// member's is `Pending`; else the current version of every member and of every asset
     /// those versions declare as a dependency, transitively.
     fn resolve(&self, set: &AssetSet) -> Readiness<VersionTable> {
-        self.inner().lock().resolve(set)
+        self.inner().lookup(|published| published.resolve(set))
     }
 
     /// Moves, by at least one and in one step with the change under the store's lock, when
@@ -323,7 +326,7 @@ impl AssetCatalog for Store {
     /// otherwise, and while it is unchanged `get`, `newest` and `resolve` answer as they
     /// did: no lookup sees a change this does not show yet, nor the reverse.
     fn generation(&self) -> u64 {
-        self.inner().lock().generation()
+        self.inner().lookup(|published| published.generation)
     }
 }
 
@@ -358,23 +361,37 @@ impl Future for Settled {
 }
 
 impl Inner {
-    fn lock(&self) -> MutexGuard<'_, State> {
+    pub(crate) fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Runs `change` as one critical section and ends what can end, then, with the lock
-    /// released, carries out the step's effects in their order: tells the subscriber,
-    /// wakes the waits that ended, drops what the step let go of, lets go of ended loads'
-    /// tasks and spawns the loads that were accepted.
-    fn step<R>(self: &Arc<Self>, change: impl FnOnce(&mut Step<'_>) -> R) -> R {
+    /// A lookup: `read` of the published value, with no lock of the store's held.
+    pub(crate) fn lookup<R>(&self, read: impl FnOnce(&Published) -> R) -> R {
+        self.published.read(read)
+    }
+
+    /// Runs `change` as one critical section, ends what can end and sweeps, and puts the
+    /// value lookups read into both slots before the lock is released; then carries out
+    /// the step's effects in their order: tells the subscriber, wakes the waits that ended,
+    /// drops what the step let go of, the replaced values among it, drops the tasks of
+    /// cancelled loads, lets go of ended loads' tasks and spawns the loads the window
+    /// admitted.
+    pub(crate) fn step<R>(self: &Arc<Self>, change: impl FnOnce(&mut Step<'_>) -> R) -> R {
         let (result, effects) = {
             let mut state = self.lock();
             let mut step = Step::new(&mut state, &self.loaders);
             let result = change(&mut step);
             step.settle();
-            (result, step.finish())
+            let mut effects = step.finish();
+            if let Some(next) = state.publish() {
+                #[cfg(feature = "test-hooks")]
+                self.published.hooks.step(crate::hooks::StepPoint::Locked);
+                let replaced = self.published.publish(next);
+                effects.dropped.extend(replaced.map(|old| Box::new(old) as Box<dyn Send>));
+            }
+            (result, effects)
         };
-        let Effects { traces, wakers, dropped, tasks, spawns } = effects;
+        let Effects { traces, wakers, dropped, cancelled, tasks, spawns } = effects;
         for trace in traces {
             trace.emit();
         }
@@ -382,6 +399,7 @@ impl Inner {
             waker.wake();
         }
         drop(dropped);
+        drop(cancelled);
         for task in tasks {
             task.detach();
         }
@@ -395,9 +413,9 @@ impl Inner {
     /// future inside `spawn`, and its guard then takes the lock to record the load as
     /// cancelled.
     fn spawn(self: &Arc<Self>, spawn: Spawn) {
-        let (key, run) = (key(spawn.id, spawn.version), spawn.run);
+        let (key, seq, run) = (key(spawn.id, spawn.version), spawn.seq, spawn.run);
         let span = spawn.trace.span().clone();
-        let guard = Cancelled { store: Arc::downgrade(self), key, run, armed: true };
+        let guard = RunGuard { store: Arc::downgrade(self), key, seq, run, ended: false };
         let future = run_load(Arc::downgrade(self), Arc::clone(&self.loaders), spawn, guard);
         let task = {
             // A task re-enters its spawner's tag for every poll and for its drop.
@@ -405,11 +423,7 @@ impl Inner {
             self.executor.spawn(WorkerClass::Background, future.instrument(span))
         };
         let leftover = self.lock().give_task(key, run, task);
-        match leftover {
-            None => {}
-            Some(Leftover::Detach(task)) => task.detach(),
-            Some(Leftover::Cancel(task)) => drop(task),
-        }
+        drop(leftover);
     }
 }
 
@@ -460,86 +474,116 @@ async fn read_pack(io: &Io, path: &Path) -> Result<Arc<Pack>> {
     Ok(Arc::new(Pack { file, entries }))
 }
 
-/// Whether the store is still open: `closed` is read under the lock, which the last
-/// handle's drop sets under it.
-fn open(store: &Weak<Inner>) -> bool {
-    store.upgrade().is_some_and(|store| !store.lock().closed())
+/// The length of one piece of the version check: one piece's hash stays inside
+/// architecture section 5.1's slice on every machine measured (`docs/verification.md`, row
+/// 136, which records the rate it was fixed from).
+pub(crate) const PIECE_LEN: usize = 256 * 1024;
+
+/// Whether run `run` of the load `key` is still wanted: the store is open and the load is
+/// the one started for that run. Read under the lock, where a step cancels.
+fn wanted(store: &Weak<Inner>, key: Key, run: u64) -> bool {
+    store.upgrade().is_some_and(|store| store.lock().wanted(key, run))
+}
+
+/// The end of a run that stopped at one of its checks: nobody wants its result.
+fn unwanted() -> (Error, Cause) {
+    (Error::new(ErrorKind::Cancelled, "the load is no longer wanted"), Cause::Source)
 }
 
 /// A run of steps 3 and 4 of a load, on a background worker: a check, the read, one
-/// yield, a second check, the loader's call. It holds no handle to the store, so that
-/// dropping the last one closes the store and cancels it.
+/// yield, the version check in pieces with a yield between two, a second check, the
+/// loader's call. It holds no handle to the store, so that dropping the last one closes
+/// the store and cancels it, and it holds the pack's file only until its read ends.
 ///
 /// `guard` is an argument, not a local, so that it lives in the future from the call on:
 /// a future dropped before its first poll (inside `spawn`, at an executor's shutdown)
-/// drops it too, and the load still ends.
-async fn run_load(store: Weak<Inner>, loaders: Arc<Loaders>, spawn: Spawn, mut guard: Cancelled) {
-    let Spawn { id, version, run, source, trace } = spawn;
+/// drops it too, and the run still ends.
+async fn run_load(store: Weak<Inner>, loaders: Arc<Loaders>, spawn: Spawn, guard: RunGuard) {
+    let Spawn { id, version, run, file, entry, trace, .. } = spawn;
     let key = key(id, version);
-    // The first check: no read is submitted once the store is closed. A step that runs
-    // without a handle (a load's own end, which may read again) can spawn a run after
-    // the last handle's drop has taken every load's task out.
-    if !open(&store) {
-        guard.armed = false;
+    // The first check: no read is submitted for a load cancelled before it ran, or once
+    // the store is closed.
+    if !wanted(&store, key, run) {
+        guard.end(Err(unwanted()));
         return;
     }
-    let entry = source.entry();
     let read = if entry.compressed {
         let encoding = Encoding::Zstd { decoded_len: entry.decoded_len };
-        source.pack.file.read_encoded_at(entry.offset, entry.stored_len, encoding)
+        file.read_encoded_at(entry.offset, entry.stored_len, encoding)
     } else {
-        source.pack.file.read_at(entry.offset, entry.stored_len)
+        file.read_at(entry.offset, entry.stored_len)
     };
+    // The read holds the file while it runs; a retired pack closes when its last ends.
+    drop(file);
     let result = match read.await {
         Err(error) => Err((error, Cause::Source)),
         Ok(bytes) => {
             trace.span().record("bytes", bytes.len() as u64);
             yield_now().await;
-            // The second check: no loader's call begins once the store is closed.
-            if !open(&store) {
-                guard.armed = false;
+            let mut check = VersionCheck::new();
+            for (number, piece) in bytes.chunks(PIECE_LEN).enumerate() {
+                if number > 0 {
+                    yield_now().await;
+                }
+                check.update(piece);
+            }
+            #[cfg(feature = "test-hooks")]
+            if let Some(hook) = store.upgrade().and_then(|store| store.published.hooks.load()) {
+                hook(id);
+            }
+            // The second check: no loader's call begins for a cancelled load, or once the
+            // store is closed.
+            if !wanted(&store, key, run) {
+                guard.end(Err(unwanted()));
                 return;
             }
-            let loader = &loaders[&entry.header.kind()];
-            loader.load(id, version, &entry.header, &bytes).map_err(|error| {
-                // `InvalidData` is the version check's or the loader's refusal of intact
-                // bytes: only the content's hash tells the two apart.
-                let damaged = error.kind() == ErrorKind::InvalidData
-                    && entry.header.version_of(&bytes) != version;
-                (error, if damaged { Cause::Source } else { Cause::Version })
-            })
+            match check.finish(&entry.header, version) {
+                // Content that does not hash to its version was damaged: another pack
+                // that holds the version might load it.
+                Err(error) => Err((error, Cause::Source)),
+                Ok(checked) => {
+                    let loader = &loaders[&entry.header.kind()];
+                    let loaded = loader.load_checked(id, checked, &entry.header, &bytes);
+                    loaded.map_err(|error| (error, Cause::Version))
+                }
+            }
         }
     };
-    guard.armed = false;
-    if let Some(store) = store.upgrade() {
-        store.step(|step| step.own_done(key, run, result));
+    guard.end(result);
+}
+
+/// The last step of a run: its result, or `Cancelled` for a task dropped before its steps
+/// 3 and 4 ended (a cancelled load's, at an executor's shutdown, or spawned after it). A
+/// wait counts the run until this step, so every accepted load ends and every task's last
+/// step is waited for.
+struct RunGuard {
+    store: Weak<Inner>,
+    key: Key,
+    seq: u64,
+    run: u64,
+    ended: bool,
+}
+
+impl RunGuard {
+    fn end(mut self, result: std::result::Result<UntypedHandle, (Error, Cause)>) {
+        self.ended = true;
+        if let Some(store) = self.store.upgrade() {
+            let (key, seq, run) = (self.key, self.seq, self.run);
+            store.step(|step| step.run_ended(key, seq, run, result));
+        }
     }
 }
 
-/// Records a load whose task was dropped before its steps 3 and 4 ended (at an executor's
-/// shutdown, or spawned after it) as `Cancelled`, so that every accepted load ends.
-struct Cancelled {
-    store: Weak<Inner>,
-    key: Key,
-    run: u64,
-    armed: bool,
-}
-
-impl Drop for Cancelled {
+impl Drop for RunGuard {
     fn drop(&mut self) {
-        if self.armed
+        if !self.ended
             && let Some(store) = self.store.upgrade()
         {
             let error = Error::new(ErrorKind::Cancelled, "the load's task was dropped");
-            let (key, run) = (self.key, self.run);
-            store.step(|step| step.own_done(key, run, Err((error, Cause::Source))));
+            let (key, seq, run) = (self.key, self.seq, self.run);
+            store.step(|step| step.run_ended(key, seq, run, Err((error, Cause::Source))));
         }
     }
-}
-
-/// The failure of `AssetId::NONE`, which names no asset.
-fn no_asset() -> AssetFailure {
-    AssetFailure { id: AssetId::NONE, version: None, kind: ErrorKind::NotFound }
 }
 
 /// The future inside [`Settled`]: a handle to the store until it resolves, and from its

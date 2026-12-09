@@ -134,6 +134,13 @@ jobs:
             key: platform
             args: -p lactose-platform --lib --test integration
             miriflags: -Zmiri-many-seeds=0..4
+          # The lookup slots of lactose-asset (src/published.rs): readers on threads against a
+          # writer, the held and the poisoned slot, the writer's mark. tests/locking.rs needs a
+          # file system Miri cannot open directories in.
+          - name: asset, the slots
+            key: asset-slots
+            args: -p lactose-asset --lib
+            miriflags: -Zmiri-many-seeds=0..4
     steps:
       - uses: actions/checkout@v5
       # Miri is the one sanctioned use of a nightly toolchain (architecture section 8.3).

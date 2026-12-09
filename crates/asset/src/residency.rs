@@ -1,20 +1,9 @@
 //! The store's residency: holds, unloading, cancelling, the two budgets, and the
 //! retirement of a mounted pack (the milestone 3 plan, decisions 5.11 and 5.14; D173).
 //!
-//! **Status: facade.** `README.md`, "Residency", is the full statement of what this store
-//! adds to `lactose_asset_api::AssetResidency`; the bodies are `residency-impl`'s, with
-//! the parts of the amendment that change what the store already does and need no new
-//! signature: lookups read off the store's lock, a kind with no loader published from the
-//! index, and the version check hashed in slices. Nothing that runs today reaches a
-//! `todo!()` here: the callers are the consumer sketch, whose calls of it are type-checked
-//! and never run, and the residency conformance test, which is ignored.
-
-#![allow(
-    dead_code,
-    unused_variables,
-    reason = "facade: every deciding body is `todo!()`; `residency-impl` removes this with \
-              the module's last one"
-)]
+//! `README.md`, "Residency", is the full statement of what this store adds to
+//! `lactose_asset_api::AssetResidency`. Each method is one step or one lookup of
+//! `src/store.rs`; the rules are in `src/state.rs`.
 
 use std::path::Path;
 
@@ -24,6 +13,7 @@ use lactose_asset_api::{
 };
 use lactose_core::Result;
 
+use crate::state::key;
 use crate::store::Store;
 
 /// The residency half of the store: what `app`'s streaming driver is handed. The trait
@@ -33,31 +23,33 @@ impl AssetResidency for Store {
     /// asks, the loads accepted are registered, charged and queued for the window, and
     /// the tasks of those the window admits are spawned after the lock is released.
     fn hold(&self, set: &AssetSet, priority: LoadPriority) -> HoldId {
-        todo!()
+        self.inner().step(|step| step.hold(set, priority))
     }
 
     /// A lookup: read from the published state, off the store's lock.
     fn pinned(&self, hold: HoldId) -> Option<Readiness<PinnedTable>> {
-        todo!()
+        self.inner().lookup(|published| published.pinned(hold))
     }
 
     /// One step. A cancelled load's task is dropped after the lock is released, as the
     /// last handle's drop drops one: a read the pool has not started never starts.
     fn release(&self, hold: HoldId) -> Result<()> {
-        todo!()
+        self.inner().step(|step| step.release(hold))
     }
 
     fn unload(&self, id: AssetId, version: AssetVersion) {
-        todo!()
+        if !id.is_none() {
+            self.inner().step(|step| step.unload(key(id, version)));
+        }
     }
 
     fn set_budgets(&self, budgets: Budgets) {
-        todo!()
+        self.inner().step(|step| step.set_budgets(budgets));
     }
 
     /// A lookup: the charges and counts are a field of the published state.
     fn stats(&self) -> ResidencyStats {
-        todo!()
+        self.inner().lookup(|published| published.stats)
     }
 }
 
@@ -91,6 +83,7 @@ impl Store {
     /// `ErrorKind::NotFound` if no pack is mounted from `path`: a mount still in flight
     /// is not one. Nothing changes then.
     pub fn retire(&self, path: impl AsRef<Path>) -> Result<()> {
-        todo!()
+        let path = path.as_ref();
+        self.inner().step(|step| step.retire(path))
     }
 }

@@ -12,9 +12,13 @@ use common::capture::{Capture, Span, capture};
 use common::format::{RawEntry, index, trailer};
 use common::*;
 use lactose_asset::Storage;
-use lactose_asset_api::{Asset, AssetCatalog, AssetId, LoadPriority, PublishedAssets};
+use lactose_asset_api::{
+    Asset, AssetCatalog, AssetId, AssetResidency, LoadPriority, PublishedAssets, Readiness,
+};
 use lactose_core::xxh64;
 use tracing::Level;
+
+const NOW: LoadPriority = LoadPriority(0);
 
 fn hex(bits: u64) -> String {
     format!("{bits:#018x}")
@@ -284,5 +288,171 @@ fn a_mount_of_100000_entries_is_one_open_and_two_reads() {
     );
     drop(store);
     std::fs::remove_file(path).unwrap();
+    env.shutdown();
+}
+
+// ---- Residency: the window, cancellation and the sliced check ----
+
+/// The asset of each `io.read` span from index `from` on that a load made: its parent
+/// `silo.load` span's `asset`.
+fn reads_of_loads(capture: &Capture, from: usize) -> Vec<String> {
+    let spans = capture.spans();
+    let reads = spans[from..].iter().filter(|span| span.name == "io.read");
+    let parents = reads.filter_map(|read| read.parent.map(|parent| &spans[parent]));
+    parents
+        .filter(|parent| parent.name == "silo.load")
+        .map(|load| load.field("asset").unwrap().to_owned())
+        .collect()
+}
+
+/// A load the window holds back has no task: cancelled before it started, it submits no
+/// read and calls no loader.
+#[test]
+fn a_cancelled_load_that_had_not_started_reads_nothing() {
+    let capture = capture();
+    let env = Env::new("spans_cancelled_unstarted");
+    let (loaders, gate) = test_loaders();
+    let store = env.store(loaders);
+    let (first, second) = (id("first"), id("second"));
+    env.provide(&store, &[(first, gated(b"first", [])), (second, gated(b"other", []))]);
+    window(&store, 5);
+    gate.hold(b"first");
+    let from = capture.span_count();
+    let running = store.hold(&set_of([first]), NOW);
+    gate.wait_entered(b"first");
+    let waiting = store.hold(&set_of([second]), NOW);
+    store.release(waiting).unwrap();
+    assert_eq!(stats(&store).cancelled, 1, "cancelled in the release's step");
+    gate.open_all();
+    env.settle(&store);
+
+    assert_eq!(reads_of_loads(capture, from), [hex(first.to_bits())], "one read, the first's");
+    assert_eq!(gate.entered(), [b"first".to_vec()], "one loader call, the first's");
+    let version = gated(b"other", []).version();
+    assert!(matches!(store.get(second, version), Readiness::Pending), "nothing recorded");
+    store.release(running).unwrap();
+    env.shutdown();
+}
+
+/// The window bounds the reads submitted: with every loader call held and a window of
+/// two loads, each round's hold of six starts two, and its release cancels the six, two of
+/// them inside their loader's calls, which leave the window at once and are let go only
+/// after the next round's two have started.
+#[test]
+fn the_window_bounds_the_reads_submitted() {
+    const ROUNDS: usize = 4;
+    const SIX: usize = 6;
+    let capture = capture();
+    // Two calls of the window and two of the round before are held at once.
+    let env = Env::with_background_workers("spans_window_bounds", 4);
+    let (loaders, gate) = test_loaders();
+    let store = env.store(loaders);
+    let bytes = |round: usize, at: usize| format!("round {round} asset {at}").into_bytes();
+    let size = bytes(0, 0).len() as u64;
+    let mut rounds = Vec::new();
+    for round in 0..ROUNDS {
+        let ids: Vec<AssetId> = (0..SIX).map(|at| id(&format!("{round} {at}"))).collect();
+        let pack: Vec<_> = ids
+            .iter()
+            .enumerate()
+            .map(|(at, &asset)| (asset, gated(&bytes(round, at), [])))
+            .collect();
+        env.provide(&store, &pack);
+        rounds.push(ids);
+        for at in 0..SIX {
+            gate.hold(&bytes(round, at));
+        }
+    }
+    window(&store, 2 * size);
+
+    let mut before: Vec<Vec<u8>> = Vec::new();
+    for (round, ids) in rounds.iter().enumerate() {
+        let from = capture.span_count();
+        let held = store.hold(&set_of(ids.iter().copied()), NOW);
+        // The hold accepts its members in ascending ID order, and the window starts the
+        // first two of them.
+        let mut started = ids.clone();
+        started.sort();
+        let mut expected: Vec<String> = started[..2].iter().map(|id| hex(id.to_bits())).collect();
+        expected.sort();
+        let mut seen = Vec::new();
+        eventually("the window's two loads entered their calls", || {
+            seen = gate.entered().into_iter().filter(|call| !before.contains(call)).collect();
+            seen.len() >= 2
+        });
+        let mut reads = reads_of_loads(capture, from);
+        reads.sort();
+        assert_eq!(reads, expected, "round {round}: the window's two reads alone");
+        let now = stats(&store);
+        assert_eq!(now.in_flight_bytes, 2 * size, "round {round}");
+        assert!(now.in_flight_peak <= 2 * size, "round {round}: the peak passed the window");
+        // The round before's cancelled calls are let go only now: they left the window at
+        // their cancellation, and the window's two started beside them.
+        for call in &before {
+            gate.open(call);
+        }
+        store.release(held).unwrap();
+        assert_eq!(stats(&store).in_flight_bytes, 0, "round {round}: the window empties");
+        before.extend(seen);
+    }
+    gate.open_all();
+    env.settle(&store);
+    assert_eq!(gate.entered().len(), 2 * ROUNDS, "no load outside the window called its loader");
+    assert_eq!(stats(&store).cancelled, (SIX * ROUNDS) as u64);
+    assert_eq!(stats(&store).resident_bytes, 0, "a cancelled load publishes nothing");
+    env.shutdown();
+}
+
+/// A wider window starts the loads that wait in the step that widens it, with no load
+/// ending first.
+#[test]
+fn a_larger_window_starts_waiting_loads_in_its_step() {
+    let env = Env::with_background_workers("spans_window_widens", 4);
+    let (loaders, gate) = test_loaders();
+    let store = env.store(loaders);
+    let names = ["one", "two", "six", "ten"];
+    let assets: Vec<_> = names.iter().map(|name| (id(name), gated(name.as_bytes(), []))).collect();
+    env.provide(&store, &assets);
+    window(&store, 3);
+    gate.hold_all();
+    let held = store.hold(&set_of(assets.iter().map(|(asset, _)| *asset)), NOW);
+    eventually("one load entered its call", || gate.entered().len() == 1);
+    assert_eq!(stats(&store).in_flight_bytes, 3);
+
+    window(&store, 12);
+    assert_eq!(stats(&store).in_flight_bytes, 12, "the step that widened it started three");
+    eventually("every load entered its call with none ended", || gate.entered().len() == 4);
+    assert!(gate.returned().is_empty());
+    gate.open_all();
+    env.settle(&store);
+    assert_eq!(stats(&store).resident_bytes, 12);
+    store.release(held).unwrap();
+    env.shutdown();
+}
+
+/// The version check yields between pieces: a load of content six pieces long is polled
+/// once more for each piece after the first, its span entered at each poll. The piece is
+/// 256 KiB (`README.md`, "Requests and loads", step 4).
+#[test]
+fn the_version_check_yields_between_pieces() {
+    const PIECE: usize = 256 * 1024;
+    const PIECES: usize = 6;
+    let capture = capture();
+    let env = Env::new("spans_check_pieces");
+    let (loaders, _) = test_loaders();
+    let store = env.store(loaders);
+    let x = id("six pieces");
+    let content: Vec<u8> = (0..(PIECES - 1) * PIECE + 1).map(|at| at as u8).collect();
+    env.provide(&store, &[(x, text(&content, []))]);
+    let from = capture.span_count();
+    store.request_newest(x, NOW);
+    env.settle(&store);
+    assert!(store.newest(x).ready().is_some());
+    let (_, load) = only(capture, from, "silo.load");
+    assert!(
+        load.entered > PIECES,
+        "a poll for each piece after the first, besides the read's: {} entries",
+        load.entered
+    );
     env.shutdown();
 }

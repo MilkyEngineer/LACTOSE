@@ -171,10 +171,6 @@ impl<T> Readiness<T> {
 /// `lactose_asset_api::conformance` checks these: `run` for the two earlier traits,
 /// `run_residency` for [`AssetResidency`] and for the index-only publication.
 ///
-/// **Facade (D173):** until `residency-impl`, the stores and `run` still hold the rule
-/// this text replaced for a kind with no loader, a failed load with `Unsupported`, and
-/// read every lookup under the store's one lock.
-///
 /// [`AssetResidency`]: crate::AssetResidency
 /// [`CookedHeader::version_of`]: crate::CookedHeader::version_of
 /// [`ErasedLoader::load`]: crate::ErasedLoader::load

@@ -1,7 +1,8 @@
 //! What the store decides under its lock: the mounted packs, the loads in flight, the
-//! published versions and failures, the generation, and every rule of `README.md`,
-//! "Behaviour the signatures cannot express", that says when a load is accepted and how it
-//! ends.
+//! claims and holds, the budgets, and every rule of `README.md`, "Behaviour the signatures
+//! cannot express" and "Residency", that says when a load is accepted, started, ended or
+//! cancelled and when a version is unloaded. What lookups read is the store's own copy of
+//! [`Published`], which a step changes here and the store publishes after it.
 //!
 //! Nothing here reads, spawns, wakes, waits, drops what a step lets go of, or tells a
 //! `tracing` subscriber anything: a [`Step`] collects each of those as [`Effects`], which
@@ -9,25 +10,37 @@
 //! work and nothing else.
 //!
 //! Every walk over dependencies (accepting a load's dependencies, a mount's rule 3, a
-//! cycle's search and decision, `resolve`) is a loop over a work list, never a recursion
-//! per link, so a chain is as long as a cook makes it.
+//! cycle's search and decision, residency's keeping, `resolve`) is a loop over a work
+//! list, never a recursion per link, so a chain is as long as a cook makes it.
+//!
+//! Residency's keeping is incremental: a step changes what reaches a load, a version or an
+//! asset only below what it changed. What it adds (a claim, a hold, an accepted load, a
+//! version made current, a load newly named) it passes down while that raises something;
+//! below what it may have taken away (a release, an unload, a version no longer current, a
+//! load ended or renamed) it finds the reach again from what lies outside that region. So
+//! a step's work follows what it changes, not what the store holds; with the feature
+//! `test-hooks` a store can check every step against a sweep from the claims and holds.
 
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::cmp::Reverse;
+use std::collections::btree_map::Entry as MapEntry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::task::Waker;
 
 use lactose_asset_api::{
-    AssetFailure, AssetId, AssetKind, AssetSet, AssetVersion, ErasedLoader, LoadPriority,
-    Readiness, UntypedHandle, VersionTable,
+    AssetFailure, AssetId, AssetKind, AssetSet, AssetVersion, Budgets, ErasedLoader, HoldId,
+    LoadPriority, UntypedHandle,
 };
-use lactose_core::{Error, ErrorKind};
+use lactose_core::{Error, ErrorKind, Result};
 use lactose_io::File;
 use lactose_task::Task;
 
 use crate::pack::Entry;
+use crate::published::{Answer, AssetEntry, Published};
 use crate::trace::{LoadTrace, Trace};
 
 /// The loaders, one per kind, fixed for the store's life.
@@ -61,15 +74,23 @@ impl Pack {
     }
 }
 
+/// One place in the mount order: the path its `mount` was given, and the pack from the
+/// moment the mount resolved `Ok` until it is retired.
+struct Place {
+    path: PathBuf,
+    pack: Option<Arc<Pack>>,
+}
+
 /// One entry of one mounted pack.
 #[derive(Clone)]
-pub(crate) struct Source {
-    pub(crate) pack: Arc<Pack>,
+struct Source {
+    pack: Arc<Pack>,
+    place: usize,
     index: usize,
 }
 
 impl Source {
-    pub(crate) fn entry(&self) -> &Entry {
+    fn entry(&self) -> &Entry {
         &self.pack.entries[self.index]
     }
 }
@@ -85,42 +106,45 @@ pub(crate) enum Cause {
     Source,
     /// A declared dependency failed: this one, the lowest that did.
     Dependency(AssetId),
-}
-
-enum Outcome {
-    Published { handle: UntypedHandle, source: Source },
-    Failed { failure: AssetFailure, cause: Cause },
-}
-
-#[derive(Default)]
-struct AssetState {
-    followed: bool,
-    current: Option<AssetVersion>,
-    newest_failure: Option<AssetFailure>,
+    /// A budget refused the load when it was accepted.
+    Refused,
 }
 
 /// Steps 2 to 4 of a load, as far as they have gone.
 pub(crate) enum Own {
+    /// Accepted, and waiting for the window: no task, no read.
+    Waiting,
+    /// In the window: its task reads, checks and loads.
     Running,
     Done(std::result::Result<UntypedHandle, (Error, Cause)>),
+}
+
+impl Own {
+    fn done(&self) -> bool {
+        matches!(self, Self::Done(_))
+    }
 }
 
 /// A load in flight that another was found to wait for, directly or through others.
 #[derive(Clone, Copy)]
 struct Behind {
     target: Key,
-    /// The target's `seq` and the mount count when it was found: the finding holds while
-    /// that load's steps 3 and 4 still run and no mount has renamed anything since.
+    /// The target's `seq` and the rename count when it was found: the finding holds while
+    /// that load's steps 3 and 4 still run and nothing has been renamed since.
     seq: u64,
-    mounts: u64,
+    renames: u64,
 }
 
 struct Load {
     id: AssetId,
     version: AssetVersion,
-    source: Source,
+    /// The entry it reads, and the place of the pack that holds it.
+    entry: Entry,
+    place: usize,
+    /// The pack, until the load is started: its task holds the file until its read ends.
+    pack: Option<Arc<Pack>>,
     own: Own,
-    /// The order of acceptance, for [`Settled`](crate::Settled).
+    /// The order of acceptance, for [`Settled`](crate::Settled) and among equal priorities.
     seq: u64,
     /// Which run of steps 3 and 4 is the load's: a load that reads again from a newer
     /// source (rule 2) runs them again, and the earlier run's task and result are stale.
@@ -130,12 +154,35 @@ struct Load {
     /// Lets a cycle search that reaches this load jump to a load that still runs instead
     /// of walking the same path again, while the finding holds.
     behind: Option<Behind>,
+    /// What it charges and holds in the window: the entry's decoded length, or zero for a
+    /// kind with no loader.
+    size: u64,
+    /// The priority a renaming asked for it again at, beside its wanters'.
+    asked: LoadPriority,
+    /// The priority it waits at: the higher of its reach's and `asked`.
+    priority: LoadPriority,
 }
 
 impl Load {
     fn dependencies(&self) -> &[AssetId] {
-        self.source.entry().header.dependencies()
+        self.entry.header.dependencies()
     }
+}
+
+/// A waiting load's place in the order loads start in.
+type Queued = (Reverse<LoadPriority>, u64, Key);
+
+struct Hold {
+    set: Arc<AssetSet>,
+    priority: LoadPriority,
+}
+
+/// A dependency to ask for as by `request_newest`, at its dependant's priority, with a
+/// claim if the dependant's load carries one.
+struct Ask {
+    id: AssetId,
+    priority: LoadPriority,
+    claim: bool,
 }
 
 /// What a declared dependency is to a load that waits for it.
@@ -157,79 +204,287 @@ enum Ending {
 pub(crate) struct Spawn {
     pub(crate) id: AssetId,
     pub(crate) version: AssetVersion,
+    pub(crate) seq: u64,
     pub(crate) run: u64,
-    pub(crate) source: Source,
+    pub(crate) file: File,
+    pub(crate) entry: Entry,
     pub(crate) trace: Arc<LoadTrace>,
 }
 
 /// What a step leaves for after the lock, carried out in this order: what to tell the
-/// subscriber, waits to wake, values to drop, task handles of ended loads to let go, and
-/// loads to spawn.
+/// subscriber, waits to wake, values to drop, tasks of cancelled loads to drop, task
+/// handles of ended loads to let go, and loads to spawn.
 #[derive(Default)]
 pub(crate) struct Effects {
     pub(crate) traces: Vec<Trace>,
     pub(crate) wakers: Vec<Waker>,
     /// What the step let go of whose drop may run code that is not the store's: an
-    /// asset, an error's source, a span, a pack's file.
+    /// asset, an error's source, a span, a pack's file, a published value.
     pub(crate) dropped: Vec<Box<dyn Send>>,
+    /// Dropping a cancelled load's task cancels it: a read the pool has not started never
+    /// starts.
+    pub(crate) cancelled: Vec<Task<()>>,
     pub(crate) tasks: Vec<Task<()>>,
     pub(crate) spawns: Vec<Spawn>,
 }
 
-/// A spawned run's task that its load does not keep, for the spawner to let go of after
-/// the lock.
-pub(crate) enum Leftover {
-    /// The load ended or reads again: the run finishes by itself.
-    Detach(Task<()>),
-    /// The store is closed: dropping the task cancels the run.
-    Cancel(Task<()>),
+/// The budgets, which a store starts without.
+#[derive(Clone, Copy)]
+struct Limits(Budgets);
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self(Budgets::UNBOUNDED)
+    }
+}
+
+/// What reaches a load, a resident version or an asset from the claims and holds: the
+/// highest priority among what wants it, and whether a hold reaches it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Reach {
+    priority: LoadPriority,
+    held: bool,
+}
+
+impl Reach {
+    fn join(one: Option<Self>, other: Option<Self>) -> Option<Self> {
+        match (one, other) {
+            (Some(one), Some(other)) => Some(Self {
+                priority: one.priority.max(other.priority),
+                held: one.held || other.held,
+            }),
+            (one, other) => one.or(other),
+        }
+    }
+}
+
+/// The reaches an asset's dependants pass on to it, counted: so that what reaches it from
+/// outside a region is what is counted less what the region passes, read without a walk
+/// of its dependants.
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+struct Incoming {
+    /// Each priority passed on, ascending, with how many pass it; no count is zero.
+    priorities: Vec<(LoadPriority, u32)>,
+    /// How many of them a hold reaches.
+    held: u32,
+}
+
+impl Incoming {
+    fn add(&mut self, reach: Reach) {
+        match self.priorities.binary_search_by_key(&reach.priority, |&(priority, _)| priority) {
+            Ok(at) => self.priorities[at].1 += 1,
+            Err(at) => self.priorities.insert(at, (reach.priority, 1)),
+        }
+        self.held += u32::from(reach.held);
+    }
+
+    /// Takes away one `reach` that `add` counted; whether nothing is left.
+    fn take(&mut self, reach: Reach) -> bool {
+        let at = self
+            .priorities
+            .binary_search_by_key(&reach.priority, |&(priority, _)| priority)
+            .expect("a reach taken away was counted");
+        self.priorities[at].1 -= 1;
+        if self.priorities[at].1 == 0 {
+            self.priorities.remove(at);
+        }
+        self.held -= u32::from(reach.held);
+        self.priorities.is_empty()
+    }
+
+    fn count(&self, priority: LoadPriority) -> u32 {
+        self.priorities
+            .binary_search_by_key(&priority, |&(priority, _)| priority)
+            .map_or(0, |at| self.priorities[at].1)
+    }
+
+    /// The join of what is counted less `taken`, which it counted: a look at no more
+    /// priorities than `taken` holds, and one.
+    fn join_less(&self, taken: Option<&Incoming>) -> Option<Reach> {
+        let Some(taken) = taken else {
+            let &(priority, _) = self.priorities.last()?;
+            return Some(Reach { priority, held: self.held > 0 });
+        };
+        let &(priority, _) = self
+            .priorities
+            .iter()
+            .rev()
+            .find(|&&(priority, count)| count > taken.count(priority))?;
+        Some(Reach { priority, held: self.held > taken.held })
+    }
+}
+
+/// The dependencies `key` reaches if something reaches it: a load's, and a current
+/// version's; a version that is not current reaches none.
+fn reaches<'s>(
+    loads: &'s BTreeMap<Key, Load>,
+    published: &'s Published,
+    key: Key,
+) -> Option<&'s [AssetId]> {
+    match loads.get(&key) {
+        Some(load) => Some(load.dependencies()),
+        None if published.current(key.0).map(AssetVersion::to_bits) == Some(key.1) => {
+            published.resident(key).map(|(dependencies, _)| &**dependencies)
+        }
+        None => None,
+    }
+}
+
+/// What `key`, reached by `reach`, passes on to its dependencies: a load its reach at its
+/// own priority, which counts what a renaming asked; a current version its reach.
+fn passed(loads: &BTreeMap<Key, Load>, key: Key, reach: Reach) -> Reach {
+    match loads.get(&key) {
+        Some(load) => Reach { priority: reach.priority.max(load.asked), ..reach },
+        None => reach,
+    }
+}
+
+/// What `key`, reached by `reach`, passes on and to which assets, if it reaches any: what
+/// [`Incoming`] counts for it.
+fn contribution<'s>(
+    loads: &'s BTreeMap<Key, Load>,
+    published: &'s Published,
+    key: Key,
+    reach: Reach,
+) -> Option<(Reach, &'s [AssetId])> {
+    let dependencies = reaches(loads, published, key)?;
+    Some((passed(loads, key, reach), dependencies))
+}
+
+/// Where the keeping looks again from: an asset, which reaches its current version and
+/// the load of its named version, or a load or a resident version.
+#[derive(Clone, Copy, Debug)]
+enum Seed {
+    Asset(AssetId),
+    Node(Key),
+}
+
+/// What a sweep from the claims and holds alone has reached: the check of the
+/// incremental keeping that the feature `test-hooks` builds.
+#[cfg(feature = "test-hooks")]
+#[derive(Default)]
+struct Reached {
+    kept: BTreeSet<Key>,
+    wanted: BTreeSet<Key>,
+    /// Reached, and its dependencies not yet looked at.
+    stack: Vec<Key>,
+    /// The assets reached, each once.
+    assets: BTreeSet<AssetId>,
+}
+
+#[cfg(feature = "test-hooks")]
+impl Reached {
+    fn reach(&mut self, state: &State, key: Key) {
+        let fresh = if state.loads.contains_key(&key) {
+            self.wanted.insert(key)
+        } else {
+            state.published.resident(key).is_some() && self.kept.insert(key)
+        };
+        if fresh {
+            self.stack.push(key);
+        }
+    }
+
+    /// The current version of `id` and the load of the version the index names.
+    fn reach_asset(&mut self, state: &State, id: AssetId) {
+        if !self.assets.insert(id) {
+            return;
+        }
+        if let Some(version) = state.published.current(id) {
+            self.reach(state, key(id, version));
+        }
+        if let Some(load) = state.named_load(id) {
+            self.reach(state, load);
+        }
+    }
+
+    /// A wanted load, and a kept version that is current, reach each dependency.
+    fn walk(&mut self, state: &State) {
+        while let Some(key) = self.stack.pop() {
+            let dependencies = match state.loads.get(&key) {
+                Some(load) => load.dependencies(),
+                None if state.is_current(key) => state.published.resident(key).expect("kept").0,
+                None => continue,
+            };
+            for &dependency in dependencies {
+                self.reach_asset(state, dependency);
+            }
+        }
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct State {
-    /// One per call of `Store::mount`, in call order: the pack once its mount resolved
-    /// `Ok`, `None` before that and for good after a failure or a drop.
-    places: Vec<Option<Arc<Pack>>>,
+    /// One per call of `Store::mount`, in call order.
+    places: Vec<Place>,
     /// For each asset a mounted pack holds, where its named entry is: the latest place
     /// that holds it, and the entry's index there.
     named: BTreeMap<AssetId, (usize, usize)>,
-    /// Mounts resolved so far; a mount is the only step that renames.
-    mounts: u64,
-    versions: BTreeMap<Key, Outcome>,
-    assets: BTreeMap<AssetId, AssetState>,
+    /// Mounts and retirements so far: the only steps that rename.
+    renames: u64,
+    /// The store's own copy of what lookups read, and whether this step changed it.
+    published: Published,
+    changed: bool,
+    /// The resident versions, and for each asset the assets whose current version is
+    /// resident and declares it.
+    resident: BTreeSet<Key>,
+    declarers: BTreeMap<AssetId, BTreeSet<AssetId>>,
+    /// Assets a request follows, for the store's life. A hold follows what it reaches
+    /// (`asset_reach`).
+    claim_followed: BTreeSet<AssetId>,
     loads: BTreeMap<Key, Load>,
+    /// The loads that wait for the window, in the order they start in.
+    waiting: BTreeSet<Queued>,
     /// For each asset, the loads in flight that declare it.
     waiters: BTreeMap<AssetId, BTreeSet<Key>>,
     /// For each asset, the versions whose last load failed for it (rule 3). Entries go
-    /// stale when a version is retried and are checked against `versions` when read.
+    /// stale when a version is retried and are checked against the answers when read.
     failed_for: BTreeMap<AssetId, BTreeSet<Key>>,
-    generation: u64,
     next_seq: u64,
     next_run: u64,
     /// The `seq` of every load in flight.
     in_flight: BTreeSet<u64>,
+    /// The `seq` and run of every spawned task that has not ended, a cancelled load's
+    /// included.
+    runs: BTreeSet<(u64, u64)>,
     /// Each `Settled` waiting: its mark (the loads accepted before its first poll) and its
     /// waker, by a number of its own.
     settling: BTreeMap<u64, (u64, Waker)>,
     next_settling: u64,
+    /// The standing claims, each at the highest priority a request placed it with.
+    claims: BTreeMap<Key, LoadPriority>,
+    holds: BTreeMap<HoldId, Hold>,
+    /// For each asset a live hold names, those holds, by priority.
+    held: BTreeMap<AssetId, BTreeSet<(LoadPriority, HoldId)>>,
+    /// What reaches each wanted load and each kept version: its claim, and its asset's
+    /// reach where it is the asset's current version or the load of its named version.
+    /// Changed only through `put_reach`, which keeps `incoming`.
+    reach: BTreeMap<Key, Reach>,
+    /// For each asset, what the reached loads and current versions that declare it pass
+    /// on (`contribution`), counted. Kept wherever a reach, a load, what a renaming asked
+    /// of a load, or a current version changes, through `tally`.
+    incoming: BTreeMap<AssetId, Incoming>,
+    /// What reaches each asset a live hold names or a reached load or current version
+    /// declares: the holds that name it, and what those dependants pass on.
+    asset_reach: BTreeMap<AssetId, Reach>,
+    last_hold: u64,
+    limits: Limits,
     /// Set once the last handle is gone: nothing is published, and no loader is called
     /// by a load that has not passed its check, from then on.
     closed: bool,
+    /// Whether every step checks the keeping against a full sweep (`hooks`).
+    #[cfg(feature = "test-hooks")]
+    pub(crate) check: bool,
+    /// The items the keeping has visited, in every step so far (`hooks`).
+    #[cfg(feature = "test-hooks")]
+    pub(crate) work: u64,
 }
 
 impl State {
-    /// Takes the next place in the mount order.
-    pub(crate) fn take_place(&mut self) -> usize {
-        self.places.push(None);
+    /// Takes the next place in the mount order, for a mount of `path`.
+    pub(crate) fn take_place(&mut self, path: PathBuf) -> usize {
+        self.places.push(Place { path, pack: None });
         self.places.len() - 1
-    }
-
-    pub(crate) fn generation(&self) -> u64 {
-        self.generation
-    }
-
-    pub(crate) fn closed(&self) -> bool {
-        self.closed
     }
 
     /// The last handle is gone: marks the store closed and hands back every load's task,
@@ -239,14 +494,29 @@ impl State {
         self.loads.values_mut().filter_map(|load| load.task.take()).collect()
     }
 
+    /// The next value for lookups, if the step changed it.
+    pub(crate) fn publish(&mut self) -> Option<Arc<Published>> {
+        std::mem::take(&mut self.changed).then(|| Arc::new(self.published.clone()))
+    }
+
+    /// Whether run `run` of the load `key` is still wanted: the store is open and the
+    /// load is the one started for that run.
+    pub(crate) fn wanted(&self, key: Key, run: u64) -> bool {
+        !self.closed
+            && self
+                .loads
+                .get(&key)
+                .is_some_and(|load| load.run == run && matches!(load.own, Own::Running))
+    }
+
     fn pack_at(&self, place: usize) -> &Arc<Pack> {
-        self.places[place].as_ref().expect("a place in the index is mounted")
+        self.places[place].pack.as_ref().expect("a place in the index is mounted")
     }
 
     /// The asset's named entry: in the mounted pack with the latest place that holds it.
     fn named(&self, id: AssetId) -> Option<Source> {
         let &(place, index) = self.named.get(&id)?;
-        Some(Source { pack: Arc::clone(self.pack_at(place)), index })
+        Some(Source { pack: Arc::clone(self.pack_at(place)), place, index })
     }
 
     fn named_version(&self, id: AssetId) -> Option<AssetVersion> {
@@ -254,83 +524,131 @@ impl State {
         Some(self.pack_at(place).entries[index].version)
     }
 
+    /// The load of the version the index names for `id`, if it is in flight.
+    fn named_load(&self, id: AssetId) -> Option<Key> {
+        let key = key(id, self.named_version(id)?);
+        self.loads.contains_key(&key).then_some(key)
+    }
+
     /// The mounted pack with the latest place that holds exactly `version` of `id`: one
     /// search of each mounted pack's index, for an exact request and for a load that
     /// failed for its source.
     fn source(&self, id: AssetId, version: AssetVersion) -> Option<Source> {
-        self.places.iter().rev().flatten().find_map(|pack| {
+        self.places.iter().enumerate().rev().find_map(|(place, at)| {
+            let pack = at.pack.as_ref()?;
             let index = pack.find(id).filter(|&index| pack.entries[index].version == version)?;
-            Some(Source { pack: Arc::clone(pack), index })
+            Some(Source { pack: Arc::clone(pack), place, index })
         })
     }
 
-    fn published(&self, key: Key) -> bool {
-        matches!(self.versions.get(&key), Some(Outcome::Published { .. }))
+    fn is_current(&self, key: Key) -> bool {
+        self.published.current(key.0).map(AssetVersion::to_bits) == Some(key.1)
     }
 
-    fn handle(&self, key: Key) -> Option<&UntypedHandle> {
-        match self.versions.get(&key) {
-            Some(Outcome::Published { handle, .. }) => Some(handle),
-            _ => None,
-        }
+    /// Whether a request follows `id`, or a live hold names or reaches it.
+    fn followed(&self, id: AssetId) -> bool {
+        self.claim_followed.contains(&id) || self.asset_reach.get(&id).is_some_and(|r| r.held)
     }
 
-    pub(crate) fn get(&self, id: AssetId, version: AssetVersion) -> Readiness<UntypedHandle> {
-        match self.versions.get(&key(id, version)) {
-            Some(Outcome::Published { handle, .. }) => Readiness::Ready(handle.clone()),
-            Some(Outcome::Failed { failure, .. }) => Readiness::Failed(*failure),
-            None => Readiness::Pending,
-        }
+    /// What the live holds that name `id` give it.
+    fn held_reach(&self, id: AssetId) -> Option<Reach> {
+        let &(priority, _) = self.held.get(&id)?.last()?;
+        Some(Reach { priority, held: true })
     }
 
-    pub(crate) fn newest(&self, id: AssetId) -> Readiness<UntypedHandle> {
-        let Some(asset) = self.assets.get(&id) else { return Readiness::Pending };
-        if let Some(current) = asset.current {
-            let handle = self.handle(key(id, current)).expect("a current version is published");
-            return Readiness::Ready(handle.clone());
-        }
-        match asset.newest_failure {
-            Some(failure) => Readiness::Failed(failure),
-            None => Readiness::Pending,
-        }
+    fn claim_reach(&self, key: Key) -> Option<Reach> {
+        self.claims.get(&key).map(|&priority| Reach { priority, held: false })
     }
 
-    pub(crate) fn resolve(&self, set: &AssetSet) -> Readiness<VersionTable> {
-        let mut pending = false;
-        for id in set.iter() {
-            match self.newest(id) {
-                Readiness::Ready(_) => {}
-                Readiness::Pending => pending = true,
-                Readiness::Failed(failure) => return Readiness::Failed(failure),
-            }
-        }
-        if pending {
-            return Readiness::Pending;
-        }
-        let mut table = VersionTable::new();
-        let mut walk: Vec<AssetId> = set.iter().collect();
-        while let Some(id) = walk.pop() {
-            if table.get(id).is_some() {
-                continue;
-            }
-            // A version is published only once each dependency has a current version, and
-            // a current version is never withdrawn.
-            let current = self.assets.get(&id).and_then(|asset| asset.current);
-            let current = current.expect("a dependency of a published version is current");
-            table.set(id, current);
-            match self.versions.get(&key(id, current)) {
-                Some(Outcome::Published { source, .. }) => {
-                    walk.extend(source.entry().header.dependencies());
+    /// Whether `key` is a load in flight or a resident version.
+    fn is_node(&self, key: Key) -> bool {
+        self.loads.contains_key(&key) || self.resident.contains(&key)
+    }
+
+    /// Whether `key` is what its asset reaches: its current version, or the load of its
+    /// named version.
+    fn attached(&self, key: Key) -> bool {
+        self.is_current(key) || self.named_load(key.0) == Some(key)
+    }
+
+    /// What `id` reaches: its current version and the load of its named version.
+    fn nodes_of(&self, id: AssetId) -> [Option<Key>; 2] {
+        [self.published.current(id).map(|version| key(id, version)), self.named_load(id)]
+    }
+
+    fn reaches(&self, key: Key) -> Option<&[AssetId]> {
+        reaches(&self.loads, &self.published, key)
+    }
+
+    fn passed(&self, key: Key, reach: Reach) -> Reach {
+        passed(&self.loads, key, reach)
+    }
+
+    /// What `key` passes on and to which assets, as `incoming` counts it.
+    fn contribution(&self, key: Key) -> Option<(Reach, &[AssetId])> {
+        contribution(&self.loads, &self.published, key, *self.reach.get(&key)?)
+    }
+
+    /// Counts what `key` passes on into `incoming`, or takes it away. A change to what
+    /// `contribution` gives for `key` takes it away before and counts it after.
+    fn tally(&mut self, key: Key, counted: bool) {
+        let Some(&reach) = self.reach.get(&key) else { return };
+        let Some((passed, dependencies)) = contribution(&self.loads, &self.published, key, reach)
+        else {
+            return;
+        };
+        for &dependency in dependencies {
+            if counted {
+                self.incoming.entry(dependency).or_default().add(passed);
+            } else {
+                let incoming = self.incoming.get_mut(&dependency).expect("counted");
+                if incoming.take(passed) {
+                    self.incoming.remove(&dependency);
                 }
-                _ => unreachable!("a current version is published"),
             }
         }
-        Readiness::Ready(table)
     }
 
-    /// Whether every load accepted before `mark` has ended.
-    fn settled(&self, mark: u64) -> bool {
-        self.in_flight.first().is_none_or(|&seq| seq >= mark)
+    /// Records what reaches `key`, or that nothing does.
+    fn put_reach(&mut self, key: Key, reach: Option<Reach>) {
+        if self.reach.get(&key).copied() == reach {
+            return;
+        }
+        self.tally(key, false);
+        match reach {
+            Some(reach) => self.reach.insert(key, reach),
+            None => self.reach.remove(&key),
+        };
+        self.tally(key, true);
+    }
+
+    /// Adds to the count of the keeping's work, which only the feature `test-hooks` keeps.
+    fn count(&mut self, work: u64) {
+        #[cfg(feature = "test-hooks")]
+        {
+            self.work += work;
+        }
+        #[cfg(not(feature = "test-hooks"))]
+        let _ = work;
+    }
+
+    /// The loads and current versions that declare `id`: the check's alone, since the
+    /// keeping reads what they pass on from `incoming`.
+    #[cfg(feature = "test-hooks")]
+    fn dependants(&self, id: AssetId) -> impl Iterator<Item = Key> + '_ {
+        let loads = self.waiters.get(&id).into_iter().flatten().copied();
+        let versions = self.declarers.get(&id).into_iter().flatten().map(|&declarer| {
+            key(declarer, self.published.current(declarer).expect("a declarer is current"))
+        });
+        loads.chain(versions)
+    }
+
+    /// The lowest `seq` a wait may still be waiting for: of a load in flight, or of a
+    /// spawned task that has not ended.
+    fn floor(&self) -> u64 {
+        let load = self.in_flight.first().copied().unwrap_or(u64::MAX);
+        let run = self.runs.first().map_or(u64::MAX, |&(seq, _)| seq);
+        load.min(run)
     }
 
     /// For a `Settled` at its poll, with a clone of its waker made before the lock: whether
@@ -345,7 +663,7 @@ impl State {
             self.next_settling += 1;
             (self.next_settling, self.next_seq)
         });
-        if self.settled(mark) {
+        if self.floor() >= mark {
             let old = self.settling.remove(&number).map(|(_, old)| old);
             return (true, [old, Some(waker)]);
         }
@@ -364,16 +682,18 @@ impl State {
     }
 
     /// Hands a spawned run its load's task slot, unless the load is no longer the one
-    /// spawned, has no more need of it, or the store is closed; then the task comes back.
-    pub(crate) fn give_task(&mut self, key: Key, run: u64, task: Task<()>) -> Option<Leftover> {
+    /// spawned or the store is closed; then the task comes back, to be dropped after the
+    /// lock. A run whose load has ended has made its last step, and one whose load was
+    /// cancelled is cancelled by that drop.
+    pub(crate) fn give_task(&mut self, key: Key, run: u64, task: Task<()>) -> Option<Task<()>> {
         if self.closed {
-            return Some(Leftover::Cancel(task));
+            return Some(task);
         }
         match self.loads.get_mut(&key) {
             Some(load) if load.run == run && matches!(load.own, Own::Running) => {
-                load.task.replace(task).map(Leftover::Detach)
+                load.task.replace(task)
             }
-            _ => Some(Leftover::Detach(task)),
+            _ => Some(task),
         }
     }
 }
@@ -385,8 +705,10 @@ pub(crate) struct Step<'a> {
     pub(crate) effects: Effects,
     /// Loads whose end may have become decidable.
     work: Vec<Key>,
-    /// Dependencies to ask for as by `request_newest`, at their dependant's priority.
-    asks: Vec<(AssetId, LoadPriority)>,
+    asks: Vec<Ask>,
+    /// Where the step added to what reaches something, and where it may have taken from it.
+    raised: Vec<Seed>,
+    lowered: Vec<Seed>,
     /// Cycle searches this step made, and the loads they visited.
     searches: u64,
     visits: Cell<u64>,
@@ -400,6 +722,8 @@ impl<'a> Step<'a> {
             effects: Effects::default(),
             work: Vec::new(),
             asks: Vec::new(),
+            raised: Vec::new(),
+            lowered: Vec::new(),
             searches: 0,
             visits: Cell::new(0),
         }
@@ -414,21 +738,89 @@ impl<'a> Step<'a> {
         self.effects
     }
 
-    fn asset(&mut self, id: AssetId) -> &mut AssetState {
-        self.state.assets.entry(id).or_default()
+    // ---- The published value ----
+
+    fn out(&mut self) -> &mut Published {
+        self.state.changed = true;
+        &mut self.state.published
+    }
+
+    /// The asset's entry, to change: copied first where a published value shares it.
+    fn entry_mut(&mut self, id: AssetId) -> &mut AssetEntry {
+        let assets = &mut self.out().assets;
+        let bits = id.to_bits();
+        if assets.get(bits).is_none() {
+            assets.insert(bits, Arc::default());
+        }
+        Arc::make_mut(assets.get_mut(bits).expect("the entry was put there"))
     }
 
     fn move_generation(&mut self) -> u64 {
-        self.state.generation += 1;
-        self.state.generation
+        let out = self.out();
+        out.generation += 1;
+        out.generation
     }
 
-    /// Records `outcome` for `key`; an outcome it replaces is dropped after the lock.
-    fn record(&mut self, key: Key, outcome: Outcome) {
-        if let Some(old) = self.state.versions.insert(key, outcome) {
+    /// Records `answer` for `key`; an answer it replaces is dropped after the lock.
+    fn record(&mut self, key: Key, answer: Answer) {
+        if let Some(old) = self.entry_mut(key.0).versions.insert(key.1, answer) {
             self.effects.dropped.push(Box::new(old));
         }
     }
+
+    /// Makes `version` the asset's current version, or leaves it without one, keeping the
+    /// count of what each resident current version declares.
+    fn set_current(&mut self, id: AssetId, version: Option<AssetVersion>) {
+        let old = self.state.published.current(id);
+        if old == version {
+            return;
+        }
+        // The version that stops being current stops passing on its reach, and the one
+        // that becomes current starts.
+        let keys = [old, version].map(|at| at.map(|at| key(id, at)));
+        for &at in keys.iter().flatten() {
+            self.state.tally(at, false);
+        }
+        if let Some(old) = old {
+            let (dependencies, _) = self.state.published.resident(key(id, old)).expect("current");
+            for dependency in dependencies.iter() {
+                let declarers = self.state.declarers.get_mut(dependency).expect("declared");
+                declarers.remove(&id);
+                if declarers.is_empty() {
+                    self.state.declarers.remove(dependency);
+                }
+            }
+        }
+        if let Some(new) = version {
+            let (dependencies, _) = self.state.published.resident(key(id, new)).expect("resident");
+            for &dependency in dependencies.iter() {
+                self.state.declarers.entry(dependency).or_default().insert(id);
+            }
+        }
+        let entry = self.entry_mut(id);
+        entry.current = version;
+        if version.is_some() {
+            entry.newest_failure = None;
+        }
+        for &at in keys.iter().flatten() {
+            self.state.tally(at, true);
+        }
+    }
+
+    /// Makes `version` of `id` current in a step that is not the keeping's own: the
+    /// version it replaces no longer reaches its dependencies, and the new one does.
+    fn make_current(&mut self, id: AssetId, version: AssetVersion) {
+        if let Some(old) = self.state.published.current(id) {
+            let old = key(id, old);
+            let dependencies = self.state.reaches(old).expect("a current version").to_vec();
+            self.lowered.push(Seed::Node(old));
+            self.lowered.extend(dependencies.into_iter().map(Seed::Asset));
+        }
+        self.set_current(id, Some(version));
+        self.raised.push(Seed::Node(key(id, version)));
+    }
+
+    // ---- Requests ----
 
     /// Queues the loads that wait for `id` for another look.
     fn touch(&mut self, id: AssetId) {
@@ -437,15 +829,30 @@ impl<'a> Step<'a> {
         }
     }
 
-    /// `PublishedAssets::request`.
+    fn claim(&mut self, key: Key, priority: LoadPriority) {
+        match self.state.claims.entry(key) {
+            MapEntry::Vacant(vacant) => {
+                vacant.insert(priority);
+            }
+            MapEntry::Occupied(mut occupied) if *occupied.get() < priority => {
+                occupied.insert(priority);
+            }
+            MapEntry::Occupied(_) => return,
+        }
+        self.raised.push(Seed::Node(key));
+    }
+
+    /// `PublishedAssets::request`: a claim on the version, and a load of it unless it is
+    /// resident or loading.
     pub(crate) fn exact(&mut self, id: AssetId, version: AssetVersion, priority: LoadPriority) {
         let key = key(id, version);
-        if self.state.published(key) || self.state.loads.contains_key(&key) {
+        self.claim(key, priority);
+        if self.state.published.resident(key).is_some() || self.state.loads.contains_key(&key) {
             return;
         }
         match self.state.source(id, version) {
             Some(source) => {
-                self.accept(source, priority, "exact", None);
+                self.accept(&source, priority, "exact", None, true);
                 self.ask_dependencies();
             }
             None => {
@@ -453,7 +860,7 @@ impl<'a> Step<'a> {
                 let failure =
                     AssetFailure { id, version: Some(version), kind: ErrorKind::NotFound };
                 self.forget_failed_for(key);
-                self.record(key, Outcome::Failed { failure, cause: Cause::Absent });
+                self.record(key, Answer::Failed { failure, cause: Cause::Absent });
                 self.move_generation();
                 let message = "no mounted pack holds the version".into();
                 self.effects.traces.push(Trace::Failure {
@@ -466,24 +873,39 @@ impl<'a> Step<'a> {
         }
     }
 
-    /// `AssetCatalog::request_newest`, and every request that is "as by" it.
-    pub(crate) fn newest(&mut self, id: AssetId, priority: LoadPriority, cause: &'static str) {
-        self.newest_once(id, priority, cause);
+    /// `AssetCatalog::request_newest` (with a claim), and every request that is "as by"
+    /// it: a hold's, a mount's and a renaming's (with one only for what a request follows).
+    pub(crate) fn newest(
+        &mut self,
+        id: AssetId,
+        priority: LoadPriority,
+        cause: &'static str,
+        claim: bool,
+    ) {
+        self.newest_once(id, priority, cause, claim);
         self.ask_dependencies();
     }
 
     fn ask_dependencies(&mut self) {
-        while let Some((id, priority)) = self.asks.pop() {
-            self.newest_once(id, priority, "dependency");
+        while let Some(Ask { id, priority, claim }) = self.asks.pop() {
+            self.newest_once(id, priority, "dependency", claim);
         }
     }
 
-    fn newest_once(&mut self, id: AssetId, priority: LoadPriority, cause: &'static str) {
-        self.asset(id).followed = true;
+    fn newest_once(
+        &mut self,
+        id: AssetId,
+        priority: LoadPriority,
+        cause: &'static str,
+        claim: bool,
+    ) {
+        if claim {
+            self.state.claim_followed.insert(id);
+        }
         let Some(source) = self.state.named(id) else {
             let load = LoadTrace::new(id, None, None, priority, cause);
             let failure = AssetFailure { id, version: None, kind: ErrorKind::NotFound };
-            self.asset(id).newest_failure = Some(failure);
+            self.entry_mut(id).newest_failure = Some(failure);
             self.move_generation();
             let message = "no mounted pack holds the asset".into();
             self.effects.traces.push(Trace::Failure { load, failure, dependency: None, message });
@@ -492,106 +914,224 @@ impl<'a> Step<'a> {
         };
         let version = source.entry().version;
         let key = key(id, version);
-        if self.state.published(key) {
-            if self.asset(id).current != Some(version) {
-                self.asset(id).current = Some(version);
-                let generation = self.move_generation();
-                self.effects.traces.push(Trace::Current { id, version, generation });
-                self.touch(id);
+        if claim {
+            self.claim(key, priority);
+        }
+        if let Some((dependencies, _)) = self.state.published.resident(key) {
+            if self.state.published.current(id) == Some(version) {
+                return;
             }
+            // A version made current again may declare one whose current version was
+            // unloaded meanwhile: that one is asked for again.
+            let missing: Vec<AssetId> = dependencies
+                .iter()
+                .copied()
+                .filter(|&dependency| self.state.published.current(dependency).is_none())
+                .collect();
+            self.asks.extend(missing.into_iter().map(|id| Ask { id, priority, claim }));
+            self.make_current(id, version);
+            let generation = self.move_generation();
+            self.effects.traces.push(Trace::Current { id, version, generation });
+            self.touch(id);
         } else if !self.state.loads.contains_key(&key) {
-            self.accept(source, priority, cause, None);
+            self.accept(&source, priority, cause, None, claim);
         }
     }
 
-    /// Accepts a load of `source`'s entry: steps 1 and 2 in this call, steps 3 and 4 on a
-    /// task spawned after it. `carried` is the sequence number of the load this one
-    /// replaces (rule 2 onto another header), kept so that a wait that covered that load
-    /// covers this one; otherwise the next number is taken.
+    /// Accepts a load of `source`'s entry: charged and queued for the window, or refused
+    /// by a budget, the memory budget first. A kind with no loader is never in the window
+    /// and is published from the index once its dependencies have ended well. `carried`
+    /// is the sequence number of the load this one replaces (rule 2 onto another header),
+    /// kept so that a wait that covered that load covers this one; otherwise the next
+    /// number is taken.
     fn accept(
         &mut self,
-        source: Source,
+        source: &Source,
         priority: LoadPriority,
         cause: &'static str,
         carried: Option<u64>,
+        claim: bool,
     ) {
         let entry = source.entry();
         let (id, version, kind) = (entry.id, entry.version, entry.header.kind());
         let key = key(id, version);
         let trace = LoadTrace::new(id, Some(version), Some(kind), priority, cause);
         self.effects.traces.push(Trace::Open(Arc::clone(&trace)));
+        let loaded = self.loaders.contains_key(&kind);
+        let size = if loaded { entry.decoded_len } else { 0 };
+
+        let Limits(budgets) = self.state.limits;
+        let stats = &mut self.state.published.stats;
+        let refusal = if stats.charged_bytes.saturating_add(size) > budgets.memory.resident_bytes {
+            stats.refused_resident += 1;
+            Some("the memory budget refused the load")
+        } else if size > budgets.io.in_flight_bytes {
+            stats.refused_in_flight += 1;
+            Some("the load is larger than the whole window")
+        } else {
+            None
+        };
+        if let Some(message) = refusal {
+            if let Some(seq) = carried {
+                self.state.in_flight.remove(&seq);
+                self.wake_settled();
+            }
+            let failure =
+                AssetFailure { id, version: Some(version), kind: ErrorKind::ResourceExhausted };
+            self.forget_failed_for(key);
+            self.record(key, Answer::Failed { failure, cause: Cause::Refused });
+            if self.state.named_version(id) == Some(version) {
+                self.entry_mut(id).newest_failure = Some(failure);
+            }
+            self.move_generation();
+            let message = message.into();
+            self.effects.traces.push(Trace::Failure {
+                load: trace,
+                failure,
+                dependency: None,
+                message,
+            });
+            self.touch(id);
+            return;
+        }
+
+        self.charge(size);
         let seq = carried.unwrap_or_else(|| {
             self.state.next_seq += 1;
             self.state.next_seq - 1
         });
         self.state.in_flight.insert(seq);
-        let run = self.state.next_run;
-        self.state.next_run += 1;
         // A retried failure stays the answer until the retry ends; only rule 3's index
         // forgets it now.
         self.forget_failed_for(key);
         for &dependency in entry.header.dependencies() {
             self.state.waiters.entry(dependency).or_default().insert(key);
-            let asset = self.state.assets.get(&dependency);
-            if asset.is_none_or(|asset| !asset.followed || asset.current.is_none()) {
-                self.asks.push((dependency, priority));
+            let current = self.state.published.current(dependency).is_some();
+            if !current || claim && !self.state.claim_followed.contains(&dependency) {
+                self.asks.push(Ask { id: dependency, priority, claim });
             }
         }
-        let own = if self.loaders.contains_key(&kind) {
-            let trace = Arc::clone(&trace);
-            self.effects.spawns.push(Spawn { id, version, run, source: source.clone(), trace });
-            Own::Running
+        let (own, pack) = if loaded {
+            self.state.waiting.insert((Reverse(priority), seq, key));
+            (Own::Waiting, Some(Arc::clone(&source.pack)))
         } else {
             self.work.push(key);
-            let message = format!("no loader is registered for asset kind {}", Hex(kind.0));
-            Own::Done(Err((Error::new(ErrorKind::Unsupported, message), Cause::Version)))
+            (Own::Done(Ok(UntypedHandle::from_index(id, version, kind))), None)
         };
-        let load = Load { id, version, source, own, seq, run, task: None, trace, behind: None };
+        if claim {
+            self.claim(key, priority);
+        }
+        let load = Load {
+            id,
+            version,
+            entry: entry.clone(),
+            place: source.place,
+            pack,
+            own,
+            seq,
+            run: 0,
+            task: None,
+            trace,
+            behind: None,
+            size,
+            asked: LoadPriority::default(),
+            priority,
+        };
+        self.state.tally(key, false);
         self.state.loads.insert(key, load);
+        self.state.tally(key, true);
+        self.raised.push(Seed::Node(key));
+    }
+
+    fn charge(&mut self, size: u64) {
+        let stats = &mut self.out().stats;
+        stats.charged_bytes += size;
+        stats.charged_peak = stats.charged_peak.max(stats.charged_bytes);
     }
 
     fn forget_failed_for(&mut self, key: Key) {
-        if let Some(Outcome::Failed { cause: Cause::Dependency(dependency), .. }) =
-            self.state.versions.get(&key)
+        if let Some(Answer::Failed { cause: Cause::Dependency(dependency), .. }) =
+            self.state.published.answer(key)
             && let Some(dependants) = self.state.failed_for.get_mut(dependency)
         {
             dependants.remove(&key);
         }
     }
 
-    /// Run `run` of steps 3 and 4 of the load `key` ended with `result`. A stale run's
-    /// result, or any once the store is closed, is dropped after the lock unrecorded.
-    pub(crate) fn own_done(
+    /// Starts the waiting loads the window admits, in their order, and none past the
+    /// first it does not: each is spawned after the lock.
+    fn start(&mut self) {
+        if self.state.closed {
+            return;
+        }
+        let window = self.state.limits.0.io.in_flight_bytes;
+        while let Some(&(_, _, key)) = self.state.waiting.first() {
+            let size = self.state.loads[&key].size;
+            if self.state.published.stats.in_flight_bytes.saturating_add(size) > window {
+                break;
+            }
+            self.state.waiting.pop_first();
+            let run = self.state.next_run;
+            self.state.next_run += 1;
+            let load = self.state.loads.get_mut(&key).expect("a waiting load is in flight");
+            load.own = Own::Running;
+            load.run = run;
+            let pack = load.pack.take().expect("a waiting load holds its pack");
+            let spawn = Spawn {
+                id: load.id,
+                version: load.version,
+                seq: load.seq,
+                run,
+                file: pack.file.clone(),
+                entry: load.entry.clone(),
+                trace: Arc::clone(&load.trace),
+            };
+            self.state.runs.insert((load.seq, run));
+            self.effects.dropped.push(Box::new(pack));
+            self.effects.spawns.push(spawn);
+            let stats = &mut self.out().stats;
+            stats.in_flight_bytes += size;
+            stats.in_flight_peak = stats.in_flight_peak.max(stats.in_flight_bytes);
+        }
+    }
+
+    /// Run `run` of steps 3 and 4 of the load `key`, accepted as `seq`, ended with
+    /// `result`, and its task makes no other step. A stale run's result, a cancelled one's,
+    /// or any once the store is closed, is dropped after the lock unrecorded.
+    pub(crate) fn run_ended(
         &mut self,
         key: Key,
+        seq: u64,
         run: u64,
         result: std::result::Result<UntypedHandle, (Error, Cause)>,
     ) {
+        self.state.runs.remove(&(seq, run));
         if !self.state.closed
             && let Some(load) = self.state.loads.get_mut(&key)
             && load.run == run
             && matches!(load.own, Own::Running)
         {
             load.own = Own::Done(result);
+            let size = load.size;
+            self.out().stats.in_flight_bytes -= size;
             self.work.push(key);
-            return;
+        } else {
+            self.effects.dropped.push(Box::new(result));
         }
-        self.effects.dropped.push(Box::new(result));
+        self.wake_settled();
     }
 
+    // ---- Mounting and retiring ----
+
     /// The pack at `place` is mounted: one step that names its versions and asks again
-    /// for what the three rules of `README.md`, "Mounting", say. Returns the number of
-    /// loads accepted.
+    /// for what the three rules of `README.md`, "Mounting", and the renaming rule of
+    /// "Residency" say. Returns the number of loads accepted.
     pub(crate) fn mounted(&mut self, place: usize, pack: &Arc<Pack>) -> u64 {
         let before = self.state.next_seq;
-        self.state.places[place] = Some(Arc::clone(pack));
-        self.state.mounts += 1;
-
-        // Rule 3's frontier: what the mount asks for again, and the renamed versions it
-        // does not ask for because they are loading already. Only `asked` is asked.
-        let mut frontier = Vec::new();
-        let mut asked = Vec::new();
-        let mut seen = BTreeSet::new();
+        self.state.places[place].pack = Some(Arc::clone(pack));
+        self.state.renames += 1;
+        let mut renamed = Vec::new();
+        let mut retried = Vec::new();
         for (index, entry) in pack.entries.iter().enumerate() {
             let id = entry.id;
             let previous = self.state.named.get(&id).copied();
@@ -601,36 +1141,97 @@ impl<'a> Step<'a> {
             }
             let earlier = previous.map(|(at, index)| self.state.pack_at(at).entries[index].version);
             self.state.named.insert(id, (place, index));
-            let Some(asset) = self.state.assets.get(&id).filter(|asset| asset.followed) else {
-                continue;
-            };
             let key = key(id, entry.version);
-            let renamed = earlier != Some(entry.version);
-            let loading = self.state.loads.contains_key(&key);
-            let ask = if loading {
-                false
-            } else if renamed {
-                // Rule 1.
-                asset.current != Some(entry.version)
-            } else {
-                // Rule 2: this pack is now where the version is read from.
-                matches!(
-                    self.state.versions.get(&key),
-                    Some(Outcome::Failed { cause: Cause::Source, .. })
+            if earlier != Some(entry.version) {
+                renamed.push((id, earlier));
+            } else if self.state.followed(id)
+                && !self.state.loads.contains_key(&key)
+                && matches!(
+                    self.state.published.answer(key),
+                    Some(Answer::Failed { cause: Cause::Source, .. })
                 )
-            };
-            if ask {
-                asked.push(id);
+            {
+                // Rule 2: this pack is now where the version is read from.
+                retried.push(id);
             }
-            if ask || (renamed && loading) {
+        }
+        self.after_renaming(&renamed, retried, "mount");
+        self.state.next_seq - before
+    }
+
+    /// `Store::retire`: every pack mounted from `path` leaves the mount order.
+    pub(crate) fn retire(&mut self, path: &Path) -> Result<()> {
+        let retired: Vec<usize> = (0..self.state.places.len())
+            .filter(|&place| {
+                let at = &self.state.places[place];
+                at.pack.is_some() && at.path == path
+            })
+            .collect();
+        if retired.is_empty() {
+            return Err(Error::new(ErrorKind::NotFound, "no pack is mounted from the path"));
+        }
+        self.state.renames += 1;
+        let mut renamed = Vec::new();
+        for place in retired {
+            let pack = self.state.places[place].pack.take().expect("a mounted place");
+            for entry in &pack.entries {
+                let id = entry.id;
+                if self.state.named.get(&id).map(|&(at, _)| at) != Some(place) {
+                    continue;
+                }
+                // The latest remaining pack that holds the asset, if one does.
+                let now = self.state.places.iter().enumerate().rev().find_map(|(at, held)| {
+                    let index = held.pack.as_ref()?.find(id)?;
+                    Some((at, index))
+                });
+                let later = match now {
+                    Some(now) => {
+                        self.state.named.insert(id, now);
+                        Some(self.state.pack_at(now.0).entries[now.1].version)
+                    }
+                    None => {
+                        self.state.named.remove(&id);
+                        None
+                    }
+                };
+                if later != Some(entry.version) {
+                    renamed.push((id, Some(entry.version)));
+                }
+            }
+            self.effects.dropped.push(Box::new(pack));
+        }
+        self.after_renaming(&renamed, Vec::new(), "retire");
+        Ok(())
+    }
+
+    /// What a mount or a retirement asks for once it has renamed `renamed` (each with the
+    /// version it named before): the renaming rule first, then rule 1 for every followed
+    /// asset named at another version that is not current, rule 2 for `retried`, and rule
+    /// 3, transitively, in the order the dependants are found.
+    fn after_renaming(
+        &mut self,
+        renamed: &[(AssetId, Option<AssetVersion>)],
+        retried: Vec<AssetId>,
+        cause: &'static str,
+    ) {
+        for &(id, earlier) in renamed {
+            self.renamed(id, earlier);
+            self.touch(id);
+        }
+        let mut frontier = Vec::new();
+        let mut seen = BTreeSet::new();
+        for &(id, _) in renamed {
+            let Some(named) = self.state.named_version(id) else { continue };
+            if self.state.followed(id) && self.state.published.current(id) != Some(named) {
                 frontier.push(id);
                 seen.insert(id);
             }
-            if renamed {
-                self.touch(id);
+        }
+        for id in retried {
+            if seen.insert(id) {
+                frontier.push(id);
             }
         }
-        // Rule 3, transitively, in the order the dependants are found.
         let mut next = 0;
         while let Some(&dependency) = frontier.get(next) {
             next += 1;
@@ -638,30 +1239,89 @@ impl<'a> Step<'a> {
             for &key in dependants {
                 let id = key.0;
                 let failed_for_it = matches!(
-                    self.state.versions.get(&key),
-                    Some(Outcome::Failed { cause: Cause::Dependency(of), .. }) if *of == dependency
+                    self.state.published.answer(key),
+                    Some(Answer::Failed { cause: Cause::Dependency(of), .. }) if *of == dependency
                 );
                 if failed_for_it
                     && !seen.contains(&id)
-                    && self.state.assets.get(&id).is_some_and(|asset| asset.followed)
+                    && self.state.followed(id)
                     && self.state.named_version(id).is_some_and(|named| key.1 == named.to_bits())
                     && !self.state.loads.contains_key(&key)
                 {
-                    asked.push(id);
                     frontier.push(id);
                     seen.insert(id);
                 }
             }
         }
-        for id in asked {
-            self.newest(id, LoadPriority::default(), "mount");
+        for id in frontier {
+            let claim = self.state.claim_followed.contains(&id);
+            self.newest(id, LoadPriority::default(), cause, claim);
         }
-        self.state.next_seq - before
+    }
+
+    /// The index names another version of `id`, or none, where it named `earlier`: the
+    /// renaming rule for a load of `earlier` that a hold or a dependant wanted, which is
+    /// asked for again at its priority, with no claim. The keeping cancels the old load
+    /// unless a claim wants it.
+    fn renamed(&mut self, id: AssetId, earlier: Option<AssetVersion>) {
+        // The asset reaches the load of the version named now, and no longer the earlier.
+        if let Some(load) = self.state.named_load(id) {
+            self.raised.push(Seed::Node(load));
+        }
+        let Some(load) = earlier.and_then(|earlier| self.state.loads.get(&key(id, earlier))) else {
+            return;
+        };
+        let priority = load.priority;
+        self.lowered.push(Seed::Node(key(id, load.version)));
+        let Some(version) = self.state.named_version(id) else {
+            // Named by no pack, with no current version: `newest` answers the failure a
+            // request would record, whatever wanted the load. One a claim wants goes on.
+            if self.state.published.current(id).is_none() {
+                self.newest_once(id, priority, "rename", false);
+            }
+            return;
+        };
+        let held = self.state.held.contains_key(&id);
+        let declared = self.state.waiters.get(&id).is_some_and(|waiting| !waiting.is_empty())
+            || self.state.declarers.contains_key(&id);
+        if !held && !declared {
+            return;
+        }
+        self.newest(id, priority, "rename", false);
+        let key = key(id, version);
+        if self.state.loads.contains_key(&key) {
+            self.state.tally(key, false);
+            let load = self.state.loads.get_mut(&key).expect("in flight");
+            load.asked = load.asked.max(priority);
+            self.state.tally(key, true);
+            self.raised.push(Seed::Node(key));
+        }
+    }
+
+    // ---- Ending loads ----
+
+    /// Ends what can end, deciding cycles once nothing else can, and while the step has
+    /// added to or taken from what reaches something, finds the keeping again below it;
+    /// then starts what the window admits.
+    pub(crate) fn settle(&mut self) {
+        loop {
+            self.progress();
+            if self.raised.is_empty() && self.lowered.is_empty() {
+                break;
+            }
+            self.raise();
+            self.lower();
+        }
+        #[cfg(feature = "test-hooks")]
+        if self.state.check {
+            self.check_keeping();
+        }
+        self.start();
     }
 
     /// Ends every load that can end, deciding cycles once nothing else can, until
     /// nothing changes.
-    pub(crate) fn settle(&mut self) {
+    fn progress(&mut self) {
         let mut blocked = Vec::new();
         loop {
             while let Some(key) = self.work.pop() {
@@ -684,12 +1344,12 @@ impl<'a> Step<'a> {
         }
     }
 
-    /// `None` if `key` is not in flight or its steps 3 and 4 run; `Some(None)` if it waits
-    /// for a dependency; otherwise how it ends (step 5).
+    /// `None` if `key` is not in flight or its steps 3 and 4 have not ended; `Some(None)`
+    /// if it waits for a dependency; otherwise how it ends (step 5).
     #[expect(clippy::option_option, reason = "three answers, each used once")]
     fn evaluate(&self, key: Key) -> Option<Option<Ending>> {
         let load = self.state.loads.get(&key)?;
-        if matches!(load.own, Own::Running) {
+        if !load.own.done() {
             return None;
         }
         let mut failed = None;
@@ -722,40 +1382,35 @@ impl<'a> Step<'a> {
             return None;
         }
         let source = self.state.source(load.id, load.version)?;
-        (!Arc::ptr_eq(&source.pack, &load.source.pack)).then_some(source)
+        (source.place != load.place).then_some(source)
     }
 
-    /// Rule 2 onto an entry with the same header: the load reads again from `source`, as
-    /// the same load. Its dependencies, and so its waits, stay as they are.
+    /// Rule 2 onto an entry with the same header: the load waits for the window again, as
+    /// the same load, to read from `source`. Its dependencies, and so its waits, stay as
+    /// they are.
     fn read_again(&mut self, key: Key, source: Source) {
-        let run = self.state.next_run;
-        self.state.next_run += 1;
         let load = self.state.loads.get_mut(&key).expect("a load reading again is in flight");
-        let own = std::mem::replace(&mut load.own, Own::Running);
-        let read = std::mem::replace(&mut load.source, source.clone());
-        load.run = run;
-        let (id, version, trace) = (load.id, load.version, Arc::clone(&load.trace));
+        let own = std::mem::replace(&mut load.own, Own::Waiting);
+        load.entry = source.entry().clone();
+        load.place = source.place;
+        load.pack = Some(source.pack);
+        let queued = (Reverse(load.priority), load.seq, key);
         self.effects.tasks.extend(load.task.take());
         self.effects.dropped.push(Box::new(own));
-        self.effects.dropped.push(Box::new(read));
-        self.effects.spawns.push(Spawn { id, version, run, source, trace });
+        self.state.waiting.insert(queued);
     }
 
     fn dep_state(&self, dependency: AssetId) -> DepState {
-        let asset = self.state.assets.get(&dependency);
-        if asset.is_some_and(|asset| asset.current.is_some()) {
+        if self.state.published.current(dependency).is_some() {
             return DepState::Current;
         }
-        if let Some(named) = self.state.named_version(dependency) {
-            let key = key(dependency, named);
-            if self.state.loads.contains_key(&key) {
-                return DepState::Waiting(key);
-            }
+        if let Some(load) = self.state.named_load(dependency) {
+            return DepState::Waiting(load);
         }
-        // Every dependency was asked for when its dependant was accepted, and every mount
-        // since asked again for those it renamed, so one that has neither a current
-        // version nor a load of its named version has a newest failure.
-        let failure = asset.and_then(|asset| asset.newest_failure);
+        // Every dependency was asked for when its dependant was accepted, and every
+        // renaming since asked again for those a dependant wanted, so one that has neither
+        // a current version nor a load of its named version has a newest failure.
+        let failure = self.state.published.entry(dependency).and_then(|entry| entry.newest_failure);
         debug_assert!(failure.is_some(), "a settled dependency without a failure");
         DepState::Failed(failure.map_or(ErrorKind::NotFound, |failure| failure.kind))
     }
@@ -772,8 +1427,10 @@ impl<'a> Step<'a> {
         waits
     }
 
+    /// Whether the load `key` is in flight and its steps 3 and 4 have not ended: it waits
+    /// for the window or runs.
     fn running(&self, key: Key) -> bool {
-        self.state.loads.get(&key).is_some_and(|load| matches!(load.own, Own::Running))
+        self.state.loads.get(&key).is_some_and(|load| !load.own.done())
     }
 
     /// Step 6 for the waits reachable from `root`: decides every cycle that waits for
@@ -804,13 +1461,15 @@ impl<'a> Step<'a> {
         }
     }
 
-    /// A load reachable from `root` through waits whose steps 3 and 4 still run, or one
-    /// that waits for nothing; `None` if there is none. Jumps along `Load::behind` where
-    /// the finding still holds, and records it for the path it walked.
+    /// A load reachable from `root` through waits whose steps 3 and 4 have not ended, or
+    /// one that waits for nothing; `None` if there is none. Jumps along `Load::behind`
+    /// where the finding still holds, and records it for the path it walked.
     ///
-    /// A finding holds while its target runs, since no load on a path to a load that still
-    /// runs can end (step 5 needs every dependency settled, and step 6 decides only cycles
-    /// that reach no such load), and only a mount renames, so the path stays a path.
+    /// A finding holds while its target has not ended its steps 3 and 4, since no load on
+    /// a path to such a load can end (step 5 needs every dependency settled, and step 6
+    /// decides only cycles that reach no such load), a load on the path is cancelled only
+    /// with every load that waits for it, and only a mount or a retirement renames, so the
+    /// path stays a path.
     fn find_running(&mut self, root: Key) -> Option<Key> {
         let mut visited = BTreeSet::from([root]);
         let mut path: Vec<(Key, Vec<Key>)> = Vec::new();
@@ -844,12 +1503,12 @@ impl<'a> Step<'a> {
             }
         }
         let running = found?;
-        // Only a load whose steps 3 and 4 still run is worth remembering; one that waits
-        // for nothing is about to end.
+        // Only a load whose steps 3 and 4 have not ended is worth remembering; one that
+        // waits for nothing is about to end.
         if let Some(target) = self.state.loads.get(&running)
-            && matches!(target.own, Own::Running)
+            && !target.own.done()
         {
-            let behind = Behind { target: running, seq: target.seq, mounts: self.state.mounts };
+            let behind = Behind { target: running, seq: target.seq, renames: self.state.renames };
             for (node, _) in path {
                 if node == running {
                     continue;
@@ -862,20 +1521,22 @@ impl<'a> Step<'a> {
         Some(running)
     }
 
-    /// The loads `node` waits for; `Err` with a load that still runs (`node` itself, the
-    /// one it is known to be behind, or one it waits for directly), or with `node` if it
-    /// waits for nothing.
+    /// The loads `node` waits for; `Err` with a load whose steps 3 and 4 have not ended
+    /// (`node` itself, the one it is known to be behind, or one it waits for directly), or
+    /// with `node` if it waits for nothing.
     fn successors(&self, node: Key) -> std::result::Result<Vec<Key>, Key> {
         self.visits.set(self.visits.get() + 1);
         let load = &self.state.loads[&node];
-        if matches!(load.own, Own::Running) {
+        if !load.own.done() {
             return Err(node);
         }
         if let Some(behind) = load.behind
-            && behind.mounts == self.state.mounts
-            && self.state.loads.get(&behind.target).is_some_and(|target| {
-                target.seq == behind.seq && matches!(target.own, Own::Running)
-            })
+            && behind.renames == self.state.renames
+            && self
+                .state
+                .loads
+                .get(&behind.target)
+                .is_some_and(|target| target.seq == behind.seq && !target.own.done())
         {
             return Err(behind.target);
         }
@@ -891,7 +1552,7 @@ impl<'a> Step<'a> {
 
     /// The strongly connected sets of waits reachable from `root` that wait for nothing
     /// outside themselves, once every load reachable has ended its steps 3 and 4 (an
-    /// iterative Tarjan over the waits). Empty if one still runs after all.
+    /// iterative Tarjan over the waits). Empty if one has not after all.
     fn sink_cycles(&self, root: Key) -> Vec<Vec<Key>> {
         struct Visit {
             index: usize,
@@ -911,7 +1572,7 @@ impl<'a> Step<'a> {
         let waits_of = |key: Key| -> Option<Vec<Key>> {
             self.visits.set(self.visits.get() + 1);
             let load = &self.state.loads[&key];
-            if matches!(load.own, Own::Running) {
+            if !load.own.done() {
                 return None;
             }
             let waits = self.waits(key);
@@ -1046,30 +1707,19 @@ impl<'a> Step<'a> {
         }
     }
 
-    /// Ends the load `key`: publishes it or records its failure, in one step with the move
-    /// of the generation, and queues what waited for it. A load that reads again from a
-    /// newer source with the same header does not end. One whose newer source has another
-    /// header (another kind or dependency list: damage the version's hash caught) ends,
-    /// and is renewed at once whatever asked for it, as rule 2 asks: a load of the newer
-    /// entry at the ended load's priority, keeping its place for `Settled`, accepted
-    /// before what waited for it looks again.
-    fn end(&mut self, key: Key, ending: Ending) {
-        let renewed = match self.newer_source(key, &ending) {
-            None => None,
-            Some(source)
-                if source.entry().header == self.state.loads[&key].source.entry().header =>
-            {
-                self.read_again(key, source);
-                return;
-            }
-            Some(source) => Some((source, self.state.loads[&key].trace.priority())),
-        };
+    /// Takes the load `key` out of the loads, the queue, the window and the waits.
+    fn remove_load(&mut self, key: Key) -> Load {
+        self.state.tally(key, false);
         let load = self.state.loads.remove(&key).expect("an ending load is in flight");
-        let Load { id, version, source, own, seq, task, trace, .. } = load;
-        if renewed.is_none() {
-            self.state.in_flight.remove(&seq);
+        self.state.tally(key, true);
+        match load.own {
+            Own::Waiting => {
+                self.state.waiting.remove(&(Reverse(load.priority), load.seq, key));
+            }
+            Own::Running => self.out().stats.in_flight_bytes -= load.size,
+            Own::Done(_) => {}
         }
-        for dependency in source.entry().header.dependencies() {
+        for dependency in load.dependencies() {
             if let Some(waiting) = self.state.waiters.get_mut(dependency) {
                 waiting.remove(&key);
                 if waiting.is_empty() {
@@ -1077,7 +1727,34 @@ impl<'a> Step<'a> {
                 }
             }
         }
+        load
+    }
+
+    /// Ends the load `key`: publishes it or records its failure, in one step with the move
+    /// of the generation, and queues what waited for it. A load that reads again from a
+    /// newer source with the same header does not end. One whose newer source has another
+    /// header (another kind or dependency list: damage the version's hash caught) ends,
+    /// and is renewed at once, as rule 2 asks: a load of the newer entry at the ended
+    /// load's priority, keeping its place for `Settled`, accepted before what waited for
+    /// it looks again.
+    fn end(&mut self, key: Key, ending: Ending) {
+        let renewed = match self.newer_source(key, &ending) {
+            None => None,
+            Some(source) if source.entry().header == self.state.loads[&key].entry.header => {
+                self.read_again(key, source);
+                return;
+            }
+            Some(source) => Some((source, self.state.loads[&key].priority)),
+        };
+        let load = self.remove_load(key);
+        let Load { id, version, entry, pack, own, seq, task, trace, size, asked, .. } = load;
+        if renewed.is_none() {
+            self.state.in_flight.remove(&seq);
+        }
         self.effects.tasks.extend(task);
+        if let Some(pack) = pack {
+            self.effects.dropped.push(Box::new(pack));
+        }
         let named = self.state.named_version(id) == Some(version);
         let generation = self.move_generation();
 
@@ -1087,10 +1764,22 @@ impl<'a> Step<'a> {
                 (kind, Cause::Dependency(dependency), Some(dependency), message)
             }
             (Ending::Own, Own::Done(Ok(handle))) => {
-                if named {
-                    self.asset(id).current = Some(version);
+                self.out().stats.resident_bytes += size;
+                let dependencies: Arc<[AssetId]> = Arc::from(entry.header.dependencies());
+                // Resident and not current, it keeps nothing of what it declares; current,
+                // it passes its reach on without what a renaming asked for its load.
+                let asked_more = self.state.reach.get(&key).is_some_and(|r| asked > r.priority);
+                if !named || asked_more {
+                    self.lowered.extend(dependencies.iter().copied().map(Seed::Asset));
                 }
-                self.record(key, Outcome::Published { handle, source });
+                if !named {
+                    self.lowered.push(Seed::Node(key));
+                }
+                self.record(key, Answer::Published { handle, dependencies, size });
+                self.state.resident.insert(key);
+                if named {
+                    self.make_current(id, version);
+                }
                 let current = named;
                 let load = trace;
                 self.effects.traces.push(Trace::Publish { load, id, version, current, generation });
@@ -1103,30 +1792,480 @@ impl<'a> Step<'a> {
                 self.effects.dropped.push(Box::new(error));
                 (kind, cause, None, Cow::Owned(message))
             }
-            (Ending::Own, Own::Running) => unreachable!("a load ends after its steps 3 and 4"),
+            (Ending::Own, Own::Waiting | Own::Running) => {
+                unreachable!("a load ends after its steps 3 and 4")
+            }
         };
+        let stats = &mut self.out().stats;
+        stats.charged_bytes -= size;
+        self.state.put_reach(key, None);
+        self.lowered.extend(entry.header.dependencies().iter().copied().map(Seed::Asset));
         let failure = AssetFailure { id, version: Some(version), kind };
-        self.record(key, Outcome::Failed { failure, cause });
+        self.record(key, Answer::Failed { failure, cause });
         if let Some(dependency) = dependency {
             self.state.failed_for.entry(dependency).or_default().insert(key);
         }
         if named {
-            self.asset(id).newest_failure = Some(failure);
+            self.entry_mut(id).newest_failure = Some(failure);
         }
-        self.effects.dropped.push(Box::new(source));
         self.effects.traces.push(Trace::Failure { load: trace, failure, dependency, message });
         if let Some((source, priority)) = renewed {
-            self.accept(source, priority, "renew", Some(seq));
+            self.accept(&source, priority, "renew", Some(seq), false);
             self.ask_dependencies();
         }
         self.touch(id);
         self.wake_settled();
     }
 
+    /// Cancels the load `key`: it ends with nothing published or recorded, and gives back
+    /// its charge and its place in the window in this step. Its task is dropped after the
+    /// lock; a wait counts it until it has ended.
+    fn cancel(&mut self, key: Key) {
+        let load = self.remove_load(key);
+        let Load { id, pack, own, seq, task, trace, size, .. } = load;
+        self.state.in_flight.remove(&seq);
+        let stats = &mut self.out().stats;
+        stats.charged_bytes -= size;
+        stats.cancelled += 1;
+        self.effects.cancelled.extend(task);
+        self.effects.dropped.push(Box::new((pack, own, trace)));
+        self.touch(id);
+        self.wake_settled();
+    }
+
     /// Hands the wakers of the waits that are done to the effects, without cloning one.
     fn wake_settled(&mut self) {
-        let floor = self.state.in_flight.first().copied().unwrap_or(u64::MAX);
+        let floor = self.state.floor();
         let ready = self.state.settling.extract_if(.., |_, (mark, _)| *mark <= floor);
         self.effects.wakers.extend(ready.map(|(_, (_, waker))| waker));
+    }
+
+    // ---- Residency ----
+
+    /// Joins `reach` into what reaches the load or version `key`; whether that changed it.
+    fn reach_node(&mut self, key: Key, reach: Reach) -> bool {
+        let old = self.state.reach.get(&key).copied();
+        let new = Reach::join(old, Some(reach)).expect("joined with one");
+        if old == Some(new) {
+            return false;
+        }
+        self.set_reach(key, new);
+        true
+    }
+
+    /// Joins `reach` into what reaches the asset `id`; whether that changed it.
+    fn reach_asset(&mut self, id: AssetId, reach: Reach) -> bool {
+        let old = self.state.asset_reach.get(&id).copied();
+        let new = Reach::join(old, Some(reach)).expect("joined with one");
+        if old == Some(new) {
+            return false;
+        }
+        self.state.asset_reach.insert(id, new);
+        true
+    }
+
+    /// Records what reaches `key`; a load waits at its new priority.
+    fn set_reach(&mut self, key: Key, reach: Reach) {
+        self.state.put_reach(key, Some(reach));
+        self.reprioritise(key);
+    }
+
+    /// Moves a waiting load to the place its reach and `asked` give it.
+    fn reprioritise(&mut self, key: Key) {
+        let Some(&reach) = self.state.reach.get(&key) else { return };
+        let Some(load) = self.state.loads.get_mut(&key) else { return };
+        let priority = reach.priority.max(load.asked);
+        if load.priority == priority {
+            return;
+        }
+        if matches!(load.own, Own::Waiting) {
+            self.state.waiting.remove(&(Reverse(load.priority), load.seq, key));
+            self.state.waiting.insert((Reverse(priority), load.seq, key));
+        }
+        load.priority = priority;
+    }
+
+    /// Passes on what the step added: each seed joins what reaches it now and passes that
+    /// down its dependencies, and each load, version or asset below passes it on further
+    /// only while it raises something. A seed that nothing reaches is left to
+    /// [`Step::lower`], which cancels or unloads it unless it is reached from elsewhere.
+    fn raise(&mut self) {
+        let seeds = std::mem::take(&mut self.raised);
+        for &seed in &seeds {
+            match seed {
+                Seed::Asset(id) => {
+                    if let Some(held) = self.state.held_reach(id) {
+                        self.reach_asset(id, held);
+                    }
+                }
+                Seed::Node(key) => {
+                    if !self.state.is_node(key) {
+                        continue;
+                    }
+                    let mut reach = self.state.claim_reach(key);
+                    if self.state.attached(key) {
+                        reach = Reach::join(reach, self.state.asset_reach.get(&key.0).copied());
+                    }
+                    if let Some(reach) = reach {
+                        self.reach_node(key, reach);
+                    }
+                    // A renaming may have asked more of it.
+                    self.reprioritise(key);
+                }
+            }
+        }
+        // A seed passes on what reaches it even when that did not change: what it reaches
+        // may be new.
+        let mut stack = seeds.clone();
+        let mut work = 0_u64;
+        while let Some(seed) = stack.pop() {
+            work += 1;
+            match seed {
+                Seed::Asset(id) => {
+                    let Some(&reach) = self.state.asset_reach.get(&id) else { continue };
+                    for node in self.state.nodes_of(id).into_iter().flatten() {
+                        if self.reach_node(node, reach) {
+                            stack.push(Seed::Node(node));
+                        }
+                    }
+                }
+                Seed::Node(key) => {
+                    let Some(&reach) = self.state.reach.get(&key) else { continue };
+                    let Some(dependencies) = self.state.reaches(key) else { continue };
+                    let dependencies = dependencies.to_vec();
+                    let passed = self.state.passed(key, reach);
+                    for dependency in dependencies {
+                        if self.reach_asset(dependency, passed) {
+                            stack.push(Seed::Asset(dependency));
+                        }
+                    }
+                }
+            }
+        }
+        self.state.count(work);
+        let unreached = seeds.into_iter().filter(|seed| match *seed {
+            Seed::Node(key) => self.state.is_node(key) && !self.state.reach.contains_key(&key),
+            Seed::Asset(_) => false,
+        });
+        let unreached: Vec<Seed> = unreached.collect();
+        self.lowered.extend(unreached);
+    }
+
+    /// Finds again what reaches everything below what the step may have taken a reach
+    /// from: the region below the seeds is walked once; what reaches it from outside is
+    /// what its assets' dependants pass on, counted, less what the region's own loads and
+    /// versions pass, with its loads' and versions' claims and the holds that name its
+    /// assets, and is passed down inside it. Each load nothing reaches now is cancelled and
+    /// each version nothing reaches is unloaded, and the generation moves once if anything
+    /// was. The work follows the region alone, however many dependants an asset in it has.
+    fn lower(&mut self) {
+        let mut stack = std::mem::take(&mut self.lowered);
+        if stack.is_empty() {
+            return;
+        }
+        let mut work = 0_u64;
+        let (mut assets, mut nodes) = (BTreeSet::new(), BTreeSet::new());
+        while let Some(seed) = stack.pop() {
+            work += 1;
+            match seed {
+                Seed::Asset(id) => {
+                    if assets.insert(id) {
+                        stack.extend(self.state.nodes_of(id).into_iter().flatten().map(Seed::Node));
+                    }
+                }
+                Seed::Node(key) => {
+                    if self.state.is_node(key) && nodes.insert(key) {
+                        let dependencies = self.state.reaches(key).unwrap_or_default();
+                        stack.extend(dependencies.iter().copied().map(Seed::Asset));
+                    }
+                }
+            }
+        }
+
+        let state = &*self.state;
+        // What the region passes on, to take away from what is counted; every asset it
+        // passes to is in the region.
+        let mut taken: BTreeMap<AssetId, Incoming> = BTreeMap::new();
+        for &key in &nodes {
+            let Some((passed, dependencies)) = state.contribution(key) else { continue };
+            for &dependency in dependencies {
+                work += 1;
+                taken.entry(dependency).or_default().add(passed);
+            }
+        }
+        let mut found_assets: BTreeMap<AssetId, Reach> = BTreeMap::new();
+        let mut found: BTreeMap<Key, Reach> = BTreeMap::new();
+        for &id in &assets {
+            let outside =
+                state.incoming.get(&id).and_then(|counted| counted.join_less(taken.get(&id)));
+            if let Some(reach) = Reach::join(state.held_reach(id), outside) {
+                found_assets.insert(id, reach);
+            }
+        }
+        for &key in &nodes {
+            let mut reach = state.claim_reach(key);
+            if !assets.contains(&key.0) && state.attached(key) {
+                reach = Reach::join(reach, state.asset_reach.get(&key.0).copied());
+            }
+            if let Some(reach) = reach {
+                found.insert(key, reach);
+            }
+        }
+        fn join<T: Ord + Copy>(found: &mut BTreeMap<T, Reach>, at: T, reach: Reach) -> bool {
+            let old = found.get(&at).copied();
+            let new = Reach::join(old, Some(reach)).expect("joined with one");
+            found.insert(at, new);
+            old != Some(new)
+        }
+        let mut stack: Vec<Seed> = found_assets.keys().copied().map(Seed::Asset).collect();
+        stack.extend(found.keys().copied().map(Seed::Node));
+        while let Some(seed) = stack.pop() {
+            work += 1;
+            match seed {
+                Seed::Asset(id) => {
+                    let reach = found_assets[&id];
+                    for node in state.nodes_of(id).into_iter().flatten() {
+                        if join(&mut found, node, reach) {
+                            stack.push(Seed::Node(node));
+                        }
+                    }
+                }
+                Seed::Node(key) => {
+                    let passed = state.passed(key, found[&key]);
+                    for &dependency in state.reaches(key).unwrap_or_default() {
+                        if join(&mut found_assets, dependency, passed) {
+                            stack.push(Seed::Asset(dependency));
+                        }
+                    }
+                }
+            }
+        }
+
+        self.state.count(work);
+        for id in assets {
+            match found_assets.get(&id) {
+                Some(&reach) => self.state.asset_reach.insert(id, reach),
+                None => self.state.asset_reach.remove(&id),
+            };
+        }
+        let (mut unwanted, mut unkept) = (Vec::new(), Vec::new());
+        for key in nodes {
+            match found.get(&key) {
+                Some(&reach) => self.set_reach(key, reach),
+                None => {
+                    self.state.put_reach(key, None);
+                    if self.state.loads.contains_key(&key) {
+                        unwanted.push(key);
+                    } else {
+                        unkept.push(key);
+                    }
+                }
+            }
+        }
+        for key in unwanted {
+            self.cancel(key);
+        }
+        for &key in &unkept {
+            self.unload_resident(key);
+        }
+        if !unkept.is_empty() {
+            self.move_generation();
+        }
+    }
+
+    /// The check the feature `test-hooks` builds: a sweep from the claims and holds alone,
+    /// which must find what the incremental keeping found.
+    #[cfg(feature = "test-hooks")]
+    fn check_keeping(&self) {
+        let state = &*self.state;
+        let mut reached = Reached::default();
+        for &member in state.held.keys() {
+            reached.reach_asset(state, member);
+        }
+        reached.walk(state);
+        let hold_assets = std::mem::take(&mut reached.assets);
+        let hold_nodes: BTreeSet<Key> = reached.kept.union(&reached.wanted).copied().collect();
+        for &key in state.claims.keys() {
+            reached.reach(state, key);
+        }
+        reached.walk(state);
+        let Reached { kept, wanted, assets: claim_assets, .. } = reached;
+
+        // Priorities: a reached load's own, from its claim and a renaming, and a kept
+        // version's claim; the holds' on what their members reach; then the dependants',
+        // highest first so that each is final once.
+        let mut best: BTreeMap<Key, LoadPriority> = BTreeMap::new();
+        for &key in wanted.iter().chain(&kept) {
+            let mut priority = state.claims.get(&key).copied().unwrap_or_default();
+            if let Some(load) = state.loads.get(&key) {
+                priority = priority.max(load.asked);
+            }
+            best.insert(key, priority);
+        }
+        for (&member, holds) in &state.held {
+            let &(held, _) = holds.last().expect("a held asset has a hold");
+            for node in state.nodes_of(member).into_iter().flatten() {
+                let priority = best.get_mut(&node).expect("a held asset's version is reached");
+                *priority = (*priority).max(held);
+            }
+        }
+        let mut buckets: Vec<Vec<Key>> = vec![Vec::new(); 256];
+        for (&key, priority) in &best {
+            buckets[usize::from(priority.0)].push(key);
+        }
+        let mut done = BTreeSet::new();
+        for level in (0..=u8::MAX).rev() {
+            while let Some(key) = buckets[usize::from(level)].pop() {
+                if best[&key].0 != level || !done.insert(key) {
+                    continue;
+                }
+                for &dependency in state.reaches(key).unwrap_or_default() {
+                    for node in state.nodes_of(dependency).into_iter().flatten() {
+                        let priority = best.get_mut(&node).expect("a dependency is reached");
+                        if priority.0 < level {
+                            *priority = LoadPriority(level);
+                            buckets[usize::from(level)].push(node);
+                        }
+                    }
+                }
+            }
+        }
+
+        let loads: BTreeSet<Key> = state.loads.keys().copied().collect();
+        assert_eq!(wanted, loads, "the loads in flight are those the claims and holds want");
+        assert_eq!(kept, state.resident, "the resident versions are those they keep");
+        let found: BTreeMap<Key, (LoadPriority, bool)> = state
+            .reach
+            .iter()
+            .map(|(&key, &reach)| (key, (state.passed(key, reach).priority, reach.held)))
+            .collect();
+        let swept: BTreeMap<Key, (LoadPriority, bool)> = best
+            .iter()
+            .map(|(&key, &priority)| (key, (priority, hold_nodes.contains(&key))))
+            .collect();
+        assert_eq!(found, swept, "what reaches each load and version, and whether a hold does");
+        for (&key, load) in &state.loads {
+            assert_eq!(load.priority, best[&key], "the priority {key:?} waits at");
+            if matches!(load.own, Own::Waiting) {
+                assert!(state.waiting.contains(&(Reverse(load.priority), load.seq, key)));
+            }
+        }
+        let mut assets: BTreeMap<AssetId, (LoadPriority, bool)> = BTreeMap::new();
+        for &id in hold_assets.iter().chain(&claim_assets) {
+            let mut priority = state.held_reach(id).map(|held| held.priority).unwrap_or_default();
+            for dependant in state.dependants(id) {
+                if let Some(&dependant) = best.get(&dependant) {
+                    priority = priority.max(dependant);
+                }
+            }
+            assets.insert(id, (priority, hold_assets.contains(&id)));
+        }
+        let found: BTreeMap<AssetId, (LoadPriority, bool)> = state
+            .asset_reach
+            .iter()
+            .map(|(&id, reach)| (id, (reach.priority, reach.held)))
+            .collect();
+        assert_eq!(found, assets, "what reaches each asset, and whether a hold does");
+
+        let mut counted: BTreeMap<AssetId, Incoming> = BTreeMap::new();
+        for &key in state.reach.keys() {
+            if let Some((passed, dependencies)) = state.contribution(key) {
+                for &dependency in dependencies {
+                    counted.entry(dependency).or_default().add(passed);
+                }
+            }
+        }
+        assert_eq!(state.incoming, counted, "what each asset's dependants pass on, counted");
+    }
+
+    /// Takes a resident version out of the answers; its content is dropped after the lock
+    /// unless a handle outside the store holds it.
+    fn unload_resident(&mut self, key: Key) {
+        if self.state.is_current(key) {
+            self.set_current(key.0, None);
+        }
+        let answer = self.entry_mut(key.0).versions.remove(&key.1);
+        let Some(Answer::Published { size, .. }) = answer else {
+            unreachable!("an unloaded version is resident")
+        };
+        self.effects.dropped.push(Box::new(answer));
+        self.state.resident.remove(&key);
+        let stats = &mut self.out().stats;
+        stats.resident_bytes -= size;
+        stats.charged_bytes -= size;
+        stats.unloaded += 1;
+    }
+
+    /// `AssetResidency::hold`.
+    pub(crate) fn hold(&mut self, set: &AssetSet, priority: LoadPriority) -> HoldId {
+        self.state.last_hold += 1;
+        let hold = HoldId::from_bits(self.state.last_hold).expect("a count from one");
+        let set = Arc::new(set.clone());
+        self.state.holds.insert(hold, Hold { set: Arc::clone(&set), priority });
+        let out = self.out();
+        out.holds.insert(hold.to_bits(), Arc::clone(&set));
+        out.stats.holds += 1;
+        for member in set.iter() {
+            self.state.held.entry(member).or_default().insert((priority, hold));
+            self.raised.push(Seed::Asset(member));
+        }
+        for member in set.iter() {
+            self.newest(member, priority, "hold", false);
+        }
+        hold
+    }
+
+    /// `AssetResidency::release`.
+    pub(crate) fn release(&mut self, hold: HoldId) -> Result<()> {
+        let Some(Hold { set, priority }) = self.state.holds.remove(&hold) else {
+            return Err(Error::new(
+                ErrorKind::NotFound,
+                "no live hold of this store has that name",
+            ));
+        };
+        for member in set.iter() {
+            let holds = self.state.held.get_mut(&member).expect("a member is held");
+            holds.remove(&(priority, hold));
+            if holds.is_empty() {
+                self.state.held.remove(&member);
+            }
+            self.lowered.push(Seed::Asset(member));
+        }
+        let out = self.out();
+        let published = out.holds.remove(hold.to_bits());
+        out.stats.holds -= 1;
+        self.effects.dropped.push(Box::new((set, published)));
+        Ok(())
+    }
+
+    /// `AssetResidency::unload`: the claim on the version withdrawn.
+    pub(crate) fn unload(&mut self, key: Key) {
+        if self.state.claims.remove(&key).is_some() {
+            self.lowered.push(Seed::Node(key));
+        }
+    }
+
+    /// `AssetResidency::set_budgets`: the new limits, and the refusal of every waiting load
+    /// larger than the whole new window.
+    pub(crate) fn set_budgets(&mut self, budgets: Budgets) {
+        self.state.limits = Limits(budgets);
+        let too_large: Vec<Key> = self
+            .state
+            .waiting
+            .iter()
+            .map(|&(_, _, key)| key)
+            .filter(|key| self.state.loads[key].size > budgets.io.in_flight_bytes)
+            .collect();
+        for key in too_large {
+            self.out().stats.refused_in_flight += 1;
+            let load = self.state.loads.get_mut(&key).expect("a waiting load is in flight");
+            self.state.waiting.remove(&(Reverse(load.priority), load.seq, key));
+            let error = Error::new(
+                ErrorKind::ResourceExhausted,
+                "the load is larger than the whole window",
+            );
+            load.own = Own::Done(Err((error, Cause::Refused)));
+            self.end(key, Ending::Own);
+        }
     }
 }

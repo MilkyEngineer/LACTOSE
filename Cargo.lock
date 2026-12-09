@@ -807,6 +807,7 @@ dependencies = [
 name = "lactose-asset"
 version = "0.0.0"
 dependencies = [
+ "lactose-asset",
  "lactose-asset-api",
  "lactose-bundle",
  "lactose-core",

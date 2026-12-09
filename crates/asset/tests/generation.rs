@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use common::*;
 use lactose_asset::Store;
 use lactose_asset_api::{
-    AssetCatalog, AssetFailure, AssetId, AssetSet, AssetVersion, LoadPriority, PublishedAssets,
-    Readiness,
+    AssetCatalog, AssetFailure, AssetId, AssetResidency, AssetSet, AssetVersion, LoadPriority,
+    PublishedAssets, Readiness,
 };
 use lactose_core::ErrorKind;
 
@@ -121,8 +121,8 @@ fn a_request_moves_it_only_when_an_answer_changes() {
 }
 
 /// Readers on several threads read the generation, look, and read it again; between two
-/// equal reads they must all have seen one answer, while packs are mounted and loads end
-/// under them.
+/// equal reads they must all have seen one answer, while packs are mounted, loads end and
+/// versions are unloaded and loaded again under them.
 #[test]
 fn readers_never_see_two_answers_under_one_generation() {
     const VERSIONS: usize = 40;
@@ -140,8 +140,26 @@ fn readers_never_see_two_answers_under_one_generation() {
     for id in ids {
         store.request_newest(id, NOW);
     }
+    let held = store.hold(&set_of([a, b]), NOW);
 
     let stop = Arc::new(AtomicBool::new(false));
+    // A reader of the hold's pinned table: once `Ready`, it stays `Ready` while the hold is
+    // live, since a hold keeps the current versions it reaches until others replace them
+    // and nothing here makes a version current again (README, "Lookups").
+    let pinner = {
+        let (store, stop) = (store.clone(), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            let (mut ready, mut lapses) = (0_u64, Vec::new());
+            while !stop.load(Ordering::Relaxed) {
+                match store.pinned(held) {
+                    Some(Readiness::Ready(_)) => ready += 1,
+                    Some(Readiness::Pending) if ready == 0 => {}
+                    other => lapses.push(format!("{:?}", other.map(|answer| answer.map(|_| ())))),
+                }
+            }
+            (ready, lapses)
+        })
+    };
     let readers: Vec<_> = (0..4)
         .map(|_| {
             let (store, stop, exact) = (store.clone(), Arc::clone(&stop), exact.clone());
@@ -161,8 +179,15 @@ fn readers_never_see_two_answers_under_one_generation() {
 
     for at in 1..VERSIONS {
         env.provide(&store, &[(a, version(a, at)), (c, version(c, at))]);
+        // The claims on the versions the index named before go, so each is unloaded once
+        // the one the mount asked for replaces it; an exact request loads an old one again.
+        store.unload(a, version(a, at - 1).version());
+        store.unload(c, version(c, at - 1).version());
         if at % 3 == 0 {
             store.request(a, version(a, at / 2).version(), NOW);
+        }
+        if at % 4 == 0 {
+            store.unload(a, version(a, at / 4).version());
         }
         if at % 5 == 0 {
             env.settle(&store);
@@ -170,6 +195,10 @@ fn readers_never_see_two_answers_under_one_generation() {
     }
     env.settle(&store);
     stop.store(true, Ordering::Relaxed);
+    let (ready, lapses) = pinner.join().unwrap();
+    assert!(ready > 0, "the pinned reader saw the hold's table");
+    assert!(lapses.is_empty(), "the hold's table lapsed: {lapses:?}");
+    assert!(stats(&store).unloaded > 0, "versions were unloaded under the readers");
 
     let mut by_generation = std::collections::BTreeMap::new();
     let mut observations = 0;
@@ -184,6 +213,7 @@ fn readers_never_see_two_answers_under_one_generation() {
     assert!(by_generation.len() > 1, "the readers saw the generation move");
     let last = answers(&store, &ids, &exact);
     assert_eq!(last.newest[0], Readiness::Ready(version(a, VERSIONS - 1).version()));
+    store.release(held).unwrap();
     env.shutdown();
 }
 
@@ -195,7 +225,7 @@ fn an_exact_failure_of_a_version_not_named_is_not_the_newest_failure() {
     let (loaders, gate) = test_loaders();
     let store = env.store(loaders);
     let a = id("named twice");
-    let old = unloadable(b"old", []);
+    let old = stale_text(b"old");
     let old_version = old.version();
     env.provide(&store, &[(a, old)]);
     env.provide(&store, &[(a, gated(b"hold the new one", []))]);
@@ -204,8 +234,11 @@ fn an_exact_failure_of_a_version_not_named_is_not_the_newest_failure() {
     gate.wait_entered(b"hold the new one");
     let generation = store.generation();
     store.request(a, old_version, NOW);
-    let failure = AssetFailure { id: a, version: Some(old_version), kind: ErrorKind::Unsupported };
-    assert_eq!(store.get(a, old_version).map(|_| ()), Readiness::Failed(failure));
+    let failure =
+        AssetFailure { id: a, version: Some(old_version), kind: ErrorKind::VersionMismatch };
+    eventually("the exact request's load failed", || {
+        store.get(a, old_version).map(|_| ()) == Readiness::Failed(failure)
+    });
     assert!(store.generation() > generation);
     let newest = store.newest(a).map(|handle| handle.version());
     gate.open_all();
