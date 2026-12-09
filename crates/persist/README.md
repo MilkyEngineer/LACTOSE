@@ -600,8 +600,17 @@ rule, ignored until `persist-stream`)
   carries, in the field a `SetField` writes, and in each persistent resource, with
   `AssetId::NONE` left out. A transient component names nothing, being taken by presence.
   A baseline row no record touches is not read: its assets are in `Baseline::assets` by
-  the cooker's rule. The records are at the table's schemas (`Loader::migrate` first):
-  `NotFound` for a type the table lacks, `VersionMismatch` for another schema or digest.
+  the cooker's rule. One rule decides which fields name a region's assets, for this
+  reader and for the live one (`lactose_sim::RegionLifecycle::take_resident_assets`,
+  `crates/sim/README.md`, "Streaming"): the fields a save writes, those of persistent
+  components and of persistent region resources; a transient or a derived component is
+  read by neither. The live reader learns of a value from the structural log, so a
+  persistent region resource and a field written in place are read here and not seen
+  there: a region that reloads has them in its set, and one that stayed loaded does not
+  have them in its table. A test that compares the two tables keeps both out of what it
+  names beyond the baseline's set. The records are at the table's schemas
+  (`Loader::migrate` first): `NotFound` for a type the table lacks, `VersionMismatch` for
+  another schema or digest.
 - `Loader::stage(records, baseline)` is the first half of a load against the region's
   current baseline, in order: `migrate`; `RegionRecords::rebase` onto `baseline` if the
   records name another, returning what it dropped; then the region's set, the union of
@@ -633,7 +642,10 @@ rule, ignored until `persist-stream`)
   schema the overlay itself carries for the component, by field ID, so no table and no
   migration is needed and a section written by an older build gives the same pairs.
   `encode_section` and `encode_section_with` compute them; `EncodedSection::binds`
-  yields them; `assemble` writes them in the block in index order.
+  yields them; `assemble` writes them in the block in index order, and `index` reads
+  them into the field `ContainerIndex::binds`, one list for each entry of `regions` in
+  the same order (the field is empty, with no list, while the format is 2, whose block
+  states none, so `index` allocates its entries and nothing else).
   `ContainerIndex::binds()` is their union over a file, and `Container::binds(sections)`
   over sections not yet assembled; each is the value `Loader::binds` gives over every
   section of the same save, and each refuses what it refuses: one prediction key under
@@ -816,7 +828,19 @@ none records under SOUR, since they run no simulation. `persist-stream` adds, in
 `tests/format.rs`, golden bytes for a format-3 container that holds a section with a
 table and binds, and a test that the format-2 golden bytes are refused with
 `VersionMismatch`; and section 15.5's "unload and reload a region; persistent columns
-match" for each record kind, through `EncodedSection::decode`, `stage` and `bundle`.
+match" for each record kind, through `EncodedSection::decode`, `stage` and `bundle`. It
+also restates one bound of `tests/container.rs`:
+`the_index_is_read_from_exactly_its_prefix` holds `index` to two allocations, its
+entries alone, which is why the field `ContainerIndex::binds` is empty at format 2; with
+format 3 the bound is the entries, the lists' vector and one list for each entry that
+has a bind.
+
+The golden records of `tests/format.rs` name their baseline by a constant hash
+(`BASELINE_HASH`), as `lactose-bundle`'s golden overlay does, and no longer by the hash
+of a baseline the test builds. So the container's golden bytes pin the container's
+encoding alone: the baseline's move to format 3, which `cook-region` makes, moves none
+of them, and the only re-pin they are owed is `persist-stream`'s for container format 3.
+The constant is the hash that baseline had, so the change moved no golden byte.
 
 | Test | What it holds | Runs from |
 |---|---|---|

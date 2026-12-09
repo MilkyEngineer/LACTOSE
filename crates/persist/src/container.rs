@@ -29,7 +29,7 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use lactose_bundle::{ComponentData, Overlay, Record};
-use lactose_core::{Error, ErrorKind, NetId, Result, Tick, xxh64};
+use lactose_core::{Error, ErrorKind, NetId, PredictionKey, Result, Tick, xxh64};
 use lactose_ecs::RegionId;
 use lactose_sim::SavePoint;
 use zstd::zstd_safe::CParameter;
@@ -177,6 +177,13 @@ pub struct ContainerIndex {
     pub header: ContainerHeader,
     /// One entry per region, strictly ascending by region.
     pub regions: Vec<RegionIndexEntry>,
+    /// One list for each entry of `regions`, in the same order: the binds the block
+    /// states beside that entry, strictly ascending by prediction key (container format
+    /// 3; `README.md`, "Streaming"). What [`ContainerIndex::binds()`] joins and
+    /// [`Container::carry`] gives a carried section. Until `persist-stream` moves the
+    /// format the block states none and this is empty, with no list for any entry, so
+    /// reading an index still allocates its entries and nothing else.
+    pub binds: Vec<Vec<(PredictionKey, NetId)>>,
 }
 
 impl ContainerIndex {
@@ -635,7 +642,9 @@ impl Container {
                 pair[0].region.0, pair[1].region.0
             )));
         }
-        Ok(ContainerIndex { header, regions })
+        // Format 2 states no bind list, so there is none to hold and nothing is allocated
+        // for them; format 3 fills one list for each entry.
+        Ok(ContainerIndex { header, regions, binds: Vec::new() })
     }
 
     /// One region's records from its section: `section` is exactly the

@@ -12,8 +12,7 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use common::*;
-use lactose_asset_api::AssetSet;
-use lactose_bundle::{Baseline, BaselineRow, ComponentData, Overlay, Record};
+use lactose_bundle::{ComponentData, Overlay, Record};
 use lactose_core::{NetId, Tick, xxh64};
 use lactose_ecs::RegionId;
 use lactose_persist::{
@@ -34,20 +33,21 @@ fn table() -> SchemaTable {
 
 const REGION: RegionId = RegionId(5);
 
-fn small_baseline() -> Baseline {
-    let row = BaselineRow { id: NetId::cooked(77), components: vec![data(Health(1))] };
-    Baseline::from_rows(AssetSet::new(), cooked_schemas(), [row]).unwrap()
-}
+/// The content hash of the baseline the golden records are made against. A constant, as
+/// `lactose-bundle`'s golden overlay names its baseline by one: these bytes pin the
+/// container's encoding and nothing of a baseline's, so a change of the baseline's format
+/// moves no byte here (D175). The value is the hash of the one-row baseline this test
+/// built until then, at baseline format 2, so the golden bytes below did not move.
+const BASELINE_HASH: u64 = 0x8b51_683e_c65c_b09e;
 
 /// Records with an overlay, two resources and a transient key.
 fn records(table: &SchemaTable) -> RegionRecords {
-    let baseline = small_baseline();
     let spawned = NetId::from_bits(3).unwrap();
     let records = [
         Record::Spawn { id: spawned, components: vec![data(Health(7))] },
         Record::AddComponent { id: NetId::cooked(77), data: data(Health(2)) },
     ];
-    let overlay = Overlay::new(baseline.content_hash(), table.schemas().cloned(), records).unwrap();
+    let overlay = Overlay::new(BASELINE_HASH, table.schemas().cloned(), records).unwrap();
     let mut resources = vec![data(Weather(3)), data(Score(9))];
     resources.sort_by_key(|data| data.component);
     let resource_schemas =
@@ -55,7 +55,7 @@ fn records(table: &SchemaTable) -> RegionRecords {
     let records = RegionRecords {
         region: REGION,
         seed: 0x1122_3344,
-        baseline_hash: baseline.content_hash(),
+        baseline_hash: BASELINE_HASH,
         overlay: Some(Arc::new(overlay)),
         resources,
         resource_schemas,

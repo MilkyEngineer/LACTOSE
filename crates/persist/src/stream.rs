@@ -59,6 +59,14 @@ impl RegionRecords {
     /// ([`Loader::stage`] returns the union). A transient component is taken by presence
     /// and names nothing.
     ///
+    /// One rule decides which fields name a region's assets, for this reader and for the
+    /// live one (`lactose_sim::RegionLifecycle::take_resident_assets`): the fields a save
+    /// writes, those of persistent components and of persistent region resources. The
+    /// live reader learns of a value from the structural log, so it sees neither a
+    /// resource nor a field written in place, both of which are read here: the set of a
+    /// region that reloads names them, and the table of one that stayed loaded does not
+    /// (`README.md`, "Streaming").
+    ///
     /// The records must pass [`check`](Self::check) and be at `schemas`' schemas, as
     /// [`Loader::migrate`] leaves them: fails as `check` fails, with `NotFound` for a type
     /// the table does not know and `VersionMismatch` for one carried at another schema or
@@ -166,10 +174,10 @@ impl EncodedSection {
 }
 
 impl ContainerIndex {
-    /// Every bind of the save, from the lists the block states beside its entries: the
-    /// value [`Loader::binds`] gives over every section of the same save, without a
-    /// section read. For `SimulationBuilder::binds`, before the world's first region
-    /// loads.
+    /// Every bind of the save, joined from the field `binds`, the lists the block states
+    /// beside its entries: the value [`Loader::binds`] gives over every section of the
+    /// same save, without a section read. For `SimulationBuilder::binds`, before the
+    /// world's first region loads.
     ///
     /// Fails with `InvalidData` for one prediction key under two `NetId`s or one `NetId`
     /// under two prediction keys, naming the key, the `NetId`s and the regions in index
@@ -198,7 +206,7 @@ impl Container {
 
     /// Every bind of a save about to be assembled from `sections`, or of a save point
     /// held as sections: the union of each section's [`binds`](EncodedSection::binds),
-    /// checked as [`ContainerIndex::binds`] checks it. A journal's checkpoint records this
+    /// checked as [`ContainerIndex::binds()`] checks it. A journal's checkpoint records this
     /// value (`lactose_sim::journal::Journal::binds`).
     pub fn binds<'s>(
         sections: impl IntoIterator<Item = &'s EncodedSection>,
