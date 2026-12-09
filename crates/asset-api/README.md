@@ -420,9 +420,10 @@ passes between them is this crate's `UntypedHandle`.
 3. `PinnedTable::handles()` is that set as a slice, in ascending `AssetId` order, one handle
    for each entry of the table and closed under declared dependencies. It is what
    `RegionArrival { region, assets }` borrows for `Renderer::admit`. The renderer clones the
-   handles it means to keep. A refused admission is that region's alone: the driver records
-   the table only once the renderer has admitted it, asks `pinned(hold)` for the region again
-   in the next frame, and goes on to the next region in the same one.
+   handles it means to keep. A refused admission is that region's alone: the driver keeps
+   the `PinnedTable` it was given and offers the region again in a later frame, with no
+   further `pinned` call, and goes on to the next region in the same one. Which later frame
+   follows the refusal's kind (`crates/app/README.md`, "Streaming", *The scene*, D175).
 4. When the region leaves, the driver calls `Renderer::release(region)` and
    `AssetResidency::release(hold)`. The two are independent: either order, the same frame or
    different ones.
@@ -437,15 +438,16 @@ from the store, and the store asks nothing of the renderer. Nobody counts the me
 content alive only by such a handle yet: the store's charge let it go at the unloading, and
 the renderer's report counts its device pools alone. Lane `budgets` owes it.
 
-The reload path is `stream-design`'s. After a reload, a renderer refuses a new region that
-names a shared asset at its new version while an older region holds the old one
-(`VersionMismatch`, `crates/renderer/README.md` at 4fd3134), so the driver's retry of that
-admission waits for the older region's release; how a region already admitted takes a
-reloaded version is the stream's to design.
+The reload path is `stream-design`'s (D175). After a reload, a renderer refuses a new region
+that names a shared asset at its new version while an older region holds the old one
+(`VersionMismatch`, `crates/renderer/README.md` at 4fd3134), so the driver offers a renderer
+no table that disagrees with one it holds: that admission waits until the older region has
+taken the new version or left. How a region already admitted takes a reloaded version, and
+what is drawn meanwhile, is `crates/app/README.md`, "Streaming", *The scene*.
 
-After a device is lost the driver asks `pinned(hold)` again for each live hold and admits
-again, one region at a time, a refusal holding back that region alone; nothing is loaded
-twice. An index-only handle reaches a renderer only in a binary
+After a device is lost the driver admits every loaded region again into the renderer made
+anew, from the tables it kept, and asks the store nothing: a refusal holds back that region
+alone, and nothing is loaded twice. An index-only handle reaches a renderer only in a binary
 that lacks a loader for one of its own kinds, and the renderer's typed read of it fails with
 `Unsupported`.
 
