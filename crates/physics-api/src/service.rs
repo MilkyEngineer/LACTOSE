@@ -13,6 +13,7 @@ use lactose_math::{Scalar, Vec3};
 use lactose_sim::TypeTable;
 
 use crate::backend::{BackendCopy, PhysicsBackend, StepOutput};
+use crate::collision::{BoundCollision, CollisionRefusal, CollisionStats};
 use crate::command::PhysicsCommand;
 use crate::components::{
     BodyHandle, Collider, Joint, JointHandle, RigidBody, Shape, Teleported, Transform, Velocity,
@@ -33,6 +34,15 @@ pub struct PhysicsConfig {
     /// executor (SOUR's workers mode) still gets a one-thread pool rather than rayon's
     /// "every CPU" default (architecture section 16).
     pub reserved_workers: u32,
+    /// The region collision budget: the most cooked bytes one region's
+    /// [`CollisionMesh`](crate::CollisionMesh) may hold
+    /// ([`cooked_len`](crate::CollisionMesh::cooked_len)) for the sync to bind it. What
+    /// bounds cooked scenery in a solver, where the bound of 64 bounds `Collider` rows
+    /// (architecture section 10, D174). A mesh over it is refused at the bind with
+    /// [`CollisionRefusal::OverBudget`](crate::CollisionRefusal::OverBudget). Like
+    /// gravity it is part of what the world simulates: every peer of a session sets the
+    /// same figure, or their worlds differ.
+    pub region_collision_bytes: u64,
 }
 
 impl PhysicsConfig {
@@ -41,9 +51,10 @@ impl PhysicsConfig {
 }
 
 impl Default for PhysicsConfig {
-    /// Earth gravity and one reserved worker: what a test uses. `app` decides both.
+    /// Earth gravity, one reserved worker and no region collision budget (`u64::MAX`):
+    /// what a test uses. `app` decides all three.
     fn default() -> Self {
-        Self { gravity: Self::EARTH_GRAVITY, reserved_workers: 1 }
+        Self { gravity: Self::EARTH_GRAVITY, reserved_workers: 1, region_collision_bytes: u64::MAX }
     }
 }
 
@@ -185,10 +196,46 @@ impl Physics {
         self.sync.bodies.contains_key(&self.resolve(key))
     }
 
-    /// How many rows are bodies or fixed colliders in the solver.
+    /// How many rows are bodies or fixed colliders in the solver. A region's collision is
+    /// not a row and is not counted.
     #[must_use]
     pub fn body_count(&self) -> usize {
         self.sync.bodies.len()
+    }
+
+    /// The collision the solver holds for `region`, or `None`: bound from the physics sync
+    /// point at which the region is loaded and its table reads
+    /// [`collision_asset`](crate::collision_asset) of it, until the one at which either
+    /// stops being so (`README.md`, "A region's collision"). A function of the regions and
+    /// their tables as the last sync found them, whatever the region's mode.
+    #[must_use]
+    #[expect(unused_variables, reason = "facade: `collision-impl` writes the body")]
+    pub fn collision(&self, region: RegionId) -> Option<BoundCollision> {
+        todo!("collision-impl")
+    }
+
+    /// The region whose bound collision `key` is: what a kernel asks of a hit's `body` or
+    /// an event's `other` to tell a region's static collision from an entity. `None` for
+    /// every other key, an entity's included.
+    #[must_use]
+    #[expect(unused_variables, reason = "facade: `collision-impl` writes the body")]
+    pub fn collision_region(&self, key: StableKey) -> Option<RegionId> {
+        todo!("collision-impl")
+    }
+
+    /// Why `region`'s collision is not bound though its table names it, as the last sync
+    /// found it; `None` for a region with its collision bound, with no collision in its
+    /// table, or not loaded.
+    #[must_use]
+    #[expect(unused_variables, reason = "facade: `collision-impl` writes the body")]
+    pub fn collision_refusal(&self, region: RegionId) -> Option<CollisionRefusal> {
+        todo!("collision-impl")
+    }
+
+    /// The bound collisions and the refusals in figures, as the last sync left them.
+    #[must_use]
+    pub fn collision_stats(&self) -> CollisionStats {
+        todo!("collision-impl")
     }
 
     /// The first hit along `ray` among the colliders `filter` admits, in the state the
@@ -296,6 +343,13 @@ pub fn setup(
 /// mark across the five columns, so that after [`restore`] a re-simulated tick's sync
 /// makes exactly the backend calls the first run's did, apart from the calls
 /// [`corrected`] adds.
+///
+/// Of a region's collision it carries the reference and never the mesh (D174): the copy
+/// holds each bound mesh's built structure by a clone of its `Arc`, shared with the live
+/// world and the asset; the bookkeeping holds each [`BoundCollision`] and each region's
+/// [`CollisionRefusal`] with the count of refusals; and the copy's bytes hold each
+/// [`MeshVersion`](crate::MeshVersion), sixteen bytes. So neither taking a snapshot nor
+/// restoring one costs anything that grows with a mesh.
 pub struct PhysicsSnapshot {
     identity: Arc<()>,
     tick: Tick,
@@ -414,6 +468,12 @@ pub fn snapshot(world: &World) -> Result<PhysicsSnapshot> {
 /// restored world. The next sync processes the pending log entries before the log since
 /// the restore and the union of the pending keys and the newly changed keys in key order.
 /// No command is carried: the physics channel is empty between runs (D126).
+///
+/// The collisions bound afterwards are the snapshot's, whatever the world it replaces
+/// held: the backend's copy brings each mesh by its `Arc`, so a restore across a region's
+/// unload or the reload of its table binds nothing, reads no table and builds nothing, and
+/// the next sync finds each restored region's table reading the version restored and
+/// leaves it bound (D174).
 ///
 /// Fails with `NotFound` if the world holds no [`Physics`], with `InvalidData` if the
 /// snapshot is from another resource or the world's tick differs (restore the world

@@ -11,7 +11,10 @@
 //! # Status
 //!
 //! Implemented against the naive ECS and tested against a test backend (`tests/common`);
-//! the surface is frozen once `lactose-physics-rapier` passes [`conformance`].
+//! the surface is frozen once `lactose-physics-rapier` passes [`conformance`]. A region's
+//! collision ([`CollisionMesh`] and what binds it, D174) is a facade: its signatures are
+//! final and its deciding bodies are `todo!()` until lane `collision-impl`, and no world
+//! binds a mesh before then.
 //!
 //! # Where to start
 //!
@@ -34,6 +37,11 @@
 //!   load (`README.md`, "Validity").
 //! - [`conformance`] is the run a backend passes before this surface is frozen, and
 //!   [`conformance::validity`] holds it to the rules above on the rows that run lists.
+//! - A region's static collision is one cooked [`CollisionMesh`], the asset
+//!   [`collision_asset`] of the region in the region's pinned table. The sync binds it into
+//!   the solver under [`collision_key`] while the region is loaded and its table reads it;
+//!   no row describes it. The boom reads the same asset through
+//!   [`CollisionMesh::cast_sphere`], never through a world.
 //!
 //! ```no_run
 //! use lactose_ecs::WorldKind;
@@ -58,6 +66,7 @@
 #![forbid(unsafe_code)]
 
 mod backend;
+mod collision;
 mod command;
 mod components;
 pub mod conformance;
@@ -69,6 +78,11 @@ mod systems;
 mod validity;
 
 pub use backend::{BackendCopy, BodyDesc, BodyState, PhysicsBackend, StepInput, StepOutput};
+pub use collision::{
+    BoundCollision, BuiltMesh, CollisionMesh, CollisionMeshLoader, CollisionRefusal,
+    CollisionStats, MeshBuilder, MeshHit, MeshSource, MeshSurface, MeshVersion, collision_asset,
+    collision_key, collision_name,
+};
 pub use command::{PhysicsCommand, PhysicsCommands, PhysicsExt};
 pub use components::{
     BodyHandle, BodyType, Collider, CollisionGroups, Joint, JointHandle, JointKind, RigidBody,
@@ -135,4 +149,56 @@ const _: () = {
     assert!(size_of::<Joint>() == 11 * S + 40);
     assert!(size_of::<BodyHandle>() == 8);
     assert!(size_of::<JointHandle>() == 8);
+};
+
+/// What the contract promises of a region's collision at the type level (D174). The asset
+/// and the structure a backend built are shared between threads: the store's workers that
+/// load and drop them, each solver's threads, the kernels that query a world, and the
+/// presentation schedule's boom. The kind is one a world reads through its pinned table and
+/// its loader is one a store takes. The three functions that name a region's collision are
+/// constants of the region. A `Collider` row's shape is one of the three primitives and
+/// holds no mesh: the sizes above are unchanged, and no value of `ShapeKind` names one.
+const _: () = {
+    use std::sync::Arc;
+
+    use lactose_asset_api::{AssetRef, Loader, SimulationAsset};
+    use lactose_core::StableKey;
+    use lactose_ecs::RegionId;
+
+    const fn send_sync<T: Send + Sync + ?Sized>() {}
+    const fn simulation_asset<T: SimulationAsset>() {}
+    const fn loader<L: Loader>() {}
+    const fn plain<T: Copy + Send + Sync + 'static>() {}
+
+    send_sync::<CollisionMesh>();
+    send_sync::<dyn BuiltMesh>();
+    send_sync::<Arc<dyn BuiltMesh>>();
+    send_sync::<dyn MeshBuilder>();
+    send_sync::<CollisionMeshLoader>();
+    send_sync::<MeshSource>();
+    send_sync::<conformance::CollisionReport>();
+    simulation_asset::<CollisionMesh>();
+    loader::<CollisionMeshLoader>();
+
+    plain::<MeshSurface>();
+    plain::<MeshHit>();
+    plain::<MeshVersion>();
+    plain::<BoundCollision>();
+    plain::<CollisionRefusal>();
+    plain::<CollisionStats>();
+
+    const _: AssetRef<CollisionMesh> = collision_asset(RegionId(1));
+    const _: StableKey = collision_key(RegionId(1));
+    assert!(MeshVersion::ENCODED_LEN == 16);
+
+    // No mesh among a row's shapes: a fourth variant fails here, and with it the reader
+    // learns what registering one would change (`README.md`, "Not in this crate yet").
+    const fn primitive(kind: ShapeKind) -> u8 {
+        match kind {
+            ShapeKind::Sphere => 0,
+            ShapeKind::Capsule => 1,
+            ShapeKind::Cuboid => 2,
+        }
+    }
+    assert!(primitive(ShapeKind::Cuboid) == 2);
 };

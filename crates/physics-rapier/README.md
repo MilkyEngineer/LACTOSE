@@ -18,8 +18,10 @@ macos-arm64 (nightly 43703297881). `crates/physics-api/README.md` and the trait'
 documentation are the contract; everything they say a backend does holds here and is not
 restated. This file states what they leave to the backend. Decision D119 is the design.
 
-## The one public item
+## The two public items
 
+`mesh_builder() -> Box<dyn MeshBuilder>` is the second, a facade until lane `collision-impl`
+("A region's collision" below; D174). The first is
 `backend(pool: rayon::ThreadPool) -> Box<dyn PhysicsBackend>`. `app` builds the pool, since
 the boundary lint file bans here rayon's pool builders, Rapier's `configure_thread_pool` and
 `clear_thread_pool` (a test that builds a pool lifts the ban on its one item). Off the pool,
@@ -257,6 +259,45 @@ joints made and removed, freezes, type switches and shape swaps), the same file 
 a copy taken on one pool size restores on the others, that one copy restored twice into a
 backend steps the same both times and still encodes its bytes, and that a copy taken, the
 backend stepped on, and the copy restored steps as the first time.
+
+## A region's collision
+
+**Status: facade** (D174). `crates/physics-api/README.md`, "A region's collision", is the
+contract, and its table "What holds each rule" names the tests. Until lane
+`collision-impl`, `mesh_builder()`'s `build` is `todo!()`, the backend implements neither
+`bind_collision` nor `unbind_collision`, and `tests/collision.rs`'s
+`the_backend_binds_no_mesh_yet` holds it to refusing every bind. What the contract leaves
+to this backend, and the lane owes:
+
+- **The structure** is a parry `TriMesh` over the source's vertices and triangles as
+  given, made by `TriMesh::with_flags` with `TriMeshFlags::empty()`: the bounding volume
+  tree and nothing else. No flag is ever set and the mesh is never changed afterwards, so
+  it holds no pseudo-normal, no topology and no connected component, and no vertex is
+  merged or removed. The builder computes no mass property. These two are what close the
+  route to `acos` (`physics-api`'s README, "The route to `acos`"), and
+  `a_bound_mesh_has_no_mass_and_no_flag` fails when either is lost.
+- **The build's thread.** `mesh_builder()` takes no pool and starts no thread: `build`
+  runs on the thread that called the loader, a store's `Background` worker, and makes no
+  rayon call, so it never starts the global pool (`tests/global_pool.rs` gains the build
+  and the asset's two queries).
+- **The bind** is one solid collider with that shape, shared and never copied, at the
+  origin, with the surface's friction, restitution and groups, no active event and the
+  solver's default pair types, its mass stated zero, on a fixed body or on none. The
+  backend keeps one clone of the `Arc<dyn BuiltMesh>` it was handed a world and one a
+  copy, which is the count the contract's tests read; a structure that is not this
+  builder's is refused with `InvalidData`.
+- **The bytes.** A bound collision is written as its key and its `MeshVersion`'s sixteen
+  bytes where a collider's shape would be, and a restore from bytes takes the structure
+  from the world it replaces. A world that has never bound a collision writes the bytes
+  it writes today, byte for byte: every recorded `::physics` stream of the existing
+  scenes is unchanged by the lane.
+- **The copy** ("The copy" above) holds each bound structure by a clone of its `Arc`.
+- **`structure_hash`** is over a byte image this file states once it exists: the
+  vertices and the triangles as stored and every node of the tree, bounds and links, in
+  storage order, so that a difference in any float the build computed changes it.
+- **The measurements** the budget is set from (printed, not asserted): the host bytes a
+  cooked byte of a built mesh occupies, and the build's time a triangle.
+- **The trace** of D145 over the lane's tests, before its first recorded scene.
 
 ## Known gaps
 

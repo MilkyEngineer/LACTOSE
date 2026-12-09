@@ -32,12 +32,15 @@ pub enum ContactPhase {
 /// `Events<ContactEvent>::for_target(key)` finds every contact of `key`'s entity. The step
 /// emits a tick's events in ascending (`target`, `other`, `phase`) order, whatever order
 /// the backend reported them in; at most one event per (`target`, `other`, `phase`) per
-/// tick.
+/// tick. A pair of a body and a region's collision (`README.md`, "A region's collision") is
+/// a pair with a collider that has no `events` and is no entity: its events go to the
+/// body alone, once, with `other` the collision's key.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct ContactEvent {
     /// The entity the event is for.
     pub target: StableKey,
-    /// The entity it touched.
+    /// The entity it touched, or the key of the region's collision it touched
+    /// ([`Physics::collision_region`](crate::Physics::collision_region) tells which).
     pub other: StableKey,
     /// Started, impact or stopped.
     pub phase: ContactPhase,
@@ -61,12 +64,14 @@ impl Event for ContactEvent {
 /// set, which a sensor has by default; twice per pair, once for each entity as `target`,
 /// in ascending (`target`, `other`, `phase`) order after the tick's contact events, at
 /// most one per (`target`, `other`, `phase`) per tick. The phase is never
-/// [`Impact`](ContactPhase::Impact).
+/// [`Impact`](ContactPhase::Impact). A sensor that overlaps a region's collision is such a
+/// pair with a collider that is no sensor, has no `events` and is no entity: the event
+/// goes to the sensor's entity alone, with `other` the collision's key.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct TriggerEvent {
     /// The entity the event is for.
     pub target: StableKey,
-    /// The entity it overlapped.
+    /// The entity it overlapped, or the key of the region's collision it overlapped.
     pub other: StableKey,
     /// Started or stopped.
     pub phase: ContactPhase,

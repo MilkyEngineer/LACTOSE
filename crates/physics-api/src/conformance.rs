@@ -33,6 +33,7 @@ use lactose_sim::{
 };
 
 use crate::backend::{BodyDesc, BodyState, PhysicsBackend, StepInput, StepOutput};
+use crate::collision::{CollisionMesh, MeshBuilder};
 use crate::command::{PhysicsCommand, PhysicsCommands, PhysicsExt};
 use crate::components::{
     BodyHandle, BodyType, Collider, Joint, JointHandle, JointKind, RigidBody, Shape, Transform,
@@ -1106,4 +1107,199 @@ pub fn validity(mut backend: Box<dyn PhysicsBackend>) -> Result<()> {
         backend.remove_joint(joint_key);
     }
     Ok(())
+}
+
+/// How many cells a side the conformance terrain has: two triangles a cell, 512 in all.
+pub const TERRAIN_CELLS: u32 = 16;
+
+/// How many triangles the padded terrain of [`region_collision`] holds beyond the
+/// terrain's, a hundred units below it: a mesh four times the size, for the requirement
+/// that a backend's bytes do not grow with one.
+pub const PADDING_TRIANGLES: u32 = 1_536;
+
+/// How many dynamic capsules [`region_collision`] drops onto the terrain.
+pub const WALKERS: u32 = 16;
+
+/// How many ticks [`region_collision`] simulates.
+pub const COLLISION_TICKS: u32 = 40;
+
+/// The tick after which [`region_collision`] takes its snapshot.
+pub const COLLISION_SNAPSHOT_TICK: u32 = 10;
+
+/// The tick at which region one's table comes to read a second version of its collision.
+pub const COLLISION_RELOAD_TICK: u32 = 20;
+
+/// The tick at which region two is unloaded.
+pub const COLLISION_UNLOAD_TICK: u32 = 30;
+
+/// What [`region_collision`] records. Two reports from backends that differ only in their
+/// pool's thread count, from two layouts, or from two architectures are equal.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct CollisionReport {
+    /// `Simulation::hash` after each of the [`COLLISION_TICKS`] ticks of the first run.
+    pub first: Vec<(Tick, u64)>,
+    /// `Simulation::hash` after each tick from [`COLLISION_SNAPSHOT_TICK`] + 1 to
+    /// [`COLLISION_TICKS`] of the run resumed from the snapshot. Equal, tick for tick, to
+    /// the tail of `first`.
+    pub resumed: Vec<(Tick, u64)>,
+    /// [`PhysicsSnapshot::hash`](crate::PhysicsSnapshot::hash) after each tick of the
+    /// first run: what a recording test records beside the world hashes (D145).
+    pub physics: Vec<(Tick, u64)>,
+    /// [`PhysicsSnapshot::size_in_bytes`](crate::PhysicsSnapshot::size_in_bytes) at
+    /// [`COLLISION_SNAPSHOT_TICK`]: two bound meshes cost it two fixed colliders, with
+    /// thirty-two bytes of versions where their shapes would be, and nothing that grows
+    /// with either mesh.
+    pub snapshot_bytes: usize,
+    /// [`CollisionMesh::structure_hash`] of region one's terrain as first loaded.
+    pub structure_hash: u64,
+}
+
+/// The conformance terrain, loaded as a store loads it: a [`MeshSource`] of
+/// [`TERRAIN_CELLS`] by [`TERRAIN_CELLS`] unit cells over the x-z plane from the origin,
+/// two triangles a cell split along the same diagonal, the height of the vertex at
+/// (`x`, `z`) the integer `(3 * x + 5 * z) % 4` in eighths of a unit, with the default
+/// [`MeshSurface`](crate::MeshSurface); encoded by [`MeshSource::encode`] and loaded by a
+/// [`CollisionMeshLoader`] over `builder`. Every coordinate is an exact binary fraction,
+/// so the source is the same bits on every host. What a backend's own tests of a mesh
+/// start from, and what [`mesh_queries`] asks.
+///
+/// Fails as the encode, the decode or the build fails.
+///
+/// [`MeshSource`]: crate::MeshSource
+/// [`MeshSource::encode`]: crate::MeshSource::encode
+/// [`CollisionMeshLoader`]: crate::CollisionMeshLoader
+#[expect(unused_variables, reason = "facade: `collision-impl` writes the body")]
+pub fn terrain(builder: Box<dyn MeshBuilder>) -> Result<CollisionMesh> {
+    todo!("collision-impl")
+}
+
+/// A region's collision bound, stepped on, snapshotted, reloaded, unloaded and restored
+/// (architecture sections 9.4 and 10; `README.md`, "A region's collision"): the run a
+/// backend passes before a world binds a mesh, in the form of [`snapshot_restore`].
+///
+/// In a `Prediction` world under `Directed` region control and the storage `layout`, with
+/// a backend from `new_backend` behind this crate's three systems, and every mesh loaded
+/// by one [`CollisionMeshLoader`] over a builder that counts the calls it passes on to
+/// `builder`. Three regions, created directly and `Simulated`. Tables arrive as a store's
+/// do, in `TickInput::assets`, each holding [`collision_asset`] of its region and one
+/// asset of another kind: at tick one, region one's, reading [`terrain`]'s mesh, region
+/// two's, reading the same terrain moved one terrain's width along x, and region three's,
+/// reading a terrain one triangle over the budget; at [`COLLISION_RELOAD_TICK`], region
+/// one's again, reading a second version with one vertex an eighth higher. The run sets
+/// `region_collision_bytes` to the terrain's cooked length, whatever `config` holds.
+/// [`WALKERS`] dynamic capsules with `events` set, claimed by player one, are spawned
+/// above region one with a velocity along x, so they land, slide and cross onto region
+/// two's terrain; a proxy sweeps across both. Region two is unloaded at
+/// [`COLLISION_UNLOAD_TICK`]. After tick [`COLLISION_SNAPSHOT_TICK`] a `World::snapshot`
+/// and a [`snapshot`] are taken; after tick [`COLLISION_TICKS`] both are restored, through
+/// the backend's [`restore_copy`](PhysicsBackend::restore_copy), into a world where region
+/// one holds the second version and region two is gone; the same inputs run again to
+/// [`COLLISION_TICKS`].
+///
+/// Required, and named in the error otherwise:
+///
+/// - After every tick, [`Physics::collision`](crate::Physics::collision),
+///   [`collision_region`](crate::Physics::collision_region),
+///   [`collision_refusal`](crate::Physics::collision_refusal) and
+///   [`collision_stats`](crate::Physics::collision_stats) are what the timeline states:
+///   regions one and two bound from tick one under [`collision_key`], region one at its
+///   second version from [`COLLISION_RELOAD_TICK`], region two unbound from
+///   [`COLLISION_UNLOAD_TICK`], region three refused `OverBudget` throughout and counted
+///   once.
+/// - The capsules are held up: none is below the terrain's lowest vertex at any tick, and
+///   each receives a `Started` contact event whose `other` is a collision key; no event's
+///   `target` is one, and no [`BodyState`] is reported for one.
+/// - A ray down onto region one answers its collision key before and after the reload, at
+///   the height of the version bound; with `QueryFilter::excluding` that key it answers
+///   nothing there; after the unload a ray down onto region two answers nothing.
+/// - The resumed run's world hashes and physics hashes equal the first run's, tick for
+///   tick, from the tick after the snapshot.
+/// - After every tick and after the restore, the strong count of each mesh's
+///   [`built`](CollisionMesh::built) structure is one for the asset, one if the solver
+///   has it bound, and one for the snapshot if the snapshot was taken while it was bound.
+///   So the restore brought region one's first version and region two's mesh back by
+///   their `Arc`s, and the builder was called once for each mesh loaded and not again:
+///   nothing was built and nothing copied.
+/// - Two further backends from `new_backend` that hold no body, one with the terrain
+///   bound and one with the terrain of [`PADDING_TRIANGLES`] more triangles, under one
+///   key and one [`MeshVersion`](crate::MeshVersion), write the same
+///   [`snapshot`](PhysicsBackend::snapshot) bytes: the bytes carry the reference and do
+///   not grow with the mesh. Each then restores those bytes and keeps its own mesh; a
+///   third, with nothing bound, refuses them with `NotFound` and is unchanged; and the
+///   first, restoring the bytes of an empty world, has nothing bound.
+///
+/// Fails with `InvalidData` naming the first requirement that does not hold and its tick,
+/// or if the world reports a layout other than `layout`; with what building the simulation
+/// or loading a mesh fails with; and as a step, a copy or a restore fails. Driven with
+/// `Executor::block_on`, so it is called from a test's main thread.
+///
+/// [`CollisionMeshLoader`]: crate::CollisionMeshLoader
+/// [`collision_asset`]: crate::collision_asset
+/// [`collision_key`]: crate::collision_key
+#[expect(unused_variables, reason = "facade: `collision-impl` writes the body")]
+pub fn region_collision(
+    executor: &Executor,
+    new_backend: &dyn Fn() -> Box<dyn PhysicsBackend>,
+    builder: Box<dyn MeshBuilder>,
+    config: PhysicsConfig,
+    layout: LayoutConfig,
+) -> Result<CollisionReport> {
+    todo!("collision-impl")
+}
+
+/// Asks `mesh`, which [`terrain`] made, a fixed list of rays and sphere casts through
+/// [`CollisionMesh::cast_ray`] and [`CollisionMesh::cast_sphere`], and returns `xxh64`
+/// with seed zero over every answer in list order (a byte for hit or miss, then the
+/// distance, point and normal as canonical bits): what a backend's recording test
+/// records, equal on every host, and what its thread test compares, since any number of
+/// threads may call this of one mesh while a world that has it bound steps.
+///
+/// The list: a ray straight down onto the inside of each triangle of four cells, which
+/// must hit at the height of that triangle's plane within `1e-9` with the triangle's
+/// upward unit normal; the same rays from below, which must hit with the downward normal;
+/// a ray down onto a shared edge and one onto a shared vertex, which must hit at that
+/// height; rays past each side of the grid and rays whose `max_distance` ends short of
+/// the surface, which must miss; a sphere of radius one half cast down onto the inside of
+/// a triangle, which must stop where it first touches, at a distance within `1e-9` of the
+/// exact one; a sphere that starts touching, which must answer a distance of zero; a
+/// sphere cast along x above the highest vertex, which must miss; and each parameter the
+/// query-parameter rule refuses (an origin or centre that is not finite, a direction that
+/// does not normalise, a `max_distance` that is NaN, infinite or negative, a radius that
+/// is NaN, infinite, zero or negative), which must answer nothing.
+///
+/// Fails with `InvalidData` naming the first row answered otherwise.
+#[expect(unused_variables, reason = "facade: `collision-impl` writes the body")]
+pub fn mesh_queries(mesh: &CollisionMesh) -> Result<u64> {
+    todo!("collision-impl")
+}
+
+/// Holds the loader and a builder to the mesh rules (`README.md`, "A region's collision"):
+/// each row's bytes are loaded through a [`CollisionMeshLoader`] over `builder`.
+///
+/// Refused, each with the kind stated and nothing built: every truncation of the
+/// terrain's bytes, and the bytes with one appended (`InvalidData`); another format
+/// version and another scalar width (`VersionMismatch`); a vertex count and a triangle
+/// count the bytes cannot hold, and a dependency list that is not empty (`InvalidData`);
+/// and each mesh [`MeshSource::validate`] refuses, written by an encoder that does not
+/// validate, with `validate`'s own message: a friction and a restitution that are NaN,
+/// infinite and negative, no triangle, a vertex with a NaN (in a NaN's other encoding
+/// too) and with an infinite component, an index equal to the vertex count, a triangle
+/// that repeats an index, one that names two equal vertices, and one whose two vertices
+/// differ only in the sign of a zero (`InvalidData`).
+///
+/// Accepted, built, and answering a ray onto them with a finite hit: a single triangle;
+/// three distinct collinear points beside a triangle with area; a vertex no triangle
+/// names; two equal triangles; two triangles that cross; a friction and a restitution of
+/// zero and of `-0.0`; a restitution above one; vertices a million units from the origin.
+/// [`MeshSource::encode`] of each accepted mesh decodes to the same value and encodes
+/// again to the same bytes.
+///
+/// Fails with `InvalidData` naming the first row treated otherwise.
+///
+/// [`CollisionMeshLoader`]: crate::CollisionMeshLoader
+/// [`MeshSource::validate`]: crate::MeshSource::validate
+/// [`MeshSource::encode`]: crate::MeshSource::encode
+#[expect(unused_variables, reason = "facade: `collision-impl` writes the body")]
+pub fn mesh_validity(builder: Box<dyn MeshBuilder>) -> Result<()> {
+    todo!("collision-impl")
 }

@@ -11,6 +11,7 @@ mod common;
 mod support;
 
 mod backend;
+mod collision;
 mod conformance;
 mod copy;
 mod cost;
