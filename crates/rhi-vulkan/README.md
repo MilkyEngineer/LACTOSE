@@ -419,9 +419,19 @@ drivers: MoltenVK under Metal API and shader validation as well, and KosmicKrisp
   holds the read whole and the validator refuses it (`read_past_a_buffer`), and a draw that
   samples slot `heap_slots` through push bytes, both run by `--gpu-assisted` alone; and
   Metal's shader validation under MoltenVK, the same read past a buffer, whose report on
-  standard error `cargo xtask gpu` must hear. In `src/canary.rs`, a unit test since its
-  misuse is a driver call no safe call makes: thread safety, the graphics queue waited idle
-  with no lock on one thread under a lagging dispatch while another submits to it, made only
+  standard error `cargo xtask gpu` must hear. The GPU-assisted read's canary runs its read on
+  every device, and a read that is heard passes as heard wherever it runs. It skips, with a
+  reason that says the read was not heard and names the device and the driver, only where
+  nothing was heard on one device under one driver, where the layer's check of a device
+  address reports no read (D165): vendor 0x1002, device 0x13c0 (`desktop-windows-igpu`),
+  under the driver whose `DeviceInfo::driver` is `AMD proprietary driver 26.11.2 (AMD
+  proprietary shader compiler)` whole (`address_check_is_silent`, held by a unit test that
+  needs no device). Any other message fails it there as anywhere. The vendor and the device
+  are read from the sealed cache's identity, and only under that driver; under any other
+  `DeviceInfo::driver` of that device, or on any other device, the canary must be heard. In
+  `src/canary.rs`, a unit test since its misuse is a driver call no safe call makes: thread
+  safety, the graphics queue waited idle with no lock on one thread under a lagging dispatch
+  while another submits to it, made only
   while the dispatch is pending (its lag about a second, its rounds timed on the device first,
   and doubled up to four times where it ended inside the 300 ms pause, so that no doubled lag
   runs past 600 ms, and not past the rounds a word holds), with
