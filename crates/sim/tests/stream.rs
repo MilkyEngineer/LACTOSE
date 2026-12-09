@@ -40,6 +40,15 @@ fn skin(asset: u64) -> Skin {
     Skin { model: AssetRef::new(AssetId::from_bits(asset)) }
 }
 
+/// A transient component that names an asset: session state, which no save writes and
+/// which neither reader of a region's assets reads.
+#[component(key = "stream_test::glow", transient)]
+#[derive(PartialEq, Debug)]
+struct Glow {
+    #[field(id = 1)]
+    model: AssetRef<Model>,
+}
+
 fn net(id: u64) -> StableKey {
     StableKey::Net(NetId::from_bits(id).unwrap())
 }
@@ -52,6 +61,7 @@ const POLICY: RegionPolicy =
 fn streaming_game(pinned: bool) -> SimulationBuilder {
     let mut types = types();
     types.register::<Skin>().unwrap();
+    types.register::<Glow>().unwrap();
     SimulationBuilder::new(WorldKind::Server, types)
         .setup(setup)
         .systems(register_systems)
@@ -210,6 +220,9 @@ fn a_resident_that_names_an_asset_beyond_the_table_is_reported() {
     world.spawn(net(0x7000_0010), centre, (skin(900),)).unwrap();
     world.spawn(net(0x7000_0011), centre, (skin(centre.0),)).unwrap();
     world.spawn(net(0x7000_0012), centre, (skin(AssetId::NONE.to_bits()),)).unwrap();
+    // A transient component's asset is the game's to keep inside the table: not read.
+    let glow = Glow { model: AssetRef::new(AssetId::from_bits(901)) };
+    world.spawn(net(0x7000_0015), centre, (glow,)).unwrap();
     // A resident of `east` whose asset `east`'s table names moves into `centre`.
     world.spawn(net(0x7000_0013), east, (skin(east.0),)).unwrap();
     world.move_to_region(net(0x7000_0013), centre).unwrap();

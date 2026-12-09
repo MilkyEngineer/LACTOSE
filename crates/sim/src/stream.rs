@@ -111,7 +111,9 @@ pub struct RegionUrgency {
 }
 
 impl RegionUrgency {
-    /// A pinned region's urgency: above every anchor's.
+    /// A pinned region's urgency: at or above every other, the greatest value there is.
+    /// A source of priority `u32::MAX` in the region's own cell equals it; no priority is
+    /// reserved for pinned regions.
     pub const PINNED: Self = Self { priority: u32::MAX, distance: 0 };
 }
 
@@ -170,10 +172,16 @@ impl RegionLifecycle {
     /// are applied, the lifecycle reads the structural log's entries since the previous
     /// sync point. For each entity a `Spawned` entry put in a loaded region, each a
     /// `Moved` entry moved into one, and each that gained a component by an `Added` entry,
-    /// it reads every asset reference the entity's components hold, at any depth
-    /// (`lactose_reflect::FieldKind::AssetRef`), the gained component's alone for `Added`.
-    /// An ID that is not `AssetId::NONE` and that the region's table does not name joins
-    /// the region's entry. A region that has no table yet is passed over.
+    /// it reads every asset reference the entity's persistent components hold, at any
+    /// depth (`lactose_reflect::FieldKind::AssetRef`), the gained component's alone for
+    /// `Added`. An ID that is not `AssetId::NONE` and that the region's table does not
+    /// name joins the region's entry. A region that has no table yet is passed over.
+    ///
+    /// The fields read are the ones a save writes, so that a region that stays loaded and
+    /// one that reloads from its records come to the same set: a transient or a derived
+    /// component is not read, as `lactose_persist::RegionRecords::assets` reads none
+    /// (`README.md`, "Streaming"). An asset such a component names is the game's to keep
+    /// inside the region's table.
     ///
     /// A spawn or a gained component that names such an asset is also the tick-stamped
     /// asset failure of architecture section 14: one
@@ -186,8 +194,10 @@ impl RegionLifecycle {
     /// through `TickInput::assets`.
     ///
     /// A world that is not a `Server` records nothing here: a client's table is the one
-    /// its server's region has. A field written in place is not seen, since it leaves no
-    /// structural entry (`README.md`, "Not in this crate yet").
+    /// its server's region has. A field written in place and a region resource are not
+    /// seen, since neither leaves a structural entry; a save does write both, so a
+    /// reload's set names what they name and the live region's does not (`README.md`,
+    /// "Not in this crate yet").
     pub fn take_resident_assets(&mut self) -> Vec<ResidentAssets> {
         todo!("stream-impl: the sync point reads residents' assets from the log (D175)")
     }

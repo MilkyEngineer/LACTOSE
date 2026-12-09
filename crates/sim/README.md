@@ -525,6 +525,8 @@ this crate adds for it is three reads of the lifecycle and one component.
   anchor's priority, each held `Join` at its region's cell with priority zero, each
   `StreamingTarget` row at its target's cell with the target's priority; a pinned region
   is `RegionUrgency::PINNED`. `RegionUrgency`'s order is priority first, then the nearer.
+  `PINNED` is the greatest value, at or above every other: a source of priority
+  `u32::MAX` in the region's own cell equals it, and no priority is reserved.
 - A priority decides nothing inside the boundary: the wanted, kept and active sets, every
   mode and every hash are the same at every priority, and the lifecycle only reports it.
 - `RegionLifecycle::take_resident_assets()`, on a `Server` world: at every input sync
@@ -532,11 +534,23 @@ this crate adds for it is three reads of the lifecycle and one component.
   entries since the previous sync point. For each entity a `Spawned` entry put in a
   loaded region that has a table, each a `Moved` entry moved into one, and each that
   gained a component by an `Added` entry, it reads the asset references the entity's
-  components hold at any depth (the gained component's alone for `Added`). Each ID that
-  is not `AssetId::NONE` and that the region's table does not name joins one
-  `ResidentAssets { tick, region, assets }` for that region and sync point; the entries
-  come out in sync-point order and ascending by region within one. An entity already
-  despawned or moved on when the sync point reads the entry is passed over.
+  persistent components hold at any depth (the gained component's alone for `Added`).
+  Each ID that is not `AssetId::NONE` and that the region's table does not name joins
+  one `ResidentAssets { tick, region, assets }` for that region and sync point; the
+  entries come out in sync-point order and ascending by region within one. An entity
+  already despawned or moved on when the sync point reads the entry is passed over.
+- One rule decides which fields name a region's assets, for this reader and for a save's
+  (`lactose_persist::RegionRecords::assets`): the fields a save writes, which are those
+  of persistent components and of persistent region resources. A transient or a derived
+  component is read by neither; an asset one names is the game's to keep inside the
+  region's table, and a read of it outside the table fails as section 14 says, with no
+  event. So a region that stays loaded and one that reloads from its records come to the
+  same set for the same residents. This reader is the narrower of the two in what it
+  sees, not in what it reads: it learns of a value from the structural log, so a region
+  resource, and a field written in place, widen a reload's set and not the live one
+  ("Not in this crate yet"). A test that compares a reloaded region's table with one
+  that stayed loaded, as criterion 4's control does, keeps both out of what it names
+  beyond the baseline's set.
 - A spawn, or a gained component, that names such an asset is the tick-stamped asset
   failure of section 14: one `AssetFailureEvent` for each ID, ascending, stamped with the
   sync point's tick, its failure `{ id, version: None, kind: NotFound }`, taken with the
@@ -812,12 +826,16 @@ another build.
   `sim` gives it is `StreamingTarget`, the request for a region ahead of any anchor
   ("Streaming" above); a move commanded before the region is loaded is dropped and logged
   by the ECS (D117).
-- A resident asset named by a field written in place: `take_resident_assets` reads the
-  structural log, and a write to an `AssetRef` field of a component an entity already has
-  leaves no entry there. Until a game needs it, a system that changes which asset an
-  entity names does so by `Commands::insert` of the whole component, which the log sees
-  as `Added`, or names an asset of the region's spawnable set. Reading the change ticks
-  of every column that holds an `AssetRef`, at every sync point, is what it would cost.
+- A resident asset named by a field written in place, or by a persistent region
+  resource: `take_resident_assets` reads the structural log, and neither a write to an
+  `AssetRef` field of a component an entity already has nor a write to a resource leaves
+  an entry there. A save writes both, so the set of a region that reloads names the
+  asset and the live region's table does not. Until a game needs it, a system that
+  changes which asset an entity names does so by `Commands::insert` of the whole
+  component, which the log sees as `Added`, or names an asset of the region's spawnable
+  set; and a region resource names only assets of that set. Reading the change ticks of
+  every column and every resource that holds an `AssetRef`, at every sync point, is what
+  it would cost.
 - Section 14's hold of a player at a region boundary until the client acknowledges
   readiness: `net`'s at milestone 4, with no field here.
 - A fold of `physics-api::snapshot` bytes into the world hash: not built, by decision. A
@@ -839,11 +857,11 @@ The recorded proof of streaming is `lactose-app`'s (`crates/app/README.md`, "Str
 
 | Test | What it holds | File | Runs from |
 |---|---|---|---|
-| `a_higher_priority_outranks_any_distance_and_the_nearer_wins_a_tie` | `RegionUrgency`'s order, and `PINNED` above every anchor's | `src/stream.rs` | today |
+| `a_higher_priority_outranks_any_distance_and_the_nearer_wins_a_tie` | `RegionUrgency`'s order, and `PINNED` at or above every other value | `src/stream.rs` | today |
 | `an_atlas_reads_a_cooked_layout` | `from_layout` gives the atlas `insert` would, for entries given out of order and for no entry | `tests/stream.rs` | `cook-region` |
 | `a_streaming_target_loads_its_region_frozen_ahead_of_any_anchor` | Row 84: a target on a marker row of a pinned region requests its region's streaming ring once, the ring loads `Frozen` and stays loaded with no anchor, unloads once the target is removed, and a target the atlas lacks wants nothing | `tests/stream.rs` | `stream-impl` |
 | `a_requested_region_reports_its_best_source` | `urgency` for a pinned region, a held join, a region at distance one and one not requested; a target's higher priority beats a nearer anchor; two runs that differ only in priority have equal hashes and equal modes at every tick | `tests/stream.rs` | `stream-impl` |
-| `a_resident_that_names_an_asset_beyond_the_table_is_reported` | Row 66's live half: a spawn naming an asset its region's table lacks is one `ResidentAssets` entry and one failure stamped with the sync point's tick; a resident that moved in is in the entry and is no failure; `NONE` and an asset the table names are left out; nothing is reported twice, and nothing once a table names it | `tests/stream.rs` | `stream-impl` |
+| `a_resident_that_names_an_asset_beyond_the_table_is_reported` | Row 66's live half: a spawn naming an asset its region's table lacks is one `ResidentAssets` entry and one failure stamped with the sync point's tick; a resident that moved in is in the entry and is no failure; `NONE`, an asset the table names and an asset only a transient component names are left out; nothing is reported twice, and nothing once a table names it | `tests/stream.rs` | `stream-impl` |
 
 ## Proof for D142
 
