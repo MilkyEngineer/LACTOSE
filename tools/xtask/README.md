@@ -926,13 +926,13 @@ so each writes its report.
    holds fails the step.
 
    Every test binary of the Metal and Vulkan steps, and of `measure`'s canaries, is run from
-   a hard link in `target/gpu/bin/` (`target/measure/bin/`), not from cargo's `deps`
-   directory: a process that makes a Metal device lists its binary's directory, since
-   `MTLCreateSystemDefaultDevice` asks IOSurface for the GPU's policies, which reads the main
-   bundle's info dictionary, which for a binary outside a bundle looks through that
-   directory for localisations (macOS 27.2; `test_binary` in `src/vulkan.rs`). A `deps`
-   directory gathers every build's files: on the M1 one of 685,550 entries cost each test 4
-   to 10 s before its device, and the Metal step 18 minutes.
+   a hard link (a copy where the file system cannot link) in `target/gpu/bin/`
+   (`target/measure/bin/`), not from cargo's `deps` directory: a process that makes a Metal
+   device lists its binary's directory, since `MTLCreateSystemDefaultDevice` asks IOSurface
+   for the GPU's policies, which reads the main bundle's info dictionary, which for a binary
+   outside a bundle looks through that directory for localisations (macOS 27.2; `test_binary`
+   in `src/vulkan.rs`). A `deps` directory gathers every build's files: on the M1 one of
+   685,550 entries cost each test 4 to 10 s before its device, and the Metal step 18 minutes.
 4. The Vulkan step runs every device test: each ignored test of the test targets
    `DEVICE_TESTS` in `src/main.rs` lists, which are `lactose-rhi-vulkan`'s library's unit
    tests, of its `canary` and `swapchain` modules alone, so that no other ignored unit test

@@ -328,16 +328,15 @@ impl Shared {
         }
     }
 
-    /// Commits an empty command buffer to `queue` and waits for it to end. Metal ends a
-    /// queue's command buffers one at a time, in the order they were committed: it sets one's
-    /// status, writes shader validation's report of it, runs its completed handlers, and only
-    /// then begins the next, and `waitUntilCompleted` returns once its buffer's handlers have
-    /// run: what the M1 shows, not what Apple documents (`README.md`, "Locks", the drop that
-    /// waits). So once it returns, every command buffer committed to the queue before it has
-    /// ended with its report written, those a read of the queue let go of among them. A queue
-    /// whose bound of command buffers is all still kept gives none to commit; its last
-    /// committed is then among the kept ones the caller waited for, which orders the rest the
-    /// same way.
+    /// Commits an empty command buffer to `queue` and waits for it to end. Metal ends a queue's
+    /// command buffers one at a time, in the order they were committed: it sets one's status,
+    /// writes shader validation's report of it, runs its completed handlers, and only then ends the
+    /// next, and `waitUntilCompleted` returns once its buffer's handlers have run: what the M1
+    /// shows, not what Apple documents (`README.md`, "Locks", the drop that waits). So once it
+    /// returns, every command buffer committed to the queue before it has ended with its report
+    /// written, those a read of the queue let go of among them. A queue whose bound of command
+    /// buffers is all still kept gives none to commit; its last committed is then among the kept
+    /// ones the caller waited for, which orders the rest the same way.
     fn end_last(&self, queue: usize) {
         let _ = self.read_queue(queue);
         let Ok(buffer) = self.command_buffer(queue) else { return };
