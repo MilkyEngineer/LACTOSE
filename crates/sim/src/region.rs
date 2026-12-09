@@ -179,8 +179,13 @@ pub struct RegionPolicy {
 #[component(key = "sim::streaming_anchor", derived)]
 #[derive(PartialEq, Eq, Debug)]
 pub struct StreamingAnchor {
-    /// Reserved for a per-anchor priority once streaming budgets exist (milestone 3);
-    /// zero until then.
+    /// The anchor's priority (D175): how the loads of the regions this anchor wants rank
+    /// against another anchor's where a streaming budget holds loads back. Higher is
+    /// sooner, and it outranks distance ([`RegionUrgency`](crate::RegionUrgency)). It
+    /// decides nothing inside the boundary: which regions are wanted, kept and active is
+    /// the same at every priority, and the lifecycle only reports it
+    /// ([`RegionLifecycle::urgency`]). Zero is what `SessionApplier` implementations write
+    /// unless the game ranks its anchors.
     #[field(id = 1)]
     pub priority: u32,
 }

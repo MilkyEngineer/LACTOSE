@@ -1,0 +1,216 @@
+//! What the lifecycle gives a streaming driver (architecture section 14; D175): the atlas of
+//! a cooked layout, the region a game system wants ahead of any anchor, how urgently each
+//! requested region is wanted, and the assets a loaded region's residents name beyond its
+//! table.
+//!
+//! **Status: facade.** The signatures and the rules are final (`README.md`, "Streaming").
+//! [`RegionAtlas::from_layout`], [`RegionUrgency`]'s order and the declarations run; the
+//! two lifecycle outputs are `todo!()` until the lane `stream-impl`, which also registers
+//! [`StreamingTarget`] and reads it in the policy. Nothing here is hashed, saved or
+//! replicated, and nothing here names a store: the driver is `lactose-app`'s.
+
+#![allow(
+    dead_code,
+    unused_variables,
+    reason = "facade: the lifecycle's streaming outputs are `todo!()` until `stream-impl` \
+              (D175), which removes this with the last of them"
+)]
+
+use core::cmp::Ordering;
+
+use lactose_asset_api::AssetSet;
+use lactose_bundle::RegionLayout;
+use lactose_core::{PlainArray, Result, Tick};
+use lactose_ecs::RegionId;
+use lactose_reflect::{Padding, ZeroByte, component};
+
+use crate::region::{RegionAtlas, RegionCell, RegionLifecycle};
+
+impl RegionAtlas {
+    /// The atlas of a cooked world: every region of `layout` at its cell, read as
+    /// `RegionId(entry.region)` at `RegionCell { x: entry.x, y: entry.y }`. The one
+    /// reading of a layout's integers as those types.
+    ///
+    /// Fails as [`insert`](Self::insert) fails, which a layout that
+    /// `RegionLayout::from_entries` or `RegionLayout::decode` accepted never makes it do:
+    /// the document already refuses a region or a cell placed twice.
+    pub fn from_layout(layout: &RegionLayout) -> Result<Self> {
+        let mut atlas = Self::new();
+        for entry in layout.entries() {
+            atlas.insert(RegionId(entry.region), RegionCell { x: entry.x, y: entry.y })?;
+        }
+        Ok(atlas)
+    }
+}
+
+/// Marks an entity that wants a region loaded ahead of any anchor: the destination of a
+/// teleport or a respawn, which stays a two-phase operation of the game (verification row
+/// 84; D175). The frame-level request for a region a game system wants.
+///
+/// Under [`RegionControl::Anchored`](crate::RegionControl::Anchored), while a row of a
+/// loaded region carries it, every region within the streaming radius of `region`'s cell
+/// is wanted and every region within the release radius is kept, exactly as for an anchor
+/// that resided in `region`; none of them is made active by it. So the destination and
+/// its ring load `Frozen`, and stay loaded, with no anchor near them. The game's second
+/// phase moves the entity once `World::region_mode(region)` is `Some`, the entity's own
+/// [`StreamingAnchor`](crate::StreamingAnchor) then activates the region at the next sync
+/// point, and the game removes this component. A target whose region the atlas lacks is
+/// logged at target `curd` at each sync point and wants nothing. The row that carries it
+/// may be any row of a loaded region: the entity that will move, or a marker the game
+/// keeps in a pinned region for a player who has no entity yet.
+///
+/// It is read where the anchors are, at `sim::apply_region_policy`, so a target a system
+/// adds in tick `T` is wanted from the sync point of tick `T + 1`. Under `Directed` it has
+/// no effect, as an anchor has none.
+///
+/// Session state like `StreamingAnchor`: `derived`, so not saved, not hashed and not
+/// replicated. The game's own record of the pending teleport is the persistent state, and
+/// a system of the game writes this component from it, which is what puts the target back
+/// after a load. What the hash sees of a target is what it sees of an anchor: the regions
+/// that are loaded at each tick.
+///
+/// `stream-impl` registers it in `register_types` and reads it in the policy; until then
+/// it is declared and no world knows it.
+#[component(key = "sim::streaming_target", derived)]
+#[derive(PartialEq, Eq, Debug)]
+pub struct StreamingTarget {
+    /// The region wanted.
+    #[field(id = 1)]
+    pub region: RegionId,
+    /// The target's priority, with the meaning of
+    /// [`StreamingAnchor::priority`](crate::StreamingAnchor::priority).
+    #[field(id = 2)]
+    pub priority: u32,
+    #[field(padding)]
+    _pad: Padding<4>,
+}
+
+impl StreamingTarget {
+    /// A target that wants `region` at `priority`.
+    #[must_use]
+    pub const fn new(region: RegionId, priority: u32) -> Self {
+        Self { region, priority, _pad: PlainArray([ZeroByte::Zero; 4]) }
+    }
+}
+
+/// How urgently a requested region is wanted: the best, over everything that wants it, of
+/// the wanting source's priority and its distance to the region.
+///
+/// The order is the urgency: a greater value is wanted sooner. A higher `priority` is more
+/// urgent whatever the distances, and among equal priorities the nearer is. The driver
+/// outside the boundary turns it into the store's load priority
+/// (`lactose_app::load_priority`); nothing inside the boundary orders anything by it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct RegionUrgency {
+    /// The priority of the source: [`StreamingAnchor::priority`](crate::StreamingAnchor)
+    /// for an anchor, [`StreamingTarget::priority`] for a target, zero for a held `Join`.
+    pub priority: u32,
+    /// The distance from the source's cell to the region's, in regions
+    /// ([`RegionCell::distance`]). For a target the source's cell is its `region`'s.
+    pub distance: u32,
+}
+
+impl RegionUrgency {
+    /// A pinned region's urgency: above every anchor's.
+    pub const PINNED: Self = Self { priority: u32::MAX, distance: 0 };
+}
+
+impl Ord for RegionUrgency {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.priority.cmp(&other.priority).then(other.distance.cmp(&self.distance))
+    }
+}
+
+impl PartialOrd for RegionUrgency {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// The assets the residents of one loaded region name beyond the region's asset table, as
+/// one input sync point found them (architecture section 14; verification row 66): what
+/// the driver adds to the region's set before it resolves the set again.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ResidentAssets {
+    /// The tick whose sync point found them.
+    pub tick: Tick,
+    /// The region.
+    pub region: RegionId,
+    /// The assets named and absent from the region's table at that sync point. Never
+    /// empty, and never holds `AssetId::NONE`.
+    pub assets: AssetSet,
+}
+
+impl RegionLifecycle {
+    /// How urgently requested `region` is wanted, as the last sync point's policy found
+    /// it, or `None` for a region that is not requested
+    /// ([`is_requested`](Self::is_requested)).
+    ///
+    /// It is the greatest [`RegionUrgency`] over the sources within the release radius of
+    /// the region: each row with a `StreamingAnchor`, at the cell of the region it resides
+    /// in; each held `Join`, at its region's cell with priority zero; each row with a
+    /// [`StreamingTarget`], at its target's cell. A pinned region is
+    /// [`RegionUrgency::PINNED`]. A requested region always has one: it was requested
+    /// because a source was within the streaming radius, and it is cancelled at the sync
+    /// point no source is within the release radius.
+    ///
+    /// The value is session state like the rest of the lifecycle: it reaches no row, no
+    /// region resource and no hash. A driver reads it after each step, for each region it
+    /// is still loading, and moves the load's priority when the value does.
+    #[must_use]
+    pub fn urgency(&self, region: RegionId) -> Option<RegionUrgency> {
+        todo!("stream-impl: the policy records each requested region's urgency (D175)")
+    }
+
+    /// Takes the assets that residents named beyond their region's table since the last
+    /// call, in the order the sync points found them and ascending by region within one
+    /// sync point: at most one entry for a region and a tick.
+    ///
+    /// On a `Server` world, at every input sync point after the frame's bundles and tables
+    /// are applied, the lifecycle reads the structural log's entries since the previous
+    /// sync point. For each entity a `Spawned` entry put in a loaded region, each a
+    /// `Moved` entry moved into one, and each that gained a component by an `Added` entry,
+    /// it reads every asset reference the entity's components hold, at any depth
+    /// (`lactose_reflect::FieldKind::AssetRef`), the gained component's alone for `Added`.
+    /// An ID that is not `AssetId::NONE` and that the region's table does not name joins
+    /// the region's entry. A region that has no table yet is passed over.
+    ///
+    /// A spawn or a gained component that names such an asset is also the tick-stamped
+    /// asset failure of architecture section 14: one
+    /// [`AssetFailureEvent`](crate::AssetFailureEvent) for each ID, in ascending ID order,
+    /// stamped with the sync point's tick, its failure the ID with no version and
+    /// `ErrorKind::NotFound`, among those [`take_asset_failures`](Self::take_asset_failures)
+    /// yields. An entity that moved in is no failure: its assets were in the table of the
+    /// region it left. In both cases the entity stays where it is, and a system's read of
+    /// the asset through the region's table fails until a table that names it enters
+    /// through `TickInput::assets`.
+    ///
+    /// A world that is not a `Server` records nothing here: a client's table is the one
+    /// its server's region has. A field written in place is not seen, since it leaves no
+    /// structural entry (`README.md`, "Not in this crate yet").
+    pub fn take_resident_assets(&mut self) -> Vec<ResidentAssets> {
+        todo!("stream-impl: the sync point reads residents' assets from the log (D175)")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RegionUrgency;
+
+    fn urgency(priority: u32, distance: u32) -> RegionUrgency {
+        RegionUrgency { priority, distance }
+    }
+
+    #[test]
+    fn a_higher_priority_outranks_any_distance_and_the_nearer_wins_a_tie() {
+        assert!(urgency(1, 9) > urgency(0, 0));
+        assert!(urgency(2, 1) > urgency(2, 3));
+        assert!(urgency(2, 3) < urgency(2, 1));
+        assert_eq!(urgency(2, 3).cmp(&urgency(2, 3)), core::cmp::Ordering::Equal);
+        assert!(RegionUrgency::PINNED > urgency(u32::MAX, 1));
+        assert!(RegionUrgency::PINNED >= urgency(u32::MAX, 0));
+        let mut all = [urgency(0, 2), urgency(3, 5), urgency(0, 0), urgency(3, 1)];
+        all.sort();
+        assert_eq!(all, [urgency(0, 2), urgency(0, 0), urgency(3, 5), urgency(3, 1)]);
+    }
+}
