@@ -50,6 +50,15 @@ public struct InstanceTurn
     public float current[4];
 };
 
+// 16 bytes: a tag of a dynamic slot's line, `TagEntry`.
+public struct TagEntry
+{
+    public uint slot;
+    public uint mesh;
+    public uint skin;
+    public float scale;
+};
+
 // 80 bytes: the matrix from metres about the cell's centre to clip space, column `c` and row
 // `r` at index `4 * c + r` (0); the camera's cell (64).
 public struct CameraData

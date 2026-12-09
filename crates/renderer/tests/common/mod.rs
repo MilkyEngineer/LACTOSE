@@ -6,6 +6,8 @@
 
 #![allow(dead_code, reason = "each test file uses part of the shared module")]
 
+pub mod logged;
+
 use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::ops::Range;
@@ -41,7 +43,7 @@ pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-struct Silent;
+pub(crate) struct Silent;
 
 impl MessageSink for Silent {
     fn message(&self, _: &Message<'_>) {}

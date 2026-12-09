@@ -128,6 +128,7 @@
 
 #![forbid(unsafe_code)]
 
+mod arena;
 mod batch;
 mod camera;
 mod cooked;
@@ -139,6 +140,7 @@ mod key;
 mod models;
 mod pipeline;
 mod records;
+mod resident;
 mod scatter;
 mod scene;
 pub mod shader;

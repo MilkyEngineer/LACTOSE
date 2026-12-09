@@ -8,24 +8,30 @@
 //! are `cull`'s, and [`Renderer::palette`], which is `skin`'s.
 
 #![allow(
-    dead_code,
     unused_variables,
-    reason = "facade: every deciding body is `todo!()`; `scene-impl`, `cull` and `skin` remove \
-              this with the module's last one"
+    reason = "facade: `palette`, `cull_report` and `cull_buffers` are `todo!()`; `cull` and \
+              `skin` remove this with the module's last one"
 )]
 
 use std::sync::Arc;
 
 use lactose_asset_api::UntypedHandle;
-use lactose_core::{Result, StableKey};
+use lactose_core::{Error, ErrorKind, Result, StableKey};
 use lactose_ecs::{RegionId, WorldKind};
 use lactose_render_graph::{BufferId, PassId};
-use lactose_rhi_api::{BufferHandle, Device};
+use lactose_rhi_api::{
+    BufferHandle, BufferUsage, Device, Extent, Format, ImageDesc, ImageMemory, ImageUsage,
+    MemoryClass, Sharing,
+};
 
-use crate::cull::CullReport;
-use crate::frame::{Renderer, RendererDesc};
-use crate::records::Pipeline;
-use crate::shader::SceneShaders;
+use crate::cull::{CullCounts, CullReport, ViewData};
+use crate::frame::{Made, Renderer, RendererDesc};
+use crate::pipeline;
+use crate::records::{MaterialRecord, Pipeline, PipelineRange, SkinVertex, Vertex};
+use crate::resident::{
+    self, CullObjects, LANE_MIPS, Scene, SceneObjects, SceneParts, SceneRegion, texel_bytes,
+};
+use crate::shader::{CLUSTER_VERTICES, ENTRIES_MAX, SceneShaders};
 use crate::skin::BoneTransform;
 use crate::slots::Slot;
 
@@ -179,7 +185,10 @@ impl Iterator for RegionIter<'_> {
     type Item = (RegionId, RegionStatus);
 
     fn next(&mut self) -> Option<Self::Item> {
-        todo!()
+        let scene = self.renderer.scene.as_deref()?;
+        let region = scene.nth_region(self.passed as usize)?;
+        self.passed += 1;
+        Some(region)
     }
 }
 
@@ -399,8 +408,9 @@ impl Renderer {
     /// description that contradicts itself: an `index_bytes` or an `arrival_bytes` that
     /// is not a multiple of four, an `arrival_bytes` of zero, `entries` above
     /// `ENTRIES_MAX`, `triangles` of zero for every pipeline, textures with no lane or
-    /// fewer than the two defaults, scene shaders with `RendererDesc::shaders: None`, and
-    /// a cooked stage that does not meet the interface. `ErrorKind::Unsupported` for one this device cannot hold: a heap layout
+    /// fewer than the two defaults, a `texture_bytes` below the defaults' eight, scene
+    /// shaders with `RendererDesc::shaders: None`, and a cooked stage that does not meet
+    /// the interface. `ErrorKind::Unsupported` for one this device cannot hold: a heap layout
     /// that with `textures` passes `Capabilities::heap_slots` or reaches `2^24` slots, a
     /// compacted buffer of `2^32` indices or more, and slots beyond `u32`. What the device
     /// returns for a buffer. After an error nothing is left made.
@@ -409,7 +419,7 @@ impl Renderer {
         desc: &RendererDesc<'_>,
         scene: &SceneDesc<'_>,
     ) -> Result<Self> {
-        todo!()
+        Self::make(device, desc, Some(scene))
     }
 
     /// Takes a region's arrival (decision 5.7): reserves, in every pool at once, what the
@@ -439,7 +449,13 @@ impl Renderer {
     /// the first pool in [`Pool::ALL`]'s order that could not hold the arrival, with every
     /// such pool's `refused` counted. What the device returns for an image or a sampler.
     pub fn admit(&mut self, arrival: &RegionArrival<'_>) -> Result<Admission> {
-        todo!()
+        let device = Arc::clone(self.device());
+        let Some(scene) = self.scene.as_deref_mut() else {
+            return Err(Error::new(ErrorKind::Unsupported, "the renderer has no scene"));
+        };
+        let admitted = scene.admit(&*device, arrival);
+        scene.admitted(admitted.is_ok());
+        admitted
     }
 
     /// Lets a region go: its static instances stop being drawn in the next frame
@@ -454,20 +470,24 @@ impl Renderer {
     ///
     /// `ErrorKind::NotFound` for a region the renderer does not hold.
     pub fn release(&mut self, region: RegionId) -> Result<()> {
-        todo!()
+        let prepared = self.prepared;
+        match self.scene.as_deref_mut() {
+            Some(scene) => scene.release(region, prepared),
+            None => Err(Error::new(ErrorKind::NotFound, "the renderer has no scene")),
+        }
     }
 
     /// How far a held region's arrival has got, or `None` for a region not held.
     #[must_use]
     pub fn region(&self, region: RegionId) -> Option<RegionStatus> {
-        todo!()
+        self.scene.as_deref()?.region(region)
     }
 
     /// The regions held, in ascending id order: what a recovery admits again on the
     /// renderer it makes for a new device.
     #[must_use]
     pub fn regions(&self) -> RegionIter<'_> {
-        todo!()
+        RegionIter { renderer: self, passed: 0 }
     }
 
     /// Hands over the palette an instance is skinned with this frame: one transform for
@@ -503,21 +523,42 @@ impl Renderer {
     /// a range that is not above zero or is NaN. A range above `ViewData::RANGE_MAX` is
     /// that.
     pub fn set_range(&mut self, metres: f32) -> Result<()> {
-        todo!()
+        let Some(scene) = self.scene.as_deref_mut() else {
+            return Err(Error::new(ErrorKind::Unsupported, "the renderer has no scene"));
+        };
+        if metres.is_nan() || metres <= 0.0 {
+            return Err(Error::new(ErrorKind::InvalidData, "a range is above zero"));
+        }
+        scene.range = metres.min(ViewData::RANGE_MAX);
+        Ok(())
     }
 
     /// What the scene did since the renderer was made. All zero on a renderer with no
     /// scene.
     #[must_use]
     pub fn scene_stats(&self) -> SceneStats {
-        todo!()
+        self.scene.as_deref().map(Scene::stats).unwrap_or_default()
     }
 
     /// The renderer's memory by pool and by class. Reads counts the renderer keeps and
     /// calls no device.
     #[must_use]
     pub fn memory(&self) -> MemoryReport {
-        todo!()
+        let [device_bytes, upload_bytes, readback_bytes] = self.class_bytes;
+        let mut report = MemoryReport {
+            pools: [PoolUse::default(); Pool::COUNT],
+            compacted: [PoolUse::default(); Pipeline::COUNT],
+            device_bytes,
+            upload_bytes,
+            readback_bytes,
+            image_bytes: 0,
+        };
+        let used = u64::from(self.slots().live());
+        report.pools[Pool::DynamicSlots as usize] = PoolUse { used, ..self.dynamic };
+        if let Some(scene) = self.scene.as_deref() {
+            scene.report(&mut report);
+        }
+        report
     }
 
     /// The counters of the latest frame whose cull has been read back:
@@ -534,4 +575,229 @@ impl Renderer {
     pub fn cull_buffers(&self) -> Option<CullBuffers> {
         todo!()
     }
+}
+
+fn invalid(field: &str, what: &str) -> Error {
+    Error::new(ErrorKind::InvalidData, format!("`SceneDesc::{field}` {what}"))
+}
+
+/// Holds `scene` to "The scene's errors" before anything is made, and gives the static
+/// slots.
+pub(crate) fn check(
+    device: &dyn Device,
+    desc: &RendererDesc<'_>,
+    scene: &SceneDesc<'_>,
+) -> Result<u32> {
+    if !scene.index_bytes.is_multiple_of(4) {
+        return Err(invalid("index_bytes", "is not a multiple of four"));
+    }
+    if scene.arrival_bytes == 0 || !scene.arrival_bytes.is_multiple_of(4) {
+        return Err(invalid("arrival_bytes", "is zero or not a multiple of four"));
+    }
+    if scene.entries > ENTRIES_MAX {
+        return Err(invalid("entries", "is above `shader::ENTRIES_MAX`"));
+    }
+    if scene.triangles.iter().all(|&triangles| triangles == 0) {
+        return Err(invalid("triangles", "is zero for every pipeline"));
+    }
+    if scene.textures < 2 {
+        return Err(invalid("textures", "is below the two defaults"));
+    }
+    if scene.texture_bytes < 8 {
+        return Err(invalid("texture_bytes", "is below the defaults' eight"));
+    }
+    if scene.texture_lanes == 0 {
+        return Err(invalid("texture_lanes", "is zero"));
+    }
+    if let Some(shaders) = &scene.shaders {
+        if desc.shaders.is_none() {
+            return Err(invalid("shaders", "is given with `RendererDesc::shaders: None`"));
+        }
+        pipeline::check_scene(shaders)?;
+    }
+    let unsupported = |what: &str| Err(Error::new(ErrorKind::Unsupported, what.to_owned()));
+    let heap = scene.heap;
+    let end = u64::from(heap.caller) + u64::from(heap.transients) + u64::from(scene.textures);
+    if end > u64::from(device.capabilities().heap_slots) || end >= 1 << MaterialRecord::SLOT_BITS {
+        return unsupported("the heap's layout passes the device's slots or reaches 2^24");
+    }
+    if PipelineRange::table(&scene.triangles).is_none() {
+        return unsupported("the compacted buffer holds 2^32 indices or more");
+    }
+    if u64::from(desc.instances) + u64::from(scene.static_instances) > u64::from(u32::MAX) {
+        return unsupported("the slots, dynamic and static, pass `u32::MAX`");
+    }
+    Ok(scene.static_instances)
+}
+
+/// Makes what `scene` adds to a renderer, into `made`: the tables and pools, the cull's
+/// outputs, each region's buffers, the default and scratch images, the default sampler
+/// and the scene's stages; writes a zero word to each upload buffer a frame may declare
+/// before the host writes it, `primed` among them, and the defaults' heap slots, last.
+pub(crate) fn make(
+    made: &mut Made<'_>,
+    desc: &RendererDesc<'_>,
+    scene: &SceneDesc<'_>,
+    batch: u64,
+    primed: &[BufferHandle],
+) -> Result<Scene> {
+    use BufferUsage as Usage;
+    let address = Usage::DEVICE_ADDRESS;
+    // What `SceneFrame` names a test may read back through a copy pass of its own.
+    let read = address.union(Usage::COPY_SOURCE);
+    let filled = read.union(Usage::COPY_DESTINATION);
+    let (device, upload, readback) =
+        (MemoryClass::Device, MemoryClass::Upload, MemoryClass::Readback);
+    let at_least = |bytes: u64| bytes.max(4);
+    let lines = |count: u32, stride: u32| u64::from(count) * u64::from(stride);
+    let guarded =
+        |count: u32| (u64::from(count) + u64::from(CLUSTER_VERTICES)) * u64::from(Vertex::BYTES);
+    let tables = [
+        made.buffer("cheddar::meshes", at_least(lines(scene.mesh_records, 16)), filled, device)?,
+        made.buffer("cheddar::clusters", at_least(lines(scene.clusters, 24)), filled, device)?,
+        made.buffer("cheddar::vertex-pool", guarded(scene.vertices), filled, device)?,
+        made.buffer("cheddar::index-pool", at_least(u64::from(scene.index_bytes)), filled, device)?,
+        made.buffer(
+            "cheddar::skins",
+            at_least(lines(scene.skin_vertices, SkinVertex::BYTES)),
+            filled,
+            device,
+        )?,
+        made.buffer(
+            "cheddar::materials",
+            at_least(lines(scene.materials, MaterialRecord::BYTES)),
+            filled,
+            device,
+        )?,
+    ];
+    let skinned = made.buffer("cheddar::skinned", guarded(scene.skinned_vertices), read, device)?;
+    let has_cull = scene.shaders.is_some_and(|shaders| shaders.cull.is_some());
+    let cull = if has_cull {
+        let ranges = PipelineRange::table(&scene.triangles).expect("`check` holds the table");
+        let indices: u64 = scene.triangles.iter().map(|&triangles| 3 * u64::from(triangles)).sum();
+        let source = address.union(Usage::COPY_SOURCE);
+        let counters =
+            made.buffer("cheddar::counters", u64::from(CullCounts::BYTES), source, device)?;
+        let size = (u64::from(scene.entries) + 1) * 16;
+        let entries = made.buffer("cheddar::entry-table", size, address, device)?;
+        let size = u64::from(CullCounts::ARGUMENT_BYTES);
+        let arguments =
+            made.buffer("cheddar::arguments", size, address.union(Usage::INDIRECT), device)?;
+        let size = indices * 4;
+        let compacted =
+            made.buffer("cheddar::compacted", size, address.union(Usage::INDEX), device)?;
+        let size = lines(Pipeline::COUNT as u32, PipelineRange::BYTES);
+        let table = made.buffer("cheddar::ranges", size, address, upload)?;
+        let bytes: Vec<u8> = ranges
+            .iter()
+            .flat_map(|range| [range.first_index, range.capacity])
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        made.fill(table, &bytes)?;
+        Some(CullObjects { counters, entries, arguments, compacted, ranges: table })
+    } else {
+        None
+    };
+    let zero = [0_u8; 4];
+    let mut regions = Vec::new();
+    for _ in 0..desc.regions {
+        let size = u64::from(scene.arrival_bytes) + 4;
+        let arrival = made.buffer("cheddar::arrival", size, Usage::COPY_SOURCE, upload)?;
+        let tags = made.buffer("cheddar::tags", batch * 16, address, upload)?;
+        let size = at_least(lines(scene.palette_bones, BoneTransform::BYTES));
+        let palettes = made.buffer("cheddar::palettes", size, address, upload)?;
+        let report = if has_cull {
+            let size = u64::from(CullCounts::BYTES);
+            Some(made.buffer("cheddar::report", size, Usage::COPY_DESTINATION, readback)?)
+        } else {
+            None
+        };
+        made.write(arrival, u64::from(scene.arrival_bytes), &zero)?;
+        for buffer in [arrival, tags, palettes] {
+            made.fill(buffer, &zero)?;
+        }
+        regions.push(SceneRegion { arrival, tags, palettes, report });
+    }
+    for &buffer in primed {
+        made.fill(buffer, &zero)?;
+    }
+    let image = |made: &mut Made<'_>, label, width, mips| {
+        made.image(&ImageDesc {
+            label,
+            format: Format::Rgba8Unorm,
+            extent: Extent { width, height: 1 },
+            mips,
+            layers: 1,
+            usage: ImageUsage::SAMPLED.union(ImageUsage::COPY_DESTINATION),
+            memory: ImageMemory::Own,
+            sharing: Sharing::Exclusive,
+        })
+    };
+    let defaults =
+        [image(made, "cheddar::white", 1, 1)?, image(made, "cheddar::flat-normal", 1, 1)?];
+    let mut scratch = Vec::new();
+    let mut image_bytes = 8;
+    for mips in 1..=LANE_MIPS {
+        let width = 1 << (mips - 1);
+        for _ in 0..scene.texture_lanes {
+            scratch.push(image(made, "cheddar::texture-lane", width, mips)?);
+            image_bytes += texel_bytes(width, 1, mips);
+        }
+    }
+    let sampler = made.sampler(&resident::DEFAULT_SAMPLER)?;
+    let stages = match &scene.shaders {
+        Some(shaders) => {
+            let stages = pipeline::make_scene(made.device, shaders)?;
+            made.compute.extend(stages);
+            Some(stages)
+        }
+        None => None,
+    };
+    let first = scene.heap.texture_first();
+    for (slot, &image) in (first..).zip(&defaults) {
+        if let Err(error) = made.device.write_heap_slot(lactose_rhi_api::HeapSlot(slot), image) {
+            if slot > first {
+                let _ = made.device.clear_heap_slot(lactose_rhi_api::HeapSlot(first));
+            }
+            return Err(error);
+        }
+    }
+    let capacity = Pool::ALL.map(|pool| match pool {
+        Pool::DynamicSlots => u64::from(desc.instances),
+        Pool::StaticSlots => u64::from(scene.static_instances),
+        Pool::MeshRecords => u64::from(scene.mesh_records),
+        Pool::Clusters => u64::from(scene.clusters),
+        Pool::Vertices => u64::from(scene.vertices),
+        Pool::IndexBytes => u64::from(scene.index_bytes),
+        Pool::SkinVertices => u64::from(scene.skin_vertices),
+        Pool::Materials => u64::from(scene.materials),
+        Pool::Textures => u64::from(scene.textures),
+        Pool::TextureBytes => scene.texture_bytes,
+        Pool::Samplers => 32,
+        Pool::Entries => u64::from(scene.entries),
+        Pool::SkinnedVertices => u64::from(scene.skinned_vertices),
+        Pool::PaletteBones => u64::from(scene.palette_bones),
+        Pool::ArrivalBytes => u64::from(scene.arrival_bytes),
+    });
+    let objects = SceneObjects {
+        tables,
+        skinned,
+        cull,
+        stages,
+        defaults,
+        scratch,
+        samplers: vec![(resident::DEFAULT_SAMPLER, sampler)],
+    };
+    Ok(Scene::new(SceneParts {
+        dynamic: desc.instances,
+        statics: scene.static_instances,
+        arrival_bytes: scene.arrival_bytes,
+        lanes: scene.texture_lanes,
+        heap: scene.heap,
+        capacity,
+        objects,
+        regions,
+        image_bytes,
+        triangles: scene.triangles,
+    }))
 }

@@ -12,6 +12,7 @@ mod frames;
 mod graph;
 mod model;
 mod scene_consumers;
+mod scene_frames;
 mod scene_kinds;
 mod scene_records;
 mod scene_values;
