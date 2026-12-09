@@ -121,7 +121,7 @@ pub struct FrameTime {
     /// period at the world's time scale, in `[0, 1]`: zero at the deadline, one a period
     /// later and from then on, and one while the world is paused. It is the weight of the
     /// pair's newer state over the whole pair, whatever ticks the pair's two snapshots
-    /// are: `lactose-renderer` draws `p + (c - p) * fraction` (`InstanceRecord::drawn`),
+    /// are: `lactose-renderer` draws `p + (c - p) * fraction` (`SceneInstance::drawn`),
     /// and nothing rescales it for a pair that spans several ticks, whose picture then
     /// covers them in one period.
     pub fraction: f32,

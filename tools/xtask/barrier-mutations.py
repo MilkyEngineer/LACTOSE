@@ -24,11 +24,11 @@ console, so its log says nothing of a mutant that was missed.
 The barrier between dispatches is the one that matters: nothing else orders two dispatches of
 the scatter. On the M1 it is missed under MoltenVK, whose serial compute encoder orders the
 dispatches, and caught under KosmicKrisp. The other two cannot fail as the frame is declared
-(reviewer-gpu's round-1 G5 of `renderer-impl`): dropping the instance buffer's transition
+(reviewer-gpu's round-1 G5 of `renderer-impl`): dropping the streams' transitions
 leaves other imports' transitions from `Undefined` before the same pass, each a full execution
 dependency; across frames, a write after a read is all the hazard needs, so that mutation is
 correct by the specification, and before the triangle pass it drops only the memory dependency
-on the instance buffer, which desktop drivers carry out as a global cache operation. They run
+on the streams, which desktop drivers carry out as a global cache operation. They run
 to record that; their survival does not show the barriers unneeded.
 
 Usage, from anywhere, under the GPU lock the host uses:
@@ -63,9 +63,10 @@ SCATTER = "shaders/renderer/scatter.slang"
 LEFT_OUT = ("target", ".scratchpad", ".claude", ".git")
 
 # Rounds of a dependent multiply-add per invocation: tens of milliseconds on a desktop GPU,
-# far past the draw that follows. Its result is written to the record's reserved word only
-# where the chain meets a value it is not expected to meet, so it cannot be removed, and
-# `InstanceRecord::from_bytes` reads no reserved word. Only one invocation in 64 spins, so
+# far past the draw that follows. Its result is written to the place line's skin only where
+# the chain meets a value it is not expected to meet, so it cannot be removed, and a renderer
+# without a scene reads no skin: the scatter leaves it to a tag, which such a renderer never
+# writes. Only one invocation in 64 spins, so
 # that a dispatch of 65,536 entries lags for tens of milliseconds and not for minutes.
 LAG = "(id.x % 64u == 0u ? (1u << 22) : 0u)"
 SPIN = f"""uint spin = id.x;
@@ -78,20 +79,23 @@ SPIN = f"""uint spin = id.x;
 LAG_SCATTER = (SCATTER, """    StagingRow row = push.rows[entry.row];
 """, f"""    {SPIN}    StagingRow row = push.rows[entry.row];
 """)
-LAG_SCATTER_END = (SCATTER, """    record.reserved = 0;
-""", """    record.reserved = spin == 0x9e3779b9u ? 1u : 0u;
+LAG_SCATTER_END = (SCATTER, """    place.flags = LIVE;
+""", """    place.flags = LIVE;
+    if (spin == 0x9e3779b9u)
+        place.skin = 1u;
 """)
 # A `FREE` entry's write lands late: a dropped barrier between dispatches lets a later
 # dispatch's write to the same slot land first, and the free then lands over it.
-LAG_FREE = (SCATTER, """        record.flags = 0;
+LAG_FREE = (SCATTER, """        place.flags = 0;
         return;
-""", f"""        {SPIN}        record.flags = 0;
-        record.reserved = spin == 0x9e3779b9u ? 1u : 0u;
+""", f"""        {SPIN}        place.flags = 0;
+        if (spin == 0x9e3779b9u)
+            place.skin = 1u;
         return;
 """)
 
 # The graph's transition of a buffer from `ShaderWrite` to `ShaderRead`: the scatter to the
-# triangle pass's vertex stage, through the instance buffer.
+# triangle pass's vertex stage, through the place and turn streams.
 DROP_WRITE_TO_READ = (ENCODER, """            let Some(object) = self.buffer(transition.buffer) else { return };
 """, """            let Some(object) = self.buffer(transition.buffer) else { return };
             if transition.from.state == BufferState::ShaderWrite

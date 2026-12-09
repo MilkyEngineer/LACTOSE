@@ -4,8 +4,8 @@
 use lactose_ecs::WorldKind;
 use lactose_present_api::RenderTransform;
 use lactose_renderer::{
-    CameraData, FrameStats, InstanceRecord, LOG_TARGET, Opened, ScatterEntry, Slot, StagingRow,
-    shader,
+    CameraData, FrameStats, InstancePlace, InstanceTurn, LOG_TARGET, Opened, ScatterEntry,
+    SceneInstance, Slot, StagingRow, shader,
 };
 use lactose_rhi_api::{IndexedIndirectArgs, PUSH_BYTES_MAX};
 
@@ -41,11 +41,15 @@ fn the_records_are_the_sizes_the_readme_gives() {
     assert_eq!(size_of::<RenderTransform>(), 40);
     assert_eq!(StagingRow::BYTES, 48);
     assert_eq!(ScatterEntry::BYTES, 12);
-    assert_eq!(InstanceRecord::BYTES, 128);
+    assert_eq!(InstancePlace::BYTES, 64);
+    assert_eq!(InstanceTurn::BYTES, 32);
+    assert_eq!(SceneInstance::BASE_BYTES, 40);
     assert_eq!(CameraData::BYTES, 80);
     assert_eq!(IndexedIndirectArgs::BYTES, 20);
-    // The instance buffer's stride keeps a record's 64-bit address arithmetic aligned.
-    assert_eq!(InstanceRecord::BYTES % 8, 0);
+    // Each stream's stride keeps a line's 64-bit address arithmetic aligned.
+    assert_eq!(InstancePlace::BYTES % 8, 0);
+    assert_eq!(InstanceTurn::BYTES % 8, 0);
+    assert_eq!(SceneInstance::BASE_BYTES % 8, 0);
     assert_eq!(StagingRow::BYTES % 8, 0);
 }
 
@@ -57,15 +61,16 @@ fn the_flags_are_distinct_bits() {
         assert!(entry[..index].iter().all(|other| other & flag == 0));
     }
     assert_eq!(StagingRow::NO_INTERPOLATE.count_ones(), 1);
-    assert_eq!(InstanceRecord::LIVE.count_ones(), 1);
+    assert_eq!(InstancePlace::LIVE.count_ones(), 1);
 }
 
 #[test]
-fn the_push_blocks_are_three_addresses_and_two_words() {
-    // Three addresses of eight bytes, a word and a word of zero. That both fit every
-    // backend's block is a static assertion of `src/lib.rs`.
-    assert_eq!(shader::SCATTER_PUSH_BYTES, 3 * 8 + 4 + 4);
-    assert_eq!(shader::TRIANGLE_PUSH_BYTES, 3 * 8 + 4 + 4);
+fn the_push_blocks_are_addresses_and_two_words() {
+    // The scatter's five addresses of eight bytes and the triangle pass's four, then a
+    // word and a word of zero ("The swap"). That both fit every backend's block is a
+    // static assertion of `src/lib.rs`.
+    assert_eq!(shader::SCATTER_PUSH_BYTES, 5 * 8 + 4 + 4);
+    assert_eq!(shader::TRIANGLE_PUSH_BYTES, 4 * 8 + 4 + 4);
     assert_eq!(PUSH_BYTES_MAX, 128);
     assert_eq!(shader::SCATTER_GROUP, 64);
     assert_eq!(shader::CELL_SIZE_CONSTANT, 0);
@@ -128,7 +133,7 @@ fn the_readme_names_every_public_item() {
         .filter(|line| !line.trim_start().starts_with("//"))
         .flat_map(names)
         .collect();
-    assert_eq!(exports.len(), 17 + 26 + 51, "a re-export was added or removed: count it here");
+    assert_eq!(exports.len(), 17 + 25 + 51, "a re-export was added or removed: count it here");
 
     let constants: Vec<&str> = SHADER
         .lines()

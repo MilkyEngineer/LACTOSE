@@ -1,9 +1,9 @@
 // The records `lactose-renderer`'s shaders read and write, as its README's "The shader
-// interface", "Records", declares them: valid under Vulkan's standard layout rules for a
-// physical storage buffer with no `scalarBlockLayout`, so a placement is arrays of 4-byte
-// scalars and never vectors. Imported as `lactose.renderer` by `renderer/scatter.slang` and
-// `renderer/triangle.slang`. The host's statement of each is the crate's type of the same
-// name; a change here is a change there.
+// interface" and "The scene's shader interface", "Records", declare them: valid under
+// Vulkan's standard layout rules for a physical storage buffer with no `scalarBlockLayout`,
+// so a placement is arrays of 4-byte scalars and never vectors. Imported as
+// `lactose.renderer` by each stage of `shaders/renderer/`. The host's statement of each is
+// the crate's type of the same name; a change here is a change there.
 
 // 40 bytes: the cell (0), the offset from its centre in metres (12), the rotation `x y z w`
 // (24).
@@ -30,14 +30,24 @@ public struct ScatterEntry
     public uint flags;
 };
 
-// 128 bytes.
-public struct InstanceRecord
+// 64 bytes: a slot's line of the place stream, `InstancePlace`.
+public struct InstancePlace
 {
-    public Placement previous;
-    public Placement current;
-    public Placement base;
+    public int previous_cell[3];
+    public float previous_offset[3];
+    public int current_cell[3];
+    public float current_offset[3];
+    public float scale;
+    public uint mesh;
     public uint flags;
-    public uint reserved;
+    public uint skin;
+};
+
+// 32 bytes: a slot's line of the turn stream, `InstanceTurn`, each rotation `x y z w`.
+public struct InstanceTurn
+{
+    public float previous[4];
+    public float current[4];
 };
 
 // 80 bytes: the matrix from metres about the cell's centre to clip space, column `c` and row
@@ -55,5 +65,5 @@ public static const uint NO_INTERPOLATE = 1;
 public static const uint FREE = 1;
 public static const uint TAKE_BASE = 2;
 public static const uint HAS_BASE = 4;
-// `InstanceRecord::LIVE`.
+// `InstancePlace::LIVE`.
 public static const uint LIVE = 1;

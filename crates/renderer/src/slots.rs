@@ -1,6 +1,6 @@
-//! The render slot table (architecture section 12.4, D49): which record of the persistent
-//! instance buffer each instance holds, keyed by the kind of its world and its
-//! `StableKey`. The table is the allocator; the GPU buffer is the storage.
+//! The render slot table (architecture section 12.4, D49): which line of the persistent
+//! place, turn and base streams each instance holds, keyed by the kind of its world and
+//! its `StableKey`. The table is the allocator; the GPU buffers are the storage.
 //!
 //! It is a side table of the renderer's, never a column: no world holds a slot, no system
 //! is declared for it, and an `EntityId` never reaches it. It changes only inside
@@ -17,7 +17,8 @@ use lactose_present_api::MeshAsset;
 
 use crate::key::KeyBits;
 
-/// A render slot: the index of one instance's record in the persistent instance buffer.
+/// A render slot: the index of one instance's line in the persistent place and turn
+/// streams.
 ///
 /// A slot means something only while an instance holds it: a freed slot is given to the
 /// next new instance. A slot is never sent to a simulation and never stored in a world.
@@ -32,7 +33,7 @@ impl Slot {
         Self(index)
     }
 
-    /// The index of the slot's record in the instance buffer.
+    /// The index of the slot's line in the streams.
     #[must_use]
     pub const fn index(self) -> u32 {
         self.0
@@ -59,7 +60,7 @@ pub struct SlotHolder {
 /// the last of those calls, and it is the same on every run that handed the renderer the
 /// same passes (`README.md`, "Determinism").
 pub struct SlotTable {
-    /// The most slots the table gives out: the records of the instance buffer.
+    /// The most slots the table gives out: the dynamic lines of the streams.
     capacity: u32,
     /// One for every slot index the table has ever given, by index: slots are given lowest
     /// first, so these are the indices below the length.

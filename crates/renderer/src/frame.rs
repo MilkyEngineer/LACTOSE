@@ -18,7 +18,8 @@ use crate::batch::Builder;
 use crate::camera::{CameraData, CameraLatch, LatchedCamera};
 use crate::feature::{FeatureView, RenderFeature};
 use crate::pipeline::{self, DEPTH, Pipelines};
-use crate::scatter::{BatchRange, InstanceRecord, ScatterBatch, ScatterEntry, StagingRow};
+use crate::records::{InstancePlace, InstanceTurn, SceneInstance};
+use crate::scatter::{BatchRange, ScatterBatch, ScatterEntry, StagingRow};
 use crate::scene::SceneFrame;
 use crate::shader::{CLEAR, SCATTER_GROUP, Shaders, TRIANGLE};
 use crate::slots::SlotTable;
@@ -34,7 +35,7 @@ pub const LOG_TARGET: &str = "cheddar";
 #[derive(Clone, Copy, Debug)]
 pub struct RendererDesc<'a> {
     /// The most instances held at once, at least one: the slots of the slot table and
-    /// the records of the instance buffer.
+    /// the dynamic lines of the place, turn and base streams.
     pub instances: u32,
     /// The rows one region of the staging ring holds, at least one: every row the writers
     /// write between two [`prepare`](Renderer::prepare)s, with the room each pass's
@@ -171,15 +172,21 @@ pub struct FrameView {
 }
 
 /// What a frame's [`declare`](Renderer::declare) added to the declaration, by its ids: for
-/// a pass the caller declares after it, such as a test's copy of the instance buffer into
-/// a readback.
+/// a pass the caller declares after it, such as a test's copy of the streams into a
+/// readback.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct DeclaredFrame {
-    /// The persistent instance buffer, which the frame leaves in
-    /// `BufferState::ShaderRead` on the graphics queue. Made with
-    /// `BufferUsage::COPY_SOURCE`, so a copy pass may read it once a scatter has written
-    /// it: in a frame whose `SlotTable::extent` is above zero.
-    pub instances: BufferId,
+    /// The place stream, an [`InstancePlace`] line for each slot, which the frame leaves
+    /// in `BufferState::ShaderRead` on the graphics queue, as it does the turn and base
+    /// streams. Each of the three is made with `BufferUsage::COPY_SOURCE`, so a copy pass
+    /// may read it once a scatter has written it: in a frame whose `SlotTable::extent` is
+    /// above zero.
+    pub places: BufferId,
+    /// The turn stream, an [`InstanceTurn`] line for each slot.
+    pub turns: BufferId,
+    /// The base stream, a placement of [`SceneInstance::BASE_BYTES`] for each dynamic
+    /// slot, which the scatter alone reads and writes.
+    pub bases: BufferId,
     /// The frame's camera buffer, which the latch writes.
     pub camera: BufferId,
     /// The depth image the triangle pass wrote.
@@ -240,19 +247,30 @@ pub struct Renderer {
     dispatches: Vec<BatchRange>,
     /// What applies a sealed region to the slot table.
     builder: Builder,
-    /// The persistent instance buffer: `instances` records in `MemoryClass::Device`.
-    instances: BufferHandle,
+    /// The place, turn and base streams, in `MemoryClass::Device`.
+    streams: Streams,
     /// The built-in triangle's vertices.
     vertices: BufferHandle,
     /// The built-in triangle's indices.
     indices: BufferHandle,
     /// The pipelines, where the renderer was made with shaders.
     pipelines: Option<Pipelines>,
-    /// Whether the next frame declared imports the instance buffer from `Undefined`: the
+    /// Whether the next frame declared imports the streams from `Undefined`: the
     /// renderer's first, and the first after a torn frame.
     fresh: bool,
     /// How many frames were submitted, which orders the held regions.
     submitted: u64,
+}
+
+/// The three buffers with a line for a slot (`README.md`, "The scene").
+#[derive(Clone, Copy, Debug)]
+struct Streams {
+    /// `D + S` lines of [`InstancePlace`].
+    places: BufferHandle,
+    /// `D + S` lines of [`InstanceTurn`].
+    turns: BufferHandle,
+    /// `D` placements.
+    bases: BufferHandle,
 }
 
 /// One region of the ring, as the renderer holds it.
@@ -315,7 +333,7 @@ fn batch_bound(instances: u32, rows: u32) -> Result<u32> {
 
 impl Renderer {
     /// A renderer for `device`: the ring's regions, a camera buffer for each, the
-    /// instance buffer, the built-in triangle's vertices and indices, and, with
+    /// place, turn and base streams, the built-in triangle's vertices and indices, and, with
     /// `desc.shaders`, the scatter's pipeline and the triangle pass's. Region zero is
     /// open when it returns, so the writers may run before the first
     /// [`open`](Self::open).
@@ -368,9 +386,29 @@ impl Renderer {
             regions.push(Region { entries, args, camera, state: RegionState::Free });
         }
         regions[0].state = RegionState::Open;
-        let size = u64::from(desc.instances) * u64::from(InstanceRecord::BYTES);
         let usage = address.union(BufferUsage::COPY_SOURCE);
-        let instances = made.buffer("cheddar::instances", size, usage, MemoryClass::Device)?;
+        let lines = |stride: u32| u64::from(desc.instances) * u64::from(stride);
+        let device_class = MemoryClass::Device;
+        let streams = Streams {
+            places: made.buffer(
+                "cheddar::places",
+                lines(InstancePlace::BYTES),
+                usage,
+                device_class,
+            )?,
+            turns: made.buffer(
+                "cheddar::turns",
+                lines(InstanceTurn::BYTES),
+                usage,
+                device_class,
+            )?,
+            bases: made.buffer(
+                "cheddar::bases",
+                lines(SceneInstance::BASE_BYTES),
+                usage,
+                device_class,
+            )?,
+        };
         let bytes: Vec<u8> = TRIANGLE.as_flattened().iter().flat_map(|v| v.to_le_bytes()).collect();
         let vertices = made.buffer("cheddar::vertices", bytes.len() as u64, address, upload)?;
         made.fill(vertices, &bytes)?;
@@ -400,7 +438,7 @@ impl Renderer {
             entries: Vec::new(),
             dispatches: Vec::new(),
             builder: Builder::new(per_dispatch),
-            instances,
+            streams,
             vertices,
             indices,
             pipelines,
@@ -654,7 +692,9 @@ impl Renderer {
         };
         use BufferState::{Index, Indirect, ShaderRead, Undefined};
         let initial = if self.fresh { Undefined } else { ShaderRead };
-        let instances = import("cheddar::instances", self.instances, initial, ShaderRead);
+        let places = import("cheddar::places", self.streams.places, initial, ShaderRead);
+        let turns = import("cheddar::turns", self.streams.turns, initial, ShaderRead);
+        let bases = import("cheddar::bases", self.streams.bases, initial, ShaderRead);
         let camera = import("cheddar::camera", region.camera, Undefined, ShaderRead);
         let scattered = !self.entries.is_empty();
         let reads_rows = self.entries.iter().any(|entry| entry.flags & ScatterEntry::FREE == 0);
@@ -679,8 +719,8 @@ impl Renderer {
 
         let read = |buffer| BufferUse { buffer, access: BufferAccess::Read };
         let scatter = entries.map(|entries| {
-            let mut buffers =
-                vec![read(entries), BufferUse { buffer: instances, access: BufferAccess::Write }];
+            let write = |buffer| BufferUse { buffer, access: BufferAccess::Write };
+            let mut buffers = vec![read(entries), write(places), write(turns), write(bases)];
             buffers.extend(rows.map(read));
             let pass = ComputePassDecl {
                 label: "cheddar::scatter",
@@ -692,16 +732,18 @@ impl Renderer {
             frame.compute_pass(&pass, move |recorder| {
                 recorder.bind_pipeline(pipelines.scatter);
                 for range in dispatches {
+                    recorder.push_address(0, places, 0);
+                    recorder.push_address(8, turns, 0);
+                    recorder.push_address(16, bases, 0);
                     match rows {
-                        Some(rows) => recorder.push_address(0, rows, 0),
-                        None => recorder.push_bytes(0, &[0; 8]),
+                        Some(rows) => recorder.push_address(24, rows, 0),
+                        None => recorder.push_bytes(24, &[0; 8]),
                     }
                     let first = u64::from(range.first) * u64::from(ScatterEntry::BYTES);
-                    recorder.push_address(8, entries, first);
-                    recorder.push_address(16, instances, 0);
+                    recorder.push_address(32, entries, first);
                     let mut tail = [0; 8];
                     tail[..4].copy_from_slice(&range.count.to_le_bytes());
-                    recorder.push_bytes(24, &tail);
+                    recorder.push_bytes(40, &tail);
                     recorder.dispatch([range.count.div_ceil(SCATTER_GROUP), 1, 1]);
                 }
             })
@@ -710,13 +752,14 @@ impl Renderer {
         let mut buffers = Vec::new();
         match drawn {
             Some((vertices, indices, args)) => buffers.extend([
-                read(instances),
+                read(places),
+                read(turns),
                 read(camera),
                 read(vertices),
                 BufferUse { buffer: indices, access: BufferAccess::Index },
                 BufferUse { buffer: args, access: BufferAccess::Indirect },
             ]),
-            None if scatter.is_some() => buffers.push(read(instances)),
+            None if scatter.is_some() => buffers.extend([read(places), read(turns)]),
             None => {}
         }
         let colour = [ColourUse {
@@ -748,12 +791,13 @@ impl Renderer {
             let Some((vertices, indices, args)) = drawn else { return };
             recorder.bind_pipeline(pipelines.triangles);
             recorder.bind_index_buffer(indices, 0);
-            recorder.push_address(0, instances, 0);
-            recorder.push_address(8, camera, 0);
-            recorder.push_address(16, vertices, 0);
+            recorder.push_address(0, places, 0);
+            recorder.push_address(8, turns, 0);
+            recorder.push_address(16, camera, 0);
+            recorder.push_address(24, vertices, 0);
             let mut tail = [0; 8];
             tail[..4].copy_from_slice(&fraction.to_le_bytes());
-            recorder.push_bytes(24, &tail);
+            recorder.push_bytes(32, &tail);
             recorder.draw_indexed_indirect(args, 0, 1, IndexedIndirectArgs::BYTES);
         });
 
@@ -761,7 +805,7 @@ impl Renderer {
         for feature in &self.features {
             feature.declare(frame, &feature_view);
         }
-        Ok(DeclaredFrame { instances, camera, depth, scatter, triangles, scene: None })
+        Ok(DeclaredFrame { places, turns, bases, camera, depth, scatter, triangles, scene: None })
     }
 
     /// The late latch (architecture section 5.3): reads `latch.input` once, computes
@@ -823,7 +867,7 @@ impl Renderer {
     ///
     /// A frame that was prepared and not declared never ran its batch. On a renderer
     /// made with shaders the call then ends it as [`torn`](Self::torn) does, but for the
-    /// region, which is free at `point`; on one made without, the instance buffer is
+    /// region, which is free at `point`; on one made without, the streams are
     /// read by nothing and the slot table stands.
     pub fn submitted(&mut self, point: TimelinePoint) {
         self.submitted += 1;
@@ -839,14 +883,14 @@ impl Renderer {
         if declared {
             self.fresh = false;
         } else if self.pipelines.is_some() {
-            // The batch never ran, so nothing the instance buffer holds is the table's.
+            // The batch never ran, so nothing the streams hold is the table's.
             self.forget();
         }
     }
 
     /// What [`torn`](Self::torn) does but for the region: every slot freed, every base
     /// and tick forgotten, the batch emptied, the next batch's first run freeing every
-    /// record a slot was ever given, and the next frame's import of the instance buffer
+    /// record a slot was ever given, and the next frame's import of the streams
     /// from `Undefined`.
     fn forget(&mut self) {
         let held: Vec<u32> = self.slots.iter().map(|(slot, _)| slot.index()).collect();
@@ -863,11 +907,11 @@ impl Renderer {
     /// error (`crates/render-graph/README.md`, "Submission"), or the frame was given up
     /// after [`prepare`](Self::prepare).
     ///
-    /// Nothing the instance buffer holds is relied on again: every slot is freed, every
+    /// Nothing the streams hold is relied on again: every slot is freed, every
     /// base and the tick of every kind's last pass are forgotten, the batch is emptied,
     /// and the batch of the next frame prepared begins by freeing every record a slot
     /// was ever given, so that none the torn frame left is drawn, and the next frame
-    /// declared imports the instance buffer from `Undefined` (`README.md`, "Errors and
+    /// declared imports the streams from `Undefined` (`README.md`, "Errors and
     /// drops"). The instances come back as extract writes them, which the caller
     /// brings about with `ExtractState::set_sink` for every world shown, since a pass
     /// after it is full; the remote batch writes every remote instance each frame
@@ -890,7 +934,8 @@ impl Drop for Renderer {
     /// unwinding. Such an error is logged under [`LOG_TARGET`] and the object is leaked.
     fn drop(&mut self) {
         let device = &*self.device;
-        let mut buffers = vec![self.instances, self.vertices, self.indices];
+        let Streams { places, turns, bases } = self.streams;
+        let mut buffers = vec![places, turns, bases, self.vertices, self.indices];
         for (index, region) in (0..).zip(&self.regions) {
             let rows = self.staging.buffer(index);
             buffers.extend([rows, region.entries, region.args, region.camera]);

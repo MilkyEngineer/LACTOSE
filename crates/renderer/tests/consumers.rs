@@ -20,8 +20,9 @@ use lactose_render_graph::{
 };
 use lactose_renderer::{
     CameraData, CameraLatch, CellTransform, DeclaredFrame, ExtractSink, FrameStats, FrameView,
-    InstanceRecord, LatchedCamera, Opened, Projection, RemoteWriter, Renderer, RendererDesc,
-    ScatterBatch, ScatterEntry, Shaders, Slot, SlotHolder, SlotTable, StagingRow, shader,
+    InstancePlace, InstanceTurn, LatchedCamera, Opened, Projection, RemoteWriter, Renderer,
+    RendererDesc, ScatterBatch, ScatterEntry, SceneInstance, Shaders, Slot, SlotHolder, SlotTable,
+    StagingRow, shader,
 };
 use lactose_rhi_api::{
     BufferCopy, BufferHandle, BufferState, CookedShader, Device, Extent, Format, ImageHandle,
@@ -350,7 +351,7 @@ fn renderer_impl_resolves_duplicates_on_null(
 /// through the scatter's rule. The ring is never read, so the test learns which row an
 /// entry reads from the key of its slot's holder and the rows it wrote, here one pass's.
 fn reference_scatter(
-    records: &mut [InstanceRecord],
+    records: &mut [SceneInstance],
     batch: ScatterBatch<'_>,
     slots: &SlotTable,
     written: &BTreeMap<StableKey, InstanceRow>,
@@ -364,7 +365,7 @@ fn reference_scatter(
                 let holder = slots.holder(entry.slot).expect("the slot was written, so held");
                 let row: StagingRow = StagingRow::of(&written[&holder.key]);
                 record.scatter(entry.flags, &row);
-                assert_eq!(record.flags, InstanceRecord::LIVE);
+                assert_eq!(record.place.flags, InstancePlace::LIVE);
             }
         }
     }
@@ -388,50 +389,63 @@ fn renderer_with_shaders(
     Ok(renderer)
 }
 
+/// A readback for each stream, in the order of [`STRIDES`]: a copy pass writes each
+/// destination by one call.
+type Readback = [BufferHandle; 3];
+
+/// The strides of the place, turn and base streams.
+const STRIDES: [u32; 3] = [InstancePlace::BYTES, InstanceTurn::BYTES, SceneInstance::BASE_BYTES];
+
 /// One frame of a device test: what the writers left is prepared, declared at `extent`,
-/// recorded, latched at that extent and submitted, with the instance buffer copied out
-/// behind the triangle pass. Returns the frame's point, the records below the table's
-/// extent and the camera.
+/// recorded, latched at that extent and submitted, with the three streams copied out
+/// behind the triangle pass. Returns the frame's point, the count of lines below the
+/// table's extent and the camera.
 fn frame_with_readback(
     graph: &mut RenderGraph,
     ctx: &mut JobContext<'_>,
     renderer: &mut Renderer,
     target: ImageHandle,
     held: Option<TimelinePoint>,
-    readback: BufferHandle,
+    readback: Readback,
     extent: Extent,
     latch: &CameraLatch<'_>,
 ) -> Result<(TimelinePoint, u64, LatchedCamera)> {
     let stats = renderer.prepare()?;
-    let size = u64::from(renderer.slots().extent()) * u64::from(InstanceRecord::BYTES);
+    let lines = u64::from(renderer.slots().extent());
     let recorded = {
         let mut decl = FrameDecl::new(1);
         let target = decl.import_image(&target_import(target, ImageState::CopySource, held));
-        let out = decl.import_buffer(&BufferImport {
-            label: "instances, read back",
-            buffer: readback,
-            sharing: Sharing::Exclusive,
-            initial: on(BufferState::Undefined, GRAPHICS),
-            last: on(BufferState::HostRead, GRAPHICS),
-            ready: None,
+        let out = readback.map(|buffer| {
+            decl.import_buffer(&BufferImport {
+                label: "a stream, read back",
+                buffer,
+                sharing: Sharing::Exclusive,
+                initial: on(BufferState::Undefined, GRAPHICS),
+                last: on(BufferState::HostRead, GRAPHICS),
+                ready: None,
+            })
         });
         // The frame's one extent, which `latch` takes the aspect ratio from.
         let view = FrameView { target, extent, fraction: 1.0 };
         let declared: DeclaredFrame = renderer.declare(&mut decl, &view)?;
         assert_eq!(declared.scatter.is_some(), stats.entries > 0);
-        let instances = declared.instances;
-        if size > 0 {
+        let streams = [declared.places, declared.turns, declared.bases];
+        if lines > 0 {
             decl.copy_pass(
                 &CopyPassDecl {
-                    label: "instances",
+                    label: "streams",
                     image_sources: &[],
                     image_destinations: &[],
-                    buffer_sources: &[instances],
-                    buffer_destinations: &[out],
+                    buffer_sources: &streams,
+                    buffer_destinations: &out,
                 },
                 move |copy| {
-                    let all = BufferCopy { source_offset: 0, destination_offset: 0, size };
-                    copy.copy_buffer(instances, out, &[all]);
+                    // Each stream's lines into a readback of its own: places, turns, bases.
+                    for ((stream, out), stride) in streams.into_iter().zip(out).zip(STRIDES) {
+                        let size = lines * u64::from(stride);
+                        let all = BufferCopy { source_offset: 0, destination_offset: 0, size };
+                        copy.copy_buffer(stream, out, &[all]);
+                    }
                 },
             );
         }
@@ -443,7 +457,7 @@ fn frame_with_readback(
     match graph.submit(recorded) {
         Ok(point) => {
             renderer.submitted(point);
-            Ok((point, size, camera))
+            Ok((point, lines, camera))
         }
         Err(error) => {
             renderer.torn();
@@ -456,16 +470,17 @@ fn frame_with_readback(
 fn read_records(
     device: &dyn Device,
     done: TimelinePoint,
-    readback: BufferHandle,
-    size: u64,
-) -> Result<Vec<InstanceRecord>> {
+    readback: Readback,
+    lines: u64,
+) -> Result<Vec<SceneInstance>> {
     assert!(device.wait_timeline(done, Duration::from_secs(5))?);
-    device.invalidate_buffer(readback, 0, size)?;
-    let mut bytes = Vec::new();
-    device.read_buffer(readback, 0, size, &mut |lent| bytes.extend_from_slice(lent))?;
-    let (records, rest) = bytes.as_chunks::<128>();
-    assert!(rest.is_empty());
-    Ok(records.iter().map(InstanceRecord::from_bytes).collect())
+    let mut streams: [Vec<u8>; 3] = Default::default();
+    for ((buffer, stride), bytes) in readback.into_iter().zip(STRIDES).zip(&mut streams) {
+        let size = lines * u64::from(stride);
+        device.invalidate_buffer(buffer, 0, size)?;
+        device.read_buffer(buffer, 0, size, &mut |lent| bytes.extend_from_slice(lent))?;
+    }
+    Ok(crate::common::instances(&streams[0], &streams[1], &streams[2]))
 }
 
 /// One pass of a world, written through a sink of the test's own.
@@ -507,7 +522,7 @@ fn renderer_impl_duplicates_across_workgroups(
     ctx: &mut JobContext<'_>,
     renderer: &mut Renderer,
     targets: [ImageHandle; 2],
-    readback: BufferHandle,
+    readback: Readback,
     tick: Tick,
     first: &BTreeMap<StableKey, InstanceRow>,
     duplicated: &[InstanceRow],
@@ -529,11 +544,11 @@ fn renderer_impl_duplicates_across_workgroups(
 
     open_waiting(renderer)?;
     world_pass(renderer, WorldKind::Server, Tick(tick.0.wrapping_add(1)), false, duplicated);
-    let (done, size, _) =
+    let (done, lines, _) =
         frame_with_readback(graph, ctx, renderer, targets[1], None, readback, extent, &latch)?;
     let both = ScatterEntry::TAKE_BASE | ScatterEntry::HAS_BASE;
     assert!(renderer.batch().entries().iter().all(|entry| entry.flags == both));
-    let records = read_records(&**graph.device(), done, readback, size)?;
+    let records = read_records(&**graph.device(), done, readback, lines)?;
     // The row kept is each instance's second, `n + i`.
     let kept: BTreeMap<StableKey, InstanceRow> =
         duplicated[n..].iter().map(|row| (row.key, *row)).collect();
@@ -541,8 +556,9 @@ fn renderer_impl_duplicates_across_workgroups(
         let record = records[slot.index() as usize];
         let earlier = StagingRow::of(&first[&holder.key]).transform;
         let later = StagingRow::of(&kept[&holder.key]).transform;
-        assert_eq!(record.flags, InstanceRecord::LIVE);
-        assert_eq!((record.base, record.previous, record.current), (earlier, earlier, later));
+        assert_eq!(record.place.flags, InstancePlace::LIVE);
+        let (previous, current) = crate::common::placements(&record);
+        assert_eq!((record.base, previous, current), (earlier, earlier, later));
     }
     Ok(())
 }
@@ -556,14 +572,14 @@ fn renderer_impl_holds_frames_in_flight(
     ctx: &mut JobContext<'_>,
     renderer: &mut Renderer,
     targets: [ImageHandle; 2],
-    readbacks: [BufferHandle; 2],
+    readbacks: [Readback; 2],
     held: TimelinePoint,
     rows: [&[InstanceRow]; 3],
     extent: Extent,
     latches: [&CameraLatch<'_>; 2],
 ) -> Result<()> {
     renderer.remote().write(rows[0]);
-    let (first, size, first_camera) = frame_with_readback(
+    let (first, lines, first_camera) = frame_with_readback(
         graph,
         ctx,
         renderer,
@@ -596,7 +612,7 @@ fn renderer_impl_holds_frames_in_flight(
     // The test lets the device go. The first frame drew its own rows under its own camera.
     let device = Arc::clone(graph.device());
     device.signal_timeline(held)?;
-    let records = read_records(&*device, first, readbacks[0], size)?;
+    let records = read_records(&*device, first, readbacks[0], lines)?;
     assert!(device.wait_timeline(second, Duration::from_secs(5))?);
     assert_eq!(renderer.open()?, Opened::Ready);
     let stats = renderer.prepare()?;
@@ -608,11 +624,11 @@ fn renderer_impl_holds_frames_in_flight(
 /// triangle lands in clip space, and its colour.
 fn reference_triangle(
     slot: Slot,
-    record: &InstanceRecord,
+    record: &SceneInstance,
     camera: &CameraData,
     fraction: f32,
 ) -> Option<([[f32; 4]; 3], [u8; 4])> {
-    let placed: CellTransform = record.drawn(fraction, camera.cell)?;
+    let placed: CellTransform = record.drawn(fraction, camera.cell)?.transform;
     let corners = shader::TRIANGLE.map(|vertex| camera.clip(placed.apply(vertex)));
     Some((corners, shader::PALETTE[slot.index() as usize % shader::PALETTE.len()]))
 }

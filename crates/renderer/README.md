@@ -63,7 +63,7 @@ sketch of what each consumer writes: a change that breaks one is a signature cha
 | `ExtractSink` | The renderer's `InstanceSink`: what extract writes a world's instances through. No read |
 | `RemoteWriter` | What the presentation schedule writes a frame's remote instances through. No read |
 | `SlotTable`, `Slot`, `SlotHolder`, `SlotIter` | The render slot table, read-only: `capacity`, `live`, `extent`, `get`, `holder`, `iter` |
-| `StagingRow`, `ScatterEntry`, `InstanceRecord`, `CellTransform` | The ring's row, a batch's entry and the instance buffer's record, in the bytes the shaders read; the scatter's rule (`InstanceRecord::scatter`, `free`) and the vertex stage's (`InstanceRecord::drawn`, `CellTransform::apply`) as functions of the host |
+| `StagingRow`, `ScatterEntry`, `CellTransform` | The ring's row and a batch's entry, in the bytes the shaders read; the scatter's rule (`SceneInstance::scatter`, `free`) and the vertex stage's (`SceneInstance::drawn`, `CellTransform::apply`) as functions of the host, over the three streams of "The scene" |
 | `ScatterBatch`, `BatchRange` | The batch of the frame last prepared: its entries and its dispatches |
 | `CameraData`, `CameraLatch`, `LatchedCamera`, `Projection` | The camera buffer's contents and `CameraData::orbit`, the one statement of how they are computed; what a latch is given and what it wrote |
 | `RenderFeature`, `FeatureView` | The pass-provider trait, and what a provider's passes may use of the frame, with `FeatureView::new` for a provider's own tests |
@@ -108,11 +108,11 @@ The scene adds no trait and no `#[doc(hidden)]` item, and nothing shared between
 
 | Consumer | Needs | Given by |
 |---|---|---|
-| `renderer-impl`'s tests on null and on devices (its plan row) | Slots allocated, freed from despawns and reconciled after a restore, through extract's sink, with a prediction world's rollback; the batch held to "each slot once" on a device that runs no shader; duplicates across workgroups read back; frames held in flight; one frame's camera after the next is latched; the far-from-origin scene; a CPU reference | `Renderer::sink` in `ExtractState::set_sink`; `Renderer::slots`, `SlotTable::{get, holder, iter, live, extent}`; `Renderer::batch`, `ScatterBatch::{entries, dispatches, run}`; `FrameStats::duplicates`; `DeclaredFrame::instances` for a copy pass into a readback, and `InstanceRecord::from_bytes`; `Opened::Wait`, with a frame held behind an import's `ready` point (graph); a camera buffer for each region; `InstanceRecord::{scatter, free, drawn}`, `CellTransform::apply`, `CameraData::{orbit, clip}`, `shader::{TRIANGLE, PALETTE, CLEAR}` |
+| `renderer-impl`'s tests on null and on devices (its plan row) | Slots allocated, freed from despawns and reconciled after a restore, through extract's sink, with a prediction world's rollback; the batch held to "each slot once" on a device that runs no shader; duplicates across workgroups read back; frames held in flight; one frame's camera after the next is latched; the far-from-origin scene; a CPU reference | `Renderer::sink` in `ExtractState::set_sink`; `Renderer::slots`, `SlotTable::{get, holder, iter, live, extent}`; `Renderer::batch`, `ScatterBatch::{entries, dispatches, run}`; `FrameStats::duplicates`; `DeclaredFrame::{places, turns, bases}` for a copy pass into a readback, and `InstancePlace::from_bytes`, `InstanceTurn::from_bytes`; `Opened::Wait`, with a frame held behind an import's `ready` point (graph); a camera buffer for each region; `SceneInstance::{scatter, free, drawn}`, `CellTransform::apply`, `CameraData::{orbit, clip}`, `shader::{TRIANGLE, PALETTE, CLEAR}` |
 | Extract's criterion (`extract-50k`, decision 5.2) | The device's ring written by the sink with no read; a renderer made with no cooked shader; a region freed by the timeline value of an empty submit; a wait for a free region outside the measured pass | `ExtractSink`; `RendererDesc::shaders: None`; `prepare`, then `submitted` with the point the caller's submit signals; `open` returns `Opened::Wait` before the pass and waits for nothing itself |
 | `lactose-presentation` (`presentation`; `remote-upload-5k`, decision 5.3) | To write each frame's remote instances through the same ring as extract, from its jobs, with no pass; each remote slot written once a frame, shown by counts; declares nothing a world registers | `Renderer::remote`, `RemoteWriter::write(&self, &[InstanceRow])`; `FrameStats::{remote_rows, duplicates, dropped}`; this crate declares no component, resource, system or applier, so a crate that names it gains none |
 | The client's frame (`frame-design`, `frame-impl`): `lactose-app-client`, and `lactose-app` through a `dyn` object | The render side's steps as calls it places in the frame's order; objects that wait between steps in a world's resource or a `dyn` object's fields; a sink for each world shown; the point that frees a region, for pacing; the frame's counts, by kind; what to do after a failed submit; the pipeline cache complete at start | `open`, `prepare`, `declare`, `latch`, `submitted`, `torn`, each one call; `Renderer` is `Send + Sync + 'static` and `declare`'s borrow ends with `RenderGraph::record`; `Renderer::sink`; `Opened::Wait`; `FrameStats::{lost, dropped_in, unplaced_in}`; `torn`; `Renderer::new` makes every pipeline. No trait here is one `lactose-app` must name |
-| `slang` (decision 5.14) | The interface of the three shaders: buffers, push blocks, constants, outputs, and the arithmetic | "The shader interface"; module `shader`; `InstanceRecord::{scatter, free, drawn}`, `CellTransform::apply`, `CameraData::clip` |
+| `slang` (decision 5.14) | The interface of the three shaders: buffers, push blocks, constants, outputs, and the arithmetic | "The shader interface"; module `shader`; `SceneInstance::{scatter, free, drawn}`, `CellTransform::apply`, `CameraData::clip` |
 | `lactose-terrain`, `lactose-debug-ui`, later `lactose-ui` | To add passes to the frame, the first two without naming `lactose-render-graph` (`crate-tiers.toml`); to test their `declare` on null with no renderer and no cooked shader | `RenderFeature`, `FeatureView`, `Renderer::add_feature`; module `graph`; `FeatureView::new` over ids of a declaration of the test's own |
 | The milestone 4 merge of a client's two worlds (verification, the row on section 9.4's shadowing) | The kind of every instance, so the prediction world's copy can shadow the replicated one | Slots are keyed by kind and key, and `SlotHolder::kind` says which |
 
@@ -398,8 +398,8 @@ where the others are pushed the vertex pool.
 
 - `ExtractSink` meets present-api's "What a pass gives the sink" and "What the sink keeps".
   What that contract says the sink holds, it holds on the render side: the slot table holds
-  which instances exist, the instance buffer holds each one's previous placement, current
-  placement and base, and the ring carries current placements (D157).
+  which instances exist, the place, turn and base streams hold each one's previous
+  placement, current placement and base, and the ring carries current placements (D157).
 - A pass's kind is its `ExtractPass::kind`. `Renderer::sink` may be called any number of
   times; every sink writes the renderer's open region, and each world shown holds its own.
 - `begin`, `removed` and `end` leave notes in the region; `write` leaves rows. A note takes
@@ -608,32 +608,32 @@ where the others are pushed the vertex pool.
 ### The scatter
 
 - The scatter is one compute pass. A region is several buffers, and the pass declares them
-  by buffer: the region's entries buffer `BufferAccess::Read`, the instance buffer
-  `BufferAccess::Write`, and the region's rows buffer `BufferAccess::Read` only where the
-  batch has an entry that is not `FREE`. For each dispatch it pushes the addresses of the
-  region's rows, of the dispatch's first entry and of the instance buffer, and the entry
-  count ("The shader interface"); in a frame whose batch is `FREE` entries alone it pushes
+  by buffer: the region's entries buffer `BufferAccess::Read`, the place, turn and base
+  streams `BufferAccess::Write`, and the region's rows buffer `BufferAccess::Read` only
+  where the batch has an entry that is not `FREE`. For each dispatch it pushes the
+  addresses of the three streams, of the region's rows and of the dispatch's first entry,
+  and the entry count ("The shader interface"); in a frame whose batch is `FREE` entries alone it pushes
   zero for the rows' address, which no invocation reads. So no frame declares a rows buffer
   no writer has filled, which null refuses (`undefined-read`): a full pass that writes
   nothing, a lost kind and the run after `torn` each make such a batch.
-- Each invocation applies `InstanceRecord::free` or `InstanceRecord::scatter` to the record
+- Each invocation applies `SceneInstance::free` or `SceneInstance::scatter` to the lines
   of its entry's slot, with the entry's flags and the row the entry names. That function is
   the rule; the shader is a transcription of it.
-- The scatter is declared only in a frame whose triangle pass also declares the instance
-  buffer, which it does in every frame with a scatter, a frame whose batch leaves
+- The scatter is declared only in a frame whose triangle pass also declares the place and
+  turn streams, which it does in every frame with a scatter, a frame whose batch leaves
   `SlotTable::extent` at zero included ("The triangle pass"). So the scatter always has a
   graphics-queue dependency, the graph never moves it to the compute queue (graph,
-  "Queues"), and the instance buffer never changes queue.
-- The instance buffer's records are written by the scatter alone. The host never writes or
-  reads the buffer; a test reads it through a copy pass of its own.
-- **The instance buffer's import.** `declare` imports the instance buffer in every frame,
+  "Queues"), and no stream changes queue.
+- A dynamic slot's positions, rotations, flags and base are written by the scatter alone.
+  The host never writes or reads a stream; a test reads one through a copy pass of its own.
+- **The streams' import.** `declare` imports each of the three streams in every frame,
   whether a pass of the frame uses it or not, with `last` `BufferState::ShaderRead` on the
   graphics queue. So every frame leaves it there: by its last use, or, where no pass used
   it, by the one transition the graph makes from `initial` (graph, "Imports").
   `renderer-impl` keeps the import unconditional, since the rule that follows rests on it.
-  `declare` imports the buffer from `ShaderRead`, an `Exclusive` import in the state and
-  on the queue it is in, which needs no `ready` (graph, "Imports"). The renderer's first
-  frame, and the first frame declared after `torn`, import it from `Undefined` instead,
+  `declare` imports each from `ShaderRead`, an `Exclusive` import in the state and on the
+  queue it is in, which needs no `ready` (graph, "Imports"). The renderer's first frame,
+  and the first frame declared after `torn`, import them from `Undefined` instead,
   which keeps its bytes on the one queue it is used on (graph, "Submission": a torn
   frame's imports are in no state the graph vouches for). D160 allows it: `initial` is the
   caller's word.
@@ -650,7 +650,7 @@ where the others are pushed the vertex pool.
   when the drain is measured to cost, is to narrow those imports: the vertex and index
   buffers from the states their first frame leaves them in, and each region's buffers from
   their `last` state after the region's first use, each with a bit for its first use as the
-  instance buffer has `fresh`, so that null's `state` rule holds. `renderer-impl` keeps
+  streams have `fresh`, so that null's `state` rule holds. `renderer-impl` keeps
   them as they are. The held-frame tests rest on these masks (`tests/device.rs`, `Hold`):
   the `Lag` form on the `Undefined` imports' every-command source, which alone orders the
   scatter and the triangle pass behind the lag's dispatch, an independent pass at the
@@ -664,7 +664,7 @@ where the others are pushed the vertex pool.
   queue lock did: frame 2's plan is compiled before frame 1 ("Where the device tests run").
 - **Plans.** The graph keys a plan on the declaration's shape (graph, "Compile and its
   cache"), and a frame's shape changes with whether it scatters, whether its batch reads
-  rows, whether it draws and whether it imports the instance buffer from `Undefined`. In
+  rows, whether it draws and whether it imports the streams from `Undefined`. In
   steady state the declaration alternates three plans: a frame with no tick, a tick with
   rows, and a tick that only despawns. The renderer's first frame, a frame that frees every
   slot, a frame with the table empty and the first frame after `torn` take one each:
@@ -688,7 +688,9 @@ so that its offsets are these is "The shader interface", "Records".
 |---|---|---|
 | `StagingRow`, a row of the ring | 48 | placement (0); flags (40): bit 0 `NO_INTERPOLATE`; reserved (44) |
 | `ScatterEntry`, an entry of a batch | 12 | slot (0); row (4); flags (8): bit 0 `FREE`, bit 1 `TAKE_BASE`, bit 2 `HAS_BASE` |
-| `InstanceRecord`, a record of the instance buffer | 128 | previous placement (0); current placement (40); base (80); flags (120): bit 0 `LIVE`; reserved (124) |
+| `InstancePlace`, a line of the place stream | 64 | "The scene's shader interface" |
+| `InstanceTurn`, a line of the turn stream | 32 | previous rotation (0); current rotation (16) |
+| A base, a line of the base stream | 40 | a placement |
 | `CameraData`, the camera buffer | 80 | `clip_from_cell`, sixteen `f32`, column-major (0); cell, three `i32` (64); reserved (76) |
 | A vertex of the built-in triangle | 12 | position, three `f32` |
 | The draw's arguments | 20 | `IndexedIndirectArgs` (rhi-api) |
@@ -706,26 +708,29 @@ table, which already holds each instance's mesh; it adds no field to the row.
   which `declare` refuses (`InvalidData`) where a side is zero or above the device's
   `Capabilities::viewport_extent`: a submit would refuse such a viewport (`bounds`), and
   so tear every frame at that extent.
-- Where `SlotTable::extent` is above zero the pass declares, by buffer, the instance buffer,
-  the region's camera buffer and the triangle's vertex buffer `BufferAccess::Read`, the
+- Where `SlotTable::extent` is above zero the pass declares, by buffer, the place and turn
+  streams, the region's camera buffer and the triangle's vertex buffer `BufferAccess::Read`, the
   triangle's index buffer, a buffer of its own, `BufferAccess::Index`, and the region's
   arguments buffer `BufferAccess::Indirect`, and records one `draw_indexed_indirect` of one
   record: three indices, `SlotTable::extent` instances, first instance zero. So
   `SV_VulkanInstanceID` is the slot. No capability beyond rhi-api's required set is used.
 - Where `SlotTable::extent` is zero it records no draw, and the pass clears the target and
-  the depth alone. It then declares none of those buffers, but for the instance buffer
-  `BufferAccess::Read` in a frame that has a scatter, which keeps the scatter on the
+  the depth alone. It then declares none of those buffers, but for the place and turn
+  streams `BufferAccess::Read` in a frame that has a scatter, which keeps the scatter on the
   graphics queue ("The scatter") and reads what that scatter wrote. So no frame before the
-  first scatter declares an instance buffer nothing has written, which null refuses
-  (`undefined-read`). `extent > 0` means a scatter wrote the held slots' records in an
+  first scatter declares a stream nothing has written, which null refuses
+  (`undefined-read`). `extent > 0` means a scatter wrote the held slots' lines in an
   earlier frame that was submitted, or writes them in this one before the draw; after
   `torn` the run that frees every slot index is that scatter.
-- For each instance the vertex stage reads the slot's record. Without `LIVE` it writes
+- For each instance the vertex stage reads the slot's place and turn lines. Without `LIVE`
+  it writes
   `(2, 2, 2, 1)` to all three vertices, a position outside the clip volume's `x <= w`
   plane, so clipping alone discards the triangle, with depth clamp or without. Otherwise
   the vertex `v` of `shader::TRIANGLE` is drawn at
-  `camera.clip(record.drawn(fraction, camera.cell).apply(v))`, in the words of
-  `InstanceRecord::drawn`, `CellTransform::apply` and `CameraData::clip`. The cells are
+  `camera.clip(instance.drawn(fraction, camera.cell).transform.apply(v))`, in the words of
+  `SceneInstance::drawn`, `CellTransform::apply` and `CameraData::clip`. The scale is not
+  applied: a renderer without a scene tags nothing, so a dynamic line's scale is never
+  written. The cells are
   subtracted before anything becomes a float, as `uint` with the result reinterpreted as
   `int`, `int(uint(a) - uint(b))`: that wraps on every target, where a signed `int`
   subtraction that overflows is undefined in MSL, and the wrap is reachable at the world's
@@ -766,8 +771,8 @@ table, which already holds each instance's mesh; it adds no field to the row.
   `Depth32Float`, `Compare::Less`, depth write on and `Cull::None`. No frame makes one.
 - It holds each `CookedShader`'s reflection to the interface before it reaches the device,
   and refuses (`InvalidData`, naming the shader and the field) a wrong stage, a push block of
-  another size than "The shader interface" gives (32 bytes for the scatter and the vertex
-  stage; 0 or 32 for the fragment stage, which reads nothing of it), a heap, a constant the
+  another size than "The shader interface" gives (48 bytes for the scatter and 40 for the
+  vertex stage; 0 or 40 for the fragment stage, which reads nothing of it), a heap, a constant the
   interface does not name or a missing one, a `CELL_SIZE_CONSTANT` whose `ConstantSlot::ty`
   is not `ConstantType::Float`, an input attachment, or outputs other than
   attachment zero.
@@ -794,7 +799,7 @@ table, which already holds each instance's mesh; it adds no field to the row.
   renderer's events and is not required to be unique.
 - A provider's passes are the graph's as any pass is: kept, ordered and recorded by graph's
   rules. This crate adds two: a provider draws over the target with `Load::Keep`, and it
-  does not write the camera buffer or the instance buffer.
+  does not write the camera buffer or the place, turn and base streams.
 - A provider's compute pass that reads the camera buffer shares it with the triangle pass,
   so the graph keeps it on the graphics queue (graph, "Queues"): no buffer of the
   renderer's reaches a second queue through a provider.
@@ -903,11 +908,11 @@ table, which already holds each instance's mesh; it adds no field to the row.
   leaves the frame prepared and not submittable: the caller ends it with `torn`. So does an
   error from the caller's compile, record or submit of a frame the renderer declared into.
 - **`torn`.** Graph's rule after a failed submit is to rely on no buffer's bytes. Of the
-  renderer's buffers a submit writes the instance buffer alone; every other is written by
+  renderer's buffers a submit writes the three streams alone; every other is written by
   the host and read by a submit, so a torn frame cannot have changed it. `torn` therefore
-  gives up the instance buffer and nothing else: it frees every slot, forgets every base
-  and the tick of every kind's last pass, and empties the batch, and the next frame declared
-  imports the instance buffer from `Undefined` ("The scatter"). The renderer keeps no
+  gives up the streams and nothing else: it frees every slot, forgets every base and the
+  tick of every kind's last pass, and empties the batch, and the next frame declared
+  imports the streams from `Undefined` ("The scatter"). The renderer keeps no
   placement on the host, so the instances return only as extract and the remote upload
   write them again, each as a new instance.
 - **No record a torn frame left is drawn.** A record is drawn when its slot index is below
@@ -957,8 +962,8 @@ the lane whose test holds it; "The scene's proof" lists them.
   an instance (decision 5.7); the vertex stage reads the place and turn lines; the scatter
   alone reads and writes the base.
 - **A dynamic slot's line.** The scatter writes its positions, rotations and flags, by
-  `SceneInstance::scatter` and `SceneInstance::free`, which are `InstanceRecord::scatter`
-  and `InstanceRecord::free` over the split record ("The swap"). Its mesh, skin and scale
+  `SceneInstance::scatter` and `SceneInstance::free`, which are milestone 2's
+  `InstanceRecord::scatter` and `free` over the split record ("The swap"). Its mesh, skin and scale
   are written by a tag: `prepare` adds a `TagEntry` for a slot whose instance is new, whose
   mesh changed, became resident or stopped being, or whose skin was given or taken, and
   for no other slot, and the tag dispatches run after the frame's placements.
@@ -992,31 +997,33 @@ the lane whose test holds it; "The scene's proof" lists them.
 
 ### The swap
 
-`InstanceRecord`, its buffer and the two shaders of milestone 2 stand in this branch, so
-that main's tests pass at the merge, and the scene's records are declared beside them. The
-alternative, replacing the record here, would put `todo!()` under every test of the
-scatter. `scene-impl`'s first task is the swap, in one change, for every renderer, with a
+**Status: done (`scene-impl`'s first commit).** Milestone 2's `InstanceRecord`, its buffer
+and its two shaders stood beside the scene's records in `scene-design`'s branch, so that
+main's tests passed at that merge; replacing the record there would have put `todo!()`
+under every test of the scatter. The swap made, in one change, for every renderer, with a
 scene or without:
 
-- `InstanceRecord` and its re-export go. `SceneInstance` holds its rule: `scatter` and
-  `free` are the three steps and the free of "The scatter", with the positions in the
+- `InstanceRecord` and its re-export are gone. `SceneInstance` holds its rule: `scatter`
+  and `free` are the three steps and the free of "The scatter", with the positions in the
   place line, the rotations in the turn line and the base in the base stream;
-  `SceneInstance::drawn` is `InstanceRecord::drawn`.
-- `DeclaredFrame::instances` goes, and `DeclaredFrame::places`, `DeclaredFrame::turns`
+  `SceneInstance::drawn` is `InstanceRecord::drawn`, with the scale beside it.
+- `DeclaredFrame::instances` is gone, and `DeclaredFrame::places`, `DeclaredFrame::turns`
   and `DeclaredFrame::bases`, a `BufferId` each, take its place.
-- `shader::SCATTER_PUSH_BYTES` becomes 48: the addresses of the place stream (0), the
-  turn stream (8), the base stream (16), the rows (24) and the entries (32), the entry
-  count (40) and four bytes of zero (44).
-- `shader::TRIANGLE_PUSH_BYTES` becomes 40: the addresses of the place stream (0), the
-  turn stream (8), the camera (16) and the triangle's vertices (24), the fraction (32)
-  and four bytes of zero (36).
-- Both cooked shaders change with them, and `cargo xtask gpu` runs at that merge.
+- `shader::SCATTER_PUSH_BYTES` is 48: the addresses of the place stream (0), the turn
+  stream (8), the base stream (16), the rows (24) and the entries (32), the entry count
+  (40) and four bytes of zero (44).
+- `shader::TRIANGLE_PUSH_BYTES` is 40: the addresses of the place stream (0), the turn
+  stream (8), the camera (16) and the triangle's vertices (24), the fraction (32) and four
+  bytes of zero (36).
+- Both shaders changed with them.
 - A renderer without a scene has `S` of zero, tags nothing and vacates nothing, and its
   frames are milestone 2's over the three streams. Its camera buffer stays
   `CameraData::BYTES` long; a renderer with a scene's is `ViewData::BYTES`.
 
-Every rule of "The scatter" and "The triangle pass" then reads over the three streams with
-no other change, and the tests that held `InstanceRecord` hold `SceneInstance`.
+Every rule of "The scatter" and "The triangle pass" reads over the three streams with no
+other change, and the tests that held `InstanceRecord` hold `SceneInstance`. They compare
+what the scatter writes, the flags, the placements and the base: a dynamic line's mesh,
+skin and scale are a tag's, which a renderer without a scene never writes.
 
 ### Cooked kinds
 
@@ -1692,7 +1699,7 @@ Three stages, cooked by RICOTTA for each target and handed over as `Shaders`: th
 `cs_main` of `shaders/renderer/scatter.slang` and `vs_main` and `fs_main` of
 `shaders/renderer/triangle.slang`, which import the records from
 `shaders/modules/lactose/renderer.slang`, cooked as `renderer/scatter.cs_main` and so on.
-Each is a transcription of the host's statement of its rule: `InstanceRecord::scatter` and
+Each is a transcription of the host's statement of its rule: `SceneInstance::scatter` and
 `free`, and `drawn`, `CellTransform::apply` and `CameraData::clip`. Every buffer
 is reached through a device address in the push block; no stage uses the heap, whose first
 two slots `lactose-app-client`'s present side holds (`HEAP`): milestone 2 has no allocator
@@ -1712,7 +1719,7 @@ member at an offset its standard alignment does not allow:
 | A placement | `int cell[3]` (0), `float offset[3]` (12), `float rotation[4]` (24) | 40 |
 | `StagingRow` | a placement (0), `uint flags` (40), `uint reserved` (44) | 48 |
 | `ScatterEntry` | `uint slot` (0), `uint row` (4), `uint flags` (8) | 12 |
-| `InstanceRecord` | placements `previous` (0), `current` (40) and `base` (80), `uint flags` (120), `uint reserved` (124) | 128 |
+| `InstancePlace`, `InstanceTurn` and a base | "The scene's shader interface" | 64, 32, 40 |
 | `CameraData` | `float4x4 clip_from_cell` (0), column-major, `int3 cell` (64), `uint reserved` (76) | 80 |
 | A vertex of `TRIANGLE` | `float position[3]` (0) | 12 |
 
@@ -1738,34 +1745,38 @@ form's images under MoltenVK. `rhi-metal` sets the push bytes at the index the c
 shader declares, and binds no vertex buffer, so the vertex stage's index 0 is the block's.
 
 **Scatter, compute.** Workgroup `(64, 1, 1)` (`SCATTER_GROUP`), which `Renderer::new` holds
-the cooked `workgroup` to ("Pipelines and shaders"; the format's version 2). Push block, 32
+the cooked `workgroup` to ("Pipelines and shaders"; the format's version 2). Push block, 48
 bytes (`SCATTER_PUSH_BYTES`):
 
 | Offset | Field |
 |---|---|
-| 0 | address of the region's first `StagingRow`, read; zero where the batch has only `FREE` entries |
-| 8 | address of the dispatch's first `ScatterEntry`, read |
-| 16 | address of the instance buffer's first `InstanceRecord`, read and written |
-| 24 | `count`, `u32`: the dispatch's entries |
-| 28 | zero |
+| 0 | address of the place stream's first `InstancePlace`, read and written |
+| 8 | address of the turn stream's first `InstanceTurn`, read and written |
+| 16 | address of the base stream's first placement, read and written |
+| 24 | address of the region's first `StagingRow`, read; zero where the batch has only `FREE` entries |
+| 32 | address of the dispatch's first `ScatterEntry`, read |
+| 40 | `count`, `u32`: the dispatch's entries |
+| 44 | zero |
 
-Invocation `i` returns when `i >= count`. Otherwise, with `e` the entry `i` and `r` the
-record `e.slot`: if `e.flags` has `FREE`, `r.flags = 0`; else `r` becomes what
-`InstanceRecord::scatter(e.flags, rows[e.row])` leaves. No specialisation constant.
+Invocation `i` returns when `i >= count`. Otherwise, with `e` the entry `i`: if `e.flags`
+has `FREE`, the place line of `e.slot` takes flags zero; else the three lines of `e.slot`
+become what `SceneInstance::scatter(e.flags, rows[e.row])` leaves. No specialisation
+constant.
 
-**Triangle, vertex.** Push block, 32 bytes (`TRIANGLE_PUSH_BYTES`), the pipeline's one
-block; the fragment stage reads nothing of it, and its cooked block is 0 or 32 bytes:
+**Triangle, vertex.** Push block, 40 bytes (`TRIANGLE_PUSH_BYTES`), the pipeline's one
+block; the fragment stage reads nothing of it, and its cooked block is 0 or 40 bytes:
 
 | Offset | Field |
 |---|---|
-| 0 | address of the instance buffer's first `InstanceRecord`, read |
-| 8 | address of the frame's `CameraData`, read |
-| 16 | address of the triangle's first vertex, read |
-| 24 | `fraction`, `f32` |
-| 28 | zero |
+| 0 | address of the place stream's first `InstancePlace`, read |
+| 8 | address of the turn stream's first `InstanceTurn`, read |
+| 16 | address of the frame's `CameraData`, read |
+| 24 | address of the triangle's first vertex, read |
+| 32 | `fraction`, `f32` |
+| 36 | zero |
 
 One specialisation constant, id 0 (`CELL_SIZE_CONSTANT`): the cell size, `f32`. Outputs: the
-clip-space position, `(2, 2, 2, 1)` for a record without `LIVE`, and the slot as a `u32`
+clip-space position, `(2, 2, 2, 1)` for a line without `LIVE`, and the slot as a `u32`
 that is not interpolated. The cells are subtracted as `uint` and reinterpreted as `int`.
 The arithmetic is "The triangle pass".
 
@@ -1872,19 +1883,19 @@ native Metal as the calls it makes are. The backend columns are those of rhi-api
 | Call | What it calls | Null | Native Metal | Vulkan (MoltenVK on the M1) | Evidence |
 |---|---|---|---|---|---|
 | `Renderer::new`: the `Upload` buffers | `create_buffer`, `Sharing::Exclusive`, `MemoryClass::Upload`: each region's rows, entries, arguments and camera, and the triangle's vertices and indices, two buffers written once | Bytes and a record for each | Shared storage, which is coherent; `gpuAddress` | Host-visible memory with a device address; type 1 on the M1, write-combined on a discrete GPU | RHI item 2, point 3; Metal item 2, point 3 |
-| `Renderer::new`: the instance buffer | `create_buffer`, `Sharing::Exclusive`, `MemoryClass::Device` with `DEVICE_ADDRESS` and `COPY_SOURCE` | Bytes and a record | Private storage; `gpuAddress`; `useResource` on both encoders | Device-local, not host-visible; type 0 on the M1 | `reviewer-gpu`'s round-1 probe under MoltenVK, not checked in; native Metal and a discrete GPU owed ("What neither spike shows") |
+| `Renderer::new`: the place, turn and base streams | `create_buffer`, `Sharing::Exclusive`, `MemoryClass::Device` with `DEVICE_ADDRESS` and `COPY_SOURCE` | Bytes and a record | Private storage; `gpuAddress`; `useResource` on both encoders | Device-local, not host-visible; type 0 on the M1 | `reviewer-gpu`'s round-1 probe under MoltenVK, not checked in; native Metal and a discrete GPU owed ("What neither spike shows") |
 | `Renderer::new`: pipelines | `create_compute_pipeline`, `create_graphics_pipeline` with one `Constant` | The reflection, held to the pass at a draw | A library function specialised by a function constant; the archive | A module and a specialisation; the driver's cache | RHI items 4 and 5; Metal items 6 and 7 |
 | A writer's `write` | `write_buffer` on the open region, disjoint ranges at once | Fills the range; refuses an overlap (`host-overlap`) | A write into the buffer's contents | A write into the mapping | rhi-api, "Buffers and host access" |
 | `open` | `timeline_value` | The counter | `MTLSharedEvent`'s value | The semaphore's counter | RHI item 8; Metal item 9 |
 | `prepare` | `write_buffer` for the entries and the arguments; `flush_buffer` over what the frame reads | Marks the ranges flushed; a submit that names a buffer with an unflushed range is refused on a set that is not coherent (`unflushed`) | Nothing: shared memory is coherent | `vkFlushMappedMemoryRanges` where the type is not coherent | RHI item 2; Metal point 3 |
-| `declare`: imports | `FrameDecl::import_buffer`, each `Sharing::Exclusive` on the graphics queue: the region's buffers from `Undefined`, which keeps a buffer's bytes; the instance buffer from `ShaderRead`, and from `Undefined` in the renderer's first frame and the first declared after `torn` ("The scatter"); `transient_image` for the depth | States tracked from the declaration | No layouts; `useResource` from the pass's reach | Barriers the graph derives | graph, "Imports" |
+| `declare`: imports | `FrameDecl::import_buffer`, each `Sharing::Exclusive` on the graphics queue: the region's buffers from `Undefined`, which keeps a buffer's bytes; the three streams from `ShaderRead`, and from `Undefined` in the renderer's first frame and the first declared after `torn` ("The scatter"); `transient_image` for the depth | States tracked from the declaration | No layouts; `useResource` from the pass's reach | Barriers the graph derives | graph, "Imports" |
 | `declare`: the scatter | `compute_pass`; `ComputeRecorder::{bind_pipeline, push_address, push_bytes, dispatch}` | Typed pushes against the declaration; runs nothing | `dispatchThreadgroups` on a serial encoder, the buffers declared with their usage | `vkCmdDispatch`, a shader-write barrier between dispatches | RHI item 2; Metal item 2 |
 | `declare`: the triangles | `render_pass`; `RenderRecorder::{bind_pipeline, bind_index_buffer, push_address, push_bytes, draw_indexed_indirect}`, the draw only where `SlotTable::extent` is above zero | Checks states and declarations; draws nothing | `drawIndexedPrimitives` with an indirect buffer, one record | `vkCmdDrawIndexedIndirect`, count one | RHI items 9 and 10; Metal items 5 and 12 |
 | `latch` | `write_buffer`, `flush_buffer` on the frame's camera buffer | Judged at the submit, after the write | A write into shared memory | A write into the mapping | graph, "A frame, by step"; rhi-api, "Buffers and host access" |
 | The renderer's drop | The destroys | Refuses a destroy while pending | Objects released | Objects destroyed | rhi-api, "Handles and lifetimes" |
 
 Null runs no shader. On null `renderer-impl` proves the batch from `Renderer::batch`, with
-`InstanceRecord::scatter` standing for the shader; the writers' ranges from null's
+`SceneInstance::scatter` standing for the shader; the writers' ranges from null's
 `host-overlap`; the flushes from `unflushed`, on a null whose host memory is not coherent
 (`graph::frames_on_a_null_whose_host_memory_is_not_coherent_flush_their_writes`); and the
 region rule from `open`'s answers alone
@@ -1893,9 +1904,9 @@ region rule from `open`'s answers alone
 shows nothing of the rule; a host write under a pending *reader* null cannot see
 (rhi-api), so the frames-in-flight proof is a device test with the GPU made to lag.
 
-**What neither spike shows.** The instance buffer is `MemoryClass::Device`: the host never
-writes or reads it, the scatter writes it through its address and a test reads it through a
-copy. RHI lists a buffer in device-only memory under "Not shown": every buffer of both
+**What neither spike shows.** The three streams, as milestone 2's instance buffer before
+them, are `MemoryClass::Device`: the host never writes or reads them, the scatter writes
+them through their addresses and a test reads them through a copy. RHI lists a buffer in device-only memory under "Not shown": every buffer of both
 spikes sat in host-visible memory. rhi-api's "Buffers and host access" says that a pass
 that declares the buffer `ShaderWrite`, as a graph pass that declares it
 `BufferAccess::Write` does, fills it as a copy does (ask (b) of D161, met at `rhi-null`'s
@@ -1905,17 +1916,17 @@ path is shown under MoltenVK on the M1 by
 memory type 0, device-local and not host-visible, written by the scatter through its
 address, read by the vertex stage through its address in the same command buffer and
 copied out exact, over two frames, silent under the validation layer and Metal's API and
-shader validation. `renderer-impl`'s device test that reads the instance buffer back is the
+shader validation. `renderer-impl`'s device test that reads the buffer back was the
 first checked-in evidence, and the first on native Metal (a private buffer with
 `gpuAddress` and `useResource`) and on a discrete GPU. No signature of this crate names
-the instance buffer's memory class, so a finding there changes `Renderer::new`'s body and
+the streams' memory class, so a finding there changes `Renderer::new`'s body and
 rhi-api's sentence, and nothing a consumer wrote.
 
 Three rules of the layers below that this crate leans on:
 
 - **A buffer imported from `Undefined` keeps its bytes** (graph, "Imports"; D160). The
   renderer imports every buffer of its own that way, each frame, on the graphics queue, but
-  the instance buffer, which it imports from `ShaderRead` but in its first frame and the
+  the three streams, which it imports from `ShaderRead` but in its first frame and the
   first after `torn` ("The scatter").
   D160's item 7 gives null and rhi-api one exception, once a release toward another queue
   has run. No buffer of the renderer's is ever released: none is used on a second queue
@@ -2058,7 +2069,7 @@ The null proofs are modules of the `integration` binary: `tests/slots.rs`, the s
 through a world's sink and through passes by hand; `tests/frames.rs`, frames through a
 render graph on null; `tests/graph.rs`, the frame's plans, queues, flushes and shader
 checks through a graph on null; `tests/sequences.rs`, present-api's sequences through
-`ExtractSink` with the batch scattered on the host by `InstanceRecord::scatter`;
+`ExtractSink` with the batch scattered on the host by `SceneInstance::scatter`;
 `tests/model.rs`, random sequences of passes, batches, losses, refusals and torn frames
 against a model of this file's rules; `tests/writers.rs`, writes from several jobs, run
 again until two overlapped; `tests/camera.rs`, the orbit against `lactose-input`; and
@@ -2072,14 +2083,14 @@ read-modify-write on real threads; the nightly runs them under Miri with four se
 weak-memory emulation checks the orderings on the executions those seeds reach and
 searches no others. `tests/device.rs` holds the rows that
 need a shader to run, as ignored tests that `cargo xtask gpu` runs under its drivers and
-validation, with `shaders/renderer/` cooked: the instance buffer read back through a copy
+validation, with `shaders/renderer/` cooked: the three streams read back through a copy
 into a `Readback` buffer, frames held behind an import's `ready` point that the host signals
 once a later frame's writes are made and behind a dispatch of about a second at the frame's
 head, its rounds timed on the device first under the test's own validation, and each image
 against a reference computed on the CPU, with its three counts printed.
 `tests/consumers.rs` compiles
 what each consumer writes: `renderer-impl`'s proofs (slots through a world's sink, the batch
-on null, the instance buffer read back, frames held in flight, the CPU reference), the cost
+on null, the streams read back, frames held in flight, the CPU reference), the cost
 tests of the ring with no shader, the presentation schedule's remote upload from forked jobs,
 the client's frame through a `dyn` object, and a provider written against module `graph`
 alone. `tests/values.rs` runs the bodies that are real and holds this file's surface table to
@@ -2099,15 +2110,15 @@ description and report type to plain data, and each format to its size.
 | (the same) A `Client` pass lost after a batch stops it | The same region, with frame 2's `Client` pass lost for want of room: `lost(Client)`, and no slot of the kind held | One that applies the region's batches whatever kind is lost: frame 1's batch brings `gone` back |
 | (the same) A batch that overlaps a `Client` pass is left out | One frame that breaks its ordering, from an empty table: a `Client` pass begins, the batch writes `gone` and `kept`, and the pass removes `gone` and ends; and the batch first, then the pass. In both orders neither holds a slot, `remote_rows` is 2 and nothing is lost | One that compares the batch's opening with the `Client` begins alone: the pass-first order applies the batch over the removal, and `gone` is drawn with no count |
 | A batch names each slot once, resolved in batch order and asserted | On null: duplicate rows through `RemoteWriter::write`, then `ScatterBatch` and `FrameStats::duplicates`. Null's assertion is what proves the resolution | One without the resolution: the assertion fires |
-| Many duplicates in different workgroups of a large batch | On a device: slots made `LIVE` at a known placement `c0` by an earlier frame, then duplicates from a world pass at a new tick, entries `TAKE_BASE \| HAS_BASE`, each instance's two rows at least 2^15 rows apart in the region (row `i` and row `n + i`); the instance buffer copied out, each record's `base` and `previous` equal to `c0` and `current` to the kept row. It shows that a resolved batch scatters right; an entry with neither flag reads nothing of its record, so remote rows on fresh slots cannot show it | Without the resolution and with the assertion off, the second entry of a slot lacks `TAKE_BASE`, and run in order its records match: the host's check of the flags fails that build. The records fail one that marks both entries `TAKE_BASE \| HAS_BASE`, at that spacing. Null's assertion is the proof of the resolution |
-| The scatter's dispatches each apply their own entries, all of them and no more | On a device: a batch of two runs, of 37 and 5 entries, each `TAKE_BASE \| HAS_BASE`, in a region whose earlier use had a longer batch; every record read back equal to `InstanceRecord::scatter`'s on the host | One that reads each dispatch's entries from the batch's first; one that pushes one entry too many; one that rounds the groups down; one that pushes no rows address |
+| Many duplicates in different workgroups of a large batch | On a device: slots made `LIVE` at a known placement `c0` by an earlier frame, then duplicates from a world pass at a new tick, entries `TAKE_BASE \| HAS_BASE`, each instance's two rows at least 2^15 rows apart in the region (row `i` and row `n + i`); the streams copied out, each slot's `base` and `previous` equal to `c0` and `current` to the kept row. It shows that a resolved batch scatters right; an entry with neither flag reads nothing of its record, so remote rows on fresh slots cannot show it | Without the resolution and with the assertion off, the second entry of a slot lacks `TAKE_BASE`, and run in order its records match: the host's check of the flags fails that build. The records fail one that marks both entries `TAKE_BASE \| HAS_BASE`, at that spacing. Null's assertion is the proof of the resolution |
+| The scatter's dispatches each apply their own entries, all of them and no more | On a device: a batch of two runs, of 37 and 5 entries, each `TAKE_BASE \| HAS_BASE`, in a region whose earlier use had a longer batch; every slot read back equal to `SceneInstance::scatter`'s on the host in what the scatter writes | One that reads each dispatch's entries from the batch's first; one that pushes one entry too many; one that rounds the groups down; one that pushes no rows address |
 | With the GPU made to lag, the ring never overwrites a region a frame in flight reads | Frames held behind an import's `ready` point, and behind a dispatch of about a second at the frame's head, its rounds timed on the device first, with the next frame's plan compiled before the held frame; `Opened::Wait`; the readback of a held frame after later writes | One whose `open` ignores the point |
 | Frame N's readback shows N's camera after N + 1's has been written | The same, with two latches | One camera buffer for all regions |
 | An instance in the camera's cell and one in a neighbouring cell along an axis the scene is moved 2^25 + 1 cells on, its triangle covering pixels at the origin, render the pixels they render at the origin | Two scenes 2^25 + 1 cells apart on that axis, with instances in the camera's cell and the next along it: equal images | A shader that subtracts after converting to float: at 2^25 + 1 cells the neighbour's difference converts to zero cells. In one cell alone, below 2^24 cells, or with the neighbour along an axis the scene was not moved on, where every cell converts exactly, it renders the same pixels and fails nothing |
 | A record without `LIVE` produces no fragment | A slot freed in frame 2, below the highest slot held: its triangle's pixels are `CLEAR`, and the highest slot's are drawn | One that ignores `LIVE`, which draws the freed record at the placement it last held; one that draws `SlotTable::live` instances, not `extent`. The record is placed at `(2, 2, 2, 1)` and not `(0, 0, 0, 0)`, whose result no specification defines, and which the M1 draws nothing for |
-| A world stepped, extracted, rendered and compared with the CPU reference, at a fraction strictly between 0 and 1 | `InstanceRecord::drawn`, `CellTransform::apply`, `CameraData::clip`, `shader::{TRIANGLE, PALETTE, CLEAR}`. Exact at each pixel whose centre is at least a quarter of a pixel inside or outside every edge the reference computes in `f64`, decision 5.1's margin, justified from four bits of sub-pixel snapping and 32-bit error at the scene's extent; the others accepted either way, and the three counts printed: surely drawn, surely clear, in the margin, with zero wrong. Of each image's 16,384 pixels, under MoltenVK and KosmicKrisp alike (`--nocapture` runs of renderer-impl fix round 2): the camera's frame 1, Gate and Lag, 404, 15,932 and 48, and its frame 2 0, 16,384 and 0; the held frame whose instance the next frame moves, frames 1 and 2, 392, 15,934 and 58; the far scene at the origin, 798, 15,481 and 105; the freed slot's frames 1 and 2, 784, 15,484 and 116, then 392, 15,934 and 58; the world, 2,428, 13,681 and 275 | One that draws nothing; one that draws every instance in the clear colour; one that pushes a fraction of 1 |
-| The first frames on null | A renderer's first frame with nothing extracted, and a frame that frees every slot in a region no writer has used: each submitted, none refused (`undefined-read`) | One that declares the instance buffer or the rows in every frame |
-| The sink and the frame agree (present-api's proof row "A rollback in a frame with no step") | present-api's sequences run through `ExtractSink`, the records read back on a device or computed with `InstanceRecord::scatter` on null | One that sets `HAS_BASE` in a dropped tick; one that takes the base at every write |
+| A world stepped, extracted, rendered and compared with the CPU reference, at a fraction strictly between 0 and 1 | `SceneInstance::drawn`, `CellTransform::apply`, `CameraData::clip`, `shader::{TRIANGLE, PALETTE, CLEAR}`. Exact at each pixel whose centre is at least a quarter of a pixel inside or outside every edge the reference computes in `f64`, decision 5.1's margin, justified from four bits of sub-pixel snapping and 32-bit error at the scene's extent; the others accepted either way, and the three counts printed: surely drawn, surely clear, in the margin, with zero wrong. Of each image's 16,384 pixels, under MoltenVK and KosmicKrisp alike (`--nocapture` runs of renderer-impl fix round 2): the camera's frame 1, Gate and Lag, 404, 15,932 and 48, and its frame 2 0, 16,384 and 0; the held frame whose instance the next frame moves, frames 1 and 2, 392, 15,934 and 58; the far scene at the origin, 798, 15,481 and 105; the freed slot's frames 1 and 2, 784, 15,484 and 116, then 392, 15,934 and 58; the world, 2,428, 13,681 and 275 | One that draws nothing; one that draws every instance in the clear colour; one that pushes a fraction of 1 |
+| The first frames on null | A renderer's first frame with nothing extracted, and a frame that frees every slot in a region no writer has used: each submitted, none refused (`undefined-read`) | One that declares the streams or the rows in every frame |
+| The sink and the frame agree (present-api's proof row "A rollback in a frame with no step") | present-api's sequences run through `ExtractSink`, the lines read back on a device or computed with `SceneInstance::scatter` on null | One that sets `HAS_BASE` in a dropped tick; one that takes the base at every write |
 
 **Where the device tests run.** In CI's `gpu (lavapipe)` job, where they cannot skip, and on
 the M1. A run with no device says that it skipped. Every dependency between the scatter and
@@ -2137,13 +2148,13 @@ lag's end than its own start. There the test passes on its `Gate` form and print
 until the xtask has a form for a check not run; a device that makes the image at once and
 still does not hold frame 1 fails the test, as before. The other two, the
 scatter-to-vertex barrier and the barrier across frames, cannot fail as a frame is
-declared: dropping the instance buffer's transition leaves other imports' transitions from
+declared: dropping the streams' transitions leaves other imports' transitions from
 `Undefined` before the same pass (the entries' before the scatter; the camera's, the
 vertices', the indices' and the arguments' before the triangle pass), each a full execution
 dependency: a mutation fails as the frame is declared only if it drops every transition the
 graph records before the pass. Across frames, a write after a read, that is all the hazard
 needs, so the mutation is correct by the specification. Before the triangle pass the
-mutation drops the memory dependency on the instance buffer alone, which desktop drivers
+mutation drops the memory dependency on the streams alone, which desktop drivers
 carry out as a global cache operation, so a desktop run in which it survives does not show
 the barrier unneeded.
 

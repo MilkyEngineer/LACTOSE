@@ -5,10 +5,8 @@
 //! host and for Slang;
 //! the constants here are the sizes and flags both sides agree on.
 //!
-//! **Status: facade.** The types and their sizes are final; the bodies are `scene-impl`'s,
-//! whose first task replaces [`InstanceRecord`](crate::InstanceRecord) with
-//! [`SceneInstance`]'s three streams, with the scatter's rule and both shaders, in one
-//! change (D161; `README.md`, "The swap").
+//! [`SceneInstance`] holds the scatter's rule over the three streams that replaced
+//! milestone 2's instance record (D161; `README.md`, "The swap").
 
 #![allow(
     dead_code,
@@ -21,7 +19,7 @@ use lactose_math::render::RenderPosition;
 use lactose_present_api::RenderTransform;
 
 use crate::cooked::StaticInstance;
-use crate::scatter::{CellTransform, StagingRow};
+use crate::scatter::{CellTransform, ScatterEntry, StagingRow, word};
 use crate::slots::Slot;
 
 /// One of the sixteen pipelines of a pass type (architecture section 12.5): the material
@@ -113,13 +111,34 @@ impl InstancePlace {
     /// Reads a line from the bytes a readback of the place stream returned.
     #[must_use]
     pub fn from_bytes(bytes: &[u8; 64]) -> Self {
-        todo!()
+        let at = |i: usize| word(&bytes[4 * i..4 * i + 4]);
+        let position = |first: usize| RenderPosition {
+            cell: core::array::from_fn(|i| at(first + i).cast_signed()),
+            offset: core::array::from_fn(|i| f32::from_bits(at(first + 3 + i))),
+        };
+        Self {
+            previous: position(0),
+            current: position(6),
+            scale: f32::from_bits(at(12)),
+            mesh: at(13),
+            flags: at(14),
+            skin: at(15),
+        }
     }
 
     /// The line's bytes, as the stream holds them.
     #[must_use]
     pub fn to_bytes(&self) -> [u8; 64] {
-        todo!()
+        let position = |p: &RenderPosition| {
+            let cell = p.cell.map(i32::cast_unsigned);
+            let offset = p.offset.map(f32::to_bits);
+            [cell[0], cell[1], cell[2], offset[0], offset[1], offset[2]]
+        };
+        let tail = [self.scale.to_bits(), self.mesh, self.flags, self.skin];
+        let words = position(&self.previous).into_iter().chain(position(&self.current)).chain(tail);
+        let mut bytes = [0; 64];
+        put_words(&mut bytes, words);
+        bytes
     }
 
     /// Where the instance's origin is drawn at `fraction` for a camera in `cell`, in
@@ -129,10 +148,12 @@ impl InstancePlace {
     ///
     /// The one statement of the centre: the cull's sphere is centred on it and the vertex
     /// stage draws about it, so an instance is never culled by a position it is not drawn
-    /// at. It is [`InstanceRecord::drawn`](crate::InstanceRecord::drawn)'s position.
+    /// at. It is milestone 2's `InstanceRecord::drawn`'s position.
     #[must_use]
     pub fn centre(&self, fraction: f32, cell: [i32; 3]) -> [f32; 3] {
-        todo!()
+        let from = self.previous.relative_to(cell);
+        let to = self.current.relative_to(cell);
+        core::array::from_fn(|axis| from[axis] + (to[axis] - from[axis]) * fraction)
     }
 }
 
@@ -156,21 +177,31 @@ impl InstanceTurn {
     /// Reads a line from the bytes a readback of the turn stream returned.
     #[must_use]
     pub fn from_bytes(bytes: &[u8; 32]) -> Self {
-        todo!()
+        let at = |i: usize| f32::from_bits(word(&bytes[4 * i..4 * i + 4]));
+        Self { previous: core::array::from_fn(at), current: core::array::from_fn(|i| at(4 + i)) }
     }
 
     /// The line's bytes, as the stream holds them.
     #[must_use]
     pub fn to_bytes(&self) -> [u8; 32] {
-        todo!()
+        let mut bytes = [0; 32];
+        put_words(&mut bytes, self.previous.into_iter().chain(self.current).map(f32::to_bits));
+        bytes
     }
 
     /// The rotation drawn at `fraction`: `normalize(p + (c' - p) * fraction)`, where `c'`
     /// is the current rotation negated when its dot product with the previous one is
-    /// negative. [`InstanceRecord::drawn`](crate::InstanceRecord::drawn)'s rotation.
+    /// negative. Milestone 2's `InstanceRecord::drawn`'s rotation.
     #[must_use]
     pub fn drawn(&self, fraction: f32) -> [f32; 4] {
-        todo!()
+        let p = self.previous;
+        let mut c = self.current;
+        if p[0] * c[0] + p[1] * c[1] + p[2] * c[2] + p[3] * c[3] < 0.0 {
+            c = c.map(|component| -component);
+        }
+        let q: [f32; 4] = core::array::from_fn(|i| p[i] + (c[i] - p[i]) * fraction);
+        let length = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+        q.map(|component| component / length)
     }
 }
 
@@ -178,8 +209,8 @@ impl InstanceTurn {
 /// over them: the place line, the turn line and, for a dynamic slot, the base, a
 /// placement of 40 bytes in a stream of its own that the scatter alone reads and writes.
 ///
-/// What [`InstanceRecord`](crate::InstanceRecord) becomes at the swap. The rule is
-/// unchanged; the record is split so that the cull reads one line of it.
+/// Milestone 2's instance record, split so that the cull reads one line of it (`README.md`,
+/// "The swap"); the rule is unchanged.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct SceneInstance {
     /// The slot's place line.
@@ -197,27 +228,48 @@ impl SceneInstance {
     pub const BASE_BYTES: u32 = 40;
 
     /// What the scatter does to the slot for an entry whose flags are `entry` and whose
-    /// row is `row`, when `entry` is not [`ScatterEntry::FREE`](crate::ScatterEntry::FREE):
-    /// [`InstanceRecord::scatter`](crate::InstanceRecord::scatter)'s three steps, with the
-    /// positions going to the place line and the rotations to the turn line, and the
-    /// place's flags becoming [`InstancePlace::LIVE`]. The mesh, the skin and the scale
-    /// are left as they were: a [`TagEntry`] writes them.
+    /// row is `row`, when `entry` is not [`ScatterEntry::FREE`], with the positions in the
+    /// place line and the rotations in the turn line:
+    ///
+    /// 1. with [`ScatterEntry::TAKE_BASE`], the base becomes the current placement;
+    /// 2. the previous placement becomes the base when `entry` has
+    ///    [`ScatterEntry::HAS_BASE`] and `row` has no [`StagingRow::NO_INTERPOLATE`], and
+    ///    the row's otherwise;
+    /// 3. the current placement becomes the row's, and the place's flags become
+    ///    [`InstancePlace::LIVE`].
+    ///
+    /// The base is never set to the row's. The mesh, the skin and the scale are left as
+    /// they were: a [`TagEntry`] writes them. The scatter shader is this function, run
+    /// once for each entry of a dispatch, in no order: no two entries of a dispatch name
+    /// one slot.
     pub fn scatter(&mut self, entry: u32, row: &StagingRow) {
-        todo!()
+        if entry & ScatterEntry::TAKE_BASE != 0 {
+            self.base =
+                RenderTransform { position: self.place.current, rotation: self.turn.current };
+        }
+        let from_base =
+            entry & ScatterEntry::HAS_BASE != 0 && row.flags & StagingRow::NO_INTERPOLATE == 0;
+        let previous = if from_base { self.base } else { row.transform };
+        self.place.previous = previous.position;
+        self.turn.previous = previous.rotation;
+        self.place.current = row.transform.position;
+        self.turn.current = row.transform.rotation;
+        self.place.flags = InstancePlace::LIVE;
     }
 
-    /// What the scatter does to the slot for a
-    /// [`ScatterEntry::FREE`](crate::ScatterEntry::FREE) entry, and what a released
+    /// What the scatter does to the slot for a [`ScatterEntry::FREE`] entry, and what a released
     /// block's run is cleared with: the place's flags become zero and nothing else
     /// changes.
     pub fn free(&mut self) {
-        todo!()
+        self.place.flags = 0;
     }
 
     /// What the scatter's tag dispatch does to the slot: the place's mesh, skin and scale
     /// become the entry's, and nothing else changes.
     pub fn tag(&mut self, entry: &TagEntry) {
-        todo!()
+        self.place.mesh = entry.mesh;
+        self.place.skin = entry.skin;
+        self.place.scale = entry.scale;
     }
 
     /// What an arrival writes for a block's instance whose mesh's record is at `mesh`:
@@ -226,7 +278,19 @@ impl SceneInstance {
     /// placement and is written nowhere.
     #[must_use]
     pub fn of_static(instance: &StaticInstance, mesh: u32) -> Self {
-        todo!()
+        let placement = instance.transform;
+        Self {
+            place: InstancePlace {
+                previous: placement.position,
+                current: placement.position,
+                scale: instance.scale,
+                mesh,
+                flags: InstancePlace::LIVE,
+                skin: InstancePlace::NO_SKIN,
+            },
+            turn: InstanceTurn { previous: placement.rotation, current: placement.rotation },
+            base: placement,
+        }
     }
 
     /// Where the slot's instance is drawn at `fraction` for a camera in `cell`:
@@ -234,7 +298,14 @@ impl SceneInstance {
     /// place without [`InstancePlace::LIVE`].
     #[must_use]
     pub fn drawn(&self, fraction: f32, cell: [i32; 3]) -> Option<DrawnInstance> {
-        todo!()
+        if self.place.flags & InstancePlace::LIVE == 0 {
+            return None;
+        }
+        let transform = CellTransform {
+            position: self.place.centre(fraction, cell),
+            rotation: self.turn.drawn(fraction),
+        };
+        Some(DrawnInstance { transform, scale: self.place.scale })
     }
 }
 
@@ -252,7 +323,7 @@ impl DrawnInstance {
     /// scale multiplied into each component first.
     #[must_use]
     pub fn apply(&self, vertex: [f32; 3]) -> [f32; 3] {
-        todo!()
+        self.transform.apply(vertex.map(|component| component * self.scale))
     }
 }
 
@@ -603,5 +674,12 @@ impl PipelineRange {
     #[must_use]
     pub fn table(triangles: &[u32; Pipeline::COUNT]) -> Option<[Self; Pipeline::COUNT]> {
         todo!()
+    }
+}
+
+/// Writes `words` into `out` from its start, four little-endian bytes each.
+fn put_words(out: &mut [u8], words: impl IntoIterator<Item = u32>) {
+    for (at, word) in words.into_iter().enumerate() {
+        out[4 * at..4 * at + 4].copy_from_slice(&word.to_le_bytes());
     }
 }

@@ -23,7 +23,8 @@ use lactose_present_api::{
     extract_state, snapshot_channel,
 };
 use lactose_renderer::{
-    ExtractSink, InstanceRecord, Opened, Renderer, ScatterBatch, ScatterEntry, StagingRow,
+    ExtractSink, InstancePlace, InstanceTurn, Opened, Renderer, ScatterBatch, ScatterEntry,
+    SceneInstance, StagingRow, shader,
 };
 use lactose_rhi_api::{
     Capabilities, ConstantSlot, ConstantType, CookedShader, Device, DeviceRequest, Format, Message,
@@ -71,8 +72,11 @@ pub const TARGET: Format = Format::Rgba8Unorm;
 /// the renderer's interface asks of `stage`.
 pub fn null_shader(stage: ShaderStage) -> CookedShader {
     let (push_bytes, constants, outputs, workgroup) = match stage {
-        ShaderStage::Compute => (32, Vec::new(), 0, Some([64, 1, 1])),
-        ShaderStage::Vertex => (32, vec![ConstantSlot { id: 0, ty: ConstantType::Float }], 0, None),
+        ShaderStage::Compute => (shader::SCATTER_PUSH_BYTES, Vec::new(), 0, Some([64, 1, 1])),
+        ShaderStage::Vertex => {
+            let cell = ConstantSlot { id: 0, ty: ConstantType::Float };
+            (shader::TRIANGLE_PUSH_BYTES, vec![cell], 0, None)
+        }
         ShaderStage::Fragment => (0, Vec::new(), 1, None),
     };
     CookedShader {
@@ -256,11 +260,76 @@ impl InstanceSink for LoggedSink {
     }
 }
 
+/// A slot's three lines as bytes of zero read them.
+pub fn zeroed() -> SceneInstance {
+    SceneInstance {
+        place: InstancePlace::from_bytes(&[0; 64]),
+        turn: InstanceTurn::from_bytes(&[0; 32]),
+        base: base(&[0; 40]),
+    }
+}
+
+/// A placement of the base stream, from its 40 bytes ("Formats").
+pub fn base(bytes: &[u8; 40]) -> RenderTransform {
+    let at = |i: usize| u32::from_le_bytes(bytes[4 * i..4 * i + 4].try_into().expect("a word"));
+    RenderTransform {
+        position: RenderPosition {
+            cell: core::array::from_fn(|i| at(i).cast_signed()),
+            offset: core::array::from_fn(|i| f32::from_bits(at(3 + i))),
+        },
+        rotation: core::array::from_fn(|i| f32::from_bits(at(6 + i))),
+    }
+}
+
+/// The slots' lines, from readbacks of the place, turn and base streams of as many slots
+/// each: what the scatter left, slot by slot. A slot past the base stream's lines, a static
+/// one, has the base [`zeroed`] gives.
+pub fn instances(places: &[u8], turns: &[u8], bases: &[u8]) -> Vec<SceneInstance> {
+    let (places, rest) = places.as_chunks::<64>();
+    assert!(rest.is_empty());
+    let (turns, rest) = turns.as_chunks::<32>();
+    assert!(rest.is_empty() && turns.len() == places.len());
+    let (bases, rest) = bases.as_chunks::<40>();
+    assert!(rest.is_empty() && bases.len() <= places.len());
+    let mut out: Vec<SceneInstance> = places
+        .iter()
+        .zip(turns)
+        .map(|(place, turn)| SceneInstance {
+            place: InstancePlace::from_bytes(place),
+            turn: InstanceTurn::from_bytes(turn),
+            base: zeroed().base,
+        })
+        .collect();
+    for (instance, bytes) in out.iter_mut().zip(bases) {
+        instance.base = base(bytes);
+    }
+    out
+}
+
+/// A slot's previous and current placements, as milestone 2's record held them.
+pub fn placements(instance: &SceneInstance) -> (RenderTransform, RenderTransform) {
+    let previous =
+        RenderTransform { position: instance.place.previous, rotation: instance.turn.previous };
+    let current =
+        RenderTransform { position: instance.place.current, rotation: instance.turn.current };
+    (previous, current)
+}
+
+/// What the scatter writes of a slot's lines: the place's flags, the previous and current
+/// placements and the base. A dynamic line's mesh, skin and scale are a tag's, which a
+/// renderer without a scene never writes, so a device leaves them undefined.
+pub fn scattered(
+    instance: &SceneInstance,
+) -> (u32, RenderTransform, RenderTransform, RenderTransform) {
+    let (previous, current) = placements(instance);
+    (instance.place.flags, previous, current, instance.base)
+}
+
 /// The scatter's rule run over `batch` on the host, dispatch by dispatch, each entry
-/// reading the row `region` holds at its index: what a device leaves in the instance
-/// buffer. `records` grows to the slots the batch names.
+/// reading the row `region` holds at its index: what a device leaves in the streams.
+/// `records` grows to the slots the batch names.
 pub fn scatter(
-    records: &mut Vec<InstanceRecord>,
+    records: &mut Vec<SceneInstance>,
     batch: ScatterBatch<'_>,
     region: &[Option<InstanceRow>],
 ) {
@@ -268,7 +337,7 @@ pub fn scatter(
         for entry in batch.run(range) {
             let slot = entry.slot.index() as usize;
             if records.len() <= slot {
-                records.resize(slot + 1, InstanceRecord::from_bytes(&[0; 128]));
+                records.resize(slot + 1, zeroed());
             }
             if entry.flags & ScatterEntry::FREE != 0 {
                 records[slot].free();

@@ -1,12 +1,11 @@
-//! What the scatter is given and what it leaves: the staging ring's row, a batch's entry
-//! and the persistent instance buffer's record, each in the bytes the shaders read
-//! (`README.md`, "Formats"), and the scatter's rule as a function of the host.
+//! What the scatter is given: the staging ring's row and a batch's entry, each in the bytes
+//! the shaders read (`README.md`, "Formats"). What it leaves, and its rule as a function of
+//! the host, is [`SceneInstance`](crate::SceneInstance)'s.
 //!
 //! The rule is stated here once, in Rust, so that the shader `slang` writes, the batch
 //! `renderer-impl` builds and the reference a device test compares against are three
 //! readings of one text.
 
-use lactose_math::render::RenderPosition;
 use lactose_present_api::{InstanceRow, RenderTransform};
 
 use crate::slots::Slot;
@@ -95,113 +94,6 @@ impl ScatterEntry {
     }
 }
 
-/// One record of the persistent instance buffer: the two placements a frame draws an
-/// instance between, and the base the next tick's first write is drawn from
-/// (`crates/present-api/README.md`, "What the sink keeps").
-///
-/// 128 bytes, little-endian: the previous placement (0), the current one (40) and the
-/// base (80), each 40 bytes laid out as a [`StagingRow`]'s first 40; the flags (120); and
-/// four reserved bytes (124). The bytes of a record no entry has written are undefined,
-/// and so is the base of a record whose instance has had none taken.
-///
-/// The record is milestone 2's layout of the instance buffer, and milestone 3's GPU scene
-/// may change it, with the scatter's rule, the shaders and this type in one change.
-/// [`StagingRow`], the ring's row, it does not change.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub struct InstanceRecord {
-    /// Where the instance is drawn at fraction zero.
-    pub previous: RenderTransform,
-    /// Where the instance is drawn at fraction one.
-    pub current: RenderTransform,
-    /// The placement the record held as current when its instance's first write of the
-    /// current tick was scattered.
-    pub base: RenderTransform,
-    /// [`LIVE`](Self::LIVE), or zero.
-    pub flags: u32,
-}
-
-impl InstanceRecord {
-    /// The bytes of a record, and the instance buffer's stride.
-    pub const BYTES: u32 = 128;
-
-    /// An instance holds the slot. The triangle pass draws no triangle for a record
-    /// without it.
-    pub const LIVE: u32 = 1;
-
-    /// Reads a record from the bytes a readback of the instance buffer returned.
-    #[must_use]
-    pub fn from_bytes(bytes: &[u8; 128]) -> Self {
-        Self {
-            previous: placement(&bytes[..40]),
-            current: placement(&bytes[40..80]),
-            base: placement(&bytes[80..120]),
-            flags: word(&bytes[120..124]),
-        }
-    }
-
-    /// What the scatter does to this record for an entry whose flags are `entry` and
-    /// whose row is `row`, when `entry` is not [`ScatterEntry::FREE`]:
-    ///
-    /// 1. with [`ScatterEntry::TAKE_BASE`], the base becomes the current placement;
-    /// 2. the previous placement becomes the base when `entry` has
-    ///    [`ScatterEntry::HAS_BASE`] and `row` has no [`StagingRow::NO_INTERPOLATE`], and
-    ///    the row's otherwise;
-    /// 3. the current placement becomes the row's, and the flags become
-    ///    [`LIVE`](Self::LIVE).
-    ///
-    /// The base is never set to the row's. The scatter shader is this function, run once
-    /// for each entry of a dispatch, in no order: no two entries of a dispatch name one
-    /// slot.
-    pub fn scatter(&mut self, entry: u32, row: &StagingRow) {
-        if entry & ScatterEntry::TAKE_BASE != 0 {
-            self.base = self.current;
-        }
-        let from_base =
-            entry & ScatterEntry::HAS_BASE != 0 && row.flags & StagingRow::NO_INTERPOLATE == 0;
-        self.previous = if from_base { self.base } else { row.transform };
-        self.current = row.transform;
-        self.flags = Self::LIVE;
-    }
-
-    /// What the scatter does to this record for a [`ScatterEntry::FREE`] entry: the flags
-    /// become zero, and the placements stay as they were.
-    pub fn free(&mut self) {
-        self.flags = 0;
-    }
-
-    /// Where the triangle pass draws the instance at `fraction` for a camera in `cell`,
-    /// as the vertex shader computes it, in 32-bit floats:
-    ///
-    /// - each placement's position relative to the cell's centre,
-    ///   `RenderPosition::relative_to(cell)`, which subtracts the cells as integers,
-    ///   wrapping, before anything becomes a float, then multiplies by the cell size and
-    ///   adds the offset. The shader subtracts them as `uint` and reinterprets the result
-    ///   as `int`, `int(uint(a) - uint(b))`, which wraps on every target: a signed
-    ///   overflow is undefined in MSL;
-    /// - the position `p + (c - p) * fraction` of those two;
-    /// - the rotation `normalize(p + (c' - p) * fraction)`, where `c'` is the current
-    ///   rotation negated when its dot product with the previous one is negative.
-    ///
-    /// `None` for a record without [`LIVE`](Self::LIVE).
-    #[must_use]
-    pub fn drawn(&self, fraction: f32, cell: [i32; 3]) -> Option<CellTransform> {
-        if self.flags & Self::LIVE == 0 {
-            return None;
-        }
-        let from = self.previous.position.relative_to(cell);
-        let to = self.current.position.relative_to(cell);
-        let position = core::array::from_fn(|axis| from[axis] + (to[axis] - from[axis]) * fraction);
-        let p = self.previous.rotation;
-        let mut c = self.current.rotation;
-        if p[0] * c[0] + p[1] * c[1] + p[2] * c[2] + p[3] * c[3] < 0.0 {
-            c = c.map(|component| -component);
-        }
-        let q: [f32; 4] = core::array::from_fn(|i| p[i] + (c[i] - p[i]) * fraction);
-        let length = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
-        Some(CellTransform { position, rotation: q.map(|component| component / length) })
-    }
-}
-
 /// A placement relative to the centre of a camera's cell: what a vertex is moved by.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct CellTransform {
@@ -280,12 +172,12 @@ impl<'a> ScatterBatch<'a> {
 }
 
 /// `a x b`, each component `a1 * b2 - a2 * b1` in that order.
-fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+pub(crate) fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
 /// Writes a placement's 40 bytes into `out`.
-fn put_placement(out: &mut [u8], transform: &RenderTransform) {
+pub(crate) fn put_placement(out: &mut [u8], transform: &RenderTransform) {
     let position = &transform.position;
     let words = position
         .cell
@@ -298,18 +190,6 @@ fn put_placement(out: &mut [u8], transform: &RenderTransform) {
 }
 
 /// The `u32` of four little-endian bytes.
-fn word(bytes: &[u8]) -> u32 {
+pub(crate) fn word(bytes: &[u8]) -> u32 {
     u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
-}
-
-/// The placement of 40 bytes, as [`put_placement`] writes it.
-fn placement(bytes: &[u8]) -> RenderTransform {
-    let at = |i: usize| word(&bytes[4 * i..4 * i + 4]);
-    RenderTransform {
-        position: RenderPosition {
-            cell: core::array::from_fn(|i| at(i).cast_signed()),
-            offset: core::array::from_fn(|i| f32::from_bits(at(3 + i))),
-        },
-        rotation: core::array::from_fn(|i| f32::from_bits(at(6 + i))),
-    }
 }

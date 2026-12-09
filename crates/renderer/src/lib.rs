@@ -1,10 +1,10 @@
 //! The minimal renderer (architecture sections 5.3, 12.4 and 12.5; the milestone 2 plan,
 //! decision 5.4): the render slot table keyed by `StableKey`, the staging ring that extract
 //! and the remote upload write and nothing reads on the host, the scatter that moves a
-//! frame's rows into the persistent instance buffer, triangles drawn by instance from that
-//! buffer, the orbit camera latched before the submit, and the trait through which another
-//! crate adds passes to the frame. It reaches a device through `lactose-rhi-api` and a
-//! frame through `lactose-render-graph`, and names no backend.
+//! frame's rows into the persistent place, turn and base streams, triangles drawn by
+//! instance from those streams, the orbit camera latched before the submit, and the trait
+//! through which another crate adds passes to the frame. It reaches a device through
+//! `lactose-rhi-api` and a frame through `lactose-render-graph`, and names no backend.
 //!
 //! **Status: implemented, proved on the null backend and on Vulkan devices.** `README.md` is
 //! the contract, and every sentence under "Behaviour the signatures cannot express" is one a
@@ -19,7 +19,7 @@
 //! - [`ExtractSink`] is the `InstanceSink` extract writes a world's instances through;
 //!   [`RemoteWriter`] is what the presentation schedule writes remote instances through.
 //!   Neither offers a read.
-//! - [`ScatterBatch`], [`ScatterEntry`], [`StagingRow`] and [`InstanceRecord`] are what the
+//! - [`ScatterBatch`], [`ScatterEntry`], [`StagingRow`] and [`SceneInstance`] are what the
 //!   scatter is given and what it leaves, with its rule as a function of the host.
 //! - [`CameraData`] is the latched camera, and [`CameraData::orbit`] the one statement of
 //!   how it is computed.
@@ -173,9 +173,7 @@ pub use records::{
     MaterialRecord, MeshRecord, PartRecord, Pipeline, PipelineRange, SceneInstance, SkinVertex,
     TagEntry, Vertex,
 };
-pub use scatter::{
-    BatchRange, CellTransform, InstanceRecord, ScatterBatch, ScatterEntry, StagingRow,
-};
+pub use scatter::{BatchRange, CellTransform, ScatterBatch, ScatterEntry, StagingRow};
 pub use scene::{
     Admission, CullBuffers, CullFrame, HeapLayout, MemoryReport, Pool, PoolUse, RegionArrival,
     RegionIter, RegionStatus, SceneDesc, SceneFrame, SceneStats, SlotRun,
@@ -228,7 +226,6 @@ const _: () = {
     plain::<SlotHolder>();
     plain::<StagingRow>();
     plain::<ScatterEntry>();
-    plain::<InstanceRecord>();
     plain::<CellTransform>();
     plain::<BatchRange>();
     plain::<ScatterBatch<'static>>();
@@ -310,7 +307,6 @@ const _: () = {
     assert!(size_of::<Slot>() == 4);
     assert!(StagingRow::BYTES == 40 + 8);
     assert!(ScatterEntry::BYTES == 12);
-    assert!(InstanceRecord::BYTES == 3 * 40 + 8);
     assert!(CameraData::BYTES == 64 + 16);
     // The scene's records, each the size its shaders step by (`README.md`, "The scene's shader
     // interface"). The
