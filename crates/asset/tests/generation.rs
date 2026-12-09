@@ -221,7 +221,9 @@ fn readers_never_see_two_answers_under_one_generation() {
 /// that version and moves the generation, but is not `newest`'s answer.
 #[test]
 fn an_exact_failure_of_a_version_not_named_is_not_the_newest_failure() {
-    let env = Env::new("generation_exact_not_named");
+    // One background worker is held in the gated load; the exact request's version check
+    // needs another.
+    let env = Env::with_background_workers("generation_exact_not_named", 2);
     let (loaders, gate) = test_loaders();
     let store = env.store(loaders);
     let a = id("named twice");

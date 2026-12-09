@@ -133,7 +133,9 @@ fn a_steps_keeping_follows_what_it_changes_not_what_the_store_holds() {
 /// fails if the count passed the load's reach without what was asked.
 #[test]
 fn a_renamed_loads_asked_priority_reaches_a_shared_dependency_after_a_release() {
-    let env = Env::new("keeping_asked");
+    // Two background workers are held in `x`'s gated loads, the first and the renamed one;
+    // `h`'s load needs a third.
+    let env = Env::with_background_workers("keeping_asked", 3);
     let (loaders, gate) = test_loaders();
     let store = env.store(loaders);
     let (x, shared, h) = (id("asked x"), id("asked shared"), id("asked h"));
@@ -223,7 +225,8 @@ fn a_shared_dependency_is_unheld_once_the_hold_that_reached_it_is_released() {
 /// what the load passes at 9 finds nothing counted there.
 #[test]
 fn a_renaming_that_asks_more_of_a_reached_load_counts_what_it_passes_again() {
-    let env = Env::new("keeping_rename_asked");
+    // Both of `x`'s gated loads are entered at once, each holding a background worker.
+    let env = Env::with_background_workers("keeping_rename_asked", 2);
     let (loaders, gate) = test_loaders();
     let store = env.store(loaders);
     let (d, x) = (id("rename asked d"), id("rename asked x"));
