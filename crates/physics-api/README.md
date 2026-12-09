@@ -850,12 +850,18 @@ holds each sentence)
   The bytes kept at `setup` name no collision, so restoring them leaves the backend with
   nothing bound; whenever the sync restores them it binds again, in ascending region
   order and before it creates a body, each collision the pass of that sync left bound.
-  So a world reloaded in place, in one frame or two, has the physics state of a fresh
-  process loading the same rows with the same tables: both bind every due collision in
-  region order into a fresh solver and then create from the rows. A bind the backend
-  accepted is accepted again whenever the key is free, which is the backend's obligation.
-  While the solver holds a body, its state depends on the history of binds and unbinds as
-  it does on the row history, and that history is recorded state.
+  It restores them also straight after a pass that bound or unbound anything while the
+  solver held no body. So a solver that holds no body is the setup bytes' world with the
+  bound collisions added in ascending region order, whatever order their regions came
+  and went in, and a world reloaded in place, in one frame or two, with bodies or with
+  none, has the physics state of a fresh process loading the same rows with the same
+  tables: both bind every due collision in region order into a fresh solver and then
+  create from the rows (architecture section 15.5's first test, which would otherwise
+  fail for a world whose regions arrived out of order before its first body). A bind
+  the backend accepted is accepted again whenever the key is free, which is the
+  backend's obligation. While the solver holds a body, its state depends on the history
+  of binds and unbinds as it does on the row history, and that history is recorded
+  state.
 - **Contacts, events and queries.** To every body, sensor and query a bound collision is
   a fixed collider at the origin that is solid, has `events` unset, and has the surface's
   friction, restitution and groups: a body rests on it, slides over it and sleeps on it
@@ -993,7 +999,7 @@ moves beside it so `lactose-predict`'s tests include both by the path they alrea
 | The budget: a mesh one byte over is refused with the value, counted once, and bound when the figure is raised; `CollisionStats`'s figures (the test `budgets` names for this budget) | `a_mesh_over_the_budget_is_refused_and_counted_once` | `tests/collision.rs` |
 | `Unreadable` and `Backend` refusals by kind; a `Backend` refusal not asked again until the version changes | `a_collision_that_cannot_be_read_or_bound_is_refused_by_kind` | `tests/collision.rs` |
 | A row with a bound collision's key is no body | `a_row_with_a_bound_collision_key_is_no_body` | `tests/collision.rs` |
-| The fresh solver: the setup bytes restored, then every bound collision in region order, then the bodies | `an_emptied_solver_gets_its_collisions_bound_again_in_region_order`, on the call log; `a_reload_in_place_over_a_collision_is_a_fresh_process`, bit for bit on Rapier | `tests/reload.rs` here and in `lactose-physics-rapier` |
+| The fresh solver: the setup bytes restored, then every bound collision in region order, then the bodies; with no body, after every pass that changed what is bound | `an_emptied_solver_gets_its_collisions_bound_again_in_region_order` and `collisions_bound_in_any_order_with_no_body_are_held_in_region_order`, on the call log; `a_reload_in_place_over_a_collision_is_a_fresh_process`, bit for bit on Rapier, with bodies and with none and the regions arriving in descending order | `tests/reload.rs` here and in `lactose-physics-rapier` |
 | Events go to the other side alone; no target is a collision | `a_collision_sends_events_to_the_body_alone` | `tests/events.rs` |
 | A hit names the collision by its key; `collision_region`; `exclude`; the groups | `a_query_names_a_collision_by_its_key` | `tests/queries.rs` |
 | A snapshot carries the reference; a restore binds nothing, reads no table and builds nothing; the strong counts | `a_snapshot_carries_the_reference_and_a_restore_binds_nothing`; `conformance::region_collision` | `tests/snapshot.rs`; below |
