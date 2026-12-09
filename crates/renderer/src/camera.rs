@@ -87,34 +87,7 @@ impl CameraData {
         projection: Projection,
         extent: Extent,
     ) -> Self {
-        let (sin_y, cos_y) = Scalar::from_f32(yaw).sin_cos();
-        let (sin_p, cos_p) = Scalar::from_f32(pitch).sin_cos();
-        // `PlayerInput::aim`'s formula, each product rounded once.
-        let forward = Vec3::new(-(cos_p * sin_y), sin_p, -(cos_p * cos_y));
-        let up = Vec3::new(sin_p * sin_y, cos_p, sin_p * cos_y);
-        let right = forward.cross(up);
-        let [x, y, z] = pivot.offset.map(Scalar::from_f32);
-        let eye = Vec3::new(x, y, z) - forward * Scalar::from_f32(boom);
-
-        let focal = Scalar::ONE / (Scalar::from_f32(projection.fov_y) * Scalar::HALF).tan();
-        let aspect = Scalar::from_u32(extent.width) / Scalar::from_u32(extent.height);
-        let (near, far) = (Scalar::from_f32(projection.near), Scalar::from_f32(projection.far));
-        let depth = far / (near - far);
-        // The rows of clip space: x along the right, y along the up, depth from zero at the
-        // near plane to one at the far, and w the distance along the forward.
-        let row = |axis: Vec3, scale: Scalar| {
-            let [x, y, z] = (axis * scale).to_array();
-            [x, y, z, -(axis.dot(eye) * scale)]
-        };
-        let mut rows = [
-            row(right, focal / aspect),
-            row(up, focal),
-            row(-forward, depth),
-            row(forward, Scalar::ONE),
-        ];
-        rows[2][3] += near * depth;
-        let clip_from_cell = core::array::from_fn(|i| rows[i % 4][i / 4].to_f32());
-        Self { clip_from_cell, cell: pivot.cell }
+        Orbit::new(pivot, yaw, pitch, boom, projection, extent).camera(pivot.cell)
     }
 
     /// The camera's bytes, as the buffer holds them.
@@ -136,6 +109,76 @@ impl CameraData {
         let m = &self.clip_from_cell;
         let [x, y, z] = position;
         core::array::from_fn(|r| m[r] * x + m[4 + r] * y + m[8 + r] * z + m[12 + r])
+    }
+}
+
+/// The orbit camera of one sample in `lactose_math`'s scalars, before anything is narrowed:
+/// what [`CameraData::orbit`] and [`ViewData::orbit`](crate::ViewData::orbit) are both
+/// computed from, so the camera drawn with and the view the cull is held to are one sample.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Orbit {
+    /// The direction the camera looks along, unit.
+    pub(crate) forward: Vec3,
+    /// The up direction, unit, in the plane of `forward` and `+Y`.
+    pub(crate) up: Vec3,
+    /// `forward × up`.
+    pub(crate) right: Vec3,
+    /// The eye, in metres from the centre of the pivot's cell.
+    pub(crate) eye: Vec3,
+    /// `1 / tan(fov_y / 2)`.
+    pub(crate) focal: Scalar,
+    /// `extent.width / extent.height`.
+    pub(crate) aspect: Scalar,
+    /// The near plane's distance.
+    pub(crate) near: Scalar,
+    /// The far plane's distance.
+    pub(crate) far: Scalar,
+}
+
+impl Orbit {
+    /// The orbit of [`CameraData::orbit`]'s arguments, as that function states it.
+    pub(crate) fn new(
+        pivot: RenderPosition,
+        yaw: f32,
+        pitch: f32,
+        boom: f32,
+        projection: Projection,
+        extent: Extent,
+    ) -> Self {
+        let (sin_y, cos_y) = Scalar::from_f32(yaw).sin_cos();
+        let (sin_p, cos_p) = Scalar::from_f32(pitch).sin_cos();
+        // `PlayerInput::aim`'s formula, each product rounded once.
+        let forward = Vec3::new(-(cos_p * sin_y), sin_p, -(cos_p * cos_y));
+        let up = Vec3::new(sin_p * sin_y, cos_p, sin_p * cos_y);
+        let right = forward.cross(up);
+        let [x, y, z] = pivot.offset.map(Scalar::from_f32);
+        let eye = Vec3::new(x, y, z) - forward * Scalar::from_f32(boom);
+
+        let focal = Scalar::ONE / (Scalar::from_f32(projection.fov_y) * Scalar::HALF).tan();
+        let aspect = Scalar::from_u32(extent.width) / Scalar::from_u32(extent.height);
+        let (near, far) = (Scalar::from_f32(projection.near), Scalar::from_f32(projection.far));
+        Self { forward, up, right, eye, focal, aspect, near, far }
+    }
+
+    /// The camera, narrowed, for a pivot in `cell`.
+    pub(crate) fn camera(&self, cell: [i32; 3]) -> CameraData {
+        let Self { forward, up, right, eye, focal, aspect, near, far } = *self;
+        let depth = far / (near - far);
+        // The rows of clip space: x along the right, y along the up, depth from zero at the
+        // near plane to one at the far, and w the distance along the forward.
+        let row = |axis: Vec3, scale: Scalar| {
+            let [x, y, z] = (axis * scale).to_array();
+            [x, y, z, -(axis.dot(eye) * scale)]
+        };
+        let mut rows = [
+            row(right, focal / aspect),
+            row(up, focal),
+            row(-forward, depth),
+            row(forward, Scalar::ONE),
+        ];
+        rows[2][3] += near * depth;
+        let clip_from_cell = core::array::from_fn(|i| rows[i % 4][i / 4].to_f32());
+        CameraData { clip_from_cell, cell }
     }
 }
 

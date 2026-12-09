@@ -16,12 +16,16 @@
               `cook-region` remove this with the module's last one"
 )]
 
+use core::fmt::Display;
+
 use lactose_asset_api::{Asset, AssetId, AssetKind, AssetRef, Loader};
-use lactose_core::Result;
+use lactose_core::{Error, ErrorKind, Result};
+use lactose_math::render::RenderPosition;
 use lactose_present_api::RenderTransform;
 use lactose_rhi_api::{Format, SamplerDesc};
 
 use crate::records::{Pipeline, SkinVertex, Vertex};
+use crate::shader::{CLUSTER_TRIANGLES, CLUSTER_VERTICES};
 
 /// A cooked mesh: every level of detail's vertices, clustered, in the order the pools
 /// hold them, so that an arrival copies the three streams as they are and writes only the
@@ -78,7 +82,146 @@ impl Mesh {
     /// for each refusal listed there. A mesh that passes is one every call of this crate
     /// accepts.
     pub fn validate(&self) -> Result<()> {
-        todo!()
+        let refuse = |field: &str, what: &str| refuse("mesh", field, what);
+        // The header stores each count as a `u32`; the sums below are taken in 64 bits.
+        let counts = [
+            ("levels", self.levels.len()),
+            ("parts", self.parts.len()),
+            ("clusters", self.clusters.len()),
+            ("materials", self.materials.len()),
+            ("vertices", self.vertices.len()),
+            ("indices", self.indices.len() / 3),
+        ];
+        if let Some((field, _)) = counts.iter().find(|(_, count)| u32::try_from(*count).is_err()) {
+            return Err(refuse(field, "a count beyond 32 bits"));
+        }
+        let radius = self.radius;
+        if !radius.is_finite() || radius <= 0.0 || radius > Self::RADIUS_MAX {
+            return Err(refuse("radius", "not finite, not above zero, or above `RADIUS_MAX`"));
+        }
+        if self.bones > Self::BONES_MAX {
+            return Err(refuse("bones", "more than `BONES_MAX`"));
+        }
+
+        if self.levels.is_empty() || self.levels.len() > Self::LEVELS_MAX as usize {
+            return Err(refuse("levels", "none, or more than `LEVELS_MAX`"));
+        }
+        let mut before: Option<f32> = None;
+        for level in &self.levels {
+            if level.parts == 0 {
+                return Err(refuse("levels", "a level with no part"));
+            }
+            let switch = level.switch;
+            if !switch.is_finite() || switch < 0.0 || switch > MeshLevel::SWITCH_MAX {
+                return Err(refuse("switch", "not finite, below zero, or above `SWITCH_MAX`"));
+            }
+            if before.is_some_and(|before| switch >= before) {
+                return Err(refuse("switch", "not less than the level before's"));
+            }
+            before = Some(switch);
+        }
+        if sum(self.levels.iter().map(|level| level.parts)) != self.parts.len() as u64 {
+            return Err(refuse("levels", "parts that do not sum to the parts given"));
+        }
+
+        for part in &self.parts {
+            if part.clusters == 0 {
+                return Err(refuse("parts", "a part with no cluster"));
+            }
+            if part.pipeline.has(Pipeline::SKINNED) != (self.bones != 0) {
+                return Err(refuse("pipeline", "`SKINNED` other than where the mesh has bones"));
+            }
+        }
+        if sum(self.parts.iter().map(|part| part.clusters)) != self.clusters.len() as u64 {
+            return Err(refuse("parts", "clusters that do not sum to the clusters given"));
+        }
+        let mut first = 0;
+        for level in &self.levels {
+            let parts = &self.parts[first..first + level.parts as usize];
+            if parts.windows(2).any(|pair| pair[0].pipeline >= pair[1].pipeline) {
+                return Err(refuse("pipeline", "a level's parts not in ascending pipeline order"));
+            }
+            first += parts.len();
+        }
+
+        // The materials before the clusters that name them, so that a mesh with none is
+        // refused for it and not for its first cluster's material.
+        if self.materials.is_empty() {
+            return Err(refuse("materials", "none"));
+        }
+        if self.materials.iter().any(|material| material.id().is_none()) {
+            return Err(refuse("materials", "`AssetId::NONE`"));
+        }
+        let mut ids: Vec<AssetId> = self.materials.iter().map(|material| material.id()).collect();
+        ids.sort_unstable();
+        if ids.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(refuse("materials", "two equal"));
+        }
+
+        for cluster in &self.clusters {
+            if !(3..=CLUSTER_VERTICES).contains(&cluster.vertices) {
+                return Err(refuse("clusters", "fewer than three vertices, or too many"));
+            }
+            if !(1..=CLUSTER_TRIANGLES).contains(&cluster.triangles) {
+                return Err(refuse("clusters", "no triangle, or too many"));
+            }
+            if cluster.material as usize >= self.materials.len() {
+                return Err(refuse("clusters", "a material the mesh does not list"));
+            }
+        }
+        if sum(self.clusters.iter().map(|cluster| cluster.vertices)) != self.vertices.len() as u64 {
+            return Err(refuse("clusters", "vertices that do not sum to the vertices given"));
+        }
+        let triangles = sum(self.clusters.iter().map(|cluster| cluster.triangles));
+        if 3 * triangles != self.indices.len() as u64 {
+            return Err(refuse("clusters", "triangles that do not sum to a third of the indices"));
+        }
+
+        let mut named = vec![false; self.materials.len()];
+        for cluster in &self.clusters {
+            named[cluster.material as usize] = true;
+        }
+        if named.contains(&false) {
+            return Err(refuse("materials", "one no cluster names"));
+        }
+
+        let bound = f64::from(radius) * f64::from(radius);
+        for vertex in &self.vertices {
+            let components = vertex.position.iter().chain(&vertex.normal).chain(&vertex.uv);
+            if !components.copied().all(f32::is_finite) {
+                return Err(refuse("vertices", "a component that is not finite"));
+            }
+            let [x, y, z] = vertex.position.map(f64::from);
+            if x * x + y * y + z * z > bound {
+                return Err(refuse("vertices", "a position outside the radius"));
+            }
+        }
+        let mut first = 0;
+        for cluster in &self.clusters {
+            let indices = &self.indices[first..first + 3 * cluster.triangles as usize];
+            if indices.iter().any(|&index| u32::from(index) >= cluster.vertices) {
+                return Err(refuse("indices", "at or above the cluster's vertex count"));
+            }
+            first += indices.len();
+        }
+
+        let skin_length = if self.bones == 0 { 0 } else { self.vertices.len() };
+        if self.skin.len() != skin_length {
+            return Err(refuse("skin", "not empty with no bones, or not one for each vertex"));
+        }
+        for skin in &self.skin {
+            if sum(skin.weights.map(u32::from)) != 255 {
+                return Err(refuse("skin", "weights that do not sum to 255"));
+            }
+            if skin.joints.iter().any(|&joint| u32::from(joint) >= self.bones) {
+                return Err(refuse("skin", "a joint at or above the bone count"));
+            }
+            let mut influences = skin.joints.into_iter().zip(skin.weights);
+            if influences.any(|(joint, weight)| weight == 0 && joint != 0) {
+                return Err(refuse("skin", "an influence of weight zero naming a bone but zero"));
+            }
+        }
+        Ok(())
     }
 
     /// The mesh's cooked bytes: the one byte string of a mesh that passes
@@ -224,7 +367,35 @@ pub struct Material {
 impl Material {
     /// Holds the material to `README.md`, "Cooked kinds": `InvalidData`, naming the field.
     pub fn validate(&self) -> Result<()> {
-        todo!()
+        let refuse = |field: &str, what: &str| refuse("material", field, what);
+        // Each factor, and whether it lies in `[0, 1]`: all but the emissive colour and the
+        // normal scale do.
+        let base_colour = self.base_colour.map(|factor| ("base_colour", factor, true));
+        let emissive = self.emissive.map(|factor| ("emissive", factor, false));
+        let single = [
+            ("alpha_cutoff", self.alpha_cutoff, true),
+            ("metallic", self.metallic, true),
+            ("roughness", self.roughness, true),
+            ("normal_scale", self.normal_scale, false),
+            ("occlusion", self.occlusion, true),
+        ];
+        let factors = || base_colour.into_iter().chain(emissive).chain(single);
+        if let Some((field, ..)) = factors().find(|(_, factor, _)| !factor.is_finite()) {
+            return Err(refuse(field, "not finite"));
+        }
+        let outside =
+            |(_, factor, unit): &(&str, f32, bool)| *unit && !(0.0..=1.0).contains(factor);
+        if let Some((field, ..)) = factors().find(outside) {
+            return Err(refuse(field, "outside zero to one"));
+        }
+        if self.emissive.iter().any(|&factor| factor < 0.0) {
+            return Err(refuse("emissive", "below zero"));
+        }
+        let none = |texture: &MaterialTexture| texture.texture.id().is_none();
+        if self.textures.iter().flatten().any(none) {
+            return Err(refuse("textures", "a texture present with `AssetId::NONE`"));
+        }
+        Ok(())
     }
 
     /// The material's cooked bytes.
@@ -308,12 +479,31 @@ impl Texture {
     /// texture pool's budget, and what an arrival carries for it.
     #[must_use]
     pub fn bytes(&self) -> u64 {
-        todo!()
+        let side = |side: u32, mip: u32| u64::from((side >> mip).max(1));
+        // Past the 32nd mip of any side every mip is one texel, so a count `validate`
+        // refuses costs no loop of its length.
+        let shifted = self.mips.min(u32::BITS);
+        let chain = (0..shifted).map(|mip| side(self.width, mip) * side(self.height, mip));
+        4 * (chain.sum::<u64>() + u64::from(self.mips - shifted))
     }
 
     /// Holds the texture to `README.md`, "Cooked kinds": `InvalidData`, naming the field.
     pub fn validate(&self) -> Result<()> {
-        todo!()
+        let refuse = |field: &str, what: &str| refuse("texture", field, what);
+        for (field, side) in [("width", self.width), ("height", self.height)] {
+            if side == 0 || side > Self::SIDE_MAX {
+                return Err(refuse(field, "zero, or above `SIDE_MAX`"));
+            }
+        }
+        // `floor(log2(max(width, height))) + 1`, at most `MIPS_MAX` (`src/lib.rs`).
+        let chain = self.width.max(self.height).ilog2() + 1;
+        if self.mips == 0 || self.mips > chain {
+            return Err(refuse("mips", "none, or more than the full chain's count"));
+        }
+        if u64::try_from(self.texels.len()).ok() != Some(self.bytes()) {
+            return Err(refuse("texels", "not `Texture::bytes` of them"));
+        }
+        Ok(())
     }
 
     /// The texture's cooked bytes.
@@ -381,7 +571,40 @@ pub struct StaticBlock {
 impl StaticBlock {
     /// Holds the block to `README.md`, "Cooked kinds": `InvalidData`, naming the field.
     pub fn validate(&self) -> Result<()> {
-        todo!()
+        let refuse = |field: &str, what: &str| refuse("static block", field, what);
+        if self.meshes.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(refuse("meshes", "not in strictly ascending id order"));
+        }
+        if self.meshes.iter().any(|mesh| mesh.id().is_none()) {
+            return Err(refuse("meshes", "`AssetId::NONE`"));
+        }
+        let half = RenderPosition::CELL_SIZE / 2.0;
+        let mut named = vec![false; self.meshes.len()];
+        for instance in &self.instances {
+            let Some(named) = named.get_mut(instance.mesh as usize) else {
+                return Err(refuse("instances", "a mesh the block does not list"));
+            };
+            *named = true;
+            let scale = instance.scale;
+            if !scale.is_finite() || scale <= 0.0 || scale > StaticInstance::SCALE_MAX {
+                return Err(refuse("scale", "not finite, not above zero, or above `SCALE_MAX`"));
+            }
+            // A NaN or an infinity lies in no range.
+            let offset = instance.transform.position.offset;
+            if !offset.iter().all(|axis| (-half..=half).contains(axis)) {
+                return Err(refuse("offset", "not finite, or outside half a cell"));
+            }
+            // A component that is not finite gives a NaN or an infinity, refused alike.
+            let rotation = instance.transform.rotation.map(f64::from);
+            let length = rotation.iter().map(|component| component * component).sum::<f64>();
+            if length.is_nan() || (length - 1.0).abs() > ROTATION_SLACK {
+                return Err(refuse("rotation", "a squared length not within a thousandth of one"));
+            }
+        }
+        if named.contains(&false) {
+            return Err(refuse("meshes", "one no instance names"));
+        }
+        Ok(())
     }
 
     /// The block's cooked bytes: what a cooked region's block and a test-side builder's
@@ -413,4 +636,18 @@ impl Loader for StaticBlockLoader {
     fn load(&self, bytes: &[u8], dependencies: &[AssetId]) -> Result<StaticBlock> {
         todo!()
     }
+}
+
+/// How far a static instance's rotation's squared length may lie from one, in 64-bit
+/// floats: one part in a thousand.
+const ROTATION_SLACK: f64 = 1.0e-3;
+
+/// A refusal of a kind's `validate`: `InvalidData`, naming the kind and the field.
+fn refuse(kind: &str, field: &str, what: impl Display) -> Error {
+    Error::new(ErrorKind::InvalidData, format!("the {kind}'s {field}: {what}"))
+}
+
+/// The sum of `counts` in 64 bits, where no count of a value in memory wraps.
+fn sum(counts: impl IntoIterator<Item = u32>) -> u64 {
+    counts.into_iter().map(u64::from).sum()
 }

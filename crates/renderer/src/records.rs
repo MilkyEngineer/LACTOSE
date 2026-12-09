@@ -8,13 +8,6 @@
 //! [`SceneInstance`] holds the scatter's rule over the three streams that replaced
 //! milestone 2's instance record (D161; `README.md`, "The swap").
 
-#![allow(
-    dead_code,
-    unused_variables,
-    reason = "facade: every deciding body is `todo!()`; `scene-impl` removes this with the \
-              module's last one"
-)]
-
 use lactose_math::render::RenderPosition;
 use lactose_present_api::RenderTransform;
 
@@ -354,7 +347,9 @@ impl TagEntry {
     /// The entry's bytes, as the upload holds them.
     #[must_use]
     pub fn to_bytes(&self) -> [u8; 16] {
-        todo!()
+        let mut bytes = [0; 16];
+        put_words(&mut bytes, [self.slot.index(), self.mesh, self.skin, self.scale.to_bits()]);
+        bytes
     }
 }
 
@@ -390,7 +385,9 @@ impl MeshRecord {
     /// The record's bytes, as the table holds them.
     #[must_use]
     pub fn to_bytes(&self) -> [u8; 16] {
-        todo!()
+        let mut bytes = [0; 16];
+        put_words(&mut bytes, [self.radius.to_bits(), self.levels, self.flags, self.vertex_first]);
+        bytes
     }
 }
 
@@ -419,7 +416,9 @@ impl LevelRecord {
     /// The record's bytes, as the table holds them.
     #[must_use]
     pub fn to_bytes(&self) -> [u8; 16] {
-        todo!()
+        let mut bytes = [0; 16];
+        put_words(&mut bytes, [self.switch.to_bits(), self.part_first, self.parts, self.clusters]);
+        bytes
     }
 }
 
@@ -447,7 +446,9 @@ impl PartRecord {
     /// The record's bytes, as the table holds them.
     #[must_use]
     pub fn to_bytes(&self) -> [u8; 16] {
-        todo!()
+        let mut bytes = [0; 16];
+        put_words(&mut bytes, [self.pipeline, self.cluster_first, self.clusters, self.triangles]);
+        bytes
     }
 }
 
@@ -483,7 +484,17 @@ impl ClusterRecord {
     /// The record's bytes, as the table holds them.
     #[must_use]
     pub fn to_bytes(&self) -> [u8; 24] {
-        todo!()
+        let words = [
+            self.vertex_first,
+            self.index_first,
+            self.first_triangle,
+            self.triangles,
+            self.material,
+            self.pipeline,
+        ];
+        let mut bytes = [0; 24];
+        put_words(&mut bytes, words);
+        bytes
     }
 }
 
@@ -515,7 +526,8 @@ impl DrawEntry {
     /// Reads an entry from the bytes a readback of the entry table returned.
     #[must_use]
     pub fn from_bytes(bytes: &[u8; 16]) -> Self {
-        todo!()
+        let at = |i: usize| word(&bytes[4 * i..4 * i + 4]);
+        Self { instance: at(0), cluster: at(1), vertex_first: at(2), first_triangle: at(3) }
     }
 
     /// The index the compaction writes for vertex `vertex` of the cluster of entry
@@ -595,7 +607,14 @@ impl MaterialRecord {
     /// The record's bytes, as the table holds them.
     #[must_use]
     pub fn to_bytes(&self) -> [u8; 72] {
-        todo!()
+        let factors =
+            [self.alpha_cutoff, self.metallic, self.roughness, self.normal_scale, self.occlusion];
+        let floats = self.base_colour.into_iter().chain(self.emissive).chain(factors);
+        // The surface, then the reserved word, zero.
+        let tail = self.textures.into_iter().chain([self.surface, 0]);
+        let mut bytes = [0; 72];
+        put_words(&mut bytes, floats.map(f32::to_bits).chain(tail));
+        bytes
     }
 }
 
@@ -622,13 +641,21 @@ impl Vertex {
     /// Reads a vertex from the bytes a readback returned.
     #[must_use]
     pub fn from_bytes(bytes: &[u8; 32]) -> Self {
-        todo!()
+        let at = |i: usize| f32::from_bits(word(&bytes[4 * i..4 * i + 4]));
+        Self {
+            position: core::array::from_fn(at),
+            normal: core::array::from_fn(|i| at(3 + i)),
+            uv: core::array::from_fn(|i| at(6 + i)),
+        }
     }
 
     /// The vertex's bytes, as a pool holds them.
     #[must_use]
     pub fn to_bytes(&self) -> [u8; 32] {
-        todo!()
+        let floats = self.position.into_iter().chain(self.normal).chain(self.uv);
+        let mut bytes = [0; 32];
+        put_words(&mut bytes, floats.map(f32::to_bits));
+        bytes
     }
 }
 
@@ -673,7 +700,18 @@ impl PipelineRange {
     /// `None` where the buffer would hold `2^32` indices or more.
     #[must_use]
     pub fn table(triangles: &[u32; Pipeline::COUNT]) -> Option<[Self; Pipeline::COUNT]> {
-        todo!()
+        // In 64 bits, where sixteen ranges of `u32::MAX` triangles cannot wrap.
+        let indices = triangles.iter().map(|&capacity| 3 * u64::from(capacity)).sum::<u64>();
+        if indices > u64::from(u32::MAX) {
+            return None;
+        }
+        let mut first_index = 0;
+        Some(triangles.map(|capacity| {
+            let range = Self { first_index, capacity };
+            // Below `2^32` with every range before it, as their sum is.
+            first_index += 3 * capacity;
+            range
+        }))
     }
 }
 
