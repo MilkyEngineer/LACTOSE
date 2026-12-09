@@ -32,22 +32,25 @@ evidence for what a device does with each call, cited as **RHI**
 (`docs/results/spike-rhi-apple-m1-2026-11-15.md`) and **Metal**
 (`docs/results/spike-metal-apple-m1-2026-11-17.md`).
 
-**The GPU scene. Status: facade.** Milestone 3's surface for the GPU scene is declared beside
-milestone 2's renderer and built by no body yet (the milestone 3 plan's row `scene-design`,
+**The GPU scene. Status: partly built.** Milestone 3's surface for the GPU scene is declared
+beside milestone 2's renderer (the milestone 3 plan's row `scene-design`,
 decisions 5.1 and 5.5 to 5.8; D172; architecture sections 5.3, 12.4, 12.5 and 14): the cooked
 mesh, material, texture and static-block kinds; the pools and tables, and their allocation as
 a region arrives and leaves; the instance record, split so that the cull reads one 64-byte
 line of it; the cull's rule with the bound on its 32-bit error; the cull's outputs and their
 overflow rule; the skinning pre-pass; the heap's layout; the memory report; and the entry a
-recovery rebuilds through. Every signature of it is final and every deciding body is
-`todo!()`. No call milestone 2's code makes reaches one, a renderer made by `Renderer::new`
-behaves as it did, and `DeclaredFrame::scene` is `None` in every frame until `scene-impl`.
+recovery rebuilds through. Every signature of it is final. `scene-impl` built the pools and
+tables, arrival and departure, the tag and the vacate, the heap's slots, the memory report,
+the swap of the instance record and the kinds' `validate`; the cull, the skinning pre-pass,
+`palette`, `cull_report`, `cull_buffers`, and the kinds' `encode`, `decode` and loaders are
+`todo!()`, each its lane's ("The scene's proof"). No call milestone 2's code makes reaches
+one, and a renderer made by `Renderer::new` behaves as it did.
 It is stated in "The GPU scene (facade)" under "Surface", "What each consumer of the scene
 needs", "A frame with a scene", the sections from "The scene" to "The scene's errors", "The
 scene's shader interface", "The scene's calls", "Of the scene" and "The scene's proof". Every
 sentence of those is one `scene-impl`, `cull` and `skin` meet and a dependent lane may rely
 on. `tests/scene_consumers.rs` is the compile-only sketch of what each consumer writes, and
-`tests/scene_values.rs` runs the bodies that are real.
+`tests/scene_values.rs` and `tests/scene_frames.rs` run the bodies that are real.
 
 The interface is unstable (D43) until `renderer-impl`, `presentation` and `frame-impl` have
 been written against it. Amending a signature is allowed in the change that needs it. Say so
@@ -77,9 +80,9 @@ writers share with the renderer ("Concurrency").
 
 ### The GPU scene (facade)
 
-**Status: facade.** Every item is declared, with its contract in its doc comment and in the
-sections named beside it; the bodies are `scene-impl`'s, `cull`'s, `skin`'s, `cook-mesh`'s and
-`cook-region`'s, as each module's first lines say.
+**Status: partly built.** Every item is declared, with its contract in its doc comment and
+in the sections named beside it; the bodies are `scene-impl`'s, which are built, and
+`cull`'s, `skin`'s, `cook-mesh`'s and `cook-region`'s, as each module's first lines say.
 
 | Item | Purpose |
 |---|---|
@@ -224,7 +227,8 @@ Step 1 for the next frame may come any time after step 3.
 
 ### A frame with a scene
 
-**Status: facade.** The six steps stand. A renderer with a scene adds to them:
+**Status: built (`scene-impl`)**, but for the cull's and the skinning's passes, which are
+`cull`'s and `skin`'s. The six steps stand. A renderer with a scene adds to them:
 
 - **Between frames.** `Renderer::admit` and `Renderer::release`, on the job that drives the
   renderer, at any point `prepare` could be called. Each takes effect at the next
@@ -943,8 +947,9 @@ table, which already holds each instance's mesh; it adds no field to the row.
 
 ### The scene
 
-**Status: facade**, as is every section from here to "The scene's errors". Each rule names
-the lane whose test holds it; "The scene's proof" lists them.
+**Status: built** where `scene-impl` holds the rule, as is every section from here to "The
+scene's errors"; a rule `cull`, `skin` or `recovery` holds is still theirs to build. Each
+rule names the lane whose test holds it; "The scene's proof" lists them.
 
 - A renderer has a GPU scene where `Renderer::with_scene` made it. One made by
   `Renderer::new` has none: `admit`, `palette` and `set_range` return `Unsupported`,
@@ -1789,7 +1794,8 @@ link-time constant and the cell size stays a specialisation constant, which the 
 
 ### The scene's shader interface
 
-**Status: facade.** No shader of the scene exists yet. The stages are `SceneShaders`' and
+**Status: partly built.** The tag and the vacate exist (`scene-impl`); the cull's four and
+the pre-pass do not yet. The stages are `SceneShaders`' and
 `CullShaders`', each a compute stage cooked for each target as the scatter is, held by
 `with_scene` to its push block's size, to its workgroup, and to no heap and no constant.
 `scene-impl` writes the tag and the vacate, `cull` the four of the cull, `skin` the
@@ -2181,12 +2187,14 @@ It also owes:
 
 ### The scene's proof
 
-**Status: facade.** This branch's proof is compile-only: the crate's gates, the static
-assertions of `src/lib.rs`, `tests/scene_values.rs`, which runs the bodies that are real
-(the index form, `Pipeline`, `HeapLayout`, `CullCounts::draw_offset`,
+**Status: `scene-impl`'s rows held.** `scene-design`'s proof was compile-only: the crate's
+gates, the static assertions of `src/lib.rs`, `tests/scene_values.rs`, which runs the bodies
+that are real (the index form, `Pipeline`, `HeapLayout`, `CullCounts::draw_offset`,
 `MaterialRecord::texture_word`, the sizes and the dispatch bounds), and
 `tests/scene_consumers.rs`, which compiles what each consumer writes and runs none of it.
-No test that runs reaches a `todo!()`.
+`scene-impl`'s rows are held by `tests/scene_frames.rs`, `tests/scene_kinds.rs`,
+`tests/scene_records.rs`, `tests/camera.rs`, the device module `device::scene` and the crate's unit tests. No test that
+runs reaches a `todo!()`.
 
 Each rule above is held by a test of the lane that builds it, and is written so that
 removing it fails that test. The tests are modules of the `integration` binary (D150); a

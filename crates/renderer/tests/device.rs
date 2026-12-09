@@ -56,6 +56,8 @@ use crate::common::{
     scatter, scattered, simulation, spawn, world_pass,
 };
 
+mod scene;
+
 /// The strides of the place, turn and base streams, each read back into a buffer of its own.
 const STRIDES: [u32; 3] = [InstancePlace::BYTES, InstanceTurn::BYTES, SceneInstance::BASE_BYTES];
 

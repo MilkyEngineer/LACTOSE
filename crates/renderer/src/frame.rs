@@ -200,8 +200,8 @@ pub struct DeclaredFrame {
     pub scatter: Option<PassId>,
     /// The triangle pass.
     pub triangles: PassId,
-    /// What the frame added for the GPU scene, or `None` on a renderer with none. `None`
-    /// in every frame until `scene-impl` (`README.md`, "The scene").
+    /// What the frame added for the GPU scene, or `None` on a renderer with none
+    /// (`README.md`, "The scene").
     pub scene: Option<SceneFrame>,
 }
 

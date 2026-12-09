@@ -3,9 +3,9 @@
 //! static instance block arrive and leave through, the heap's layout, what a frame adds to
 //! the declaration, and the memory report.
 //!
-//! **Status: facade.** `README.md`, from "The scene" on, is the full statement; the bodies
-//! are `scene-impl`'s, but [`Renderer::cull_report`] and [`Renderer::cull_buffers`], which
-//! are `cull`'s, and [`Renderer::palette`], which is `skin`'s.
+//! **Status: built**, but for [`Renderer::cull_report`] and [`Renderer::cull_buffers`],
+//! which are `todo!()` and `cull`'s, and [`Renderer::palette`], which is `todo!()` and
+//! `skin`'s. `README.md`, from "The scene" on, is the full statement.
 
 #![allow(
     unused_variables,

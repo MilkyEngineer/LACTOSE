@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use lactose_asset_api::{Asset, AssetId, AssetRef, AssetVersion, UntypedHandle};
 use lactose_core::{ErrorKind, Result, Tick};
@@ -29,7 +30,7 @@ use lactose_renderer::{
 use lactose_rhi_api::{
     AddressMode, BufferCopy, BufferDesc, BufferHandle, BufferState, BufferUsage, CookedShader,
     Device, Extent, Filter, ImageDesc, ImageHandle, ImageMemory, ImageState, ImageUsage,
-    MemoryClass, QueueRole, SamplerDesc, ShaderStage, Sharing, StateOn,
+    MemoryClass, QueueRole, SamplerDesc, ShaderStage, Sharing, StateOn, TimelinePoint,
 };
 use lactose_task::JobContext;
 
@@ -404,6 +405,32 @@ impl Rig {
         ctx: &mut JobContext<'_>,
         between: impl FnOnce(&mut Renderer),
     ) -> Result<Frame> {
+        let (point, fresh, heap) = self.submit(ctx, between, None)?;
+        assert!(self.device.wait_timeline(point, PATIENCE).expect("a wait"));
+        let mut tables = Vec::new();
+        for &(buffer, size) in &self.readbacks {
+            let mut bytes = Vec::new();
+            self.device.invalidate_buffer(buffer, 0, size)?;
+            self.device.read_buffer(buffer, 0, size, &mut |read| bytes.extend_from_slice(read))?;
+            tables.push(bytes);
+        }
+        let lines = self.device.take_submitted().concat();
+        let late = self.device.take_heap();
+        assert!(late.is_empty(), "the heap changed after `prepare`: {late:?}");
+        let mut frame = Frame { tables, lines, fresh, heap, tags: Vec::new() };
+        frame.tags = frame.read_tags(&self.device);
+        Ok(frame)
+    }
+
+    /// Opens, prepares, calls `between`, declares with every table read back and the
+    /// target's import waiting for `ready`, records, latches and submits a frame; its
+    /// point, whether its plan was fresh, and the heap's calls at its `prepare`.
+    fn submit(
+        &mut self,
+        ctx: &mut JobContext<'_>,
+        between: impl FnOnce(&mut Renderer),
+        ready: Option<TimelinePoint>,
+    ) -> Result<(TimelinePoint, bool, Vec<String>)> {
         self.open();
         if let Some((tick, rows)) = self.rows.take() {
             crate::common::world_pass(&self.renderer, WorldKind::Server, Tick(tick), true, &rows);
@@ -412,7 +439,8 @@ impl Rig {
         self.renderer.prepare()?;
         let heap = self.device.take_heap();
         between(&mut self.renderer);
-        let recorded = record(&self.renderer, &mut self.graph, self.target, &self.readbacks, ctx);
+        let recorded =
+            record(&self.renderer, &mut self.graph, self.target, &self.readbacks, ready, ctx);
         let (recorded, fresh) = match recorded {
             Ok(recorded) => recorded,
             Err(error) => {
@@ -436,20 +464,7 @@ impl Rig {
             }
         };
         self.renderer.submitted(point);
-        assert!(self.device.wait_timeline(point, PATIENCE).expect("a wait"));
-        let mut tables = Vec::new();
-        for &(buffer, size) in &self.readbacks {
-            let mut bytes = Vec::new();
-            self.device.invalidate_buffer(buffer, 0, size)?;
-            self.device.read_buffer(buffer, 0, size, &mut |read| bytes.extend_from_slice(read))?;
-            tables.push(bytes);
-        }
-        let lines = self.device.take_submitted().concat();
-        let late = self.device.take_heap();
-        assert!(late.is_empty(), "the heap changed after `prepare`: {late:?}");
-        let mut frame = Frame { tables, lines, fresh, heap, tags: Vec::new() };
-        frame.tags = frame.read_tags(&self.device);
-        Ok(frame)
+        Ok((point, fresh, heap))
     }
 
     /// A frame prepared and then torn, as a frame whose submit failed is.
@@ -497,6 +512,7 @@ fn record(
     graph: &mut RenderGraph,
     image: ImageHandle,
     readbacks: &[(BufferHandle, u64)],
+    ready: Option<TimelinePoint>,
     ctx: &mut JobContext<'_>,
 ) -> Result<(RecordedFrame, bool)> {
     let mut decl = FrameDecl::new(1);
@@ -509,7 +525,7 @@ fn record(
         initial: on(ImageState::Undefined),
         last: on(ImageState::CopySource),
         handoff: None,
-        ready: None,
+        ready,
     });
     let outs: Vec<BufferId> = readbacks
         .iter()
@@ -614,6 +630,8 @@ type Edit = fn(&mut SceneDesc<'_>);
 /// An edit of the capacities that captures.
 type EditWith = dyn Fn(&mut SceneDesc<'_>);
 
+/// Each of `with_scene`'s refusals is its kind, names its field, and comes before the
+/// device's first create: a refusal after one, even one that destroys what it made, fails.
 #[test]
 fn each_of_with_scenes_refusals_is_its_kind_and_leaves_nothing_made() {
     let invalid: [(&str, Edit); 8] = [
@@ -632,7 +650,7 @@ fn each_of_with_scenes_refusals_is_its_kind_and_leaves_nothing_made() {
         let refused = made.err().expect("refused");
         assert_eq!(refused.kind(), ErrorKind::InvalidData, "{field}: {refused}");
         assert!(refused.to_string().contains(field), "{field}: {refused}");
-        assert_eq!(device.live(), [0; 5], "{field}");
+        assert_eq!((device.live(), device.creates()), ([0; 5], 0), "{field}");
     }
     // A stage held to its push block, its workgroup, no heap and no constant.
     let stage_edits: [fn(&mut CookedShader); 4] = [
@@ -660,7 +678,7 @@ fn each_of_with_scenes_refusals_is_its_kind_and_leaves_nothing_made() {
             let made = make_staged(device.clone(), &tag, &vacate);
             let refused = made.err().expect("refused");
             assert_eq!(refused.kind(), ErrorKind::InvalidData, "edit {at} of stage {which}");
-            assert_eq!(device.live(), [0; 5]);
+            assert_eq!((device.live(), device.creates()), ([0; 5], 0));
         }
     }
     // The scene's shaders with none for the renderer.
@@ -674,7 +692,7 @@ fn each_of_with_scenes_refusals_is_its_kind_and_leaves_nothing_made() {
     let refused = Renderer::with_scene(device.clone(), &desc, &scene).err().expect("refused");
     assert_eq!(refused.kind(), ErrorKind::InvalidData);
     assert!(refused.to_string().contains("shaders"));
-    assert_eq!(device.live(), [0; 5]);
+    assert_eq!((device.live(), device.creates()), ([0; 5], 0));
 
     let heap_slots = Logged::new().capabilities().heap_slots;
     let unsupported: [(&str, Box<EditWith>); 4] = [
@@ -703,7 +721,7 @@ fn each_of_with_scenes_refusals_is_its_kind_and_leaves_nothing_made() {
             let device = Logged::new();
             let refused = make(device.clone(), &edit).err().expect("refused");
             assert_eq!(refused.kind(), ErrorKind::Unsupported, "{what}: {refused}");
-            assert_eq!(device.live(), [0; 5]);
+            assert_eq!((device.live(), device.creates()), ([0; 5], 0));
             // One slot fewer is taken.
             let taken = make(device.clone(), |scene| {
                 edit(scene);
@@ -714,7 +732,7 @@ fn each_of_with_scenes_refusals_is_its_kind_and_leaves_nothing_made() {
         }
         let refused = make(device.clone(), &edit).err().expect("refused");
         assert_eq!(refused.kind(), ErrorKind::Unsupported, "{what}: {refused}");
-        assert_eq!(device.live(), [0; 5], "{what}");
+        assert_eq!((device.live(), device.creates()), ([0; 5], 0), "{what}");
     }
 }
 
@@ -934,7 +952,7 @@ fn each_of_admits_refusals_is_its_kind_and_whole() {
     // Each case: what it admits beside region 1's set, and the kind it is refused with. The
     // samplers' pool has none: 32 descriptions exist, and the table holds 32.
     type Case = (&'static str, ErrorKind, fn() -> Vec<UntypedHandle>);
-    let cases: [Case; 19] = [
+    let cases: [Case; 21] = [
         ("a surface", ErrorKind::Unsupported, || {
             let mut material = material(None, None, 0.5);
             material.surface = 1;
@@ -947,6 +965,12 @@ fn each_of_admits_refusals_is_its_kind_and_whole() {
         ("a set not closed", ErrorKind::InvalidData, || {
             // Region 1 holds `r1-tex`, but a set names every asset it uses.
             vec![handle("m", 1, material(Some("r1-tex"), None, 0.5))]
+        }),
+        ("a set not closed: a mesh's material", ErrorKind::InvalidData, || {
+            vec![handle("m", 1, mesh(&["r1-mat"], 1, 0.0))]
+        }),
+        ("a set not closed: the block's mesh", ErrorKind::InvalidData, || {
+            vec![handle("b", 1, block(&["r1-mesh"], 1))]
         }),
         ("an asset twice", ErrorKind::InvalidData, || {
             let twice = material(None, None, 0.5);
@@ -966,8 +990,10 @@ fn each_of_admits_refusals_is_its_kind_and_whole() {
             r1([handle("bad", 1, bad)])
         }),
         ("a version", ErrorKind::VersionMismatch, || {
+            // Beside a mesh new to the scene, which a check after the pools would reserve.
             let mut assets = set("r1", 1, 0);
             assets[2] = handle("r1-mesh", 2, mesh(&["r1-mat"], 1, 0.0));
+            assets.push(handle("new", 1, mesh(&["r1-mat"], 2, 0.0)));
             assets
         }),
         ("static slots", ErrorKind::ResourceExhausted, || {
@@ -1413,13 +1439,28 @@ fn a_region_leaves_with_every_pool_back_at_its_count_and_its_slot_cleared_after_
         let slot = written[0].split(' ').nth(1).expect("a slot").to_owned();
         // The release in a frame's prepared window: the slot is cleared at the open after
         // that frame's point, not before.
+        // The window's frame waits on a gate the host signals, so the `open` after it,
+        // while its submit is pending, must clear nothing.
         let release = |renderer: &mut Renderer| ok(renderer.release(RegionId(1)));
-        let window = ok(rig.frame_with(ctx, release));
-        assert!(window.heap.is_empty());
+        let gate = TimelinePoint { timeline: ok(rig.device.create_timeline(0)), value: 1 };
+        let (point, _, heap) = ok(rig.submit(ctx, release, Some(gate)));
+        assert!(heap.is_empty());
+        assert!(!ok(rig.device.wait_timeline(point, Duration::ZERO)), "the window is held");
+        assert_eq!(ok(rig.renderer.open()), Opened::Ready);
+        assert!(rig.device.take_heap().is_empty(), "no clear while the window is pending");
+        ok(rig.device.signal_timeline(gate));
+        assert!(ok(rig.device.wait_timeline(point, PATIENCE)));
+        let lines = rig.device.take_submitted().concat();
+        let window = Frame { tables: Vec::new(), lines, fresh: false, heap, tags: Vec::new() };
         assert!(window.vacates().is_empty(), "the run vacated in the frame after");
+        // The region opened above serves the next frame, whose `open` checks nothing; the
+        // open after it finds the window complete and clears the slot.
         let next = ok(rig.frame(ctx));
-        assert_eq!(next.heap, [format!("clear {slot}")]);
+        assert!(next.heap.is_empty(), "{:?}", next.heap);
         assert_eq!(next.vacates(), [(D, 4)], "the run's flags written zero");
+        let last = ok(rig.frame(ctx));
+        assert_eq!(last.heap, [format!("clear {slot}")]);
+        assert!(last.vacates().is_empty());
         let after = rig.renderer.memory();
         for pool in Pool::ALL.into_iter().filter(|&pool| held(pool)) {
             assert_eq!(after.pool(pool).used, before.pool(pool).used, "{pool:?}");

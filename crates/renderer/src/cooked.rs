@@ -4,15 +4,15 @@
 //! `lactose-present-api` cannot name the runtime mesh type and gives it to this crate
 //! (D157); `tools/cook` and a client binary are leaf crates and name it here.
 //!
-//! **Status: facade.** `README.md`, "Cooked kinds", states each kind's bytes and every
-//! refusal. The `validate` bodies are `scene-impl`'s; `encode`, `decode`, the loaders and
-//! the golden bytes are `cook-mesh`'s for the mesh, the material and the texture, and
-//! `cook-region`'s for the block.
+//! **Status: partly built.** `README.md`, "Cooked kinds", states each kind's bytes and every
+//! refusal. The `validate` bodies are built (`scene-impl`); `encode`, `decode`, the loaders
+//! and the golden bytes are `todo!()`, `cook-mesh`'s for the mesh, the material and the
+//! texture, and `cook-region`'s for the block.
 
 #![allow(
     dead_code,
     unused_variables,
-    reason = "facade: every deciding body is `todo!()`; `scene-impl`, `cook-mesh` and \
+    reason = "facade: `encode`, `decode` and the loaders are `todo!()`; `cook-mesh` and \
               `cook-region` remove this with the module's last one"
 )]
 

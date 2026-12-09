@@ -4,15 +4,15 @@
 //! with the bound on what that arithmetic can get wrong; and the counters the cull leaves,
 //! with the overflow rule as functions of them.
 //!
-//! **Status: facade.** `README.md`, "The cull" and "The cull's outputs", is the full
-//! statement. The bodies of [`ViewData`] are `scene-impl`'s, since the latch writes the view
-//! from its merge on; those of [`CullCounts`] are `cull`'s.
+//! **Status: partly built.** `README.md`, "The cull" and "The cull's outputs", is the full
+//! statement. The bodies of [`ViewData`] are built (`scene-impl`), since the latch writes
+//! the view; the cull's rule and those of [`CullCounts`] are `todo!()`, `cull`'s.
 
 #![allow(
     dead_code,
     unused_variables,
-    reason = "facade: every deciding body is `todo!()`; `scene-impl` and `cull` remove this \
-              with the module's last one"
+    reason = "facade: the cull's bodies are `todo!()`; `cull` removes this with the \
+              module's last one"
 )]
 
 use lactose_math::render::RenderPosition;
