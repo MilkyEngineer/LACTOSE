@@ -160,7 +160,9 @@ already shows after its first step is not reported twice.
   the boundary is a finding when its `type Asset` names a kind by its last path segment
   (`lactose_anim::Clip` is `Clip`, and `<lactose_anim::Clip as T>::Name` is `Clip`), names
   a type parameter of the impl (`T`, `Vec<T>`, `L::Asset`, `<L as Loader>::Asset`), or is
-  not in its body as written.
+  not in its body as written. A shipped `impl MeshBuilder` outside the boundary is a
+  finding whatever it builds (D174): the loader of a region's collision hands the decoded
+  source to a builder, which is half of that kind's loader.
   Shipped code is read from the root of each library, proc-macro and binary target,
   wherever it lives, through every out-of-line `mod` (by `#[path]`, by the file layout, and
   inside inline modules, each of which adds its name, or the directory its own `#[path]`

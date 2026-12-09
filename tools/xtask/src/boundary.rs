@@ -33,6 +33,11 @@ const SIMULATION_ASSET: &str = "SimulationAsset";
 /// The trait that decodes an asset kind from cooked bytes (D99).
 const LOADER: &str = "Loader";
 
+/// The trait of `lactose_physics_api` through which the loader of a region's collision builds
+/// what the solver reads from the cooked source (D174): the half of that kind's loader a
+/// backend writes, held where the loader is (D99).
+const MESH_BUILDER: &str = "MeshBuilder";
+
 /// The traits of `lactose_sim` through which the input sync point writes what enters a tick
 /// into the world: players' joins and leaves, their inputs, and staged state.
 const APPLYING_TRAITS: [&str; 3] = ["SessionApplier", "InputApplier", "StagedState"];
@@ -1138,7 +1143,10 @@ fn harness_packages(policy: &Policy, ws: &Workspace, files: &Files, findings: &m
 /// D99: a kind the simulation reads is declared, by `impl SimulationAsset`, only in a
 /// boundary crate, and decoded only there: a `Loader` outside the boundary whose `type Asset`
 /// names a kind a boundary crate declares or a type parameter of the implementation, or is
-/// not written in its body, is reported, so the decoder stays under section 8.2.
+/// not written in its body, is reported, so the decoder stays under section 8.2. So is every
+/// `impl MeshBuilder` outside the boundary (D174): the loader of a region's collision hands
+/// the decoded source to a builder, and a builder outside the boundary could move a vertex
+/// with a host's floats before the solver's structure is built from it.
 ///
 /// Shipped code is read, from the root of each library, proc-macro and binary target,
 /// wherever it lives, through every out-of-line `mod` (by `#[path]`, by the file layout, and
@@ -1181,6 +1189,14 @@ fn simulation_assets(tiers: &TierFile, ws: &Workspace, files: &Files, findings: 
                      decodes {decoded}; the loader of a kind the simulation reads sits in a \
                      boundary crate, where architecture section 8.2 holds it (D99), or only in \
                      tests",
+                    package.name
+                )
+            } else if found.trait_name == MESH_BUILDER {
+                format!(
+                    "line {line}: `impl {MESH_BUILDER}` in `{}`, which is not a boundary crate; \
+                     what builds a region's collision from its cooked source is half of that \
+                     kind's loader, and sits in a boundary crate, where architecture section 8.2 \
+                     holds it (D99, D174), or only in tests",
                     package.name
                 )
             } else {
@@ -3587,5 +3603,54 @@ mod tests {
         );
         // The last is the admitted limit: a projection names its type only through the trait.
         assert_eq!(run(&ws, &files), NONE);
+    }
+
+    #[test]
+    fn a_mesh_builder_outside_the_boundary_is_reported() {
+        // Review of `collision-design`, M1: the review's probe, a builder in a crate outside
+        // the boundary (`task`) that moves the vertices before a backend's builder sees them.
+        // A boundary crate (`math`) may hold one.
+        let (ws, mut files) = conforming();
+        files.insert(
+            "crates/math/src/lib.rs",
+            format!(
+                "{FORBID}pub struct Builder;\n\
+                 impl lactose_physics_api::MeshBuilder for Builder {{}}\n"
+            ),
+        );
+        assert_eq!(run(&ws, &files), NONE, "a backend's builder sits in its boundary crate");
+        let probe = "//! Review probe (collision-design, reviewer): a builder outside the boundary.\n\
+                     use std::sync::Arc;\n\
+                     \n\
+                     /// Moves the vertices with the platform's `sin` before the backend builds.\n\
+                     pub struct ReviewWeld(pub Box<dyn lactose_physics_api::MeshBuilder>);\n\
+                     \n\
+                     impl lactose_physics_api::MeshBuilder for ReviewWeld {\n\
+                     \x20   fn build(&self, mut source: MeshSource) -> Result<Arc<dyn BuiltMesh>> {\n\
+                     \x20       for vertex in &mut source.vertices {\n\
+                     \x20           vertex[1] = Scalar::from_f64(vertex[1].to_f64().sin());\n\
+                     \x20       }\n\
+                     \x20       self.0.build(source)\n\
+                     \x20   }\n\
+                     }\n";
+        files.insert("crates/task/src/lib.rs", "mod weld;\n");
+        files.insert("crates/task/src/weld.rs", probe);
+        let builder = |line: usize| {
+            format!(
+                "crates/task/src/weld.rs: line {line}: `impl MeshBuilder` in `lactose-task`, which is not a boundary crate; what builds a region's collision from its cooked source is half of that kind's loader, and sits in a boundary crate, where architecture section 8.2 holds it (D99, D174), or only in tests"
+            )
+        };
+        assert_eq!(run(&ws, &files), [builder(7)]);
+
+        // Under no path and over a type parameter; one compiled only for tests and another
+        // trait's implementation are not.
+        files.insert(
+            "crates/task/src/weld.rs",
+            "impl MeshBuilder for A {}\n\
+             impl<B: MeshBuilder> lactose_physics_api::MeshBuilder for Wrapped<B> {}\n\
+             #[cfg(test)]\nmod tests {\n    impl MeshBuilder for TestBuilder {}\n}\n\
+             impl Welder for B {}\n",
+        );
+        assert_eq!(run(&ws, &files), [builder(1), builder(2)]);
     }
 }
