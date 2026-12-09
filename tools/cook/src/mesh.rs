@@ -262,10 +262,11 @@ const IDENTITY: [f32; 16] =
 /// How far from the identity `binds_at_rest` lets an entry of a joint's place times its
 /// inverse bind matrix be: in the linear part, this; in the translation, this times one
 /// plus the joint's farthest coordinate from the origin. An exporter writes both matrices
-/// in `f32`, whose rounding leaves the product within about `1e-6` of the identity, and
-/// that much times the reach in the translation; a mesh bound in another pose differs by a
-/// turn or a shift the eye sees, `1e-2` radians or a millimetre a metre, a hundred times
-/// the tolerance and more.
+/// in `f32`, whose rounding over a chain of 64 joints leaves the product within a sixtieth
+/// of this (`a_bind_at_rest_passes_and_another_pose_does_not`); a mesh bound in another
+/// pose differs by a turn or a shift the eye sees, `1e-2` radians or a millimetre a metre,
+/// a hundred times the tolerance and more. It is a check of the source alone: the radius
+/// reads the joints' rest transforms and never the matrices.
 const BIND_TOLERANCE: f64 = 1e-4;
 
 /// Whether `inverse`, a joint's inverse bind matrix as glTF writes it, column-major, is the

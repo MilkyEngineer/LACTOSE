@@ -190,16 +190,17 @@ is written twice, or is neither `null` nor an index, is refused, naming the node
   primitive's.
 - **Skin.** Every mesh node has one skin, or none does; mixed are refused. `bones` is the
   skin's joint count, 1 to `Mesh::BONES_MAX`, and a skin vertex's joints index the skin's
-  `joints` in order. The render skeleton of lane `pose` binds them at the skeleton's rest,
-  so the mesh must be bound there. The skin's `inverseBindMatrices` are read for that
-  alone, the identity for each where it has none, as glTF has it. Each joint's place at
-  rest in the source's root space, times its inverse bind matrix, must be the identity
-  within `1e-4` on each entry of the turn and of the bottom row, and within `1e-4` times
-  one plus the joint's farthest coordinate on each entry of the translation, computed in
-  `f64` with additions, subtractions and products alone. An exporter's `f32` rounding
-  leaves the product within about `1e-6` of the identity, a hundred times less; a mesh
-  bound in another pose misses it by a turn or a shift the eye sees, `1e-2` radians or a
-  millimetre a metre, a hundred times more. A mesh bound in another pose is refused
+  `joints` in order. The render skeleton of lane `pose` binds them, with inverse bind
+  transforms taken from the joints' rest transforms. This kind reads the source's
+  `inverseBindMatrices` only to check them against those transforms, so the tolerance is
+  of the source and never enters the radius. A skin with none has the identity for each,
+  as glTF has it. Each joint's place at rest in the source's root space, times its inverse
+  bind matrix, must be the identity within `1e-4` on each entry of the turn and of the
+  bottom row, and within `1e-4` times one plus the joint's farthest coordinate on each
+  entry of the translation, computed in `f64` with additions, subtractions and products
+  alone. An exporter's `f32` rounding over a chain of 64 joints leaves the product within
+  a sixtieth of that; a mesh bound in another pose misses it by a turn or a shift the eye
+  sees, `1e-2` radians or a millimetre a metre. A mesh bound in another pose is refused
   (`Unsupported`), naming the joint, as is a count of matrices other than the joints'
   (`InvalidData`). Four influences a vertex. The weights are
   quantised to bytes that sum to 255. Each weight's share of their sum, times 255, is
