@@ -1107,7 +1107,9 @@ is `admit`'s to refuse.
 
 **`Texture`.** A header of 20 bytes: the version, the format (0 `Rgba8Unorm`, 1
 `Rgba8Srgb`), the width, the height and the mip count. Then the texels, `Texture::bytes`
-of them. `validate` refuses a side of zero or above `Texture::SIDE_MAX`, no mip or more
+of them. `Texture::bytes` is defined for any header: a count past `u64::MAX` saturates to
+`u64::MAX`, which no texels match, so a header of any sides is refused by its length
+without an overflow. `validate` refuses a side of zero or above `Texture::SIDE_MAX`, no mip or more
 than the full chain's count, `floor(log2(max(width, height))) + 1`, and texels of
 another length. Block-compressed formats are milestone 5's (D170).
 
