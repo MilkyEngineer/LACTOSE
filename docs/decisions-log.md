@@ -11227,6 +11227,22 @@ gate's wake is read from two debug spans** (§5.1, §20, §21, §22, `lactose-ta
   run that test alone runs with post-processing off, and the layer's wait ends at 60 s
   (`VK_QUEUE_THREAD_DEFAULT_TIMEOUT`), so a file of it taken at a later commit is the record as
   `-at-dfd276d` only by the owner's ruling.
+- Addendum (the owner's ruling, 2026-12-09, before session C; lane `desktop-record`): *session C
+  and the desktop's first sitting are the record, and a timing miss on the desktop is not proven.*
+  The desktop is `desktop-windows`, an AMD Ryzen 9 9950X under Windows with a Radeon RX 9060 XT on
+  AMD's driver 26.11.2, and `desktop-windows-igpu` is its integrated Radeon, on the same driver. It
+  sat on 9 December 2026, session C at `dfd276d` and its first sitting at `a539d60` (D151's
+  addendum), recorded in docs/verification.md's rows on the measurement commit of milestone 2 and
+  on the x86 half of milestones 0 and 1. Endpoint scanning ran on the desktop throughout and is in
+  every figure: a timing criterion the desktop passes stands, and one it misses is not proven,
+  which leaves the makespan's miss at both commits unproven. The desktop's second system and its
+  `LocalDumps` stay owed. Two findings of session C wait on the owner's ruling, on the planner's
+  reading of whether each is "a defect that only session C's driver shows", which moves the commit:
+  the integrated Radeon's canary of a read past a buffer under GPU-assisted validation, not heard,
+  with the gate's `failed: 1`; and the client's run lagged by 200 passes on the RX 9060 XT, which
+  failed with "the lag is too light here", 0 of 300 calls. Neither the signature of a lag's
+  stalled first timing run nor the racing test's hang of the addendum above occurred in the
+  sitting.
 
 **D166. The laptop's Intel UHD Graphics lacks the Vulkan backend's required set and leaves milestone
 2: the laptop's record is its RTX 4070's alone** (§12.1, §20, §22, `lactose-rhi-vulkan`,
