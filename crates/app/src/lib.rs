@@ -54,8 +54,9 @@ pub use shown::{
     Submitted, TARGETS, TargetIndex, build_shown,
 };
 pub use stream::{
-    CookedWorld, HostProbe, RegionScene, StoredRegion, StreamBudget, StreamConfig, StreamFrame,
-    StreamPace, StreamRefusal, StreamStats, Streamer, load_priority, simulation_loaders,
+    CookedWorld, HostProbe, RegionScene, SETTLE_LIMIT, StoredRegion, StreamBudget, StreamConfig,
+    StreamFrame, StreamPace, StreamRefusal, StreamStats, Streamer, load_priority,
+    simulation_loaders,
 };
 pub use world::{Start, WorldConfig};
 
@@ -157,7 +158,18 @@ const _: () = {
     copy::<StreamRefusal>();
     copy::<StreamStats>();
     copy::<HostProbe>();
-    // An unbounded budget refuses nothing, and a pinned region outranks every other.
+    // An unbounded budget refuses nothing under any tag, and a pinned region's loads are
+    // at the store's highest priority: none outranks them, though a source of priority 15
+    // or more in a region's own cell shares that priority.
     assert!(StreamBudget::UNBOUNDED.regions == u32::MAX);
+    let mut tag = 0;
+    while tag < StreamBudget::UNBOUNDED.region_bytes.len() {
+        assert!(StreamBudget::UNBOUNDED.region_bytes[tag] == u64::MAX);
+        tag += 1;
+    }
     assert!(load_priority(lactose_sim::RegionUrgency::PINNED).0 == u8::MAX);
+    // One wait for the driver is bounded, at the sixty seconds the suites give a load:
+    // long enough for a recorded session's loads, and short enough that a load which
+    // never ends fails with its region named before a test runner gives up on the process.
+    assert!(SETTLE_LIMIT.as_secs() == 60 && SETTLE_LIMIT.as_nanos() > TICK_PERIOD.as_nanos());
 };

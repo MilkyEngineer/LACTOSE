@@ -97,12 +97,15 @@ pub fn simulation_loaders() -> Vec<ErasedLoader> {
 pub struct StreamBudget {
     /// The streaming budget's regions resident at once: the regions the driver holds
     /// anything of the store for, loading, loaded, or unloaded with their diff still
-    /// running. A request past it waits, refused ([`StreamRefusal::Regions`]).
+    /// running. A request past it waits, refused ([`StreamRefusal::Regions`]). The driver
+    /// unloads nothing to make room, so a number below the regions one anchor keeps
+    /// loaded leaves that anchor's ring part loaded for as long as the anchor stays.
     pub regions: u32,
     /// A region's budget: the bytes of host memory one resident region may take under
     /// each tag, indexed by `AllocTag as usize`, its resident baseline counted
-    /// (`AllocTag::Asset`). `u64::MAX` is no limit under that tag. Read only where
-    /// [`StreamConfig::probe`] is `Some` ([`StreamRefusal::HostBytes`]).
+    /// (`AllocTag::Asset`). `u64::MAX` is no limit under that tag, however many regions
+    /// are resident: the product of [`StreamRefusal::HostBytes`] saturates. Read only
+    /// where [`StreamConfig::probe`] is `Some`.
     pub region_bytes: [u64; AllocTag::COUNT],
 }
 
@@ -130,10 +133,29 @@ pub enum StreamPace {
     /// A step does not begin until the driver is [`settled`](Streamer::settled): a region
     /// requested at the sync point of tick `T` enters with tick `T + 1` or is refused
     /// there, and an unload of tick `T` has its records kept before tick `T + 1` begins.
+    /// One wait lasts at most [`SETTLE_LIMIT`].
+    ///
     /// The session is then a function of its inputs, whatever order the store's work ends
-    /// in. What a SOUR session and a test run.
+    /// in, on two preconditions that are the binary's to meet (`README.md`, "Streaming",
+    /// *Determinism*): the store's index is fixed from the session's first hold, no mount
+    /// and no retire after it; and the store's memory budget refuses nothing
+    /// (`lactose_asset_api::MemoryBudget::UNBOUNDED`), while its IO window may be set.
+    /// The driver can see neither through the store's traits, so a session that breaks
+    /// one is not refused: it runs and waits as before, and its frames are then its
+    /// recorded input, as under [`Free`](Self::Free). What a SOUR session runs, and a
+    /// test that names the tick a region loads or unloads at.
     Lockstep,
 }
+
+/// The longest one wait for the driver lasts: a [`StreamPace::Lockstep`] step's, and the
+/// first step's of a world started from a save. Past it the step fails with
+/// `ErrorKind::ResourceExhausted`, the server kept and nothing stepped, and the error
+/// names each region waited for and what its load waits on; a later step waits again from
+/// where the driver stands (`README.md`, "Streaming", *Determinism*). Sixty seconds:
+/// longer than any load of a test or of a recorded session, and under the test runner's
+/// own limit, so a load that never ends fails with its region named and not as a test
+/// that was killed.
+pub const SETTLE_LIMIT: Duration = Duration::from_secs(60);
 
 /// What the assembly decides for a world's streaming: `WorldConfig::stream`, once
 /// `stream-impl` adds the field.
@@ -159,10 +181,12 @@ impl StreamConfig {
 /// it: the anchor's priority in the high four bits, capped at 15, and in the low four 15
 /// less the distance in cells, floored at zero. A higher anchor priority outranks any
 /// distance, the nearer of two regions of one priority loads first, and a pinned region
-/// (`RegionUrgency::PINNED`) is `LoadPriority(255)`. A priority above 15 reads as 15 and
-/// a distance above 15 as 15; among urgencies whose priority is at most 15 the result
-/// never falls as the urgency rises. Decides only the order the store starts loads in:
-/// the driver orders its own retries by the `RegionUrgency` itself.
+/// (`RegionUrgency::PINNED`) is `LoadPriority(255)`: at the top, and not alone there,
+/// since a source of priority 15 or more in the region's own cell maps to 255 as well. A
+/// priority above 15 reads as 15 and a distance above 15 as 15; among urgencies whose
+/// priority is at most 15 the result never falls as the urgency rises. Decides only the
+/// order the store starts loads in: the driver orders its own starts and the scene's turn
+/// by the `RegionUrgency` itself.
 #[must_use]
 pub const fn load_priority(urgency: RegionUrgency) -> LoadPriority {
     let priority = if urgency.priority > 15 { 15 } else { urgency.priority };
@@ -187,8 +211,14 @@ pub const fn load_priority(urgency: RegionUrgency) -> LoadPriority {
 /// render task, and none beside a pass of extract.
 pub trait RegionScene {
     /// Admits `region` with its asset set as the store pinned it, whole:
-    /// `PinnedTable::handles()`. A refusal is whole and is that region's alone.
-    fn admit(&mut self, region: RegionId, assets: &[UntypedHandle]) -> Result<()>;
+    /// `PinnedTable::handles()`. A refusal is whole and is that region's alone: after one
+    /// the scene holds what it held before the call.
+    ///
+    /// Returns the bytes the admission queued for later frames to carry
+    /// (`Admission::bytes`): those of each asset new to the scene and of the region's
+    /// static block, and nothing for an asset the scene already holds. The driver sums
+    /// them ([`StreamStats::admitted_bytes`], [`StreamStats::readmitted_bytes`]).
+    fn admit(&mut self, region: RegionId, assets: &[UntypedHandle]) -> Result<u64>;
 
     /// Lets `region` go. `NotFound` for a region the scene does not hold.
     fn release(&mut self, region: RegionId) -> Result<()>;
@@ -199,11 +229,13 @@ pub trait RegionScene {
     fn epoch(&self) -> u64;
 }
 
-/// The saved state of a region that is not loaded, as the driver holds it.
+/// The saved state of a region that is not loaded, as the driver holds it. A load reads it
+/// and changes nothing of it: it leaves [`Streamer::stored`] only when the world has
+/// loaded the region ([`Streamer::accepted`]), so a load that is cancelled, that fails or
+/// whose bundle the world refuses leaves it as it was.
 #[derive(Clone, Debug)]
 pub enum StoredRegion {
-    /// Records the session made or read: the diff of an unload's export, or a section
-    /// decoded and staged for a load that was then cancelled.
+    /// Records the session made: the diff of an unload's export.
     Records {
         /// The records, at the registry's schemas, against the region's current baseline.
         records: Arc<RegionRecords>,
@@ -216,14 +248,15 @@ pub enum StoredRegion {
     Section(Arc<EncodedSection>),
 }
 
-/// A request the driver could not meet, as a value: reported once from
-/// [`Streamer::poll`] or [`Streamer::sync_scene`] when it arises, counted in
-/// [`StreamStats`], logged once at `warn`. The request stands, and each variant says when
-/// it is tried again.
+/// A request the driver could not meet, as a value: reported from [`Streamer::poll`] or
+/// [`Streamer::sync_scene`] when it arises, and again only when its variant, its tag or
+/// its kind changes while the request stands; counted in [`StreamStats`] and logged at
+/// `warn` each time it is reported. The request stands, and each variant says when it is
+/// tried again.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum StreamRefusal {
-    /// [`StreamBudget::regions`] is full. Tried again when the driver lets a region go.
-    /// Of the requests that wait, the most urgent is tried first, then the lowest
+    /// [`StreamBudget::regions`] is full. The request waits, and starts at the first poll
+    /// that finds room: of the requests that wait, the most urgent first, then the lowest
     /// `RegionId`.
     Regions {
         /// The region that waits.
@@ -232,36 +265,49 @@ pub enum StreamRefusal {
         budget: u32,
     },
     /// Under `tag` the process holds more than the resident regions' budgets and one
-    /// more: `live` less the driver's floor is past `limit`. Tried again when the driver
-    /// lets a region go.
+    /// more: `live` is greater than `limit`. Both saturate, so no reading and no budget
+    /// overflows or underflows. The probe is read again at each poll while the request
+    /// waits, since a reading falls for reasons the driver does not see.
     HostBytes {
         /// The region that waits.
         region: RegionId,
         /// The first tag over, in `AllocTag::ALL`'s order.
         tag: AllocTag,
-        /// What the probe read, less what it read when the driver was built.
+        /// What the probe read less what it read when the driver was built, or zero
+        /// where the process has shrunk below that floor.
         live: u64,
-        /// `region_bytes[tag]` times the regions resident and one.
+        /// `region_bytes[tag]` times the regions resident and one, or `u64::MAX` where
+        /// the product is greater. A tag whose `region_bytes` is `u64::MAX` is never
+        /// over.
         limit: u64,
     },
     /// The store refused a load of the region's hold under one of its own budgets: the
-    /// hold failed with `ResourceExhausted`. Tried again, with a new hold, when the
-    /// driver lets a region go.
+    /// hold failed with `ResourceExhausted`. The load ends and its holds are released;
+    /// the request waits, and starts again from its first hold at the first poll after
+    /// the driver has let another region go.
     Store {
         /// The region that waits.
         region: RegionId,
         /// The store's failure.
         failure: AssetFailure,
     },
-    /// The scene refused the region's admission. The region is loaded and steps; its
-    /// static instances are not drawn. Offered again in each turn, one refused region a
-    /// turn, the most urgent first.
+    /// The scene does not hold the region at its current table. The region is loaded and
+    /// steps either way (`README.md`, "Streaming", *The scene*).
+    ///
+    /// - `ResourceExhausted`: a pool refused the admission. The scene holds nothing of
+    ///   the region and none of its static instances is drawn. It is offered again in
+    ///   later turns, one such region a turn, each in its turn.
+    /// - `VersionMismatch`: the driver made no call, because the region's table names an
+    ///   asset at another version than a region the scene holds and keeps. A region the
+    ///   scene already held stays held and drawn at the table it was given; one it did
+    ///   not hold stays out. Either is offered in the first turn the versions agree.
+    /// - Any other kind: `admit` refused the table itself. The scene holds nothing of
+    ///   the region, and it is offered again when its table moves or the scene is made
+    ///   anew, not before.
     Scene {
-        /// The region not shown.
+        /// The region whose current table the scene lacks.
         region: RegionId,
-        /// The kind of the scene's error: `ResourceExhausted` for a pool,
-        /// `VersionMismatch` while an older region holds a shared asset at another
-        /// version.
+        /// The kind, as above.
         kind: ErrorKind,
     },
     /// The region's table holds an index-only handle of a kind [`simulation_loaders`]
@@ -275,8 +321,10 @@ pub enum StreamRefusal {
         kind: AssetKind,
     },
     /// The region cannot be made ready: it is not in the layout (`NotFound`), its section
-    /// does not decode, its records do not stage or do not bundle. Not tried again while
-    /// the request stands; a `Cancel` and a new request try again.
+    /// does not decode, its records do not stage or do not bundle, a hold of its load
+    /// failed for a reason other than the store's budget, or a task of its load was
+    /// cancelled because the executor is shutting down (`Cancelled`). Not tried again
+    /// while the request stands; a `Cancel` and a new request try again.
     Load {
         /// The region that does not enter.
         region: RegionId,
@@ -313,10 +361,16 @@ pub struct StreamStats {
     pub refused_load: u64,
     /// Admissions the scene accepted, a region admitted again counted again.
     pub admitted: u64,
-    /// Admissions of a region the scene held at an older table: a release and an admit in
-    /// one turn, for a widened set or a later table. A scene made anew holds nothing,
-    /// so its admissions are counted in `admitted` alone.
+    /// The bytes those admissions queued, summed: what [`RegionScene::admit`] returned.
+    pub admitted_bytes: u64,
+    /// Of `admitted`, the admissions that followed the driver's own release of the region
+    /// for a table that moved, a widened set or a later table: in the turn of the release
+    /// or, where a pool refused that one, in a later turn. A scene made anew holds
+    /// nothing, so its admissions are counted in `admitted` alone.
     pub readmitted: u64,
+    /// Of `admitted_bytes`, the bytes those readmissions queued: what a moved table cost
+    /// the frames that carry the region again.
+    pub readmitted_bytes: u64,
     /// Records a rebase dropped, summed (`StagedRegion::dropped`).
     pub dropped_records: u64,
     /// Sections whose saved table was not the table the store resolved.
@@ -327,6 +381,9 @@ pub struct StreamStats {
     pub hold_longest: Duration,
     /// The longest `AssetResidency::release`.
     pub release_longest: Duration,
+    /// The longest [`Streamer::sync_scene`], on the frame's task: what a scene's turn
+    /// costs the frame it runs in, its releases and admissions together.
+    pub turn_longest: Duration,
 }
 
 /// What one [`Streamer::poll`] did.
@@ -334,7 +391,7 @@ pub struct StreamStats {
 pub struct StreamFrame {
     /// The regions whose bundle this poll put into the frame, ascending.
     pub entered: Vec<RegionId>,
-    /// The refusals that arose since the last poll, in ascending region order.
+    /// The refusals this poll reports, in ascending region order.
     pub refusals: Vec<StreamRefusal>,
 }
 
@@ -345,18 +402,27 @@ pub struct StreamFrame {
 ///
 /// **Ownership.** One owner, the task that drives the frame; every method takes `&mut
 /// self` or `&self` from that task and none blocks or waits. The driver holds, by
-/// `RegionId`: each region's two holds as `HoldId` values, never keys and never saved;
-/// the baseline, the staged records and the pinned table of each region it loads; the
-/// join handle of each background task it started. Steps of the store (`hold`, `release`)
-/// and pure work (`EncodedSection::decode`, `Loader::stage`, `Loader::bundle`,
+/// `RegionId`: each region's holds as `HoldId` values, never keys and never saved; the
+/// baseline, the staged records and the pinned table of each region it loads; the join
+/// handle of each background task it started; and a clone of the executor it was built
+/// with, on which all of them run. Steps of the store (`hold`, `release`) and pure work
+/// (`EncodedSection::decode`, `Loader::stage`, `Loader::bundle`,
 /// `RegionRecords::from_export`) run on `WorkerClass::Background` tasks and come back
 /// through their join handles, which [`poll`](Self::poll) looks at and never awaits.
-/// Lookups (`generation`, `pinned`) are made from the owner's thread and never wait
-/// (D173). What is shared between threads is immutable or the store's own: the
+/// Lookups (`generation`, `pinned`, `newest`) are made from the owner's thread and never
+/// wait (D173). What is shared between threads is immutable or the store's own: the
 /// `Arc<dyn AssetResidency>`, `Arc<Baseline>`, `Arc<RegionRecords>`,
 /// `Arc<EncodedSection>`, `Arc<SchemaTable>`, `Arc<Migrations>` and the layout's handle.
 /// The driver has no lock, no atomic and no channel of its own.
+///
+/// **A hold's name is never lost.** A `HoldId` is plain data and a hold has no other
+/// owner, so a task that may return one is never dropped: where the driver no longer
+/// wants the hold (a `Cancel`, a load that ended, the driver's own drop), the task moves
+/// into the background task that releases, which awaits it and releases the name it
+/// returns. Where a new hold takes the place of an old one, the old one is released only
+/// after the new one's task has returned its name (`README.md`, "Streaming", *Holds*).
 pub struct Streamer {
+    executor: Executor,
     cooked: CookedWorld,
     config: StreamConfig,
 }
@@ -364,10 +430,14 @@ pub struct Streamer {
 impl Streamer {
     /// A driver over `cooked` for a world of `schemas` and `migrations`, holding `stored`
     /// as the saved state of the regions not loaded (a `SavedWorld`'s regions, or none).
-    /// Samples `config.probe` once for the floor the region budget is measured from. It
-    /// makes no call on the store.
+    /// Keeps a clone of `executor`, on which every task of the driver's runs, the one its
+    /// drop starts among them; the store behind `cooked` keeps one as well, so the driver
+    /// adds no owner the pools did not already have. Samples `config.probe` once for the
+    /// floor the region budget is measured from. It makes no call on the store and starts
+    /// no task.
     #[must_use]
     pub fn new(
+        executor: &Executor,
         cooked: CookedWorld,
         schemas: Arc<SchemaTable>,
         migrations: Arc<Migrations>,
@@ -377,111 +447,190 @@ impl Streamer {
         todo!("stream-impl: the streaming driver (D175)")
     }
 
-    /// Answers `RegionRequest::Load { region }`: the region is wanted at `urgency`
-    /// (`RegionLifecycle::urgency`, or `RegionUrgency::PINNED` for a region a start
-    /// queues). Under the budgets, starts the region's load: a hold on its baseline alone
-    /// (`RegionBaseline::id` of the layout's hash for it) at [`load_priority`], taken on
-    /// a background task. A region already wanted is left as it is.
-    pub fn request(&mut self, executor: &Executor, region: RegionId, urgency: RegionUrgency) {
+    /// Answers `RegionRequest::Load { region }`: records that the region is wanted at
+    /// `urgency` (`RegionLifecycle::urgency`, or `RegionUrgency::PINNED` for a region a
+    /// start queues), and does no more. The next [`poll`](Self::poll) starts the load or
+    /// refuses it, among every request that waits, the most urgent first. So of two
+    /// requests made between two polls the more urgent is served first, whichever was
+    /// made first. A region already wanted, loading or loaded is left as it is. A region
+    /// whose unload's diff is still running is recorded like any other, and its load
+    /// starts once those records are kept.
+    pub fn request(&mut self, region: RegionId, urgency: RegionUrgency) {
         todo!("stream-impl: a region's request (D175)")
     }
 
-    /// Tells the driver the urgency of a region it is loading has changed. Where
-    /// [`load_priority`] of it is higher than the one its holds were taken at, the driver
-    /// takes a second hold at the new priority and releases the first (D173, "a method
-    /// that changes a hold's priority"); a lower one changes nothing.
-    pub fn urgency(&mut self, executor: &Executor, region: RegionId, urgency: RegionUrgency) {
+    /// Tells the driver the urgency of a region that waits or is loading: from now on the
+    /// driver orders the region by `urgency` (`README.md`, "Streaming", *Order*). Where
+    /// the region is loading and [`load_priority`] of it is higher than the priority the
+    /// hold its load waits on was taken at, the driver takes a second hold on the same
+    /// set at the new priority, on a background task, and releases the first only once
+    /// the second's task has returned its name (D173, "a method that changes a hold's
+    /// priority"): released first, a waiting load that the first hold alone wanted would
+    /// be cancelled and then accepted again behind its equals. A lower priority changes
+    /// no hold. A region that is loaded, or not wanted, is left as it is.
+    pub fn urgency(&mut self, region: RegionId, urgency: RegionUrgency) {
         todo!("stream-impl: a load's priority follows its anchor (D175)")
     }
 
-    /// Answers `RegionRequest::Cancel { region }`: the request is withdrawn, the region's
-    /// holds are released on a background task, and what the load had staged from a
-    /// section is kept as [`StoredRegion::Records`]. A bundle already put into a frame is
-    /// the world's to refuse.
-    pub fn cancel(&mut self, executor: &Executor, region: RegionId) {
+    /// Answers `RegionRequest::Cancel { region }`: the request is withdrawn. A load in
+    /// progress ends and its holds are released on a background task; a hold whose name a
+    /// task has yet to return is among them, that task moving into the release, awaited
+    /// there and never dropped. The region's stored state is as it was. A bundle already
+    /// put into a frame is the world's to refuse, and [`refused`](Self::refused) then
+    /// ends it.
+    pub fn cancel(&mut self, region: RegionId) {
         todo!("stream-impl: a cancelled request releases its holds (D175)")
     }
 
-    /// Before each step, on the task that drives the frame: takes what the driver's
-    /// background tasks finished, reads the store's generation and looks at each hold
-    /// that is owed a look (`AssetResidency::pinned`: once when the hold's name is taken,
-    /// once for each move of the generation, never otherwise), moves each region's load
-    /// on, and fills `input`:
+    /// Before each step, on the task that drives the frame. In this order:
+    ///
+    /// 1. it reads the store's generation, once, before any look;
+    /// 2. it starts the requests that wait, as the budgets allow with the driver as it
+    ///    stood when the poll was called: the most urgent first, then the lowest
+    ///    `RegionId`; a request the budgets refuse is reported here (`README.md`,
+    ///    "Streaming", *Budgets*);
+    /// 3. working the regions in ascending `RegionId` order, it takes what the driver's
+    ///    background tasks finished, looks at each hold that is owed a look
+    ///    (`AssetResidency::pinned`: once when the hold's name is taken, and again
+    ///    whenever the generation read in step 1 is not the one read in step 1 of the
+    ///    poll of its last look; never otherwise) and moves each region's load on.
+    ///
+    /// A driver that read the generation after its looks would miss a publication made
+    /// between the two and never look again. It fills `input`:
     ///
     /// - `loaded` gains the bundle of every region whose load is whole: its baseline, its
     ///   staged records and its pinned table (`RegionBundle::assets` is `Some`: a region
-    ///   never enters without the table of its set);
-    /// - an entry of `loaded` the caller put there for a region the driver stores is
-    ///   replaced by the stored state, the entry lending its mode, its baseline and its
-    ///   table (`README.md`, "Saves and loads");
-    /// - `assets` gains a loaded region's later table, when its hold comes to read
-    ///   another: a widened set, or a version the store published since;
-    /// - `failures` gains each distinct failure of a hold once.
+    ///   the driver loads never enters without the table of its set);
+    /// - an entry of `loaded` the caller put there for a region the driver stores and is
+    ///   not loading itself is replaced by the stored state, built here, on the task that
+    ///   drives the frame, as `Server::step` builds it today: the section decoded if it
+    ///   is one, then `Loader::stage` over the entry's baseline and `Loader::bundle` in
+    ///   the entry's mode with the entry's table as it is, `None` included. The driver
+    ///   takes no hold for such a region and does not widen its table: a caller that
+    ///   carries its own bundles answers for their tables. A stored state that cannot be
+    ///   staged or bundled is [`StreamRefusal::Load`], the entry leaves the frame and the
+    ///   stored state is kept;
+    /// - `assets` gains a loaded region's later table, when a hold of the region comes to
+    ///   read another: a widened set, or a version the store published since;
+    /// - `failures` gains the failure of a hold that failed, once the answer is final
+    ///   (no asset of the hold's set is still `Pending` to `AssetCatalog::newest`), and
+    ///   each distinct failure once for a region while it stays wanted or loaded
+    ///   (`README.md`, "Streaming", *Failures*).
     ///
-    /// Regions are worked in ascending `RegionId` order, so what a poll leaves in `input`
-    /// is a function of which work had ended, never of the order it ended in. Fails only
-    /// where an unload's diff failed: that region's saved state is lost, and the caller
-    /// ends the world as `Server::step` does today.
-    pub fn poll(&mut self, executor: &Executor, input: &mut TickInput) -> Result<StreamFrame> {
+    /// What a poll leaves in `input` is a function of which work had ended, never of the
+    /// order it ended in. Fails only where an unload's diff failed: that region's saved
+    /// state is lost, and the caller ends the world as `Server::step` does today.
+    pub fn poll(&mut self, input: &mut TickInput) -> Result<StreamFrame> {
         todo!("stream-impl: the driver's poll (D175)")
     }
 
-    /// After a step, for a bundle of the caller's own that the sync point accepted (a
-    /// `Directed` frame's entry for a region the driver did not store): records the
-    /// baseline the region loaded over, which its unload diffs against. The driver holds
-    /// nothing of the store for such a region.
+    /// After a step, for each bundle of the step's frame that the sync point loaded, the
+    /// driver's own or the caller's, with the bundle's baseline. The region is loaded
+    /// from here on: its [`StoredRegion`], if the driver held one, leaves
+    /// [`stored`](Self::stored) now and not before; the driver records the baseline,
+    /// which the region's unload diffs against; and the records of an unload of the same
+    /// region whose diff is still running are dropped when they come, since the frame
+    /// replaced the region. For a caller's own bundle (a `Directed` frame's entry) the
+    /// driver holds nothing of the store and no table, and offers the region to no scene.
     pub fn accepted(&mut self, region: RegionId, baseline: Arc<Baseline>) {
-        todo!("stream-impl: a caller's bundle, recorded for its unload (D175)")
+        todo!("stream-impl: a bundle the world loaded (D175)")
+    }
+
+    /// After a step, for each bundle of the step's frame that the sync point refused (a
+    /// `LoadFailure`): the region is not loaded and its stored state is as it was. A
+    /// load of the driver's own ends there: its holds are released on a background task,
+    /// and the region is not offered again while its request stands; a `Cancel` and a new
+    /// request try again. The world's `LoadFailure` is the report, and the driver adds no
+    /// refusal of its own.
+    pub fn refused(&mut self, region: RegionId) {
+        todo!("stream-impl: a bundle the world refused (D175)")
     }
 
     /// After a step, for each export the lifecycle made (an unload, under either
     /// control): the save's code path. Starts `RegionRecords::from_export` on a
-    /// background task against the baseline the region loaded over, which the driver
-    /// still holds; when the records are kept ([`StoredRegion::Records`], with the table
-    /// the region had), and only then, releases the region's holds. Until they are kept
-    /// the region is not [`settled`](Self::settled), a request for it waits, and a save
+    /// background task against the baseline the driver has recorded for the region when
+    /// the call is made, which the region's hold keeps resident. So the caller makes it
+    /// before [`accepted`](Self::accepted) for a region that was loaded when the step
+    /// began, and after it for a region the step itself loaded.
+    ///
+    /// When the records are kept ([`StoredRegion::Records`], with the table the region
+    /// had), and only then, the region's holds are released, on a background task.
+    /// Released first, the store would unload the baseline while the diff still reads it
+    /// through its handle, and those bytes would be alive and charged to no budget for as
+    /// long as the diff ran. Until the records are kept the driver is not
+    /// [`settled`](Self::settled), a request for the region does not start and a save
     /// point waits, so every reader of the region's records sees the export of one tick.
-    pub fn unloaded(&mut self, executor: &Executor, export: RegionExport) {
+    pub fn unloaded(&mut self, export: RegionExport) {
         todo!("stream-impl: an unload is the save's diff (D175)")
     }
 
     /// After a step, for each `RegionLifecycle::take_resident_assets` entry: the region's
-    /// set gains the assets a resident names beyond its table. The driver takes a second
-    /// hold on the widened set and releases the first; when it is pinned, the region's
-    /// table is replaced through `TickInput::assets` and the scene is given the region
-    /// again.
-    pub fn widen(&mut self, executor: &Executor, residents: ResidentAssets) {
+    /// set gains the assets a resident names beyond its table. The driver takes a hold on
+    /// the wider set, on a background task, at [`load_priority`] of the urgency it last
+    /// had for the region, and keeps the region's own hold beside it. When the wider hold
+    /// answers `Ready`, its table replaces the region's through `TickInput::assets`, the
+    /// wider hold becomes the region's, and only then is the hold before it released; the
+    /// scene is given the region again in its turn. A wider hold that fails is reported
+    /// as a failure and released, and the region keeps the hold and the table it had
+    /// (`README.md`, "Streaming", *Widening*). An entry for a region that is not loaded
+    /// is dropped.
+    pub fn widen(&mut self, residents: ResidentAssets) {
         todo!("stream-impl: a region's set widens for a resident (D175)")
     }
 
     /// The scene's turn, once in each frame of a shown world that draws, while the task
     /// that drives the frame owns the render side and a region is open (`README.md`,
-    /// "Streaming", *The scene*): releases from `scene` every region that is no
-    /// longer loaded, then admits, most urgent first, every loaded region whose pinned
-    /// table the scene has not been given, with `PinnedTable::handles()`. A region the
-    /// scene holds at an older table is released and admitted in this one call, so no
-    /// frame is prepared between the two; if the admission is refused the region is
-    /// admitted again with the table it had. A scene whose [`epoch`](RegionScene::epoch)
-    /// has moved is given every loaded region again. Returns the refusals that arose.
-    /// Makes no call on the store and starts no task.
+    /// "Streaming", *The scene*, which is the rule in full). From its own records of what
+    /// it gave `scene`, and before any call that could be refused, the driver decides
+    /// what the turn does:
+    ///
+    /// 1. A scene whose [`epoch`](RegionScene::epoch) has moved holds nothing: the driver
+    ///    forgets what it gave.
+    /// 2. Every region the scene holds that is no longer loaded is released.
+    /// 3. A region the scene holds at an older table than its current one either moves
+    ///    or is held back. It is held back, and stays held and drawn at the table the
+    ///    scene has, while its current table names an asset at another version than the
+    ///    table the scene would still hold for another region after the turn. Every
+    ///    region that moves is released before any is admitted, and each is then admitted
+    ///    with its current table: no frame is prepared between the two.
+    /// 4. Every loaded region the scene does not hold is admitted with its current table,
+    ///    in the driver's order, unless that table names an asset at another version than
+    ///    a region the scene holds, in which case no call is made; of the regions a pool
+    ///    refused before, one is offered a turn.
+    ///
+    /// A refused admission leaves the region held by no scene, and
+    /// [`StreamRefusal::Scene`] says by its kind when it is offered again; the driver
+    /// never admits a region again with an older table. Returns the refusals to report.
+    /// Makes no call on the store and starts no task, and nothing it records is read by
+    /// [`poll`](Self::poll), by [`settled`](Self::settled) or by a budget.
     pub fn sync_scene(&mut self, scene: &mut dyn RegionScene) -> Vec<StreamRefusal> {
         todo!("stream-impl: a region's arrival and departure reach the scene (D175)")
     }
 
-    /// Whether nothing the driver waits for could change a later frame: every request has
-    /// entered a frame or stands refused or failed; every hold the driver has answered
-    /// `Ready` at its last look, with that table in a frame, or `Failed`, with that
-    /// failure in one, so a widened set and a version the store is still loading are
-    /// waited for; every unload's records are kept; and no background task of the
-    /// driver's is in flight. What [`StreamPace::Lockstep`] waits for before a step, and
-    /// a save point before it reads [`stored`](Self::stored).
+    /// Whether nothing the driver waits for could change a later frame: no request waits
+    /// that the next poll would start; every load that began has put its bundle into a
+    /// frame or has ended, refused or failed; every hold the driver has answered `Ready`
+    /// at its last look, with that table in a frame, or `Failed`, with that failure in
+    /// one, so a widened set's table is waited for; every unload's records are kept; and
+    /// no background task of the driver's is in flight, a release among them.
+    ///
+    /// What [`StreamPace::Lockstep`] waits for before a step, and the first step of a
+    /// world started from a save. It is not what a save point waits for, which is the
+    /// unloads' diffs alone (`README.md`, "Streaming", *Saves*). It says nothing of a
+    /// version the store has yet to load because its index changed: a hold answers
+    /// `Ready` with the table it has until that load ends, and the driver cannot see one
+    /// coming (*Determinism*). Nothing the scene's turn records is read here.
     #[must_use]
     pub fn settled(&self) -> bool {
         todo!("stream-impl: whether the driver is settled (D175)")
     }
 
-    /// The saved state of every region that is not loaded: what a save point writes
-    /// beside the loaded regions' exports. Never a loaded region.
+    /// The saved state of every region the world has not loaded: what a save point writes
+    /// beside the loaded regions' exports. A region leaves it at
+    /// [`accepted`](Self::accepted) and by no other call, and enters it when its unload's
+    /// records are kept; a load in progress, a cancelled load, a bundle in a frame not
+    /// yet stepped and a bundle the world refused leave it as it was. Never a loaded
+    /// region.
     #[must_use]
     pub fn stored(&self) -> &BTreeMap<RegionId, StoredRegion> {
         todo!("stream-impl: the regions not loaded (D175)")
@@ -498,12 +647,21 @@ impl Streamer {
     pub fn stats(&self) -> StreamStats {
         todo!("stream-impl: the driver's counts (D175)")
     }
+}
 
-    /// Ends the driver: releases every hold it has, the ones whose names its tasks have
-    /// yet to return among them, in one detached background task. The store is the
-    /// binary's to shut down after its worlds.
-    pub fn shutdown(self, executor: &Executor) {
-        todo!("stream-impl: the driver's holds released at the end (D175)")
+/// The end of a driver, on every path: a `Server` shut down, one lost to a failed step, a
+/// test that returns. One detached background task, on the executor the driver was built
+/// with, releases every hold the driver has: the names it holds, and those its tasks have
+/// yet to return, each such task moved into that one and awaited there. The same task
+/// drops the driver's tables and baselines and its `Arc` of the store, so nothing large
+/// is dropped on the thread that drops the driver. The drop waits for nothing.
+///
+/// On an executor that has shut down the task is dropped where it is spawned and the
+/// holds are not released: the store's own end, which the binary runs after its worlds,
+/// frees what they kept.
+impl Drop for Streamer {
+    fn drop(&mut self) {
+        todo!("stream-impl: the driver's holds released at its end (D175)")
     }
 }
 

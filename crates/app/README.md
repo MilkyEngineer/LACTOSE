@@ -106,7 +106,7 @@ table it is.
 
 | `CookedWorld`, `simulation_loaders` | The cooked world a binary runs, which replaces `Cooked`: the store by its residency surface and the region layout; and the one list of the engine's loaders every binary whose worlds step registers (D175, facade) |
 | `Streamer`, `StreamFrame`, `StoredRegion` | The streaming driver of one server world: a region's load from the store, its unload as the save's diff, the records of the regions not loaded, and each loaded region offered to a scene (D175, facade) |
-| `StreamConfig`, `StreamBudget`, `StreamPace`, `HostProbe`, `load_priority` | What the assembly decides for a world's streaming: the budgets, how host memory is read, whether a step waits for the driver; and the store's priority for a region's urgency (D175; `load_priority` implemented) |
+| `StreamConfig`, `StreamBudget`, `StreamPace`, `SETTLE_LIMIT`, `HostProbe`, `load_priority` | What the assembly decides for a world's streaming: the budgets, how host memory is read, whether a step waits for the driver; the longest one such wait lasts; and the store's priority for a region's urgency (D175; `load_priority` and the constant implemented) |
 | `StreamRefusal`, `StreamStats` | Each request the driver could not meet as a value, and the counts beside it (D175, facade) |
 | `RegionScene` | What a shown world's render side is to the driver: a region's arrival and departure at the GPU scene, and whether the scene was made anew (D175; `stream-impl` makes it a supertrait of `RenderSide`) |
 
@@ -115,13 +115,14 @@ table it is.
 | Consumer | Needs | Where |
 |---|---|---|
 | `stream-impl` | Every signature it fills and every older one it changes, with the order of a region's load, the thread of each call and the test that holds each rule | Module `stream`; "Streaming", "What `stream-impl` changes", "Proof for D175" |
-| The renderer (`scene-impl`, then `stream-impl`; `lactose-app-client`'s object) | When an arrival is offered, with what, from which task, when a refused one is offered again, how a held region takes a later table, what happens after a lost device | `RegionScene`, called from `Streamer::sync_scene` in the scene's turn, where `prepare` could be called; "Streaming", *The scene* |
-| The store (`residency-impl`) | That no step of it runs on a frame's thread, how often `pinned` is asked, who releases what and when | "Streaming", *Threads* and *A region's load*: `hold` and `release` on background tasks, `pinned` once at a hold's name and once for each move of the generation |
+| The renderer (`scene-impl`, then `stream-impl`; `lactose-app-client`'s object) | When an arrival is offered, with what, from which task, when a refused one is offered again, how a held region takes a later table, that no arrival is offered which a version would refuse, what a readmission needs of the texture pools, what happens after a lost device | `RegionScene`, called from `Streamer::sync_scene` in the scene's turn, where `prepare` could be called; `admit` returns `Admission::bytes`; "Streaming", *The scene* |
+| The store (`residency-impl`) | That no step of it runs on a frame's thread, how often `pinned` is asked, who releases what and when | "Streaming", *Threads*, *Holds*, *Looks* and *Failures*: `hold` and `release` on background tasks; `pinned` once at a hold's name and again in a poll whose generation is not the one of that hold's last look; `newest` of each asset of a hold that answered `Failed`; a task that may return a hold's name never dropped; a new hold's name taken before the hold it replaces is released |
 | `collision-impl` | That a region's table is installed no later than the tick the region enters `Simulated`, and its loader registered in every binary whose worlds step | A region enters with its table in its bundle, always; `simulation_loaders` and `StreamRefusal::Loader` |
 | `persist-stream`, `cook-region` | Which of their calls the driver makes, in which order, on which worker | "Streaming", *A region's load* and *Saves* |
 | `io-measure` (rows 127 to 129) | A streaming load whose bytes in flight it can bound and whose peak it can read, with nothing of the driver in the way | The driver sets no budget of the store's and submits no read: `lactose_asset_api::Budgets` through the binary's `set_budgets`, `ResidencyStats::in_flight_peak` |
 | `measure-m3`'s `region-cycle` | A 100,000-row region unloaded and reloaded sixty times in the headless binary; the unload's diff and the reload's stage and bundle as times it can read; the longest store step; the contention of the store's locks | An `Anchored` headless world whose `StreamingTarget` or anchor it moves; `StreamStats::{unloaded, entered, hold_longest, release_longest, looks}`; the pure calls timed directly (`crates/persist/README.md`, consumers) |
-| `budgets` (decision 5.14) | Each budget's shape, its refusal as a value and a counter, where its number is set | `StreamBudget`, `StreamRefusal::{Regions, HostBytes, Store, Scene}`, `StreamStats::refused_*`; `WorldConfig::stream` |
+| `measure-m3`'s `memory-m3` | What a readmission costs a shown world that streams, on a device: the bytes it queues again, the frames its region's static instances go undrawn, the texture pool's slots and bytes across it, the scene's longest turn | `StreamStats::{readmitted, readmitted_bytes, admitted_bytes, turn_longest, refused_scene}` through `Server::stream`; the renderer's `RegionStatus::pending` and `MemoryReport`, which the binary reads from its own render side; "Streaming", *The scene* |
+| `budgets` (decision 5.14) | Each budget's shape, its refusal as a value and a counter, where its number is set; what the texture pool's headroom is for | `StreamBudget`, `StreamRefusal::{Regions, HostBytes, Store, Scene}`, `StreamStats::refused_*`; `WorldConfig::stream`; "Streaming", *Budgets*, which states the headroom rule and ends with what the lane holds its numbers to |
 | `game-sim` (row 84) | To want a region ahead of any anchor, with nothing of this crate named | `lactose_sim::StreamingTarget` (`crates/sim/README.md`, "Streaming"); the driver answers the request it causes like any other |
 | `app-headless` (milestone 1) | Start an executor, an IO pool and a server world from the game's registrations, run N ticks at tick rate, report the hash, save, shut down in order; `main` returns the first fatal error | `Headless::{start, run, hash, save, shutdown}`, `RunReport`; the policy's `Stop` is `main`'s `Err` |
 | | The same from a save, losing no saved region | `load` before any world exists, `Start::Loaded`, the store ("Saves and loads" below) |
@@ -2464,15 +2465,17 @@ crate may rely on from that lane's merge; "Proof for D175" names what holds it.
   local world (decision 5.10). The lifecycle of `lactose-sim` decides what is wanted, from
   the anchors, the pinned regions and the `StreamingTarget`s; the driver answers. Under
   `Directed` a world loads what its frames carry, as before D175, and the driver's part is
-  the records of the regions that unload and the regions of a `Start::Loaded`. A
-  prediction world and a `Client` world have no driver (*The remote client*, below).
-- **A region's load, in order.** Each step begins from `Streamer::poll`, on the task that
-  drives the frame; what runs elsewhere says so.
-  1. `request(region, urgency)`. A region not in the layout is `StreamRefusal::Load`
-     (`NotFound`). The budgets are applied (*Budgets*). Then a hold on the baseline alone,
-     the set of the one ID `RegionBaseline::id(entry.baseline)`, at
+  the records of the regions that unload and the regions of a `Start::Loaded` (*A caller's
+  bundles*). A prediction world and a `Client` world have no driver (*The remote client*,
+  below).
+- **A region's load, in order.** `request(region, urgency)` records the request and does
+  no more. Each step below begins from `Streamer::poll`, on the task that drives the
+  frame; what runs elsewhere says so.
+  1. A poll starts the request (*A poll*, *Budgets*). A region not in the layout is
+     `StreamRefusal::Load` (`NotFound`). Otherwise the driver takes a hold on the baseline
+     alone, the set of the one ID `RegionBaseline::id(entry.baseline)`, at
      `load_priority(urgency)`: `AssetResidency::hold` runs on a `WorkerClass::Background`
-     task and the driver keeps the task until it has the `HoldId`.
+     task and the driver keeps the task until it has the `HoldId` (*Holds*).
   2. `pinned(hold)` answers `Ready`: the baseline is the table's one handle, downcast to
      `RegionBaseline`.
   3. On a background task: the region's records, which are its `StoredRegion::Section`
@@ -2482,9 +2485,11 @@ crate may rely on from that lane's merge; "Proof for D175" names what holds it.
      if the records name another, and the region's asset set, which is the baseline's
      set, its spawnable set and the assets the records' residents name.
      `StagedRegion::dropped` is counted and logged at `warn`, a count for each region.
+     The load reads the stored state and changes nothing of it (*Saves*).
   4. A second hold, on that set with the baseline's ID in it, taken the same way; the
-     first is released once the second's name is taken, so the baseline is resident from
-     step 2 until the region's last hold goes, which is what an unload's diff needs.
+     first is released once the second's task has returned its name, so the baseline is
+     resident from step 2 until the region's last hold goes, which is what an unload's
+     diff needs.
   5. `pinned` of the second hold answers `Ready` with the region's `PinnedTable`. A table
      with an index-only handle of a kind `simulation_loaders` names is
      `StreamRefusal::Loader`. A section's saved table that is not this table is counted
@@ -2492,107 +2497,277 @@ crate may rely on from that lane's merge; "Proof for D175" names what holds it.
      store's. On a background task: `Loader::bundle(&staged.records, baseline, mode,
      Some(pinned))`, `mode` being `Frozen` under `Anchored`, where the policy decides
      from then on, and `Simulated` for a `Start::Loaded` region under `Directed`.
-  6. The next `poll` puts the bundle into `TickInput::loaded`. So a region never enters a
-     tick without the table of its whole set, and never before every asset of the set is
-     published and resident (decision 5.11; the plan's proof for `stream-impl`).
+  6. The next `poll` puts the bundle into `TickInput::loaded`. So a region the driver
+     loads never enters a tick without the table of its whole set, and never before every
+     asset of the set is published and resident (decision 5.11; the plan's proof for
+     `stream-impl`).
+  7. After the step the driver is told what the sync point did with the bundle.
+     `accepted(region, baseline)`: the region is loaded, its stored state leaves
+     `Streamer::stored`, and the scene is offered it from its next turn.
+     `refused(region)`, for a bundle the sync point refused (a `LoadFailure`: a request
+     cancelled in the same frame, *The cooked-home check*): the load ends, its holds are
+     released, the stored state is as it was, and the region is not offered again while
+     the request stands. The world's `LoadFailure` is the report, and the driver adds no
+     refusal of its own.
   A step that fails ends the load: a hold's failure as *Failures* says, anything else as
   `StreamRefusal::Load` with the error's kind, logged at `warn`, the region's holds
-  released. The lifecycle keeps the region requested and does not ask again; a `Cancel`
-  and a new `Load`, which the policy issues when the region leaves and re-enters the
-  ring, try again.
-- **Looks.** The driver reads `AssetCatalog::generation` once in each `poll`. It calls
-  `pinned(hold)` once when it takes a hold's name and once for each live hold when the
-  generation has moved since its last look, and at no other time: not after a scene's
+  released; a task whose handle answers `Cancelled`, the executor shutting down, is that
+  case with that kind. The lifecycle keeps the region requested and does not ask again; a
+  `Cancel` and a new `Load`, which the policy issues when the region leaves and re-enters
+  the ring, try again.
+- **A poll.** `poll` does three things, in this order.
+  1. It reads `AssetCatalog::generation`, once, before any look. Read after the looks, a
+     publication made between a look and the read would be recorded as seen by a hold
+     that was looked at before it, no later move would come for it, and the hold would
+     never be looked at again.
+  2. It starts the requests that wait, as *Budgets* allows with the driver as it stood
+     when the poll was called: in *Order*, each start counting against the budgets for
+     the next. So of two requests made between two polls the more urgent is served,
+     whichever was made first, and what a poll starts or refuses is decided before the
+     poll takes anything a task finished. A request for a region whose unload's diff is
+     still running is passed over, neither started nor refused, until those records are
+     kept.
+  3. It works the regions in ascending `RegionId` order: for each it takes what the
+     region's tasks finished, looks at each hold of the region that is owed a look
+     (*Looks*), and moves the load on.
+  A poll blocks on nothing and awaits no task. What it leaves in a frame is a function of
+  which work had ended when it ran, never of the order that work ended in.
+- **Order.** Where the driver orders regions (the starts of a poll, the admissions of a
+  scene's turn) the greater `RegionUrgency` comes first, then the lower `RegionId`. A
+  region's urgency is the one the driver last had for it: its request's, or that of the
+  latest `urgency` call made while the region waited or loaded. The lifecycle reports no
+  urgency for a loaded region (`RegionLifecycle::urgency` is `Some` exactly for a
+  requested one), so a loaded region keeps the urgency it loaded with until it unloads:
+  among loaded regions the scene's order is the order they were wanted in, not where the
+  anchors are now, and a widening's hold is taken at `load_priority` of that urgency.
+- **Looks.** The driver calls `pinned(hold)` once when it takes a hold's name, and again
+  for a live hold in each poll whose generation, read in step 1, is not the one read in
+  step 1 of the poll of that hold's last look; and at no other time: not after a scene's
   refusal and not after a lost device, since it keeps each loaded region's `PinnedTable`
-  (verification, the row on `pinned`'s cost; `StreamStats::looks`).
+  (verification, the row on `pinned`'s cost; `StreamStats::looks`). Where a look answers
+  `Failed` it also asks `AssetCatalog::newest` of each asset of the hold's set, in that
+  poll (*Failures*). Every one of these is a lookup and waits for nothing (D173).
+- **Holds.** A `HoldId` is plain data and a hold has no owner but the driver, so a name
+  that is lost keeps its content resident for the store's life. Five rules keep each one.
+  - *A task that may return a name is never dropped.* Dropping a task cancels it only at
+    a point where it is suspended, and `hold` has none, so the hold of a dropped task
+    would stand with no name. Where the driver stops wanting a hold whose task is in
+    flight (a `Cancel`, a load that ends, the driver's end) the task moves into the
+    background task that releases, which awaits it and releases the name it returns.
+  - *One hold task for a region at a time.* A step that would take another hold for a
+    region (step 4 of a load, an urgency that rose, a widening) waits for the region's
+    task in flight to return its name. An urgency that rose twice meanwhile, or two
+    widenings, are then one hold: at the latest priority, on the widest set.
+  - *A new hold before the release of the one it replaces.* Where a hold takes another's
+    place (step 4, a risen urgency, a widening), the older is released only after the
+    newer's task has returned its name. Released first, the store would cancel a waiting
+    load that the older hold alone wanted and drop the result of one that had started
+    (D173, "Cancelling"), and the newer hold would have it accepted again behind its
+    equals: a raised priority would delay the load it was raised for. A widening keeps
+    the older hold longer still (*Widening*).
+  - *A loaded region's own hold is released by its unload alone*: when the unload's
+    records are kept (*An unload is the save's code path*), or at the driver's end. No
+    failure and no refusal releases it.
+  - *The driver's end releases everything.* `Streamer` implements `Drop`, so this holds
+    on every path a driver is lost by: `Server::shutdown`, a step whose `ServerError`
+    gives no server back, a test that returns or unwinds. The drop spawns one detached
+    background task on the executor the driver kept from `Streamer::new`, moves into it
+    every name the driver holds and every task that may return one, and waits for
+    nothing; the task awaits those tasks and releases each name. On an executor that has
+    shut down the task is dropped where it is spawned and releases nothing: the store's
+    own end, which the binary runs after its worlds, frees what those holds kept.
+  A region is *resident*, and counts against `StreamBudget::regions`, from the poll that
+  starts its load until the poll in which the driver hands its last hold to a release.
 - **Later tables.** A loaded region's hold follows the store. When its `pinned` comes to
-  answer `Ready` with another table (a version published since, or a widened set), the
+  answer `Ready` with another table than the region has (a version published since), the
   driver puts that table into `TickInput::assets` for the region: the publish event of
   architecture section 9.3, stamped by the tick it enters. A `Pending` between two tables
   changes nothing: the region keeps the table it has.
 - **Widening** (verification, the row on a region's asset set). After each step the
   driver takes `RegionLifecycle::take_resident_assets`. For each entry, `widen` adds the
-  assets to the region's set, takes a hold on the wider set and releases the one before
-  it once the new name is taken; the wider table reaches the world as a later table.
-  Between the tick a resident arrived and the tick the wider table enters, a typed read
-  of the asset through the region's table fails as architecture section 14 says a read
-  outside the table does, which the simulation has already reported for a spawn
-  (`crates/sim/README.md`, "Streaming"). An asset the store cannot give is a failure of
-  the new hold; the region keeps its table.
-- **Failures** (architecture section 14). A hold that answers `Failed` is reported to
-  the world once for each distinct failure: the `AssetFailure` goes into
-  `TickInput::failures` of the next frame, which the sync point stamps with its tick for
-  both ends. `ResourceExhausted` is also `StreamRefusal::Store`: the store's own budget
-  refused a load. Any other kind is also `StreamRefusal::Load`. A failed hold is released.
+  assets to the set the region wants and takes a hold on that wider set, at
+  `load_priority` of the region's urgency (*Order*), keeping the region's own hold beside
+  it. When the wider hold answers `Ready`, its table goes to the world as a later table,
+  the wider hold becomes the region's own, and only then is the hold before it released,
+  so every version the region's table names is resident throughout. An entry that arrives
+  while a wider hold's task is in flight widens the wanted set again, and the next hold
+  is taken as *Holds* says. A wider hold that fails (*Failures*) is released, the wanted
+  set goes back to the set of the region's own hold, and the region keeps its table: the
+  entries that were pending together fail together, an asset the store could have given
+  among them, as a region whose set names one missing asset does not load at all. Under
+  `Lockstep` each step waits a widening out, so entries of two steps never pend together.
+  An entry for a region that is not loaded, or that the driver holds no table for (*A
+  caller's bundles*), is dropped. Between the tick a resident arrived and the tick the
+  wider table enters, a typed read of the asset through the region's table fails as
+  architecture section 14 says a read outside the table does, which the simulation has
+  already reported for a spawn (`crates/sim/README.md`, "Streaming").
+- **Failures** (architecture section 14). A hold has failed when a look answers `Failed`
+  and the answer is final: no asset of the hold's set answers `Pending` to
+  `AssetCatalog::newest` in that poll. `pinned` names the lowest failed asset so far, and
+  while an asset of the set with a lower ID is still loading the name could change, so an
+  answer acted on at once would follow the order loads ended in. Until it is final the
+  driver waits for the generation, which moves with every publication and every recorded
+  failure (D173), and looks again. A final answer is a function of the content: the
+  lowest failed asset of the set, with the failure the store gives that asset by the
+  content alone (D173, "What the store decides").
+  - The `AssetFailure` goes into `TickInput::failures` of the frame of that poll, which
+    the sync point stamps with its tick for both ends. Each distinct failure goes there
+    once for a region while the region stays wanted or loaded, so a retry that fails as
+    before adds nothing.
+  - A failed hold of a region's load ends the load and releases its holds.
+    `ResourceExhausted` is `StreamRefusal::Store`, the store's own budget, and is tried
+    again (*Budgets*); any other kind is `StreamRefusal::Load`.
+  - A failed wider hold of a loaded region is released and adds no refusal: the region is
+    loaded and keeps its table (*Widening*).
+  - A loaded region's own hold keeps its versions published, so D173 gives it no way to
+    come to answer `Failed`; if it does, the failure is reported as above and the hold is
+    kept.
 - **Budgets** (decision 5.14). Four refusals, each a value (`StreamRefusal`), a counter
-  (`StreamStats::refused_*`), one `warn` when it arises and a test that provokes it.
+  (`StreamStats::refused_*`), one `warn` when it is reported and a test that provokes it.
   - *Regions resident at once*, `StreamBudget::regions`: the regions the driver holds
-    anything of the store for. A request past it is `Regions` and waits.
+    anything of the store for (*Holds*). A request past it is `Regions` and waits.
   - *A region's host bytes by tag*, `StreamBudget::region_bytes`, read through
-    `StreamConfig::probe`: a load starts only while, under every tag, the probe's reading
-    less the floor the driver sampled when it was built is within `region_bytes[tag]`
-    times the regions resident and one. Otherwise `HostBytes`, naming the first tag over
-    in `AllocTag::ALL`'s order, and the request waits. The allocator charges a process
-    and not a region, so this bounds the regions' sum, and the region whose load is
-    refused is the next to ask, not the one that grew; the baseline counts under
-    `AllocTag::Asset` while its region is resident. With no probe the rule is not applied.
+    `StreamConfig::probe`. Under each tag, `live` is the probe's reading less the floor
+    the driver sampled when it was built, and zero where the reading is below the floor;
+    `limit` is `region_bytes[tag]` times the regions resident and one, and `u64::MAX`
+    where the product is greater (`saturating_sub`, `saturating_mul`). A load starts
+    only while `live <= limit` under every tag, so a tag whose budget is `u64::MAX`
+    refuses nothing however many regions are resident. Otherwise `HostBytes`, naming the
+    first tag over in `AllocTag::ALL`'s order with both numbers, and the request waits.
+    The allocator charges a process and not a region, so this bounds the regions' sum,
+    and the region whose load is refused is the next to ask, not the one that grew; the
+    baseline counts under `AllocTag::Asset` while its region is resident. With no probe
+    the rule is not applied.
   - *Bytes of loads in flight*, and bytes resident: the store's
     (`lactose_asset_api::Budgets`), set by the binary on a background task where it
     builds the store. Their refusal reaches the driver as a hold's failure: `Store`.
-  - *The GPU's capacities* are the renderer's (`SceneDesc`): `Scene`.
-  A request that waits on `Regions`, `HostBytes` or `Store` is tried again when the
-  driver lets a region go, the most urgent first (`RegionUrgency`'s order, then the lower
-  `RegionId`). The driver unloads nothing to make room: under `Anchored` the policy alone
-  unloads. `StreamBudget::UNBOUNDED` refuses nothing; `budgets` gives the numbers from a
-  file.
+  - *The GPU's capacities* are the renderer's (`SceneDesc`): `Scene`. The texture pool's
+    two capacities carry headroom for a readmission. A released texture keeps its slot
+    and its bytes until a later `open` (D172), so a region released and admitted again
+    in one turn holds its own textures twice until then. `budgets` sets `Textures` and
+    `TextureBytes` no lower than `memory-m3`'s high-water mark of each plus the largest
+    region's own textures, and a scene built before `budgets` merges is sized by the
+    same rule. A readmission refused for want of it leaves the region loaded and unheld,
+    counts one `Scene` refusal, and is offered again in later turns, one refused region
+    a turn (*The scene*), so it is admitted once the old textures are freed. A reload
+    that moves several held regions' tables at once is outside the rule: a readmission
+    may be refused then, and its region is offered again.
+  - *When a refused request is tried again.* Every poll tries each waiting request, in
+    *Order*. `Regions` starts at the first poll that finds room. `HostBytes` reads the
+    probe again at each poll, since a reading falls for reasons the driver does not see.
+    `Store` ended its load, and the store would refuse the same hold again until
+    something is released, so the request starts again from its first hold at the first
+    poll after the driver has let another region go, and not before.
+  - *When a refusal is reported.* When it arises, and again only when its variant, its
+    tag or its kind changes while the request stands: a `HostBytes` whose numbers alone
+    moved is not reported twice.
+  - The driver unloads nothing to make room: under `Anchored` the policy alone unloads.
+    `StreamBudget::UNBOUNDED` refuses nothing; `budgets` gives the numbers from a file.
+  - *What lane `budgets` holds its numbers to.* A `regions` budget no smaller than the
+    regions one anchor keeps loaded, or that anchor's ring stays part loaded for as long
+    as it stays. The store's memory budget unbounded in every `Lockstep` session
+    (*Determinism*), so that its number for that budget is enforced under `Free`, the
+    pace of every binary, and no recorded session runs inside it. The texture pool's
+    headroom above, with the ruling the lane owes from `memory-m3`'s reading: whether
+    the next plan asks the renderer for an arrival that extends a held region. And one
+    thing no budget of the driver's counts: the bytes of the sections a session carries
+    unread from its save (`StoredRegion::Section`), which are host memory from `load`
+    until each region is wanted.
 - **Priority.** `load_priority` maps the urgency the lifecycle reports
   (`RegionLifecycle::urgency`) to the store's `LoadPriority`. After each step the driver
-  reads the urgency of each region it is loading and calls `urgency`; a mapped value that
-  rose is a second hold and a release of the first, a value that fell is left. A priority
-  orders the store's starts and the driver's retries. It decides no tick's contents under
-  `Lockstep` within the budgets (*Determinism*).
+  reads the urgency of each region that waits or is loading and calls `urgency`; a mapped
+  value that rose is a second hold and then a release of the first (*Holds*), a value
+  that fell is left. A priority orders the store's starts. It decides no tick's contents
+  under `Lockstep` (*Determinism*).
 - **An unload is the save's code path** (architecture section 15.2). The lifecycle
   exports a region at the sync point of the tick that unloads it. After that step
   `unloaded(export)` starts `RegionRecords::from_export(&export, &baseline, &schemas)` on
-  a background task, against the baseline the region loaded over, which the driver still
-  holds by the region's hold. When the task resolves the records are kept as
-  `StoredRegion::Records` with the table the region had; then, and not before, the
-  region's holds are released, on a background task. Until the records are kept the
-  driver is not `settled`, a request for the region waits and a save point waits, so the
-  region's records are read by no one before they are whole, and every reader sees the
-  export of that one tick. A diff that fails loses the region's saved state: the next
-  `poll` returns the error and the server ends, gone, as a failed diff ends it today.
-  The function is the one a save point runs for a loaded region, so an unloaded region's
-  section and a saved region's are the same bytes for the same rows.
+  a background task, against the baseline the region loaded over, which the region's hold
+  keeps resident. When the task resolves the records are kept as `StoredRegion::Records`
+  with the table the region had; then, and not before, the region's holds are released,
+  on a background task. Released first, the store would unload the baseline while the
+  diff still reads it through its handle: a handle keeps its content alive (D173), so
+  those bytes would be alive and charged to no budget for as long as the diff ran. Until
+  the records are kept the driver is not `settled`, a request for the region does not
+  start and a save point waits, so the region's records are read by no one before they
+  are whole, and every reader sees the export of that one tick. A diff that fails loses
+  the region's saved state: the next `poll` returns the error and the server ends, gone,
+  as a failed diff ends it today. The function is the one a save point runs for a loaded
+  region, so an unloaded region's section and a saved region's are the same bytes for the
+  same rows.
 - **Saves** (`crates/persist/README.md`, "Streaming"). `load` reads the front of the
   file: `Container::index_len` and `index`, `ContainerIndex::binds` for the saved world's
   binds, and `Container::carry` for every entry, which checks each section's length and
-  hash and decompresses nothing. It fetches no baseline. A save point waits for the
-  driver to be `settled`, then writes: for each loaded region its export diffed, as
-  today; for each `StoredRegion::Records` its records; each with the region's table
-  (`RegionRecords::encode_section_with`); and each `StoredRegion::Section` as it is.
-  `Container::check_sections` runs over the records the session holds. `Journal::binds`
-  at a checkpoint is `Container::binds` over the sections written. A section that cannot
-  load is found when its region is wanted, as `StreamRefusal::Load` for that region
-  alone; before D175 `load` found it before any world existed.
+  hash and decompresses nothing. It fetches no baseline.
+  - *What is stored.* `Streamer::stored` is the saved state of every region the world has
+    not loaded. It changes at two points and no other. A region leaves it at `accepted`,
+    after the step whose sync point loaded the region. A region enters it when its
+    unload's records are kept. A load reads the stored state and changes nothing of it,
+    so a request, a load in progress, a `Cancel`, a load that failed, a bundle in a frame
+    that has not stepped and a bundle the world refused all leave it as it was: a
+    `Section` stays the `Section` the file gave, byte for byte.
+  - *A save point waits for the unloads' diffs alone.* It keeps the records of each diff
+    that has ended and awaits the others by their tasks' handles. It does not wait for
+    `settled`: it polls no frame, starts and ends no load, looks at no hold and moves no
+    bundle. So a save made while a load is in flight returns without it, and that
+    region's stored state is in the file.
+  - Then it writes: for each loaded region its export diffed, as today; for each
+    `StoredRegion::Records` its records; each with the region's table
+    (`RegionRecords::encode_section_with`); and each `StoredRegion::Section` as it is.
+    `Container::check_sections` runs over the records the session holds. `Journal::binds`
+    at a checkpoint is `Container::binds` over the sections written.
+  - A section that cannot load is found when its region is wanted, as
+    `StreamRefusal::Load` for that region alone; before D175 `load` found it before any
+    world existed.
 - **The cooked-home check.** `load` no longer finds a cooked entity that one section
   spawns from the baseline while its home region, with no section in the file, still has
   it as a row: that takes every baseline of the layout. The world refuses the second of
-  the two regions when it loads (`LoadFailure`), which the driver reports as
-  `StreamRefusal::Load` and does not offer again while the request stands.
+  the two regions when it loads (`LoadFailure`); `refused` ends that load, and the region
+  is not offered again while the request stands.
 - **A start from a save.** `build_server` gives the driver the saved world's regions as
   its stored state and requests, at `RegionUrgency::PINNED`, each saved pinned region
-  under `Anchored` and every saved region under `Directed`. The first step waits for the
-  driver to be `settled`, under either pace, so those regions enter with the first tick
-  after the save as they would have stepped on unsaved. A hold that fails then fails
-  that step, the server kept. This replaces three milestone 1 rules (verification, the
-  row on the store's frame-entry rule): no kept region loads `Frozen` with no table to
-  wait for one; a pinned saved region's table need not be published before the build,
-  only before the first step ends its wait; and the server still answers a stored
-  region's `Load` itself, now with a table always.
+  under `Anchored` and every saved region under `Directed`. The first step that runs the
+  simulation waits for the driver to be `settled`, under either pace and inside
+  `SETTLE_LIMIT`, so those regions enter with the first tick after the save as they would
+  have stepped on unsaved. Where one of them has not entered, refused or failed, the step
+  fails, the server kept and nothing stepped, with the kind of the lowest such region's
+  refusal (`ResourceExhausted` for a budget's, `Unsupported` for `Loader`, `Load`'s own),
+  and the next attempt is the first step again: a world started from a save does not step
+  without a region the save had loaded, and what `load` refused before any world existed
+  is refused here now. This replaces three milestone 1 rules
+  (verification, the row on the store's frame-entry rule): no kept region loads `Frozen`
+  with no table to wait for one; a pinned saved region's table need not be published
+  before the build, only before the first step ends its wait; and the server still
+  answers a stored region's `Load` itself, now with a table always.
+- **A caller's bundles** (`Directed`; "Saves and loads"). A frame may carry bundles of
+  the caller's own in `TickInput::loaded`, with a table or with none, as before D175.
+  - `poll` leaves an entry it did not put there as it is unless the driver stores the
+    region. Then the entry is replaced by the stored state, the entry lending its mode,
+    its baseline and its table. The replacement is built in that poll, on the task that
+    drives the frame, as `Server::step` builds it today: `EncodedSection::decode` where
+    the stored state is a section, `Loader::stage(&records, &entry.baseline)`, then
+    `Loader::bundle(&staged.records, entry.baseline, entry.mode, entry.assets)`, the
+    table as the entry has it, `None` included. So a `Directed` session's frames and
+    hashes are what they were before D175.
+  - The driver takes no hold for such a region, stages no set for it and does not widen
+    its table: a caller that carries its own bundles answers for their tables. Holding no
+    table for it, the driver offers it to no scene.
+  - A stored state that does not decode, stage or bundle is `StreamRefusal::Load`: the
+    entry leaves the frame and the stored state is kept. Before D175 that case was a
+    `LoadFailure` in `LifecycleFailures::loads`.
+  - An entry for a region the driver is loading itself ends that load first, as `cancel`
+    does: the caller's bundle is the one the frame carries.
+  - An entry for a region whose unload's diff is still running waits for the records:
+    `poll` takes it out of the frame and puts its replacement into the first frame polled
+    after they are kept. Under `Lockstep` that is the same frame, the step having waited;
+    under `Free` it is a later one, so a test that names the tick a region loads at runs
+    `Lockstep`.
+  - After the step `accepted` or `refused` is called for the entry as for any bundle.
 - **The scene** (D172; `crates/renderer/README.md`, "Arrival and departure" and "The
   scene's concurrency"). The world never waits for the scene: a region enters a tick when
-  its set is pinned, and is offered to the scene afterwards, in the scene's turn.
+  its set is pinned, and is offered to the scene afterwards, in the scene's turn. Nothing
+  a turn records is read by `poll`, by `settled` or by a budget, so the scene decides
+  nothing a frame holds.
   - *The scene's turn* is one step more in `Shown::frame`, between its steps 3 and 4, in
     a frame that draws: `Streamer::sync_scene(&mut *render)`, called by the task that
     drives the frame. There the last render task has been taken back, so the frame
@@ -2605,49 +2780,111 @@ crate may rely on from that lane's merge; "Proof for D175" names what holds it.
     is the whole rule; there is no lock. A frame that waits, is busy or is hidden has no
     turn, and its regions are offered in the next frame that draws; a scene behind a
     hidden window keeps what it held when it was hidden and is given nothing more.
-  - In a turn the driver first releases every region the scene holds that is no longer
-    loaded, then admits each loaded region whose current `PinnedTable` the scene has not
-    been given, the most urgent first, with `PinnedTable::handles()`: the set whole and
-    closed under dependencies, as the store pinned it. A region is offered only after
-    the tick that loaded it, so its overlay is applied before any static instance of it
-    is uploaded (architecture section 9.3).
-  - A refusal is that region's alone, is `StreamRefusal::Scene` once, and leaves the
-    region loaded and stepping with its static instances undrawn. It is offered again in
-    each later turn, one refused region a turn, the most urgent first, so a full pool
-    costs one `admit` a frame.
-  - A region the scene holds at an older table (a later table, a widened set) is
-    released and admitted in one turn, so no frame is prepared between the two. If the
-    admission is refused, as with `VersionMismatch` while an older region still holds a
-    shared asset at the version before, the region is admitted again with the table it
-    had and offered the new one in the next turn. Where one move of the generation
-    changes the tables of several held regions, all of them are released before any is
-    admitted, so regions that share a reloaded asset move together. The renderer queues
-    again the bytes of every asset no other held region names, so such a region's own
-    static instances are undrawn until frames have carried them again
-    (`StreamStats::readmitted`; "Not in this crate yet").
-  - `RegionScene::epoch` is read first in each turn. When it has moved, the scene was
-    made anew (a lost device, `crates/renderer/README.md`, "Recovery"): the driver
-    forgets what it gave the scene and admits every loaded region again from the tables
-    it kept, one refusal holding back one region. Nothing is loaded twice and the store
-    is not asked.
+  - *What the driver decides from.* For each region the scene holds, the driver keeps the
+    `PinnedTable` it gave. Each loaded region has a current table: the one it entered
+    with, or the latest that went into `TickInput::assets` for it. A turn is decided from
+    those two alone, before any call that could be refused; the scene is asked nothing
+    but its `epoch`. A region is loaded, for the scene, from its `accepted` to its
+    `unloaded`: it is offered only after the tick that loaded it, so its overlay is
+    applied before any static instance of it is uploaded (architecture section 9.3). Two
+    tables *disagree* when they name one asset at two versions. The renderer holds an
+    asset once and refuses, with `VersionMismatch`, an arrival whose table disagrees with
+    a region it holds (D172), so the driver never makes such a call.
+  - *A turn, in order.*
+    1. `RegionScene::epoch` is read. When it has moved the scene was made anew (a lost
+       device, `crates/renderer/README.md`, "Recovery") and holds nothing: the driver
+       forgets what it gave. Nothing is loaded twice and the store is not asked.
+    2. Every region the scene holds that is no longer loaded is released.
+    3. Each held region whose current table is not the table the scene was given either
+       *moves* or is *held back*. It is held back when its current table disagrees with
+       the current table of another held region, or with the table the scene was given
+       for a region that is held back; the second half is applied until it holds back no
+       further region, which ends, since it only ever adds one. A region held back is not
+       released. The scene holds it and draws it whole at the table it was given, and
+       the turn reports `StreamRefusal::Scene` (`VersionMismatch`) for it, once.
+    4. Every region that moves is released, all of them before any is admitted, and each
+       is then admitted with its current table, in *Order*. No frame is prepared between
+       a region's release and its admit. By step 3 a moved region's table agrees with
+       every table the scene then holds, so only a pool, or the table itself, can refuse
+       it.
+    5. Every loaded region the scene does not hold is admitted with its current table,
+       `PinnedTable::handles()`, the set whole and closed under dependencies as the store
+       pinned it. Those never offered to this scene at their current table go first, all
+       of them, in *Order*; of those a pool refused in an earlier turn, one is offered a
+       turn, the one refused longest ago, so a full pool costs one `admit` a frame. A
+       region whose current table disagrees with a table the scene holds at that point is
+       passed over with no call: `Scene` (`VersionMismatch`), once.
+  - *A refusal is that region's alone*, is reported once, and leaves the region loaded
+    and stepping. What follows depends on its kind.
+    - `ResourceExhausted`: a pool is full. A refusal is whole (D172), so the scene holds
+      nothing of the region. It is offered again as step 5 says.
+    - `VersionMismatch`: the driver's own, with no call. The region is offered, or moves,
+      in the first turn its table disagrees with none: when the other region's table has
+      moved too, or that region has left.
+    - Any other kind (`InvalidData`, `Unsupported`): `admit` refused the table itself,
+      and would again. The region is not offered until its table moves or the scene is
+      made anew.
+    The driver never admits a region with an older table than its current one: a region
+    is in the scene at the table it was given, or not at all.
+  - *What the scene draws meanwhile.* Of a region held back: everything, at the table it
+    was given, so a resident's asset beyond that table, or a reloaded version, is not in
+    the scene until the region moves. Of a region that moved: the renderer queues again
+    the bytes of each asset of its table that no other held region names, so the region's
+    own static instances are undrawn until frames have carried them again, and what it
+    shares with a held region stays drawn. Of a region refused: nothing of its own; an
+    asset another held region names stays drawn for that region.
+  - *Why no turn repeats.* A region is released only in a turn that admits it at once
+    with a table the scene's other regions agree with, so no turn releases a region to
+    have a version refuse it, and a region held back costs no call at all. Two regions
+    that share an asset and whose tables move at different polls: at the turn after the
+    first move that region is held back, drawn, at its older table; once the second
+    region's hold has answered at the store's newer state its table names the same
+    version, the two agree, and both move in one turn. Tables disagree only between a
+    publication and the look that follows it at every hold that names the asset; the
+    looks of *Looks* end that, with no call on the scene.
+  - *A readmission's room.* A region that moves is released and admitted in one turn,
+    and the renderer frees a released texture's slot and bytes only at the first `open`
+    after every frame that listed the slot has reached its point; an arrival of the same
+    texture meanwhile takes another slot and another image (D172). So in that turn the
+    scene's `Textures` and `TextureBytes` pools hold the region's own textures twice.
+    Where they have no room for that, the admit is refused for the pool
+    (`ResourceExhausted`) and the scene holds nothing of the region until a later turn
+    admits it, the turn after that `open` at the earliest; its own static instances are
+    undrawn for those frames and for the frames that then carry them. Buffer ranges are
+    freed at the release and need no second room. The room is a budget's to give and no
+    condition of correctness: lane `budgets` owns the headroom rule for the two pools
+    (*Budgets*), and without the room a move costs a longer gap and one `Scene` refusal,
+    never a region that stays out. The entry that would take the release out of a move,
+    an arrival that extends a held region, is no lane's in milestone 3 ("Not in this
+    crate yet").
   - An admission's time is the frame's: `admit` writes no buffer and waits for nothing,
     and makes an image for each texture new to the scene (D172). A turn admits every
-    region it owes; `scene-frame` and `region-cycle` show what that costs a frame.
+    region it owes. What that costs is counted: `StreamStats::turn_longest` is the
+    longest turn on the frame's task, `admitted_bytes` sums what each `admit` returned,
+    the bytes the arrival queued, and `readmitted` and `readmitted_bytes` are the part
+    that followed a moved table. `memory-m3` records what that costs on a device: the
+    scene's longest turn, the bytes a readmission queues again and the frames its
+    region's static instances go undrawn, which the renderer's `RegionStatus::pending`
+    shows, with the ring full. `stream-impl` proves the same counts over the renderer on
+    null ("Proof for D175"). `scene-frame` has no streaming and `region-cycle` no scene
+    (verification, the row on a readmission's cost).
   - A region's collision is nothing the driver calls (D174): the table the region
     enters with is the whole input, and the physics sync point of that tick binds it.
 - **Threads, and what each owns.** The task that drives the frame owns the `Streamer`
-  inside its `Server`, calls every method of it, and makes the store's lookups. Background
-  workers run the store's steps and the pure work, one task for each, whose result comes
-  back through the task's join handle; `poll` looks at a handle and never awaits one. The
-  store's own workers and the IO pool decode and read (D173). What crosses threads: into
-  a task, `Arc`s of immutable values (a baseline, records, a section, the schema table,
-  the migrations), the `Arc<dyn AssetResidency>`, an `AssetSet`, a `HoldId`, an export
-  by value; out of a task, a `HoldId`, a `StagedRegion`, a `RegionBundle`, a
-  `RegionRecords` or an error, by value. Nothing mutable is shared, and the driver adds
-  no lock, atomic or channel. A hold's name exists in one place at a time: the task that
-  takes it, then the driver's entry for the region, then the task that releases it.
-  `shutdown` hands every name, and every task that has yet to return one, to one
-  detached background task that releases them.
+  inside its `Server`, calls every method of it, and makes the store's lookups
+  (`generation`, `pinned`, `newest`). Background workers run the store's steps and the
+  pure work, one task for each, whose result comes back through the task's join handle;
+  `poll` looks at a handle and never awaits one. The store's own workers and the IO pool
+  decode and read (D173). What crosses threads: into a task, `Arc`s of immutable values
+  (a baseline, records, a section, the schema table, the migrations), the
+  `Arc<dyn AssetResidency>`, an `AssetSet`, a `HoldId`, an export by value; out of a
+  task, a `HoldId`, a `StagedRegion`, a `RegionBundle`, a `RegionRecords` or an error, by
+  value. Nothing mutable is shared, and the driver adds no lock, atomic or channel. A
+  hold's name exists in one place at a time: the task that takes it, then the driver's
+  entry for the region, then the task that releases it (*Holds*). The last reference to
+  large content is dropped off the frame's task: a table a later one replaced, an
+  unloaded region's baseline, and at the driver's end its tables, its baselines and its
+  `Arc` of the store move into the task that releases.
 - **Determinism** (architecture sections 8.1 and 8.2). A region's entry and its unload
   happen at a tick boundary and are recorded state: the bundle in `TickInput::loaded`,
   the table in `TickInput::assets`, the failure in `TickInput::failures`, the lifecycle's
@@ -2661,49 +2898,124 @@ crate may rely on from that lane's merge; "Proof for D175" names what holds it.
     are then the session's recorded input, and a replay of the journal's frames
     reproduces the session with no store at all.
   - Under `StreamPace::Lockstep` a step waits for `settled`, polling into the one frame.
-    `settled` holds once every request has entered a frame or stands refused or failed,
-    every hold answered `Ready` or `Failed` at its last look with that answer in a
-    frame, every unload's records are kept and no task of the driver's is in flight; so
-    a widened set's table, too, enters with the tick after the one that reported the
-    resident. Between two polls of the wait the step sleeps a millisecond on the
-    executor's timer (`Executor::sleep_until`): the store gives a driver a generation
-    to read and nothing that wakes it (D173), and a session that waits so is not paced.
-    `poll` works regions in ascending `RegionId` order and a frame holds maps, so the
-    frame a step runs with is a function of the requests made and the content published,
-    not of the order work ended in: two sessions whose IO ends in different orders run
-    the same frames and hash equal. A refusal is recorded like the arrival it withholds.
-    With `probe: None` and a scene that refuses nothing, which request a full `regions`
-    budget refuses is a function of the world's own state (`RegionUrgency`, then
-    `RegionId`); a session inside its budgets never reads a priority at all. A SOUR
-    session runs `Lockstep` with no probe.
+    `settled` holds once no request waits that the next poll would start, every load
+    that began has put its bundle into a frame or has ended, every hold answered `Ready`
+    or `Failed` at its last look with that answer in a frame, every unload's records are
+    kept and no task of the driver's is in flight, a release among them; so a widened
+    set's table, too, enters with the tick after the one that reported the resident.
+    Between two polls of the wait the step sleeps a millisecond on the executor's timer
+    (`Executor::sleep_until`): the store gives a driver a generation to read and nothing
+    that wakes it (D173), and a session that waits so is not paced.
+  - *What the wait makes of its polls.* A frame holds maps, `poll` starts requests in
+    *Order* and works regions in ascending `RegionId` order, and a failure is acted on
+    only when it is final (*Failures*). When the wait ends, the step sorts the failures
+    its polls added to `TickInput::failures` by asset ID, then version with none first,
+    then the kind's code, behind the caller's own entries, which keep their order; and it
+    sorts the refusals it reports by region. So the frame a step runs with, and what the
+    step reports, are a function of the requests made and the content, not of the order
+    work ended in: two sessions whose IO ends in different orders run the same frames
+    and hash equal. A refusal is recorded like the arrival it withholds. With
+    `probe: None`, which request a full `regions` budget refuses is a function of the
+    world's own state (`RegionUrgency`, then `RegionId`); a session inside its budgets
+    never reads a priority at all. A SOUR session runs `Lockstep` with no probe.
+  - *What `Lockstep` asks of the store.* A `Lockstep` session has two preconditions,
+    which are the binary's to meet.
+    1. The store's index is fixed from the session's first hold: no `mount`, no
+       `retire`. While a version the index newly names is loading, a hold answers
+       `Ready` with the table it has, and a change of the index moves no generation by
+       itself (D173), so `settled` cannot see that load coming and the tick its table
+       enters would follow the machine. `Headless::start` awaits every mount, not the
+       layout alone, before it builds the world.
+    2. The store's memory budget refuses nothing (`MemoryBudget::UNBOUNDED`, as in the
+       `Budgets::UNBOUNDED` a store starts with and `Headless::start` leaves): the
+       store refuses by the order calls reach its lock, which follows thread timing,
+       the driver's `hold` calls running on background tasks. The IO window may be set,
+       since it refuses by a load's size alone and otherwise only orders starts.
+
+    SOUR's sessions run so. Of the budgets a recorded session can therefore hold a
+    `Regions` refusal alone. `HostBytes` needs a probe, which a recorded session does
+    not have, and the store's memory refusal is provoked under `Free`:
+    `the_region_budget_refuses_by_tag` and
+    `a_stores_refusal_is_reported_once_and_tried_again` record no hash under SOUR, and
+    assert the value, the counter, the one report and the retry. The directory watch
+    (lane `watch`) mounts and retires in a running session and so runs under `Free`
+    alone. Criterion 4, criterion 5(a) and `collision-impl`'s recorded session run
+    `Lockstep` within both preconditions.
+
+    A session that breaks either is not refused at its start. It runs and waits as
+    before, and its frames are then its recorded input, as under `Free`: the claim is
+    lost, and nothing else. The driver cannot refuse it: it sees a store through D173's
+    traits, which give no lookup of the budgets or of the index. And a check in
+    `Headless::start` would cover the one store that function builds, at the one moment
+    it runs, a mount made later being no call of its own, and would read as a promise
+    for every `CookedWorld`.
+  - *The wait's bound.* One wait lasts at most `SETTLE_LIMIT`, sixty seconds. Past it the
+    step fails with `ErrorKind::ResourceExhausted`, the server kept and nothing stepped,
+    and the error's text names each region waited for and what its load waits on: a
+    hold's task, a hold `Pending` since which generation, the stage or the bundle, an
+    unload's diff, a release. (`lactose_core::ErrorKind` has no kind for a time limit,
+    and `Cancelled` already means that the executor is going.) What the wait's polls had
+    put into the frame, bundles, tables and failures, is kept by the server and goes
+    first into the next step's frame, as a frame's queued input is handed back today; a
+    later step waits again from where the driver stands. The bound is the first step's
+    from a save as well. When the executor shuts down inside a wait, the sleep answers
+    `Cancelled` and the step ends with it, the server gone, as any run does.
   - A shown world's hash is the headless world's ("Determinism of a shown world"): the
     scene decides nothing a frame holds.
-- **Criterion 4's control** (decision 5.9). A transient column's zeroing on reload does
-  not reach the hash. The ECS zeroes every transient column and every transient region
-  resource, of every region whatever its mode, at each input sync point, before the
-  exclusive systems that load a frame's bundles; a streamed region loads only there, its
-  transients stored zeroed; and a hash is taken at a tick's end. So at the tick of its
-  reload a region that stayed loaded and one that just loaded hold the same zeros, and
-  the tick's systems then write both alike. (A load between two ticks, hashed before the
-  next sync point, does differ; that is section 15.5's in-place reload, not streaming's.)
-  Two things of a region's own can still differ between the sessions, and the test fixes
-  both.
-  - Its asset table, which the hash folds. A reloaded region's is resolved from its
-    baseline and its records; a region that stayed loaded has every widening of its
-    history. The two are equal when each asset that widened the set is still named by a
-    resident at the unload, as decision 5.9's migrated resident is, and when nothing is
-    published between the unload and the reload.
-  - What a load rebuilds and the hash does not fold: derived columns, and the solver's
-    state for the region's bodies. A tick that steps the region reads them, and section
-    15.5 holds a reloaded world to one that never reloaded bit for bit in discrete state
-    only.
-  So the control is decision 5.9's as written and does nothing more to its region: the
-  same rows, inputs, systems and store, `Lockstep`, under a `RegionPolicy` whose
-  `release_radius` alone is wider, so that the region stays loaded and `Frozen` while
-  the streamed world has it unloaded. Both sessions leave the region `Frozen` from its
-  reload to the last tick, where the two hashes are compared; the test says so. A
-  session that steps the region after its reload is compared with a control that reloads
-  too, which is section 15.5's test and `persist`'s.
+- **Criterion 4's control** (decision 5.9). Decision 5.9 has the lane first find what the
+  hash can see of a reload. Of the two findings it names, the first is not made and the
+  second is, for two things. The test answers both in its content and its setup, which is
+  5.9's remedy as far as a control can apply it, and says so.
+  - The first finding is not made: a transient column's zeroing on reload does not reach
+    the hash. The ECS zeroes every transient column and every transient region resource,
+    of every region whatever its mode, at each input sync point, before the exclusive
+    systems that load a frame's bundles; a streamed region loads only there, its
+    transients stored zeroed; and a hash is taken at a tick's end. So at the tick of its
+    reload a region that stayed loaded and one that just loaded hold the same zeros, and
+    the tick's systems then write both alike. (A load between two ticks, hashed before
+    the next sync point, does differ; that is section 15.5's in-place reload, not
+    streaming's.)
+  - The second is made: something of a region's own differs between the two sessions
+    and reaches the hash.
+    - Its asset table, which the hash folds. A reloaded region's is resolved from its
+      baseline and its records; a region that stayed loaded has every widening of its
+      history.
+    - The solver's history, which the hash does not fold. The solver holds the region's
+      bodies throughout in the control and loses and regains them in the streamed world,
+      and its results follow every body it holds or held (architecture section 16;
+      verification, the row on Rapier's determinism). That departs every body of the
+      world, whether or not the region is stepped again.
+
+    Derived columns, which a load rebuilds, are a function of hashed rows:
+    `lactose-persist`'s reload test
+    (`a_reload_in_place_a_fresh_process_and_an_untouched_twin_hash_equal`) holds a world
+    reloaded in place to an untouched twin at every stepped tick.
+  - *What the test fixes in answer*: five conditions, each its content or its setup.
+    1. Each asset that widened the set is still named by a resident at the unload, as
+       decision 5.9's migrated resident is.
+    2. No asset is published at a new version between the unload and the reload, which
+       `Lockstep` asks of the whole session (*Determinism*, the first precondition).
+    3. No persistent region resource, and no field written in place, names an asset
+       beyond the baseline's two sets: a save's reader sees both and the live reader
+       sees neither (`crates/sim/README.md`, "Streaming", the one rule for which fields
+       name a region's assets).
+    4. Nothing of the region enters the physics backend: no body, no collider and no
+       bound collision.
+    5. The control's wider release radius keeps no other region loaded that the streamed
+       world lets go, the hash folding which regions are loaded: the test's atlas holds
+       no region the two policies treat differently at a tick it compares, and the test
+       asserts that the two worlds' loaded regions (`World::regions`) are equal at each
+       such tick before it compares the hashes.
+  - The control is then decision 5.9's as written: the same rows, inputs, systems and
+    store, `Lockstep`, under a `RegionPolicy` whose `release_radius` alone is wider, so
+    that the region stays loaded and `Frozen` while the streamed world has it unloaded.
+    Both sessions step the region again after its reload, from the same tick, with a
+    system that writes its persistent columns. The two hashes, each the session's whole
+    hash over every loaded region (`Simulation::hash`), are equal at two ticks: one after
+    the reload at which the region is `Frozen` in both, and the session's last.
+  - Not shown: a region with bodies, unloaded and reloaded, against a control that kept
+    it. No lane of milestone 3 owes it (verification, the row on a streamed region's
+    bodies).
 - **The remote client.** `Client`'s fold reads the same store by its catalogue: a
   `Relevant` message's baseline is `RegionBaseline::lookup(&*cooked.store, hash)` and its
   table `PinnedTable::pin(&*cooked.store, &table)`, each after the request that starts
@@ -2722,16 +3034,17 @@ a change to list, and each caller is in this repository)
 | `load` | `load(game, container, cooked: &dyn Cooked) -> Result<SavedWorld>` | `load(game: &Game, container: &[u8]) -> Result<SavedWorld>`: the index, the binds and every section carried; no baseline |
 | `SavedRegion` | `{ records, baseline }` | Removed; `StoredRegion` takes its place |
 | `SavedWorld` | `regions: BTreeMap<RegionId, Arc<SavedRegion>>` | `regions: BTreeMap<RegionId, StoredRegion>`, and a new field `binds: BTreeMap<PredictionKey, NetId>`, which `build_server` gives the builder in place of `Loader::binds` over records it no longer holds |
-| `WorldConfig` | Five fields | A sixth, `stream: StreamConfig`; `WorldConfig::headless()` and `shown()` set `StreamConfig::UNBOUNDED` |
-| `build_server`, `build_shown`, `build_client` | Last content argument `cooked: Arc<dyn Cooked>` | `cooked: CookedWorld`, in the same position |
-| `HeadlessConfig`, `Headless::start` | `start(game, config, cooked)` | `HeadlessConfig` gains `packs: Vec<PathBuf>`; `start(game, config)` builds a `lactose_asset::Store` with `simulation_loaders()`, mounts the packs, waits for the layout on the starting thread and shuts the store down after the world. With no pack the world is built over `CookedWorld::empty()` |
+| `WorldConfig` | Five fields | A sixth, `stream: StreamConfig`; `WorldConfig::headless()` and `shown()` set `StreamConfig::UNBOUNDED`, whose pace is `Free`. Every test of this crate that records under SOUR, or that names the tick a region loads or unloads at, sets `StreamPace::Lockstep` |
+| `build_server`, `build_shown`, `build_client` | Last content argument `cooked: Arc<dyn Cooked>` | `cooked: CookedWorld`, in the same position. `build_server` gives `Streamer::new` the executor it is built with |
+| `HeadlessConfig`, `Headless::start` | `start(game, config, cooked)` | `HeadlessConfig` gains `packs: Vec<PathBuf>`; `start(game, config)` builds a `lactose_asset::Store` with `simulation_loaders()`, mounts the packs and awaits every `Mount` before it looks the layout up and builds the world, leaves the store's budgets `Budgets::UNBOUNDED`, waits for the layout on the starting thread and shuts the store down after the world. With no pack the world is built over `CookedWorld::empty()` |
 | `Server::kept` | `&BTreeMap<RegionId, Arc<SavedRegion>>` | `&BTreeMap<RegionId, StoredRegion>`: `Streamer::stored` |
 | `Server::baseline` | From the server's own map | Unchanged in signature: `Streamer::baseline` |
 | `Server`, new | | `Server::stream(&self) -> StreamStats` |
-| `Server::step`, `Server::frame` | Answer a kept region's `Load` from `kept`; diff an unload inline | `Streamer::poll` before `Simulation::step`, under `Lockstep` until settled; after it `request`, `cancel`, `urgency`, `accepted`, `unloaded` and `widen` from what the lifecycle left. Signatures unchanged |
-| `StepOutput`, `FrameOutput` | `requests`, `failures` | A new field on each, `refusals: Vec<StreamRefusal>`, the refusals `poll` returned |
-| `Server::save_point`, `Server::encode_save` | Records of every region | Wait for `settled`; sections with tables; stored sections carried. Signatures unchanged |
-| `RenderSide` | `Any + Send` | `Any + Send + RegionScene`: three methods more for `lactose-app-client`'s object and for `tests/shown.rs`'s |
+| `Server::step`, `Server::frame` | Answer a kept region's `Load` from `kept`; diff an unload inline | Before `Simulation::step`: `Streamer::poll`, once under `Free`, and under `Lockstep` (and at the first step from a save) until `settled` or `SETTLE_LIMIT`; then the failures the wait's polls added are sorted behind the caller's. After the step, in this order: `unloaded` for each export of a region that was loaded when the step began; `accepted` or `refused` for each bundle of the frame; `unloaded` for each export of a region the step itself loaded; `cancel` and `request` for the lifecycle's requests, in their order; `urgency` for each region that waits or is loading; `widen` for each `take_resident_assets` entry. A step that fails before the simulation ran keeps what the driver put into its frame for the next step's. Signatures unchanged |
+| `StepOutput`, `FrameOutput` | `requests`, `failures` | A new field on each, `refusals: Vec<StreamRefusal>`: what the step's polls reported, by region, and for one region as they arose. A stored region whose caller's bundle cannot be built is one of these (`Load`) and no longer a `LoadFailure` of `failures.loads` |
+| `Server::save_point`, `Server::encode_save` | Records of every region | Wait for the unloads' diffs alone, by their handles, and never for `settled`; no poll, no load started or ended, no bundle moved. Sections with tables; stored sections carried. Signatures unchanged |
+| `Server::shutdown` | The world dropped, its solver threads waited for | The same, the driver dropped with the world: `Streamer`'s `Drop` releases every hold on every path a server is lost by (*Holds*), so `shutdown` adds no call and waits for no release |
+| `RenderSide` | `Any + Send` | `Any + Send + RegionScene`: three methods more for `lactose-app-client`'s object and for `tests/shown.rs`'s. `admit` returns `Admission::bytes` |
 | `Shown::frame`, `Shown::step` | Steps 1 to 6 | One step more, the scene's turn, between steps 3 and 4 of a frame that draws. `ShownOutput` gains `refusals: Vec<StreamRefusal>` for the scene's. Signatures unchanged |
 | `Source::Cooked` | A `Cooked` call failed in the client's fold | A store lookup answered `Failed` there |
 
@@ -3128,11 +3441,14 @@ game's crates, so the first step an engine type needs adds that registration poi
 - The bodies of streaming, and the replacement of `Cooked`: lane `stream-impl`
   ("Streaming", "What `stream-impl` changes").
 - An arrival that extends a region the scene holds. The renderer refuses `admit` for a
-  held region (D172), so a widened set or a later table is a release and an admit, and
-  the region's own static instances are undrawn until they are carried again. An entry
-  that takes more assets for a held region, and one that moves a held asset to a
-  reloaded version, are the renderer's to add; the driver's call site is one place,
-  `Streamer::sync_scene`.
+  held region (D172), so a widened set or a later table is a release and an admit in one
+  turn: the region's own static instances are undrawn until they are carried again, and
+  its own textures need room a second time ("Streaming", *The scene*, *A readmission's
+  room*). An entry that takes more assets for a held region, and one that moves a held
+  asset to a reloaded version, are the renderer's to add; the driver's call site is one
+  place, `Streamer::sync_scene`. No lane of milestone 3 builds either entry. `memory-m3`
+  records what a readmission costs, and `budgets` says from it whether the next plan
+  asks the renderer for them.
 - A game crate's own simulation asset kinds in `simulation_loaders`' check: no game
   crate declares one. When one does, `CrateRegistration` gains the loaders it needs.
 - A region's host bytes attributed to that region: the allocator charges tags for the
@@ -3236,28 +3552,47 @@ game's crates, so the first step an engine type needs adds that registration poi
 
 The first table is `tests/stream.rs` and `src/stream.rs`, by test name: what the facade
 holds today, and what `stream-impl` turns on by taking the `#[ignore]` off. The second is
-what `stream-impl` adds, since each needs a world that steps or a device.
+what `stream-impl` adds, since each needs a world that steps, a renderer or a device. The
+third is what its brief holds it to beside the tests.
 
 | Test | The rule it fails without | Runs from |
 |---|---|---|
 | `a_load_priority_is_the_anchors_priority_over_the_nearness`, `a_load_priority_never_inverts_an_urgency` (`src/stream.rs`) | `load_priority`'s mapping and its order | today |
-| `a_region_does_not_enter_before_its_set_is_pinned` | A region enters only with the table of its whole set: one asset delayed holds the region back, and the bundle carries the table | `stream-impl` |
-| `the_order_loads_end_in_does_not_reach_a_lockstep_frame` | A lockstep frame is the same whichever region's loads end first | `stream-impl` |
-| `the_regions_budget_refuses_the_least_urgent_and_tries_again` | `Regions` as a value and a counter; the more urgent request loads; the refusal is reported once and tried again when a region goes | `stream-impl` |
-| `the_region_budget_refuses_by_tag` | `HostBytes` from the floor, naming the tag | `stream-impl` |
-| `a_stores_refusal_is_reported_once_and_tried_again` | A hold's `ResourceExhausted` is `Store`, enters `TickInput::failures` once, and is held again after a release | `stream-impl` |
+| `a_region_does_not_enter_before_its_set_is_pinned` | A region enters only with the table of its whole set: one asset delayed holds the region back, and the bundle carries the table. Under `Free`: under `Lockstep` a delayed asset delays the step, not the region | `stream-impl` |
+| `the_order_loads_end_in_does_not_reach_a_lockstep_frame` | *Determinism*: five steps over three regions under a `regions` budget of two (a shared asset, a widening of two regions, a failing asset in each of two regions in one wait, an unload and reload, a budget's refusal), run twice, the holds of one region answering last in the one run and the other's in the other. The gate shows the two orders differed; every step's whole frame (`loaded` by seed, mode, baseline hash, overlay digest, resources and table; `assets`; `failures`; `unloaded`) and what the wait reported are equal | `stream-impl` |
+| `the_regions_budget_refuses_the_least_urgent_and_tries_again` | `Regions` as a value and a counter; `request` only records, so the more urgent request loads whichever was made first; the refusal is reported once and the request starts when a region goes | `stream-impl` |
+| `the_region_budget_refuses_by_tag` | `HostBytes` from the floor, naming the tag; a reading below the floor is zero; the probe is read again at each poll; a `u64::MAX` budget refuses nothing with a region resident. Under `Free`: a recorded session has no probe | `stream-impl` |
+| `a_stores_refusal_is_reported_once_and_tried_again` | A hold's `ResourceExhausted` is `Store`, enters `TickInput::failures` once, and is held again after the driver lets another region go. Under `Free`: a `Lockstep` session's store refuses nothing for memory | `stream-impl` |
 | `a_region_with_no_loader_or_no_layout_entry_is_refused` | `Loader` for an index-only simulation kind; `Load` (`NotFound`) outside the layout | `stream-impl` |
-| `a_scene_follows_the_loaded_regions` | The world does not wait for the scene; most urgent first; a refusal is one region's and is offered again; a widened set is a release and an admit in one turn; a new epoch admits every region again with no look at the store; an unloaded region is released | `stream-impl` |
-| `an_unload_keeps_its_records_and_the_region_loads_from_them` | The diff is owed before the driver is settled; a request waits for the records; a loaded region is never stored; the holds end with the driver | `stream-impl` |
+| `the_loader_list_names_every_simulation_kind_of_the_engine` | `simulation_loaders` has one loader for each simulation kind of the engine and the layout's. Whichever of `stream-impl` and `collision-impl` merges second adds the collision mesh's loader to the list and takes this test's ignore off | the second of the two |
+| `a_scene_follows_the_loaded_regions` | The world does not wait for the scene; a region is offered only once the world has loaded it, in *Order*; a pool's refusal is one region's and is offered again; a widened set is a release and an admit in one turn, and a region whose readmission a pool refuses is unheld and never admitted with its older table; the bytes each admission queued are counted; a new epoch admits every region again with no look at the store; an unloaded region is released | `stream-impl` |
+| `an_unload_keeps_its_records_and_the_region_loads_from_them` | The diff is owed before the driver is settled; a request waits for the records; a stored region stays stored through a load, a bundle in a frame and a bundle the world refused, and leaves at `accepted` alone; the holds end with the driver's drop | `stream-impl` |
 
 | Owed by `stream-impl` | What it holds |
 |---|---|
-| Criterion 4, under SOUR, `Lockstep`: a region with one of each overlay record kind and a resident that migrated in with an asset its baseline does not name is unloaded and reloaded; its persistent columns are equal key by key, and the world hash at the last tick equals the control's of "Streaming", *Criterion 4's control*, the region `Frozen` in both from its reload on | The unload and reload path end to end; that widening a live region and staging its records give one set; the zeroing rule |
-| Two recorded sessions over one cooked world, the store's answers gated to end in opposite orders, hash equal at every tick | *Determinism* |
+| Criterion 4, under SOUR, `Lockstep`: a region with one of each overlay record kind and a resident that migrated in with an asset its baseline does not name is unloaded and reloaded; its persistent columns are equal key by key, and the hash over every loaded region equals the control's of "Streaming", *Criterion 4's control*, at a tick after the reload at which the region is `Frozen` in both and at the last tick, both sessions having stepped the region again from the same tick, which the test asserts; nothing of the region enters the physics backend; the two worlds' loaded regions are asserted equal at both ticks before the hashes are compared; and the test states the five conditions | The unload and reload path end to end; that widening a live region and staging its records give one set; the zeroing rule; that a reloaded region steps as one that stayed loaded does |
+| Two recorded sessions over one cooked world, the store's answers gated to end in opposite orders, hash equal at every tick; at least one wait of each takes more than one poll, counted | *Determinism* |
+| The scene's turn over `lactose_renderer::Renderer` on the null backend, through `lactose-app-client`'s `RegionScene` object, in that crate's tests, which name `lactose-rhi-null` already; `lactose-app` does not, and gains no edge for it (the scene of `tests/stream.rs` frees what it releases at once and holds no pool, so it can show none of the three). (a) Two regions share an asset; the store publishes a new version of it and one region's table moves a poll before the other's: no turn makes an `admit` that answers `VersionMismatch`, the first region stays held and its static instances are drawn in every frame, and both regions move in the one turn after the second table moves. (b) A widened set, in a pool with room: one release and one admit in a turn, `readmitted_bytes` equal to that admission's `Admission::bytes`, and the frames until the region's `RegionStatus::pending` is zero, at a stated `arrival_bytes`. (c) A region whose own textures take more than half of the texture pool is widened: its readmission is refused for the pool's bytes, the region is held by no scene, one `Scene` is counted and reported, and a later turn, after the `open` that frees the released textures, admits it, counted in `readmitted`. Case (a) is a `Free` session, its index moving. The reviewer's probes `probe_d175_*` (`crates/renderer/tests/scene_frames.rs` at the review's commit) show the rig | *The scene*: a region held back, *A readmission's room*; the headroom rule of *Budgets* |
+| A shown world under `Lockstep` whose scene refuses every admission hashes equal at every tick to a headless world; and in `tests/shown.rs` a flag in the test's render side shows that `admit` never runs while a render task holds the side | Nothing a turn records reaches `poll`, `settled` or a budget; the turn's ownership rule |
+| The store's generation moved inside `pinned`, just after it answers `Pending` (the test's gate does it): the region still enters | *A poll*, step 1 |
+| `cancel` while the first hold's task is gated, then `ResidencyStats::holds` is zero; an urgency that rises while a load waits leaves `ResidencyStats::cancelled` unchanged; a driver dropped while a hold's task is gated leaves no hold; a server lost to a failed step leaves none | *Holds* |
+| Two assets of one hold's set fail, in either order: the failure that enters the frame is the lower ID's both times, and it enters once | *Failures* |
+| The wait, as a unit test of its crate-private function with a short limit: a gate that never opens fails inside the limit with `ResourceExhausted`, the server kept, the region and what it waits on named; what the polls had put into the frame is in the next step's; an executor shut down inside the wait ends it with `Cancelled`. No test waits sixty seconds | *The wait's bound* |
+| A save made while a load is gated returns, and the file holds that region's stored section byte for byte; a save made while an unload's diff is gated waits for it and holds its records | *Saves* |
+| A `Server` step's failures, two in one wait ending in either order, are in the same order in `TickInput::failures` and in the journal's bytes | *What the wait makes of its polls* |
+| A `Directed` world's frames and hashes are what they were before D175: SOUR's sorted unique hash lines are `cmp`-equal to the merge's before it, or each difference is explained | *A caller's bundles* |
 | A save through a file whose regions never loaded are carried, resumed, and equal to the session that went on | *Saves*, *A start from a save* |
-| A shown world's hash equals the headless world's with a scene that refuses a region | The scene decides nothing a frame holds |
 | On a device, in `lactose-app-client`: the cooked block of `field-500k` through the store equals, byte for byte, `cull`'s test-side builder's; a region admitted, released and admitted again draws the same pixels | *The scene* |
 | Every test of `tests/` that implements `Cooked` today, over a store | "What `stream-impl` changes" |
+
+| Held by `stream-impl`'s brief and its review | Where |
+|---|---|
+| Only lookups on the frame's task; the store's steps on `WorkerClass::Background` tasks alone; a handle polled with a no-op waker or the wait's own, never `block_on` on a worker | *Threads* |
+| The wait races the driver's own handles against the timer, so that only the store's publications wait a timer round: a crate-private choice, measured at about a millisecond a stage otherwise | *Determinism* |
+| The last reference to a replaced table, an unloaded region's baseline and, at the driver's end, its tables, baselines and its `Arc` of the store, dropped in the task that releases and not on the frame's task | *Threads* |
+| The stream tests under an executor from `ExecutorBuilder::chaos` (`shuffle_steals`, `inject_yields`) with `--stress-count`, at one worker and at four, `uptime` recorded before and after; Miri and stress for any atomic or `unsafe` the lane adds, which the contract says is none | *Threads* |
+| `Headless::start` awaits every `Mount` before the world is built, and SOUR's sessions run the store with `MemoryBudget::UNBOUNDED` | *What `Lockstep` asks of the store* |
+| The collision mesh's loader: in `simulation_loaders()` from whichever of `stream-impl` and `collision-impl` merges second | `the_loader_list_names_every_simulation_kind_of_the_engine` |
 
 ## Proof for the shown frame
 
