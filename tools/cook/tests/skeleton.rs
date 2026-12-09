@@ -171,9 +171,11 @@ fn sources_written_in_another_order_cook_to_the_same_bytes() {
     let env = Env::new("order");
     let knight = knight();
     let bin = knight_bin();
-    let mut flipped = knight.clone();
-    let at = flipped.windows(7).position(|w| w == b"[0, 1, ").expect("the hips' translation");
-    flipped[at..at + 7].copy_from_slice(b"[0, 2, ");
+    // The grip socket moved, which no joint's place depends on: another skeleton, whose
+    // mesh is still bound at its rest.
+    let text = String::from_utf8(knight.clone()).unwrap();
+    let flipped = text.replacen("[0, -0.125, 0.25]", "[0, -0.25, 0.25]", 1).into_bytes();
+    assert_ne!(flipped, knight, "the grip's translation");
     let files: [(&str, &[u8]); 6] = [
         ("a/knight.gltf", &knight),
         ("a/knight.bin", &bin),

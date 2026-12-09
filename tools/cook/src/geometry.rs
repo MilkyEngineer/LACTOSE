@@ -5,10 +5,12 @@
 //! as it was before the mesh kind.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use lactose_core::{Error, ErrorKind, Result};
 use serde::Deserialize;
-use serde::de::IgnoredAny;
+use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
+use serde_json::Value;
 
 use crate::gltf::invalid;
 use crate::json::{self, Extras};
@@ -165,8 +167,10 @@ pub(crate) struct SamplerSource {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct SkinSource {
     pub(crate) joints: Vec<usize>,
+    pub(crate) inverse_bind_matrices: Option<usize>,
 }
 
 /// glTF's component types (glTF 2.0, section 3.6.2.2).
@@ -186,20 +190,31 @@ impl Geometry {
     }
 
     /// Whether a node of the document draws a mesh: the test of whether a source holds the
-    /// mesh kind. It reads `nodes[].mesh` alone, so a document it cannot read is no mesh
-    /// source, and is read, and refused, as the skeleton's reading refuses it.
-    pub(crate) fn names_a_mesh(source: &[u8]) -> bool {
+    /// mesh kind. It reads `nodes[].mesh` alone. A node whose `mesh` is written twice, or
+    /// is neither `null` nor an index, is refused, naming the node: a source that cannot
+    /// say whether it holds a mesh is read as neither kind. A document whose nodes it cannot
+    /// read as objects is no mesh source, and is read, and refused, as the skeleton's
+    /// reading refuses it.
+    pub(crate) fn names_a_mesh(source: &[u8]) -> Result<bool> {
         #[derive(Deserialize)]
         struct Nodes {
             #[serde(default)]
-            nodes: Vec<Node>,
+            nodes: Vec<NodeMesh>,
         }
-        #[derive(Deserialize)]
-        struct Node {
-            mesh: Option<IgnoredAny>,
+        let Ok(document) = serde_json::from_slice::<Nodes>(source) else {
+            return Ok(false);
+        };
+        let mut any = false;
+        for (node, mesh) in document.nodes.into_iter().enumerate() {
+            match mesh {
+                NodeMesh::Absent => {}
+                NodeMesh::Index => any = true,
+                NodeMesh::Unread(what) => {
+                    return Err(invalid(format!("node {node}: its `mesh` {what}")));
+                }
+            }
         }
-        serde_json::from_slice::<Nodes>(source)
-            .is_ok_and(|document| document.nodes.iter().any(|node| node.mesh.is_some()))
+        Ok(any)
     }
 
     /// The accessor `index`'s elements of `components` 32-bit floats each, in order: `FLOAT`,
@@ -311,7 +326,8 @@ impl Geometry {
             1 => "SCALAR",
             2 => "VEC2",
             3 => "VEC3",
-            _ => "VEC4",
+            4 => "VEC4",
+            _ => "MAT4",
         };
         if accessor.shape != shape {
             return Err(accessor_error(
@@ -363,6 +379,54 @@ impl Geometry {
             ));
         }
         Ok((&buffer[view.byte_offset + accessor.byte_offset..view_end], stride))
+    }
+}
+
+/// A node's `mesh`, read alone: serde's derive refuses a key written twice without naming
+/// the node, and reads a value of the wrong type no better.
+enum NodeMesh {
+    /// No `mesh`, or `null`.
+    Absent,
+    /// An index, which `Geometry::parse` reads.
+    Index,
+    /// What makes the node's `mesh` unread, as the refusal says it.
+    Unread(String),
+}
+
+impl<'de> Deserialize<'de> for NodeMesh {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> core::result::Result<Self, D::Error> {
+        deserializer.deserialize_map(NodeMeshVisitor)
+    }
+}
+
+struct NodeMeshVisitor;
+
+impl<'de> Visitor<'de> for NodeMeshVisitor {
+    type Value = NodeMesh;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> core::result::Result<NodeMesh, A::Error> {
+        let mut mesh = None;
+        let mut twice = false;
+        while let Some(key) = map.next_key::<String>()? {
+            if key == "mesh" {
+                twice |= mesh.is_some();
+                mesh = Some(map.next_value::<Value>()?);
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        let index =
+            |value: &Value| value.as_u64().is_some_and(|index| usize::try_from(index).is_ok());
+        Ok(match mesh {
+            _ if twice => NodeMesh::Unread("is written twice".to_owned()),
+            None | Some(Value::Null) => NodeMesh::Absent,
+            Some(value) if index(&value) => NodeMesh::Index,
+            Some(value) => NodeMesh::Unread(format!("is `{value}`, not an index of a mesh")),
+        })
     }
 }
 

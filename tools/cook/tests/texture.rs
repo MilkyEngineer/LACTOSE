@@ -138,12 +138,27 @@ fn crc32(bytes: &[u8]) -> u32 {
 }
 
 /// `rgba8.png` with its width made `width`, its header's CRC made again.
-fn widened(width: u32) -> Vec<u8> {
+fn resized(width: u32, height: u32) -> Vec<u8> {
     let mut png = image("rgba8.png");
     // The signature (8), the header's length (4), then `IHDR` and its 13 bytes.
     png[16..20].copy_from_slice(&width.to_be_bytes());
+    png[20..24].copy_from_slice(&height.to_be_bytes());
     let crc = crc32(&png[12..29]);
     png[29..33].copy_from_slice(&crc.to_be_bytes());
+    png
+}
+
+/// `rgba8.png` with its zlib stream's Adler-32 changed and its `IDAT` chunk's CRC written
+/// again: wrong in the Adler-32 alone, which `rgba8.png` itself, the control, is not.
+fn adler_damaged() -> Vec<u8> {
+    let mut png = image("rgba8.png");
+    let chunk = png.windows(4).position(|kind| kind == b"IDAT").expect("an `IDAT` chunk");
+    // The one `IDAT` chunk ends with its CRC, before the `IEND` chunk's 12 bytes; its data
+    // ends with the Adler-32.
+    let crc = png.len() - 12 - 4;
+    png[crc - 1] ^= 1;
+    let sum = crc32(&png[chunk..crc]);
+    png[crc..crc + 4].copy_from_slice(&sum.to_be_bytes());
     png
 }
 
@@ -179,7 +194,9 @@ fn each_refused_image() {
         ("damaged", damaged, ErrorKind::InvalidData, "not a PNG the cooker reads"),
         ("truncated", truncated, ErrorKind::InvalidData, "not a PNG the cooker reads"),
         ("not a png", b"hello".to_vec(), ErrorKind::InvalidData, "not a PNG the cooker reads"),
-        ("too wide", widened(4097), ErrorKind::InvalidData, "an image of 4097 by 2"),
+        ("adler", adler_damaged(), ErrorKind::InvalidData, "not a PNG the cooker reads"),
+        ("too wide", resized(4097, 2), ErrorKind::InvalidData, "an image of 4097 by 2"),
+        ("too tall", resized(2, 4097), ErrorKind::InvalidData, "an image of 2 by 4097"),
     ];
     let env = Env::new("texture-refusals");
     for (case, bytes, kind, words) in cases {
@@ -191,13 +208,14 @@ fn each_refused_image() {
 }
 
 /// Row 136: one call of `TextureLoader` on an sRGB texture with every mip, at sides of
-/// 512, 1,024 and 2,048 texels, against section 5.1's 0.5 ms slice; and the store's whole
-/// synchronous call, the version hash with it (`ErasedLoader::load`). The median of 101
-/// calls each. The plan's scene names no texture size, so the figure is given at three.
+/// 512, 1,024, 2,048 and `Texture::SIDE_MAX`, 4,096, texels, against section 5.1's 0.5 ms
+/// slice; and the store's whole synchronous call, the version hash with it
+/// (`ErasedLoader::load`). The median of 101 calls each. The plan's scene names no texture
+/// size, so the figure is given at three, and at the largest the kind holds.
 #[test]
 #[ignore = "a measurement: `--run-ignored only --release --no-capture`"]
 fn the_texture_kind_loads_against_the_slice() {
-    for side in [512_u32, 1024, 2048] {
+    for side in [512_u32, 1024, 2048, Texture::SIDE_MAX] {
         let mips = side.ilog2() + 1;
         let texels = (0..mips).map(|mip| 4 * u64::from((side >> mip).max(1)).pow(2)).sum::<u64>();
         // Texels that do not compress: the loader's call is a copy and a check of the length.

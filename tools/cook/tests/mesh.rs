@@ -828,6 +828,117 @@ fn each_refusal_of_a_mutated_mesh_source() {
             "a JSON object",
         ),
         (
+            "a mesh past the meshes",
+            json_edits(&[("/nodes/0/mesh", json!(5))]),
+            InvalidData,
+            "quad.gltf: node 0: ",
+            "mesh 5 is past the meshes",
+        ),
+        (
+            "a material past the materials",
+            json_edits(&[("/meshes/0/primitives/0/material", json!(7))]),
+            InvalidData,
+            "quad.gltf: mesh 0, primitive 0: ",
+            "past the materials",
+        ),
+        (
+            "a texture past the textures",
+            json_edits(&[("/materials/0/pbrMetallicRoughness/baseColorTexture/index", json!(5))]),
+            InvalidData,
+            "quad.gltf: mesh 0, primitive 0: ",
+            "material 0: texture 5: past the textures",
+        ),
+        (
+            "an image past the images",
+            json_edits(&[("/textures/0/source", json!(4))]),
+            InvalidData,
+            "quad.gltf: mesh 0, primitive 0: ",
+            "past the images",
+        ),
+        (
+            "a sampler past the samplers",
+            json_edits(&[("/textures/0/sampler", json!(3))]),
+            InvalidData,
+            "quad.gltf: mesh 0, primitive 0: ",
+            "sampler 3 is past the samplers",
+        ),
+        (
+            "positions past the accessors",
+            json_edits(&[("/meshes/0/primitives/0/attributes/POSITION", json!(99))]),
+            InvalidData,
+            "quad.gltf: mesh 0, primitive 0: ",
+            "accessor 99: past the accessors",
+        ),
+        (
+            "indices past the accessors",
+            json_edits(&[("/meshes/0/primitives/0/indices", json!(99))]),
+            InvalidData,
+            "quad.gltf: mesh 0, primitive 0: ",
+            "accessor 99: past the accessors",
+        ),
+        (
+            "a view past the views",
+            json_edits(&[("/accessors/0/bufferView", json!(99))]),
+            InvalidData,
+            "quad.gltf: mesh 0, primitive 0: ",
+            "buffer view 99 is past the views",
+        ),
+        (
+            "a buffer past the buffers",
+            json_edits(&[("/bufferViews/0/buffer", json!(3))]),
+            InvalidData,
+            "quad.gltf: mesh 0, primitive 0: ",
+            "buffer 3 is past the buffers",
+        ),
+        (
+            "a normal of no direction",
+            Box::new(|json, files| {
+                let at = json["bufferViews"][1]["byteOffset"].as_u64().unwrap() as usize;
+                files.get_mut("quad.bin").unwrap()[at..at + 12].fill(0);
+            }),
+            InvalidData,
+            "quad.gltf: mesh 0, primitive 0: ",
+            "vertex 0's normal has no direction",
+        ),
+        (
+            "a matrix beside a translation",
+            json_edits(&[
+                ("/nodes/0/matrix", json!([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1])),
+                ("/nodes/0/translation", json!([5, 0, 0])),
+            ]),
+            InvalidData,
+            "quad.gltf: node 0: ",
+            "both a matrix and a translation, rotation or scale",
+        ),
+        (
+            "an image named only by its ending",
+            json_edits(&[("/images/0/uri", json!(".png"))]),
+            InvalidData,
+            "quad.gltf: ",
+            "a name that is only an ending",
+        ),
+        (
+            "a mesh of no primitive",
+            json_edits(&[("/meshes/0/primitives", json!([]))]),
+            InvalidData,
+            "quad.gltf: mesh 0: ",
+            "no primitive",
+        ),
+        (
+            "a level of no primitive",
+            Box::new(move |json, _| {
+                let mut empty = json["meshes"][0].clone();
+                empty["primitives"] = json!([]);
+                empty["extras"] = mark(1, 0.25);
+                set(json, "/meshes/0/extras", mark(0, 0.5));
+                json["meshes"].as_array_mut().unwrap().push(empty);
+                json["nodes"] = json!([{ "mesh": 0 }, { "mesh": 1 }]);
+            }),
+            InvalidData,
+            "quad.gltf: mesh 1: ",
+            "no primitive",
+        ),
+        (
             "no triangle",
             Box::new(|json, files| {
                 // Every index of the quad's six made zero: two triangles that name one vertex.
@@ -849,7 +960,9 @@ fn each_refusal_of_a_mutated_mesh_source() {
 }
 
 /// The skin's refusals, on mutations of the knight: more than four influences, mixed
-/// skins, a joint past the skin, and weights of which none is above zero.
+/// skins, a skin past the skins, a skin of too many joints or of a joint past the nodes, a
+/// joint past the skin, weights below zero or of which none is above zero, and a bind other
+/// than the rest.
 #[test]
 fn each_refusal_of_a_mutated_skin() {
     use ErrorKind::{InvalidData, Unsupported};
@@ -884,12 +997,103 @@ fn each_refusal_of_a_mutated_skin() {
             InvalidData,
             "vertex 0's weights [0.0, 0.0, 0.0, 0.0]",
         ),
+        (
+            "a weight below zero",
+            // The first vertex's second weight, at the weights' view's fifth byte.
+            Box::new(|_, files| {
+                files.get_mut("knight.bin").unwrap()[472..476]
+                    .copy_from_slice(&(-0.5_f32).to_le_bytes());
+            }),
+            InvalidData,
+            "vertex 0's weights [",
+        ),
+        (
+            "a weight that rounds to zero on a joint past the skin",
+            // The first vertex's second joint, weighted by less than a byte's 1/255.
+            Box::new(|_, files| {
+                let bin = files.get_mut("knight.bin").unwrap();
+                bin[457] = 200;
+                bin[472..476].copy_from_slice(&(1e-6_f32).to_le_bytes());
+            }),
+            InvalidData,
+            "vertex 0's joint 200, past the skin's 6",
+        ),
+        (
+            "a skin past the skins",
+            json_edits(&[("/nodes/6/skin", json!(3))]),
+            InvalidData,
+            "node 6 `body_mesh`: skin 3 is past the skins",
+        ),
+        (
+            "a skin of 257 joints",
+            Box::new(|json, _| {
+                let joints: Vec<u32> = (0..257).map(|at| [1, 2, 3, 4, 5, 7][at % 6]).collect();
+                set(json, "/skins/0/joints", json!(joints));
+            }),
+            InvalidData,
+            "257 joints",
+        ),
+        (
+            "a joint past the nodes",
+            json_edits(&[("/skins/0/joints/0", json!(99))]),
+            InvalidData,
+            "skin 0: joint 99 is past the nodes",
+        ),
+        (
+            "a bind other than the rest",
+            // Column 3, row 0 of the first inverse bind matrix, `hips`'s: its x translation,
+            // moved by ten.
+            Box::new(|_, files| {
+                let bin = files.get_mut("knight.bin").unwrap();
+                let x = f32::from_le_bytes(bin[48..52].try_into().unwrap());
+                bin[48..52].copy_from_slice(&(x - 10.0).to_le_bytes());
+            }),
+            Unsupported,
+            "skin 0: node 1 `hips`'s inverse bind matrix is not the inverse of its place at rest",
+        ),
+        (
+            "fewer inverse bind matrices than joints",
+            json_edits(&[("/accessors/0/count", json!(5))]),
+            InvalidData,
+            "skin 0: 5 inverse bind matrices for 6 joints",
+        ),
+        (
+            "inverse bind matrices of another type",
+            json_edits(&[("/skins/0/inverseBindMatrices", json!(1))]),
+            InvalidData,
+            "accessor 1: a VEC3, where the reader takes a MAT4",
+        ),
     ];
     let env = Env::new("skin-refusals");
     for (case, mutation, kind, words) in cases {
         let name = case.replace(' ', "-");
         let error = refused(&env, &name, knight(), mutation);
         assert_refusal(&error, kind, "knight.gltf: ", words, case);
+    }
+}
+
+/// A node whose `mesh` is written twice, or is neither `null` nor an index, is refused,
+/// naming the node: the source cannot say whether it holds a mesh. The JSON is written as
+/// text, since a `Value` keeps one of two equal keys.
+#[test]
+fn a_node_whose_mesh_cannot_be_read_is_refused() {
+    let text = String::from_utf8(knight()).unwrap();
+    let cases = [
+        ("twice", r#""mesh": 0, "mesh": 0"#, "node 6: its `mesh` is written twice"),
+        ("a string", r#""mesh": "0""#, r#"node 6: its `mesh` is `"0"`, not an index of a mesh"#),
+        ("below zero", r#""mesh": -1"#, "node 6: its `mesh` is `-1`, not an index of a mesh"),
+    ];
+    let env = Env::new("unread-mesh");
+    for (case, written, words) in cases {
+        let source = text.replacen(r#""mesh": 0"#, written, 1);
+        assert_ne!(source, text, "{case}: the knight writes `\"mesh\": 0`");
+        let files = [("knight.gltf", source.as_bytes()), ("knight.bin", &knight_bin()[..])];
+        let sources = env.dir.join(case.replace(' ', "-"));
+        env.write_tree(&sources, &files);
+        let pack = env.dir.join(format!("{}.pack", case.replace(' ', "-")));
+        let error = env.wait(cook(&env.io, &sources, &pack, None)).expect_err("refused");
+        assert_eq!(error.kind(), ErrorKind::InvalidData, "{case}: {error}");
+        assert_eq!(error.message(), format!("knight.gltf: {words}"), "{case}");
     }
 }
 
@@ -911,7 +1115,8 @@ fn a_mesh_depends_on_its_materials_and_a_material_on_its_textures() {
 /// Row 136: one call of `MeshLoader` on a mesh of the plan's scene, three authored levels
 /// of 1,024, 128 and 16 triangles (`docs/plans/milestone-3.md`, decision 5.1), against
 /// section 5.1's 0.5 ms slice; and the store's whole synchronous call, the version hash
-/// with it (`ErasedLoader::load`). The median of 101 calls each.
+/// with it (`ErasedLoader::load`). The median of 101 calls each. Then the same of a larger
+/// mesh, stated, since no bound of the kind's makes one largest (`large_mesh`).
 #[test]
 #[ignore = "a measurement: `--run-ignored only --release --no-capture`"]
 fn the_mesh_kind_loads_against_the_slice() {
@@ -954,4 +1159,71 @@ fn the_mesh_kind_loads_against_the_slice() {
         mesh.vertices.len(),
         mesh.clusters.len(),
     );
+
+    let mesh = large_mesh();
+    let bytes = mesh.encode();
+    let dependencies = [AssetId::from_name("large.material")];
+    let cooked = lactose_asset_api::CookedAsset::new::<Mesh>(bytes.clone(), dependencies);
+    assert_eq!(MeshLoader.load(&bytes, &dependencies).unwrap(), mesh);
+    let loader_us = median_us(|| {
+        _ = MeshLoader.load(&bytes, &dependencies).unwrap();
+    });
+    let id = AssetId::from_name("large.mesh");
+    let store_us = median_us(|| {
+        _ = erased.load(id, cooked.version(), &cooked.header, &bytes).unwrap();
+    });
+    println!(
+        "measure: mesh_load_us.large {loader_us:.2}, with the hash {store_us:.2} ({} bytes, {} \
+         vertices, {} clusters)",
+        bytes.len(),
+        mesh.vertices.len(),
+        mesh.clusters.len(),
+    );
+}
+
+/// A mesh larger than any of the plan's scene, stated since the kind bounds none: each
+/// count of `Mesh::validate` holds to 32 bits, and what a scene holds is its pools'
+/// capacities (`SceneDesc`), which are the caller's. 65,536 vertices, skinned by 256 bones,
+/// in one level of one part of 512 full clusters, each of 128 vertices and 64 triangles.
+fn large_mesh() -> Mesh {
+    let clusters = 512;
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    let mut skin = Vec::new();
+    for cluster in 0..clusters {
+        for vertex in 0..shader::CLUSTER_VERTICES {
+            let [x, z] = [vertex % 16, vertex / 16 + 8 * (cluster % 64)].map(|c| c as f32 / 512.0);
+            vertices.push(Vertex {
+                position: [x, cluster as f32 / 512.0, z],
+                normal: [0.0, 1.0, 0.0],
+                uv: [x, z],
+            });
+            let joint = ((cluster + vertex) % 256) as u8;
+            skin.push(SkinVertex {
+                joints: [joint, joint.wrapping_add(1), 0, 0],
+                weights: [128, 127, 0, 0],
+            });
+        }
+        // Sixty-four triangles over the cluster's 128 vertices, each vertex named.
+        for triangle in 0..shader::CLUSTER_TRIANGLES as u8 {
+            indices.extend([2 * triangle, 2 * triangle + 1, (2 * triangle + 2) % 128]);
+        }
+    }
+    Mesh {
+        radius: 2.0,
+        bones: 256,
+        levels: vec![MeshLevel { switch: 0.0, parts: 1 }],
+        parts: vec![MeshPart { pipeline: Pipeline::new(Pipeline::SKINNED).unwrap(), clusters }],
+        clusters: (0..clusters)
+            .map(|_| MeshCluster {
+                vertices: shader::CLUSTER_VERTICES,
+                triangles: shader::CLUSTER_TRIANGLES,
+                material: 0,
+            })
+            .collect(),
+        materials: vec![AssetRef::new(AssetId::from_name("large.material"))],
+        vertices,
+        indices,
+        skin,
+    }
 }

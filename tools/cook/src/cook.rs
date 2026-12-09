@@ -114,7 +114,7 @@ pub async fn cook(
     for path in &listed.gltf {
         let bytes = io.read_file(sources.join(path)).await.map_err(at(path))?;
         // A source that names no mesh is read as it was before the mesh kind.
-        if !Geometry::names_a_mesh(&bytes) {
+        if !Geometry::names_a_mesh(&bytes).map_err(at(path))? {
             let cooked = SkeletonProcessor.process(&bytes).map_err(at(path))?;
             let name = format!("{}{SKELETON}", path.strip_suffix(SOURCE).expect("a source"));
             assets.push((name, cooked, None));

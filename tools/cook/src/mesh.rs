@@ -71,7 +71,7 @@ pub(crate) fn read(
     }
     let skin = match skins[0] {
         None => None,
-        Some(index) => Some(places.skin(geometry, nodes[0], index)?),
+        Some(index) => Some(places.skin(geometry, buffers, nodes[0], index)?),
     };
 
     // The materials by glTF index, each read once, and the clusters by level, then by
@@ -89,6 +89,9 @@ pub(crate) fn read(
             None => format!("mesh {index}"),
         };
         let at = |error: Error| Error::new(error.kind(), format!("{label}: {}", error.message()));
+        if mesh.primitives.is_empty() {
+            return Err(at(invalid("no primitive, where a mesh draws one at least")));
+        }
         let mark = level_mark(mesh).map_err(at)?;
         marks.push((node, mark));
         let level = mark.map_or(0, |(level, _)| level);
@@ -188,7 +191,15 @@ impl Places<'_> {
     }
 
     /// The skin `index`, which `node` names: its joints' places and each joint's reach.
-    fn skin(&mut self, geometry: &Geometry, node: usize, index: usize) -> Result<Skin> {
+    /// Refused where a joint's inverse bind matrix is not the inverse of its place at rest
+    /// (`binds_at_rest`): the mesh is drawn bound at the skeleton's rest.
+    fn skin(
+        &mut self,
+        geometry: &Geometry,
+        buffers: &[Vec<u8>],
+        node: usize,
+        index: usize,
+    ) -> Result<Skin> {
         let Some(source) = geometry.skins.get(index) else {
             return Err(self.document.refuse(node, format!("skin {index} is past the skins")));
         };
@@ -199,10 +210,32 @@ impl Places<'_> {
                 Mesh::BONES_MAX
             )));
         }
+        // glTF: with no accessor, each inverse bind matrix is the identity.
+        let inverses = match source.inverse_bind_matrices {
+            None => IDENTITY.repeat(source.joints.len()),
+            Some(accessor) => geometry.floats(buffers, accessor, 16, false)?,
+        };
+        if inverses.len() != 16 * source.joints.len() {
+            return Err(invalid(format!(
+                "skin {index}: {} inverse bind matrices for {} joints",
+                inverses.len() / 16,
+                source.joints.len()
+            )));
+        }
         let mut joints = Vec::with_capacity(source.joints.len());
-        for &joint in &source.joints {
+        for (&joint, inverse) in source.joints.iter().zip(inverses.as_chunks::<16>().0) {
             if joint >= self.parents.len() {
                 return Err(invalid(format!("skin {index}: joint {joint} is past the nodes")));
+            }
+            if !binds_at_rest(self.world(joint)?, inverse) {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    format!(
+                        "skin {index}: {}'s inverse bind matrix is not the inverse of its place \
+                         at rest: bind the mesh at the skeleton's rest pose before export",
+                        self.document.label(joint)
+                    ),
+                ));
             }
             let pivot = self.world(joint)?.columns[3];
             // The farthest the pivot can be carried from the origin by turning the joints
@@ -220,6 +253,43 @@ impl Places<'_> {
         }
         Ok(Skin { joints })
     }
+}
+
+/// glTF's 4 by 4 identity, column-major.
+const IDENTITY: [f32; 16] =
+    [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+
+/// How far from the identity `binds_at_rest` lets an entry of a joint's place times its
+/// inverse bind matrix be: in the linear part, this; in the translation, this times one
+/// plus the joint's farthest coordinate from the origin. An exporter writes both matrices
+/// in `f32`, whose rounding leaves the product within about `1e-6` of the identity, and
+/// that much times the reach in the translation; a mesh bound in another pose differs by a
+/// turn or a shift the eye sees, `1e-2` radians or a millimetre a metre, a hundred times
+/// the tolerance and more.
+const BIND_TOLERANCE: f64 = 1e-4;
+
+/// Whether `inverse`, a joint's inverse bind matrix as glTF writes it, column-major, is the
+/// inverse of `world`, the joint's place at rest in the source's root space: their product
+/// the identity within [`BIND_TOLERANCE`], computed in `f64` with additions, subtractions
+/// and products alone, each correctly rounded. A value that is not finite is no inverse.
+fn binds_at_rest(world: Affine, inverse: &[f32; 16]) -> bool {
+    let entry = |row: usize, column: usize| f64::from(inverse[4 * column + row]);
+    let [x, y, z, t] = world.columns;
+    let reach = 1.0 + t.iter().fold(0.0_f64, |most, coordinate| most.max(coordinate.abs()));
+    let near = |value: f64, identity: f64, tolerance: f64| (value - identity).abs() <= tolerance;
+    (0..4).all(|column| {
+        let one = |row: usize| if row == column { 1.0 } else { 0.0 };
+        let tolerance = if column == 3 { BIND_TOLERANCE * reach } else { BIND_TOLERANCE };
+        let rows = (0..3).all(|row| {
+            let product = x[row] * entry(0, column)
+                + y[row] * entry(1, column)
+                + z[row] * entry(2, column)
+                + t[row] * entry(3, column);
+            near(product, one(row), tolerance)
+        });
+        // The bottom row of the product is the inverse's own.
+        rows && near(entry(3, column), one(3), BIND_TOLERANCE)
+    })
 }
 
 /// A mesh's skin: its joints, in the order the skin vertices name them.
@@ -373,16 +443,17 @@ impl PrimitiveReader<'_> {
             let mut skin_vertex = SkinVertex { joints: [0; 4], weights: quantised };
             for influence in 0..4 {
                 let joint = joints[4 * vertex + influence];
-                if quantised[influence] == 0 {
-                    continue;
-                }
-                if joint as usize >= bones {
+                // The source's weight, not the byte: a weight that rounds to zero still
+                // names its joint.
+                if weights[influence] > 0.0 && joint as usize >= bones {
                     return Err(invalid(format!(
                         "vertex {vertex}'s joint {joint}, past the skin's {bones}"
                     )));
                 }
-                // Below `BONES_MAX`, 256.
-                skin_vertex.joints[influence] = joint as u8;
+                if quantised[influence] != 0 {
+                    // Below `BONES_MAX`, 256.
+                    skin_vertex.joints[influence] = joint as u8;
+                }
             }
             skin.push(skin_vertex);
         }
@@ -643,6 +714,177 @@ fn distance(a: [f64; 3], b: [f64; 3]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A turn by the unit quaternion `q`, `[x, y, z, w]`, as a column-major 3 by 3.
+    fn turn(q: [f32; 4]) -> [[f64; 3]; 3] {
+        let [x, y, z, w] = q.map(f64::from);
+        [
+            [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + z * w), 2.0 * (x * z - y * w)],
+            [2.0 * (x * y - z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + x * w)],
+            [2.0 * (x * z + y * w), 2.0 * (y * z - x * w), 1.0 - 2.0 * (x * x + y * y)],
+        ]
+    }
+
+    /// A chain of 64 joints as an exporter writes it: each joint's rotation, a unit
+    /// quaternion in `f32`, and translation, up to 8 metres, in `f32`; each inverse bind
+    /// matrix the inverse of the joint's place composed and inverted in `f32` arithmetic.
+    /// The cook's places, composed in `f64` from the same `f32` values, pass; a turn of
+    /// `1e-2` radians, or a shift of a millimetre a metre of reach, does not.
+    #[test]
+    fn a_bind_at_rest_passes_and_another_pose_does_not() {
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            // A value from -1 to 1.
+            (state >> 11) as f64 / (1_u64 << 52) as f64 - 1.0
+        };
+        let mut world = Affine::IDENTITY;
+        let mut exported: ([[f32; 3]; 3], [f32; 3]) =
+            ([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], [0.0; 3]);
+        let mut worst: f64 = 0.0;
+        for _ in 0..64 {
+            let q = [next(), next(), next(), next()];
+            let length = (q.iter().map(|c| c * c).sum::<f64>()).sqrt();
+            let q = q.map(|c| (c / length) as f32);
+            let t = [next(), next(), next()].map(|c| (8.0 * c) as f32);
+            let local = Affine {
+                columns: {
+                    let [x, y, z] = turn(q);
+                    [x, y, z, t.map(f64::from)]
+                },
+            };
+            world = world.compose(local);
+            // The exporter's place, in `f32`: its parent's times the local.
+            let (rotation, translation) = exported;
+            let local_turn = turn(q).map(|column| column.map(|v| v as f32));
+            let apply = |m: [[f32; 3]; 3], v: [f32; 3]| -> [f32; 3] {
+                core::array::from_fn(|i| m[0][i] * v[0] + m[1][i] * v[1] + m[2][i] * v[2])
+            };
+            let place = apply(rotation, t);
+            exported = (
+                local_turn.map(|column| apply(rotation, column)),
+                core::array::from_fn(|i| translation[i] + place[i]),
+            );
+            // Its inverse, in `f32`: the transposed turn, and the translation turned back.
+            let (rotation, translation) = exported;
+            let back: [[f32; 3]; 3] =
+                core::array::from_fn(|c| core::array::from_fn(|r| rotation[r][c]));
+            let shift = apply(back, translation);
+            let mut inverse = [0.0_f32; 16];
+            for column in 0..3 {
+                inverse[4 * column..4 * column + 3].copy_from_slice(&back[column]);
+            }
+            inverse[12..15].copy_from_slice(&shift.map(|v| -v));
+            inverse[15] = 1.0;
+            assert!(binds_at_rest(world, &inverse));
+            // How near the tolerance it passed, in units of the tolerance.
+            let reach = 1.0 + world.columns[3].iter().fold(0.0_f64, |most, v| most.max(v.abs()));
+            for column in 0..4 {
+                for row in 0..3 {
+                    let product = (0..4)
+                        .map(|k| world.columns[k][row] * f64::from(inverse[4 * column + k]))
+                        .sum::<f64>();
+                    let one = if row == column { 1.0 } else { 0.0 };
+                    let tolerance =
+                        if column == 3 { BIND_TOLERANCE * reach } else { BIND_TOLERANCE };
+                    worst = worst.max((product - one).abs() / tolerance);
+                }
+            }
+            // Another pose: the place turned by 1e-2 radians about z, or shifted by a
+            // millimetre a metre of reach.
+            let (sin, cos) = (1e-2_f64.sin(), 1e-2_f64.cos());
+            let turned =
+                Affine { columns: [[cos, sin, 0.0], [-sin, cos, 0.0], [0.0, 0.0, 1.0], [0.0; 3]] };
+            assert!(!binds_at_rest(world.compose(turned), &inverse));
+            let mut shifted = world;
+            shifted.columns[3][0] += 1e-3 * reach;
+            assert!(!binds_at_rest(shifted, &inverse));
+        }
+        // About a sixtieth of the tolerance: printed for the record, held to a
+        // thirty-second.
+        println!("the worst entry of the chain's products: {worst:e} of the tolerance");
+        assert!(worst < 1.0 / 32.0, "{worst}");
+        // A value that is not finite is no inverse.
+        let mut inverse = IDENTITY;
+        inverse[0] = f32::NAN;
+        assert!(!binds_at_rest(Affine::IDENTITY, &inverse));
+        assert!(binds_at_rest(Affine::IDENTITY, &IDENTITY));
+    }
+
+    /// Each cluster bound at the bound and one past: 64 triangles, then 65; 128 vertices,
+    /// then 129; and both at once.
+    #[test]
+    fn a_cluster_closes_at_each_bound_and_not_before() {
+        let shapes = |indices: &[u32]| -> Vec<(usize, usize)> {
+            clusters(indices)
+                .iter()
+                .map(|(vertices, locals)| (vertices.len(), locals.len() / 3))
+                .collect()
+        };
+        let strip = |n: u32| -> Vec<u32> { (0..n).flat_map(|t| [t, t + 1, t + 2]).collect() };
+        assert_eq!(shapes(&strip(64)), [(66, 64)]);
+        assert_eq!(shapes(&strip(65)), [(66, 64), (3, 1)]);
+        // 42 separate triangles, 126 vertices, then two that bring one vertex each: 128 in
+        // one cluster; a third such triangle opens a second.
+        let mut indices: Vec<u32> = (0..126).collect();
+        indices.extend([0, 1, 126, 0, 1, 127]);
+        assert_eq!(shapes(&indices), [(128, 44)]);
+        indices.extend([0, 1, 128]);
+        assert_eq!(shapes(&indices), [(128, 44), (3, 1)]);
+        // The 64th triangle brings the 128th vertex.
+        let mut both: Vec<u32> = (0..126).collect();
+        both.extend([0, 1, 126]);
+        for _ in 0..20 {
+            both.extend([0, 1, 2]);
+        }
+        both.extend([0, 1, 127]);
+        assert_eq!(shapes(&both), [(128, 64)]);
+    }
+
+    /// Over two million sets of weights, from subnormals to the largest `f32`: the bytes
+    /// sum to 255, and each is its share of 255 rounded down, or up by one.
+    #[test]
+    fn every_weight_byte_is_its_share_rounded_down_or_up() {
+        let check = |weights: [f32; 4]| {
+            let bytes = quantise(weights).expect("a weight above zero");
+            assert_eq!(bytes.iter().copied().map(u32::from).sum::<u32>(), 255, "{weights:?}");
+            let total: f64 = weights.iter().copied().map(f64::from).sum();
+            for (&weight, &byte) in weights.iter().zip(&bytes) {
+                let share = (f64::from(weight) / total * 255.0).floor();
+                let byte = f64::from(byte);
+                assert!(byte == share || byte == share + 1.0, "{weights:?}: {bytes:?}");
+            }
+        };
+        for value in [1e-45_f32, 1e-38, 0.25, 1.0, 3.0e38, f32::MAX] {
+            check([value; 4]);
+        }
+        check([1.0, 1.0, 1.0, 0.0]);
+        for small in [1e-45_f32, 1e-7, 1e-3, 0.002, 0.00196, 0.00197] {
+            check([1.0 - small, small, 0.0, 0.0]);
+        }
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..2_000_000 {
+            let weights: [f32; 4] = core::array::from_fn(|_| {
+                let bits = next();
+                match bits % 5 {
+                    0 => 0.0,
+                    1 => f32::from_bits((bits >> 8) as u32 & 0x7F7F_FFFF),
+                    _ => (bits >> 40) as f32 / (1_u64 << 24) as f32,
+                }
+            });
+            if weights.iter().any(|&weight| weight > 0.0) {
+                check(weights);
+            }
+        }
+    }
 
     #[test]
     fn weights_are_quantised_to_sum_255() {

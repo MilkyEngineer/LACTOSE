@@ -123,7 +123,9 @@ A source in which a node names a `mesh` cooks to one `lactose-renderer` `Mesh`, 
 `<stem>.mesh`, of `render::mesh` at format version 1 (`crates/renderer/README.md`, "Cooked
 kinds"). Every node that names a mesh is drawn, with every primitive of its mesh, in the
 engine's frame. Each refusal names the source, then the node, the mesh, the primitive, the
-material, the texture, the image, the sampler or the accessor at fault.
+material, the texture, the image, the sampler or the accessor at fault. A node whose `mesh`
+is written twice, or is neither `null` nor an index, is refused, naming the node
+(`InvalidData`): the source cannot say whether it holds the kind.
 
 - **What is read.** Of each mesh node, its `mesh` and `skin`. Of each mesh, its
   `primitives` and its `extras`. Of each primitive:
@@ -170,14 +172,16 @@ material, the texture, the image, the sampler or the accessor at fault.
   switch, and the switches fall strictly from level 0, each from 0 to
   `MeshLevel::SWITCH_MAX`, 16. A level is every primitive of the nodes whose meshes are
   marked with it. The mark is read as a node's is: an object at every level, no unknown
-  key, no key written twice.
+  key, no key written twice. A mesh with no primitive is refused, naming the mesh, whether
+  it is a level or the mesh alone.
 - **Parts and clusters.** A primitive's triangles go to a part of its level by pipeline:
   its material's axes, `ALPHA_TESTED` for `MASK` and `TWO_SIDED` for `doubleSided`, and
   `SKINNED` for a skinned mesh. A level's parts ascend by pipeline index. Within a part, the
   triangles come in the order of the nodes in the tree's preorder, then of the primitives,
-  then as written. They fill clusters greedily, and a cluster closes where the next
-  triangle would take it past `shader::CLUSTER_TRIANGLES`, 64, or
-  `shader::CLUSTER_VERTICES`, 128, vertices. A cluster's vertices are those its triangles
+  then as written. They fill clusters greedily, one primitive at a time: a cluster closes
+  at its primitive's last triangle, and where the next triangle would take it past
+  `shader::CLUSTER_TRIANGLES`, 64, or `shader::CLUSTER_VERTICES`, 128, vertices. So no
+  cluster holds triangles of two primitives. A cluster's vertices are those its triangles
   name, in the order first named, its indices local bytes. A vertex two clusters use is
   written once in each, so no cluster shares a vertex with another. A triangle that names
   one vertex twice covers nothing and is left out; a primitive with none left is refused.
@@ -186,13 +190,24 @@ material, the texture, the image, the sampler or the accessor at fault.
   primitive's.
 - **Skin.** Every mesh node has one skin, or none does; mixed are refused. `bones` is the
   skin's joint count, 1 to `Mesh::BONES_MAX`, and a skin vertex's joints index the skin's
-  `joints` in order. The render skeleton of lane `pose` binds them, and its inverse bind
-  matrices, which this kind does not read. Four influences a vertex. The weights are
+  `joints` in order. The render skeleton of lane `pose` binds them at the skeleton's rest,
+  so the mesh must be bound there. The skin's `inverseBindMatrices` are read for that
+  alone, the identity for each where it has none, as glTF has it. Each joint's place at
+  rest in the source's root space, times its inverse bind matrix, must be the identity
+  within `1e-4` on each entry of the turn and of the bottom row, and within `1e-4` times
+  one plus the joint's farthest coordinate on each entry of the translation, computed in
+  `f64` with additions, subtractions and products alone. An exporter's `f32` rounding
+  leaves the product within about `1e-6` of the identity, a hundred times less; a mesh
+  bound in another pose misses it by a turn or a shift the eye sees, `1e-2` radians or a
+  millimetre a metre, a hundred times more. A mesh bound in another pose is refused
+  (`Unsupported`), naming the joint, as is a count of matrices other than the joints'
+  (`InvalidData`). Four influences a vertex. The weights are
   quantised to bytes that sum to 255. Each weight's share of their sum, times 255, is
   rounded down, and the bytes left over go one each to the shares that lost the most, the
   first first where two lost alike. All of it is in `f64`. A zero weight's joint is
-  written as 0. A weight below zero, no weight above zero, and a weighted joint at or past
-  the skin's count are refused.
+  written as 0. A weight below zero, no weight above zero, and a joint at or past the
+  skin's count that a source weight above zero names, even one that rounds to a zero
+  byte, are refused.
 - **Radius.** For a mesh with no skin, the least `f32` whose square, in `f64`, is at least
   every vertex's squared distance from the origin, as `Mesh::validate` holds it. For a
   skinned mesh, at least that and the skin's reach. For each vertex and each joint that
@@ -502,7 +517,8 @@ included: every node without a parent is a root of the walk. A skeleton's rest p
 nodes' transforms, so the skeleton's reading needs no buffer data: inverse bind matrices
 and animation data are not read. A source that names no mesh cooks with its `.bin`
 missing. A source that names a mesh reads its buffers. The committed knight's
-`knight.bin` holds its inverse bind matrices, which no kind reads yet, and its mesh. A
+`knight.bin` holds its inverse bind matrices, which the mesh kind reads to hold the mesh
+bound at rest ("The mesh kind", "Skin"), and its mesh. A
 binary glTF is refused by its name and, under a `.gltf` name, by its magic.
 
 Every object the reader reads is read only when written as a JSON object: the document,
@@ -702,12 +718,14 @@ the SPIR-V and MSL of two hosts, and loads the macOS host's metallibs.
 | Three marked levels, finest first, with their switches. A part for each pipeline, `ALPHA_TESTED` and `TWO_SIDED` from the material. Clusters within the bounds holding the source's triangles in order, each vertex placed by its node's transform, a scale and a half turn among them. Materials in the order of first use, and the least radius | `tests/mesh.rs`, `levels_parts_clusters_and_places_follow_the_source` |
 | A material's factors, its four textures with their samplers, occlusion from the surface texture, and its golden bytes. A mesh depends on its materials and a material on its textures, and the store resolves the mesh to all of them | `tests/mesh.rs`, `a_material_holds_its_factors_textures_and_samplers`, `a_mesh_depends_on_its_materials_and_a_material_on_its_textures` |
 | Each texture's golden bytes from a committed PNG, mips included: RGBA8 with `sRGB` and `gAMA` chunks as sRGB and as linear, a 2-bit palette with `tRNS`, 16-bit RGB, 4-bit grey, and grey with alpha. CI runs it on three hosts. One image two sources use in one format cooks once | `tests/texture.rs`, `each_image_cooks_to_its_golden_bytes`; `tests/mesh.rs`, `a_texture_two_sources_use_is_cooked_once` |
-| Each refusal of the mesh and material reading, on a mutated source, and nothing written. The list: a mode, morph targets, a sparse accessor, a missing `NORMAL`, a component type and a shape, an accessor past its view, ragged indices, an index past the vertices, a mirroring and a flattening transform, a required extension, `BLEND`, `TEXCOORD_1`, `MIRRORED_REPEAT`, a `minFilter` with no mip, occlusion alone and of another image, a `data:` URI, no buffer `uri`, a buffer outside the sources, missing, in another case or short, a JPEG by name and by `mimeType`, an image in a buffer view, `.PNG`, an image in another case, a level mark on one mesh of two, a missing level, two switches for a level, rising switches, a ninth level, an unknown key in the mark, a mark as an array, and no triangle left | `tests/mesh.rs`, `each_refusal_of_a_mutated_mesh_source` |
-| The skin's refusals: `JOINTS_1`, mesh nodes of different skins, a joint past the skin, and weights none above zero | `tests/mesh.rs`, `each_refusal_of_a_mutated_skin` |
-| The PNG refusals: interlaced, animated, a JPEG under a PNG's name, a damaged CRC, a truncated file, bytes that are no PNG, and a side above 4096 | `tests/texture.rs`, `each_refused_image` |
+| Each refusal of the mesh and material reading, on a mutated source, and nothing written. The list: a mode, morph targets, a sparse accessor, a missing `NORMAL`, a component type and a shape, an accessor past its view, ragged indices, an index past the vertices, a mirroring and a flattening transform, a required extension, `BLEND`, `TEXCOORD_1`, `MIRRORED_REPEAT`, a `minFilter` with no mip, occlusion alone and of another image, a `data:` URI, no buffer `uri`, a buffer outside the sources, missing, in another case or short, a JPEG by name and by `mimeType`, an image in a buffer view, `.PNG`, an image in another case, a level mark on one mesh of two, a missing level, two switches for a level, rising switches, a ninth level, an unknown key in the mark, a mark as an array, no triangle left, an index past its list for a mesh, a material, a texture, an image, a sampler, an accessor of positions and of indices, a view and a buffer, a normal of no direction, a matrix beside a translation, an image named only `.png`, and a mesh of no primitive, alone and as a level | `tests/mesh.rs`, `each_refusal_of_a_mutated_mesh_source` |
+| A node whose `mesh` is written twice, a string or below zero, refused naming the node | `tests/mesh.rs`, `a_node_whose_mesh_cannot_be_read_is_refused` |
+| The skin's refusals: `JOINTS_1`, mesh nodes of different skins, a joint past the skin, weights none above zero, a weight below zero, a weight that rounds to zero on a joint past the skin, a skin past the skins, 257 joints, a joint past the nodes, a bind other than the rest (`hips`'s inverse bind matrix moved by ten), fewer inverse bind matrices than joints, and matrices of another type | `tests/mesh.rs`, `each_refusal_of_a_mutated_skin` |
+| A bind at rest passes the tolerance with an exporter's `f32` rounding over a chain of 64 joints, and a turn of `1e-2` radians or a shift of a millimetre a metre does not | `src/mesh.rs`, `a_bind_at_rest_passes_and_another_pose_does_not` |
+| The PNG refusals: interlaced, animated, a JPEG under a PNG's name, a damaged CRC, an Adler-32 wrong alone, a truncated file, bytes that are no PNG, and a width or a height above 4096 | `tests/texture.rs`, `each_refused_image` |
 | A mesh source cooks to the same pack twice and from its tree written in reverse order | `tests/mesh.rs`, `a_mesh_source_cooks_to_the_same_bytes_twice` |
 | Assets whose dependencies form a cycle are refused before the pack, naming the cycle; a dependency outside the pack is not followed | `src/cook.rs`, `dependencies_that_form_a_cycle_are_refused`, `the_cook_identifies_its_assets_and_refuses_a_cycle_among_them` |
-| Weights quantised to sum to 255, ties to the first; clusters within both bounds, holding every vertex they name; the least radius | `src/mesh.rs`'s tests |
+| Weights quantised to sum to 255, ties to the first, each byte its share rounded down or up, over two million sets; clusters within both bounds, each closed at the bound and not before, holding every vertex they name; the least radius | `src/mesh.rs`'s tests |
 | The sRGB curve round trip, and the mips' means, linear and sRGB, on a side of one and an odd side | `src/texture.rs`'s tests |
 | A URI resolved below the sources, percent-decoded, or refused | `src/geometry.rs`, `a_uri_resolves_below_the_sources_or_is_refused` |
 | Row 136: one call of `MeshLoader` on a mesh of three levels of 1,024, 128 and 16 triangles, and of `TextureLoader` on sRGB textures of 512, 1,024 and 2,048 texels a side with their mips, each alone and with the version hash, against the 0.5 ms slice | `tests/mesh.rs`, `the_mesh_kind_loads_against_the_slice`; `tests/texture.rs`, `the_texture_kind_loads_against_the_slice`; with `--run-ignored only --release --no-capture` |
