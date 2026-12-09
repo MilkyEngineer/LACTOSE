@@ -417,7 +417,15 @@ drivers: MoltenVK under Metal API and shader validation as well, and KosmicKrisp
   from a state it is not in; GPU-assisted, a shader's read that begins inside a buffer of
   64 words and 2 bytes and ends past it, so that no buffer the allocator placed after it
   holds the read whole and the validator refuses it (`read_past_a_buffer`), and a draw that
-  samples slot `heap_slots` through push bytes, both run by `--gpu-assisted` alone; and
+  samples slot `heap_slots` through push bytes, both run by `--gpu-assisted` alone. The
+  read's canary skips, before its read and with a reason that names the device and the
+  driver, on one device under one driver alone, where the layer's check of a device address
+  reports no read (D165): vendor 0x1002, device 0x13c0 (`desktop-windows-igpu`), under the
+  driver whose `DeviceInfo::driver` is `AMD proprietary driver 26.11.2 (AMD proprietary
+  shader compiler)` whole (`address_check_is_silent`, held by a unit test that needs no
+  device). The vendor and the device are read from the sealed cache's identity, and only
+  under that driver; under any other driver of that device, or on any other device, the
+  canary runs and must be heard; and
   Metal's shader validation under MoltenVK, the same read past a buffer, whose report on
   standard error `cargo xtask gpu` must hear. In `src/canary.rs`, a unit test since its
   misuse is a driver call no safe call makes: thread safety, the graphics queue waited idle

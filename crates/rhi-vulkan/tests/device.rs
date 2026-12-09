@@ -4,7 +4,8 @@
 //! the driver's support and a resource past the device's size, the pipeline cache's start
 //! from bytes that fail each check and a cache directory that cannot be written, the drops
 //! while a thread unwinds, timestamps around a lagging dispatch and a lagging render pass, and
-//! each validator's canary but thread safety's, which is a unit test (`src/canary.rs`).
+//! each validator's canary but thread safety's, which is a unit test (`src/canary.rs`), and
+//! the one device and driver on which GPU-assisted validation's address canary skips.
 //! `cargo xtask gpu` runs every canary in a process of its own and checks that it said its
 //! known message and nothing else.
 
@@ -787,12 +788,18 @@ fn unwritable_cache_directory_is_reported_and_the_run_goes_on() {
 /// through its address, which no check before the driver can see. Run by
 /// `cargo xtask gpu --gpu-assisted` alone: without that validator the read is the driver's
 /// to make, of bytes past the buffer. Where it is not heard, the test prints where the
-/// buffers lay.
+/// buffers lay. It skips, before the read, on the one device and driver where the check is
+/// known to report no read ([`address_check_is_silent`]).
 #[test]
 #[ignore = "needs GPU-assisted validation: cargo xtask gpu --gpu-assisted"]
 fn canary_gpu_assisted_validation_reports_a_read_past_a_buffer() {
     let sink = Arc::new(Counting::default());
     let device = device(&sink);
+    if let Some(why) = address_check_skip(&device) {
+        drop(device);
+        eprintln!("canary_gpu_assisted_validation_reports_a_read_past_a_buffer: skipped, {why}");
+        return;
+    }
     let placed = read_past_a_buffer(&device);
     drop(device);
     if sink.count() == 0 {
@@ -824,9 +831,8 @@ fn canary_metal_shader_validation_reports_a_read_past_a_buffer() {
 /// not its memory's, no two overlapping: an access is valid only inside one range, and one that
 /// begins in a range and ends past it is refused whatever range follows. A read of the whole
 /// word past a buffer of whole words is not: where an allocator places the next buffer at its
-/// end, the read lies in that buffer's range and is valid, the likely reason a run on an AMD
-/// integrated GPU did not hear it. Metal's shader validation hears the same read under
-/// MoltenVK, at offset 256.
+/// end, the read lies in that buffer's range and is valid. Metal's shader validation hears the
+/// same read under MoltenVK, at offset 256.
 fn read_past_a_buffer(device: &VulkanDevice) -> String {
     const WORDS: u32 = 64;
     // Two bytes short of a word more: the read of word `WORDS` straddles the buffer's end.
@@ -893,6 +899,81 @@ fn read_past_a_buffer(device: &VulkanDevice) -> String {
 
 /// What GPU-assisted validation's canary must say.
 const GPU_ASSISTED_CANARY: &str = "VUID-RuntimeSpirv-PhysicalStorageBuffer64";
+
+/// The vendor, the device and the driver, as `DeviceInfo::driver` gives it whole, on which
+/// the layer's check of a device address reports no read (D165): the AMD integrated GPU
+/// `desktop-windows-igpu` under AMD's driver package 26.11.2, whose Vulkan driver is version
+/// 2.0.353 there. The same package's driver of the RX 9060 XT, 2.0.416 with the `LLPC`
+/// compiler, hears the canary, and the heap canary is heard on this device under this driver.
+const ADDRESS_CHECK_SILENT: (u32, u32, &str) =
+    (0x1002, 0x13c0, "AMD proprietary driver 26.11.2 (AMD proprietary shader compiler)");
+
+/// Whether the layer's check of a device address is known to report no read on the device
+/// `device` of `vendor` under `driver`, `DeviceInfo::driver`: on that device under that
+/// driver alone. The driver's string, its name and its information, is matched whole: its
+/// numeric version is not on the backend's surface, and a package of another number, or
+/// another compiler, is another driver, under which the canary must run and be heard again.
+fn address_check_is_silent(vendor: u32, device: u32, driver: &str) -> bool {
+    (vendor, device, driver) == ADDRESS_CHECK_SILENT
+}
+
+/// Why the address canary skips on `device`, where [`address_check_is_silent`] holds of it.
+/// The vendor and the device are read from the identity the sealed cache carries
+/// (`src/raw.rs`, `cache_identity`: each a little-endian word, from the device's
+/// properties), and only under that driver, so that on every other the canary makes no call
+/// it did not make before.
+fn address_check_skip(device: &VulkanDevice) -> Option<String> {
+    let info = device.info();
+    if info.driver != ADDRESS_CHECK_SILENT.2 {
+        return None;
+    }
+    let sealed = device.pipeline_cache().expect("the cache's bytes");
+    let identity = identity(&sealed).0;
+    let word = |at: usize| {
+        let bytes = identity.get(at..at + 4).expect("the vendor and the device in the identity");
+        u32::from_le_bytes(bytes.try_into().expect("four bytes"))
+    };
+    let (vendor, id) = (word(0), word(4));
+    address_check_is_silent(vendor, id, &info.driver).then(|| {
+        format!(
+            "the layer's check of a device address reports no read on {} (vendor {vendor:#06x} \
+             device {id:#06x}) under {}",
+            info.adapter, info.driver
+        )
+    })
+}
+
+/// The address canary's skip holds of the one device under the one driver it names, and of
+/// no device the gate has run on, nor of another driver of that device.
+#[test]
+fn address_check_is_silent_on_one_device_under_one_driver() {
+    let (amd, igpu, rx) = (0x1002, 0x13c0, 0x7590);
+    let silent = "AMD proprietary driver 26.11.2 (AMD proprietary shader compiler)";
+    assert!(address_check_is_silent(amd, igpu, silent));
+    // The RX 9060 XT beside it, under the same package, and by its own identity.
+    assert!(!address_check_is_silent(amd, rx, "AMD proprietary driver 26.11.2 (LLPC)"));
+    assert!(!address_check_is_silent(amd, rx, silent));
+    // Another driver of the integrated GPU: another package, another compiler, another
+    // vendor's driver, a part of the string or more than it.
+    for driver in [
+        "AMD proprietary driver 26.12.1 (AMD proprietary shader compiler)",
+        "AMD proprietary driver 26.11.3 (AMD proprietary shader compiler)",
+        "AMD proprietary driver 26.11.2 (LLPC)",
+        "AMD proprietary driver 26.11.2",
+        "AMD proprietary driver 26.11.2 (AMD proprietary shader compiler) ",
+        "AMD open-source driver 2025.Q2.1 (LLPC)",
+        "radv Mesa 26.2.6",
+    ] {
+        assert!(!address_check_is_silent(amd, igpu, driver), "{driver}");
+    }
+    // The laptop's RTX 4070, and the M1 under MoltenVK and under KosmicKrisp.
+    assert!(!address_check_is_silent(0x10de, 0x2820, "NVIDIA 610.78"));
+    assert!(!address_check_is_silent(0x106b, 0x1b02_0207, "MoltenVK 1.4.2"));
+    let kosmickrisp = "KosmicKrisp vulkan-sdk-1.4.363 (git-269a955c89)";
+    assert!(!address_check_is_silent(0x106b, 0x0064, kosmickrisp));
+    // The silent driver's string on another vendor's device of the same number.
+    assert!(!address_check_is_silent(0x10de, igpu, silent));
+}
 
 /// GPU-assisted validation's canary of the heap: a draw that samples slot `heap_slots`, one
 /// past the heap's end, by an index in push bytes, which no check before the driver can see.
