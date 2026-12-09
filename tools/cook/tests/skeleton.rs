@@ -1,13 +1,14 @@
 //! The committed knight source cooked by the `ricotta` binary: the pack mounts in a store,
 //! the skeleton loads through `SkeletonLoader` and pins, and it is the skeleton the source
 //! describes, turned half a turn about `+Y`. Cooking twice, and cooking the same sources
-//! written in another order, writes the same bytes.
+//! written in another order, writes the same bytes. The knight also draws a mesh, so it
+//! cooks to its mesh and its material too (`tests/mesh.rs`).
 
 #![forbid(unsafe_code)]
 
 use crate::common;
 
-use common::{Env, knight, run_binary, sources};
+use common::{Env, knight, knight_bin, run_binary, sources};
 use lactose_anim::{
     Bone, BoneBody, BoneJoint, BoneKey, BonePose, BoneRole, SimPose, Skeleton, SkeletonLoader,
     Socket,
@@ -133,9 +134,11 @@ fn the_knight_cooks_mounts_loads_pins_and_is_the_skeleton_its_nodes_describe() {
     let pack = env.dir.join("out").join("knight.pack");
     let printed = run_binary(&sources(), &pack);
     let id = AssetId::from_name("characters/knight.skeleton");
-    let fields: Vec<&str> = printed.split_whitespace().collect();
+    assert_eq!(printed.lines().count(), 3, "the skeleton, the mesh and its material: {printed}");
+    let line = printed.lines().find(|line| line.starts_with("characters/knight.skeleton "));
+    let fields: Vec<&str> = line.expect("the skeleton is printed").split_whitespace().collect();
     assert_eq!(fields[..2], ["characters/knight.skeleton", &format!("{:#018x}", id.to_bits())]);
-    assert_eq!(fields.len(), 3, "one asset: {printed}");
+    assert_eq!(fields.len(), 3, "a name, an ID and a version: {printed}");
 
     let skeleton = load(&env, &pack, id);
     assert_eq!(skeleton, expected());
@@ -163,14 +166,24 @@ fn cooking_twice_writes_the_same_bytes() {
 #[test]
 fn sources_written_in_another_order_cook_to_the_same_bytes() {
     // Three sources, among them a directory and a file that sort differently by path and
-    // by name (`a/` and `a.b.gltf`), written to two trees in opposite orders.
+    // by name (`a/` and `a.b.gltf`), written to two trees in opposite orders, each with the
+    // buffer its mesh reads.
     let env = Env::new("order");
     let knight = knight();
-    let mut flipped = knight.clone();
-    let at = flipped.windows(7).position(|w| w == b"[0, 1, ").expect("the hips' translation");
-    flipped[at..at + 7].copy_from_slice(b"[0, 2, ");
-    let files: [(&str, &[u8]); 3] =
-        [("a/knight.gltf", &knight), ("a.b.gltf", &flipped), ("z/y/knight.gltf", &knight)];
+    let bin = knight_bin();
+    // The grip socket moved, which no joint's place depends on: another skeleton, whose
+    // mesh is still bound at its rest.
+    let text = String::from_utf8(knight.clone()).unwrap();
+    let flipped = text.replacen("[0, -0.125, 0.25]", "[0, -0.25, 0.25]", 1).into_bytes();
+    assert_ne!(flipped, knight, "the grip's translation");
+    let files: [(&str, &[u8]); 6] = [
+        ("a/knight.gltf", &knight),
+        ("a/knight.bin", &bin),
+        ("a.b.gltf", &flipped),
+        ("knight.bin", &bin),
+        ("z/y/knight.gltf", &knight),
+        ("z/y/knight.bin", &bin),
+    ];
     let forward = env.dir.join("forward");
     let backward = env.dir.join("backward");
     env.write_tree(&forward, &files);
@@ -183,6 +196,9 @@ fn sources_written_in_another_order_cook_to_the_same_bytes() {
     ];
     assert_eq!(printed[0], printed[1]);
     let names: Vec<&str> = printed[0].lines().map(|line| line.split(' ').next().unwrap()).collect();
-    assert_eq!(names, ["a.b.skeleton", "a/knight.skeleton", "z/y/knight.skeleton"]);
+    let skeletons: Vec<&str> =
+        names.iter().copied().filter(|name| name.ends_with(".skeleton")).collect();
+    assert_eq!(skeletons, ["a.b.skeleton", "a/knight.skeleton", "z/y/knight.skeleton"]);
+    assert_eq!(names.len(), 9, "a skeleton, a mesh and a material each");
     assert_eq!(env.read(&env.dir.join("f.pack")), env.read(&env.dir.join("b.pack")));
 }

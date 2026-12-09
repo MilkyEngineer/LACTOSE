@@ -12472,3 +12472,130 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
   stands as written outside the boundary, `stream-design`'s and `budgets`' as D173 left it.
   And its sentence that a snapshot's and a rollback's cost does not grow with the mesh,
   which holds for the mesh and not for the contact state against it.
+
+**D176. `tools/cook` cooks meshes, materials and textures from glTF under one rule from a source to its kinds: what a source holds read from the source alone, each kind's bytes a function of its own reading, names that are IDs, and a cycle check before the pack; levels of detail marked on the glTF mesh, clusters filled in the source's order with no vertex shared, weights that sum to 255, a skinned mesh's radius its skin's reach; and textures from PNG alone, decoded by `png` 0.18.1, with JPEG refused** (§5.1, §12.4, §12.5, §14, `tools/cook`, `lactose-renderer`, `Cargo.toml`, `docs/verification.md`)
+- Why: the milestone 3 plan's row `cook-mesh`, under its decision 5.8 (authored levels of
+  detail, uncompressed textures), D172's cooked kinds, verification row 136, and the
+  coordinator's ruling on the texture source.
+  - *One rule from a source to its kinds* (`tools/cook/README.md`, "Several kinds from one
+    source"). What a source holds is read from the source alone: no option, file beside it or
+    listing says which kinds it cooks to. A source with no node that names a `mesh` cooks as
+    at milestone 1, to its skeleton alone, and reads no buffer. A source with one cooks to its
+    mesh, its mesh's materials and their textures, and to its skeleton where a node carries
+    the skeleton's mark. A later kind, `pose`'s, `collision-impl`'s or `terrain-impl`'s, is
+    one more reader under the same rule and changes none of the others.
+  - *Each kind's bytes are a function of what its own reading reads.* The skeleton's reading
+    reads the nodes, their marks and the skins' joints; the mesh's reads the mesh nodes, their
+    meshes, the skin and the buffers; neither reads what the other writes. So the knight's
+    skeleton has the same bytes, version and ID with its mesh node and without it, and its
+    mesh the same with its marks and without them (`tools/cook/tests/mesh.rs`,
+    `a_skeleton_and_a_mesh_have_the_bytes_each_has_alone`). A skeleton named otherwise when a
+    mesh is present, and one that gains a dependency on the mesh, each fail that test.
+  - *A name is the asset's ID.* `<stem>.skeleton`, `<stem>.mesh`, `<stem>.<i>.material`, and
+    `<stem>.default.material` for glTF's default material. A texture is named for its image,
+    with `.srgb.texture` or `.linear.texture` by the format its use reads it in, so two
+    materials, of one source or of two, that use one image in one format name one texture,
+    which is written once. Every ID is `AssetId::from_name` of the name, and a name claimed
+    twice is refused.
+  - *Dependencies, and a cycle check over every cook.* A mesh depends on its materials and a
+    material on its textures, as D172 has them. Each asset is loaded back through its kind's
+    loader, with its dependencies, before it is added. Before the pack is written the cook
+    refuses assets whose dependencies form a cycle (`InvalidData`, naming the cycle from the
+    asset of lowest ID); a dependency outside the pack is the store's to resolve and is not
+    followed. No kind today can form a cycle: the check is for the kinds that join later.
+  - *Levels of detail are a mark on the glTF mesh object*, `extras.lactose.level` with
+    `index` and `switch`, and not on the node: a node's `extras.lactose` is the skeleton's
+    schema, which refuses an unknown key, so a mark there would make the skeleton's reading
+    depend on the mesh's. The meshes all carry a mark or none does; none gives one level.
+  - *Clusters are filled greedily in the source's order*, one primitive at a time, each
+    closing at its primitive's end or before its 65th triangle or 129th vertex, so no
+    cluster holds two primitives' triangles; a vertex two clusters use is written once in
+    each, since a cluster's indices are local bytes into its own vertices. Nothing is welded
+    across primitives and no triangle is reordered. No spatial ordering or vertex cache
+    optimisation is made: the order is the source's content, the same on every host.
+  - *Weights are quantised to bytes that sum to 255* by largest remainder in `f64`, ties to
+    the first, four influences a vertex.
+  - *A skinned mesh's radius is its skin's reach*: for each vertex and each joint that weights
+    it, its distance from the joint's rest pivot plus the joint's chain of rest distances to
+    the origin, the farthest any turn of the joints carries it with the links at their rest
+    lengths. A clip that stretches a link is `pose`'s to bound. An unskinned mesh's radius is
+    the least `f32` that bounds its vertices, as `Mesh::validate` holds it.
+  - *A skinned mesh is bound at its skeleton's rest*, the milestone's rule by the planner's
+    ruling on this lane's first review. The render skeleton of lane `pose` takes its inverse
+    bind transforms from the joints' rest transforms, which the reach above reads, so a
+    mesh bound in another pose would be drawn wrong and its radius would not bound it. The
+    cook reads the skin's `inverseBindMatrices` only to check them, the identity for each
+    where the skin has none, as glTF has it: each joint's place at rest in the source's
+    root space times its matrix must be the identity within `1e-4` on each entry of the
+    turn and of the bottom row, and `1e-4` times one plus the joint's farthest coordinate
+    on each entry of the translation, computed in `f64` with additions, subtractions and
+    products alone, so every host gives one verdict. A mesh beyond it is refused
+    (`Unsupported`, naming the joint, telling the author to bind at rest), as are fewer
+    matrices than joints. glTF lets the matrices outnumber the joints: the first, one a
+    joint, are read, and the rest are not. The tolerance is of the source and never enters
+    the radius. Why `1e-4`: the knight's products are the identity exactly; over a chain of
+    joints whose places and inverses an exporter wrote in `f32`, the worst entry is a
+    sixtieth of the tolerance at 64 joints and a thirty-fourth at 256, a skin's most; a
+    turn of `1e-2` radians, or a shift of a millimetre a metre, fails it
+    (`tools/cook/src/mesh.rs`, `a_bind_at_rest_passes_and_another_pose_does_not`). The
+    reader's `1e-6` on a quaternion's unit length is up to `2e-6` a joint, since the matrix
+    is built from the quaternion as written, which is `1.3e-4` over 64 joints at the
+    reader's limit, beyond the tolerance; an exporter's `f32`-normalised quaternions give
+    at most `1.5e-5` over 64 joints and `6.1e-5` over 256. What would change it: content from
+    an exporter that cannot write bind equal to rest, or a second mesh bound to one
+    skeleton in another pose; then the cook's mesh kind, not `pose`, takes the reach as the
+    length of each inverse bind matrix times the vertex.
+  - *An sRGB texture's mips average in linear light*, each value decoded by the sRGB curve
+    through `libm`'s `pow`, summed in one order in `f64` and encoded again. A linear
+    texture's mips, and alpha in both, are the integer mean `(a + b + c + d + 2) / 4`.
+  - *Textures come from PNG alone, decoded by `png` 0.18.1 without its default features*,
+    named by `lactose-cook` alone. PNG is one of glTF 2.0's two image formats, so every
+    conformant exporter writes it; it is lossless, so the cooked texels are the author's; and
+    its decode is integer arithmetic throughout (inflate, unfiltering, expansion), so no host
+    changes a texel. The crate keeps `#![forbid(unsafe_code)]` and the lane wrote no `unsafe`.
+    The alternatives were a source form the cook reads with no decoder, which is no longer
+    conformant glTF and which no exporter writes, or an inflate of our own, about 300 lines to
+    keep and prove. The accepted forms, and what each becomes in `Rgba8Unorm` and
+    `Rgba8Srgb`, are `tools/cook/README.md`'s "The texture kind": every colour type at every
+    bit depth PNG allows, `tRNS` as alpha, sixteen bits rounded to the nearest eight, and the
+    colour space the use's, never the file's. Interlaced and animated images are refused
+    (`Unsupported`), and so is a side above `Texture::SIDE_MAX`, before the decoder allocates.
+  - *A JPEG is refused* (`Unsupported`, telling the author to export a PNG), by its
+    `mimeType`, its ending or its bytes' magic. JPEG's decode is lossy, and its inverse
+    transform and chroma upsampling are the decoder's choice within the standard's tolerance,
+    so the cooked texels would rest on one decoder's arithmetic. What would change it: content
+    that needs JPEG's size, or a JPEG decoder shown to give equal texels on every host, which
+    would then be pinned and held by a golden test on CI's three hosts as PNG's is.
+  - *What the lock gains*: nine packages. `png` 0.18.1 (MIT OR Apache-2.0), `fdeflate` 0.3.7
+    (MIT OR Apache-2.0), `crc32fast` 1.5.6 (MIT OR Apache-2.0), `simd-adler32` 0.3.10 (MIT),
+    `adler2` 2.0.1 (0BSD OR MIT OR Apache-2.0), `flate2` 1.1.11 (MIT OR Apache-2.0),
+    `miniz_oxide` 0.8.9 and 0.9.1 (MIT OR Zlib OR Apache-2.0), and `zlib-rs` 0.6.9 (Zlib),
+    which the lock lists as an optional dependency of `flate2` and nothing builds:
+    `cargo tree -e features -p lactose-cook` names no `zlib-rs`, `png`'s feature of that name
+    is off, and `flate2` builds its `rust_backend`. The decode path is `fdeflate`'s inflate,
+    `crc32fast`'s CRC and `simd-adler32`'s Adler-32; `flate2` and `miniz_oxide` 0.9.1 serve
+    `png`'s encoder, which the cook does not call. `bitflags` and `cfg-if`, already in the
+    lock, join the cook's tree. `cargo deny check` passes, the licences among those
+    `deny.toml` allows.
+  - *`miniz_oxide` is built twice, 0.8.9 and 0.9.1, and stays so.* `png` 0.18.1 declares
+    `miniz_oxide` 0.8 and none of its code names it, while `flate2` 1.1.11 is on 0.9. `cargo
+    deny check` warns of the duplicate, since `deny.toml` sets `multiple-versions` to warn for
+    every crate that is no numerical path. Neither version is on the decode path, and holding
+    `flate2` back or patching `png` to remove a small unused build costs more than the
+    warning. It goes with the first `png` release that drops the declaration.
+  - *Row 136's two* (section 5.1's 0.5 ms slice), the median of 101 calls in release on the
+    M1, each of the store's one synchronous call: the kind's loader's `load`, which
+    `ErasedLoader::load_checked` reaches after the kind's and the cooked format's checks.
+    `MeshLoader::load` on a mesh at the plan's sizes, three levels of 1,024, 128 and 16
+    triangles, 18.04 µs, and on a stated larger mesh of 65,536 vertices, 1,319.12 µs,
+    since the mesh kind bounds no mesh's size; `TextureLoader::load` on an sRGB texture
+    with its mips, 27.75 µs at 512 a side, 102.17 µs at 1,024, 745.04 µs at 2,048 and
+    3,029.79 µs at `Texture::SIDE_MAX`, 4,096 (verification row 136 gives the loads). The
+    store hashes the same bytes before the call through `VersionCheck` in 256 KiB pieces
+    (D173), never in one call: at 4,096 a side, 342 pieces of 18.5 µs, about 6.3 ms in
+    all. A texture's decode at 2,048 a side and above exceeds the slice, as a large
+    baseline's does, and so does the stated mesh's. The plan's scene names no texture
+    size. The decode stays one call and the exceedance is accepted under D173, by the
+    planner's ruling on this lane's first review, which row 136 records: `measure-m3`
+    reads the longest call of each kind on the streaming scenes, and `budgets` rules on
+    them.

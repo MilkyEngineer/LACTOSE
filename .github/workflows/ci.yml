@@ -301,12 +301,12 @@ jobs:
           cargo run --locked --quiet -p lactose-cook --bin ricotta --
           --slangc "$SLANGC" --code target/gpu/code shaders target/gpu/shaders.pack
       # The refusals, the two checkouts' paths, the link-time constant and the load from the
-      # pack; the slice measurement is not a check.
+      # pack; the slice measurements, of the shader, mesh and texture kinds, are not checks.
       - name: Shader tests
         if: success() || failure()
         run: >-
           cargo nextest run --locked -p lactose-cook --run-ignored only
-          -E 'not test(the_shader_kind_loads_against_the_slice)'
+          -E 'not test(/_kind_loads_against_the_slice$/)'
       # Every cooked file but the metallibs, which only macOS writes and whose bytes nothing
       # rests on. Each file is read on standard input and its name printed here, so the lines
       # are the same whichever of `sha256sum` and `shasum` the host has.

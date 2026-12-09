@@ -6,6 +6,7 @@
 mod camera;
 mod common;
 mod consumers;
+mod cooked;
 mod cost;
 mod device;
 mod frames;

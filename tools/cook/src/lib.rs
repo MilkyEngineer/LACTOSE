@@ -1,8 +1,9 @@
 //! The asset cooker: a directory of authored sources cooked into one pack of the store's
-//! format. It cooks two kinds: a sim skeleton from each glTF source, read by the cooker's own
-//! glTF reader over serde_json, and at milestone 2 a shader for each entry point of a Slang
-//! source and each target, compiled by the pinned `slangc` and on macOS Apple's `metal`, and
-//! checked on what they emitted.
+//! format. From glTF sources, read by the cooker's own glTF reader over serde_json, it cooks
+//! a sim skeleton and, at milestone 3, a mesh, its materials and their textures from PNG
+//! images, by one rule from a source to its kinds; and at milestone 2 a shader for each
+//! entry point of a Slang source and each target, compiled by the pinned `slangc` and on
+//! macOS Apple's `metal`, and checked on what they emitted.
 //!
 //! Leaf tier, outside the determinism boundary; the binary is `ricotta`. See `README.md`,
 //! which states the command line and the source schema as the contract, and `SAFETY.md`.
@@ -12,14 +13,18 @@
 
 mod codec;
 mod cook;
+mod geometry;
 mod gltf;
 mod json;
+mod material;
+mod mesh;
 mod msl;
 mod semantics;
 mod shader;
 mod skeleton;
 mod space;
 mod spirv;
+mod texture;
 
 pub use cook::{Published, SHADER_KIND, Shaders, cook};
 pub use shader::Slang;

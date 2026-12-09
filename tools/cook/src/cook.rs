@@ -1,18 +1,27 @@
 //! A directory of sources cooked into one pack (`README.md`, "The command line").
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use lactose_asset::{PackBuilder, Storage};
-use lactose_asset_api::{AssetId, AssetKind, AssetVersion, CookedAsset, CookedHeader, Processor};
+use lactose_asset_api::{
+    AssetId, AssetKind, AssetVersion, CookedAsset, CookedHeader, Loader, Processor,
+};
 use lactose_core::{Error, ErrorKind, Result};
 use lactose_io::{EntryKind, Io};
+use lactose_renderer::{MaterialLoader, MeshLoader, TextureLoader};
 use lactose_rhi_api::COOKED_SHADER_VERSION;
 
+use crate::geometry::{self, Geometry};
+use crate::gltf::{Document, invalid};
+use crate::material::TextureRequest;
+use crate::mesh::{self, MESH};
 use crate::shader::{self, LINK, MODULES, Slang, Source};
 use crate::skeleton::SkeletonProcessor;
+use crate::texture;
 
-/// The file name ending of a source the cooker cooks to a skeleton.
+/// The file name ending of a glTF source, which the cooker cooks to a skeleton, a mesh, or
+/// both (`README.md`, "Several kinds from one source").
 const SOURCE: &str = ".gltf";
 /// The file name ending of a binary glTF, which the cooker refuses.
 const BINARY: &str = ".glb";
@@ -48,9 +57,11 @@ pub struct Shaders<'a> {
 /// the version the pack holds.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Published {
-    /// The asset name: the source's path below the sources directory, `/`-separated, its
-    /// `.gltf` ending replaced by `.skeleton`, or for a shader its `.slang` ending by
-    /// `.<entry>.<target>` (`README.md`, "The shader kind").
+    /// The asset name (`README.md`, "Asset names"): the source's path below the sources
+    /// directory, `/`-separated, its `.gltf` ending replaced by `.skeleton`, by `.mesh`, or
+    /// for a material by `.<index>.material`; a texture's, its image's path with `.png`
+    /// replaced by `.srgb.texture` or `.linear.texture`; a shader's, its `.slang` ending
+    /// replaced by `.<entry>.<target>` (`README.md`, "The shader kind").
     pub name: String,
     /// `AssetId::from_name(&name)`.
     pub id: AssetId,
@@ -58,10 +69,11 @@ pub struct Published {
     pub version: AssetVersion,
 }
 
-/// Cooks every `.gltf` file under `sources`, at any depth, to a skeleton, and every shader
-/// source with `shaders`' toolchain to a shader for each entry point and target, and writes
-/// them all as one pack at `pack`, replacing the file by rename and creating its directory.
-/// Returns what it wrote, in byte order of the names.
+/// Cooks every `.gltf` file under `sources`, at any depth, to a skeleton, or to a mesh, its
+/// materials and their textures, or to both (`README.md`, "Several kinds from one source"),
+/// and every shader source with `shaders`' toolchain to a shader for each entry point and
+/// target, and writes them all as one pack at `pack`, replacing the file by rename and
+/// creating its directory. Returns what it wrote, in byte order of the names.
 ///
 /// Every file request goes through `io`, so the future is driven by `Executor::block_on` or
 /// awaited on an executor; the shader toolchain runs as subprocesses on the thread that
@@ -71,10 +83,12 @@ pub struct Published {
 /// name below `sources` that is not UTF-8, for a source the processor or the shader checks
 /// refuse (the message starts with the source's path below `sources`, then names the node
 /// or the entry point), for a link module with no shader beside it, and for two names
-/// that hash to one ID or a name that hashes to `AssetId::NONE`; `Unsupported` for a
-/// `.glb` file or an entry that is neither a file nor a directory (a symbolic link among
-/// them); `NotFound` if `sources` holds no `.gltf` and no shader source, or a shader source
-/// and `shaders` is `None`; and whatever `io` reports.
+/// that hash to one ID or a name that hashes to `AssetId::NONE`, and for assets whose
+/// dependencies form a cycle; `Unsupported` for a `.glb` file, an entry that is neither a
+/// file nor a directory (a symbolic link among them), and a source a mesh's reading refuses
+/// so, a JPEG image among them; `NotFound` if `sources` holds no `.gltf` and no shader
+/// source, a shader source and `shaders` is `None`, or a source's URI names no file below
+/// `sources` in exactly its case; and whatever `io` reports.
 pub async fn cook(
     io: &Io,
     sources: &Path,
@@ -95,10 +109,28 @@ pub async fn cook(
         ));
     }
     let mut assets = Vec::new();
-    for path in listed.gltf {
-        let bytes = io.read_file(sources.join(&path)).await.map_err(at(&path))?;
-        let cooked = SkeletonProcessor.process(&bytes).map_err(at(&path))?;
-        let name = format!("{}{SKELETON}", path.strip_suffix(SOURCE).expect("a source's name"));
+    // Each texture once, by name, however many materials of however many sources use it.
+    let mut textures: BTreeMap<String, TextureRequest> = BTreeMap::new();
+    for path in &listed.gltf {
+        let bytes = io.read_file(sources.join(path)).await.map_err(at(path))?;
+        // A source that names no mesh is read as it was before the mesh kind.
+        if !Geometry::names_a_mesh(&bytes).map_err(at(path))? {
+            let cooked = SkeletonProcessor.process(&bytes).map_err(at(path))?;
+            let name = format!("{}{SKELETON}", path.strip_suffix(SOURCE).expect("a source"));
+            assets.push((name, cooked, None));
+            continue;
+        }
+        let source =
+            mesh_source(io, sources, &listed.files, path, &bytes).await.map_err(at(path))?;
+        assets.extend(source.assets.into_iter().map(|(name, cooked)| (name, cooked, None)));
+        textures.extend(source.textures.into_iter().map(|request| (request.name(), request)));
+    }
+    for (name, request) in textures {
+        let bytes = read_listed(io, sources, &listed.files, &request.image)
+            .await
+            .map_err(at(&request.image))?;
+        let texture = texture::texture(&bytes, request.format).map_err(at(&request.image))?;
+        let cooked = checked(TextureLoader, &texture, texture.encode(), [])?;
         assets.push((name, cooked, None));
     }
     if let Some(first) = listed.shaders.first() {
@@ -125,12 +157,11 @@ pub async fn cook(
         }
     }
     assets.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    let mut claimed = BTreeMap::new();
+    let ids = identify(assets.iter().map(|(name, cooked, _)| (name.as_str(), cooked)))?;
     let mut builder = PackBuilder::new();
     let mut published = Vec::with_capacity(assets.len());
     let mut code = Vec::new();
-    for (name, cooked, shader_code) in assets {
-        let id = claim(&mut claimed, &name)?;
+    for ((name, cooked, shader_code), id) in assets.into_iter().zip(ids) {
         let version = builder.add(id, &cooked, STORAGE)?;
         if let Some((shader_code, whole)) = shader_code {
             code.push((name.clone(), shader_code, whole));
@@ -157,12 +188,193 @@ pub async fn cook(
     Ok(published)
 }
 
+/// The assets of a source that names a mesh, and the textures its materials use.
+struct MeshSource {
+    assets: Vec<(String, CookedAsset)>,
+    textures: Vec<TextureRequest>,
+}
+
+/// The assets of the source at `path` below `sources`, `bytes`, which names a mesh: its
+/// skeleton if a node is marked (`README.md`, "Several kinds from one source"), its mesh and
+/// its mesh's materials, each loaded back through its loader before it is returned; and
+/// the textures the materials use, which the caller cooks once for the whole cook.
+async fn mesh_source(
+    io: &Io,
+    sources: &Path,
+    files: &BTreeSet<String>,
+    path: &str,
+    bytes: &[u8],
+) -> Result<MeshSource> {
+    let stem = path.strip_suffix(SOURCE).expect("a source");
+    let document = Document::parse(bytes)?;
+    let geometry = Geometry::parse(bytes)?;
+    let mut assets = Vec::new();
+    // A mark on a node, a bone's or a socket's, or one the skeleton's reading refuses.
+    let marked = document
+        .nodes
+        .iter()
+        .any(|node| node.extras.mark.is_some() || node.extras.repeated.is_some());
+    if marked {
+        assets.push((format!("{stem}{SKELETON}"), SkeletonProcessor.process(bytes)?));
+    }
+    let mut buffers = Vec::with_capacity(geometry.buffers.len());
+    for (index, buffer) in geometry.buffers.iter().enumerate() {
+        let at = at(format!("buffer {index}"));
+        let Some(uri) = &buffer.uri else {
+            return Err(at(Error::new(
+                ErrorKind::Unsupported,
+                "no `uri`, as a binary glTF's buffer has none: write the buffer as a file \
+                 beside the source",
+            )));
+        };
+        let read = async {
+            let file = geometry::resolve(path, uri)?;
+            let mut bytes = read_listed(io, sources, files, &file).await?;
+            if bytes.len() < buffer.byte_length {
+                return Err(invalid(format!(
+                    "`{file}` holds {} bytes, where the buffer's `byteLength` is {}",
+                    bytes.len(),
+                    buffer.byte_length
+                )));
+            }
+            bytes.truncate(buffer.byte_length);
+            Ok(bytes)
+        };
+        buffers.push(read.await.map_err(at)?);
+    }
+    let read = mesh::read(&document, &geometry, &buffers, path, stem)?;
+    let mut textures = Vec::new();
+    for (name, material) in read.materials {
+        let value = material.material;
+        let dependencies = value.textures.iter().flatten().map(|texture| texture.texture.id());
+        assets.push((name, checked(MaterialLoader, &value, value.encode(), dependencies)?));
+        textures.extend(material.textures);
+    }
+    let dependencies = read.mesh.materials.iter().map(|material| material.id());
+    let cooked = checked(MeshLoader, &read.mesh, read.mesh.encode(), dependencies)?;
+    assets.push((format!("{stem}{MESH}"), cooked));
+    Ok(MeshSource { assets, textures })
+}
+
+/// `bytes`, the encoding of `value`, as a cooked asset with `dependencies`, loaded back
+/// through `loader` first, so that an asset the runtime would refuse, or read as another
+/// value, is never cooked.
+fn checked<L: Loader>(
+    loader: L,
+    value: &L::Asset,
+    bytes: Vec<u8>,
+    dependencies: impl IntoIterator<Item = AssetId>,
+) -> Result<CookedAsset>
+where
+    L::Asset: PartialEq + core::fmt::Debug,
+{
+    let cooked = CookedAsset::new::<L::Asset>(bytes, dependencies);
+    let loaded = loader.load(&cooked.bytes, cooked.header.dependencies())?;
+    assert_eq!(&loaded, value, "the encoder and the loader disagree on the byte form");
+    Ok(cooked)
+}
+
+/// The bytes of the file `file` below `sources`, which a source's URI names: refused
+/// (`NotFound`) unless the listing of the sources holds a file of exactly that path, so a
+/// URI that names a file in another case is refused on every host, as it would be on a
+/// file system that tells cases apart.
+async fn read_listed(
+    io: &Io,
+    sources: &Path,
+    files: &BTreeSet<String>,
+    file: &str,
+) -> Result<Vec<u8>> {
+    if !files.contains(file) {
+        return Err(Error::new(
+            ErrorKind::NotFound,
+            format!(
+                "`{file}` is not a file below the sources: a URI names a file in its exact case"
+            ),
+        ));
+    }
+    io.read_file(sources.join(file)).await.map_err(at(file))
+}
+
+/// The ID of each of `assets`, named and cooked, in order: each name claimed once
+/// ([`claim`]), and the assets refused where their dependencies form a cycle ([`acyclic`]).
+fn identify<'a>(assets: impl Iterator<Item = (&'a str, &'a CookedAsset)>) -> Result<Vec<AssetId>> {
+    let assets: Vec<(&str, &CookedAsset)> = assets.collect();
+    let mut claimed = BTreeMap::new();
+    let mut ids = Vec::with_capacity(assets.len());
+    for (name, _) in &assets {
+        ids.push(claim(&mut claimed, name)?);
+    }
+    let graph = assets
+        .iter()
+        .zip(&ids)
+        .map(|(&(name, cooked), &id)| (id, (name, cooked.header.dependencies())));
+    acyclic(&graph.collect())?;
+    Ok(ids)
+}
+
+/// Refuses assets whose dependencies form a cycle, naming each asset of the first cycle
+/// found from the asset of lowest ID. `graph` holds each asset's name and the IDs it
+/// depends on; a dependency the graph does not hold, an asset of another pack, is not
+/// followed.
+fn acyclic(graph: &BTreeMap<AssetId, (&str, &[AssetId])>) -> Result<()> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Visit {
+        Open,
+        Done,
+    }
+    let mut visits: BTreeMap<AssetId, Visit> = BTreeMap::new();
+    for &start in graph.keys() {
+        if visits.contains_key(&start) {
+            continue;
+        }
+        // The path from `start`, each asset with the index of its next dependency.
+        let mut path: Vec<(AssetId, usize)> = vec![(start, 0)];
+        visits.insert(start, Visit::Open);
+        while let Some((id, next)) = path.last_mut() {
+            let Some(&dependency) = graph[id].1.get(*next) else {
+                visits.insert(*id, Visit::Done);
+                path.pop();
+                continue;
+            };
+            *next += 1;
+            if !graph.contains_key(&dependency) {
+                continue;
+            }
+            match visits.get(&dependency) {
+                Some(Visit::Done) => {}
+                Some(Visit::Open) => {
+                    let first = path.iter().position(|(id, _)| *id == dependency);
+                    let names = path[first.expect("an open asset is on the path")..]
+                        .iter()
+                        .map(|(id, _)| graph[id].0)
+                        .chain([graph[&dependency].0]);
+                    return Err(Error::new(
+                        ErrorKind::InvalidData,
+                        format!(
+                            "{}: its dependencies form a cycle: {}",
+                            graph[&dependency].0,
+                            names.collect::<Vec<_>>().join(" -> ")
+                        ),
+                    ));
+                }
+                None => {
+                    visits.insert(dependency, Visit::Open);
+                    path.push((dependency, 0));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The sources a cook reads, each list in byte order of the paths below `sources`.
 struct Listed {
     /// Each `.gltf` file.
     gltf: Vec<String>,
     /// Each shader source and its link module.
     shaders: Vec<Source>,
+    /// Every file, of every ending: what a source's URI may name.
+    files: BTreeSet<String>,
 }
 
 /// The sources below `sources`, their paths `/`-separated, in byte order: the order the
@@ -170,6 +382,7 @@ struct Listed {
 async fn list(io: &Io, sources: &Path) -> Result<Listed> {
     let mut gltf = Vec::new();
     let mut slang = Vec::new();
+    let mut files = BTreeSet::new();
     let mut directories = vec![String::new()];
     while let Some(directory) = directories.pop() {
         let listed = sources.join(&directory);
@@ -181,6 +394,9 @@ async fn list(io: &Io, sources: &Path) -> Result<Listed> {
                 ));
             };
             let path = format!("{directory}{name}");
+            if let EntryKind::File = entry.kind {
+                files.insert(path.clone());
+            }
             match entry.kind {
                 EntryKind::Directory => directories.push(format!("{path}/")),
                 EntryKind::File if only_an_ending(name) => {
@@ -241,7 +457,7 @@ async fn list(io: &Io, sources: &Path) -> Result<Listed> {
         })
         .collect();
     shaders.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-    Ok(Listed { gltf, shaders })
+    Ok(Listed { gltf, shaders, files })
 }
 
 /// Whether `name` is `.gltf`, `.glb` or `.slang` alone, in any case.
@@ -293,5 +509,47 @@ mod tests {
         let error = claim(&mut claimed, "a.skeleton").unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidData);
         assert!(error.message().contains("also a.skeleton's"), "{error}");
+    }
+
+    /// A cycle is refused, naming its assets in order; a chain, a diamond and a dependency
+    /// outside the pack are not.
+    #[test]
+    fn dependencies_that_form_a_cycle_are_refused() {
+        let [a, b, c, d, outside] = ["a", "b", "c", "d", "outside"].map(AssetId::from_name);
+        let check = |edges: &[(&str, AssetId, &[AssetId])]| {
+            let graph = edges.iter().map(|&(name, id, dependencies)| (id, (name, dependencies)));
+            acyclic(&graph.collect())
+        };
+        let diamond = [("a", a, &[b, c][..]), ("b", b, &[d]), ("c", c, &[d]), ("d", d, &[outside])];
+        check(&diamond).unwrap();
+        let cycles: [&[(&str, AssetId, &[AssetId])]; 3] = [
+            &[("a", a, &[b]), ("b", b, &[a])],
+            &[("a", a, &[b]), ("b", b, &[c]), ("c", c, &[a])],
+            &[("a", a, &[a])],
+        ];
+        for edges in cycles {
+            let error = check(edges).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData);
+            assert!(error.message().contains("form a cycle"), "{error}");
+        }
+        let error = check(&[("a", a, &[b]), ("b", b, &[c]), ("c", c, &[b])]).unwrap_err();
+        assert!(error.message().ends_with(": b -> c -> b"), "{error}");
+    }
+
+    /// What the cook runs on its assets before the pack: their IDs by name, and the cycle
+    /// check over the dependencies their headers hold.
+    #[test]
+    fn the_cook_identifies_its_assets_and_refuses_a_cycle_among_them() {
+        let asset = |dependencies: &[&str]| {
+            let dependencies = dependencies.iter().map(|name| AssetId::from_name(name));
+            CookedAsset::new::<lactose_renderer::Texture>(Vec::new(), dependencies)
+        };
+        let chain = [("a.mesh", asset(&["a.material"])), ("a.material", asset(&["outside"]))];
+        let ids = identify(chain.iter().map(|(name, cooked)| (*name, cooked))).unwrap();
+        assert_eq!(ids, [AssetId::from_name("a.mesh"), AssetId::from_name("a.material")]);
+        let cycle = [("a.mesh", asset(&["a.material"])), ("a.material", asset(&["a.mesh"]))];
+        let error = identify(cycle.iter().map(|(name, cooked)| (*name, cooked))).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert!(error.message().contains("its dependencies form a cycle"), "{error}");
     }
 }

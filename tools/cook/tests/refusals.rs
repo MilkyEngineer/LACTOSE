@@ -84,16 +84,26 @@ fn a_glb_named_gltf_is_refused_by_its_magic() {
     assert!(error.message().starts_with("knight.gltf: a binary glTF"), "{error}");
 }
 
-/// Rest poses are the nodes' transforms, so no buffer is read: the knight's `knight.bin`,
-/// which holds its inverse bind matrices and mesh, is not committed, and it still cooks.
+/// Rest poses are the nodes' transforms, so a source that draws no mesh reads no buffer:
+/// the knight with its mesh node's `mesh` removed cooks to its skeleton with no
+/// `knight.bin` beside it. The knight as committed draws a mesh, so it is refused for the
+/// missing buffer.
 #[test]
-fn a_source_whose_buffers_are_missing_still_cooks() {
+fn a_source_with_no_mesh_reads_no_buffer() {
     let env = Env::new("no-buffers");
+    let knight = String::from_utf8(knight()).unwrap();
+    let no_mesh = knight.replace(r#""mesh": 0,"#, "");
+    assert_ne!(no_mesh, knight, "the mesh node's `mesh`");
     let sources = env.dir.join("sources");
-    env.write_tree(&sources, &[("knight.gltf", &knight())]);
+    env.write_tree(&sources, &[("knight.gltf", no_mesh.as_bytes())]);
     let pack = env.dir.join("knight.pack");
     let published = env.wait(cook(&env.io, &sources, &pack, None)).unwrap();
-    assert_eq!(published.len(), 1);
+    let names: Vec<&str> = published.iter().map(|asset| asset.name.as_str()).collect();
+    assert_eq!(names, ["knight.skeleton"]);
+
+    let error = refused(&env, &[("knight.gltf", knight.as_bytes())]);
+    assert_eq!(error.kind(), ErrorKind::NotFound, "{error}");
+    assert!(error.message().starts_with("knight.gltf: buffer 0: `knight.bin`"), "{error}");
 }
 
 #[test]

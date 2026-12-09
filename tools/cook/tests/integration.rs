@@ -5,6 +5,8 @@
 
 mod common;
 
+mod mesh;
 mod refusals;
 mod shader;
 mod skeleton;
+mod texture;
