@@ -1,5 +1,7 @@
 //! The in-memory store the conformance suite is tested against.
 
+mod residency;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard};
 
@@ -22,6 +24,11 @@ use crate::version::{AssetSet, AssetVersion, VersionTable};
 /// leave a choice to the store it makes the smallest one: it loads nothing by itself when
 /// its source changes, and it stops at an asset's first failing dependency without looking
 /// at the ones after it.
+///
+/// **Facade (D173):** it is declared an [`AssetResidency`](crate::AssetResidency) and a
+/// [`ResidencyHarness`](super::ResidencyHarness) with every body `todo!()`. Through the
+/// two earlier traits it behaves as the sentences above say until `residency-impl`, which
+/// makes it unload, charge and publish from the index as the contract states.
 pub struct ReferenceStore {
     state: Mutex<State>,
 }

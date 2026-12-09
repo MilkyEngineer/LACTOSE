@@ -83,10 +83,12 @@ pub enum Readiness<T> {
     /// Published and available.
     Ready(T),
     /// Not published and not failed. A lookup never starts a load, so this is also the
-    /// answer for something nobody has requested.
+    /// answer for something nobody has requested, for a version a store has unloaded and
+    /// for one whose load was cancelled before any load of it had ended.
     Pending,
     /// The load failed. The failure stays the answer until the outcome of a later load
-    /// replaces it: a request that retries does not change the answer, the retry's end does.
+    /// replaces it: a request that retries does not change the answer, the retry's end
+    /// does, and neither a release nor an unloading removes it.
     Failed(AssetFailure),
 }
 
@@ -118,18 +120,23 @@ impl<T> Readiness<T> {
 /// input.
 ///
 /// Every method may be called from any thread and none waits for IO or for a load; loading
-/// happens on background workers and a caller asks again later.
+/// happens on background workers and a caller asks again later. [`PublishedAssets::get`]
+/// is a **lookup** and [`PublishedAssets::request`] a **step** (`README.md`, "Lookups and
+/// steps"): a lookup answers from one published state of the store, the state after some
+/// whole step, and waits behind no step, so per-frame code outside a system may make one;
+/// a step may wait behind another step and is never per-frame work.
 ///
 /// What an implementation must uphold, beyond the signatures:
 ///
 /// - A published `(AssetId, AssetVersion)` never changes and is never replaced, and its
 ///   content hashes to its version ([`CookedHeader::version_of`]). A store verifies that
 ///   on load, which [`ErasedLoader::load`] does for it; a mismatch is a failure value.
-/// - Nothing is loaded unasked. A store loads a requested asset, a dependency of one, or
-///   the new current version of an asset it has already loaded (hot reload). Which of
-///   those loads it starts beyond the ones a request names is the store's own: whether and
-///   when it reloads, and whether it goes on to an asset's other dependencies once one of
-///   them has failed.
+/// - Nothing is loaded unasked. A store loads a requested asset, a member of a hold
+///   ([`AssetResidency`]), a dependency of either, or the new current version of an asset
+///   that a request or a live hold has asked the newest version of or reaches as a
+///   dependency (hot reload). Which of those loads it starts beyond the ones a request or
+///   a hold names is the store's own: whether and when it reloads, and whether it goes on
+///   to an asset's other dependencies once one of them has failed.
 /// - An asset is published only once each of its declared dependencies has a current
 ///   published version. A dependency that cannot be published fails the dependant, before
 ///   any failure of the dependant's own, with the [`ErrorKind`] the dependency failed
@@ -142,27 +149,48 @@ impl<T> Readiness<T> {
 ///   whether it fails at all.
 /// - A failed load is reported as an [`AssetFailure`] naming the asset and the version
 ///   that failed: `NotFound` for an asset or version the store's sources do not hold,
-///   `Unsupported` for a kind with no registered loader, `VersionMismatch` for another
-///   cooked format, `InvalidData` for content that does not hash to its version, and
-///   otherwise the kind the loader returned.
-/// - A published version stays available through [`PublishedAssets::get`] at least as
-///   long as any handle to it is alive.
+///   `ResourceExhausted` for a load a budget refused ([`AssetResidency`]),
+///   `VersionMismatch` for another cooked format, `InvalidData` for content that does not
+///   hash to its version, and otherwise the kind the loader returned.
+/// - A version whose kind the store has no loader for is published all the same, from
+///   the store's index alone and with none of its bytes read: its handle is index-only
+///   ([`UntypedHandle::from_index`]) and carries the identity, version and kind the index
+///   records. It is published under every rule here, its dependencies first and a failed
+///   dependency failing it; its content is not hashed, since it is not read, and its
+///   cooked format is not looked at. A typed read of it fails with `Unsupported`, which
+///   is where a binary that lacks a loader it needs finds out.
+/// - A published version stays resident, which is to say answered by
+///   [`PublishedAssets::get`], while something keeps it: a request, which keeps what it
+///   loaded for the store's life, or what [`AssetResidency`] adds. A handle does not: it
+///   keeps the version's content alive and unchanged while it exists, whatever the store
+///   unloads. A store that does not implement [`AssetResidency`] unloads nothing.
 /// - [`AssetId::NONE`] names no asset: a request for it does nothing, and a lookup of it
 ///   is `Failed` with `{ id: NONE, version: None, kind: NotFound }`, as a typed lookup
 ///   through an empty reference is.
 ///
-/// `lactose_asset_api::conformance` checks these. Residency (unloading, budgets) is not
-/// expressed yet; milestone 3 amends these traits with it.
+/// `lactose_asset_api::conformance` checks these: `run` for the two earlier traits,
+/// `run_residency` for [`AssetResidency`] and for the index-only publication.
 ///
+/// **Facade (D173):** until `residency-impl`, the stores and `run` still hold the rule
+/// this text replaced for a kind with no loader, a failed load with `Unsupported`, and
+/// read every lookup under the store's one lock.
+///
+/// [`AssetResidency`]: crate::AssetResidency
 /// [`CookedHeader::version_of`]: crate::CookedHeader::version_of
 /// [`ErasedLoader::load`]: crate::ErasedLoader::load
 pub trait PublishedAssets: Send + Sync {
     /// Asks the store to load and publish exactly `version` of `id` and, transitively, the
     /// current version of each declared dependency that has no published version yet.
-    /// Requesting something already published or already loading does nothing, also when
-    /// the index names that version: an already published version becomes current only
-    /// through [`AssetCatalog::request_newest`] or a reload of the store's own. Requesting
-    /// something that failed retries it.
+    /// Requesting something already published or already loading changes no answer, also
+    /// when the index names that version: an already published version becomes current
+    /// only through [`AssetCatalog::request_newest`] or a reload of the store's own.
+    /// Requesting something that failed retries it.
+    ///
+    /// A request is standing. What it names, and what it loads, stays resident for the
+    /// store's life, or until [`AssetResidency::unload`](crate::AssetResidency::unload)
+    /// names the version; and a request of a version that is published or loading for a
+    /// hold alone makes it stay when the hold is released. A load that waits to start is
+    /// wanted at the highest priority of those that asked for it, this one included.
     fn request(&self, id: AssetId, version: AssetVersion, priority: LoadPriority);
 
     /// The published asset `(id, version)`. Readers inside the determinism boundary take
@@ -189,7 +217,10 @@ pub trait PublishedAssets: Send + Sync {
 ///   the index names that version, whoever requested the load, or when a request for the
 ///   newest version, or a reload the store starts itself, finds the version the index
 ///   names already published. A failed load of the index's new version leaves the previous
-///   current version in place.
+///   current version in place. An asset loses its current version, with none in its
+///   place, only when a store unloads that version ([`AssetResidency`]).
+///
+///   [`AssetResidency`]: crate::AssetResidency
 /// - A change of the index changes no answer by itself. What follows from it (a request, a
 ///   reload) changes answers when a load ends, or when it makes an already published
 ///   version current.
@@ -225,11 +256,15 @@ pub trait AssetCatalog: PublishedAssets {
     fn resolve(&self, set: &AssetSet) -> Readiness<VersionTable>;
 
     /// A counter that increases with every publication, every change of an asset's current
-    /// version and every recorded failure, a retry that fails again included, and never
-    /// otherwise. While it is unchanged, [`PublishedAssets::get`], [`AssetCatalog::newest`]
-    /// and [`AssetCatalog::resolve`] answer as they did, so a caller resolves its regions
-    /// again only after it moves; and since every retry ends in a move, a caller that
-    /// retried a failure looks again when it moves and never waits for ever.
+    /// version, every recorded failure, a retry that fails again and a budget's refusal
+    /// included, and every unloading, and never otherwise: not for a hold taken or released
+    /// that records and unloads nothing, not for a load accepted, started or cancelled, not
+    /// for a budget set that refuses nothing. While it is unchanged,
+    /// [`PublishedAssets::get`], [`AssetCatalog::newest`], [`AssetCatalog::resolve`] and
+    /// [`AssetResidency::pinned`](crate::AssetResidency::pinned) of a live hold answer as
+    /// they did, so a caller resolves its regions again only after it moves; and since
+    /// every retry ends in a move, a caller that retried a failure looks again when it
+    /// moves and never waits for ever.
     fn generation(&self) -> u64;
 }
 

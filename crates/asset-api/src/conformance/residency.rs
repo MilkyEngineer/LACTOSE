@@ -1,0 +1,920 @@
+//! The residency part of the suite: holds, unloading, cancelling, the two budgets, the
+//! publication of a kind with no loader, and a version withdrawn from the store's source
+//! (D173).
+//!
+//! The checks are written against the contract and are held for `residency-impl`: no
+//! store passes them before it, the [`ReferenceStore`](super::ReferenceStore) included,
+//! whose residency is `todo!()`.
+//!
+//! Loads end when they please in a store that loads on workers, so a check that needs a
+//! load to stay in flight closes the suite's [`Gate`]: the text loader the suite hands
+//! the store waits inside its call while the gate is closed. With the window set to one
+//! load's size, the load that entered first then holds every later one back, in any
+//! store, until the check opens the gate; a store that starts nothing before
+//! [`Harness::settle`] passes through an open gate and gives the same answers.
+
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+
+use lactose_core::{ErrorKind, Result};
+
+use super::{
+    A, B, C, D, Harness, MISSING, PRIORITY, Text, TextLoader, failed, failure_of, newest_text,
+    offer, ready_text, text, text_at, text_with,
+};
+use crate::budget::{Budgets, IoBudget, LoadPriority, MemoryBudget};
+use crate::handle::PinnedTable;
+use crate::id::{Asset, AssetId, AssetKind, AssetRef, SimulationAsset};
+use crate::pipeline::{CookedAsset, CookedHeader, ErasedLoader, Loader};
+use crate::residency::{AssetResidency, HoldId, ResidencyStats};
+use crate::store::Readiness;
+use crate::version::{AssetSet, AssetVersion, VersionTable};
+
+/// What the residency checks need around a store under test, beyond [`Harness`].
+pub trait ResidencyHarness: Harness {
+    /// The store under test: the store [`Harness::catalog`] gives, as its residency view.
+    fn residency(&self) -> &dyn AssetResidency;
+
+    /// Takes `version` of `id` out of the store's source, as the retirement of the pack
+    /// that brought it would. The index then names for `id` the version provided last
+    /// among those still in the source, or none. By itself this changes no answer and
+    /// unloads nothing; a store that reloads by itself may, for an asset somebody has
+    /// asked the newest version of, start loading the version the index names now. The
+    /// suite withdraws only what it provided, and nothing whose load is in flight.
+    fn withdraw(&self, id: AssetId, version: AssetVersion);
+}
+
+/// Runs the residency checks. `make` builds a fresh, empty harness whose store loads with
+/// the given loaders and starts with [`Budgets::UNBOUNDED`]; it is called once per check.
+///
+/// # Panics
+///
+/// Panics on the first violated requirement.
+pub fn run_residency<H: ResidencyHarness>(make: impl Fn(Vec<ErasedLoader>) -> H) {
+    let checks: [fn(&H, &Gate); 23] = [
+        a_hold_publishes_its_set,
+        a_release_unloads_what_only_it_kept,
+        unloaded_content_is_dropped_with_its_last_handle,
+        a_standing_request_outlives_a_hold,
+        two_holds_share_one_version,
+        a_dependant_keeps_its_dependencies,
+        versions_that_keep_only_each_other_are_unloaded,
+        a_hold_follows_the_current_version,
+        a_release_keeps_recorded_failures,
+        a_released_hold_cancels_what_only_it_wanted,
+        a_cancelled_load_that_had_started_publishes_nothing,
+        an_unload_cancels_a_standing_load,
+        the_window_starts_the_highest_priority_first,
+        a_waiting_load_takes_its_highest_priority,
+        a_released_hold_lowers_what_it_raised,
+        a_dependency_waits_at_its_dependants_priority,
+        a_waiting_load_is_not_overtaken,
+        the_resident_budget_refuses_a_load,
+        an_accepted_load_is_charged_before_it_ends,
+        a_load_larger_than_the_window_is_refused,
+        a_smaller_window_refuses_what_can_no_longer_start,
+        a_kind_without_a_loader_is_published_from_the_index,
+        a_withdrawn_version_stays_while_kept,
+    ];
+    for check in checks {
+        let gate = Arc::new(Gate::default());
+        let loaders = vec![
+            ErasedLoader::new(GatedTextLoader { gate: Arc::clone(&gate) }),
+            ErasedLoader::new(TrackedLoader { gate: Arc::clone(&gate) }),
+        ];
+        check(&make(loaders), &gate);
+    }
+}
+
+/// What the suite's text loader passes through: a record of every call, in the order the
+/// calls began, and a gate that holds each call open while it is closed.
+#[derive(Default)]
+struct Gate {
+    state: Mutex<GateState>,
+    opened: Condvar,
+    /// Held once here and once by every [`Tracked`] asset that is alive.
+    token: Arc<()>,
+}
+
+#[derive(Default)]
+struct GateState {
+    closed: bool,
+    /// The text of every load whose loader's call began, in the order they began.
+    entered: Vec<String>,
+}
+
+impl Gate {
+    fn state(&self) -> MutexGuard<'_, GateState> {
+        // Nothing panics with the lock held; a check that fails elsewhere must still be
+        // able to open the gate as it unwinds.
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Closes the gate until the guard is dropped, a check's failure included.
+    fn close(&self) -> Closed<'_> {
+        self.state().closed = true;
+        Closed(self)
+    }
+
+    /// The texts loaded so far, in the order their loaders' calls began.
+    fn entered(&self) -> Vec<String> {
+        self.state().entered.clone()
+    }
+
+    /// The [`Tracked`] assets loaded and not yet dropped.
+    fn alive(&self) -> usize {
+        Arc::strong_count(&self.token) - 1
+    }
+
+    fn pass(&self, content: &str) {
+        let mut state = self.state();
+        state.entered.push(content.to_owned());
+        while state.closed {
+            state = self.opened.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+struct Closed<'a>(&'a Gate);
+
+impl Drop for Closed<'_> {
+    fn drop(&mut self) {
+        self.0.state().closed = false;
+        self.0.opened.notify_all();
+    }
+}
+
+/// The suite's text loader, recording each call and waiting at the gate.
+struct GatedTextLoader {
+    gate: Arc<Gate>,
+}
+
+impl Loader for GatedTextLoader {
+    type Asset = Text;
+
+    fn load(&self, bytes: &[u8], dependencies: &[AssetId]) -> Result<Text> {
+        let text = TextLoader.load(bytes, dependencies)?;
+        self.gate.pass(&text.0);
+        Ok(text)
+    }
+}
+
+/// A kind whose loaded assets a check can count: each holds the gate's token while it is
+/// alive, whoever keeps it.
+struct Tracked {
+    _alive: Arc<()>,
+}
+
+impl Asset for Tracked {
+    const KIND: AssetKind = AssetKind::from_name("conformance.tracked");
+    const FORMAT_VERSION: u32 = 1;
+}
+
+struct TrackedLoader {
+    gate: Arc<Gate>,
+}
+
+impl Loader for TrackedLoader {
+    type Asset = Tracked;
+
+    fn load(&self, _bytes: &[u8], _dependencies: &[AssetId]) -> Result<Tracked> {
+        Ok(Tracked { _alive: Arc::clone(&self.gate.token) })
+    }
+}
+
+/// A kind the suite registers no loader for.
+struct Art;
+
+impl Asset for Art {
+    const KIND: AssetKind = AssetKind::from_name("conformance.art");
+    const FORMAT_VERSION: u32 = 7;
+}
+
+impl SimulationAsset for Art {}
+
+fn set_of(ids: impl IntoIterator<Item = AssetId>) -> AssetSet {
+    ids.into_iter().collect()
+}
+
+fn table_of(entries: impl IntoIterator<Item = (AssetId, AssetVersion)>) -> VersionTable {
+    let mut table = VersionTable::new();
+    for (id, version) in entries {
+        table.set(id, version);
+    }
+    table
+}
+
+fn hold<H: ResidencyHarness>(
+    harness: &H,
+    ids: impl IntoIterator<Item = AssetId>,
+    priority: u8,
+) -> HoldId {
+    harness.residency().hold(&set_of(ids), LoadPriority(priority))
+}
+
+/// The answer for a hold the check knows to be live.
+fn pinned<H: ResidencyHarness>(harness: &H, hold: HoldId) -> Readiness<PinnedTable> {
+    harness.residency().pinned(hold).expect("a live hold answers")
+}
+
+fn release<H: ResidencyHarness>(harness: &H, hold: HoldId) {
+    harness.residency().release(hold).expect("a live hold is released");
+}
+
+/// A name that is not `hold`'s: no hold of a store that has taken no other.
+fn another(hold: HoldId) -> HoldId {
+    let flipped = HoldId::from_bits(hold.to_bits() ^ 1);
+    flipped.or(HoldId::from_bits(2)).expect("two is not zero")
+}
+
+fn stats<H: ResidencyHarness>(harness: &H) -> ResidencyStats {
+    harness.residency().stats()
+}
+
+fn generation<H: ResidencyHarness>(harness: &H) -> u64 {
+    harness.catalog().generation()
+}
+
+fn is_pending<T>(readiness: &Readiness<T>) -> bool {
+    matches!(readiness, Readiness::Pending)
+}
+
+/// Sets the window to `bytes` and leaves the memory budget unbounded.
+fn window<H: ResidencyHarness>(harness: &H, bytes: u64) {
+    let io = IoBudget { in_flight_bytes: bytes };
+    harness.residency().set_budgets(Budgets { memory: MemoryBudget::UNBOUNDED, io });
+}
+
+/// Sets the memory budget to `bytes` and leaves the window unbounded.
+fn resident<H: ResidencyHarness>(harness: &H, bytes: u64) {
+    let memory = MemoryBudget { resident_bytes: bytes };
+    harness.residency().set_budgets(Budgets { memory, io: IoBudget::UNBOUNDED });
+}
+
+fn exhausted(id: AssetId, version: AssetVersion) -> Option<crate::AssetFailure> {
+    Some(failed(id, Some(version), ErrorKind::ResourceExhausted))
+}
+
+fn a_hold_publishes_its_set<H: ResidencyHarness>(harness: &H, gate: &Gate) {
+    let a = offer(harness, A, text("alpha"));
+    let c = offer(harness, C, text("gamma"));
+    let b = offer(harness, B, text_with("beta", [C]));
+    offer(harness, D, text("delta"));
+    assert_eq!(stats(harness), ResidencyStats::default(), "a store starts with nothing");
+
+    let held = hold(harness, [A, B], 0);
+    harness.settle();
+
+    let table = pinned(harness, held).ready().expect("the set is published");
+    let expected = table_of([(A, a), (B, b), (C, c)]);
+    assert_eq!(table.table(), &expected, "the set and what it reaches, at current versions");
+    assert_eq!(harness.catalog().resolve(&set_of([A, B])), Readiness::Ready(expected.clone()));
+    let handles: Vec<_> = table.handles().iter().map(|held| (held.id(), held.version())).collect();
+    assert_eq!(handles, expected.iter().collect::<Vec<_>>(), "one handle per entry, in order");
+    assert_eq!(table.get(AssetRef::<Text>::new(C)).map(|text| text.0.as_str()), Ok("gamma"));
+    assert_eq!(newest_text(harness, A), ready_text(a, "alpha"), "a hold asks as a request does");
+    assert!(is_pending(&harness.catalog().newest(D)), "outside the set and what it reaches");
+
+    let mut loaded = gate.entered();
+    loaded.sort();
+    assert_eq!(loaded, ["alpha", "beta", "gamma"]);
+    let now = stats(harness);
+    assert_eq!((now.holds, now.resident_bytes, now.charged_bytes), (1, 14, 14));
+    assert_eq!((now.charged_peak, now.in_flight_bytes), (14, 0));
+    assert_eq!((now.unloaded, now.cancelled), (0, 0));
+
+    let unknown = another(held);
+    assert!(harness.residency().pinned(unknown).is_none(), "no such hold");
+    let refused = harness.residency().release(unknown).expect_err("no such hold");
+    assert_eq!(refused.kind(), ErrorKind::NotFound);
+
+    let empty = hold(harness, [], 0);
+    assert_ne!(empty, held, "a store never gives a name twice");
+    let nothing = pinned(harness, empty).ready().expect("an empty set is ready");
+    assert!(nothing.table().is_empty() && nothing.handles().is_empty());
+}
+
+/// The milestone 3 plan's "a version unloaded while a handle is held".
+fn a_release_unloads_what_only_it_kept<H: ResidencyHarness>(harness: &H, gate: &Gate) {
+    let a = offer(harness, A, text("alpha"));
+    let held = hold(harness, [A], 0);
+    harness.settle();
+    let handle = harness.catalog().newest_typed(AssetRef::<Text>::new(A)).ready();
+    let handle = handle.expect("a held asset is published");
+    let table = pinned(harness, held).ready().expect("a held set is pinned");
+    assert_eq!(gate.entered(), ["alpha"]);
+
+    let before = generation(harness);
+    release(harness, held);
+    let after = generation(harness);
+    assert!(after > before, "an unloading moves the generation");
+    assert!(is_pending(&harness.catalog().get(A, a)), "unloaded: as if never requested");
+    assert!(is_pending(&harness.catalog().newest(A)), "no current version any more");
+    assert!(is_pending(&harness.catalog().resolve(&set_of([A]))));
+    assert!(harness.residency().pinned(held).is_none(), "a released hold answers nothing");
+    let refused = harness.residency().release(held).expect_err("released already");
+    assert_eq!(refused.kind(), ErrorKind::NotFound);
+
+    assert_eq!(handle.0, "alpha", "a handle keeps its content whatever the store unloads");
+    assert_eq!((handle.id(), handle.version()), (A, a));
+    assert_eq!(table.get(AssetRef::<Text>::new(A)).map(|text| text.0.as_str()), Ok("alpha"));
+
+    let now = stats(harness);
+    assert_eq!((now.holds, now.unloaded, now.cancelled), (0, 1, 0));
+    assert_eq!((now.resident_bytes, now.charged_bytes, now.charged_peak), (0, 0, 5));
+    harness.settle();
+    assert_eq!(generation(harness), after, "nothing follows a release");
+
+    let again = hold(harness, [A], 0);
+    assert_ne!(again, held, "a store never gives a name twice");
+    harness.settle();
+    assert_eq!(newest_text(harness, A), ready_text(a, "alpha"));
+    assert_eq!(gate.entered(), ["alpha", "alpha"], "unloaded content is loaded again");
+}
+
+fn unloaded_content_is_dropped_with_its_last_handle<H: ResidencyHarness>(harness: &H, gate: &Gate) {
+    let a = offer(harness, A, CookedAsset::new::<Tracked>(vec![1], []));
+    let held = hold(harness, [A], 0);
+    harness.settle();
+    assert_eq!(gate.alive(), 1, "loaded once");
+    let handle = harness.catalog().get(A, a).ready().expect("a held version is published");
+    let table = pinned(harness, held).ready().expect("a held set is pinned");
+
+    release(harness, held);
+    assert!(is_pending(&harness.catalog().get(A, a)));
+    assert_eq!(gate.alive(), 1, "a handle keeps the content");
+    drop(handle);
+    assert_eq!(gate.alive(), 1, "and so does a pinned table");
+    drop(table);
+    assert_eq!(gate.alive(), 0, "the store kept nothing of what it unloaded");
+}
+
+fn a_standing_request_outlives_a_hold<H: ResidencyHarness>(harness: &H, gate: &Gate) {
+    let a = offer(harness, A, text("alpha"));
+    let held = hold(harness, [A], 0);
+    harness.settle();
+    // A request of a version that is published for a hold alone makes it stay.
+    harness.catalog().request(A, a, PRIORITY);
+    harness.settle();
+
+    let before = generation(harness);
+    release(harness, held);
+    assert_eq!(generation(harness), before, "nothing was unloaded");
+    assert_eq!(text_at(harness, A, a), Readiness::Ready("alpha".into()));
+    assert_eq!(newest_text(harness, A), ready_text(a, "alpha"), "and it is still current");
+    assert_eq!(stats(harness).unloaded, 0);
+
+    harness.residency().unload(A, a);
+    assert!(generation(harness) > before, "an unloading moves the generation");
+    assert!(is_pending(&harness.catalog().get(A, a)));
+    assert!(is_pending(&harness.catalog().newest(A)));
+    assert_eq!(stats(harness).unloaded, 1);
+
+    let unloaded = generation(harness);
+    harness.residency().unload(A, a);
+    harness.residency().unload(AssetId::NONE, a);
+    harness.residency().unload(MISSING, a);
+    assert_eq!(generation(harness), unloaded, "nothing left to withdraw");
+    assert_eq!(stats(harness).unloaded, 1);
+    assert_eq!(gate.entered(), ["alpha"]);
+}
+
+fn two_holds_share_one_version<H: ResidencyHarness>(harness: &H, gate: &Gate) {
+    let a = offer(harness, A, text("alpha"));
+    let first = hold(harness, [A], 0);
+    let second = hold(harness, [A], 3);
+    assert_ne!(first, second);
+    harness.settle();
+    assert_eq!(gate.entered(), ["alpha"], "one load for both");
+    let now = stats(harness);
+    assert_eq!((now.holds, now.resident_bytes), (2, 5), "a version is charged once");
+
+    let before = generation(harness);
+    release(harness, first);
+    assert_eq!(generation(harness), before, "the other hold keeps it");
+    assert_eq!(text_at(harness, A, a), Readiness::Ready("alpha".into()));
+    assert!(pinned(harness, second).ready().is_some());
+
+    release(harness, second);
+    assert!(is_pending(&harness.catalog().get(A, a)));
+    let now = stats(harness);
+    assert_eq!((now.holds, now.unloaded, now.resident_bytes), (0, 1, 0));
+}
+
+fn a_dependant_keeps_its_dependencies<H: ResidencyHarness>(harness: &H, _gate: &Gate) {
+    let c = offer(harness, C, text("gamma"));
+    let b = offer(harness, B, text_with("beta", [C]));
+    harness.catalog().request_newest(C, PRIORITY);
+    harness.settle();
+    let held = hold(harness, [B], 0);
+    harness.settle();
+
+    // C loses its standing claim and stays: B is resident and current, and declares it.
+    let before = generation(harness);
+    harness.residency().unload(C, c);
+    assert_eq!(generation(harness), before, "a dependant keeps its dependency");
+    assert_eq!(text_at(harness, C, c), Readiness::Ready("gamma".into()));
+    let table = pinned(harness, held).ready().expect("the hold's table still pins");
+    assert_eq!(table.table(), &table_of([(B, b), (C, c)]));
+    assert_eq!(stats(harness).unloaded, 0);
+
+    release(harness, held);
+    assert!(is_pending(&harness.catalog().get(B, b)));
+    assert!(is_pending(&harness.catalog().get(C, c)), "nothing keeps the dependency now");
+    assert_eq!(stats(harness).unloaded, 2);
+}
+
+fn versions_that_keep_only_each_other_are_unloaded<H: ResidencyHarness>(harness: &H, _gate: &Gate) {
+    let b_one = offer(harness, B, text("b one"));
+    let a = offer(harness, A, text_with("a needs b", [B]));
+    let first = hold(harness, [A], 0);
+    harness.settle();
+    // A later version of B declares A. It is published, since A has a current version,
+    // and from then on each of the two is the other's dependant.
+    let b_two = offer(harness, B, text_with("b needs a", [A]));
+    let second = hold(harness, [B], 0);
+    harness.settle();
+    assert_eq!(newest_text(harness, B), ready_text(b_two, "b needs a"));
+    assert!(is_pending(&harness.catalog().get(B, b_one)), "superseded, and kept by nothing");
+    let table = pinned(harness, first).ready().expect("the pair is published");
+    assert_eq!(table.table(), &table_of([(A, a), (B, b_two)]));
+
+    release(harness, first);
+    assert_eq!(text_at(harness, A, a), Readiness::Ready("a needs b".into()), "B's dependency");
+    release(harness, second);
+    assert!(is_pending(&harness.catalog().get(A, a)), "a dependant is no keeper by itself");
+    assert!(is_pending(&harness.catalog().get(B, b_two)));
+    let now = stats(harness);
+    assert_eq!((now.unloaded, now.resident_bytes, now.charged_bytes), (3, 0, 0));
+}
+
+fn a_hold_follows_the_current_version<H: ResidencyHarness>(harness: &H, _gate: &Gate) {
+    let one = offer(harness, A, text("one"));
+    let first = hold(harness, [A], 0);
+    harness.settle();
+    let old = harness.catalog().newest_typed(AssetRef::<Text>::new(A)).ready();
+    let old = old.expect("the first version is published");
+
+    let two = offer(harness, A, text("two"));
+    // Whether the store began the reload by itself is its own; a second hold asks.
+    let second = hold(harness, [A], 0);
+    harness.settle();
+    assert_eq!(newest_text(harness, A), ready_text(two, "two"));
+    assert!(is_pending(&harness.catalog().get(A, one)), "a hold keeps the current version only");
+    assert_eq!(old.0, "one", "and a handle keeps what it has");
+    for held in [first, second] {
+        let table = pinned(harness, held).ready().expect("both holds follow the asset");
+        assert_eq!(table.table(), &table_of([(A, two)]));
+    }
+    let now = stats(harness);
+    assert_eq!((now.unloaded, now.resident_bytes), (1, 3));
+
+    let before = generation(harness);
+    release(harness, first);
+    assert_eq!(generation(harness), before, "the second hold keeps the new version");
+    release(harness, second);
+    assert!(is_pending(&harness.catalog().get(A, two)));
+    assert_eq!(stats(harness).unloaded, 2);
+}
+
+fn a_release_keeps_recorded_failures<H: ResidencyHarness>(harness: &H, _gate: &Gate) {
+    let a = offer(harness, A, text_with("alpha", [MISSING]));
+    let held = hold(harness, [A, MISSING], 0);
+    harness.settle();
+    let of_a = failed(A, Some(a), ErrorKind::NotFound);
+    let of_missing = failed(MISSING, None, ErrorKind::NotFound);
+    assert_eq!(failure_of(harness.catalog().newest(A)), Some(of_a));
+    assert_eq!(failure_of(harness.catalog().newest(MISSING)), Some(of_missing));
+    let lowest = if A < MISSING { of_a } else { of_missing };
+    assert_eq!(failure_of(pinned(harness, held)), Some(lowest), "as `resolve` answers");
+
+    let before = generation(harness);
+    release(harness, held);
+    assert_eq!(generation(harness), before, "nothing was resident");
+    assert_eq!(failure_of(harness.catalog().newest(A)), Some(of_a), "a failure stays recorded");
+    assert_eq!(failure_of(harness.catalog().get(A, a)), Some(of_a));
+    assert_eq!(failure_of(harness.catalog().newest(MISSING)), Some(of_missing));
+    let now = stats(harness);
+    assert_eq!((now.unloaded, now.cancelled, now.charged_bytes), (0, 0, 0));
+}
+
+/// The milestone 3 plan's "a load cancelled".
+fn a_released_hold_cancels_what_only_it_wanted<H: ResidencyHarness>(harness: &H, gate: &Gate) {
+    offer(harness, A, text("alpha"));
+    let b = offer(harness, B, text("bravo"));
+    window(harness, 5);
+    let start = generation(harness);
+    {
+        let _closed = gate.close();
+        // The window holds one load of five bytes: A's, which cannot end.
+        harness.catalog().request_newest(A, LoadPriority(9));
+        let held = hold(harness, [B], 0);
+        release(harness, held);
+        assert_eq!(generation(harness), start, "a cancelled load moves nothing");
+        assert_eq!(stats(harness).cancelled, 1);
+    }
+    harness.settle();
+    assert_eq!(gate.entered(), ["alpha"], "a cancelled load that had not started never runs");
+    assert!(is_pending(&harness.catalog().get(B, b)), "and records nothing");
+    assert!(is_pending(&harness.catalog().newest(B)));
+    let now = stats(harness);
+    assert_eq!((now.cancelled, now.unloaded, now.holds), (1, 0, 0));
+    assert_eq!((now.charged_bytes, now.in_flight_bytes), (5, 0), "what it charged is given back");
+
+    let settled = generation(harness);
+    harness.settle();
+    assert_eq!(generation(harness), settled);
+    let again = hold(harness, [B], 0);
+    harness.settle();
+    assert_eq!(
+        newest_text(harness, B),
+        ready_text(b, "bravo"),
+        "a cancelled load can be asked again"
+    );
+    assert_eq!(gate.entered(), ["alpha", "bravo"]);
+    release(harness, again);
+}
+
+fn a_cancelled_load_that_had_started_publishes_nothing<H: ResidencyHarness>(
+    harness: &H,
+    gate: &Gate,
+) {
+    let a = offer(harness, A, text("alpha"));
+    let start = generation(harness);
+    {
+        let _closed = gate.close();
+        // Nothing holds the load back, so a store that loads on workers starts it; it
+        // cannot end. Whether its loader was reached when it is cancelled is the store's.
+        let held = hold(harness, [A], 0);
+        release(harness, held);
+        let now = stats(harness);
+        assert_eq!((now.cancelled, now.holds), (1, 0));
+        assert_eq!((now.charged_bytes, now.in_flight_bytes), (0, 0), "given back in the step");
+    }
+    harness.settle();
+    assert_eq!(generation(harness), start, "its result is dropped: nothing moves");
+    assert!(is_pending(&harness.catalog().get(A, a)));
+    assert!(is_pending(&harness.catalog().newest(A)));
+    let now = stats(harness);
+    assert_eq!((now.cancelled, now.unloaded, now.resident_bytes), (1, 0, 0));
+
+    let again = hold(harness, [A], 0);
+    harness.settle();
+    assert_eq!(newest_text(harness, A), ready_text(a, "alpha"));
+    release(harness, again);
+}
+
+fn an_unload_cancels_a_standing_load<H: ResidencyHarness>(harness: &H, gate: &Gate) {
+    offer(harness, A, text("alpha"));
+    let b = offer(harness, B, text("bravo"));
+    let c = offer(harness, C, text("gamma"));
+    window(harness, 5);
+    {
+        let _closed = gate.close();
+        harness.catalog().request_newest(A, LoadPriority(9));
+        harness.catalog().request(B, b, PRIORITY);
+        harness.catalog().request_newest(C, PRIORITY);
+        // B's request is withdrawn. C's is too, but a hold wants C's load, which stays.
+        let held = hold(harness, [C], 0);
+        harness.residency().unload(B, b);
+        harness.residency().unload(C, c);
+        assert_eq!(stats(harness).cancelled, 1);
+        release(harness, held);
+        assert_eq!(stats(harness).cancelled, 2, "now nothing wants C's load");
+    }
+    harness.settle();
+    assert_eq!(gate.entered(), ["alpha"]);
+    assert!(is_pending(&harness.catalog().get(B, b)));
+    assert!(is_pending(&harness.catalog().get(C, c)));
+    assert_eq!(stats(harness).unloaded, 0);
+}
+
+fn the_window_starts_the_highest_priority_first<H: ResidencyHarness>(harness: &H, gate: &Gate) {
+    for (id, content) in [(A, "alpha"), (B, "bravo"), (C, "gamma"), (D, "delta")] {
+        offer(harness, id, text(content));
+    }
+    window(harness, 5);
+    {
+        let _closed = gate.close();
+        harness.catalog().request_newest(A, LoadPriority(9));
+        hold(harness, [B], 1);
+        hold(harness, [C], 3);
+        hold(harness, [D], 2);
+    }
+    harness.settle();
+    assert_eq!(gate.entered(), ["alpha", "gamma", "delta", "bravo"], "highest priority first");
+    let now = stats(harness);
+    assert_eq!((now.in_flight_peak, now.in_flight_bytes), (5, 0), "one load in the window");
+    assert_eq!(
+        (now.resident_bytes, now.refused_in_flight),
+        (20, 0),
+        "a waiting load is not refused"
+    );
+}
+
+fn a_waiting_load_takes_its_highest_priority<H: ResidencyHarness>(harness: &H, gate: &Gate) {
+    for (id, content) in [(A, "alpha"), (B, "bravo"), (C, "gamma"), (D, "delta")] {
+        offer(harness, id, text(content));
+    }
+    window(harness, 5);
+    {
+        let _closed = gate.close();
+        harness.catalog().request_newest(A, LoadPriority(9));
+        hold(harness, [B], 1);
+        hold(harness, [C], 1);
+        hold(harness, [D], 1);
+        // A second hold raises D's load; B and C stay equal and keep their order.
+        hold(harness, [D], 2);
+    }
+    harness.settle();
+    assert_eq!(gate.entered(), ["alpha", "delta", "bravo", "gamma"]);
+}
+
+fn a_released_hold_lowers_what_it_raised<H: ResidencyHarness>(harness: &H, gate: &Gate) {
+    offer(harness, A, text("alpha"));
+    offer(harness, B, text("bravo"));
+    offer(harness, D, text("delta"));
+    window(harness, 5);
+    {
+        let _closed = gate.close();
+        harness.catalog().request_newest(A, LoadPriority(9));
+        hold(harness, [B], 2);
+        let _low = hold(harness, [D], 1);
+        let high = hold(harness, [D], 3);
+        // The raise goes with the hold that made it: D is wanted at one again, behind B.
+        release(harness, high);
+        assert_eq!(stats(harness).cancelled, 0, "the other hold still wants it");
+    }
+    harness.settle();
+    assert_eq!(gate.entered(), ["alpha", "bravo", "delta"]);
+}
+
+fn a_dependency_waits_at_its_dependants_priority<H: ResidencyHarness>(harness: &H, gate: &Gate) {
+    offer(harness, A, text("alpha"));
+    offer(harness, B, text("bravo"));
+    offer(harness, C, text("gamma"));
+    offer(harness, D, text_with("delta", [C]));
+    window(harness, 5);
+    {
+        let _closed = gate.close();
+        harness.catalog().request_newest(A, LoadPriority(9));
+        hold(harness, [B], 2);
+        hold(harness, [C], 1);
+        // D's hold raises its dependency, which was accepted before D and so goes first.
+        hold(harness, [D], 3);
+    }
+    harness.settle();
+    assert_eq!(gate.entered(), ["alpha", "gamma", "delta", "bravo"]);
+}
+
+fn a_waiting_load_is_not_overtaken<H: ResidencyHarness>(harness: &H, gate: &Gate) {
+    offer(harness, A, text("alpha"));
+    offer(harness, B, text("bravobravo"));
+    offer(harness, C, text("gamma"));
+    window(harness, 10);
+    {
+        let _closed = gate.close();
+        harness.catalog().request_newest(A, LoadPriority(9));
+        // Ten bytes do not fit beside A's five. C's five would, and C is behind B.
+        hold(harness, [B], 3);
+        hold(harness, [C], 1);
+    }
+    harness.settle();
+    let order = ["alpha", "bravobravo", "gamma"];
+    assert_eq!(gate.entered(), order, "none starts ahead of one before it in the order");
+    let now = stats(harness);
+    assert_eq!((now.in_flight_peak, now.refused_in_flight), (10, 0));
+}
+
+/// The milestone 3 plan's "a budget refused".
+fn the_resident_budget_refuses_a_load<H: ResidencyHarness>(harness: &H, gate: &Gate) {
+    let a = offer(harness, A, text("alpha"));
+    let b = offer(harness, B, text("bravo bravo"));
+    let c = offer(harness, C, text_with("gamma", [B]));
+    resident(harness, 12);
+
+    let first = hold(harness, [A], 0);
+    harness.settle();
+    assert_eq!(newest_text(harness, A), ready_text(a, "alpha"));
+
+    // Five bytes are resident and B is eleven: past twelve.
+    let second = hold(harness, [B], 0);
+    harness.settle();
+    assert_eq!(failure_of(harness.catalog().newest(B)), exhausted(B, b), "a refusal is a value");
+    assert_eq!(failure_of(harness.catalog().get(B, b)), exhausted(B, b));
+    assert_eq!(failure_of(pinned(harness, second)), exhausted(B, b));
+    assert_eq!(gate.entered(), ["alpha"], "a refused load's loader never runs");
+    let now = stats(harness);
+    assert_eq!((now.refused_resident, now.refused_in_flight), (1, 0));
+    assert_eq!((now.charged_bytes, now.resident_bytes), (5, 5), "a refused load charges nothing");
+
+    // A dependant fails with its dependency's kind, as for any failed dependency.
+    let third = hold(harness, [C], 0);
+    harness.settle();
+    assert_eq!(failure_of(harness.catalog().newest(C)), exhausted(C, c));
+    assert_eq!(
+        stats(harness).refused_resident,
+        2,
+        "the dependency was asked for and refused again"
+    );
+    assert_eq!(stats(harness).charged_bytes, 5, "a failed load gives back what it charged");
+
+    // Room appears. Nothing is retried by itself, and the failure stays the answer.
+    release(harness, first);
+    harness.settle();
+    assert!(is_pending(&harness.catalog().get(A, a)));
+    assert_eq!(failure_of(harness.catalog().newest(B)), exhausted(B, b));
+    let ran = gate.entered().iter().any(|text| text == "bravo bravo");
+    assert!(!ran, "no refusal ran the loader");
+
+    // Asking again retries it, and it fits.
+    let fourth = hold(harness, [B], 0);
+    harness.settle();
+    assert_eq!(newest_text(harness, B), ready_text(b, "bravo bravo"));
+    assert_eq!(stats(harness).charged_bytes, 11);
+
+    // A budget set below the charge unloads nothing and refuses what comes next.
+    let before = generation(harness);
+    resident(harness, 1);
+    assert_eq!(generation(harness), before, "a budget changes no answer");
+    assert_eq!(text_at(harness, B, b), Readiness::Ready("bravo bravo".into()));
+    let fifth = hold(harness, [A], 0);
+    harness.settle();
+    assert_eq!(failure_of(harness.catalog().newest(A)), exhausted(A, a));
+    assert_eq!(stats(harness).unloaded, 1, "only the release unloaded anything");
+    for held in [second, third, fourth, fifth] {
+        release(harness, held);
+    }
+}
+
+fn an_accepted_load_is_charged_before_it_ends<H: ResidencyHarness>(harness: &H, gate: &Gate) {
+    let a = offer(harness, A, text("alpha"));
+    let b = offer(harness, B, text("bravo"));
+    resident(harness, 5);
+    {
+        let _closed = gate.close();
+        // A is accepted and charged, and cannot end; B would take the charge to ten. The
+        // order of the calls decides which is refused, whatever their priorities.
+        harness.catalog().request_newest(A, LoadPriority(0));
+        harness.catalog().request_newest(B, LoadPriority(9));
+        let now = stats(harness);
+        assert_eq!((now.charged_bytes, now.resident_bytes, now.refused_resident), (5, 0, 1));
+        let refused = failure_of(harness.catalog().newest(B));
+        assert_eq!(refused, exhausted(B, b), "refused in the step of the call that asked");
+    }
+    harness.settle();
+    assert_eq!(newest_text(harness, A), ready_text(a, "alpha"));
+    assert_eq!(failure_of(harness.catalog().newest(B)), exhausted(B, b));
+    assert_eq!(gate.entered(), ["alpha"]);
+    let now = stats(harness);
+    assert_eq!((now.refused_resident, now.charged_bytes, now.charged_peak), (1, 5, 5));
+}
+
+fn a_load_larger_than_the_window_is_refused<H: ResidencyHarness>(harness: &H, gate: &Gate) {
+    let a = offer(harness, A, text("alpha"));
+    let b = offer(harness, B, text("bravo bravo"));
+    window(harness, 5);
+    let held = hold(harness, [A, B], 0);
+    harness.settle();
+    assert_eq!(newest_text(harness, A), ready_text(a, "alpha"), "a load of the window's size fits");
+    assert_eq!(failure_of(harness.catalog().newest(B)), exhausted(B, b), "one past it never could");
+    assert_eq!(gate.entered(), ["alpha"]);
+    let now = stats(harness);
+    assert_eq!((now.refused_in_flight, now.refused_resident), (1, 0));
+    assert_eq!((now.in_flight_peak, now.in_flight_bytes, now.charged_bytes), (5, 0, 5));
+
+    // Past both limits the memory budget refuses, and the refusal counts once.
+    let memory = MemoryBudget { resident_bytes: 12 };
+    harness.residency().set_budgets(Budgets { memory, io: IoBudget { in_flight_bytes: 5 } });
+    let both = hold(harness, [B], 0);
+    harness.settle();
+    let now = stats(harness);
+    assert_eq!((now.refused_resident, now.refused_in_flight), (1, 1));
+
+    harness.residency().set_budgets(Budgets::UNBOUNDED);
+    let again = hold(harness, [B], 0);
+    harness.settle();
+    assert_eq!(newest_text(harness, B), ready_text(b, "bravo bravo"));
+    for held in [held, both, again] {
+        release(harness, held);
+    }
+}
+
+fn a_smaller_window_refuses_what_can_no_longer_start<H: ResidencyHarness>(
+    harness: &H,
+    gate: &Gate,
+) {
+    let a = offer(harness, A, text("alpha"));
+    let b = offer(harness, B, text("bravo bravo"));
+    window(harness, 11);
+    {
+        let _closed = gate.close();
+        harness.catalog().request_newest(A, LoadPriority(9));
+        let held = hold(harness, [B], 0);
+        assert!(is_pending(&harness.catalog().newest(B)), "it fits the window, and waits");
+        // Eleven bytes can never start in a window of five.
+        window(harness, 5);
+        assert_eq!(failure_of(harness.catalog().newest(B)), exhausted(B, b));
+        assert_eq!(failure_of(pinned(harness, held)), exhausted(B, b));
+        let now = stats(harness);
+        assert_eq!((now.refused_in_flight, now.cancelled, now.charged_bytes), (1, 0, 5));
+    }
+    harness.settle();
+    assert_eq!(newest_text(harness, A), ready_text(a, "alpha"), "what had started is not stopped");
+    assert_eq!(gate.entered(), ["alpha"]);
+}
+
+/// The milestone 3 plan, decision 5.11.
+fn a_kind_without_a_loader_is_published_from_the_index<H: ResidencyHarness>(
+    harness: &H,
+    gate: &Gate,
+) {
+    let c = offer(harness, C, text("gamma"));
+    let art = CookedAsset { header: CookedHeader::new(Art::KIND, 7, [C]), bytes: vec![1, 2, 3] };
+    let b = offer(harness, B, art);
+    let a = offer(harness, A, text_with("alpha", [B]));
+    // Content that does not hash to its version, and a cooked format no loader would
+    // read: neither is looked at, since nothing of the version is read.
+    let damaged = CookedAsset { header: CookedHeader::new(Art::KIND, 99, []), bytes: vec![9; 64] };
+    let claimed = text("another version").version();
+    harness.provide(D, claimed, damaged);
+
+    let held = hold(harness, [A, D], 0);
+    harness.settle();
+    let table = pinned(harness, held).ready().expect("a set that names art is published");
+    assert_eq!(table.table(), &table_of([(A, a), (B, b), (C, c), (D, claimed)]));
+    assert_eq!(harness.catalog().resolve(&set_of([A, D])).ready().as_ref(), Some(table.table()));
+
+    let indexed = harness.catalog().get(B, b).ready().expect("published from the index");
+    assert!(indexed.is_index_only());
+    assert_eq!((indexed.id(), indexed.version(), indexed.kind()), (B, b, Art::KIND));
+    let newest = harness.catalog().newest(D).ready().expect("current like any version");
+    assert!(newest.is_index_only() && newest.version() == claimed);
+    let loaded = harness.catalog().get(A, a).ready().expect("a dependant with a loader loads");
+    assert!(!loaded.is_index_only());
+
+    // A read of it fails where it is made: no loader for its own kind, the wrong kind
+    // for another.
+    let unread = Some(failed(B, Some(b), ErrorKind::Unsupported));
+    assert_eq!(failure_of(harness.catalog().get_typed(AssetRef::<Art>::new(B), b)), unread);
+    assert_eq!(failure_of(harness.catalog().newest_typed(AssetRef::<Art>::new(B))), unread);
+    assert_eq!(table.get(AssetRef::<Art>::new(B)).err(), unread);
+    let wrong = Some(failed(B, Some(b), ErrorKind::InvalidData));
+    assert_eq!(failure_of(harness.catalog().get_typed(AssetRef::<Text>::new(B), b)), wrong);
+
+    let mut read = gate.entered();
+    read.sort();
+    assert_eq!(read, ["alpha", "gamma"]);
+    let now = stats(harness);
+    assert_eq!(
+        (now.resident_bytes, now.charged_peak),
+        (10, 10),
+        "index-only versions weigh nothing"
+    );
+
+    release(harness, held);
+    assert!(is_pending(&harness.catalog().get(B, b)), "and are unloaded like any version");
+    assert_eq!(stats(harness).unloaded, 4);
+}
+
+/// Retirement, as far as it shows through the traits.
+fn a_withdrawn_version_stays_while_kept<H: ResidencyHarness>(harness: &H, gate: &Gate) {
+    let one = offer(harness, A, text("one"));
+    let two = offer(harness, A, text("two"));
+    let held = hold(harness, [A], 0);
+    harness.settle();
+    assert_eq!(newest_text(harness, A), ready_text(two, "two"));
+
+    let before = generation(harness);
+    {
+        // A store that reloads by itself starts on the version behind; it cannot end here.
+        let _closed = gate.close();
+        harness.withdraw(A, two);
+        let now = generation(harness);
+        assert_eq!(now, before, "a change of the index changes no answer by itself");
+        assert_eq!(text_at(harness, A, two), Readiness::Ready("two".into()), "kept, so resident");
+        assert!(pinned(harness, held).ready().is_some());
+    }
+
+    // The index names the version behind it now; a second hold asks for that.
+    let second = hold(harness, [A], 0);
+    harness.settle();
+    assert_eq!(newest_text(harness, A), ready_text(one, "one"));
+    assert!(is_pending(&harness.catalog().get(A, two)), "no longer current, so no longer held");
+
+    // Unloaded and in no source: an exact request finds nothing to load.
+    harness.catalog().request(A, two, PRIORITY);
+    harness.settle();
+    let gone = Some(failed(A, Some(two), ErrorKind::NotFound));
+    assert_eq!(failure_of(harness.catalog().get(A, two)), gone);
+
+    harness.withdraw(A, one);
+    harness.settle();
+    assert_eq!(newest_text(harness, A), ready_text(one, "one"), "named by nothing, and kept");
+    harness.catalog().request_newest(A, PRIORITY);
+    harness.settle();
+    assert_eq!(newest_text(harness, A), ready_text(one, "one"), "a current version answers first");
+    release(harness, held);
+    release(harness, second);
+    let unnamed = Some(failed(A, None, ErrorKind::NotFound));
+    assert_eq!(failure_of(harness.catalog().newest(A)), unnamed, "the index names none");
+}

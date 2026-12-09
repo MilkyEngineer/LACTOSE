@@ -4,6 +4,7 @@
 
 use lactose_core::{Error, ErrorKind, Result, xxh64};
 
+use crate::check::CheckedVersion;
 use crate::handle::UntypedHandle;
 use crate::id::{Asset, AssetId, AssetKind};
 use crate::version::AssetVersion;
@@ -191,6 +192,37 @@ impl ErasedLoader {
                 "cooked content does not hash to its version",
             ));
         }
+        self.decode(id, version, header, bytes)
+    }
+
+    /// [`ErasedLoader::load`] for content whose version a [`VersionCheck`] has verified:
+    /// the same checks of kind and cooked format and the same loader's call, without
+    /// hashing `bytes` again.
+    ///
+    /// `header` is the one the check finished with and `bytes` the content it was fed,
+    /// whole. Then the result, a failure's kind included, is what `load` gives for
+    /// `checked.version()`. The hash is the long part of `load` that a store can cut into
+    /// slices; the loader's call stays one call (architecture section 5.1).
+    ///
+    /// [`VersionCheck`]: crate::VersionCheck
+    pub fn load_checked(
+        &self,
+        id: AssetId,
+        checked: CheckedVersion,
+        header: &CookedHeader,
+        bytes: &[u8],
+    ) -> Result<UntypedHandle> {
+        self.decode(id, checked.version(), header, bytes)
+    }
+
+    /// What follows the version check: the kind, the cooked format, the loader.
+    fn decode(
+        &self,
+        id: AssetId,
+        version: AssetVersion,
+        header: &CookedHeader,
+        bytes: &[u8],
+    ) -> Result<UntypedHandle> {
         if header.kind != self.kind {
             return Err(Error::new(ErrorKind::InvalidData, "cooked asset is of another kind"));
         }
@@ -320,5 +352,57 @@ mod tests {
         let altered_header = CookedHeader::new(Text::KIND, 3, [ID]);
         let altered = loader.load(ID, version, &altered_header, b"x").unwrap_err();
         assert_eq!(altered.kind(), ErrorKind::InvalidData);
+    }
+
+    /// `load_checked` is `load` less the hash: it loads under the checked version, and
+    /// refuses another kind, another format and bytes the loader cannot read as `load`
+    /// does.
+    #[test]
+    fn a_checked_load_skips_the_hash_and_nothing_else() {
+        let loader = ErasedLoader::new(TextLoader);
+        let good = CookedHeader::new(Text::KIND, 3, [ID]);
+        let checked = CheckedVersion(good.version_of(b"x"));
+        let handle = loader.load_checked(ID, checked, &good, b"x").unwrap();
+        assert_eq!((handle.id(), handle.version()), (ID, checked.version()));
+        assert_eq!(*handle.downcast::<Text>().unwrap(), Text("x".into(), 1));
+
+        let kind_of = |header: CookedHeader, bytes: &[u8]| {
+            let checked = CheckedVersion(header.version_of(bytes));
+            loader.load_checked(ID, checked, &header, bytes).unwrap_err().kind()
+        };
+        let other_kind = CookedHeader::new(AssetKind::from_name("test.other"), 3, []);
+        assert_eq!(kind_of(other_kind, b"x"), ErrorKind::InvalidData);
+        let other_format = CookedHeader::new(Text::KIND, 2, []);
+        assert_eq!(kind_of(other_format, b"x"), ErrorKind::VersionMismatch);
+        assert_eq!(kind_of(good, &[0xFF]), ErrorKind::InvalidData);
+    }
+
+    /// Held for `residency-impl`: however the content is cut, the check ends with the
+    /// version `version_of` gives, and refuses any other.
+    #[test]
+    #[ignore = "facade: `VersionCheck` is `todo!()` until `residency-impl` (D173)"]
+    fn a_check_in_pieces_is_the_whole_check() {
+        let header = CookedHeader::new(Text::KIND, 3, [ID]);
+        let content: Vec<u8> = (0..1000_u32).map(|n| (n * 7 + 3) as u8).collect();
+        let version = header.version_of(&content);
+        for piece in [1, 7, 31, 32, 33, 64, 999, 1000, 4096] {
+            let mut check = crate::VersionCheck::new();
+            for chunk in content.chunks(piece) {
+                check.update(chunk);
+                check.update(&[]);
+            }
+            let checked = check.finish(&header, version).expect("the content's own version");
+            assert_eq!(checked.version(), version, "cut into pieces of {piece}");
+        }
+        for length in [0, 1, 31, 32, 33] {
+            let mut check = crate::VersionCheck::new();
+            check.update(&content[..length]);
+            let short = header.version_of(&content[..length]);
+            assert!(check.finish(&header, short).is_ok(), "{length} bytes");
+        }
+        let mut check = crate::VersionCheck::new();
+        check.update(&content[1..]);
+        let refused = check.finish(&header, version).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::InvalidData);
     }
 }

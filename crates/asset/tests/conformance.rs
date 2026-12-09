@@ -1,19 +1,26 @@
 //! The conformance suite of `lactose-asset-api` (architecture section 20) against the
 //! store: the harness that turns the suite's `provide` into a pack on disk and a mount,
 //! and its `settle` into [`Store::settled`].
+//!
+//! The residency checks (D173) are held for `residency-impl`: the store's residency and
+//! [`Store::retire`] are `todo!()`, so the test that runs them is ignored. The harness's
+//! `withdraw` is a pack retired by the path it was mounted from.
 
 #![forbid(unsafe_code)]
 
 use crate::common;
 
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use common::format::{RawEntry, index, seal};
 use common::{LIMIT, wait_on};
 use lactose_asset::Store;
-use lactose_asset_api::conformance::{self, Harness};
-use lactose_asset_api::{AssetCatalog, AssetId, AssetVersion, CookedAsset, ErasedLoader};
+use lactose_asset_api::conformance::{self, Harness, ResidencyHarness};
+use lactose_asset_api::{
+    AssetCatalog, AssetId, AssetResidency, AssetVersion, CookedAsset, ErasedLoader,
+};
 use lactose_io::{Io, IoConfig};
 use lactose_task::Executor;
 
@@ -26,6 +33,8 @@ struct OnDisk {
     zstd: bool,
     /// Packs written so far: each `provide` is one pack, mounted after every earlier one.
     packs: AtomicU64,
+    /// What each mounted pack holds and the path it was mounted from, for `withdraw`.
+    mounted: Mutex<Vec<(AssetId, AssetVersion, PathBuf)>>,
 }
 
 impl OnDisk {
@@ -46,6 +55,7 @@ impl OnDisk {
             dir,
             zstd,
             packs: AtomicU64::new(0),
+            mounted: Mutex::new(Vec::new()),
         }
     }
 }
@@ -64,11 +74,33 @@ impl Harness for OnDisk {
         let path = self.dir.join(format!("{number:08}.pack"));
         let written = wait_on(&self.executor, self.io.replace(path.clone(), bytes), LIMIT);
         written.expect("the pack written");
-        wait_on(&self.executor, self.store.mount(path), LIMIT).expect("the pack mounted");
+        wait_on(&self.executor, self.store.mount(path.clone()), LIMIT).expect("the pack mounted");
+        self.mounted.lock().expect("no check panics with it held").push((id, version, path));
     }
 
     fn settle(&self) {
         wait_on(&self.executor, self.store.settled(), LIMIT);
+    }
+}
+
+impl ResidencyHarness for OnDisk {
+    fn residency(&self) -> &dyn AssetResidency {
+        &self.store
+    }
+
+    /// Every pack that brought `version` of `id` is retired: each holds that one entry, so
+    /// the store's index loses exactly it, and names for `id` the version of the latest
+    /// pack that remains.
+    fn withdraw(&self, id: AssetId, version: AssetVersion) {
+        let mut mounted = self.mounted.lock().expect("no check panics with it held");
+        let (retired, kept) = std::mem::take(&mut *mounted)
+            .into_iter()
+            .partition::<Vec<_>, _>(|(held, at, _)| (*held, *at) == (id, version));
+        *mounted = kept;
+        assert!(!retired.is_empty(), "the suite withdraws only what it provided");
+        for (_, _, path) in retired {
+            self.store.retire(path).expect("a mounted pack is retired");
+        }
     }
 }
 
@@ -110,6 +142,28 @@ fn the_store_conforms_over_raw_and_compressed_packs() {
     for (name, zstd) in [("raw", false), ("zstd", true)] {
         let checks = AtomicU64::new(0);
         conformance::run(|loaders| {
+            let check = checks.fetch_add(1, Ordering::Relaxed);
+            OnDisk::new(&executor, &io, root.join(format!("{name}-{check}")), zstd, loaders)
+        });
+    }
+
+    io.shutdown();
+    executor.shutdown();
+}
+
+/// Held for `residency-impl`, which removes the `ignore` with the store's last `todo!()`.
+/// Ignored, it is compiled and never run, so no test that runs reaches one.
+#[test]
+#[ignore = "facade: the store's residency is `todo!()` until `residency-impl` (D173)"]
+fn the_store_conforms_to_residency_over_raw_and_compressed_packs() {
+    let executor = Executor::builder().build().expect("an executor");
+    let platform = executor.platform().as_ref();
+    let io = Io::start(platform, IoConfig::for_platform(platform)).expect("the pool");
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("conformance-residency");
+
+    for (name, zstd) in [("raw", false), ("zstd", true)] {
+        let checks = AtomicU64::new(0);
+        conformance::run_residency(|loaders| {
             let check = checks.fetch_add(1, Ordering::Relaxed);
             OnDisk::new(&executor, &io, root.join(format!("{name}-{check}")), zstd, loaders)
         });

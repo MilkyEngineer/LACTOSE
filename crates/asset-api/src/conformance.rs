@@ -1,18 +1,28 @@
 //! The conformance suite every store must pass (architecture section 20), and the
 //! [`ReferenceStore`] the suite itself is tested against.
 //!
-//! A backend implements [`Harness`] around its store in a test and calls [`run`].
+//! A backend implements [`Harness`] around its store in a test and calls [`run`]. A
+//! store that is an [`AssetResidency`](crate::AssetResidency) implements
+//! [`ResidencyHarness`] as well and calls [`run_residency`].
+//!
+//! **Facade (D173):** the residency checks are held for `residency-impl`. Until it lands,
+//! every test that calls [`run_residency`] is `#[ignore]`d, [`run`] is what it was, and
+//! its one check of a kind with no loader, `mismatched_cooked_data_is_refused`, still
+//! expects the failure `Unsupported` that the amendment replaces with publication from
+//! the index.
 //!
 //! This module exists only under the `conformance` feature, which is for
 //! `[dev-dependencies]` alone: nothing that ships may be able to name [`ReferenceStore`].
 
 mod reference;
+mod residency;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use lactose_core::{Error, ErrorKind, Result};
 
 pub use self::reference::ReferenceStore;
+pub use self::residency::{ResidencyHarness, run_residency};
 use crate::budget::LoadPriority;
 use crate::handle::PinnedTable;
 use crate::id::{Asset, AssetId, AssetKind, AssetRef, SimulationAsset};
@@ -36,8 +46,8 @@ pub trait Harness: Sync {
     /// the difference.
     fn provide(&self, id: AssetId, version: AssetVersion, cooked: CookedAsset);
 
-    /// Returns once every load the store has accepted so far has been published or has
-    /// failed.
+    /// Returns once every load the store has accepted so far has ended: been published,
+    /// failed, or, in a store with residency, been refused or cancelled.
     fn settle(&self);
 }
 

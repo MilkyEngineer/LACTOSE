@@ -6,6 +6,11 @@
 //! check's own message, and pass the other twenty. Each of the six checks D136 added fails
 //! at least one of them: the first fails two, a store whose generation stands still at a
 //! cook and one whose generation moves.
+//!
+//! The residency checks (D173) are held for `residency-impl`: the reference store's
+//! residency is `todo!()`, so the one test that runs them is ignored, and the stores that
+//! break one residency rule each are that lane's, listed in `README.md`, "What holds each
+//! rule".
 
 #![forbid(unsafe_code)]
 
@@ -22,6 +27,14 @@ use lactose_core::{ErrorKind, Result};
 #[test]
 fn reference_store_conforms() {
     conformance::run(ReferenceStore::new);
+}
+
+/// Held for `residency-impl`, which removes the `ignore` with the reference store's last
+/// `todo!()`. Ignored, it is compiled and never run, so no test that runs reaches one.
+#[test]
+#[ignore = "facade: the reference store's residency is `todo!()` until `residency-impl` (D173)"]
+fn reference_store_conforms_to_residency() {
+    conformance::run_residency(ReferenceStore::new);
 }
 
 /// How a [`Broken`] store departs from the reference.
