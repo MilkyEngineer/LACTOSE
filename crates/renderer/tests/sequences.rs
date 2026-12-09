@@ -3,7 +3,7 @@
 //! tick, four frames a tick, through every sequence of present-api's `tests/rollback.rs`.
 //! Each frame runs the passes into the renderer's sink, publishes and acquires, as `app`
 //! does; then `prepare`, and the frame's batch scattered on the host by
-//! `InstanceRecord::scatter` over what the region holds. The record's previous and current
+//! `SceneInstance::scatter` over what the region holds. The slot's previous and current
 //! placements are `PresentFrame::transform`'s pair, and equal exactly where the frame's
 //! `no_interpolate` is set.
 
@@ -14,11 +14,11 @@ use lactose_ecs::{World, WorldKind, WorldSnapshot};
 use lactose_math::{Scalar, Vec3};
 use lactose_physics_api::Teleported;
 use lactose_present_api::{Light, RenderTransform};
-use lactose_renderer::{InstanceRecord, Renderer, RendererDesc};
+use lactose_renderer::{InstancePlace, Renderer, RendererDesc};
 
 use crate::common::{
-    Ender, PLAYER, REGION, RegionLog, Rig, at, key, null, ok, open_waiting, place, scatter,
-    simulation,
+    Ender, PLAYER, REGION, RegionLog, Rig, at, key, null, ok, open_waiting, place, placements,
+    scatter, simulation,
 };
 
 /// What a frame of a sequence does before its passes.
@@ -177,13 +177,11 @@ fn run(sequence: &Sequence) -> (Vec<String>, u32) {
         moving += u32::from(shown.0 != shown.1);
         let slot = renderer.slots().get(WorldKind::Prediction, key(ROW)).expect("held");
         let record = records[slot.index() as usize];
-        if record.flags != InstanceRecord::LIVE || (record.previous, record.current) != shown {
+        let (previous, current) = placements(&record);
+        if record.place.flags != InstancePlace::LIVE || (previous, current) != shown {
             failures.push(format!(
-                "frame {frame} (tick {tick}): the record holds ({:?}, {:?}), the frame ({:?}, {:?})",
-                record.previous.position,
-                record.current.position,
-                shown.0.position,
-                shown.1.position
+                "frame {frame} (tick {tick}): the slot holds ({:?}, {:?}), the frame ({:?}, {:?})",
+                previous.position, current.position, shown.0.position, shown.1.position
             ));
         }
         ender.end(&mut renderer);

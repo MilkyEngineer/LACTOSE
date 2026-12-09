@@ -20,11 +20,11 @@ use lactose_math::render::RenderPosition;
 use lactose_present_api::{ExtractPass, InstanceRow, InstanceSink, RenderTransform};
 use lactose_renderer::shader::SCATTER_GROUP;
 use lactose_renderer::{
-    ExtractSink, FrameStats, InstanceRecord, Opened, RemoteWriter, Renderer, RendererDesc,
-    ScatterEntry, StagingRow,
+    ExtractSink, FrameStats, InstancePlace, InstanceTurn, Opened, RemoteWriter, Renderer,
+    RendererDesc, ScatterEntry, SceneInstance, StagingRow,
 };
 
-use crate::common::{Ender, PATIENCE, null, ok};
+use crate::common::{Ender, PATIENCE, null, ok, placements};
 
 const KINDS: [WorldKind; 3] = [WorldKind::Server, WorldKind::Client, WorldKind::Prediction];
 
@@ -76,12 +76,18 @@ fn placement(serial: u32, x: f32) -> RenderTransform {
     }
 }
 
-fn poison() -> InstanceRecord {
-    let nan = RenderTransform {
-        position: RenderPosition { cell: [-7; 3], offset: [f32::NAN; 3] },
-        rotation: [f32::NAN; 4],
+fn poison() -> SceneInstance {
+    let nan = RenderPosition { cell: [-7; 3], offset: [f32::NAN; 3] };
+    let place = InstancePlace {
+        previous: nan,
+        current: nan,
+        scale: f32::NAN,
+        mesh: 7,
+        flags: InstancePlace::LIVE,
+        skin: 7,
     };
-    InstanceRecord { previous: nan, current: nan, base: nan, flags: InstanceRecord::LIVE }
+    let turn = InstanceTurn { previous: [f32::NAN; 4], current: [f32::NAN; 4] };
+    SceneInstance { place, turn, base: RenderTransform { position: nan, rotation: [f32::NAN; 4] } }
 }
 
 /// present-api's `tick_before`.
@@ -712,7 +718,7 @@ impl Run {
 fn check_records(
     renderer: &Renderer,
     model: &Model,
-    records: &mut Vec<InstanceRecord>,
+    records: &mut Vec<SceneInstance>,
 ) -> Result<(), String> {
     let batch = renderer.batch();
     let mut next = 0_u64;
@@ -767,19 +773,20 @@ fn check_records(
         let inst = model.held.values().find(|i| i.slot == slot);
         match inst {
             None => {
-                if record.flags & InstanceRecord::LIVE != 0 {
+                if record.place.flags & InstancePlace::LIVE != 0 {
                     return Err(format!("slot {slot} is free but its record is LIVE: stale draw"));
                 }
             }
             Some(inst) => {
-                if record.flags & InstanceRecord::LIVE == 0 {
+                if record.place.flags & InstancePlace::LIVE == 0 {
                     return Err(format!("slot {slot} is held but its record is not LIVE"));
                 }
-                if record.previous != inst.previous || record.current != inst.current {
+                let (previous, current) = placements(&record);
+                if previous != inst.previous || current != inst.current {
                     return Err(format!(
                         "slot {slot}: record (prev cell {:?}, cur cell {:?}) model (prev cell {:?}, cur cell {:?}) base {:?}",
-                        record.previous.position.cell[0],
-                        record.current.position.cell[0],
+                        previous.position.cell[0],
+                        current.position.cell[0],
                         inst.previous.position.cell[0],
                         inst.current.position.cell[0],
                         inst.base.map(|b| b.position.cell[0]),
@@ -845,7 +852,7 @@ fn run_seed(seed: u64, t: &mut Tally) -> Result<(), String> {
     let mut run = Run { rng, serial: 0, universe, ticks: [100, 100, 100] };
     let mut sinks: Vec<ExtractSink> = KINDS.iter().map(|_| renderer.sink()).collect();
     let mut msinks: [Option<MPass>; 3] = [None; 3];
-    let mut records: Vec<InstanceRecord> = Vec::new();
+    let mut records: Vec<SceneInstance> = Vec::new();
     let mut history: Vec<String> = Vec::new();
 
     for frame in 0..80 {
@@ -1157,7 +1164,7 @@ fn resync_then_rollback(back: u32) -> (f32, f32) {
     let desc = RendererDesc { instances: 2, rows: 16, regions: 2, shaders: None };
     let mut renderer = ok(Renderer::new(null(), &desc));
     let mut ender = Ender::new(&**renderer.device());
-    let mut records: Vec<InstanceRecord> = Vec::new();
+    let mut records: Vec<SceneInstance> = Vec::new();
     let t = 1000_u32;
     let mut pass = |renderer: &mut Renderer, tick: u32, full: bool, x: f32, flag: bool| {
         let row = InstanceRow {
@@ -1205,7 +1212,7 @@ fn resync_then_rollback(back: u32) -> (f32, f32) {
     pass(&mut renderer, (t + 1).wrapping_sub(back), true, 3.0, true);
     pass(&mut renderer, (t + 1).wrapping_sub(back), true, 4.0, false);
     let record = records[0];
-    (record.previous.position.offset[0], record.current.position.offset[0])
+    (record.place.previous.offset[0], record.place.current.offset[0])
 }
 
 #[test]

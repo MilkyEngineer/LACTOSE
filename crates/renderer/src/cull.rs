@@ -4,21 +4,22 @@
 //! with the bound on what that arithmetic can get wrong; and the counters the cull leaves,
 //! with the overflow rule as functions of them.
 //!
-//! **Status: facade.** `README.md`, "The cull" and "The cull's outputs", is the full
-//! statement. The bodies of [`ViewData`] are `scene-impl`'s, since the latch writes the view
-//! from its merge on; those of [`CullCounts`] are `cull`'s.
+//! **Status: partly built.** `README.md`, "The cull" and "The cull's outputs", is the full
+//! statement. The bodies of [`ViewData`] are built (`scene-impl`), since the latch writes
+//! the view; the cull's rule and those of [`CullCounts`] are `todo!()`, `cull`'s.
 
 #![allow(
     dead_code,
     unused_variables,
-    reason = "facade: every deciding body is `todo!()`; `scene-impl` and `cull` remove this \
-              with the module's last one"
+    reason = "facade: the cull's bodies are `todo!()`; `cull` removes this with the \
+              module's last one"
 )]
 
 use lactose_math::render::RenderPosition;
+use lactose_math::{Scalar, Vec3};
 use lactose_rhi_api::{Extent, IndexedIndirectArgs};
 
-use crate::camera::{CameraData, Projection};
+use crate::camera::{CameraData, Orbit, Projection};
 use crate::records::{InstancePlace, Pipeline, PipelineRange};
 
 /// What the latch writes to a frame's camera buffer when the renderer has a scene: the
@@ -83,13 +84,44 @@ impl ViewData {
         extent: Extent,
         range: f32,
     ) -> Self {
-        todo!()
+        let orbit = Orbit::new(pivot, yaw, pitch, boom, projection, extent);
+        let Orbit { forward, up, right, eye, focal, aspect, near, far } = orbit;
+        // A plane through `point` with the inward normal `normal`, as `(n, d)`.
+        let plane = |normal: Vec3, point: Vec3| {
+            let [x, y, z] = normal.to_array();
+            [x, y, z, -normal.dot(point)].map(Scalar::to_f32)
+        };
+        let across = right * (focal / aspect);
+        let along = up * focal;
+        let planes = [
+            plane((forward + across).normalize(), eye),
+            plane((forward - across).normalize(), eye),
+            plane((forward + along).normalize(), eye),
+            plane((forward - along).normalize(), eye),
+            plane(forward, eye + forward * near),
+            plane(-forward, eye + forward * far),
+        ];
+        Self {
+            camera: orbit.camera(pivot.cell),
+            eye: eye.to_array().map(Scalar::to_f32),
+            lod_scale: focal.to_f32(),
+            planes,
+            range: range.min(Self::RANGE_MAX),
+        }
     }
 
     /// The view's bytes, as the camera buffer holds them.
     #[must_use]
     pub fn to_bytes(&self) -> [u8; 208] {
-        todo!()
+        let mut bytes = [0; 208];
+        bytes[..80].copy_from_slice(&self.camera.to_bytes());
+        let floats = self.eye.into_iter().chain([self.lod_scale]);
+        let floats = floats.chain(self.planes.into_iter().flatten()).chain([self.range]);
+        // The twelve reserved bytes stay zero.
+        for (at, float) in floats.enumerate() {
+            bytes[80 + 4 * at..84 + 4 * at].copy_from_slice(&float.to_le_bytes());
+        }
+        bytes
     }
 
     /// The cull's rule for one instance (stage one of architecture section 12.4): `None`

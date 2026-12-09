@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use lactose_app_client::CookedShaders;
 use lactose_core::{Error, ErrorKind, Result};
+use lactose_renderer::shader;
 use lactose_rhi_api::{
     Acquired, BufferDesc, BufferHandle, Capabilities, ComputePipelineDesc, ComputePipelineHandle,
     ConstantSlot, ConstantType, CookedShader, Device, DeviceInfo, DeviceRequest, DisplayTime,
@@ -108,8 +109,8 @@ pub fn null_shaders() -> CookedShaders {
         ],
     };
     CookedShaders {
-        scatter: null_shader(ShaderStage::Compute, 32, Vec::new(), 0, None),
-        vertex: null_shader(ShaderStage::Vertex, 32, float, 0, None),
+        scatter: null_shader(ShaderStage::Compute, shader::SCATTER_PUSH_BYTES, Vec::new(), 0, None),
+        vertex: null_shader(ShaderStage::Vertex, shader::TRIANGLE_PUSH_BYTES, float, 0, None),
         fragment: null_shader(ShaderStage::Fragment, 0, Vec::new(), 1, None),
         present_vertex: null_shader(ShaderStage::Vertex, 16, Vec::new(), 0, None),
         present_fragment: null_shader(ShaderStage::Fragment, 16, Vec::new(), 1, Some(heap)),

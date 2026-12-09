@@ -11,7 +11,9 @@ use lactose_rhi_api::{
 };
 
 use crate::shader::{
-    CELL_SIZE_CONSTANT, SCATTER_GROUP, SCATTER_PUSH_BYTES, Shaders, TRIANGLE_PUSH_BYTES,
+    CELL_SIZE_CONSTANT, CLUSTER_TRIANGLES, COMPACT_PUSH_BYTES, CULL_GROUP, CULL_PUSH_BYTES,
+    FINISH_PUSH_BYTES, RESET_PUSH_BYTES, SCATTER_GROUP, SCATTER_PUSH_BYTES, SKIN_GROUP,
+    SKIN_PUSH_BYTES, SceneShaders, Shaders, TAG_PUSH_BYTES, TRIANGLE_PUSH_BYTES, VACATE_PUSH_BYTES,
 };
 
 /// The depth image's format.
@@ -118,6 +120,47 @@ pub(crate) fn make(device: &dyn Device, shaders: &Shaders<'_>) -> Result<Pipelin
         Err(error) => {
             // A pipeline no submit has used is destroyed without refusal.
             let _ = device.destroy_compute_pipeline(scatter);
+            Err(error)
+        }
+    }
+}
+
+/// Holds each of the scene's stages to its push block, its workgroup, no heap and no
+/// constant (`README.md`, "The scene's shader interface").
+pub(crate) fn check_scene(shaders: &SceneShaders<'_>) -> Result<()> {
+    let compute = |name, shader, push, group: [u32; 3]| {
+        hold(name, shader, ShaderStage::Compute, &[push], &[], 0, Some(group))
+    };
+    compute("tag", shaders.tag, TAG_PUSH_BYTES, [SCATTER_GROUP, 1, 1])?;
+    compute("vacate", shaders.vacate, VACATE_PUSH_BYTES, [SCATTER_GROUP, 1, 1])?;
+    if let Some(skin) = shaders.skin {
+        compute("skin", skin, SKIN_PUSH_BYTES, [SKIN_GROUP, 1, 1])?;
+    }
+    if let Some(cull) = &shaders.cull {
+        compute("reset", cull.reset, RESET_PUSH_BYTES, [1, 1, 1])?;
+        compute("cull", cull.cull, CULL_PUSH_BYTES, [CULL_GROUP, 1, 1])?;
+        compute("finish", cull.finish, FINISH_PUSH_BYTES, [1, 1, 1])?;
+        compute("compact", cull.compact, COMPACT_PUSH_BYTES, [CLUSTER_TRIANGLES, 1, 1])?;
+    }
+    Ok(())
+}
+
+/// The tag's pipeline, then the vacate's. The pre-pass's and the cull's are `skin`'s and
+/// `cull`'s to make.
+pub(crate) fn make_scene(
+    device: &dyn Device,
+    shaders: &SceneShaders<'_>,
+) -> Result<[ComputePipelineHandle; 2]> {
+    let stage = StageDesc { shader: shaders.tag, constants: &[] };
+    let tag =
+        device.create_compute_pipeline(&ComputePipelineDesc { label: "cheddar::tag", stage })?;
+    let stage = StageDesc { shader: shaders.vacate, constants: &[] };
+    let desc = ComputePipelineDesc { label: "cheddar::vacate", stage };
+    match device.create_compute_pipeline(&desc) {
+        Ok(vacate) => Ok([tag, vacate]),
+        Err(error) => {
+            // A pipeline no submit has used is destroyed without refusal.
+            let _ = device.destroy_compute_pipeline(tag);
             Err(error)
         }
     }

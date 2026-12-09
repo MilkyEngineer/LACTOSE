@@ -359,6 +359,7 @@ fn missing(
         ("shaderInt64", core.shader_int64),
         ("shaderStorageImageReadWithoutFormat", core.shader_storage_image_read_without_format),
         ("drawIndirectFirstInstance", core.draw_indirect_first_instance),
+        ("fullDrawIndexUint32", core.full_draw_index_uint32),
     ];
     required.iter().filter(|(_, on)| *on == vk::FALSE).map(|(name, _)| *name).collect()
 }
@@ -824,6 +825,7 @@ fn device(
         .shader_int64(true)
         .shader_storage_image_read_without_format(true)
         .draw_indirect_first_instance(true)
+        .full_draw_index_uint32(true)
         .multi_draw_indirect(multi_draw);
     let mut enable_v12 = vk::PhysicalDeviceVulkan12Features::default()
         .buffer_device_address(true)

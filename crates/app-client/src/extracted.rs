@@ -10,7 +10,7 @@ use std::sync::mpsc;
 use lactose_core::{StableKey, Tick};
 use lactose_ecs::WorldKind;
 use lactose_present_api::{ExtractPass, InstanceRow, InstanceSink, RenderTransform};
-use lactose_renderer::{ExtractSink, InstanceRecord, SlotTable};
+use lactose_renderer::{ExtractSink, InstancePlace, InstanceTurn, SceneInstance, SlotTable};
 
 /// One sink call, with the sink it was made on.
 enum Call {
@@ -122,12 +122,12 @@ impl Extracted {
     }
 
     /// The records the scatter of the frame just prepared leaves, slot by slot below the
-    /// table's extent, where every record was written (renderer, `InstanceRecord`: a
-    /// record no entry has written is undefined, and the draw covers the extent alone), from
+    /// table's extent, where every record was written (renderer, "The scene": a line no
+    /// entry has written is undefined, and the draw covers the extent alone), from
     /// the slots `table` gave: a call sent since [`before_prepare`](Self::before_prepare)
     /// breaks the placements, as does a held key the table has no slot for below its
     /// extent or a slot the table holds for no key held here.
-    pub fn records(&mut self, table: &SlotTable) -> Option<Vec<InstanceRecord>> {
+    pub fn records(&mut self, table: &SlotTable) -> Option<Vec<SceneInstance>> {
         if self.calls.try_recv().is_ok() {
             self.break_for("a pass wrote beside a frame's prepare");
         }
@@ -138,7 +138,10 @@ impl Extracted {
         if self.broken.is_some() {
             return None;
         }
-        let free = InstanceRecord::from_bytes(&[0; InstanceRecord::BYTES as usize]);
+        let place = InstancePlace::from_bytes(&[0; InstancePlace::BYTES as usize]);
+        let turn = InstanceTurn::from_bytes(&[0; InstanceTurn::BYTES as usize]);
+        let base = RenderTransform { position: place.current, rotation: turn.current };
+        let free = SceneInstance { place, turn, base };
         let mut records = vec![free; table.extent() as usize];
         for (&(kind, key), held) in &self.held {
             let slot = table.get(kind, key).map(|slot| slot.index() as usize);
@@ -146,12 +149,17 @@ impl Extracted {
                 self.broken = Some(format!("{kind:?} {key:?} holds no slot"));
                 return None;
             };
-            *record = InstanceRecord {
-                previous: held.previous,
-                current: held.current,
-                base: held.current,
-                flags: InstanceRecord::LIVE,
+            // The scale, the mesh and the skin are a tag's, which a renderer without a scene
+            // never writes, and nothing compares them.
+            let place = InstancePlace {
+                previous: held.previous.position,
+                current: held.current.position,
+                flags: InstancePlace::LIVE,
+                ..free.place
             };
+            let turn =
+                InstanceTurn { previous: held.previous.rotation, current: held.current.rotation };
+            *record = SceneInstance { place, turn, base: held.current };
         }
         Some(records)
     }

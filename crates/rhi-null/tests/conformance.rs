@@ -365,6 +365,7 @@ cases! {
     draw_parameters_reach_the_shader
     indexed_indirect_draw_matches_the_reference
     indirect_count_draws_where_reported
+    indices_of_2_24_and_above_reach_the_shader
     dispatch_writes_through_an_address
     dispatches_of_one_pass_see_each_others_writes
     dispatch_indirect_reads_its_counts

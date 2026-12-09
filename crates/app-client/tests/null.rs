@@ -27,7 +27,7 @@ use lactose_app_client::{
 use lactose_core::{ErrorKind, Result};
 use lactose_input_host::LatestSample;
 use lactose_platform::PresentThread;
-use lactose_renderer::InstanceRecord;
+use lactose_renderer::{InstancePlace, SceneInstance};
 use lactose_rhi_api::{Capabilities, Device, Extent, QueueLayout, SwapchainDesc};
 use lactose_rhi_null::Control;
 use lactose_task::{ExecutionLog, Executor};
@@ -387,7 +387,7 @@ fn the_readback_reads_the_last_frame_at_its_extent_with_the_scenes_placements() 
         assert_eq!(last.extent, E1, "{layout}");
         assert_eq!(last.pixels.len(), 64 * 48, "{layout}");
         assert_eq!(last.expected.len(), last.records.len(), "{layout}");
-        let live = |record: &&InstanceRecord| record.flags & InstanceRecord::LIVE != 0;
+        let live = |record: &&SceneInstance| record.place.flags & InstancePlace::LIVE != 0;
         assert_eq!(last.expected.iter().filter(live).count(), 7, "{layout}");
 
         let mut run = Run::with(capabilities, workers(), WorldConfig::shown(), setup);

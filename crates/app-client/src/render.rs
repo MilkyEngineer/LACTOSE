@@ -14,14 +14,14 @@ use lactose_ecs::{PresentEmission, PresentEventKey, WorldKind};
 use lactose_input_host::LatestSample;
 use lactose_math::Vec3;
 use lactose_math::render::RenderPosition;
-use lactose_present_api::{InstanceSink, PresentFrame};
+use lactose_present_api::{InstanceSink, PresentFrame, RenderTransform};
 use lactose_presentation::{EventSink, PresentView, Presentation};
 use lactose_render_graph::{
     BufferImport, CopyPassDecl, FrameDecl, GraphDesc, ImageImport, RecordedFrame, RenderGraph,
 };
 use lactose_renderer::{
-    CameraData, CameraLatch, FrameStats, FrameView, InstanceRecord, Opened, Projection, Renderer,
-    RendererDesc, Shaders,
+    CameraData, CameraLatch, FrameStats, FrameView, InstancePlace, InstanceTurn, Opened,
+    Projection, Renderer, RendererDesc, SceneInstance, Shaders,
 };
 use lactose_rhi_api::{
     BufferCopy, BufferDesc, BufferHandle, BufferImageCopy, BufferState, BufferUsage, Device,
@@ -82,12 +82,15 @@ struct Retired {
     read: Option<TimelinePoint>,
 }
 
-/// The fixed-frame mode's copies of a frame: its target's pixels and the renderer's instance
-/// records, each frame at the readback's extent into the buffers of the target it drew.
+/// The fixed-frame mode's copies of a frame: its target's pixels and the renderer's place,
+/// turn and base streams, each frame at the readback's extent into the buffers of the target
+/// it drew.
 struct Readback {
     extent: Extent,
     pixels: [BufferHandle; TARGETS],
-    records: [BufferHandle; TARGETS],
+    /// A buffer for each stream, in the order of [`Readback::STRIDES`]: a copy pass writes
+    /// each destination by one call.
+    records: [[BufferHandle; 3]; TARGETS],
     /// What each target's buffers were last copied from, `None` where the last frame that
     /// drew the target was at another extent and copied nothing.
     drawn: [Option<Copied>; TARGETS],
@@ -101,7 +104,7 @@ struct Copied {
     camera: CameraData,
     fraction: f32,
     /// The records the scatter should have written, or why they are not known.
-    expected: core::result::Result<Vec<InstanceRecord>, String>,
+    expected: core::result::Result<Vec<SceneInstance>, String>,
 }
 
 /// The frame recorded and not yet submitted.
@@ -118,14 +121,15 @@ pub struct LastFrame {
     pub extent: Extent,
     /// The target's pixels, row by row from the top left.
     pub pixels: Vec<[u8; 4]>,
-    /// The renderer's instance records the frame drew from, slot by slot below the slot
-    /// table's extent, as the device's scatter wrote them. The records above it are
-    /// undefined and not read.
-    pub records: Vec<InstanceRecord>,
+    /// The renderer's lines the frame drew from, slot by slot below the slot table's
+    /// extent, as the device's scatter wrote them. The lines above it are undefined and not
+    /// read, as are a line's scale, mesh and skin, which a renderer without a scene never
+    /// writes, and the base of an instance that has had none taken.
+    pub records: Vec<SceneInstance>,
     /// The records the placements extract handed the renderer give, slot by slot over the
     /// same slots: what the scatter should have written, and what the reference is
     /// rasterised from (decision 5.1).
-    pub expected: Vec<InstanceRecord>,
+    pub expected: Vec<SceneInstance>,
     /// The camera the frame latched.
     pub camera: CameraData,
     /// The interpolation fraction.
@@ -158,7 +162,7 @@ pub struct ClientRender {
     last: Option<TargetIndex>,
     /// With a readback, the records the frame recorded and not yet submitted should leave,
     /// or why they are not known.
-    expected: Option<core::result::Result<Vec<InstanceRecord>, String>>,
+    expected: Option<core::result::Result<Vec<SceneInstance>, String>>,
     /// Where a run takes stamps, the latch of the frame `submit` is submitting.
     latched: Option<Instant>,
     /// Last, so that the graph that submitted the renderer's frames and then the renderer
@@ -193,7 +197,7 @@ impl Drop for Images {
             let _ = self.device.destroy_image(retired.image);
         }
         if let Some(readback) = &self.readback {
-            for buffer in readback.pixels.iter().chain(&readback.records) {
+            for buffer in readback.pixels.iter().chain(readback.records.as_flattened()) {
                 let _ = self.device.destroy_buffer(*buffer);
             }
         }
@@ -288,13 +292,16 @@ impl ClientRender {
         read(&**device, readback.pixels[at], readback.pixel_bytes(), |bytes| {
             pixels.extend(bytes.as_chunks::<4>().0.iter().copied());
         })?;
-        let mut records = Vec::new();
-        let size = Readback::record_bytes(expected.len());
-        if size > 0 {
-            read(&**device, readback.records[at], size, |bytes| {
-                records.extend(bytes.as_chunks::<128>().0.iter().map(InstanceRecord::from_bytes));
-            })?;
+        let mut streams: [Vec<u8>; 3] = Default::default();
+        for ((buffer, stride), bytes) in
+            readback.records[at].into_iter().zip(Readback::STRIDES).zip(&mut streams)
+        {
+            let size = expected.len() as u64 * u64::from(stride);
+            if size > 0 {
+                read(&**device, buffer, size, |lent| bytes.extend_from_slice(lent))?;
+            }
         }
+        let records = Readback::lines(&streams);
         let (camera, fraction) = (copied.camera, copied.fraction);
         Ok(Some(LastFrame { extent: readback.extent, pixels, records, expected, camera, fraction }))
     }
@@ -406,15 +413,18 @@ impl ClientRender {
                 ready: None,
             };
             let pixels = decl.import_buffer(&host(readback.pixels[at], "pixels"));
-            let records = decl.import_buffer(&host(readback.records[at], "records"));
-            // The records below the slot table's extent, every one written by a scatter;
-            // those above it are undefined, and none is copied where the extent is zero.
-            let instances = declared.instances;
-            let record_bytes = Readback::record_bytes(renderer.slots().extent() as usize);
-            let (sources, destinations) = if record_bytes == 0 {
+            let records =
+                readback.records[at].map(|buffer| decl.import_buffer(&host(buffer, "records")));
+            // The lines below the slot table's extent, every one written by a scatter, of the
+            // place, turn and base streams, each into a buffer of its own; those above it are
+            // undefined, and none is copied where the extent is zero.
+            let streams = [declared.places, declared.turns, declared.bases];
+            let lines = u64::from(renderer.slots().extent());
+            let [places, turns, bases] = records;
+            let (sources, destinations) = if lines == 0 {
                 (&[][..], &[pixels][..])
             } else {
-                (&[instances][..], &[pixels, records][..])
+                (&streams[..], &[pixels, places, turns, bases][..])
             };
             decl.copy_pass(
                 &CopyPassDecl {
@@ -431,16 +441,14 @@ impl ClientRender {
                         pixels,
                         &[BufferImageCopy { buffer_offset: 0, mip: 0, layer: 0, rect }],
                     );
-                    if record_bytes > 0 {
-                        pass.copy_buffer(
-                            instances,
-                            records,
-                            &[BufferCopy {
-                                source_offset: 0,
-                                destination_offset: 0,
-                                size: record_bytes,
-                            }],
-                        );
+                    if lines > 0 {
+                        for ((stream, out), stride) in
+                            streams.into_iter().zip(records).zip(Readback::STRIDES)
+                        {
+                            let size = lines * u64::from(stride);
+                            let copy = BufferCopy { source_offset: 0, destination_offset: 0, size };
+                            pass.copy_buffer(stream, out, &[copy]);
+                        }
                     }
                 },
             );
@@ -463,13 +471,15 @@ impl Readback {
         };
         let pixel_bytes =
             u64::from(extent.width) * u64::from(extent.height) * u64::from(PIXEL_BYTES);
+        let streams = || -> Result<[BufferHandle; 3]> {
+            let [places, turns, bases] =
+                Self::STRIDES.map(|stride| u64::from(INSTANCES) * u64::from(stride));
+            Ok([buffer("places", places)?, buffer("turns", turns)?, buffer("bases", bases)?])
+        };
         Ok(Self {
             extent,
             pixels: [buffer("pixels", pixel_bytes)?, buffer("pixels", pixel_bytes)?],
-            records: [
-                buffer("records", Self::record_bytes(INSTANCES as usize))?,
-                buffer("records", Self::record_bytes(INSTANCES as usize))?,
-            ],
+            records: [streams()?, streams()?],
             drawn: core::array::from_fn(|_| None),
             extracted: Extracted::new(),
         })
@@ -479,9 +489,35 @@ impl Readback {
         u64::from(self.extent.width) * u64::from(self.extent.height) * u64::from(PIXEL_BYTES)
     }
 
-    /// The bytes of `records` instance records.
-    const fn record_bytes(records: usize) -> u64 {
-        records as u64 * InstanceRecord::BYTES as u64
+    /// The strides of the place, turn and base streams.
+    const STRIDES: [u32; 3] =
+        [InstancePlace::BYTES, InstanceTurn::BYTES, SceneInstance::BASE_BYTES];
+
+    /// The slots' lines from the bytes read back of the place, turn and base streams.
+    fn lines([places, turns, bases]: &[Vec<u8>; 3]) -> Vec<SceneInstance> {
+        let word = |bytes: &[u8], i: usize| {
+            u32::from_le_bytes([bytes[4 * i], bytes[4 * i + 1], bytes[4 * i + 2], bytes[4 * i + 3]])
+        };
+        // A base is a placement of the ring's row: cell, offset, rotation.
+        let base = |bytes: &[u8]| RenderTransform {
+            position: RenderPosition {
+                cell: core::array::from_fn(|i| word(bytes, i).cast_signed()),
+                offset: core::array::from_fn(|i| f32::from_bits(word(bytes, 3 + i))),
+            },
+            rotation: core::array::from_fn(|i| f32::from_bits(word(bytes, 6 + i))),
+        };
+        places
+            .as_chunks::<64>()
+            .0
+            .iter()
+            .zip(turns.as_chunks::<32>().0)
+            .zip(bases.as_chunks::<40>().0)
+            .map(|((place, turn), bytes)| SceneInstance {
+                place: InstancePlace::from_bytes(place),
+                turn: InstanceTurn::from_bytes(turn),
+                base: base(bytes),
+            })
+            .collect()
     }
 }
 

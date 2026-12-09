@@ -252,13 +252,16 @@ fn frames_on_a_null_whose_host_memory_is_not_coherent_flush_their_writes() {
 #[test]
 fn new_holds_each_shader_reflection() {
     type Change = fn(&mut CookedShader);
-    let cases: [(&str, usize, Change, bool); 18] = [
-        ("fragment push 32", 2, |s| s.push_bytes = 32, true),
+    let cases: [(&str, usize, Change, bool); 21] = [
+        ("fragment push 40", 2, |s| s.push_bytes = 40, true),
+        ("fragment push 32", 2, |s| s.push_bytes = 32, false),
         ("fragment push 16", 2, |s| s.push_bytes = 16, false),
         ("fragment push 64", 2, |s| s.push_bytes = 64, false),
         ("vertex push 0", 1, |s| s.push_bytes = 0, false),
         ("vertex push 64", 1, |s| s.push_bytes = 64, false),
         ("scatter push 0", 0, |s| s.push_bytes = 0, false),
+        ("scatter push 32", 0, |s| s.push_bytes = 32, false),
+        ("vertex push 32", 1, |s| s.push_bytes = 32, false),
         ("scatter workgroup 32", 0, |s| s.workgroup = Some([32, 1, 1]), false),
         ("scatter workgroup 64x2", 0, |s| s.workgroup = Some([64, 2, 1]), false),
         ("scatter workgroup none", 0, |s| s.workgroup = None, false),

@@ -8,9 +8,9 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use lactose_core::{Error, ErrorKind, Result};
-use lactose_present_api::RenderTransform;
+use lactose_math::render::RenderPosition;
 use lactose_renderer::shader::{PALETTE, TRIANGLE};
-use lactose_renderer::{CameraData, InstanceRecord};
+use lactose_renderer::{CameraData, InstancePlace, SceneInstance};
 use lactose_rhi_api::Extent;
 
 use crate::render::LastFrame;
@@ -21,7 +21,7 @@ use crate::render::LastFrame;
 /// Vulkan's least `subPixelPrecisionBits` is 4, so a device snaps each vertex to a sixteenth
 /// of a pixel, a thirty-second at most on each axis, which moves an edge by at most
 /// `sqrt(2) / 32` of a pixel, under 0.05. The vertex stage computes what the reference
-/// computes, `InstanceRecord::drawn`, `CellTransform::apply` and `CameraData::clip`, in
+/// computes, `SceneInstance::drawn`, `CellTransform::apply` and `CameraData::clip`, in
 /// 32-bit floats, and differs only in the order and the fusion of its operations. Where
 /// every coordinate of a vertex relative to the camera's cell is under [`REACH`] and every
 /// product the clip coordinates sum is under [`PRODUCT`], the two differ by a few times 1e-5
@@ -102,7 +102,7 @@ fn invalid(message: String) -> Error {
 /// outside the depth range or outside [`MARGIN`]'s premises, a triangle of a pixel or less,
 /// or a pixel's centre inside two triangles.
 pub fn reference(
-    records: &[InstanceRecord],
+    records: &[SceneInstance],
     camera: &CameraData,
     fraction: f32,
     extent: Extent,
@@ -110,7 +110,9 @@ pub fn reference(
     let (width, height) = (f64::from(extent.width), f64::from(extent.height));
     let mut triangles = Vec::new();
     for (slot, record) in records.iter().enumerate() {
+        // The triangle pass reads no scale (renderer, "The swap").
         let Some(drawn) = record.drawn(fraction, camera.cell) else { continue };
+        let drawn = drawn.transform;
         let mut window = [[0.0; 2]; 3];
         for (corner, vertex) in window.iter_mut().zip(TRIANGLE) {
             let point = drawn.apply(vertex);
@@ -184,18 +186,17 @@ fn premises(slot: usize, point: [f32; 3], camera: &CameraData) -> Result<()> {
 /// # Errors
 ///
 /// `InvalidData` naming the first slot that differs.
-pub fn held_to(records: &[InstanceRecord], expected: &[InstanceRecord]) -> Result<usize> {
+pub fn held_to(records: &[SceneInstance], expected: &[SceneInstance]) -> Result<usize> {
     if records.len() != expected.len() {
         return Err(invalid(format!("{} records against {}", records.len(), expected.len())));
     }
     let mut live = 0;
     for (slot, (record, expected)) in records.iter().zip(expected).enumerate() {
-        let is_live = |record: &InstanceRecord| record.flags & InstanceRecord::LIVE != 0;
+        let is_live = |record: &SceneInstance| record.place.flags & InstancePlace::LIVE != 0;
         let same = match (is_live(record), is_live(expected)) {
             (true, true) => {
                 live += 1;
-                bits(&record.previous) == bits(&expected.previous)
-                    && bits(&record.current) == bits(&expected.current)
+                bits(record) == bits(expected)
             }
             (false, false) => true,
             _ => false,
@@ -209,11 +210,15 @@ pub fn held_to(records: &[InstanceRecord], expected: &[InstanceRecord]) -> Resul
     Ok(live)
 }
 
-/// `transform`'s bits: its cell, then its offset and its rotation as their floats' bits, so
-/// that a negative zero and a NaN compare as they were written.
-fn bits(transform: &RenderTransform) -> ([i32; 3], [u32; 3], [u32; 4]) {
-    let position = &transform.position;
-    (position.cell, position.offset.map(f32::to_bits), transform.rotation.map(f32::to_bits))
+/// The bits of a slot's previous and current placements: for each, its cell, then its offset
+/// and its rotation as their floats' bits, so that a negative zero and a NaN compare as they
+/// were written.
+fn bits(record: &SceneInstance) -> [([i32; 3], [u32; 3], [u32; 4]); 2] {
+    let (place, turn) = (&record.place, &record.turn);
+    let one = |position: &RenderPosition, rotation: [f32; 4]| {
+        (position.cell, position.offset.map(f32::to_bits), rotation.map(f32::to_bits))
+    };
+    [one(&place.previous, turn.previous), one(&place.current, turn.current)]
 }
 
 /// Where `point` lies against the triangle `window`, by its distance in pixels from each
@@ -300,7 +305,7 @@ pub fn dump(frame: &LastFrame, directory: &Path) -> Result<()> {
     let _ = writeln!(text, "camera clip_from_cell {:?}", frame.camera.clip_from_cell);
     for (name, records) in [("expected", &frame.expected), ("slot", &frame.records)] {
         for (slot, record) in records.iter().enumerate() {
-            if record.flags & InstanceRecord::LIVE != 0 {
+            if record.place.flags & InstancePlace::LIVE != 0 {
                 let _ = writeln!(text, "{name} {slot} {record:?}");
             }
         }
@@ -312,7 +317,7 @@ pub fn dump(frame: &LastFrame, directory: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use lactose_renderer::InstanceRecord;
+    use lactose_renderer::{InstancePlace, InstanceTurn, SceneInstance};
     use lactose_rhi_api::Extent;
 
     use super::{CLEAR, Expected, compare, held_to};
@@ -336,12 +341,18 @@ mod tests {
         assert!(compare(&[RED], &outside, ONE).is_err());
     }
 
-    fn record(live: bool, previous: u8, current: u8) -> InstanceRecord {
-        let mut bytes = [0_u8; 128];
-        bytes[0] = previous;
-        bytes[40] = current;
-        bytes[120] = u8::from(live);
-        InstanceRecord::from_bytes(&bytes)
+    fn record(live: bool, previous: u8, current: u8) -> SceneInstance {
+        let mut place = [0_u8; 64];
+        place[0] = previous;
+        place[24] = current;
+        place[56] = u8::from(live);
+        let place = InstancePlace::from_bytes(&place);
+        let turn = InstanceTurn::from_bytes(&[0; 32]);
+        let base = lactose_present_api::RenderTransform {
+            position: place.current,
+            rotation: turn.current,
+        };
+        SceneInstance { place, turn, base }
     }
 
     /// The records read back are held to extract's slot for slot: liveness, and a live
@@ -364,9 +375,9 @@ mod tests {
         assert!(held_to(&extra, &expected).is_err(), "a slot live that extract left free");
         assert!(held_to(&expected[..2], &expected).is_err(), "a record short");
         let mut negative = record(true, 1, 2);
-        let zero = negative.previous.position.offset[0];
-        negative.previous.position.offset[0] = -zero;
-        assert_eq!(negative.previous.position.offset[0], zero, "equal as floats");
+        let zero = negative.place.previous.offset[0];
+        negative.place.previous.offset[0] = -zero;
+        assert_eq!(negative.place.previous.offset[0], zero, "equal as floats");
         let signed = [negative, record(false, 0, 0), record(true, 3, 4)];
         assert!(held_to(&signed, &expected).is_err(), "an offset's sign differs");
     }

@@ -11958,6 +11958,38 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
 - Replaced: section 12.4's "one 32-bit index buffer per pipeline", amended with this entry;
   decision 5.5's seven barrier mutations as the whole list; and, at `scene-impl`'s swap,
   D161's `InstanceRecord` as one record of 128 bytes.
+- Addendum (lane `scene-impl` and its first reviews by `reviewer` and `reviewer-gpu`;
+  2026-12-09): *the bodies state what the facade left unsaid, restate one cost and amend one
+  interface.* `with_scene` refuses, as `InvalidData` naming the field, a `texture_bytes` below
+  eight, the two defaults' texels, and an `arrival_bytes` below
+  `SceneDesc::LARGEST_WHOLE_UNIT`, 96 bytes, a static instance's place and turn lines: the
+  largest unit a frame carries whole but a texture, which `admit` bounds by `arrival_bytes`
+  itself. A frame carries arrivals in the order queued, never splits a unit and never passes
+  one, so a budget below the largest unit carries nothing past it and every region queued
+  behind it stays pending, with no error: the first review's probe left two regions pending
+  after 40 frames at 8, 64 and 92 bytes and carried both at 96, and `with_scene` now refuses
+  the first three. The constant is the largest of the records' sizes, and a test fails when
+  a unit carried whole outgrows it. Each region's upload buffers, and the word past the end
+  of its arrival buffer, are written with zeros by `with_scene`, and by the host after that
+  only where a frame has something for them. The tables and the skinned stream are also copy
+  sources, for a caller's readback; the renderer copies from none. `CameraData::orbit` and
+  `ViewData::orbit` are computed from one sample, so the camera drawn with and the view the
+  cull is held to agree. `admit` validates only the assets new to the scene: one the scene
+  holds at its version was validated when it came, and a version is immutable. Its time is
+  in proportion to the tables of the assets new to the scene and to the block's instance
+  count, and to the vertices, indices and skin of each mesh new to the scene, which it
+  validates; never to the texels. When a shared asset's first holder leaves while the asset
+  is part carried, its rest counts in the oldest region that still holds it, by admission.
+  Section 12.4's rule is held on a device by the camera and an instance in neighbouring cells
+  past `2^25`, where a shader that subtracts absolute positions draws wrong under both of
+  the M1's Vulkan drivers; an instance and a camera in one cell far from the origin cannot
+  hold it, since fast math may cancel the two cells' products exactly. `lactose-rhi-api`'s
+  required set gains `fullDrawIndexUint32`, which `lactose-rhi-vulkan` probes, enables, and
+  refuses a device without at creation, so that a compacted index of `2^24` or more is drawn
+  (row 278). The suite's case `indices_of_2_24_and_above_reach_the_shader` shows that such
+  indices reach the shader where the device honours them, and not that the feature is on,
+  since the M1's drivers honour them with it off; the enable is held by review and by the
+  refusal.
 
 **D173. `lactose-asset-api`'s residency amendment: a third store trait beside the two, a version kept by a request's claim, a hold or a dependant and unloaded in the step that ends its last keeping, a handle that keeps content and not residency, a load nothing wants cancelled, two budgets in bytes of cooked data with the IO budget a window the store applies, what the index renames asked for again in its step, a kind with no loader published from the index, lookups read from one published state through two slots tried and never waited for with long steps left whole, the version hash sliced and the decode not, and a pack retired by its path** (§3, §4, §5.1, §8.2, §14, §18, §22.1, `lactose-asset-api`, `lactose-asset`, `lactose-io`, `docs/plans/milestone-3.md`, `docs/verification.md`)
 - Why: the milestone 3 plan's row `residency-design` and its decisions 5.11 and 5.14 fix what

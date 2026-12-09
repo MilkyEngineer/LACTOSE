@@ -407,6 +407,7 @@ pub const CASES: &[Case] = cases! {
     contract "indirect_arguments_outside_or_unaligned_are_refused" => Bounds everywhere;
     output "indexed_indirect_draw_matches_the_reference";
     output "indirect_count_draws_where_reported";
+    output "indices_of_2_24_and_above_reach_the_shader";
     output "dispatch_writes_through_an_address";
     output "dispatches_of_one_pass_see_each_others_writes";
     output "dispatch_indirect_reads_its_counts";

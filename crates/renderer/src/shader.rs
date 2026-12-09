@@ -21,18 +21,18 @@ use lactose_rhi_api::{CookedShader, Format};
 /// dispatch.
 pub const SCATTER_GROUP: u32 = 64;
 
-/// The bytes of the scatter's push-constant block: the address of the region's first row
-/// (0), the address of the dispatch's first entry (8), the address of the instance
-/// buffer's first record (16), the dispatch's entry count as a `u32` (24), and four bytes
-/// of zero (28).
-pub const SCATTER_PUSH_BYTES: u32 = 32;
+/// The bytes of the scatter's push-constant block: the addresses of the place stream (0),
+/// the turn stream (8), the base stream (16), the region's first row (24) and the
+/// dispatch's first entry (32), the dispatch's entry count as a `u32` (40), and four bytes
+/// of zero (44).
+pub const SCATTER_PUSH_BYTES: u32 = 48;
 
 /// The bytes of the triangle pass's push-constant block, which its vertex stage
-/// declares: the address of the instance buffer's first record (0), the address of the
-/// camera buffer (8), the address of the triangle's first vertex (16), the frame's
-/// fraction as an `f32` (24), and four bytes of zero (28). The fragment stage reads
-/// nothing of it, and its cooked block is zero bytes or this.
-pub const TRIANGLE_PUSH_BYTES: u32 = 32;
+/// declares: the addresses of the place stream (0), the turn stream (8), the camera
+/// buffer (16) and the triangle's first vertex (24), the frame's fraction as an `f32`
+/// (32), and four bytes of zero (36). The fragment stage reads nothing of it, and its
+/// cooked block is zero bytes or this.
+pub const TRIANGLE_PUSH_BYTES: u32 = 40;
 
 /// The id of the vertex stage's one specialisation constant: the cell size in metres, an
 /// `f32` of four bytes, which the renderer sets to `RenderPosition::CELL_SIZE` when it

@@ -6,20 +6,26 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use lactose_core::{Error, ErrorKind, Result};
 use lactose_ecs::WorldKind;
 use lactose_render_graph::{
-    BufferAccess, BufferId, BufferImport, BufferUse, ColourUse, ComputePassDecl, DepthUse,
-    FrameDecl, ImageId, PassId, RenderPassDecl, TransientImage,
+    BufferAccess, BufferId, BufferImport, BufferUse, ColourUse, ComputePassDecl, ComputeRecorder,
+    CopyPassDecl, DepthUse, FrameDecl, ImageId, ImageImport, PassId, RenderPassDecl,
+    TransientImage,
 };
 use lactose_rhi_api::{
-    BufferDesc, BufferHandle, BufferState, BufferUsage, Device, Extent, IndexedIndirectArgs, Load,
-    MemoryClass, QueueRole, Rect, Sharing, StateOn, TimelinePoint, Viewport,
+    BufferCopy, BufferDesc, BufferHandle, BufferImageCopy, BufferState, BufferUsage,
+    ComputePipelineHandle, Device, Extent, GraphicsPipelineHandle, HeapSlot, ImageDesc,
+    ImageHandle, ImageState, IndexedIndirectArgs, Load, MemoryClass, QueueRole, Rect, SamplerDesc,
+    SamplerIndex, Sharing, StateOn, TimelinePoint, Viewport,
 };
 
 use crate::batch::Builder;
 use crate::camera::{CameraData, CameraLatch, LatchedCamera};
+use crate::cull::ViewData;
 use crate::feature::{FeatureView, RenderFeature};
 use crate::pipeline::{self, DEPTH, Pipelines};
-use crate::scatter::{BatchRange, InstanceRecord, ScatterBatch, ScatterEntry, StagingRow};
-use crate::scene::SceneFrame;
+use crate::records::{InstancePlace, InstanceTurn, SceneInstance, TagEntry};
+use crate::resident::{LANE_MIPS, Pack, Scene, Table};
+use crate::scatter::{BatchRange, ScatterBatch, ScatterEntry, StagingRow};
+use crate::scene::{PoolUse, SceneDesc, SceneFrame};
 use crate::shader::{CLEAR, SCATTER_GROUP, Shaders, TRIANGLE};
 use crate::slots::SlotTable;
 use crate::staging::{
@@ -34,7 +40,7 @@ pub const LOG_TARGET: &str = "cheddar";
 #[derive(Clone, Copy, Debug)]
 pub struct RendererDesc<'a> {
     /// The most instances held at once, at least one: the slots of the slot table and
-    /// the records of the instance buffer.
+    /// the dynamic lines of the place, turn and base streams.
     pub instances: u32,
     /// The rows one region of the staging ring holds, at least one: every row the writers
     /// write between two [`prepare`](Renderer::prepare)s, with the room each pass's
@@ -171,15 +177,21 @@ pub struct FrameView {
 }
 
 /// What a frame's [`declare`](Renderer::declare) added to the declaration, by its ids: for
-/// a pass the caller declares after it, such as a test's copy of the instance buffer into
-/// a readback.
+/// a pass the caller declares after it, such as a test's copy of the streams into a
+/// readback.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct DeclaredFrame {
-    /// The persistent instance buffer, which the frame leaves in
-    /// `BufferState::ShaderRead` on the graphics queue. Made with
-    /// `BufferUsage::COPY_SOURCE`, so a copy pass may read it once a scatter has written
-    /// it: in a frame whose `SlotTable::extent` is above zero.
-    pub instances: BufferId,
+    /// The place stream, an [`InstancePlace`] line for each slot, which the frame leaves
+    /// in `BufferState::ShaderRead` on the graphics queue, as it does the turn and base
+    /// streams. Each of the three is made with `BufferUsage::COPY_SOURCE`, so a copy pass
+    /// may read it once a scatter has written it: in a frame whose `SlotTable::extent` is
+    /// above zero.
+    pub places: BufferId,
+    /// The turn stream, an [`InstanceTurn`] line for each slot.
+    pub turns: BufferId,
+    /// The base stream, a placement of [`SceneInstance::BASE_BYTES`] for each dynamic
+    /// slot, which the scatter alone reads and writes.
+    pub bases: BufferId,
     /// The frame's camera buffer, which the latch writes.
     pub camera: BufferId,
     /// The depth image the triangle pass wrote.
@@ -188,8 +200,8 @@ pub struct DeclaredFrame {
     pub scatter: Option<PassId>,
     /// The triangle pass.
     pub triangles: PassId,
-    /// What the frame added for the GPU scene, or `None` on a renderer with none. `None`
-    /// in every frame until `scene-impl` (`README.md`, "The scene").
+    /// What the frame added for the GPU scene, or `None` on a renderer with none
+    /// (`README.md`, "The scene").
     pub scene: Option<SceneFrame>,
 }
 
@@ -240,19 +252,44 @@ pub struct Renderer {
     dispatches: Vec<BatchRange>,
     /// What applies a sealed region to the slot table.
     builder: Builder,
-    /// The persistent instance buffer: `instances` records in `MemoryClass::Device`.
-    instances: BufferHandle,
+    /// The place, turn and base streams, in `MemoryClass::Device`.
+    streams: Streams,
     /// The built-in triangle's vertices.
     vertices: BufferHandle,
     /// The built-in triangle's indices.
     indices: BufferHandle,
     /// The pipelines, where the renderer was made with shaders.
     pipelines: Option<Pipelines>,
-    /// Whether the next frame declared imports the instance buffer from `Undefined`: the
+    /// Whether the next frame declared imports the streams from `Undefined`: the
     /// renderer's first, and the first after a torn frame.
     fresh: bool,
     /// How many frames were submitted, which orders the held regions.
     submitted: u64,
+    /// How many frames were prepared: the number of the last one.
+    pub(crate) prepared: u64,
+    /// The number of the last prepared frame whose region's point was reached.
+    completed: u64,
+    /// The most slots or entries one dispatch of the scatter's pass covers.
+    per_dispatch: u32,
+    /// The GPU scene, where `Renderer::with_scene` made one.
+    pub(crate) scene: Option<Box<Scene>>,
+    /// The bytes of every buffer the renderer made, by `MemoryClass`: `Device`, `Upload`
+    /// and `Readback`.
+    pub(crate) class_bytes: [u64; 3],
+    /// The dynamic slots' pool but its `used`, which is the slot table's: its peak and its
+    /// refusals, the rows left out for want of a slot, counted at each `prepare`.
+    pub(crate) dynamic: PoolUse,
+}
+
+/// The three buffers with a line for a slot (`README.md`, "The scene").
+#[derive(Clone, Copy, Debug)]
+struct Streams {
+    /// `D + S` lines of [`InstancePlace`].
+    places: BufferHandle,
+    /// `D + S` lines of [`InstanceTurn`].
+    turns: BufferHandle,
+    /// `D` placements.
+    bases: BufferHandle,
 }
 
 /// One region of the ring, as the renderer holds it.
@@ -264,6 +301,8 @@ struct Region {
     /// The camera.
     camera: BufferHandle,
     state: RegionState,
+    /// The number of the frame last prepared in it.
+    frame: u64,
 }
 
 /// Where a region is in its cycle (`README.md`, "Regions").
@@ -315,7 +354,7 @@ fn batch_bound(instances: u32, rows: u32) -> Result<u32> {
 
 impl Renderer {
     /// A renderer for `device`: the ring's regions, a camera buffer for each, the
-    /// instance buffer, the built-in triangle's vertices and indices, and, with
+    /// place, turn and base streams, the built-in triangle's vertices and indices, and, with
     /// `desc.shaders`, the scatter's pipeline and the triangle pass's. Region zero is
     /// open when it returns, so the writers may run before the first
     /// [`open`](Self::open).
@@ -341,6 +380,16 @@ impl Renderer {
     /// the cooked format carries, is held to
     /// [`SCATTER_GROUP`](crate::shader::SCATTER_GROUP): `new` refuses any other.
     pub fn new(device: Arc<dyn Device>, desc: &RendererDesc<'_>) -> Result<Self> {
+        Self::make(device, desc, None)
+    }
+
+    /// [`new`](Self::new), and with `scene` what `Renderer::with_scene` adds: every check
+    /// of both before any object is made, and nothing left made after an error.
+    pub(crate) fn make(
+        device: Arc<dyn Device>,
+        desc: &RendererDesc<'_>,
+        scene: Option<&SceneDesc<'_>>,
+    ) -> Result<Self> {
         if desc.instances == 0 || desc.rows == 0 {
             return Err(invalid("a renderer holds at least one instance and one row"));
         }
@@ -351,7 +400,11 @@ impl Renderer {
         if let Some(shaders) = &desc.shaders {
             pipeline::check(shaders)?;
         }
-        let mut made = Made { device: &*device, buffers: Vec::new() };
+        let statics = match scene {
+            Some(scene) => crate::scene::check(&*device, desc, scene)?,
+            None => 0,
+        };
+        let mut made = Made::new(&*device);
         let address = BufferUsage::DEVICE_ADDRESS;
         let upload = MemoryClass::Upload;
         let mut rows = Vec::new();
@@ -363,14 +416,39 @@ impl Renderer {
             let entries = made.buffer("cheddar::entries", size, address, upload)?;
             let size = u64::from(IndexedIndirectArgs::BYTES);
             let args = made.buffer("cheddar::args", size, BufferUsage::INDIRECT, upload)?;
-            let size = u64::from(CameraData::BYTES);
+            let size = u64::from(if scene.is_some() { ViewData::BYTES } else { CameraData::BYTES });
             let camera = made.buffer("cheddar::camera", size, address, upload)?;
-            regions.push(Region { entries, args, camera, state: RegionState::Free });
+            regions.push(Region { entries, args, camera, state: RegionState::Free, frame: 0 });
         }
         regions[0].state = RegionState::Open;
-        let size = u64::from(desc.instances) * u64::from(InstanceRecord::BYTES);
-        let usage = address.union(BufferUsage::COPY_SOURCE);
-        let instances = made.buffer("cheddar::instances", size, usage, MemoryClass::Device)?;
+        let mut usage = address.union(BufferUsage::COPY_SOURCE);
+        if scene.is_some() {
+            // The arrivals pass copies a block's lines into the place and turn streams.
+            usage = usage.union(BufferUsage::COPY_DESTINATION);
+        }
+        let lines =
+            |stride: u32| (u64::from(desc.instances) + u64::from(statics)) * u64::from(stride);
+        let device_class = MemoryClass::Device;
+        let streams = Streams {
+            places: made.buffer(
+                "cheddar::places",
+                lines(InstancePlace::BYTES),
+                usage,
+                device_class,
+            )?,
+            turns: made.buffer(
+                "cheddar::turns",
+                lines(InstanceTurn::BYTES),
+                usage,
+                device_class,
+            )?,
+            bases: made.buffer(
+                "cheddar::bases",
+                u64::from(desc.instances) * u64::from(SceneInstance::BASE_BYTES),
+                usage,
+                device_class,
+            )?,
+        };
         let bytes: Vec<u8> = TRIANGLE.as_flattened().iter().flat_map(|v| v.to_le_bytes()).collect();
         let vertices = made.buffer("cheddar::vertices", bytes.len() as u64, address, upload)?;
         made.fill(vertices, &bytes)?;
@@ -379,14 +457,28 @@ impl Renderer {
             made.buffer("cheddar::indices", bytes.len() as u64, BufferUsage::INDEX, upload)?;
         made.fill(indices, &bytes)?;
         let pipelines = match &desc.shaders {
-            Some(shaders) => Some(pipeline::make(&*device, shaders)?),
+            Some(shaders) => {
+                let pipelines = pipeline::make(&*device, shaders)?;
+                made.compute.push(pipelines.scatter);
+                made.graphics.push(pipelines.triangles);
+                Some(pipelines)
+            }
             None => None,
         };
-        made.buffers.clear();
-        drop(made);
-
         let groups = device.capabilities().compute_groups[0].max(1);
         let per_dispatch = groups.min(u32::MAX / SCATTER_GROUP) * SCATTER_GROUP;
+        let scene = match scene {
+            Some(scene) => {
+                // The rows and the batch of each region: a frame with a scene declares
+                // both whatever the writers left.
+                let mut primed = rows.clone();
+                primed.extend(regions.iter().map(|region| region.entries));
+                Some(Box::new(crate::scene::make(&mut made, desc, scene, batch, &primed)?))
+            }
+            None => None,
+        };
+        let class_bytes = made.keep();
+
         let staging = Arc::new(Staging::new(Arc::clone(&device), desc.rows, &rows));
         Ok(Self {
             device,
@@ -400,12 +492,18 @@ impl Renderer {
             entries: Vec::new(),
             dispatches: Vec::new(),
             builder: Builder::new(per_dispatch),
-            instances,
+            streams,
             vertices,
             indices,
             pipelines,
             fresh: true,
             submitted: 0,
+            prepared: 0,
+            completed: 0,
+            per_dispatch,
+            scene,
+            class_bytes,
+            dynamic: PoolUse { capacity: u64::from(desc.instances), ..PoolUse::default() },
         })
     }
 
@@ -462,7 +560,12 @@ impl Renderer {
                 && self.device.timeline_value(point.timeline)? >= point.value
             {
                 region.state = RegionState::Free;
+                // Every frame of the renderer is submitted to one queue in order.
+                self.completed = self.completed.max(region.frame);
             }
+        }
+        if let Some(scene) = &mut self.scene {
+            scene.open(&*self.device, self.completed)?;
         }
         if let Some(index) = self.regions.iter().position(|r| r.state == RegionState::Free) {
             self.generation = next_generation(self.generation);
@@ -511,6 +614,8 @@ impl Renderer {
         self.regions[at as usize].state = RegionState::Sealed;
         *self.declared.get_mut() = 0;
         self.frame = Some(Prepared { region: at, uploaded: false, latched: false });
+        self.prepared += 1;
+        self.regions[at as usize].frame = self.prepared;
         let built = self.builder.build(
             &mut self.slots,
             self.staging.entries(&sealed),
@@ -542,6 +647,11 @@ impl Renderer {
                 "a frame's region dropped or left out rows, or lost a kind"
             );
         }
+        self.dynamic.peak = self.dynamic.peak.max(u64::from(stats.live));
+        self.dynamic.refused += u64::from(stats.unplaced);
+        if let Some(scene) = &mut self.scene {
+            scene.prepare(&*self.device, &self.slots, &self.entries)?;
+        }
         self.upload(at, sealed.len)?;
         if let Some(frame) = &mut self.frame {
             frame.uploaded = true;
@@ -565,9 +675,14 @@ impl Renderer {
             device.write_buffer(region.entries, 0, len, &mut fill)?;
             device.flush_buffer(region.entries, 0, len)?;
         }
+        // With a block held, every line to the end of its run: the dynamic ones and the
+        // static ones (`README.md`, "A frame with a scene").
+        let statics = self.scene.as_ref().map_or(0, |scene| scene.static_extent());
+        let instance_count =
+            if statics > 0 { self.slots.capacity() + statics } else { self.slots.extent() };
         let args = IndexedIndirectArgs {
             index_count: 3,
-            instance_count: self.slots.extent(),
+            instance_count,
             first_index: 0,
             base_vertex: 0,
             first_instance: 0,
@@ -579,6 +694,9 @@ impl Renderer {
         if rows != 0 {
             let len = u64::from(rows) * u64::from(StagingRow::BYTES);
             device.flush_buffer(self.staging.buffer(at), 0, len)?;
+        }
+        if let Some(scene) = &self.scene {
+            scene.upload(device, at)?;
         }
         Ok(())
     }
@@ -613,7 +731,8 @@ impl Renderer {
     /// # Errors
     ///
     /// `ErrorKind::InvalidData` when no frame is prepared, when the prepared frame was
-    /// already declared, for a renderer made without shaders, and for a `view.extent`
+    /// already declared, for a renderer made without shaders or with a scene made without
+    /// its shaders, and for a `view.extent`
     /// with a side of zero or beyond the device's `Capabilities::viewport_extent`.
     /// `frame` and the declared word are then as they were.
     pub fn declare<'f>(
@@ -629,6 +748,16 @@ impl Renderer {
         }
         let Some(pipelines) = self.pipelines else {
             return Err(invalid("a renderer made without shaders declares nothing"));
+        };
+        let scene = self.scene.as_deref();
+        let stages = match scene.map(|scene| scene.objects.stages) {
+            Some(None) => {
+                return Err(invalid(
+                    "a renderer made without the scene's shaders declares nothing",
+                ));
+            }
+            Some(stages) => stages,
+            None => None,
         };
         let [width, height] = self.device.capabilities().viewport_extent;
         let extent = view.extent;
@@ -652,23 +781,47 @@ impl Renderer {
                 ready: None,
             })
         };
-        use BufferState::{Index, Indirect, ShaderRead, Undefined};
-        let initial = if self.fresh { Undefined } else { ShaderRead };
-        let instances = import("cheddar::instances", self.instances, initial, ShaderRead);
+        use BufferState::{CopySource, Index, Indirect, ShaderRead, Undefined};
+        // With a scene, every buffer is imported in every frame, from `Undefined`, which
+        // keeps its bytes: one plan from the first frame on (`README.md`, "A frame with a
+        // scene").
+        let initial = if self.fresh || scene.is_some() { Undefined } else { ShaderRead };
+        let places = import("cheddar::places", self.streams.places, initial, ShaderRead);
+        let turns = import("cheddar::turns", self.streams.turns, initial, ShaderRead);
+        let bases = import("cheddar::bases", self.streams.bases, initial, ShaderRead);
         let camera = import("cheddar::camera", region.camera, Undefined, ShaderRead);
-        let scattered = !self.entries.is_empty();
-        let reads_rows = self.entries.iter().any(|entry| entry.flags & ScatterEntry::FREE == 0);
+        let scattered = scene.is_some() || !self.entries.is_empty();
+        let reads_rows = scene.is_some()
+            || self.entries.iter().any(|entry| entry.flags & ScatterEntry::FREE == 0);
         let entries =
             scattered.then(|| import("cheddar::entries", region.entries, Undefined, ShaderRead));
         let rows = reads_rows.then(|| {
             import("cheddar::rows", self.staging.buffer(prepared.region), Undefined, ShaderRead)
         });
-        let drawn = (self.slots.extent() > 0).then(|| {
+        let drawn = (scene.is_some() || self.slots.extent() > 0).then(|| {
             let vertices = import("cheddar::vertices", self.vertices, Undefined, ShaderRead);
             let indices = import("cheddar::indices", self.indices, Undefined, Index);
             let args = import("cheddar::args", region.args, Undefined, Indirect);
             (vertices, indices, args)
         });
+        let imported = scene.map(|scene| {
+            let buffers = scene.regions_buffers[prepared.region as usize];
+            let tags = import("cheddar::tags", buffers.tags, Undefined, ShaderRead);
+            let arrival = import("cheddar::arrival", buffers.arrival, Undefined, CopySource);
+            let [meshes, clusters, vertices, indices, skins, materials] = scene.objects.tables;
+            let tables = [
+                import("cheddar::meshes", meshes, Undefined, ShaderRead),
+                import("cheddar::clusters", clusters, Undefined, ShaderRead),
+                import("cheddar::vertex-pool", vertices, Undefined, ShaderRead),
+                import("cheddar::index-pool", indices, Undefined, ShaderRead),
+                import("cheddar::skins", skins, Undefined, ShaderRead),
+                import("cheddar::materials", materials, Undefined, ShaderRead),
+            ];
+            let skinned = import("cheddar::skinned", scene.objects.skinned, Undefined, ShaderRead);
+            let pack = scene.pack.as_ref().expect("a prepared frame of a scene has its pack");
+            (scene, pack, tags, arrival, tables, skinned)
+        });
+        let lanes = imported.map(|(scene, pack, ..)| lanes(frame, scene, pack));
         let depth = frame.transient_image(&TransientImage {
             label: "cheddar::depth",
             format: DEPTH,
@@ -678,10 +831,13 @@ impl Renderer {
         });
 
         let read = |buffer| BufferUse { buffer, access: BufferAccess::Read };
+        let pack = imported.map(|(_, pack, ..)| pack);
+        let tags = imported.map(|(_, _, tags, ..)| tags);
         let scatter = entries.map(|entries| {
-            let mut buffers =
-                vec![read(entries), BufferUse { buffer: instances, access: BufferAccess::Write }];
+            let write = |buffer| BufferUse { buffer, access: BufferAccess::Write };
+            let mut buffers = vec![read(entries), write(places), write(turns), write(bases)];
             buffers.extend(rows.map(read));
+            buffers.extend(tags.map(read));
             let pass = ComputePassDecl {
                 label: "cheddar::scatter",
                 sampled: &[],
@@ -689,20 +845,78 @@ impl Renderer {
                 slots: &[],
             };
             let dispatches = &self.dispatches;
+            let per = self.per_dispatch;
             frame.compute_pass(&pass, move |recorder| {
-                recorder.bind_pipeline(pipelines.scatter);
+                // The vacate over every slot first, so a placement is made over it.
+                let first = pack.is_some_and(|pack| pack.first);
+                if let (Some(pack), Some([_, vacate]), true) = (pack, stages, first) {
+                    recorder.bind_pipeline(vacate);
+                    vacate_runs(recorder, places, per, &pack.vacates[..1]);
+                }
+                if !dispatches.is_empty() {
+                    recorder.bind_pipeline(pipelines.scatter);
+                }
                 for range in dispatches {
+                    recorder.push_address(0, places, 0);
+                    recorder.push_address(8, turns, 0);
+                    recorder.push_address(16, bases, 0);
                     match rows {
-                        Some(rows) => recorder.push_address(0, rows, 0),
-                        None => recorder.push_bytes(0, &[0; 8]),
+                        Some(rows) => recorder.push_address(24, rows, 0),
+                        None => recorder.push_bytes(24, &[0; 8]),
                     }
                     let first = u64::from(range.first) * u64::from(ScatterEntry::BYTES);
-                    recorder.push_address(8, entries, first);
-                    recorder.push_address(16, instances, 0);
+                    recorder.push_address(32, entries, first);
                     let mut tail = [0; 8];
                     tail[..4].copy_from_slice(&range.count.to_le_bytes());
-                    recorder.push_bytes(24, &tail);
+                    recorder.push_bytes(40, &tail);
                     recorder.dispatch([range.count.div_ceil(SCATTER_GROUP), 1, 1]);
+                }
+                let (Some(pack), Some([tag, vacate]), Some(tags)) = (pack, stages, tags) else {
+                    return;
+                };
+                if !pack.tags.is_empty() {
+                    recorder.bind_pipeline(tag);
+                    tag_runs(recorder, places, tags, per, &pack.tags);
+                }
+                let released = &pack.vacates[usize::from(first)..];
+                if !released.is_empty() {
+                    recorder.bind_pipeline(vacate);
+                    vacate_runs(recorder, places, per, released);
+                }
+            })
+        });
+        let arrivals = imported.zip(lanes).map(|((scene, pack, _, arrival, tables, _), lanes)| {
+            let [meshes, clusters, vertices, indices, skins, materials] = tables;
+            let destinations =
+                [meshes, clusters, vertices, indices, skins, materials, places, turns];
+            let mut copies = Vec::new();
+            for (at, &destination) in destinations.iter().enumerate() {
+                let mut regions = pack.copies[at].clone();
+                // The seed: four zero bytes from past what the frame packs.
+                if pack.first && at < Table::SEEDED && regions.is_empty() {
+                    let source_offset = u64::from(scene.arrival_bytes());
+                    regions.push(BufferCopy { source_offset, destination_offset: 0, size: 4 });
+                }
+                if !regions.is_empty() {
+                    copies.push((destination, regions));
+                }
+            }
+            let images: Vec<ImageId> = lanes.iter().map(|&(lane, _)| lane).collect();
+            let pass = CopyPassDecl {
+                label: "cheddar::arrivals",
+                image_sources: &[],
+                image_destinations: &images,
+                buffer_sources: &[arrival],
+                buffer_destinations: &destinations,
+            };
+            frame.copy_pass(&pass, move |recorder| {
+                for (destination, regions) in &copies {
+                    recorder.copy_buffer(arrival, *destination, regions);
+                }
+                for &(lane, regions) in &lanes {
+                    if !regions.is_empty() {
+                        recorder.copy_buffer_to_image(arrival, lane, regions);
+                    }
                 }
             })
         });
@@ -710,13 +924,14 @@ impl Renderer {
         let mut buffers = Vec::new();
         match drawn {
             Some((vertices, indices, args)) => buffers.extend([
-                read(instances),
+                read(places),
+                read(turns),
                 read(camera),
                 read(vertices),
                 BufferUse { buffer: indices, access: BufferAccess::Index },
                 BufferUse { buffer: args, access: BufferAccess::Indirect },
             ]),
-            None if scatter.is_some() => buffers.push(read(instances)),
+            None if scatter.is_some() => buffers.extend([read(places), read(turns)]),
             None => {}
         }
         let colour = [ColourUse {
@@ -748,12 +963,13 @@ impl Renderer {
             let Some((vertices, indices, args)) = drawn else { return };
             recorder.bind_pipeline(pipelines.triangles);
             recorder.bind_index_buffer(indices, 0);
-            recorder.push_address(0, instances, 0);
-            recorder.push_address(8, camera, 0);
-            recorder.push_address(16, vertices, 0);
+            recorder.push_address(0, places, 0);
+            recorder.push_address(8, turns, 0);
+            recorder.push_address(16, camera, 0);
+            recorder.push_address(24, vertices, 0);
             let mut tail = [0; 8];
             tail[..4].copy_from_slice(&fraction.to_le_bytes());
-            recorder.push_bytes(24, &tail);
+            recorder.push_bytes(32, &tail);
             recorder.draw_indexed_indirect(args, 0, 1, IndexedIndirectArgs::BYTES);
         });
 
@@ -761,7 +977,22 @@ impl Renderer {
         for feature in &self.features {
             feature.declare(frame, &feature_view);
         }
-        Ok(DeclaredFrame { instances, camera, depth, scatter, triangles, scene: None })
+        let scene = imported.zip(arrivals).map(|((_, _, _, _, tables, skinned), arrivals)| {
+            let [meshes, clusters, vertices, indices, skins, materials] = tables;
+            SceneFrame {
+                meshes,
+                clusters,
+                vertices,
+                indices,
+                skins,
+                materials,
+                skinned,
+                arrivals,
+                skin: None,
+                cull: None,
+            }
+        });
+        Ok(DeclaredFrame { places, turns, bases, camera, depth, scatter, triangles, scene })
     }
 
     /// The late latch (architecture section 5.3): reads `latch.input` once, computes
@@ -792,17 +1023,22 @@ impl Renderer {
         // The declared word's halves: the width above, the height below.
         let extent = Extent { width: (word >> 32) as u32, height: word as u32 };
         let sample = latch.input.read();
-        let data = CameraData::orbit(
-            latch.pivot,
-            sample.yaw,
-            sample.pitch,
-            latch.boom,
-            latch.projection,
-            extent,
-        );
+        let (pivot, boom, projection) = (latch.pivot, latch.boom, latch.projection);
+        let (data, bytes) = match &self.scene {
+            // The camera, and of the same sample what the cull needs.
+            Some(scene) => {
+                let (yaw, pitch, range) = (sample.yaw, sample.pitch, scene.range);
+                let view = ViewData::orbit(pivot, yaw, pitch, boom, projection, extent, range);
+                (view.camera, view.to_bytes().to_vec())
+            }
+            None => {
+                let data =
+                    CameraData::orbit(pivot, sample.yaw, sample.pitch, boom, projection, extent);
+                (data, data.to_bytes().to_vec())
+            }
+        };
         let camera = self.regions[prepared.region as usize].camera;
-        let len = u64::from(CameraData::BYTES);
-        let bytes = data.to_bytes();
+        let len = bytes.len() as u64;
         self.device.write_buffer(camera, 0, len, &mut |out| out.copy_from_slice(&bytes))?;
         self.device.flush_buffer(camera, 0, len)?;
         if let Some(frame) = &mut self.frame {
@@ -823,7 +1059,7 @@ impl Renderer {
     ///
     /// A frame that was prepared and not declared never ran its batch. On a renderer
     /// made with shaders the call then ends it as [`torn`](Self::torn) does, but for the
-    /// region, which is free at `point`; on one made without, the instance buffer is
+    /// region, which is free at `point`; on one made without, the streams are
     /// read by nothing and the slot table stands.
     pub fn submitted(&mut self, point: TimelinePoint) {
         self.submitted += 1;
@@ -836,17 +1072,20 @@ impl Renderer {
         let Some(frame) = self.frame.take() else { return };
         self.regions[frame.region as usize].state = held;
         let declared = core::mem::take(self.declared.get_mut()) != 0;
+        if let Some(scene) = &mut self.scene {
+            if declared { scene.carried() } else { scene.torn() }
+        }
         if declared {
             self.fresh = false;
         } else if self.pipelines.is_some() {
-            // The batch never ran, so nothing the instance buffer holds is the table's.
+            // The batch never ran, so nothing the streams hold is the table's.
             self.forget();
         }
     }
 
     /// What [`torn`](Self::torn) does but for the region: every slot freed, every base
     /// and tick forgotten, the batch emptied, the next batch's first run freeing every
-    /// record a slot was ever given, and the next frame's import of the instance buffer
+    /// record a slot was ever given, and the next frame's import of the streams
     /// from `Undefined`.
     fn forget(&mut self) {
         let held: Vec<u32> = self.slots.iter().map(|(slot, _)| slot.index()).collect();
@@ -857,17 +1096,20 @@ impl Renderer {
         self.entries.clear();
         self.dispatches.clear();
         self.fresh = true;
+        if let Some(scene) = &mut self.scene {
+            scene.forget();
+        }
     }
 
     /// Ends the prepared frame as torn: it was not submitted, or its submit returned an
     /// error (`crates/render-graph/README.md`, "Submission"), or the frame was given up
     /// after [`prepare`](Self::prepare).
     ///
-    /// Nothing the instance buffer holds is relied on again: every slot is freed, every
+    /// Nothing the streams hold is relied on again: every slot is freed, every
     /// base and the tick of every kind's last pass are forgotten, the batch is emptied,
     /// and the batch of the next frame prepared begins by freeing every record a slot
     /// was ever given, so that none the torn frame left is drawn, and the next frame
-    /// declared imports the instance buffer from `Undefined` (`README.md`, "Errors and
+    /// declared imports the streams from `Undefined` (`README.md`, "Errors and
     /// drops"). The instances come back as extract writes them, which the caller
     /// brings about with `ExtractState::set_sink` for every world shown, since a pass
     /// after it is full; the remote batch writes every remote instance each frame
@@ -878,6 +1120,9 @@ impl Renderer {
         let Some(frame) = self.frame.take() else { return };
         self.regions[frame.region as usize].state = RegionState::Torn;
         *self.declared.get_mut() = 0;
+        if let Some(scene) = &mut self.scene {
+            scene.torn();
+        }
         self.forget();
     }
 }
@@ -890,22 +1135,63 @@ impl Drop for Renderer {
     /// unwinding. Such an error is logged under [`LOG_TARGET`] and the object is leaked.
     fn drop(&mut self) {
         let device = &*self.device;
-        let mut buffers = vec![self.instances, self.vertices, self.indices];
+        let Streams { places, turns, bases } = self.streams;
+        let mut buffers = vec![places, turns, bases, self.vertices, self.indices];
         for (index, region) in (0..).zip(&self.regions) {
             let rows = self.staging.buffer(index);
             buffers.extend([rows, region.entries, region.args, region.camera]);
+        }
+        let mut images = Vec::new();
+        let mut computes = Vec::new();
+        let mut samplers = Vec::new();
+        if let Some(scene) = &self.scene {
+            // A slot is cleared before its image is destroyed, which the device refuses
+            // while a slot names it.
+            for slot in scene.written_slots() {
+                if let Err(error) = device.clear_heap_slot(HeapSlot(slot)) {
+                    log("a heap slot's clear", &error);
+                }
+            }
+            let objects = &scene.objects;
+            buffers.extend(objects.tables);
+            buffers.push(objects.skinned);
+            if let Some(cull) = objects.cull {
+                let outputs = [cull.counters, cull.entries, cull.arguments, cull.compacted];
+                buffers.extend(outputs);
+                buffers.push(cull.ranges);
+            }
+            for region in &scene.regions_buffers {
+                buffers.extend([region.arrival, region.tags, region.palettes]);
+                buffers.extend(region.report);
+            }
+            images = scene.images();
+            computes.extend(objects.stages.into_iter().flatten());
+            samplers.extend(objects.samplers.iter().map(|&(_, index)| index));
         }
         for buffer in buffers {
             if let Err(error) = device.destroy_buffer(buffer) {
                 log("a buffer's destroy", &error);
             }
         }
-        if let Some(pipelines) = self.pipelines {
-            if let Err(error) = device.destroy_compute_pipeline(pipelines.scatter) {
-                log("the scatter pipeline's destroy", &error);
+        for image in images {
+            if let Err(error) = device.destroy_image(image) {
+                log("an image's destroy", &error);
             }
+        }
+        if let Some(pipelines) = self.pipelines {
+            computes.push(pipelines.scatter);
             if let Err(error) = device.destroy_graphics_pipeline(pipelines.triangles) {
                 log("the triangle pipeline's destroy", &error);
+            }
+        }
+        for pipeline in computes {
+            if let Err(error) = device.destroy_compute_pipeline(pipeline) {
+                log("a compute pipeline's destroy", &error);
+            }
+        }
+        for sampler in samplers {
+            if let Err(error) = device.destroy_sampler(sampler) {
+                log("a sampler's destroy", &error);
             }
         }
     }
@@ -915,14 +1201,116 @@ fn log(what: &str, error: &Error) {
     tracing::warn!(target: LOG_TARGET, "{what} failed: {error}");
 }
 
-/// The buffers `Renderer::new` has made so far, destroyed if it returns early.
-struct Made<'d> {
-    device: &'d dyn Device,
-    buffers: Vec<BufferHandle>,
+/// The vacate dispatches of `runs`, `(first, length)` in slots, each split at `per`
+/// slots: a push block of `VACATE_PUSH_BYTES`.
+fn vacate_runs(
+    recorder: &mut ComputeRecorder<'_>,
+    places: BufferId,
+    per: u32,
+    runs: &[(u32, u32)],
+) {
+    for &(first, length) in runs {
+        let mut at = 0;
+        while at < length {
+            let count = (length - at).min(per);
+            recorder.push_address(0, places, 0);
+            let mut tail = [0; 8];
+            tail[..4].copy_from_slice(&(first + at).to_le_bytes());
+            tail[4..].copy_from_slice(&count.to_le_bytes());
+            recorder.push_bytes(8, &tail);
+            recorder.dispatch([count.div_ceil(SCATTER_GROUP), 1, 1]);
+            at += count;
+        }
+    }
 }
 
-impl Made<'_> {
-    fn buffer(
+/// The tag dispatches of a batch of `count` entries in `buffer`, each of at most `per`
+/// entries: a push block of `TAG_PUSH_BYTES`.
+fn tag_runs(
+    recorder: &mut ComputeRecorder<'_>,
+    places: BufferId,
+    buffer: BufferId,
+    per: u32,
+    tags: &[TagEntry],
+) {
+    // At most the batch's bound, a `u32`.
+    let count = tags.len() as u32;
+    let mut at = 0;
+    while at < count {
+        let run = (count - at).min(per);
+        recorder.push_address(0, places, 0);
+        recorder.push_address(8, buffer, u64::from(at) * u64::from(TagEntry::BYTES));
+        let mut tail = [0; 8];
+        tail[..4].copy_from_slice(&run.to_le_bytes());
+        recorder.push_bytes(16, &tail);
+        recorder.dispatch([run.div_ceil(SCATTER_GROUP), 1, 1]);
+        at += run;
+    }
+}
+
+/// The arrivals pass's image destinations: `lanes` of each mip count from one, each the
+/// image of a texture the frame carries, with its copies, or a scratch image that no copy
+/// writes.
+fn lanes<'f>(
+    frame: &mut FrameDecl<'f>,
+    scene: &'f Scene,
+    pack: &'f Pack,
+) -> Vec<(ImageId, &'f [BufferImageCopy])> {
+    let mut lanes = Vec::with_capacity(LANE_MIPS as usize * scene.lanes as usize);
+    for mips in 1..=LANE_MIPS {
+        let mut carried = pack.images.iter().filter(|&&(_, of, _)| of == mips);
+        for lane in 0..scene.lanes {
+            let (image, copies) = match carried.next() {
+                Some((image, _, copies)) => (*image, copies.as_slice()),
+                None => {
+                    let at = (mips as usize - 1) * scene.lanes as usize + lane as usize;
+                    (scene.objects.scratch[at], &[][..])
+                }
+            };
+            let id = frame.import_image(&ImageImport {
+                label: "cheddar::texture-lane",
+                image,
+                mips,
+                layers: 1,
+                sharing: Sharing::Exclusive,
+                initial: on_graphics(ImageState::Undefined),
+                last: on_graphics(ImageState::SampledRead),
+                handoff: None,
+                ready: None,
+            });
+            lanes.push((id, copies));
+        }
+    }
+    lanes
+}
+
+/// What `Renderer::make` has made so far, destroyed if it returns early. No submit has
+/// used any of it, so the device refuses no destroy.
+pub(crate) struct Made<'d> {
+    pub(crate) device: &'d dyn Device,
+    buffers: Vec<BufferHandle>,
+    pub(crate) images: Vec<ImageHandle>,
+    pub(crate) compute: Vec<ComputePipelineHandle>,
+    graphics: Vec<GraphicsPipelineHandle>,
+    pub(crate) samplers: Vec<SamplerIndex>,
+    /// The bytes of the buffers made, by `MemoryClass`: `Device`, `Upload`, `Readback`.
+    bytes: [u64; 3],
+}
+
+impl<'d> Made<'d> {
+    fn new(device: &'d dyn Device) -> Self {
+        Self {
+            device,
+            buffers: Vec::new(),
+            images: Vec::new(),
+            compute: Vec::new(),
+            graphics: Vec::new(),
+            samplers: Vec::new(),
+            bytes: [0; 3],
+        }
+    }
+
+    pub(crate) fn buffer(
         &mut self,
         label: &str,
         size: u64,
@@ -932,22 +1320,67 @@ impl Made<'_> {
         let desc = BufferDesc { label, size, usage, memory, sharing: Sharing::Exclusive };
         let buffer = self.device.create_buffer(&desc)?;
         self.buffers.push(buffer);
+        let class = match memory {
+            MemoryClass::Device => 0,
+            MemoryClass::Upload => 1,
+            MemoryClass::Readback => 2,
+        };
+        self.bytes[class] += size;
         Ok(buffer)
     }
 
+    pub(crate) fn image(&mut self, desc: &ImageDesc<'_>) -> Result<ImageHandle> {
+        let image = self.device.create_image(desc)?;
+        self.images.push(image);
+        Ok(image)
+    }
+
+    pub(crate) fn sampler(&mut self, desc: &SamplerDesc) -> Result<SamplerIndex> {
+        let sampler = self.device.create_sampler(desc)?;
+        self.samplers.push(sampler);
+        Ok(sampler)
+    }
+
     /// Writes `bytes` to the start of an `Upload` buffer and flushes them.
-    fn fill(&self, buffer: BufferHandle, bytes: &[u8]) -> Result<()> {
+    pub(crate) fn fill(&self, buffer: BufferHandle, bytes: &[u8]) -> Result<()> {
+        self.write(buffer, 0, bytes)
+    }
+
+    /// Writes `bytes` at `offset` of an `Upload` buffer and flushes them.
+    pub(crate) fn write(&self, buffer: BufferHandle, offset: u64, bytes: &[u8]) -> Result<()> {
         let len = bytes.len() as u64;
-        self.device.write_buffer(buffer, 0, len, &mut |out| out.copy_from_slice(bytes))?;
-        self.device.flush_buffer(buffer, 0, len)
+        self.device.write_buffer(buffer, offset, len, &mut |out| out.copy_from_slice(bytes))?;
+        self.device.flush_buffer(buffer, offset, len)
+    }
+
+    /// Keeps everything made, and gives the bytes of its buffers by class.
+    fn keep(mut self) -> [u64; 3] {
+        self.buffers.clear();
+        self.images.clear();
+        self.compute.clear();
+        self.graphics.clear();
+        self.samplers.clear();
+        self.bytes
     }
 }
 
 impl Drop for Made<'_> {
     fn drop(&mut self) {
+        let device = self.device;
         for &buffer in &self.buffers {
-            // No submit has used them, so the device refuses none.
-            let _ = self.device.destroy_buffer(buffer);
+            let _ = device.destroy_buffer(buffer);
+        }
+        for &image in &self.images {
+            let _ = device.destroy_image(image);
+        }
+        for &pipeline in &self.compute {
+            let _ = device.destroy_compute_pipeline(pipeline);
+        }
+        for &pipeline in &self.graphics {
+            let _ = device.destroy_graphics_pipeline(pipeline);
+        }
+        for &sampler in &self.samplers {
+            let _ = device.destroy_sampler(sampler);
         }
     }
 }
@@ -963,6 +1396,322 @@ mod tests {
         for (instances, rows) in [(u32::MAX - 1, 1), (u32::MAX, 4), (2, u32::MAX / 2)] {
             let refused = batch_bound(instances, rows).expect_err("past `u32::MAX`");
             assert_eq!(refused.kind(), ErrorKind::InvalidData, "{instances} {rows}");
+        }
+    }
+
+    use lactose_asset_api::{AssetId, AssetRef, AssetVersion, UntypedHandle};
+    use lactose_rhi_api::{
+        AddressMode, Capabilities, CookedShader, DeviceRequest, Filter, HEAP_SLOTS_DEFAULT,
+        SAMPLERS_DEFAULT, ShaderStage, TimelineHandle,
+    };
+
+    use crate::cooked::{
+        Material, MaterialTexture, Mesh, MeshCluster, MeshLevel, MeshPart, StaticBlock,
+        StaticInstance, Texture, TextureFormat, TextureUse,
+    };
+    use crate::records::{Pipeline, SkinVertex, Vertex};
+    use crate::scene::{HeapLayout, Pool, RegionArrival};
+    use crate::shader::{
+        SCATTER_PUSH_BYTES, SceneShaders, TAG_PUSH_BYTES, TRIANGLE_PUSH_BYTES, VACATE_PUSH_BYTES,
+    };
+
+    /// A cooked stage null takes, as the integration tests' `null_shader` makes it.
+    fn null_stage(stage: ShaderStage, push_bytes: u32) -> CookedShader {
+        use lactose_rhi_api::{ConstantSlot, ConstantType, ShaderTarget};
+        let (constants, outputs, workgroup) = match stage {
+            ShaderStage::Compute => (Vec::new(), 0, Some([SCATTER_GROUP, 1, 1])),
+            ShaderStage::Vertex => (vec![ConstantSlot { id: 0, ty: ConstantType::Float }], 0, None),
+            ShaderStage::Fragment => (Vec::new(), 1, None),
+        };
+        CookedShader {
+            stage,
+            target: ShaderTarget::SpirV,
+            entry: "main".to_owned(),
+            code: [0x0723_0203_u32, 0x0001_0000, 0, 1, 0]
+                .iter()
+                .flat_map(|word| word.to_le_bytes())
+                .collect(),
+            heap: None,
+            constants,
+            push_bytes,
+            inputs: 0,
+            outputs,
+            workgroup,
+            varyings: Vec::new(),
+        }
+    }
+
+    /// A renderer with a scene on a null device, its pools those of `scene` after `edit`,
+    /// and a timeline the host signals.
+    fn scene_renderer(edit: impl FnOnce(&mut SceneDesc<'_>)) -> (Renderer, TimelineHandle) {
+        struct Silent;
+        impl lactose_rhi_api::MessageSink for Silent {
+            fn message(&self, _: &lactose_rhi_api::Message<'_>) {}
+        }
+        let request = DeviceRequest {
+            adapter: None,
+            surface: None,
+            heap_slots: HEAP_SLOTS_DEFAULT,
+            samplers: SAMPLERS_DEFAULT,
+            pipeline_cache: Vec::new(),
+            messages: Arc::new(Silent),
+        };
+        let device: Arc<dyn Device> = Arc::new(
+            lactose_rhi_null::NullDevice::new(request, Capabilities::LEAST).expect("a null"),
+        );
+        let scatter = null_stage(ShaderStage::Compute, SCATTER_PUSH_BYTES);
+        let vertex = null_stage(ShaderStage::Vertex, TRIANGLE_PUSH_BYTES);
+        let fragment = null_stage(ShaderStage::Fragment, 0);
+        let tag = null_stage(ShaderStage::Compute, TAG_PUSH_BYTES);
+        let vacate = null_stage(ShaderStage::Compute, VACATE_PUSH_BYTES);
+        let shaders = Shaders {
+            scatter: &scatter,
+            vertex: &vertex,
+            fragment: &fragment,
+            target: lactose_rhi_api::Format::Rgba8Unorm,
+        };
+        let desc = RendererDesc { instances: 4, rows: 16, regions: 2, shaders: Some(shaders) };
+        let mut triangles = [0; Pipeline::COUNT];
+        triangles[0] = 64;
+        let mut scene = SceneDesc {
+            static_instances: 4,
+            mesh_records: 8,
+            clusters: 8,
+            vertices: 64,
+            index_bytes: 64,
+            skin_vertices: 0,
+            materials: 4,
+            textures: 4,
+            texture_bytes: 64,
+            entries: 64,
+            triangles,
+            skinned_vertices: 0,
+            palette_bones: 0,
+            arrival_bytes: 4096,
+            texture_lanes: 2,
+            heap: HeapLayout { caller: 2, transients: 0 },
+            shaders: Some(SceneShaders { tag: &tag, vacate: &vacate, skin: None, cull: None }),
+        };
+        edit(&mut scene);
+        let timeline = device.create_timeline(0).expect("a timeline");
+        (Renderer::with_scene(device, &desc, &scene).expect("made"), timeline)
+    }
+
+    fn handle<T: lactose_asset_api::Asset>(name: &str, asset: T) -> UntypedHandle {
+        let version = AssetVersion::from_bits(1).expect("non-zero");
+        UntypedHandle::new(AssetId::from_name(name), version, asset)
+    }
+
+    /// A material with no texture, or with `texture` for its base colour.
+    fn material(texture: Option<&str>) -> Material {
+        let sampler = lactose_rhi_api::SamplerDesc {
+            magnify: Filter::Linear,
+            minify: Filter::Linear,
+            mip: Filter::Linear,
+            address_u: AddressMode::Repeat,
+            address_v: AddressMode::Repeat,
+        };
+        let mut textures = [None; 4];
+        textures[TextureUse::BaseColour.index()] = texture.map(|name| MaterialTexture {
+            texture: AssetRef::new(AssetId::from_name(name)),
+            sampler,
+        });
+        Material {
+            surface: 0,
+            base_colour: [1.0; 4],
+            emissive: [0.0; 3],
+            alpha_cutoff: 0.5,
+            metallic: 0.0,
+            roughness: 1.0,
+            normal_scale: 1.0,
+            occlusion: 1.0,
+            textures,
+        }
+    }
+
+    /// A mesh of `clusters` quads of `material`: for each, a cluster (24 bytes), four
+    /// vertices and six index bytes, eight in the pool; and a record, a level and a part
+    /// (48 bytes).
+    fn mesh(material: &str, clusters: u32) -> Mesh {
+        let vertex =
+            |x: f32, y: f32| Vertex { position: [x, y, 0.0], normal: [0.0, 0.0, 1.0], uv: [x, y] };
+        let quad = [vertex(0.0, 0.0), vertex(0.5, 0.0), vertex(0.5, 0.5), vertex(0.0, 0.5)];
+        Mesh {
+            radius: 1.0,
+            bones: 0,
+            levels: vec![MeshLevel { switch: 0.0, parts: 1 }],
+            parts: vec![MeshPart { pipeline: Pipeline::new(0).expect("no axis"), clusters }],
+            clusters: (0..clusters)
+                .map(|_| MeshCluster { vertices: 4, triangles: 2, material: 0 })
+                .collect(),
+            materials: vec![AssetRef::new(AssetId::from_name(material))],
+            vertices: (0..clusters).flat_map(|_| quad).collect(),
+            indices: (0..clusters).flat_map(|_| [0, 1, 2, 0, 2, 3]).collect(),
+            skin: Vec::new(),
+        }
+    }
+
+    /// A block of `count` instances of `mesh`.
+    fn block(mesh: &str, count: u32) -> StaticBlock {
+        let instance = StaticInstance {
+            transform: lactose_present_api::RenderTransform {
+                position: lactose_math::render::RenderPosition::default(),
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+            mesh: 0,
+            scale: 1.0,
+        };
+        StaticBlock {
+            meshes: vec![AssetRef::new(AssetId::from_name(mesh))],
+            instances: vec![instance; count as usize],
+        }
+    }
+
+    /// Ends the prepared frame as submitted, `declared` or not, at a point the host signals
+    /// at once.
+    fn end(renderer: &mut Renderer, timeline: TimelineHandle, value: u64, declared: bool) {
+        if declared {
+            *renderer.declared.get_mut() = 1;
+        }
+        let point = TimelinePoint { timeline, value };
+        renderer.device().signal_timeline(point).expect("a host signal");
+        renderer.submitted(point);
+        assert_eq!(renderer.open().expect("a value"), crate::Opened::Ready);
+    }
+
+    #[test]
+    fn a_handle_is_held_until_the_frame_that_carries_its_last_byte_is_submitted() {
+        // A frame carries a material record, but not a mesh's vertices at once.
+        let (mut renderer, timeline) = scene_renderer(|scene| scene.arrival_bytes = 100);
+        let mut texture = Texture {
+            format: TextureFormat::Rgba8Srgb,
+            width: 2,
+            height: 2,
+            mips: 2,
+            texels: Vec::new(),
+        };
+        texture.texels = vec![9; texture.bytes() as usize];
+        let assets = vec![
+            handle("tex", texture),
+            handle("mat", material(Some("tex"))),
+            handle("mesh", mesh("mat", 1)),
+            handle("block", block("mesh", 1)),
+        ];
+        let region = lactose_ecs::RegionId(1);
+        renderer.admit(&RegionArrival { region, assets: &assets }).expect("admitted");
+        drop(assets);
+        let queued = |renderer: &Renderer| renderer.scene.as_ref().expect("a scene").queued();
+        // The texture's, the mesh's and the block's: held from `admit`'s return.
+        assert_eq!(queued(&renderer), 3);
+        // Each frame: whether it is declared, and the handles after its `prepare` and
+        // after its end. The first carries the defaults, the texture and the material; the
+        // second the mesh's record table and cluster; a torn frame then; the third three
+        // vertices, the fourth the last vertex and the indices, which make the mesh whole,
+        // the fifth the block's instance.
+        let frames =
+            [(true, 3, 2), (true, 2, 2), (false, 2, 2), (true, 2, 2), (true, 2, 1), (true, 1, 0)];
+        for (at, &(declared, prepared, ended)) in frames.iter().enumerate() {
+            renderer.prepare().expect("prepared");
+            assert_eq!(queued(&renderer), prepared, "frame {at}, after `prepare`");
+            if !declared {
+                renderer.torn();
+            }
+            end(&mut renderer, timeline, at as u64 + 1, declared);
+            assert_eq!(queued(&renderer), ended, "frame {at}, ended");
+        }
+        assert_eq!(renderer.region(region).map(|status| status.pending), Some(0));
+    }
+
+    #[test]
+    fn no_unit_a_frame_carries_whole_is_above_the_largest() {
+        let (mut renderer, _) = scene_renderer(|scene| scene.skin_vertices = 64);
+        let mut texture = Texture {
+            format: TextureFormat::Rgba8Srgb,
+            width: 2,
+            height: 2,
+            mips: 1,
+            texels: Vec::new(),
+        };
+        texture.texels = vec![9; texture.bytes() as usize];
+        let weight = SkinVertex { joints: [0; 4], weights: [255, 0, 0, 0] };
+        let mut skinned = Mesh { bones: 1, skin: vec![weight; 4], ..mesh("mat", 1) };
+        skinned.parts[0].pipeline = Pipeline::new(Pipeline::SKINNED).expect("an axis");
+        let assets = vec![
+            handle("tex", texture),
+            handle("mat", material(Some("tex"))),
+            handle("skinned", skinned),
+            handle("mesh", mesh("mat", 1)),
+            handle("block", block("mesh", 2)),
+        ];
+        let region = lactose_ecs::RegionId(1);
+        renderer.admit(&RegionArrival { region, assets: &assets }).expect("admitted");
+        let units = renderer.scene.as_ref().expect("a scene").units();
+        // Every kind of segment but a texture's: the index pool's word, a skin vertex, a
+        // mesh table record, a cluster, a vertex, a material record and a static instance.
+        let mut kinds = units.clone();
+        kinds.sort_unstable();
+        kinds.dedup();
+        assert_eq!(kinds, [4, 8, 16, 24, 32, 72, 96]);
+        assert_eq!(units.iter().max(), Some(&u64::from(SceneDesc::LARGEST_WHOLE_UNIT)));
+    }
+
+    #[test]
+    fn a_cycle_of_regions_takes_the_lowest_fit_and_leaves_each_pool_one_range() {
+        let (mut renderer, timeline) = scene_renderer(|scene| {
+            scene.static_instances = 64;
+            scene.mesh_records = 96;
+            scene.clusters = 64;
+            scene.vertices = 256;
+            scene.index_bytes = 512;
+            scene.materials = 16;
+        });
+        let ranges = |renderer: &Renderer, pool| {
+            renderer.scene.as_ref().expect("a scene").free_ranges(pool).to_vec()
+        };
+        let capacity =
+            |renderer: &Renderer, pool: Pool| renderer.memory().pools[pool as usize].capacity;
+        let pools = [
+            Pool::StaticSlots,
+            Pool::MeshRecords,
+            Pool::Clusters,
+            Pool::Vertices,
+            Pool::IndexBytes,
+            Pool::Materials,
+        ];
+        // Each region its own material, a mesh of one to four clusters and a block of one
+        // to three instances; a region of an odd step leaves after two more arrive.
+        let mut held = Vec::new();
+        let mut value = 0;
+        for step in 0_u32..24 {
+            let names = ["mat", "mesh", "block"].map(|what| format!("{step}-{what}"));
+            let assets = vec![
+                handle(&names[0], material(None)),
+                handle(&names[1], mesh(&names[0], 1 + step % 4)),
+                handle(&names[2], block(&names[1], 1 + step % 3)),
+            ];
+            let region = lactose_ecs::RegionId(u64::from(step) + 1);
+            let count = u64::from(1 + step % 3);
+            let free = ranges(&renderer, Pool::StaticSlots);
+            let lowest = free.iter().find(|&&(_, length)| length >= count).expect("room").0;
+            renderer.admit(&RegionArrival { region, assets: &assets }).expect("admitted");
+            let first = renderer.region(region).expect("held").block.expect("a block").first;
+            // The static slots follow the four dynamic ones.
+            assert_eq!(u64::from(first.index() - 4), lowest, "step {step}: the lowest fit");
+            held.push(region);
+            if step >= 2 && step % 2 == 1 {
+                let leaving = held.remove(held.len() - 3);
+                renderer.release(leaving).expect("held");
+            }
+            value += 1;
+            renderer.prepare().expect("prepared");
+            end(&mut renderer, timeline, value, true);
+        }
+        for region in held {
+            renderer.release(region).expect("held");
+        }
+        for pool in pools {
+            assert_eq!(ranges(&renderer, pool), [(0, capacity(&renderer, pool))], "{pool:?}");
+            assert_eq!(renderer.memory().pools[pool as usize].used, 0, "{pool:?}");
         }
     }
 }

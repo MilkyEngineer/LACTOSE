@@ -7,7 +7,7 @@
 //! Under rhi-api the layer's synchronisation validation tracks no shader access, and every
 //! dependency between the scatter and the draw passes through device addresses, so a clean
 //! run is no evidence for the scatter's barriers. What the scatter wrote is read back
-//! instead, through a copy of the instance buffer, which is in device-only memory, into a
+//! instead, through a copy of the place, turn and base streams, in device-only memory, into a
 //! `Readback` buffer invalidated before the host reads it. A frame held in flight is held
 //! in two ways: behind a `ready` point of its target's import, which the host signals once
 //! the later frame's writes are made, so the GPU starts the held frame after them; and
@@ -37,8 +37,8 @@ use lactose_render_graph::{
     ImageImport, RenderGraph,
 };
 use lactose_renderer::{
-    CameraData, CameraLatch, FrameStats, FrameView, InstanceRecord, LatchedCamera, Opened,
-    Projection, Renderer, RendererDesc, ScatterEntry, Shaders, shader,
+    CameraData, CameraLatch, FrameStats, FrameView, InstancePlace, InstanceTurn, LatchedCamera,
+    Opened, Projection, Renderer, RendererDesc, ScatterEntry, SceneInstance, Shaders, shader,
 };
 use lactose_rhi_api::conformance::LagRate;
 use lactose_rhi_api::{
@@ -52,9 +52,14 @@ use lactose_rhi_vulkan::VulkanDevice;
 use lactose_task::{Executor, JobContext};
 
 use crate::common::{
-    PATIENCE, RegionLog, Rig, TARGET, executor, in_job, key, placed, row, scatter, simulation,
-    spawn, world_pass,
+    PATIENCE, RegionLog, Rig, TARGET, executor, in_job, instances, key, placed, placements, row,
+    scatter, scattered, simulation, spawn, world_pass,
 };
+
+mod scene;
+
+/// The strides of the place, turn and base streams, each read back into a buffer of its own.
+const STRIDES: [u32; 3] = [InstancePlace::BYTES, InstanceTurn::BYTES, SceneInstance::BASE_BYTES];
 
 /// The target's extent: square, so that the camera's aspect ratio is one.
 const EXTENT: Extent = Extent { width: 128, height: 128 };
@@ -139,13 +144,15 @@ struct Desc {
     backs: usize,
 }
 
-/// One frame's target, and where its copies land: the target's pixels and the instance
-/// buffer's records. A target of its own, so that a frame held in flight shares no image
+/// One frame's target, and where its copies land: the target's pixels and the three
+/// streams' lines. A target of its own, so that a frame held in flight shares no image
 /// with the frame after it.
 struct Back {
     target: ImageHandle,
     pixels: BufferHandle,
-    records: BufferHandle,
+    /// A readback for each stream, in the order of [`STRIDES`]: a copy pass writes each
+    /// destination by one call.
+    records: [BufferHandle; 3],
 }
 
 /// What a frame is drawn with.
@@ -285,12 +292,12 @@ impl Gpu {
         };
         let scratch = device.create_buffer(&scratch).expect("the lag's buffer");
         let lag = Lag { pipeline, scratch, back: readback("lag back", 4) };
-        let records = u64::from(desc.instances) * u64::from(InstanceRecord::BYTES);
+        let lines = |stride: u32| u64::from(desc.instances) * u64::from(stride);
         let backs = (0..desc.backs)
             .map(|_| Back {
                 target: target(),
                 pixels: readback("pixels back", PIXEL_BYTES),
-                records: readback("records back", records),
+                records: STRIDES.map(|stride| readback("records back", lines(stride))),
             })
             .collect();
         let parts = Parts {
@@ -333,7 +340,9 @@ impl Gpu {
         device.destroy_buffer(lag.back).expect("a destroy");
         for back in backs {
             device.destroy_buffer(back.pixels).expect("a destroy");
-            device.destroy_buffer(back.records).expect("a destroy");
+            for records in back.records {
+                device.destroy_buffer(records).expect("a destroy");
+            }
             device.destroy_image(back.target).expect("a destroy");
         }
     }
@@ -345,12 +354,12 @@ impl Parts {
     }
 
     /// Prepares, declares, records, latches and submits a frame, which draws into
-    /// `shot.back`'s target and copies the target and the instance buffer into its
+    /// `shot.back`'s target and copies the target and the three streams into its
     /// readbacks. Any refusal fails the test.
     fn frame(&mut self, ctx: &mut JobContext<'_>, shot: Shot) -> Drawn {
         let stats = self.renderer.prepare().expect("the frame prepares");
         let back = &self.backs[shot.back];
-        let size = u64::from(self.instances) * u64::from(InstanceRecord::BYTES);
+        let lines = u64::from(self.instances);
         let recorded = {
             let mut decl = FrameDecl::new(1);
             let graphics = |state| StateOn { state, queue: QueueRole::Graphics };
@@ -376,7 +385,7 @@ impl Parts {
                 })
             };
             let pixels = readback("pixels back", back.pixels);
-            let records = readback("records back", back.records);
+            let records = back.records.map(|buffer| readback("records back", buffer));
             let lag_back = shot.lag.map(|rounds| (rounds, readback("lag back", self.lag.back)));
             let (pipeline, scratch) = (self.lag.pipeline, self.lag.scratch);
             let lag = lag_back.map(|(rounds, back)| {
@@ -403,9 +412,10 @@ impl Parts {
             });
             let view = FrameView { target, extent: EXTENT, fraction: shot.fraction };
             let declared = self.renderer.declare(&mut decl, &view).expect("the frame declares");
-            let instances = declared.instances;
-            let mut sources = vec![instances];
-            let mut destinations = vec![pixels, records];
+            let streams = [declared.places, declared.turns, declared.bases];
+            let mut sources = streams.to_vec();
+            let mut destinations = vec![pixels];
+            destinations.extend(records);
             if let Some((scratch, back)) = lag {
                 sources.push(scratch);
                 destinations.push(back);
@@ -422,8 +432,12 @@ impl Parts {
                     let rect = Rect { x: 0, y: 0, extent: EXTENT };
                     let whole = BufferImageCopy { buffer_offset: 0, mip: 0, layer: 0, rect };
                     pass.copy_image_to_buffer(target, pixels, &[whole]);
-                    let all = BufferCopy { source_offset: 0, destination_offset: 0, size };
-                    pass.copy_buffer(instances, records, &[all]);
+                    // The three streams, each whole: places, turns, bases.
+                    for ((stream, out), stride) in streams.into_iter().zip(records).zip(STRIDES) {
+                        let size = lines * u64::from(stride);
+                        let all = BufferCopy { source_offset: 0, destination_offset: 0, size };
+                        pass.copy_buffer(stream, out, &[all]);
+                    }
                     if let Some((scratch, back)) = lag {
                         let word = BufferCopy { source_offset: 0, destination_offset: 0, size: 4 };
                         pass.copy_buffer(scratch, back, &[word]);
@@ -485,14 +499,15 @@ impl Parts {
         out
     }
 
-    /// The first `count` records set `back`'s readback holds. Its frame is reached.
-    fn records(&self, back: usize, count: u32) -> Vec<InstanceRecord> {
-        let mut out = Vec::new();
-        let len = u64::from(count) * u64::from(InstanceRecord::BYTES);
-        self.read(self.backs[back].records, len, |bytes| {
-            out.extend(bytes.as_chunks::<128>().0.iter().map(InstanceRecord::from_bytes));
+    /// The first `count` slots' lines set `back`'s readback holds. Its frame is reached.
+    fn records(&self, back: usize, count: u32) -> Vec<SceneInstance> {
+        let streams: [Vec<u8>; 3] = core::array::from_fn(|i| {
+            let mut bytes = Vec::new();
+            let len = u64::from(count) * u64::from(STRIDES[i]);
+            self.read(self.backs[back].records[i], len, |lent| bytes.extend_from_slice(lent));
+            bytes
         });
-        out
+        instances(&streams[0], &streams[1], &streams[2])
     }
 
     fn read(&self, buffer: BufferHandle, len: u64, mut take: impl FnMut(&[u8])) {
@@ -570,16 +585,17 @@ enum Side {
 }
 
 /// The reference image of `records` drawn at `fraction` with `camera`: each slot's triangle
-/// from `InstanceRecord::drawn`, `CellTransform::apply` and `CameraData::clip` in 32-bit
+/// from `SceneInstance::drawn`, `CellTransform::apply` and `CameraData::clip` in 32-bit
 /// floats, as the vertex stage computes it, then each pixel's centre against its edges in
 /// `f64`. Clip space is `y` up and the framebuffer's origin its top left.
-fn reference(records: &[InstanceRecord], camera: &CameraData, fraction: f32) -> Vec<Expected> {
+fn reference(records: &[SceneInstance], camera: &CameraData, fraction: f32) -> Vec<Expected> {
     let (width, height) = (f64::from(EXTENT.width), f64::from(EXTENT.height));
     let triangles: Vec<([[f64; 2]; 3], [u8; 4])> = records
         .iter()
         .enumerate()
         .filter_map(|(slot, record)| {
-            let drawn = record.drawn(fraction, camera.cell)?;
+            // The triangle pass reads no scale ("The swap").
+            let drawn = record.drawn(fraction, camera.cell)?.transform;
             let window = shader::TRIANGLE.map(|vertex| {
                 let [x, y, z, w] = camera.clip(drawn.apply(vertex)).map(f64::from);
                 assert!(w > 0.0 && z > 0.0 && z < w, "slot {slot} lies inside the depth range");
@@ -708,9 +724,10 @@ fn many_duplicates_across_workgroups_scatter_the_kept_row() {
         for n in 1..=u64::from(N) {
             let slot = gpu.renderer.slots().get(WorldKind::Server, key(n));
             let record = records[slot.expect("every instance holds a slot").index() as usize];
-            assert_eq!(record.flags, InstanceRecord::LIVE, "instance {n}");
-            assert_eq!((record.base, record.previous), (c0, c0), "instance {n}: the base");
-            assert_eq!(record.current, kept(n), "instance {n}: the kept row");
+            let (flags, previous, current, base) = scattered(&record);
+            assert_eq!(flags, InstancePlace::LIVE, "instance {n}");
+            assert_eq!((base, previous), (c0, c0), "instance {n}: the base");
+            assert_eq!(current, kept(n), "instance {n}: the kept row");
         }
         let entries = gpu.renderer.batch().entries();
         let both = ScatterEntry::TAKE_BASE | ScatterEntry::HAS_BASE;
@@ -961,9 +978,9 @@ fn a_region_a_held_frame_reads_is_not_reopened() {
     for hold in [Hold::Gate, Hold::Lag] {
         holding("a_region_a_held_frame_reads_is_not_reopened", desc, hold, |gpu, held| {
             let record = gpu.records(0, 1)[0];
-            let scattered = (record.previous, record.current, record.flags);
-            let own = (held.row, held.row, InstanceRecord::LIVE);
-            assert_eq!(scattered, own, "{hold:?}: frame 1's own row");
+            let (flags, previous, current, _) = scattered(&record);
+            let own = (held.row, held.row, InstancePlace::LIVE);
+            assert_eq!((previous, current, flags), own, "{hold:?}: frame 1's own row");
             let wait = Opened::Wait(held.first.point);
             assert_eq!(held.opened, wait, "{hold:?}: open waits for frame 1");
             assert_eq!(held.second.stats.entries, 0);
@@ -1000,7 +1017,7 @@ fn a_held_frame_draws_with_its_own_camera() {
 /// held behind a gate, draws instance 1 at `x = -0.8`; frame 2, submitted after it, moves
 /// the instance to `x = 0.8`; then the gate opens. Frame 1's records and image are its own,
 /// and frame 2's are the move, from frame 1's placement as its base. Frame 2's scatter is
-/// held behind frame 1's draw by the instance buffer's import from `ShaderRead`, and, as
+/// held behind frame 1's draw by the streams' imports from `ShaderRead`, and, as
 /// frame 2 is declared, also by the entries' import from `Undefined`, a full execution
 /// dependency: a build that drops the first alone is correct by the specification, and no
 /// device fails it.
@@ -1023,12 +1040,12 @@ fn a_held_frame_draws_its_own_records_though_the_next_frame_moves_them() {
         gpu.reached(first.point);
         gpu.reached(second.point);
         let records = gpu.records(0, 1);
-        assert_eq!((records[0].previous, records[0].current), (from, from), "frame 1's own");
+        assert_eq!(placements(&records[0]), (from, from), "frame 1's own");
         let expected = reference(&records, &first.camera.data, 1.0);
         assert!(surely(&expected, 0) > 100, "frame 1 shows the instance");
         compare("frame 1", &gpu.pixels(0), &expected);
         let records = gpu.records(1, 1);
-        assert_eq!((records[0].base, records[0].current), (from, to), "frame 2's move");
+        assert_eq!((records[0].base, placements(&records[0]).1), (from, to), "frame 2's move");
         compare("frame 2", &gpu.pixels(1), &reference(&records, &second.camera.data, 1.0));
     });
 }
@@ -1098,7 +1115,7 @@ fn a_freed_slot_produces_no_fragment() {
         let before = reference(&gpu.records(0, 2), &first.camera.data, 1.0);
         compare("frame 1", &gpu.pixels(0), &before);
         let records = gpu.records(1, 2);
-        assert_eq!((records[0].flags, records[1].flags), (0, InstanceRecord::LIVE));
+        assert_eq!((records[0].place.flags, records[1].place.flags), (0, InstancePlace::LIVE));
         let after = reference(&records, &second.camera.data, 1.0);
         assert!(surely(&after, 1) > 100, "slot 1, the highest held, is drawn");
         let pixels = gpu.pixels(1);
@@ -1152,8 +1169,8 @@ fn slots_freed_by_one_run_and_given_by_the_next_hold_the_new_instances() {
             let slot = slot.expect("every new instance holds a slot").index();
             assert!(slot < N, "instance {n} takes a freed slot");
             let record = records[slot as usize];
-            let held = (record.flags, record.current);
-            assert_eq!(held, (InstanceRecord::LIVE, given(n)), "slot {slot}: the new instance");
+            let held = (record.place.flags, placements(&record).1);
+            assert_eq!(held, (InstancePlace::LIVE, given(n)), "slot {slot}: the new instance");
         }
     });
 }
@@ -1206,7 +1223,7 @@ fn the_dispatches_of_two_runs_each_apply_their_own_entries() {
         assert_eq!(host.len(), given as usize);
         let records = gpu.records(0, given);
         for (slot, (device, host)) in records.iter().zip(&host).enumerate() {
-            assert_eq!(device, host, "slot {slot}: the host's rule");
+            assert_eq!(scattered(device), scattered(host), "slot {slot}: the host's rule");
         }
     });
 }
@@ -1260,8 +1277,11 @@ fn a_world_stepped_and_extracted_renders_as_the_reference() {
         assert_eq!(drawn.stats.entries, INSTANCES, "every instance moved");
         gpu.reached(drawn.point);
         let records = gpu.records(0, INSTANCES);
-        assert_eq!(records, host, "the scatter is the host's rule");
-        assert!(records.iter().all(|r| r.previous != r.current), "each is drawn between two");
+        let device: Vec<_> = records.iter().map(scattered).collect();
+        let host: Vec<_> = host.iter().map(scattered).collect();
+        assert_eq!(device, host, "the scatter is the host's rule");
+        let moving = |r: &SceneInstance| placements(r).0 != placements(r).1;
+        assert!(records.iter().all(moving), "each is drawn between two");
         let expected = reference(&records, &drawn.camera.data, 0.5);
         for slot in 0..INSTANCES as usize {
             assert!(surely(&expected, slot) > 100, "slot {slot} is in view");

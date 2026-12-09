@@ -50,6 +50,7 @@ pub(super) const BODIES: &[(&str, Body)] = &[
     ("draw_parameters_reach_the_shader", draw_parameters_reach_the_shader),
     ("indexed_indirect_draw_matches_the_reference", indexed_indirect_draw_matches_the_reference),
     ("indirect_count_draws_where_reported", indirect_count_draws_where_reported),
+    ("indices_of_2_24_and_above_reach_the_shader", indices_of_2_24_and_above_reach_the_shader),
     ("dispatch_writes_through_an_address", dispatch_writes_through_an_address),
     (
         "dispatches_of_one_pass_see_each_others_writes",
@@ -861,6 +862,52 @@ fn indexed_indirect_draw_matches_the_reference(ctx: &Ctx<'_>) -> Applies {
     };
     let got = indirect(ctx, &*device, &draw, None);
     compare(ctx, &got, "both records drawn", |x, y| expected_triangles(&[LEFT, RIGHT], x, y));
+    Ok(())
+}
+
+/// The first index past the `2^24 - 1` that a Vulkan device without `fullDrawIndexUint32`
+/// is held to; `wide.vs_main` reads the position at its vertex id less this.
+const WIDE: u32 = 1 << 24;
+
+fn indices_of_2_24_and_above_reach_the_shader(ctx: &Ctx<'_>) -> Applies {
+    let device = ctx.device();
+    let image = target(ctx, &*device);
+    let pipeline = simple(ctx, &*device, "wide");
+    let mut bytes = positions(&LEFT, 0.5);
+    bytes.extend(positions(&RIGHT, 0.5));
+    let mut encoder = ctx.encoder(&*device, G);
+    let source = address_source(ctx, &*device, &mut *encoder, &bytes);
+    // The left triangle's indices are `2^24` on, drawn directly; the right's are `2^24 + 3`
+    // on, drawn by an indirect record, as the renderer draws. Neither has a base vertex.
+    let index_bytes: Vec<u8> = (WIDE..WIDE + 6).flat_map(u32::to_le_bytes).collect();
+    let indices = ctx.upload(&*device, BufferUsage::INDEX, &index_bytes);
+    let args = IndexedIndirectArgs {
+        index_count: 3,
+        instance_count: 1,
+        first_index: 3,
+        base_vertex: 0,
+        first_instance: 0,
+    };
+    let arguments = ctx.upload(&*device, BufferUsage::INDIRECT, &args.to_bytes());
+    encoder.transition_buffers(&[
+        buffer_to(indices, BufferState::Undefined, BufferState::Index, G),
+        buffer_to(arguments, BufferState::Undefined, BufferState::Indirect, G),
+    ]);
+    let reach = [BufferReach { buffer: source, state: BufferState::ShaderRead }];
+    cleared(&mut *encoder, image, [0.0; 4], PassReach { slots: &[], buffers: &reach });
+    encoder.bind_graphics_pipeline(pipeline);
+    encoder.push_address(0, source, 0);
+    encoder.push_bytes(16, &float_bytes(&colour(DRAWN)));
+    encoder.bind_index_buffer(indices, 0);
+    encoder.draw_indexed(0..3, 0, 0..1);
+    encoder.draw_indexed_indirect(arguments, 0, 1, IndexedIndirectArgs::BYTES);
+    encoder.end_pass();
+    let out = image_out(ctx, &*device, &mut *encoder, image, ImageState::ColourAttachment);
+    run(ctx, &*device, G, &mut [encoder]);
+    let got = pixels(ctx, &*device, out);
+    compare(ctx, &got, "both triangles placed from indices of 2^24 on", |x, y| {
+        expected_triangles(&[LEFT, RIGHT], x, y)
+    });
     Ok(())
 }
 
