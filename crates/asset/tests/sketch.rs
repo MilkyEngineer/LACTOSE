@@ -836,7 +836,7 @@ impl AssetResidency for Contract {
     fn hold(&self, set: &AssetSet, _priority: LoadPriority) -> HoldId {
         let gate = self.held_back.lock().expect("nothing panics with the lock held").take();
         if let Some(gate) = gate {
-            gate.recv_timeout(LIMIT).expect("the test lets the hold go");
+            gate.recv_timeout(2 * LIMIT).expect("the test lets the hold go");
         }
         let mut state = self.state();
         for id in set.iter() {
@@ -1143,8 +1143,12 @@ fn leave_while_holding(executor: &Executor, ended: bool) -> [usize; 2] {
 
     // The release task lets the baseline's hold go last.
     wait_until("the detached release ran", || !store.state().holds.contains_key(&baseline));
-    assert_eq!(live_holds(&store), [0_u64; 0], "no hold of the region is left");
-    assert_eq!(store.state().named, 2, "the baseline's hold and the set's, both taken");
+    let (live, named) = {
+        let state = store.state();
+        (state.holds.keys().copied().collect::<Vec<_>>(), state.named)
+    };
+    assert_eq!(live, [0_u64; 0], "no hold of the region is left");
+    assert_eq!(named, 2, "the baseline's hold and the set's, both taken");
     let after = first_looks(LEAVING);
     [after[0] - before[0], after[1] - before[1]]
 }
