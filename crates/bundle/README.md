@@ -1,7 +1,8 @@
 # lactose-bundle
 
 The region bundle format shared by RICOTTA, SILO, SKIM and MILKMAN: how a cooked entity gets
-its identity, what a region's cooked baseline is, and what an overlay against it is.
+its identity, what a region's cooked baseline is, what an overlay against it is, and which
+regions a cooked world has.
 
 | | |
 |---|---|
@@ -9,9 +10,19 @@ its identity, what a region's cooked baseline is, and what an overlay against it
 | Determinism boundary | inside |
 | Unsafe | none, `#![forbid(unsafe_code)]` |
 
-It depends on `lactose-core` and, for the `AssetSet` type only, on `lactose-asset-api`. It does
-not depend on `lactose-reflect` or `lactose-ecs`: component and field bytes are opaque here,
-stored under their `ComponentKey` and `FieldId`.
+It depends on `lactose-core` and on `lactose-asset-api`: for `AssetSet`, and for what makes
+the region layout an asset of a store (`Asset`, `AssetId`, `AssetKind`, `CookedAsset`,
+`Loader`). It does not depend on `lactose-reflect` or `lactose-ecs`: component and field
+bytes are opaque here, stored under their `ComponentKey` and `FieldId`, and a region and its
+cell are plain integers.
+
+**Status: implemented, with streaming's part a facade (D175).** The baseline and the
+overlay run and are tested as before, at the bytes they had. What D175 adds has final
+signatures and rules: the format version of each kind of document, `Baseline::spawnable`
+and the accessors of `RegionLayout` run; `Baseline::with_spawnable`, and the constructor,
+the codec, `cook` and the loader of `RegionLayout`, are `todo!()` until the lane
+`cook-region`. `tests/format.rs` holds each of their rules in a test `#[ignore]`d with that
+lane's name, so no test that runs today reaches a `todo!()`.
 
 ## What it holds
 
@@ -21,12 +32,25 @@ stored under their `ComponentKey` and `FieldId`.
 | `ComponentSchema`, `FieldLayout` | A component's schema version, size, layout digest and field layout, carried by every document that holds its bytes |
 | `write_table`, `read_table` | A schema table's bytes as the documents carry them, for a format that embeds one (`lactose-persist`'s section) |
 | `Baseline`, `Archetype`, `Column`, `BaselineRow` | A region's cooked entities as columns of raw component bytes per archetype, with the region's asset set |
+| `Baseline::assets`, `Baseline::spawnable`, `Baseline::with_spawnable` | The two asset sets a baseline declares: what the cooked region holds, and what may be spawned in it (D175; the second from baseline format 3) |
+| `RegionLayout`, `LayoutEntry`, `RegionLayoutLoader` | The cooked region layout: each region's cell, seed and current baseline, one asset under `RegionLayout::NAME` (D175, facade) |
+| `BASELINE_FORMAT_VERSION`, `OVERLAY_FORMAT_VERSION`, `LAYOUT_FORMAT_VERSION` | The format version of each kind of document, each its own |
 | `Overlay`, `Record` | The seven record kinds of architecture section 15.2, keyed by `NetId` |
 | `ComponentData` | One component's bytes |
 | `Baseline::encode`, `Baseline::decode`, `Baseline::content_hash` | Canonical bytes and the baseline content hash |
 | `Overlay::encode`, `Overlay::decode`, `Overlay::digest` | Canonical bytes and the overlay digest |
 | `Overlay::check_against`, `Overlay::rebase` | Whether an overlay fits a baseline, and the patched-baseline rule |
 | `MAX_COMPONENT_BYTES`, `MAX_DOCUMENT_BYTES` | The size limits |
+
+## What each consumer needs
+
+| Consumer | Needs | Where |
+|---|---|---|
+| `cook-region` (RICOTTA) | Write a baseline with both asset sets, and the layout of the world it cooked, as assets of a pack | `Baseline::from_rows(.., assets, ..)` then `with_spawnable`; `lactose_asset::RegionBaseline::cook`; `RegionLayout::from_entries` and `cook`, the pair `PackBuilder::add` takes |
+| `lactose-sim` | The atlas of a cooked world without parsing anything | `RegionLayout::entries`, read by `RegionAtlas::from_layout` |
+| `lactose-app`'s streaming driver (`stream-impl`) | Which baseline and seed a region loads with; the assets to hold for it | `RegionLayout::entry(region)`; `Baseline::assets` and `Baseline::spawnable`; `RegionLayoutLoader` for the store |
+| `lactose-persist` (`persist-stream`) | Sections whose bytes do not move when the baseline's format does | `OVERLAY_FORMAT_VERSION` is the overlay's own |
+| `lactose-net` (milestone 4) | The same overlay bytes on the wire | `Overlay`, unchanged |
 
 ## Rules a caller should know
 
@@ -55,6 +79,48 @@ loader compares it (`crates/ecs/README.md`, Regions).
 for every row, back to back, so loading an archetype is one copy per column: a reference is
 loaded as exported, since it holds an origin key or an `AssetId`, each the same on every
 machine, an owner excepted (architecture section 7). Rows are in ascending `NetId` order.
+
+**A region's asset set.** A baseline declares two sets, disjoint and each ascending by ID.
+`assets` is what the cooked region holds: every asset its rows name through an asset
+reference at any depth of a component, and whatever the cook adds for the region itself (the
+static-instance block, the collision mesh). `spawnable` is what may be spawned in the
+region at run time and is not already in `assets`: the cooker's declaration, from the
+region's spawners and what the game's data says they produce. `with_spawnable` leaves out
+of it any ID `assets` holds, so the two never share one whatever the cooker passes. This
+crate holds both sets and checks neither against the rows: component bytes are opaque here,
+so the cooker, which has the registry, computes `assets` from the rows it writes, and a
+cook whose set omits a row's asset is the cooker's defect and the cooker's test. Outside
+this crate, the set a loaded region is given is the union of `assets`, `spawnable` and the
+assets its residents name beyond both (`lactose_persist::RegionRecords::assets` for saved
+records, `lactose_sim::RegionLifecycle::take_resident_assets` for a live region); the
+store resolves that union to the region's version table. Both sets are part of the
+baseline's bytes and so of its content hash: a baseline whose spawnable set changed is
+another baseline, and records against the old one are rebased.
+
+**The region layout.** One document per cooked world, the asset named
+`RegionLayout::NAME`: for each region its `RegionId` bits, its atlas cell, the seed it is
+created with when it loads in its cooked state, and the content hash of its current
+baseline. Entries ascend by region; a region placed twice or two regions at one cell is
+`InvalidData` when built and when decoded; two regions may name one baseline. The layout
+does not declare its baselines as dependencies: a world reads the layout whole when it
+starts and fetches each baseline, by `lactose_asset::RegionBaseline::id(entry.baseline)`,
+when its region is wanted. A re-cook that changes a region publishes its new baseline
+under a new name and the layout again, as a new version of the one layout asset. A region
+that loads from saved records takes the seed its records carry and not the layout's, so the
+random streams a save drew from go on after a re-cook.
+
+**Formats.** Each kind of document has its own format version, in bytes four and five,
+and a decoder refuses every other version of its kind with `VersionMismatch`; nothing
+converts a document from one format to another.
+
+| Document | Magic | This build | What moves it next | Rule when it moves |
+|---|---|---|---|---|
+| `Baseline` | `LBAS` | 2 | Format 3 (`cook-region`, D175): the spawnable set, a second ID list after the asset set | `BASELINE_FORMAT_VERSION` and `lactose_asset::RegionBaseline`'s `FORMAT_VERSION` move in one change; a format-2 baseline is refused and re-cooked; the change pins golden bytes for format 3 and a test that the format-2 bytes are refused |
+| `Overlay` | `LOVL` | 2 | Nothing in milestone 3 | An overlay names its baseline by content hash and holds none of its bytes, so the baseline's format 3 does not move it: a save's sections and a relevance message keep their bytes, and `overlay_matches_its_golden_bytes` does not change in `cook-region`'s diff |
+| `RegionLayout` | `LLAY` | 1 | New at format 1 (`cook-region`, D175) | The change that fills the codec pins its golden bytes; `RegionLayout`'s `Asset::FORMAT_VERSION` is `LAYOUT_FORMAT_VERSION` by definition |
+
+Before D175 the two documents shared one private version constant, both at 2. Splitting it
+changed no byte: the golden bytes of `tests/format.rs` are the ones they were.
 
 **Overlay.** Each state of a region has one record set:
 
@@ -92,12 +158,15 @@ the values and whatever the column; `lactose-persist`'s `RegionRecords::rebase` 
 result and diffs it again to the canonical set.
 
 **Encoding.** Little-endian, `u32` counts, a magic and format version in front and the xxh64
-of everything before it at the end. This build writes and reads format 2, which added the
-layout digest to each schema of the table; a format-1 document is refused with
-`VersionMismatch`, so a document cooked before it is re-cooked. That trailing hash is the content hash, and a document
-keeps it, so `content_hash` and `digest` cost nothing. The layout tables are in the crate
-documentation and on `Baseline` and `Overlay`; golden bytes for both documents are pinned in
-`tests/format.rs`. Compression is not part of the format: `io` and `persist` wrap these bytes.
+of everything before it at the end. This build writes and reads format 2 of the baseline and
+of the overlay, which added the layout digest to each schema of the table; a format-1
+document is refused with `VersionMismatch`, so a document cooked before it is re-cooked
+("Formats" above has each kind's version and what moves it). That trailing hash is the
+content hash, and a document keeps it, so `content_hash` and `digest` cost nothing. The
+layout tables are in the crate documentation and on `Baseline`, `Overlay` and
+`RegionLayout`; golden bytes for the baseline and the overlay are pinned in
+`tests/format.rs`, and `cook-region` pins the layout's and format 3's there. Compression is
+not part of the format: `io` and `persist` wrap these bytes.
 
 **Untrusted input.** `decode` returns `lactose_core::Error` and never panics. It refuses more
 than `MAX_DOCUMENT_BYTES` (256 MiB) before reading anything, checks every count against the

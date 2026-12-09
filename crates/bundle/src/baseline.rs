@@ -5,9 +5,9 @@ use std::collections::BTreeSet;
 use lactose_asset_api::{AssetId, AssetSet};
 use lactose_core::{ComponentKey, NetId, Result};
 
-use crate::ComponentData;
 use crate::codec::{Reader, Writer, invalid, strictly_ascending};
 use crate::schema::{self, ComponentSchema};
+use crate::{BASELINE_FORMAT_VERSION, ComponentData};
 
 const MAGIC: [u8; 4] = *b"LBAS";
 
@@ -89,7 +89,9 @@ impl Archetype {
 }
 
 /// The cooked baseline of one region: its entities as rows grouped by archetype, the
-/// schema of every component they carry, and the region's asset set.
+/// schema of every component they carry, and the two asset sets the region is cooked
+/// with, the one its cooked state needs ([`assets`](Self::assets)) and the one it may
+/// spawn from ([`spawnable`](Self::spawnable)).
 ///
 /// Component bytes are opaque here. A document is immutable and always canonical:
 /// archetypes are ordered by component key list, rows by [`NetId`] and columns by
@@ -102,6 +104,7 @@ impl Archetype {
 /// | Part | Layout |
 /// |---|---|
 /// | asset set | `u32` count, then each [`AssetId`] as `u64`, strictly ascending, never zero |
+/// | spawnable set, from format 3 | as the asset set, and sharing no ID with it. Format 2, which this build writes, has no such part, and a format-2 baseline spawns from nothing beyond its asset set (`README.md`, "Formats") |
 /// | schema table | `u32` count, then each schema, strictly ascending by component key; exactly the components some archetype has |
 /// | schema | `u64` component key, `u32` schema version, `u32` element size, `u64` layout digest, `u32` field count, then per field `u16` field ID, `u32` offset, `u32` size, strictly ascending by field ID ([`write_table`](crate::write_table)) |
 /// | archetypes | `u32` count, then each archetype, strictly ascending by component key list |
@@ -111,6 +114,9 @@ impl Archetype {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Baseline {
     assets: AssetSet,
+    /// Disjoint from `assets`. Empty in every baseline this build makes or reads, since
+    /// format 2 has no part for it.
+    spawnable: AssetSet,
     schemas: Vec<ComponentSchema>,
     archetypes: Vec<Archetype>,
     /// Every row ID with the index of its archetype, ascending by ID.
@@ -165,10 +171,42 @@ impl Baseline {
         Self::assemble(assets, schemas, archetypes, None)
     }
 
-    /// The region's asset set: every asset the baseline's entities refer to.
+    /// The region's cooked asset set: every asset the region needs in its cooked state.
+    /// That is every asset a row of the baseline names in an asset reference at any
+    /// depth, and every asset cooked for the region that no row names: its static
+    /// instance block, its collision mesh, and whatever else a cook step adds to the
+    /// region (`README.md`, "A region's asset set"). The cooker computes it, and this
+    /// crate cannot check it, since component bytes are opaque here.
     #[must_use]
     pub fn assets(&self) -> &AssetSet {
         &self.assets
+    }
+
+    /// The region's spawnable set (architecture section 14): the assets an entity spawned
+    /// in the region at run time may name without the spawn being an asset failure, beyond
+    /// [`assets`](Self::assets). The two are disjoint: an asset the cooked state already
+    /// needs is spawnable by being in `assets`, and is listed there alone, so that one
+    /// content has one document. A region's asset set holds both
+    /// (`README.md`, "A region's asset set").
+    ///
+    /// Empty for every baseline this build makes or decodes: the part is format 3's.
+    #[must_use]
+    pub fn spawnable(&self) -> &AssetSet {
+        &self.spawnable
+    }
+
+    /// This baseline declaring `spawnable` as its spawnable set, in place of the one it
+    /// has: the same rows, schemas and asset set, a new content hash unless the set is
+    /// the one it had. Every ID of `spawnable` that [`assets`](Self::assets) holds is left
+    /// out, so the two stay disjoint whatever the cooker passes.
+    ///
+    /// Fails with `ErrorKind::ResourceExhausted` if the encoding would exceed
+    /// [`MAX_DOCUMENT_BYTES`](crate::MAX_DOCUMENT_BYTES), and never otherwise.
+    ///
+    /// Format 3's, with [`BASELINE_FORMAT_VERSION`]'s move: `todo!()` until `cook-region`.
+    #[allow(unused_variables, reason = "facade: the body is `cook-region`'s (D175)")]
+    pub fn with_spawnable(self, spawnable: AssetSet) -> Result<Self> {
+        todo!("cook-region: the spawnable set is baseline format 3's (D175)")
     }
 
     /// The schema of every component some row has, strictly ascending by component.
@@ -226,7 +264,7 @@ impl Baseline {
     /// not the canonical encoding of a baseline. A successful decode re-encodes to exactly
     /// `bytes`.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let (mut reader, hash) = Reader::open(bytes, MAGIC)?;
+        let (mut reader, hash) = Reader::open(bytes, MAGIC, BASELINE_FORMAT_VERSION)?;
 
         let mut assets = AssetSet::new();
         let mut previous = AssetId::NONE;
@@ -309,7 +347,7 @@ impl Baseline {
             Some(hash) => hash,
             None => seal(&assets, &schemas, &archetypes)?.1,
         };
-        Ok(Self { assets, schemas, archetypes, index, hash })
+        Ok(Self { assets, spawnable: AssetSet::new(), schemas, archetypes, index, hash })
     }
 }
 
@@ -318,7 +356,7 @@ fn seal(
     schemas: &[ComponentSchema],
     archetypes: &[Archetype],
 ) -> Result<(Vec<u8>, u64)> {
-    let mut writer = Writer::new(MAGIC);
+    let mut writer = Writer::new(MAGIC, BASELINE_FORMAT_VERSION);
     writer.count(assets.len());
     for id in assets.iter() {
         writer.u64(id.to_bits());

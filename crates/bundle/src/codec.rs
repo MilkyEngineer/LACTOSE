@@ -1,17 +1,16 @@
-//! The byte-level rules both documents share.
+//! The byte-level rules the documents share.
 //!
 //! A document is a 4-byte magic, a `u16` format version, a zero `u16`, the body, and the
 //! xxh64 of every preceding byte. All integers are little-endian and every count is a
-//! `u32`. Nothing depends on the host's layout, word size or byte order.
+//! `u32`. Nothing depends on the host's layout, word size or byte order. Each kind of
+//! document has a format version of its own (`crate::BASELINE_FORMAT_VERSION` and its
+//! siblings), which its writer and its reader are handed.
 
 use lactose_core::{ComponentKey, Error, ErrorKind, NetId, Result, xxh64};
 
 use crate::MAX_DOCUMENT_BYTES;
 use crate::schema::{self, ComponentSchema};
 
-/// The format version this build writes and reads, for both documents. Format 2 added the
-/// layout digest to each schema of the schema table.
-pub(crate) const FORMAT_VERSION: u16 = 2;
 const HEADER_LEN: usize = 8;
 const TRAILER_LEN: usize = 8;
 
@@ -46,10 +45,11 @@ pub(crate) struct Writer {
 }
 
 impl Writer {
-    pub(crate) fn new(magic: [u8; 4]) -> Self {
+    /// A writer of the kind of document `magic` names, at that kind's format `version`.
+    pub(crate) fn new(magic: [u8; 4], version: u16) -> Self {
         let mut writer = Self { bytes: Vec::new(), overflowed: false };
         writer.bytes(&magic);
-        writer.u16(FORMAT_VERSION);
+        writer.u16(version);
         writer.u16(0);
         writer
     }
@@ -118,8 +118,9 @@ impl<'a> Reader<'a> {
     }
 
     /// Checks the size limit, the magic, the format version and the trailing hash, and
-    /// returns a reader over the body together with that hash.
-    pub(crate) fn open(bytes: &'a [u8], magic: [u8; 4]) -> Result<(Self, u64)> {
+    /// returns a reader over the body together with that hash. `supported` is the one
+    /// format version of this kind of document that this build reads.
+    pub(crate) fn open(bytes: &'a [u8], magic: [u8; 4], supported: u16) -> Result<(Self, u64)> {
         if bytes.len() > MAX_DOCUMENT_BYTES {
             return Err(too_large());
         }
@@ -132,10 +133,10 @@ impl<'a> Reader<'a> {
             return Err(invalid("not a document of this kind"));
         }
         let version = header.u16()?;
-        if version != FORMAT_VERSION {
+        if version != supported {
             return Err(Error::new(
                 ErrorKind::VersionMismatch,
-                format!("bundle format {version} is not the supported format {FORMAT_VERSION}"),
+                format!("bundle format {version} is not the supported format {supported}"),
             ));
         }
         if header.u16()? != 0 {
