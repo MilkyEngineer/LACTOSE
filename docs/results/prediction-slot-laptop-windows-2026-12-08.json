@@ -1,0 +1,47 @@
+{
+  "arch": "x86_64",
+  "command": "cargo xtask measure --all --no-device",
+  "commit": "dfd276d15577",
+  "cpu": "12th Gen Intel(R) Core(TM) i7-12650H",
+  "date": "2026-12-08",
+  "figures": {
+    "claimed": 51,
+    "entities": 115,
+    "fixed_colliders": 5,
+    "frames": 152,
+    "physics_bytes": 251041,
+    "physics_restore_us": 103.9,
+    "physics_snapshot_us": 117.9,
+    "proxies": 59,
+    "record_bytes": 14892,
+    "record_us": 103.4,
+    "restore_us": 128.0,
+    "ring_bytes_again_us": 0.7,
+    "ring_bytes_first_us": 18574.0,
+    "ring_depth": 60,
+    "ring_physics_bytes": 15062460,
+    "rounds": 200,
+    "snapshot_us": 139.3,
+    "take_us": 242.7,
+    "tick": 157,
+    "workers": 4,
+    "world_bytes": 91988,
+    "world_restore_us": 23.7,
+    "world_snapshot_us": 21.4
+  },
+  "load": {
+    "processor_idle_percent": null
+  },
+  "machine": "laptop-windows",
+  "measurement": "prediction-slot",
+  "notes": {},
+  "os": "windows Microsoft Windows [Version 10.0.26300.9974]",
+  "profile": "release",
+  "ran": "cargo nextest run --locked --cargo-profile release --package lactose-app --test integration --run-ignored only --retries 0 --no-capture --no-tests=fail -E 'test(=spike::cost_of_a_prediction_slot)'",
+  "short": false,
+  "topology": {
+    "efficiency": 4,
+    "performance": 6
+  },
+  "workers": "4"
+}

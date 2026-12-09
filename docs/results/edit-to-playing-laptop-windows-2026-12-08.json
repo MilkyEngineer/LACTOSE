@@ -1,0 +1,36 @@
+{
+  "arch": "x86_64",
+  "command": "cargo xtask measure --all --no-device",
+  "commit": "dfd276d15577",
+  "cpu": "12th Gen Intel(R) Core(TM) i7-12650H",
+  "date": "2026-12-08",
+  "figures": {
+    "app_function.median_s": 3.95,
+    "app_function.runs_s": "6.23, 3.95, 3.82, 3.95, 3.99",
+    "copy_target_gib": 2.1,
+    "sketch_system.median_s": 3.56,
+    "sketch_system.runs_s": "6.69, 3.41, 3.56, 3.62, 3.34",
+    "slower_median_s": 3.95
+  },
+  "load": {
+    "processor_idle_percent": 60.30487804878049
+  },
+  "machine": "laptop-windows",
+  "measurement": "edit-to-playing",
+  "notes": {
+    "Copy": "the worktree is removed after the run; its target directory, `measure/edit-to-playing/target` under the workspace's, 2.1 GiB, is kept for the next run's warm build",
+    "Edit `app_function`": "`crates/app/src/runtime.rs`, after `let mut builder = Executor::builder();`",
+    "Edit `sketch_system`": "`game/game-sim/src/sketch.rs`, after `counter.0 = counter.0.wrapping_add(1);`",
+    "Local changes": "not measured: the loop runs on `HEAD` as committed",
+    "Loop": "in a detached worktree of `HEAD` at `measure/edit-to-playing/tree` under the target directory: one warm build before each site, then 5 one-line edits there, each timed from its save to the report line"
+  },
+  "os": "windows Microsoft Windows [Version 10.0.26300.9974]",
+  "profile": "dev",
+  "ran": "cargo run --locked --target-dir ../target -p lactose-app-headless -- 1",
+  "short": false,
+  "topology": {
+    "efficiency": 4,
+    "performance": 6
+  },
+  "workers": "6 frame workers, the default executor's"
+}

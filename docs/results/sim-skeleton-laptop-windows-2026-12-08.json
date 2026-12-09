@@ -1,0 +1,47 @@
+{
+  "arch": "x86_64",
+  "command": "cargo xtask measure --all --no-device",
+  "commit": "dfd276d15577",
+  "cpu": "12th Gen Intel(R) Core(TM) i7-12650H",
+  "date": "2026-12-08",
+  "figures": {
+    "a.evaluate_us": 113.2,
+    "b.w1.difference_us": 139.7,
+    "b.w1.with_us": 182.9,
+    "b.w1.without_us": 43.2,
+    "b.w4.difference_us": 64.7,
+    "b.w4.with_us": 104.9,
+    "b.w4.without_us": 40.2,
+    "bones": 16,
+    "c.no_physics.w1.bodies_us": 1222.5,
+    "c.no_physics.w1.with_us": 1444.4,
+    "c.no_physics.w1.without_us": 221.9,
+    "c.no_physics.w4.bodies_us": 1753.6,
+    "c.no_physics.w4.with_us": 1881.6,
+    "c.no_physics.w4.without_us": 128.0,
+    "c.test_backend.w1.bodies_us": 4107.9,
+    "c.test_backend.w1.with_us": 4332.9,
+    "c.test_backend.w1.without_us": 225.0,
+    "c.test_backend.w4.bodies_us": 5363.9,
+    "c.test_backend.w4.with_us": 5500.0,
+    "c.test_backend.w4.without_us": 136.1,
+    "characters": 200,
+    "ticks": 1000,
+    "workers": "1 and 4"
+  },
+  "load": {
+    "processor_idle_percent": 83.3076923076923
+  },
+  "machine": "laptop-windows",
+  "measurement": "sim-skeleton",
+  "notes": {},
+  "os": "windows Microsoft Windows [Version 10.0.26300.9974]",
+  "profile": "release",
+  "ran": "cargo nextest run --locked --cargo-profile release --package lactose-anim --test integration --run-ignored only --retries 0 --no-capture --no-tests=fail -E 'test(=cost::the_sim_skeleton_budget)'",
+  "short": false,
+  "topology": {
+    "efficiency": 4,
+    "performance": 6
+  },
+  "workers": "1 and 4"
+}
