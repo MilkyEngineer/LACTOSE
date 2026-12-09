@@ -20,3 +20,4 @@ mod reload;
 mod roundtrip;
 mod schema;
 mod sketch;
+mod stream;

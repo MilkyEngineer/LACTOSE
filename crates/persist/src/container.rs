@@ -42,6 +42,13 @@ use crate::schema::{SchemaHash, SchemaTable};
 /// `VersionMismatch`: before the first shipped save the format changes freely with this
 /// number, and after it a change ships with a converter. Format 2 moved the layout digests
 /// from a list of their own into the schemas, with `lactose-bundle`'s format 2.
+///
+/// Format 3 is the lane `persist-stream`'s (D175), and the constant moves there, in one
+/// change with the golden bytes of `tests/format.rs` and a test that a format-2 file is
+/// refused: the block gains each section's binds beside the index, and a section's
+/// content gains the region's asset table (`README.md`, "Streaming", has the layout). It
+/// does not follow `lactose-bundle`'s versions: an overlay inside a section carries its
+/// own.
 pub const CONTAINER_FORMAT_VERSION: u16 = 2;
 
 /// The first bytes of a container, which say how long the header-and-index block is:
