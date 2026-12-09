@@ -70,8 +70,8 @@ crates = ["lactose-rhi-null", "lactose-rhi-vulkan", "lactose-rhi-metal"]
 [dev_only_features]
 # Features that compile library code for tests, which nothing that ships may compile. Each
 # key is a crate; a feature of it that turns a listed one on is held to the same rule.
-# asset's `lookup-pause` builds the pause points of its locking tests into its steps and lookups.
-"lactose-asset" = ["lookup-pause"]
+# asset's `test-hooks` builds its tests' pause points, writer timing and residency check.
+"lactose-asset" = ["test-hooks"]
 # asset-api's `conformance` builds the store conformance suite and its `ReferenceStore`.
 "lactose-asset-api" = ["conformance"]
 # rhi-api's `conformance` builds the backend conformance suite: its cases and its harness;
