@@ -288,8 +288,9 @@ fn driver_holds_baseline(
 }
 
 /// Once the baseline is in: one hold on its declared set with the assets of the migrated
-/// residents `persist` read from the region's records. Dependencies need no naming: the
-/// store follows them, and the hold's table reaches them.
+/// residents `persist` read from the region's records, only for a region with no set hold
+/// and no hold task. Dependencies need no naming: the store follows them, and the hold's
+/// table reaches them.
 fn driver_holds_set(
     residency: &dyn AssetResidency,
     baseline_hash: u64,

@@ -42,11 +42,12 @@ const LIMIT: Duration = Duration::from_secs(30);
 ///
 /// Under these checks [`Harness::settle`] also waits until the task of every load accepted
 /// before the call, a cancelled one's included, has ended: a cancelled load's task may
-/// still be in its loader's call when the load ends at its cancellation. It waits for no
-/// task of a load accepted later, so it returns while a driver goes on accepting loads. A
-/// check that settles after a cancellation then sees every step a late result of the
-/// cancelled load could make, so a store that moves the generation for that result is
-/// caught every time and not when the task happens to be quick.
+/// still be in its loader's call when the load ends at its cancellation. Except as
+/// "Settling" in `crates/asset/README.md` says, it waits for no task of a load accepted
+/// later, so it returns while a driver goes on accepting loads. A check that settles after
+/// a cancellation then sees every step a late result of the cancelled load could make, so
+/// a store that moves the generation for that result is caught every time and not when
+/// the task happens to be quick.
 pub trait ResidencyHarness: Harness {
     /// The store under test: the store [`Harness::catalog`] gives, as its residency view.
     fn residency(&self) -> &dyn AssetResidency;

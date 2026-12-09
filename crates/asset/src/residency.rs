@@ -76,17 +76,17 @@ impl Store {
     /// is asked for again in the same step, as `AssetResidency` states, and that renaming
     /// rule wins over the rest of this paragraph and the next: its load is cancelled unless
     /// a claim also wants it, and the store asks again as `request_newest` does, which for
-    /// an asset the retirement left named by no pack records that failure, `NotFound`.
-    /// Only for a load nothing but a claim wanted is an asset left named by no pack not
-    /// asked for: that load runs to its end and records nothing.
+    /// an asset the retirement left named by no pack and that has no current version
+    /// records that failure, `NotFound`. Only for a load nothing but a claim wanted is an
+    /// asset left named by no pack not asked for: that load runs to its end and records
+    /// nothing.
     ///
     /// A load in flight that reads from a retired pack and is not cancelled runs to its
-    /// end from it. A request
-    /// by exact version made afterwards finds only what the remaining packs hold, so a
-    /// version that only a retired pack held is `NotFound` once it is unloaded. The
-    /// pack's descriptor closes, and its decoded index is freed, when the last read on it
-    /// has ended. The step's cost follows the retired packs' indexes, as a mount's
-    /// follows the mounted one's.
+    /// end from it. A request by exact version made afterwards finds only what the
+    /// remaining packs hold, so a version that only a retired pack held is `NotFound` once
+    /// it is unloaded. The pack's descriptor closes, and its decoded index is freed, when
+    /// the last read on it has ended. The step's cost follows the retired packs' indexes,
+    /// as a mount's follows the mounted one's.
     ///
     /// `ErrorKind::NotFound` if no pack is mounted from `path`: a mount still in flight
     /// is not one. Nothing changes then.
