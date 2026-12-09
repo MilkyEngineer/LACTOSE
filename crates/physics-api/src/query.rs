@@ -35,7 +35,8 @@ pub struct QueryFilter {
     /// The groups the query belongs to and touches, tested against each collider's
     /// [`CollisionGroups`] as two colliders are tested against each other.
     pub groups: CollisionGroups,
-    /// An entity whose colliders are skipped: usually the caster's own.
+    /// An entity whose colliders are skipped: usually the caster's own. A region's
+    /// collision is skipped when this is its key.
     pub exclude: Option<StableKey>,
     /// Whether sensors are hit.
     pub sensors: bool,
@@ -61,25 +62,31 @@ impl Default for QueryFilter {
 /// What a ray hit first.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct RayHit {
-    /// The entity whose collider was hit.
+    /// The entity whose collider was hit, or the key of a region's collision
+    /// ([`collision_key`](crate::collision_key)), which names no entity:
+    /// [`Physics::collision_region`](crate::Physics::collision_region) tells the two apart.
     pub body: StableKey,
     /// How far along the ray, in world units.
     pub distance: Scalar,
     /// Where, in world space.
     pub point: Vec3,
-    /// The surface normal there, unit length, pointing out of the collider.
+    /// The surface normal there, unit length, pointing out of the collider; of a region's
+    /// collision, which has two sides and no inside, the hit triangle's normal on the side
+    /// the ray came from.
     pub normal: Vec3,
 }
 
 /// What a swept shape hit first.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct ShapeHit {
-    /// The entity whose collider was hit.
+    /// The entity whose collider was hit, or the key of a region's collision, as
+    /// [`RayHit::body`] is.
     pub body: StableKey,
     /// How far the shape travelled before touching, in world units.
     pub distance: Scalar,
     /// The point of first contact on the hit collider, in world space.
     pub point: Vec3,
-    /// The surface normal there, unit length, pointing out of the hit collider.
+    /// The surface normal there, unit length, pointing out of the hit collider; of a
+    /// region's collision, towards the side the shape came from.
     pub normal: Vec3,
 }

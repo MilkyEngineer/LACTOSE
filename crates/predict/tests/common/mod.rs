@@ -25,9 +25,9 @@ use lactose_input::{Action, Actions, Axis2, PlayerInput, PlayerInputApplier, Yaw
 use lactose_math::{Scalar, Vec3};
 use lactose_net_api::{InterpolationSlot, StagedFrame, StagedInbox, StagedSpawn};
 use lactose_physics_api::{
-    BackendCopy, BodyDesc, BodyHandle, Collider, Joint, JointHandle, PhysicsBackend, PhysicsConfig,
-    QueryFilter, Ray, RayHit, RigidBody, Shape, ShapeHit, StepInput, StepOutput, Transform,
-    Velocity,
+    BackendCopy, BodyDesc, BodyHandle, BuiltMesh, Collider, Joint, JointHandle, MeshSurface,
+    MeshVersion, PhysicsBackend, PhysicsConfig, QueryFilter, Ray, RayHit, RigidBody, Shape,
+    ShapeHit, StepInput, StepOutput, Transform, Velocity,
 };
 use lactose_predict::{
     CorrectionCause, DEFAULT_DEPTH, Divergence, LocalPlayer, PredictError, Predictor, Reconciled,
@@ -625,6 +625,11 @@ pub fn looking(tick: u32) -> PlayerInput {
 /// The test backend, with its copy refused while `fail` holds `true`, as a backend refuses
 /// a world its write would refuse (D143). Its bytes are never refused, so a take that wrote
 /// them instead of copying would not see the refusal.
+///
+/// A backend that wraps another forwards `bind_collision`, `unbind_collision`, `copy` and
+/// `restore_copy` (`crates/physics-api/README.md`, "A region's collision"): the provided
+/// bodies would answer for this one and never reach the backend inside, and a region's
+/// collision would then be refused in every world built over it.
 pub struct Flaky {
     pub inner: Fake,
     pub fail: Arc<Mutex<bool>>,
@@ -671,6 +676,20 @@ impl PhysicsBackend for Flaky {
 
     fn remove_joint(&mut self, key: StableKey) {
         self.inner.remove_joint(key);
+    }
+
+    fn bind_collision(
+        &mut self,
+        key: StableKey,
+        version: MeshVersion,
+        surface: MeshSurface,
+        mesh: &Arc<dyn BuiltMesh>,
+    ) -> Result<()> {
+        self.inner.bind_collision(key, version, surface, mesh)
+    }
+
+    fn unbind_collision(&mut self, key: StableKey) {
+        self.inner.unbind_collision(key);
     }
 
     fn step(&mut self, input: &StepInput<'_>, output: &mut StepOutput) {

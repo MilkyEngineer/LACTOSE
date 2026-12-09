@@ -4,10 +4,12 @@
 //! step hands it the tick's commands and takes back what moved and what touched.
 
 use std::any::Any;
+use std::sync::Arc;
 
-use lactose_core::{Result, StableKey, Tick};
+use lactose_core::{Error, ErrorKind, Result, StableKey, Tick};
 use lactose_math::{Scalar, Vec3};
 
+use crate::collision::{BuiltMesh, MeshSurface, MeshVersion};
 use crate::command::PhysicsCommand;
 use crate::components::{
     BodyHandle, Collider, Joint, JointHandle, RigidBody, Shape, Transform, Velocity,
@@ -159,6 +161,21 @@ impl BackendCopy for SnapshotBytes {
 /// [`conformance::validity`](crate::conformance::validity) holds a backend to these rules
 /// on the rows it runs, which its documentation lists; it cannot hold one on every value.
 ///
+/// # A region's collision
+///
+/// Beside the bodies the rows describe, the sync binds each loaded region's static
+/// collision, a cooked [`CollisionMesh`](crate::CollisionMesh), through
+/// [`bind_collision`](Self::bind_collision) and takes it out through
+/// [`unbind_collision`](Self::unbind_collision) (`README.md`, "A region's collision";
+/// D174). A bound collision is a fixed collider at the origin, unrotated, that no row
+/// describes: no method that names a body is called for its key, it is never frozen or
+/// thawed, never moved, never reported among a [`StepOutput`]'s bodies, and never the
+/// target of an event. It is among the colliders a body touches and a query answers, under
+/// its key. The backend holds the structure it is handed by a clone of the `Arc`, never by
+/// a copy of the mesh, and so does every [`copy`](Self::copy) of its world. Both methods
+/// are provided: a backend that binds no mesh implements neither, the bind is refused, and
+/// the sync records the refusal.
+///
 /// # Equal values
 ///
 /// Every `set_*` method compares with what the body holds and does nothing when equal:
@@ -230,6 +247,54 @@ pub trait PhysicsBackend: Send + Sync + 'static {
     /// Removes the joint `key`.
     fn remove_joint(&mut self, key: StableKey);
 
+    /// Binds a region's collision as the fixed collider `key`: `mesh` placed at the
+    /// origin, unrotated, with `surface`'s friction, restitution and groups, solid, with
+    /// no density and no mass of its own. The backend keeps exactly one clone of `mesh`
+    /// for its world, and `version`, which its snapshot bytes carry in place of the mesh.
+    /// The sync calls it at the physics sync point at which the region's table first reads
+    /// the mesh, before it looks at a row, and again after it has restored the empty
+    /// world's bytes; never for a key the backend holds as a body or as a collision. A
+    /// bind the backend accepted it accepts again whenever the key is free.
+    ///
+    /// The backend computes nothing from the mesh's shape that enters a body's mass, centre
+    /// of mass or inertia: the collider's mass properties are stated zero, never derived
+    /// from the shape, and a bound collision is attached to nothing whose mass is summed
+    /// (`README.md`, "The route to `acos`"). A pair of a body and a bound collision reports
+    /// `Started`, `Stopped` and `Impact` to the body under the rules of
+    /// [`Collider::events`], as a collider whose own `events` is false; a sensor that
+    /// overlaps it reports its trigger events likewise; and nothing is reported with the
+    /// collision as the target.
+    ///
+    /// Fails with `Unsupported` if the backend binds no mesh, which is what the provided
+    /// body answers; with `InvalidData` if `mesh` is not a structure this backend's builder
+    /// made, or if the backend holds `key` already. A failure changes nothing.
+    ///
+    /// A backend that wraps another forwards this, [`unbind_collision`](Self::unbind_collision),
+    /// [`copy`](Self::copy) and [`restore_copy`](Self::restore_copy) to it: the provided
+    /// bodies answer for a wrapper that does not, and never reach the backend inside
+    /// (`README.md`, "A region's collision", the wrapper rule).
+    fn bind_collision(
+        &mut self,
+        key: StableKey,
+        version: MeshVersion,
+        surface: MeshSurface,
+        mesh: &Arc<dyn BuiltMesh>,
+    ) -> Result<()> {
+        let _ = (key, version, surface, mesh);
+        Err(Error::new(ErrorKind::Unsupported, "the backend binds no collision mesh"))
+    }
+
+    /// Takes out the collision `key` and lets go of its mesh: every contact pair it was in
+    /// ends as a pair with a removed fixed collider ends, what it reports included, and a
+    /// body that rested on it is awake at the next step. The sync calls it at
+    /// the physics sync point at which the region is no longer loaded, or its table no
+    /// longer reads the version bound, before it looks at a row. For a key the backend
+    /// holds no collision under, it does nothing and logs at target `physics`; the
+    /// provided body, of a backend that binds none, does nothing.
+    fn unbind_collision(&mut self, key: StableKey) {
+        let _ = key;
+    }
+
     /// Applies `input.commands` in order, then advances the world by `input.dt`, and
     /// reports what moved and what touched into `output`, which arrives cleared. A command
     /// for a key it does not hold, or an impulse or force on a kinematic, fixed or frozen
@@ -242,12 +307,18 @@ pub trait PhysicsBackend: Send + Sync + 'static {
     fn step(&mut self, input: &StepInput<'_>, output: &mut StepOutput);
 
     /// Appends the physics world to `out`. The bytes are the backend's whole world, with
-    /// each collider's [`Shape`] value (an asset reference once meshes exist) in place of
-    /// the backend's shape serialisation: every body, fixed collider and joint with its
-    /// solver state, and the key-to-handle map, so that [`restore`](Self::restore) of the
-    /// bytes rebuilds a world that steps on identically. The bytes are a function of the
-    /// state; whether they are stable enough to hash across equal states reached by
-    /// different operation orders is a milestone 1 verification item, not a contract.
+    /// each collider's [`Shape`] value in place of the backend's shape serialisation, and
+    /// each bound collision's [`MeshVersion`], its sixteen bytes, in place of its mesh:
+    /// every body, fixed collider, bound collision and joint with its solver state, and
+    /// the key-to-handle map, so that [`restore`](Self::restore) of the bytes rebuilds a
+    /// world that steps on identically. No vertex, triangle or node of a bound mesh is
+    /// written. A body's contact state against a mesh is written, as against any collider,
+    /// and a backend holds that a triangle within the body's reach: so that part of the
+    /// bytes grows with how finely a mesh is cut under the bodies, and not with the mesh's
+    /// extent (`README.md`, "A region's collision", what it costs). The bytes are a
+    /// function of the state; whether they are stable enough to hash across equal states
+    /// reached by different operation orders is a milestone 1 verification item, not a
+    /// contract.
     /// [`setup`](crate::setup) takes the bytes of the empty world once, and the sync
     /// restores them whenever it has removed every body, so the empty world's bytes must
     /// restore to a world that steps as a newly built one does. They are also what a
@@ -260,12 +331,26 @@ pub trait PhysicsBackend: Send + Sync + 'static {
     /// value while deserialising, with no change flag, wake or mass update: nothing of
     /// this crate replays `set_collider` afterwards, and nothing reconciles fixed
     /// colliders. `InvalidData` leaves the world unchanged.
+    ///
+    /// Bytes carry a bound collision's reference and not its mesh, so the mesh comes from
+    /// the world being replaced: each collision the bytes name must be bound in this
+    /// backend, under the same key with an equal [`MeshVersion`], when the call is made,
+    /// and the restored world holds that structure by the same `Arc`. Bytes that name one
+    /// the backend does not hold so are refused with `NotFound`, and the world is
+    /// unchanged. A collision the backend holds and the bytes do not name is unbound by
+    /// the restore: the empty world's bytes restore to a world with nothing bound, and the
+    /// sync binds again what its regions hold.
     fn restore(&mut self, bytes: &[u8]) -> Result<()>;
 
     /// A copy of the physics world, which [`restore_copy`](Self::restore_copy) puts back
     /// and whose [`BackendCopy::encode`] writes the bytes [`snapshot`](Self::snapshot)
     /// writes now. Refuses what `snapshot` refuses of the world's data, with the same
-    /// error, so that encoding the copy later cannot fail. The default copies the bytes; a
+    /// error, so that encoding the copy later cannot fail. A backend that binds a collision
+    /// overrides `copy` and [`restore_copy`](Self::restore_copy) with a copy that holds
+    /// each bound mesh by a clone of its `Arc`: taking it copies no mesh, and putting it
+    /// back needs nothing bound in the world it replaces, so a rollback across a region's
+    /// unload or reload restores the collision from the slot alone. The default copies the
+    /// bytes, and so restores a bound collision only into a world that holds it; a
     /// backend overrides it with a copy that is cheaper to take and to drop than the bytes
     /// are to write, which holds only of the worlds it is measured on: a whole clone keeps
     /// what the bytes leave out. Rapier's copy clones the narrow phase's pool of up to 2,048
@@ -288,7 +373,9 @@ pub trait PhysicsBackend: Send + Sync + 'static {
     /// copy whose bytes this backend's `restore` accepts, whichever backend took it: it
     /// restores the default copy's bytes, and encodes any other copy and restores those. An
     /// override may refuse every copy it did not take, so a wrapper forwards both `copy`
-    /// and `restore_copy` or neither.
+    /// and `restore_copy` or neither; and neither only where its worlds name no region's
+    /// collision, since the bytes restore a bound collision only into a world that holds
+    /// it (`README.md`, "A region's collision", the wrapper rule).
     fn restore_copy(&mut self, copy: &dyn BackendCopy) -> Result<()> {
         let any: &dyn Any = copy;
         if let Some(SnapshotBytes(bytes)) = any.downcast_ref::<SnapshotBytes>() {
@@ -301,7 +388,10 @@ pub trait PhysicsBackend: Send + Sync + 'static {
 
     /// The first hit along `ray` among the colliders `filter` admits, with the lowest
     /// `StableKey` among hits at exactly equal distance. A query the query-parameter rule
-    /// refuses answers nothing, here and in the two below (see "Validation" above).
+    /// refuses answers nothing, here and in the two below (see "Validation" above). A
+    /// bound collision is among the colliders, here and in the two below, under its key:
+    /// solid, admitted by `filter.groups` against its surface's groups as a collider is,
+    /// and skipped when `filter.exclude` is its key.
     fn cast_ray(&self, ray: &Ray, filter: &QueryFilter) -> Option<RayHit>;
 
     /// The first hit of `shape`, placed at `pose` and swept along the unit vector

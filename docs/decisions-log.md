@@ -12200,3 +12200,212 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
   every lookup and the generation are read under the store's one lock; `LoadPriority` is
   recorded and orders nothing; the version check and the loader are one call. Section 3,
   section 5.1 and section 4's line for `asset-api` are amended with this entry.
+
+**D174. A region's static collision is one cooked `CollisionMesh`, bound into each world's solver by reference and with no row: no `ShapeKind::Mesh`, a name derived from the region, the structure built by the loader inside the boundary, a bind at the physics sync point from the region's table alone, a snapshot that carries an `Arc` and sixteen bytes and no part of the mesh, a bound in cooked bytes inside the boundary, and the route to `acos` closed by what is never computed** (§5.3, §8.2, §9.4, §10, §13, §14, §15.5, §16, `lactose-physics-api`, `lactose-physics-rapier`, `lactose-predict`, `tools/cook`, `tools/xtask`, `docs/plans/milestone-3.md`, `docs/verification.md`)
+- Why: the milestone 3 plan's row `collision-design` and its decisions 5.12 and 5.14 fix what
+  the design must answer, and rows 147 and 165 of the verification list are the questions it
+  closes or hands on. `crates/physics-api/README.md`, "A region's collision", is the contract,
+  and its table "What holds each rule" names the test for each sentence; these are the choices
+  it makes. The branch is a facade: every signature is final, every deciding body is `todo!()`
+  behind tests marked `ignore`, and lane `collision-impl` writes them.
+  - *A region binding, and no `ShapeKind::Mesh`.* `crates/physics-api/README.md` sketched a
+    `ShapeKind::Mesh` with an `AssetRef<CollisionMesh>` field on `Shape`, and the plan's row
+    names it. Decision 5.12 rules out static scenery as rows, and with the scenery bound for a
+    region no row needs a mesh for its shape. The variant would have cost a schema version of
+    `Shape` and `Collider`, whose layout digest every pinned document and world hash holds; it
+    would have opened the mass route of row 165, since a row's mass may come from its shape's
+    density; and it would have needed a rule for a mesh that moves, which nothing asks for.
+    So a region's collision is no entity and no row: the sync binds it into the solver as one
+    fixed collider at the origin, under a key of its own, and `lib.rs` asserts `ShapeKind` has
+    its three variants. `register_types` registers nothing new, so no world's hash moves at
+    the facade's merge or at the implementation's. Rules out the variant at milestone 3, a
+    component or a resource that names the mesh, and a transform for a region's collision.
+  - *A region names its collision by a rule.* `collision_name(region)` is `regions/`, the
+    region's ID as sixteen lowercase hexadecimal digits, `.collision`; `collision_asset` is
+    `AssetId::from_name` of it, and every reader asks the region's `PinnedTable` for that one
+    reference. A region has at most one. The name is the cook's to publish under, for the
+    region and not for a source's path. Rules out a field or a region resource that holds the
+    reference, which is a registered type and a schema; a scan of the table for the kind, whose
+    answer would depend on what else a region declares; and several collision assets a region.
+  - *The loader builds the acceleration structure; the cooker emits triangles.* Decision 5.12
+    left the choice to the facade. `CollisionMeshLoader::load` decodes, validates and hands
+    the mesh to a `MeshBuilder`, which the backend crate supplies
+    (`lactose_physics_rapier::mesh_builder()`), on a store's `Background` worker and inside
+    the boundary on `SimulationAsset`'s obligation; in a debug build it first asserts its
+    thread's deterministic floating-point state, as the step does. The build is where the
+    floats are, so it belongs under section 8.2 beside the step it feeds, in the one boundary
+    crate that may name the solver's math. The backend's half of the loader is two traits of
+    `lactose-physics-api`, `MeshBuilder`, which the loader calls, and `BuiltMesh`, which it
+    returns, and one function of the backend crate; a shipped `impl MeshBuilder` outside the
+    boundary is a finding of `cargo xtask boundary`, as an `impl Loader` of the kind is (D99).
+    `BuiltMesh` is `Any + Send + Sync`, has no interior mutability, no cache and no scratch
+    space, and a backend recognises its own by downcast and refuses another's. A structure in
+    the cooked bytes would put the backend's layout in a pack, make a pack a function of the
+    host that cooked it and of the pinned parry, and need a decoder that trusts it or a
+    validator as costly as the build. The proof is `BuiltMesh::structure_hash`, recorded under
+    SOUR on three platforms, since a snapshot's bytes carry the mesh's reference and would
+    not show a difference in it. One loader is registered a process, so every world shares
+    what one build made. Rules out a cooked structure, a build at the bind (once a world, on a
+    frame's thread), a builder outside the boundary, and a loader in the backend crate, which
+    would make the kind's identity the backend's.
+  - *The cooked form holds no negative zero.* `MeshSource::encode` writes a `-0.0`, in a
+    vertex's component or in the surface's friction or restitution, as `0.0`, and `decode`
+    refuses a scalar that is `-0.0` with `InvalidData`, so no build is handed one. A built
+    structure's bounds are minima and maxima of the vertices' components, and which zero the
+    minimum of `0.0` and `-0.0` is can differ between x86-64 and AArch64 in the pinned
+    crates, so a mesh holding both in one component could have a `structure_hash` of its
+    host. The recorded scene's source holds `-0.0` in a vertex, so the rule is in what three
+    platforms compare. Rules out a hash that depends on which zero a minimum gives, and a
+    cooked mesh that is not the bytes `encode` would write for its own value.
+  - *Bound while the region is loaded and its table reads the asset, whatever its mode.* At
+    every physics sync point, after the region modes and before any row, the sync passes over
+    the regions in ascending `RegionId` order and makes what is bound what is due: an unbind,
+    a bind, or both for a version that changed. The table is the whole input. It arrives in
+    `TickInput::assets` or a `RegionBundle` and is installed at the input sync point, and a
+    region's unload is journaled, so a collision enters and leaves a solver at a tick boundary
+    from recorded state alone, on every peer, in every replay and in every re-simulated tick.
+    Decision 5.12 put the entry at the region entering `Simulated`. The mode is left out
+    because a `Frozen` region's bodies are fixed colliders in the solver and a neighbour's
+    bodies rest on its ground; a driver that wants 5.12's moment installs the table no later
+    than that tick. Rules out a call the driver makes on `Physics`, which is not recorded
+    state; a system at the input sync point; and a bind that depends on the mode.
+  - *Two provided methods on `PhysicsBackend`, which a wrapper forwards.* `bind_collision`
+    and `unbind_collision` have bodies that refuse with `Unsupported` and do nothing, so a
+    backend that binds no mesh implements neither, Rapier's and the test backend build
+    unchanged, and main is green at the facade's merge. A backend that wraps another
+    forwards `bind_collision`, `unbind_collision`, `copy` and `restore_copy`, each pair whole:
+    the provided bodies answer for a wrapper that does not and never reach the backend
+    inside, so its regions would hold `Backend(Unsupported)`, a value that is counted and
+    logged. Rules out required methods, whose seven test implementors would each write the
+    refusal by hand, and a second trait a backend may or may not implement, which
+    `dyn PhysicsBackend` cannot be asked for.
+  - *Refusals are values and state; the bound inside the boundary is in cooked bytes.* A
+    loaded region whose table names its collision and has none bound holds a
+    `CollisionRefusal`: `Unreadable` with the typed read's kind, `OverBudget` with both
+    figures, or `Backend` with the backend's kind. `CollisionStats::refusals` counts each
+    once, and a snapshot carries the count, so a re-simulated tick does not count it twice.
+    Two figures bound a region's collision, and this entry sets the shape of one. Decision
+    5.14's region budget, in bytes of host memory by `AllocTag`, stands outside the
+    boundary, as D173 left it to `stream-design` and `budgets`. `PhysicsConfig::
+    region_collision_bytes` is the bound inside the boundary that decision 5.12 asks for,
+    where the bound of 64 bounds `Collider` rows and proxies (D139): it bounds one region's
+    mesh by `CollisionMesh::cooked_len`, the store's size of a version (D173's unit), checked
+    when the sync would bind, and it is in cooked bytes because section 8.2 requires a figure
+    equal on every host of a check that decides what is simulated. `budgets` sets the number,
+    from the host bytes a cooked byte that the backend lane measures. Rules out a check of
+    host bytes inside the boundary, a panic or a failed tick for a mesh over the bound, and a
+    count of triangles as the unit.
+  - *A snapshot and a rollback carry the reference.* The world's snapshot holds the region's
+    table, which is handles. The physics snapshot holds the backend's copy (D143), in which a
+    bound collision is its key, its `MeshVersion` and a clone of the built mesh's `Arc`, and
+    this crate's `BoundCollision`s and refusals. `restore` puts the copy back and binds
+    nothing, reads no table and builds nothing, across a region's unload or its collision's
+    reload; the `Arc` keeps a version a slot still holds alive after the store has unloaded
+    it. The backend's bytes hold `MeshVersion::encode`, sixteen bytes, where a shape would
+    be. A bound collision's bytes and copy carry no vertex, triangle or node of the mesh. A
+    restore from bytes takes each mesh from the world being replaced and refuses with
+    `NotFound` a reference that world does not hold, so a backend that binds overrides `copy`
+    and `restore_copy`. `lactose-predict` changes no signature. Rules out bytes that hold
+    triangles, a restore that reads the store or a table, and a slot that clones a mesh.
+  - *What a bound collision costs is contact state, which this entry does not bound.* A
+    body's contact state against a mesh grows with the triangles within its reach, about one
+    manifold a triangle, and so does the step. That state is in the backend's bytes and in a
+    slot's copy, as a body's contacts with any collider are, so a snapshot, a slot's take and
+    the step grow with how finely a mesh is cut under the bodies and with neither its extent
+    nor its cooked length: `region_collision_bytes` does not bound them. Decision 5.12's
+    sentence that a snapshot's and a rollback's cost does not grow with the mesh holds for
+    the mesh's own vertices, triangles and nodes, and not for this. The first review's probe
+    on Rapier, one ground of 16 m by 16 m under 32 bodies on a loaded Apple M1: 128 triangles
+    of 2 m cells gave 128 manifolds, 61 kB of narrow phase and 24 µs to clone it; 8,192
+    triangles of 0.25 m cells gave 2,304, 372 kB and 126 µs; 131,072 triangles of 62 mm
+    cells gave 19,718, 3.26 MB and 1.4 ms (`crates/physics-api/README.md`, "What a bound
+    collision costs"). The density of a mesh's triangles is bounded at the cook (the
+    milestone 3 plan's decision 5.12). The cook refuses a region's collision of which a cube
+    of edge 1.25 m, placed anywhere, meets more than 32 triangles' bounding boxes. The cube
+    holds the reach of a body of diameter up to 1 m, and the solver keeps a manifold for each
+    triangle whose box meets a body's reach, so such a body holds at most 32 against one
+    region, and a body of greater diameter reaches past the cube and can hold more. The
+    plan's `budgets` sets the two figures, and no loader and no bind reads them,
+    so they are no input to a simulation. The rule bounds a body's share and not a world's:
+    a slot's cost over a mesh is its bodies near the mesh times that share. Rules out a
+    least triangle size, which equal triangles pass; a count for each cell of a fixed grid,
+    since a body at a corner of the grid reaches eight cells; a term of `PhysicsConfig` for
+    a rule the cook already holds; a cap on manifolds in the solver, which would change the
+    simulation; and reading `region_collision_bytes`, or the bound of 64, as a bound on a
+    slot's cost over a mesh.
+  - *The fresh solver counts bodies alone* (D124). The bytes kept at `setup` name no
+    collision. Whenever the sync restores them it binds again, in ascending region order and
+    before it creates a body, each collision its pass left bound; and it restores them also
+    after a pass that bound or unbound anything while the solver held no body. So a solver
+    with no body holds the bound collisions in region order, whatever order their regions
+    came in, and a world reloaded in place, with bodies or with none, still has the physics
+    state of a fresh process loading the same rows and tables (section 15.5's first test).
+    Rules out a solver whose state with no body depends on the order regions arrived in.
+  - *The key is derived and cooked, and events go to the other side alone.* `collision_key`
+    is the cooked `Net` key of a hash of the region's ID; a hit's `body` and an event's
+    `other` name it, `Physics::collision_region` tells it from an entity, no event has it as
+    `target`, and a row that shares the key is no body while the collision is bound. Rules
+    out a `StableKey` variant, an `Option` in every hit, and an `EntityId` anywhere.
+  - *One asset, three readers, no second copy.* The stepping world's solver, a prediction
+    world's solver and the boom read one built structure: the solvers on their pools and on
+    the workers that ask `Res<Physics>`, the boom through `CollisionMesh::cast_ray` and
+    `cast_sphere` on the asset alone, in the presentation schedule and at the late latch,
+    never through a world. The asset is immutable from the moment the loader returns it: its
+    one constructor is the loader, it has no `&mut self` method and is not `Clone`, and every
+    holder has it by handle, by `Arc` or by shared reference. The asset hands its `Arc` to
+    this crate's sync alone, which hands it to `bind_collision`: no other reader can keep a
+    clone, and a backend binds the structure's own shape, which its test holds by identity.
+    What crosses threads is read-only memory and a reference count nothing reads to decide
+    anything; a test reads it through `conformance::holders`, between ticks on the thread
+    that drives the worlds. Whichever holder lets go last frees the structure on its own
+    thread: that may be a prediction slot's eviction, inside a tick, or presentation, and
+    nothing moves the free off a frame, which is accepted at the cost measured on an Apple
+    M1, a last drop of 22 µs at the most for meshes of up to a million triangles; the free's
+    time at the largest budgeted mesh on the three platforms is among the measurements the
+    backend lane owes. Rules out a presentation copy, a lock, a public accessor of the
+    `Arc`, and a query of the boom's that goes through `Physics`.
+  - *The route to `acos` is closed by refusing what reaches it* (row 165, D145). A mesh is
+    never a row's shape, a bound collision's mass is stated zero, for which Rapier asks the
+    shape nothing, the builder computes no mass property, and the backend never calls
+    `Collider::volume` or `Collider::density` of a bound collision's collider, which ask the
+    shape whatever mass is stated: the eigen decomposition is not reached. The builder builds
+    with `TriMeshFlags::empty()`, under which parry builds the bounding volume tree alone:
+    the pseudo-normals are not computed. What is refused with them is a mesh with mass and
+    internal edge correction. Until lane `collision-impl` no backend binds a mesh, and
+    `lactose-physics-rapier`'s `the_backend_binds_no_mesh_yet` fails the moment it does; that
+    lane replaces the test with one that fails when the mass is computed from the shape or a
+    flag is set, and owes D145's trace over the build, a step on a mesh and the queries
+    before its first recorded scene. Rules out the glamx patch at milestone 3, which nothing
+    built here needs.
+  - *Deferred, with no signature.* A mesh as a `Collider` row's shape; more than one surface
+    on a mesh; internal edge correction; a mesh's bounds; a refusal for a mesh cut too fine,
+    which the cook gives by its density rule and no loader and no bind does, since neither
+    reads the rule (the milestone 3 plan's decision 5.12), until a mesh reaches a store from
+    a cook other than the tree's; a journal checkpoint restored over bound collisions,
+    which needs each mesh its bytes name bound in the world they replace; a helper that
+    merges a region's parts, which is the cook's: the milestone 3 plan's lane
+    `cook-collision` assembles a region's mesh from registered parts, as a module under the
+    step `cook-region` owns. `crates/physics-api/README.md`, "Not in this crate yet", gives
+    each its reason.
+- Driven by: the milestone 3 plan's row `collision-design` and decisions 5.12 and 5.14;
+  architecture sections 5.3, 8.2, 9.4, 10, 13, 14, 15.5 and 16; D99, D119, D124, D139, D143
+  and D145; D173 for the unit of a version's size and the store's residency, and D172 for
+  the renderer's arrival and departure; verification rows 67, 115, 147 and 165; the pinned
+  `rapier3d-f64` 0.36.0 (`src/geometry/collider_components.rs`, `collider.rs`) and
+  `parry3d-f64` 0.31.1 (`src/shape/trimesh.rs`, `src/partitioning/bvh/bvh_tree.rs`), read
+  for the two routes and for what a shared mesh holds; and the two first reviews' probes of
+  the contact state's growth, the build, the clone and the last drop.
+- Replaced: section 9.4's and section 10's sentences that milestone 3 would design how cooked
+  static scenery reaches the prediction world's solver, amended with this entry.
+  `crates/physics-api/README.md`'s sketch of `ShapeKind::Mesh` under "Not in this crate
+  yet". D145's sentence that `lactose-physics-rapier` exposes `backend(pool)` alone: it now
+  exposes that and `mesh_builder()`, two functions and no type; and its and row 165's "the
+  lane that adds `ShapeKind::Mesh`", which is now the lane that binds a mesh. Of decision
+  5.12, three things. The moment a collision enters a solver: its table's arrival, of which
+  the region entering `Simulated` is the latest case a driver chooses. The unit of the bound
+  on cooked scenery, for which 5.12 points to decision 5.14: the bound inside the boundary
+  is `region_collision_bytes`, in cooked bytes because section 8.2 requires a figure equal
+  on every host, and decision 5.14's region budget, in bytes of host memory by `AllocTag`,
+  stands as written outside the boundary, `stream-design`'s and `budgets`' as D173 left it.
+  And its sentence that a snapshot's and a rollback's cost does not grow with the mesh,
+  which holds for the mesh and not for the contact state against it.

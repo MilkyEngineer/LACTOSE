@@ -129,6 +129,64 @@ dependency.
   device test reads with no pack reader, which a backend crate may not depend on
   (`cargo xtask gpu`, `lactose-rhi-vulkan`).
 
+## The collision kind
+
+**Declared, not cooked** (D174). `lactose-physics-api` declares the kind's shape
+(`crates/physics-api/README.md`, "A region's collision"). Nothing in this crate writes the
+kind today. Two lanes write it, by the milestone 3 plan's rows of their names:
+
+- **What lane `collision-impl` writes**: the kind, its encoding and a source's export.
+  The export is, under `cook-mesh`'s rule from a source to its kinds, one mesh source's
+  triangles as a `MeshSource` in the source's own space, which needs no region and no
+  placement.
+- **What lane `cook-collision` writes**: the assembly of a region's one mesh (the two
+  bullets "One asset a region" and "What goes in it" below), and the density rule with
+  its count ("Its density" below). The assembly is a module under the step from a scene
+  source to its regions, which lane `cook-region` owns, and it takes its parts from the
+  cook modules that register one: the scenery's, from `collision-impl`'s export, and
+  later the terrain's. It follows both lanes, since it needs the region's placements,
+  which are the region step's output, and the encoding and a source's export.
+
+What both are held to:
+
+- **Kind and bytes.** `physics::collision_mesh` at `CollisionMesh::FORMAT_VERSION`, one.
+  The bytes are the ones `MeshSource::encode` appends, the form that README states field
+  by field, with no dependency. `encode` validates first, so a mesh the rules refuse fails
+  the cook with `MeshSource::validate`'s message and nothing is written; it writes a
+  `-0.0` as `0.0`, so the bytes hold none. The bytes hold triangles and no acceleration
+  structure: the loader builds that.
+- **A part's surface.** glTF carries no friction, restitution or collision groups, so a
+  source's export carries `MeshSurface::default()` unless `cook-mesh`'s rule comes to
+  name a convention for stating another.
+- **One asset a region.** A region's static collision is one asset, named
+  `collision_name(region)`: `regions/`, the region's ID as sixteen lowercase hexadecimal
+  digits, `.collision`. It is named for the region and not for a source's path, since
+  every reader finds it by `collision_asset(region)` in the region's table, and the
+  region's asset set lists it. A region with no static collision has no such asset.
+- **What goes in it.** All of the region's static collision as one mesh in simulation
+  space: its terrain's export, a `MeshSource` from `lactose-terrain`, and the exports of
+  its static scenery's sources, each moved to where it is placed. The parts are
+  concatenated in an order that is a function of the sources and the placements alone,
+  their indices offset, with no weld and no reorder within a part: the built structure
+  is a function of the order written. A mesh has one surface, so parts whose
+  `MeshSurface`s differ are refused (`InvalidData`).
+- **Its size.** The length of the bytes written is the figure the region collision budget
+  reads at run time (`PhysicsConfig::region_collision_bytes`), and the pack's index holds
+  it. That figure bounds how much mesh a region has, not how finely it is cut.
+- **Its density.** How finely a region's collision is cut is bounded by the cook's
+  density rule (D174; the milestone 3 plan's decision 5.12): the cook refuses a region's
+  collision of which a cube of edge 1.25 m, placed anywhere, meets more than 32
+  triangles' bounding boxes. The rule is checked on the region's assembled mesh, so
+  triangles that different parts stack or lay across one another are counted together,
+  and a region over it fails the cook. The cube holds the reach of a body of diameter
+  up to 1 m, and the solver keeps a manifold for each triangle whose box meets a body's
+  reach, so such a body holds at most 32 against one region (`lactose-physics-rapier`'s
+  README, "What grows with a mesh", has the reach); the cook's count is never below the
+  solver's. The rule and its count are lane `cook-collision`'s. The two figures are
+  provisional, and `budgets` sets them. No loader and no bind reads them, so the rule is
+  no input to a simulation, and it is not one of the mesh rules of
+  `MeshSource::validate`.
+
 ## The checks
 
 What the format cannot hold is checked on what Slang emitted, not on the source (decision

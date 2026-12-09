@@ -929,10 +929,13 @@ Section 9.7 gives the capacity model.
 
 - The client owns a **prediction world**, separate from its replicated world, with its own
   physics world, entity table and snapshot ring. It holds the local player, entities the player
-  has claimed (thrown objects, predicted spawns), and the immutable static collision asset.
-  Until milestone 3 designs how that asset reaches the prediction world's solver outside the
-  per-tick snapshot, static collision there is `Collider`-only rows, and a prediction world
-  holds at most 64 fixed colliders and proxies together (section 10).
+  has claimed (thrown objects, predicted spawns), and the immutable static collision asset:
+  each loaded region's cooked `CollisionMesh`, which the physics sync binds into the solver
+  by reference, with no row, at the sync point at which the region's table reads it, as it
+  does in the stepping world, so the asset is outside the per-tick snapshot and a slot
+  carries its reference (section 10, D174). A `Collider`-only row is still a fixed collider
+  there, and a prediction world holds at most 64 fixed colliders and proxies together as
+  rows (section 10).
   In the prediction world a proxy with a `RigidBody` is a kinematic body moved along its
   per-tick history kept in the snapshot ring rather than teleporting, whatever its declared
   type, and becomes its declared type when the player claims it; a `Collider`-only row is a
@@ -1026,7 +1029,8 @@ Only the client prediction world is ever rolled back. Its `snapshot` captures ev
 the entity table, world and region resources, region modes, seeds and asset tables, the
 input-tick table, the relationship index, proxy history and the physics world through
 `physics-api::snapshot`, which carries the backend's whole world as a copy the backend makes, each
-collider with its shape, and the structural-log entries and changed keys the physics sync has not
+collider with its shape and each region's bound collision as its reference and never its mesh
+(D174), and the structural-log entries and changed keys the physics sync has not
 yet consumed, so that the sync of a re-simulated tick makes the calls the first run's did. Two
 things stay with the world across a restore because a rollback must not undo them: the
 prediction-to-network alias table (section 7) and the log of delivered presentation events, which
@@ -1055,8 +1059,26 @@ bytes (section 16) and the physics hash (section 8.3). The bound on what the wor
 stands: at most 64 fixed colliders and proxies together as rows, beside the fifty claimed
 bodies. The measurement of the copied slot at that count, taken into a full ring on a quiet
 machine, confirms the count or changes it. It is a content rule, and nothing in the engine
-enforces it. Milestone 3 designs, with streaming, how cooked static scenery reaches the
-prediction world's solver outside the per-tick snapshot, and what replaces the bound.
+enforces it. Cooked static scenery is not among those rows (D174). A region's static collision
+is one cooked asset, a `CollisionMesh`, which the store loads once, its loader building the
+acceleration structure inside the boundary, and which every world's physics sync binds into its
+solver as one fixed collider with no row: bound at the physics sync point at which the region is
+loaded and its exact-version table reads the asset, unbound at the one at which either stops,
+at a tick boundary and from recorded state. The solver, each slot's copy of it and the boom's
+query (section 13) share the one built mesh by reference. A slot carries the reference: the
+copy holds the mesh by its shared pointer, the backend's bytes hold the asset's ID and version,
+sixteen bytes, where a shape would be, and a restore puts the reference back without binding,
+reading a table or building. A bound collision's bytes and copy carry no vertex, triangle or
+node of the mesh. A body's contact state against a mesh grows with the triangles within its
+reach, about one manifold a triangle, and so does the step. So the cook bounds how finely a region's
+collision is cut: it refuses one of which a cube of edge 1.25 m, placed anywhere, meets more than 32
+triangles' bounding boxes, the most a body of diameter up to 1 m holds against one region (D174).
+The two figures stand until section 22.1's budgets are set. It is a content rule too, and the cook
+enforces it: nothing inside the boundary reads it. What bounds the size of cooked scenery inside the
+boundary is the region collision budget, in bytes of the cooked asset
+(`PhysicsConfig::region_collision_bytes`), checked when the sync would bind: a mesh over it is
+refused as a value and counted, and nothing panics. A region's budget of host memory is another
+figure, outside the boundary. A mesh is not a `Collider` row's shape.
 
 ## 11. Time and pacing
 

@@ -187,7 +187,9 @@ step and rebuilds the world there ("Reconciliation" below).
   present. It holds: the world snapshot (`World::snapshot`: every column with its stamps,
   the entity table, the resources, the regions with their modes, seeds and tables, the
   input-tick table, the relationship index); the physics snapshot taken right after it
-  (`physics_api::snapshot`: the backend's whole world and the sync's pending work), if the
+  (`physics_api::snapshot`: the backend's whole world and the sync's pending work, with a
+  region's collision in it as its key, its version and a clone of the built mesh's `Arc`,
+  never the mesh: D174), if the
   world has physics; the `TickInput` that produced the tick, as `app` handed it to `step`;
   the staged frames the hook popped in that step, oldest first, which are the proxies'
   per-tick history of section 10; and the record: every entity that carries `ClaimedBy`
@@ -241,8 +243,22 @@ step and rebuilds the world there ("Reconciliation" below).
   allocator (`crates/physics-rapier/tests/memory.rs`).
   The budget is 100 µs for the world snapshot and the physics snapshot of one slot (section
   22), and a prediction world holds at most 64 fixed colliders and proxies together as rows
-  (D139, architecture section 10), a content rule nothing here enforces. On a quiet Apple M1
-  the slot of the spike's thrown scene at that count, its physics part as the backend's bytes,
+  (D139, architecture section 10), a content rule nothing here enforces. A region's cooked
+  scenery is not among them: it is the region's collision, of which a slot holds one `Arc`
+  clone and one fixed collider's state and no vertex, triangle or node, and whose size is
+  bounded by `PhysicsConfig::region_collision_bytes` (D174). What a slot holds of the
+  bodies' contacts against it is not fixed: it grows with the triangles within the
+  bodies' reach, about one manifold a triangle, as the step does, so a slot's take over a
+  finely cut mesh is a cost the 100 µs budget has not been measured against
+  (`crates/physics-api/README.md`, "A region's collision", what a bound collision costs),
+  and the density is bounded at the cook and by nothing here: the cook's density rule
+  refuses a region's collision of which a cube of edge 1.25 m, placed anywhere, meets more
+  than 32 triangles' bounding boxes. Lane `cook-collision` holds the rule, and its two
+  figures are provisional until `budgets` sets them. The rule bounds a body's share and
+  not a world's, so what a slot over a mesh is held to is `budgets`' to state from
+  `collision-impl`'s reading of a slot's take over a mesh at the rule's limit. On a quiet
+  Apple M1 the slot of the spike's thrown scene at the bound of 64, its physics part as the
+  backend's bytes,
   took 140.8 µs to snapshot, 135.2 µs of it the physics snapshot, and 193.0 µs to restore
   (the byte form's first quiet window,
   `1d8042e:docs/results/prediction-slot-apple-m1-2026-11-15.md`): over the budget. The
@@ -1092,7 +1108,23 @@ README.md`, "The applier")
   at milestone 4; nothing here.
 - Copy-on-write snapshots: not built (D139). The cap on what a prediction world holds as rows,
   64 fixed colliders and proxies together, is a content rule nothing enforces (architecture
-  section 10); milestone 3 designs what replaces it.
+  section 10). For cooked scenery a region's collision replaces it (D174).
+- A region's collision in a rollback (D174, a facade in `lactose-physics-api` until lane
+  `collision-impl`). Nothing of this crate's surface changes: a slot's two snapshots carry
+  the region's table, which is handles, and the backend's copy, which holds each bound mesh
+  by a clone of its `Arc`; `World::restore` then `physics_api::restore` put back what the
+  slot held, across a region's unload or its collision's reload, with no bind, no table
+  read and no build (`crates/physics-api/README.md`, "A region's collision"). The lane
+  owes the test that holds it here, `a_rollback_over_a_region_collision_restores_no_mesh`
+  in `tests/physics.rs`, over the physics test backend and its test builder: a rollback
+  across a reload and across an unload calls the builder no more, leaves each mesh's
+  holders (`conformance::holders`, read between ticks on the driving thread) what the
+  contract states, makes no `bind_collision` or `unbind_collision` call of its own, and
+  re-simulates to the hashes of the first run. The lane also owes
+  `a_wrapped_backend_binds_a_region_collision_and_rolls_it_back`, over the tests' wrapper
+  `Flaky`, which forwards `bind_collision`, `unbind_collision`, `copy` and `restore_copy`
+  today: a backend that wraps another forwards the four, or a region's collision is
+  refused through it.
 - `StagedRegion` on a region load's rows before the server names the region: the hook
   does not stamp them, and a `Left` tombstone of such a row is settled by where it resides
   ("Where the frames placed each proxy", the accepted case).

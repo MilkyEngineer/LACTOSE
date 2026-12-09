@@ -1,7 +1,10 @@
 //! The physics backend over Rapier (`rapier3d-f64`, patched: `vendor/README.md`).
 //!
-//! [`backend`] is the one public item: it takes the solver pool `app` builds and returns the
-//! [`PhysicsBackend`] the `physics-api` sync drives. Everything the trait's documentation and
+//! Two public items. [`backend`] takes the solver pool `app` builds and returns the
+//! [`PhysicsBackend`] the `physics-api` sync drives. [`mesh_builder`] returns the builder
+//! `physics-api`'s `CollisionMeshLoader` turns a region's cooked collision into this
+//! backend's structure with (D174; a facade until lane `collision-impl`, and the backend
+//! binds no mesh until then). Everything the trait's documentation and
 //! `crates/physics-api/README.md` state of a backend holds here; what this crate adds (where
 //! the mass comes from, how keys reach Rapier, the snapshot bytes) is in `README.md`.
 //!
@@ -18,13 +21,14 @@
 mod backend;
 mod book;
 mod convert;
+mod mesh;
 mod query;
 mod snapshot;
 
 use std::sync::Arc;
 
 use lactose_core::ThreadClass;
-use lactose_physics_api::PhysicsBackend;
+use lactose_physics_api::{MeshBuilder, PhysicsBackend};
 
 /// The backend, stepping on `pool`. Each of the pool's threads enters
 /// [`ThreadClass::PhysicsSolver`], which sets its floating-point state, again here, for a
@@ -47,3 +51,25 @@ pub fn backend(pool: rayon::ThreadPool) -> Box<dyn PhysicsBackend> {
     });
     Box::new(backend::Rapier::new(Arc::new(pool)))
 }
+
+/// The builder of this backend's collision meshes: what `app` hands
+/// `lactose_physics_api::CollisionMeshLoader::new` and registers the loader of with the
+/// store, in every binary that steps a world or runs the boom. One builder serves every
+/// world of the process, so a mesh is built once and each solver binds the same structure.
+///
+/// The structure it builds is the only one [`backend`]'s worlds bind; they refuse another
+/// builder's with `InvalidData`. It takes no pool and starts no thread: a build runs on the
+/// thread that calls the loader, a store's background worker, whose floating-point state
+/// `ThreadClass::enter` set. **Facade** (D174): the build is `todo!()` until lane
+/// `collision-impl`, and until then no loader made of it may be registered with a store.
+#[must_use]
+pub fn mesh_builder() -> Box<dyn MeshBuilder> {
+    Box::new(mesh::Builder)
+}
+
+/// What the contract promises of the builder at the type level (D174): it is shared with
+/// the store's workers, and the loader made of it is one a store takes.
+const _: () = {
+    const fn send_sync<T: Send + Sync + 'static>() {}
+    send_sync::<mesh::Builder>();
+};

@@ -107,9 +107,9 @@ the ones this plan already knows a lane for, so that pass can cite it.
 | 143 | The cooked pack set of a fresh process | `watch` | The watch leaves the store naming what a fresh process would, with no shadowed version named in between |
 | 144 | A region's current baseline | `stream-design`, `cook-region`, `stream-impl` | The cooked region layout: a region's baseline hash, seed and atlas cell. `app::load` runs migrate, rebase and bundle against it |
 | 145 | The lookup path's linearisation point | `stream-impl`, `measure-m3` | The lock's contention on the streaming scene, recorded in `region-cycle` |
-| 147 | A prediction world holds at most 64 fixed colliders | `collision-design`, `collision-impl` | How cooked static scenery reaches a prediction world's solver outside the per-tick snapshot, and what replaces the bound (decision 5.12). Sections 9.4 and 10 change at the lane's merge |
+| 147 | A prediction world holds at most 64 fixed colliders | `collision-design`, `collision-impl`, `cook-collision`, then `budgets` | How cooked static scenery reaches a prediction world's solver outside the per-tick snapshot, and what replaces the bound (decision 5.12): for cooked scenery, the budget in cooked bytes and the cook's density rule (D174). `collision-impl` reads a slot over a mesh at the rule's limit, `cook-collision` holds the rule, and `budgets` sets the figures. Sections 9.4 and 10 change at `collision-design`'s merge |
 | 159 | Binds across a save | `persist-stream` for the half gated 3 | The binds of a save whose sections are not all in memory travel beside the index. The corrupt-save half stays milestone 4's |
-| 165 | glamx's symmetric eigen decomposition | `collision-design`, `collision-impl` | The route to `acos` and `cos` closed by a patch under section 8.2, or the feature refused, before `ShapeKind::Mesh` is registered in a world |
+| 165 | glamx's symmetric eigen decomposition | `collision-design`, `collision-impl` | The route to `acos` and `cos` closed by a patch under section 8.2, or the feature refused, before a world binds a mesh: D174 adds no `ShapeKind::Mesh`, and a region's collision is bound with no row |
 | 201 | Device-lost recovery | `recovery` | The recovery test on null and on the M1. The watchdog's figure re-checked on Metal |
 | 202 | The device tests of milestone 2 are Vulkan's alone | `metal-core`, `metal-suite` | `lactose-rhi-metal` in `[test_support]` with the first, and the graph's and the renderer's device tests run on it with the second |
 | 237 | A present that fails other than by `VK_ERROR_OUT_OF_DATE_KHR` | `recovery` | The failure injected, on Vulkan and on Metal's layer |
@@ -183,7 +183,7 @@ a brief is written from: it names every lane whose merge a proof of the row requ
 | `residency-design` | Architect: `lactose-asset-api`'s amendment. Residency, unloading, releasing a region's set, cancelling a request, a budget in bytes and `LoadPriority` binding, with the IO budget type, which D173 puts in `lactose-asset-api` (rows 68, 138). Publication of a kind the binary has no loader for (decision 5.11, row 137). Lookups off the lock or long steps split (row 141). Whether the store slices the baseline's decode and the version hash (row 136). Retiring a pack (row 139) | The hash recorded | The amended traits and their conformance cases, bodies `todo!()`. The decision entry | 6 |
 | `residency-impl` | `lactose-asset`, and `lactose-asset-api`'s reference store and `VersionCheck`, against it; `lactose-io` is unchanged (D173). With `reviewer-concurrency`, for the store's lock | `residency-design` | The conformance cases. A budget refused, a load cancelled, a version unloaded while a handle is held, each by a test. The baseline's load against the slice. Rows 68, 136, 138, 139's first half, 141 | 8 |
 | `stream-design` | Architect, one change over `lactose-sim`, `lactose-persist`, `lactose-app` and `lactose-bundle`. The cooked region layout (row 144). A region's asset set beyond its baseline's and the spawnable set the baseline declares (row 66). The streaming ring driven by the store: per-anchor priority, a streaming budget, and the frame-level request of row 84. Unloading as the save's code path (section 15.2), the reload against a baseline the store streams, and the binds beside the index (row 159). `Cooked` replaced by the store's traits, with each signature that changes listed (`crates/app/README.md`). How a client's region arrival reaches the renderer's region block | `residency-design` merged, `scene-design` merged | As above, for four crates. The format changes named, each with its version rule | 6 |
-| `cook-region` | `tools/cook`: a scene source into regions. Baselines, the region layout, each region's static instance block and asset set. The `lactose-bundle` format change. `cargo xtask scene` gains the scene source of `field-500k` and of the streaming scene | `stream-design`, `cook-mesh`, `scene-gen` | Golden bytes. A region whose set omits a resident's asset is refused at the cook. The generated scene sources cook | 7 |
+| `cook-region` | `tools/cook`: a scene source into regions. Baselines, the region layout, each region's static instance block and asset set. The step from a scene source to its regions is this lane's: a later lane adds what a region cooks to as a module under it, with its entry in the region's set, as `cook-collision` adds a region's collision (D174). The `lactose-bundle` format change. `cargo xtask scene` gains the scene source of `field-500k` and of the streaming scene | `stream-design`, `cook-mesh`, `scene-gen` | Golden bytes. A region whose set omits a resident's asset is refused at the cook. The generated scene sources cook | 7 |
 | `persist-stream` | `lactose-persist`: the overlay against a streamed baseline, a section's asset table, residents' assets, the binds beside the index, and `load` through migrate, rebase and bundle against the region's current baseline | `stream-design`, `residency-impl` | Section 15.5's test, "unload and reload a region; persistent columns match", for each record kind. Golden bytes for the container's change. Rows 66, 144 and 159's half | 7 |
 | `stream-impl` | `lactose-sim` and `lactose-app`: the ring over the store, in the headless binary and in the client's local world, where a region's arrival and departure reach the GPU scene. With `reviewer-concurrency` | `persist-stream`, `cook-region`, `residency-impl`, `scene-impl` | Criterion 4. Rows 132 and 145. A region never enters `Simulated` before its set is published (section 14), by a test that delays one asset. A cooked region's block of `field-500k`, arriving through the store, equals byte for byte the block `cull`'s test-side builder places for the same seed | 8 |
 | `io-measure` | The three IO rows, as measurements under the streaming scene. Small | `stream-impl` | Rows 127, 128 and 129, each with a ruling or a re-gate | 5 |
@@ -194,11 +194,12 @@ a brief is written from: it names every lane whose merge a proof of the row requ
 | Lane | What it does | Needs | Proof it owes | Runs |
 |---|---|---|---|---|
 | `collision-design` | Architect: `lactose-physics-api`'s `ShapeKind::Mesh` and the `CollisionMesh` kind, as its README sketches them. How a region's cooked static collision reaches each world's solver outside the per-tick snapshot, and what replaces the bound of 64 (decision 5.12, row 147). The route to `acos` (row 165). The one immutable asset the boom reads (section 13). With `reviewer-concurrency`, for an asset three readers share | The hash recorded | The amended facade and its conformance cases. The decision entry. The amendment text for sections 9.4 and 10 | 7 |
-| `collision-impl` | `lactose-physics-rapier`, `lactose-predict` and the cook's collision kind. A third fix round is expected, since the proof is a hash on three platforms | `collision-design`, `stream-design`, `cook-mesh`, `scene-gen` | The conformance cases. A recorded session over a cooked mesh hashes equal on three platforms, in every SOUR mode. A rollback over a region's collision restores no mesh, only its reference. Rows 147 and 165 | 9 |
-| `terrain-design` | Architect: `lactose-terrain`. Cooked height tiles, the clipmap's passes as a `RenderFeature` provider, the collision it exports as a region's `CollisionMesh`. With `reviewer-gpu` | `lighting-design`, `collision-design` | The facade. The clipmap's centre converts through the render-space type (section 12.4) | 7 |
-| `terrain-impl` | The bodies and the cook's terrain processor. `cargo xtask scene` gains the terrain's heights. With `reviewer-gpu` | `terrain-design`, `lighting`, `collision-impl`, `scene-gen` | The terrain drawn equals a reference from the cooked heights at pixel centres. The collision's heights equal the drawn heights at the clipmap's finest level. The generated heights cook | 8 |
+| `collision-impl` | `lactose-physics-rapier`, `lactose-predict` and the cook's collision kind: its encoding and a source's export. A region's assembly is `cook-collision`'s (D174). A third fix round is expected, since the proof is a hash on three platforms | `collision-design`, `stream-design`, `cook-mesh`, `scene-gen` | The conformance cases. A recorded session over a cooked mesh hashes equal on three platforms, in every SOUR mode. A rollback over a region's collision restores no mesh, only its reference. Row 147's reading: a slot's take and a step with fifty balls of radius 0.5 m at rest on a flat sheet at 0.5 m, which is at the density rule's limit (decision 5.12), beside the same balls on a primitive. Rows 147 and 165 | 9 |
+| `cook-collision` | `tools/cook`: a region's collision. The assembly of a region's one mesh, as a module under `cook-region`'s step, from the parts cook modules register, with its entry in the region's set (D174). The scenery's part, from `collision-impl`'s export. The cook's density rule and its count, checked on the assembled mesh (decision 5.12). `cargo xtask scene` gains a floor and a wall in two regions. Small | `cook-region`, `collision-impl`, `scene-gen` | The generated regions cook, each to one mesh under its name, with golden bytes. A region over the density rule is refused at the cook, by a mesh of equal triangles. A ball of radius 0.5 m on a mesh at the rule's limit holds no more manifolds than the rule's figure, counted in the solver | 5 |
+| `terrain-design` | Architect: `lactose-terrain`. Cooked height tiles, the clipmap's passes as a `RenderFeature` provider, the collision it exports as a part of a region's `CollisionMesh` (D174), at a spacing the cook's density rule admits (decision 5.12). With `reviewer-gpu` | `lighting-design`, `collision-design` | The facade. The clipmap's centre converts through the render-space type (section 12.4) | 7 |
+| `terrain-impl` | The bodies and the cook's terrain processor, which registers the terrain's export as a part of its region's collision (D174). `cargo xtask scene` gains the terrain's heights. With `reviewer-gpu` | `terrain-design`, `lighting`, `collision-impl`, `cook-collision`, `scene-gen` | The terrain drawn equals a reference from the cooked heights at pixel centres. The collision's heights equal the drawn heights at the clipmap's finest level. The generated heights cook | 8 |
 | `pose` | `lactose-presentation`'s pose evaluation: the render skeleton and clip kinds, their cook from glTF, and the palette handed to the renderer's skinning input, which is `scene-design`'s. No architect designs the two kinds, so the brief names each kind's cooked format as a contract its golden bytes hold, and the first review reads them as an interface. `cargo xtask scene` gains the characters: one skinned mesh, its skeleton and its clips | `scene-design`, `cook-mesh`, `scene-gen` | Golden bytes for both kinds, with a format version each. A pose equals a reference evaluated in the test from the clip's keys. The pose's cost for 256 characters as steering. Nothing of it is read by the simulation (section 17). The generated characters cook | 7 |
-| `boom` | Boom collision in the presentation schedule, against the static collision asset. Small | `collision-impl` | The boom shortens against a cooked wall and never reads a world that is stepping | 5 |
+| `boom` | Boom collision in the presentation schedule, against the static collision asset. Small | `collision-impl`, `cook-collision` | The boom shortens against a cooked wall and never reads a world that is stepping | 5 |
 | `characters` | The proof scene: the sketch in `game-sim` walks 256 characters over the terrain, and the client draws them, on Metal and on a Vulkan driver. With `reviewer-gpu` | `skin`, `pose`, `terrain-impl`, `stream-impl`, `metal-layer` | Criteria 5(a) and 5(b), and criterion 1(c) in the client on Metal | 8 |
 
 **Queue M, measurement and the exit.**
@@ -206,7 +207,7 @@ a brief is written from: it names every lane whose merge a proof of the row requ
 | Lane | What it does | Needs | Proof it owes | Runs |
 |---|---|---|---|---|
 | `measure-m3` | `cargo xtask measure` gains `scene-500k`, `scene-frame`, `region-cycle` and `memory-m3` (section 4), with a file for each driver and `--backend metal` for a measurement that runs on `rhi-metal` (decision 5.18). `scene-500k` reads `field-500k` in its cooked form, through the store. The Vulkan reading's two layouts, with the graph's amendment that lends a caller its submit's first and last encoder (decision 5.17). A header gains the machine's memory, the GPU's dedicated memory, an Apple GPU's core count, and the power and thermal fields of section 4. With `reviewer-gpu` | `cull`, `lighting`, `metal-suite`, `metal-layer`, `stream-impl`, `characters` | Each measurement runs on the M1 and writes a file the checks of `docs/results/README.md` accept. No criterion file is written on battery, where the GPU's reading of time fails its own test, on Metal where a frame's interval overlapped another's, or where any sample taken during the run shows a thermal or power cap that was not active at its start (section 4) | 8 |
-| `budgets` | A planner's decision: section 22.1's budgets as numbers, and rows 119 and 138's rulings | `memory-m3` on the M1 and the laptop | The entry and its amendments, and each budget's refusal named by test | 3 |
+| `budgets` | A planner's decision: section 22.1's budgets as numbers, rows 119 and 138's rulings, and what bounds a region's collision: its figure in cooked bytes and the density rule's two figures (D174, decision 5.12) | `memory-m3` on the M1 and the laptop, and `collision-impl`'s reading for row 147 | The entry and its amendments, and each budget's refusal named by test | 3 |
 | The exit | Section 7's steps: the files, the criteria review by `reviewer` and `reviewer-gpu`, the project review the owner opted into, and their fix round | Every queue drained | Section 7 | about 12 |
 
 **Order.** Queues R, G, S and W start together once the hash is recorded: `metal-core`,
@@ -217,9 +218,9 @@ a brief is written from: it names every lane whose merge a proof of the row requ
 | R | `metal-core`, `metal-suite`, `metal-layer`, `metal-archive` | 36 |
 | G | `scene-design`, `scene-gen`, `cook-mesh`, `scene-impl`, `cull`, `lighting-design`, `lighting`, `skin`, `recovery`, `surface-dispatch` and its decision | 78 |
 | S | `residency-design`, `residency-impl`, `stream-design`, `cook-region`, `persist-stream`, `stream-impl`, `io-measure`, `watch` | 54 |
-| W | `collision-design`, `collision-impl`, `terrain-design`, `terrain-impl`, `pose`, `boom`, `characters` | 51 |
+| W | `collision-design`, `collision-impl`, `cook-collision`, `terrain-design`, `terrain-impl`, `pose`, `boom`, `characters` | 56 |
 | M | `measure-m3`, `budgets`, the exit | 23 |
-| | | 242 |
+| | | 247 |
 
 The longest chain is `scene-design`, `scene-impl`, `cull`, `lighting`, `terrain-impl`,
 `characters`, `measure-m3`, `budgets`, the exit: 72 runs one after another, since the exit waits
@@ -243,7 +244,23 @@ The builder costs no run. Its risk is a cooked block that differs from the build
 proofs close it: `stream-impl` compares the two blocks byte for byte, and `scene-500k` reads the
 cooked form.
 
-**The floor against what milestone 2 spent.** 242 is a floor, by the conventions' model.
+**A region's collision is assembled by a lane of its own, `cook-collision`.** A region's static
+collision is one asset, its terrain's export and its placed scenery together (D174). The
+assembly needs the placements, which are `cook-region`'s output, and the encoding and a source's
+export, which are `collision-impl`'s. So it follows both as a small lane, and neither waits for
+the other. By the model it starts after run 23 and ends at run 28, five runs before
+`terrain-impl` can start, and `boom` follows it. It adds five runs, and the longest chain stays
+72. The first other choice adds `cook-region` to `collision-impl`'s Needs and no lane. That
+starts `collision-impl` after run 21, so the hash on three platforms, for which decision 5.12
+may stop the lane, is known at run 30 and not at run 23, and three runs of slip in `cook-region`
+hold `terrain-impl` where seven do here. It also adds the assembly, the density rule and a scene
+source to the lane this plan already expects to overrun. The second moves the assembly into
+`cook-region`, which then waits for `collision-impl`'s encoding: `stream-impl` starts nine runs
+later, and criterion 4 waits for a hash that has nothing to do with streaming. What would change
+it: `cook-collision` proving to be more than a small lane, which leaves the first other choice
+no later on any date but the hash's.
+
+**The floor against what milestone 2 spent.** 247 is a floor, by the conventions' model.
 Milestone 2's plan counted the same way: 186 runs over 24 lanes and about 23 of documents, "about
 200", and "about 240 if a third of the lanes take four or five" rounds
 (`docs/plans/milestone-2.md`, section 3). Its record stood at about 485 on 8 December 2026, with
@@ -257,7 +274,7 @@ the plan's 209. Three things made the difference, and each is in this plan too.
 - 24 lanes ran that the plan did not name. Most followed a first run on a window, on the laptop
   or in the gate.
 
-So this plan expects about 560 runs, and about 165 on its longest chain, by milestone 2's ratio.
+So this plan expects about 570 runs, and about 165 on its longest chain, by milestone 2's ratio.
 Both are estimates: the count is of files and not of runs, milestone 2 is not over, and nothing
 shows the ratio carries. The owner plans usage by the expected figure and not by the floor.
 
@@ -286,9 +303,12 @@ shows the ratio carries. The owner plans usage by the expected figure and not by
 - Every rule a facade states fails a test when it is removed.
 - `cook-mesh` owns the cook's rule from a source to its kinds. A later cook lane adds its kind
   as a module under that rule, and its source to `cargo xtask scene` as a module beside
-  `scene-gen`'s. The milestone 2 plan's rule on shared files stands with that reading: one lane
-  at a time edits `lactose-app`, and two lanes in flight in `tools/cook` or `tools/xtask/src`
-  share a registration line each and nothing else, merged in the order the coordinator gives.
+  `scene-gen`'s. `cook-region` owns the step from a scene source to its regions, and a later
+  lane adds what a region cooks to as a module under that step, as `cook-collision` adds a
+  region's collision (D174). The milestone 2 plan's rule on shared files stands with that
+  reading: one lane at a time edits `lactose-app`, and two lanes in flight in `tools/cook` or
+  `tools/xtask/src` share a registration line each and nothing else, merged in the order the
+  coordinator gives.
 - A crate's integration tests are one binary (D150). A new cooked kind carries golden bytes and a
   format version. A format that changes carries its version rule.
 - A system that writes hashed state is declared in a library and runs in a recorded test (section
@@ -651,17 +671,29 @@ reference.** This plan recommends it to `collision-design`. The asset is loaded 
 shared by handle among the stepping world's solver, a prediction world's solver and the boom's
 query, so presentation never touches a mutating world (section 13). It enters a solver when its
 region enters `Simulated` and leaves at the unload, at a tick boundary, as part of the region's
-recorded state. A snapshot and a rollback carry the reference and never the shapes, so their
-cost does not grow with the mesh. The bound of 64 stays for `Collider` rows, and cooked scenery
-is bounded by the region's collision budget in bytes instead (decision 5.14). The route to
+recorded state. A snapshot and a rollback carry the reference and never the shapes, so they
+copy no part of the mesh. They do copy each body's contact state against it, which grows with
+the triangles in the body's reach, a manifold for each, as the step does (D174). The bound of
+64 stays for `Collider` rows. Cooked scenery is bounded twice instead. Its size is bounded by
+the region's collision budget, in bytes of the cooked asset, beside decision 5.14's budget of
+host memory (D174). Its density is bounded at the cook, which refuses a region's collision of
+which a cube of edge 1.25 m, placed anywhere, meets more than 32 triangles' bounding boxes. The
+cube holds the reach of a body of diameter up to 1 m, and the solver gives a body one manifold for
+each triangle whose box meets its reach, so 32 is the most such a body holds against one
+region's collision. The cook's count is never below the solver's. A loader and a bind refuse no
+mesh for its density, so the rule is no input to a simulation. `budgets` sets the rule's two
+figures beside the budget's, and 1.25 m and 32 stand until it does. The route to
 `acos` and `cos` (row 165) is closed before `ShapeKind::Mesh` is registered in any world: by a
 patch under section 8.2 where the route is reached, and by building cooked meshes without the
 feature that computes pseudo-normals where it is not needed. Whether the cooker emits the
 acceleration structure or the loader builds it under section 8.2 is the facade's, and a hash
 equal on three platforms is the proof either way. This rules out static scenery as rows, a
-snapshot that copies a mesh, and a second copy of the collision for presentation. What would
-change it: the hash differing between platforms with the route closed, which is a finding for
-the owner and stops `collision-impl`.
+snapshot that copies a mesh, and a second copy of the collision for presentation. The density
+rule rules out a least triangle size, which equal triangles pass, and a cap on manifolds in the
+solver, which would change the simulation. What would change it: the hash differing between
+platforms with the route closed, which is a finding for the owner and stops `collision-impl`;
+and, for the density rule, a mesh that reaches a store from a cook other than the tree's, which
+moves the check to the bind as a term of `PhysicsConfig`.
 
 **5.13 Criterion 5 is 256 characters.** They are one skinned mesh of 64 bones under one render
 skeleton, walking a terrain of one region's tiles. With the camera rig and 16 lights the scene
@@ -1358,7 +1390,7 @@ Milestone 3 exits when these have happened, in this order.
   takes about 19 to 26 minutes by the coordinator's merge records, which no file in the tree
   holds, and `metal-suite` records all three.
 - The run counts. Milestone 2's actual figure is a count of the coordinator's files and not of
-  runs, its exit has not run, and those files are outside the repository. The expected 560 is
+  runs, its exit has not run, and those files are outside the repository. The expected 570 is
   that ratio applied to a floor.
 - That MoltenVK and KosmicKrisp run milestone 3's frame. Row 15 shows one indirect draw over a
   compacted buffer under both, and a new row holds the rest.

@@ -232,9 +232,10 @@ pub enum ShapeKind {
 }
 
 /// A collision primitive, in the local space of the collider that holds it or of the query
-/// that casts it. The cooked collision meshes of static scenery are not here yet
-/// (`README.md`, "Not in this crate yet"). A physics snapshot carries this value for every
-/// collider in place of the backend's shape serialisation.
+/// that casts it. A mesh is not among the primitives and is never a row's shape: a region's
+/// cooked static collision is a [`CollisionMesh`](crate::CollisionMesh), bound with no row
+/// (`README.md`, "A region's collision"; D174). A physics snapshot carries this value for
+/// every collider in place of the backend's shape serialisation.
 #[value]
 #[derive(PartialEq, Debug)]
 pub struct Shape {
@@ -304,9 +305,10 @@ impl CollisionGroups {
 }
 
 /// The one collision shape of an entity, placed relative to its [`Transform`]. With a
-/// [`RigidBody`] it is the body's collider; alone it is a fixed collider, which is what the
-/// cooked static scenery of a region is, in every world kind. One collider per entity: a
-/// body that needs several is not in this crate yet (`README.md`).
+/// [`RigidBody`] it is the body's collider; alone it is a fixed collider, which is what a
+/// primitive placed in a region is, in every world kind (a region's cooked scenery is its
+/// collision mesh, which no row describes: D174). One collider per entity: a body that
+/// needs several is not in this crate yet (`README.md`).
 ///
 /// Read when the collider is created and whenever the row changes afterwards, like
 /// [`RigidBody`]. Field IDs are never renumbered: `impact_threshold`, `events` and

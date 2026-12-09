@@ -9,6 +9,11 @@ license.workspace = true
 autotests = false
 
 [dependencies]
+# `CollisionMesh` is a simulation asset: the `Asset`, `SimulationAsset` and `Loader` traits
+# it and its loader implement, and the `AssetRef` a region's collision is asked for by
+# (architecture sections 5 and 9.4, D174). The tests also load a region from its export as
+# a save's bundle does, an empty baseline and an overlay of the rows.
+lactose-asset-api.workspace = true
 lactose-core.workspace = true
 # The world, the `#[system]` macro, channels, events, the structural log and the change
 # marks the sync reads (architecture sections 6 and 6.1).
@@ -26,7 +31,6 @@ tracing.workspace = true
 [dev-dependencies]
 # The reload tests load a region from its export as a save's bundle does (`World::load_region`
 # through `lactose-sim`'s frame): an empty baseline and an overlay of the rows.
-lactose-asset-api.workspace = true
 lactose-bundle.workspace = true
 # The SOUR test builds its executor the way a SOUR test does (`ChaosConfig`); a
 # dev-dependency, so the boundary allowlist is untouched and the library names nothing of

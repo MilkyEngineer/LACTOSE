@@ -8,6 +8,7 @@
 mod common;
 
 mod bodies;
+mod collision;
 mod commands;
 mod consumers;
 mod cost;
