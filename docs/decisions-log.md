@@ -11255,23 +11255,23 @@ gate's wake is read from two debug spans** (§5.1, §20, §21, §22, `lactose-ta
     KosmicKrisp on the M1. The read begins 256 bytes into a buffer of 258 and enters no other
     buffer of the test's. The pinned layer holds a buffer's range by its created size and refuses a
     read that straddles a range's end whatever follows, so a driver that rounds the allocation up
-    does not explain it, and lane `lag-hold`'s change of the read (`81e979b`) did not fix what the
-    rehearsal found at `08f1fb7`. The cause is the layer's check on that device and driver. The
-    desktop's diagnostics D1 and D1c of 9 December 2026 at `dfd276d`, labelled data and not files
-    of record, which are not in docs/results, ran the canary alone in a process of its own under
-    the gate's environment. On the integrated Radeon, under AMD's driver 26.11.2 (2.0.353), the
-    layer's buffer-device-address check reported no read: neither the canary's read across the
-    buffer's end, nor, in a scratch copy whose dispatch read 64 words from the buffer's end on,
-    reads wholly past the buffer and in no buffer. This held with GPU-AV's safe mode on and off,
-    with the message filter off and the layer's own log at information level, and with the same
-    instrumentation of the shader and the same enabled checks as the RX 9060 XT: the layer's log
-    made the same adjustments on both devices and named no check turned off on the integrated
-    Radeon alone, and both devices report `shaderInt64` and `bufferDeviceAddress`. The RX 9060
-    XT, under the same driver package, reported both kinds of read. The heap's canary was heard on
-    the integrated Radeon, so GPU-AV's reports reach the layer there. So the silence is that
-    check's on that device and driver, not the test's read, and no change of the read fixes it.
-    No criterion and no row names the integrated Radeon, the pin's four conditions are the RX 9060
-    XT's and hold there, and the failure puts no figure and no pass of another device in doubt.
+    does not explain it, and the read at `dfd276d` already holds lane `lag-hold`'s change of it
+    (`81e979b`). The desktop's diagnostics D1 and D1c of 9 December 2026 at `dfd276d`, labelled data
+    and not files of record, which are not in docs/results, ran the canary alone in a process of its
+    own under the gate's environment. On the integrated Radeon, under AMD's driver 26.11.2
+    (2.0.353), the layer's buffer-device-address check reported no read: neither the canary's read
+    across the buffer's end, nor, in a scratch copy whose dispatch read 64 words from the buffer's
+    end on, reads wholly past the buffer and in no buffer, the latter under the gate's environment
+    alone. The canary's own read was unheard with GPU-AV's safe mode on and off, with the message
+    filter off and the layer's own log at information level, and with the same instrumentation of
+    the shader and the same enabled checks as the RX 9060 XT: the layer's log made the same
+    adjustments on both devices and named no check turned off on the integrated Radeon alone, and
+    both devices report `shaderInt64` and `bufferDeviceAddress`. The RX 9060 XT, under the same
+    driver package, reported both kinds of read. The heap's canary was heard on the integrated
+    Radeon, so GPU-AV's reports reach the layer there. So the silence is that check's on that device
+    and driver, not the test's read, and no change of the read fixes it. No criterion and no row
+    waits for the integrated Radeon, the pin's four conditions are the RX 9060 XT's and hold there,
+    and the failure puts no figure and no pass of another device in doubt.
     The file is read as: on that device GPU-assisted validation's check of a device address is not
     shown to listen, and its other cases' silence is no evidence for a device address there. A
     skip of that one canary, by a reason that names the device and the driver version, merges
