@@ -116,8 +116,9 @@ unsafe impl<T: ?Sized> Send for Owned<T> {}
 pub(crate) struct Committed(pub(crate) Retained<ProtocolObject<dyn MTLCommandBuffer>>);
 
 // SAFETY: a committed command buffer is encoded no more; the backend reads its `status` and
-// its error alone, properties Metal sets from its own completion thread and that a completion
-// handler, which runs on any thread, reads (`SAFETY.md`, "Committed command buffers").
+// its `error` alone, properties Metal sets from its own completion thread, which
+// `MTLCommandBuffer.h` declares atomic (no `nonatomic`), as a completion handler, which runs on
+// any thread, reads them (`SAFETY.md`, "Committed command buffers").
 unsafe impl Send for Committed {}
 
 pub(crate) type Device = ProtocolObject<dyn MTLDevice>;
