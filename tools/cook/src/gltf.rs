@@ -1,7 +1,7 @@
-//! The glTF reader: the JSON form of glTF 2.0 read with serde_json, and of it only what a sim
+//! The glTF reader: the JSON form of glTF 2.0 read with serde_json, and of it what a sim
 //! skeleton needs (`README.md`, "The glTF reader"): the nodes' names, children, transforms
-//! and `extras`, and the skins' joints. Buffers, accessors, meshes, animations and every
-//! other property are not read, so a source whose buffers are missing still reads.
+//! and `extras`, and the skins' joints. It reads no buffer, so a source that names no mesh
+//! reads with its buffers missing; what a mesh needs besides is `geometry`'s.
 
 use std::borrow::Cow;
 
@@ -10,7 +10,7 @@ use lactose_physics_api::UNIT_TOLERANCE;
 use serde::Deserialize;
 
 use crate::json::{self, Extras};
-use crate::space::Pose;
+use crate::space::{Affine, Pose};
 
 /// How far from one a squared length may be and still count as one: the tolerance of a unit
 /// rotation, `UNIT_TOLERANCE`, applied to rotations, to scale factors and to a matrix's
@@ -186,6 +186,43 @@ impl Document {
             return Err(self.refuse(node, "a matrix that mirrors"));
         }
         Ok(Pose { translation: column(3), rotation: quaternion([x, y, z]) })
+    }
+
+    /// The transform `node` gives its children as a matrix, scale included: what a mesh
+    /// node's vertices are placed by (`README.md`, "The mesh kind"). Refused for a matrix
+    /// beside a translation, rotation or scale, a rotation that is not a unit quaternion,
+    /// and a projective matrix; a scale is the mesh's own.
+    pub(crate) fn affine(&self, node: usize) -> Result<Affine> {
+        let source = &self.nodes[node];
+        let Some(m) = source.matrix else {
+            let [x, y, z, w] = source.rotation.unwrap_or([0.0, 0.0, 0.0, 1.0]);
+            if !is_unit(x * x + y * y + z * z + w * w) {
+                return Err(self.refuse(
+                    node,
+                    format!("the rotation {:?} is not a unit quaternion", [x, y, z, w]),
+                ));
+            }
+            let [sx, sy, sz] = source.scale.unwrap_or([1.0; 3]);
+            // The columns of the rotation, each times its axis's scale.
+            let columns = [
+                [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + z * w), 2.0 * (x * z - y * w)]
+                    .map(|c| c * sx),
+                [2.0 * (x * y - z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z + x * w)]
+                    .map(|c| c * sy),
+                [2.0 * (x * z + y * w), 2.0 * (y * z - x * w), 1.0 - 2.0 * (x * x + y * y)]
+                    .map(|c| c * sz),
+                source.translation.unwrap_or([0.0; 3]),
+            ];
+            return Ok(Affine { columns });
+        };
+        if source.translation.is_some() || source.rotation.is_some() || source.scale.is_some() {
+            return Err(self.refuse(node, "both a matrix and a translation, rotation or scale"));
+        }
+        if [m[3], m[7], m[11], m[15]] != [0.0, 0.0, 0.0, 1.0] {
+            return Err(self.refuse(node, "a projective matrix"));
+        }
+        let column = |c: usize| [m[4 * c], m[4 * c + 1], m[4 * c + 2]];
+        Ok(Affine { columns: [column(0), column(1), column(2), column(3)] })
     }
 
     /// An `InvalidData` error that names `node`.

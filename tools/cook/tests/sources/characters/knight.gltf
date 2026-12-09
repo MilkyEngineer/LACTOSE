@@ -110,14 +110,25 @@
     }
   ],
   "skins": [{ "joints": [1, 2, 3, 4, 5, 7], "inverseBindMatrices": 0 }],
-  "meshes": [{ "primitives": [{ "attributes": { "POSITION": 1 } }] }],
+  "meshes": [
+    {
+      "primitives": [
+        { "attributes": { "POSITION": 1, "NORMAL": 2, "JOINTS_0": 3, "WEIGHTS_0": 4 } }
+      ]
+    }
+  ],
   "accessors": [
     { "bufferView": 0, "componentType": 5126, "count": 6, "type": "MAT4" },
-    { "bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 1] }
+    { "bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 1, 0.5], "max": [0.75, 1.5, 0.5] },
+    { "bufferView": 1, "byteOffset": 36, "componentType": 5126, "count": 3, "type": "VEC3" },
+    { "bufferView": 2, "componentType": 5121, "count": 3, "type": "VEC4" },
+    { "bufferView": 3, "componentType": 5126, "count": 3, "type": "VEC4" }
   ],
   "bufferViews": [
     { "buffer": 0, "byteOffset": 0, "byteLength": 384 },
-    { "buffer": 0, "byteOffset": 384, "byteLength": 36 }
+    { "buffer": 0, "byteOffset": 384, "byteLength": 72 },
+    { "buffer": 0, "byteOffset": 456, "byteLength": 12 },
+    { "buffer": 0, "byteOffset": 468, "byteLength": 48 }
   ],
-  "buffers": [{ "uri": "knight.bin", "byteLength": 420 }]
+  "buffers": [{ "uri": "knight.bin", "byteLength": 516 }]
 }

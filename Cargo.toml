@@ -75,6 +75,9 @@ objc2-foundation = "0.2"
 # Pinned exactly: the version `objc2-quartz-core` already brings in under `objc2` 0.5. A move to
 # 0.3 means `objc2` 0.6 across the workspace, a change of its own (milestone 3, decision 5.16).
 objc2-metal = { version = "=0.2.2", default-features = false, features = ["std"] }
+# Pinned exactly: the PNG decoder of `tools/cook`, whose decoded texels a texture's golden bytes
+# hold on every host (D176). No default feature, so nothing but the decoder is built.
+png = { version = "=0.18.1", default-features = false }
 # The snapshot byte format of `lactose-physics-rapier`: fixed-width little-endian floats and
 # minimal varints, so equal values give equal bytes (crates/physics-rapier/README.md).
 postcard = { version = "1.1", default-features = false, features = ["alloc"] }
