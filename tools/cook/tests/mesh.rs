@@ -14,7 +14,7 @@ use common::{
     Env, Gltf, image, knight, knight_bin, median_us, pin, published, renderer_loaders, sources,
     version_of,
 };
-use lactose_asset_api::{AssetId, AssetRef, ErasedLoader, Loader as _};
+use lactose_asset_api::{AssetId, AssetRef, Loader as _};
 use lactose_cook::{Published, cook};
 use lactose_core::{Error, ErrorKind};
 use lactose_renderer::{
@@ -139,6 +139,35 @@ fn a_skeleton_and_a_mesh_have_the_bytes_each_has_alone() {
     assert_eq!(names, ["knight.default.material", "knight.mesh"]);
     assert_eq!(mesh[1], *published(&both, "knight.mesh"));
     assert_eq!(mesh[0], *published(&both, "knight.default.material"));
+}
+
+/// glTF lets a skin's inverse bind matrices outnumber its joints: the first, one a joint,
+/// are the joints', and the rest are not read. The knight with a seventh matrix, one that
+/// is no joint's inverse, cooks to the knight's assets, byte for byte.
+#[test]
+fn a_skin_with_more_inverse_bind_matrices_than_joints_reads_the_first() {
+    let env = Env::new("more-inverses");
+    let files = vec![("knight.gltf".to_owned(), knight()), ("knight.bin".to_owned(), knight_bin())];
+    let (knight_pack, knight_assets) = cooked(&env, "knight", &files);
+
+    let mut bin = knight_bin();
+    let at = bin.len();
+    // The six matrices again, then a seventh of sevens, in a view of their own.
+    bin.extend_from_within(..384);
+    bin.extend([7.0_f32; 16].iter().flat_map(|value| value.to_le_bytes()));
+    let mut source: Value = serde_json::from_slice(&knight()).unwrap();
+    set(&mut source, "/buffers/0/byteLength", json!(bin.len()));
+    let views = source["bufferViews"].as_array_mut().unwrap();
+    views.push(json!({ "buffer": 0, "byteOffset": at, "byteLength": 448 }));
+    set(&mut source, "/accessors/0/bufferView", json!(4));
+    set(&mut source, "/accessors/0/count", json!(7));
+    let files = vec![
+        ("knight.gltf".to_owned(), serde_json::to_vec(&source).unwrap()),
+        ("knight.bin".to_owned(), bin),
+    ];
+    let (more_pack, more) = cooked(&env, "more", &files);
+    assert_eq!(more, knight_assets);
+    assert_eq!(env.read(&more_pack), env.read(&knight_pack));
 }
 
 /// A grid of `n` by `n` quads in the source's `xz` plane, from 0 to 1, facing +Y: its
@@ -1031,7 +1060,7 @@ fn each_refusal_of_a_mutated_skin() {
                 set(json, "/skins/0/joints", json!(joints));
             }),
             InvalidData,
-            "257 joints",
+            "skin 0: 257 joints, where a mesh's skin has one to 256",
         ),
         (
             "a joint past the nodes",
@@ -1112,11 +1141,14 @@ fn a_mesh_depends_on_its_materials_and_a_material_on_its_textures() {
     assert_eq!(ids, expected);
 }
 
-/// Row 136: one call of `MeshLoader` on a mesh of the plan's scene, three authored levels
-/// of 1,024, 128 and 16 triangles (`docs/plans/milestone-3.md`, decision 5.1), against
-/// section 5.1's 0.5 ms slice; and the store's whole synchronous call, the version hash
-/// with it (`ErasedLoader::load`). The median of 101 calls each. Then the same of a larger
-/// mesh, stated, since no bound of the kind's makes one largest (`large_mesh`).
+/// Row 136: one call of `MeshLoader::load` on a mesh of the plan's scene, three authored
+/// levels of 1,024, 128 and 16 triangles (`docs/plans/milestone-3.md`, decision 5.1),
+/// against section 5.1's 0.5 ms slice. The median of 101 calls. It is the store's one
+/// synchronous call: the call `ErasedLoader::load_checked` makes after the kind's and the
+/// cooked format's checks. The store hashes the bytes before it, through `VersionCheck` in
+/// pieces with a yield between them (D173), never in one call, so no hash is timed here.
+/// Then the same of a larger mesh, stated, since no bound of the kind's makes one largest
+/// (`large_mesh`).
 #[test]
 #[ignore = "a measurement: `--run-ignored only --release --no-capture`"]
 fn the_mesh_kind_loads_against_the_slice() {
@@ -1148,13 +1180,8 @@ fn the_mesh_kind_loads_against_the_slice() {
     let loader_us = median_us(|| {
         _ = MeshLoader.load(&bytes, &dependencies).unwrap();
     });
-    let erased = ErasedLoader::new(MeshLoader);
-    let store_us = median_us(|| {
-        _ = erased.load(asset.id, asset.version, &cooked.header, &bytes).unwrap();
-    });
     println!(
-        "measure: mesh_load_us {loader_us:.2}, with the hash {store_us:.2} ({} bytes, {} vertices, \
-         {} clusters)",
+        "measure: mesh_load_us {loader_us:.2} ({} bytes, {} vertices, {} clusters)",
         bytes.len(),
         mesh.vertices.len(),
         mesh.clusters.len(),
@@ -1163,18 +1190,12 @@ fn the_mesh_kind_loads_against_the_slice() {
     let mesh = large_mesh();
     let bytes = mesh.encode();
     let dependencies = [AssetId::from_name("large.material")];
-    let cooked = lactose_asset_api::CookedAsset::new::<Mesh>(bytes.clone(), dependencies);
     assert_eq!(MeshLoader.load(&bytes, &dependencies).unwrap(), mesh);
     let loader_us = median_us(|| {
         _ = MeshLoader.load(&bytes, &dependencies).unwrap();
     });
-    let id = AssetId::from_name("large.mesh");
-    let store_us = median_us(|| {
-        _ = erased.load(id, cooked.version(), &cooked.header, &bytes).unwrap();
-    });
     println!(
-        "measure: mesh_load_us.large {loader_us:.2}, with the hash {store_us:.2} ({} bytes, {} \
-         vertices, {} clusters)",
+        "measure: mesh_load_us.large {loader_us:.2} ({} bytes, {} vertices, {} clusters)",
         bytes.len(),
         mesh.vertices.len(),
         mesh.clusters.len(),

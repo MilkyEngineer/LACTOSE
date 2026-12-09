@@ -199,10 +199,15 @@ is written twice, or is neither `null` nor an index, is refused, naming the node
   bottom row, and within `1e-4` times one plus the joint's farthest coordinate on each
   entry of the translation, computed in `f64` with additions, subtractions and products
   alone. An exporter's `f32` rounding over a chain of 64 joints leaves the product within
-  a sixtieth of that; a mesh bound in another pose misses it by a turn or a shift the eye
-  sees, `1e-2` radians or a millimetre a metre. A mesh bound in another pose is refused
-  (`Unsupported`), naming the joint, as is a count of matrices other than the joints'
-  (`InvalidData`). Four influences a vertex. The weights are
+  a sixtieth of that, and over 256, a skin's most, within a thirty-fourth; a mesh bound in
+  another pose misses it by a turn or a shift the eye sees, `1e-2` radians or a millimetre
+  a metre. The reader's `1e-6` on a quaternion's unit length is up to `2e-6` a joint,
+  since the matrix is built from the quaternion as written, which is `1.3e-4` over 64
+  joints at the reader's limit, beyond the tolerance; an exporter's `f32`-normalised
+  quaternions give at most `1.5e-5` over 64 joints and `6.1e-5` over 256. A mesh bound in
+  another pose is refused (`Unsupported`), naming the joint, as are fewer matrices than
+  joints (`InvalidData`). glTF lets the matrices outnumber the joints: the first, one a
+  joint, are read, and the rest are not. Four influences a vertex. The weights are
   quantised to bytes that sum to 255. Each weight's share of their sum, times 255, is
   rounded down, and the bytes left over go one each to the shares that lost the most, the
   first first where two lost alike. All of it is in `f64`. A zero weight's joint is
@@ -722,7 +727,8 @@ the SPIR-V and MSL of two hosts, and loads the macOS host's metallibs.
 | Each refusal of the mesh and material reading, on a mutated source, and nothing written. The list: a mode, morph targets, a sparse accessor, a missing `NORMAL`, a component type and a shape, an accessor past its view, ragged indices, an index past the vertices, a mirroring and a flattening transform, a required extension, `BLEND`, `TEXCOORD_1`, `MIRRORED_REPEAT`, a `minFilter` with no mip, occlusion alone and of another image, a `data:` URI, no buffer `uri`, a buffer outside the sources, missing, in another case or short, a JPEG by name and by `mimeType`, an image in a buffer view, `.PNG`, an image in another case, a level mark on one mesh of two, a missing level, two switches for a level, rising switches, a ninth level, an unknown key in the mark, a mark as an array, no triangle left, an index past its list for a mesh, a material, a texture, an image, a sampler, an accessor of positions and of indices, a view and a buffer, a normal of no direction, a matrix beside a translation, an image named only `.png`, and a mesh of no primitive, alone and as a level | `tests/mesh.rs`, `each_refusal_of_a_mutated_mesh_source` |
 | A node whose `mesh` is written twice, a string or below zero, refused naming the node | `tests/mesh.rs`, `a_node_whose_mesh_cannot_be_read_is_refused` |
 | The skin's refusals: `JOINTS_1`, mesh nodes of different skins, a joint past the skin, weights none above zero, a weight below zero, a weight that rounds to zero on a joint past the skin, a skin past the skins, 257 joints, a joint past the nodes, a bind other than the rest (`hips`'s inverse bind matrix moved by ten), fewer inverse bind matrices than joints, and matrices of another type | `tests/mesh.rs`, `each_refusal_of_a_mutated_skin` |
-| A bind at rest passes the tolerance with an exporter's `f32` rounding over a chain of 64 joints, and a turn of `1e-2` radians or a shift of a millimetre a metre does not | `src/mesh.rs`, `a_bind_at_rest_passes_and_another_pose_does_not` |
+| A skin's inverse bind matrices outnumbering its joints: the first are read, and the knight with a seventh cooks to the knight's pack | `tests/mesh.rs`, `a_skin_with_more_inverse_bind_matrices_than_joints_reads_the_first` |
+| A bind at rest passes the tolerance with an exporter's `f32` rounding over a chain of 256 joints, a skin's most, and a turn of `1e-2` radians or a shift of a millimetre a metre does not | `src/mesh.rs`, `a_bind_at_rest_passes_and_another_pose_does_not` |
 | The PNG refusals: interlaced, animated, a JPEG under a PNG's name, a damaged CRC, an Adler-32 wrong alone, a truncated file, bytes that are no PNG, and a width or a height above 4096 | `tests/texture.rs`, `each_refused_image` |
 | A mesh source cooks to the same pack twice and from its tree written in reverse order | `tests/mesh.rs`, `a_mesh_source_cooks_to_the_same_bytes_twice` |
 | Assets whose dependencies form a cycle are refused before the pack, naming the cycle; a dependency outside the pack is not followed | `src/cook.rs`, `dependencies_that_form_a_cycle_are_refused`, `the_cook_identifies_its_assets_and_refuses_a_cycle_among_them` |

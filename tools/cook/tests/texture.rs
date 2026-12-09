@@ -22,7 +22,7 @@
 use crate::common;
 
 use common::{Env, Gltf, image, median_us, version_of};
-use lactose_asset_api::{AssetId, CookedAsset, ErasedLoader, Loader as _};
+use lactose_asset_api::Loader as _;
 use lactose_cook::cook;
 use lactose_core::{Error, ErrorKind};
 use lactose_renderer::{Texture, TextureFormat, TextureLoader};
@@ -207,11 +207,13 @@ fn each_refused_image() {
     }
 }
 
-/// Row 136: one call of `TextureLoader` on an sRGB texture with every mip, at sides of
-/// 512, 1,024, 2,048 and `Texture::SIDE_MAX`, 4,096, texels, against section 5.1's 0.5 ms
-/// slice; and the store's whole synchronous call, the version hash with it
-/// (`ErasedLoader::load`). The median of 101 calls each. The plan's scene names no texture
-/// size, so the figure is given at three, and at the largest the kind holds.
+/// Row 136: one call of `TextureLoader::load` on an sRGB texture with every mip, at sides
+/// of 512, 1,024, 2,048 and `Texture::SIDE_MAX`, 4,096, texels, against section 5.1's
+/// 0.5 ms slice. The median of 101 calls each. It is the store's one synchronous call: the
+/// call `ErasedLoader::load_checked` makes after the kind's and the cooked format's checks.
+/// The store hashes the bytes before it, through `VersionCheck` in pieces with a yield
+/// between them (D173), never in one call, so no hash is timed here. The plan's scene names
+/// no texture size, so the figure is given at three, and at the largest the kind holds.
 #[test]
 #[ignore = "a measurement: `--run-ignored only --release --no-capture`"]
 fn the_texture_kind_loads_against_the_slice() {
@@ -231,19 +233,10 @@ fn the_texture_kind_loads_against_the_slice() {
         let texture =
             Texture { format: TextureFormat::Rgba8Srgb, width: side, height: side, mips, texels };
         let bytes = texture.encode();
-        let cooked = CookedAsset::new::<Texture>(bytes.clone(), []);
         assert_eq!(TextureLoader.load(&bytes, &[]).unwrap(), texture);
         let loader_us = median_us(|| {
             _ = TextureLoader.load(&bytes, &[]).unwrap();
         });
-        let erased = ErasedLoader::new(TextureLoader);
-        let id = AssetId::from_name("measure.texture");
-        let store_us = median_us(|| {
-            _ = erased.load(id, cooked.version(), &cooked.header, &bytes).unwrap();
-        });
-        println!(
-            "measure: texture_load_us.{side} {loader_us:.2}, with the hash {store_us:.2} ({} bytes)",
-            bytes.len()
-        );
+        println!("measure: texture_load_us.{side} {loader_us:.2} ({} bytes)", bytes.len());
     }
 }
