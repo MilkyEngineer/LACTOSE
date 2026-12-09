@@ -5,9 +5,9 @@
 //! the cooker writes, how a cooked pack reaches a running store and leaves it, and what
 //! `persist` calls for a baseline. Type-checked and never run: the store's behaviour is
 //! proved by the other tests of this directory, two tests pin the log target, the format
-//! version and the baseline kind's key, and three run the driver's poll against a store
-//! reduced to what the poll relies on. A change that breaks a sketch is a signature change
-//! to list.
+//! version and the baseline kind's key, three run the driver's poll against a store
+//! reduced to what the poll relies on, and one a region's release while its hold is still
+//! being taken. A change that breaks a sketch is a signature change to list.
 
 #![forbid(unsafe_code)]
 #![allow(dead_code, unused_variables, missing_docs)]
@@ -248,6 +248,19 @@ struct Wanted {
     admitted: bool,
     /// Look at the hold in the next poll whatever the generation says.
     look: bool,
+    /// A hold on its way from a background worker, kept until its name is taken.
+    taking: Option<Taking>,
+    /// The renderer's refusal of the region's arrival was logged, and is not logged again
+    /// until the region is admitted or released.
+    refusal_logged: bool,
+}
+
+/// A hold taken on a background worker: the task, which the driver keeps until it has
+/// taken the name, and what the driver records with the name.
+struct Taking {
+    task: Task<Result<HoldId>>,
+    baseline: Arc<Baseline>,
+    set: AssetSet,
 }
 
 struct Held {
@@ -287,14 +300,21 @@ fn driver_holds_set(
 
 /// `hold` and `release` are steps: each may wait behind another step of the store, and
 /// costs what it accepts or ends. A driver with a frame's deadline takes them on a
-/// background worker, and looks once a frame for the name, without waiting.
+/// background worker, and looks once a frame for the name, without waiting. The driver
+/// keeps the task, in the region's `Wanted::taking`, until it has taken its result: a
+/// dropped task is cancelled, and one dropped after its hold was taken loses the name,
+/// and the hold with it, for the store's life.
 fn driver_holds_off_the_frame(
     executor: &Executor,
     residency: Arc<dyn AssetResidency>,
+    baseline: Arc<Baseline>,
     set: AssetSet,
     priority: LoadPriority,
-) -> Task<Result<HoldId>> {
-    executor.spawn(WorkerClass::Background, async move { Ok(residency.hold(&set, priority)) })
+) -> Taking {
+    let holding = set.clone();
+    let task = executor
+        .spawn(WorkerClass::Background, async move { Ok(residency.hold(&holding, priority)) });
+    Taking { task, baseline, set }
 }
 
 fn driver_takes_the_name(taking: &mut Task<Result<HoldId>>) -> Option<Result<HoldId>> {
@@ -302,6 +322,23 @@ fn driver_takes_the_name(taking: &mut Task<Result<HoldId>>) -> Option<Result<Hol
         Poll::Ready(taken) => Some(taken.and_then(|named| named)),
         Poll::Pending => None,
     }
+}
+
+/// Once a frame, before the poll: each hold task that has ended gives its name, which is
+/// recorded as the region's set hold, or its failure, which is returned with the region.
+/// The task is dropped only once it has ended.
+fn driver_takes_names(regions: &mut BTreeMap<RegionId, Wanted>) -> Vec<(RegionId, Error)> {
+    let mut failed = Vec::new();
+    for (&region, wanted) in regions.iter_mut() {
+        let Some(taking) = &mut wanted.taking else { continue };
+        let Some(taken) = driver_takes_the_name(&mut taking.task) else { continue };
+        let Some(Taking { baseline, set, .. }) = wanted.taking.take() else { continue };
+        match taken {
+            Ok(hold) => driver_records(wanted, Held { baseline, set, hold }),
+            Err(error) => failed.push((region, error)),
+        }
+    }
+    failed
 }
 
 /// The driver records a hold's name when it has it, from `driver_holds_set` or from a
@@ -338,9 +375,11 @@ trait Scene {
 ///
 /// An admission the renderer refuses ends nothing but that region's look: the region is
 /// marked, its table is not recorded, the poll goes on to the next region, and the refusal
-/// is returned with the region for the caller to log. A renderer refuses a region that
-/// names a shared asset at another version than an admitted region holds
-/// (`VersionMismatch`) until that region is released, so the mark retries it each frame.
+/// is returned with the region. A renderer refuses a region that names a shared asset at
+/// another version than an admitted region holds (`VersionMismatch`) until that region is
+/// released, so the mark retries it each frame, and the poll returns the refusal each
+/// frame; it logs it once for the region, and not again until the region is admitted or
+/// released.
 fn driver_poll(
     residency: &dyn AssetResidency,
     seen: &mut u64,
@@ -365,11 +404,16 @@ fn driver_poll(
                     // The set, closed under its dependencies, in ascending id order.
                     let arrival = RegionArrival { region, assets: pinned.handles() };
                     if let Err(error) = scene.admit(&arrival) {
+                        if !wanted.refusal_logged {
+                            tracing::warn!(?region, %error, "the renderer refused an arrival");
+                            wanted.refusal_logged = true;
+                        }
                         wanted.look = true;
                         refused.push((region, error));
                         continue;
                     }
                     wanted.admitted = true;
+                    wanted.refusal_logged = false;
                 }
                 if wanted.table.as_ref() == Some(pinned.table()) {
                     continue;
@@ -414,32 +458,49 @@ fn driver_poll(
 /// release waits for nobody and assumes nothing of who still has handles. A renderer that
 /// is still carrying an asset another region shares keeps that asset's handles until its
 /// last byte is carried, and they read as they did; the world's own pinned table outlives
-/// both calls the same way. Both of the store's releases are made, and the first failure
-/// is the task's.
+/// both calls the same way.
+///
+/// The release task is detached: the driver keeps nothing of the region, and a release
+/// fails only for a name that is not live, which the map rules out. A region that leaves
+/// while a hold task is in flight hands that task to the release task, which waits for it
+/// and releases the name it yields in place of the set hold the region recorded: a hold
+/// task that holds again releases the recorded name itself.
 fn driver_releases(
     executor: &Executor,
     residency: Arc<dyn AssetResidency>,
     scene: &mut dyn Scene,
     region: RegionId,
     wanted: Wanted,
-) -> (Task<Result<()>>, Result<()>) {
-    let (set, baseline) = (wanted.set.map(|held| held.hold), wanted.baseline);
-    let releasing = executor.spawn(WorkerClass::Background, async move {
-        let set = set.map_or(Ok(()), |hold| residency.release(hold));
-        let baseline = residency.release(baseline);
-        set.and(baseline)
-    });
-    let released = if wanted.admitted { scene.release(region) } else { Ok(()) };
-    (releasing, released)
+) -> Result<()> {
+    let Wanted { set, baseline, taking, admitted, .. } = wanted;
+    let set = set.map(|held| held.hold);
+    let taking = taking.map(|taking| taking.task);
+    executor
+        .spawn(WorkerClass::Background, async move {
+            let set = match taking {
+                Some(taking) => taking.await.and_then(|named| named).map(Some),
+                None => Ok(set),
+            };
+            let set = match set {
+                Ok(Some(hold)) => residency.release(hold),
+                Ok(None) => Ok(()),
+                Err(error) => Err(error),
+            };
+            let baseline = residency.release(baseline);
+            set.and(baseline)
+        })
+        .detach();
+    if admitted { scene.release(region) } else { Ok(()) }
 }
 
 /// Policy decided a failed set is worth another try (room was made under the budget, a
 /// new pack was mounted by hand, a player asked), or the region's priority changed: a
 /// second hold on the same set asks again at the new priority, and the first is released
 /// with nothing unloaded or cancelled that the second keeps or wants. Both steps run in
-/// one task on a background worker, the hold first; the driver takes the new name as
-/// `driver_takes_the_name` does and records it with `driver_records`, in a `Held` with the
-/// same baseline and set. The first name answers nothing from the release on, which a
+/// one task on a background worker, the hold first. The driver keeps the task in the
+/// region's `Wanted::taking` until it has taken its result, which `driver_takes_names`
+/// takes and records with `driver_records`, in a `Held` with the same baseline and set: a
+/// task dropped after its hold was taken loses the name, and the hold with it. The first name answers nothing from the release on, which a
 /// poll in between passes over. A release fails only for a name that is not live, which
 /// the driver's map rules out. The retry ends in a publication or a recorded failure, and
 /// either moves the generation; the look `driver_records` marks covers a retry that ended
@@ -449,12 +510,13 @@ fn driver_holds_again(
     residency: Arc<dyn AssetResidency>,
     held: &Held,
     priority: LoadPriority,
-) -> Task<Result<HoldId>> {
+) -> Taking {
     let (set, first) = (held.set.clone(), held.hold);
-    executor.spawn(WorkerClass::Background, async move {
+    let task = executor.spawn(WorkerClass::Background, async move {
         let again = residency.hold(&set, priority);
         residency.release(first).map(|()| again)
-    })
+    });
+    Taking { task, baseline: Arc::clone(&held.baseline), set: held.set.clone() }
 }
 
 /// A renderer made anew for a new device is told of every region again: each region the
@@ -740,8 +802,9 @@ impl AssetResidency for Contract {
     }
 }
 
-/// A renderer that refuses each region of `refuse_once` once, as one refuses a region
-/// that names a shared asset at another version than an admitted region holds.
+/// A renderer that refuses a region once for each time `refuse_once` names it, as one
+/// refuses a region that names a shared asset at another version than an admitted region
+/// holds.
 #[derive(Default)]
 struct Renderer {
     admitted: Vec<RegionId>,
@@ -790,6 +853,8 @@ impl Frames {
             loaded: false,
             admitted: false,
             look: false,
+            taking: None,
+            refusal_logged: false,
         };
         self.regions.insert(region, wanted);
     }
@@ -867,7 +932,7 @@ fn a_hold_whose_loads_ended_before_its_name_was_taken_is_looked_at() {
 #[test]
 fn a_refused_admission_is_looked_at_again() {
     let store = Contract::default();
-    let mut frames = Frames::new(&store, vec![FIRST]);
+    let mut frames = Frames::new(&store, vec![FIRST, FIRST]);
     frames.ask(&store, FIRST);
     frames.ask(&store, SECOND);
     for (region, id) in [(FIRST, SHARED), (SECOND, OTHER)] {
@@ -880,9 +945,46 @@ fn a_refused_admission_is_looked_at_again() {
     assert_eq!(frames.poll(&store, 1), [(FIRST, ErrorKind::VersionMismatch)]);
     assert_eq!(frames.scene.admitted, [SECOND], "the next region is looked at all the same");
     assert_eq!(frames.entered(), [SECOND], "a refused region does not enter the world");
+    assert!(frames.regions[&FIRST].refusal_logged);
+    let refused = [(FIRST, ErrorKind::VersionMismatch)];
+    assert_eq!(frames.poll(&store, 1), refused, "returned again in the next frame");
+    assert!(frames.regions[&FIRST].refusal_logged, "and not logged again");
     let standing = store.generation();
     assert!(frames.poll(&store, 3).is_empty());
     assert_eq!(store.generation(), standing);
-    assert_eq!(frames.scene.admitted, [SECOND, FIRST], "and the refused one in the next poll");
+    assert_eq!(frames.scene.admitted, [SECOND, FIRST], "and the refused one once it is let in");
     assert_eq!(frames.entered(), [FIRST, SECOND]);
+    assert!(!frames.regions[&FIRST].refusal_logged, "a later refusal is logged again");
+}
+
+/// A region that leaves while its hold is taken on a background worker: the release task
+/// waits for the hold task and releases the name it yields, with the baseline's, so the
+/// store is left holding nothing of the region whichever task ran first.
+#[test]
+fn a_region_that_leaves_while_its_hold_is_taken_releases_the_name() {
+    let executor = Executor::builder().background_workers(1).build().expect("an executor");
+    let store = Arc::new(Contract::default());
+    let mut frames = Frames::new(&store, Vec::new());
+    frames.ask(&store, FIRST);
+    let residency: Arc<dyn AssetResidency> = store.clone();
+    let empty = Baseline::from_rows(AssetSet::new(), [], []).expect("an empty baseline");
+    let set = AssetSet::from_iter([SHARED]);
+    let taking = driver_holds_off_the_frame(
+        &executor,
+        Arc::clone(&residency),
+        Arc::new(empty),
+        set,
+        LoadPriority(0),
+    );
+    let mut wanted = frames.regions.remove(&FIRST).expect("asked for");
+    wanted.taking = Some(taking);
+    driver_releases(&executor, residency, &mut frames.scene, FIRST, wanted).expect("not admitted");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !store.state().holds.is_empty() {
+        assert!(std::time::Instant::now() < deadline, "the detached release ran");
+        std::thread::yield_now();
+    }
+    assert_eq!(store.state().named, 2, "the baseline's hold and the set's, both released");
+    executor.shutdown();
 }

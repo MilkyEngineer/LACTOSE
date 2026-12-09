@@ -117,9 +117,9 @@ pub struct ResidencyStats {
 /// [`UntypedHandle`](crate::UntypedHandle) and a [`PinnedTable`] keep the content they
 /// refer to alive and unchanged for as long as they exist, whatever the store unloads;
 /// they do not keep the store answering for it. And the store keeps nothing of a version
-/// it has unloaded: once the call that made the step has returned, and the lookups that
-/// were under way with it, the content lives exactly as long as the handles and tables
-/// that refer to it and is dropped with the last of them.
+/// it has unloaded: once the call that made the step has returned, the content lives
+/// exactly as long as the handles and tables that refer to it and is dropped with the last
+/// of them.
 ///
 /// A load in flight is **wanted** while a standing claim is on its version, while it is
 /// the load of the version the index names for a member of a live hold, or while a wanted
@@ -133,18 +133,20 @@ pub struct ResidencyStats {
 /// move, what it charged is given back in that step, and it counts in
 /// [`ResidencyStats::cancelled`].
 ///
-/// A change of the store's index ends wanting as well. A load wanted only as the load of
-/// the version the index names, for a member of a live hold or for a dependency of a
-/// wanted load or a kept version, is no longer wanted once the index names another
-/// version of its asset, and is cancelled in the step that renames it. In that step the
-/// store asks for the asset again, as [`AssetCatalog::request_newest`] does at the
-/// cancelled load's priority, and places no standing claim: it accepts the load of the
-/// newly named version, wanted on the same terms as the cancelled one, or makes that
-/// version current if it is published, or records the failure `request_newest` records
-/// if the index names no version and the asset has no current version. So a hold whose
-/// load was renamed still ends in a move of the generation, and a dependant that waited
-/// for the cancelled load waits for its replacement instead. A load a standing claim
-/// wants is not renamed: the claim is on its version.
+/// A change of the store's index ends wanting as well. Once the index names another
+/// version of an asset, a load of it is no longer wanted as the load of the version the
+/// index names, for a member of a live hold or for a dependency of a wanted load or a kept
+/// version, and a load that was wanted only so is cancelled in the step that renames it.
+/// In that step, for each live hold and each wanted load or kept version that so wanted a
+/// load of the asset, the store asks for the asset again, as
+/// [`AssetCatalog::request_newest`] does at that load's priority, and places no standing
+/// claim: it accepts the load of the newly named version, wanted on the same terms as the
+/// old one, or makes that version current if it is published, or records the failure
+/// `request_newest` records if the index names no version and the asset has no current
+/// version. A load a claim also wants is not cancelled and goes on, and the store asks
+/// again all the same. So a hold whose load was renamed still ends in a move of the
+/// generation, and a dependant that waited for the renamed load waits for its replacement
+/// instead.
 ///
 /// A store that implements this trait **accepts** a load in the step of the call that asks
 /// for it, a dependency's in the step that accepts its dependant's: that step is where
@@ -176,8 +178,9 @@ pub trait AssetResidency: AssetCatalog {
     /// dependency, becomes current, the hold keeps that one and no longer the one it
     /// replaced, in the same step. Whether the store starts the load of a newly named
     /// version by itself when its index changes is the store's own, as for a request,
-    /// except where the change cancels a load the hold wanted, which the store replaces in
-    /// that step as the trait states; taking a second hold on the same set asks again, and
+    /// except where the change renames a load the hold wanted, whose replacement the store
+    /// asks for in that step as the trait states, whether or not a claim keeps the renamed
+    /// load going; taking a second hold on the same set asks again, and
     /// retries what failed, and the first can then be released with nothing unloaded or
     /// cancelled that the second keeps or wants.
     ///

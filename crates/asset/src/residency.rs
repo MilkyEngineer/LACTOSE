@@ -73,6 +73,8 @@ impl Store {
     /// `request_newest` does and at `LoadPriority::default()`, for every followed asset
     /// the retirement left named at another version, unless that version is current or
     /// loading; an asset it left named by no pack is not asked for and records nothing.
+    /// What a hold or a dependant wanted of a renamed asset is asked for again in the same
+    /// step, as `AssetResidency` states, whether or not a claim keeps the old load going.
     ///
     /// A load in flight that reads from a retired pack runs to its end from it. A request
     /// by exact version made afterwards finds only what the remaining packs hold, so a

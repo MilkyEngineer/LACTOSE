@@ -206,6 +206,7 @@ pub trait PublishedAssets: Send + Sync {
     /// read a published state overrides it to answer the whole table from one reading of
     /// that state, building the table with [`PinnedTable::from_handles`], so that pinning
     /// a table is one lookup and not one for each entry (`README.md`, "Lookups and steps").
+    /// [`PinnedTable::pin`] fails an answer that pins another table than `table`.
     fn pin_table(&self, table: &VersionTable) -> Readiness<PinnedTable> {
         crate::handle::pin_each(self, table)
     }

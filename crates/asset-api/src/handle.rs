@@ -146,52 +146,11 @@ impl UntypedHandle {
         };
         asset.downcast_ref().ok_or(wrong_kind(self.id, self.version))
     }
-
-    /// A reference to this handle's version that does not keep its content alive.
-    #[must_use]
-    pub fn downgrade(&self) -> WeakHandle {
-        let asset = self.asset.as_ref().map(Arc::downgrade);
-        WeakHandle { id: self.id, version: self.version, kind: self.kind, asset }
-    }
 }
 
 impl core::fmt::Debug for UntypedHandle {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "UntypedHandle({:#018x} at {:#018x})", self.id.to_bits(), self.version.to_bits())
-    }
-}
-
-/// A published version known by a reference that does not keep its content alive.
-///
-/// What a store's published state holds, while the store's own state keeps the handle, so
-/// that content is dropped by the step that unloads it or by its last handle, and never
-/// by a lookup that held the last reference to a replaced state (`README.md`, "Lookups
-/// and steps"). Nothing a reader is given is weak: a lookup upgrades before it answers.
-#[derive(Clone)]
-pub struct WeakHandle {
-    id: AssetId,
-    version: AssetVersion,
-    kind: AssetKind,
-    /// `None` for an index-only handle, which has no content to drop.
-    asset: Option<std::sync::Weak<dyn Any + Send + Sync>>,
-}
-
-impl WeakHandle {
-    /// The handle, while something else keeps its content alive; `None` once the content
-    /// has been dropped. An index-only handle's weak form always upgrades.
-    #[must_use]
-    pub fn upgrade(&self) -> Option<UntypedHandle> {
-        let asset = match &self.asset {
-            Some(asset) => Some(asset.upgrade()?),
-            None => None,
-        };
-        Some(UntypedHandle { id: self.id, version: self.version, kind: self.kind, asset })
-    }
-}
-
-impl core::fmt::Debug for WeakHandle {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "WeakHandle({:#018x} at {:#018x})", self.id.to_bits(), self.version.to_bits())
     }
 }
 
@@ -201,6 +160,20 @@ fn wrong_kind(id: AssetId, version: AssetVersion) -> AssetFailure {
 
 fn no_loader(id: AssetId, version: AssetVersion) -> AssetFailure {
     AssetFailure { id, version: Some(version), kind: ErrorKind::Unsupported }
+}
+
+/// The failure of a pinning answered with `answered` where `asked` was asked for: at the
+/// lowest identity whose entry differs, whichever table holds it.
+fn another_table(asked: &VersionTable, answered: &VersionTable) -> AssetFailure {
+    let differs = |id: AssetId| asked.get(id) != answered.get(id);
+    let id = asked
+        .iter()
+        .map(|(id, _)| id)
+        .filter(|&id| differs(id))
+        .chain(answered.iter().map(|(id, _)| id).filter(|&id| differs(id)))
+        .min()
+        .expect("the tables differ");
+    AssetFailure { id, version: asked.get(id), kind: ErrorKind::InvalidData }
 }
 
 /// A region's [`VersionTable`] together with a handle to every version in it.
@@ -238,8 +211,18 @@ impl PinnedTable {
     /// The answer is what `get` of each entry gives, and the store gives it through
     /// [`PublishedAssets::pin_table`]: a store whose lookups read a published state reads
     /// it once for the whole table, so the pinning is one lookup.
+    ///
+    /// A `Ready` answer that pins another table than `table` is a broken store, and this
+    /// answers `Failed` with `ErrorKind::InvalidData` for the lowest [`AssetId`] at which
+    /// the two differ, at the version `table` names for it: a store's bug fails the region
+    /// that asked and does not abort the frame.
     pub fn pin(store: &dyn PublishedAssets, table: &VersionTable) -> Readiness<Self> {
-        store.pin_table(table)
+        match store.pin_table(table) {
+            Readiness::Ready(pinned) if pinned.table != *table => {
+                Readiness::Failed(another_table(table, &pinned.table))
+            }
+            answer => answer,
+        }
     }
 
     /// The pinned table of `table` with `handles`, one for each entry in the table's
@@ -452,19 +435,49 @@ mod tests {
     }
 
     #[test]
-    fn a_weak_handle_upgrades_while_its_content_lives() {
-        let (id, version) = (AssetId::from_bits(5), AssetVersion::from_bits(4).unwrap());
-        let strong = UntypedHandle::new(id, version, Text("five".into()));
-        let weak = strong.downgrade();
-        let upgraded = weak.upgrade().expect("the content lives");
-        assert_eq!((upgraded.id(), upgraded.version(), upgraded.kind()), (id, version, Text::KIND));
-        assert_eq!(upgraded.downcast::<Text>().map(|text| text.0.clone()), Ok("five".to_owned()));
-        drop(strong);
-        assert!(weak.upgrade().is_none(), "the weak form kept nothing");
+    fn a_store_that_pins_another_table_fails_the_pinning() {
+        let (low, high) = (AssetId::from_bits(3), AssetId::from_bits(9));
+        let (one, two) = (AssetVersion::from_bits(1).unwrap(), AssetVersion::from_bits(2).unwrap());
+        let handle = |id, version| UntypedHandle::from_index(id, version, Text::KIND);
+        let mut asked = VersionTable::new();
+        asked.set(low, one);
+        asked.set(high, two);
 
-        let indexed = UntypedHandle::from_index(id, version, Text::KIND).downgrade();
-        let upgraded = indexed.upgrade().expect("nothing to drop");
-        assert!(upgraded.is_index_only() && upgraded.version() == version);
+        // Each answers a table of its own, built and checked by `from_handles`.
+        let other = |handles: Vec<UntypedHandle>| AnotherTable(handles);
+        let failure =
+            |id, version| Some(AssetFailure { id, version, kind: ErrorKind::InvalidData });
+        let pin = |store: &AnotherTable| match PinnedTable::pin(store, &asked) {
+            Readiness::Failed(failure) => Some(failure),
+            Readiness::Ready(_) | Readiness::Pending => None,
+        };
+        let at_another_version = other(vec![handle(low, one), handle(high, one)]);
+        assert_eq!(pin(&at_another_version), failure(high, Some(two)));
+        let one_short = other(vec![handle(high, two)]);
+        assert_eq!(pin(&one_short), failure(low, Some(one)));
+        let one_more = other(vec![handle(AssetId::from_bits(1), one), handle(low, one)]);
+        assert_eq!(pin(&one_more), failure(AssetId::from_bits(1), None));
+        let right = other(vec![handle(low, one), handle(high, two)]);
+        assert!(PinnedTable::pin(&right, &asked).ready().is_some());
+    }
+
+    /// A broken store: it pins the table of its own handles, whatever it is asked.
+    struct AnotherTable(Vec<UntypedHandle>);
+
+    impl PublishedAssets for AnotherTable {
+        fn request(&self, _id: AssetId, _version: AssetVersion, _priority: crate::LoadPriority) {}
+
+        fn get(&self, _id: AssetId, _version: AssetVersion) -> Readiness<UntypedHandle> {
+            Readiness::Pending
+        }
+
+        fn pin_table(&self, _table: &VersionTable) -> Readiness<PinnedTable> {
+            let mut own = VersionTable::new();
+            for handle in &self.0 {
+                own.set(handle.id(), handle.version());
+            }
+            Readiness::Ready(PinnedTable::from_handles(own, self.0.clone()).expect("its own"))
+        }
     }
 
     #[test]
