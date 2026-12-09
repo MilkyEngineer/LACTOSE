@@ -33,9 +33,10 @@ use crate::records::{Pipeline, SkinVertex, Vertex};
 #[derive(Clone, PartialEq, Debug)]
 pub struct Mesh {
     /// The radius of a sphere about the mesh's origin that holds every vertex of every
-    /// level, in metres, above zero and at most `2^20`. For a mesh with bones the cooker
-    /// gives the skeleton's reach: no pose puts a vertex outside it. The cull's bound is
-    /// this, times the instance's scale, about the instance's origin.
+    /// level, in metres, above zero and at most [`RADIUS_MAX`](Self::RADIUS_MAX). For a
+    /// mesh with bones the cooker gives the skeleton's reach: no pose puts a vertex
+    /// outside it. The cull's bound is this, times the instance's scale, about the
+    /// instance's origin.
     pub radius: f32,
     /// The bones the skin stream names, at most [`BONES_MAX`](Self::BONES_MAX): the
     /// length of the palette an instance is skinned with. Zero for a mesh with no skin.
@@ -67,6 +68,11 @@ impl Mesh {
 
     /// The most bones a mesh's skin names: a joint is a byte.
     pub const BONES_MAX: u32 = 256;
+
+    /// The largest radius, `2^20` metres: with [`StaticInstance::SCALE_MAX`] and the
+    /// least field of view, it keeps every product of the cull's rule finite
+    /// (`README.md`, "The cull").
+    pub const RADIUS_MAX: f32 = 1_048_576.0;
 
     /// Holds the mesh to `README.md`, "Cooked kinds": `InvalidData`, naming the field,
     /// for each refusal listed there. A mesh that passes is one every call of this crate
@@ -100,12 +106,19 @@ impl Asset for Mesh {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct MeshLevel {
     /// The projected size at and above which the level is drawn, zero or more, at most
-    /// 16, and less than the level before's ([`ViewData::cull`](crate::ViewData::cull)). An instance
-    /// smaller than its coarsest level's switch is not drawn; a coarsest switch of zero
-    /// draws it at any size.
+    /// [`SWITCH_MAX`](Self::SWITCH_MAX), and less than the level before's
+    /// ([`ViewData::cull`](crate::ViewData::cull)). An instance smaller than its coarsest
+    /// level's switch is not drawn; a coarsest switch of zero draws it at any size.
     pub switch: f32,
     /// How many of the mesh's parts are the level's, at least one.
     pub parts: u32,
+}
+
+impl MeshLevel {
+    /// The largest switch, a projected size of sixteen times half the view's height, far
+    /// past any level a scene draws: at it every product of the cull's rule is finite
+    /// (`README.md`, "The cull").
+    pub const SWITCH_MAX: f32 = 16.0;
 }
 
 /// The clusters of one level that one pipeline draws.
@@ -340,8 +353,14 @@ pub struct StaticInstance {
     pub transform: RenderTransform,
     /// The instance's mesh, an index into [`StaticBlock::meshes`].
     pub mesh: u32,
-    /// The uniform scale, above zero and at most `2^10`.
+    /// The uniform scale, above zero and at most [`SCALE_MAX`](Self::SCALE_MAX).
     pub scale: f32,
+}
+
+impl StaticInstance {
+    /// The largest scale, `2^10`: with [`Mesh::RADIUS_MAX`] and the least field of view,
+    /// it keeps every product of the cull's rule finite (`README.md`, "The cull").
+    pub const SCALE_MAX: f32 = 1024.0;
 }
 
 /// A region's static cooked instances (architecture section 5.3): what reaches the GPU

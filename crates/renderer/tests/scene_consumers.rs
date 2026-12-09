@@ -16,13 +16,13 @@ use lactose_present_api::RenderTransform;
 use lactose_render_graph::{BufferImport, CopyPassDecl, FrameDecl, RenderGraph};
 use lactose_renderer::{
     Admission, BoneTransform, CameraLatch, ClusterRecord, CullBuffers, CullCounts, CullFrame,
-    CullReport, CullShaders, DeclaredFrame, DrawEntry, DrawnInstance, FrameView, HeapLayout,
-    InstancePlace, InstanceTurn, LatchedCamera, Material, MaterialLoader, MaterialRecord,
-    MaterialTexture, MemoryReport, Mesh, MeshCluster, MeshLevel, MeshLoader, MeshPart, MeshRecord,
-    Pipeline, PipelineRange, Pool, RegionArrival, RegionStatus, Renderer, RendererDesc, SceneDesc,
-    SceneFrame, SceneInstance, SceneShaders, SceneStats, Shaders, SkinVertex, Slot, SlotRun,
-    StaticBlock, StaticBlockLoader, StaticInstance, TagEntry, Texture, TextureFormat,
-    TextureLoader, TextureUse, Vertex, ViewData, shader,
+    CullMargin, CullReport, CullShaders, DeclaredFrame, DrawEntry, DrawnInstance, FrameView,
+    HeapLayout, InstancePlace, InstanceTurn, LatchedCamera, Material, MaterialLoader,
+    MaterialRecord, MaterialTexture, MemoryReport, Mesh, MeshCluster, MeshLevel, MeshLoader,
+    MeshPart, MeshRecord, Pipeline, PipelineRange, Pool, RegionArrival, RegionStatus, Renderer,
+    RendererDesc, SceneDesc, SceneFrame, SceneInstance, SceneShaders, SceneStats, Shaders,
+    SkinVertex, Slot, SlotRun, StaticBlock, StaticBlockLoader, StaticInstance, TagEntry, Texture,
+    TextureFormat, TextureLoader, TextureUse, Vertex, ViewData, shader,
 };
 use lactose_rhi_api::{
     AddressMode, BufferCopy, BufferHandle, BufferState, CookedShader, Device, Extent, Filter,
@@ -342,16 +342,16 @@ fn the_latched_view(latched: &LatchedCamera, latch: &CameraLatch<'_>, extent: Ex
 }
 
 /// One instance against the reference: the device's outcome is the rule's, or the
-/// instance lies within a boundary's margin of it, which the reference decides in `f64`:
-/// the six planes' margins, then the distance's.
+/// instance lies within a boundary's margin of it, which the reference decides in `f64`.
 fn an_instance_against_the_rule(
     view: &ViewData,
     place: &InstancePlace,
     mesh: &Mesh,
-) -> (Option<u32>, [f32; 7]) {
+) -> (Option<u32>, CullMargin) {
     let switches: Vec<f32> = mesh.levels.iter().map(|level| level.switch).collect();
     let level: Option<u32> = view.cull(place, 0.5, mesh.radius, &switches);
-    let margin: [f32; 7] = view.margin(place, mesh.radius);
+    let margin: CullMargin = view.margin(place, mesh.radius);
+    let (planes, distance): ([f32; 6], f32) = (margin.planes, margin.distance);
     let [nx, ny, nz, d] = view.planes[0];
     let eye: [f32; 3] = view.eye;
     let scale: f32 = view.lod_scale;

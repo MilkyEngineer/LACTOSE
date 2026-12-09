@@ -93,7 +93,7 @@ sections named beside it; the bodies are `scene-impl`'s, `cull`'s, `skin`'s, `co
 | `Pipeline` | One of a pass type's sixteen pipelines, as its four material axes: the cull's bin, and the index of a range and of a draw |
 | `InstancePlace`, `InstanceTurn`, `SceneInstance`, `DrawnInstance`, `TagEntry` | The instance record, split: the 64-byte line the cull reads, the rotations, and the base; the scatter's rule and the vertex stage's over them as functions of the host; a tag batch's entry ("The scene", "The swap") |
 | `MeshRecord`, `LevelRecord`, `PartRecord`, `ClusterRecord`, `MaterialRecord`, `Vertex`, `SkinVertex` | The tables' records and the pools' elements, in the bytes the shaders read ("The scene's shader interface") |
-| `ViewData` | What the latch writes for the cull beside the camera; `orbit`, the one statement of how it is computed; `cull`, the cull's rule for one instance; `margin`, the bound on that rule's 32-bit error ("The cull", "The margin") |
+| `ViewData`, `CullMargin` | What the latch writes for the cull beside the camera; `orbit`, the one statement of how it is computed; `cull`, the cull's rule for one instance; `margin`, the bound on that rule's 32-bit error, one for each plane and one for the distance ("The cull", "The margin") |
 | `DrawEntry`, `PipelineRange`, `CullCounts`, `CullReport`, `CullBuffers` | What the cull leaves: an entry for each surviving cluster, with the index form `DrawEntry::index`; a pipeline's range of the compacted buffer; the counters, with the overflow rule as functions of them; the latest report; the outputs as the device's buffers, for a test's canary ("The cull's outputs") |
 | `BoneTransform` | One bone of a palette; with `SkinVertex::apply`, the pre-pass's rule ("Skinning") |
 | `SceneFrame`, `CullFrame` | What a `declare` added for the scene and for the cull, by ids |
@@ -162,14 +162,14 @@ has a section for each.
 
 | Consumer | Needs | Given by |
 |---|---|---|
-| `scene-gen` (the generator of `field-500k`; decision 5.1) | Its parameters in the facade's units: what a level's switch threshold is, what the distance cull's range is, what a station's pose is, and how many triangles a station draws under them without a device; the limits a mesh it writes is held to | `MeshLevel::switch`, a projected size ("The cull"); `Renderer::set_range`, metres from the eye to an instance's origin; a pose is `ViewData::orbit`'s arguments; `ViewData::cull` over the generator's own instances counts a station's survivors and triangles on the host; `Mesh::validate`, `shader::{CLUSTER_TRIANGLES, CLUSTER_VERTICES}`, `Mesh::LEVELS_MAX` |
+| `scene-gen` (the generator of `field-500k`; decision 5.1) | Its parameters in the facade's units: what a level's switch threshold is, what the distance cull's range is, what a station's pose is, and how many triangles a station draws under them without a device; the limits a mesh it writes is held to | `MeshLevel::switch`, a projected size ("The cull"); `Renderer::set_range`, metres from the eye to an instance's origin; a pose is `ViewData::orbit`'s arguments; `ViewData::cull` over the generator's own instances counts a station's survivors and triangles on the host; `Mesh::validate`, `shader::{CLUSTER_TRIANGLES, CLUSTER_VERTICES}`, `Mesh::{LEVELS_MAX, RADIUS_MAX}`, `MeshLevel::SWITCH_MAX`, `StaticInstance::SCALE_MAX` |
 | `cook-mesh` | The mesh, material and texture kinds, each with its name, its format version, its one byte string, its dependencies and its loader, so that golden bytes hold them; the refusals a mutated source must meet; a loader to measure against the store's 0.5 ms slice | `Mesh`, `Material`, `Texture` with `Asset::{KIND, FORMAT_VERSION}`, `validate`, `encode`, `decode`; `MeshLoader`, `MaterialLoader`, `TextureLoader`; "Cooked kinds", which gives the bytes, every refusal and the version rule |
 | `scene-impl` | The pools and tables with their allocation, the entry that places a block, the swap of the instance record, the heap's material slots, the memory report; a frame it can read any scene buffer back from; the cell-plus-offset proof before any cull exists | `Renderer::{with_scene, admit, release, region, regions, memory, scene_stats}`; `SceneInstance::{scatter, free, tag, of_static, drawn}`, `DrawnInstance::apply`; `SceneFrame`'s ids and `DeclaredFrame::scene`; `SceneShaders::cull: None`, under which the triangle pass draws every `LIVE` slot, static ones among them ("A frame with a scene") |
 | `cull` | The rule on the host, to write the reference from; the margin; the latched view the device read; the counters and the overflow rule; each output by id for a readback and by handle for the canary; the count of draws on null; the report; the hazards its barrier mutations remove | `ViewData::{orbit, cull, margin}` and "The cull", "The margin"; `LatchedCamera` with `Renderer::set_range`, from which `ViewData::orbit` gives the view the latch wrote, bit for bit; `CullCounts`, `PipelineRange::table`, `DrawEntry::{from_bytes, index_entry, index_vertex}`; `CullFrame`, `Renderer::cull_buffers`; one `draw_indexed_indirect` at `CullCounts::draw_offset` for each pipeline; `Renderer::cull_report`; "The cull chain's hazards" |
 | `lighting-design` | What the geometry pass is written over: how a pipeline's one draw finds its indices and arguments, what its vertex stage is pushed and reads, the vertex format, the material record and the heap slots its fragment stage samples, the pipeline's axes; room for its own push bytes | `Pipeline`; `CullFrame::{compacted, arguments, entries}`, `PipelineRange`, `CullCounts::draw_offset`; `shader::GEOMETRY_PUSH_BYTES`, the head of the block, with the bytes from 64 to `PUSH_BYTES_MAX` left to it; `Vertex`, `DrawEntry`, `SceneInstance::drawn`, `CameraData::clip`; `MaterialRecord`, `TextureUse`, `HeapLayout::texture_first`; "The heap" for the slots a pass lists. What it must still decide is below |
 | `skin` | The palette's upload beside the ring; the pre-pass's inputs and output as buffers and as a rule of the host; skinned clusters through the same compaction; bounds inflated by the skeleton's reach | `Renderer::palette`, `BoneTransform`; `SkinVertex::apply`; `SceneFrame::{skins, skinned, skin}`; `shader::{SKIN_GROUP, SKIN_PUSH_BYTES}`, `SceneShaders::skin`; `InstancePlace::skin`, `MeshRecord::{SKINNED, vertex_first}`, `Pipeline::SKINNED`; `Mesh::radius`, which for a mesh with bones is the reach; `SceneStats::{palettes, palettes_dropped, unskinned}`, `Pool::{SkinnedVertices, PaletteBones}` |
 | `pose` (`lactose-presentation`) | To hand each posed character's palette to the renderer's skinning input, keyed as its instance is, once a frame, with what did not fit counted and nothing registered in a world | `Renderer::palette(kind, key, &[BoneTransform])`, a bone as the 3 by 4 matrix that takes a rest-pose vertex to its posed place in the mesh's space; `Mesh::bones` and the order of `SkinVertex::joints` fix the palette's length and order |
-| `stream-design` | How a client's region arrival reaches the renderer's block: one entry for a region's whole set as the store pinned it, a refusal that leaves nothing half-placed, a way to ask whether the region is shown, an entry for its departure, the thread these run on | `Renderer::admit(&RegionArrival { region, assets })` over `&[UntypedHandle]`; each refusal whole, `ResourceExhausted` naming the pool; `Renderer::region`, whose `pending` is zero once the region is shown and the renderer holds none of its handles; `Renderer::release`; "The scene's concurrency" |
+| `stream-design` | How a client's region arrival reaches the renderer's block: one entry for a region's whole set as the store pinned it, a refusal that leaves nothing half-placed, a way to ask whether the region is shown, an entry for its departure, the thread these run on | `Renderer::admit(&RegionArrival { region, assets })` over `&[UntypedHandle]`; each refusal whole, `ResourceExhausted` naming the pool; `Renderer::region`, whose `pending` of zero means nothing the region queued is still to come and the renderer holds no handle that counted in it, not that every asset it names is on the device: an asset it shares with an older region still arriving counts in that region's `pending`, so a region may read zero at once, and grow from zero if the older region is released first; a region is shown once its own `pending` and that of every older region it shares an asset with are zero ("Arrival and departure", "Pending"); `Renderer::release`; "The scene's concurrency" |
 | `cook-region` | The static block's kind, bytes, dependencies and loader; what makes two blocks of one region equal bytes | `StaticBlock`, `StaticInstance`, `StaticBlockLoader`, `validate`, `encode`, `decode`; the meshes in ascending id order and the instances in the scene source's order ("Cooked kinds") |
 | `recovery` | To rebuild the GPU scene on a new device from region data: which regions the lost renderer held, an entry that makes the scene again, the same entry for each region's assets, and the instances back by a full extract | `Renderer::regions`, which calls no device; `Renderer::with_scene` on the new device; `Renderer::admit` for each region again; `Renderer::sink` and `ExtractState::set_sink` for the full passes ("Recovery") |
 | `measure-m3`, `budgets` (decision 5.14) | The renderer's memory by pool, with each pool's high-water mark and its refusals; the device memory by class; the frame's overflow counts | `Renderer::memory`: `MemoryReport::{pool, pools, compacted}` with `PoolUse::{capacity, used, peak, refused}`, and `device_bytes`, `upload_bytes`, `readback_bytes`, `image_bytes`; `Renderer::cull_report`, `SceneStats` |
@@ -281,9 +281,10 @@ renderer's first frame on and whatever was admitted:
   pre-pass's output by the pre-pass.
 - Each table and pool is the arrivals pass's. The renderer's first frame carries a seed:
   four zero bytes at offset zero of the mesh table, the cluster table, the vertex pool,
-  the index pool, the skin pool and the material table, each in the one copy call the
-  frame makes into that buffer, and left out for a buffer the frame carries an arrival's
-  bytes for. The seed counts for nothing in `SceneDesc::arrival_bytes` and in no pool.
+  the index pool, the skin pool and the material table, each four bytes at least at any
+  capacity ("Pools and tables"), each in the one copy call the frame makes into that
+  buffer, and left out for a buffer the frame carries an arrival's bytes for. The seed
+  counts for nothing in `SceneDesc::arrival_bytes` and in no pool.
 - A region's upload buffers (the rows, the scatter's and the tag batch's entries, the
   palettes, the arrival buffer) are each written by the host in the first frame that uses
   the region: a zero word where the frame has nothing for one.
@@ -1054,12 +1055,12 @@ level, 8 bytes (switch, parts); each part, 8 (pipeline index, clusters); each cl
 triangle, 3, a local index a byte; and, where the bone count is not zero, each skin
 vertex, 8. `validate` refuses, with `InvalidData` naming the field:
 
-- a radius that is not finite, not above zero or above `2^20`, and a vertex whose
-  position lies outside it: `x*x + y*y + z*z > radius*radius` in 64-bit floats;
+- a radius that is not finite, not above zero or above `Mesh::RADIUS_MAX`, and a vertex
+  whose position lies outside it: `x*x + y*y + z*z > radius*radius` in 64-bit floats;
 - more bones than `Mesh::BONES_MAX`;
 - no level, more than `Mesh::LEVELS_MAX`, a level with no part, levels whose parts do not
-  sum to the parts given, and a switch that is not finite, is below zero, is above 16,
-  or is not less than the level before's;
+  sum to the parts given, and a switch that is not finite, is below zero, is above
+  `MeshLevel::SWITCH_MAX`, or is not less than the level before's;
 - a part with no cluster, parts whose clusters do not sum to the clusters given, a level
   whose parts are not in strictly ascending pipeline order, and a part whose
   `Pipeline::SKINNED` bit is not set exactly where the mesh has bones;
@@ -1101,10 +1102,11 @@ count. Then each mesh's id, 8; then each instance, 48: its `RenderTransform` (th
 three `i32`, the offset as three `f32`, the rotation as four) and then its mesh index and
 its scale. `validate` refuses meshes that are not in strictly ascending id order, one
 that is `AssetId::NONE`, one no instance names, an instance naming a mesh the block does
-not list, a scale that is not finite, not above zero or above `2^10`, an offset that is
-not finite or lies outside `[-CELL_SIZE / 2, CELL_SIZE / 2]` on an axis, and a rotation whose squared
-length, in 64-bit floats, is more than one part in a thousand from one. A block with no
-instance and no mesh is valid, and takes no slot.
+not list, a scale that is not finite, not above zero or above
+`StaticInstance::SCALE_MAX`, an offset that is not finite or lies outside
+`[-CELL_SIZE / 2, CELL_SIZE / 2]` on an axis, and a rotation whose squared length, in
+64-bit floats, is more than one part in a thousand from one. A block with no instance
+and no mesh is valid, and takes no slot.
 
 - Two cooks of one region's source give equal bytes: the meshes are in id order and the
   instances in the source's order, and `cook-region` holds a block made by a test-side
@@ -1129,6 +1131,13 @@ Everything has a capacity given once, in `SceneDesc`, and nothing grows (decisio
 | The place and turn streams' static lines | | A block: one run of as many slots as it has instances | `StaticSlots` |
 | The pre-pass's output | `Vertex`, and after the last the same guard as the vertex pool | A skinned instance: its mesh's vertex count, while it holds a skin | `SkinnedVertices` |
 
+- **A capacity of zero is four bytes.** The mesh table, the cluster table, the index
+  pool, the skin pool and the material table are each their capacity's bytes, and at
+  least four, as the entry table is padded by an entry: so each is a buffer at any
+  capacity, and the first frame's seed, four bytes at offset zero, lies within it. The
+  four bytes of a capacity of zero are no asset's, and the pool's capacity stays zero.
+  `skin_vertices` of zero is the scene with no bones, and is not refused; nor is zero
+  for any of the others, whose pool then refuses every asset that needs it.
 - **Allocation.** Each pool gives the lowest range that fits, first fit, and frees a range
   whole. A mesh has one range in each pool it uses and a block one run, so what does not
   fit contiguously is refused though the free bytes would sum to it; `PoolUse::refused`
@@ -1208,7 +1217,10 @@ Everything has a capacity given once, in `SceneDesc`, and nothing grows (decisio
   items, and of each shared asset's rest it took at an older region's `release` (below).
   So at zero every asset its arrival queued is on the device, and its static instances
   are drawn. An asset it shares with an older region still held is that region's to
-  count: it is on the device once that region's `pending` is zero as well.
+  count: it is on the device once that region's `pending` is zero as well. So a region
+  whose assets an older region still carries may read zero at once, and its `pending`
+  grows if that region is released first. Zero means nothing this region queued is
+  still to come, not that every asset it names is on the device.
 - **A texture's heap slot** is written at the `prepare` of the first frame prepared to
   carry the texture, before any pass of that frame begins (rhi-api's `heap-layout`), and
   the frame declares the image from `Undefined` to `SampledRead`. From then on the slot
@@ -1278,15 +1290,17 @@ the README and this function's doc, in 64-bit floats, by the test).
   does not depend on the view's extent in pixels, so one scene's switches hold at every
   resolution, and `scene-gen` states a threshold in pixels by dividing by half the
   height it has in mind.
-- **Every product is finite.** `validate` bounds a mesh's radius at `2^20`, a switch at
-  16 and a static instance's scale at `2^10`, and a dynamic instance's scale is one. With
-  a view of finite numbers whose eye is within `2^38` metres of its cell and whose
-  `lod_scale` is below `2^31`, which a `fov_y` of `1e-9` radians or more gives, every
-  product of the rule is finite: `d2` is below `2^80` between any two cells; step 4 runs
-  only where `d2 <= range * range <= RANGE_MAX^2`, and there `switch * switch * d2` is at
-  most `256 * 10^36`, below 32-bit floats' largest, and `s * s` at most `2^122`. So no
-  step meets an infinity or a NaN, which a device's fast-math mode assumes. A `fov_y`
-  below `1e-9` is outside what this bound covers, and is the caller's breach.
+- **Every product is finite.** `validate` bounds a mesh's radius at `Mesh::RADIUS_MAX`,
+  `2^20`, a switch at `MeshLevel::SWITCH_MAX`, 16, and a static instance's scale at
+  `StaticInstance::SCALE_MAX`, `2^10`, and a dynamic instance's scale is one. With a view
+  of finite numbers whose eye is within `2^38` metres of its cell and whose `lod_scale`
+  is below `2^31`, which a `fov_y` of `1e-9` radians or more gives, every product of the
+  rule is finite: `s * s` is at most `2^122`; `d2` is below `2^80` for an eye within
+  `2^38` and any two cells, so `switch * switch * d2` is below `2^88` whatever the range;
+  and `range * range` is at most `RANGE_MAX^2`. None of this depends on which steps run,
+  so a device that evaluates a step the rule's order would skip meets no infinity or NaN
+  either, which its fast-math mode assumes. A `fov_y` below `1e-9` is outside what this
+  bound covers, and is the caller's breach.
 - **The view** is `ViewData::orbit` of the latched sample, the range and the frame's
   extent: the same arguments `CameraData::orbit` took, so the camera the cull is held to
   and the one drawn with are one sample (LATTE, architecture section 12.6). A test
@@ -1316,9 +1330,9 @@ device's outcome may differ from it only within `ViewData::margin` of a boundary
     of the eye.
 
   `ulp(m)` is the gap from `m` to the next 32-bit float above it. `ViewData::margin`
-  returns the seven, the planes in their order and then the distance. A far plane's `d`
-  is the far distance, which a projection does not bound, so it widens the far plane's
-  margin alone and leaves every other boundary's at the instance's own scale.
+  returns them as a `CullMargin`, the planes in their order and then the distance. A far
+  plane's `d` is the far distance, which a projection does not bound, so it widens the
+  far plane's margin alone and leaves every other boundary's at the instance's own scale.
 - An instance is within a boundary's margin where a plane's signed distance to its
   centre is within that plane's margin of `-r`; where its origin's distance from the eye
   is within the distance's margin of the range; or where that distance is within it of a
@@ -1340,11 +1354,13 @@ device's outcome may differ from it only within `ViewData::margin` of a boundary
   outcome differs from the reference and requires each to be within its boundary's
   margin. The station's instances alone come near no boundary closely enough to tell a
   margin of one `ulp(m)` from 64 (`reviewer-gpu` found none differ on the M1), so the
-  test adds instances placed in 64-bit floats at 0.25, 0.5, 1 and 2 `ulp(m)` on each side
-  of each plane, of the range and of a level's switch. A device whose error reaches one
-  `ulp(m)`, as the M1's reached 1.65 for a plane under fast math, then fails a build of
-  the margins at `1 * ulp(m)`. If a device needs more than 64, the constant changes here
-  and in D171, not in the test.
+  test adds instances placed in 64-bit floats on a sweep from 0.25 to 2 `ulp(m)` in steps
+  of 0.125, on each side of each plane, of the range and of a level's switch. A device
+  whose error at a placed instance exceeds that instance's distance, beyond one
+  `ulp(m)`, fails a build of the margins at `1 * ulp(m)`. The M1's largest error, 1.65
+  `ulp(m)` for a plane under fast math, is beyond one: the sweep places instances at
+  1.125 to 1.625 `ulp(m)`, where an error that size fails that build. If a device needs
+  more than 64, the constant changes here and in D171, not in the test.
 
 ### The cull's outputs
 
@@ -1434,11 +1450,14 @@ ordered by a declaration, from which the graph records the transition (graph,
 pass ("States"); every buffer is reached through a pushed address, which no validator
 follows, so the declaration is all that orders it. A declaration removed outright is
 refused on every backend (`undeclared`; null's `state` for one in the wrong state), so the
-mutant that matters keeps the declaration and drops its barrier: `cull` builds one for each
-row, dropping that barrier from `lactose-rhi-vulkan`'s encoder as
+mutant that matters keeps the declaration and drops its barrier: `cull` builds one mutant
+for each barrier, dropping it from `lactose-rhi-vulkan`'s encoder as
 `tools/xtask/barrier-mutations.py` does and making the producer lag where it is a shader.
-Rows 6 and 8 are one Vulkan transition, so one build: the arguments go to `Indirect`
-before the compaction and stay there through the geometry pass.
+Rows 1, 2 and 16 are one encoder line, rhi-api's barrier between two dispatches of one
+pass, so one build, run once for each row and told apart by which producer lags: the
+reset, the cull or the scatter's vacate. Rows 6 and 8 are one Vulkan transition, so one
+build: the arguments go to `Indirect` before the compaction and stay there through the
+geometry pass. So the sixteen rows are thirteen builds, one for each barrier dropped.
 
 The last column says where each mutant can fail. *Lag* is a run of `cargo xtask gpu` on
 the desktop or the laptop with the producer made to lag. *Null* is a refusal of
@@ -1469,8 +1488,8 @@ milestone 2, so rows 1, 2 and 16 may fail there too; that is a record, not the p
 | 10 | A frame's reads of an output or a pool | The next frame's writes of it: the one set of outputs, and a freed range taken again | One queue, in order, and the opening transition of each import from `Undefined`, whose source scope is every earlier command (rhi-api, "States"); on native Metal, its hazard tracking of tracked buffers declared per encoder | Review: a write after a read needs an execution dependency alone |
 | 11 | The vacates of a run freed and given again | The arrivals' copy of the new block's lines into it | The place and turn streams, `ShaderWrite` in the scatter, then copy destinations of the arrivals | Review: the tables' and pools' imports open before the arrivals' pass |
 | 12 | The arrivals' copies into the vertex and the skin pools | The pre-pass's reads | Copy destinations of the arrivals, then `ShaderRead` in the pre-pass | Review: a copy, and the output's import opens before the pre-pass |
-| 13 | The arrivals' copies into the material and the cluster tables | The geometry pass's vertex and fragment reads | Copy destinations of the arrivals, then `ShaderRead` in the geometry pass | Review: a copy |
-| 14 | A texture's copy | Fragment sampling through the heap | The image's closing transition in the arrivals pass, `CopyDestination` to `SampledRead`; on native Metal the slot's image made resident by each encoder that declares the slot (D45) | Null, where the closing state is left out: `heap-layout` at the first draw that declares the slot. The dropped barrier, review: no validator sees an image reached through the heap |
+| 13 | The arrivals' copies into the material and the cluster tables | The geometry pass's vertex and fragment reads | Copy destinations of the arrivals, then `ShaderRead` in the geometry pass | Review: the chain. Row 4's copy-to-cull transitions, and the cull pass's other imports from `Undefined`, keep an execution dependency after every copy, and the cull's pass is before the geometry pass's, so the mutant drops a memory dependency alone (milestone 2's precedent); and a copy cannot be made to lag |
+| 14 | A texture's copy | Fragment sampling through the heap | The image's closing transition in the arrivals pass, `CopyDestination` to `SampledRead`; on native Metal the slot's image made resident by each encoder that declares the slot (D45) | Null, where the closing state is left out: `heap-layout` at the first draw that declares the slot. The dropped barrier, review: it is an image layout transition, which milestone 2's precedent, of buffer memory dependencies, does not cover, so it is held by review alone. GPU-AV's descriptor checks may see the layout mismatch through the heap; that is not verified |
 | 15 | The cull's counters | The report's copy, then the host's read at `open` | The counters, `ShaderWrite` then `CopySource`; the report buffer, copy destination then `HostRead`, read once the region's point is reached | Null, where the report is left outside `HostRead` or read before its point (`read_buffer`, `state` or `pending`). The counters' barrier, review: the report buffer's import opens before the report's pass |
 | 16 | The scatter's earlier dispatches: the first frame's vacate over every slot, the placements, the tags | Its later dispatches over the same lines | The barrier between two dispatches of the scatter's pass | Lag, in the vacate: a dynamic instance placed in the first frame reads back without `LIVE` |
 
@@ -1643,7 +1662,7 @@ the camera are given again by the frames that follow.
 | | `Unsupported` | A heap layout past `Capabilities::heap_slots` or reaching `2^24`; a compacted buffer of `2^32` indices or more; `D + S` beyond `u32` |
 | | The device's | For a buffer, an image or a sampler. After any error nothing is left made |
 | `admit` | `Unsupported` | No scene; a mesh that fails the 32-bit check; a material whose surface is not zero; a texture of more bytes than `arrival_bytes` |
-| | `InvalidData` | A region already held; a set that is not closed; an asset named twice; two static blocks; a block naming a mesh with bones; an asset that fails its `validate`, among them a mesh's radius above `2^20`, a level's switch above 16 and a static instance's scale above `2^10` ("Cooked kinds"), the bounds that keep the cull's products finite ("The cull") |
+| | `InvalidData` | A region already held; a set that is not closed; an asset named twice; two static blocks; a block naming a mesh with bones; an asset that fails its `validate`, among them a mesh's radius above `Mesh::RADIUS_MAX`, a level's switch above `MeshLevel::SWITCH_MAX` and a static instance's scale above `StaticInstance::SCALE_MAX` ("Cooked kinds"), the bounds that keep the cull's products finite ("The cull") |
 | | `VersionMismatch` | An asset the scene holds at another version |
 | | `ResourceExhausted`, naming the pool | The first pool in `Pool::ALL`'s order that could not hold the arrival; every such pool's `refused` counts |
 | | The device's | For an image or a sampler |
@@ -2160,10 +2179,10 @@ native Metal. The names are the lane's to choose; the mutation is what the lane 
 
 | The rule | Held by | The build that fails it |
 |---|---|---|
-| Each kind's refusals ("Cooked kinds") | `scene-impl`: a valid value of each kind, mutated once for each listed refusal | A `validate` without the check |
+| Each kind's refusals ("Cooked kinds") | `scene-impl`: a valid value of each kind, mutated once for each listed refusal; for each of `Mesh::RADIUS_MAX`, `MeshLevel::SWITCH_MAX` and `StaticInstance::SCALE_MAX`, the bound itself accepted and the next float above it, `next_up(MAX)`, refused | A `validate` without the check; a bound in `validate` other than its constant |
 | One byte string, the version rule, the loaders' dependencies | `cook-mesh`, `cook-region`: golden bytes for each kind, a round trip both ways, a loader given another set | A changed byte with the version left; a loader that ignores its dependencies |
 | `with_scene`'s and `admit`'s refusals, and nothing left made after one | `scene-impl`, null: one description for each of `with_scene`'s refusals in "The scene's errors", null's leak check after; one arrival for each of `admit`'s (no scene, the 32-bit check, a surface, a texture past `arrival_bytes`, a region held, a set not closed, an asset twice, two blocks, a block naming a mesh with bones, a `validate` refusal, a version, each pool), the pools and counts compared before and after | A missing check; a buffer made before a later check fails |
-| The first frames: one plan, nothing read undefined | `scene-impl`, null: a renderer's first frames with nothing admitted, then with arrivals, palettes and a release, each submitted, the graph's plan count at one; a dynamic instance placed in the first frame, and in the frame after a torn first frame, whose place line reads back `LIVE` after it | No seed, no first vacate, or a pass declared only when it has work; the first vacate recorded after the placements |
+| The first frames: one plan, nothing read undefined | `scene-impl`, null: a renderer's first frames with nothing admitted, then with arrivals, palettes and a release, each submitted, the graph's plan count at one; the same first frame of a renderer whose `mesh_records`, `clusters`, `index_bytes`, `skin_vertices` and `materials` are each zero; a dynamic instance placed in the first frame, and in the frame after a torn first frame, whose place line reads back `LIVE` after it | No seed, no first vacate, or a pass declared only when it has work; a table or pool of a capacity's bytes alone, which null refuses at zero; the first vacate recorded after the placements |
 | Allocation is lowest first fit and a function of the calls | `scene-impl`, null: one sequence of arrivals and releases with each set in two orders, the buffers read back equal; a freed range taken by the next arrival that fits. No texture arrives again after a release, and `Textures` and `TextureBytes` stay below their capacity: where those two pools free depends on which frames had completed, so the sequence would not be a function of the calls alone | A map's iteration order; best fit; a bump allocator |
 | A refusal is whole | `scene-impl`, null: an arrival that overflows each pool in turn, `memory` and the buffers compared before and after | A pool reserved before a later one refuses |
 | The order carried, the budget, nothing half-arrived | `scene-impl`, null: `arrival_bytes` small against the set, every table and stream read back after each frame, and on each frame's readback the invariant asserted: every `LIVE` line names a mesh whose records, clusters, vertices and indices, and whose materials and their texture slots, have all been carried; a dynamic instance of an arriving mesh | A tag before the mesh's last byte; a block carried before its meshes; a place line without its turn line |
@@ -2181,14 +2200,14 @@ native Metal. The names are the lane's to choose; the mutation is what the lane 
 | The memory report | `scene-impl`, null: each pool's four counts through arrivals, refusals and releases; the classes against the sizes asked for | A `peak` that follows `used` down |
 | `ViewData::orbit` is the camera's sample, and its planes its frustum | `scene-impl`, host: the first 80 bytes against `CameraData::orbit`; the corners of the frustum on each plane | Planes from another sample or the unnarrowed matrix |
 | The cull's rule, by step | `cull`, device against the 64-bit reference, as a multiset of triangles for each pipeline at every station of `field-500k` (criterion 1(b)); the plan's four logic mutations | Each mutation: a frustum plane flipped, the level of detail off by one, a cluster's index base wrong, a pipeline's count dropped |
-| Every product of the rule is finite | This branch: `scene_values::the_cull_bounds_keep_every_product_finite`, the bounds at their worst; `scene-impl`'s refusal of each bound, in "Each kind's refusals" | A bound raised past the largest float; a `validate` without the bound |
-| The margin | `cull`, device: every instance whose outcome differs from the reference is within its boundary's `ViewData::margin`, over the station and over instances placed in 64-bit floats at 0.25, 0.5, 1 and 2 `ulp(m)` on each side of each plane, of the range and of a level's switch | Margins of one `ulp`; a cull that divides |
+| Every product of the rule is finite | This branch: `scene_values::the_cull_bounds_keep_every_product_finite`, which reads `Mesh::RADIUS_MAX`, `StaticInstance::SCALE_MAX` and `MeshLevel::SWITCH_MAX` and takes each product at its worst; `scene-impl`'s refusal just past each bound, in "Each kind's refusals" | A constant changed without the proof; a bound raised past the largest float; a `validate` without the bound or with another |
+| The margin | `cull`, device: every instance whose outcome differs from the reference is within its boundary's `ViewData::margin`, over the station and over instances placed in 64-bit floats on a sweep from 0.25 to 2 `ulp(m)` in steps of 0.125 on each side of each plane, of the range and of a level's switch | Margins of one `ulp` on a device whose error at a placed instance exceeds that instance's distance, beyond one `ulp(m)`; a cull that divides |
 | What the cull passes over | `cull`, device: lines without `LIVE`, with `NO_MESH`, and unskinned among the drawn | A cull that reads a mesh record first |
 | One draw for a pipeline | `cull`, null: a wrapper over the encoder counts one `draw_indexed_indirect` with a count of one for each pipeline with a cluster, and no other draw outside a provider's passes (criterion 1(a)) | A draw for a cluster or an instance |
 | The overflow rule | `cull`, device: the outputs filled with a canary, capacities below the station's count, for the entries and for a range; `drawn + dropped` against the reference | A compaction that does not clip; a count taken before the clip |
 | The 32-bit check | `scene-impl`, null: a mesh one triangle past the bound | No check |
 | The report | `cull`, device: `cull_report` one frame behind, none for a torn frame | A report read before the region's point |
-| The sixteen hazards | `cull`: each row of "The cull chain's hazards" where its last column says, a lagged run on the desktop or the laptop or a null test; a row marked review is held by review and not by a test, and the M1 fails none of the lagged mutants | Each dropped barrier, row 6's and row 8's being one build; a closing state left out (14); a report outside `HostRead` or read before its point (15) |
+| The sixteen hazards | `cull`: each row of "The cull chain's hazards" where its last column says, a lagged run on the desktop or the laptop or a null test; a row marked review is held by review and not by a test, and the M1 fails none of the lagged mutants | Each dropped barrier, thirteen builds: rows 1, 2 and 16 one build, run with each producer lagging, and rows 6 and 8 one; a closing state left out (14); a report outside `HostRead` or read before its point (15) |
 | Skinning: the pre-pass's rule, the palettes dropped, the range's life | `skin`, device against `SkinVertex::apply` within its bound; null for the counts | A palette skinned for another bone count; a range kept after its slot is freed; a mesh change that keeps the skin |
 | The reach | `skin`, device: a character posed at its reach at the frustum's edge is drawn while a vertex is in view | The rest pose's radius as the bound |
 | Recovery's entries | `recovery`: `regions` on a lost renderer, then `with_scene`, `admit` and a full extract on a new device | A `regions` that calls the device |

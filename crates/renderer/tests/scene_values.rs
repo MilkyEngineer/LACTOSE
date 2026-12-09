@@ -5,9 +5,9 @@
 use lactose_asset_api::Asset;
 use lactose_renderer::{
     BoneTransform, ClusterRecord, CullCounts, DrawEntry, HeapLayout, InstancePlace, InstanceTurn,
-    LevelRecord, Material, MaterialRecord, MemoryReport, Mesh, MeshRecord, PartRecord, Pipeline,
-    PipelineRange, Pool, PoolUse, SceneInstance, SceneStats, SkinVertex, StaticBlock, TagEntry,
-    Texture, TextureFormat, TextureUse, Vertex, ViewData, shader,
+    LevelRecord, Material, MaterialRecord, MemoryReport, Mesh, MeshLevel, MeshRecord, PartRecord,
+    Pipeline, PipelineRange, Pool, PoolUse, SceneInstance, SceneStats, SkinVertex, StaticBlock,
+    StaticInstance, TagEntry, Texture, TextureFormat, TextureUse, Vertex, ViewData, shader,
 };
 use lactose_rhi_api::{Format, IndexedIndirectArgs, PUSH_BYTES_MAX};
 
@@ -189,17 +189,19 @@ fn the_identity_bone_moves_nothing_and_the_range_has_a_finite_square() {
 fn the_cull_bounds_keep_every_product_finite() {
     // `README.md`, "The cull": the bounds `validate` holds, the least `fov_y` and the
     // farthest eye, at their worst, in the rule's 32-bit floats.
-    let (radius, scale, switch) = (2.0_f32.powi(20), 2.0_f32.powi(10), 16.0_f32);
+    assert_eq!(Mesh::RADIUS_MAX, 2.0_f32.powi(20));
+    assert_eq!(StaticInstance::SCALE_MAX, 2.0_f32.powi(10));
+    assert_eq!(MeshLevel::SWITCH_MAX, 16.0);
     let lod_scale = (1.0 / (1.0e-9_f64 / 2.0).tan()) as f32;
     assert!(lod_scale < 2.0_f32.powi(31));
-    let s = radius * scale * lod_scale;
+    let s = Mesh::RADIUS_MAX * StaticInstance::SCALE_MAX * lod_scale;
     assert!((s * s).is_finite() && s * s <= 2.0_f32.powi(122));
-    let d2_max = ViewData::RANGE_MAX * ViewData::RANGE_MAX;
-    assert!((switch * switch * d2_max).is_finite());
-    // A switch of 19 at the longest range is past the largest float.
-    assert!(!(19.0_f32 * 19.0 * d2_max).is_finite());
-    // Two positions 2^32 cells of 64 metres apart, the eye 2^38 metres from its cell.
+    // Two positions 2^32 cells of 64 metres apart, the eye 2^38 metres from its cell: the
+    // largest `d2`, whatever the range, so a device that runs step 5 before step 3 meets
+    // no infinity either.
     let t = 2.0_f32.powi(39);
     let d2 = t * t + t * t + t * t;
     assert!(d2.is_finite() && d2 < 2.0_f32.powi(80));
+    let switch = MeshLevel::SWITCH_MAX;
+    assert!(switch * switch * d2 < 2.0_f32.powi(88));
 }

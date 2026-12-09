@@ -60,6 +60,12 @@ impl HeapLayout {
 /// The GPU scene a renderer is made with: every capacity, fixed for the renderer's life
 /// (decision 5.14). Nothing here grows; what does not fit is refused as a value and
 /// counted ([`Pool`]).
+///
+/// The mesh table, the cluster table, the index pool, the skin pool and the material
+/// table are each made four bytes at least: a capacity of zero is not refused for any of
+/// them, and is still a buffer that the first frame's seed, four zero bytes at offset
+/// zero, lies within. Those four bytes are no asset's, and the pool's capacity stays zero
+/// (`README.md`, "Pools and tables").
 #[derive(Clone, Copy, Debug)]
 pub struct SceneDesc<'a> {
     /// The slots of static instances: the lines of the place and turn streams after the
@@ -75,7 +81,8 @@ pub struct SceneDesc<'a> {
     /// The bytes of the index pool, a multiple of four: a local index is a byte, and a
     /// mesh's triangles take three each, rounded up to four bytes a mesh.
     pub index_bytes: u32,
-    /// The vertices of the skin pool: those of the resident meshes that have bones.
+    /// The vertices of the skin pool: those of the resident meshes that have bones. Zero
+    /// for a scene with no bones.
     pub skin_vertices: u32,
     /// The records of the material table.
     pub materials: u32,
@@ -152,7 +159,10 @@ pub struct RegionStatus {
     /// shared asset's rest it took at an older region's [`Renderer::release`]. At zero
     /// every asset its arrival queued is on the device, its static instances are drawn,
     /// and the renderer holds no handle that counted in it. An asset it shares with an
-    /// older region still held counts in that region's `pending` alone.
+    /// older region still held counts in that region's `pending` alone. So a region whose
+    /// assets an older region still carries may read zero at once, and its `pending`
+    /// grows if that region is released first. Zero means nothing this region queued is
+    /// still to come, not that every asset it names is on the device.
     pub pending: u64,
 }
 

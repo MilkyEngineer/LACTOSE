@@ -165,7 +165,7 @@ pub use cooked::{
     StaticBlock, StaticBlockLoader, StaticInstance, Texture, TextureFormat, TextureLoader,
     TextureUse,
 };
-pub use cull::{CullCounts, CullReport, ViewData};
+pub use cull::{CullCounts, CullMargin, CullReport, ViewData};
 pub use feature::{FeatureView, RenderFeature};
 pub use frame::{DeclaredFrame, FrameStats, FrameView, LOG_TARGET, Opened, Renderer, RendererDesc};
 pub use records::{

@@ -128,7 +128,7 @@ fn the_readme_names_every_public_item() {
         .filter(|line| !line.trim_start().starts_with("//"))
         .flat_map(names)
         .collect();
-    assert_eq!(exports.len(), 17 + 26 + 50, "a re-export was added or removed: count it here");
+    assert_eq!(exports.len(), 17 + 26 + 51, "a re-export was added or removed: count it here");
 
     let constants: Vec<&str> = SHADER
         .lines()

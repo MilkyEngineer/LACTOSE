@@ -111,14 +111,16 @@ impl ViewData {
     ///    `s / sqrt(d2)`; with none, the instance is not drawn.
     ///
     /// There is no division and no square root. Every product is finite, so there is no
-    /// infinity or NaN, for an instance its cooked values allow (a radius at most `2^20`,
-    /// a scale at most `2^10` and a switch at most 16, which `validate` holds) in a view
-    /// of finite numbers whose eye is within `2^38` metres of its cell and whose
-    /// `lod_scale` is below `2^31`, as a `fov_y` of `1e-9` radians or more gives: `d2` is
-    /// below `2^80` for any two cells, and step 5 runs only where `d2 <= range * range <=
-    /// RANGE_MAX * RANGE_MAX`. So a device whose compiler fuses or reorders the operations
-    /// differs from this function by rounding alone, which [`margin`](Self::margin)
-    /// bounds.
+    /// infinity or NaN, for an instance its cooked values allow (a radius at most
+    /// [`Mesh::RADIUS_MAX`](crate::Mesh::RADIUS_MAX), a scale at most
+    /// [`StaticInstance::SCALE_MAX`](crate::StaticInstance::SCALE_MAX) and a switch at most
+    /// [`MeshLevel::SWITCH_MAX`](crate::MeshLevel::SWITCH_MAX), which `validate` holds) in
+    /// a view of finite numbers whose eye is within `2^38` metres of its cell and whose
+    /// `lod_scale` is below `2^31`, as a `fov_y` of `1e-9` radians or more gives: `s * s`
+    /// is at most `2^122`, and `d2` is below `2^80` for any two cells, so `switches[i] *
+    /// switches[i] * d2` is below `2^88` whatever the range and whichever steps a device
+    /// runs. So a device whose compiler fuses or reorders the operations differs from
+    /// this function by rounding alone, which [`margin`](Self::margin) bounds.
     ///
     /// That the instance's mesh is resident, and that an instance of a mesh with bones
     /// has been skinned, are the caller's to hold: the shader tests the place's `mesh` and
@@ -134,9 +136,8 @@ impl ViewData {
         todo!()
     }
 
-    /// The margins of decision 5.5 for one instance, in metres, one for each boundary:
-    /// the six planes in [`planes`](Self::planes)' order, then the distance, which is the
-    /// range's and every level's switch's. Each is `64 * ulp(m)`, with `m` the largest
+    /// The margins of decision 5.5 for one instance, in metres, one for each boundary
+    /// ([`CullMargin`]). Each is `64 * ulp(m)`, with `m` the largest
     /// magnitude among 64 and the coordinates of the instance's two positions relative to
     /// the camera's cell, and, for a plane, that plane's `d` and the scaled radius, or,
     /// for the distance, the eye's three coordinates. `ulp(m)` is the gap between `m` and
@@ -148,9 +149,19 @@ impl ViewData {
     /// the origin's distance from the eye within the distance's of the range, or of a
     /// level's switch distance `r * lod_scale / switch` (`README.md`, "The margin").
     #[must_use]
-    pub fn margin(&self, place: &InstancePlace, radius: f32) -> [f32; 7] {
+    pub fn margin(&self, place: &InstancePlace, radius: f32) -> CullMargin {
         todo!()
     }
+}
+
+/// [`ViewData::margin`]'s margins for one instance, in metres, one for each boundary of
+/// the cull's rule.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct CullMargin {
+    /// Each plane's, in [`ViewData::planes`]' order.
+    pub planes: [f32; 6],
+    /// The distance's: the range's boundary and every level's switch's.
+    pub distance: f32,
 }
 
 /// The cull's counters, as a frame leaves them: what the cull's groups reserved, what
