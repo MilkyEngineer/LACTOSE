@@ -5,15 +5,14 @@
 //! (D157); `tools/cook` and a client binary are leaf crates and name it here.
 //!
 //! **Status: partly built.** `README.md`, "Cooked kinds", states each kind's bytes and every
-//! refusal. The `validate` bodies are built (`scene-impl`); `encode`, `decode`, the loaders
-//! and the golden bytes are `todo!()`, `cook-mesh`'s for the mesh, the material and the
-//! texture, and `cook-region`'s for the block.
+//! refusal. The `validate` bodies are built (`scene-impl`), and the mesh's, the material's
+//! and the texture's `encode`, `decode` and loaders (`cook-mesh`); the block's three are
+//! `todo!()`, `cook-region`'s.
 
 #![allow(
-    dead_code,
     unused_variables,
-    reason = "facade: `encode`, `decode` and the loaders are `todo!()`; `cook-mesh` and \
-              `cook-region` remove this with the module's last one"
+    reason = "facade: the block's `decode` and loader are `todo!()`; `cook-region` removes \
+              this with them"
 )]
 
 use core::fmt::Display;
@@ -22,7 +21,7 @@ use lactose_asset_api::{Asset, AssetId, AssetKind, AssetRef, Loader};
 use lactose_core::{Error, ErrorKind, Result};
 use lactose_math::render::RenderPosition;
 use lactose_present_api::RenderTransform;
-use lactose_rhi_api::{Format, SamplerDesc};
+use lactose_rhi_api::{AddressMode, Filter, Format, SamplerDesc};
 
 use crate::records::{Pipeline, SkinVertex, Vertex};
 use crate::shader::{CLUSTER_TRIANGLES, CLUSTER_VERTICES};
@@ -228,7 +227,49 @@ impl Mesh {
     /// [`validate`](Self::validate).
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        todo!()
+        let triangles = self.indices.len() / 3;
+        let counts = [
+            self.levels.len(),
+            self.parts.len(),
+            self.clusters.len(),
+            self.materials.len(),
+            self.vertices.len(),
+            triangles,
+        ];
+        let mut out = Vec::with_capacity(
+            36 + 8 * self.levels.len()
+                + 8 * self.parts.len()
+                + 12 * self.clusters.len()
+                + 8 * self.materials.len()
+                + 32 * self.vertices.len()
+                + 3 * triangles
+                + 8 * self.skin.len(),
+        );
+        put(&mut out, [Self::FORMAT_VERSION, self.radius.to_bits(), self.bones]);
+        put(&mut out, counts.map(|count| u32::try_from(count).expect("a count `validate` holds")));
+        for level in &self.levels {
+            put(&mut out, [level.switch.to_bits(), level.parts]);
+        }
+        for part in &self.parts {
+            put(&mut out, [part.pipeline.index(), part.clusters]);
+        }
+        for cluster in &self.clusters {
+            put(&mut out, [cluster.vertices, cluster.triangles, cluster.material]);
+        }
+        for material in &self.materials {
+            out.extend_from_slice(&material.id().to_bits().to_le_bytes());
+        }
+        for vertex in &self.vertices {
+            out.extend_from_slice(&vertex.to_bytes());
+        }
+        out.extend_from_slice(&self.indices[..3 * triangles]);
+        if self.bones != 0 {
+            for skin in &self.skin {
+                out.extend_from_slice(&skin.joints);
+                out.extend_from_slice(&skin.weights);
+            }
+        }
+        out
     }
 
     /// The mesh `bytes` hold. `VersionMismatch` for bytes of another format version;
@@ -236,7 +277,44 @@ impl Mesh {
     /// mesh [`validate`](Self::validate) refuses.
     /// `decode(encode(m))` is `m`, and `encode(decode(b))` is `b`.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        todo!()
+        let mut bytes = Reader::open::<Self>("mesh", bytes)?;
+        let radius = bytes.f32()?;
+        let bones = bytes.u32()?;
+        let [levels, parts, clusters, materials, vertices, triangles] =
+            [bytes.u32()?, bytes.u32()?, bytes.u32()?, bytes.u32()?, bytes.u32()?, bytes.u32()?];
+        let skin = if bones == 0 { 0 } else { vertices };
+        let sizes = [(levels, 8), (parts, 8), (clusters, 12), (materials, 8), (vertices, 32)];
+        let body = (sizes.into_iter().chain([(triangles, 3), (skin, 8)]))
+            .map(|(count, size)| u64::from(count) * size)
+            .sum();
+        // Every count is now bounded by the bytes given, so nothing below allocates more
+        // than they hold.
+        bytes.rest(body)?;
+        let mesh = Self {
+            radius,
+            bones,
+            levels: bytes.list(levels, |bytes| {
+                Ok(MeshLevel { switch: bytes.f32()?, parts: bytes.u32()? })
+            })?,
+            parts: bytes.list(parts, |bytes| {
+                let index = bytes.u32()?;
+                let pipeline = Pipeline::new(index)
+                    .ok_or_else(|| refuse("mesh", "pipeline", format!("the index {index}")))?;
+                Ok(MeshPart { pipeline, clusters: bytes.u32()? })
+            })?,
+            clusters: bytes.list(clusters, |bytes| {
+                let [vertices, triangles, material] = [bytes.u32()?, bytes.u32()?, bytes.u32()?];
+                Ok(MeshCluster { vertices, triangles, material })
+            })?,
+            materials: bytes.list(materials, Reader::asset)?,
+            vertices: bytes.list(vertices, |bytes| Ok(Vertex::from_bytes(&bytes.take()?)))?,
+            indices: bytes.slice(3 * triangles as usize)?.to_vec(),
+            skin: bytes.list(skin, |bytes| {
+                Ok(SkinVertex { joints: bytes.take()?, weights: bytes.take()? })
+            })?,
+        };
+        mesh.validate()?;
+        Ok(mesh)
     }
 }
 
@@ -298,7 +376,9 @@ impl Loader for MeshLoader {
     type Asset = Mesh;
 
     fn load(&self, bytes: &[u8], dependencies: &[AssetId]) -> Result<Mesh> {
-        todo!()
+        let mesh = Mesh::decode(bytes)?;
+        held("mesh", dependencies, mesh.materials.iter().map(|material| material.id()))?;
+        Ok(mesh)
     }
 }
 
@@ -398,15 +478,73 @@ impl Material {
         Ok(())
     }
 
+    /// The bytes of every material: the version and the surface, twelve factors, and for
+    /// each use a texture's id and five sampler bytes.
+    const BYTES: usize = 4 + 4 + 12 * 4 + 4 * (8 + 5);
+
     /// The material's cooked bytes.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        todo!()
+        let mut out = Vec::with_capacity(Self::BYTES);
+        let factors = self.base_colour.into_iter().chain(self.emissive).chain([
+            self.alpha_cutoff,
+            self.metallic,
+            self.roughness,
+            self.normal_scale,
+            self.occlusion,
+        ]);
+        put(&mut out, [Self::FORMAT_VERSION, self.surface]);
+        put(&mut out, factors.map(f32::to_bits));
+        for texture in &self.textures {
+            let (id, sampler) = match texture {
+                Some(texture) => (texture.texture.id().to_bits(), sampler_bytes(texture.sampler)),
+                None => (0, [0; 5]),
+            };
+            out.extend_from_slice(&id.to_le_bytes());
+            out.extend_from_slice(&sampler);
+        }
+        out
     }
 
     /// The material `bytes` hold, as [`Mesh::decode`] reads a mesh.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        todo!()
+        let mut bytes = Reader::open::<Self>("material", bytes)?;
+        bytes.rest(Self::BYTES as u64 - 4)?;
+        let surface = bytes.u32()?;
+        let mut factors = [0.0; 12];
+        for factor in &mut factors {
+            *factor = bytes.f32()?;
+        }
+        let mut textures = [None; 4];
+        for texture in &mut textures {
+            let id = bytes.u64()?;
+            let sampler = bytes.take()?;
+            *texture = if id == 0 {
+                // The one byte string: no texture has the five bytes zero.
+                if sampler != [0; 5] {
+                    return Err(refuse("material", "textures", "a sampler for no texture"));
+                }
+                None
+            } else {
+                let texture = AssetRef::new(AssetId::from_bits(id));
+                Some(MaterialTexture { texture, sampler: sampler_desc(sampler)? })
+            };
+        }
+        let [r, g, b, a, emissive @ .., alpha_cutoff, metallic, roughness, normal_scale, occlusion] =
+            factors;
+        let material = Self {
+            surface,
+            base_colour: [r, g, b, a],
+            emissive,
+            alpha_cutoff,
+            metallic,
+            roughness,
+            normal_scale,
+            occlusion,
+            textures,
+        };
+        material.validate()?;
+        Ok(material)
     }
 }
 
@@ -424,7 +562,10 @@ impl Loader for MaterialLoader {
     type Asset = Material;
 
     fn load(&self, bytes: &[u8], dependencies: &[AssetId]) -> Result<Material> {
-        todo!()
+        let material = Material::decode(bytes)?;
+        let textures = material.textures.iter().flatten().map(|texture| texture.texture.id());
+        held("material", dependencies, textures)?;
+        Ok(material)
     }
 }
 
@@ -509,12 +650,32 @@ impl Texture {
     /// The texture's cooked bytes.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        todo!()
+        let mut out = Vec::with_capacity(20 + self.texels.len());
+        let format = match self.format {
+            TextureFormat::Rgba8Unorm => 0,
+            TextureFormat::Rgba8Srgb => 1,
+        };
+        put(&mut out, [Self::FORMAT_VERSION, format, self.width, self.height, self.mips]);
+        out.extend_from_slice(&self.texels);
+        out
     }
 
     /// The texture `bytes` hold, as [`Mesh::decode`] reads a mesh.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        todo!()
+        let mut bytes = Reader::open::<Self>("texture", bytes)?;
+        let format = match bytes.u32()? {
+            0 => TextureFormat::Rgba8Unorm,
+            1 => TextureFormat::Rgba8Srgb,
+            other => return Err(refuse("texture", "format", format!("the number {other}"))),
+        };
+        let [width, height, mips] = [bytes.u32()?, bytes.u32()?, bytes.u32()?];
+        let mut texture = Self { format, width, height, mips, texels: Vec::new() };
+        // `Texture::bytes` is defined for any header, and costs no loop of the mip count's
+        // length.
+        bytes.rest(texture.bytes())?;
+        texture.texels = bytes.into_rest().to_vec();
+        texture.validate()?;
+        Ok(texture)
     }
 }
 
@@ -531,7 +692,9 @@ impl Loader for TextureLoader {
     type Asset = Texture;
 
     fn load(&self, bytes: &[u8], dependencies: &[AssetId]) -> Result<Texture> {
-        todo!()
+        let texture = Texture::decode(bytes)?;
+        held("texture", dependencies, [])?;
+        Ok(texture)
     }
 }
 
@@ -650,4 +813,140 @@ fn refuse(kind: &str, field: &str, what: impl Display) -> Error {
 /// The sum of `counts` in 64 bits, where no count of a value in memory wraps.
 fn sum(counts: impl IntoIterator<Item = u32>) -> u64 {
     counts.into_iter().map(u64::from).sum()
+}
+
+/// Appends `words`, four little-endian bytes each.
+fn put(out: &mut Vec<u8>, words: impl IntoIterator<Item = u32>) {
+    for word in words {
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+}
+
+/// A sampler's five bytes: the three filters, 0 for `Nearest` and 1 for `Linear`, then the
+/// two address modes, 0 for `Repeat` and 1 for `ClampToEdge`.
+fn sampler_bytes(sampler: SamplerDesc) -> [u8; 5] {
+    let filter = |filter| u8::from(filter == Filter::Linear);
+    let address = |address| u8::from(address == AddressMode::ClampToEdge);
+    [
+        filter(sampler.magnify),
+        filter(sampler.minify),
+        filter(sampler.mip),
+        address(sampler.address_u),
+        address(sampler.address_v),
+    ]
+}
+
+/// The sampler [`sampler_bytes`] gives `bytes`: `InvalidData` for a byte that names no
+/// filter or mode.
+fn sampler_desc(bytes: [u8; 5]) -> Result<SamplerDesc> {
+    let invalid = |byte| refuse("material", "textures", format!("the sampler byte {byte}"));
+    let filter = |byte| match byte {
+        0 => Ok(Filter::Nearest),
+        1 => Ok(Filter::Linear),
+        other => Err(invalid(other)),
+    };
+    let address = |byte| match byte {
+        0 => Ok(AddressMode::Repeat),
+        1 => Ok(AddressMode::ClampToEdge),
+        other => Err(invalid(other)),
+    };
+    let [magnify, minify, mip, address_u, address_v] = bytes;
+    Ok(SamplerDesc {
+        magnify: filter(magnify)?,
+        minify: filter(minify)?,
+        mip: filter(mip)?,
+        address_u: address(address_u)?,
+        address_v: address(address_v)?,
+    })
+}
+
+/// Refuses `declared`, a cooked header's dependencies in ascending order, unless it is the
+/// set of `named`, the assets the value names: a dependency missing from the header would
+/// be missing from every table the store pins from it.
+fn held(kind: &str, declared: &[AssetId], named: impl IntoIterator<Item = AssetId>) -> Result<()> {
+    let mut named: Vec<AssetId> = named.into_iter().collect();
+    named.sort_unstable();
+    named.dedup();
+    if named == declared {
+        return Ok(());
+    }
+    let what = format!("{} declared, not the {} the bytes name", declared.len(), named.len());
+    Err(refuse(kind, "dependencies", what))
+}
+
+/// A cursor over one kind's cooked bytes: a read of a field the bytes end inside is
+/// `InvalidData`.
+struct Reader<'a> {
+    kind: &'static str,
+    bytes: &'a [u8],
+}
+
+impl<'a> Reader<'a> {
+    /// A reader past the format version, which must be `T`'s, `VersionMismatch` otherwise.
+    /// The version is read before any count, so bytes of another version are never
+    /// refused for their length.
+    fn open<T: Asset>(kind: &'static str, bytes: &'a [u8]) -> Result<Self> {
+        let mut reader = Self { kind, bytes };
+        let version = reader.u32()?;
+        if version != T::FORMAT_VERSION {
+            let what = format!("the {kind}'s format version: {version}, not {}", T::FORMAT_VERSION);
+            return Err(Error::new(ErrorKind::VersionMismatch, what));
+        }
+        Ok(reader)
+    }
+
+    /// `InvalidData` unless exactly `length` bytes remain: bytes shorter or longer than
+    /// their header's counts say.
+    fn rest(&self, length: u64) -> Result<()> {
+        if self.bytes.len() as u64 == length {
+            return Ok(());
+        }
+        let what = format!("{} bytes after the header, not {length}", self.bytes.len());
+        Err(refuse(self.kind, "bytes", what))
+    }
+
+    /// The bytes not yet read.
+    fn into_rest(self) -> &'a [u8] {
+        self.bytes
+    }
+
+    fn slice(&mut self, length: usize) -> Result<&'a [u8]> {
+        let Some((head, rest)) = self.bytes.split_at_checked(length) else {
+            return Err(refuse(self.kind, "bytes", "an end inside a field"));
+        };
+        self.bytes = rest;
+        Ok(head)
+    }
+
+    fn take<const N: usize>(&mut self) -> Result<[u8; N]> {
+        let Some((head, rest)) = self.bytes.split_first_chunk::<N>() else {
+            return Err(refuse(self.kind, "bytes", "an end inside a field"));
+        };
+        self.bytes = rest;
+        Ok(*head)
+    }
+
+    fn u32(&mut self) -> Result<u32> {
+        self.take().map(u32::from_le_bytes)
+    }
+
+    fn u64(&mut self) -> Result<u64> {
+        self.take().map(u64::from_le_bytes)
+    }
+
+    /// An `f32` from its bits as they are: no float is parsed, so a decode is the same on
+    /// every host.
+    fn f32(&mut self) -> Result<f32> {
+        self.u32().map(f32::from_bits)
+    }
+
+    fn asset<T>(&mut self) -> Result<AssetRef<T>> {
+        self.u64().map(|bits| AssetRef::new(AssetId::from_bits(bits)))
+    }
+
+    /// `count` elements, each read by `read`.
+    fn list<T>(&mut self, count: u32, read: impl FnMut(&mut Self) -> Result<T>) -> Result<Vec<T>> {
+        let mut read = read;
+        (0..count).map(|_| read(self)).collect()
+    }
 }
