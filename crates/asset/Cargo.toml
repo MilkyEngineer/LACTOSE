@@ -30,15 +30,17 @@ tracing.workspace = true
 zstd.workspace = true
 
 [features]
-# The pause points of `tests/locking.rs`: a hook a step calls under the store's lock and
-# holding each slot's write lock, and one the next lookup calls holding its slot's read
-# lock. Only this crate's dev-dependency on itself turns it on (`[dev_only_features]` in
-# crate-tiers.toml); `cfg(test)` does not reach the library from an integration test.
-lookup-pause = []
+# What this crate's tests reach inside the store (`src/hooks.rs`): the pause points of
+# `tests/locking.rs`, a hook a step calls under the store's lock and holding each slot's
+# write lock and one the next lookup calls holding its slot's read lock; the timing of a
+# step's waits at the slots; and the check of residency's incremental keeping against a
+# full sweep. Only this crate's dev-dependency on itself turns it on (`[dev_only_features]`
+# in crate-tiers.toml); `cfg(test)` does not reach the library from an integration test.
+test-hooks = []
 
 [dev-dependencies]
-# Itself, with the pause points of `tests/locking.rs`.
-lactose-asset = { workspace = true, features = ["lookup-pause"] }
+# Itself, with the hooks of its tests.
+lactose-asset = { workspace = true, features = ["test-hooks"] }
 # The conformance suite every store must pass (architecture section 20), run against this
 # store in `tests/conformance.rs`. The feature is for dev-dependency edges alone.
 lactose-asset-api = { workspace = true, features = ["conformance"] }

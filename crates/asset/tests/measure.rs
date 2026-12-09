@@ -5,12 +5,11 @@
 
 use crate::common;
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::*;
-use lactose_asset::pause::StepPoint;
 use lactose_asset::{RegionBaseline, RegionBaselineLoader, Storage};
 use lactose_asset_api::{
     AssetCatalog, AssetId, AssetResidency, AssetSet, CookedAsset, ErasedLoader, LoadPriority,
@@ -18,6 +17,7 @@ use lactose_asset_api::{
 };
 use lactose_bundle::{Baseline, BaselineRow, ComponentData, ComponentSchema, FieldLayout};
 use lactose_core::{ComponentKey, FieldId, NetId};
+use lactose_task::WorkerClass;
 
 const NOW: LoadPriority = LoadPriority(0);
 const SLICE: Duration = Duration::from_micros(500);
@@ -116,90 +116,233 @@ fn the_version_check_and_the_baseline_load_against_the_slice() {
     }
 }
 
-/// Item C20: a step's longest wait to write the two slots behind lookups on 1, 4 and 8
-/// reader threads. Each step is a request of an asset no pack holds, which records its
-/// failure and publishes; the step hook times the wait from `Locked` to `FirstSlot` (the
-/// first slot's write lock taken) and to `SecondSlot` (the second's). The readers resolve a
-/// set of 64 resident assets and read the generation, in a loop.
+/// C20: how long a step's writer waits for each slot's write lock behind lookups on 1, 4
+/// and 8 reader threads, timed around `write` itself (`Store::time_slot_writes`), with no
+/// hook armed, so that steps and lookups take the path they ship with. The writer is a
+/// `Background` task, as a driver's steps are. The readers either loop back to back
+/// (`resolve` of a set of 64 resident assets and `generation`, with no pause), or read one
+/// frame's lookups (`generation`, `stats` and `pinned` of four holds of 16) and sleep to the
+/// next 16.7 ms frame. Each step is a request of an asset no pack holds, which records its
+/// failure and publishes; a configuration stops after 2,000 steps or 30 s, whichever is
+/// first, and prints how many it made.
 #[test]
 #[ignore = "a measurement: `--release --run-ignored only --no-capture`"]
 fn the_writers_wait_behind_lookups() {
-    const STEPS: usize = 4_000;
-    let env = Env::new("measure_writer_wait");
+    const STEPS: usize = 2_000;
+    const BUDGET: Duration = Duration::from_secs(30);
+    const FRAME: Duration = Duration::from_micros(16_667);
+    let env = Env::new("measure_writer_wait").unchecked();
     let (loaders, _) = test_loaders();
     let store = env.store(loaders);
     let assets: Vec<(AssetId, CookedAsset)> =
         (0..64).map(|at| (id(&format!("read {at}")), text(&[at as u8; 256], []))).collect();
     env.provide(&store, &assets);
     let set: AssetSet = assets.iter().map(|(asset, _)| *asset).collect();
-    let held = store.hold(&set, NOW);
+    let mut holds = vec![store.hold(&set, NOW)];
+    for quarter in assets.chunks(16) {
+        holds.push(store.hold(&quarter.iter().map(|(asset, _)| *asset).collect(), NOW));
+    }
     env.settle(&store);
-
-    let marks = Arc::new(Mutex::new(Vec::with_capacity(3 * STEPS)));
-    let hook_marks = Arc::clone(&marks);
-    store.pause_steps(Some(Arc::new(move |point| {
-        hook_marks.lock().unwrap().push((point, Instant::now()));
-    })));
-    for readers in [1, 4, 8] {
-        let stop = Arc::new(AtomicBool::new(false));
-        let threads: Vec<_> = (0..readers)
-            .map(|_| {
-                let (store, stop, set) = (store.clone(), Arc::clone(&stop), set.clone());
-                std::thread::spawn(move || {
-                    let mut longest = Duration::ZERO;
-                    while !stop.load(Ordering::Relaxed) {
-                        let start = Instant::now();
-                        let _ = std::hint::black_box(store.resolve(&set));
-                        std::hint::black_box(store.generation());
-                        longest = longest.max(start.elapsed());
-                    }
-                    longest
+    let mut configuration = 0;
+    for paced in [false, true] {
+        for readers in [1, 4, 8] {
+            configuration += 1;
+            let stop = Arc::new(AtomicBool::new(false));
+            let threads: Vec<_> = (0..readers)
+                .map(|_| {
+                    let (store, stop, set) = (store.clone(), Arc::clone(&stop), set.clone());
+                    let quarters = holds[1..].to_vec();
+                    std::thread::spawn(move || {
+                        let mut longest = Duration::ZERO;
+                        let mut next = Instant::now();
+                        while !stop.load(Ordering::Relaxed) {
+                            let start = Instant::now();
+                            if paced {
+                                std::hint::black_box(store.generation());
+                                std::hint::black_box(store.stats());
+                                for &hold in &quarters {
+                                    let _ = std::hint::black_box(store.pinned(hold));
+                                }
+                            } else {
+                                let _ = std::hint::black_box(store.resolve(&set));
+                                std::hint::black_box(store.generation());
+                            }
+                            longest = longest.max(start.elapsed());
+                            if paced {
+                                next += FRAME;
+                                let now = Instant::now();
+                                if next > now {
+                                    std::thread::sleep(next - now);
+                                } else {
+                                    next = now;
+                                }
+                            }
+                        }
+                        longest
+                    })
                 })
-            })
-            .collect();
-        std::thread::sleep(Duration::from_millis(50));
-        marks.lock().unwrap().clear();
-        for step in 0..STEPS {
-            store.request_newest(id(&format!("absent {readers} {step}")), NOW);
-        }
-        stop.store(true, Ordering::Relaxed);
-        let lookup = threads.into_iter().map(|thread| thread.join().unwrap()).max().unwrap();
-        let marks = std::mem::take(&mut *marks.lock().unwrap());
-        let (mut first, mut both) = (Vec::new(), Vec::new());
-        for step in marks.as_chunks::<3>().0 {
-            let [
-                (StepPoint::Locked, locked),
-                (StepPoint::FirstSlot, one),
-                (StepPoint::SecondSlot, two),
-            ] = step
-            else {
-                panic!("a step's marks out of order: {step:?}")
+                .collect();
+            std::thread::sleep(Duration::from_millis(50));
+            store.time_slot_writes(true);
+            let writer = {
+                let store = store.clone();
+                env.executor.spawn(WorkerClass::Background, async move {
+                    let start = Instant::now();
+                    let mut steps = 0;
+                    while steps < STEPS && start.elapsed() < BUDGET {
+                        store.request_newest(id(&format!("absent {configuration} {steps}")), NOW);
+                        steps += 1;
+                    }
+                    (steps, start.elapsed())
+                })
             };
-            first.push(*one - *locked);
-            both.push(*two - *locked);
+            let (steps, took) = wait_on(&env.executor, writer, LONG_LIMIT).unwrap();
+            store.time_slot_writes(false);
+            stop.store(true, Ordering::Relaxed);
+            let lookup = threads.into_iter().map(|thread| thread.join().unwrap()).max().unwrap();
+            let waits = store.take_slot_waits();
+            let mut slot: Vec<Duration> = waits.iter().flatten().copied().collect();
+            let mut both: Vec<Duration> = waits.iter().map(|[one, two]| *one + *two).collect();
+            slot.sort();
+            both.sort();
+            let at = |waits: &[Duration], share: f64| {
+                waits[((waits.len() - 1) as f64 * share) as usize].as_secs_f64() * 1e6
+            };
+            println!(
+                "{} x{readers}, {steps} steps in {:.0} ms: a slot's wait median {:.2} us, p99 \
+                 {:.2} us, longest {:.2} us; a step's two median {:.2} us, p99 {:.2} us, \
+                 longest {:.2} us; longest lookup {:.1} us",
+                if paced { "frame-paced" } else { "back to back" },
+                ms(took),
+                at(&slot, 0.5),
+                at(&slot, 0.99),
+                at(&slot, 1.0),
+                at(&both, 0.5),
+                at(&both, 0.99),
+                at(&both, 1.0),
+                lookup.as_secs_f64() * 1e6,
+            );
         }
-        first.sort();
-        both.sort();
-        let at = |waits: &[Duration], share: f64| {
-            waits[((waits.len() - 1) as f64 * share) as usize].as_secs_f64() * 1e6
+    }
+    for hold in holds {
+        store.release(hold).unwrap();
+    }
+    env.shutdown();
+}
+
+/// B1: a step's cost against what the store holds. 8,000 assets requested one call at a
+/// time (each call one step that accepts one load); the reload of 8,000 followed assets
+/// after a mount renames every one (each reload's end replaces a current version); and
+/// one asset's hold, its release and one `request_newest` in stores that hold 1,000, 10,000
+/// and 50,000 assets, each the median of five.
+#[test]
+#[ignore = "a measurement: `--release --run-ignored only --no-capture`"]
+fn a_steps_cost_against_what_the_store_holds() {
+    const MEMBERS: usize = 8_000;
+    {
+        let env = Env::long("measure_one_by_one");
+        let (loaders, _) = test_loaders();
+        let store = env.store(loaders);
+        let assets: Vec<(AssetId, CookedAsset)> = (0..MEMBERS)
+            .map(|at| (id(&format!("one by one {at}")), text(format!("{at}").as_bytes(), [])))
+            .collect();
+        env.provide(&store, &assets);
+        let start = Instant::now();
+        let mut last = Duration::ZERO;
+        for (at, (asset, _)) in assets.iter().enumerate() {
+            let call = Instant::now();
+            store.request_newest(*asset, NOW);
+            if at >= MEMBERS - 100 {
+                last += call.elapsed();
+            }
+        }
+        let requests = start.elapsed();
+        let start = Instant::now();
+        env.settle(&store);
+        println!(
+            "{MEMBERS} requests one at a time: all calls {:.1} ms, the last 100 {:.3} ms each, \
+             settled in {:.1} ms",
+            ms(requests),
+            ms(last) / 100.0,
+            ms(start.elapsed()),
+        );
+        env.shutdown();
+    }
+    {
+        let env = Env::long("measure_reload");
+        let (loaders, _) = test_loaders();
+        let store = env.store(loaders);
+        let version = |round: &str| -> Vec<(AssetId, CookedAsset)> {
+            (0..MEMBERS)
+                .map(|at| {
+                    (id(&format!("reload {at}")), text(format!("{round}{at}").as_bytes(), []))
+                })
+                .collect()
+        };
+        let (first, second) = (version("a"), version("b"));
+        env.provide(&store, &first);
+        for (asset, _) in &first {
+            store.request_newest(*asset, NOW);
+        }
+        env.settle(&store);
+        let path = env.pack(&second, Storage::Raw);
+        let start = Instant::now();
+        env.mount(&store, path).unwrap();
+        let mount = start.elapsed();
+        let start = Instant::now();
+        env.settle(&store);
+        let reload = start.elapsed();
+        let (asset, cooked) = &second[MEMBERS - 1];
+        assert_eq!(store.newest(*asset).ready().unwrap().version(), cooked.version());
+        println!(
+            "reload of {MEMBERS} followed assets: the mount {:.1} ms, reloaded and settled in \
+             {:.1} ms",
+            ms(mount),
+            ms(reload),
+        );
+        env.shutdown();
+    }
+    for held in [1_000_usize, 10_000, 50_000] {
+        const TRIES: usize = 5;
+        let env = Env::long("measure_one_in_many");
+        let (loaders, _) = test_loaders();
+        let store = env.store(loaders);
+        let assets: Vec<(AssetId, CookedAsset)> = (0..held + 2 * TRIES)
+            .map(|at| (id(&format!("one in many {at}")), text(format!("{at}").as_bytes(), [])))
+            .collect();
+        env.provide(&store, &assets);
+        let set: AssetSet = assets[..held].iter().map(|(asset, _)| *asset).collect();
+        let all = store.hold(&set, NOW);
+        env.settle(&store);
+        let (mut holding, mut releasing, mut requesting) = (Vec::new(), Vec::new(), Vec::new());
+        for at in 0..TRIES {
+            let one: AssetSet = [assets[held + at].0].into_iter().collect();
+            let start = Instant::now();
+            let hold = store.hold(&one, NOW);
+            holding.push(start.elapsed());
+            env.settle(&store);
+            let start = Instant::now();
+            store.release(hold).unwrap();
+            releasing.push(start.elapsed());
+            let start = Instant::now();
+            store.request_newest(assets[held + TRIES + at].0, NOW);
+            requesting.push(start.elapsed());
+            env.settle(&store);
+        }
+        let median = |times: &mut Vec<Duration>| {
+            times.sort();
+            ms(times[TRIES / 2])
         };
         println!(
-            "{readers} readers, {} steps: first slot median {:.2} us, p99 {:.2} us, longest \
-             {:.2} us; both slots median {:.2} us, p99 {:.2} us, longest {:.2} us; longest \
-             lookup {:.1} us",
-            both.len(),
-            at(&first, 0.5),
-            at(&first, 0.99),
-            at(&first, 1.0),
-            at(&both, 0.5),
-            at(&both, 0.99),
-            at(&both, 1.0),
-            lookup.as_secs_f64() * 1e6,
+            "{held} assets held: a hold of one {:.3} ms, its release {:.3} ms, a request of \
+             one {:.3} ms",
+            median(&mut holding),
+            median(&mut releasing),
+            median(&mut requesting),
         );
+        store.release(all).unwrap();
+        env.shutdown();
     }
-    store.pause_steps(None);
-    store.release(held).unwrap();
-    env.shutdown();
 }
 
 /// Rows 141 and 145: the longest `generation()` and `newest` on a reader thread while one
@@ -210,7 +353,7 @@ fn the_writers_wait_behind_lookups() {
 fn the_longest_lookup_during_a_long_step() {
     const LINKS: usize = 100_000;
     for cycle in [false, true] {
-        let env = Env::with_background_workers("measure_long_step", 1);
+        let env = Env::with_background_workers("measure_long_step", 1).unchecked();
         let (loaders, _) = test_loaders();
         let store = env.store(loaders);
         let name = |at: usize| id(&format!("link {cycle} {at}"));
@@ -272,7 +415,7 @@ fn the_longest_lookup_during_a_long_step() {
 #[ignore = "a measurement: `--release --run-ignored only --no-capture`"]
 fn a_region_sized_hold_and_release() {
     for members in [1_000_usize, 10_000] {
-        let env = Env::new("measure_region_hold");
+        let env = Env::new("measure_region_hold").unchecked();
         let (loaders, _) = test_loaders();
         let store = env.store(loaders);
         let assets: Vec<(AssetId, CookedAsset)> = (0..members)

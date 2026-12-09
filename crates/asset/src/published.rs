@@ -4,12 +4,17 @@
 //!
 //! A step builds the next value under the store's lock and puts it into the first slot and
 //! then the second before it releases that lock; a lookup tries a read of the first slot,
-//! then the second, and again, and reads the value through the read guard it got. So a
-//! lookup never waits for a step, and a writer waits at a slot only for the reads under way
-//! there. The values a step takes out of the slots are dropped in its effects.
+//! then the second, and again, and reads the value through the read guard it got. A writer
+//! marks the slot it wants before it waits for the slot's write lock, and a lookup passes a
+//! marked slot as it passes one whose lock it cannot take. So a lookup never waits for a
+//! step, and a writer waits at a slot only for the reads under way there when it marked
+//! it: at most one answer on each thread that reads, however the lock orders readers and
+//! writers. The values a step takes out of the slots are dropped in its effects.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, TryLockError};
+use std::time::Duration;
 
 use lactose_asset_api::{
     AssetFailure, AssetId, AssetSet, AssetVersion, HoldId, PinnedTable, Readiness, ResidencyStats,
@@ -161,38 +166,61 @@ impl Published {
     }
 }
 
+/// One slot: the value, and whether a writer wants it.
+struct Slot {
+    value: RwLock<Arc<Published>>,
+    /// Set by a writer before it waits for the write lock and cleared once it holds it;
+    /// a lookup that sees it set reads the other slot. `Relaxed` both ways: it carries no
+    /// data, and what a lookup reads is ordered by the lock alone. Seen late, it costs the
+    /// writer one more read to wait for; seen set after it was cleared, it sends a lookup
+    /// to the other slot, which holds a whole value no older than one the thread read
+    /// before (the clear comes before the write lock is let go, and so before any read of
+    /// the new value).
+    wanted: AtomicBool,
+}
+
+impl Slot {
+    fn new(value: Arc<Published>) -> Self {
+        Self { value: RwLock::new(value), wanted: AtomicBool::new(false) }
+    }
+}
+
 /// The two slots lookups read from.
 pub(crate) struct Slots {
-    slots: [RwLock<Arc<Published>>; 2],
-    #[cfg(feature = "lookup-pause")]
-    pub(crate) pauses: crate::pause::Pauses,
+    slots: [Slot; 2],
+    #[cfg(feature = "test-hooks")]
+    pub(crate) hooks: crate::hooks::Hooks,
 }
 
 impl Default for Slots {
     fn default() -> Self {
         let empty = Arc::new(Published::default());
         Self {
-            slots: [RwLock::new(Arc::clone(&empty)), RwLock::new(empty)],
-            #[cfg(feature = "lookup-pause")]
-            pauses: crate::pause::Pauses::default(),
+            slots: [Slot::new(Arc::clone(&empty)), Slot::new(empty)],
+            #[cfg(feature = "test-hooks")]
+            hooks: crate::hooks::Hooks::default(),
         }
     }
 }
 
 impl Slots {
-    /// A lookup: `read` of the value in the first slot whose read lock is free, trying the
-    /// two in turn. Only a slot a writer holds or waits for is passed over; a poisoned one
-    /// is read, since a step's value is whole before it is put into a slot.
+    /// A lookup: `read` of the value in the first slot no writer wants and whose read lock
+    /// is free, trying the two in turn. Only a slot a writer wants, holds or waits for is
+    /// passed over; a poisoned one is read, since a step's value is whole before it is put
+    /// into a slot.
     pub(crate) fn read<R>(&self, read: impl FnOnce(&Published) -> R) -> R {
         loop {
             for slot in &self.slots {
-                let guard = match slot.try_read() {
+                if slot.wanted.load(Ordering::Relaxed) {
+                    continue;
+                }
+                let guard = match slot.value.try_read() {
                     Ok(guard) => guard,
                     Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
                     Err(TryLockError::WouldBlock) => continue,
                 };
-                #[cfg(feature = "lookup-pause")]
-                self.pauses.lookup(slot);
+                #[cfg(feature = "test-hooks")]
+                self.hooks.lookup(&slot.value);
                 return read(&guard);
             }
             // Both slots were taken: a writer is between them. Let it run.
@@ -203,17 +231,34 @@ impl Slots {
     /// Under the store's lock: puts `next` into the first slot and then the second, and
     /// hands back the two values it took out, to be dropped after every lock is let go.
     pub(crate) fn publish(&self, next: Arc<Published>) -> [Arc<Published>; 2] {
-        let replace = |number: usize| {
-            let mut slot = self.slots[number].write().unwrap_or_else(PoisonError::into_inner);
-            #[cfg(feature = "lookup-pause")]
-            self.pauses.step(if number == 0 {
-                crate::pause::StepPoint::FirstSlot
-            } else {
-                crate::pause::StepPoint::SecondSlot
-            });
-            std::mem::replace(&mut *slot, Arc::clone(&next))
-        };
-        [replace(0), replace(1)]
+        let replaced = [0, 1].map(|number| self.replace(number, &next));
+        #[cfg(feature = "test-hooks")]
+        if self.hooks.timing() {
+            self.hooks.waited(replaced.each_ref().map(|(_, waited)| *waited));
+        }
+        replaced.map(|(old, _)| old)
+    }
+
+    /// Puts `next` into slot `number` and hands back what it held, with how long its write
+    /// lock took to take when a test times the writer.
+    fn replace(&self, number: usize, next: &Arc<Published>) -> (Arc<Published>, Duration) {
+        let slot = &self.slots[number];
+        #[cfg(feature = "test-hooks")]
+        let arrived = self.hooks.timing().then(std::time::Instant::now);
+        slot.wanted.store(true, Ordering::Relaxed);
+        let mut value = slot.value.write().unwrap_or_else(PoisonError::into_inner);
+        slot.wanted.store(false, Ordering::Relaxed);
+        #[cfg(feature = "test-hooks")]
+        let waited = arrived.map_or(Duration::ZERO, |arrived| arrived.elapsed());
+        #[cfg(not(feature = "test-hooks"))]
+        let waited = Duration::ZERO;
+        #[cfg(feature = "test-hooks")]
+        self.hooks.step(if number == 0 {
+            crate::hooks::StepPoint::FirstSlot
+        } else {
+            crate::hooks::StepPoint::SecondSlot
+        });
+        (std::mem::replace(&mut *value, Arc::clone(next)), waited)
     }
 }
 
@@ -234,7 +279,7 @@ mod tests {
         let slots = Slots::default();
         slots.publish(value(1));
         {
-            let mut first = slots.slots[0].write().unwrap();
+            let mut first = slots.slots[0].value.write().unwrap();
             *first = value(2);
             assert_eq!(slots.read(|published| published.generation), 1, "the second slot's");
         }
@@ -242,13 +287,51 @@ mod tests {
         let poisoned = std::thread::scope(|scope| {
             scope
                 .spawn(|| {
-                    let _first = slots.slots[0].write().unwrap();
+                    let _first = slots.slots[0].value.write().unwrap();
                     panic!("a writer that panics holding the first slot");
                 })
                 .join()
         });
-        assert!(poisoned.is_err() && slots.slots[0].is_poisoned());
+        assert!(poisoned.is_err() && slots.slots[0].value.is_poisoned());
         assert_eq!(slots.read(|published| published.generation), 2, "read through the poison");
+    }
+
+    /// A lookup passes a slot a writer wants, though its lock is free. A writer that waits
+    /// for a slot's write lock behind a read marks the slot, and a lookup that comes
+    /// meanwhile reads the other at once, whether or not the lock would let it in beside
+    /// the read under way; the writer waits for that one read, and clears the mark once it
+    /// holds the lock. Under Miri with `-Zmiri-many-seeds=0..4`.
+    #[test]
+    fn a_lookup_passes_a_slot_a_writer_wants() {
+        const TRIES: u32 = 100_000;
+        let slots = Slots::default();
+        slots.publish(value(1));
+        *slots.slots[0].value.write().unwrap() = value(3);
+        slots.slots[0].wanted.store(true, Ordering::Relaxed);
+        assert_eq!(slots.read(|published| published.generation), 1, "the marked slot is passed");
+        slots.slots[0].wanted.store(false, Ordering::Relaxed);
+        assert_eq!(slots.read(|published| published.generation), 3, "and read once unmarked");
+
+        let read = slots.slots[0].value.read().unwrap();
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| slots.publish(value(2)));
+            let mut tries = 0;
+            while !slots.slots[0].wanted.load(Ordering::Relaxed) {
+                tries += 1;
+                assert!(tries < TRIES, "the writer marks the slot it waits for");
+                std::thread::yield_now();
+            }
+            for _ in 0..3 {
+                let generation = slots.read(|published| published.generation);
+                assert_eq!(generation, 1, "the second slot's, while the writer waits at the first");
+            }
+            assert!(!writer.is_finished(), "the writer waits for the read under way");
+            drop(read);
+            let [first, second] = writer.join().unwrap();
+            assert_eq!((first.generation, second.generation), (3, 1));
+        });
+        assert!(!slots.slots.iter().any(|slot| slot.wanted.load(Ordering::Relaxed)));
+        assert_eq!(slots.read(|published| published.generation), 2);
     }
 
     /// Readers on other threads never see the values out of the order they were

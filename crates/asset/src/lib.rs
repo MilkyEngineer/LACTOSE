@@ -77,11 +77,11 @@
 #![forbid(unsafe_code)]
 
 mod baseline;
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub mod hooks;
 mod map;
 mod pack;
-#[cfg(feature = "lookup-pause")]
-#[doc(hidden)]
-pub mod pause;
 mod published;
 mod residency;
 mod state;

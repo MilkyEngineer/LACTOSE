@@ -47,6 +47,8 @@ impl OnDisk {
         let created = wait_on(executor, io.create_dir_all(dir.clone()), LIMIT);
         created.expect("the check's directory");
         let store = Store::new(executor.clone(), io.clone(), loaders).expect("one loader per kind");
+        // Every step's keeping is checked against a sweep from the claims and holds.
+        store.check_residency();
         Self {
             executor: executor.clone(),
             io: io.clone(),

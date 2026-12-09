@@ -15,8 +15,8 @@ use common::format::{dependency_count, entry_at, reseal};
 use common::*;
 use lactose_asset::{Storage, Store};
 use lactose_asset_api::{
-    AssetCatalog, AssetFailure, AssetId, AssetRef, AssetSet, AssetVersion, CookedAsset,
-    LoadPriority, PinnedTable, PublishedAssets, Readiness,
+    AssetCatalog, AssetFailure, AssetId, AssetRef, AssetResidency, AssetSet, AssetVersion,
+    CookedAsset, LoadPriority, PinnedTable, PublishedAssets, Readiness,
 };
 use lactose_core::ErrorKind;
 
@@ -832,5 +832,31 @@ fn rule_3_skips_a_dependant_requested_only_by_exact_version() {
     env.provide(&store, &[(dependency, text(b"dependency", []))]);
     env.settle(&store);
     assert!(matches!(store.get(dependant, version), Readiness::Failed(_)), "not followed");
+    env.shutdown();
+}
+
+/// "Following, with holds": a hold follows its members and what they reach, and a mount
+/// that names another version of one asks for it again, for the member and for its
+/// dependency alike. Nothing claims here.
+#[test]
+fn a_hold_follows_its_members_and_dependencies_across_a_mount() {
+    let env = Env::new("mounts_hold_follows");
+    let (loaders, _) = test_loaders();
+    let store = env.store(loaders);
+    let (a, c) = (id("follow a"), id("follow c"));
+    let first = env.pack(&[(a, text(b"a one", [c])), (c, text(b"c one", []))], Storage::Raw);
+    env.mount(&store, first).unwrap();
+    let held = store.hold(&set(&[a]), NOW);
+    env.settle(&store);
+    assert!(store.pinned(held).unwrap().ready().is_some());
+    let (a_two, c_two) = (text(b"a two", [c]), text(b"c two", []));
+    let (a_version, c_version) = (a_two.version(), c_two.version());
+    let second = env.pack(&[(a, a_two), (c, c_two)], Storage::Raw);
+    env.mount(&store, second).unwrap();
+    env.settle(&store);
+    let Readiness::Ready(table) = store.resolve(&set(&[a])) else { panic!("the set resolves") };
+    assert_eq!(table.get(a), Some(a_version), "the member is reloaded");
+    assert_eq!(table.get(c), Some(c_version), "the dependency is reloaded");
+    store.release(held).unwrap();
     env.shutdown();
 }

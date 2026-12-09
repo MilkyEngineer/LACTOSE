@@ -384,7 +384,8 @@ fn a_rename_onto_a_waiting_version_that_closes_a_cycle_decides_it_at_the_mount()
 /// behind the held load by the one after it; otherwise from the head.
 fn search_visits(n: usize, tail_first: bool) -> u64 {
     let capture = capture();
-    let env = Env::with_background_workers(&format!("failures_walk_{tail_first}"), 4);
+    // Unchecked: a sweep after each of the chain's steps would make the test quadratic.
+    let env = Env::with_background_workers(&format!("failures_walk_{tail_first}"), 4).unchecked();
     let (loaders, gate) = test_loaders();
     let store = env.store(loaders);
     let link = |at: usize| id(&format!("walk link {at}"));

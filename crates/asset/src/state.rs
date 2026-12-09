@@ -10,8 +10,16 @@
 //! work and nothing else.
 //!
 //! Every walk over dependencies (accepting a load's dependencies, a mount's rule 3, a
-//! cycle's search and decision, the sweep of residency, `resolve`) is a loop over a work
+//! cycle's search and decision, residency's keeping, `resolve`) is a loop over a work
 //! list, never a recursion per link, so a chain is as long as a cook makes it.
+//!
+//! Residency's keeping is incremental: a step changes what reaches a load, a version or an
+//! asset only below what it changed. What it adds (a claim, a hold, an accepted load, a
+//! version made current, a load newly named) it passes down while that raises something;
+//! below what it may have taken away (a release, an unload, a version no longer current, a
+//! load ended or renamed) it finds the reach again from what lies outside that region. So
+//! a step's work follows what it changes, not what the store holds; with the feature
+//! `test-hooks` a store can check every step against a sweep from the claims and holds.
 
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -151,7 +159,7 @@ struct Load {
     size: u64,
     /// The priority a renaming asked for it again at, beside its wanters'.
     asked: LoadPriority,
-    /// The highest priority among what wants it, as the last sweep found it.
+    /// The priority it waits at: the higher of its reach's and `asked`.
     priority: LoadPriority,
 }
 
@@ -230,7 +238,37 @@ impl Default for Limits {
     }
 }
 
-/// What a sweep has reached from the claims and holds.
+/// What reaches a load, a resident version or an asset from the claims and holds: the
+/// highest priority among what wants it, and whether a hold reaches it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Reach {
+    priority: LoadPriority,
+    held: bool,
+}
+
+impl Reach {
+    fn join(one: Option<Self>, other: Option<Self>) -> Option<Self> {
+        match (one, other) {
+            (Some(one), Some(other)) => Some(Self {
+                priority: one.priority.max(other.priority),
+                held: one.held || other.held,
+            }),
+            (one, other) => one.or(other),
+        }
+    }
+}
+
+/// Where the keeping looks again from: an asset, which reaches its current version and
+/// the load of its named version, or a load or a resident version.
+#[derive(Clone, Copy, Debug)]
+enum Seed {
+    Asset(AssetId),
+    Node(Key),
+}
+
+/// What a sweep from the claims and holds alone has reached: the check of the
+/// incremental keeping that the feature `test-hooks` builds.
+#[cfg(feature = "test-hooks")]
 #[derive(Default)]
 struct Reached {
     kept: BTreeSet<Key>,
@@ -241,6 +279,7 @@ struct Reached {
     assets: BTreeSet<AssetId>,
 }
 
+#[cfg(feature = "test-hooks")]
 impl Reached {
     fn reach(&mut self, state: &State, key: Key) {
         let fresh = if state.loads.contains_key(&key) {
@@ -293,14 +332,13 @@ pub(crate) struct State {
     /// The store's own copy of what lookups read, and whether this step changed it.
     published: Published,
     changed: bool,
-    /// The resident versions, and for each asset the resident current versions that
-    /// declare it.
+    /// The resident versions, and for each asset the assets whose current version is
+    /// resident and declares it.
     resident: BTreeSet<Key>,
-    declared: BTreeMap<AssetId, u64>,
-    /// Assets a request follows, for the store's life, and those the live holds reached
-    /// at the last sweep.
+    declarers: BTreeMap<AssetId, BTreeSet<AssetId>>,
+    /// Assets a request follows, for the store's life. A hold follows what it reaches
+    /// (`asset_reach`).
     claim_followed: BTreeSet<AssetId>,
-    hold_followed: BTreeSet<AssetId>,
     loads: BTreeMap<Key, Load>,
     /// The loads that wait for the window, in the order they start in.
     waiting: BTreeSet<Queued>,
@@ -323,13 +361,25 @@ pub(crate) struct State {
     /// The standing claims, each at the highest priority a request placed it with.
     claims: BTreeMap<Key, LoadPriority>,
     holds: BTreeMap<HoldId, Hold>,
+    /// For each asset a live hold names, those holds, by priority.
+    held: BTreeMap<AssetId, BTreeSet<(LoadPriority, HoldId)>>,
+    /// What reaches each wanted load and each kept version: its claim, and its asset's
+    /// reach where it is the asset's current version or the load of its named version.
+    reach: BTreeMap<Key, Reach>,
+    /// What reaches each asset a live hold names or a reached load or current version
+    /// declares: the holds that name it, and what those dependants pass on.
+    asset_reach: BTreeMap<AssetId, Reach>,
     last_hold: u64,
     limits: Limits,
-    /// Whether the step may have ended some keeping or wanting, or moved a priority.
-    swept: bool,
     /// Set once the last handle is gone: nothing is published, and no loader is called
     /// by a load that has not passed its check, from then on.
     closed: bool,
+    /// Whether every step checks the keeping against a full sweep (`hooks`).
+    #[cfg(feature = "test-hooks")]
+    pub(crate) check: bool,
+    /// The items the keeping has visited, in every step so far (`hooks`).
+    #[cfg(feature = "test-hooks")]
+    pub(crate) work: u64,
 }
 
 impl State {
@@ -397,8 +447,65 @@ impl State {
         self.published.current(key.0).map(AssetVersion::to_bits) == Some(key.1)
     }
 
+    /// Whether a request follows `id`, or a live hold names or reaches it.
     fn followed(&self, id: AssetId) -> bool {
-        self.claim_followed.contains(&id) || self.hold_followed.contains(&id)
+        self.claim_followed.contains(&id) || self.asset_reach.get(&id).is_some_and(|r| r.held)
+    }
+
+    /// What the live holds that name `id` give it.
+    fn held_reach(&self, id: AssetId) -> Option<Reach> {
+        let &(priority, _) = self.held.get(&id)?.last()?;
+        Some(Reach { priority, held: true })
+    }
+
+    fn claim_reach(&self, key: Key) -> Option<Reach> {
+        self.claims.get(&key).map(|&priority| Reach { priority, held: false })
+    }
+
+    /// Whether `key` is a load in flight or a resident version.
+    fn is_node(&self, key: Key) -> bool {
+        self.loads.contains_key(&key) || self.resident.contains(&key)
+    }
+
+    /// Whether `key` is what its asset reaches: its current version, or the load of its
+    /// named version.
+    fn attached(&self, key: Key) -> bool {
+        self.is_current(key) || self.named_load(key.0) == Some(key)
+    }
+
+    /// What `id` reaches: its current version and the load of its named version.
+    fn nodes_of(&self, id: AssetId) -> [Option<Key>; 2] {
+        [self.published.current(id).map(|version| key(id, version)), self.named_load(id)]
+    }
+
+    /// The dependencies `key` reaches if something reaches it: a load's, and a current
+    /// version's; a version that is not current reaches none.
+    fn reaches(&self, key: Key) -> Option<&[AssetId]> {
+        match self.loads.get(&key) {
+            Some(load) => Some(load.dependencies()),
+            None if self.is_current(key) => {
+                self.published.resident(key).map(|(dependencies, _)| &**dependencies)
+            }
+            None => None,
+        }
+    }
+
+    /// What `key`, reached by `reach`, passes on to its dependencies: a load its reach at
+    /// its own priority, which counts what a renaming asked; a current version its reach.
+    fn passed(&self, key: Key, reach: Reach) -> Reach {
+        match self.loads.get(&key) {
+            Some(load) => Reach { priority: reach.priority.max(load.asked), ..reach },
+            None => reach,
+        }
+    }
+
+    /// The loads and current versions that declare `id`.
+    fn dependants(&self, id: AssetId) -> impl Iterator<Item = Key> + '_ {
+        let loads = self.waiters.get(&id).into_iter().flatten().copied();
+        let versions = self.declarers.get(&id).into_iter().flatten().map(|&declarer| {
+            key(declarer, self.published.current(declarer).expect("a declarer is current"))
+        });
+        loads.chain(versions)
     }
 
     /// The lowest `seq` a wait may still be waiting for: of a load in flight, or of a
@@ -464,6 +571,9 @@ pub(crate) struct Step<'a> {
     /// Loads whose end may have become decidable.
     work: Vec<Key>,
     asks: Vec<Ask>,
+    /// Where the step added to what reaches something, and where it may have taken from it.
+    raised: Vec<Seed>,
+    lowered: Vec<Seed>,
     /// Cycle searches this step made, and the loads they visited.
     searches: u64,
     visits: Cell<u64>,
@@ -477,6 +587,8 @@ impl<'a> Step<'a> {
             effects: Effects::default(),
             work: Vec::new(),
             asks: Vec::new(),
+            raised: Vec::new(),
+            lowered: Vec::new(),
             searches: 0,
             visits: Cell::new(0),
         }
@@ -531,17 +643,17 @@ impl<'a> Step<'a> {
         if let Some(old) = old {
             let (dependencies, _) = self.state.published.resident(key(id, old)).expect("current");
             for dependency in dependencies.iter() {
-                let count = self.state.declared.get_mut(dependency).expect("counted");
-                *count -= 1;
-                if *count == 0 {
-                    self.state.declared.remove(dependency);
+                let declarers = self.state.declarers.get_mut(dependency).expect("declared");
+                declarers.remove(&id);
+                if declarers.is_empty() {
+                    self.state.declarers.remove(dependency);
                 }
             }
         }
         if let Some(new) = version {
             let (dependencies, _) = self.state.published.resident(key(id, new)).expect("resident");
             for &dependency in dependencies.iter() {
-                *self.state.declared.entry(dependency).or_default() += 1;
+                self.state.declarers.entry(dependency).or_default().insert(id);
             }
         }
         let entry = self.entry_mut(id);
@@ -549,6 +661,19 @@ impl<'a> Step<'a> {
         if version.is_some() {
             entry.newest_failure = None;
         }
+    }
+
+    /// Makes `version` of `id` current in a step that is not the keeping's own: the
+    /// version it replaces no longer reaches its dependencies, and the new one does.
+    fn make_current(&mut self, id: AssetId, version: AssetVersion) {
+        if let Some(old) = self.state.published.current(id) {
+            let old = key(id, old);
+            let dependencies = self.state.reaches(old).expect("a current version").to_vec();
+            self.lowered.push(Seed::Node(old));
+            self.lowered.extend(dependencies.into_iter().map(Seed::Asset));
+        }
+        self.set_current(id, Some(version));
+        self.raised.push(Seed::Node(key(id, version)));
     }
 
     // ---- Requests ----
@@ -570,7 +695,7 @@ impl<'a> Step<'a> {
             }
             MapEntry::Occupied(_) => return,
         }
-        self.state.swept = true;
+        self.raised.push(Seed::Node(key));
     }
 
     /// `PublishedAssets::request`: a claim on the version, and a load of it unless it is
@@ -660,8 +785,7 @@ impl<'a> Step<'a> {
                 .filter(|&dependency| self.state.published.current(dependency).is_none())
                 .collect();
             self.asks.extend(missing.into_iter().map(|id| Ask { id, priority, claim }));
-            self.set_current(id, Some(version));
-            self.state.swept = true;
+            self.make_current(id, version);
             let generation = self.move_generation();
             self.effects.traces.push(Trace::Current { id, version, generation });
             self.touch(id);
@@ -770,7 +894,7 @@ impl<'a> Step<'a> {
             priority,
         };
         self.state.loads.insert(key, load);
-        self.state.swept = true;
+        self.raised.push(Seed::Node(key));
     }
 
     fn charge(&mut self, size: u64) {
@@ -991,47 +1115,57 @@ impl<'a> Step<'a> {
 
     /// The index names another version of `id`, or none, where it named `earlier`: the
     /// renaming rule for a load of `earlier` that a hold or a dependant wanted, which is
-    /// asked for again at its priority, with no claim. The sweep cancels the old load
+    /// asked for again at its priority, with no claim. The keeping cancels the old load
     /// unless a claim wants it.
     fn renamed(&mut self, id: AssetId, earlier: Option<AssetVersion>) {
+        // The asset reaches the load of the version named now, and no longer the earlier.
+        if let Some(load) = self.state.named_load(id) {
+            self.raised.push(Seed::Node(load));
+        }
         let Some(load) = earlier.and_then(|earlier| self.state.loads.get(&key(id, earlier))) else {
             return;
         };
         let priority = load.priority;
-        self.state.swept = true;
-        let held = self.state.holds.values().any(|hold| hold.set.contains(id));
+        self.lowered.push(Seed::Node(key(id, load.version)));
+        let Some(version) = self.state.named_version(id) else {
+            // Named by no pack, with no current version: `newest` answers the failure a
+            // request would record, whatever wanted the load. One a claim wants goes on.
+            if self.state.published.current(id).is_none() {
+                self.newest_once(id, priority, "rename", false);
+            }
+            return;
+        };
+        let held = self.state.held.contains_key(&id);
         let declared = self.state.waiters.get(&id).is_some_and(|waiting| !waiting.is_empty())
-            || self.state.declared.contains_key(&id);
+            || self.state.declarers.contains_key(&id);
         if !held && !declared {
             return;
         }
-        match self.state.named_version(id) {
-            None => {
-                if self.state.published.current(id).is_none() {
-                    self.newest_once(id, priority, "rename", false);
-                }
-            }
-            Some(version) => {
-                self.newest(id, priority, "rename", false);
-                if let Some(load) = self.state.loads.get_mut(&key(id, version)) {
-                    load.asked = load.asked.max(priority);
-                }
-            }
+        self.newest(id, priority, "rename", false);
+        let key = key(id, version);
+        if let Some(load) = self.state.loads.get_mut(&key) {
+            load.asked = load.asked.max(priority);
+            self.raised.push(Seed::Node(key));
         }
     }
 
     // ---- Ending loads ----
 
-    /// Ends what can end, deciding cycles once nothing else can, and while the step may
-    /// have ended some keeping or wanting, sweeps; then starts what the window admits.
+    /// Ends what can end, deciding cycles once nothing else can, and while the step has
+    /// added to or taken from what reaches something, finds the keeping again below it;
+    /// then starts what the window admits.
     pub(crate) fn settle(&mut self) {
         loop {
             self.progress();
-            if !self.state.swept {
+            if self.raised.is_empty() && self.lowered.is_empty() {
                 break;
             }
-            self.state.swept = false;
-            self.sweep();
+            self.raise();
+            self.lower();
+        }
+        #[cfg(feature = "test-hooks")]
+        if self.state.check {
+            self.check_keeping();
         }
         self.start();
     }
@@ -1462,7 +1596,7 @@ impl<'a> Step<'a> {
             Some(source) => Some((source, self.state.loads[&key].priority)),
         };
         let load = self.remove_load(key);
-        let Load { id, version, entry, pack, own, seq, task, trace, size, .. } = load;
+        let Load { id, version, entry, pack, own, seq, task, trace, size, asked, .. } = load;
         if renewed.is_none() {
             self.state.in_flight.remove(&seq);
         }
@@ -1480,17 +1614,20 @@ impl<'a> Step<'a> {
             }
             (Ending::Own, Own::Done(Ok(handle))) => {
                 self.out().stats.resident_bytes += size;
-                let dependencies = Arc::from(entry.header.dependencies());
+                let dependencies: Arc<[AssetId]> = Arc::from(entry.header.dependencies());
+                // Resident and not current, it keeps nothing of what it declares; current,
+                // it passes its reach on without what a renaming asked for its load.
+                let asked_more = self.state.reach.get(&key).is_some_and(|r| asked > r.priority);
+                if !named || asked_more {
+                    self.lowered.extend(dependencies.iter().copied().map(Seed::Asset));
+                }
+                if !named {
+                    self.lowered.push(Seed::Node(key));
+                }
                 self.record(key, Answer::Published { handle, dependencies, size });
                 self.state.resident.insert(key);
                 if named {
-                    if self.state.published.current(id).is_some() {
-                        self.state.swept = true;
-                    }
-                    self.set_current(id, Some(version));
-                } else {
-                    // Resident and not current: it keeps nothing of what it declares.
-                    self.state.swept = true;
+                    self.make_current(id, version);
                 }
                 let current = named;
                 let load = trace;
@@ -1510,7 +1647,8 @@ impl<'a> Step<'a> {
         };
         let stats = &mut self.out().stats;
         stats.charged_bytes -= size;
-        self.state.swept = true;
+        self.state.reach.remove(&key);
+        self.lowered.extend(entry.header.dependencies().iter().copied().map(Seed::Asset));
         let failure = AssetFailure { id, version: Some(version), kind };
         self.record(key, Answer::Failed { failure, cause });
         if let Some(dependency) = dependency {
@@ -1553,41 +1691,273 @@ impl<'a> Step<'a> {
 
     // ---- Residency ----
 
-    /// Finds again, from the claims and holds alone, what is kept, what is wanted and at
-    /// which priority; cancels every load nothing wants and unloads every resident version
-    /// nothing keeps.
-    fn sweep(&mut self) {
-        let state = &*self.state;
-        let mut reached = Reached::default();
-        for hold in state.holds.values() {
-            for member in hold.set.iter() {
-                reached.reach_asset(state, member);
+    /// Joins `reach` into what reaches the load or version `key`; whether that changed it.
+    fn reach_node(&mut self, key: Key, reach: Reach) -> bool {
+        let old = self.state.reach.get(&key).copied();
+        let new = Reach::join(old, Some(reach)).expect("joined with one");
+        if old == Some(new) {
+            return false;
+        }
+        self.set_reach(key, new);
+        true
+    }
+
+    /// Joins `reach` into what reaches the asset `id`; whether that changed it.
+    fn reach_asset(&mut self, id: AssetId, reach: Reach) -> bool {
+        let old = self.state.asset_reach.get(&id).copied();
+        let new = Reach::join(old, Some(reach)).expect("joined with one");
+        if old == Some(new) {
+            return false;
+        }
+        self.state.asset_reach.insert(id, new);
+        true
+    }
+
+    /// Records what reaches `key`; a load waits at its new priority.
+    fn set_reach(&mut self, key: Key, reach: Reach) {
+        self.state.reach.insert(key, reach);
+        self.reprioritise(key);
+    }
+
+    /// Moves a waiting load to the place its reach and `asked` give it.
+    fn reprioritise(&mut self, key: Key) {
+        let Some(&reach) = self.state.reach.get(&key) else { return };
+        let Some(load) = self.state.loads.get_mut(&key) else { return };
+        let priority = reach.priority.max(load.asked);
+        if load.priority == priority {
+            return;
+        }
+        if matches!(load.own, Own::Waiting) {
+            self.state.waiting.remove(&(Reverse(load.priority), load.seq, key));
+            self.state.waiting.insert((Reverse(priority), load.seq, key));
+        }
+        load.priority = priority;
+    }
+
+    /// Passes on what the step added: each seed joins what reaches it now and passes that
+    /// down its dependencies, and each load, version or asset below passes it on further
+    /// only while it raises something. A seed that nothing reaches is left to
+    /// [`Step::lower`], which cancels or unloads it unless it is reached from elsewhere.
+    fn raise(&mut self) {
+        let seeds = std::mem::take(&mut self.raised);
+        for &seed in &seeds {
+            match seed {
+                Seed::Asset(id) => {
+                    if let Some(held) = self.state.held_reach(id) {
+                        self.reach_asset(id, held);
+                    }
+                }
+                Seed::Node(key) => {
+                    if !self.state.is_node(key) {
+                        continue;
+                    }
+                    let mut reach = self.state.claim_reach(key);
+                    if self.state.attached(key) {
+                        reach = Reach::join(reach, self.state.asset_reach.get(&key.0).copied());
+                    }
+                    if let Some(reach) = reach {
+                        self.reach_node(key, reach);
+                    }
+                    // A renaming may have asked more of it.
+                    self.reprioritise(key);
+                }
             }
         }
+        // A seed passes on what reaches it even when that did not change: what it reaches
+        // may be new.
+        let mut stack = seeds.clone();
+        let mut work = 0_u64;
+        while let Some(seed) = stack.pop() {
+            work += 1;
+            match seed {
+                Seed::Asset(id) => {
+                    let Some(&reach) = self.state.asset_reach.get(&id) else { continue };
+                    for node in self.state.nodes_of(id).into_iter().flatten() {
+                        if self.reach_node(node, reach) {
+                            stack.push(Seed::Node(node));
+                        }
+                    }
+                }
+                Seed::Node(key) => {
+                    let Some(&reach) = self.state.reach.get(&key) else { continue };
+                    let Some(dependencies) = self.state.reaches(key) else { continue };
+                    let dependencies = dependencies.to_vec();
+                    let passed = self.state.passed(key, reach);
+                    for dependency in dependencies {
+                        if self.reach_asset(dependency, passed) {
+                            stack.push(Seed::Asset(dependency));
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(feature = "test-hooks")]
+        {
+            self.state.work += work;
+        }
+        let unreached = seeds.into_iter().filter(|seed| match *seed {
+            Seed::Node(key) => self.state.is_node(key) && !self.state.reach.contains_key(&key),
+            Seed::Asset(_) => false,
+        });
+        let unreached: Vec<Seed> = unreached.collect();
+        self.lowered.extend(unreached);
+    }
+
+    /// Finds again what reaches everything below what the step may have taken a reach
+    /// from: the region below the seeds is walked once; what reaches it from outside is
+    /// read from its assets' dependants outside it, its loads' and versions' claims and the
+    /// holds that name its assets, and passed down inside it. Each load nothing reaches
+    /// now is cancelled and each version nothing reaches is unloaded, and the generation
+    /// moves once if anything was. The work follows the region and its assets' dependants.
+    fn lower(&mut self) {
+        let mut stack = std::mem::take(&mut self.lowered);
+        if stack.is_empty() {
+            return;
+        }
+        let mut work = 0;
+        let (mut assets, mut nodes) = (BTreeSet::new(), BTreeSet::new());
+        while let Some(seed) = stack.pop() {
+            work += 1;
+            match seed {
+                Seed::Asset(id) => {
+                    if assets.insert(id) {
+                        stack.extend(self.state.nodes_of(id).into_iter().flatten().map(Seed::Node));
+                    }
+                }
+                Seed::Node(key) => {
+                    if self.state.is_node(key) && nodes.insert(key) {
+                        let dependencies = self.state.reaches(key).unwrap_or_default();
+                        stack.extend(dependencies.iter().copied().map(Seed::Asset));
+                    }
+                }
+            }
+        }
+
+        let state = &*self.state;
+        let mut found_assets: BTreeMap<AssetId, Reach> = BTreeMap::new();
+        let mut found: BTreeMap<Key, Reach> = BTreeMap::new();
+        for &id in &assets {
+            let mut reach = state.held_reach(id);
+            for dependant in state.dependants(id) {
+                work += 1;
+                if !nodes.contains(&dependant)
+                    && let Some(&outside) = state.reach.get(&dependant)
+                {
+                    reach = Reach::join(reach, Some(state.passed(dependant, outside)));
+                }
+            }
+            if let Some(reach) = reach {
+                found_assets.insert(id, reach);
+            }
+        }
+        for &key in &nodes {
+            let mut reach = state.claim_reach(key);
+            if !assets.contains(&key.0) && state.attached(key) {
+                reach = Reach::join(reach, state.asset_reach.get(&key.0).copied());
+            }
+            if let Some(reach) = reach {
+                found.insert(key, reach);
+            }
+        }
+        fn join<T: Ord + Copy>(found: &mut BTreeMap<T, Reach>, at: T, reach: Reach) -> bool {
+            let old = found.get(&at).copied();
+            let new = Reach::join(old, Some(reach)).expect("joined with one");
+            found.insert(at, new);
+            old != Some(new)
+        }
+        let mut stack: Vec<Seed> = found_assets.keys().copied().map(Seed::Asset).collect();
+        stack.extend(found.keys().copied().map(Seed::Node));
+        while let Some(seed) = stack.pop() {
+            work += 1;
+            match seed {
+                Seed::Asset(id) => {
+                    let reach = found_assets[&id];
+                    for node in state.nodes_of(id).into_iter().flatten() {
+                        if join(&mut found, node, reach) {
+                            stack.push(Seed::Node(node));
+                        }
+                    }
+                }
+                Seed::Node(key) => {
+                    let passed = state.passed(key, found[&key]);
+                    for &dependency in state.reaches(key).unwrap_or_default() {
+                        if join(&mut found_assets, dependency, passed) {
+                            stack.push(Seed::Asset(dependency));
+                        }
+                    }
+                }
+            }
+        }
+
+        #[cfg(feature = "test-hooks")]
+        {
+            self.state.work += work;
+        }
+        for id in assets {
+            match found_assets.get(&id) {
+                Some(&reach) => self.state.asset_reach.insert(id, reach),
+                None => self.state.asset_reach.remove(&id),
+            };
+        }
+        let (mut unwanted, mut unkept) = (Vec::new(), Vec::new());
+        for key in nodes {
+            match found.get(&key) {
+                Some(&reach) => self.set_reach(key, reach),
+                None => {
+                    self.state.reach.remove(&key);
+                    if self.state.loads.contains_key(&key) {
+                        unwanted.push(key);
+                    } else {
+                        unkept.push(key);
+                    }
+                }
+            }
+        }
+        for key in unwanted {
+            self.cancel(key);
+        }
+        for &key in &unkept {
+            self.unload_resident(key);
+        }
+        if !unkept.is_empty() {
+            self.move_generation();
+        }
+    }
+
+    /// The check the feature `test-hooks` builds: a sweep from the claims and holds alone,
+    /// which must find what the incremental keeping found.
+    #[cfg(feature = "test-hooks")]
+    fn check_keeping(&self) {
+        let state = &*self.state;
+        let mut reached = Reached::default();
+        for &member in state.held.keys() {
+            reached.reach_asset(state, member);
+        }
         reached.walk(state);
-        let hold_followed = std::mem::take(&mut reached.assets);
+        let hold_assets = std::mem::take(&mut reached.assets);
+        let hold_nodes: BTreeSet<Key> = reached.kept.union(&reached.wanted).copied().collect();
         for &key in state.claims.keys() {
             reached.reach(state, key);
         }
         reached.walk(state);
-        let Reached { kept, wanted, .. } = reached;
+        let Reached { kept, wanted, assets: claim_assets, .. } = reached;
 
-        // Priorities: a wanted load's own, from its claim, the holds whose member it loads
-        // and a renaming, then its dependants', highest first so that each is final once.
+        // Priorities: a reached load's own, from its claim and a renaming, and a kept
+        // version's claim; the holds' on what their members reach; then the dependants',
+        // highest first so that each is final once.
         let mut best: BTreeMap<Key, LoadPriority> = BTreeMap::new();
-        for &key in &wanted {
-            let mut priority = state.loads[&key].asked;
-            if let Some(&claimed) = state.claims.get(&key) {
-                priority = priority.max(claimed);
+        for &key in wanted.iter().chain(&kept) {
+            let mut priority = state.claims.get(&key).copied().unwrap_or_default();
+            if let Some(load) = state.loads.get(&key) {
+                priority = priority.max(load.asked);
             }
             best.insert(key, priority);
         }
-        for hold in state.holds.values() {
-            for member in hold.set.iter() {
-                if let Some(load) = state.named_load(member) {
-                    let priority = best.get_mut(&load).expect("a held load is wanted");
-                    *priority = (*priority).max(hold.priority);
-                }
+        for (&member, holds) in &state.held {
+            let &(held, _) = holds.last().expect("a held asset has a hold");
+            for node in state.nodes_of(member).into_iter().flatten() {
+                let priority = best.get_mut(&node).expect("a held asset's version is reached");
+                *priority = (*priority).max(held);
             }
         }
         let mut buckets: Vec<Vec<Key>> = vec![Vec::new(); 256];
@@ -1600,43 +1970,53 @@ impl<'a> Step<'a> {
                 if best[&key].0 != level || !done.insert(key) {
                     continue;
                 }
-                for &dependency in state.loads[&key].dependencies() {
-                    if let Some(load) = state.named_load(dependency) {
-                        let priority = best.get_mut(&load).expect("a dependency's load is wanted");
+                for &dependency in state.reaches(key).unwrap_or_default() {
+                    for node in state.nodes_of(dependency).into_iter().flatten() {
+                        let priority = best.get_mut(&node).expect("a dependency is reached");
                         if priority.0 < level {
                             *priority = LoadPriority(level);
-                            buckets[usize::from(level)].push(load);
+                            buckets[usize::from(level)].push(node);
                         }
                     }
                 }
             }
         }
-        let unwanted: Vec<Key> =
-            state.loads.keys().filter(|key| !wanted.contains(key)).copied().collect();
-        let unkept: Vec<Key> =
-            state.resident.iter().filter(|key| !kept.contains(key)).copied().collect();
 
-        self.state.hold_followed = hold_followed;
-        for key in unwanted {
-            self.cancel(key);
-        }
-        for (key, priority) in best {
-            let load = self.state.loads.get_mut(&key).expect("wanted");
-            if load.priority == priority {
-                continue;
-            }
+        let loads: BTreeSet<Key> = state.loads.keys().copied().collect();
+        assert_eq!(wanted, loads, "the loads in flight are those the claims and holds want");
+        assert_eq!(kept, state.resident, "the resident versions are those they keep");
+        let found: BTreeMap<Key, (LoadPriority, bool)> = state
+            .reach
+            .iter()
+            .map(|(&key, &reach)| (key, (state.passed(key, reach).priority, reach.held)))
+            .collect();
+        let swept: BTreeMap<Key, (LoadPriority, bool)> = best
+            .iter()
+            .map(|(&key, &priority)| (key, (priority, hold_nodes.contains(&key))))
+            .collect();
+        assert_eq!(found, swept, "what reaches each load and version, and whether a hold does");
+        for (&key, load) in &state.loads {
+            assert_eq!(load.priority, best[&key], "the priority {key:?} waits at");
             if matches!(load.own, Own::Waiting) {
-                self.state.waiting.remove(&(Reverse(load.priority), load.seq, key));
-                self.state.waiting.insert((Reverse(priority), load.seq, key));
+                assert!(state.waiting.contains(&(Reverse(load.priority), load.seq, key)));
             }
-            load.priority = priority;
         }
-        for &key in &unkept {
-            self.unload_resident(key);
+        let mut assets: BTreeMap<AssetId, (LoadPriority, bool)> = BTreeMap::new();
+        for &id in hold_assets.iter().chain(&claim_assets) {
+            let mut priority = state.held_reach(id).map(|held| held.priority).unwrap_or_default();
+            for dependant in state.dependants(id) {
+                if let Some(&dependant) = best.get(&dependant) {
+                    priority = priority.max(dependant);
+                }
+            }
+            assets.insert(id, (priority, hold_assets.contains(&id)));
         }
-        if !unkept.is_empty() {
-            self.move_generation();
-        }
+        let found: BTreeMap<AssetId, (LoadPriority, bool)> = state
+            .asset_reach
+            .iter()
+            .map(|(&id, reach)| (id, (reach.priority, reach.held)))
+            .collect();
+        assert_eq!(found, assets, "what reaches each asset, and whether a hold does");
     }
 
     /// Takes a resident version out of the answers; its content is dropped after the lock
@@ -1667,32 +2047,42 @@ impl<'a> Step<'a> {
         out.holds.insert(hold.to_bits(), Arc::clone(&set));
         out.stats.holds += 1;
         for member in set.iter() {
+            self.state.held.entry(member).or_default().insert((priority, hold));
+            self.raised.push(Seed::Asset(member));
+        }
+        for member in set.iter() {
             self.newest(member, priority, "hold", false);
         }
-        self.state.swept = true;
         hold
     }
 
     /// `AssetResidency::release`.
     pub(crate) fn release(&mut self, hold: HoldId) -> Result<()> {
-        if self.state.holds.remove(&hold).is_none() {
+        let Some(Hold { set, priority }) = self.state.holds.remove(&hold) else {
             return Err(Error::new(
                 ErrorKind::NotFound,
                 "no live hold of this store has that name",
             ));
+        };
+        for member in set.iter() {
+            let holds = self.state.held.get_mut(&member).expect("a member is held");
+            holds.remove(&(priority, hold));
+            if holds.is_empty() {
+                self.state.held.remove(&member);
+            }
+            self.lowered.push(Seed::Asset(member));
         }
         let out = self.out();
-        let set = out.holds.remove(hold.to_bits());
+        let published = out.holds.remove(hold.to_bits());
         out.stats.holds -= 1;
-        self.effects.dropped.push(Box::new(set));
-        self.state.swept = true;
+        self.effects.dropped.push(Box::new((set, published)));
         Ok(())
     }
 
     /// `AssetResidency::unload`: the claim on the version withdrawn.
     pub(crate) fn unload(&mut self, key: Key) {
         if self.state.claims.remove(&key).is_some() {
-            self.state.swept = true;
+            self.lowered.push(Seed::Node(key));
         }
     }
 
@@ -1718,6 +2108,5 @@ impl<'a> Step<'a> {
             load.own = Own::Done(Err((error, Cause::Refused)));
             self.end(key, Ending::Own);
         }
-        self.state.swept = true;
     }
 }

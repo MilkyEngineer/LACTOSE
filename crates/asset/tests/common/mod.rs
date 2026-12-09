@@ -56,6 +56,10 @@ pub struct Env {
     pub dir: PathBuf,
     packs: AtomicU64,
     limit: Duration,
+    /// Whether its stores check residency's keeping against a full sweep after every step
+    /// (`Store::check_residency`): all but the long ones, whose sweeps would be quadratic,
+    /// and the measurements'.
+    check: bool,
 }
 
 impl Env {
@@ -70,7 +74,12 @@ impl Env {
 
     /// An env whose every wait is bounded by [`LONG_LIMIT`] rather than [`LIMIT`].
     pub fn long(name: &str) -> Self {
-        Self { limit: LONG_LIMIT, ..Self::new(name) }
+        Self { limit: LONG_LIMIT, check: false, ..Self::new(name) }
+    }
+
+    /// The same env, whose stores do not check residency's keeping: for a measurement.
+    pub fn unchecked(self) -> Self {
+        Self { check: false, ..self }
     }
 
     /// One background worker and one pool thread: every request and every load runs on
@@ -87,11 +96,16 @@ impl Env {
         let io = Io::start(platform, config).expect("the pool");
         let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("asset").join(name);
         executor.block_on(io.create_dir_all(dir.clone())).expect("the test's directory");
-        Self { executor, io, dir, packs: AtomicU64::new(0), limit: LIMIT }
+        Self { executor, io, dir, packs: AtomicU64::new(0), limit: LIMIT, check: true }
     }
 
     pub fn store(&self, loaders: Vec<ErasedLoader>) -> Store {
-        Store::new(self.executor.clone(), self.io.clone(), loaders).expect("one loader per kind")
+        let store = Store::new(self.executor.clone(), self.io.clone(), loaders);
+        let store = store.expect("one loader per kind");
+        if self.check {
+            store.check_residency();
+        }
+        store
     }
 
     /// A store on a pool of its own, held: see [`HeldStore`]. The env's own pool still
@@ -105,6 +119,9 @@ impl Env {
         let one = std::num::NonZero::new(1).unwrap();
         let io = Io::start(&platform, IoConfig::new(one)).expect("the held pool");
         let store = Store::new(self.executor.clone(), io, loaders).expect("one loader per kind");
+        if self.check {
+            store.check_residency();
+        }
         HeldStore { store, release }
     }
 

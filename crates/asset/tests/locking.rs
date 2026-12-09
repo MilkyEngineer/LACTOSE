@@ -14,7 +14,7 @@
 //! last handle.
 //!
 //! The four cases of "Lookups off the store's lock" hold a step, or a lookup, at the pause
-//! points of the feature `lookup-pause`, which this crate's dev-dependency on itself turns
+//! points of the feature `test-hooks`, which this crate's dev-dependency on itself turns
 //! on.
 
 #![forbid(unsafe_code)]
@@ -32,7 +32,7 @@ use std::time::Duration;
 
 use common::format::{entry_at, reseal};
 use common::*;
-use lactose_asset::pause::StepPoint;
+use lactose_asset::hooks::StepPoint;
 use lactose_asset::{Settled, Storage, Store};
 use lactose_asset_api::{
     Asset, AssetCatalog, AssetId, AssetKind, AssetResidency, AssetVersion, CookedAsset,
@@ -216,6 +216,20 @@ fn returns(what: &str, call: impl FnOnce() + Send + 'static) {
         done.send(()).unwrap();
     });
     returns_or_exit(&returned, what);
+}
+
+/// Joins `thread` once it has ended, and fails the test if it has not ended within
+/// [`STUCK`], as [`returns`] does: so no join of a regression hangs the test.
+fn joined<T>(thread: std::thread::JoinHandle<T>, what: &str) -> std::thread::Result<T> {
+    let deadline = std::time::Instant::now() + STUCK;
+    while !thread.is_finished() {
+        if std::time::Instant::now() > deadline {
+            eprintln!("{what} never ended within {STUCK:?}");
+            std::process::exit(101);
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    thread.join()
 }
 
 /// A thread stopped by a hook until the test lets it go.
@@ -768,7 +782,7 @@ fn a_lookup_returns_while_the_subscriber_is_told_of_a_publish() {
 //
 // The four cases of `README.md`, "What `residency-impl` proves": a lookup waits behind no
 // step and drops no content. Steps are held at the pause points of the feature
-// `lookup-pause`, which this crate's dev-dependency on itself turns on.
+// `test-hooks`, which this crate's dev-dependency on itself turns on.
 
 /// Each lookup of the store, by name, on `store`.
 type Lookup = (&'static str, fn(&Store));
@@ -884,12 +898,13 @@ fn every_lookup_returns_while_a_step_is_held() {
         wait(point);
         every_lookup_returns(&store, &format!("while a step is held at {point:?}"));
         go.send(()).unwrap();
-        step.join().unwrap();
+        joined(step, "a step let go").unwrap();
     }
 
     let before = store.generation();
     script.then(StepPoint::FirstSlot, Act::Panic);
-    let panicked = step_on_a_thread(&store, "panics holding the first slot").join();
+    let step = step_on_a_thread(&store, "panics holding the first slot");
+    let panicked = joined(step, "a step that panics holding the first slot");
     assert!(panicked.is_err(), "the step panicked");
 
     let last = id("held at the second slot");
@@ -906,7 +921,7 @@ fn every_lookup_returns_while_a_step_is_held() {
     assert_eq!(generation, before + 2, "the held step's value, from the first slot");
     assert!(failed, "the held step's failure, from the first slot");
     go.send(()).unwrap();
-    step.join().unwrap();
+    joined(step, "a step let go at the second slot").unwrap();
     store.pause_steps(None);
     env.shutdown();
 }
@@ -1080,7 +1095,7 @@ fn every_lookup_answers_in_each_shape() {
         assert_eq!(seen, expected, "while a step is held at {point:?}");
         assert_eq!(now, generation + moved, "the value of the slot read at {point:?}");
         go.send(()).unwrap();
-        step.join().unwrap();
+        joined(step, "a step let go").unwrap();
     }
     store.pause_steps(None);
     gate.open_all();
@@ -1156,7 +1171,7 @@ fn a_paused_lookup_holds_its_slot_and_drops_nothing() {
     let early = released.1.recv_timeout(Duration::from_secs(1)).ok();
     LET_GO.store(true, Ordering::SeqCst);
     go.send(()).unwrap();
-    lookup.join().unwrap();
+    joined(lookup, "the paused lookup let go").unwrap();
     let releasing = match early {
         Some(releasing) => releasing,
         None => {

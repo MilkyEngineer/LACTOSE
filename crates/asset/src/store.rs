@@ -361,7 +361,7 @@ impl Future for Settled {
 }
 
 impl Inner {
-    fn lock(&self) -> MutexGuard<'_, State> {
+    pub(crate) fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -384,8 +384,8 @@ impl Inner {
             step.settle();
             let mut effects = step.finish();
             if let Some(next) = state.publish() {
-                #[cfg(feature = "lookup-pause")]
-                self.published.pauses.step(crate::pause::StepPoint::Locked);
+                #[cfg(feature = "test-hooks")]
+                self.published.hooks.step(crate::hooks::StepPoint::Locked);
                 let replaced = self.published.publish(next);
                 effects.dropped.extend(replaced.map(|old| Box::new(old) as Box<dyn Send>));
             }
@@ -526,6 +526,10 @@ async fn run_load(store: Weak<Inner>, loaders: Arc<Loaders>, spawn: Spawn, guard
                     yield_now().await;
                 }
                 check.update(piece);
+            }
+            #[cfg(feature = "test-hooks")]
+            if let Some(hook) = store.upgrade().and_then(|store| store.published.hooks.load()) {
+                hook(id);
             }
             // The second check: no loader's call begins for a cancelled load, or once the
             // store is closed.

@@ -144,7 +144,8 @@ fn readers_never_see_two_answers_under_one_generation() {
 
     let stop = Arc::new(AtomicBool::new(false));
     // A reader of the hold's pinned table: once `Ready`, it stays `Ready` while the hold is
-    // live, since a hold keeps the current versions it reaches until others replace them.
+    // live, since a hold keeps the current versions it reaches until others replace them
+    // and nothing here makes a version current again (README, "Lookups").
     let pinner = {
         let (store, stop) = (store.clone(), Arc::clone(&stop));
         std::thread::spawn(move || {

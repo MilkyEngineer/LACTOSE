@@ -134,10 +134,13 @@ fn a_retired_packs_descriptor_closes_after_its_last_read() {
     writer_opened.recv_timeout(LIMIT).expect("the pool's thread opened the FIFO for reading");
     env.wait(held).expect("the held open returned");
     env.settle(&store);
-    // The load a claim alone wanted ran to its end from the retired pack and records
-    // nothing: resident under its claim, the newest of an asset no pack names is none.
+    // The load a claim alone wanted ran to its end from the retired pack, resident under
+    // its claim; the asset no pack names answers `newest` with the failure the
+    // retirement recorded.
     assert!(store.get(x, cooked.version()).ready().is_some(), "read from the retired pack");
-    assert!(matches!(store.newest(x), Readiness::Pending));
+    let unnamed =
+        lactose_asset_api::AssetFailure { id: x, version: None, kind: ErrorKind::NotFound };
+    assert!(matches!(store.newest(x), Readiness::Failed(failure) if failure == unnamed));
     eventually("the descriptor closed after the read", || descriptors_on(&path) == 0);
     env.shutdown();
 }

@@ -81,7 +81,7 @@ fn content(seed: u64, len: usize) -> Vec<u8> {
 fn the_io_and_asset_peaks_beside_the_windows() {
     const MEMBERS: usize = 32;
     for storage in [Storage::Raw, Storage::Zstd { level: 3 }] {
-        let env = Env::with_background_workers("memory_peaks", 4);
+        let env = Env::with_background_workers("memory_peaks", 4).unchecked();
         let (loaders, _) = test_loaders();
         let store = env.store(loaders);
         let assets: Vec<(AssetId, CookedAsset)> = (0..MEMBERS)
