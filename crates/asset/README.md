@@ -26,6 +26,14 @@ replace), `crates/task/README.md` (tasks, `block_on`, shutdown), `crates/bundle/
 (the baseline) and `crates/core/README.md` (errors, `AllocTag`) are the contracts this
 crate builds on and never restates.
 
+**The residency amendment is a facade (D173).** `Store` is declared a
+`lactose_asset_api::AssetResidency` and gains `Store::retire`, every signature final and
+every body `todo!()` until lane `residency-impl`. "Residency" below is the contract of
+both, and lists the sentences of this file that lane replaces. Until it lands, every other
+section says what the crate does, and nothing that runs reaches a `todo!()`: the callers
+are `tests/sketch.rs`, whose calls of them are type-checked and never run, and one ignored
+test.
+
 Amending a signature is allowed in the change that needs it. Say so in the change
 description and list what changed, because `app`, the cooker and `persist` are written
 against this surface. `tests/sketch.rs` is a compile-only sketch of what each of them
@@ -35,7 +43,7 @@ writes: a change that breaks it is a signature change to list.
 
 | Item | Purpose |
 |---|---|
-| `Store` | The store handle: `Clone`, one store per process; `Store::new(executor, io, loaders)`; `mount(path)` for a cooked pack; `settled()` for the one wait; it is a `lactose_asset_api::AssetCatalog` and so a `PublishedAssets`, and a clone coerces to `Arc<dyn AssetCatalog>` and from there to `Arc<dyn PublishedAssets>` |
+| `Store` | The store handle: `Clone`, one store per process; `Store::new(executor, io, loaders)`; `mount(path)` for a cooked pack; `settled()` for the one wait; it is a `lactose_asset_api::AssetCatalog` and so a `PublishedAssets`, and a clone coerces to `Arc<dyn AssetCatalog>` and from there to `Arc<dyn PublishedAssets>`. Facade (D173): it is an `AssetResidency` too, a clone coerces to `Arc<dyn AssetResidency>` and that to the other two, and `retire(path)` takes the packs mounted from a path out of the mount order |
 | `pack_set(io, directory)` | The cooked pack set of a fresh process, in the order to mount it ("Mounting"): a `PackSet` resolving to the packs' paths or to `Io::read_dir`'s failure |
 | `Mount`, `Settled`, `PackSet` | The three futures: `Send + Unpin + 'static`, lazy, cancelled by drop. `Mount` resolves to `lactose_core::Result<()>`, `Settled` to `()`, `PackSet` to `lactose_core::Result<Vec<PathBuf>>` |
 | `PackBuilder`, `Storage` | The pack writer, for the cooker and for tests: `add(id, &cooked, storage)` returns the version it recorded, `finish()` returns the pack's bytes; `Storage::Raw` or `Storage::Zstd { level }` per payload |
@@ -57,6 +65,8 @@ the lock), and what `Mount` and `Settled` hold.
 | `app` at milestone 3, the store's driver | For each `RegionRequest::Load`: the baseline by content hash; the region's set requested; one consistent table once the set is published; the table pinned; all without blocking a frame and without resolving every region every frame; a later table when a pack was mounted; a failure as a value for `TickInput::failures` | `RegionBaseline::lookup`, `request_newest`, `generation`, `resolve`, `PinnedTable::pin`; "Publication" and "Hot reload" below; `tests/sketch.rs` section 3. The driver's side of it: it requests a set once, and retries a failure on a decision, never every frame, because a request that fails again moves the generation and would make it resolve every region every frame ("Publication") |
 | A boundary world (architecture section 8.2) | Exact versions only; reads that touch no store, no lock and no atomic | `dyn PublishedAssets`; `PinnedTable`, which owns its assets and outlives the store |
 | Code outside the boundary (the renderer and presentation, milestone 2) | The newest version of an asset by typed reference; to see a reload by asking again, and to know when asking again can matter | `dyn AssetCatalog::newest_typed`, `generation` |
+| `app` at milestone 3, with residency (facade, D173) | The same, and: a region's set kept resident at a priority that follows its anchor, and let go when the region unloads; the set's table already pinned, so that no unloading comes between resolving and pinning; the assets as one slice for the renderer; the steps made off a frame that has a deadline; a budget's refusal as a value and a counter | `AssetResidency::hold`, `pinned`, `release`, `set_budgets`, `stats`; `PinnedTable::handles`; `tests/sketch.rs` section 3, which replaces the row above's calls with these and shows the steps made from a `Background` task. "Residency" below |
+| The watch loop (milestone 3, lane `watch`) | A replaced pack out of the mount order, its descriptor closed and its index freed; superseded versions out of memory | `Store::retire`; a hold keeps the current version only; `AssetResidency::unload` for a version a request claimed. `tests/sketch.rs` section 7. The call that replaces a set of packs in one step is that lane's |
 | A client or a replay (milestone 4) | A table it was given, loaded by exact version, whichever pack holds each version, however many newer packs are mounted | `request(id, version)` searches every mounted pack; `PinnedTable::pin` |
 | RICOTTA (`tools/cook`), the milestone 1 skeleton | A writer for the file the store mounts, so that the cooker states no frame rule and no index layout; the version each asset was recorded under; a repeated ID reported; the baseline's name, ID and bytes, the name for its collision report over every name it publishes; a way for its output to reach a running store | `PackBuilder`, `Storage`, `RegionBaseline::name` and `RegionBaseline::cook`; the bytes written whole with `Io::replace`; "The pack format" and "Mounting" below. The cooker is a leaf crate and may name this one |
 | The dev loop (architecture section 18) | A newly cooked pack visible in a running store without a restart and without the caller listing what changed; a restart that reads no payload it does not need | `Store::mount`: the store reloads what it follows, and a mount reads a pack's tail only |
@@ -155,11 +165,13 @@ is this crate's (D136), written by `PackBuilder` alone and read by `Store::mount
   place among the mounted packs that hold the asset. This is what
   `crates/asset-api/README.md` calls the version the store's pack index names: SILO's
   index is its mounted packs taken together.
-- A **load** is of one `(AssetId, AssetVersion)`; at most one is in flight per pair. It
-  is **accepted** inside the call that starts it and **ends** exactly once, published or
-  failed. It fails **for a dependency** when a declared dependency of it failed, and
-  **for itself** otherwise: no pack holds it, its kind has no loader, or its read or its
-  loader's call failed.
+- A **load** is of one `(AssetId, AssetVersion)`; at most one load of a pair is wanted at
+  a time, though a cancelled one's read or loader's call may still run beside the next
+  (Residency, "The step and its effects"). It is **accepted** inside the call that starts
+  it and **ends** exactly once, published, failed or, under residency, cancelled. It fails
+  **for a dependency** when a declared dependency of it failed, and **for itself**
+  otherwise: no pack holds it, its kind has no loader, or its read or its loader's call
+  failed.
 - A failure of a load for itself is **of the version** when the same content would fail
   the same way from any pack: no loader for its kind (`Unsupported`), a cooked format
   the loader does not read (`VersionMismatch`), and any failure `ErasedLoader::load`
@@ -613,6 +625,170 @@ is this crate's (D136), written by `PackBuilder` alone and read by `Store::mount
   loads a baseline through the store before milestone 3; `docs/verification.md` has the
   row that decides it there.
 
+### Residency
+
+**Status: facade (D173).** `impl AssetResidency for Store` and `Store::retire` are declared
+in `src/residency.rs` with `todo!()` bodies, and lane `residency-impl` writes them.
+`crates/asset-api/README.md` states what every store meets: "Residency", "What a store
+charges", "A kind with no loader", "Lookups and steps" and "A region's set reaching a
+renderer and leaving it". This section states what this store adds. Every sentence is one
+that lane must meet and a dependent crate may rely on once it has; until then the sections
+above say what the crate does, and the last list here names the sentences that change.
+
+**Following, with holds.** An asset is followed by a request for the store's life, as
+above, and by a hold for as long as the hold is live and names it or reaches it as a
+dependency. The mount rule of "Hot reload" asks again for what is followed in either way;
+it asks at `LoadPriority::default()`, and the load it accepts is wanted at the highest
+priority among the holds that want it. A load in flight when a mount or a retirement
+renames its asset is, by `asset-api`'s rule, wanted only if a request claimed its version:
+one a hold alone wanted is cancelled in the step that renames it, and the load of the
+newly named version is accepted in that step.
+
+**The step and its effects.** A hold, a release, an `unload` and a `set_budgets` are each
+one step under the store's lock, as a request is. What the step lets go of is carried out
+after the lock is released and before the call returns, in the order "Lookups" gives: the
+store's references to unloaded content and to the state it replaced are among the drops,
+and a cancelled load's task is dropped there as the last handle's drop drops one, so a
+read the pool has not started never starts and one it has started ends on the pool thread.
+A task that a worker is polling at the cancellation is dropped when it next yields: until
+then it may submit its read or make its loader's call, whose result it drops. A load
+checks that it is still wanted where it checks that the store is open: before it submits
+its read, immediately before its loader's call, and in the step that would publish it.
+Each check compares the load's run, not its version, as `own_done` in `src/state.rs`
+compares `load.run` today: a load cancelled and then accepted again for the same version
+is a new run, so the old run's result is dropped though its version is wanted again, and
+the new run reads and loads for itself.
+
+**The window and the pool.** A load's size is its entry's decoded length. The store spawns
+a load's task, and so submits its read, only when the window admits the load, so a load
+that the window holds back has no task, no read and no buffer, and `io`'s queue stays
+first in, first out and carries no priority. A cancelled load leaves the window at the
+cancellation, and its work leaves the pool and the workers later: a read a pool thread is
+running ends there, and a task a worker is polling runs until it next yields. So the
+reads the pool runs are those of the window's loads and at most one more for each IO
+thread, and the loader calls under way are those of the window's loads and at most one
+more for each `Background` worker. A zstd entry's read holds its stored bytes and its
+decoded bytes while the pool decodes it, so a read's buffers reach less than twice its
+load's size for content that compresses at all, and the bytes the store's work holds are
+less than twice the window, plus twice one load's size for each IO thread, plus one load's
+size for each `Background` worker.
+
+**A kind with no loader.** Step 2 of "Requests and loads" becomes: if no loader is
+registered for the entry's kind, nothing is read, steps 3 and 4 are skipped, and when the
+load's dependencies have ended well it is published from the entry as an index-only
+handle. It was never in the window and charges nothing.
+
+**The version check in slices.** Step 4 becomes: the task feeds the content to a
+`lactose_asset_api::VersionCheck` in pieces, awaits `lactose_task::yield_now()` between
+pieces, and then calls `ErasedLoader::load_checked` once. One piece's hash stays inside
+architecture section 5.1's slice on every machine measured; the piece length is a
+constant that `residency-impl` fixes from the measured rate and records in
+`docs/verification.md`. The loader's call stays one call with no yield inside, the
+region baseline's included: its decode is not sliced (D173), and `residency-impl` measures
+the baseline's load against the slice with the hash out of it.
+
+**Lookups off the store's lock.** The store keeps what lookups read as one immutable value:
+the published versions with their handles, each asset's current version, the recorded
+failures, the live holds' sets, the generation and the residency reading. It holds that
+value in two slots, each a `std::sync::RwLock` over one `Arc` of it, as
+`crates/asset-api/README.md`, "Lookups and steps", states: a step builds the next value
+under the store's lock and, before it releases that lock, puts it into the first slot and
+then the second with `mem::replace`, so values are published in the order of the steps; a
+lookup tries a read of the first slot, then the second, then the first again, never waits,
+counts only `WouldBlock` as a failed try, and reads the value through the slot's read guard,
+cloning only the handles it answers with. No slot is held across a wait, IO, a loader, a
+waker, a tracing callback or the drop of a value or of content: the values a step took out
+of the slots are dropped in its effects, after every lock is let go, with the content of
+what it unloaded that no handle outside the store holds. A lookup drops nothing but what it
+hands its caller. The writer waits at a slot until the slot has no reader while the writer
+runs: every read under way when it arrives, and any read that takes the slot between its
+wake-up and its run, so lookups that overlap from several threads can hold it longer than
+one answer; other steps wait behind it on the store's lock, and no lookup waits. A
+step's cost follows what it changes, not what the store holds: the value shares what a step
+leaves alone with the value before it. `resolve`, `pinned` and `pin_table` each read one
+value, so their tables are consistent, and their cost follows the set's closure.
+
+**Retiring a pack.** `Store::retire(path)` retires every pack mounted from `path`, compared
+as given with the path each `mount` was given, in one step. Each leaves the mount order and
+its place stays empty, as a failed mount's does. The named versions change as the
+definition says, to the version in the latest remaining pack that holds each asset, or to
+none. Renaming changes no answer, as at a mount: a resident version stays resident, and
+current, while something keeps it, whether or not a mounted pack still holds it. In the
+same step the store asks again, as at a mount, for every followed asset the retirement
+left named at another version, unless that version is current or loading. What a live
+hold, a wanted load or a kept version wanted of a renamed asset is asked for again in that
+step, as `crates/asset-api/README.md`, "Renaming", states, and that renaming rule wins over
+the rest: its load is cancelled unless a claim also wants it, and the store asks again as
+`request_newest` does, which for an asset the retirement left named by no pack and that has
+no current version records that failure, `NotFound` (the residency check
+`a_withdrawn_load_a_hold_wanted_is_asked_for_again`). Only for a load nothing but a claim
+wanted is an asset left named by no pack not asked for: that load runs to its end and
+records nothing. A load in flight that reads from a retired pack and is not cancelled runs
+to its end from it. A request by exact version made afterwards finds only what the
+remaining packs hold, so a version only a retired pack held is `NotFound` once it is
+unloaded. The pack's descriptor closes, and its decoded index is freed, when
+the last read on it has ended. `NotFound` if no pack is mounted from `path`, which a mount
+still in flight is not; nothing changes then. The step's cost follows the retired packs'
+indexes, as a mount's follows the mounted one's. One pack is replaced by mounting the new
+one and then retiring the old. The cooker does not keep cooked packs apart: `pack_set`
+names, where two packs hold one asset, the version of the pack whose name sorts last
+(D147), and `tools/cook/README.md`, "The cooked pack set", orders a base, its additions and
+a patch so. Replacing a set of overlapping packs one mount and one retirement at a time can
+name, between two calls, a version the new set shadows; so `watch`, which owes the
+replacement, may need a primitive here that replaces a set of packs in one step, and row
+139 owes that decision.
+
+**What `residency-impl` replaces in this file.**
+
+- "Words": a pack is mounted until it is retired or the last handle is dropped; a load
+  ends published, failed, refused or cancelled; `Unsupported` leaves the failures of the
+  version; a published version is unloaded when nothing keeps it; a current version is
+  withdrawn by its unloading; an asset a hold alone follows stops being followed at the
+  release; a cancelled load's loader call may still run while a new load of the same pair
+  runs.
+- "Requests and loads": a task is spawned when the window admits its load; step 2 and
+  step 4 as above; `LoadPriority` orders the waiting loads, and the store applies both
+  budgets.
+- "Lookups": a lookup waits for no step; `resolve` is one value, not one critical
+  section; a table `resolve` returned pins while something keeps its versions, and
+  `pinned` is the pin that cannot fail; a version is available through `get` while it is
+  kept.
+- "Failures": the row `Unsupported`, which no load of this store reports any more.
+- "Settling, cancellation and shutdown": a cancelled load has ended, and `settled()` also
+  waits until the task of every load accepted before its first poll, a cancelled one's
+  included, has ended, so that a test that settles after a cancellation sees every step a
+  late result of it could make (`ResidencyHarness`, in the conformance suite); except as
+  "Settling" says, a load accepted later is not waited for, so a driver that goes on
+  accepting loads does not hold it off; one request's load is cancelled by `unload` or a
+  release; a retired pack's descriptor closes after its last read.
+- "Not in this crate yet": the entries on residency, the bound on loads in flight, a kind
+  with no loader, unmounting and slicing the version check.
+- `tests/failures.rs`, `a_kind_without_a_loader_is_unsupported_and_costs_no_read`: the
+  kind is published, and still costs no read.
+
+**What `residency-impl` proves.** Named so that the review can count them; a name may
+change, a rule may not go unheld.
+
+| Rule | Test | Mutation it must catch |
+|---|---|---|
+| Everything `asset-api` states of a store with residency | `tests/conformance.rs`, `the_store_conforms_to_residency_over_raw_and_compressed_packs`, its `ignore` removed | Each of that suite's rules; for the two the reference store cannot break, a load published though it was cancelled inside its loader's call, and a waiting load started ahead of one before it |
+| A lookup waits behind no step and drops no content | `tests/locking.rs`, with each call made through its `returns`, which ends the test by exiting when a call has not returned within `STUCK`, so the test is deterministic and bounded on a loaded machine. Four cases. (1) A step of a test-only kind whose change closure blocks, once under the store's lock before either slot is written and once holding the first slot's write lock, while each lookup returns; it once panics holding that lock, and then blocks again holding the second slot's write lock, while each lookup returns and answers through the poisoned first slot. (2) A release whose unloaded asset's `Drop` makes every lookup and one step, a `request` of an id no pack holds, on the dropping thread, each of which returns, and after which the drop count shows the content was dropped by the release's effects. (3) Each of `get`, `newest`, `resolve`, `generation`, `pinned`, `pin_table` and `stats` in each shape of its answer, `Ready`, `Pending` and `Failed`, `pinned` and `pin_table` over several entries. (4) A lookup held at a pause point inside its read, a test-only hook behind this crate's feature `lookup-pause`, which `crate-tiers.toml` lists under `[dev_only_features]` and only this crate's dev-dependency on itself turns on (`cfg(test)` does not reach the library from an integration test), while a release that unloads content runs on another thread. At the pause point, before the release starts, the hook calls `try_write` on the slot the paused lookup read, and the case asserts `WouldBlock`: the paused read holds that slot, so the design always passes it. The lookup is let go once the release has returned or after a grace of about a second, and the case asserts that the content's `Drop` runs on the release's thread after the lookup was let go; the grace bounds only the design's release, which waits at the paused lookup's slot. The `WouldBlock` assertion is the one that catches case 4's mutant, every time and with no timing involved. `residency-impl` adds `[features] lookup-pause = []` to this crate's `Cargo.toml`, the crate's dev-dependency on itself with that feature, the `[dev_only_features]` entry, and one line of `Cargo.lock`, `"lactose-asset"` in lactose-asset's own dependency list, without which `--locked` fails; with it, `cargo xtask tiers`, `features` and `boundary` pass. That lock and manifest change makes `residency-impl`'s merge one pushed alone (D125) | Any one lookup read under the store's lock (1); a slot waited for and not tried (1); a poisoned slot counted as a failed try, which spins in case 1's second block until `STUCK` (1); content or a replaced state dropped under a slot or under the store's lock, which leaves case 2's step stuck (2); content dropped by a lookup (2, 4); a lookup that clones the state's `Arc` and reads it with no lock held, which holds no slot while paused, so the hook's `try_write` succeeds and case 4's `WouldBlock` assertion fails (4) |
+| Answers and the generation change together, with unloading | `tests/generation.rs`, `readers_never_see_two_answers_under_one_generation`, with versions unloaded and loaded again under the readers, and a reader of `pinned` that is never `Pending` once `Ready` while its hold is live | The generation moved apart from the value (the mutation mgen of row 145); `pinned` built from two values |
+| A cancelled load that had not started reads nothing | A test over `io`'s spans: no read is submitted for it | A cancelled load's task spawned |
+| The window bounds what is submitted | A test over `io`'s spans with the suite's gate and a hold and release loop: the decoded lengths of the reads submitted for loads in the window and not ended never pass the window, and the reads of cancelled loads still running never number more than the pool's threads | A task spawned at acceptance |
+| A larger window starts waiting loads in its step | A test that widens the window with loads waiting and no load ending | A window read only when a load ends |
+| A kind with no loader is published and costs no read | `tests/failures.rs`, the test above, renamed | A read submitted for it |
+| The hash yields between pieces | A test that counts the task's polls for content of a known number of pieces; and the baseline's load measured against the slice (row 136) | A check fed in one piece |
+| A retirement renames, reloads and closes | Tests of `retire`: the mount order and the named versions after it; the reload of what it renamed; `NotFound` for a path not mounted; the descriptor closed after the last read, by the count of open descriptors | A retired pack left in the search of an exact request; a descriptor closed under a read |
+
+It also records, in `docs/verification.md`: the longest lookup while a chain of 100,000
+links is accepted and while it ends (rows 141 and 145, with the probe of the figures there);
+the peaks of `AllocTag::Io` and `AllocTag::Asset` beside `ResidencyStats::in_flight_peak` and
+`charged_peak`, under a hold and release loop that cancels loads in flight, and how far the
+peak of `AllocTag::Io` passes `in_flight_peak` there (row 138); the longest `hold` and the
+longest `release` of a region-sized set, each one step on a `Background` worker; the piece
+length and the baseline's load (row 136).
+
 ### Tracing
 
 Everything is at target `silo` (`LOG_TARGET`), the store's codename (architecture section
@@ -649,43 +825,45 @@ Everything is at target `silo` (`LOG_TARGET`), the store's codename (architectur
 
 ## Not in this crate yet
 
-- **Residency: unloading, budgets, releasing a region's set, cancelling one request**
-  (milestone 3; `asset-api`'s traits are amended then). Until then every published
-  version stays in memory until the last handle to the store is dropped, superseded
-  versions included, so a dev session that re-cooks one large asset many times holds
-  every version of it; an asset once followed is followed for good; and a
-  `RegionRequest::Cancel` or `Release` has nothing to call.
-- **A bound on loads in flight, and priority.** Every accepted load is spawned at once.
-  A load whose read has returned and that waits for a background worker holds its
-  stored and decoded buffers, so the peak of `AllocTag::Io` during a large request is
-  not bounded by this crate. Milestone 3's budgets bound it and make `LoadPriority`
-  bind, with `io`'s IO budget.
-- **Publication of a kind the binary has no loader for.** A version of such a kind is
-  `Unsupported`, so `resolve` fails for a set whose closure holds one. A server links no
-  renderer and so no mesh or texture loader, yet resolves tables that name them: before
-  `app-server` resolves a real region's set, a decision is needed between loaders that
-  keep nothing and publication from the index alone (milestone 3;
-  `docs/verification.md`).
+- **Residency: unloading, budgets, releasing a region's set, cancelling one request.**
+  Declared and specified (D173; "Residency" above); the bodies are lane
+  `residency-impl`'s. Until it lands every published version stays in memory until the
+  last handle to the store is dropped, superseded versions included, so a dev session
+  that re-cooks one large asset many times holds every version of it; an asset once
+  followed is followed for good; and a `RegionRequest::Cancel` or `Release` has nothing
+  that runs to call.
+- **A bound on loads in flight, and priority.** Specified (D173): `asset-api`'s `IoBudget`
+  is a window the store applies before it submits a read, `LoadPriority` orders the loads
+  that wait, and `io` is unchanged. Until `residency-impl` every accepted load is spawned
+  at once. A load whose read has returned and that waits for a background worker holds
+  its stored and decoded buffers, so the peak of `AllocTag::Io` during a large request
+  is not bounded by this crate.
+- **Publication of a kind the binary has no loader for.** Decided: from the index alone
+  (the milestone 3 plan's decision 5.11; D173; "Residency" above). Until `residency-impl`
+  a version of such a kind is `Unsupported`, so `resolve` fails for a set whose closure
+  holds one, as on a server that links no renderer and so no mesh or texture loader.
 - **Watching a directory** for the cooker's output (milestone 3, with the `io` request
   `crates/io/README.md` names). Until then whoever knows the cooker ran calls `mount`.
   The watch must leave the store naming what a fresh process mounting the cooked pack
   set ("Mounting") would name, with no version the set shadows named in between; how is
   milestone 3's to decide (D147, D153).
-- **Unmounting, and merging packs.** One descriptor and one index per mount until the
-  store is dropped; a long dev session's mount count against the process's descriptor
-  limit is a verification row.
+- **Unmounting, and merging packs.** `Store::retire` is declared (D173; "Residency"
+  above). Until `residency-impl` there is one descriptor and one index per mount until
+  the store is dropped, and a long dev session's mount count against the process's
+  descriptor limit is a verification row. Nothing merges packs.
 - **A streaming pack writer**, for a pack that does not fit in memory (milestone 5, with
   `io`'s appending writer). The index carries explicit offsets so that it needs no new
   format.
 - **Slicing the version check and the loader** to architecture section 5.1's 0.5 ms
-  ("Requests and loads" and "The region baseline" above). The store owns the region
-  baseline's loader, so it can slice that decode itself; slicing the version hash needs
-  an `asset-api` entry that skips `ErasedLoader::load`'s own check. The verification row
-  decides both at milestone 3, where a baseline is first loaded through the store.
+  ("Requests and loads" and "The region baseline" above). Decided (D173): the version
+  hash is sliced, through `asset-api`'s `VersionCheck` and `ErasedLoader::load_checked`,
+  which `residency-impl` implements and uses; a loader's decode, the region baseline's
+  included, stays one synchronous call, since a `Loader::load` cannot yield, and that
+  lane measures the baseline's load against the slice with the hash out of it.
 - **Refusing a stale cooked format from the index.** `ErasedLoader` exposes its kind and
   not its format version, so `VersionMismatch` is found only after the asset was read
-  and hashed. An accessor in `asset-api` would let the store refuse it without a read,
-  as it refuses a kind without a loader (noted with D136; not needed at milestone 1).
+  and hashed. An accessor in `asset-api` would let the store refuse it without a read
+  (noted with D136; D173 leaves it out, as nothing needs the order).
 - **Which baseline a region currently has**: the cooked region layout that maps a region
   to its baseline's content hash, its seed and its place in the atlas (milestone 3, with
   streaming). `RegionBaseline` answers only "the baseline with this hash".

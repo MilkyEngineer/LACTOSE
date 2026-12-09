@@ -489,6 +489,10 @@ disallowed-types = [
   { path = "std::os::unix::net::UnixListener", reason = "architecture section 8.2: networking is outside the boundary; state enters through the staged frame of lactose_net_api", allow-invalid = true },
   { path = "std::os::unix::net::UnixStream", reason = "architecture section 8.2: networking is outside the boundary; state enters through the staged frame of lactose_net_api", allow-invalid = true },
   { path = "std::process::Command", reason = "architecture section 8.2: a subprocess reaches files, the environment and the network alike" },
+  # D173: a hold's name is drawn in the order holds are taken, and the residency view decides
+  # what leaves memory; a boundary world receives `dyn PublishedAssets` and its table alone.
+  { path = "lactose_asset_api::HoldId", reason = "D173: drawn in call order, process-local and never saved; key by RegionId or StableKey", allow-invalid = true },
+  { path = "lactose_asset_api::AssetResidency", reason = "D173: residency is the streaming driver's, outside the boundary; a world reads exact versions through PublishedAssets", allow-invalid = true },
 ]
 
 # Architecture section 8.2 (D28): no run-time CPU feature detection that selects numerically

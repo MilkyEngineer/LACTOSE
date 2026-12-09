@@ -14,6 +14,11 @@
 //! Implemented (D136): the store, the pack format and the region baseline do what
 //! `README.md` says, proved by the tests its "Proof for milestone 1" lists.
 //!
+//! **Facade (D173):** the store is declared a `lactose_asset_api::AssetResidency`, and
+//! [`Store::retire`] is declared, with every body `todo!()` until `residency-impl`.
+//! `README.md`, "Residency", states what they will do and which sentences of the sections
+//! before it that lane replaces; until then the store does what those sections say.
+//!
 //! # Where to start
 //!
 //! - [`Store`] is the store: built once by `app` from the executor, the IO pool and every
@@ -73,6 +78,7 @@
 
 mod baseline;
 mod pack;
+mod residency;
 mod state;
 mod store;
 mod trace;
@@ -97,7 +103,7 @@ const _: () = {
     use std::future::Future;
     use std::sync::Arc;
 
-    use lactose_asset_api::{Asset, AssetCatalog, Loader, PublishedAssets};
+    use lactose_asset_api::{Asset, AssetCatalog, AssetResidency, Loader, PublishedAssets};
 
     const fn handle<T: Clone + Send + Sync + 'static>() {}
     const fn send_sync<T: Send + Sync + 'static>() {}
@@ -122,6 +128,10 @@ const _: () = {
     // the published-assets view.
     const _: fn(Arc<Store>) -> Arc<dyn AssetCatalog> = |store| store;
     const _: fn(Arc<dyn AssetCatalog>) -> Arc<dyn PublishedAssets> = |catalog| catalog;
+    // The third, for the streaming driver alone (D173): a shared store is the residency
+    // view, and that is the catalogue.
+    const _: fn(Arc<Store>) -> Arc<dyn AssetResidency> = |store| store;
+    const _: fn(Arc<dyn AssetResidency>) -> Arc<dyn AssetCatalog> = |residency| residency;
 
     assert!(PACK_FORMAT_VERSION == 1);
 };

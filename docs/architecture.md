@@ -100,7 +100,20 @@ present thread takes the lane's queue, held to push a call and to take what is q
 call's reply, held to store or take its result or the awaiting task's waker; neither is held
 while the call runs or while a waker is woken, and the frame keeps at most one such call in
 flight and queues at most one a frame (D159). A call to the main thread crosses the same two and
-is never per-frame work.
+is never per-frame work. Outside systems, the per-frame path is also permitted the two slots of
+an asset store's published state, which `crates/asset-api/README.md` names with every call that
+takes them: each a read-write lock over one reference to the state, whose other holder is a step
+of the store, on a `Background` worker or a tool's thread, writing one slot and then the other to
+exchange that reference. A frame thread never waits on a slot, only tries it, one and then the
+other, and holds the one it gets for one lookup's read of one state; the streaming driver makes one
+`generation` and one `stats` a frame and one `pinned` for each hold it looks at, which it does
+when the generation has moved, a hold is new, an admission was refused, or a renderer made
+anew after a device loss is owed each region's admission. A step's result reaches the frame
+through its `Task`'s completion slot, which the frame thread locks, as D159's call reply is
+locked, held to store or take the output or to clone the waker, whose other holder is the
+`Background` worker that ends the task, and which is never held across a wake. None of them is
+held across a wait, IO, a loader, the dropping of a state or of content, or code the caller
+supplies. The store's steps take its own lock and are never per-frame work (D173).
 
 **Unsafe is quarantined.** `#![forbid(unsafe_code)]` outside the crates in section 21.
 
@@ -158,7 +171,7 @@ crates/
   predict/        F  boundary  prediction world, rollback ring, reconciliation
   nav-query/      F  boundary  navmesh queries
   physics-api/    F  boundary  the simulation `Transform`, `Velocity` and `Teleported` components, bodies, colliders, joints, queries, events, snapshot and restore
-  asset-api/      F            AssetId, AssetRef, asset handle policy, loader and processor traits, version table types, published-assets and catalogue store traits, streaming priority and memory budget types
+  asset-api/      F            AssetId, AssetRef, asset handle policy, loader and processor traits, version table types, published-assets, catalogue and residency store traits, streaming priority, memory budget and IO budget types
   bundle/         F  boundary  region bundle format shared by cook, asset and persist: baseline rows, placement GUIDs, overlay records
   present-api/    F            presentation components (mesh, light, decal, camera rig), VFX and audio request events, UI view-model, debug-draw buffer, presentation snapshot
   net-api/        F  boundary  the staged frame a client applies at the input sync point and its inbox, the replication gather and its frame, the relevance message, the remote-slot component
@@ -266,9 +279,11 @@ owns its data and may be cancelled by drop. Waiting is an `.await`.
   extract, graph compile and record.
 - Background workers run on efficiency cores at utility QoS (two low-priority threads on
   homogeneous CPUs). They run asset decode, compression, and long futures. Background CPU
-  work yields at 0.5 millisecond slices. An asset's version check and loader are one
-  synchronous call of `asset-api`'s `ErasedLoader`, which the store yields before and cannot
-  yield inside (D136; `docs/verification.md` has the row).
+  work yields at 0.5 millisecond slices. An asset's version check is hashed in pieces with a
+  yield between them, and its loader is one synchronous call of `asset-api`'s `ErasedLoader`,
+  which the store yields before and cannot yield inside. A hold or a release of a region's
+  asset set is one step of the store, whose length follows the set and which cannot yield
+  inside either (D136, D173; `docs/verification.md` has the rows).
 - IO threads (`ThreadClass::Io`, the pool in `io`) run at utility QoS, half the cores on client and
   server (section 9.7), separate from the background workers.
 - The platform thread pumps OS events. A dedicated present thread calls present so a blocking

@@ -97,7 +97,8 @@ runs, the span constructors.
   other and with a replace of it: a `read_file` of a path while a replace of it is in
   flight sees the previous content or the new.
 - There is no priority. `LoadPriority` in `asset-api` orders what SILO submits, not what
-  this crate runs; the IO budget of milestone 3 decides whether that changes.
+  this crate runs, and the IO budget of milestone 3 leaves that so (D173): the budget is
+  `asset-api`'s `IoBudget`, a bound in bytes that SILO applies before it submits a read.
 - Each request's own bookkeeping (the future, the request record, the completion) is
   allocated on the caller's thread under the caller's `AllocTag`. Every buffer a request
   returns is allocated on the pool thread under `AllocTag::Io`; freeing it anywhere is
@@ -375,9 +376,15 @@ own events.
   `src/backend/` are where they go; `SAFETY.md` is where their `unsafe` is argued;
   `docs/verification.md` has the CI spike row. Until one lands every platform runs the
   blocking pool, with its one-read-at-a-time handles on Windows.
-- **Priority and an IO budget.** The queue is FIFO. Milestone 3's streaming decides, with
-  `asset-api`'s budget type, whether a request carries a priority and whether the pool
-  reorders; SILO's `LoadPriority` orders its own submissions until then.
+- **Priority and an IO budget.** The queue is FIFO, and stays so. Milestone 3's streaming
+  decided (D173) that a request carries no priority and the pool reorders nothing: SILO
+  submits a load's read only when its own window, `asset-api`'s `IoBudget`, admits the
+  load, in the order `LoadPriority` gives. So the reads this pool starts are those of the
+  loads in the window, in that order, and besides them at most one read for each pool
+  thread of a load cancelled while its read ran: a cancelled load's read that the pool has
+  not started never starts, and one it has started runs to its end, outside the window. A
+  pool of its own budget is worth revisiting only if `io-measure` shows
+  reads of other callers starved behind SILO's.
 - **Writes other than the atomic replace**: appending to a file, writing a range, a pack
   larger than memory streamed out by the cooker. The cooker writes each output whole; a
   pack that no longer fits is milestone 3's problem and will want an appending writer with
