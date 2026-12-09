@@ -177,8 +177,12 @@ impl MeshSource {
     /// Appends the cooked bytes of the mesh to `out`: what the cook's collision kind
     /// writes, and what a crate that exports a region's collision (the terrain's cook step)
     /// calls. Fails as [`validate`](Self::validate) does and then appends nothing, so every
-    /// byte string it writes loads. The bytes are a function of the value: canonical bits
-    /// for every scalar, so equal on every host.
+    /// byte string it writes loads. Every scalar is written as its canonical bits, and a
+    /// `-0.0`, in a vertex's component or in the surface's friction or restitution, as
+    /// `0.0`: the cooked form holds no negative zero, since a built structure's bounds are
+    /// minima and maxima of the vertices' components, and which zero a minimum of `0.0`
+    /// and `-0.0` gives can differ between the pinned targets. So the bytes are a function
+    /// of the value with each `-0.0` read as `0.0`, and equal on every host.
     #[expect(clippy::ptr_arg, reason = "facade: the body appends to `out`")]
     pub fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
         todo!("collision-impl")
@@ -188,9 +192,12 @@ impl MeshSource {
     /// integers and canonical bits and nothing else. Fails with `VersionMismatch` for
     /// another format version or scalar width, and with `InvalidData` for bytes that end
     /// inside a field, a count the remaining bytes cannot hold (refused before anything is
-    /// allocated for it) and bytes after the last triangle. It does not validate: the
-    /// loader calls [`validate`](Self::validate) next, which refuses the canonical NaN
-    /// every NaN decodes to.
+    /// allocated for it), bytes after the last triangle, and a scalar that is `-0.0`,
+    /// which `encode` never writes, named by its field and, in a vertex, its index: the
+    /// first of these in the bytes' order is the answer, and no value this returns holds a
+    /// negative zero. Beyond that it does not validate: the loader calls
+    /// [`validate`](Self::validate) next, which refuses the canonical NaN every NaN
+    /// decodes to.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         todo!("collision-impl")
     }
@@ -260,9 +267,11 @@ pub trait BuiltMesh: Any + Send + Sync {
 /// inertia of the mesh, and no per-vertex or per-edge normal (`README.md`, "The route to
 /// `acos`").
 pub trait MeshBuilder: Send + Sync + 'static {
-    /// Builds `source`, which [`MeshSource::validate`] accepted. Takes the source by value
-    /// so the structure can keep its buffers: a loaded mesh is held once. It refuses no
-    /// source `validate` accepts for the mesh's content; it fails as the backend's own
+    /// Builds `source`, which [`MeshSource::decode`] returned and [`MeshSource::validate`]
+    /// accepted: no scalar of it is `-0.0`, and the obligation above is for such a source
+    /// (a test that builds a source it made itself gives it none). Takes the source by
+    /// value so the structure can keep its buffers: a loaded mesh is held once. It refuses
+    /// no source `validate` accepts for the mesh's content; it fails as the backend's own
     /// construction fails, and never panics on a source.
     fn build(&self, source: MeshSource) -> Result<Arc<dyn BuiltMesh>>;
 }
@@ -305,13 +314,15 @@ impl CollisionMesh {
         self.cooked_len
     }
 
-    /// The structure the builder made, which a backend's
-    /// [`bind_collision`](crate::PhysicsBackend::bind_collision) is handed and keeps a
-    /// clone of. Its strong count is how a test shows a snapshot and a rollback share the
-    /// mesh: one for the asset, one for each solver it is bound into, one for each copy of
-    /// such a solver.
+    /// The structure the builder made, for the sync alone, which hands it to a backend's
+    /// [`bind_collision`](crate::PhysicsBackend::bind_collision). Not public: a reader
+    /// outside this crate that reached the `Arc` could keep a clone, which the holders
+    /// rule would count (`README.md`, "Snapshot and rollback carry the reference"), and
+    /// could call the structure's casts past the validation [`cast_ray`](Self::cast_ray)
+    /// and [`cast_sphere`](Self::cast_sphere) do. A test reads how many hold it through
+    /// [`conformance::holders`](crate::conformance::holders).
     #[must_use]
-    pub fn built(&self) -> &Arc<dyn BuiltMesh> {
+    pub(crate) fn built(&self) -> &Arc<dyn BuiltMesh> {
         &self.built
     }
 
@@ -375,7 +386,16 @@ impl Loader for CollisionMeshLoader {
     /// worker; the build is the loader's one use of floats, on the obligation
     /// [`MeshBuilder`] states. The asset's [`cooked_len`](CollisionMesh::cooked_len) is
     /// `bytes.len()`.
+    ///
+    /// In a debug build it asserts first that the calling thread's floating-point control
+    /// state is the deterministic one, as the step does: a thread that entered its
+    /// `ThreadClass` has it, and a build under another rounding or denormal mode would be
+    /// another structure.
     fn load(&self, bytes: &[u8], dependencies: &[AssetId]) -> Result<CollisionMesh> {
+        debug_assert!(
+            lactose_core::thread_class::fp::is_deterministic(),
+            "a collision mesh is loaded without the deterministic floating-point state"
+        );
         todo!("collision-impl")
     }
 }

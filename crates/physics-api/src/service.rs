@@ -41,7 +41,11 @@ pub struct PhysicsConfig {
     /// (architecture section 10, D174). A mesh over it is refused at the bind with
     /// [`CollisionRefusal::OverBudget`](crate::CollisionRefusal::OverBudget). Like
     /// gravity it is part of what the world simulates: every peer of a session sets the
-    /// same figure, or their worlds differ.
+    /// same figure, or their worlds differ. So it is in cooked bytes, a figure equal on
+    /// every host (architecture section 8.2); a region's budget of host memory is another
+    /// figure, outside the boundary. It bounds how much mesh a region binds, not how
+    /// finely the mesh is cut under a body (`README.md`, "A region's collision", the
+    /// budget and what a collision costs).
     pub region_collision_bytes: u64,
 }
 
@@ -349,7 +353,9 @@ pub fn setup(
 /// world and the asset; the bookkeeping holds each [`BoundCollision`] and each region's
 /// [`CollisionRefusal`] with the count of refusals; and the copy's bytes hold each
 /// [`MeshVersion`](crate::MeshVersion), sixteen bytes. So neither taking a snapshot nor
-/// restoring one costs anything that grows with a mesh.
+/// restoring one copies a vertex, a triangle or a node of a mesh. What both do carry of a
+/// mesh is each body's contact state against it, which a backend holds a triangle within
+/// the body's reach (`README.md`, "A region's collision", what it costs).
 pub struct PhysicsSnapshot {
     identity: Arc<()>,
     tick: Tick,

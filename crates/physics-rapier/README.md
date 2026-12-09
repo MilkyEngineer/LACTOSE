@@ -210,7 +210,16 @@ do ("What it weighs" below).
 
 - **Shapes are shared.** A collider's `SharedShape` is an `Arc`, and a shape is never
   changed once built (`set_collider` builds a new one), so the copy shares each shape with
-  the world it was taken of and with every other copy.
+  the world it was taken of and with every other copy. Rapier clones the `Arc`, never the
+  shape, wherever it clones what holds one: the derived `Clone` of `Collider`,
+  `ColliderBuilder` and `ColliderSet`, `ColliderBuilder::build` and `Collider::copy_from`
+  (`rapier3d-f64` 0.36.0, `src/geometry/collider.rs` and `collider_set.rs`). In this
+  backend those are the copy, which clones the collider set, and `restore_copy`, which
+  clones the copy's set into the new world and then drops the world it replaces: one
+  more holder of each shape while both exist, then one fewer. A step, a query and a
+  contact clone none. Two routes take `&mut` through a `SharedShape`, and would copy a
+  shared shape whole to do it (`SharedShape::make_mut`): `Collider::shape_mut`, which
+  this backend never calls, and the soft-body deformation, which it never reaches.
 - **Refused when taken.** The copy refuses, with the write's `InvalidData`, a collider whose
   shape this backend did not build, which is what the write refuses of the world's data; it
   checks every collider's shape, a capsule by rebuilding it. What else the write can refuse
@@ -275,28 +284,83 @@ to this backend, and the lane owes:
   it holds no pseudo-normal, no topology and no connected component, and no vertex is
   merged or removed. The builder computes no mass property. These two are what close the
   route to `acos` (`physics-api`'s README, "The route to `acos`"), and
-  `a_bound_mesh_has_no_mass_and_no_flag` fails when either is lost.
+  `a_bound_mesh_has_no_mass_and_no_flag` fails when either is lost. The backend never
+  calls `Collider::volume` or `Collider::density` of the bound collider, which ask the
+  shape for its mass properties whatever mass is stated.
+- **The structure's fields.** The `BuiltMesh` type holds two fields and no other: the
+  mesh as a `SharedShape`, whose `Arc` holds the `TriMesh`, and the structure's hash,
+  computed once at the build. A field added later is named here with the reason it is
+  immutable. Neither holds interior mutability at the pin (`parry3d-f64` 0.31.1): a
+  `TriMesh` is its `Bvh`, the vertices and the indices as plain vectors, three `Option`s
+  that stay `None` and the flags (`src/shape/trimesh.rs`); a `Bvh` is plain vectors of
+  nodes, parents and leaf indices with its optimisation state
+  (`src/partitioning/bvh/bvh_tree.rs`); neither file names a `Cell`, a lock, an atomic or
+  a `OnceLock`, and what a contact or a query needs for scratch lives in the caller's
+  workspace, never in the shape. The contract's four-thread test compares answers and
+  hashes, so it does not fail for a cache that changes no answer or for a lock: this
+  paragraph is re-checked, in the same commit, whenever the parry or the Rapier pin
+  moves, and review holds a change to the type.
 - **The build's thread.** `mesh_builder()` takes no pool and starts no thread: `build`
   runs on the thread that called the loader, a store's `Background` worker, and makes no
   rayon call, so it never starts the global pool (`tests/global_pool.rs` gains the build
   and the asset's two queries).
-- **The bind** is one solid collider with that shape, shared and never copied, at the
-  origin, with the surface's friction, restitution and groups, no active event and the
-  solver's default pair types, its mass stated zero, on a fixed body or on none. The
-  backend keeps one clone of the `Arc<dyn BuiltMesh>` it was handed a world and one a
-  copy, which is the count the contract's tests read; a structure that is not this
-  builder's is refused with `InvalidData`.
+- **The bind** is one solid collider whose shape is the structure's own `SharedShape`, a
+  clone of its `Arc` and never of the mesh, at the origin, with the surface's friction,
+  restitution and groups, no active event and the solver's default pair types, its mass
+  stated zero, on a fixed body or on none. `a_bound_mesh_is_the_structures_own_shape`
+  holds the sharing by identity: `Arc::ptr_eq` of the bound collider's
+  `shared_shape().0` and the structure's shape, in the live world, in a `copy()` and
+  after `restore_copy`. The backend keeps one clone of the `Arc<dyn BuiltMesh>` it was
+  handed a world and one a copy, which is the count `conformance::holders` reads: that
+  count shows nothing was built again, and cannot show that no mesh was copied, which
+  the identity test does. A test reads either count only while every world that holds
+  the mesh is driven from the reading thread and is between ticks. A structure that is
+  not this builder's is refused with `InvalidData`.
 - **The bytes.** A bound collision is written as its key and its `MeshVersion`'s sixteen
   bytes where a collider's shape would be, and a restore from bytes takes the structure
   from the world it replaces. A world that has never bound a collision writes the bytes
   it writes today, byte for byte: every recorded `::physics` stream of the existing
   scenes is unchanged by the lane.
 - **The copy** ("The copy" above) holds each bound structure by a clone of its `Arc`.
+- **What grows with a mesh.** No vertex, triangle or node is in the bytes or in a copy.
+  The narrow phase is in both (`src/snapshot.rs`), and against a triangle mesh it holds
+  about one manifold for each triangle the broad phase pairs with a body, so the bytes,
+  the copy and the step grow with the triangles within the bodies' reach: 128 manifolds
+  and 61 kB of narrow phase under 32 bodies on 2 m cells, 19,718 and 3.26 MB on 62 mm
+  cells, in the first review's probe (`physics-api`'s README, "What a bound collision
+  costs", has the table and the load). What bounds the density is the rule the
+  milestone's plan names (D174).
 - **`structure_hash`** is over a byte image this file states once it exists: the
   vertices and the triangles as stored and every node of the tree, bounds and links, in
   storage order, so that a difference in any float the build computed changes it.
-- **The measurements** the budget is set from (printed, not asserted): the host bytes a
-  cooked byte of a built mesh occupies, and the build's time a triangle.
+- **The measurements** the lane owes, printed and not asserted. What the budget is set
+  from: the host bytes a cooked byte of a built mesh occupies, and the build's time a
+  triangle. The free's time at the largest budgeted mesh, on the three platforms: the
+  last holder of a structure may be a prediction slot evicted inside a tick, or
+  presentation, and nothing moves the free off a frame (`physics-api`'s README, "Who
+  holds it"), which is accepted at the cost below and is not yet known for an allocator
+  that hands the memory back to the system at once. And, on a quiet machine into a full
+  ring, a slot's take and the step over a mesh at the density the plan's rule allows.
+  The concurrency review's probe gives the figures to expect (one flat grid a row, built
+  and dropped on a performance core of an Apple M1 at a load average of about 20; a
+  reviewer's probe on a loaded machine, which the lane's own measurement replaces):
+
+  | Triangles | Host bytes live | Build | Last drop, median | Collider-set clone |
+  |---|---|---|---|---|
+  | 8,192 | 1,445,136 | 1.9 ms | 0.5 µs | 0.17 µs |
+  | 32,768 | 5,773,584 | 9.1 ms | 1.1 µs | 0.42 µs |
+  | 131,072 | 23,081,232 | 39.9 ms | 1.8 µs | 0.46 µs |
+  | 524,288 | 92,299,536 | 177 ms | 1.6 µs | 0.38 µs |
+  | 1,048,352 | 184,544,976 | 308 ms | 1.3 µs | 0.42 µs |
+
+  About 0.3 µs a triangle to build, about 7.3 host bytes a cooked byte, a clone of the
+  collider set that does not grow with the mesh, and a last drop of 22 µs at the most.
+  Not measured: x86-64, Windows and Linux, where the free of 185 MB may take
+  milliseconds, and an efficiency core.
+- **The build is sequential.** At the pin parry's build of a `TriMesh` with no flag
+  (`TriMesh::with_flags`, the binned `Bvh` build and its refit) makes no rayon call and
+  reaches no `libm` function, by the concurrency review's reading; the trace below is
+  what shows it at run time.
 - **The trace** of D145 over the lane's tests, before its first recorded scene.
 
 ## Known gaps

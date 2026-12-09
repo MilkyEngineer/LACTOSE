@@ -18,8 +18,8 @@ use lactose_core::ErrorKind;
 use lactose_ecs::{Executor, LayoutConfig, RegionId};
 use lactose_math::{Scalar, Vec3};
 use lactose_physics_api::conformance::{
-    COLLISION_SNAPSHOT_TICK, COLLISION_TICKS, mesh_queries, mesh_validity, region_collision,
-    terrain,
+    COLLISION_SNAPSHOT_TICK, COLLISION_TICKS, holders, mesh_queries, mesh_validity,
+    region_collision, terrain,
 };
 use lactose_physics_api::{
     BuiltMesh, MeshHit, MeshSurface, MeshVersion, PhysicsBackend, PhysicsConfig, Ray,
@@ -76,11 +76,14 @@ fn the_backend_binds_no_mesh_yet() {
         .bind_collision(collision_key(REGION), version, MeshSurface::default(), &mesh)
         .expect_err("row 165's route is closed by tests `collision-impl` owes; none is here");
     assert_eq!(refused.kind(), ErrorKind::Unsupported);
-    assert_eq!(Arc::strong_count(&mesh), 1);
     backend.unbind_collision(collision_key(REGION));
     let mut after = Vec::new();
     backend.snapshot(&mut after).unwrap();
     assert_eq!(after, before);
+    // Nothing was kept: the caller's was the only reference.
+    let kept = Arc::downgrade(&mesh);
+    drop(mesh);
+    assert!(kept.upgrade().is_none());
 }
 
 #[test]
@@ -93,14 +96,16 @@ fn the_builder_holds_the_mesh_rules() {
 #[ignore = "facade: the builder and the loader are `todo!()` until `collision-impl` (D174)"]
 fn a_mesh_answers_the_listed_queries() {
     let mesh = terrain(mesh_builder()).unwrap();
-    let first = mesh_queries(&mesh).unwrap();
-    // Asking changes nothing: the structure holds no cache and no scratch space.
-    assert_eq!(mesh_queries(&mesh).unwrap(), first);
-    assert_eq!(Arc::strong_count(mesh.built()), 1);
+    let first = mesh_queries(&mesh, 0).unwrap();
+    // Asking changes nothing, in whatever order: the structure holds no cache and no
+    // scratch space.
+    assert_eq!(mesh_queries(&mesh, 0).unwrap(), first);
+    assert_eq!(mesh_queries(&mesh, 7).unwrap(), first);
+    assert_eq!(holders(&mesh), 1);
     // Built again from the same bytes, the structure is the same, node for node.
     let again = terrain(mesh_builder()).unwrap();
     assert_eq!(again.structure_hash(), mesh.structure_hash());
-    assert_eq!(mesh_queries(&again).unwrap(), first);
+    assert_eq!(mesh_queries(&again, 0).unwrap(), first);
 }
 
 #[test]

@@ -22,6 +22,8 @@
 //! # Ok(()) }
 //! ```
 
+use std::sync::Arc;
+
 use lactose_core::{EntityRef, Error, ErrorKind, NetId, PlayerId, Result, StableKey, Tick, xxh64};
 use lactose_ecs::{
     ChannelWriter, ClaimedBy, Commands, Executor, LayoutConfig, Mut, OwnedBy, RegionConfig,
@@ -1114,7 +1116,7 @@ pub const TERRAIN_CELLS: u32 = 16;
 
 /// How many triangles the padded terrain of [`region_collision`] holds beyond the
 /// terrain's, a hundred units below it: a mesh four times the size, for the requirement
-/// that a backend's bytes do not grow with one.
+/// that a backend's bytes carry no vertex, triangle or node of one.
 pub const PADDING_TRIANGLES: u32 = 1_536;
 
 /// How many dynamic capsules [`region_collision`] drops onto the terrain.
@@ -1147,8 +1149,9 @@ pub struct CollisionReport {
     pub physics: Vec<(Tick, u64)>,
     /// [`PhysicsSnapshot::size_in_bytes`](crate::PhysicsSnapshot::size_in_bytes) at
     /// [`COLLISION_SNAPSHOT_TICK`]: two bound meshes cost it two fixed colliders, with
-    /// thirty-two bytes of versions where their shapes would be, and nothing that grows
-    /// with either mesh.
+    /// thirty-two bytes of versions where their shapes would be, and the contact state of
+    /// the walkers that rest on them, which a backend holds a triangle in reach; no
+    /// vertex, triangle or node of either mesh.
     pub snapshot_bytes: usize,
     /// [`CollisionMesh::structure_hash`] of region one's terrain as first loaded.
     pub structure_hash: u64,
@@ -1160,8 +1163,13 @@ pub struct CollisionReport {
 /// (`x`, `z`) the integer `(3 * x + 5 * z) % 4` in eighths of a unit, with the default
 /// [`MeshSurface`](crate::MeshSurface); encoded by [`MeshSource::encode`] and loaded by a
 /// [`CollisionMeshLoader`] over `builder`. Every coordinate is an exact binary fraction,
-/// so the source is the same bits on every host. What a backend's own tests of a mesh
-/// start from, and what [`mesh_queries`] asks.
+/// so the source is the same bits on every host. The vertex at the origin, whose three
+/// components are zero, is written `-0.0` in all three, beside neighbours that hold `0.0`
+/// in the same components: `encode` writes them `0.0`, so the mesh loaded is the one a
+/// source with `0.0` there loads, and a recording of its
+/// [`structure_hash`](CollisionMesh::structure_hash) on three platforms covers the case
+/// (`README.md`, "The cooked form"). What a backend's own tests of a mesh start from, and
+/// what [`mesh_queries`] asks.
 ///
 /// Fails as the encode, the decode or the build fails.
 ///
@@ -1171,6 +1179,20 @@ pub struct CollisionReport {
 #[expect(unused_variables, reason = "facade: `collision-impl` writes the body")]
 pub fn terrain(builder: Box<dyn MeshBuilder>) -> Result<CollisionMesh> {
     todo!("collision-impl")
+}
+
+/// How many hold the structure `mesh` was built into: one for the asset, one for each
+/// solver it is bound into and one for each [`copy`](PhysicsBackend::copy) of such a
+/// solver (`README.md`, "Snapshot and rollback carry the reference"). The `Arc`'s strong
+/// count, for tests alone, which is why it is here and not a method of the asset: no
+/// engine code reads the count to decide anything. A test reads it only while every world
+/// that holds the mesh is driven from the reading thread and is between ticks, since a
+/// bind, a snapshot, a rollback or a slot's eviction on another thread moves it. It
+/// counts holders of the structure the builder returned and cannot see a copy a backend
+/// made of what is inside it.
+#[must_use]
+pub fn holders(mesh: &CollisionMesh) -> usize {
+    Arc::strong_count(mesh.built())
 }
 
 /// A region's collision bound, stepped on, snapshotted, reloaded, unloaded and restored
@@ -1214,24 +1236,30 @@ pub fn terrain(builder: Box<dyn MeshBuilder>) -> Result<CollisionMesh> {
 ///   nothing there; after the unload a ray down onto region two answers nothing.
 /// - The resumed run's world hashes and physics hashes equal the first run's, tick for
 ///   tick, from the tick after the snapshot.
-/// - After every tick and after the restore, the strong count of each mesh's
-///   [`built`](CollisionMesh::built) structure is one for the asset, one if the solver
-///   has it bound, and one for the snapshot if the snapshot was taken while it was bound.
-///   So the restore brought region one's first version and region two's mesh back by
-///   their `Arc`s, and the builder was called once for each mesh loaded and not again:
-///   nothing was built and nothing copied.
+/// - After every tick and after the restore, [`holders`] of each mesh is one for the
+///   asset, one if the solver has it bound, and one for the snapshot if the snapshot was
+///   taken while it was bound. So the restore brought region one's first version and
+///   region two's mesh back by their `Arc`s, and the builder was called once for each
+///   mesh loaded and not again: nothing was built. The count is of the structure the
+///   builder returned and cannot see a copy a backend made of what is inside it: that the
+///   solver's shape is the structure's own is the backend's test (`README.md`, "What
+///   holds each rule", the backend's bind).
 /// - Two further backends from `new_backend` that hold no body, one with the terrain
 ///   bound and one with the terrain of [`PADDING_TRIANGLES`] more triangles, under one
 ///   key and one [`MeshVersion`](crate::MeshVersion), write the same
-///   [`snapshot`](PhysicsBackend::snapshot) bytes: the bytes carry the reference and do
-///   not grow with the mesh. Each then restores those bytes and keeps its own mesh; a
-///   third, with nothing bound, refuses them with `NotFound` and is unchanged; and the
-///   first, restoring the bytes of an empty world, has nothing bound.
+///   [`snapshot`](PhysicsBackend::snapshot) bytes: the bytes carry the reference and no
+///   vertex, triangle or node of the mesh. (With a body in reach they also carry its
+///   contact state against the mesh, which a backend holds a triangle in reach; this
+///   requirement has no body so that the meshes alone differ.) Each then restores those
+///   bytes and keeps its own mesh; a third, with nothing bound, refuses them with
+///   `NotFound` and is unchanged; and the first, restoring the bytes of an empty world,
+///   has nothing bound.
 ///
 /// Fails with `InvalidData` naming the first requirement that does not hold and its tick,
 /// or if the world reports a layout other than `layout`; with what building the simulation
 /// or loading a mesh fails with; and as a step, a copy or a restore fails. Driven with
-/// `Executor::block_on`, so it is called from a test's main thread.
+/// `Executor::block_on`, so it is called from a test's main thread, which is the thread
+/// that reads [`holders`], between ticks.
 ///
 /// [`CollisionMeshLoader`]: crate::CollisionMeshLoader
 /// [`collision_asset`]: crate::collision_asset
@@ -1254,6 +1282,12 @@ pub fn region_collision(
 /// records, equal on every host, and what its thread test compares, since any number of
 /// threads may call this of one mesh while a world that has it bound steps.
 ///
+/// The rows are asked starting at row `first`, taken modulo the list's length, and round
+/// to the row before it; the hash is over the answers in list order whatever was asked
+/// first, so it is the same for every `first`. A recording test passes zero; the thread
+/// test gives each thread its own, so that the threads ask in different orders and every
+/// one must still return the value one thread returned alone.
+///
 /// The list: a ray straight down onto the inside of each triangle of four cells, which
 /// must hit at the height of that triangle's plane within `1e-9` with the triangle's
 /// upward unit normal; the same rays from below, which must hit with the downward normal;
@@ -1269,7 +1303,7 @@ pub fn region_collision(
 ///
 /// Fails with `InvalidData` naming the first row answered otherwise.
 #[expect(unused_variables, reason = "facade: `collision-impl` writes the body")]
-pub fn mesh_queries(mesh: &CollisionMesh) -> Result<u64> {
+pub fn mesh_queries(mesh: &CollisionMesh, first: usize) -> Result<u64> {
     todo!("collision-impl")
 }
 
@@ -1280,19 +1314,27 @@ pub fn mesh_queries(mesh: &CollisionMesh) -> Result<u64> {
 /// terrain's bytes, and the bytes with one appended (`InvalidData`); another format
 /// version and another scalar width (`VersionMismatch`); a vertex count and a triangle
 /// count the bytes cannot hold, and a dependency list that is not empty (`InvalidData`);
-/// and each mesh [`MeshSource::validate`] refuses, written by an encoder that does not
+/// each mesh [`MeshSource::validate`] refuses, written by an encoder that does not
 /// validate, with `validate`'s own message: a friction and a restitution that are NaN,
 /// infinite and negative, no triangle, a vertex with a NaN (in a NaN's other encoding
 /// too) and with an infinite component, an index equal to the vertex count, a triangle
-/// that repeats an index, one that names two equal vertices, and one whose two vertices
-/// differ only in the sign of a zero (`InvalidData`).
+/// that repeats an index, and one that names two equal vertices (`InvalidData`); and the
+/// terrain's bytes with the sign bit set in one zero scalar, of a vertex's component, of
+/// the friction and of the restitution, each refused by the decode, naming the field
+/// (`InvalidData`): the cooked form holds no `-0.0`.
 ///
 /// Accepted, built, and answering a ray onto them with a finite hit: a single triangle;
 /// three distinct collinear points beside a triangle with area; a vertex no triangle
 /// names; two equal triangles; two triangles that cross; a friction and a restitution of
-/// zero and of `-0.0`; a restitution above one; vertices a million units from the origin.
-/// [`MeshSource::encode`] of each accepted mesh decodes to the same value and encodes
-/// again to the same bytes.
+/// zero; a restitution above one; vertices a million units from the origin; and a source
+/// whose friction, restitution and several vertex components are `-0.0`, which
+/// [`MeshSource::encode`] writes as the bytes of the same source with `0.0` in their
+/// place. [`MeshSource::encode`] of each accepted mesh decodes to the same value, a
+/// `-0.0` read as `0.0`, and encodes again to the same bytes.
+///
+/// Of the value alone, with no bytes: [`MeshSource::validate`] and
+/// [`MeshSource::encode`] refuse a triangle whose two vertices differ only in the sign of
+/// a zero, as two equal vertices, and `encode` then appends nothing.
 ///
 /// Fails with `InvalidData` naming the first row treated otherwise.
 ///

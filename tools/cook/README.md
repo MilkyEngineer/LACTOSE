@@ -132,29 +132,45 @@ dependency.
 ## The collision kind
 
 **Declared, not cooked** (D174). `lactose-physics-api` declares the kind's shape
-(`crates/physics-api/README.md`, "A region's collision"), and lane `collision-impl` adds
-its module here under the rule from a source to its kinds, once the cook has regions.
-Nothing in this crate writes the kind today.
+(`crates/physics-api/README.md`, "A region's collision"). Nothing in this crate writes the
+kind today. Two pieces of work write it, and they are not one lane's by this text:
+
+- **What lane `collision-impl` writes**: the kind, its encoding and a source's export.
+  The export is, under `cook-mesh`'s rule from a source to its kinds, one mesh source's
+  triangles as a `MeshSource` in the source's own space, which needs no region and no
+  placement.
+- **Assembling a region's mesh** (the two bullets "One asset a region" and "What goes in
+  it" below) is the cook's, under the row the plan names: it needs the region's
+  placements, which are the output of the cook's region step.
+
+What both are held to:
 
 - **Kind and bytes.** `physics::collision_mesh` at `CollisionMesh::FORMAT_VERSION`, one.
   The bytes are the ones `MeshSource::encode` appends, the form that README states field
   by field, with no dependency. `encode` validates first, so a mesh the rules refuse fails
-  the cook with `MeshSource::validate`'s message and nothing is written. The bytes hold
-  triangles and no acceleration structure: the loader builds that.
+  the cook with `MeshSource::validate`'s message and nothing is written; it writes a
+  `-0.0` as `0.0`, so the bytes hold none. The bytes hold triangles and no acceleration
+  structure: the loader builds that.
+- **A part's surface.** glTF carries no friction, restitution or collision groups, so a
+  source's export carries `MeshSurface::default()` unless `cook-mesh`'s rule comes to
+  name a convention for stating another.
 - **One asset a region.** A region's static collision is one asset, named
   `collision_name(region)`: `regions/`, the region's ID as sixteen lowercase hexadecimal
   digits, `.collision`. It is named for the region and not for a source's path, since
   every reader finds it by `collision_asset(region)` in the region's table, and the
   region's asset set lists it. A region with no static collision has no such asset.
 - **What goes in it.** All of the region's static collision as one mesh in simulation
-  space: its terrain's export, a `MeshSource` from `lactose-terrain`, and the triangles
-  of its static scenery where placed. The module concatenates the parts in an order that
-  is a function of the sources alone, offsets their indices, and neither welds nor
-  reorders within a part: the built structure is a function of the order written. A mesh
-  has one surface, so parts whose `MeshSurface`s differ are refused (`InvalidData`).
+  space: its terrain's export, a `MeshSource` from `lactose-terrain`, and the exports of
+  its static scenery's sources, each moved to where it is placed. The parts are
+  concatenated in an order that is a function of the sources and the placements alone,
+  their indices offset, with no weld and no reorder within a part: the built structure
+  is a function of the order written. A mesh has one surface, so parts whose
+  `MeshSurface`s differ are refused (`InvalidData`).
 - **Its size.** The length of the bytes written is the figure the region collision budget
   reads at run time (`PhysicsConfig::region_collision_bytes`), and the pack's index holds
-  it.
+  it. That figure bounds how much mesh a region has, not how finely it is cut: what
+  bounds the density of its triangles is the rule the milestone's plan names (D174), and
+  where that rule is the cook's, it is checked where the mesh is assembled.
 
 ## The checks
 

@@ -268,6 +268,11 @@ pub trait PhysicsBackend: Send + Sync + 'static {
     /// Fails with `Unsupported` if the backend binds no mesh, which is what the provided
     /// body answers; with `InvalidData` if `mesh` is not a structure this backend's builder
     /// made, or if the backend holds `key` already. A failure changes nothing.
+    ///
+    /// A backend that wraps another forwards this, [`unbind_collision`](Self::unbind_collision),
+    /// [`copy`](Self::copy) and [`restore_copy`](Self::restore_copy) to it: the provided
+    /// bodies answer for a wrapper that does not, and never reach the backend inside
+    /// (`README.md`, "A region's collision", the wrapper rule).
     fn bind_collision(
         &mut self,
         key: StableKey,
@@ -307,9 +312,13 @@ pub trait PhysicsBackend: Send + Sync + 'static {
     /// every body, fixed collider, bound collision and joint with its solver state, and
     /// the key-to-handle map, so that [`restore`](Self::restore) of the bytes rebuilds a
     /// world that steps on identically. No vertex, triangle or node of a bound mesh is
-    /// written, so the bytes do not grow with a mesh. The bytes are a function of the
-    /// state; whether they are stable enough to hash across equal states reached by
-    /// different operation orders is a milestone 1 verification item, not a contract.
+    /// written. A body's contact state against a mesh is written, as against any collider,
+    /// and a backend holds that a triangle within the body's reach: so that part of the
+    /// bytes grows with how finely a mesh is cut under the bodies, and not with the mesh's
+    /// extent (`README.md`, "A region's collision", what it costs). The bytes are a
+    /// function of the state; whether they are stable enough to hash across equal states
+    /// reached by different operation orders is a milestone 1 verification item, not a
+    /// contract.
     /// [`setup`](crate::setup) takes the bytes of the empty world once, and the sync
     /// restores them whenever it has removed every body, so the empty world's bytes must
     /// restore to a world that steps as a newly built one does. They are also what a
@@ -364,7 +373,9 @@ pub trait PhysicsBackend: Send + Sync + 'static {
     /// copy whose bytes this backend's `restore` accepts, whichever backend took it: it
     /// restores the default copy's bytes, and encodes any other copy and restores those. An
     /// override may refuse every copy it did not take, so a wrapper forwards both `copy`
-    /// and `restore_copy` or neither.
+    /// and `restore_copy` or neither; and neither only where its worlds name no region's
+    /// collision, since the bytes restore a bound collision only into a world that holds
+    /// it (`README.md`, "A region's collision", the wrapper rule).
     fn restore_copy(&mut self, copy: &dyn BackendCopy) -> Result<()> {
         let any: &dyn Any = copy;
         if let Some(SnapshotBytes(bytes)) = any.downcast_ref::<SnapshotBytes>() {
