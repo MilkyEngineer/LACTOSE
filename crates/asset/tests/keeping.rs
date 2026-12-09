@@ -8,7 +8,7 @@ use crate::common;
 use common::*;
 use lactose_asset::{Storage, Store};
 use lactose_asset_api::{
-    AssetCatalog, AssetId, AssetResidency, AssetSet, CookedAsset, LoadPriority,
+    AssetCatalog, AssetId, AssetResidency, AssetSet, CookedAsset, LoadPriority, PublishedAssets,
 };
 
 const NOW: LoadPriority = LoadPriority(0);
@@ -189,5 +189,59 @@ fn fifty_holds_released_at_once_keep_what_the_sweep_keeps() {
     let now = stats(&store);
     assert_eq!(now.cancelled + now.unloaded, 50 * MEMBERS, "each load cancelled or unloaded");
     assert_eq!((now.charged_bytes, now.holds), (0, 0), "nothing is left charged or held");
+    env.shutdown();
+}
+
+/// What the count says of holds (`held`) is taken away with the rest of what a region
+/// passes. A dependency `d` that a held `x` and a requested `y` both declare is reached
+/// by `y` alone once the hold is released, and no hold reaches it then. The check after
+/// every step fails if the region's own held reach were left counted as from outside.
+#[test]
+fn a_shared_dependency_is_unheld_once_the_hold_that_reached_it_is_released() {
+    let env = Env::new("keeping_unheld");
+    let (loaders, _) = test_loaders();
+    let store = env.store(loaders);
+    let (d, x, y) = (id("unheld d"), id("unheld x"), id("unheld y"));
+    env.provide(
+        &store,
+        &[(d, text(b"unheld d", [])), (x, text(b"unheld x", [d])), (y, text(b"unheld y", [d]))],
+    );
+    store.request_newest(y, NOW);
+    env.settle(&store);
+    let hold = store.hold(&set_of([x]), NOW);
+    env.settle(&store);
+    store.release(hold).unwrap();
+    env.settle(&store);
+    assert!(store.newest(d).ready().is_some(), "d stays for y");
+    env.shutdown();
+}
+
+/// A renaming that asks more of a load already reached counts what the load passes on
+/// again. `x`'s version `b`, which declares `d`, is loading for an exact request at 0 when
+/// a retirement names it again in place of the version a hold at 9 was loading, so the
+/// renaming asks 9 of `b`'s load. Without the count kept at the renaming, taking away
+/// what the load passes at 9 finds nothing counted there.
+#[test]
+fn a_renaming_that_asks_more_of_a_reached_load_counts_what_it_passes_again() {
+    let env = Env::new("keeping_rename_asked");
+    let (loaders, gate) = test_loaders();
+    let store = env.store(loaders);
+    let (d, x) = (id("rename asked d"), id("rename asked x"));
+    let b = gated(b"rename asked x, b", [d]);
+    let b_version = b.version();
+    let first = env.pack(&[(d, text(b"rename asked d", [])), (x, b)], Storage::Raw);
+    env.mount(&store, first).unwrap();
+    let second = env.pack(&[(x, gated(b"rename asked x, a", []))], Storage::Raw);
+    env.mount(&store, second.clone()).unwrap();
+    gate.hold(b"rename asked x, a");
+    gate.hold(b"rename asked x, b");
+    store.request(x, b_version, NOW);
+    let high = store.hold(&set_of([x]), LoadPriority(9));
+    gate.wait_entered(b"rename asked x, a");
+    store.retire(&second).unwrap();
+    gate.open_all();
+    env.settle(&store);
+    store.release(high).unwrap();
+    env.settle(&store);
     env.shutdown();
 }
