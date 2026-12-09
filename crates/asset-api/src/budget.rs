@@ -29,8 +29,9 @@ pub struct LoadPriority(pub u8);
 /// with nothing read and no loader run. A store unloads nothing to make room.
 ///
 /// The charge follows residency and nothing else. Content that only a handle keeps alive
-/// after the store unloaded its version is not charged: whoever keeps the handle accounts
-/// for it, as a renderer does that is still carrying an asset when its region is released.
+/// after the store unloaded its version is not charged, as a renderer's handles keep an
+/// asset it is still carrying when its region is released. Nothing counts that memory yet:
+/// lane `budgets` owes it (`README.md`, "A region's set reaching a renderer").
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct MemoryBudget {
     /// Bytes of loaded asset data resident at once, summed over every published version
@@ -48,15 +49,22 @@ impl MemoryBudget {
 ///
 /// A load is **in the window** from the moment the store starts it, before its read is
 /// submitted, until its loader's call has returned, or until it fails or is cancelled
-/// before that. That is the span in which it holds its read's buffers, with one
-/// exception: a load cancelled while its loader's call is under way leaves the window at
-/// the cancellation, and the call runs to its end with its buffer, so the bound can be
-/// passed by such loads alone and for no longer than each one's call. A load that only
-/// waits for its dependencies is outside the window. A store starts a load only while the
-/// sizes of the loads in the window, with its own, stay within the limit, so an accepted
-/// load may wait; a load whose size alone is past the limit could never start and is
-/// refused when it is accepted, as [`MemoryBudget`] refuses. The memory budget is applied
-/// first: a load past both limits is refused by that one and counted once.
+/// before that. A load that only waits for its dependencies is outside the window. A store
+/// starts a load only while the sizes of the loads in the window, with its own, stay
+/// within the limit, so an accepted load may wait; a load whose size alone is past the
+/// limit could never start and is refused when it is accepted, as [`MemoryBudget`]
+/// refuses. The memory budget is applied first: a load past both limits is refused by that
+/// one and counted once.
+///
+/// A started load that is cancelled leaves the window at the cancellation, so that the
+/// window admits the next load at once and no accepted load waits on work nobody wants.
+/// What it had begun runs on outside the window: a read already running on an IO thread
+/// runs to its end with its buffer, and a loader's call already under way, or the task
+/// that would make it, runs on its background worker until the call returns or the task
+/// next yields. So the window bounds the loads a store has in flight, and not the bytes
+/// their work holds: those are within the window, plus one loader's call for each
+/// background worker, plus one read for each IO thread, each at the size of the load it
+/// serves.
 ///
 /// The type lives here and not in `lactose-io`: the bound is on what a store submits, and
 /// only the store sees how long a load holds a buffer. `lactose-io` runs what it is given

@@ -146,11 +146,52 @@ impl UntypedHandle {
         };
         asset.downcast_ref().ok_or(wrong_kind(self.id, self.version))
     }
+
+    /// A reference to this handle's version that does not keep its content alive.
+    #[must_use]
+    pub fn downgrade(&self) -> WeakHandle {
+        let asset = self.asset.as_ref().map(Arc::downgrade);
+        WeakHandle { id: self.id, version: self.version, kind: self.kind, asset }
+    }
 }
 
 impl core::fmt::Debug for UntypedHandle {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "UntypedHandle({:#018x} at {:#018x})", self.id.to_bits(), self.version.to_bits())
+    }
+}
+
+/// A published version known by a reference that does not keep its content alive.
+///
+/// What a store's published state holds, while the store's own state keeps the handle, so
+/// that content is dropped by the step that unloads it or by its last handle, and never
+/// by a lookup that held the last reference to a replaced state (`README.md`, "Lookups
+/// and steps"). Nothing a reader is given is weak: a lookup upgrades before it answers.
+#[derive(Clone)]
+pub struct WeakHandle {
+    id: AssetId,
+    version: AssetVersion,
+    kind: AssetKind,
+    /// `None` for an index-only handle, which has no content to drop.
+    asset: Option<std::sync::Weak<dyn Any + Send + Sync>>,
+}
+
+impl WeakHandle {
+    /// The handle, while something else keeps its content alive; `None` once the content
+    /// has been dropped. An index-only handle's weak form always upgrades.
+    #[must_use]
+    pub fn upgrade(&self) -> Option<UntypedHandle> {
+        let asset = match &self.asset {
+            Some(asset) => Some(asset.upgrade()?),
+            None => None,
+        };
+        Some(UntypedHandle { id: self.id, version: self.version, kind: self.kind, asset })
+    }
+}
+
+impl core::fmt::Debug for WeakHandle {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "WeakHandle({:#018x} at {:#018x})", self.id.to_bits(), self.version.to_bits())
     }
 }
 
@@ -193,21 +234,32 @@ impl PinnedTable {
     /// names ([`AssetResidency`](crate::AssetResidency)), and
     /// [`AssetResidency::pinned`](crate::AssetResidency::pinned) is the pinning that no
     /// unloading can come between.
+    ///
+    /// The answer is what `get` of each entry gives, and the store gives it through
+    /// [`PublishedAssets::pin_table`]: a store whose lookups read a published state reads
+    /// it once for the whole table, so the pinning is one lookup.
     pub fn pin(store: &dyn PublishedAssets, table: &VersionTable) -> Readiness<Self> {
-        let mut assets = Vec::with_capacity(table.len());
-        let mut pending = false;
-        for (id, version) in table.iter() {
-            match store.get(id, version) {
-                Readiness::Ready(handle) => assets.push(handle),
-                Readiness::Pending => pending = true,
-                Readiness::Failed(failure) => return Readiness::Failed(failure),
-            }
-        }
-        if pending {
-            Readiness::Pending
-        } else {
-            Readiness::Ready(Self { table: table.clone(), assets })
-        }
+        store.pin_table(table)
+    }
+
+    /// The pinned table of `table` with `handles`, one for each entry in the table's
+    /// order, which is ascending [`AssetId`]; or `None` unless each handle names its
+    /// entry's identity and version, one for one.
+    ///
+    /// For a store, which builds the table of [`AssetResidency::pinned`] and of
+    /// [`PublishedAssets::pin_table`] from one reading of its own state and hands the
+    /// handles over whole: nothing is asked of a store, and no lock is taken. A caller
+    /// with a table to pin calls [`PinnedTable::pin`].
+    ///
+    /// [`AssetResidency::pinned`]: crate::AssetResidency::pinned
+    #[must_use]
+    pub fn from_handles(table: VersionTable, handles: Vec<UntypedHandle>) -> Option<Self> {
+        let matches = handles.len() == table.len()
+            && table
+                .iter()
+                .zip(&handles)
+                .all(|((id, version), handle)| (handle.id(), handle.version()) == (id, version));
+        matches.then_some(Self { table, assets: handles })
     }
 
     /// The table this was pinned from.
@@ -242,6 +294,27 @@ impl PinnedTable {
             Ok(index) => self.assets[index].downcast_ref(),
             Err(_) => Err(AssetFailure { id, version: None, kind: ErrorKind::NotFound }),
         }
+    }
+}
+
+/// The provided body of [`PublishedAssets::pin_table`]: one `get` for each entry.
+pub(crate) fn pin_each<S: PublishedAssets + ?Sized>(
+    store: &S,
+    table: &VersionTable,
+) -> Readiness<PinnedTable> {
+    let mut assets = Vec::with_capacity(table.len());
+    let mut pending = false;
+    for (id, version) in table.iter() {
+        match store.get(id, version) {
+            Readiness::Ready(handle) => assets.push(handle),
+            Readiness::Pending => pending = true,
+            Readiness::Failed(failure) => return Readiness::Failed(failure),
+        }
+    }
+    if pending {
+        Readiness::Pending
+    } else {
+        Readiness::Ready(PinnedTable { table: table.clone(), assets })
     }
 }
 
@@ -336,6 +409,62 @@ mod tests {
         let unread =
             AssetFailure { id: high, version: Some(version), kind: ErrorKind::Unsupported };
         assert_eq!(pinned.get(AssetRef::<Text>::new(high)).err(), Some(unread));
+    }
+
+    /// A store that answers a whole table at once, as one whose lookups read a published
+    /// state does, and answers no single `get`.
+    struct Whole(Vec<UntypedHandle>);
+
+    impl PublishedAssets for Whole {
+        fn request(&self, _id: AssetId, _version: AssetVersion, _priority: crate::LoadPriority) {}
+
+        fn get(&self, _id: AssetId, _version: AssetVersion) -> Readiness<UntypedHandle> {
+            Readiness::Pending
+        }
+
+        fn pin_table(&self, table: &VersionTable) -> Readiness<PinnedTable> {
+            PinnedTable::from_handles(table.clone(), self.0.clone())
+                .map_or(Readiness::Pending, Readiness::Ready)
+        }
+    }
+
+    #[test]
+    fn a_table_is_pinned_through_the_store_or_built_from_its_handles() {
+        let (low, high) = (AssetId::from_bits(3), AssetId::from_bits(9));
+        let (one, two) = (AssetVersion::from_bits(1).unwrap(), AssetVersion::from_bits(2).unwrap());
+        let handle = |id, version| UntypedHandle::from_index(id, version, Text::KIND);
+        let mut table = VersionTable::new();
+        table.set(low, one);
+        table.set(high, two);
+
+        let whole = Whole(vec![handle(low, one), handle(high, two)]);
+        let pinned = PinnedTable::pin(&whole, &table).ready().expect("the store's whole answer");
+        assert_eq!(pinned.table(), &table);
+
+        let from = |handles: Vec<UntypedHandle>| PinnedTable::from_handles(table.clone(), handles);
+        assert!(from(vec![handle(low, one), handle(high, two)]).is_some());
+        assert!(from(vec![handle(high, two), handle(low, one)]).is_none(), "out of order");
+        assert!(from(vec![handle(low, one)]).is_none(), "one short");
+        assert!(from(vec![handle(low, one), handle(high, one)]).is_none(), "another version");
+        let extra = vec![handle(low, one), handle(high, two), handle(high, two)];
+        assert!(from(extra).is_none(), "one too many");
+        assert!(PinnedTable::from_handles(VersionTable::new(), Vec::new()).is_some());
+    }
+
+    #[test]
+    fn a_weak_handle_upgrades_while_its_content_lives() {
+        let (id, version) = (AssetId::from_bits(5), AssetVersion::from_bits(4).unwrap());
+        let strong = UntypedHandle::new(id, version, Text("five".into()));
+        let weak = strong.downgrade();
+        let upgraded = weak.upgrade().expect("the content lives");
+        assert_eq!((upgraded.id(), upgraded.version(), upgraded.kind()), (id, version, Text::KIND));
+        assert_eq!(upgraded.downcast::<Text>().map(|text| text.0.clone()), Ok("five".to_owned()));
+        drop(strong);
+        assert!(weak.upgrade().is_none(), "the weak form kept nothing");
+
+        let indexed = UntypedHandle::from_index(id, version, Text::KIND).downgrade();
+        let upgraded = indexed.upgrade().expect("nothing to drop");
+        assert!(upgraded.is_index_only() && upgraded.version() == version);
     }
 
     #[test]

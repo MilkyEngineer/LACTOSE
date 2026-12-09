@@ -8,7 +8,7 @@
 use lactose_core::{Error, ErrorKind};
 
 use crate::budget::LoadPriority;
-use crate::handle::{AssetHandle, UntypedHandle};
+use crate::handle::{AssetHandle, PinnedTable, UntypedHandle};
 use crate::id::{Asset, AssetId, AssetRef};
 use crate::version::{AssetSet, AssetVersion, VersionTable};
 
@@ -197,6 +197,18 @@ pub trait PublishedAssets: Send + Sync {
     /// `version` from their region's [`VersionTable`]. `Failed` carries the failure of the
     /// last load of it to end.
     fn get(&self, id: AssetId, version: AssetVersion) -> Readiness<UntypedHandle>;
+
+    /// What [`PinnedTable::pin`] answers for `table`: callers call that function, and it
+    /// calls this.
+    ///
+    /// The answer is the one `get` of each entry gives, combined as `PinnedTable::pin`
+    /// states, and the provided body makes exactly those lookups. A store whose lookups
+    /// read a published state overrides it to answer the whole table from one reading of
+    /// that state, building the table with [`PinnedTable::from_handles`], so that pinning
+    /// a table is one lookup and not one for each entry (`README.md`, "Lookups and steps").
+    fn pin_table(&self, table: &VersionTable) -> Readiness<PinnedTable> {
+        crate::handle::pin_each(self, table)
+    }
 }
 
 /// The catalogue of a store: which version of each asset is the current one.

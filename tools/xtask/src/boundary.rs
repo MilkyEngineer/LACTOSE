@@ -50,14 +50,14 @@ const PIN_FLAGS: [&str; 2] = ["-C", "target-cpu=x86-64-v3"];
 /// Every entry of the reference lint file that is neither a thread route nor in
 /// [`NOT_THREAD_ROUTES`], in the file's order: the float methods and the trait routes to them,
 /// the executor's worker index and the methods of its re-export, files, the environment,
-/// subprocesses and the network, CPUID, the types, and the macros of run-time CPU feature
-/// detection.
+/// subprocesses and the network, CPUID, the types, the residency view of `lactose_asset_api`
+/// and its hold names, and the macros of run-time CPU feature detection.
 /// The check requires the reference's entries to be exactly this list, [`THREAD_ROUTES`] and
 /// [`NOT_THREAD_ROUTES`], each in the table [`pinned_table`] names, so a ban deleted from the
 /// reference and every copy is reported, and so is one moved to another table, where clippy
 /// no longer applies it, or one added without being pinned here. `allow-invalid` keeps clippy
 /// quiet about an entry whatever happens to it, and no test uses most of them.
-const REQUIRED_LINT_PATHS: [&str; 279] = [
+const REQUIRED_LINT_PATHS: [&str; 281] = [
     "f32::min",
     "f32::max",
     "f32::clamp",
@@ -335,6 +335,8 @@ const REQUIRED_LINT_PATHS: [&str; 279] = [
     "std::os::unix::net::UnixListener",
     "std::os::unix::net::UnixStream",
     "std::process::Command",
+    "lactose_asset_api::HoldId",
+    "lactose_asset_api::AssetResidency",
     "std::arch::is_x86_feature_detected",
     "std::arch::is_aarch64_feature_detected",
 ];
@@ -347,7 +349,7 @@ const PINNED_MACROS: [&str; 2] =
 
 /// The pinned entries that belong under `disallowed-types`, in the reference's order; every
 /// other pinned entry outside [`PINNED_MACROS`] belongs under `disallowed-methods`.
-const PINNED_TYPES: [&str; 37] = [
+const PINNED_TYPES: [&str; 39] = [
     "std::time::Instant",
     "std::time::SystemTime",
     "std::collections::HashMap",
@@ -385,6 +387,8 @@ const PINNED_TYPES: [&str; 37] = [
     "std::os::unix::net::UnixListener",
     "std::os::unix::net::UnixStream",
     "std::process::Command",
+    "lactose_asset_api::HoldId",
+    "lactose_asset_api::AssetResidency",
 ];
 
 /// Every route to a thread outside an executor that the reference lint file bans (sections 5.1,

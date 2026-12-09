@@ -15,8 +15,9 @@ before milestone 3 is implemented and tested: identity, versions, handles, loade
 earlier store traits, `conformance::run` and the reference store behind it. Of the amendment,
 every signature is final and these have their bodies: the values (`HoldId`, `ResidencyStats`,
 `Budgets`, `IoBudget`), `UntypedHandle::from_index` and `is_index_only`,
-`PinnedTable::handles`, `ErasedLoader::load_checked`, `CheckedVersion`, and the static
-assertions in `lib.rs`. These are `todo!()` until lane `residency-impl`: `VersionCheck`'s
+`PinnedTable::handles` and `from_handles`, `PublishedAssets::pin_table`'s provided body,
+`WeakHandle` and `UntypedHandle::downgrade`,
+`ErasedLoader::load_checked`, `CheckedVersion`, and the static assertions in `lib.rs`. These are `todo!()` until lane `residency-impl`: `VersionCheck`'s
 three bodies, and the reference store's `AssetResidency` and `ResidencyHarness`. No test
 that runs reaches one; "Conformance" says how.
 
@@ -43,11 +44,12 @@ cooker are written against this surface.
 | `VersionTable` | The versions one region sees. Sorted, comparable, hashable |
 | `AssetSet` | The assets a region declares. Sorted. `lactose-bundle` embeds it in a baseline |
 | `AssetHandle<T>`, `UntypedHandle` | Shared ownership of one published version's content. `UntypedHandle::from_index` makes the index-only form, for a kind the binary has no loader for; `is_index_only` tells the two apart |
-| `PinnedTable` | A version table plus a handle to everything in it: how boundary code reads assets. `handles` lends the handles as one slice in ascending `AssetId` order, which is how a region's set is handed on whole |
+| `WeakHandle` | A published version by a reference that does not keep its content alive (`UntypedHandle::downgrade`, `upgrade`): what a store's published state holds, so that no lookup drops content |
+| `PinnedTable` | A version table plus a handle to everything in it: how boundary code reads assets. `handles` lends the handles as one slice in ascending `AssetId` order, which is how a region's set is handed on whole. `pin` asks the store, through `PublishedAssets::pin_table`; `from_handles` is how a store builds one from a single reading of its own state |
 | `Processor`, `Loader`, `ErasedLoader` | Source to cooked bytes, and cooked bytes to a runtime asset. `ErasedLoader::load` checks the version and decodes in one call; `load_checked` decodes content a `VersionCheck` has verified |
 | `VersionCheck`, `CheckedVersion` | The version check fed in pieces, and the proof it ends with |
 | `CookedAsset`, `CookedHeader` | A processor's output, and the part of it a pack index records |
-| `PublishedAssets` | The `dyn` resource a boundary world receives: request and lookup by exact version |
+| `PublishedAssets` | The `dyn` resource a boundary world receives: request and lookup by exact version. `pin_table` is provided: one `get` for each entry, which a store with a published state overrides to read that state once for the whole table |
 | `AssetCatalog` | The `dyn` resource code outside the boundary receives: adds newest, `resolve` and `generation` |
 | `AssetResidency` | The `dyn` resource the streaming driver receives: `hold`, `pinned`, `release`, `unload`, `set_budgets`, `stats`. A catalogue too |
 | `HoldId` | The name of one hold. Process-local, never persisted, never a key of anything inside the boundary |
@@ -71,10 +73,10 @@ what gives it, with no workaround.
 | `stream-design`, `stream-impl`: the streaming driver in `lactose-app` | To keep a region's set resident at a priority that follows its anchor; to learn when the set is published, as one table it can journal and pin; to let the set go when the region unloads; a refusal as a value and a counter; row 132's pin | `hold(set, priority)` and its `HoldId`, which the driver keeps in its own map under the `RegionId`. `pinned(hold)`: `Ready` carries the `PinnedTable`, whose `table()` is what `TickInput::assets` journals and whose handles need no second trip to the store, so the pin that replaces `Cooked::pin` cannot lose a race with an unloading. `release(hold)`. A second hold at the new priority, then a release of the first, to follow the anchor. `Readiness::Failed(AssetFailure)` from `pinned`, with `ErrorKind::ResourceExhausted` for a budget's refusal, which is the failure that reaches both ends; `ResidencyStats` for the counters. `RegionBaseline::lookup` in `lactose-asset` takes the catalogue a `&dyn AssetResidency` coerces to |
 | The renderer's entry for a region (`Renderer::admit`, `Renderer::release`, branch `scene-design`) | A region's assets whole, as the store pinned them, without naming the store; and no promise extracted from it at a release | `PinnedTable::handles()`: the slice `RegionArrival::assets` borrows. "A region's set reaching a renderer and leaving it" |
 | `io-measure` (rows 127 to 129) | To vary the pool and the bound on loads in flight independently, and read the peak | `IoBudget::in_flight_bytes` through `set_budgets`; `ResidencyStats::in_flight_peak`. `lactose-io` is unchanged: its queue stays first in, first out, and a request carries no priority, since the store submits a read only when the window admits its load |
-| `watch` (rows 139, 140, 143) | A superseded version to leave memory, and a replaced pack to leave the mount order and close | A hold keeps the current version only, so a re-cooked asset's old version is unloaded in the step that makes the new one current, unless a request claimed it; `unload` withdraws a claim. `Store::retire` in `lactose-asset` |
+| `watch` (rows 139, 140, 143) | A superseded version to leave memory, and a replaced pack to leave the mount order and close | A hold keeps the current version only, so a re-cooked asset's old version is unloaded in the step that makes the new one current, unless a request claimed it; `unload` withdraws a claim. `Store::retire` in `lactose-asset`. Cooked packs may overlap, so replacing a set of them with no shadowed version named in between may need a primitive on `lactose-asset` that replaces a set in one step, which `watch` owes (`crates/asset/README.md`, "Retiring a pack") |
 | `budgets` (row 138; plan decision 5.14) | Each streaming budget as a number it can set, a refusal that is a value and a counter, a test that provokes it, and the peaks to choose the number from | `Budgets` through `set_budgets`; `ResourceExhausted`; `refused_resident` and `refused_in_flight`; `charged_peak` and `in_flight_peak`; the checks `the_resident_budget_refuses_a_load` and `a_load_larger_than_the_window_is_refused`. The count of regions resident at once is the driver's own budget, over its holds |
 | The headless binary (plan decision 5.11) | To resolve and pin a region's set that names meshes and textures, with no renderer linked and no art read | A kind with no loader is published from the index: `resolve` and `pinned` are `Ready`, the entry is an index-only handle, nothing is read and nothing is charged |
-| `ecs`, `sim`, `bundle`, `persist`, `anim`, the binaries and tests that implement `PublishedAssets` | To build unchanged | The two earlier traits gain no method. A store that does not implement `AssetResidency` unloads nothing |
+| `ecs`, `sim`, `bundle`, `persist`, `anim`, the binaries and tests that implement `PublishedAssets` | To build unchanged | The two earlier traits gain no required method: `PublishedAssets::pin_table` is provided, and its body makes the lookups `PinnedTable::pin` made before. A store that does not implement `AssetResidency` unloads nothing |
 
 ## Behaviour the signatures cannot express
 
@@ -200,19 +202,23 @@ The words, as `AssetResidency`'s doc comment defines them.
 - A load in flight is **wanted** while a claim is on its version, while it loads the version
   the index names for a member of a live hold, or while a wanted load or a kept resident
   current version declares its asset and it loads the version the index names for that
-  asset. A load that nothing wants is **cancelled** in the step that ends its last wanting.
+  asset. A load that nothing wants is **cancelled** in the step that ends its last wanting,
+  and one that a change of the index ends the wanting of is replaced ("Renaming").
 - A store **accepts** a load in the step of the call that asks for it, a dependency's in the
   step that accepts its dependant's **(ahead)**. A load **starts** when the store lets it
   into the window, and **ends** when it is published, fails, is refused or is cancelled.
-  Every accepted load ends.
+  Every accepted load ends, and nothing waits on a cancelled load: a dependant that waited
+  for one waits for its replacement ("Renaming") or is cancelled with it.
 
 **Unloading.** After the step, `get` of the version is `Pending`; if it was its asset's
 current version the asset has none; the generation has moved, in that step; the version
 counts in `ResidencyStats::unloaded`. Recorded failures are untouched, and so is every answer
 for another version or another asset. Asking for the version again loads it again. The store
-keeps nothing of what it unloaded: once the call that made the step has returned, and the
-lookups under way with it, the content lives as long as the handles and tables that refer to
-it and is dropped with the last of them.
+keeps nothing of what it unloaded. Content is dropped by one of two things only: the step's
+own effects, which drop the store's reference after the store's lock is let go and before the
+call that made the step returns; or the last handle or pinned table that refers to it, on the
+thread that drops that, when one outlives the step. A lookup never drops content
+("Lookups and steps").
 
 **Cancelling.** A load that has not started never starts: nothing of it is read and its
 loader never runs. One that has started may run to the end of its loader's call, and its
@@ -220,6 +226,19 @@ result is dropped. Either way it publishes nothing and records nothing, the answ
 version stay what they were before it was accepted, the generation does not move, what it
 charged is given back in the step, and it counts in `ResidencyStats::cancelled`. A cancelled
 load can be asked for again.
+
+**Renaming.** A load wanted only as the load of the version the index names, for a member of
+a live hold or for a dependency of a wanted load or a kept version, is no longer wanted once
+the index names another version of its asset, and is cancelled in the step that renames it.
+In that step the store asks for the asset again, as `request_newest` does at the cancelled
+load's priority, and places no claim: it accepts the load of the newly named version, wanted
+on the same terms as the cancelled one; or makes that version current, if it is published;
+or, if the index names no version and the asset has no current version, records the failure
+`request_newest` records, which moves the generation. A dependant that waited for the
+cancelled load waits for its replacement, and fails with the replacement's failure as with
+any dependency's. So a hold whose load was renamed still ends in a move of the generation,
+and every accepted load ends. A load a claim wants is not renamed: the claim is on its
+version, and the load goes on.
 
 **A hold.** `hold` does for every member of its set, in ascending `AssetId` order and in one
 step, what `request_newest` does at the hold's priority, the failure recorded for a member the
@@ -275,8 +294,15 @@ version was unloaded is not charged.
 
 **The window.** A load is in the window from the moment the store starts it, before its read
 is submitted, until its loader's call has returned, or until it fails or is cancelled before
-that; a load cancelled inside its loader's call leaves the window at the cancellation. A load
-that only waits for its dependencies is outside. A store starts a load only while the sizes
+that. A load that only waits for its dependencies is outside. A started load that is
+cancelled leaves the window at the cancellation, so that the next waiting load can start at
+once; what it had begun runs on outside the window: a read already running on an IO thread
+to its end, and a loader's call already under way, or the task that would make it, until the
+call returns or the task next yields. So the window bounds the loads a store has in flight,
+and not the bytes their work holds: those are within the window, plus one loader's call for
+each `Background` worker and one read for each IO thread, each at the size of the load it
+serves. A loader may be called again for a version while a cancelled call for it still
+runs (`Loader`). A store starts a load only while the sizes
 in the window, with its own, stay within `IoBudget::in_flight_bytes`. A load larger than the
 whole window could never start: it is refused where it is accepted, as the memory budget
 refuses, and counts in `refused_in_flight`. The memory budget is applied first, so a load
@@ -295,9 +321,10 @@ larger window starts waiting loads in the step. A smaller one refuses, in the st
 waiting load larger than the whole new window, so that no accepted load waits for ever; the
 generation moves with each failure it records and not otherwise.
 
-**The reading.** `stats` is one consistent reading, of the state after some whole step. The
-counts are of the store's whole life and never fall; the two peaks are the highest values
-their gauges have had. They change with steps that leave every other answer alone, so the
+**The reading.** `stats` is one consistent reading, of the state after some whole step.
+`resident_bytes`, `charged_bytes`, `in_flight_bytes` and `holds` are gauges, which rise and
+fall with the state; the four counts are of the store's whole life, and the two peaks are the
+highest values their gauges have had, and neither ever falls. They change with steps that leave every other answer alone, so the
 generation does not say when to read them again.
 
 ### Lookups and steps **(ahead)**
@@ -307,8 +334,8 @@ load or for a loader.
 
 | Call | Is a | Takes | May wait behind | Called from |
 |---|---|---|---|---|
-| `get`, `newest`, `resolve`, `generation`, `pinned`, `stats`; the typed forms; each `get` that `PinnedTable::pin` makes | lookup | the lock on the store's published state, once, for one clone of a reference | another holder of that lock, for one clone or one store of a reference; never a step, a load, IO or a loader | any thread: the frame thread and frame-critical work outside systems, a tick driver at a sync point, a background task. Never a system, which reads through its region's `PinnedTable` |
-| `request`, `request_newest`, `hold`, `release`, `unload`, `set_budgets` | step | the store's lock for the whole step, then the published state's lock once, to put in place the state the step built | another step, whose length follows what it accepts or ends | setup and teardown: the driver's background task, a tool, a test, and a frame thread only where no frame deadline holds. Never a system or a frame-critical job |
+| `get`, `newest`, `resolve`, `generation`, `pinned`, `stats`; the typed forms; `PinnedTable::pin`, through `pin_table`, which reads the state once for the whole table | lookup | a read lock of one of the published state's two slots, tried and never waited for, for one clone of a reference | nothing: a try that fails moves to the other slot, and a lookup tries again only while the step's writer moves between the slots; never a step, a load, IO or a loader | any thread: the frame thread and frame-critical work outside systems, a tick driver at a sync point, a background task. Never a system, which reads through its region's `PinnedTable` |
+| `request`, `request_newest`, `hold`, `release`, `unload`, `set_budgets` | step | the store's lock for the whole step, then each slot's write lock in turn, to put in place the state the step built | another step, whose length follows what it accepts or ends; at a slot, a lookup's read of it, one clone long | setup and teardown: the driver's background task, a tool, a test, and a frame thread only where no frame deadline holds. Never a system or a frame-critical job |
 | A store's own steps: a load's start and its end, and in SILO a mount's indexing and `Store::retire` | step | as a step | another step | the store's background tasks; the watch loop or a tool |
 | A read through an `AssetHandle`, an `UntypedHandle` or a `PinnedTable` | neither | nothing | nothing | any thread, systems included |
 
@@ -316,23 +343,60 @@ load or for a loader.
   and the reading of `stats` are fields of it, so a lookup never sees a change the generation
   does not show, nor the reverse (D136's one linearisation point).
 - A step is atomic with respect to every lookup and every other step.
-- The published state's lock is the one lock a store puts on the per-frame path, and is of
-  the class architecture section 3 permits there outside systems: held for a constant-time
-  exchange of one reference, never across a wait, IO, a loader, the dropping of a state or
-  code a caller supplies. D173 proposes the sentence that names it.
-- A lookup pays for what it reads and for letting go of the state it read. A lookup under way
-  when a step replaces the state may hold the last reference to the replaced one, and then
-  drops it on its own thread, with the content of any version that step unloaded which no
-  handle holds. That is the one cost of a step a lookup can carry, and a lookup made after
-  the step's call has returned never carries it.
+- The published state is held in two slots, each a `std::sync::RwLock` over one reference to
+  it. A step, under the store's lock, writes the state it built into the first slot and then
+  into the second, holding each slot's write lock for the exchange of that reference and no
+  longer, and never both at once. A lookup `try_read`s the first slot, then the second if that
+  try fails, and starts again with the first if both fail; it holds a read lock for one clone
+  of the reference and reads with no lock held. It never waits on a slot.
+- A lookup is linearisable. A step takes effect when its writer lets go of the first slot.
+  The writer is the only one that writes, one step at a time, so a try of a slot fails only
+  while the writer holds that slot or waits for it; then the other slot holds the state
+  before the step being written or a later one, and every state a lookup reads was the latest
+  at some instant within the lookup. Both tries fail only if the writer left the slot tried
+  first and reached the other in between, so each round a lookup repeats is paid for by a
+  slot write that ended during the lookup, two for each step, and steps are made one at a
+  time: a lookup is lock-free, not wait-free, and repeats only while steps end around it. A
+  writer preempted inside a slot holds that slot alone, and the other answers. The writer can
+  wait at a slot for a lookup's read of it, which is one clone long.
+- The two slots are the locks a store puts on the per-frame path, of the class architecture
+  section 3 permits there outside systems: held for a constant-time exchange or clone of one
+  reference, never across a wait, IO, a loader, the dropping of a state or of content, or code
+  a caller supplies. A frame thread only tries them; their other holder is the step's writer,
+  on a `Background` worker or a tool's thread. D173 proposes the sentence that names them,
+  with the per-frame bound of the driver's poll: one `generation`, then one `pinned` for each
+  hold it looks at.
+- A lookup never drops content. The published state refers to versions' content weakly: it
+  holds a `WeakHandle` (`UntypedHandle::downgrade`) for each published version, and the
+  store's own state, under its lock, the `UntypedHandle`. A lookup upgrades what it reads,
+  and if an upgrade fails, the step that dropped the content has already replaced the state,
+  so the lookup reads the slots again. A lookup that pins several entries and must read
+  again lets go of the handles it upgraded in the attempt that failed, one of which may be
+  the last of its content, by sending them to the store over a channel the store's next step
+  empties in its effects; a `std::sync::mpsc` send takes no lock while no receiver blocks, and
+  the store's receiver never blocks. So content is dropped by a step's effects or by its last
+  handle outside the store, never by a lookup. What a lookup can still drop is the published
+  state it read, when a step replaced it meanwhile and the lookup held the last reference:
+  the parts of it no later state shares, which are what the steps that ended during the
+  lookup changed, one step's changes unless several ended one after another, and with them
+  the `WeakHandle`s, each a freed allocation, of the versions those steps unloaded. A lookup
+  made after a step's call has returned never drops what that step replaced.
 - Long steps are not split. A driver with a frame deadline makes its steps from a
   `WorkerClass::Background` task and reads the results with lookups; `crates/asset/tests/sketch.rs`
-  shows it.
+  shows it. A hold or a release of a region's set is such a step: its length follows the set's
+  closure, and on a `Background` worker it is one call longer than architecture section 5.1's
+  0.5 ms slice, as a loader's call is (D173). The driver takes the step's result, a
+  `HoldId` or a release's `Result`, from the task's completion slot with one poll a frame: a
+  lock held only to store or take the output or the waker, never across a wake, whose other
+  holder is the `Background` worker that ends the task.
 - What is shared between threads: the store's own state under its lock (its index, loads,
-  holds, claims, budgets, charges and the loads that wait); the published state, immutable
-  and shared by reference; loaders, which are `Send + Sync` and run on background workers
-  outside every lock; published content, immutable behind its handles; and handles and
-  pinned tables, which are `Send + Sync` values. A `HoldId` is plain data.
+  holds, claims, budgets, charges, the loads that wait, and the strong references to
+  published content); the published state, immutable, shared by reference through its two
+  slots, and holding a `WeakHandle` for each version; the channel of handles a lookup lets
+  go of; loaders, which are `Send + Sync` and run on background workers outside every lock;
+  published content, immutable behind its handles; handles, weak handles and pinned tables,
+  which are `Send + Sync` values; and a task's completion slot, between the worker that
+  ends it and the thread that polls it. A `HoldId` is plain data.
 - `ReferenceStore` is the one store not held to the second column: it has one lock and no
   workers, so a lookup of it waits for a step. It is for tests.
 
@@ -342,13 +406,17 @@ The store and the renderer never name each other. `lactose-app`'s driver names b
 passes between them is this crate's `UntypedHandle`.
 
 1. The driver takes a hold on the region's `AssetSet`.
-2. When the generation moves it asks `pinned(hold)`. `Ready` carries the region's
-   `PinnedTable`: the set and everything it reaches, each at its current version, in one
-   state of the store.
+2. The driver asks `pinned(hold)` once when it records the hold, and again whenever the
+   generation moves. The first look is owed because no move may come: the hold's loads may
+   all have ended before its name was recorded, or its set was resident and nothing moved.
+   `Ready` carries the region's `PinnedTable`: the set and everything it reaches, each at its
+   current version, in one state of the store.
 3. `PinnedTable::handles()` is that set as a slice, in ascending `AssetId` order, one handle
    for each entry of the table and closed under declared dependencies. It is what
    `RegionArrival { region, assets }` borrows for `Renderer::admit`. The renderer clones the
-   handles it means to keep.
+   handles it means to keep. A refused admission is that region's alone: the driver records
+   the table only once the renderer has admitted it, asks `pinned(hold)` for the region again
+   in the next frame, and goes on to the next region in the same one.
 4. When the region leaves, the driver calls `Renderer::release(region)` and
    `AssetResidency::release(hold)`. The two are independent: either order, the same frame or
    different ones.
@@ -359,11 +427,19 @@ nothing keeps is unloaded in that step whether or not a renderer is still carryi
 the renderer still holds it holds by its own handles, each read as before the release and
 each let go when the renderer has finished with it. So a renderer that goes on carrying an
 asset another region shares, after the release of the region that brought it, needs nothing
-from the store, and the store asks nothing of the renderer. Content alive only by such a
-handle is the renderer's to account for, in its own budget.
+from the store, and the store asks nothing of the renderer. Nobody counts the memory of
+content alive only by such a handle yet: the store's charge let it go at the unloading, and
+the renderer's report counts its device pools alone. Lane `budgets` owes it.
+
+The reload path is `stream-design`'s. After a reload, a renderer refuses a new region that
+names a shared asset at its new version while an older region holds the old one
+(`VersionMismatch`, `crates/renderer/README.md` at 4fd3134), so the driver's retry of that
+admission waits for the older region's release; how a region already admitted takes a
+reloaded version is the stream's to design.
 
 After a device is lost the driver asks `pinned(hold)` again for each live hold and admits
-again; nothing is loaded twice. An index-only handle reaches a renderer only in a binary
+again, one region at a time, a refusal holding back that region alone; nothing is loaded
+twice. An index-only handle reaches a renderer only in a binary
 that lacks a loader for one of its own kinds, and the renderer's typed read of it fails with
 `Unsupported`.
 
@@ -381,15 +457,26 @@ and cooked format, the same decode, the same failures. The decode stays one call
 
 ### Determinism
 
-The amendment puts nothing new across the determinism boundary. A boundary world still
-receives `dyn PublishedAssets` alone and reads through a `PinnedTable`. What a region sees
-still enters as a `VersionTable` at the input sync point, journaled. A `HoldId` is the
+No new type and no new call crosses the determinism boundary. A boundary world still
+receives `dyn PublishedAssets` alone and reads through a `PinnedTable`; the boundary's lint
+file bans `HoldId` and `AssetResidency` there. What a region sees still enters as a
+`VersionTable` at the input sync point, journaled. A `HoldId` is the
 store's own name for a hold in this process: it is never written to a save, a journal or the
 wire, never orders anything and never keys an RNG; a region is named by its `RegionId` and a
 reference by a `StableKey`, and the driver's map from region to hold is keyed by `RegionId`.
 Unloading, cancelling, the budgets and the order of starts change when a table becomes
-`Ready` and whether it fails, which is input the driver journals, and never what a pinned
-table reads.
+`Ready` and whether it fails, which is input the driver journals, and never what the pinned
+table of a given `VersionTable` reads.
+
+One change reaches what a world reads: a kind with no loader. Before D173 the load of such a
+version failed and its region's table never became `Ready`; now the version is published
+from the index, the table is `Ready`, and a system's typed read of the entry fails with
+`Unsupported`. Which loaders a binary registers is not an input, so two processes running
+one world with different loaders would diverge there. The rule that closes it: the binary
+running a world registers a loader for every `SimulationAsset` kind its worlds read, and this
+is checked where the store is built. `stream-design` or the app implements the check;
+`a_kind_without_a_loader_is_published_from_the_index` pins what a missing loader looks like
+until then.
 
 ## What holds each rule
 
@@ -408,27 +495,31 @@ tests are listed in `crates/asset/README.md`, "Residency".
 | A request's claim outlives a hold; `unload` withdraws it, and does nothing where there is none | `a_standing_request_outlives_a_hold` | A release that unloads what a request claimed |
 | Two holds share one load and one charge; the last release unloads | `two_holds_share_one_version` | A release that unloads a version another hold keeps |
 | A dependant keeps its dependencies | `a_dependant_keeps_its_dependencies` | An `unload` that ignores dependants |
+| A wanted load in flight keeps its dependencies' current versions | `a_wanted_load_keeps_its_dependencies` | An `unload` that counts only resident dependants |
 | Keeping starts from claims and holds | `versions_that_keep_only_each_other_are_unloaded` | A store that counts keepers, so that a cycle keeps itself |
 | A hold follows the current version and drops the one it replaced | `a_hold_follows_the_current_version` | A hold that keeps the version it first saw |
+| A load the index renames is cancelled and replaced in the renaming step, wanted on the same terms | `a_load_the_index_renames_is_replaced` | A renaming that cancels a hold's load and accepts nothing in its place, so the hold waits for ever |
 | A release leaves recorded failures | `a_release_keeps_recorded_failures` | A release that forgets the failures of its set |
 | A load nothing wants is cancelled: it never starts, records nothing, gives back its charge, and can be asked again | `a_released_hold_cancels_what_only_it_wanted` | A release that lets its hold's loads run |
-| A cancelled load that had started publishes nothing | `a_cancelled_load_that_had_started_publishes_nothing` | The reference store starts nothing before `settle`, so it cannot break this. SILO under the suite, with the mutation that publishes a load whose cancellation came during its loader's call |
+| A release cancels a dependency's load that only that hold's dependant wanted | `a_release_cancels_what_only_its_dependants_wanted` | A release that cancels only its members' loads |
+| A cancelled load that had started publishes nothing, charges nothing at its end, and its result is dropped | `a_cancelled_load_that_had_started_publishes_nothing`: in a store whose `ResidencyHarness::loads_on_workers` is `true`, it waits until the load is inside its loader's call before the release, and after opening the gate waits until the call's result is dropped | The reference store starts nothing before `settle`, so it cannot break this. SILO under the suite, with the mutation that publishes a load whose cancellation came during its loader's call: the result stays alive and the generation moves |
 | `unload` cancels the load of a claimed version, unless a hold wants it | `an_unload_cancels_a_standing_load` | An `unload` that cancels a load a hold wants |
 | Waiting loads start highest priority first, equals in the order accepted | `the_window_starts_the_highest_priority_first` | A store that starts loads in the order it accepted them |
 | A load's priority is the highest among those that want it | `a_waiting_load_takes_its_highest_priority` | A load that keeps the priority it was accepted at |
 | A release takes back what its hold raised | `a_released_hold_lowers_what_it_raised` | A load that keeps the highest priority it ever had |
 | A dependency is wanted at its dependant's priority | `a_dependency_waits_at_its_dependants_priority` | A dependency left at the priority of its own request |
 | No load starts ahead of one before it in the order | `a_waiting_load_is_not_overtaken` | The reference store has one load in its window at a time, so it cannot break this. SILO under the suite, with the mutation that starts any waiting load that fits |
-| The memory budget refuses at acceptance, as a value and a counter, with no loader run; a dependant fails with it; nothing is retried by itself; a budget below the charge unloads nothing | `the_resident_budget_refuses_a_load` | A store with no memory limit; a store that unloads to make room |
-| An accepted load is charged before it ends, and the order of the calls decides the refusal | `an_accepted_load_is_charged_before_it_ends` | A store that charges a load when it is published |
-| A load larger than the window is refused; one of its size fits; past both limits the memory budget refuses, once | `a_load_larger_than_the_window_is_refused` | A store that ignores the window's size; a store that counts a refusal against both budgets |
-| A smaller window refuses what can no longer start, in the step | `a_smaller_window_refuses_what_can_no_longer_start` | A `set_budgets` that leaves waiting loads alone |
+| The memory budget refuses at acceptance, in the step that asked, which moves the generation, as a value and a counter, with no loader run; a dependant fails with it; nothing is retried by itself; a budget below the charge unloads nothing | `the_resident_budget_refuses_a_load` | A store with no memory limit; a store that unloads to make room; a refusal recorded without a move of the generation |
+| An accepted load is charged before it ends, and the order of the calls decides the refusal, which moves the generation in its step | `an_accepted_load_is_charged_before_it_ends` | A store that charges a load when it is published |
+| A hold accepts its members in ascending `AssetId` order | `a_hold_accepts_its_members_in_ascending_order`, through which member the memory budget refuses | A hold that accepts its members in descending order |
+| A load larger than the window is refused, in the step that accepts it, which moves the generation; one of its size fits; past both limits the memory budget refuses, once | `a_load_larger_than_the_window_is_refused` | A store that ignores the window's size; a store that counts a refusal against both budgets |
+| A smaller window refuses what can no longer start, in the step, which moves the generation | `a_smaller_window_refuses_what_can_no_longer_start` | A `set_budgets` that leaves waiting loads alone |
 | A kind with no loader is published from the index, unread and unhashed, and a read of it fails where it is made | `a_kind_without_a_loader_is_published_from_the_index` | A store that fails such a kind with `Unsupported`, which is the rule before D173; a store that hashes what it publishes from the index |
 | A withdrawn version stays while kept, and is `NotFound` by exact request once unloaded | `a_withdrawn_version_stays_while_kept` | A store that unloads a version when its source goes |
 | A check fed in pieces is the whole check | `pipeline::tests::a_check_in_pieces_is_the_whole_check` (ignored until the bodies exist) | Mutation: a `finish` that drops the carried bytes |
 | `load_checked` is `load` less the hash | `pipeline::tests::a_checked_load_skips_the_hash_and_nothing_else`, which runs today | Mutation: a `load_checked` that skips the cooked format check |
 | The type-level promises | the static assertions in `lib.rs` and in `crates/asset/src/lib.rs` | A store that is not `Sync`, or a `HoldId` that can be zero, does not compile |
-| A lookup waits behind no step; answers and the generation change together | SILO's, in `crates/asset/README.md`: a unit test that makes every lookup while the store's lock is held, and `readers_never_see_two_answers_under_one_generation` re-run with unloading | Mutation: one lookup read under the store's lock |
+| A lookup waits behind no step and drops no content; answers and the generation change together | SILO's, in `crates/asset/README.md`: the lock-rule test of three cases, and `readers_never_see_two_answers_under_one_generation` re-run with unloading | Mutation: one lookup read under the store's lock; a slot waited for; content dropped by a lookup |
 
 ## Conformance
 
@@ -438,13 +529,20 @@ A backend lists `lactose-asset-api` with the `conformance` feature under
 `conformance::ResidencyHarness` as well and calls `conformance::run_residency`, whose `make`
 is given the suite's loaders and must build a store that starts with `Budgets::UNBOUNDED`.
 
-`run_residency` needs loads to stay in flight in a store that loads on workers, so its text
-loader waits inside its call while the check holds the suite's gate closed, and records the
+`conformance::run` and `Harness` are unchanged by D173, so every store passes them as
+before; `ResidencyHarness` and `run_residency` stand beside them with twenty-seven checks.
+`run_residency` needs loads to stay in flight in a store that loads on workers, so its
+loaders wait inside their calls while the check holds the suite's gate closed, and record the
 order in which calls began. With the window set to one load's size, the load that entered
 first holds every later one back in any store until the check opens the gate; a store that
-starts nothing before `settle` passes through an open gate and gives the same answers. A
-check never asserts on a store's choice: whether a cancelled load's loader was reached, and
-whether a store ran a loader for a load whose dependency was refused, are left open.
+starts nothing before `settle` passes through an open gate and gives the same answers. Every
+wait of the suite is bounded: a loader's call held at the gate longer than the suite's limit
+is let go, and the check that closed the gate then fails with "a call waited for a loader
+held at the gate". A check never asserts on a store's choice: whether a store ran a loader
+for a load whose dependency was refused is left open, and whether a cancelled load's loader
+was reached is asserted only of a store that says, through
+`ResidencyHarness::loads_on_workers`, that it starts a load on its workers in the step that
+admits it.
 
 `ReferenceStore` is the in-memory store the suite is tested against, and a stand-in for tests
 of crates that need a store. It is not a backend: no IO, no workers, one lock. Where the
@@ -466,7 +564,9 @@ other:
 - `crates/asset/tests/conformance.rs`,
   `the_store_conforms_to_residency_over_raw_and_compressed_packs`: `#[ignore]`d.
 - `pipeline::tests::a_check_in_pieces_is_the_whole_check`: `#[ignore]`d.
-- `crates/asset/tests/sketch.rs`: functions that are type-checked and never called.
+- `crates/asset/tests/sketch.rs`: functions that are type-checked and never called. Its
+  three tests of the driver's poll run against a store of their own, which implements the
+  traits whole, and reach no `todo!()`.
 
 An ignored test is compiled and not run by `cargo nextest run` or `cargo test`. No workflow
 and no `cargo xtask` command runs the ignored tests of these two crates: CI's one

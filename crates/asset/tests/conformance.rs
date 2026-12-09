@@ -102,6 +102,11 @@ impl ResidencyHarness for OnDisk {
             self.store.retire(path).expect("a mounted pack is retired");
         }
     }
+
+    /// Each load is a task on the executor's background workers.
+    fn loads_on_workers(&self) -> bool {
+        true
+    }
 }
 
 /// A pack of the one entry `id` at `version`, written by the tests' own writer from

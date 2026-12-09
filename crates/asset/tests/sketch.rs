@@ -4,9 +4,10 @@
 //! residency (D173), what a boundary world reads, what a client or a replay asks for, what
 //! the cooker writes, how a cooked pack reaches a running store and leaves it, and what
 //! `persist` calls for a baseline. Type-checked and never run: the store's behaviour is
-//! proved by the other tests of this directory, and the two tests at the end pin the log
-//! target, the format version and the baseline kind's key. A change that breaks a sketch
-//! is a signature change to list.
+//! proved by the other tests of this directory, two tests pin the log target, the format
+//! version and the baseline kind's key, and three run the driver's poll against a store
+//! reduced to what the poll relies on. A change that breaks a sketch is a signature change
+//! to list.
 
 #![forbid(unsafe_code)]
 #![allow(dead_code, unused_variables, missing_docs)]
@@ -15,7 +16,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use lactose_asset::{
@@ -24,9 +25,9 @@ use lactose_asset::{
 };
 use lactose_asset_api::{
     Asset, AssetCatalog, AssetFailure, AssetId, AssetKind, AssetRef, AssetResidency, AssetSet,
-    Budgets, CookedAsset, ErasedLoader, HoldId, IoBudget, LoadPriority, Loader, MemoryBudget,
-    PinnedTable, Processor, PublishedAssets, Readiness, ResidencyStats, SimulationAsset,
-    UntypedHandle, VersionTable,
+    AssetVersion, Budgets, CookedAsset, ErasedLoader, HoldId, IoBudget, LoadPriority, Loader,
+    MemoryBudget, PinnedTable, Processor, PublishedAssets, Readiness, ResidencyStats,
+    SimulationAsset, UntypedHandle, VersionTable,
 };
 use lactose_bundle::Baseline;
 use lactose_core::{Error, ErrorKind, Result};
@@ -241,7 +242,12 @@ struct Wanted {
     table: Option<VersionTable>,
     /// The failure last reported for it, so one failure is one event.
     reported: Option<AssetFailure>,
+    /// The region entered the world with its bundle.
     loaded: bool,
+    /// The renderer admitted the region's arrival.
+    admitted: bool,
+    /// Look at the hold in the next poll whatever the generation says.
+    look: bool,
 }
 
 struct Held {
@@ -287,15 +293,25 @@ fn driver_holds_off_the_frame(
     residency: Arc<dyn AssetResidency>,
     set: AssetSet,
     priority: LoadPriority,
-) -> Task<HoldId> {
-    executor.spawn(WorkerClass::Background, async move { residency.hold(&set, priority) })
+) -> Task<Result<HoldId>> {
+    executor.spawn(WorkerClass::Background, async move { Ok(residency.hold(&set, priority)) })
 }
 
-fn driver_takes_the_name(taking: &mut Task<HoldId>) -> Option<Result<HoldId>> {
+fn driver_takes_the_name(taking: &mut Task<Result<HoldId>>) -> Option<Result<HoldId>> {
     match Pin::new(taking).poll(&mut Context::from_waker(Waker::noop())) {
-        Poll::Ready(taken) => Some(taken),
+        Poll::Ready(taken) => Some(taken.and_then(|named| named)),
         Poll::Pending => None,
     }
+}
+
+/// The driver records a hold's name when it has it, from `driver_holds_set` or from a
+/// task, and its next poll looks at the hold whatever the generation says. Every load the
+/// hold made may have ended, moving the generation, before the name was recorded, or the
+/// set may have been resident already and nothing moved: either way no later move is owed
+/// to the hold, and a poll that looked only on a move would never see it ready.
+fn driver_records(wanted: &mut Wanted, held: Held) {
+    wanted.set = Some(held);
+    wanted.look = true;
 }
 
 /// `lactose-renderer`'s arrival and departure, restated: a backend crate's tests cannot
@@ -312,35 +328,56 @@ trait Scene {
 }
 
 /// Once per frame, between runs, on the frame's own thread: `generation` and `pinned` are
-/// lookups, which wait behind no step, and nothing is looked at while the generation
-/// stands still. A first table enters with the region's bundle and reaches the renderer
-/// as the region's arrival; a later one, after a pack was mounted and its reloads
-/// published, enters through `TickInput::assets`, tick-stamped by the frame that carries
-/// it; a failure, a budget's refusal among them, enters as the event of architecture
-/// section 14.
+/// lookups, which wait behind no step. A region's hold is looked at when the generation
+/// moved, and when the region is marked: its hold was just recorded, or its admission was
+/// refused or is owed again. A first table reaches the renderer as the region's arrival
+/// and, once admitted, enters the world with the region's bundle; a later one, after a
+/// pack was mounted and its reloads published, enters through `TickInput::assets`,
+/// tick-stamped by the frame that carries it; a failure, a budget's refusal among them,
+/// enters as the event of architecture section 14.
+///
+/// An admission the renderer refuses ends nothing but that region's look: the region is
+/// marked, its table is not recorded, the poll goes on to the next region, and the refusal
+/// is returned with the region for the caller to log. A renderer refuses a region that
+/// names a shared asset at another version than an admitted region holds
+/// (`VersionMismatch`) until that region is released, so the mark retries it each frame.
 fn driver_poll(
     residency: &dyn AssetResidency,
     seen: &mut u64,
     regions: &mut BTreeMap<RegionId, Wanted>,
     input: &mut TickInput,
     scene: &mut dyn Scene,
-) -> Result<()> {
+) -> Vec<(RegionId, Error)> {
     let generation = residency.generation();
-    if generation == *seen {
-        return Ok(());
-    }
+    let moved = generation != *seen;
     *seen = generation;
+    let mut refused = Vec::new();
     for (&region, wanted) in regions.iter_mut() {
         let Some(held) = &wanted.set else { continue };
+        if !moved && !wanted.look {
+            continue;
+        }
+        wanted.look = false;
         // One answer: the table and a handle to every version in it, with no step between.
         match residency.pinned(held.hold) {
-            Some(Readiness::Ready(pinned)) if wanted.table.as_ref() != Some(pinned.table()) => {
+            Some(Readiness::Ready(pinned)) => {
+                if !wanted.admitted {
+                    // The set, closed under its dependencies, in ascending id order.
+                    let arrival = RegionArrival { region, assets: pinned.handles() };
+                    if let Err(error) = scene.admit(&arrival) {
+                        wanted.look = true;
+                        refused.push((region, error));
+                        continue;
+                    }
+                    wanted.admitted = true;
+                }
+                if wanted.table.as_ref() == Some(pinned.table()) {
+                    continue;
+                }
                 wanted.table = Some(pinned.table().clone());
                 if wanted.loaded {
                     input.assets.insert(region, pinned);
                 } else {
-                    // The set, closed under its dependencies, in ascending id order.
-                    scene.admit(&RegionArrival { region, assets: pinned.handles() })?;
                     input.loaded.insert(
                         region,
                         RegionBundle {
@@ -356,7 +393,7 @@ fn driver_poll(
                     wanted.loaded = true;
                 }
             }
-            Some(Readiness::Ready(_) | Readiness::Pending) | None => {}
+            Some(Readiness::Pending) | None => {}
             Some(Readiness::Failed(failure)) => {
                 if wanted.reported != Some(failure) {
                     input.failures.push(failure);
@@ -365,60 +402,70 @@ fn driver_poll(
             }
         }
     }
-    Ok(())
+    refused
 }
 
 /// A `RegionRequest::Unload`, or a load no longer wanted before it was in: the renderer
-/// lets the region go and the store lets its set go. What no other region and no standing
-/// request keeps is unloaded in the step, and what only this region was waiting for is
-/// cancelled. The two calls know nothing of each other and may come in either order, in
-/// different frames: the store's release waits for nobody and assumes nothing of who
-/// still has handles. A renderer that is still carrying an asset another region shares
-/// keeps that asset's handles until its last byte is carried, and they read as they did;
-/// the world's own pinned table outlives both calls the same way.
+/// lets the region go, on the frame, and the store lets its set go, in one task on a
+/// background worker, since a release is a step and costs what it ends. What no other
+/// region and no standing request keeps is unloaded in that step, and what only this
+/// region was waiting for is cancelled. The renderer's release and the store's know
+/// nothing of each other and may end in either order, in different frames: the store's
+/// release waits for nobody and assumes nothing of who still has handles. A renderer that
+/// is still carrying an asset another region shares keeps that asset's handles until its
+/// last byte is carried, and they read as they did; the world's own pinned table outlives
+/// both calls the same way. Both of the store's releases are made, and the first failure
+/// is the task's.
 fn driver_releases(
-    residency: &dyn AssetResidency,
+    executor: &Executor,
+    residency: Arc<dyn AssetResidency>,
     scene: &mut dyn Scene,
     region: RegionId,
     wanted: Wanted,
-) -> Result<()> {
-    if wanted.loaded {
-        scene.release(region)?;
-    }
-    if let Some(held) = wanted.set {
-        residency.release(held.hold)?;
-    }
-    residency.release(wanted.baseline)
+) -> (Task<Result<()>>, Result<()>) {
+    let (set, baseline) = (wanted.set.map(|held| held.hold), wanted.baseline);
+    let releasing = executor.spawn(WorkerClass::Background, async move {
+        let set = set.map_or(Ok(()), |hold| residency.release(hold));
+        let baseline = residency.release(baseline);
+        set.and(baseline)
+    });
+    let released = if wanted.admitted { scene.release(region) } else { Ok(()) };
+    (releasing, released)
 }
 
 /// Policy decided a failed set is worth another try (room was made under the budget, a
 /// new pack was mounted by hand, a player asked), or the region's priority changed: a
 /// second hold on the same set asks again at the new priority, and the first is released
-/// with nothing unloaded or cancelled that the second keeps or wants. The retry ends in
-/// a publication or a recorded failure, and either moves the generation.
+/// with nothing unloaded or cancelled that the second keeps or wants. Both steps run in
+/// one task on a background worker, the hold first; the driver takes the new name as
+/// `driver_takes_the_name` does and records it with `driver_records`, in a `Held` with the
+/// same baseline and set. The first name answers nothing from the release on, which a
+/// poll in between passes over. A release fails only for a name that is not live, which
+/// the driver's map rules out. The retry ends in a publication or a recorded failure, and
+/// either moves the generation; the look `driver_records` marks covers a retry that ended
+/// before the name was recorded.
 fn driver_holds_again(
-    residency: &dyn AssetResidency,
-    held: &mut Held,
+    executor: &Executor,
+    residency: Arc<dyn AssetResidency>,
+    held: &Held,
     priority: LoadPriority,
-) -> Result<()> {
-    let again = residency.hold(&held.set, priority);
-    residency.release(std::mem::replace(&mut held.hold, again))
+) -> Task<Result<HoldId>> {
+    let (set, first) = (held.set.clone(), held.hold);
+    executor.spawn(WorkerClass::Background, async move {
+        let again = residency.hold(&set, priority);
+        residency.release(first).map(|()| again)
+    })
 }
 
-/// A renderer made anew for a new device is told of every region again: the driver asks
-/// the store for each hold's table once more, and the store reloads nothing.
-fn driver_recovers(
-    residency: &dyn AssetResidency,
-    regions: &BTreeMap<RegionId, Wanted>,
-    scene: &mut dyn Scene,
-) -> Result<()> {
-    for (&region, wanted) in regions {
-        let Some(held) = wanted.set.as_ref().filter(|_| wanted.loaded) else { continue };
-        if let Some(Readiness::Ready(pinned)) = residency.pinned(held.hold) {
-            scene.admit(&RegionArrival { region, assets: pinned.handles() })?;
-        }
+/// A renderer made anew for a new device is told of every region again: each region the
+/// old renderer had admitted is owed an admission, and marked. The next poll asks the
+/// store for each such hold's table once more and admits it as a first arrival is
+/// admitted, a refusal included, one region at a time; the store reloads nothing.
+fn driver_recovers(regions: &mut BTreeMap<RegionId, Wanted>) {
+    for wanted in regions.values_mut().filter(|wanted| wanted.admitted) {
+        wanted.admitted = false;
+        wanted.look = true;
     }
-    Ok(())
 }
 
 /// What a budget readout shows, and what `budgets` asserts on: the charge against each
@@ -565,4 +612,277 @@ fn the_format_version_and_the_baseline_kind_are_pinned() {
     assert_eq!(RegionBaseline::KIND, AssetKind::from_name("region_baseline"));
     assert_eq!(RegionBaseline::FORMAT_VERSION, 2);
     assert_ne!(RegionBaseline::KIND, SpawnTable::KIND);
+}
+
+// ---- The driver's poll, run ----
+
+/// A store reduced to what `driver_poll` relies on: every asset has one version, the one
+/// the index names; a hold or a request accepts a load for what has no current version;
+/// `publish_all` is the store's background ending every accepted load, each a
+/// publication that moves the generation. A hold that finds its set current records
+/// nothing and moves nothing, as `AssetCatalog::generation` states.
+#[derive(Default)]
+struct Contract {
+    state: Mutex<ContractState>,
+}
+
+#[derive(Default)]
+struct ContractState {
+    current: BTreeMap<AssetId, UntypedHandle>,
+    loading: Vec<AssetId>,
+    holds: BTreeMap<u64, AssetSet>,
+    named: u64,
+    generation: u64,
+}
+
+struct Blob;
+
+impl Asset for Blob {
+    const KIND: AssetKind = AssetKind::from_name("sketch.blob");
+    const FORMAT_VERSION: u32 = 1;
+}
+
+const ONLY: AssetVersion = AssetVersion::from_bits(7).expect("not zero");
+const SHARED: AssetId = AssetId::from_name("sketch/shared");
+const OTHER: AssetId = AssetId::from_name("sketch/other");
+const FIRST: RegionId = RegionId(1);
+const SECOND: RegionId = RegionId(2);
+
+impl Contract {
+    fn state(&self) -> std::sync::MutexGuard<'_, ContractState> {
+        self.state.lock().expect("nothing panics with the lock held")
+    }
+
+    fn accept(state: &mut ContractState, id: AssetId) {
+        if !state.current.contains_key(&id) && !state.loading.contains(&id) {
+            state.loading.push(id);
+        }
+    }
+
+    fn publish_all(&self) {
+        let mut state = self.state();
+        for id in std::mem::take(&mut state.loading) {
+            state.current.insert(id, UntypedHandle::new(id, ONLY, Blob));
+            state.generation += 1;
+        }
+    }
+}
+
+impl PublishedAssets for Contract {
+    fn request(&self, id: AssetId, _version: AssetVersion, _priority: LoadPriority) {
+        Self::accept(&mut self.state(), id);
+    }
+
+    fn get(&self, id: AssetId, version: AssetVersion) -> Readiness<UntypedHandle> {
+        match self.state().current.get(&id) {
+            Some(handle) if handle.version() == version => Readiness::Ready(handle.clone()),
+            _ => Readiness::Pending,
+        }
+    }
+}
+
+impl AssetCatalog for Contract {
+    fn request_newest(&self, id: AssetId, _priority: LoadPriority) {
+        Self::accept(&mut self.state(), id);
+    }
+
+    fn newest(&self, id: AssetId) -> Readiness<UntypedHandle> {
+        self.state().current.get(&id).cloned().map_or(Readiness::Pending, Readiness::Ready)
+    }
+
+    fn resolve(&self, set: &AssetSet) -> Readiness<VersionTable> {
+        let state = self.state();
+        let mut table = VersionTable::new();
+        for id in set.iter() {
+            let Some(handle) = state.current.get(&id) else { return Readiness::Pending };
+            table.set(id, handle.version());
+        }
+        Readiness::Ready(table)
+    }
+
+    fn generation(&self) -> u64 {
+        self.state().generation
+    }
+}
+
+impl AssetResidency for Contract {
+    fn hold(&self, set: &AssetSet, _priority: LoadPriority) -> HoldId {
+        let mut state = self.state();
+        for id in set.iter() {
+            Self::accept(&mut state, id);
+        }
+        state.named += 1;
+        let name = state.named;
+        state.holds.insert(name, set.clone());
+        HoldId::from_bits(name).expect("counted from one")
+    }
+
+    fn pinned(&self, hold: HoldId) -> Option<Readiness<PinnedTable>> {
+        let set = self.state().holds.get(&hold.to_bits())?.clone();
+        Some(match self.resolve(&set) {
+            Readiness::Ready(table) => PinnedTable::pin(self, &table),
+            Readiness::Pending => Readiness::Pending,
+            Readiness::Failed(failure) => Readiness::Failed(failure),
+        })
+    }
+
+    fn release(&self, hold: HoldId) -> Result<()> {
+        let released = self.state().holds.remove(&hold.to_bits());
+        released.map(drop).ok_or_else(|| Error::new(ErrorKind::NotFound, "no such hold"))
+    }
+
+    fn unload(&self, _id: AssetId, _version: AssetVersion) {}
+
+    fn set_budgets(&self, _budgets: Budgets) {}
+
+    fn stats(&self) -> ResidencyStats {
+        ResidencyStats::default()
+    }
+}
+
+/// A renderer that refuses each region of `refuse_once` once, as one refuses a region
+/// that names a shared asset at another version than an admitted region holds.
+#[derive(Default)]
+struct Renderer {
+    admitted: Vec<RegionId>,
+    refuse_once: Vec<RegionId>,
+}
+
+impl Scene for Renderer {
+    fn admit(&mut self, arrival: &RegionArrival<'_>) -> Result<()> {
+        if let Some(at) = self.refuse_once.iter().position(|&region| region == arrival.region) {
+            self.refuse_once.remove(at);
+            return Err(Error::new(ErrorKind::VersionMismatch, "held at another version"));
+        }
+        self.admitted.push(arrival.region);
+        Ok(())
+    }
+
+    fn release(&mut self, _region: RegionId) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// The driver's state across frames, and the frame's input.
+struct Frames {
+    seen: u64,
+    regions: BTreeMap<RegionId, Wanted>,
+    input: TickInput,
+    scene: Renderer,
+}
+
+impl Frames {
+    fn new(store: &Contract, refuse_once: Vec<RegionId>) -> Self {
+        let scene = Renderer { refuse_once, ..Renderer::default() };
+        let input = TickInput::default();
+        Self { seen: store.generation(), regions: BTreeMap::new(), input, scene }
+    }
+
+    /// The region asked for, with its baseline in and no hold on its set yet.
+    fn ask(&mut self, store: &Contract, region: RegionId) {
+        let baseline = store.hold(&AssetSet::new(), LoadPriority(0));
+        let wanted = Wanted {
+            seed: region.0,
+            baseline,
+            set: None,
+            table: None,
+            reported: None,
+            loaded: false,
+            admitted: false,
+            look: false,
+        };
+        self.regions.insert(region, wanted);
+    }
+
+    fn record(&mut self, region: RegionId, set: AssetSet, hold: HoldId) {
+        let empty = Baseline::from_rows(AssetSet::new(), [], []).expect("an empty baseline");
+        let held = Held { baseline: Arc::new(empty), set, hold };
+        driver_records(self.regions.get_mut(&region).expect("asked for"), held);
+    }
+
+    /// `frames` polls; the refusals of each, in order.
+    fn poll(&mut self, store: &Contract, frames: usize) -> Vec<(RegionId, ErrorKind)> {
+        let mut refused = Vec::new();
+        for _ in 0..frames {
+            let polled = driver_poll(
+                store,
+                &mut self.seen,
+                &mut self.regions,
+                &mut self.input,
+                &mut self.scene,
+            );
+            refused.extend(polled.into_iter().map(|(region, error)| (region, error.kind())));
+        }
+        refused
+    }
+
+    fn entered(&self) -> Vec<RegionId> {
+        self.input.loaded.keys().copied().collect()
+    }
+}
+
+/// A region whose whole set is current already, kept by a request, takes its hold: the
+/// store records nothing and the generation stands still, and the hold is ready at once.
+#[test]
+fn a_hold_on_a_resident_set_is_looked_at_once_recorded() {
+    let store = Contract::default();
+    store.request_newest(SHARED, LoadPriority(0));
+    store.publish_all();
+    let mut frames = Frames::new(&store, Vec::new());
+    frames.ask(&store, FIRST);
+
+    let set = AssetSet::from_iter([SHARED]);
+    let before = store.generation();
+    let hold = store.hold(&set, LoadPriority(0));
+    assert_eq!(store.generation(), before, "nothing was loaded or recorded");
+    frames.record(FIRST, set, hold);
+    assert!(frames.poll(&store, 3).is_empty());
+    assert_eq!(frames.scene.admitted, [FIRST], "admitted in the first poll after the record");
+    assert_eq!(frames.entered(), [FIRST]);
+}
+
+/// The hold is taken off the frame, and its loads end, moving the generation, in the
+/// frame before the one that takes its name: the poll that saw the move had no hold to
+/// look at, and no later move comes.
+#[test]
+fn a_hold_whose_loads_ended_before_its_name_was_taken_is_looked_at() {
+    let store = Contract::default();
+    let mut frames = Frames::new(&store, Vec::new());
+    frames.ask(&store, SECOND);
+
+    let set = AssetSet::from_iter([OTHER]);
+    let hold = store.hold(&set, LoadPriority(0));
+    store.publish_all();
+    assert!(frames.poll(&store, 1).is_empty());
+    assert!(frames.scene.admitted.is_empty(), "no name yet");
+    frames.record(SECOND, set, hold);
+    assert!(frames.poll(&store, 3).is_empty());
+    assert_eq!(frames.scene.admitted, [SECOND]);
+    assert_eq!(frames.entered(), [SECOND]);
+}
+
+/// One region's refused admission is that region's alone: the regions after it are
+/// looked at in the same poll, and it is looked at again in the next, with the generation
+/// standing still, and admitted once the renderer takes it.
+#[test]
+fn a_refused_admission_is_looked_at_again() {
+    let store = Contract::default();
+    let mut frames = Frames::new(&store, vec![FIRST]);
+    frames.ask(&store, FIRST);
+    frames.ask(&store, SECOND);
+    for (region, id) in [(FIRST, SHARED), (SECOND, OTHER)] {
+        let set = AssetSet::from_iter([id]);
+        let hold = store.hold(&set, LoadPriority(0));
+        frames.record(region, set, hold);
+    }
+    store.publish_all();
+
+    assert_eq!(frames.poll(&store, 1), [(FIRST, ErrorKind::VersionMismatch)]);
+    assert_eq!(frames.scene.admitted, [SECOND], "the next region is looked at all the same");
+    assert_eq!(frames.entered(), [SECOND], "a refused region does not enter the world");
+    let standing = store.generation();
+    assert!(frames.poll(&store, 3).is_empty());
+    assert_eq!(store.generation(), standing);
+    assert_eq!(frames.scene.admitted, [SECOND, FIRST], "and the refused one in the next poll");
+    assert_eq!(frames.entered(), [FIRST, SECOND]);
 }

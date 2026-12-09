@@ -62,4 +62,9 @@ impl ResidencyHarness for ReferenceStore {
     fn withdraw(&self, id: AssetId, version: AssetVersion) {
         todo!()
     }
+
+    /// Its loads run only inside `settle`, on the caller's thread.
+    fn loads_on_workers(&self) -> bool {
+        false
+    }
 }

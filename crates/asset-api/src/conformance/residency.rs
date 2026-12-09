@@ -7,13 +7,17 @@
 //! whose residency is `todo!()`.
 //!
 //! Loads end when they please in a store that loads on workers, so a check that needs a
-//! load to stay in flight closes the suite's [`Gate`]: the text loader the suite hands
-//! the store waits inside its call while the gate is closed. With the window set to one
+//! load to stay in flight closes the suite's [`Gate`]: the loaders the suite hands the
+//! store wait inside their calls while the gate is closed. With the window set to one
 //! load's size, the load that entered first then holds every later one back, in any
 //! store, until the check opens the gate; a store that starts nothing before
-//! [`Harness::settle`] passes through an open gate and gives the same answers.
+//! [`Harness::settle`] passes through an open gate and gives the same answers. Every wait
+//! of the suite is bounded by [`LIMIT`]: a store that waits for a loader held at the gate
+//! fails the check that closed it, and a load that never comes fails the check that
+//! waits for it.
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use lactose_core::{ErrorKind, Result};
 
@@ -29,6 +33,11 @@ use crate::residency::{AssetResidency, HoldId, ResidencyStats};
 use crate::store::Readiness;
 use crate::version::{AssetSet, AssetVersion, VersionTable};
 
+/// The longest the suite waits for anything: a loader's call held at the gate, a load to
+/// enter its loader's call, a cancelled load's result to be dropped. Long enough for a
+/// loaded machine; a correct store never takes it.
+const LIMIT: Duration = Duration::from_secs(30);
+
 /// What the residency checks need around a store under test, beyond [`Harness`].
 pub trait ResidencyHarness: Harness {
     /// The store under test: the store [`Harness::catalog`] gives, as its residency view.
@@ -39,8 +48,19 @@ pub trait ResidencyHarness: Harness {
     /// among those still in the source, or none. By itself this changes no answer and
     /// unloads nothing; a store that reloads by itself may, for an asset somebody has
     /// asked the newest version of, start loading the version the index names now. The
-    /// suite withdraws only what it provided, and nothing whose load is in flight.
+    /// suite withdraws only what it provided, and never a version whose load a standing
+    /// claim wants while it is in flight: such a load reads on from a retired source in
+    /// one store and finds nothing to read in another, which no check may tell apart. A
+    /// load wanted for a hold or a dependant is renamed as the trait states.
     fn withdraw(&self, id: AssetId, version: AssetVersion);
+
+    /// Whether the store runs its loads on workers of its own, so that a load can be in
+    /// its loader's call while the check's thread makes a step: `true` for a store that
+    /// starts a load in the step that admits it to the window, `false` for one that runs
+    /// loads only inside [`Harness::settle`], as [`ReferenceStore`](super::ReferenceStore)
+    /// does. A check that needs a loader's call under way at a step waits for one only
+    /// when this is `true`.
+    fn loads_on_workers(&self) -> bool;
 }
 
 /// Runs the residency checks. `make` builds a fresh, empty harness whose store loads with
@@ -50,17 +70,20 @@ pub trait ResidencyHarness: Harness {
 ///
 /// Panics on the first violated requirement.
 pub fn run_residency<H: ResidencyHarness>(make: impl Fn(Vec<ErasedLoader>) -> H) {
-    let checks: [fn(&H, &Gate); 23] = [
+    let checks: [fn(&H, &Gate); 27] = [
         a_hold_publishes_its_set,
         a_release_unloads_what_only_it_kept,
         unloaded_content_is_dropped_with_its_last_handle,
         a_standing_request_outlives_a_hold,
         two_holds_share_one_version,
         a_dependant_keeps_its_dependencies,
+        a_wanted_load_keeps_its_dependencies,
         versions_that_keep_only_each_other_are_unloaded,
         a_hold_follows_the_current_version,
+        a_load_the_index_renames_is_replaced,
         a_release_keeps_recorded_failures,
         a_released_hold_cancels_what_only_it_wanted,
+        a_release_cancels_what_only_its_dependants_wanted,
         a_cancelled_load_that_had_started_publishes_nothing,
         an_unload_cancels_a_standing_load,
         the_window_starts_the_highest_priority_first,
@@ -70,6 +93,7 @@ pub fn run_residency<H: ResidencyHarness>(make: impl Fn(Vec<ErasedLoader>) -> H)
         a_waiting_load_is_not_overtaken,
         the_resident_budget_refuses_a_load,
         an_accepted_load_is_charged_before_it_ends,
+        a_hold_accepts_its_members_in_ascending_order,
         a_load_larger_than_the_window_is_refused,
         a_smaller_window_refuses_what_can_no_longer_start,
         a_kind_without_a_loader_is_published_from_the_index,
@@ -79,27 +103,32 @@ pub fn run_residency<H: ResidencyHarness>(make: impl Fn(Vec<ErasedLoader>) -> H)
         let gate = Arc::new(Gate::default());
         let loaders = vec![
             ErasedLoader::new(GatedTextLoader { gate: Arc::clone(&gate) }),
-            ErasedLoader::new(TrackedLoader { gate: Arc::clone(&gate) }),
+            ErasedLoader::new(CountedLoader { gate: Arc::clone(&gate) }),
         ];
         check(&make(loaders), &gate);
     }
 }
 
-/// What the suite's text loader passes through: a record of every call, in the order the
-/// calls began, and a gate that holds each call open while it is closed.
+/// What the suite's loaders pass through: a record of every call, in the order the calls
+/// began, a count of the [`Counted`] assets alive, and a gate that holds each call while
+/// it is closed.
 #[derive(Default)]
 struct Gate {
     state: Mutex<GateState>,
-    opened: Condvar,
-    /// Held once here and once by every [`Tracked`] asset that is alive.
-    token: Arc<()>,
+    /// Notified at every change of the state: a call's entry, the gate's opening, a
+    /// counted asset's drop.
+    changed: Condvar,
 }
 
 #[derive(Default)]
 struct GateState {
     closed: bool,
+    /// A loader's call waited past [`LIMIT`] at the closed gate and went on.
+    overstayed: bool,
     /// The text of every load whose loader's call began, in the order they began.
     entered: Vec<String>,
+    /// The [`Counted`] assets loaded and not yet dropped.
+    alive: usize,
 }
 
 impl Gate {
@@ -120,16 +149,40 @@ impl Gate {
         self.state().entered.clone()
     }
 
-    /// The [`Tracked`] assets loaded and not yet dropped.
+    /// The [`Counted`] assets loaded and not yet dropped.
     fn alive(&self) -> usize {
-        Arc::strong_count(&self.token) - 1
+        self.state().alive
     }
 
+    /// Waits until `ready` holds of the state, for at most [`LIMIT`]; whether it does.
+    fn wait_until(&self, ready: impl Fn(&GateState) -> bool) -> bool {
+        let deadline = Instant::now() + LIMIT;
+        let mut state = self.state();
+        while !ready(&state) {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            state =
+                self.changed.wait_timeout(state, left).unwrap_or_else(PoisonError::into_inner).0;
+        }
+        true
+    }
+
+    /// A loader's call: recorded, then held while the gate is closed, for at most
+    /// [`LIMIT`]. A call held that long is let go and marked, and the check that closed
+    /// the gate fails when it opens it: the store waited for a loader it held there.
     fn pass(&self, content: &str) {
+        let deadline = Instant::now() + LIMIT;
         let mut state = self.state();
         state.entered.push(content.to_owned());
+        self.changed.notify_all();
         while state.closed {
-            state = self.opened.wait(state).unwrap_or_else(PoisonError::into_inner);
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                state.overstayed = true;
+                return;
+            };
+            state =
+                self.changed.wait_timeout(state, left).unwrap_or_else(PoisonError::into_inner).0;
         }
     }
 }
@@ -138,8 +191,15 @@ struct Closed<'a>(&'a Gate);
 
 impl Drop for Closed<'_> {
     fn drop(&mut self) {
-        self.0.state().closed = false;
-        self.0.opened.notify_all();
+        let overstayed = {
+            let mut state = self.0.state();
+            state.closed = false;
+            state.overstayed
+        };
+        self.0.changed.notify_all();
+        if !std::thread::panicking() {
+            assert!(!overstayed, "a call waited for a loader held at the gate");
+        }
     }
 }
 
@@ -158,27 +218,43 @@ impl Loader for GatedTextLoader {
     }
 }
 
-/// A kind whose loaded assets a check can count: each holds the gate's token while it is
-/// alive, whoever keeps it.
-struct Tracked {
-    _alive: Arc<()>,
-}
-
-impl Asset for Tracked {
-    const KIND: AssetKind = AssetKind::from_name("conformance.tracked");
-    const FORMAT_VERSION: u32 = 1;
-}
-
-struct TrackedLoader {
+/// A kind whose loaded assets the gate counts, each from its loader's call until it is
+/// dropped, whoever keeps it; a drop notifies, so a check can wait for one. Its cooked
+/// bytes are text, and its loader records and waits at the gate as the text loader does.
+struct Counted {
     gate: Arc<Gate>,
 }
 
-impl Loader for TrackedLoader {
-    type Asset = Tracked;
+impl Asset for Counted {
+    const KIND: AssetKind = AssetKind::from_name("conformance.counted");
+    const FORMAT_VERSION: u32 = 1;
+}
 
-    fn load(&self, _bytes: &[u8], _dependencies: &[AssetId]) -> Result<Tracked> {
-        Ok(Tracked { _alive: Arc::clone(&self.gate.token) })
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.gate.state().alive -= 1;
+        self.gate.changed.notify_all();
     }
+}
+
+struct CountedLoader {
+    gate: Arc<Gate>,
+}
+
+impl Loader for CountedLoader {
+    type Asset = Counted;
+
+    fn load(&self, bytes: &[u8], dependencies: &[AssetId]) -> Result<Counted> {
+        let text = TextLoader.load(bytes, dependencies)?;
+        self.gate.state().alive += 1;
+        let counted = Counted { gate: Arc::clone(&self.gate) };
+        self.gate.pass(&text.0);
+        Ok(counted)
+    }
+}
+
+fn counted(content: &str) -> CookedAsset {
+    CookedAsset::new::<Counted>(content.as_bytes().to_vec(), [])
 }
 
 /// A kind the suite registers no loader for.
@@ -332,7 +408,7 @@ fn a_release_unloads_what_only_it_kept<H: ResidencyHarness>(harness: &H, gate: &
 }
 
 fn unloaded_content_is_dropped_with_its_last_handle<H: ResidencyHarness>(harness: &H, gate: &Gate) {
-    let a = offer(harness, A, CookedAsset::new::<Tracked>(vec![1], []));
+    let a = offer(harness, A, counted("one"));
     let held = hold(harness, [A], 0);
     harness.settle();
     assert_eq!(gate.alive(), 1, "loaded once");
@@ -423,6 +499,36 @@ fn a_dependant_keeps_its_dependencies<H: ResidencyHarness>(harness: &H, _gate: &
     assert_eq!(stats(harness).unloaded, 2);
 }
 
+fn a_wanted_load_keeps_its_dependencies<H: ResidencyHarness>(harness: &H, gate: &Gate) {
+    let c = offer(harness, C, text("gamma"));
+    harness.catalog().request_newest(C, PRIORITY);
+    harness.settle();
+    offer(harness, A, text("alpha"));
+    let b = offer(harness, B, text_with("bravo", [C]));
+    window(harness, 5);
+    let held;
+    {
+        let _closed = gate.close();
+        // B's load waits behind A's, which cannot end, and is wanted: so C stays kept
+        // when it loses its claim, though nothing resident declares it.
+        harness.catalog().request_newest(A, LoadPriority(9));
+        held = hold(harness, [B], 0);
+        let before = generation(harness);
+        harness.residency().unload(C, c);
+        assert_eq!(generation(harness), before, "a wanted load keeps its dependency");
+        assert_eq!(text_at(harness, C, c), Readiness::Ready("gamma".into()));
+        assert_eq!(stats(harness).unloaded, 0);
+    }
+    harness.settle();
+    let table = pinned(harness, held).ready().expect("the set is published");
+    assert_eq!(table.table(), &table_of([(B, b), (C, c)]));
+    assert_eq!(gate.entered(), ["gamma", "alpha", "bravo"], "C was not loaded again");
+
+    release(harness, held);
+    assert!(is_pending(&harness.catalog().get(C, c)), "nothing keeps the dependency now");
+    assert_eq!(stats(harness).unloaded, 2);
+}
+
 fn versions_that_keep_only_each_other_are_unloaded<H: ResidencyHarness>(harness: &H, _gate: &Gate) {
     let b_one = offer(harness, B, text("b one"));
     let a = offer(harness, A, text_with("a needs b", [B]));
@@ -474,6 +580,32 @@ fn a_hold_follows_the_current_version<H: ResidencyHarness>(harness: &H, _gate: &
     release(harness, second);
     assert!(is_pending(&harness.catalog().get(A, two)));
     assert_eq!(stats(harness).unloaded, 2);
+}
+
+fn a_load_the_index_renames_is_replaced<H: ResidencyHarness>(harness: &H, gate: &Gate) {
+    offer(harness, A, text("alpha"));
+    let one = offer(harness, B, text("b one"));
+    window(harness, 5);
+    let start = generation(harness);
+    let (held, two);
+    {
+        let _closed = gate.close();
+        // B's load waits behind A's, which cannot end. The index then names another
+        // version of B: the waiting load is cancelled, and the hold's load of the newly
+        // named version is accepted in its place, in the step that renamed it.
+        harness.catalog().request_newest(A, LoadPriority(9));
+        held = hold(harness, [B], 0);
+        two = offer(harness, B, text("b two"));
+    }
+    harness.settle();
+    let table = pinned(harness, held).ready().expect("the replacement is published");
+    assert_eq!(table.table(), &table_of([(B, two)]));
+    assert!(generation(harness) > start);
+    assert!(is_pending(&harness.catalog().get(B, one)), "the cancelled load records nothing");
+    assert_eq!(gate.entered(), ["alpha", "b two"]);
+    let now = stats(harness);
+    assert_eq!((now.cancelled, now.resident_bytes, now.charged_bytes), (1, 10, 10));
+    release(harness, held);
 }
 
 fn a_release_keeps_recorded_failures<H: ResidencyHarness>(harness: &H, _gate: &Gate) {
@@ -534,21 +666,60 @@ fn a_released_hold_cancels_what_only_it_wanted<H: ResidencyHarness>(harness: &H,
     release(harness, again);
 }
 
+fn a_release_cancels_what_only_its_dependants_wanted<H: ResidencyHarness>(
+    harness: &H,
+    gate: &Gate,
+) {
+    offer(harness, A, text("alpha"));
+    let c = offer(harness, C, text("gamma"));
+    let b = offer(harness, B, text_with("bravo", [C]));
+    window(harness, 5);
+    let start = generation(harness);
+    {
+        let _closed = gate.close();
+        // B's load waits for C's, and C's waits behind A's, which cannot end. Nothing but
+        // B's load wants C's, and nothing but the hold wants B's.
+        harness.catalog().request_newest(A, LoadPriority(9));
+        let held = hold(harness, [B], 0);
+        release(harness, held);
+        assert_eq!(generation(harness), start, "a cancelled load moves nothing");
+        assert_eq!(stats(harness).cancelled, 2, "the dependant's load and its dependency's");
+    }
+    harness.settle();
+    assert_eq!(gate.entered(), ["alpha"], "neither ever runs");
+    assert!(is_pending(&harness.catalog().get(B, b)));
+    assert!(is_pending(&harness.catalog().get(C, c)));
+    assert!(is_pending(&harness.catalog().newest(C)));
+    let now = stats(harness);
+    assert_eq!((now.cancelled, now.charged_bytes, now.in_flight_bytes), (2, 5, 0));
+}
+
 fn a_cancelled_load_that_had_started_publishes_nothing<H: ResidencyHarness>(
     harness: &H,
     gate: &Gate,
 ) {
-    let a = offer(harness, A, text("alpha"));
+    let a = offer(harness, A, counted("alpha"));
     let start = generation(harness);
+    let workers = harness.loads_on_workers();
     {
         let _closed = gate.close();
-        // Nothing holds the load back, so a store that loads on workers starts it; it
-        // cannot end. Whether its loader was reached when it is cancelled is the store's.
+        // Nothing holds the load back, so a store that loads on workers starts it, and
+        // the check waits until it is inside its loader's call, which cannot end.
         let held = hold(harness, [A], 0);
+        if workers {
+            let entered = gate.wait_until(|state| state.entered == ["alpha"]);
+            assert!(entered, "an accepted load that fits the window starts");
+        }
         release(harness, held);
         let now = stats(harness);
         assert_eq!((now.cancelled, now.holds), (1, 0));
         assert_eq!((now.charged_bytes, now.in_flight_bytes), (0, 0), "given back in the step");
+    }
+    if workers {
+        // The call returns now. The load's task ends by dropping what the call made,
+        // which the gate sees; a store that published it would keep it alive.
+        let dropped = gate.wait_until(|state| state.alive == 0);
+        assert!(dropped, "the cancelled call's result is dropped, not published");
     }
     harness.settle();
     assert_eq!(generation(harness), start, "its result is dropped: nothing moves");
@@ -556,10 +727,14 @@ fn a_cancelled_load_that_had_started_publishes_nothing<H: ResidencyHarness>(
     assert!(is_pending(&harness.catalog().newest(A)));
     let now = stats(harness);
     assert_eq!((now.cancelled, now.unloaded, now.resident_bytes), (1, 0, 0));
+    assert_eq!((now.charged_bytes, now.in_flight_bytes), (0, 0), "nothing is charged at its end");
+    assert_eq!(gate.alive(), 0);
 
     let again = hold(harness, [A], 0);
     harness.settle();
-    assert_eq!(newest_text(harness, A), ready_text(a, "alpha"));
+    let published = harness.catalog().newest(A).ready().map(|handle| handle.version());
+    assert_eq!(published, Some(a), "a cancelled load can be asked again");
+    assert_eq!(gate.alive(), 1);
     release(harness, again);
 }
 
@@ -697,7 +872,9 @@ fn the_resident_budget_refuses_a_load<H: ResidencyHarness>(harness: &H, gate: &G
     assert_eq!(newest_text(harness, A), ready_text(a, "alpha"));
 
     // Five bytes are resident and B is eleven: past twelve.
+    let before = generation(harness);
     let second = hold(harness, [B], 0);
+    assert!(generation(harness) > before, "a refusal is recorded in the step that asked");
     harness.settle();
     assert_eq!(failure_of(harness.catalog().newest(B)), exhausted(B, b), "a refusal is a value");
     assert_eq!(failure_of(harness.catalog().get(B, b)), exhausted(B, b));
@@ -755,7 +932,9 @@ fn an_accepted_load_is_charged_before_it_ends<H: ResidencyHarness>(harness: &H, 
         // A is accepted and charged, and cannot end; B would take the charge to ten. The
         // order of the calls decides which is refused, whatever their priorities.
         harness.catalog().request_newest(A, LoadPriority(0));
+        let before = generation(harness);
         harness.catalog().request_newest(B, LoadPriority(9));
+        assert!(generation(harness) > before, "a refusal moves the generation");
         let now = stats(harness);
         assert_eq!((now.charged_bytes, now.resident_bytes, now.refused_resident), (5, 0, 1));
         let refused = failure_of(harness.catalog().newest(B));
@@ -769,11 +948,32 @@ fn an_accepted_load_is_charged_before_it_ends<H: ResidencyHarness>(harness: &H, 
     assert_eq!((now.refused_resident, now.charged_bytes, now.charged_peak), (1, 5, 5));
 }
 
+fn a_hold_accepts_its_members_in_ascending_order<H: ResidencyHarness>(harness: &H, gate: &Gate) {
+    let a = offer(harness, A, text("alpha"));
+    let b = offer(harness, B, text("bravo"));
+    resident(harness, 5);
+    // Either fits alone and not both: the member accepted first is charged, the other
+    // refused, so the refusal shows which the hold took first.
+    let ((first, first_version), (second, second_version)) =
+        if A < B { ((A, a), (B, b)) } else { ((B, b), (A, a)) };
+    let held = hold(harness, [B, A], 0);
+    harness.settle();
+    assert!(harness.catalog().get(first, first_version).ready().is_some(), "the lower is taken");
+    assert_eq!(failure_of(harness.catalog().newest(second)), exhausted(second, second_version));
+    assert_eq!(failure_of(pinned(harness, held)), exhausted(second, second_version));
+    let now = stats(harness);
+    assert_eq!((now.refused_resident, now.charged_bytes), (1, 5));
+    assert_eq!(gate.entered().len(), 1);
+    release(harness, held);
+}
+
 fn a_load_larger_than_the_window_is_refused<H: ResidencyHarness>(harness: &H, gate: &Gate) {
     let a = offer(harness, A, text("alpha"));
     let b = offer(harness, B, text("bravo bravo"));
     window(harness, 5);
+    let before = generation(harness);
     let held = hold(harness, [A, B], 0);
+    assert!(generation(harness) > before, "refused in the step that accepted it");
     harness.settle();
     assert_eq!(newest_text(harness, A), ready_text(a, "alpha"), "a load of the window's size fits");
     assert_eq!(failure_of(harness.catalog().newest(B)), exhausted(B, b), "one past it never could");
@@ -812,7 +1012,9 @@ fn a_smaller_window_refuses_what_can_no_longer_start<H: ResidencyHarness>(
         let held = hold(harness, [B], 0);
         assert!(is_pending(&harness.catalog().newest(B)), "it fits the window, and waits");
         // Eleven bytes can never start in a window of five.
+        let before = generation(harness);
         window(harness, 5);
+        assert!(generation(harness) > before, "the budget's step records the refusal");
         assert_eq!(failure_of(harness.catalog().newest(B)), exhausted(B, b));
         assert_eq!(failure_of(pinned(harness, held)), exhausted(B, b));
         let now = stats(harness);

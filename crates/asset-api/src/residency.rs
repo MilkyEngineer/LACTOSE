@@ -46,9 +46,11 @@ impl HoldId {
 
 /// What a store charges, has refused and has let go, as one consistent reading.
 ///
-/// Every count is of the store's whole life and never falls; the two peaks are the
-/// highest values their gauges have had. The sizes are those of `README.md`, "What a store
-/// charges": cooked bytes as a loader is handed them.
+/// Four fields are gauges, which rise and fall with the store's state: `resident_bytes`,
+/// `charged_bytes`, `in_flight_bytes` and `holds`. The two peaks are the highest values
+/// their gauges have had, and the four counts are of the store's whole life; neither ever
+/// falls. The sizes are those of `README.md`, "What a store charges": cooked bytes as a
+/// loader is handed them.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub struct ResidencyStats {
     /// The sizes of the resident versions, summed.
@@ -63,7 +65,7 @@ pub struct ResidencyStats {
     pub in_flight_bytes: u64,
     /// The highest `in_flight_bytes` so far.
     pub in_flight_peak: u64,
-    /// Live holds: taken and not released.
+    /// Live holds: taken and not released. A gauge, which a release lowers.
     pub holds: u64,
     /// Loads the memory budget refused.
     pub refused_resident: u64,
@@ -131,6 +133,19 @@ pub struct ResidencyStats {
 /// move, what it charged is given back in that step, and it counts in
 /// [`ResidencyStats::cancelled`].
 ///
+/// A change of the store's index ends wanting as well. A load wanted only as the load of
+/// the version the index names, for a member of a live hold or for a dependency of a
+/// wanted load or a kept version, is no longer wanted once the index names another
+/// version of its asset, and is cancelled in the step that renames it. In that step the
+/// store asks for the asset again, as [`AssetCatalog::request_newest`] does at the
+/// cancelled load's priority, and places no standing claim: it accepts the load of the
+/// newly named version, wanted on the same terms as the cancelled one, or makes that
+/// version current if it is published, or records the failure `request_newest` records
+/// if the index names no version and the asset has no current version. So a hold whose
+/// load was renamed still ends in a move of the generation, and a dependant that waited
+/// for the cancelled load waits for its replacement instead. A load a standing claim
+/// wants is not renamed: the claim is on its version.
+///
 /// A store that implements this trait **accepts** a load in the step of the call that asks
 /// for it, a dependency's in the step that accepts its dependant's: that step is where
 /// both budgets are applied, where the load is charged or refused, and where it joins the
@@ -159,10 +174,12 @@ pub trait AssetResidency: AssetCatalog {
     ///
     /// The hold keeps following its set. When another version of a member, or of a
     /// dependency, becomes current, the hold keeps that one and no longer the one it
-    /// replaced, in the same step. Whether the store starts that load by itself when its
-    /// index changes is the store's own, as for a request; taking a second hold on the
-    /// same set asks again, and retries what failed, and the first can then be released
-    /// with nothing unloaded or cancelled that the second keeps or wants.
+    /// replaced, in the same step. Whether the store starts the load of a newly named
+    /// version by itself when its index changes is the store's own, as for a request,
+    /// except where the change cancels a load the hold wanted, which the store replaces in
+    /// that step as the trait states; taking a second hold on the same set asks again, and
+    /// retries what failed, and the first can then be released with nothing unloaded or
+    /// cancelled that the second keeps or wants.
     ///
     /// That is also how a hold's priority is changed. A second hold at a higher priority
     /// raises every waiting load both want, and a release takes back what its hold

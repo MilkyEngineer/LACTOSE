@@ -31,7 +31,8 @@ crate builds on and never restates.
 every body `todo!()` until lane `residency-impl`. "Residency" below is the contract of
 both, and lists the sentences of this file that lane replaces. Until it lands, every other
 section says what the crate does, and nothing that runs reaches a `todo!()`: the callers
-are `tests/sketch.rs`, which is type-checked and never run, and one ignored test.
+are `tests/sketch.rs`, whose calls of them are type-checked and never run, and one ignored
+test.
 
 Amending a signature is allowed in the change that needs it. Say so in the change
 description and list what changed, because `app`, the cooker and `persist` are written
@@ -164,11 +165,13 @@ is this crate's (D136), written by `PackBuilder` alone and read by `Store::mount
   place among the mounted packs that hold the asset. This is what
   `crates/asset-api/README.md` calls the version the store's pack index names: SILO's
   index is its mounted packs taken together.
-- A **load** is of one `(AssetId, AssetVersion)`; at most one is in flight per pair. It
-  is **accepted** inside the call that starts it and **ends** exactly once, published or
-  failed. It fails **for a dependency** when a declared dependency of it failed, and
-  **for itself** otherwise: no pack holds it, its kind has no loader, or its read or its
-  loader's call failed.
+- A **load** is of one `(AssetId, AssetVersion)`; at most one load of a pair is wanted at
+  a time, though a cancelled one's read or loader's call may still run beside the next
+  (Residency, "The step and its effects"). It is **accepted** inside the call that starts
+  it and **ends** exactly once, published, failed or, under residency, cancelled. It fails
+  **for a dependency** when a declared dependency of it failed, and **for itself**
+  otherwise: no pack holds it, its kind has no loader, or its read or its loader's call
+  failed.
 - A failure of a load for itself is **of the version** when the same content would fail
   the same way from any pack: no loader for its kind (`Unsupported`), a cooked format
   the loader does not read (`VersionMismatch`), and any failure `ErasedLoader::load`
@@ -647,17 +650,28 @@ after the lock is released and before the call returns, in the order "Lookups" g
 store's references to unloaded content and to the state it replaced are among the drops,
 and a cancelled load's task is dropped there as the last handle's drop drops one, so a
 read the pool has not started never starts and one it has started ends on the pool thread.
-A load checks that it is still wanted where it checks that the store is open: before it
-submits its read, immediately before its loader's call, and in the step that would
-publish it.
+A task that a worker is polling at the cancellation is dropped when it next yields: until
+then it may submit its read or make its loader's call, whose result it drops. A load
+checks that it is still wanted where it checks that the store is open: before it submits
+its read, immediately before its loader's call, and in the step that would publish it.
+Each check compares the load's run, not its version, as `own_done` in `src/state.rs`
+compares `load.run` today: a load cancelled and then accepted again for the same version
+is a new run, so the old run's result is dropped though its version is wanted again, and
+the new run reads and loads for itself.
 
 **The window and the pool.** A load's size is its entry's decoded length. The store spawns
-a load's task, and so submits its read, only when the window admits the load: `io`'s queue
-never holds a read of a load outside the window, stays first in, first out, and carries no
-priority. A zstd entry's read holds its stored bytes and its decoded bytes while the pool
-decodes it, so the buffers of the loads in the window can reach their stored and decoded
-lengths together: under twice the window for content that compresses at all. A load that the window holds back has
-no task, no read and no buffer.
+a load's task, and so submits its read, only when the window admits the load, so a load
+that the window holds back has no task, no read and no buffer, and `io`'s queue stays
+first in, first out and carries no priority. A cancelled load leaves the window at the
+cancellation, and its work leaves the pool and the workers later: a read a pool thread is
+running ends there, and a task a worker is polling runs until it next yields. So the
+reads the pool runs are those of the window's loads and at most one more for each IO
+thread, and the loader calls under way are those of the window's loads and at most one
+more for each `Background` worker. A zstd entry's read holds its stored bytes and its
+decoded bytes while the pool decodes it, so a read's buffers reach less than twice its
+load's size for content that compresses at all, and the bytes the store's work holds are
+less than twice the window, plus twice one load's size for each IO thread, plus one load's
+size for each `Background` worker.
 
 **A kind with no loader.** Step 2 of "Requests and loads" becomes: if no loader is
 registered for the entry's kind, nothing is read, steps 3 and 4 are skipped, and when the
@@ -675,18 +689,24 @@ the baseline's load against the slice with the hash out of it.
 
 **Lookups off the store's lock.** The store keeps what lookups read as one immutable value:
 the published versions, each asset's current version, the recorded failures, the live
-holds' sets, the generation and the residency reading. A second lock guards one reference
-to it and is held only to clone that reference or to replace it. A lookup clones the
-reference and reads the value with no lock held, so it waits behind no step. A step builds
-the next value under the store's lock and puts it in place before it releases that lock,
-so values are published in the order of the steps. The second lock is never held across a
-wait, IO, a loader, a waker, a tracing callback or the drop of a value. A step drops the
-value it replaced, on its own thread and outside the second lock, unless a lookup under way
-still reads it; that lookup then drops it when it returns, with the content of whatever the
-step unloaded that no handle holds, which is the one cost of a step a lookup can carry. A
-step's cost follows what it changes, not what the store holds: the value shares what a step
-leaves alone with the value before it. `resolve` and `pinned` each read one value, so their
-tables are consistent, and their cost follows the set's closure.
+holds' sets, the generation and the residency reading. It holds that value in two slots,
+each a `std::sync::RwLock` over one `Arc` of it, as `crates/asset-api/README.md`, "Lookups
+and steps", states: a step builds the next value under the store's lock and, before it
+releases that lock, writes it into the first slot and then the second, so values are
+published in the order of the steps; a lookup tries a read of the first slot, then the
+second, then the first again, never waits, and reads the value with no lock held. No slot
+is held across a wait, IO, a loader, a waker, a tracing callback or the drop of a value or
+of content. The value holds a `WeakHandle` for each published version, and the store's own
+state the handle that keeps its content, so the step that unloads a version drops its
+content in its effects, outside every lock, unless a handle outlives the step; a lookup
+whose upgrade fails reads the slots again, and one that pins a table sends the handles of
+an attempt it abandons to the store's channel, which the next step's effects empty. A step
+drops the values it replaced in its effects, unless a lookup under way still reads one;
+that lookup then drops it when it returns: the parts no later value shares and the weak
+handles of what was unloaded, never content. A step's cost follows what it changes, not
+what the store holds: the value shares what a step leaves alone with the value before it.
+`resolve`, `pinned` and `pin_table` each read one value, so their tables are consistent,
+and their cost follows the set's closure.
 
 **Retiring a pack.** `Store::retire(path)` retires every pack mounted from `path`, compared
 as given with the path each `mount` was given, in one step. Each leaves the mount order and
@@ -702,9 +722,14 @@ only what the remaining packs hold, so a version only a retired pack held is `No
 once it is unloaded. The pack's descriptor closes, and its decoded index is freed, when
 the last read on it has ended. `NotFound` if no pack is mounted from `path`, which a mount
 still in flight is not; nothing changes then. The step's cost follows the retired packs'
-indexes, as a mount's follows the mounted one's. Replacing a set of packs so that no
-version the new set shadows is named in between is the watch loop's call, in lane
-`watch`; one pack is replaced by mounting the new one and then retiring the old.
+indexes, as a mount's follows the mounted one's. One pack is replaced by mounting the new
+one and then retiring the old. The cooker does not keep cooked packs apart: `pack_set`
+names, where two packs hold one asset, the version of the pack whose name sorts last
+(D147), and `tools/cook/README.md`, "The cooked pack set", orders a base, its additions and
+a patch so. Replacing a set of overlapping packs one mount and one retirement at a time can
+name, between two calls, a version the new set shadows; so `watch`, which owes the
+replacement, may need a primitive here that replaces a set of packs in one step, and row
+139 owes that decision.
 
 **What `residency-impl` replaces in this file.**
 
@@ -712,7 +737,8 @@ version the new set shadows is named in between is the watch loop's call, in lan
   ends published, failed, refused or cancelled; `Unsupported` leaves the failures of the
   version; a published version is unloaded when nothing keeps it; a current version is
   withdrawn by its unloading; an asset a hold alone follows stops being followed at the
-  release.
+  release; a cancelled load's loader call may still run while a new load of the same pair
+  runs.
 - "Requests and loads": a task is spawned when the window admits its load; step 2 and
   step 4 as above; `LoadPriority` orders the waiting loads, and the store applies both
   budgets.
@@ -735,10 +761,10 @@ change, a rule may not go unheld.
 | Rule | Test | Mutation it must catch |
 |---|---|---|
 | Everything `asset-api` states of a store with residency | `tests/conformance.rs`, `the_store_conforms_to_residency_over_raw_and_compressed_packs`, its `ignore` removed | Each of that suite's rules; for the two the reference store cannot break, a load published though it was cancelled inside its loader's call, and a waiting load started ahead of one before it |
-| A lookup waits behind no step | A unit test beside the store's lock: it takes the lock, and a second thread makes each of `get`, `newest`, `resolve`, `generation`, `pinned` and `stats`, and returns | Any one lookup read under the store's lock |
+| A lookup waits behind no step and drops no content | `tests/locking.rs`, with each call made through its `returns`, which ends the test by exiting when a call has not returned within `STUCK`, so the test is deterministic and bounded on a loaded machine. Three cases: a step of a test-only kind whose change closure blocks, once under the store's lock before either slot is written and once holding the first slot's write lock, while each lookup returns; a release whose unloaded asset's `Drop` makes every lookup on the dropping thread, each of which returns, and after which the drop count shows the content was dropped by the release's effects; and each of `get`, `newest`, `resolve`, `generation`, `pinned`, `pin_table` and `stats` in each shape of its answer, `Ready`, `Pending` and `Failed`, `pinned` and `pin_table` over several entries | Any one lookup read under the store's lock; a slot waited for and not tried; content dropped under a slot or by a lookup |
 | Answers and the generation change together, with unloading | `tests/generation.rs`, `readers_never_see_two_answers_under_one_generation`, with versions unloaded and loaded again under the readers, and a reader of `pinned` that is never `Pending` once `Ready` while its hold is live | The generation moved apart from the value (the mutation mgen of row 145); `pinned` built from two values |
 | A cancelled load that had not started reads nothing | A test over `io`'s spans: no read is submitted for it | A cancelled load's task spawned |
-| The window bounds what is submitted | A test over `io`'s spans with the suite's gate: the decoded lengths of the reads submitted and not ended never pass the window | A task spawned at acceptance |
+| The window bounds what is submitted | A test over `io`'s spans with the suite's gate and a hold and release loop: the decoded lengths of the reads submitted for loads in the window and not ended never pass the window, and the reads of cancelled loads still running never number more than the pool's threads | A task spawned at acceptance |
 | A larger window starts waiting loads in its step | A test that widens the window with loads waiting and no load ending | A window read only when a load ends |
 | A kind with no loader is published and costs no read | `tests/failures.rs`, the test above, renamed | A read submitted for it |
 | The hash yields between pieces | A test that counts the task's polls for content of a known number of pieces; and the baseline's load measured against the slice (row 136) | A check fed in one piece |
@@ -747,7 +773,10 @@ change, a rule may not go unheld.
 It also records, in `docs/verification.md`: the longest lookup while a chain of 100,000
 links is accepted and while it ends (rows 141 and 145, with the probe of the figures there);
 the peaks of `AllocTag::Io` and `AllocTag::Asset` beside `ResidencyStats::in_flight_peak` and
-`charged_peak` (row 138); the piece length and the baseline's load (row 136).
+`charged_peak`, under a hold and release loop that cancels loads in flight, and how far the
+peak of `AllocTag::Io` passes `in_flight_peak` there (row 138); the longest `hold` and the
+longest `release` of a region-sized set, each one step on a `Background` worker; the piece
+length and the baseline's load (row 136).
 
 ### Tracing
 

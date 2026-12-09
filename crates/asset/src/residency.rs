@@ -6,8 +6,8 @@
 //! the parts of the amendment that change what the store already does and need no new
 //! signature: lookups read off the store's lock, a kind with no loader published from the
 //! index, and the version check hashed in slices. Nothing that runs today reaches a
-//! `todo!()` here: the callers are the consumer sketch, which is type-checked and never
-//! run, and the residency conformance test, which is ignored.
+//! `todo!()` here: the callers are the consumer sketch, whose calls of it are type-checked
+//! and never run, and the residency conformance test, which is ignored.
 
 #![allow(
     dead_code,

@@ -36,7 +36,7 @@ mod version;
 
 pub use budget::{Budgets, IoBudget, LoadPriority, MemoryBudget};
 pub use check::{CheckedVersion, VersionCheck};
-pub use handle::{AssetHandle, PinnedTable, UntypedHandle};
+pub use handle::{AssetHandle, PinnedTable, UntypedHandle, WeakHandle};
 pub use id::{Asset, AssetId, AssetKind, AssetRef, SimulationAsset};
 pub use pipeline::{CookedAsset, CookedHeader, ErasedLoader, Loader, Processor};
 pub use residency::{AssetResidency, HoldId, ResidencyStats};
@@ -48,8 +48,9 @@ pub use version::{AssetSet, AssetVersion, VersionTable};
 /// between threads and is the catalogue, and through it the exact-version view; a hold's
 /// name, the charges, the budgets and a checked version are plain values that cross
 /// threads; a hold's name is never zero, so an absent one costs nothing; a pinned table
-/// and a handle cross threads, since a hold's table is read where the store is not; and a
-/// version check moves to whichever worker runs the next slice.
+/// and a handle, strong or weak, cross threads, since a hold's table is read where the
+/// store is not and a published state holds weak ones; and a version check moves to
+/// whichever worker runs the next slice.
 const _: () = {
     use std::sync::Arc;
 
@@ -59,6 +60,7 @@ const _: () = {
     shared::<dyn AssetResidency>();
     shared::<PinnedTable>();
     shared::<UntypedHandle>();
+    shared::<WeakHandle>();
     shared::<VersionCheck>();
     value::<HoldId>();
     value::<ResidencyStats>();

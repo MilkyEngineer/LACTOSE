@@ -130,6 +130,11 @@ pub trait Processor: Send + Sync + 'static {
 /// `bytes` are always decompressed: the store asks `io` for a read-with-decompress, so no
 /// loader names a compression format (`docs/verification.md` section 3).
 ///
+/// Calls may overlap, on different workers, also for one `(AssetId, AssetVersion)`: a
+/// store with residency may cancel a load while its call to the loader is under way and
+/// then accept, start and load the same version again before that call has returned
+/// ([`AssetResidency`](crate::AssetResidency)). The cancelled call's result is dropped.
+///
 /// The loader of a [`SimulationAsset`](crate::SimulationAsset) carries a further
 /// obligation, stated on that trait.
 pub trait Loader: Send + Sync + 'static {

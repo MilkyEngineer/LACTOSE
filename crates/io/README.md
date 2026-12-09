@@ -379,8 +379,11 @@ own events.
 - **Priority and an IO budget.** The queue is FIFO, and stays so. Milestone 3's streaming
   decided (D173) that a request carries no priority and the pool reorders nothing: SILO
   submits a load's read only when its own window, `asset-api`'s `IoBudget`, admits the
-  load, in the order `LoadPriority` gives, so what reaches this queue is already bounded
-  and ordered. A pool of its own budget is worth revisiting only if `io-measure` shows
+  load, in the order `LoadPriority` gives. So the reads this pool starts are those of the
+  loads in the window, in that order, and besides them at most one read for each pool
+  thread of a load cancelled while its read ran: a cancelled load's read that the pool has
+  not started never starts, and one it has started runs to its end, outside the window. A
+  pool of its own budget is worth revisiting only if `io-measure` shows
   reads of other callers starved behind SILO's.
 - **Writes other than the atomic replace**: appending to a file, writing a range, a pack
   larger than memory streamed out by the cooker. The cooker writes each output whole; a
