@@ -59,7 +59,7 @@ server sharding.
 | Graphics | Thin RHI. Vulkan 1.3 backend first (Windows, Linux CI). Native Metal backend in milestone 3 for Apple Silicon. Until it lands the Apple path is MoltenVK, with KosmicKrisp measured beside it (D154). DX12 when Xbox matters. A null backend for tests. |
 | Shaders | Slang. The cooker emits SPIR-V for Vulkan and MSL plus metallib for Metal. Mac shaders cook on a macOS runner. Driver pipeline caches are persisted. No runtime source compilation. |
 | Lighting | Deferred with a G-buffer held in tile memory on tile-based GPUs. Visibility buffer when meshlets arrive. |
-| Draw submission | GPU culling compacts surviving clusters into one 32-bit index buffer per pipeline over a global vertex pool, drawn with one indexed indirect draw per pipeline. Vertex reuse is preserved and no backend needs multi-draw or indirect-count. |
+| Draw submission | GPU culling compacts surviving clusters into one range of 32-bit indices per pipeline, each index naming a surviving cluster and a vertex within it, over a global vertex pool, drawn with one indexed indirect draw per pipeline. Vertex reuse is preserved within a cluster and no backend needs multi-draw or indirect-count. |
 | Latency | Simulation N+1 overlaps render N after an exclusive extract phase. A triple-buffered presentation snapshot feeds a variable-rate presentation schedule. The full orbit camera transform is late-latched. |
 | Concurrency | Systems complete by continuation counters. Fork-join only inside a system, same-scope help only. `'static` stackless futures for IO, GPU and asset work on a custom executor. No stackful fibers. No tokio. Frame-critical workers equal the performance cores in number and ask for them by class; background class on efficiency cores. The class is a request: on macOS, which offers only QoS and no pinning (D17), where a frame's job starts, and at what clock, is measured, not assumed (D164). |
 | Component data | `bytemuck::NoUninit + CheckedBitPattern`: padding-free, no heap ownership, validated only on load and receive. Variable-length data is owned child entities or fixed-capacity inline arrays. |
@@ -1122,9 +1122,11 @@ lacks them.
   render side's sink, reconciled after any restore or load by the full pass that follows it,
   never a column in simulation chunks.
 - Draw submission: the cull pass bins surviving clusters per pipeline and compacts their
-  triangles into one 32-bit index buffer per pipeline over a global vertex pool; each pipeline
-  then issues one indexed indirect draw. Post-transform vertex reuse is preserved, no backend
-  needs multi-draw or indirect-count, and it behaves identically everywhere.
+  triangles into one range of 32-bit indices per pipeline, each index naming a surviving
+  cluster's entry and a vertex within the cluster, over a global vertex pool the vertex stage
+  reads through its address; each pipeline then issues one indexed indirect draw over its
+  range. Post-transform vertex reuse is preserved within a cluster, no backend needs
+  multi-draw or indirect-count, and it behaves identically everywhere.
 - Culling is a compute pass per view reading the latched view: frustum, distance, LOD per
   instance in stage one and per cluster in stage three. Skinned instance bounds are inflated by
   the skeleton's reach. Skinning is a compute pre-pass; foliage and other vertex deformation

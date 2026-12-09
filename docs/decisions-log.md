@@ -11710,3 +11710,182 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
   D158, D163, D167; `docs/results/spike-metal-apple-m1-2026-11-17.md`; the reviews of
   `metal-core` (reviewer, reviewer-gpu, reviewer-concurrency); verification rows 18, 183, 188
   and 202.
+
+**D172. `lactose-renderer`'s GPU scene facade: a region's assets and static block arrive through one entry and are carried by the frames that follow, the instance record is split so that the cull reads one 64-byte line, a compacted index names an entry and a vertex, the cull's rule is a function of the host with a margin of 64 ulps, and the cull's outputs are one set whose compacted buffer is one buffer of sixteen ranges** (§5.3, §12.4, §12.5, §14, §19; `lactose-renderer`)
+- Why: sections 12.4 and 12.5 fix the stages of the GPU-driven frame and the milestone 3 plan's
+  decisions 5.1 and 5.5 to 5.8 fix what the facade must answer, the five questions of decision
+  5.7 first. `crates/renderer/README.md` is the contract; these are the choices it makes.
+  - *The cooked kinds are the renderer's.* `Mesh`, `Material`, `Texture` and `StaticBlock` are
+    declared in `lactose-renderer` with their bytes, their refusals and their loaders, each at
+    format version 1, each with one byte string. `lactose-present-api` cannot name the runtime
+    mesh type and gave it to the renderer (D157); the cook and a client binary are leaf crates.
+    A kind's first four bytes are its version, and any change to its bytes raises that version
+    alone. Rules out a crate for the kinds, which would be a manifest change for types only the
+    renderer reads, and a mesh whose pools the renderer must build at arrival: the cooked
+    streams are the pools' bytes.
+  - *Question 1 of decision 5.7: a region's static instances are one run of slots.*
+    `Renderer::admit` takes a region's asset set whole, as the store pinned it, reserves every
+    range in every pool at once or refuses whole, and gives the block one run of static slots
+    after the dynamic ones; `Renderer::release` frees it. A static instance is found by its
+    region and its index in the block, never by a key, and never passes through a world,
+    extract, the ring or `Renderer::prepare`. Rules out a slot per `StableKey` for statics and
+    any cost in `prepare` in proportion to them (rows 220 and 238 of the verification list).
+  - *Question 2: the index carries the instance.* A compacted index is `entry << 7 | vertex`:
+    an entry of the table the cull wrote, which names the instance's slot, the cluster, its
+    first vertex and its first triangle in its pipeline's range, and one of the cluster's at
+    most 128 vertices. The draw has one instance and a base vertex of zero. The table holds at
+    most `2^25 - 1` entries, so no index is the restart value. Rules out a transformed vertex
+    buffer, a draw for an instance, and an index into the vertex pool.
+  - *Question 3: the cull reads one 64-byte line.* The instance record of D161 is split into
+    three streams: `InstancePlace`, 64 bytes, the two positions, the scale, the mesh, the flags
+    and the skin, which is all the cull reads; `InstanceTurn`, 32 bytes, the two rotations,
+    which the vertex stage reads beside it; and a base of 40 bytes for a dynamic slot, which
+    the scatter alone touches. The scatter's rule is unchanged. The facade declares the split
+    beside `InstanceRecord` so that main's tests pass at its merge, and the swap is
+    `scene-impl`'s first task, for every renderer, in one change with both shaders. Rules out a
+    128-byte record whose cull fields lie in both halves, and replacing the record in a branch
+    with no body, which would put `todo!()` under the scatter's tests.
+  - *Question 4: `fullDrawIndexUint32` joins the required set.* The index form gives values at
+    and above `2^24` from 131,072 entries on, and without the feature a device's
+    `maxDrawIndexedIndexValue` is at least `2^24 - 1` and may stop there. The feature is one row
+    of rhi-api's required set, one probe and refusal in `lactose-rhi-vulkan`, and one case of
+    the suite; native Metal has it without a feature. Requiring and enabling it is right under
+    either reading of whether a device reporting a limit of `2^32 - 1` needs it, so this settles
+    the question the milestone 3 plan's section 8 left to `scene-design`. `scene-impl` makes the
+    amendment. Rules out a bound of 131,071 entries, which would hold `field-500k` to a quarter
+    of its instances at one cluster each.
+  - *Question 5: the cull's outputs are one set.* Every output is written and read inside one
+    frame and frames run in order on one queue, so the counters, the entry table, the
+    arguments and the compacted buffer exist once. Rules out a set for each frame in flight,
+    which multiplies the renderer's largest buffer for nothing a frame reads.
+  - *One compacted buffer with a range for each pipeline.* Section 12.4 said one buffer per
+    pipeline. The facade has one buffer, sixteen ranges end to end, and each pipeline's draw
+    takes its range's first index: one address for the compaction to push and one import.
+    Rules out sixteen buffers, which take 128 bytes of addresses in the compaction's push
+    block. Section 12.4's sentence is amended.
+  - *The cull's rule is a function of the host.* `ViewData::cull`, in 32-bit floats: the sphere
+    is centred where the instance is drawn at the frame's fraction, of the mesh's radius times
+    the scale; the distance cull is of the origin against a range; the six planes are the
+    latched view's own, written by the latch beside the camera; and the level of detail is the
+    first whose switch is at most the projected size, the radius over the distance times `1 /
+    tan(fov_y / 2)`, compared as squares. No step divides or takes a root, and `validate` bounds
+    a mesh's radius at `Mesh::RADIUS_MAX`, `2^20`, and a static instance's scale at
+    `StaticInstance::SCALE_MAX`, `2^10`, so that for a `fov_y` of `1e-9` radians or more and an
+    eye within `2^38` metres of its cell every product of the rule is finite: the scaled radius
+    times the focal length, squared, is at most `2^122`, and the distance squared is below
+    `2^80` between any two cells, so a switch's square times it is finite for a switch below
+    about `2^23`, whatever the range, and no step meets an infinity or a NaN whichever steps a
+    device evaluates. `validate` bounds a switch at `MeshLevel::SWITCH_MAX`, 16, as a check of
+    units, a projected size far past any level, which refuses a switch left in pixels. Rules
+    out a cull at the
+    current tick's place, which culls an instance by a position it is not drawn at; level
+    thresholds in metres, which change with the field of view; planes taken from the matrix on
+    the device; and unbounded cooked values, which a device's fast math may meet as infinities.
+  - *The margin is 64 ulps of the largest magnitude in each boundary's test.* A device's
+    outcome may differ from an exact evaluation of the rule only for an instance within a
+    boundary's margin of it, each 64 times the gap above the largest of a cell's size and the
+    instance's coordinates relative to the camera's cell, with, for a plane, that plane's
+    offset and the scaled radius, and, for the range and the levels' switches, the eye's
+    coordinates; `ViewData::margin` gives them as a `CullMargin`, six planes and the distance.
+    The steps bound the error at 31 and the rest is for a compiler that fuses or reorders.
+    `cull` holds the constant on each device, with instances placed on a sweep from 0.25 to 2
+    ulps on each side of each boundary, in steps of 0.125, so that a device that misclassifies
+    a placed instance more than one ulp from its boundary, which takes an error at that
+    instance larger than its distance, fails a margin of one ulp.
+    Rules out a margin in metres, which is wrong far from the camera's cell; one margin for
+    every boundary, which a far plane's offset, unbounded by a projection, would widen for all;
+    and bit equality with a device.
+  - *Overflow is a rule of the counters.* The cull's groups sum their demands in shared memory
+    and make one 32-bit atomic add for the entries and one for each pipeline their invocations'
+    levels name, scanning those pipelines alone, with no subgroup operation; a cluster with no entry is counted and not drawn; the compaction clips each
+    triangle at its range's capacity; the finish writes each draw's count as three times the
+    lesser of what was reserved and the capacity. So every index below a draw's count is
+    written by the frame and no other index is, and what was dropped is reported a frame
+    later. `admit` refuses a mesh that could wrap a counter. Rules out a write past a range, a
+    count taken before the clip, and 64-bit atomics.
+  - *The chain has sixteen hazards.* Decision 5.5 named seven and left the list to the facade.
+    It adds the cull's atomic adds to the finish, the arrivals' copies to the cull and the
+    compaction, everything the vertex stage reads through an address beside the entry table,
+    the vacates to the copy of a run given again, the arrivals' copies to the pre-pass and to
+    the geometry pass, a texture's copy to sampling through the heap, the counters to the
+    report and the host's read, and the scatter's dispatches to each other; and it widens the
+    seventh from the compacted buffer to every output and every freed buffer range a later
+    frame writes. Rows 1, 2 and 16 are one encoder line, the barrier between two dispatches of
+    a pass, told apart by which producer lags, and rows 6 and 8, the arguments to the
+    compaction's dispatch and to the draws, are one Vulkan transition, so thirteen builds each
+    drop one barrier with its declaration kept; on native Metal row 8 is the geometry
+    encoder's residency of the arguments. Hazard 10
+    rests on Vulkan on the opening transition from `Undefined`, whose source scope is every
+    earlier command, and on native Metal on hazard tracking of tracked buffers declared per
+    encoder; the import from `Undefined` is of buffers alone, never of a texture, whose bytes
+    a layout change from `UNDEFINED` may discard. Each row names where its mutant can fail: a
+    desktop or laptop run with the producer made to lag (rows 1, 2, 6, 7 and 16), a null test
+    (rows 14 and 15, for the closing state and the report's), or review where no device run in
+    reach can fail it, since the other imports' transitions before the same pass, or for the
+    geometry pass's reads of the arrivals' copies row 4's before the cull, keep the execution
+    dependency, and a copy cannot be made to lag; row 14's dropped barrier is an image layout
+    transition, which that precedent of buffer memory dependencies does not cover, and is held
+    by review alone. The M1 fails none of the lagged mutants
+    under MoltenVK or native Metal. Rules out the seven as the whole list, and a test claimed
+    for a mutant no run can fail.
+  - *Arrivals are carried by frames, in order, in a frame of one plan.* `admit` writes no
+    buffer. Each `prepare` packs at most `SceneDesc::arrival_bytes` into the open region's
+    arrival buffer, in the order placed, and the frame's one copy pass carries it; a texture
+    goes whole, in a lane of its mip count, since an import's mips are in a plan's key and its
+    extent is not. A material follows its textures, a mesh its materials and a block its
+    meshes, so nothing is drawn half-arrived with no flag for it. An asset is queued once, by
+    the arrival that brought it; a `release` drops what was yet to be carried of the assets no
+    other region holds and of its block, and a shared asset's rest stays in its place and
+    counts in the pending of the oldest region that holds it, so a region's pending of zero
+    means nothing it queued is still to come, not that every asset it names is on the device.
+    The frame declares the same passes whatever arrived, a seed in the first frame lets null's
+    `undefined-read` hold it, each table and pool is four bytes at least so that the seed lies
+    within one of a capacity of zero, which a scene with no bones gives its skin pool, and
+    that frame's vacate over every slot is its scatter's first dispatch, before the
+    placements. Rules out a submit inside `admit`, a plan for each shape of arrival, a hitch in
+    proportion to a region's bytes, and a shared mesh left half carried by a release.
+  - *Allocation is lowest first fit and a function of the calls, and for textures of the
+    frames completed.* Every pool has a capacity from `SceneDesc` and never grows; an asset
+    takes one range in each pool it uses, placed kind by kind in ascending id order; a freed
+    buffer range may be taken at once, since the frame that overwrites it runs after the
+    frames that read it. A texture's slot and bytes come free at an `open` after the frames
+    that listed it complete, so allocation is a function of the calls and, for `Textures` and
+    `TextureBytes`, also of which frames had completed: an `admit` near those pools' capacity
+    may be refused for the same calls on a device that lags, and every range after it may
+    differ. The renderer is outside the determinism boundary and the simulation reads none of
+    it. Rules out growth, compaction of a pool, and a layout that depends on a map's order or
+    a thread.
+  - *Skinning is a pre-pass into the vertex format.* A palette is written beside the ring and
+    resolved at `prepare`; a skinned instance holds a range of the pre-pass's output; its
+    entries name that range and its parts' pipelines read it; the tag that changes an
+    instance's mesh writes `NO_SKIN` or the new range in the same entry; the mesh's radius is
+    the skeleton's reach, and a palette that moves a vertex past it is the caller's breach.
+    Rules out skinning in the vertex stage, which the index form has no palette for, a line
+    that names a mesh beside a range sized for another, and a bound that follows the pose.
+  - *The heap is divided once.* `HeapLayout` gives the caller the first slots, the render
+    graph a range for sampled transients and the scene's textures the rest; a material's
+    record holds a slot and a sampler index for each use. The graph owns its range under five
+    rules, four of them an amendment to `lactose-render-graph` by the first lane that samples
+    a transient. Rules out an allocator shared with the caller and a slot number as a shader
+    constant.
+  - *An instance has a uniform scale and no material override.* A static instance's scale is
+    its block's; a dynamic one's is one, since no row carries a scale; a cluster's material is
+    its mesh's. Rules out a non-uniform scale, which breaks the sphere's bound, and a word the
+    64-byte line has no room for.
+  - *The scene shares nothing new between threads.* `admit`, `release` and `palette` take the
+    renderer exclusively, on the job that drives it; the pools are written by a frame's own
+    commands alone. Rules out a concurrent `admit` and a lock.
+  - *Memory is reported by pool, and recovery rebuilds through the first start's entries.*
+    `Renderer::memory` gives each pool's capacity, use, peak and refusals from counts the
+    renderer keeps; a recovery reads `Renderer::regions`, makes a renderer on the new device
+    and admits each region again. Rules out a report from the driver and a copy of a lost
+    renderer's tables.
+- Driven by: architecture sections 5.3, 12.4, 12.5, 14 and 19; the milestone 3 plan's row
+  `scene-design`, its criteria 1(a) and 1(b) and its decisions 5.1, 5.5 to 5.8, 5.14 and 5.20;
+  D157, D158, D160, D161 and D170; the GPU review's native Metal sketch of 8 December 2026,
+  which is steering; `crates/render-graph/README.md`, "Not in this crate yet", on a transient
+  sampled through the heap; rhi-api's rule that null keeps `undefined-read` for a buffer as a
+  whole.
+- Replaced: section 12.4's "one 32-bit index buffer per pipeline", amended with this entry;
+  decision 5.5's seven barrier mutations as the whole list; and, at `scene-impl`'s swap,
+  D161's `InstanceRecord` as one record of 128 bytes.
