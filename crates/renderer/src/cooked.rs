@@ -33,9 +33,9 @@ use crate::records::{Pipeline, SkinVertex, Vertex};
 #[derive(Clone, PartialEq, Debug)]
 pub struct Mesh {
     /// The radius of a sphere about the mesh's origin that holds every vertex of every
-    /// level, in metres. For a mesh with bones the cooker gives the skeleton's reach: no
-    /// pose puts a vertex outside it. The cull's bound is this, times the instance's
-    /// scale, about the instance's origin.
+    /// level, in metres, above zero and at most `2^20`. For a mesh with bones the cooker
+    /// gives the skeleton's reach: no pose puts a vertex outside it. The cull's bound is
+    /// this, times the instance's scale, about the instance's origin.
     pub radius: f32,
     /// The bones the skin stream names, at most [`BONES_MAX`](Self::BONES_MAX): the
     /// length of the palette an instance is skinned with. Zero for a mesh with no skin.
@@ -99,8 +99,8 @@ impl Asset for Mesh {
 /// One level of detail of a [`Mesh`].
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct MeshLevel {
-    /// The projected size at and above which the level is drawn, zero or more and less
-    /// than the level before's ([`ViewData::cull`](crate::ViewData::cull)). An instance
+    /// The projected size at and above which the level is drawn, zero or more, at most
+    /// 16, and less than the level before's ([`ViewData::cull`](crate::ViewData::cull)). An instance
     /// smaller than its coarsest level's switch is not drawn; a coarsest switch of zero
     /// draws it at any size.
     pub switch: f32,
@@ -340,7 +340,7 @@ pub struct StaticInstance {
     pub transform: RenderTransform,
     /// The instance's mesh, an index into [`StaticBlock::meshes`].
     pub mesh: u32,
-    /// The uniform scale, above zero.
+    /// The uniform scale, above zero and at most `2^10`.
     pub scale: f32,
 }
 

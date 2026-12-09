@@ -342,15 +342,16 @@ fn the_latched_view(latched: &LatchedCamera, latch: &CameraLatch<'_>, extent: Ex
 }
 
 /// One instance against the reference: the device's outcome is the rule's, or the
-/// instance lies within the margin of a boundary, which the reference decides in `f64`.
+/// instance lies within a boundary's margin of it, which the reference decides in `f64`:
+/// the six planes' margins, then the distance's.
 fn an_instance_against_the_rule(
     view: &ViewData,
     place: &InstancePlace,
     mesh: &Mesh,
-) -> (Option<u32>, f32) {
+) -> (Option<u32>, [f32; 7]) {
     let switches: Vec<f32> = mesh.levels.iter().map(|level| level.switch).collect();
     let level: Option<u32> = view.cull(place, 0.5, mesh.radius, &switches);
-    let margin: f32 = view.margin(place, mesh.radius);
+    let margin: [f32; 7] = view.margin(place, mesh.radius);
     let [nx, ny, nz, d] = view.planes[0];
     let eye: [f32; 3] = view.eye;
     let scale: f32 = view.lod_scale;

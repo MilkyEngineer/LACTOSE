@@ -88,7 +88,8 @@ pub struct SceneDesc<'a> {
     /// [`ENTRIES_MAX`](crate::shader::ENTRIES_MAX): the clusters a frame draws.
     pub entries: u32,
     /// The triangles of each pipeline's range of the compacted buffer, by
-    /// [`Pipeline::index`]. Zero for a pipeline the scene never draws.
+    /// [`Pipeline::index`]. Zero for a pipeline the scene never draws, and not zero for
+    /// every pipeline.
     pub triangles: [u32; Pipeline::COUNT],
     /// The vertices of the skinning pre-pass's output: those of every skinned instance
     /// drawn at once.
@@ -137,7 +138,8 @@ pub struct Admission {
     /// The slots the block's instances hold, where the set had a block with an instance.
     pub block: Option<SlotRun>,
     /// The bytes the arrival added to what frames have yet to carry: nothing for an
-    /// asset another region already holds.
+    /// asset the scene already holds, whose bytes are queued once, in the arrival that
+    /// brought it.
     pub bytes: u64,
 }
 
@@ -146,9 +148,11 @@ pub struct Admission {
 pub struct RegionStatus {
     /// The slots the region's static instances hold.
     pub block: Option<SlotRun>,
-    /// The bytes of the region's arrival that no submitted frame has carried yet. At zero
-    /// everything the region brought is on the device, its static instances are drawn,
-    /// and the renderer holds none of its handles.
+    /// The bytes no submitted frame has carried yet of the region's arrival, and of each
+    /// shared asset's rest it took at an older region's [`Renderer::release`]. At zero
+    /// every asset its arrival queued is on the device, its static instances are drawn,
+    /// and the renderer holds no handle that counted in it. An asset it shares with an
+    /// older region still held counts in that region's `pending` alone.
     pub pending: u64,
 }
 
@@ -384,9 +388,9 @@ impl Renderer {
     /// What [`Renderer::new`] returns. `ErrorKind::InvalidData`, naming the field, for a
     /// description that contradicts itself: an `index_bytes` or an `arrival_bytes` that
     /// is not a multiple of four, an `arrival_bytes` of zero, `entries` above
-    /// `ENTRIES_MAX`, textures with no lane or fewer than the two defaults, scene shaders
-    /// with `RendererDesc::shaders: None`, and a cooked stage that does not meet the
-    /// interface. `ErrorKind::Unsupported` for one this device cannot hold: a heap layout
+    /// `ENTRIES_MAX`, `triangles` of zero for every pipeline, textures with no lane or
+    /// fewer than the two defaults, scene shaders with `RendererDesc::shaders: None`, and
+    /// a cooked stage that does not meet the interface. `ErrorKind::Unsupported` for one this device cannot hold: a heap layout
     /// that with `textures` passes `Capabilities::heap_slots` or reaches `2^24` slots, a
     /// compacted buffer of `2^32` indices or more, and slots beyond `u32`. What the device
     /// returns for a buffer. After an error nothing is left made.
@@ -417,8 +421,7 @@ impl Renderer {
     /// counts and for a sampler the call made, which stays in the device's table.
     /// `ErrorKind::Unsupported` on a renderer with no scene, for a mesh whose
     /// largest level could overflow a 32-bit count (decision 5.6), for a material whose
-    /// surface is not zero, for a texture larger than a frame carries, and for a sampler
-    /// the device indexes at 256 or above.
+    /// surface is not zero, and for a texture larger than a frame carries.
     /// `ErrorKind::InvalidData` for a region already held, a set that is not closed, an
     /// asset named twice, two static blocks, a block that names a mesh with bones, and
     /// an asset its `validate` refuses. `ErrorKind::VersionMismatch` for an
@@ -431,9 +434,11 @@ impl Renderer {
 
     /// Lets a region go: its static instances stop being drawn in the next frame
     /// prepared, its run of slots and the ranges of every asset no other region holds are
-    /// free for the next arrival at once, and what frames had yet to carry for it is
-    /// dropped. A texture's heap slot and its bytes come free later, once every frame
-    /// that listed the slot has reached its point (`README.md`, "Arrival and departure").
+    /// free for the next arrival at once, and what frames had yet to carry of those assets
+    /// and of its block is dropped. The rest of a shared asset stays in its place in the
+    /// queue and counts in the pending of the oldest region that holds it. A texture's
+    /// heap slot and its bytes come free later, once every frame that listed the slot has
+    /// reached its point (`README.md`, "Arrival and departure").
     ///
     /// # Errors
     ///

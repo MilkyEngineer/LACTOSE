@@ -110,9 +110,15 @@ impl ViewData {
     ///    switches[i] * d2`, which is the first whose switch is at most the projected size
     ///    `s / sqrt(d2)`; with none, the instance is not drawn.
     ///
-    /// There is no division, no square root, and no infinity or NaN for any stored input,
-    /// so a device whose compiler fuses or reorders the operations differs from this
-    /// function by rounding alone, which [`margin`](Self::margin) bounds.
+    /// There is no division and no square root. Every product is finite, so there is no
+    /// infinity or NaN, for an instance its cooked values allow (a radius at most `2^20`,
+    /// a scale at most `2^10` and a switch at most 16, which `validate` holds) in a view
+    /// of finite numbers whose eye is within `2^38` metres of its cell and whose
+    /// `lod_scale` is below `2^31`, as a `fov_y` of `1e-9` radians or more gives: `d2` is
+    /// below `2^80` for any two cells, and step 5 runs only where `d2 <= range * range <=
+    /// RANGE_MAX * RANGE_MAX`. So a device whose compiler fuses or reorders the operations
+    /// differs from this function by rounding alone, which [`margin`](Self::margin)
+    /// bounds.
     ///
     /// That the instance's mesh is resident, and that an instance of a mesh with bones
     /// has been skinned, are the caller's to hold: the shader tests the place's `mesh` and
@@ -128,19 +134,21 @@ impl ViewData {
         todo!()
     }
 
-    /// The margin of decision 5.5 for one instance, in metres: `64 * ulp(m)`, where `m` is
-    /// the largest magnitude among 64, the instance's two positions relative to the
-    /// camera's cell on each axis, the eye's three coordinates, each plane's `d` and the
-    /// scaled radius, and
-    /// `ulp(m)` is the gap between `m` and the next 32-bit float above it.
+    /// The margins of decision 5.5 for one instance, in metres, one for each boundary:
+    /// the six planes in [`planes`](Self::planes)' order, then the distance, which is the
+    /// range's and every level's switch's. Each is `64 * ulp(m)`, with `m` the largest
+    /// magnitude among 64 and the coordinates of the instance's two positions relative to
+    /// the camera's cell, and, for a plane, that plane's `d` and the scaled radius, or,
+    /// for the distance, the eye's three coordinates. `ulp(m)` is the gap between `m` and
+    /// the next 32-bit float above it. So a far plane's `d` widens its own margin alone.
     ///
     /// A reference that evaluates [`cull`](Self::cull)'s rule exactly, from the same
-    /// stored values, may differ from a device's outcome only for an instance within this
-    /// margin of a boundary: a plane's signed distance within it of `-r`, the origin's
-    /// distance from the eye within it of the range, or within it of a level's switch
-    /// distance `r * lod_scale / switch` (`README.md`, "The margin").
+    /// stored values, may differ from a device's outcome only for an instance within a
+    /// boundary's margin of it: a plane's signed distance within that plane's of `-r`,
+    /// the origin's distance from the eye within the distance's of the range, or of a
+    /// level's switch distance `r * lod_scale / switch` (`README.md`, "The margin").
     #[must_use]
-    pub fn margin(&self, place: &InstancePlace, radius: f32) -> f32 {
+    pub fn margin(&self, place: &InstancePlace, radius: f32) -> [f32; 7] {
         todo!()
     }
 }

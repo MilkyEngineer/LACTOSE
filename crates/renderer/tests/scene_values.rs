@@ -184,3 +184,22 @@ fn the_identity_bone_moves_nothing_and_the_range_has_a_finite_square() {
     }
     assert!((ViewData::RANGE_MAX * ViewData::RANGE_MAX).is_finite());
 }
+
+#[test]
+fn the_cull_bounds_keep_every_product_finite() {
+    // `README.md`, "The cull": the bounds `validate` holds, the least `fov_y` and the
+    // farthest eye, at their worst, in the rule's 32-bit floats.
+    let (radius, scale, switch) = (2.0_f32.powi(20), 2.0_f32.powi(10), 16.0_f32);
+    let lod_scale = (1.0 / (1.0e-9_f64 / 2.0).tan()) as f32;
+    assert!(lod_scale < 2.0_f32.powi(31));
+    let s = radius * scale * lod_scale;
+    assert!((s * s).is_finite() && s * s <= 2.0_f32.powi(122));
+    let d2_max = ViewData::RANGE_MAX * ViewData::RANGE_MAX;
+    assert!((switch * switch * d2_max).is_finite());
+    // A switch of 19 at the longest range is past the largest float.
+    assert!(!(19.0_f32 * 19.0 * d2_max).is_finite());
+    // Two positions 2^32 cells of 64 metres apart, the eye 2^38 metres from its cell.
+    let t = 2.0_f32.powi(39);
+    let d2 = t * t + t * t + t * t;
+    assert!(d2.is_finite() && d2 < 2.0_f32.powi(80));
+}

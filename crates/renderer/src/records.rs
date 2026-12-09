@@ -267,7 +267,10 @@ pub struct TagEntry {
     pub slot: Slot,
     /// The line's mesh: a [`MeshRecord`]'s index, or [`InstancePlace::NO_MESH`].
     pub mesh: u32,
-    /// The line's skin, or [`InstancePlace::NO_SKIN`].
+    /// The line's skin, or [`InstancePlace::NO_SKIN`]. An entry that changes the line's
+    /// mesh carries [`InstancePlace::NO_SKIN`], or the first vertex of a range of the new
+    /// mesh's vertex count that the same frame's pre-pass writes; never the range the old
+    /// mesh held.
     pub skin: u32,
     /// The line's scale.
     pub scale: f32,
@@ -511,7 +514,8 @@ impl MaterialRecord {
     pub const SLOT_BITS: u32 = 24;
 
     /// A texture word: `slot | sampler << 24`. The renderer refuses a heap whose slots
-    /// reach `2^24`, and a device's sampler table has at most 256 entries it uses.
+    /// reach `2^24`, and a sampler's index is below the device's sampler table, which a
+    /// pipeline's creation holds to the cooked stages' 64 entries.
     #[must_use]
     pub const fn texture_word(slot: u32, sampler: u32) -> u32 {
         slot | sampler << Self::SLOT_BITS
