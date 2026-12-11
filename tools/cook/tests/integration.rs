@@ -5,6 +5,7 @@
 
 mod common;
 
+mod memory;
 mod mesh;
 mod refusals;
 mod shader;

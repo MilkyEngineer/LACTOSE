@@ -26,6 +26,6 @@ mod space;
 mod spirv;
 mod texture;
 
-pub use cook::{Published, SHADER_KIND, Shaders, cook};
+pub use cook::{Published, SHADER_KIND, Shaders, cook, cook_in_memory};
 pub use shader::Slang;
 pub use skeleton::SkeletonProcessor;

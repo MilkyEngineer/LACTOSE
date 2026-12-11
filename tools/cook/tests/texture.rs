@@ -31,7 +31,7 @@ use serde_json::json;
 /// A quad of two primitives: the first's material uses `rgba8` as base colour,
 /// `palette` as normal, `sixteen` as surface and `grey` as emissive; the second's,
 /// `grey-alpha` as base colour and `rgba8` as normal.
-fn textured() -> Vec<(String, Vec<u8>)> {
+pub(crate) fn textured() -> Vec<(String, Vec<u8>)> {
     let mut gltf = Gltf::default();
     let positions = gltf.floats("VEC3", &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
     let normals = gltf.floats("VEC3", &[0.0, 1.0, 0.0].repeat(3));
