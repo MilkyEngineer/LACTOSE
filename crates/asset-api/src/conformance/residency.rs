@@ -988,11 +988,11 @@ fn the_resident_budget_refuses_a_load<H: ResidencyHarness>(harness: &H, gate: &G
 /// this `expect` away, and gives the reference store one broken rule for each message
 /// below (`README.md`, "What holds each rule").
 ///
-/// The check holds the rule for a member's load. Four cases of a dependency's load are
+/// The check holds the rule for a member's load. Six cases of a dependency's load are
 /// described here and not written, since no store on the branch that wrote the check can
-/// run them. In each, A's first version declares C, is resident by a claim and is not
-/// current, A's later version being the current one, and C is unloaded. The lane writes
-/// all four.
+/// run them. In each but the fifth, A's first version declares C, is resident by a claim
+/// and is not current, A's later version being the current one, and C is unloaded; the
+/// fifth says what differs. The lane writes all six.
 ///
 /// 1. *A failure recorded before.* C is given a recorded failure and no current version:
 ///    the memory budget refuses a request for it, and the budget is lifted. With the gate
@@ -1028,6 +1028,32 @@ fn the_resident_budget_refuses_a_load<H: ResidencyHarness>(harness: &H, gate: &G
 ///    of the second hold is `Failed` with D's refusal. A step that asks for every
 ///    dependency the set lacks before any of theirs accepts C's and D's and refuses E's,
 ///    so that D is current and the hold fails for C: it breaks the case.
+/// 5. *An asset behind a dependency that is current.* Here it is C whose first version,
+///    which declares D, is resident by a claim and is not current, C's later version being
+///    the current one, and D is unloaded; A has one version, which declares C and is not
+///    resident. Under a memory budget with no room, C's later version is withdrawn and
+///    `request_newest` of C makes the first version current: D's load is refused, and
+///    nothing is in flight for D. The budget is lifted and a hold is taken on A. Its set
+///    reaches A alone, so its step asks for A and for nothing else. The step that publishes
+///    A is the one in which the set comes to lack D, and the store asks for D at that
+///    step's end: after `settle`, `pinned` is `Ready` with A, C and D. *Its retry.* The
+///    same, with the budget given room for A's load and not for D's before the hold is
+///    taken. The step that publishes A asks for D and is refused, `refused_resident` counts
+///    the refusal, and `pinned` is `Failed` with it. The hold is released, the budget is
+///    lifted, and a second hold on A is `Ready` after `settle`, D having been asked for in
+///    the same way. A store that asks for nothing at a step's end breaks both halves: every
+///    hold on A answers `Failed` with the refusal recorded before it was taken, for good.
+/// 6. *Room for one.* Here A's first version declares C and D, C the lower; each has one
+///    version, of one size, which declares nothing, and both are unloaded. The memory
+///    budget is given room for one of the two loads and not for both. A's later version is
+///    withdrawn and a hold is taken on A: its step makes the first version current and asks
+///    for C before D, so C's load is accepted and D's is refused. After `settle` C is
+///    current and `pinned` is `Failed` with D's refusal. The lane writes it a second time
+///    for a version whose load the step accepts: neither version of A's is resident, the
+///    budget has room for A's load and one more, and the refusal is recorded for D and none
+///    for C. A call that asks for a version's dependencies from the highest `AssetId` down
+///    accepts D's load and refuses C's in both: it breaks the case, and both stores ask so
+///    until the lane turns them.
 #[expect(
     dead_code,
     reason = "D173's amendment (D175): in `run_residency`'s list once both stores answer so"

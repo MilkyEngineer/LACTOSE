@@ -186,6 +186,13 @@ pub trait PublishedAssets: Send + Sync {
     /// only through [`AssetCatalog::request_newest`] or a reload of the store's own.
     /// Requesting something that failed retries it.
     ///
+    /// Where a call asks for dependencies of a version, it asks for them in ascending
+    /// `AssetId` order and makes each ask whole, with that dependency's own dependencies in
+    /// the same order, before the next (amended with D175; `README.md`, "What a store
+    /// charges", *The order of a call's asks*). Every call that asks does so,
+    /// [`AssetCatalog::request_newest`] and each ask made on a hold's account among them:
+    /// under a budget the order decides which load is refused.
+    ///
     /// A request is standing. What it names, and what it loads, stays resident for the
     /// store's life, or until [`AssetResidency::unload`](crate::AssetResidency::unload)
     /// names the version; and a request of a version that is published or loading for a

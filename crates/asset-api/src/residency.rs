@@ -192,6 +192,22 @@ pub trait AssetResidency: AssetCatalog {
     /// at the end of a hold's step every asset its set lacks has a load in flight or a
     /// failure that step recorded.
     ///
+    /// The end of every step asks on the live holds' account (amended with D175;
+    /// `README.md`, "Residency", *The ask at a step's end*). A hold's set comes to lack an
+    /// asset in a step when it lacks the asset at the end of that step and did not lack it
+    /// at the end of the step before; in the step that takes the hold it comes to lack
+    /// every asset it lacks at that step's end. At the end of every step the store asks for
+    /// each asset that a live hold's set has come to lack in that step and that has neither
+    /// a load in flight as the load of the version the index names for it nor a failure
+    /// recorded for it in that step. It asks as a hold's step asks for a dependency: it
+    /// does what `request_newest` does, at the highest priority among the live holds whose
+    /// sets lack the asset, and places no claim. It takes the lowest such `AssetId` first,
+    /// whichever holds lack it, makes that ask whole, and looks again, until no such asset
+    /// is left. The asks are part of the step: what one accepts is in flight at the step's
+    /// end, and is the hold's own ([`AssetResidency::pinned`]). So at the end of every
+    /// step, each asset a live hold's set came to lack in it has a load in flight or a
+    /// failure that step recorded.
+    ///
     /// The hold keeps following its set. When another version of a member, or of a
     /// dependency, becomes current, the hold keeps that one and no longer the one it
     /// replaced, in the same step. Whether the store starts the load of a newly named
@@ -241,9 +257,11 @@ pub trait AssetResidency: AssetCatalog {
     /// them. So a hold taken to retry a failure is `Pending` until its retry ends; a
     /// `Failed` answer is the outcome of every load the hold waited for, with `newest`
     /// `Pending` for no member; and a hold taken before a retry was accepted keeps its
-    /// answer until the generation moves. The README states the one case outside: an
-    /// asset the set comes to reach through a dependency that was already current
-    /// without it, for which nothing is in flight.
+    /// answer until the generation moves. No case is outside: an asset the set comes to
+    /// reach through a dependency that was already current without it, which no call asks
+    /// for, is asked for at the end of the step in which the set comes to lack it
+    /// ([`AssetResidency::hold`]), so a `Failed` answer never carries a failure recorded
+    /// before the hold's own step.
     fn pinned(&self, hold: HoldId) -> Option<Readiness<PinnedTable>>;
 
     /// Releases `hold`: it stops keeping and wanting, and in the same step every version

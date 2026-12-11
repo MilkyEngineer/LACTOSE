@@ -290,6 +290,37 @@ answer `Failed` and a load of the hold's own is in flight for an asset the set l
 means the name is not a live hold of this store. `release` of such a name is `NotFound` and
 changes nothing.
 
+**The ask at a step's end (amended with D175).** A hold's set **comes to lack** an asset in
+a step when it lacks the asset at the end of that step and did not lack it at the end of
+the step before; in the step that takes the hold it comes to lack every asset it lacks at
+that step's end. At the end of every step the store asks for each asset that a live hold's
+set has come to lack in that step and that has neither a load in flight as the load of the
+version the index names for it nor a failure recorded for it in that step. It asks as a
+hold's step asks for a dependency: it does what `request_newest` does, at the highest
+priority among the live holds whose sets lack the asset, and places no claim. It takes the
+lowest such `AssetId` first, whichever holds lack it, makes that ask whole, and looks
+again, until no such asset is left. The asks are part of the step, and so is whatever they
+make current or end: where an ask lets a load that waited be published in the same step,
+the store looks again after it, and the step ends after the last look. So what an ask
+accepts for the asset is in flight at the step's end, and is the own load of every hold
+whose set came to lack the asset in that step (*A hold's own loads*); and at the end of
+every step, each asset a live hold's set came to lack in it has a load in flight or a
+failure that step recorded, as *A hold* says of a hold's own step. The order is one over
+all the holds: it takes nothing from their names or from the order they were taken in.
+
+The ask is for what no call asks for. A step asks for the dependencies of a version it
+makes current, and not for what a dependency that is current lacks in turn; a hold's own
+step goes on to those (*A hold*), and only for what its set reaches at that step. So a set
+can come to lack an asset in a step that accepts no load of it, finds none in flight and
+records no failure for it: an asset the set comes to reach through a dependency that was
+already current without it (*What a set reaches*). The publication of a load the hold
+waited for can be such a step, and so can a version made current again. Without the ask the
+hold would answer with the failure recorded for that asset, which can be older than the
+hold, with nothing in flight, for good; and so would a hold taken after the first was
+released, whose set reaches the asset only once its member is published again. An asset
+whose failure the step itself recorded is not asked for a second time in that step: the
+hold answers that failure, and a caller retries it as any other.
+
 **A hold's own loads (amended with D175).** A load is a hold's **own** when, at the end of
 the step that took the hold, it was in flight as the load of the version the index names for
 an asset the hold's set lacked, whether that step accepted it or found it in flight. So is a
@@ -313,18 +344,21 @@ sentence is for a version made current after the hold's step, by a change of the
 by another call's `request_newest` or hold. The store asks for each dependency of that
 version that has no current version (both stores do, from D173's bodies), the hold's set
 comes to lack it in that step, and the load that step accepts or finds in flight is the
-hold's own. So the hold is `Pending` while that load is in flight, whatever failure was
-recorded for the dependency before, and then answers with its outcome. A version that a
-renaming makes current is one case of it, which is why the third sentence names the newly
-named version's load and nothing of its dependencies. Four things follow, and a caller may
-rely on each.
+hold's own. It is also for an asset the set comes to lack with no call asking for it, whose
+load the ask at that step's end accepts (*The ask at a step's end*). So the hold is
+`Pending` while that load is in flight, whatever failure was recorded for the dependency
+before, and then answers with its outcome. A version that a renaming makes current is one
+case of it, which is why the third sentence names the newly named version's load and
+nothing of its dependencies. Four things follow, and a caller may rely on each.
 
 - *A retry is never answered with the failure before it.* A hold's step asks again for
   every member and every dependency its set lacks (*A hold*): it accepts the retry, finds
-  it in flight, or records the retry's own failure there. So a hold taken after a failure
-  is `Pending` from its first look until the last of those loads has ended, and then
-  answers with their outcome. Where it answers `Failed`, the failure is never one recorded
-  before its own step, the case left outside, below, apart.
+  it in flight, or records the retry's own failure there. What its set comes to lack in a
+  later step has a load in flight or a failure recorded in that step, by that step's own
+  asks or by the ask at its end (*The ask at a step's end*). So a hold taken after a
+  failure is `Pending` from its first look until the last of those loads has ended, and
+  then answers with their outcome. Where it answers `Failed`, the failure is never one
+  recorded before its own step.
 - *A `Failed` from `pinned` is the outcome of the hold's own loads.* When `pinned` is
   `Failed`, no load of the hold's own is in flight for an asset the set lacks, and every
   member the set lacks has a recorded failure, so `newest` is `Pending` for no member. The
@@ -332,9 +366,9 @@ rely on each.
   member's load ends by a publication or a recorded failure; and a renaming accepts the
   replacement, finds it in flight, makes a version current or records a failure. The same
   holds of each dependency the set lacked at the end of the hold's step, and of each it
-  comes to lack later in a step that accepts a load of it, finds one in flight or records a
-  failure for it. One it comes to lack in a step that does none of the three is the case
-  left outside, below.
+  comes to lack later: where the step in which it comes to lack one accepts no load of it,
+  finds none in flight and records no failure for it, the ask at that step's end does one
+  of the three (*The ask at a step's end*).
 - *The answer of a live hold still changes only with the generation.* What `resolve` then
   `pin` would answer changes only with it, so what is left to show is that a hold neither
   gains nor loses its last own load in flight for a lacked asset while the generation
@@ -346,7 +380,11 @@ rely on each.
   going, and either accepts or finds a load that is the hold's own in its place, which
   leaves the hold `Pending`, or makes a version current or records a failure, which moves
   the generation. And a set comes to lack an asset, or stops lacking one, only where a
-  version becomes current or is unloaded, which moves the generation too.
+  version becomes current or is unloaded, which moves the generation too. The ask at a
+  step's end is made only in such a step: what a set lacks in its hold's own step that step
+  has asked for, unless a version became current after its asks. It asks for an asset once
+  in a step at most. And a failure it records leaves the asset lacked as it was, and not
+  lacked anew, so the ask is not made again while nothing else changes.
 - *A later call's retry does not change an earlier hold's answer.* A hold that answered
   `Failed` goes on answering it while a retry accepted after its step is in flight, though it
   wants that load as any live hold on the member does, and takes the retry's outcome when the
@@ -354,26 +392,18 @@ rely on each.
   for its own loads, and the rule that a live hold's answer changes only with the generation
   has no exception: accepting a load moves nothing, and changes no hold's answer.
 
-One case is left outside. A set can come to lack an asset in a step that accepts no load of
-it, finds none in flight and records no failure for it: an asset the set comes to reach
-through a dependency that was already current without it (*What a set reaches*). A step asks
-for the dependencies of a version it makes current, and not for what a dependency that is
-current lacks in turn; a hold's own step alone goes on to those (*A hold*), and only for
-what its set reaches at that step. The publication of a load the hold waited for can be such
-a step, and so can a version made current again. The hold then has no load of its own for
-that asset and answers as `resolve` does, with the failure recorded for the asset, which can
-be older than the hold. Nothing is in flight for the asset, so that answer stands until a
-caller asks for it again. `request_newest` of the asset the failure names does. So does the
-step of a second hold on the set, where it is taken while the first is live: the set reaches
-the asset then, which it may not once the first hold's release has unloaded the versions it
-reached the asset through (*Two holds on one set*). The case takes a version left current
-without a dependency whose load then failed, and so an index that changed under the store.
-"Deferred" names the ask that would close it.
+No case is left outside the four. The one that the rule's second sentence does not reach by
+itself, an asset the set comes to lack in a step in which no call asks for it, is closed by
+the ask at that step's end (*The ask at a step's end*): the load it accepts is in flight at
+the end of that step and is the hold's own by that sentence, and a refusal it meets is a
+failure of that step. It takes a version left current without a dependency whose load then
+failed, and so an index that changed under the store.
 
 Both stores are brought to these rules after D173's bodies. Until then `pinned` answers by
-`resolve`'s rule alone, a hold's step asks for its members alone, and `resolve` leaves a
-lacked dependency `Pending` whatever failure is recorded for it. "What holds each rule"
-names the check that is held for them.
+`resolve`'s rule alone, a hold's step asks for its members alone, no step asks at its end,
+a call asks for a version's dependencies from the highest `AssetId` down, and `resolve`
+leaves a lacked dependency `Pending` whatever failure is recorded for it. "What holds each
+rule" names the check that is held for them.
 
 **Two holds on one set.** A second hold shares what the first loaded: a version is loaded
 once and charged once, and stays until the last hold that keeps it is released. A second
@@ -412,10 +442,26 @@ whose size would take the charge past `MemoryBudget::resident_bytes` is refused 
 accepted: it ends there, failed with `ResourceExhausted`, with nothing read and no loader
 run, and it counts in `refused_resident`. The failure is recorded like any other: it is the
 answer of `get`, `newest`, `resolve` and `pinned`, a dependant fails with it, nothing retries
-it by itself, and asking again retries it. A store unloads nothing to make room. Which of
-two loads is refused is settled by the order of the calls that ask, never by priority. The
-charge follows residency and nothing else: content that only a handle keeps alive after its
-version was unloaded is not charged.
+it by itself, and asking again retries it, as a request does, a hold's step, and the ask at
+the end of a step in which a live hold's set comes to lack the asset ("Residency", *The ask
+at a step's end*). A store unloads nothing to make room. Which of two loads is refused is
+settled by the order of the calls that ask, never by priority. The charge follows residency
+and nothing else: content that only a handle keeps alive after its version was unloaded is
+not charged.
+
+**The order of a call's asks (amended with D175).** Where a call asks for dependencies of a
+version, it asks for them in ascending `AssetId` order and makes each ask whole, with that
+dependency's own dependencies in the same order, before the next. That is so whether the
+call accepts the version's load or makes the version current, and for every call that asks:
+`request`, `request_newest`, each ask of a hold's step, the ask a renaming makes and the
+ask at a step's end ("Residency"). So one order runs through a store: the members of a
+hold, the dependencies its step asks for, the dependencies of each version asked for, and
+the failure a load reports ("Loading and answers", *What the store decides*) are all lowest
+first. Where the memory budget has room for some of a version's dependencies and not for
+all, that order decides which is refused; and since a store starts loads of one priority in
+the order it accepted them (*The order of starts*), it decides which of them starts first.
+Whether a store goes on to a version's other dependencies once one has failed is still its
+own.
 
 **The window.** A load is in the window from the moment the store starts it, before its read
 is submitted, until its loader's call has returned, or until it fails or is cancelled before
@@ -629,7 +675,7 @@ tests are listed in `crates/asset/README.md`, "Residency".
 | The store keeps nothing of what it unloaded | `unloaded_content_is_dropped_with_its_last_handle` | A store that keeps unloaded content in a table of its own |
 | A request's claim outlives a hold; `unload` withdraws it, and does nothing where there is none | `a_standing_request_outlives_a_hold` | A release that unloads what a request claimed |
 | Two holds share one load and one charge; the last release unloads | `two_holds_share_one_version` | A release that unloads a version another hold keeps |
-| `pinned(hold)` is `Pending` where `resolve` of the hold's set then `pin` would answer `Failed` and a load of the hold's own is in flight for an asset the set lacks: a hold that accepted a retry, one that found it in flight, a hold with another member already failed, and through a renaming; an earlier hold's `Failed` stands meanwhile, and `newest` and `resolve` keep the failure. A hold's step asks for each dependency its set lacks, each ask whole before the next, and `resolve` is `Failed` with a lacked dependency's recorded failure once every member is current. A load in flight for an asset the set comes to lack in a later step is the hold's own too (amended with D175) | `a_hold_is_pending_while_a_load_of_its_own_is_in_flight`: **owed**. It is written in the suite for a member's load, and is in `run_residency`'s list for no store until both stores answer so; the four cases of a dependency's load, which the check's comment describes, are owed with it (`docs/verification.md`, the rows on a hold's own loads and on a dependency a set lacks) | Owed with it, one for each message of the check: a `pinned` that answers by `resolve`'s rule alone; one that counts only the loads its own step accepted; one that waits for the failed member's load alone; one that is `Pending` for every hold while any member's load is in flight; one that forgets its loads at a renaming; one that counts the loads of members alone; a hold that asks for its members alone; a `resolve` that leaves a lacked dependency `Pending` whatever failure is recorded for it; one that gives a hold no load of its own after its step but at a renaming; a hold's step that asks for every dependency its set lacks before any of theirs |
+| `pinned(hold)` is `Pending` where `resolve` of the hold's set then `pin` would answer `Failed` and a load of the hold's own is in flight for an asset the set lacks: a hold that accepted a retry, one that found it in flight, a hold with another member already failed, and through a renaming; an earlier hold's `Failed` stands meanwhile, and `newest` and `resolve` keep the failure. A hold's step asks for each dependency its set lacks, each ask whole before the next, and `resolve` is `Failed` with a lacked dependency's recorded failure once every member is current. A load in flight for an asset the set comes to lack in a later step is the hold's own too. At the end of every step the store asks for each asset a live hold's set came to lack in it that has neither a load in flight nor a failure of that step. A call asks for a version's dependencies in ascending `AssetId` order, each ask whole (amended with D175) | `a_hold_is_pending_while_a_load_of_its_own_is_in_flight`: **owed**. It is written in the suite for a member's load, and is in `run_residency`'s list for no store until both stores answer so; the six cases of a dependency's load, which the check's comment describes, are owed with it (`docs/verification.md`, the rows on a hold's own loads and on a dependency a set lacks) | Owed with it, one for each message of the check: a `pinned` that answers by `resolve`'s rule alone; one that counts only the loads its own step accepted; one that waits for the failed member's load alone; one that is `Pending` for every hold while any member's load is in flight; one that forgets its loads at a renaming; one that counts the loads of members alone; a hold that asks for its members alone; a `resolve` that leaves a lacked dependency `Pending` whatever failure is recorded for it; one that gives a hold no load of its own after its step but at a renaming; a hold's step that asks for every dependency its set lacks before any of theirs; a store that asks for nothing at a step's end; a call that asks for a version's dependencies from the highest `AssetId` down |
 | A dependant keeps its dependencies | `a_dependant_keeps_its_dependencies` | An `unload` that ignores dependants |
 | A wanted load in flight keeps its dependencies' current versions | `a_wanted_load_keeps_its_dependencies` | An `unload` that counts only resident dependants |
 | Keeping starts from claims and holds | `versions_that_keep_only_each_other_are_unloaded` | A store that counts keepers, so that a cycle keeps itself |
@@ -741,5 +787,4 @@ Named so that nobody builds on them by accident. None has a signature here.
 | Bytes charged to one hold | `ResidencyStats` is the store's whole. A region's budget by `AllocTag` is `stream-design`'s and `budgets`' (plan decision 5.14), from the allocator's tags |
 | A slice entry for the decode | `Loader::load` stays one call. `residency-impl` measures the baseline's load against the slice with the hash sliced; a decode that still exceeds it is sliced in that loader, behind this surface |
 | `ErasedLoader::format_version` | A store that slices the hash learns of a cooked format mismatch after hashing, from `load_checked`. An accessor would let it refuse first; nothing needs the order |
-| An ask for what a hold's set comes to lack after its step | A hold's step asks for what its set lacks then, and a later step for the dependencies of a version it makes current. An asset behind a dependency that was already current without it is asked for by neither, and a live hold can answer with the failure recorded for it while nothing is in flight ("Residency", *A hold's own loads*, the case left outside). The store would ask for it in the step in which a live hold's set comes to lack it, as it asks at a renaming, in an order fixed across holds. The case takes an index that moves under a running session, which none does before `watch`; that lane's design is where the ask is decided |
 | A table shared between `pinned` answers | `pinned` builds its table for each call. A driver asks once for each move of the generation and each hold whose `resolve` changed; if `region-cycle` shows the cost, the table is shared behind `PinnedTable` with no change of signature |
