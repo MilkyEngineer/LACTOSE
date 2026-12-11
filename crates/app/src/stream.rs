@@ -310,10 +310,13 @@ pub enum StreamRefusal {
     /// what refused this one (*A refused try's part charge*). A request whose last try
     /// overlapped another region's load that ended as `Store`, or a wider hold that
     /// failed with `ResourceExhausted`, each beginning before the other's release was
-    /// taken back, starts once again: at the first poll called after that other release
-    /// and its own have been taken back and no other request's owed try is in flight.
-    /// Owed tries start in the driver's order, one at a time. A try that overlapped no
-    /// refused try is owed nothing.
+    /// taken back, starts once again, however many such tries it overlapped. It comes to
+    /// be owed at the poll that takes back the last of their releases and its own. Owed
+    /// tries start one at a time, at a poll that finds none in flight, in the order
+    /// their requests came to be owed: the earlier poll first, and the driver's order
+    /// among the requests one poll left owed. So a request owed again, its owed try
+    /// having overlapped a refused try, starts behind every request already owed. A try
+    /// that overlapped no refused try is owed nothing.
     ///
     /// A new try's holds answer `Pending` while what they retry is in flight, and a retry
     /// refused as before is not reported again.
@@ -330,9 +333,11 @@ pub enum StreamRefusal {
     ///   the region and none of its static instances is drawn. It is offered again in
     ///   later turns, one such region a turn: the one whose last refusal is the oldest,
     ///   then the first in the driver's order, among those whose table disagrees with
-    ///   no table the scene holds when the turn's admissions begin, offered among that
-    ///   turn's arrivals in that order. One whose table disagrees then gives the turn
-    ///   to the next oldest and keeps the age of its refusal.
+    ///   no table the scene holds when the turn's step that admits loaded regions
+    ///   begins (the README's step 5, after the regions that moved were released and
+    ///   admitted again), offered among that turn's arrivals in that order. One whose
+    ///   table disagrees then gives the turn to the next oldest and keeps the age of
+    ///   its refusal.
     /// - `VersionMismatch`: the driver made no call, because the region's table names an
     ///   asset at another version than a region the scene holds and keeps. A region the
     ///   scene already held stays held and drawn at the table it was given; one it did
@@ -479,12 +484,16 @@ pub struct StreamFrame {
 ///
 /// **Large content is dropped off the owner's thread.** An unloaded region's baseline
 /// moves into the task that releases its holds. A table a later one replaced is kept
-/// until the first [`poll`](Self::poll) whose `input` no longer holds the `assets` entry
-/// the driver made for its successor: the sync point that took the entry dropped the
-/// world's clone of the older table, and a step that failed before its sync point leaves
-/// the entry in `input`. The table is then moved into a background task. An entry the
-/// driver replaces in a frame that has not stepped, and the table a scene was given, go
-/// the same way. The driver drops no table on the owner's thread. At its end its tables
+/// until the first [`poll`](Self::poll) that finds in its `input` no `assets` entry the
+/// driver made for the table's region: the sync point that took the entry dropped the
+/// world's clone of the replaced table, and a step that failed before its sync point
+/// leaves the entry in `input`. The table is then moved into a background task. Where
+/// the driver replaces its entry in a frame that has not stepped, a second later table
+/// for the region, the new entry stands in its place and the wait passes to it: the
+/// table the world still holds stays kept. The table of the entry replaced never
+/// reached the world, and is moved into a background task in that poll. The table a
+/// scene was given goes the same way when its region moves from it or leaves the
+/// scene. The driver drops no table on the owner's thread. At its end its tables
 /// and baselines are dropped in the task that releases, after the last release, and its
 /// `Arc` of the store after them; the world's own clones go where the world is dropped,
 /// in no stated order against that task (*Threads*).

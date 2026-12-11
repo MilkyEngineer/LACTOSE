@@ -2631,8 +2631,23 @@ crate may rely on from that lane's merge; "Proof for D175" names what holds it.
     the failure the store gives that asset by the content alone (D173, "What the store
     decides"). A hold can also fail for a dependency its set lacks, once every member is
     current (`crates/asset-api/README.md`, "Residency", *What a set reaches*). That takes
-    a member made current again without the dependency, and so an index that moved: no
-    `Lockstep` session meets it, and under `Free` it is a failure like any other.
+    a version made current again without the dependency, and so an index that moved: no
+    `Lockstep` session meets it. Under `Free` it is a failure like any other. The load
+    of such a dependency is the hold's own, from the hold's step or from the later step
+    in which its set came to lack it (*A hold's own loads*, in that README), and the
+    hold is `Pending` while it is in flight. So the `Failed` the driver acts on is that
+    load's outcome, or a failure of the step that asked for it, and never one recorded
+    before a load of the hold's own that is still going. One case is outside, the one
+    that paragraph leaves outside: for an asset behind a dependency that was already
+    current without it nothing is in flight, and the hold can answer with a failure
+    recorded before the region's load. The driver acts on that as well, and the region's
+    next try can meet the same answer: its first hold is taken after the last try's were
+    released, the versions those holds alone kept are unloaded by then, and a hold's
+    step asks only for what its set reaches at that step. Nothing of the driver's asks
+    for an asset by name. So such a region can stay out until the asset is asked for
+    with `request_newest` or the version that is current without it is current no
+    longer. It takes an index that moved under the session, as above, and lane `watch`
+    is the first that moves one (`crates/asset-api/README.md`, "Deferred").
   - *A retry.* A hold taken to try again is `Pending` while what it retries is in
     flight, and so is a hold that takes its place meanwhile (*Holds*): D173 as amended
     with this decision (`crates/asset-api/README.md`, "Residency", *A hold's own
@@ -2664,11 +2679,15 @@ crate may rely on from that lane's merge; "Proof for D175" names what holds it.
   - A loaded region's own hold keeps its versions published, so D173 gives it one way to
     come to answer `Failed`: a change of the index makes an older version of an asset it
     reaches current again, without a dependency that was unloaded meanwhile, and that
-    dependency's load fails or an old failure stands for it
-    (`crates/asset-api/README.md`, "Residency", the case left outside *A hold's own
-    loads*). The failure is reported as above, the hold is kept and the region keeps its
-    table; the hold answers `Ready` again, with a later table, once the dependency is
-    current. No `Lockstep` session meets it.
+    dependency's load fails, or the store refuses it in the step that asks for it. While
+    the load is in flight the hold is `Pending`, whatever failure was recorded for the
+    dependency before: the load is the hold's own from the step in which its set came to
+    lack the dependency (`crates/asset-api/README.md`, "Residency", *A hold's own
+    loads*), and the region keeps its table as through any `Pending` between two tables.
+    The failure is reported as above, the hold is kept and the region keeps its table;
+    the hold answers `Ready` again, with a later table, once the dependency is current.
+    A failure recorded before reaches such a hold only in the case that paragraph leaves
+    outside. No `Lockstep` session meets it.
 - **Budgets** (decision 5.14). Four refusals, each a value (`StreamRefusal`), a counter
   (`StreamStats::refused_*`), one `warn` when it is reported and a test that provokes it.
   - *Regions resident at once*, `StreamBudget::regions`: the regions the driver holds
@@ -2727,12 +2746,20 @@ crate may rely on from that lane's merge; "Proof for D175" names what holds it.
     the start of its first hold's task to the poll that takes back the release of its
     holds. Two *overlap* when each began before the other's release was taken back.
     - A `Store` request whose last try overlapped a refused try of another region's is
-      *owed a try*, from the poll that takes back that other try's release.
-    - The owed try starts, from the request's first hold, at the first poll called after
-      that release and the request's own have been taken back and no other request's
-      owed try is in flight. Where several requests are owed one they start in *Order*,
-      each after the one before it has put its bundle into a frame, or has ended and
-      had its release taken back.
+      *owed a try*: one, however many it overlapped, and from the last of them. The
+      request *comes to be owed* at the poll that takes back the last of the releases
+      of the refused tries that try overlapped and of its own holds. A try made after
+      the first of those releases alone would meet the part charge of the others.
+    - Owed tries start one at a time, each from its request's first hold, in the order
+      their requests came to be owed: the earlier poll first and, among the requests one
+      poll left owed, in *Order* as the poll that starts the try finds it. A try starts
+      at the first poll, called after the one that left its request owed, that finds no
+      other request's owed try in flight: the one before it has put its bundle into a
+      frame, or has ended and had its release taken back.
+    - A request owed again, its owed try having overlapped a refused try, comes to be
+      owed at a later poll and so starts behind every request already owed. *Order*
+      alone would not do: a more urgent request refused at every try would start again
+      ahead of a less urgent one each time, and that one would wait without end.
     - A try that overlapped no refused try is owed nothing, and its request waits as
       above.
 
@@ -2741,10 +2768,11 @@ crate may rely on from that lane's merge; "Proof for D175" names what holds it.
     the part charge of one that does not. Neither starts the other's again, since no
     two owed tries overlap. An owed try can still overlap a refused try that a new
     request or a release that counts started, or a refused wider hold, and is then owed
-    again by the same rule. Every owed try answers to one of those, and each of those
-    gives any one waiting request at most one. An owed try waits for the one before it
-    for as long as that one's load takes. Under `Lockstep` the store refuses nothing
-    for memory, and none of this runs.
+    again by the same rule, behind the requests already owed. Every owed try answers to
+    one of those, and each of those gives any one waiting request at most one. An owed
+    try waits for each of the tries ahead of it for as long as that one's load takes,
+    and for none of them twice. Under `Lockstep` the store refuses nothing for memory,
+    and none of this runs.
   - *What does not start it.*
     - The release of holds the store refused for memory, as a release that counts: the
       request's own, another region's load that ended as `Store`, a wider hold that
@@ -2970,8 +2998,8 @@ crate may rely on from that lane's merge; "Proof for D175" names what holds it.
     - `ResourceExhausted`: a pool is full. A refusal is whole (D172), so the scene holds
       nothing of the region. It is offered again as step 5 says: in its turn among the
       regions a pool refused, one a turn, and in *Order* among that turn's candidates.
-      A turn that begins with its table in disagreement with one the scene holds is not
-      its turn: the next oldest takes it.
+      A turn whose step 5 begins with its table in disagreement with one the scene
+      holds is not its turn: the next oldest takes it.
     - `VersionMismatch`: the driver's own, with no call. The region is offered, or moves,
       in the first turn its table disagrees with none: when the other region's table has
       moved too, or that region has left. A region a pool had refused before that is
@@ -3052,20 +3080,23 @@ crate may rely on from that lane's merge; "Proof for D175" names what holds it.
   that clone there, on the frame's task. A step that fails before its sync point drops
   nothing: the world still holds the older table, and the server hands what the polls
   put into that frame to the next step's (*The wait's bound*). So the driver keeps a
-  replaced table until the first poll whose `input` no longer holds the `assets` entry
-  the driver made for its successor: that entry leaves a frame at a sync point and
-  nowhere else, and a failed step leaves it in `input`. Then the driver moves the
-  replaced table into a background task, where the drop is the last. An entry of
-  `assets` the driver replaces in a frame that has not stepped, a second later table
-  for one region, is taken out of `input` and goes the same way. So does the clone the
-  driver keeps of the table a scene was given, when the region moves from it or leaves
-  the scene: the driver drops no table on the frame's task. At the driver's end the
-  rule is kept for the driver's clones alone. The task that releases is given them with
-  the names, and drops the tables and the baselines after its last release and the
-  store's `Arc` after those. The world holds its own clone of each loaded region's
-  table and is dropped by whoever ends the server; nothing orders that drop against the
-  task, so which of the two drops a table last is not stated, and no frame follows
-  either.
+  replaced table until the first poll that finds in its `input` no `assets` entry the
+  driver made for the table's region. `assets` holds one entry a region, and the driver's
+  leaves a frame in two ways. A sync point takes it, and drops the world's clone of the
+  replaced table there; a failed step leaves it in `input`. Or the driver replaces it in a
+  frame that has not stepped, with a second later table for the region: the new entry
+  stands in its place from that poll, so the wait passes to it, and the table the world
+  still holds stays kept. At that first poll the driver moves the replaced table into a
+  background task, where the drop is the last. The table of an entry the driver replaced
+  never reached the world: the driver takes it out of `input` and moves it into a
+  background task in the poll that replaces it. The clone the driver keeps of the table a
+  scene was given goes the same way when the region moves from it or leaves the scene: the
+  driver drops no table on the frame's task. At the driver's end the rule is kept for the
+  driver's clones alone. The task that releases is given them with the names, and drops
+  the tables and the baselines after its last release and the store's `Arc` after those.
+  The world holds its own clone of each loaded region's table and is dropped by whoever
+  ends the server; nothing orders that drop against the task, so which of the two drops a
+  table last is not stated, and no frame follows either.
 - **Determinism** (architecture sections 8.1 and 8.2). A region's entry and its unload
   happen at a tick boundary and are recorded state: the bundle in `TickInput::loaded`,
   the table in `TickInput::assets`, the failure in `TickInput::failures`, the lifecycle's
@@ -3821,8 +3852,8 @@ third is what its brief holds it to beside the tests.
 | The store's generation moved inside `pinned`, just after it answers `Pending` (the test's gate does it): the region still enters | *A poll*, step 1 |
 | `cancel` while the first hold's task is gated, then `ResidencyStats::holds` is zero; an urgency that rises while a load waits leaves `ResidencyStats::cancelled` unchanged; a driver dropped while a hold's task is gated leaves no hold; a server lost to a failed step leaves none | *Holds* |
 | Two assets of one hold's set fail, in either order: the failure that enters the frame is the lower ID's both times, and it enters once. And with the test's gate set to answer as a store before D173's amendment does, the lower asset's load ended by the gate inside the first `pinned`, after that call has read its answer: the first answer names the higher asset, no `newest` is `Pending`, and the failure that enters is still the lower ID's, from the second `pinned` | *Failures*, *The rule* |
-| The scene's order, on the scene of `tests/stream.rs` with a pool for one region: a region a pool refused that is more urgent than a newly loaded one is offered before it in its turn; of two regions refused in one turn the first in *Order* is offered first, the other in the next turn; a full pool costs one `admit` a turn beyond the arrivals'; and of two regions a pool refused, the older one's table in disagreement with a held region's when a turn begins, that turn makes no call for it, reports its `VersionMismatch` once and offers the other | *The scene*, step 5 |
-| A `Store` request whose driver lets nothing go is not held again, whatever the polls: the refused load's own release starts no try, the count of `hold` calls at the test's gate unchanged over a hundred polls. Two regions the store refuses in tries that overlap are each tried once more, one after the other in *Order*, the second starting only after the first's release is taken back, and then neither again, the count unchanged over a hundred polls more; where the second fits once the first's part charge is given back, it enters on that try (R1 of the third diff review: a budget that holds a loaded region and one of the two, the first refused at its own set with its baseline charged, the second refused at its first hold meanwhile). A region refused alone is owed no try. An unload, another region's cancelled load, and a wider hold that failed for a missing asset each start one try; a retry refused as before is not reported again | *Budgets*, *When a refused request is tried again*, *A refused try's part charge*, *What does not start it* |
+| The scene's order, on the scene of `tests/stream.rs` with a pool for one region: a region a pool refused that is more urgent than a newly loaded one is offered before it in its turn; of two regions refused in one turn the first in *Order* is offered first, the other in the next turn; a full pool costs one `admit` a turn beyond the arrivals'; and of two regions a pool refused, the older one's table in disagreement with a held region's when a turn's step 5 begins, that turn makes no call for it, reports its `VersionMismatch` once and offers the other | *The scene*, step 5 |
+| A `Store` request whose driver lets nothing go is not held again, whatever the polls: the refused load's own release starts no try, the count of `hold` calls at the test's gate unchanged over a hundred polls. Two regions the store refuses in tries that overlap are each tried once more, one after the other, in *Order* since one poll left both owed, the second starting only after the first's release is taken back, and then neither again, the count unchanged over a hundred polls more; where the second fits once the first's part charge is given back, it enters on that try (R1 of the third diff review: a budget that holds a loaded region and one of the two, the first refused at its own set with its baseline charged, the second refused at its first hold meanwhile). A region refused alone is owed no try. C2 of the fourth concurrency review: of two regions owed together, the first in *Order* refused again at its owed try, which a refused wider hold overlapped, starts its next try only after the other's, and the other enters. C5: a request whose try overlapped two refused tries is owed one try, started after the later of their two releases is taken back. An unload, another region's cancelled load, and a wider hold that failed for a missing asset each start one try; a retry refused as before is not reported again | *Budgets*, *When a refused request is tried again*, *A refused try's part charge*, *What does not start it* |
 | Under `Directed`, one frame that unloads a loaded region and carries a caller's bundle for it: after the step and the diff, `stored` does not hold the region, the holds the region had are released, and a save writes the region once. Under `Free`, with that diff gated, a second frame that unloads the region again: with the two diffs ended in either order, `stored` holds the second unload's records, and a save made between the two ends writes those. And a caller's entry that arrives while a diff is gated: the driver is not `settled` until the replacement is in a frame, and under `Lockstep` it is the entry's own frame | *An unload is the save's code path*; *A caller's bundles* |
 | The wait's checks, in a `Lockstep` session that the test drives through `Headless::step`, so that the step runs under `block_on` on the test's own thread and the assertion's panic unwinds to the test; in a task of the executor it would abort the process. A store whose memory budget refuses a load: `lockstep_memory_refusals` is the count, the log names the second precondition, and in a build with debug assertions the step panics (the test expects the panic there, and the counter otherwise). A mount that publishes a new version of a loaded region's asset: `lockstep_unasked_tables` is one, likewise, whether or not the region is being widened. And C22 of the third concurrency review: an asset made current by a request, a mount that renames it, and only then the session's first hold, which reads the older version and then the newer; `lockstep_unasked_tables` is one. A widening's table, and a `Free` session with either, count nothing | *What the wait checks* |
 | The wait, as a unit test of its crate-private function with a short limit: a gate that never opens fails inside the limit with `ResourceExhausted`, the server kept, the region and what it waits on named; what the polls had put into the frame is in the next step's; an executor shut down inside the wait ends it with `Cancelled`. No test waits sixty seconds | *The wait's bound* |
@@ -3839,7 +3870,7 @@ third is what its brief holds it to beside the tests.
 | A hold task's body is the one `hold` call and a release task's one `release` for each name, a replaced hold's among them, with nothing awaited but the hold tasks moved into a release; no task that may return a name is dropped; one hold task for a region; a new hold's name arrives before the release of the hold it replaces; a loaded region's own hold is released by its unload alone; `Drop` moves every name and every hold task into one detached background task | *Holds* |
 | The generation read once in a poll, before any look; a `Failed` acted on only from the second `pinned`, read after `newest` of every asset of the set answered something other than `Pending`; failures sorted after the wait, each distinct failure once for a region | *A poll*, *Failures*, *What the wait makes of its polls* |
 | The wait races the driver's own handles against the timer, so that only the store's publications wait a timer round: a crate-private choice, measured at about a millisecond a stage otherwise | *Determinism* |
-| The last reference to an unloaded region's baseline and, at the driver's end, its tables, baselines and its `Arc` of the store, dropped in the task that releases and not on the frame's task. A replaced table kept until the first poll whose `input` no longer holds the driver's `assets` entry for its successor, a failed step leaving that entry in `input`, and then moved into a background task; an entry the driver replaces in a frame not yet stepped moved the same way; the driver drops no table on the frame's task. At the driver's end, the tables and baselines dropped after the last release and the store's `Arc` last, in that one task | *Threads* |
+| The last reference to an unloaded region's baseline and, at the driver's end, its tables, baselines and its `Arc` of the store, dropped in the task that releases and not on the frame's task. A replaced table kept until the first poll that finds in its `input` no `assets` entry the driver made for the table's region, a failed step leaving the entry in `input`, and then moved into a background task. D1 of the fourth diff review: a step that fails before its sync point and a poll that then replaces the entry with a third table, after which the first table is still kept, the second is moved in that poll, and the first is moved only by the poll after the step that carried the third; the driver drops no table on the frame's task. At the driver's end, the tables and baselines dropped after the last release and the store's `Arc` last, in that one task | *Threads* |
 | The stream tests under an executor from `ExecutorBuilder::chaos` (`shuffle_steals`, `inject_yields`) with `--stress-count`, at one worker and at four, `uptime` recorded before and after; Miri and stress for any atomic or `unsafe` the lane adds, which the contract says is none | *Threads* |
 | `Headless::start` awaits every `Mount` before it asks the store for anything, the layout's request included, and before the world is built; SOUR's sessions run the store with `MemoryBudget::UNBOUNDED`, and with the IO window set before the first hold and never changed; the wait's two checks, each an `error` log, a counter and a `debug_assert!`; every helper that opens a SOUR recorder for a world of this crate's asserts `StreamPace::Lockstep` first | *What `Lockstep` asks of the store*, *What the wait checks* |
 | The collision mesh's loader: in `simulation_loaders()` from whichever of `stream-impl` and `collision-impl` merges second | `the_loader_list_names_every_simulation_kind_of_the_engine` |

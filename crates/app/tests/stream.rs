@@ -199,6 +199,7 @@ impl Loads {
 }
 
 /// [`Loads`] closed: dropping it opens them and wakes every loader that waits.
+#[must_use = "the loads open again where the guard is dropped"]
 struct Closed<'a>(&'a Loads);
 
 impl Drop for Closed<'_> {
