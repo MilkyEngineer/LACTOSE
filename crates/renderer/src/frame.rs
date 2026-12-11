@@ -990,6 +990,7 @@ impl Renderer {
                 arrivals,
                 skin: None,
                 cull: None,
+                g_buffer: None,
             }
         });
         Ok(DeclaredFrame { places, turns, bases, camera, depth, scatter, triangles, scene })

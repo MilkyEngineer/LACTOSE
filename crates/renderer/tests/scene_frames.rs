@@ -1037,6 +1037,8 @@ fn each_of_admits_refusals_is_its_kind_and_whole() {
             rig.carry(ctx, 8);
             let before = ok(rig.frame(ctx)).tables;
             let report = rig.renderer.memory();
+            // A renderer with no lighting holds no light: the pool is in the report, empty.
+            assert_eq!(pools(&report)[Pool::Lights as usize], (0, 0, 0, 0));
             let stats = rig.renderer.scene_stats();
             let live = rig.device.live();
             let assets = assets();

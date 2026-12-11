@@ -1175,15 +1175,29 @@ lacks them.
 ### 12.5 Lighting and materials
 
 Deferred with a G-buffer kept in tile memory on tile-based GPUs through memoryless attachments
-and local reads. Motion vectors are a G-buffer target, not a separate pass. Clustered lights
-are binned on the GPU in camera-cell-relative space after the latch.
+and local reads. The scene's draws, each provider's lit draws and the lighting's one draw are
+one render pass, the geometry pass: its pipelines write five G-buffer targets, and after the
+local read the lighting reads them as inputs and writes the lit target (D177). A forward
+pipeline's draws follow the lighting's in that pass, which alone has the depth. The G-buffer is
+28 bytes a pixel in formats `rhi-api` has had since milestone 2. A local read reaches colour
+attachments alone, so the position is rebuilt from a target that holds the clip `w`, never
+from the depth. The lit target is 8-bit and display-referred until a pass reads the lit image.
+Motion vectors are a G-buffer target, not a separate pass; a skinned vertex's are its
+instance's and the camera's. Clustered lights are binned on the GPU in camera-cell-relative
+space after the latch: the caller hands each frame its lights in ascending `StableKey` order,
+and a compute pass bins them into a grid fixed to the view.
 
 Uber-shader with a material ID and a bindless parameter block. No free-form artist shaders.
+A surface is evaluated by one cooked switch that returns a `SurfaceSample`, whose layout is
+frozen; the G-buffer holds the sample, and the lighting reads no material (D177). A vertex
+carries no tangent: a normal map's frame comes from screen-space derivatives.
 Permutation axes: material (alpha-tested, two-sided, skinned, vertex-deformed) by pass type
 (G-buffer, depth-only, forward transparent). Those axes give 48 graphics pipelines; the budget
 is 96 to leave room for post-processing, compute, UI and debug pipelines. All are created at
-load. Passes from `ui`, `terrain` and `debug-ui` reach the graph through the renderer's
-`RenderFeature` pass-provider trait, registered by the client binary.
+load, each pass type from two cooked stages specialised by the material axes. Passes from
+`ui`, `terrain` and `debug-ui` reach the graph through the renderer's `RenderFeature`
+pass-provider trait, registered by the client binary; a provider's lit surface is drawn inside
+the geometry pass, through the same trait.
 
 ## 13. Presentation
 

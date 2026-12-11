@@ -133,14 +133,18 @@ fn the_readme_names_every_public_item() {
         .filter(|line| !line.trim_start().starts_with("//"))
         .flat_map(names)
         .collect();
-    assert_eq!(exports.len(), 17 + 25 + 51, "a re-export was added or removed: count it here");
+    assert_eq!(exports.len(), 17 + 25 + 51 + 21, "a re-export was added or removed: count it here");
 
     let constants: Vec<&str> = SHADER
         .lines()
         .filter_map(|line| line.strip_prefix("pub const "))
         .filter_map(|rest| rest.split(':').next())
         .collect();
-    assert_eq!(constants.len(), 7 + 15, "a shader constant was added or removed: count it here");
+    assert_eq!(
+        constants.len(),
+        7 + 15 + 5,
+        "a shader constant was added or removed: count it here"
+    );
 
     for item in exports.iter().chain(&constants) {
         assert!(surface.contains(&format!("`{item}`")), "the surface table does not name `{item}`");

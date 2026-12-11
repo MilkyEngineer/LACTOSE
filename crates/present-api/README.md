@@ -654,8 +654,10 @@ follows is the contract the renderer's sink implements, and a test's sink checks
   crate treats as a rollback, and the visual blend of a correction: presentation's, from
   `lactose-predict`'s surface, at milestone 4.
 - Per-instance scale, a material override, the sun, shadows and light profiles: no reader
-  before the milestone 3 renderer. `Light` and `Decal` reach the GPU scene through the
-  snapshot at milestone 3; nothing draws them at milestone 2.
+  before the milestone 3 renderer. `Light` reaches the renderer from the snapshot at
+  milestone 3: the caller hands each frame its lights from the snapshot's rows, in key
+  order (`lactose-renderer`, "Lights"). `Decal` is extracted and nothing draws it at
+  milestone 3 (the milestone 3 plan, decision 5.8).
 - Erased access to a snapshot (by `ComponentKey`): no reader names a component it cannot
   type yet.
 - The engine's own view-model types, UI animation, the audio listener and markers:

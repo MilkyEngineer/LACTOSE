@@ -11,6 +11,8 @@ mod cost;
 mod device;
 mod frames;
 mod graph;
+mod lit_consumers;
+mod lit_values;
 mod model;
 mod scene_consumers;
 mod scene_frames;
