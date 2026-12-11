@@ -573,10 +573,11 @@ MoltenVK's; both drivers name the device `Apple M1`, so `--adapter` cannot choos
 
 The counts are of the device tests: the suite's 190 cases, 159 contract and 31 output, and the
 device's own; the Metal canary runs under MoltenVK alone. The first two rows are lane
-`metal-suite`'s run at its review round (11 December 2026), the third an earlier one, of the
-suite's 188 cases. Each driver passes 30 of the 31 output cases: MoltenVK skips the count
-draw, and KosmicKrisp the ownership transfer, since compute shares its one queue. Under Metal's validation every case that does not skip prints
-both banners; a skipped case is exempt, since it may skip before it makes a device.
+`metal-suite`'s run at its review round (11 December 2026), the third an earlier one, of the suite's
+188 cases. Each driver passes 30 of the 31 output cases: MoltenVK skips the count draw, and
+KosmicKrisp the ownership transfer, since compute shares its one queue. Under Metal's validation
+every case that does not skip prints both banners; a skipped case is exempt, since it may skip
+before it makes a device.
 
 GPU-assisted validation does not run under MoltenVK 1.4.2: its instrumented shaders fail in
 SPIRV-Cross (a `uint` to `ulong` `reinterpret_cast`). On an Apple GPU the device reports

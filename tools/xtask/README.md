@@ -910,34 +910,33 @@ so each writes its report.
    `LACTOSE_GPU_SHADERS` naming the cooked shaders, `LACTOSE_GPU_BACKEND=metal`, by which the
    render crates' tests make a `MetalDevice` and read the cooked MSL, and an inherited
    `LACTOSE_GPU_ADAPTER` cleared, under both validators set as above. The Vulkan step clears
-   `LACTOSE_GPU_BACKEND`, so the same tests run there on the driver's device. API
-   validation's canary goes first, `canary_metal_api_validation_asserts_on_a_buffer_never_bound`, a dispatch of a
+   `LACTOSE_GPU_BACKEND`, so the same tests run there on the driver's device. API validation's
+   canary goes first, `canary_metal_api_validation_asserts_on_a_buffer_never_bound`, a dispatch of a
    kernel that reads a buffer at an index no call binds: it must end on `SIGABRT` with API
    validation's assertion (`missing Buffer binding at index 2`, in either case), which is its
    report. Shader validation's canary goes second,
-   `canary_metal_shader_validation_reports_a_read_past_a_buffer`, a read past a buffer through
-   an address in push bytes, whose report (`Invalid load in 'device' or 'constant' address
-   space`) the run must hear; a canary the binary does not hold fails the step. Each test is
-   judged as the Vulkan step judges one under Metal's validation (5.): no report of shader
-   validation's but the canary's, no assertion of API validation's, no other line of the
-   system log, and both banners unless it says it skipped. The entries are
-   appended to the report under `tests:`, with the count failed. On another device, such as
-   the hosted runners' paravirtual one (`Metal 3 no`, verification row 188), or with
-   `--cooked`, which brings no cooked shaders, it runs none and the report says why. An
-   entry of `METAL_TESTS` whose binary and prefix hold no ignored test fails the step,
-   named, as does an entry of the Vulkan step's `DEVICE_TESTS` (`taken` in `src/main.rs`),
-   so that a renamed module or binary is not a step that runs nothing and passes. A test
-   that `METAL_API_ALONE` names runs a second time, after the pass under both, under API
-   validation alone, with shader validation's variables cleared from what it inherits: there
-   API validation's banner alone is asked for, and shader validation's counts as a line.
-   Shader validation serialises the GPU's work, which hides a hazard that a dropped fence or
-   wait leaves, and slows what a test times; so the named are the readbacks of decision 5.18
-   of the milestone 3 plan whose writer lags (a declared reader after a lagging writer, an
-   indexed indirect draw after a lagging dispatch, the same draw after a dispatch of its own
-   submit, as a frame's cull and draw are, the aliases of one block, a heap slot under a
-   pending frame), a point signalled after lagging work, the GPU time of work of a known
-   length, and the GPU time of a frame another queue's lagging submit overlaps. They are tests of `lactose-rhi-metal`'s `integration` binary, and a name it does
-   not hold fails the step.
+   `canary_metal_shader_validation_reports_a_read_past_a_buffer`, a read past a buffer through an
+   address in push bytes, whose report (`Invalid load in 'device' or 'constant' address space`) the
+   run must hear; a canary the binary does not hold fails the step. Each test is judged as the
+   Vulkan step judges one under Metal's validation (5.): no report of shader validation's but the
+   canary's, no assertion of API validation's, no other line of the system log, and both banners
+   unless it says it skipped. The entries are appended to the report under `tests:`, with the count
+   failed. On another device, such as the hosted runners' paravirtual one (`Metal 3 no`,
+   verification row 188), or with `--cooked`, which brings no cooked shaders, it runs none and the
+   report says why. An entry of `METAL_TESTS` whose binary and prefix hold no ignored test fails the
+   step, named, as does an entry of the Vulkan step's `DEVICE_TESTS` (`taken` in `src/main.rs`), so
+   that a renamed module or binary is not a step that runs nothing and passes. A test that
+   `METAL_API_ALONE` names runs a second time, after the pass under both, under API validation
+   alone, with shader validation's variables cleared from what it inherits: there API validation's
+   banner alone is asked for, and shader validation's counts as a line. Shader validation serialises
+   the GPU's work, which hides a hazard that a dropped fence or wait leaves, and slows what a test
+   times; so the named are the readbacks of decision 5.18 of the milestone 3 plan whose writer lags
+   (a declared reader after a lagging writer, an indexed indirect draw after a lagging dispatch, the
+   same draw after a dispatch of its own submit, as a frame's cull and draw are, the aliases of one
+   block, a heap slot under a pending frame), a point signalled after lagging work, the GPU time of
+   work of a known length, and the GPU time of a frame another queue's lagging submit overlaps. They
+   are tests of `lactose-rhi-metal`'s `integration` binary, and a name it does not hold fails the
+   step.
 
    Every test binary of the Metal and Vulkan steps, and of `measure`'s canaries, is run from
    a hard link (a copy where the file system cannot link) in `target/gpu/bin/`

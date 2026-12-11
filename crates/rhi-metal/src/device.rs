@@ -540,8 +540,10 @@ impl Shared {
     /// more until one completes. Made in a pool of its own, so that the count the caller
     /// holds is the only one and its drop releases the buffer.
     pub(crate) fn command_buffer(&self, queue: usize) -> Result<Retained<CommandBuffer>> {
-        // AcqRel, and Release in `give_back`: the release of a buffer given back, which Metal
-        // counts out, happens before the call into Metal that its place in the count allows.
+        // AcqRel, and Release in `give_back`: a read's sight of a submit's command buffers
+        // ended, and the release of its own counts of them, happen before the call into Metal
+        // their place allows; another read may release its counts later, which an ended
+        // buffer's place in Metal's bound does not wait for (the `live` field).
         let counted = self.live[queue]
             .try_update(Ordering::AcqRel, Ordering::Acquire, |live| {
                 (live < COMMAND_BUFFERS_MAX).then_some(live + 1)
@@ -565,7 +567,8 @@ impl Shared {
     }
 
     /// Gives back `count` command buffers of `queue` the device has let go of: each released
-    /// uncommitted, or seen ended. Called once the device's counts of them are dropped.
+    /// uncommitted, or seen ended. Called once this read's counts of them are dropped; another
+    /// read may still hold counts of ended ones (the `live` field).
     pub(crate) fn give_back(&self, queue: usize, count: usize) {
         if count > 0 {
             self.live[queue].fetch_sub(count, Ordering::Release);

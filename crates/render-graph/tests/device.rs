@@ -1326,9 +1326,10 @@ fn the_waits_across_the_queues_are_measured() {
 /// A frame of a submit on each queue is read whole by native Metal's GPU time through the
 /// points its submits signalled (`RenderGraph::last_frame_points`): a lagging compute pass no
 /// graphics pass reads runs on the compute queue, beside a lagging graphics pass a render
-/// pass reads. The frame point names its last submit alone, which reads `None` where the
-/// other overlapped it, or that submit's time alone; the frame read whole holds a lag at
-/// least. Skipped off native Metal, the one backend that reads GPU time.
+/// pass reads. The graph's last submit waits for the other queue's (`order_queues`), so the
+/// two run end to end, and the frame point, naming the last submit alone, reads that submit's
+/// time: at least half a lag short of the frame read whole. Skipped off native Metal, the one
+/// backend that reads GPU time.
 #[test]
 #[ignore = "needs a Vulkan driver: cargo xtask gpu"]
 fn a_frame_on_both_queues_is_timed_whole_through_its_submits_points() {
@@ -1406,7 +1407,10 @@ fn timed_whole(test: &'static str) {
         let whole = whole.expect("a frame read whole overlaps nothing of another");
         let least = LASTING / 2;
         assert!(whole >= least && whole <= bracket, "{whole:?} outside [{least:?}, {bracket:?}]");
-        assert!(alone.is_none_or(|alone| alone < whole), "the last submit alone read {alone:?}");
+        assert!(
+            alone.is_some_and(|alone| alone + least <= whole),
+            "the last submit alone read {alone:?}, the frame whole {whole:?}"
+        );
     });
     passed(test, device, &sink);
 }

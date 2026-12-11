@@ -207,10 +207,10 @@ close:
 Metal returns many objects autoreleased, the command buffers of `commandBuffer` among them, and
 a thread of the caller's, such as an executor's worker, may have no pool, so an autoreleased
 count would live as long as the thread. Every public entry point that calls the driver drains
-a pool of its own (`objc2::rc::autoreleasepool`): `MetalDevice::new`, every method of
-`Device` but those that call no driver, every method of an encoder and its drop, the
-submit, and `MetalDevice::gpu_time`. A command buffer is made in a pool of its own (`Shared::command_buffer`), so that the
-count its maker holds is its only one and the buffer is released with it. No `Retained`
+a pool of its own (`objc2::rc::autoreleasepool`): `MetalDevice::new`, every method of `Device` but
+those that call no driver, every method of an encoder and its drop, the submit, and
+`MetalDevice::gpu_time`. A command buffer is made in a pool of its own (`Shared::command_buffer`),
+so that the count its maker holds is its only one and the buffer is released with it. No `Retained`
 made inside a pool is autoreleased into it by this crate, so none outlives its drain unowned.
 The threads tests (`tests/threads.rs`) and `completed_command_buffers_are_released_on_a_bare_thread`
 make and drop command buffers on threads with no pool and fail where one is kept.

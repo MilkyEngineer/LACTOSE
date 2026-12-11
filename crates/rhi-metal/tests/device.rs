@@ -573,14 +573,14 @@ fn reached(device: &MetalDevice, point: TimelinePoint) {
 /// test's validators (`LagRate`).
 const LASTING: Duration = Duration::from_millis(100);
 
-/// The GPU time of work of a known length (decision 5.17 of the milestone 3 plan): a lone
-/// dispatch timed on the device to last [`LASTING`] reads at least half of it, and a frame
-/// of two submits, the second held by a point the host signals a gap after it sees the
-/// first's, reads at least the gap and the second's own work, since the first starts before
-/// its point and the second's work starts after the host's signal. The second's work is the
-/// lone dispatch's, read nine tenths of: it runs after the GPU idled through the gap, which on
-/// the M1 lengthens a dispatch rather than shortens it. Each reads no more than the host's time from before its first
-/// submit to the reading's return, which waits for its command buffers to end.
+/// The GPU time of work of a known length (decision 5.17 of the milestone 3 plan): a lone dispatch
+/// timed on the device to last [`LASTING`] reads at least half of it, and a frame of two submits,
+/// the second held by a point the host signals a gap after it sees the first's, reads at least the
+/// gap and the second's own work, since the first starts before its point and the second's work
+/// starts after the host's signal. The second's work is the lone dispatch's, read nine tenths of:
+/// it runs after the GPU idled through the gap, which on the M1 lengthens a dispatch rather than
+/// shortens it. Each reads no more than the host's time from before its first submit to the
+/// reading's return, which waits for its command buffers to end.
 #[test]
 #[ignore = "needs a Metal device: cargo xtask gpu"]
 fn gpu_time_reads_work_of_a_known_length() {

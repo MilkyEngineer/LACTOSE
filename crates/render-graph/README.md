@@ -915,8 +915,8 @@ The tests:
   do, every byte, under MoltenVK, KosmicKrisp and native Metal. Under MoltenVK the cost is
   unpriced on the M1: under MoltenVK 1.4.2 the two queues' work ran one after the other even
   on the two graphs that wait for nothing across queues, so the figure shows nothing and
-  discharges nothing (decision 5.17). Measured at review: one lagging dispatch on each
-  queue, with no graph and no waits, takes 256 ms alone and 511 ms for both under MoltenVK; native Metal
+  discharges nothing (decision 5.17). Measured at review: one lagging dispatch on each queue, with
+  no graph and no waits, takes 256 ms alone and 511 ms for both under MoltenVK; native Metal
   overlaps the two queues almost fully, about 260 ms wall for both, and not at all when
   each encoder declares a shared buffer read-write. So the serialisation is MoltenVK's,
   suspected to be its marking every buffer with a device address read-write in each
