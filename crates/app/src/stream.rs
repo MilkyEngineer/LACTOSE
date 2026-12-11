@@ -137,8 +137,9 @@ pub enum StreamPace {
     ///
     /// The session is then a function of its inputs, whatever order the store's work ends
     /// in, on two preconditions that are the binary's to meet (`README.md`, "Streaming",
-    /// *Determinism*): the store's index is fixed from the session's first hold, no mount
-    /// and no retire after it; and the store's memory budget refuses nothing
+    /// *Determinism*): the store's index is fixed before anything is asked of the store,
+    /// no mount and no retire after its first request or hold, whoever makes it; and the
+    /// store's memory budget refuses nothing
     /// (`lactose_asset_api::MemoryBudget::UNBOUNDED`), while its IO window may be set,
     /// before the session's first hold and not changed during it. The driver can see
     /// neither through the store's traits, so a session that breaks one is not refused:
@@ -146,7 +147,9 @@ pub enum StreamPace {
     /// [`Free`](Self::Free). Each step's wait looks for the mark a broken one leaves
     /// ([`StreamStats::lockstep_memory_refusals`],
     /// [`StreamStats::lockstep_unasked_tables`]): an `error` log, the counter and a
-    /// `debug_assert!`.
+    /// `debug_assert!`. The assertion's panic unwinds to a caller that drives the step on
+    /// its own thread, as `Headless::step` does through `block_on`; in a task of the
+    /// executor it aborts the process.
     ///
     /// What a SOUR session runs, and a test that names the tick a region loads or unloads
     /// at. A test helper that opens a SOUR recorder for a world asserts this pace first:
@@ -298,12 +301,22 @@ pub enum StreamRefusal {
     /// refused or that failed otherwise than as `Store`), or that of a wider hold that
     /// failed otherwise than for the store's memory.
     ///
-    /// The release of holds the store refused for memory starts no try, this region's
-    /// own and another's alike: it gives back only what its own try charged. Nor does
-    /// memory the driver did not free itself (`README.md`, "Streaming", *Budgets*, *When
-    /// a refused request is tried again*). The new try's holds answer `Pending` while
-    /// what they retry is in flight, and a retry refused as before is not reported
-    /// again.
+    /// The release of holds the store refused for memory is no such release, this
+    /// region's own and another's alike: it gives back only what its own try charged. Nor
+    /// is memory the driver did not free itself (`README.md`, "Streaming", *Budgets*,
+    /// *When a refused request is tried again*).
+    ///
+    /// One try more is owed where the part charge of another refused try can have been
+    /// what refused this one (*A refused try's part charge*). A request whose last try
+    /// overlapped another region's load that ended as `Store`, or a wider hold that
+    /// failed with `ResourceExhausted`, each beginning before the other's release was
+    /// taken back, starts once again: at the first poll called after that other release
+    /// and its own have been taken back and no other request's owed try is in flight.
+    /// Owed tries start in the driver's order, one at a time. A try that overlapped no
+    /// refused try is owed nothing.
+    ///
+    /// A new try's holds answer `Pending` while what they retry is in flight, and a retry
+    /// refused as before is not reported again.
     Store {
         /// The region that waits.
         region: RegionId,
@@ -316,12 +329,15 @@ pub enum StreamRefusal {
     /// - `ResourceExhausted`: a pool refused the admission. The scene holds nothing of
     ///   the region and none of its static instances is drawn. It is offered again in
     ///   later turns, one such region a turn: the one whose last refusal is the oldest,
-    ///   then the first in the driver's order, offered among that turn's arrivals in
-    ///   that order.
+    ///   then the first in the driver's order, among those whose table disagrees with
+    ///   no table the scene holds when the turn's admissions begin, offered among that
+    ///   turn's arrivals in that order. One whose table disagrees then gives the turn
+    ///   to the next oldest and keeps the age of its refusal.
     /// - `VersionMismatch`: the driver made no call, because the region's table names an
     ///   asset at another version than a region the scene holds and keeps. A region the
     ///   scene already held stays held and drawn at the table it was given; one it did
-    ///   not hold stays out. Either is offered in the first turn the versions agree.
+    ///   not hold stays out. Either is offered in the first turn the versions agree, a
+    ///   region a pool had refused before in its turn among the pool's.
     /// - Any other kind: `admit` refused the table itself. The scene holds nothing of
     ///   the region, and it is offered again when its table moves or the scene is made
     ///   anew, not before.
@@ -405,9 +421,10 @@ pub struct StreamStats {
     /// precondition was broken. Zero under [`StreamPace::Free`], where it is not read.
     pub lockstep_memory_refusals: u64,
     /// Later tables a loaded region's own hold gave in a [`StreamPace::Lockstep`]
-    /// session, which a store whose index is fixed never gives; a widening's table, from
-    /// its wider hold, is not one. Above zero, `Lockstep`'s first precondition was
-    /// broken. Zero under [`StreamPace::Free`], where it is not counted.
+    /// session, which a store whose index was fixed before anything was asked of it
+    /// never gives; a widening's table, from its wider hold, is not one. Above zero,
+    /// `Lockstep`'s first precondition was broken. Zero under [`StreamPace::Free`], where
+    /// it is not counted.
     pub lockstep_unasked_tables: u64,
     /// The longest `AssetResidency::hold` a background task of the driver's ran.
     pub hold_longest: Duration,
@@ -462,9 +479,15 @@ pub struct StreamFrame {
 ///
 /// **Large content is dropped off the owner's thread.** An unloaded region's baseline
 /// moves into the task that releases its holds. A table a later one replaced is kept
-/// until the poll after the step that carried its successor, when the world has dropped
-/// its own clone, and is then moved into a background task; the table a scene was given
-/// goes the same way. The driver drops no table on the owner's thread (*Threads*).
+/// until the first [`poll`](Self::poll) whose `input` no longer holds the `assets` entry
+/// the driver made for its successor: the sync point that took the entry dropped the
+/// world's clone of the older table, and a step that failed before its sync point leaves
+/// the entry in `input`. The table is then moved into a background task. An entry the
+/// driver replaces in a frame that has not stepped, and the table a scene was given, go
+/// the same way. The driver drops no table on the owner's thread. At its end its tables
+/// and baselines are dropped in the task that releases, after the last release, and its
+/// `Arc` of the store after them; the world's own clones go where the world is dropped,
+/// in no stated order against that task (*Threads*).
 pub struct Streamer {
     executor: Executor,
     cooked: CookedWorld,
@@ -583,10 +606,11 @@ impl Streamer {
     /// driver's own or the caller's, with the bundle's baseline. The region is loaded
     /// from here on: its [`StoredRegion`], if the driver held one, leaves
     /// [`stored`](Self::stored) now and not before; the driver records the baseline,
-    /// which the region's unload diffs against; and the records of an unload of the same
-    /// region whose diff is still running are dropped when they come, since the frame
-    /// replaced the region, while the holds the unloaded region had are released as
-    /// after any unload. For a caller's own bundle (a `Directed` frame's entry) the
+    /// which the region's unload diffs against; and every diff of the region that is
+    /// running when this call is made is superseded, here and for good: its records are
+    /// dropped when it ends and never kept, whatever is loaded then, since the frame
+    /// replaced the state it reads, while the holds the unloaded region had are released
+    /// as after any unload. For a caller's own bundle (a `Directed` frame's entry) the
     /// driver holds nothing of the store and no table, and offers the region to no scene.
     pub fn accepted(&mut self, region: RegionId, baseline: Arc<Baseline>) {
         todo!("stream-impl: a bundle the world loaded (D175)")
@@ -617,10 +641,12 @@ impl Streamer {
     /// [`settled`](Self::settled), a request for the region does not start and a save
     /// point waits, so every reader of the region's records sees the export of one tick.
     ///
-    /// Where the region is loaded again when its diff ends, one frame having unloaded it
-    /// and carried a caller's bundle for it, the records are dropped and never kept:
-    /// [`stored`](Self::stored) holds no loaded region. The release goes on all the same,
-    /// and a diff that fails then is logged and ends nothing. A save point that keeps or
+    /// A diff that [`accepted`](Self::accepted) superseded, one frame having unloaded the
+    /// region and carried a caller's bundle for it, has its records dropped and never
+    /// kept: [`stored`](Self::stored) holds no loaded region, and where the region is
+    /// unloaded again before that diff ends, the later unload's records are the ones
+    /// kept, whichever diff ends first. The release goes on all the same, and a
+    /// superseded diff that fails is logged and ends nothing. A save point that keeps or
     /// drops a diff's records starts that region's release itself, on a background task
     /// it does not await.
     pub fn unloaded(&mut self, export: RegionExport) {
@@ -661,10 +687,12 @@ impl Streamer {
     ///    prepared between the two.
     /// 4. Loaded regions the scene does not hold are admitted, each with its current
     ///    table: every one never offered to this scene at that table and, of those a pool
-    ///    refused in an earlier turn, the one whose last refusal is the oldest, all
+    ///    refused in an earlier turn, the one whose last refusal is the oldest among those
+    ///    whose table disagrees with no table the scene holds when this step begins, all
     ///    offered together in the driver's order (the README's *Order*). A region whose
     ///    table names an asset at another version than a region the scene holds is passed
-    ///    over with no call.
+    ///    over with no call; a pool-refused one so passed over gives the turn to the next
+    ///    oldest and keeps the age of its refusal.
     ///
     /// A refused admission leaves the region held by no scene, and
     /// [`StreamRefusal::Scene`] says by its kind when it is offered again; the driver
@@ -680,7 +708,7 @@ impl Streamer {
     /// frame or has ended, refused or failed; every hold the driver has answered `Ready`
     /// at its last look, with that table in a frame, or `Failed` by the answer the driver
     /// acts on, with that failure in one, so a widened set's table is waited for; every
-    /// unload's records are kept, or dropped for a region loaded again; no caller's entry
+    /// unload's records are kept, or dropped for a superseded diff; no caller's entry
     /// waits for an unload's records; and no background task of the driver's is in
     /// flight, a release among them.
     ///

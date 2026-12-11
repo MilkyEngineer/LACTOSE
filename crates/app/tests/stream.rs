@@ -181,13 +181,11 @@ impl Loads {
         self.closed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn close(&self) {
+    /// Closes the loads until the guard is dropped, a failed assertion included: a
+    /// loader left waiting here would keep the test's executor from ending.
+    fn close(&self) -> Closed<'_> {
         *self.closed() = true;
-    }
-
-    fn open(&self) {
-        *self.closed() = false;
-        self.opened.notify_all();
+        Closed(self)
     }
 
     /// Returns once the loads are open: the first thing the blob kind's loader does.
@@ -197,6 +195,16 @@ impl Loads {
         while *closed {
             closed = self.opened.wait(closed).unwrap_or_else(PoisonError::into_inner);
         }
+    }
+}
+
+/// [`Loads`] closed: dropping it opens them and wakes every loader that waits.
+struct Closed<'a>(&'a Loads);
+
+impl Drop for Closed<'_> {
+    fn drop(&mut self) {
+        *self.0.closed() = false;
+        self.0.opened.notify_all();
     }
 }
 
@@ -247,9 +255,9 @@ fn unloadable() -> AssetId {
 /// Cooks `regions` into a pack, region `i` at cell `(i, 0)`, each an empty baseline
 /// whose set is `asset_of` it and `shared`, with `stray` and `unloadable` published beside
 /// them and no `missing` asset named anywhere; the layout names every region; the store
-/// over the pack is behind a [`Gate`], its index fixed before the first hold and its
-/// memory budget unbounded, as `Lockstep` asks. Each `asset_of`, `shared` and `stray` is a
-/// blob of the kind `stream_test/blob`, [`BLOB_BYTES`] long, whose loader waits for
+/// over the pack is behind a [`Gate`], its index fixed before anything is asked of it and
+/// its memory budget unbounded, as `Lockstep` asks. Each `asset_of`, `shared` and `stray`
+/// is a blob of the kind `stream_test/blob`, [`BLOB_BYTES`] long, whose loader waits for
 /// [`Content::loads`] before it returns. Schemas of an empty registry.
 fn content(regions: &[RegionId]) -> Content {
     todo!(
@@ -659,7 +667,7 @@ fn a_stores_refusal_is_reported_once_and_tried_again() {
     // B goes while the store's loads are kept from ending. A is held again: its blob is
     // accepted and stays in flight, the store's `newest` still answers the refusal, and
     // the new hold does not.
-    content.loads.close();
+    let closed = content.loads.close();
     let cancelled = store.stats().cancelled;
     driver.unloaded(export_of(B, &content.baselines[&B]));
     let mut input = TickInput::default();
@@ -670,7 +678,7 @@ fn a_stores_refusal_is_reported_once_and_tried_again() {
     assert_eq!(store.stats().cancelled, cancelled, "the retry was not given up");
     assert_eq!(content.gate.naming(asset_of(A)), 1, "by the one hold that waits for it");
 
-    content.loads.open();
+    drop(closed);
     let frame = settle(&mut driver, &mut input);
     assert_eq!((frame.entered, frame.refusals), (vec![A], vec![]));
     assert!(input.failures.is_empty(), "a failure enters once");
