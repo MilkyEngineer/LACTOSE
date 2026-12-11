@@ -262,16 +262,18 @@ impl LightBin {
     /// distance's 32 bits as an unsigned integer. The `max` comes before the subtraction,
     /// so nothing goes below zero: `bits >> 22` is under 248 for every distance below
     /// 0.125 m, where the client's near plane, 0.1 m, is, and a stage that subtracted
-    /// first would wrap them to the last slice. For every distance of zero or more the
-    /// rule is the same with `bits >> 22` as a signed integer.
+    /// first would wrap them to the last slice. For every value whose sign bit is clear
+    /// the rule is the same with `bits >> 22` as a signed integer.
     ///
     /// So slice 0 is every distance below [`NEAREST`](Self::NEAREST), slice 1 runs from
     /// there to 0.25 m, slice 2 to 0.375 m, and slice 23 is every distance from 384 m. No
     /// logarithm and no rounding: a host and a device agree on every distance above zero,
-    /// which is every distance a surface writes. Zero is slice 0, and the lighting reads
-    /// no bin for it. A distance below zero or one that is not a number is no surface's:
-    /// here it has the last slice, in a stage that shifts a signed integer slice 0, and
-    /// no caller relies on which.
+    /// which is every distance a surface writes. The zero a clear writes, whose sign bit
+    /// is clear, is slice 0, and the lighting reads no bin for it. A value with its sign
+    /// bit set, negative zero among them, is no surface's, and neither is one that is not
+    /// a number. Here each of those has the last slice; a stage that shifts a signed
+    /// integer gives slice 0 to the ones with the sign bit set; and no caller relies on
+    /// either.
     #[must_use]
     pub const fn slice(distance: f32) -> u32 {
         let from_nearest = (distance.to_bits() >> 22).saturating_sub(248);
