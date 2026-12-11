@@ -308,10 +308,15 @@ Three things these consumers must know that no signature shows:
   pass (3 rounds each, under API validation alone and with no validator, in one encoder or
   two; the GPU review of lane `metal-suite`, `MetalDevice::gpu_time`). Passes that fill the
   GPU do not overlap whatever the fences do: at 1024x1024 the same two passes took twice one
-  pass in one block and in two. The measurement is synthetic, the cost at a frame's scale is
-  not measured, and under shader validation every layout serialises. The plan keeps its one
-  block for now; whether to place a block per group of transients that share bytes awaits a
-  ruling, which the frame-scale measurement on Metal (`scene-500k`) decides.
+  pass in one block and in two. The measurement is synthetic, and under shader validation
+  every layout serialises. The fence costs a frame only where two passes use placed
+  transients that share no bytes: a transient that takes the bytes of one that has ended is
+  ordered after it under any layout. No frame of milestone 3 has the case on native Metal,
+  where the G-buffer and the depth of the lit frame are memoryless and its plan makes no
+  block, so `scene-500k` there decides nothing and the plan keeps its one block (D160's
+  addendum of 2026-12-12). A block for each group of transients that share bytes is the
+  remedy, owed with the first frame in which two passes use placed transients that share no
+  bytes on native Metal.
 - **The graph does not judge a read before the first write.** A declaration whose pass
   keeps, copies from or locally reads a transient no earlier pass wrote compiles and
   records. Null refuses its submit (`undefined-read`); a device reads undefined bytes.

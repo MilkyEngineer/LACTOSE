@@ -8708,6 +8708,49 @@ process state; the nightly Miri filters name modules that Miri compiles** (§20,
   0..4: 9 tests, 4 min 46 s in all at loads from 19.15 to 4.88 on the M1, and 5 to 9 minutes
   at loads of 19 to 44 in the lane's earlier runs; the whole crate under one seed took 14
   minutes on a loaded M1).
+- Addendum (the planner's ruling on finding G2 of `reviewer-gpu`'s review of lane `metal-suite`,
+  2026-12-12): *the plan's one block stays through milestone 3, and the block for each group of
+  transients that share bytes is owed by the first frame that needs it.*
+  - *The fence's cost is measured.* Two lagging render passes on 8 by 8 placed images that share
+    no bytes read 60.9 to 61.4 ms of GPU time in one block, against 30.6 to 31.2 ms with a block
+    each and 30.5 to 30.9 ms for one pass (D179). One block's fence orders the two, and their
+    bytes do not ask for it.
+  - *It reaches few frames.* A transient that begins after another has ended takes its bytes
+    wherever they are the lowest that fit, and a fence orders that pair under any layout, as the
+    `alias` barrier does on Vulkan. The fence is a loss only between two passes whose placed
+    transients are alive together and share no bytes, and only where the passes leave the GPU
+    room to overlap.
+  - *No frame of milestone 3 has the case on native Metal.* The lit frame's G-buffer targets and
+    its depth are the attachments of one pass. They are memoryless on every device `rhi-metal`
+    opens, so the frame's plan makes no block and no encoder of it waits for a fence (section
+    12.5; `crates/render-graph/README.md`, "Transients"). A frame that draws the G-buffer
+    without the lighting places the targets for one pass. A test's copy of a target follows the
+    pass that wrote it. Milestone 4 adds no pass.
+  - *`scene-500k` on Metal does not decide it,* against D179's bullet and the README's sentence
+    as `metal-suite` left them. The criterion's frame has no block, so its GPU time is the same
+    under either layout. The file's header records each transient's memory and each block's
+    bytes (the milestone 3 plan's decision 5.22). A block in that frame would mean the figure
+    may carry the fence's order, which can only lengthen it, and a miss there goes to the
+    planner before it is read.
+  - *Owed.* The block for each group is owed with the first frame in which two passes use placed
+    transients that share no bytes on native Metal, by the lane that declares that frame or a
+    small lane beside it, before that frame's GPU time is read against a budget. The groups are
+    those of the one block's first-fit placement, so which transients share bytes does not
+    change. Its proof is the review's layout as a device test under Metal API validation alone,
+    in which the two passes' time is nearer one pass's than two, and its frame's GPU time before
+    and after (verification, the row on the block's fence).
+  - *Vulkan is untouched.* A block there is one allocation and orders nothing. The graph's
+    transitions are per subresource and its `alias` call is per image, recorded only for a
+    transient whose bytes another's overlap. A block for each group costs Vulkan one allocation
+    a group and changes no barrier.
+  - *Ruled out.* A lane at milestone 3 for a cost none of its frames pays. A block for each
+    transient, which gives up the bytes aliasing saves. A fence for each group kept by
+    `rhi-metal`, which would regroup images as they are made and destroyed, where the graph
+    knows the groups when it compiles. A criterion figure read as showing that one block is
+    free.
+  - *What would change it.* A frame of milestone 3 on native Metal in which two passes use
+    placed transients that share no bytes. The remedy is then owed before `measure-m3`'s
+    criterion file, as a small lane.
 
 **D161. `lactose-renderer`'s facade: the writers append and the renderer resolves, kind by kind, a region of the ring is held until its frame's point, the scatter's rule is a function of the host, and the crate takes no lock** (§3, §5.3, §12.4, §12.5, `lactose-renderer`, `crates/render-graph/README.md`, `crates/rhi-api/README.md`, `crates/present-api/README.md`)
 - Why: sections 5.3, 12.4 and 12.5 fix what the render side keeps, and the milestone 2 plan's
@@ -12661,18 +12704,19 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
     `metal-core` ran before that wait and heard no report. A test whose failure aborts the
     process first, such as a panic in a `lactose-task` job, is evidence by its readback
     alone, as the renderer's texture-slot test is.
-  - *D160's one block stays until a ruling*: on native Metal one block's fence serialises
-    every pass that touches any transient of the block, even transients that share no bytes.
-    Two lagging render passes on 8x8 placed images read 60.9 to 61.4 ms of GPU time in one
-    block against 30.6 to 31.2 ms with a block each and 30.5 to 30.9 ms for one pass, under
-    API validation alone or none, in one encoder or two (the GPU review of `metal-suite`, 3
-    rounds each): 2.0x. Passes that fill the GPU, as the lane's 1024x1024 ones did (509 to
-    516 ms either way), cannot overlap whatever the fences do. The measurement is synthetic,
-    the cost at a frame's scale is unmeasured, and under shader validation every layout
-    serialises. The plan's one block stays for now; whether to place a block per group of
-    transients that share bytes is routed to the planner, and `scene-500k` on Metal is the
-    measurement that decides it. Placed images of one block share bytes on the M1 (4096 of
-    4096 texels, placement 16512 bytes, alignment 128).
+  - *D160's one block stays through milestone 3*: on native Metal one block's fence
+    serialises every pass that touches any transient of the block, even transients that
+    share no bytes. Two lagging render passes on 8x8 placed images read 60.9 to 61.4 ms of
+    GPU time in one block against 30.6 to 31.2 ms with a block each and 30.5 to 30.9 ms for
+    one pass, under API validation alone or none, in one encoder or two (the GPU review of
+    `metal-suite`, 3 rounds each): 2.0x. Passes that fill the GPU, as the lane's 1024x1024
+    ones did (509 to 516 ms either way), cannot overlap whatever the fences do. The
+    measurement is synthetic, and under shader validation every layout serialises. No frame
+    of milestone 3 uses placed transients that share no bytes in two passes on native Metal,
+    so the plan's one block stays. `scene-500k` on Metal reads a frame that makes no block
+    and decides nothing, and the block per group of transients that share bytes is owed by
+    the first frame that needs it (D160's addendum of 2026-12-12). Placed images of one
+    block share bytes on the M1 (4096 of 4096 texels, placement 16512 bytes, alignment 128).
   - *The loss leak stays whole*: what an unended command buffer may reach is any image a heap
     slot names, through the argument buffer's resource IDs, and any buffer through an address
     in push bytes or in another buffer, none of which Metal keeps for the command buffer, so
