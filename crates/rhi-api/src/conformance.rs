@@ -405,6 +405,7 @@ pub const CASES: &[Case] = cases! {
     contract "index_buffer_offset_outside_or_unaligned_is_refused" => Bounds everywhere;
     contract "indexed_draw_past_its_index_buffer_is_refused" => Bounds everywhere;
     contract "indirect_arguments_outside_or_unaligned_are_refused" => Bounds everywhere;
+    contract "indices_and_arguments_a_dispatch_wrote_without_their_transitions_are_refused" => State;
     output "indexed_indirect_draw_matches_the_reference";
     output "indirect_count_draws_where_reported";
     output "indices_of_2_24_and_above_reach_the_shader";
@@ -412,6 +413,7 @@ pub const CASES: &[Case] = cases! {
     output "dispatches_of_one_pass_see_each_others_writes";
     output "dispatch_indirect_reads_its_counts";
     output "indirect_draw_reads_indices_and_arguments_a_lagging_dispatch_wrote";
+    output "indirect_draw_reads_indices_and_arguments_a_dispatch_of_its_submit_wrote";
     // The swapchain and the present role.
     contract "second_acquire_before_a_present_is_refused" => Swapchain everywhere;
     contract "present_of_an_image_not_acquired_is_refused" => Swapchain everywhere;

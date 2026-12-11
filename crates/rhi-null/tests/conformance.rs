@@ -321,6 +321,7 @@ cases! {
     index_buffer_offset_outside_or_unaligned_is_refused
     indexed_draw_past_its_index_buffer_is_refused
     indirect_arguments_outside_or_unaligned_are_refused
+    indices_and_arguments_a_dispatch_wrote_without_their_transitions_are_refused
     second_acquire_before_a_present_is_refused
     present_of_an_image_not_acquired_is_refused
     present_behind_an_unmet_wait_is_refused
@@ -370,6 +371,7 @@ cases! {
     dispatches_of_one_pass_see_each_others_writes
     dispatch_indirect_reads_its_counts
     indirect_draw_reads_indices_and_arguments_a_lagging_dispatch_wrote
+    indirect_draw_reads_indices_and_arguments_a_dispatch_of_its_submit_wrote
     each_validator_reports_its_canary
 }
 

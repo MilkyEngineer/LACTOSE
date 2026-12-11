@@ -61,6 +61,10 @@ pub(super) const BODIES: &[(&str, Body)] = &[
         "indirect_draw_reads_indices_and_arguments_a_lagging_dispatch_wrote",
         indirect_draw_reads_indices_and_arguments_a_lagging_dispatch_wrote,
     ),
+    (
+        "indirect_draw_reads_indices_and_arguments_a_dispatch_of_its_submit_wrote",
+        indirect_draw_reads_indices_and_arguments_a_dispatch_of_its_submit_wrote,
+    ),
     ("dispatch_runs_workgroups_of_the_shaders_size", dispatch_runs_workgroups_of_the_shaders_size),
     ("each_validator_reports_its_canary", each_validator_reports_its_canary),
 ];
@@ -1308,6 +1312,23 @@ fn dispatch_indirect_reads_its_counts(ctx: &Ctx<'_>) -> Applies {
 }
 
 fn indirect_draw_reads_indices_and_arguments_a_lagging_dispatch_wrote(ctx: &Ctx<'_>) -> Applies {
+    indirect_draw_after_a_dispatch(ctx, false)
+}
+
+fn indirect_draw_reads_indices_and_arguments_a_dispatch_of_its_submit_wrote(
+    ctx: &Ctx<'_>,
+) -> Applies {
+    indirect_draw_after_a_dispatch(ctx, true)
+}
+
+/// A lagging dispatch writes an index buffer and an indexed indirect draw's record through
+/// their addresses, and a later encoder's draw reads both after its transitions to `Index`
+/// and `Indirect`: in a submit of its own after the writer's, which a point the host signals
+/// holds, so that queue order alone puts the draw after the writes; or, `one_submit`, in the
+/// writer's own submit, as a frame's cull and draw are, so that the transitions do.
+/// `indices_and_arguments_a_dispatch_wrote_without_their_transitions_are_refused` is the
+/// same stream's transitions, for null.
+fn indirect_draw_after_a_dispatch(ctx: &Ctx<'_>, one_submit: bool) -> Applies {
     let device = ctx.device();
     let stride = IndexedIndirectArgs::BYTES;
     let record = |first_index| {
@@ -1355,8 +1376,8 @@ fn indirect_draw_reads_indices_and_arguments_a_lagging_dispatch_wrote(ctx: &Ctx<
         )]);
     }
     run(ctx, &*device, G, &mut [encoder]);
-    // The writer: held behind a point the host signals once the draw's submit is made, and
-    // lagging once it runs.
+    // The writer, lagging once it runs; in a submit of its own, held behind a point the host
+    // signals once the draw's submit is made.
     let writer = kernel(ctx, &*device, "store");
     let mut encoder = ctx.encoder(&*device, G);
     let declared = [
@@ -1370,10 +1391,9 @@ fn indirect_draw_reads_indices_and_arguments_a_lagging_dispatch_wrote(ctx: &Ctx<
     encoder.dispatch([1, 1, 1]);
     encoder.end_pass();
     // Kept to the case's end: an encoder's drop waits for its submit.
-    let mut held = [encoder];
-    let gate = ctx.held(&*device, G, &mut held);
-    // The reader, submitted after it on the same queue with no wait: queue order alone
-    // puts its draw after the writes.
+    let mut writer = vec![encoder];
+    let gate = (!one_submit).then(|| ctx.held(&*device, G, &mut writer));
+    // The reader, after it on the same queue with no wait.
     let image = target(ctx, &*device);
     let pipeline = simple(ctx, &*device, "triangles");
     let mut bytes = positions(&LEFT, 0.5);
@@ -1394,9 +1414,14 @@ fn indirect_draw_reads_indices_and_arguments_a_lagging_dispatch_wrote(ctx: &Ctx<
     encoder.end_pass();
     let out = image_out(ctx, &*device, &mut *encoder, image, ImageState::ColourAttachment);
     let done = ctx.point(&*device, 1);
-    let mut reader = [encoder];
-    ctx.submit(&*device, G, &mut reader, &[], &[done]);
-    gate.open(ctx, &*device);
+    let mut reader = vec![encoder];
+    if let Some(gate) = gate {
+        ctx.submit(&*device, G, &mut reader, &[], &[done]);
+        gate.open(ctx, &*device);
+    } else {
+        writer.append(&mut reader);
+        ctx.submit(&*device, G, &mut writer, &[], &[done]);
+    }
     ctx.reached(&*device, done);
     compare(
         ctx,

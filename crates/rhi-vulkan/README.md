@@ -567,15 +567,15 @@ MoltenVK's; both drivers name the device `Apple M1`, so `--adapter` cannot choos
 
 | Driver | Passed | Skipped | Failed |
 |---|---|---|---|
-| MoltenVK 1.4.2, under Metal API and shader validation | 194 | 37: 31 null alone, 4 no loss, `indirect_count` not reported, compute on its own queue | 0 |
-| KosmicKrisp (SDK 1.4.363) | 153 | 77: 31 null alone, 9 no window, 19 no headless surface, 4 no loss, 12 compute sharing the graphics queue (the canary across queues among them) and 1 compute with no queue of its own, every optional draw capability reported | 0 |
+| MoltenVK 1.4.2, under Metal API and shader validation | 195 | 38: 32 null alone, 4 no loss, `indirect_count` not reported, compute on its own queue | 0 |
+| KosmicKrisp (SDK 1.4.363) | 154 | 78: 32 null alone, 9 no window, 19 no headless surface, 4 no loss, 12 compute sharing the graphics queue (the canary across queues among them) and 1 compute with no queue of its own, every optional draw capability reported | 0 |
 | KosmicKrisp under GPU-assisted validation | 142 | 75: as above, but for the canary across queues, which is not this form's, and the drop that leaks the device while unwinding, which GPU-assisted validation aborts on at exit; the injected acquire-semaphore reuse skips for core validation off | 0 |
 
-The counts are of the device tests: the suite's 188 cases, 158 contract and 30 output, and the
+The counts are of the device tests: the suite's 190 cases, 159 contract and 31 output, and the
 device's own; the Metal canary runs under MoltenVK alone. The first two rows are lane
-`metal-suite`'s run (11 December 2026), the third an earlier one. Each driver passes 29 of the 30
-output cases: MoltenVK skips the count draw, and KosmicKrisp the ownership transfer, since
-compute shares its one queue. Under Metal's validation every case that does not skip prints
+`metal-suite`'s run at its review round (11 December 2026), the third an earlier one, of the
+suite's 188 cases. Each driver passes 30 of the 31 output cases: MoltenVK skips the count
+draw, and KosmicKrisp the ownership transfer, since compute shares its one queue. Under Metal's validation every case that does not skip prints
 both banners; a skipped case is exempt, since it may skip before it makes a device.
 
 GPU-assisted validation does not run under MoltenVK 1.4.2: its instrumented shaders fail in
