@@ -50,6 +50,9 @@ fn the_entry_refuses_a_path_no_directory_holds() {
         &["characters\\knight.gltf"],
         &["knight.gltf/"],
         &["knight", "knight/knight.gltf"],
+        // `-` sorts before `/`: a key can stand between a file and the paths below it.
+        &["knight", "knight-x", "knight/knight.gltf"],
+        &["characters", "characters-x", "characters.gltf", "characters/knight.gltf"],
     ] {
         let files: BTreeMap<_, _> =
             paths.iter().map(|path| ((*path).to_owned(), source.clone())).collect();

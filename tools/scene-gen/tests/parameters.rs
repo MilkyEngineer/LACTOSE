@@ -92,7 +92,7 @@ fn each_parameter_moves_the_sources_it_names_and_no_other() {
 #[test]
 fn each_parameter_outside_its_rule_is_refused() {
     type Change = fn(&mut Field);
-    let changes: [(&str, Change); 15] = [
+    let changes: [(&str, Change); 25] = [
         ("no instance", |f| (f.instances, f.moving) = (0, 0)),
         ("more moving than instances", |f| f.moving = f.instances + 1),
         ("a spacing of zero", |f| f.spacing = Scalar::ZERO),
@@ -108,6 +108,16 @@ fn each_parameter_outside_its_rule_is_refused() {
         ("a range that is not finite", |f| f.range = f32::INFINITY),
         ("a station named with a capital", |f| f.stations[0].name = "Near".to_owned()),
         ("a station named twice", |f| f.stations[1].name = "near".to_owned()),
+        ("a field of view of zero", |f| f.projection.fov_y = 0.0),
+        ("a field of view of pi", |f| f.projection.fov_y = core::f32::consts::PI),
+        ("a near plane at zero", |f| f.projection.near = 0.0),
+        ("a far plane at the near", |f| f.projection.far = f.projection.near),
+        ("a far plane that is not finite", |f| f.projection.far = f32::INFINITY),
+        ("an extent of no height", |f| f.extent.height = 0),
+        ("a pivot that is not finite", |f| f.stations[0].pivot.y = Scalar::INFINITY),
+        ("a yaw that is not finite", |f| f.stations[1].yaw = f32::NAN),
+        ("a pitch past a quarter turn", |f| f.stations[1].pitch = -1.6),
+        ("a negative boom", |f| f.stations[2].boom = -0.5),
     ];
     for (parameter, change) in changes {
         let mut field = Field::field_5k();

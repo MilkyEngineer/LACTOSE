@@ -2,7 +2,7 @@
 //! held in memory cooked by the same code (`README.md`, "Sources held in memory").
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ops::Bound::{Excluded, Unbounded};
+use std::ops::Bound::{Included, Unbounded};
 use std::path::Path;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
@@ -179,13 +179,18 @@ pub async fn cook(
 /// A path is `/`-separated names, none empty, `.` or `..` and none holding a backslash, and
 /// no path is the directory of another: what a directory's listing can give. The future
 /// [`cook`] runs is polled once here, on the calling thread, and never waits. Fails as
-/// [`cook`] fails for the same files, and with: `InvalidData` for a path that breaks the
-/// rule above; `Unsupported` for a shader source, which this entry does not cook; and
+/// [`cook`] fails for the same files, but for the pack's refusals, since this entry builds no
+/// pack: `PackBuilder::add`'s, among them a cooked asset over `lactose_io::MAX_READ_BYTES`
+/// (1 GiB), and `PackBuilder::finish`'s. Fails also with: `InvalidData` for a path that breaks
+/// the rule above; `Unsupported` for a shader source, which this entry does not cook; and
 /// `NotFound` if `sources` holds no `.gltf` file.
 pub fn cook_in_memory(
     sources: &BTreeMap<String, Vec<u8>>,
 ) -> Result<Vec<(Published, CookedAsset)>> {
     let cooked = pin!(cook_held(sources));
+    // Over memory, `list` awaits nothing, and `gltf_assets` and `mesh_source` await nothing
+    // but `Sources::read`, directly or through `read_listed`: a read of memory is ready at
+    // once, so one poll ends the cook.
     match cooked.poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Ready(cooked) => cooked,
         Poll::Pending => unreachable!("a read of memory never waits"),
@@ -497,9 +502,12 @@ async fn list(read: Sources<'_>) -> Result<Listed> {
                 let broken = components
                     .iter()
                     .any(|name| matches!(*name, "" | "." | "..") || name.contains('\\'));
-                // The paths are in byte order, so one below `path` comes right after it.
-                let next = held.range::<String, _>((Excluded(path), Unbounded)).next();
-                if broken || next.is_some_and(|(next, _)| next.starts_with(&format!("{path}/"))) {
+                // The paths are in byte order, so the first at or after `path/` is below it if
+                // any is. Not the key after `path`: `-` sorts before `/`, so `path-x` can stand
+                // between them.
+                let below = format!("{path}/");
+                let next = held.range::<str, _>((Included(below.as_str()), Unbounded)).next();
+                if broken || next.is_some_and(|(next, _)| next.starts_with(&below)) {
                     return Err(Error::new(
                         ErrorKind::InvalidData,
                         format!(

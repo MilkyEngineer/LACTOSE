@@ -57,9 +57,10 @@ pub struct Field {
     pub levels: Vec<Level>,
     /// The distance cull's range in metres, above zero and at most `ViewData::RANGE_MAX`.
     pub range: f32,
-    /// The projection every station is seen through.
+    /// The projection every station is seen through: `fov_y` between zero and pi, `near`
+    /// above zero, and `far` above `near` and finite.
     pub projection: Projection,
-    /// The target every station is drawn to.
+    /// The target every station is drawn to, neither side zero.
     pub extent: Extent,
     /// The stations, each named once.
     pub stations: Vec<Station>,
@@ -82,13 +83,13 @@ pub struct Level {
 pub struct Station {
     /// The name, of lowercase ASCII letters, digits and `-`, and not empty.
     pub name: String,
-    /// The point the camera orbits, in the simulation's space.
+    /// The point the camera orbits, in the simulation's space, finite.
     pub pivot: Vec3,
-    /// The yaw in radians: zero looks along -z.
+    /// The yaw in radians, finite: zero looks along -z.
     pub yaw: f32,
-    /// The pitch in radians: above zero looks up.
+    /// The pitch in radians, from -pi/2 to pi/2: above zero looks up.
     pub pitch: f32,
-    /// The distance from the pivot back to the eye in metres.
+    /// The distance from the pivot back to the eye in metres, zero or more and finite.
     pub boom: f32,
 }
 
@@ -204,6 +205,17 @@ impl Field {
                 self.range
             ));
         }
+        let Projection { fov_y, near, far } = self.projection;
+        let fov = 0.0 < fov_y && fov_y < core::f32::consts::PI;
+        if !(fov && 0.0 < near && near < far && far.is_finite()) {
+            return invalid(format!(
+                "a projection of `fov_y` {fov_y}, `near` {near} m and `far` {far} m, where                  `fov_y` is between zero and pi, `near` above zero and `far` above `near` and                  finite"
+            ));
+        }
+        let Extent { width, height } = self.extent;
+        if width == 0 || height == 0 {
+            return invalid(format!("an extent of {width} by {height}, where neither is zero"));
+        }
         for (at, station) in self.stations.iter().enumerate() {
             let name = &station.name;
             let allowed = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-';
@@ -214,6 +226,18 @@ impl Field {
             }
             if self.stations[..at].iter().any(|other| other.name == *name) {
                 return invalid(format!("two stations named `{name}`"));
+            }
+            let Station { pivot, yaw, pitch, boom, .. } = *station;
+            let quarter = core::f32::consts::FRAC_PI_2;
+            let pitched = (-quarter..=quarter).contains(&pitch);
+            if !(pivot.is_finite()
+                && yaw.is_finite()
+                && pitched
+                && (0.0..f32::INFINITY).contains(&boom))
+            {
+                return invalid(format!(
+                    "station `{name}`: a pivot of {pivot:?}, a yaw of {yaw}, a pitch of {pitch}                      and a boom of {boom} m, where the pivot and the yaw are finite, the pitch                      is from -pi/2 to pi/2 and the boom is zero or more and finite"
+                ));
             }
         }
         Ok(())

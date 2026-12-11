@@ -100,9 +100,12 @@ impl CookedField {
     /// order, and an instance for each static placement in the placements' order, its
     /// transform `RenderTransform::from_sim` of the placement's and its scale narrowed
     /// once. Moving placements are left out. The block has passed `StaticBlock::validate`.
-    /// Fails with `InvalidData` for a placement whose mesh is not below
+    /// Fails with `InvalidData` for a placement, moving or not, whose mesh is not below
     /// [`MESHES`](crate::MESHES), and for a block `validate` refuses.
     pub fn block(&self, placements: &[Placement]) -> Result<StaticBlock> {
+        for placement in placements {
+            self.mesh(placement.mesh)?;
+        }
         let fixed: Vec<&Placement> = placements.iter().filter(|p| !p.moving).collect();
         let mut named = BTreeSet::new();
         for placement in &fixed {

@@ -2,14 +2,16 @@
 //! names, IDs and versions (`README.md`, "The builder"); and each cooked mesh is the shape
 //! its parameters ask for.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Command;
 
 use lactose_asset_api::AssetId;
-use lactose_cook::cook;
+use lactose_cook::{cook, cook_in_memory};
+use lactose_core::ErrorKind;
 use lactose_io::{Io, IoConfig};
 use lactose_renderer::{Mesh, Pipeline};
-use lactose_scene_gen::{Field, MESHES};
+use lactose_scene_gen::{Field, Level, MESHES, sources};
 use lactose_task::Executor;
 
 #[test]
@@ -76,5 +78,36 @@ fn each_cooked_mesh_has_the_levels_asked_for() {
             assert_eq!(triangles, asked.triangles, "{name}");
         }
         assert!(mesh.radius > 0.6 && mesh.radius < 1.4 + 1e-3, "{name}: {}", mesh.radius);
+    }
+}
+
+/// A level past 65,535 vertices: its indices are 32-bit, and it cooks.
+#[test]
+fn a_level_past_sixteen_bit_indices_cooks() {
+    let level = Level { triangles: 131_072, switch: 0.0 };
+    let field = Field { levels: vec![level], ..Field::field_5k() };
+    let cooked = field.cook().expect("a level of 32-bit indices cooks");
+    let (asset, handle) = cooked
+        .assets()
+        .iter()
+        .zip(cooked.handles())
+        .find(|(asset, _)| asset.0.name.ends_with(".mesh"))
+        .expect("a mesh");
+    let mesh = handle.clone().downcast::<Mesh>().expect("a mesh");
+    let triangles: u32 = mesh.clusters.iter().map(|cluster| cluster.triangles).sum();
+    assert_eq!(triangles, level.triangles, "{}", asset.0.name);
+}
+
+/// The field's sources beside a file `field`, which is the directory of each of them, and a
+/// file `field-x`, which sorts between `field` and `field/`: what no directory holds.
+#[test]
+fn the_sources_beside_a_file_named_as_their_directory_are_refused() {
+    let held: BTreeMap<String, Vec<u8>> =
+        sources("field-5k").unwrap().into_iter().map(|s| (s.path, s.bytes)).collect();
+    for extra in [&["field"][..], &["field", "field-x"]] {
+        let mut files = held.clone();
+        files.extend(extra.iter().map(|path| ((*path).to_owned(), b"x".to_vec())));
+        let error = cook_in_memory(&files).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData, "{extra:?}: {error}");
     }
 }

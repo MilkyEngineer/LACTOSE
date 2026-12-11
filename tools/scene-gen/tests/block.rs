@@ -41,14 +41,20 @@ fn a_block_holds_the_static_placements_in_order_and_validates() {
     assert_eq!(check(&field, &moving), 0);
 }
 
+/// A static placement or a moving one, which the block leaves out, of a mesh the field lacks.
 #[test]
 fn a_placement_of_a_mesh_the_field_lacks_is_refused() {
     let field = Field::field_5k();
-    let mut placements = field.placements().unwrap();
-    placements[3].mesh = MESHES;
-    let error = field.cook().unwrap().block(&placements).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::InvalidData, "{error}");
-    assert!(error.message().contains("mesh 64"), "{error}");
+    let cooked = field.cook().unwrap();
+    let placements = field.placements().unwrap();
+    for moving in [false, true] {
+        let at = placements.iter().position(|p| p.moving == moving).unwrap();
+        let mut placements = placements.clone();
+        placements[at].mesh = MESHES;
+        let error = cooked.block(&placements).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData, "moving {moving}: {error}");
+        assert!(error.message().contains("mesh 64"), "moving {moving}: {error}");
+    }
 }
 
 /// The whole field, as `cull`'s tests build it: its placements, its meshes cooked and its

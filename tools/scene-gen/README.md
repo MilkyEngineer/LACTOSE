@@ -81,8 +81,12 @@ looks along -z:
 than instances; a spacing not above zero; no level or more than `Mesh::LEVELS_MAX`; a level's
 triangles without a tessellation ("The mesh sources") or above 2^20; a switch outside 0 to
 `MeshLevel::SWITCH_MAX` or not below the level before's; a range not above zero or above
-`ViewData::RANGE_MAX`; a station's name empty, of a character other than a lowercase letter,
-a digit or `-`, or given twice. Every method that makes a source calls it first.
+`ViewData::RANGE_MAX`; a `fov_y` not between zero and pi, a `near` not above zero, or a `far`
+not above `near` or not finite; an extent with a side of zero; a station's name empty, of a
+character other than a lowercase letter, a digit or `-`, or given twice; a station's pivot or
+yaw not finite, its pitch outside -pi/2 to pi/2, or its boom below zero or not finite. Every
+method that makes a source calls it first. Whether a station sees the field is not a rule
+here: `cull` fits the poses to its count.
 
 - **Placements**, in the order a block holds them. Instance `i` is at column `i % columns` and
   row `i / columns` of a grid `columns = ceil(sqrt(instances))` wide and
@@ -143,7 +147,8 @@ loaded through its loader. A test that places a scene relies on nothing else of 
   placement's transform, its mesh the index of its mesh's ID among the block's, and its scale
   narrowed once. Moving placements are left out. The block has passed `StaticBlock::validate`.
   It knows no region: which placements make a region is `cook-region`'s rule, applied by the
-  caller. A placement whose mesh is not below `MESHES` is refused (`InvalidData`).
+  caller. A placement whose mesh is not below `MESHES`, moving or not, is refused
+  (`InvalidData`).
 - **`count(placements, view)`**: what `view` draws of the placements, static and moving alike,
   each at its transform with no motion. Each is an `InstancePlace` whose two positions are
   `RenderTransform::from_sim`'s, of its scale narrowed once, `LIVE` and with no skin, culled by
@@ -181,7 +186,9 @@ amendment of this section by the lane that makes it.
   transcendentals are the pinned `libm`'s, with `Scalar::sin_cos` for a rotation. It is narrowed
   once: by `to_f32` where a buffer holds it or the JSON writes it, by `RenderTransform::from_sim`
   at a block. The generator calls no `f32` or `f64` method that the platform's library answers,
-  and no fused multiply-add.
+  and no fused multiply-add: `clippy.toml`, beside this file, refuses each, as the float
+  methods of `crates/core/clippy.toml` but for those that observe a NaN, and a lower and
+  upper bound is a compare and select.
 - **Numbers in JSON.** A number is written from an `f64` as Rust's `Display` writes it, the
   shortest digits that read back to the value, without an exponent. A value that is an `f32` is
   widened to `f64` first, and the `f32`'s own shortest decimal is never written: the cook reads
@@ -225,11 +232,12 @@ states which scenes write one.
 ## Not in this crate yet
 
 - **The station count** calls `ViewData::cull`, a `todo!()` until `cull` merges: the test
-  `station::each_station_counts_by_the_cull` is ignored until then, and `cull` turns it on with
-  the counts it fits.
-- **The block's bytes.** `block` returns the validated value. `StaticBlock::encode` is
-  `cook-region`'s, a `todo!()` until it merges, so the block's cooked bytes and version, which a
-  region's arrival carries, are that lane's to add here.
+  `station::each_station_counts_by_the_cull`, on `field-500k`, whose stations they are, is
+  ignored until then, and `cull` turns it on with the counts it fits.
+- **The block's bytes.** `block` returns the value, which has passed `StaticBlock::validate`.
+  Its bytes are `StaticBlock::encode` of that value once `cook-region` writes that body, a
+  `todo!()` until then, and this crate adds nothing for them: `cook-region` and `stream-impl`
+  compare a cooked block with that one call on the builder's value.
 - **The scene source**, `cook-region`'s; the characters, `pose`'s; the heights,
   `terrain-impl`'s. Each joins as a module and a line of `SCENES` or of a scene's sources.
 
@@ -243,7 +251,10 @@ states which scenes write one.
 | Each parameter outside its rule is refused, and no source is made of it | `parameters::each_parameter_outside_its_rule_is_refused` |
 | The mesh sources cook, from the directory the command wrote and in memory, to the same names, IDs and versions | `cook::the_mesh_sources_cook_alike_from_the_directory_and_in_memory` |
 | Each cooked mesh has the levels, triangles, switches and pipeline asked for | `cook::each_cooked_mesh_has_the_levels_asked_for` |
+| A level past 65,535 vertices, of 32-bit indices, cooks | `cook::a_level_past_sixteen_bit_indices_cooks` |
+| The sources beside a file named as their directory are refused | `cook::the_sources_beside_a_file_named_as_their_directory_are_refused` |
 | A block the builder makes passes `StaticBlock::validate` and holds the static placements in order | `block::a_block_holds_the_static_placements_in_order_and_validates` |
+| A placement of a mesh the field lacks, moving or not, is refused | `block::a_placement_of_a_mesh_the_field_lacks_is_refused` |
 | `field-500k` builds whole: 450,000 static instances of 64 meshes | `block::the_full_field_builds` |
 | A float is written as its widened `f64`'s shortest decimal | `json::tests::a_float_is_written_widened` |
 | A draw and a placement depend on their key alone | `draw::tests::a_draw_depends_on_its_key_alone`, `field::tests::a_placement_does_not_depend_on_the_draws_before_it` |

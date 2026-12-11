@@ -214,14 +214,20 @@ fn triangles(grid: Grid) -> Vec<u32> {
     indices
 }
 
-/// The least and the greatest of each coordinate of `positions`.
+/// The least and the greatest of each coordinate of `positions`, by compare and select: of
+/// two equal coordinates, zero and negative zero among them, the first is kept.
 fn bounds(positions: &[[f32; 3]]) -> ([f32; 3], [f32; 3]) {
     let mut low = [f32::INFINITY; 3];
     let mut high = [f32::NEG_INFINITY; 3];
     for position in positions {
         for axis in 0..3 {
-            low[axis] = low[axis].min(position[axis]);
-            high[axis] = high[axis].max(position[axis]);
+            let coordinate = position[axis];
+            if coordinate < low[axis] {
+                low[axis] = coordinate;
+            }
+            if coordinate > high[axis] {
+                high[axis] = coordinate;
+            }
         }
     }
     (low, high)

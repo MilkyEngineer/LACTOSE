@@ -93,7 +93,8 @@ without a directory, a pool or a store, and its tests hold the two ways to one r
   source tree is held in memory; the entry reads the map. The future is polled once on the
   calling thread, and is ready then: nothing it awaits waits on memory.
 - **Output.** Each asset as `(Published, CookedAsset)`, in byte order of the names. Nothing
-  is written.
+  is written, and no pack is built, so the pack's refusals are not made: `PackBuilder::add`'s,
+  among them an asset over `lactose_io::MAX_READ_BYTES`, and `PackBuilder::finish`'s.
 
 ## Several kinds from one source
 
