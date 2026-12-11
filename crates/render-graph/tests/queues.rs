@@ -35,7 +35,8 @@ fn changes<S: core::fmt::Debug>(lines: &[String], from: S, to: S) -> usize {
 /// graphics-queue dependency runs there and the frame takes a second submit; under one queue
 /// every pass is the graphics role's and the frame is one submit. Each frame's point is
 /// reached within a bounded wait: no submit waits for a point only a later submit to its
-/// own queue signals.
+/// own queue signals. `last_frame_points` names each submit by a point of its own queue's
+/// timeline, or, of the one submit, the frame point.
 #[test]
 fn each_pass_runs_on_its_queue_and_each_queue_run_is_a_submit() {
     for queues in LAYOUTS {
@@ -48,6 +49,7 @@ fn each_pass_runs_on_its_queue_and_each_queue_run_is_a_submit() {
         in_job(move |ctx| {
             let several = several(&*device);
             let mut graph = graph(&device, 2, 1);
+            assert!(graph.last_frame_points().is_empty());
             for _ in 0..3 {
                 let mut decl = FrameDecl::new(1);
                 let alone = decl.import_buffer(&fresh_buffer(
@@ -102,6 +104,17 @@ fn each_pass_runs_on_its_queue_and_each_queue_run_is_a_submit() {
                 let recorded = graph.record(compiled, ctx).expect("a recorded frame");
                 let point = graph.submit(recorded).expect("a frame");
                 reached(&**graph.device(), point);
+                let points = graph.last_frame_points();
+                if several {
+                    assert_eq!(points.len(), 2, "{points:?}");
+                    let timelines: Vec<_> = points.iter().map(|point| point.timeline).collect();
+                    assert!(timelines[0] != timelines[1] && !timelines.contains(&point.timeline));
+                    for &each in points {
+                        reached(&**graph.device(), each);
+                    }
+                } else {
+                    assert_eq!(points, [point]);
+                }
                 let submitted = device.take_submitted();
                 let roles: Vec<QueueRole> = submitted.iter().map(|(role, _)| *role).collect();
                 assert_eq!(roles, if several { vec![C, G] } else { vec![G] });

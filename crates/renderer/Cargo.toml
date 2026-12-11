@@ -56,6 +56,11 @@ lactose-rhi-vulkan.workspace = true
 # `conformance::LagRate`, which sizes the `device` tests' lags by time on their device.
 lactose-rhi-api = { workspace = true, features = ["conformance"] }
 
+# The device the `device` tests run the renderer on in the Metal step of `cargo xtask gpu`,
+# which asks for native Metal by `LACTOSE_GPU_BACKEND`.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+lactose-rhi-metal.workspace = true
+
 [[test]]
 name = "integration"
 path = "tests/integration.rs"

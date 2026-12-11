@@ -254,7 +254,8 @@ fn submit_pooled(shared: &Shared, role: QueueRole, submit: Submit<'_>) -> Result
         buffers.push(Committed(buffer));
     }
     let mut records = shared.records();
-    Shared::keep(&mut records, queue, Flight { seq, buffers, reached, gates });
+    let signals = submit.signals.to_vec();
+    Shared::keep(&mut records, queue, Flight { seq, signals, buffers, reached, gates });
     records.received(queue, seq, false);
     if records.lost {
         return Err(lost());

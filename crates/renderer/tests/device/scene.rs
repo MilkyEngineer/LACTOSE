@@ -31,8 +31,8 @@ use lactose_rhi_api::{
 use lactose_task::JobContext;
 
 use super::{
-    BOOM, CLEAR, EXTENT, Kept, PIXEL_BYTES, PROJECTION, compare, cooked, placement, reference,
-    surely, vulkan,
+    BOOM, CLEAR, EXTENT, Kept, PIXEL_BYTES, PROJECTION, compare, cooked, make_device, placement,
+    reference, surely,
 };
 use crate::common::{PATIENCE, TARGET, executor, in_job, instances, key, world_pass};
 
@@ -503,7 +503,7 @@ impl Rig {
 /// fails the test on any message the layer or the driver sent.
 fn run(test: &str, body: impl FnOnce(&mut JobContext<'_>, &Arc<dyn Device>) + Send + 'static) {
     let sink = Arc::new(Kept::default());
-    let device = vulkan(&sink);
+    let device = make_device(&sink);
     let executor = executor(2);
     let held = Arc::clone(&device);
     in_job(&executor, move |ctx| body(ctx, &held));

@@ -88,17 +88,45 @@ close:
 ### Committed command buffers (`raw.rs`, `submit.rs`, `device.rs`)
 
 - A committed command buffer is `Committed`, `Send`: it is encoded no more, and the backend
-  reads its `status` and its `error` alone, properties Metal sets from its completion thread,
-  which `MTLCommandBuffer.h` declares atomic (`@property (readonly) MTLCommandBufferStatus
-  status;` and `@property (nullable, readonly) NSError *error;`, with no `nonatomic`).
-  `read_queue` reads them outside the records' lock, on counts it took under it.
+  reads its `status`, its `error`, and its `GPUStartTime` and `GPUEndTime` alone, properties
+  Metal sets from its completion thread, which `MTLCommandBuffer.h` declares atomic
+  (`@property (readonly) MTLCommandBufferStatus status;`, `@property (nullable, readonly)
+  NSError *error;` and `@property (readonly) CFTimeInterval GPUStartTime;`, `GPUEndTime`
+  alike, with no `nonatomic`). `read_queue` reads them outside the records' lock, on counts
+  it took under it, and the two times (`span`) only of a submit whose every command buffer
+  read ended. Apple documents no order between a buffer's status and its times; on the M1
+  none read zero, and none an end before its start, once its status read ended, in 4
+  threads' 5,000 blits each (the concurrency review's probe P1) and in 170 readings of
+  `gpu_time` (the GPU review's). A buffer whose `GPUEndTime` reads zero, which
+  `MTLCommandBuffer.h` gives before its completion, is left out as unread. What
+  `MetalDevice::gpu_time` reads is the numbers so kept (`Timed`), never a command buffer let
+  go.
+- `MetalDevice::gpu_time` calls `waitUntilCompleted` on the command buffers of a submit
+  whose queue's event has passed it but which no read has yet seen end: committed, past
+  their last command, so the wait returns once Metal's completion thread has run; it holds
+  no lock and blocks the calling thread alone, and the clones it waits on are dropped before
+  the second reading.
+- The count of a queue's live command buffers (`Shared::live`) is given back once a read of
+  the queue has seen a submit's buffers end and dropped its own counts of them, while
+  another read, of the same queue or of `gpu_time`, may still hold counts of the same
+  buffers. That is sound while a completed buffer still held takes no place in Metal's bound
+  on a queue's command buffers, which Apple does not document: on the M1, 256 command
+  buffers committed, completed and held, one more `commandBuffer` returns at once (the
+  concurrency review's probe P2), which
+  `completed_command_buffers_still_held_take_no_place_in_the_queues_bound` keeps asserting.
 - A command encoder's `useResource` does not retain the resource (`MTLRenderCommandEncoder.h`,
   `MTLComputeCommandEncoder.h`), so a submit keeps with its committed command buffers an
   `Arc` of every buffer, image and pipeline its encoders recorded, and its gates and point
   events (`Flight`), until each of its command buffers has ended. A destroy after a loss,
   which no `pending` check refuses, releases the table's count alone.
 - The device's last holder calls `waitUntilCompleted` on each command buffer it still keeps,
-  committed, after waiting for each queue's event; the wait blocks that thread alone. After a
+  committed, after waiting for each queue's event; the wait blocks that thread alone. It then
+  commits an empty command buffer to each queue it gave work and waits for it (`end_last`),
+  so that every buffer committed before has ended with shader validation's report of it
+  written before the process can exit: the report is written at a buffer's completion, after
+  a test's own wait for its point, and without this wait it was lost in 3 of 6 runs (the GPU
+  review's `nodrain` mutant). It is load-bearing for the gate's evidence of residency
+  (`README.md`, "Residency"). After a
   loss it waits for neither: it reads each kept command buffer's status, and where one has
   not ended it leaks the device (`mem::forget` of one count), so that the heap's argument
   buffer, its placeholder, the samplers and the queues, which a command buffer still on the
@@ -179,10 +207,10 @@ close:
 Metal returns many objects autoreleased, the command buffers of `commandBuffer` among them, and
 a thread of the caller's, such as an executor's worker, may have no pool, so an autoreleased
 count would live as long as the thread. Every public entry point that calls the driver drains
-a pool of its own (`objc2::rc::autoreleasepool`): `MetalDevice::new`, every method of
-`Device` but those that call no driver, every method of an encoder and its drop, and the
-submit. A command buffer is made in a pool of its own (`Shared::command_buffer`), so that the
-count its maker holds is its only one and the buffer is released with it. No `Retained`
+a pool of its own (`objc2::rc::autoreleasepool`): `MetalDevice::new`, every method of `Device` but
+those that call no driver, every method of an encoder and its drop, the submit, and
+`MetalDevice::gpu_time`. A command buffer is made in a pool of its own (`Shared::command_buffer`),
+so that the count its maker holds is its only one and the buffer is released with it. No `Retained`
 made inside a pool is autoreleased into it by this crate, so none outlives its drain unowned.
 The threads tests (`tests/threads.rs`) and `completed_command_buffers_are_released_on_a_bare_thread`
 make and drop command buffers on threads with no pool and fail where one is kept.
@@ -195,7 +223,7 @@ Every lock is a `std::sync::Mutex`, taken through `lock`, which passes a poisoni
 |---|---|---|
 | `Shared::queues[q]` | nothing: the order of a queue's commits | `submit`, from its timelines' reads to the last commit |
 | `Shared::heap_state` | the samplers' objects and the retired ones | `write_heap_slot`, `clear_heap_slot`, `create_sampler`, `destroy_sampler`, and the device's making |
-| `Shared::records` (`Held`) | every record, and each queue's kept submits (`in_flight`) | every `Device` method that checks or updates a record; `read_queue`, twice, around its reads of status; `submit`'s checks and stamp, and the hold that keeps its command buffers |
+| `Shared::records` (`Held`) | every record, each queue's kept submits (`in_flight`), and each queue's latest 256 submits seen to end with their GPU intervals (`timed`) | every `Device` method that checks or updates a record; `read_queue`, twice, around its reads of status, the second adding the ended submits' intervals; `submit`'s checks and stamp, and the hold that keeps its command buffers; `MetalDevice::gpu_time`'s reading, once or twice, each after a read of the queues |
 | a table entry's (`table.rs`) | one handle's object | an insert or a removal, after the records' hold that allocated or freed the handle; each resolve, by a `Device` method or an encoder |
 | a heap slot's (`Shared::slots`) | one slot's image | a heap write, after its first records' hold; a pass that declares the slot, as it begins |
 
@@ -219,7 +247,8 @@ The nightly job runs the crate's unit tests under Miri on Linux (`rhi-metal-lib`
 `.github/workflows/nightly.yml`), where the modules with no driver in them are compiled for
 tests: the records' fixed interleavings and their checks, the handle table's drops outside
 its entry lock and a race of its generations on threads, the holders' count on threads,
-through its weak memory, and the waits' slices. Miri cannot load Metal, so nothing that
+through its weak memory, the waits' slices, and the GPU-time reading's decision over the
+records and each queue's kept intervals (`timing.rs`). Miri cannot load Metal, so nothing that
 reaches `objc2` runs under it: `Mtl`, `Owned`, `Committed`, the heap's writes, the host
 copies, the encoders, and the helpers of `pipeline.rs` and `encoder.rs`, which are compiled on
 macOS alone. Those run on the M1 in `cargo xtask gpu`, under Metal API validation and shader

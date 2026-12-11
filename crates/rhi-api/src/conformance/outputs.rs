@@ -57,6 +57,14 @@ pub(super) const BODIES: &[(&str, Body)] = &[
         dispatches_of_one_pass_see_each_others_writes,
     ),
     ("dispatch_indirect_reads_its_counts", dispatch_indirect_reads_its_counts),
+    (
+        "indirect_draw_reads_indices_and_arguments_a_lagging_dispatch_wrote",
+        indirect_draw_reads_indices_and_arguments_a_lagging_dispatch_wrote,
+    ),
+    (
+        "indirect_draw_reads_indices_and_arguments_a_dispatch_of_its_submit_wrote",
+        indirect_draw_reads_indices_and_arguments_a_dispatch_of_its_submit_wrote,
+    ),
     ("dispatch_runs_workgroups_of_the_shaders_size", dispatch_runs_workgroups_of_the_shaders_size),
     ("each_validator_reports_its_canary", each_validator_reports_its_canary),
 ];
@@ -1299,6 +1307,127 @@ fn dispatch_indirect_reads_its_counts(ctx: &Ctx<'_>) -> Applies {
     ctx.check(
         words(&ctx.read(&*device, out, 0, size)) == expected,
         "one cell for each of the 3 by 4 by 5 groups the counts named",
+    );
+    Ok(())
+}
+
+fn indirect_draw_reads_indices_and_arguments_a_lagging_dispatch_wrote(ctx: &Ctx<'_>) -> Applies {
+    indirect_draw_after_a_dispatch(ctx, false)
+}
+
+fn indirect_draw_reads_indices_and_arguments_a_dispatch_of_its_submit_wrote(
+    ctx: &Ctx<'_>,
+) -> Applies {
+    indirect_draw_after_a_dispatch(ctx, true)
+}
+
+/// A lagging dispatch writes an index buffer and an indexed indirect draw's record through
+/// their addresses, and a later encoder's draw reads both after its transitions to `Index`
+/// and `Indirect`: in a submit of its own after the writer's, which a point the host signals
+/// holds, so that queue order alone puts the draw after the writes; or, `one_submit`, in the
+/// writer's own submit, as a frame's cull and draw are, so that the transitions do.
+/// `indices_and_arguments_a_dispatch_wrote_without_their_transitions_are_refused` is the
+/// same stream's transitions, for null.
+fn indirect_draw_after_a_dispatch(ctx: &Ctx<'_>, one_submit: bool) -> Applies {
+    let device = ctx.device();
+    let stride = IndexedIndirectArgs::BYTES;
+    let record = |first_index| {
+        IndexedIndirectArgs {
+            index_count: 3,
+            instance_count: 1,
+            first_index,
+            base_vertex: 0,
+            first_instance: 0,
+        }
+        .to_bytes()
+    };
+    // What the buffers hold before the dispatch: a record and indices that draw `LEFT`. The
+    // dispatch writes indices 3, 4 and 5 over the second three and the record's first index
+    // of 3, which draw `RIGHT`: a draw that reads either buffer before the write lands draws
+    // `LEFT`, or nothing.
+    let stale: Vec<u8> = [0u32, 1, 2, 0, 1, 2].iter().flat_map(|at| at.to_le_bytes()).collect();
+    let usage = BufferUsage::DEVICE_ADDRESS.union(BufferUsage::COPY_DESTINATION);
+    let made = |bytes: &[u8], usage| {
+        let size = bytes.len() as u64;
+        let buffer = ctx.buffer(&*device, size, usage, MemoryClass::Device);
+        (buffer, ctx.upload(&*device, BufferUsage::EMPTY, bytes), size)
+    };
+    let staged = [
+        made(&stale, usage.union(BufferUsage::INDEX)),
+        made(&record(0), usage.union(BufferUsage::INDIRECT)),
+    ];
+    let [(indices, ..), (arguments, ..)] = staged;
+    let mut encoder = ctx.encoder(&*device, G);
+    for (buffer, source, size) in staged {
+        encoder.transition_buffers(&[
+            buffer_to(source, BufferState::Undefined, BufferState::CopySource, G),
+            buffer_to(buffer, BufferState::Undefined, BufferState::CopyDestination, G),
+        ]);
+        encoder.copy_buffer(
+            source,
+            buffer,
+            &[BufferCopy { source_offset: 0, destination_offset: 0, size }],
+        );
+        encoder.transition_buffers(&[buffer_to(
+            buffer,
+            BufferState::CopyDestination,
+            BufferState::ShaderWrite,
+            G,
+        )]);
+    }
+    run(ctx, &*device, G, &mut [encoder]);
+    // The writer, lagging once it runs; in a submit of its own, held behind a point the host
+    // signals once the draw's submit is made.
+    let writer = kernel(ctx, &*device, "store");
+    let mut encoder = ctx.encoder(&*device, G);
+    let declared = [
+        BufferReach { buffer: indices, state: BufferState::ShaderWrite },
+        BufferReach { buffer: arguments, state: BufferState::ShaderWrite },
+    ];
+    compute_pass(&mut *encoder, writer, PassReach { slots: &[], buffers: &declared });
+    push_store(&mut *encoder, indices, 12, 3, LAG, 3);
+    encoder.dispatch([1, 1, 1]);
+    push_store(&mut *encoder, arguments, 8, 1, LAG, 3);
+    encoder.dispatch([1, 1, 1]);
+    encoder.end_pass();
+    // Kept to the case's end: an encoder's drop waits for its submit.
+    let mut writer = vec![encoder];
+    let gate = (!one_submit).then(|| ctx.held(&*device, G, &mut writer));
+    // The reader, after it on the same queue with no wait.
+    let image = target(ctx, &*device);
+    let pipeline = simple(ctx, &*device, "triangles");
+    let mut bytes = positions(&LEFT, 0.5);
+    bytes.extend(positions(&RIGHT, 0.5));
+    let mut encoder = ctx.encoder(&*device, G);
+    let source = address_source(ctx, &*device, &mut *encoder, &bytes);
+    encoder.transition_buffers(&[
+        buffer_to(indices, BufferState::ShaderWrite, BufferState::Index, G),
+        buffer_to(arguments, BufferState::ShaderWrite, BufferState::Indirect, G),
+    ]);
+    let reach = [BufferReach { buffer: source, state: BufferState::ShaderRead }];
+    cleared(&mut *encoder, image, [0.0; 4], PassReach { slots: &[], buffers: &reach });
+    encoder.bind_graphics_pipeline(pipeline);
+    encoder.push_address(0, source, 0);
+    encoder.push_bytes(16, &float_bytes(&colour(DRAWN)));
+    encoder.bind_index_buffer(indices, 0);
+    encoder.draw_indexed_indirect(arguments, 0, 1, stride);
+    encoder.end_pass();
+    let out = image_out(ctx, &*device, &mut *encoder, image, ImageState::ColourAttachment);
+    let done = ctx.point(&*device, 1);
+    let mut reader = vec![encoder];
+    if let Some(gate) = gate {
+        ctx.submit(&*device, G, &mut reader, &[], &[done]);
+        gate.open(ctx, &*device);
+    } else {
+        writer.append(&mut reader);
+        ctx.submit(&*device, G, &mut writer, &[], &[done]);
+    }
+    ctx.reached(&*device, done);
+    compare(
+        ctx,
+        &pixels(ctx, &*device, out),
+        "the record and indices the dispatch wrote",
+        |x, y| expected_triangles(&[RIGHT], x, y),
     );
     Ok(())
 }

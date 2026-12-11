@@ -1934,8 +1934,12 @@ memory type 0, device-local and not host-visible, written by the scatter through
 address, read by the vertex stage through its address in the same command buffer and
 copied out exact, over two frames, silent under the validation layer and Metal's API and
 shader validation. `renderer-impl`'s device test that reads the buffer back was the
-first checked-in evidence, and the first on native Metal (a private buffer with
-`gpuAddress` and `useResource`) and on a discrete GPU. No signature of this crate names
+first checked-in evidence. On native Metal every device test of `tests/device.rs` runs in
+the Metal step of `cargo xtask gpu` (lane `metal-suite`), the buffer a private one with
+`gpuAddress` and `useResource` on both encoders, read back exact and silent under Metal's
+API and shader validation; with the vertex encoder's `useResource` removed, shader
+validation reports the vertex stage's load from the non-resident buffer in all 14 tests.
+A discrete GPU is owed. No signature of this crate names
 the streams' memory class, so a finding there changes `Renderer::new`'s body and
 rhi-api's sentence, and nothing a consumer wrote.
 

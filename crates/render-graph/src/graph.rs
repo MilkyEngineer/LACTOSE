@@ -95,6 +95,8 @@ pub struct RenderGraph {
     previous: Option<(TimelinePoint, QueueRole)>,
     /// The point the last call to `submit` returned.
     last_frame: Option<TimelinePoint>,
+    /// A point each submit of that frame signalled, in their order.
+    last_frame_points: Vec<TimelinePoint>,
     /// The frame that a later submit failed in, whose point is owed.
     torn: Option<Torn>,
     /// The encoders no frame holds.
@@ -291,6 +293,7 @@ impl RenderGraph {
             timelines: Timelines { frame, frame_value: 0, queues },
             previous: None,
             last_frame: None,
+            last_frame_points: Vec::new(),
             torn: None,
             encoders: Encoders::new(),
         })
@@ -640,6 +643,12 @@ impl RenderGraph {
         self.timelines.frame_value = point.value;
         self.previous = Some((point, plan.submits[last].queue));
         self.last_frame = Some(point);
+        // Without queue timelines compute shares the graphics queue, and the plan's one
+        // submit signals the frame point alone.
+        debug_assert!(points.len() == 1 || points.iter().all(Option::is_some));
+        self.last_frame_points.clear();
+        self.last_frame_points
+            .extend(points.iter().map(|queue_point| queue_point.unwrap_or(point)));
         self.encoders.pend(point.value, made);
         self.note_submitted(&plan, point.value);
         Ok(point)
@@ -683,6 +692,16 @@ impl RenderGraph {
     #[must_use]
     pub fn last_frame(&self) -> Option<TimelinePoint> {
         self.last_frame
+    }
+
+    /// A point each submit of the last frame [`submit`](Self::submit) returned signalled, in
+    /// the order they were made, or none before the first: what names the frame whole to a
+    /// reading of its submits, such as native Metal's GPU time, where the frame point names
+    /// its last submit alone. Where compute has a queue of its own, each submit's point on
+    /// its queue's timeline; otherwise the frame's one submit's frame point.
+    #[must_use]
+    pub fn last_frame_points(&self) -> &[TimelinePoint] {
+        &self.last_frame_points
     }
 
     /// The graph's counts.

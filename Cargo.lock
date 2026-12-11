@@ -1153,6 +1153,7 @@ version = "0.0.0"
 dependencies = [
  "lactose-core",
  "lactose-rhi-api",
+ "lactose-rhi-metal",
  "lactose-rhi-null",
  "lactose-rhi-vulkan",
  "lactose-task",
@@ -1173,6 +1174,7 @@ dependencies = [
  "lactose-present-api",
  "lactose-render-graph",
  "lactose-rhi-api",
+ "lactose-rhi-metal",
  "lactose-rhi-null",
  "lactose-rhi-vulkan",
  "lactose-sim",

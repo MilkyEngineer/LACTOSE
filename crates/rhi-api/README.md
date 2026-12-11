@@ -1260,7 +1260,7 @@ through `Harness::shader` by the name `<source>.<entry>`. The contract cases mak
 pipelines of stand-in stages that do nothing, which the suite builds for
 `Harness::shader_target`: SPIR-V modules unless the backend names another target, MSL sources
 of an entry point `main0` for `metal`. A backend's tests carry one test for each case, named
-after it. There are 186: 158 contract cases and 28 output cases.
+after it. There are 190: 159 contract cases and 31 output cases.
 
 - A **contract** case asserts what the contract says of calls and results. It needs no
   shader to run and no pixel, so null passes it as a device does. A case that names a rule
@@ -1556,6 +1556,24 @@ Some output cases count as evidence only in the shape, or on the device, named h
   the M1 (3 runs of 3), and so fails the M1's gate. It passes under MoltenVK, whose Metal
   tracking orders the two, and under lavapipe, which runs each dispatch to completion
   before the next command; synchronisation validation does not track indirect buffers.
+- `indirect_draw_reads_indices_and_arguments_a_lagging_dispatch_wrote` has a lagging
+  dispatch write an indexed draw's record and three of its indices, in a submit held behind
+  a point the host signals once the draw's submit is made, on the same queue with no wait:
+  queue order and the transitions from `ShaderWrite` to `Index` and to `Indirect` alone
+  put the draw after the writes. Before the writes the record and the indices draw the
+  other triangle, so a draw that reads either buffer early draws it, or nothing. On Metal
+  an index buffer and an indirect buffer are arguments of the draw, which Metal makes
+  resident and tracks itself (D170). On Metal the separate submit behind the host's gate is
+  ordered by the queue whatever the transitions do, so the case cannot show what orders a
+  draw after its dispatch within a submit, as a frame's cull and draw are:
+  `indirect_draw_reads_indices_and_arguments_a_dispatch_of_its_submit_wrote` is the same
+  command stream with the writer and the draw in one submit, which a dropped use of either
+  buffer by the writer's encoder or the reader's fails under API validation alone (the GPU
+  review's mutants). Both are output cases, so null skips them; the transitions from
+  `ShaderWrite` to `Index` and to `Indirect` that order them are held on every backend by
+  the contract case `indices_and_arguments_a_dispatch_wrote_without_their_transitions_are_refused`,
+  the same command stream in both arrangements with either transition left out, which null
+  refuses (`state`) and a device need not.
 - `dispatches_of_one_pass_see_each_others_writes` has a lagging first dispatch; a mutation
   that drops Vulkan's barrier between the two fails it under KosmicKrisp on the M1, and so
   fails the M1's gate. It passes under MoltenVK, whose serial Metal compute encoder orders
@@ -1605,7 +1623,7 @@ Some output cases count as evidence only in the shape, or on the device, named h
 | Encoders and submits | `encoder_recorded_on_another_thread_submits`, `encoder_reset_while_pending_is_refused`, `pending_encoder_drop_waits_for_its_submit`, `drop_that_is_not_the_last_returns_at_once`, `encoder_in_two_submits_is_refused`, `encoder_resubmitted_without_reset_is_refused`, `recording_while_pending_records_nothing`, `encoder_of_another_role_or_device_is_refused`, `command_outside_its_scope_is_refused`, `graphics_on_a_compute_encoder_is_refused`, `draw_with_nothing_bound_is_refused`, `pass_left_open_is_refused`, `push_outside_the_block_is_refused`, `copy_region_outside_its_resource_is_refused`, `copy_regions_overlapping_in_the_destination_are_refused`, `refused_submit_changes_nothing`, `submit_of_no_encoders_waits_and_signals`, `submit_is_pending_until_its_wait_is_reached`, `empty_draws_and_dispatches_record_nothing` | `two_threads_record_at_once` |
 | Timelines, destroys and races | `timeline_is_signalled_waited_and_read_by_the_host`, `timeline_wait_times_out`, `waits_are_woken_by_the_submit_that_reaches_them`, `wait_is_woken_by_a_host_signal`, `timeline_value_that_does_not_grow_is_refused`, `host_signal_above_a_pending_signal_is_refused`, `host_signal_below_a_promise_that_does_not_wait_for_it_is_refused`, `host_signal_below_a_pending_signal_releases_its_waiter`, `host_signal_below_a_promise_whose_wait_is_met_is_refused`, `submit_signalling_no_more_than_it_waits_for_is_refused`, `timeline_value_beyond_the_difference_limit_is_refused`, `timeline_signalled_from_two_queues_without_a_wait_is_refused`, `timeline_signalled_from_two_queues_before_the_first_is_seen_is_refused`, `signal_after_a_wait_for_another_signal_of_its_submit_is_refused`, `wait_for_a_signal_orders_its_submit_before_a_signal_of_that_timeline`, `wait_for_a_signal_orders_the_earlier_submits_of_its_queue`, `destroy_under_a_pending_submit_is_refused`, `concurrent_resource_destroyed_while_another_queue_uses_it_is_refused`, `destroy_after_an_unobserved_submit_is_refused`, `destroy_at_once_after_the_wait_is_accepted`, `destroy_racing_a_submit_refuses_one`, `submits_racing_on_one_queue_keep_their_order`, `host_signals_racing_on_one_timeline_keep_it_growing`, `use_after_destruction_is_refused`, `destroyed_after_recording_is_refused_at_submit`, `handle_of_another_device_is_refused` | |
 | Render passes and the local read | `input_read_without_a_local_read_is_refused`, `input_read_of_another_attachment_is_refused`, `attachments_of_unequal_extent_are_refused`, `scissor_outside_the_attachments_is_refused`, `viewport_outside_its_rules_is_refused` | `triangle_matches_the_reference`, `local_read_sees_what_the_pass_wrote`, `clear_and_keep_load_as_described`, `viewport_and_scissor_place_the_triangles`, `draw_parameters_reach_the_shader` |
-| Indirect draws and dispatches | `index_buffer_offset_outside_or_unaligned_is_refused`, `indexed_draw_past_its_index_buffer_is_refused`, `indirect_arguments_outside_or_unaligned_are_refused`, `dispatch_beyond_the_group_limit_is_refused` | `indexed_indirect_draw_matches_the_reference`, `indirect_count_draws_where_reported`, `indices_of_2_24_and_above_reach_the_shader`, `dispatch_writes_through_an_address`, `dispatches_of_one_pass_see_each_others_writes`, `dispatch_indirect_reads_its_counts` |
+| Indirect draws and dispatches | `index_buffer_offset_outside_or_unaligned_is_refused`, `indexed_draw_past_its_index_buffer_is_refused`, `indirect_arguments_outside_or_unaligned_are_refused`, `indices_and_arguments_a_dispatch_wrote_without_their_transitions_are_refused`, `dispatch_beyond_the_group_limit_is_refused` | `indexed_indirect_draw_matches_the_reference`, `indirect_count_draws_where_reported`, `indices_of_2_24_and_above_reach_the_shader`, `dispatch_writes_through_an_address`, `dispatches_of_one_pass_see_each_others_writes`, `dispatch_indirect_reads_its_counts`, `indirect_draw_reads_indices_and_arguments_a_lagging_dispatch_wrote`, `indirect_draw_reads_indices_and_arguments_a_dispatch_of_its_submit_wrote` |
 | The swapchain and the present role | `second_acquire_before_a_present_is_refused`, `present_of_an_image_not_acquired_is_refused`, `present_behind_an_unmet_wait_is_refused`, `present_of_an_image_not_in_present_is_refused`, `swapchain_image_on_a_frame_encoder_is_refused`, `swapchain_image_used_outside_its_acquire_is_refused`, `second_swapchain_is_refused`, `swapchain_extent_with_a_zero_dimension_is_refused`, `resize_with_a_present_pending_is_refused`, `image_of_before_a_resize_is_refused`, `frame_submits_complete_while_a_present_is_pending`, `present_ids_count_up_and_display_times_follow_them` | |
 | Device loss and messages | `loss_is_returned_and_stays`, `waits_return_at_once_after_a_loss`, `wait_is_woken_by_a_loss`, `teardown_succeeds_after_a_loss`, `clean_run_sends_no_message` | `each_validator_reports_its_canary` |
 

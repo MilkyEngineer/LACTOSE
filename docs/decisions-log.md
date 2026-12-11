@@ -12599,3 +12599,92 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
     planner's ruling on this lane's first review, which row 136 records: `measure-m3`
     reads the longest call of each kind on the streaming scenes, and `budgets` rules on
     them.
+
+**D179. `MetalDevice::gpu_time` reads the numbers a queue keeps of its latest ended submits and refuses a frame read beside a pending submit; the render crates' device tests run on native Metal through `LACTOSE_GPU_BACKEND`; the tests whose writer lags run again under Metal API validation alone; residency is reported by shader validation once the device's drop has waited; one block for a graph's transients stays until a ruling; the render graph names each submit of its last frame; the loss leak stays whole** (§12.1, §12.3, §20, §21, `lactose-rhi-metal`, `lactose-rhi-api`, `lactose-render-graph`, `lactose-renderer`, `tools/xtask`, `Cargo.toml`)
+- Why: the milestone 3 plan's lane `metal-suite`, under its decisions 5.17 and 5.18, D160,
+  D170 and D171, and the reviews of `metal-core`.
+  - *The GPU time is Metal's own interval*: from the earliest `GPUStartTime` to the latest
+    `GPUEndTime` over the command buffers of the encoders of the submits that signal the
+    frame's points; each submit's head, which waits for its waits, is left out. Each point
+    names the one submit that signals it, so a frame of several submits is named by a point
+    of each. The device keeps, for each queue, its latest 256 submits seen to end, as their
+    signals and intervals (`Timed`), never their command buffers; a point none of them
+    signals, a host's signal among them, is `NotFound`, as is a frame that began before the
+    end of a submit either queue let go past the 256, whose overlap is no longer known. A
+    frame read while a submit of it, or another on either queue, is pending or being made
+    (stamped and not yet kept) is refused (`Pending`), since the other's interval is not yet
+    known; a submit the queue's event has passed but no read has seen end is waited for
+    with `waitUntilCompleted`. A frame of no points is `InvalidData`. The reading is `None`
+    where the frame's interval overlaps another submit's on either queue, and zero where its
+    encoders recorded no command. A criterion's frames are submitted one at a time, so the
+    refusal costs the measurement nothing. The decision is a function of the records and
+    the kept intervals alone (`timing.rs`), unit-tested and run under Miri; each of its
+    refusals removed fails a named test.
+  - *The render graph names each submit of its last frame*: `RenderGraph::last_frame_points`,
+    an accessor beside `last_frame`, gives a point each submit of the last frame signalled,
+    in submission order: each submit's point on its queue's timeline where compute has a
+    queue of its own, otherwise the frame point of the one submit. The frame point names
+    the last submit alone, so `gpu_time` over it reads a two-queue frame short or `None`; a
+    caller reads the frame whole through the list. No signature changed (§20).
+  - *Three new cases* (row 267). The output case
+    `indirect_draw_reads_indices_and_arguments_a_lagging_dispatch_wrote`: a lagging dispatch
+    writes an indexed draw's record and indices in a submit held behind the host's gate, and
+    queue order with the transitions to `Index` and `Indirect` alone put the draw after it.
+    On Metal the queue orders that submit whatever the encoders declare, so
+    `indirect_draw_reads_indices_and_arguments_a_dispatch_of_its_submit_wrote` is the same
+    command stream in one submit, as a frame's cull and draw are, which a dropped
+    `useResource` of the writer's buffers fails under API validation alone. Both are output
+    cases, which null skips; the contract case
+    `indices_and_arguments_a_dispatch_wrote_without_their_transitions_are_refused` is the same
+    command stream in both arrangements with either transition left out, which null refuses
+    (`state`), so a dropped transition fails every gate. The output cases pass on MoltenVK,
+    KosmicKrisp and native Metal; the suite is 190 cases, 159 contract and 31 output.
+  - *The render crates' device tests run on native Metal* in the Metal step of `cargo xtask
+    gpu`, which sets `LACTOSE_GPU_BACKEND=metal`: their `tests/device.rs` then make a
+    `MetalDevice` and read the `.msl` stages, and the Vulkan step clears the variable. Each
+    crate takes `lactose-rhi-metal` as a macOS dev-dependency, declared in the workspace's
+    dependencies (row 202's second half).
+  - *`METAL_API_ALONE` names eight tests* of `lactose-rhi-metal`'s `integration` binary, run
+    again under API validation alone after the pass under both, since shader validation
+    serialises the GPU's work: the suite's `declared_reader_follows_a_lagging_writer` and the
+    two new output cases, and of `tests/device.rs` the aliases of one block, the heap slot
+    under a pending frame, the point signalled after lagging work (row 184), the GPU time of
+    work of a known length and that of a frame the other queue overlapped. A `METAL_TESTS`
+    or Vulkan `DEVICE_TESTS` entry that holds no test fails its step. This supersedes D171's
+    "it names none yet".
+  - *Residency is reported* (row 18): a removed `useResource` of a buffer reached by
+    address, or of a declared slot's texture, gives shader validation's report on the M1
+    (macOS 27.2.1), and the gate fails on it. The report is written at the command buffer's
+    completion, so a process hears it only if it outlives that write; the device's last drop
+    guarantees it for a test that passes or unwinds by waiting for an empty command buffer on
+    each queue (`end_last`), which is load-bearing for this evidence. The GPU review of
+    `metal-core` ran before that wait and heard no report. A test whose failure aborts the
+    process first, such as a panic in a `lactose-task` job, is evidence by its readback
+    alone, as the renderer's texture-slot test is.
+  - *D160's one block stays until a ruling*: on native Metal one block's fence serialises
+    every pass that touches any transient of the block, even transients that share no bytes.
+    Two lagging render passes on 8x8 placed images read 60.9 to 61.4 ms of GPU time in one
+    block against 30.6 to 31.2 ms with a block each and 30.5 to 30.9 ms for one pass, under
+    API validation alone or none, in one encoder or two (the GPU review of `metal-suite`, 3
+    rounds each): 2.0x. Passes that fill the GPU, as the lane's 1024x1024 ones did (509 to
+    516 ms either way), cannot overlap whatever the fences do. The measurement is synthetic,
+    the cost at a frame's scale is unmeasured, and under shader validation every layout
+    serialises. The plan's one block stays for now; whether to place a block per group of
+    transients that share bytes is routed to the planner, and `scene-500k` on Metal is the
+    measurement that decides it. Placed images of one block share bytes on the M1 (4096 of
+    4096 texels, placement 16512 bytes, alignment 128).
+  - *The loss leak stays whole*: what an unended command buffer may reach is any image a heap
+    slot names, through the argument buffer's resource IDs, and any buffer through an address
+    in push bytes or in another buffer, none of which Metal keeps for the command buffer, so
+    the narrower set is the device's live resources again; a wait instead would hold the
+    drop for the watchdog's five seconds or more after each loss.
+  - *The suite's `each_validator_reports_its_canary` is skipped on Metal*: its canaries are
+    Vulkan's, and the Metal step runs and hears Metal's own two first.
+- Rules out: a GPU time read from timestamps written in the queue's order, a reading that
+  guesses another submit's interval, the render crates' device tests on MoltenVK alone, an
+  ordering test of `rhi-metal` run only under shader validation, a reading of a several-submit
+  frame through its frame point alone, and a device-test list entry that runs nothing and
+  passes.
+- Driven by: the milestone 3 plan's lane `metal-suite` and decisions 5.17 and 5.18; D45,
+  D158, D160, D170, D171; the reviews of `metal-core` and `metal-suite`; verification rows
+  18, 184, 188, 202, 218, 219, 223, 225, 226, 247, 267 and 270.

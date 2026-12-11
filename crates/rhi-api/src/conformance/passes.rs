@@ -5,9 +5,10 @@ use super::kit::{
     Body, Ctx, EXTENT, attachment, begin, buffer_to, compute_pass, image_desc, image_to,
 };
 use crate::{
-    BufferCopy, BufferHandle, BufferState, BufferUsage, ColourAttachment, Device, Encoder, Extent,
-    Format, GraphicsPipelineHandle, ImageHandle, ImageState, ImageUsage, IndexedIndirectArgs, Load,
-    MemoryClass, PassReach, QueueRole, Rect, Rule, Store, Submit, Viewport, WriteMask,
+    BufferCopy, BufferHandle, BufferReach, BufferState, BufferUsage, ColourAttachment, Device,
+    Encoder, Extent, Format, GraphicsPipelineHandle, ImageHandle, ImageState, ImageUsage,
+    IndexedIndirectArgs, Load, MemoryClass, PassReach, QueueRole, Rect, Rule, Store, Submit,
+    Viewport, WriteMask,
 };
 
 type Applies = Result<(), &'static str>;
@@ -31,6 +32,10 @@ pub(super) const BODIES: &[(&str, Body)] = &[
         indirect_arguments_outside_or_unaligned_are_refused,
     ),
     ("dispatch_beyond_the_group_limit_is_refused", dispatch_beyond_the_group_limit_is_refused),
+    (
+        "indices_and_arguments_a_dispatch_wrote_without_their_transitions_are_refused",
+        indices_and_arguments_a_dispatch_wrote_without_their_transitions_are_refused,
+    ),
 ];
 
 const G: QueueRole = QueueRole::Graphics;
@@ -451,6 +456,87 @@ fn dispatch_beyond_the_group_limit_is_refused(ctx: &Ctx<'_>) -> Applies {
     }
     encoder.end_pass();
     run(ctx, &*device, &mut [encoder]);
+    Ok(())
+}
+
+/// The transitions of `indirect_draw_reads_indices_and_arguments_a_lagging_dispatch_wrote` and
+/// `..._a_dispatch_of_its_submit_wrote`, with the plain stages, which null runs: a pass writes
+/// an index buffer and an indexed indirect draw's record through their reaches, and a later
+/// encoder's draw reads them after its transitions from `ShaderWrite` to `Index` and
+/// `Indirect`, in a submit after the writer's held one or in the writer's own. Each submit
+/// with one of the two transitions dropped is refused. A device's synchronisation validation
+/// does not see a write through an address, and Metal records no transition, so `State` on
+/// null is their one guard.
+fn indices_and_arguments_a_dispatch_wrote_without_their_transitions_are_refused(
+    ctx: &Ctx<'_>,
+) -> Applies {
+    let device = ctx.device();
+    let writer = ctx.compute(&*device);
+    let pipeline = ctx.plain(&*device);
+    let written = BufferUsage::DEVICE_ADDRESS;
+    for one_submit in [false, true] {
+        for dropped in [Some(BufferState::Index), Some(BufferState::Indirect), None] {
+            let usage = written.union(BufferUsage::INDEX);
+            let indices = device_buffer(ctx, &*device, usage, BufferState::ShaderWrite);
+            let usage = written.union(BufferUsage::INDIRECT);
+            let arguments = device_buffer(ctx, &*device, usage, BufferState::ShaderWrite);
+            let mut encoder = ctx.encoder(&*device, G);
+            let declared = [
+                BufferReach { buffer: indices, state: BufferState::ShaderWrite },
+                BufferReach { buffer: arguments, state: BufferState::ShaderWrite },
+            ];
+            compute_pass(&mut *encoder, writer, PassReach { slots: &[], buffers: &declared });
+            encoder.dispatch([1, 1, 1]);
+            encoder.dispatch([1, 1, 1]);
+            encoder.end_pass();
+            // Kept to the round's end: an encoder's drop waits for its submit.
+            let mut encoders = vec![encoder];
+            let gate = (!one_submit).then(|| ctx.held(&*device, G, &mut encoders));
+            let target = ctx.target(&*device);
+            let mut reader = ctx.encoder(&*device, G);
+            let transitions: Vec<_> =
+                [(indices, BufferState::Index), (arguments, BufferState::Indirect)]
+                    .into_iter()
+                    .filter(|(_, to)| Some(*to) != dropped)
+                    .map(|(buffer, to)| buffer_to(buffer, BufferState::ShaderWrite, to, G))
+                    .collect();
+            reader.transition_buffers(&transitions);
+            reader.transition_images(&[image_to(
+                target,
+                ImageState::Undefined,
+                ImageState::ColourAttachment,
+                G,
+            )]);
+            let colour = [attachment(target, Load::Clear([0.0; 4]), Store::Store, false)];
+            begin(&mut *reader, &colour, PassReach::NOTHING);
+            reader.bind_graphics_pipeline(pipeline);
+            reader.bind_index_buffer(indices, 0);
+            reader.draw_indexed_indirect(arguments, 0, 1, IndexedIndirectArgs::BYTES);
+            reader.end_pass();
+            let done = ctx.point(&*device, 1);
+            let mut reader = vec![reader];
+            let submitted = if gate.is_some() {
+                device.submit(G, Submit { encoders: &mut reader, waits: &[], signals: &[done] })
+            } else {
+                encoders.append(&mut reader);
+                device.submit(G, Submit { encoders: &mut encoders, waits: &[], signals: &[done] })
+            };
+            let arrangement = if one_submit { "the writer's submit" } else { "a later submit" };
+            match dropped {
+                Some(state) => ctx.refused(
+                    submitted,
+                    &format!("a draw in {arrangement} with no transition to `{state:?}`"),
+                ),
+                None => ctx.ok(submitted, "a draw in its submit after both transitions"),
+            }
+            if let Some(gate) = gate {
+                gate.open(ctx, &*device);
+            }
+            if dropped.is_none() {
+                ctx.reached(&*device, done);
+            }
+        }
+    }
     Ok(())
 }
 

@@ -39,6 +39,7 @@ use crate::records::{
     stale,
 };
 use crate::table::Table;
+use crate::timing::{self, Decision, QueueView, Timed, TimedSubmit};
 use crate::{lock, submit, wait};
 
 /// The largest extent of a texture a side on every Apple family of the Metal 3 family, and
@@ -178,6 +179,8 @@ struct HeapState {
 /// and a loss stops no command buffer.
 pub(crate) struct Flight {
     pub(crate) seq: u64,
+    /// The submit's signals, by which `MetalDevice::gpu_time` names it once it has ended.
+    pub(crate) signals: Vec<TimelinePoint>,
     pub(crate) buffers: Vec<Committed>,
     #[expect(dead_code, reason = "held for its drop, once the command buffers end")]
     pub(crate) reached: Vec<Arc<dyn Any + Send + Sync>>,
@@ -189,12 +192,14 @@ pub(crate) struct Flight {
 /// from.
 type InFlight = VecDeque<Flight>;
 
-/// What the records' lock guards: the records, and each queue's command buffers in flight,
-/// which a submit adds to in its hold after its commits and a read of the queue takes from.
+/// What the records' lock guards: the records, each queue's command buffers in flight, which
+/// a submit adds to in its hold after its commits and a read of the queue takes from, and
+/// each queue's submits seen to end with their GPU intervals, which the same read adds to.
 /// It reads as the records.
 pub(crate) struct Held {
     records: Records,
     in_flight: [InFlight; RAW_QUEUES],
+    timed: [Timed; RAW_QUEUES],
 }
 
 impl Deref for Held {
@@ -237,7 +242,10 @@ pub(crate) struct Shared {
     /// Each command queue's command buffers the device made and has not given back: counted
     /// as an encoder's first command or a submit makes one, given back as an encoder lets an
     /// uncommitted one go, a refused submit lets its first go, or a read of the queue finds a
-    /// submit's all ended. Never past [`COMMAND_BUFFERS_MAX`], so no call blocks in Metal.
+    /// submit's all ended. Never past [`COMMAND_BUFFERS_MAX`], so no call blocks in Metal. A
+    /// buffer is given back once it has ended, though another read may still hold a count of
+    /// it: a completed buffer still held takes no place in Metal's bound on the M1, which is
+    /// measured, not documented (`SAFETY.md`, "Committed command buffers").
     live: [AtomicUsize; RAW_QUEUES],
     /// Taken by a submit through its checks, its driver calls and its hold after.
     pub(crate) queues: [Mutex<()>; QUEUES],
@@ -337,6 +345,11 @@ impl Shared {
     /// written, those a read of the queue let go of among them. A queue whose bound of command
     /// buffers is all still kept gives none to commit; its last committed is then among the kept
     /// ones the caller waited for, which orders the rest the same way.
+    ///
+    /// Load-bearing for the gate's residency evidence: shader validation writes its report of
+    /// a buffer's non-resident load as that buffer ends, so a test that returns before its last
+    /// buffer has ended may pass with the report unwritten; the drop's wait for this buffer is
+    /// what puts every report on standard error before the process exits.
     fn end_last(&self, queue: usize) {
         let _ = self.read_queue(queue);
         let Ok(buffer) = self.command_buffer(queue) else { return };
@@ -375,8 +388,10 @@ impl Shared {
     ///
     /// No lock is held across a driver call (architecture section 3): the kept buffers are
     /// counted once more under the records' lock, their status read with none held, and the
-    /// submits found ended taken out in a second hold. Their count is given back after the
-    /// device's last count of each is dropped.
+    /// submits found ended taken out in a second hold. Their count is given back once this
+    /// read's counts of them are dropped; another read, of this queue or of `gpu_time`, may
+    /// hold counts of the same buffers past that, which is sound while a completed buffer
+    /// takes no place in Metal's bound (the `live` field).
     pub(crate) fn read_queue(&self, queue: usize) -> Option<u64> {
         let value = raw::value(&self.events[queue]);
         let kept: Vec<(u64, Vec<Retained<CommandBuffer>>)> = self.records().in_flight[queue]
@@ -385,27 +400,34 @@ impl Shared {
             .map(|flight| (flight.seq, flight.buffers.iter().map(|b| b.0.clone()).collect()))
             .collect();
         let mut failed = false;
-        let mut through = None;
         let mut contiguous = true;
+        // The submits found ended, in their order, each with its GPU interval.
+        let mut spans = Vec::new();
         for (seq, buffers) in &kept {
             let statuses: Vec<MTLCommandBufferStatus> =
                 buffers.iter().map(|buffer| buffer.status()).collect();
             failed |= statuses.contains(&MTLCommandBufferStatus::Error);
             contiguous &= *seq <= value && statuses.into_iter().all(ended);
             if contiguous {
-                through = Some(*seq);
+                spans.push((*seq, span(buffers)));
             }
         }
         if failed {
             self.mark_lost();
         }
-        if let Some(through) = through {
+        if let Some(&(through, _)) = spans.last() {
             let mut taken = Vec::new();
             {
                 let mut held = self.records();
-                let in_flight = &mut held.in_flight[queue];
-                while in_flight.front().is_some_and(|flight| flight.seq <= through) {
-                    taken.extend(in_flight.pop_front());
+                let Held { in_flight, timed, .. } = &mut *held;
+                let (in_flight, timed) = (&mut in_flight[queue], &mut timed[queue]);
+                while let Some(flight) = in_flight.pop_front_if(|flight| flight.seq <= through) {
+                    // At the front at this read's first hold, so its span was read: one kept
+                    // since is stamped past `through`.
+                    let span = spans.iter().find(|(seq, _)| *seq == flight.seq).and_then(|s| s.1);
+                    let signals = flight.signals.clone();
+                    timed.keep(TimedSubmit { signals, span });
+                    taken.push(flight);
                 }
             }
             let count = taken.iter().map(|flight| flight.buffers.len()).sum();
@@ -518,8 +540,10 @@ impl Shared {
     /// more until one completes. Made in a pool of its own, so that the count the caller
     /// holds is the only one and its drop releases the buffer.
     pub(crate) fn command_buffer(&self, queue: usize) -> Result<Retained<CommandBuffer>> {
-        // AcqRel, and Release in `give_back`: the release of a buffer given back, which Metal
-        // counts out, happens before the call into Metal that its place in the count allows.
+        // AcqRel, and Release in `give_back`: a read's sight of a submit's command buffers
+        // ended, and the release of its own counts of them, happen before the call into Metal
+        // their place allows; another read may release its counts later, which an ended
+        // buffer's place in Metal's bound does not wait for (the `live` field).
         let counted = self.live[queue]
             .try_update(Ordering::AcqRel, Ordering::Acquire, |live| {
                 (live < COMMAND_BUFFERS_MAX).then_some(live + 1)
@@ -543,7 +567,8 @@ impl Shared {
     }
 
     /// Gives back `count` command buffers of `queue` the device has let go of: each released
-    /// uncommitted, or seen ended. Called once the device's counts of them are dropped.
+    /// uncommitted, or seen ended. Called once this read's counts of them are dropped; another
+    /// read may still hold counts of ended ones (the `live` field).
     pub(crate) fn give_back(&self, queue: usize, count: usize) {
         if count > 0 {
             self.live[queue].fetch_sub(count, Ordering::Release);
@@ -555,11 +580,71 @@ impl Shared {
     pub(crate) fn keep(records: &mut Held, queue: usize, flight: Flight) {
         records.in_flight[queue].push_back(flight);
     }
+
+    /// One reading of `frame`'s GPU time (`MetalDevice::gpu_time`), after a read of every
+    /// queue, in one hold of the records (`timing::decide`): the time, a refusal, or the
+    /// command buffers to wait for where every submit kept is past its queue's event and some
+    /// are not yet read as ended.
+    fn read_frame(&self, frame: &[TimelinePoint]) -> Result<Reading> {
+        let read = self.read_queues();
+        let held = self.records();
+        let queues: [QueueView<'_>; RAW_QUEUES] = core::array::from_fn(|queue| QueueView {
+            name: ["graphics", "compute"][queue],
+            passed: read[queue].unwrap_or(0),
+            unended: held.in_flight[queue]
+                .iter()
+                .map(|flight| (flight.seq, &flight.signals[..]))
+                .collect(),
+            timed: &held.timed[queue],
+        });
+        Ok(match timing::decide(frame, &held.records, &queues)? {
+            Decision::Time(time) => Reading::Time(time),
+            Decision::Wait => Reading::Ending(
+                held.in_flight
+                    .iter()
+                    .flatten()
+                    .flat_map(|flight| &flight.buffers)
+                    .map(|buffer| buffer.0.clone())
+                    .collect(),
+            ),
+        })
+    }
+}
+
+/// What one reading of a frame's GPU time found.
+enum Reading {
+    Time(Option<Duration>),
+    /// The command buffers of the submits their queue's event has passed and no read has
+    /// seen end: past their last command, ending.
+    Ending(Vec<Retained<CommandBuffer>>),
 }
 
 /// Whether a command buffer of `status` has ended, completed or in error.
 fn ended(status: MTLCommandBufferStatus) -> bool {
     matches!(status, MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error)
+}
+
+/// The earliest GPU start and the latest GPU end over the command buffers of a submit's
+/// encoders, all ended, in the host's seconds; `None` for a submit of its head alone. The
+/// head (`submit.rs`), first, is left out: it waits for the submit's waits and signals its
+/// encoders' gates, and its moment on the GPU, before the chain's start, is no work of the
+/// submit's. A buffer whose `GPUEndTime` reads zero, which `MTLCommandBuffer.h` gives before
+/// its completion, is left out too, as unread.
+fn span(buffers: &[Retained<CommandBuffer>]) -> Option<(f64, f64)> {
+    buffers
+        .get(1..)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|buffer| {
+            // SAFETY: an ended command buffer, encoded no more; both are atomic properties
+            // Metal sets (`SAFETY.md`, "Committed command buffers"). Apple documents no order
+            // between its status and its times; on the M1 none read zero, and none an end
+            // before its start, once the status read ended, in 4 threads' 5,000 blits each and
+            // in 170 readings of `gpu_time` (the review of lane metal-suite).
+            let (start, end) = unsafe { (buffer.GPUStartTime(), buffer.GPUEndTime()) };
+            (end > 0.0).then_some((start, end))
+        })
+        .reduce(|(start, end), (s, e)| (start.min(s), end.max(e)))
 }
 
 /// The error of every call that reaches a lost device.
@@ -633,6 +718,7 @@ impl MetalDevice {
             records: Mutex::new(Held {
                 records: Records::new(caps.heap_slots, caps.samplers, start),
                 in_flight: [VecDeque::new(), VecDeque::new()],
+                timed: [Timed::new(), Timed::new()],
             }),
             lost: AtomicBool::new(false),
             holders: Holders::new(),
@@ -649,23 +735,54 @@ impl MetalDevice {
     }
 
     /// The GPU time of a frame (decision 5.17 of the milestone 3 plan): from the earliest GPU
-    /// start to the latest GPU end over the command buffers of the submits that signal
-    /// `frame`'s points, each point naming the one submit that signals it. `None` where that
-    /// interval overlaps a command buffer of another submit on either queue, whose time would
-    /// be counted in it.
+    /// start to the latest GPU end over the command buffers of the encoders of the submits
+    /// that signal `frame`'s points, each point naming the one submit that signals it. A frame
+    /// of several submits is named by a point of each: one named by its last submit alone
+    /// reads that submit's time, or `None` where the others overlap it. `None` where the
+    /// interval overlaps the interval of another submit on either queue, whose time would be
+    /// counted in it. A frame whose submits' encoders recorded no command reads zero.
     ///
-    /// Not yet built: its reading, and the keeping of each submit's command buffers past its
-    /// completion that it reads, are lane `metal-suite`'s. Until then every call is refused.
+    /// Read once the frame has ended and before the next is submitted: the device keeps the
+    /// intervals of each queue's latest 256 submits seen to end, and a frame read while
+    /// another submit runs, or is being made, is refused until that one ends. Each submit's
+    /// first command buffer, which waits for its waits, is left out; Metal's interval of a
+    /// command buffer leaves out a wait for an event at its start and the time queued behind
+    /// another command buffer, and counts a wait in its middle (the plan's decision 5.17). Each
+    /// encoder that recorded a command is a command buffer of its own, whose hand-off from the
+    /// one before the interval counts, about 33 us each on the M1 (the README's "Records");
+    /// the time of another process's work in the interval is not seen.
     ///
     /// # Errors
     ///
-    /// `ErrorKind::Unsupported`, from every call until the reading is built. Built, it
-    /// returns `ErrorKind::NotFound` for a point that no kept submit signals, refuses a submit
-    /// that has not completed ([`Rule::Pending`]), and returns `ErrorKind::DeviceLost`.
+    /// `ErrorKind::InvalidData` for a frame of no points. `ErrorKind::NotFound` for a point
+    /// that no submit the device keeps signals: a host signal's, one never signalled, or one
+    /// of a submit let go past the 256; and for a frame that began before the end of a submit
+    /// either queue let go past the 256, whose overlap is no longer known. [`Rule::Pending`]
+    /// where a submit of the frame has not completed, or another submit on either queue has
+    /// not, or is being made, whose interval is not yet known. `ErrorKind::DeviceLost`.
     pub fn gpu_time(&self, frame: &[TimelinePoint]) -> Result<Option<Duration>> {
-        let _ = frame;
-        alive(&self.records())?;
-        Err(unsupported("the GPU time of a frame: its reading is not built yet"))
+        objc2::rc::autoreleasepool(|_| {
+            let shared = &*self.shared;
+            let ending = match shared.read_frame(frame)? {
+                Reading::Time(time) => return Ok(time),
+                Reading::Ending(ending) => ending,
+            };
+            for buffer in &ending {
+                // SAFETY: a committed buffer of a submit its queue's event has passed, so past
+                // its last command; a wait blocks this thread alone.
+                unsafe { buffer.waitUntilCompleted() };
+            }
+            drop(ending);
+            // Each buffer waited for has ended and reads so; one still ending is of a submit
+            // kept since the first reading.
+            match shared.read_frame(frame)? {
+                Reading::Time(time) => Ok(time),
+                Reading::Ending(_) => Err(Rule::Pending.refuse(
+                    "the GPU time of a frame while a submit made as it was read is ending, whose \
+                     interval the frame's may overlap",
+                )),
+            }
+        })
     }
 
     fn records(&self) -> MutexGuard<'_, Held> {
@@ -1593,6 +1710,138 @@ mod tests {
         held.pop();
         heard.recv_timeout(PATIENCE).expect("Metal made none once one was released");
         drop(held);
+    }
+
+    /// What `read_queue`'s and `gpu_time`'s counts rest on, which Apple does not document: a
+    /// command buffer that has completed takes no place in its queue's bound while a count of
+    /// it is still held, so a read that gives back the count of buffers another thread still
+    /// holds lets no call block in Metal.
+    #[test]
+    #[ignore = "needs a Metal device: cargo xtask gpu"]
+    fn completed_command_buffers_still_held_take_no_place_in_the_queues_bound() {
+        let device = device();
+        let shared = Arc::clone(&device.shared);
+        let held: Vec<_> = objc2::rc::autoreleasepool(|_| {
+            (0..COMMAND_BUFFERS_MAX)
+                .map(|_| shared.raw_queues[0].commandBuffer().expect("a command buffer"))
+                .collect()
+        });
+        for buffer in &held {
+            buffer.commit();
+        }
+        for buffer in &held {
+            // SAFETY: a committed buffer; a wait blocks this thread alone.
+            unsafe { buffer.waitUntilCompleted() };
+            assert_eq!(buffer.status(), MTLCommandBufferStatus::Completed);
+        }
+        let (made, heard) = mpsc::channel();
+        let asking = Arc::clone(&shared);
+        std::thread::spawn(move || {
+            objc2::rc::autoreleasepool(|_| drop(asking.raw_queues[0].commandBuffer()));
+            let _ = made.send(());
+        });
+        // Patience, not a bound on the time: an unblocked call returns at once.
+        let made = heard.recv_timeout(PATIENCE);
+        drop(held);
+        assert!(made.is_ok(), "Metal blocked one past {COMMAND_BUFFERS_MAX} completed and held");
+    }
+
+    /// A submit stamped and committed on another thread is in no list a reading takes its
+    /// intervals from until that thread's next hold keeps it: a frame read in that window is
+    /// refused as pending, not read as though nothing ran beside it.
+    #[test]
+    #[ignore = "needs a Metal device: cargo xtask gpu"]
+    fn gpu_time_refuses_a_frame_beside_a_submit_stamped_and_not_kept() {
+        let device = device();
+        let timeline = device.create_timeline(0).expect("a timeline");
+        let frame = TimelinePoint { timeline, value: 1 };
+        let none: &mut [Box<dyn Encoder>] = &mut [];
+        let submit = Submit { encoders: none, waits: &[], signals: &[frame] };
+        device.submit(QueueRole::Graphics, submit).expect("the submit");
+        assert!(device.wait_timeline(frame, PATIENCE).expect("the wait"));
+        assert_eq!(device.gpu_time(&[frame]).expect("the reading"), Some(Duration::ZERO));
+        // Stamped as a submit on the compute queue is, with no keep: its command buffers would
+        // be running. Never received, so the device's drop waits for nothing of it.
+        device.shared.records().stamp(1, &[], &[]);
+        let read = device.gpu_time(&[frame]);
+        assert!(
+            read.as_ref().is_err_and(|error| Rule::of(error) == Some(Rule::Pending)),
+            "{read:?}"
+        );
+    }
+
+    /// A frame's GPU time is its encoders' command buffers' interval exactly: the submit's
+    /// head, which Metal times a moment before the chain starts, adds nothing to it.
+    #[test]
+    #[ignore = "needs a Metal device: cargo xtask gpu"]
+    fn gpu_time_is_the_interval_of_the_encoders_command_buffers_alone() {
+        let device = device();
+        let desc = BufferDesc {
+            label: "timed",
+            size: 1 << 20,
+            usage: BufferUsage::COPY_SOURCE.union(BufferUsage::COPY_DESTINATION),
+            memory: MemoryClass::Device,
+            sharing: Sharing::Exclusive,
+        };
+        let from = device.create_buffer(&desc).expect("a buffer");
+        let to = device.create_buffer(&desc).expect("a buffer");
+        let timeline = device.create_timeline(0).expect("a timeline");
+        for value in 1..=8 {
+            let mut chain = Vec::new();
+            let encoders: Vec<_> = (0..2)
+                .map(|_| {
+                    let mut encoder =
+                        device.create_encoder(QueueRole::Graphics, "timed").expect("an encoder");
+                    let copy =
+                        BufferCopy { source_offset: 0, destination_offset: 0, size: 1 << 20 };
+                    encoder.copy_buffer(from, to, &[copy]);
+                    let any: &dyn Any = &*encoder;
+                    let metal = any.downcast_ref::<MetalEncoder>().expect("a Metal encoder");
+                    chain.push(raw::retain(&**metal.command_buffer.as_ref().expect("a buffer")));
+                    encoder
+                })
+                .collect();
+            let done = TimelinePoint { timeline, value };
+            let mut encoders = encoders;
+            let submit = Submit { encoders: &mut encoders, waits: &[], signals: &[done] };
+            device.submit(QueueRole::Graphics, submit).expect("the submit");
+            assert!(device.wait_timeline(done, PATIENCE).expect("the wait"));
+            let read = device.gpu_time(&[done]).expect("the reading").expect("a lone frame");
+            for buffer in &chain {
+                // SAFETY: a committed buffer; a wait blocks this thread alone.
+                unsafe { buffer.waitUntilCompleted() };
+            }
+            // SAFETY: ended command buffers, as `span` reads them.
+            let times: Vec<_> = chain
+                .iter()
+                .map(|buffer| unsafe { (buffer.GPUStartTime(), buffer.GPUEndTime()) })
+                .collect();
+            let start = times.iter().map(|time| time.0).fold(f64::INFINITY, f64::min);
+            let end = times.iter().map(|time| time.1).fold(0.0, f64::max);
+            let own = Duration::try_from_secs_f64(end - start).expect("an interval");
+            assert_eq!(read, own, "frame {value}: the reading against its encoders' interval");
+            drop(encoders);
+        }
+    }
+
+    /// A frame read on a lost device is refused as lost, though its submit was read ended
+    /// before the loss.
+    #[test]
+    #[ignore = "needs a Metal device: cargo xtask gpu"]
+    fn gpu_time_on_a_lost_device_is_refused() {
+        let device = device();
+        let timeline = device.create_timeline(0).expect("a timeline");
+        let frame = TimelinePoint { timeline, value: 1 };
+        let none: &mut [Box<dyn Encoder>] = &mut [];
+        let submit = Submit { encoders: none, waits: &[], signals: &[frame] };
+        device.submit(QueueRole::Graphics, submit).expect("the submit");
+        assert!(device.wait_timeline(frame, PATIENCE).expect("the wait"));
+        assert_eq!(device.gpu_time(&[frame]).expect("the reading"), Some(Duration::ZERO));
+        // As a command buffer that ended in error marks it (`read_queue`): the only loss
+        // Metal gives otherwise is its watchdog's, about 8 s of a submit held on a wait.
+        device.shared.mark_lost();
+        let read = device.gpu_time(&[frame]);
+        assert_eq!(read.map_err(|error| error.kind()), Err(ErrorKind::DeviceLost));
     }
 
     /// A completed submit's command buffers are released on a thread with no autorelease
