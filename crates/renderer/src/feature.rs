@@ -26,7 +26,10 @@ pub struct FeatureView {
     pub depth: ImageId,
     /// The frame's camera buffer, which holds a [`CameraData`](crate::CameraData) by the
     /// time the frame is submitted and nothing a recorder may read before then. A pass
-    /// declares it with `BufferAccess::Read` and pushes its address.
+    /// of the provider's own declares it with `BufferAccess::Read` and pushes its
+    /// address. The geometry pass names it already: a draw a provider adds in
+    /// [`RenderFeature::geometry`] pushes its address, and the provider does not name it
+    /// there.
     pub camera: BufferId,
     /// The target's extent.
     pub extent: Extent,
@@ -88,10 +91,15 @@ pub trait RenderFeature: Send + Sync {
     /// a renderer made with a G-buffer, and never on another. The default adds nothing.
     ///
     /// The provider imports the buffers its draws read into `frame`, names them and its
-    /// heap slots to `draws`, and gives `draws` a recorder; it declares no pass here.
+    /// heap slots to `draws`, and gives `draws` a recorder. It may declare a compute or a
+    /// copy pass here that fills those buffers, which is then before the geometry pass in
+    /// graph order; a pass of its own that draws is [`declare`](Self::declare)'s. It
+    /// names only its own buffers to `draws`: the camera is the pass's already
+    /// ([`GeometryDraws::buffer`]).
     /// `view.g_buffer` is `Some`, and `view.target` and `view.depth` are the pass's lit
     /// target and its depth, neither written yet. As in `declare`, it reaches no device,
-    /// takes no lock and waits for nothing (`README.md`, "Features").
+    /// takes no lock and waits for nothing (`README.md`, "Providers in the geometry
+    /// pass").
     fn geometry<'f>(
         &'f self,
         frame: &mut FrameDecl<'f>,

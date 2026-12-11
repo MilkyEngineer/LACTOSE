@@ -7,8 +7,9 @@
 //! **Status: facade.** `README.md`, "The geometry pass", "The G-buffer" and "Motion", is the
 //! full statement. The plain data here is built: the targets, their formats and the pipeline
 //! states are constants a dependent crate makes its own pipelines from. Every body that
-//! decides anything is `todo!()`: `cull` writes the geometry pass and its sixteen pipelines,
-//! `lighting` the rest.
+//! decides anything is `todo!()`: `cull` writes the geometry pass, its sixteen pipelines
+//! and the host functions their two stages transcribe (`MaterialRecord::sample`,
+//! `GBufferTexel`'s three and `MotionView`'s three), `lighting` the rest.
 
 #![allow(
     dead_code,
@@ -45,7 +46,9 @@ pub enum PassType {
     /// Writes depth alone, in a pass with no colour attachment. Nothing declares such a
     /// pass at milestone 3: it has no shadow and no cascade.
     DepthOnly = 1,
-    /// Evaluates a surface and its lighting in one stage, into the lit target alone.
+    /// Evaluates a surface and its lighting in one stage and writes the lit target alone,
+    /// in the geometry pass, after the lighting's draw: its pipelines name the pass's six
+    /// targets, as the lighting's does, so that they fit the one pass that has the depth.
     /// Nothing binds it at milestone 3, and `lactose-rhi-api` has no blend state yet: the
     /// sixteen are made without one and gain it with that crate's.
     Forward = 2,
@@ -85,7 +88,8 @@ pub enum Target {
     Lit = 0,
     /// The base colour in red, green and blue, and the occlusion in alpha.
     Base = 1,
-    /// The normal, octahedral, sixteen bits to a coordinate.
+    /// The normal, octahedral, sixteen bits to a coordinate: two bytes of the target's four
+    /// for each.
     Normal = 2,
     /// The emissive colour in red, green and blue, and the roughness in alpha.
     Emissive = 3,
@@ -125,13 +129,16 @@ impl Target {
     }
 
     /// The target's format: `lit`, the caller's, for [`Lit`](Self::Lit), and the
-    /// G-buffer's own for the rest.
+    /// G-buffer's own for the rest. The six are 32 bytes of colour for a pixel, which is
+    /// what the M1 holds in a tile of 32 by 32: a change here that takes the colour past
+    /// 32 bytes halves that tile and goes to the planner before it merges (`README.md`,
+    /// "The G-buffer").
     #[must_use]
     pub const fn format(self, lit: Format) -> Format {
         match self {
             Self::Lit => lit,
             Self::Base => Format::Rgba8Srgb,
-            Self::Normal => Format::R32Uint,
+            Self::Normal => Format::Rgba8Unorm,
             Self::Emissive | Self::Motion => Format::Rgba16Float,
             Self::Distance => Format::R32Float,
         }
@@ -177,13 +184,17 @@ impl ColourTargets {
     /// - For [`PassType::GBuffer`], all six: the lit target with an empty write mask and
     ///   the five of the G-buffer with every channel.
     /// - For [`PassType::DepthOnly`], none.
-    /// - For [`PassType::Forward`], the lit target alone, with every channel.
+    /// - For [`PassType::Forward`], all six, as [`lighting`](Self::lighting) has them: the
+    ///   lit target with every channel and the five of the G-buffer with an empty write
+    ///   mask. A forward pipeline draws in the geometry pass, after the lighting's draw,
+    ///   since no other pass has the depth, and a pipeline's colour targets are its
+    ///   pass's.
     #[must_use]
     pub const fn of(pass: PassType, lit: Format) -> Self {
         let (lit_mask, rest_mask, count) = match pass {
             PassType::GBuffer => (WriteMask::NONE, WriteMask::ALL, Target::COUNT),
             PassType::DepthOnly => (WriteMask::NONE, WriteMask::NONE, 0),
-            PassType::Forward => (WriteMask::ALL, WriteMask::NONE, 1),
+            PassType::Forward => (WriteMask::ALL, WriteMask::NONE, Target::COUNT),
         };
         Self::masked(lit, lit_mask, rest_mask, count)
     }
@@ -240,8 +251,11 @@ pub struct SurfaceSample {
     /// discards, never the surface. The G-buffer does not hold it.
     pub alpha: f32,
     /// The shading normal: a unit vector along the world's axes, which are the axes of
-    /// positions relative to any cell. On a back face of a two-sided pipeline it is
-    /// already turned to face the eye.
+    /// positions relative to any cell. A surface returns the front face's. On a back face
+    /// of a two-sided pipeline the fragment stage reverses it once the surface has
+    /// returned, as glTF asks of a double-sided material, so the normal the G-buffer packs
+    /// and the lighting consumes is on the eye's side (`README.md`, "The standard
+    /// surface").
     pub normal: [f32; 3],
     /// The perceptual roughness, from zero to one.
     pub roughness: f32,
@@ -284,10 +298,12 @@ pub struct SurfaceInput {
     pub emissive: [f32; 3],
     /// The frame, in the world's axes: the tangent, along which the texture coordinate's
     /// `u` grows; the bitangent, along which its `v` grows; and the unit normal the
-    /// vertices' were interpolated to, turned on a back face of a two-sided pipeline. A
-    /// shader derives the first two from the screen-space derivatives of the position and
-    /// of the texture coordinate (`README.md`, "The standard surface"); a vertex has no
-    /// tangent. The first two are zero where the texture coordinate does not vary.
+    /// vertices' were interpolated to. All three are the front face's on either face: a
+    /// surface is not told which face it is on, and the stage reverses the sample's
+    /// normal on a back face. A shader derives the first two from the screen-space
+    /// derivatives of the position and of the texture coordinate (`README.md`, "The
+    /// standard surface"); a vertex has no tangent. The first two are zero where the
+    /// texture coordinate does not vary.
     pub frame: [[f32; 3]; 3],
 }
 
@@ -308,6 +324,10 @@ impl MaterialRecord {
     ///   occlusion * (input.surface[0] - 1)`.
     /// - `emissive` is the factor times `input.emissive`.
     /// - `model` is [`SurfaceSample::STANDARD`].
+    ///
+    /// The sample is the front face's. For a back face of a two-sided pipeline the stage,
+    /// and a reference that follows it, then negates `normal`, each component, and changes
+    /// nothing else: the texel is applied first and the result reversed.
     #[must_use]
     pub fn sample(&self, input: &SurfaceInput) -> SurfaceSample {
         todo!()
@@ -320,7 +340,7 @@ impl MaterialRecord {
 /// | Target | Format | Holds |
 /// |---|---|---|
 /// | `Base` | `Rgba8Srgb` | The base colour through the sRGB transfer function, and the occlusion as a fraction of 255 |
-/// | `Normal` | `R32Uint` | The octahedral normal: `x` in bits 0 to 15, `y` in bits 16 to 31 |
+/// | `Normal` | `Rgba8Unorm` | The octahedral normal, as the four bytes of one word: `x` in bits 0 to 15, `y` in bits 16 to 31 |
 /// | `Emissive` | `Rgba16Float` | The emissive colour, and the roughness |
 /// | `Motion` | `Rgba16Float` | The motion in `x` and `y`, the metallic factor, and the shading model as a whole number |
 /// | `Distance` | `R32Float` | The distance along the view's forward axis in metres, above zero for a surface |
@@ -332,7 +352,9 @@ impl MaterialRecord {
 pub struct GBufferTexel {
     /// The `Base` target's four bytes: red, green, blue, alpha.
     pub base: [u8; 4],
-    /// The `Normal` target's word.
+    /// The `Normal` target's four bytes, as one word: red is bits 0 to 7, green bits 8 to
+    /// 15, blue bits 16 to 23 and alpha bits 24 to 31, so a readback's four bytes are the
+    /// word's, little-endian.
     pub normal: u32,
     /// The `Emissive` target's four half floats, as their bits.
     pub emissive: [u16; 4],
@@ -355,23 +377,32 @@ impl GBufferTexel {
     /// - `normal`: with `n` the normal, `p = n.xy / (|n.x| + |n.y| + |n.z|)`; where `n.z`
     ///   is below zero, `p = (1 - |p.yx|) * s(p.xy)` with `s` one for a component at or
     ///   above zero and minus one below it. Each coordinate is `round((p * 0.5 + 0.5) *
-    ///   65535)`.
+    ///   65535)`, `x` in the word's bits 0 to 15 and `y` in bits 16 to 31. A stage writes
+    ///   each byte `k` of the word to its channel as the float `(k + 0.25) / 255`, which a
+    ///   device stores as `k` whether its conversion rounds to nearest or truncates, so no
+    ///   device's rounding is in this word.
     /// - `emissive`: the three channels and the roughness, each as the nearest half
     ///   float, a channel above the largest finite half float as that.
-    /// - `motion`: `motion`'s two components, the metallic factor and the model, each as
-    ///   the nearest half float. A model below [`SurfaceSample::MODELS`] is exact.
+    /// - `motion`: `motion`'s two components, each clamped to the finite half floats'
+    ///   range, 65504 either way, then the metallic factor and the model, each as the
+    ///   nearest half float. A model below [`SurfaceSample::MODELS`] is exact. The clamp
+    ///   is the stage's: a point that was close to the earlier camera's plane has a motion
+    ///   past that range, and no texel holds an infinity.
     /// - `distance`: `distance`.
     ///
-    /// `alpha` is not held. A device may round a conversion the other way at a tie, which
-    /// `README.md`, "The lit image's reference", bounds.
+    /// `alpha` is not held. A device may round its conversion to `Rgba8Srgb` or to a half
+    /// float the other way at a tie, which `README.md`, "The lit image's reference",
+    /// bounds.
     #[must_use]
     pub fn pack(sample: &SurfaceSample, motion: [f32; 2], distance: f32) -> Self {
         todo!()
     }
 
     /// The sample the lighting stage reads back: each field decoded exactly from its
-    /// texel, the normal as `p = word / 65535 * 2 - 1`, `n = (p.x, p.y, 1 - |p.x| -
-    /// |p.y|)`, `t = max(-n.z, 0)`, `n.xy -= s(n.xy) * t`, normalised, with `s` as
+    /// texel. A stage reads each channel `v` of the `Normal` target as the byte `round(v *
+    /// 255)` and joins the four as [`normal`](Self::normal) has them. The normal is then,
+    /// with `c` each sixteen-bit coordinate, `p = c / 65535 * 2 - 1`, `n = (p.x, p.y, 1 -
+    /// |p.x| - |p.y|)`, `t = max(-n.z, 0)`, `n.xy -= s(n.xy) * t`, normalised, with `s` as
     /// [`pack`](Self::pack) has it. Its `alpha` is one. `None` for a pixel no surface
     /// wrote: a distance of zero.
     #[must_use]
@@ -461,6 +492,13 @@ impl ViewData {
     /// in 32-bit floats. The G-buffer's distance is the clip position's `w` the vertex
     /// stage computed, carried as a varying, so the result is the fragment's position but
     /// for rounding.
+    ///
+    /// What it asks of the matrix: `r0`, `r1` and `r3` are orthogonal, and `r3` has a
+    /// length of one, so that `w` is the distance along it in metres; and the projection
+    /// is centred, with no jitter and no off-centre frustum, either of which adds a
+    /// multiple of row 3 to row 0 or row 1. [`ViewData::orbit`] and the latch write such a
+    /// matrix and no other. A jittered projection brings its offset to `x` and `y` here
+    /// and in the stage, which is a change of this function and of no record.
     #[must_use]
     pub fn surface_point(&self, extent: Extent, pixel: [u32; 2], distance: f32) -> [f32; 3] {
         todo!()
@@ -491,7 +529,9 @@ pub struct GBufferDesc<'a> {
     /// `cull`'s frame, before `lighting` (`README.md`, "The geometry pass").
     pub lighting: Option<LightingShaders<'a>>,
     /// The lights a frame holds, at most [`LightRecord::MAX`](crate::LightRecord::MAX):
-    /// the records of each region's light buffer. Zero where `lighting` is `None`.
+    /// the records of each region's light buffer. Zero where `lighting` is `None`. A
+    /// capacity chosen at load (decision 5.14), which
+    /// [`Pool::Lights`](crate::Pool::Lights) reports with what it turned away.
     pub lights: u32,
 }
 
@@ -565,10 +605,14 @@ impl<'f> GeometryDraws<'f> {
 
     /// Declares a geometry pass of these draws alone into `frame`, under `label`: the six
     /// colour attachments, `view.target` and the five of `view.g_buffer`, each cleared,
-    /// and `view.depth` cleared to one, with the buffers and the slots the draws named.
-    /// No scene's draw, no local read and no lighting. For a provider's test, on a
-    /// declaration of its own with no renderer; the renderer's frame declares its
-    /// geometry pass itself.
+    /// and `view.depth` cleared to one; the camera buffer, `view.camera`, with
+    /// `BufferAccess::Read`, as the renderer's own pass names it; then the buffers and the
+    /// slots the draws named. No scene's draw, no local read and no lighting. For a
+    /// provider's test, on a declaration of its own with no renderer; the renderer's
+    /// frame declares its geometry pass itself.
+    ///
+    /// So a provider's draws push the camera's address in this pass and in a renderer's
+    /// frame alike, and the provider names the camera in neither ([`buffer`](Self::buffer)).
     ///
     /// # Panics
     ///
@@ -580,9 +624,15 @@ impl<'f> GeometryDraws<'f> {
 
     /// Adds a buffer the provider's draws use to the geometry pass's declaration: `Read`
     /// for one a stage reaches by an address, `Index` and `Indirect` for a draw's. The
-    /// buffer is one the provider imported into the same frame, or one a
-    /// [`FeatureView`](crate::FeatureView) names. A buffer the pass already uses another
-    /// way fails the frame's compile (`crates/render-graph/README.md`).
+    /// buffer is the provider's own: one it imported into the same frame.
+    ///
+    /// A provider names only its own buffers. The camera buffer,
+    /// [`FeatureView::camera`](crate::FeatureView::camera), is the pass's already, `Read`, in
+    /// every frame of a renderer with a G-buffer and in
+    /// [`declare`](Self::declare)'s pass: a draw pushes its address without naming it. A
+    /// pass names a buffer once, so the camera named here, or any buffer named twice or
+    /// one the renderer's pass names, fails the frame's compile
+    /// (`crates/render-graph/README.md`).
     pub fn buffer(&mut self, buffer: BufferUse) {
         todo!()
     }
@@ -597,7 +647,10 @@ impl<'f> GeometryDraws<'f> {
     /// Adds the provider's draws: `recorder` is called once, on the job that records the
     /// geometry pass, after the scene's draws and before the local read, in the order the
     /// providers were registered. It finds the push block as the draws before it left it
-    /// and may leave it as it likes.
+    /// and may leave it as it likes: it pushes every byte its own stages read, the
+    /// camera's address among them, and relies on none it did not push. The renderer
+    /// pushes its head only before a resident mesh's first draw, so a frame with no
+    /// resident mesh, and [`declare`](Self::declare)'s pass, have pushed nothing.
     pub fn record(&mut self, recorder: impl FnOnce(&mut GeometryRecorder<'_, '_>) + Send + 'f) {
         todo!()
     }
@@ -669,6 +722,21 @@ impl GeometryRecorder<'_, '_> {
         arguments: BufferId,
         offset: u64,
         count: u32,
+        stride: u32,
+    ) {
+        todo!()
+    }
+
+    /// As `RenderRecorder::draw_indexed_indirect_count`, on a device that reports
+    /// `Capabilities::indirect_count`. With it the recorder passes on every draw a render
+    /// pass has; the renderer's own draws use none with a count on the device.
+    pub fn draw_indexed_indirect_count(
+        &mut self,
+        arguments: BufferId,
+        offset: u64,
+        count: BufferId,
+        count_offset: u64,
+        max_count: u32,
         stride: u32,
     ) {
         todo!()

@@ -13,8 +13,8 @@ use lactose_render_graph::{BufferId, FrameDecl, ImageId, PassId};
 use lactose_renderer::{
     ColourTargets, CullCounts, DeclaredFrame, FrameView, GBufferDesc, GBufferFrame, GBufferTexel,
     LIT_TOLERANCE, LightBin, LightHeader, LightRecord, LightSet, LightStats, LightingFrame,
-    LightingShaders, MaterialRecord, MotionView, PassType, Pipeline, PlacedLight, Renderer,
-    RendererDesc, SceneDesc, StagePair, SurfaceInput, SurfaceSample, Target, ViewData,
+    LightingShaders, MaterialRecord, MotionView, PassType, Pipeline, PlacedLight, Pool, PoolUse,
+    Renderer, RendererDesc, SceneDesc, StagePair, SurfaceInput, SurfaceSample, Target, ViewData,
 };
 use lactose_rhi_api::{
     ColourTargetDesc, CookedShader, DepthDesc, Device, Extent, Format, PipelineStats,
@@ -102,18 +102,23 @@ fn the_lights_of_a_frame(
 
 /// The host's reference for one pixel of the lit image: the surface the reference's
 /// rasteriser found at the pixel's centre, through the G-buffer's packing and back, lit by
-/// every record.
+/// every record. On a back face of a two-sided pipeline the stage reverses the sample's
+/// normal once the surface has returned, and so does the reference.
 fn a_reference_pixel(
     view: &ViewData,
     extent: Extent,
     pixel: [u32; 2],
     material: &MaterialRecord,
     input: &SurfaceInput,
+    front: bool,
     distance: f32,
     header: &LightHeader,
     records: &[LightRecord],
 ) -> [u8; 4] {
-    let sample: SurfaceSample = material.sample(input);
+    let mut sample: SurfaceSample = material.sample(input);
+    if !front {
+        sample.normal = sample.normal.map(|axis| -axis);
+    }
     let texel = GBufferTexel::pack(&sample, [0.0; 2], distance);
     let Some(read) = texel.surface() else { return header.display([0.0; 3]) };
     let point = view.surface_point(extent, pixel, texel.distance);
@@ -181,12 +186,46 @@ fn the_spike_keeps(material: &MaterialRecord, input: &SurfaceInput) -> (u32, Sur
     (material.surface, sample)
 }
 
+/// `SurfaceSample` is frozen (decision 5.21, D177): these eight fields, of these types,
+/// and no other. A field added, removed, renamed or retyped fails this function's build;
+/// their order is the type's declaration, which a shader's struct follows. It is 56 bytes
+/// of 4-byte scalars, in no buffer.
+fn the_sample_s_eight_fields(sample: SurfaceSample) -> SurfaceSample {
+    let SurfaceSample {
+        base_colour,
+        alpha,
+        normal,
+        roughness,
+        emissive,
+        metallic,
+        occlusion,
+        model,
+    } = sample;
+    let (base_colour, alpha): ([f32; 3], f32) = (base_colour, alpha);
+    let (normal, roughness): ([f32; 3], f32) = (normal, roughness);
+    let (emissive, metallic): ([f32; 3], f32) = (emissive, metallic);
+    let (occlusion, model): (f32, u32) = (occlusion, model);
+    SurfaceSample { base_colour, alpha, normal, roughness, emissive, metallic, occlusion, model }
+}
+
+const _: () = assert!(size_of::<SurfaceSample>() == 56);
+
 // --- `measure-m3`: what `scene-500k` records ----------------------------------------------
 
 fn the_frame_s_bytes(lit: Format) -> (u32, u32, u32, u64) {
     assert!(Target::lit_format(lit));
     let colour: u32 = Target::ALL.iter().map(|target| target.format(lit).texel_bytes()).sum();
+    // The pass's colour is what the M1 holds in a tile of 32 by 32, with none to spare.
+    assert_eq!(colour, 32);
     (Target::G_BUFFER_BYTES, colour, Target::DEPTH_BYTES, LightBin::TABLE_BYTES)
+}
+
+/// The lights' capacity against what a frame was handed and what the renderer turned
+/// away since it was made (decision 5.14), as `memory-m3` and `budgets` read them.
+fn the_lights_pool(renderer: &Renderer) -> (PoolUse, u64) {
+    let pool: PoolUse = renderer.memory().pool(Pool::Lights);
+    let dropped: u64 = renderer.scene_stats().lights_dropped;
+    (pool, dropped)
 }
 
 // --- `recovery`: the G-buffer's renderer made again --------------------------------------
@@ -300,8 +339,12 @@ mod provider {
         draws.declare(frame, &view, "terrain alone")
     }
 
-    /// The head a provider's stage may read the view through is the renderer's own.
-    const HEAD: u32 = shader::GEOMETRY_PUSH_BYTES;
+    /// A provider's push block is its own, whole: the recorder above pushes every byte
+    /// its stages read, the camera's address among them, and reads nothing of the
+    /// renderer's head, which is pushed only before a resident mesh's first draw. What
+    /// the two share is the bound, the least any backend's block holds.
+    const BLOCK_MAX: u32 = lactose_rhi_api::PUSH_BYTES_MAX;
+    const _: () = assert!(shader::GEOMETRY_PUSH_BYTES <= BLOCK_MAX);
 }
 
 /// The states a pipeline of each pass type is made with.

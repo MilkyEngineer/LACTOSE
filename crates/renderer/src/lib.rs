@@ -395,7 +395,8 @@ const _: () = {
     assert!(PassType::PIPELINES == 48);
     // The G-buffer's bytes are its five formats' texels, and with the lit target's four
     // they are a pixel's colour: 32 bytes, the least any Apple GPU family allows a pass's
-    // colour attachments together (`README.md`, "The G-buffer").
+    // colour attachments together, and the most the M1 holds in a tile of 32 by 32
+    // (`README.md`, "The G-buffer"). A format that takes it past 32 fails here.
     {
         let mut bytes = 0;
         let mut at = 0;
@@ -425,6 +426,17 @@ const _: () = {
     assert!(LightBin::BYTES == 128 && LightBin::COUNT == 13_824);
     assert!(LightBin::TABLE_BYTES == 1_769_472);
     assert!(LightBin::index(31, 17, 23) == LightBin::COUNT - 1);
+    // A bin's slice is the distance's bits with no subtraction below zero: the client's
+    // near plane, 0.1 m, and the last float below 0.125 m are slice 0, as every distance
+    // below `NEAREST` is, and the last slice begins at 384 m.
+    assert!(LightBin::slice(0.1) == 0);
+    assert!(LightBin::slice(f32::from_bits(0.125_f32.to_bits() - 1)) == 0);
+    assert!(LightBin::slice(0.125) == 0 && LightBin::slice(LightBin::NEAREST) == 1);
+    assert!(LightBin::slice(f32::MIN_POSITIVE) == 0 && LightBin::slice(0.0) == 0);
+    assert!(LightBin::slice(384.0) == LightBin::SLICES - 1);
+    assert!(LightBin::slice(f32::MAX) == LightBin::SLICES - 1);
+    // The lights a frame is handed are the sixteenth pool, after the scene's fifteen.
+    assert!(Pool::COUNT == 16 && Pool::Lights as usize == Pool::COUNT - 1);
     // The binning is one invocation for a bin, in whole workgroups within the least
     // group count.
     assert!(shader::BIN_GROUP <= lactose_rhi_api::WORKGROUP_INVOCATIONS_MAX);

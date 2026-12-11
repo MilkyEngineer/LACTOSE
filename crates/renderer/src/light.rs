@@ -3,9 +3,9 @@
 //! camera-cell-relative space after the latch, and the standard model a surface is lit by.
 //!
 //! **Status: facade.** `README.md`, "Lights", "The bins" and "The standard model", is the
-//! full statement. The records' sizes and the grid's numbers are built, since a shader and
-//! a buffer are sized by them; every rule is a host function with a `todo!()` body, which
-//! `lighting` writes and its shaders transcribe.
+//! full statement. The records' sizes, the grid's numbers and a distance's slice are
+//! built, since a shader and a buffer are sized by them; every other rule is a host
+//! function with a `todo!()` body, which `lighting` writes and its shaders transcribe.
 
 #![allow(
     dead_code,
@@ -258,14 +258,24 @@ impl LightBin {
         [bin % Self::COLUMNS, bin / Self::COLUMNS % Self::ROWS, bin / (Self::COLUMNS * Self::ROWS)]
     }
 
-    /// The slice a distance is in: `clamp((bits >> 22) - 248, 0, 23)` as integers, with
-    /// `bits` the distance's 32 bits. So slice 0 is every distance below
-    /// [`NEAREST`](Self::NEAREST), slice 1 runs from there to 0.25 m, slice 2 to 0.375 m,
-    /// and slice 23 is every distance from 384 m. No logarithm and no rounding: a host
-    /// and a device agree on every distance above zero.
+    /// The slice a distance is in: `min(max(bits >> 22, 248) - 248, 23)`, with `bits` the
+    /// distance's 32 bits as an unsigned integer. The `max` comes before the subtraction,
+    /// so nothing goes below zero: `bits >> 22` is under 248 for every distance below
+    /// 0.125 m, where the client's near plane, 0.1 m, is, and a stage that subtracted
+    /// first would wrap them to the last slice. For every distance of zero or more the
+    /// rule is the same with `bits >> 22` as a signed integer.
+    ///
+    /// So slice 0 is every distance below [`NEAREST`](Self::NEAREST), slice 1 runs from
+    /// there to 0.25 m, slice 2 to 0.375 m, and slice 23 is every distance from 384 m. No
+    /// logarithm and no rounding: a host and a device agree on every distance above zero,
+    /// which is every distance a surface writes. Zero is slice 0, and the lighting reads
+    /// no bin for it. A distance below zero or one that is not a number is no surface's:
+    /// here it has the last slice, in a stage that shifts a signed integer slice 0, and
+    /// no caller relies on which.
     #[must_use]
-    pub fn slice(distance: f32) -> u32 {
-        todo!()
+    pub const fn slice(distance: f32) -> u32 {
+        let from_nearest = (distance.to_bits() >> 22).saturating_sub(248);
+        if from_nearest < Self::SLICES - 1 { from_nearest } else { Self::SLICES - 1 }
     }
 
     /// The depths `[near, far]` a slice spans, along the view's forward axis, in metres:
@@ -347,7 +357,11 @@ impl Renderer {
     ///
     /// A light that lights nothing has no record and is counted in `unlit`. Lights beyond
     /// the frame's capacity (`GBufferDesc::lights`) are left out, the last of the set
-    /// first, and counted in `dropped`; with no region open every light is.
+    /// first, and counted in `dropped`; with no region open every light is. Every call's
+    /// `dropped` is added to [`Pool::Lights`](crate::Pool::Lights)' `refused` and to
+    /// [`SceneStats::lights_dropped`](crate::SceneStats::lights_dropped), a call that
+    /// returns an error adding nothing; the pool's `used` is the records of the set the
+    /// last prepared frame is lit by.
     ///
     /// # Errors
     ///

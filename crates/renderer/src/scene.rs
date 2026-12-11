@@ -255,10 +255,16 @@ pub struct SceneStats {
     pub triangles_dropped: u64,
     /// The clusters those frames found no entry for.
     pub clusters_dropped: u64,
+    /// The lights left out of a frame's set because the set was past
+    /// [`GBufferDesc::lights`](crate::GBufferDesc::lights) or no region was open: the sum
+    /// of [`LightStats::dropped`](crate::LightStats::dropped) over every call of
+    /// [`Renderer::lights`], which is [`Pool::Lights`]' `refused`. Zero on a renderer with
+    /// no lighting.
+    pub lights_dropped: u64,
 }
 
-/// A pool of the scene: one fixed capacity of [`SceneDesc`] or `RendererDesc`, in the unit
-/// its description counts in.
+/// A pool of the scene: one fixed capacity of [`SceneDesc`], `RendererDesc` or
+/// `GBufferDesc`, in the unit its description counts in.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub enum Pool {
     /// `RendererDesc::instances`, in slots.
@@ -295,11 +301,17 @@ pub enum Pool {
     /// [`SceneDesc::arrival_bytes`], in bytes. A pool of the frame: `used` is what the
     /// last prepared frame carried. Nothing is refused of it: what does not fit waits.
     ArrivalBytes,
+    /// [`GBufferDesc::lights`](crate::GBufferDesc::lights), in records: the lights a
+    /// frame is handed (D177). A pool of the frame: `used` is the records the last
+    /// prepared frame is lit by and `peak` the most a frame was, and `refused` counts the
+    /// lights dropped, over every call of [`Renderer::lights`]. Its capacity is zero on a
+    /// renderer with no lighting, where nothing is counted.
+    Lights,
 }
 
 impl Pool {
     /// How many pools there are.
-    pub const COUNT: usize = 15;
+    pub const COUNT: usize = 16;
 
     /// The pools, in declaration order.
     pub const ALL: [Self; Self::COUNT] = [
@@ -318,6 +330,7 @@ impl Pool {
         Self::SkinnedVertices,
         Self::PaletteBones,
         Self::ArrivalBytes,
+        Self::Lights,
     ];
 }
 
@@ -367,7 +380,11 @@ impl MemoryReport {
 
 /// What a frame's `declare` added for the scene, by ids, so that a test reads any of it
 /// back through a copy pass of its own in the same frame.
+///
+/// Not exhaustive: a later milestone adds what its passes introduce, as milestone 3's
+/// lighting added `g_buffer`. A caller reads its fields and builds none.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[non_exhaustive]
 pub struct SceneFrame {
     /// The mesh table.
     pub meshes: BufferId,
@@ -815,6 +832,8 @@ pub(crate) fn make(
         Pool::SkinnedVertices => u64::from(scene.skinned_vertices),
         Pool::PaletteBones => u64::from(scene.palette_bones),
         Pool::ArrivalBytes => u64::from(scene.arrival_bytes),
+        // `with_g_buffer` gives the lights their capacity; a scene alone holds none.
+        Pool::Lights => 0,
     });
     let objects = SceneObjects {
         tables,
