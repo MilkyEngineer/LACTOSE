@@ -484,16 +484,16 @@ pub struct StreamFrame {
 ///
 /// **Large content is dropped off the owner's thread.** An unloaded region's baseline
 /// moves into the task that releases its holds. A table a later one replaced is kept
-/// until the first [`poll`](Self::poll) that finds in its `input` no `assets` entry the
-/// driver made for the table's region: the sync point that took the entry dropped the
-/// world's clone of the replaced table, and a step that failed before its sync point
-/// leaves the entry in `input`. The table is then moved into a background task. Where
-/// the driver replaces its entry in a frame that has not stepped, a second later table
-/// for the region, the new entry stands in its place and the wait passes to it: the
-/// table the world still holds stays kept. The table of the entry replaced never
-/// reached the world, and is moved into a background task in that poll. The table a
-/// scene was given goes the same way when its region moves from it or leaves the
-/// scene. The driver drops no table on the owner's thread. At its end its tables
+/// until the first [`poll`](Self::poll) that finds in its `input`, at the poll's start and
+/// before it adds an entry, no `assets` entry the driver made for the table's region: the
+/// sync point that took the entry dropped the world's clone of the replaced table, and a
+/// step that failed before its sync point leaves the entry in `input`. The table is then
+/// moved into a background task. Where the driver replaces its entry in a frame that has
+/// not stepped, a second later table for the region, the new entry stands in its place and
+/// the wait passes to it: the table the world still holds stays kept. The table of the
+/// entry replaced never reached the world, and is moved into a background task in that
+/// poll. The table a scene was given goes the same way when its region moves from it or
+/// leaves the scene. The driver drops no table on the owner's thread. At its end its tables
 /// and baselines are dropped in the task that releases, after the last release, and its
 /// `Arc` of the store after them; the world's own clones go where the world is dropped,
 /// in no stated order against that task (*Threads*).
