@@ -866,10 +866,11 @@ fn printed(program: &str, args: &[&str], absent: Option<i32>) -> Result<Option<S
 /// Variables a run removes from the environment it inherits, before it sets its own: each
 /// would change which layers or drivers load, Metal's validation, or the tests' device or
 /// lags. `METAL_DEVICE_WRAPPER_TYPE`, which Xcode sets, turns Metal's API validation on as
-/// `MTL_DEBUG_LAYER` does; `LACTOSE_LAG_FIRST_ROUNDS` starts every lag's timing from other
-/// rounds (rhi-api's `conformance::LagRate`), for a run by hand; the layer's wait
+/// `MTL_DEBUG_LAYER` does; `LACTOSE_GPU_BACKEND`, which the Metal step sets, puts the render
+/// crates' device tests on native Metal; `LACTOSE_LAG_FIRST_ROUNDS` starts every lag's timing
+/// from other rounds (rhi-api's `conformance::LagRate`), for a run by hand; the layer's wait
 /// ([`LAYER_TIMEOUT`]), which a GPU-assisted run sets and no other takes from its caller.
-const CLEARED: [&str; 14] = [
+const CLEARED: [&str; 15] = [
     "DYLD_LIBRARY_PATH",
     "VK_INSTANCE_LAYERS",
     "VK_ICD_FILENAMES",
@@ -881,6 +882,7 @@ const CLEARED: [&str; 14] = [
     "METAL_DEVICE_WRAPPER_TYPE",
     "LACTOSE_VALIDATION_OFF",
     "LACTOSE_GPU_ADAPTER",
+    "LACTOSE_GPU_BACKEND",
     "LACTOSE_GPU_SHADERS",
     "LACTOSE_LAG_FIRST_ROUNDS",
     LAYER_TIMEOUT.0,

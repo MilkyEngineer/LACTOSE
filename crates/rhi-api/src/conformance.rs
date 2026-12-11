@@ -411,6 +411,7 @@ pub const CASES: &[Case] = cases! {
     output "dispatch_writes_through_an_address";
     output "dispatches_of_one_pass_see_each_others_writes";
     output "dispatch_indirect_reads_its_counts";
+    output "indirect_draw_reads_indices_and_arguments_a_lagging_dispatch_wrote";
     // The swapchain and the present role.
     contract "second_acquire_before_a_present_is_refused" => Swapchain everywhere;
     contract "present_of_an_image_not_acquired_is_refused" => Swapchain everywhere;

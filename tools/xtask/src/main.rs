@@ -318,16 +318,39 @@ const DEVICE_TESTS: [(&str, Option<&str>, &str); 8] = [
     ("lactose-app-client", Some("integration"), "gpu::"),
 ];
 
-/// The device tests the Metal step runs: every ignored test of `lactose-rhi-metal`'s one
+/// The device tests the Metal step runs, each package with its test target and the prefix of
+/// the names taken, as [`DEVICE_TESTS`]: every ignored test of `lactose-rhi-metal`'s one
 /// integration binary (D150), which holds the canaries, then of its library, whose tests read
-/// the device's own objects; each needs a Metal device of the required set.
-const METAL_TESTS: (&str, [Option<&str>; 2]) = ("lactose-rhi-metal", [Some("integration"), None]);
+/// the device's own objects; then the render graph's and the renderer's `device` modules,
+/// which run on native Metal where [`METAL_BACKEND`] says so. Each needs a Metal device of the
+/// required set.
+const METAL_TESTS: [(&str, Option<&str>, &str); 4] = [
+    ("lactose-rhi-metal", Some("integration"), ""),
+    ("lactose-rhi-metal", None, ""),
+    ("lactose-render-graph", Some("integration"), "device::"),
+    ("lactose-renderer", Some("integration"), "device::"),
+];
 
-/// The device tests of [`METAL_TESTS`] the Metal step runs a second time, under API validation
-/// alone, after its pass under both validators: a test whose run under shader validation
-/// cannot show what it is for, such as one that times work shader validation's checks slow,
-/// is named here. None is yet.
-const METAL_API_ALONE: &[&str] = &[];
+/// The variable and value by which the Metal step's processes ask the device tests of a crate
+/// that runs on more than one backend for native Metal; the Vulkan step clears the variable
+/// (`vulkan::CLEARED`).
+const METAL_BACKEND: (&str, &str) = ("LACTOSE_GPU_BACKEND", "metal");
+
+/// The device tests of `lactose-rhi-metal`'s integration binary, the first of
+/// [`METAL_TESTS`], that the Metal step runs a second time, under API validation alone, after
+/// its pass under both validators: shader validation serialises the GPU's work, which hides a
+/// hazard a missing fence or wait leaves, and slows what a test times. Here: the lagging
+/// writers whose readers a fence, a refusal or the queue's order hold back (decision 5.18 of
+/// the milestone 3 plan), a point signalled after lagging work (verification row 184), and
+/// the GPU time of work of a known length.
+const METAL_API_ALONE: &[&str] = &[
+    "conformance::declared_reader_follows_a_lagging_writer",
+    "conformance::indirect_draw_reads_indices_and_arguments_a_lagging_dispatch_wrote",
+    "device::aliases_of_one_block_follow_a_lagging_writer",
+    "device::a_pending_frame_samples_its_slot_as_recorded",
+    "device::a_point_is_reached_only_after_the_lagging_work_before_it",
+    "device::gpu_time_reads_work_of_a_known_length",
+];
 
 /// The client binary `gpu --client` runs.
 const CLIENT: &str = "lactose-app-client";
@@ -657,7 +680,7 @@ fn run_metal(
         )
     };
     if let Some(why) = skipped {
-        written.push_str(&format!("tests: {}, not run: {why}\n", METAL_TESTS.0));
+        written.push_str(&format!("tests: {}, not run: {why}\n", metal_packages()));
         write(&written)?;
         eprintln!("gpu: the Metal step's device tests are not run: {why}");
         eprintln!("gpu: the report is {}", file.display());
@@ -666,7 +689,7 @@ fn run_metal(
     let (lines, failed) = run_metal_tests(context, &root.join(out).join("shaders"))?;
     written.push_str(&format!(
         "tests: {}\nfailed: {}\n{}",
-        METAL_TESTS.0,
+        metal_packages(),
         failed.len(),
         lines.concat()
     ));
@@ -715,41 +738,57 @@ fn metal_tests_skipped(stdout: &str) -> Result<Option<String>, String> {
     )))
 }
 
-/// The device tests of the Metal step: every ignored test of each binary of [`METAL_TESTS`] in
-/// a process of its own, on the system's default Metal device, under both validators, the
-/// first binary's canaries first ([`vulkan::METAL_API_CANARY`], [`vulkan::METAL_CANARY`]); then
-/// each of [`METAL_API_ALONE`] again under API validation alone ([`metal_test_command`]).
-/// Each reads the suite's cooked `shaders` and is judged by decision 5.10's rule
-/// ([`vulkan::judge_metal`]). Returns the report's entries and the tests that failed; a canary
-/// or a test of [`METAL_API_ALONE`] the binary does not hold is one.
+/// The packages of [`METAL_TESTS`], each once, for the report.
+fn metal_packages() -> String {
+    let mut packages: Vec<&str> = METAL_TESTS.iter().map(|(package, ..)| *package).collect();
+    packages.dedup();
+    packages.join(", ")
+}
+
+/// The device tests of the Metal step: every ignored test of each binary of [`METAL_TESTS`]
+/// that its prefix takes, in a process of its own, on the system's default Metal device,
+/// under both validators, the first binary's canaries first ([`vulkan::METAL_API_CANARY`],
+/// [`vulkan::METAL_CANARY`]) and each of [`METAL_API_ALONE`] again after its pass, under API
+/// validation alone ([`metal_test_command`]). Each reads the suite's cooked `shaders` and is
+/// judged by decision 5.10's rule ([`vulkan::judge_metal`]). Returns the report's entries and
+/// the tests that failed; a canary or a test of [`METAL_API_ALONE`] the binary does not hold
+/// is one.
 fn run_metal_tests(
     context: &Context,
     shaders: &Path,
 ) -> Result<(Vec<String>, Vec<String>), String> {
-    let (package, targets) = METAL_TESTS;
     let bin = context.target_dir.join("gpu").join("bin");
     let mut lines = Vec::new();
     let mut failed = Vec::new();
-    for (at, target) in targets.into_iter().enumerate() {
+    for (at, (package, target, prefix)) in METAL_TESTS.into_iter().enumerate() {
         let binary = vulkan::test_binary(&context.cargo, &context.root, &bin, package, target)?;
-        let tests = vulkan::ignored_tests(&binary)?;
+        let mut tests = vulkan::ignored_tests(&binary)?;
+        tests.retain(|test| test.starts_with(prefix));
         let order = if at == 0 { metal_order(&tests) } else { metal_rest(&tests) };
-        run_metal_binary(&binary, &tests, order, shaders, &mut lines, &mut failed)?;
+        let ran = Ran { package, binary: &binary, tests: &tests, shaders };
+        run_metal_binary(&ran, order, &mut lines, &mut failed)?;
     }
     Ok((lines, failed))
 }
 
-/// Runs `order`'s tests of `binary`, which holds `tests`, adding each one's entry to `lines`
-/// and each that failed to `failed`.
+/// A test binary of the Metal step: its package, its path, the tests of it the step takes, and
+/// the cooked shaders they read.
+struct Ran<'a> {
+    package: &'a str,
+    binary: &'a Path,
+    tests: &'a [String],
+    shaders: &'a Path,
+}
+
+/// Runs `order`'s tests of `ran`'s binary, adding each one's entry to `lines` and each that
+/// failed to `failed`.
 fn run_metal_binary(
-    binary: &Path,
-    tests: &[String],
+    ran: &Ran<'_>,
     order: Vec<(vulkan::MetalValidators, &str)>,
-    shaders: &Path,
     lines: &mut Vec<String>,
     failed: &mut Vec<String>,
 ) -> Result<(), String> {
-    let package = METAL_TESTS.0;
+    let Ran { package, binary, tests, shaders } = *ran;
     for (validators, test) in order {
         if !tests.iter().any(|held| held == test) {
             lines.push(format!(
@@ -811,6 +850,7 @@ fn metal_test_command(
         .env_remove("LACTOSE_GPU_ADAPTER")
         .envs(validators.settings().iter().copied())
         .env("LACTOSE_GPU_SHADERS", shaders)
+        .env(METAL_BACKEND.0, METAL_BACKEND.1)
         .args(["--exact", test, "--ignored", "--nocapture", "--test-threads", "1"])
         .stdin(Stdio::null());
     for name in validators.cleared() {
@@ -1642,10 +1682,10 @@ fn heavy(args: &[&str]) -> Result<i32, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ClientArm, DEVICE_INFO_TEST, DEVICE_TESTS, Failed, GpuArgs, METAL_API_ALONE, METAL_TESTS,
-        NO_ADAPTER, PresentFigure, kept_device, locked_alone, locked_in, measure, metal_order,
-        metal_rest, metal_test_command, metal_tests_skipped, present_figure, test_command,
-        test_entry, unheld_alone, vulkan, vulkan_verdict,
+        ClientArm, DEVICE_INFO_TEST, DEVICE_TESTS, Failed, GpuArgs, METAL_API_ALONE, METAL_BACKEND,
+        METAL_TESTS, NO_ADAPTER, PresentFigure, kept_device, locked_alone, locked_in, measure,
+        metal_order, metal_rest, metal_test_command, metal_tests_skipped, present_figure,
+        test_command, test_entry, unheld_alone, vulkan, vulkan_verdict,
     };
     use lactose_xtask::vulkan::{METAL_CANARIES, said};
     use std::path::Path;
@@ -1674,7 +1714,14 @@ mod tests {
         assert_eq!(metal_order(&without), expected);
         let library = ["device::tests::a_test".to_owned()];
         assert_eq!(metal_rest(&library), [(both, "device::tests::a_test")]);
-        assert_eq!(METAL_TESTS, ("lactose-rhi-metal", [Some("integration"), None]));
+        assert_eq!(
+            METAL_TESTS[..2],
+            [("lactose-rhi-metal", Some("integration"), ""), ("lactose-rhi-metal", None, "")]
+        );
+        // The render crates' device tests run on both steps.
+        for (package, target, prefix) in &METAL_TESTS[2..] {
+            assert!(DEVICE_TESTS.contains(&(package, *target, prefix)), "{package}");
+        }
     }
 
     /// The Metal step runs its device tests on the M1's device and none on the hosted runners'
@@ -1723,6 +1770,7 @@ mod tests {
         assert_eq!(set("MTL_SHADER_VALIDATION_REPORT_TO_STDERR"), Some(None));
         assert_eq!(set("LACTOSE_GPU_ADAPTER"), Some(None));
         assert_eq!(set("LACTOSE_GPU_SHADERS"), Some(Some("shaders".to_owned())));
+        assert_eq!(set(METAL_BACKEND.0), Some(Some(METAL_BACKEND.1.to_owned())));
         let both = metal_test_command(
             Path::new("integration"),
             "device::a_test",

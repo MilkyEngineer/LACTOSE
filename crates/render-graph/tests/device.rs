@@ -1,7 +1,9 @@
 //! The graph on a Vulkan device, by class of hazard (decision 5.17 of the milestone 2 plan):
 //! the frames the null tests hold, run under the Khronos layer's core and synchronisation
 //! validation and, under MoltenVK, Metal's API and shader validation, which `cargo xtask gpu`
-//! sets and judges, each test in a process of its own. A dropped barrier on an attachment or
+//! sets and judges, each test in a process of its own. Its Metal step runs them again on
+//! native Metal, under Metal's API and shader validation, with the cooked MSL
+//! ([`on_metal`]). A dropped barrier on an attachment or
 //! between copies is what the layer reports; the tests here are the clean frames it reports
 //! on, and the builds that drop one fail them by its message. Under rhi-api the layer's
 //! synchronisation validation tracks no shader access (the crate README, "Proof"), so a
@@ -31,6 +33,8 @@ use lactose_rhi_api::{
     RenderPass, Rule, SAMPLERS_DEFAULT, Sharing, StageDesc, StateOn, Store, Submit, Target,
     TimelinePoint, WriteMask,
 };
+#[cfg(target_os = "macos")]
+use lactose_rhi_metal::MetalDevice;
 use lactose_rhi_vulkan::VulkanDevice;
 
 use crate::common::{
@@ -63,9 +67,15 @@ impl MessageSink for Kept {
     }
 }
 
-/// A device on the adapter `LACTOSE_GPU_ADAPTER` names, or the loader's first, with the
-/// default heap and sampler table and no surface.
-fn vulkan(sink: &Arc<Kept>) -> Arc<dyn Device> {
+/// Whether the run asks for native Metal: `LACTOSE_GPU_BACKEND` is `metal`, as the Metal step
+/// of `cargo xtask gpu` sets it. Otherwise the device is Vulkan's.
+fn on_metal() -> bool {
+    std::env::var("LACTOSE_GPU_BACKEND").is_ok_and(|backend| backend == "metal")
+}
+
+/// A device of the backend [`on_metal`] names, on the adapter `LACTOSE_GPU_ADAPTER` names or
+/// the first, with the default heap and sampler table and no surface.
+fn make_device(sink: &Arc<Kept>) -> Arc<dyn Device> {
     let request = DeviceRequest {
         adapter: std::env::var("LACTOSE_GPU_ADAPTER").ok(),
         surface: None,
@@ -74,7 +84,18 @@ fn vulkan(sink: &Arc<Kept>) -> Arc<dyn Device> {
         pipeline_cache: Vec::new(),
         messages: Arc::clone(sink) as _,
     };
+    if on_metal() {
+        #[cfg(target_os = "macos")]
+        return Arc::new(MetalDevice::new(request).expect("a Metal device"));
+        #[cfg(not(target_os = "macos"))]
+        panic!("native Metal is asked for off macOS");
+    }
     Arc::new(VulkanDevice::new(request).expect("a Vulkan device"))
+}
+
+/// The extension of the cooked shaders of the backend [`on_metal`] names.
+fn cooked_extension() -> &'static str {
+    if on_metal() { "msl" } else { "spirv" }
 }
 
 /// Whether the device's compute role has a queue of its own.
@@ -319,11 +340,12 @@ fn not_held_after_wait(test: &str, (held, probed): (bool, String), what: &str, f
     );
 }
 
-/// The conformance suite's cooked shader `<source>.<entry>`, which `cargo xtask gpu` cooks
-/// into the directory `LACTOSE_GPU_SHADERS` names.
+/// The conformance suite's cooked shader `<source>.<entry>` for the device's backend, which
+/// `cargo xtask gpu` cooks into the directory `LACTOSE_GPU_SHADERS` names.
 fn cooked(name: &str) -> CookedShader {
     let dir = std::env::var_os("LACTOSE_GPU_SHADERS").expect("LACTOSE_GPU_SHADERS is set");
-    let path = std::path::Path::new(&dir).join(format!("conformance/{name}.spirv"));
+    let extension = cooked_extension();
+    let path = std::path::Path::new(&dir).join(format!("conformance/{name}.{extension}"));
     let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     CookedShader::decode(&bytes).expect("a cooked shader")
 }
@@ -480,7 +502,7 @@ fn pixel(colour: [f32; 4]) -> u32 {
 fn frames_on_both_queues_read_back_what_each_pass_wrote() {
     let test = "frames_on_both_queues_read_back_what_each_pass_wrote";
     let sink = Arc::new(Kept::default());
-    let device = vulkan(&sink);
+    let device = make_device(&sink);
     let home = if own_compute(&*device) { C } else { G };
     let store_pipeline = kernel(&*device, "store");
     let fill = drawing(&*device, "fill", None);
@@ -622,7 +644,7 @@ fn frames_on_both_queues_read_back_what_each_pass_wrote() {
 fn the_five_chains_of_two_transitions_are_clean() {
     let test = "the_five_chains_of_two_transitions_are_clean";
     let sink = Arc::new(Kept::default());
-    let device = vulkan(&sink);
+    let device = make_device(&sink);
     let shared = Arc::clone(&device);
     in_job(move |ctx| {
         let device = &*shared;
@@ -714,7 +736,7 @@ fn the_five_chains_of_two_transitions_are_clean() {
 fn a_host_write_under_a_pending_reader_is_read_and_one_after_the_frame_point_is_not() {
     let test = "a_host_write_under_a_pending_reader_is_read_and_one_after_the_frame_point_is_not";
     let sink = Arc::new(Kept::default());
-    let device = vulkan(&sink);
+    let device = make_device(&sink);
     let store_pipeline = kernel(&*device, "store");
     let upload = buffer(&*device, "upload", 16, BufferUsage::COPY_SOURCE, MemoryClass::Upload);
     let lagged = written(&*device, "lagged");
@@ -799,7 +821,7 @@ fn a_host_write_under_a_pending_reader_is_read_and_one_after_the_frame_point_is_
 fn a_host_read_under_a_pending_writer_is_refused() {
     let test = "a_host_read_under_a_pending_writer_is_refused";
     let sink = Arc::new(Kept::default());
-    let device = vulkan(&sink);
+    let device = make_device(&sink);
     let home = if own_compute(&*device) { C } else { G };
     let store_pipeline = kernel(&*device, "store");
     let usage = BufferUsage::DEVICE_ADDRESS;
@@ -841,7 +863,7 @@ fn a_host_read_under_a_pending_writer_is_refused() {
 fn a_readback_left_on_its_writers_queue_is_copied_on_the_other_queue_the_next_frame() {
     let test = "a_readback_left_on_its_writers_queue_is_copied_on_the_other_queue_the_next_frame";
     let sink = Arc::new(Kept::default());
-    let device = vulkan(&sink);
+    let device = make_device(&sink);
     if !own_compute(&*device) {
         skipped(test, "compute shares the graphics queue");
         return;
@@ -911,7 +933,7 @@ fn a_readback_left_on_its_writers_queue_is_copied_on_the_other_queue_the_next_fr
 fn a_frames_encoders_are_reset_only_after_its_point() {
     let test = "a_frames_encoders_are_reset_only_after_its_point";
     let sink = Arc::new(Kept::default());
-    let device = vulkan(&sink);
+    let device = make_device(&sink);
     let home = if own_compute(&*device) { C } else { G };
     let store_pipeline = kernel(&*device, "store");
     let lagged = written(&*device, "lagged");
@@ -970,7 +992,7 @@ fn a_frames_encoders_are_reset_only_after_its_point() {
 fn a_frame_after_one_that_ended_on_the_compute_queue_is_ordered_after_its_point() {
     let test = "a_frame_after_one_that_ended_on_the_compute_queue_is_ordered_after_its_point";
     let sink = Arc::new(Kept::default());
-    let device = vulkan(&sink);
+    let device = make_device(&sink);
     if !own_compute(&*device) {
         skipped(test, "compute shares the graphics queue");
         return;
@@ -1019,7 +1041,7 @@ fn a_frame_after_one_that_ended_on_the_compute_queue_is_ordered_after_its_point(
 fn a_torn_frame_is_finished_by_the_next_and_its_point_is_reached() {
     let test = "a_torn_frame_is_finished_by_the_next_and_its_point_is_reached";
     let sink = Arc::new(Kept::default());
-    let device = vulkan(&sink);
+    let device = make_device(&sink);
     if !own_compute(&*device) {
         skipped(test, "compute shares the graphics queue, and one queue never tears a frame");
         return;
@@ -1120,7 +1142,7 @@ fn the_waits_across_the_queues_are_measured() {
     const COST_LAG: Duration = Duration::from_millis(250);
     let test = "the_waits_across_the_queues_are_measured";
     let sink = Arc::new(Kept::default());
-    let device = vulkan(&sink);
+    let device = make_device(&sink);
     if !own_compute(&*device) {
         skipped(test, "compute shares the graphics queue, so no wait crosses queues");
         return;
@@ -1333,7 +1355,7 @@ fn positions(corners: &[[f32; 2]], z: f32) -> Vec<f32> {
 fn a_depth_transient_of_one_pass_orders_two_triangles() {
     let test = "a_depth_transient_of_one_pass_orders_two_triangles";
     let sink = Arc::new(Kept::default());
-    let device = vulkan(&sink);
+    let device = make_device(&sink);
     let depth = DepthDesc { format: Format::Depth32Float, compare: Compare::Less, write: true };
     let pipeline = drawing(&*device, "triangles", Some(depth));
     let near = [[-0.5, -0.5], [0.5, -0.5], [0.0, 0.5]];
@@ -1473,7 +1495,7 @@ fn a_depth_transient_of_one_pass_orders_two_triangles() {
 fn whether_placed_images_share_bytes_is_measured() {
     let test = "whether_placed_images_share_bytes_is_measured";
     let sink = Arc::new(Kept::default());
-    let device = vulkan(&sink);
+    let device = make_device(&sink);
     let desc = |label| ImageDesc {
         label,
         format: Format::Rgba8Unorm,

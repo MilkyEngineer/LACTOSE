@@ -300,10 +300,15 @@ Three things these consumers must know that no signature shows:
   overlaps, the graph records `Encoder::alias` for it. That covers the first frame, where
   rhi-api accepts the call though nothing came before, and every later frame, where the
   transient that last used the bytes is one of the frame before.
-- On native Metal the one block is suspected to cost order: D158 fences placed images by
-  block, so every encoder that uses a placed transient would wait for every earlier one
-  that did, whether or not their bytes overlap. `rhi-metal` measures it; a block for each
-  group of transients that share bytes is the remedy where it is so.
+- On native Metal D158 fences placed images by block, so every encoder that uses a placed
+  transient waits for every earlier one that did, whether or not their bytes overlap. On
+  the M1 that costs nothing measured: two lagging render passes on two placed images whose
+  bytes do not meet, in one command buffer, took 509 to 515 ms of GPU time with the images
+  in one block and 509 to 516 ms with each in a block of its own, against 255 to 267 ms for
+  one pass, under API validation alone and with no validator (lane `metal-suite`'s probe,
+  `MetalDevice::gpu_time`): the GPU ran the two passes one after the other with no fence
+  between them. So the plan keeps its one block; a block for each group of transients that
+  share bytes is the remedy if a device is found that overlaps such passes.
 - **The graph does not judge a read before the first write.** A declaration whose pass
   keeps, copies from or locally reads a transient no earlier pass wrote compiles and
   records. Null refuses its submit (`undefined-read`); a device reads undefined bytes.
@@ -896,16 +901,21 @@ The tests:
 - Two figures, printed and asserted of nothing, each frame's lag checked: what the waits
   across queues cost, against the same work on two graphs, one for each queue, that make
   none; and whether two images placed at one offset of one block share bytes, which they
-  do, every byte, under MoltenVK and KosmicKrisp. The cost is unpriced on the M1: under
-  MoltenVK 1.4.2 the two queues' work ran one after the other even on the two graphs that
-  wait for nothing across queues, so the figure shows nothing and discharges nothing
-  (decision 5.17). Measured at review: one lagging dispatch on each queue, with no graph
-  and no waits, takes 256 ms alone and 511 ms for both under MoltenVK; native Metal
+  do, every byte, under MoltenVK, KosmicKrisp and native Metal. Under MoltenVK the cost is
+  unpriced on the M1: under MoltenVK 1.4.2 the two queues' work ran one after the other even
+  on the two graphs that wait for nothing across queues, so the figure shows nothing and
+  discharges nothing (decision 5.17). Measured at review: one lagging dispatch on each
+  queue, with no graph and no waits, takes 256 ms alone and 511 ms for both under MoltenVK; native Metal
   overlaps the two queues almost fully, about 260 ms wall for both, and not at all when
   each encoder declares a shared buffer read-write. So the serialisation is MoltenVK's,
   suspected to be its marking every buffer with a device address read-write in each
   encoder (`encodeGPUAddressableBuffers`); the price is owed to a device that overlaps
-  queues, the desktop's, and to `rhi-metal`.
+  queues, the desktop's. On native Metal (`rhi-metal`, the Metal step) under API validation
+  alone the queues overlap and the waits cost them that: of 6 frames, two in flight, the
+  compute queue's work alone took 1501 ms, the graphics queue's 1502 ms, both on two graphs
+  that wait for nothing across queues 1502 ms, and both on one graph 3007 ms, 2.00 of the
+  unwaited time. Under shader validation too, which serialises the GPU's work, the ratio is
+  1.00 (2963 ms against 2975 ms).
 
 Where the compute role shares the graphics queue, as on lavapipe in the `gpu (lavapipe)`
 job, the tests of the several-queue path say they are skipped and why, and the rest run

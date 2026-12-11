@@ -1,22 +1,29 @@
 //! What the Metal device holds beyond the suite's cases: its creation on the Mac's device and
 //! the requests it refuses, the pipelines of the suite's cooked MSL and Metal libraries, the
 //! viewport bounds it reports drawn at in x and in y, a dispatch at its group limit in each
-//! dimension, and the canaries of Metal API validation and shader validation. `cargo xtask
-//! gpu` runs each in a process of its own under both validators together, and checks that
-//! each canary said its report and nothing else did.
+//! dimension, the GPU time of a frame (decision 5.17 of the milestone 3 plan), the readbacks
+//! of decision 5.18 that only this backend's own guards hold (the aliases of one block after
+//! a lagging writer, a heap slot under a pending frame), a point reached only after the
+//! lagging work before it (verification row 184), and the canaries of Metal API validation
+//! and shader validation. `cargo xtask gpu` runs each in a process of its own under both
+//! validators together, and checks that each canary said its report and nothing else did;
+//! the tests `METAL_API_ALONE` names in `tools/xtask` it runs again under API validation
+//! alone, since shader validation serialises the GPU's work.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lactose_core::ErrorKind;
+use lactose_rhi_api::conformance::LagRate;
 use lactose_rhi_api::{
-    BufferCopy, BufferDesc, BufferHandle, BufferImageCopy, BufferReach, BufferState,
+    AddressMode, BufferCopy, BufferDesc, BufferHandle, BufferImageCopy, BufferReach, BufferState,
     BufferTransition, BufferUsage, ColourAttachment, ColourTargetDesc, ComputePass,
     ComputePipelineDesc, ComputePipelineHandle, CookedShader, Cull, Device, DeviceRequest, Encoder,
-    Extent, Format, GraphicsPipelineDesc, ImageDesc, ImageMemory, ImageRange, ImageState,
-    ImageTransition, ImageUsage, Load, MemoryClass, PassReach, QueueRole, Rect, RenderPass,
-    ShaderStage, ShaderTarget, Sharing, StageDesc, StateOn, Store, Submit, Target, TimelinePoint,
-    Viewport, WORKGROUP_SIZE_MAX, WriteMask,
+    Extent, Filter, Format, GraphicsPipelineDesc, HeapSlot, ImageDesc, ImageHandle, ImageMemory,
+    ImageRange, ImageState, ImageTransition, ImageUsage, Load, MemoryBlockDesc, MemoryClass,
+    PassReach, QueueRole, Rect, RenderPass, Rule, SamplerDesc, ShaderStage, ShaderTarget, Sharing,
+    StageDesc, StateOn, Store, Submit, Target, TimelinePoint, Viewport, WORKGROUP_SIZE_MAX,
+    WriteMask,
 };
 use lactose_rhi_metal::MetalDevice;
 
@@ -499,4 +506,622 @@ fn read_past_a_buffer(device: &MetalDevice) -> String {
     encoder.end_pass();
     run(device, encoder);
     placed
+}
+
+/// Submits to the graphics queue one dispatch of the suite's `store`, `store` its pipeline,
+/// which spins `rounds` before it writes a word of a buffer of its own, waiting for `waits`
+/// and signalling `signals`. Gives back the submit's encoder, whose drop waits for the submit
+/// to complete, so that the caller drops it once the submit can.
+fn lagging_submit(
+    device: &MetalDevice,
+    store: ComputePipelineHandle,
+    rounds: u32,
+    waits: &[TimelinePoint],
+    signals: &[TimelinePoint],
+) -> Box<dyn Encoder> {
+    let desc = BufferDesc {
+        label: "lagging",
+        size: 4,
+        usage: BufferUsage::DEVICE_ADDRESS,
+        memory: MemoryClass::Device,
+        sharing: Sharing::Exclusive,
+    };
+    let scratch = device.create_buffer(&desc).expect("a buffer");
+    let mut encoder = device.create_encoder(QueueRole::Graphics, "lagging").expect("an encoder");
+    encoder.transition_buffers(&[BufferTransition {
+        buffer: scratch,
+        from: on(BufferState::Undefined),
+        to: on(BufferState::ShaderWrite),
+    }]);
+    let declared = [BufferReach { buffer: scratch, state: BufferState::ShaderWrite }];
+    encoder.begin_compute_pass(&ComputePass {
+        label: "lagging",
+        reach: PassReach { slots: &[], buffers: &declared },
+    });
+    encoder.bind_compute_pipeline(store);
+    // `store.slang`'s block: one word of 7, after `rounds`.
+    encoder.push_address(0, scratch, 0);
+    encoder.push_bytes(8, &1u32.to_le_bytes());
+    encoder.push_bytes(12, &rounds.to_le_bytes());
+    encoder.push_bytes(16, &7u32.to_le_bytes());
+    encoder.dispatch([1, 1, 1]);
+    encoder.end_pass();
+    let mut encoders = [encoder];
+    device
+        .submit(QueueRole::Graphics, Submit { encoders: &mut encoders, waits, signals })
+        .expect("the submit");
+    let [encoder] = encoders;
+    encoder
+}
+
+/// Waits for `point`, which the test expects reached.
+fn reached(device: &MetalDevice, point: TimelinePoint) {
+    assert!(device.wait_timeline(point, PATIENCE).expect("the wait"), "{point:?} not reached");
+}
+
+/// How long the lagging work of the GPU-time tests lasts, timed on the device under the
+/// test's validators (`LagRate`).
+const LASTING: Duration = Duration::from_millis(100);
+
+/// The GPU time of work of a known length (decision 5.17 of the milestone 3 plan): a lone
+/// dispatch timed on the device to last [`LASTING`] reads at least half of it, and a frame
+/// of two submits, the second held by a point the host signals a gap after it sees the
+/// first's, reads at least the gap, since the first starts before its point and the second
+/// ends after the host's signal. Each reads no more than the host's time from before its
+/// first submit to the reading's return, which waits for its command buffers to end.
+#[test]
+#[ignore = "needs a Metal device: cargo xtask gpu"]
+fn gpu_time_reads_work_of_a_known_length() {
+    const GAP: Duration = Duration::from_millis(300);
+    let sink = Arc::new(Counting::default());
+    let device = device(&sink);
+    let store = kernel(&device, "store.cs_main");
+    let lag = LagRate::store(&device, store, QueueRole::Graphics).lag(LASTING);
+    eprintln!("lag: {lag}");
+    let [timeline, host] = [0, 1].map(|_| device.create_timeline(0).expect("a timeline"));
+    let point = |timeline, value| TimelinePoint { timeline, value };
+
+    let begun = Instant::now();
+    let lone = lagging_submit(&device, store, lag.rounds(), &[], &[point(timeline, 1)]);
+    reached(&device, point(timeline, 1));
+    let read = device.gpu_time(&[point(timeline, 1)]).expect("the reading");
+    let bracket = begun.elapsed();
+    let read = read.expect("a lone submit overlaps nothing");
+    eprintln!("measured: a lagging dispatch of {LASTING:?} read {read:?}, the host's {bracket:?}");
+    let least = LASTING / 2;
+    assert!(read >= least && read <= bracket, "{read:?} outside [{least:?}, {bracket:?}]");
+
+    let begun = Instant::now();
+    let first = lagging_submit(&device, store, lag.rounds(), &[], &[point(timeline, 2)]);
+    let held =
+        lagging_submit(&device, store, lag.rounds(), &[point(host, 1)], &[point(timeline, 3)]);
+    reached(&device, point(timeline, 2));
+    std::thread::sleep(GAP);
+    device.signal_timeline(point(host, 1)).expect("the host's signal");
+    reached(&device, point(timeline, 3));
+    let read = device.gpu_time(&[point(timeline, 2), point(timeline, 3)]).expect("the reading");
+    let bracket = begun.elapsed();
+    let read = read.expect("a frame of two submits overlaps nothing");
+    eprintln!("measured: a frame of a {GAP:?} gap read {read:?}, the host's {bracket:?}");
+    assert!(read >= GAP && read <= bracket, "{read:?} outside [{GAP:?}, {bracket:?}]");
+    drop((lone, first, held));
+    drop(device);
+    assert_eq!(sink.count(), 0, "{:?}", sink.texts());
+}
+
+/// Two frames in flight on one queue, each of two lagging submits, the second frame's first
+/// submit between the first frame's two: each frame's interval holds a submit of the
+/// other's, which ends after the frame's first submit ends and before its last ends, since a
+/// queue's submits end in their order; so each reading is `None`. A frame submitted once
+/// both have ended reads a time.
+#[test]
+#[ignore = "needs a Metal device: cargo xtask gpu"]
+fn gpu_time_refuses_frames_in_flight() {
+    let sink = Arc::new(Counting::default());
+    let device = device(&sink);
+    let store = kernel(&device, "store.cs_main");
+    let lag = LagRate::store(&device, store, QueueRole::Graphics).lag(LASTING / 2);
+    let [first, second] = [0, 1].map(|_| device.create_timeline(0).expect("a timeline"));
+    let point = |timeline, value| TimelinePoint { timeline, value };
+    let in_flight: Vec<_> = [(first, 1), (second, 1), (first, 2), (second, 2)]
+        .into_iter()
+        .map(|(timeline, value)| {
+            lagging_submit(&device, store, lag.rounds(), &[], &[point(timeline, value)])
+        })
+        .collect();
+    reached(&device, point(second, 2));
+    for timeline in [first, second] {
+        let frame = [point(timeline, 1), point(timeline, 2)];
+        assert_eq!(device.gpu_time(&frame).expect("the reading"), None, "frames in flight");
+    }
+    let later = lagging_submit(&device, store, lag.rounds(), &[], &[point(first, 3)]);
+    reached(&device, point(first, 3));
+    let alone = device.gpu_time(&[point(first, 3)]).expect("the reading");
+    eprintln!("measured: a frame alone after them read {alone:?}");
+    assert!(alone.is_some_and(|time| time > Duration::ZERO), "a frame alone reads a time");
+    drop((in_flight, later));
+    drop(device);
+    assert_eq!(sink.count(), 0, "{:?}", sink.texts());
+}
+
+/// What the reading refuses: a point no submit signals, a host's signal among them, and a
+/// frame whose submit is pending; and the same frame read once it has ended.
+#[test]
+#[ignore = "needs a Metal device: cargo xtask gpu"]
+fn gpu_time_refuses_what_it_cannot_read() {
+    let sink = Arc::new(Counting::default());
+    let device = device(&sink);
+    let store = kernel(&device, "store.cs_main");
+    let [timeline, host] = [0, 1].map(|_| device.create_timeline(0).expect("a timeline"));
+    let point = |timeline, value| TimelinePoint { timeline, value };
+    device.signal_timeline(point(host, 1)).expect("the host's signal");
+    for unsignalled in [point(host, 1), point(timeline, 1)] {
+        let refused = device.gpu_time(&[unsignalled]).map_err(|e| e.kind());
+        assert_eq!(refused, Err(ErrorKind::NotFound), "{unsignalled:?}");
+    }
+    let held = lagging_submit(&device, store, 1, &[point(host, 2)], &[point(timeline, 1)]);
+    let refused = device.gpu_time(&[point(timeline, 1)]).expect_err("a pending frame");
+    assert_eq!(Rule::of(&refused), Some(Rule::Pending), "{refused}");
+    device.signal_timeline(point(host, 2)).expect("the host's signal");
+    reached(&device, point(timeline, 1));
+    assert!(device.gpu_time(&[point(timeline, 1)]).expect("the reading").is_some());
+    drop(held);
+    drop(device);
+    assert_eq!(sink.count(), 0, "{:?}", sink.texts());
+}
+
+/// A fragment stage that spins `lag` rounds a pixel before it writes the push block's colour.
+const LAGGING: &str = "#include <metal_stdlib>\nusing namespace metal;\n\
+    struct Push { float4 colour; uint lag; };\n\
+    fragment float4 main0(float4 at [[position]], constant Push& push [[buffer(0)]]) {\n\
+    uint x = uint(at.x) ^ (uint(at.y) << 16);\n\
+    for (uint i = 0; i < push.lag; i++) { x = x * 1664525u + 1013904223u; }\n\
+    if (x == 0x9E3779B9u && push.lag == 0xFFFFFFFFu) { return float4(0.0); }\n\
+    return push.colour;\n}\n";
+
+/// A `Readback` buffer of `size` bytes.
+fn readback(device: &MetalDevice, size: u64) -> BufferHandle {
+    let desc = BufferDesc {
+        label: "readback",
+        size,
+        usage: BufferUsage::COPY_DESTINATION,
+        memory: MemoryClass::Readback,
+        sharing: Sharing::Exclusive,
+    };
+    device.create_buffer(&desc).expect("a buffer")
+}
+
+/// Records the copy of `image`, of `extent`, in `from`, into `readback`, and leaves the
+/// buffer in `HostRead`.
+fn copy_out(
+    encoder: &mut dyn Encoder,
+    image: ImageHandle,
+    from: ImageState,
+    readback: BufferHandle,
+    extent: Extent,
+) {
+    encoder.transition_images(&[ImageTransition {
+        image,
+        range: ImageRange::FIRST,
+        from: on(from),
+        to: on(ImageState::CopySource),
+    }]);
+    encoder.transition_buffers(&[BufferTransition {
+        buffer: readback,
+        from: on(BufferState::Undefined),
+        to: on(BufferState::CopyDestination),
+    }]);
+    let rect = Rect { x: 0, y: 0, extent };
+    encoder.copy_image_to_buffer(
+        image,
+        readback,
+        &[BufferImageCopy { buffer_offset: 0, mip: 0, layer: 0, rect }],
+    );
+    encoder.transition_buffers(&[BufferTransition {
+        buffer: readback,
+        from: on(BufferState::CopyDestination),
+        to: on(BufferState::HostRead),
+    }]);
+}
+
+/// How many texels of `readback`'s `size` bytes of `Rgba8Unorm` are not `texel`.
+fn texels_not(device: &MetalDevice, readback: BufferHandle, size: u64, texel: [u8; 4]) -> usize {
+    let mut wrong = 0;
+    let mut count = |got: &[u8]| wrong = got.chunks(4).filter(|at| *at != texel).count();
+    device.read_buffer(readback, 0, size, &mut count).expect("the read");
+    wrong
+}
+
+/// Two images placed at offset 0 of one block, each in turn aliased, cleared and drawn by
+/// [`LAGGING`], then copied out, in one submit: each copy holds its own colour at every
+/// texel. Placed images are untracked, so the blocks' fences alone order the second image's
+/// clear after the first image's lagging draw and its copy, which the clear would otherwise
+/// overwrite. Four rounds with the two in one encoder, and four with each in an encoder (a
+/// command buffer) of its own. Shader validation serialises the GPU's work, which hides a
+/// dropped wait of a render encoder for its fence, so `cargo xtask gpu` runs the test again
+/// under API validation alone (`METAL_API_ALONE`).
+#[test]
+#[ignore = "needs a Metal device: cargo xtask gpu"]
+fn aliases_of_one_block_follow_a_lagging_writer() {
+    // About half a second of drawing for both images on the M1 under either pass: long
+    // enough that the second clear lands in the first draw where no fence holds it.
+    const LAG: u32 = 50_000;
+    const SIDE: u32 = 1024;
+    const COLOURS: [[u8; 4]; 2] = [[255, 0, 0, 255], [0, 0, 255, 255]];
+    let sink = Arc::new(Counting::default());
+    let device = device(&sink);
+    let extent = Extent { width: SIDE, height: SIDE };
+    let desc = |memory| ImageDesc {
+        label: "alias",
+        format: Format::Rgba8Unorm,
+        extent,
+        mips: 1,
+        layers: 1,
+        usage: ImageUsage::COLOUR.union(ImageUsage::COPY_SOURCE),
+        memory,
+        sharing: Sharing::Exclusive,
+    };
+    let placement = device.image_placement(&desc(ImageMemory::Own)).expect("the placement");
+    let block = device
+        .create_memory_block(&MemoryBlockDesc { label: "alias", size: placement.size })
+        .expect("a block");
+    let images = [0, 1].map(|_| {
+        device.create_image(&desc(ImageMemory::Placed { block, offset: 0 })).expect("an image")
+    });
+    let vertex = msl(ShaderStage::Vertex, PAST, 0);
+    let fragment = CookedShader { push_bytes: 20, ..msl(ShaderStage::Fragment, LAGGING, 1) };
+    let pipeline = device
+        .create_graphics_pipeline(&GraphicsPipelineDesc {
+            label: "alias",
+            vertex: StageDesc { shader: &vertex, constants: &[] },
+            fragment: Some(StageDesc { shader: &fragment, constants: &[] }),
+            colour: &[ColourTargetDesc { format: Format::Rgba8Unorm, write_mask: WriteMask::ALL }],
+            depth: None,
+            cull: Cull::None,
+        })
+        .expect("a pipeline");
+    let size = u64::from(SIDE * SIDE * 4);
+    let encoder = || device.create_encoder(QueueRole::Graphics, "alias").expect("an encoder");
+    let mut wrong = Vec::new();
+    for split in [false, true] {
+        for _ in 0..4 {
+            let outs = [0, 1].map(|_| readback(&device, size));
+            let mut encoders = vec![encoder()];
+            for (at, image) in images.into_iter().enumerate() {
+                if split && at == 1 {
+                    encoders.push(encoder());
+                }
+                let encoder = encoders.last_mut().expect("an encoder");
+                encoder.alias(image);
+                encoder.transition_images(&[ImageTransition {
+                    image,
+                    range: ImageRange::FIRST,
+                    from: on(ImageState::Undefined),
+                    to: on(ImageState::ColourAttachment),
+                }]);
+                encoder.begin_render_pass(&RenderPass {
+                    label: "alias",
+                    colour: &[ColourAttachment {
+                        target: Target { image, mip: 0, layer: 0 },
+                        load: Load::Clear([0.0; 4]),
+                        store: Store::Store,
+                        local_read: false,
+                    }],
+                    depth: None,
+                    reach: PassReach::NOTHING,
+                });
+                encoder.bind_graphics_pipeline(pipeline);
+                let mut push: Vec<u8> = COLOURS[at]
+                    .iter()
+                    .flat_map(|&channel| (f32::from(channel) / 255.0).to_le_bytes())
+                    .collect();
+                push.extend_from_slice(&LAG.to_le_bytes());
+                encoder.push_bytes(0, &push);
+                encoder.draw(0..3, 0..1);
+                encoder.end_pass();
+                copy_out(&mut **encoder, image, ImageState::ColourAttachment, outs[at], extent);
+            }
+            let timeline = device.create_timeline(0).expect("a timeline");
+            let done = TimelinePoint { timeline, value: 1 };
+            let begun = Instant::now();
+            device
+                .submit(
+                    QueueRole::Graphics,
+                    Submit { encoders: &mut encoders, waits: &[], signals: &[done] },
+                )
+                .expect("the submit");
+            reached(&device, done);
+            let round = [0, 1].map(|at| texels_not(&device, outs[at], size, COLOURS[at]));
+            eprintln!(
+                "measured: aliases {}, texels not their own colour {round:?}, in {:?}",
+                if split { "in two encoders" } else { "in one encoder" },
+                begun.elapsed()
+            );
+            wrong.push(round);
+            drop(encoders);
+            for out in outs {
+                device.destroy_buffer(out).expect("the buffer destroyed");
+            }
+        }
+    }
+    assert!(wrong.iter().flatten().all(|&n| n == 0), "texels not their own colour: {wrong:?}");
+    drop(device);
+    assert_eq!(sink.count(), 0, "{:?}", sink.texts());
+}
+
+/// A write of a heap slot while a frame that samples it is pending, held behind a point the
+/// host signals: the write is refused, and the frame, once released, samples the image it
+/// was recorded with at every pixel. The slot's argument is in memory the host writes and
+/// the GPU reads when the frame runs, so without the refusal the frame would sample the
+/// other image, which the readback shows. A test of the outcome, beside the suite's case
+/// `heap_write_under_a_pending_reader_is_refused`, which holds the refusal alone.
+#[test]
+#[ignore = "needs a Metal device: cargo xtask gpu"]
+fn a_pending_frame_samples_its_slot_as_recorded() {
+    const SLOT: HeapSlot = HeapSlot(5);
+    const COLOURS: [[u8; 4]; 2] = [[200, 0, 0, 255], [0, 0, 200, 255]];
+    let sink = Arc::new(Counting::default());
+    let device = device(&sink);
+    let extent = Extent { width: SIDE, height: SIDE };
+    let size = u64::from(SIDE * SIDE * 4);
+    let image_desc = |usage| ImageDesc {
+        label: "slot",
+        format: Format::Rgba8Unorm,
+        extent,
+        mips: 1,
+        layers: 1,
+        usage,
+        memory: ImageMemory::Own,
+        sharing: Sharing::Exclusive,
+    };
+    let images = COLOURS.map(|colour| {
+        let usage = ImageUsage::SAMPLED.union(ImageUsage::COPY_DESTINATION);
+        let image = device.create_image(&image_desc(usage)).expect("an image");
+        let source = device
+            .create_buffer(&BufferDesc {
+                label: "slot",
+                size,
+                usage: BufferUsage::COPY_SOURCE,
+                memory: MemoryClass::Upload,
+                sharing: Sharing::Exclusive,
+            })
+            .expect("a buffer");
+        let texels = colour.repeat((SIDE * SIDE) as usize);
+        device
+            .write_buffer(source, 0, size, &mut |bytes| bytes.copy_from_slice(&texels))
+            .expect("the write");
+        let mut encoder = device.create_encoder(QueueRole::Graphics, "slot").expect("an encoder");
+        encoder.transition_buffers(&[BufferTransition {
+            buffer: source,
+            from: on(BufferState::Undefined),
+            to: on(BufferState::CopySource),
+        }]);
+        let image_to = |from, to| ImageTransition {
+            image,
+            range: ImageRange::FIRST,
+            from: on(from),
+            to: on(to),
+        };
+        encoder.transition_images(&[image_to(ImageState::Undefined, ImageState::CopyDestination)]);
+        let rect = Rect { x: 0, y: 0, extent };
+        encoder.copy_buffer_to_image(
+            source,
+            image,
+            &[BufferImageCopy { buffer_offset: 0, mip: 0, layer: 0, rect }],
+        );
+        encoder
+            .transition_images(&[image_to(ImageState::CopyDestination, ImageState::SampledRead)]);
+        run(&device, encoder);
+        image
+    });
+    let sampler = device.create_sampler(&SamplerDesc {
+        magnify: Filter::Nearest,
+        minify: Filter::Nearest,
+        mip: Filter::Nearest,
+        address_u: AddressMode::ClampToEdge,
+        address_v: AddressMode::ClampToEdge,
+    });
+    let sampler = sampler.expect("a sampler");
+    let shader = |name| suite_shader(name, Cooked::Msl).expect("the suite's cooked shaders");
+    let (vertex, fragment) = (shader("sample.vs_main"), shader("sample.fs_main"));
+    let pipeline = device
+        .create_graphics_pipeline(&GraphicsPipelineDesc {
+            label: "slot",
+            vertex: StageDesc { shader: &vertex, constants: &[] },
+            fragment: Some(StageDesc { shader: &fragment, constants: &[] }),
+            colour: &[ColourTargetDesc { format: Format::Rgba8Unorm, write_mask: WriteMask::ALL }],
+            depth: None,
+            cull: Cull::None,
+        })
+        .expect("a pipeline");
+    device.write_heap_slot(SLOT, images[0]).expect("the slot's write");
+    let usage = ImageUsage::COLOUR.union(ImageUsage::COPY_SOURCE);
+    let target = device.create_image(&image_desc(usage)).expect("an image");
+    let out = readback(&device, size);
+    let mut encoder = device.create_encoder(QueueRole::Graphics, "slot").expect("an encoder");
+    encoder.transition_images(&[ImageTransition {
+        image: target,
+        range: ImageRange::FIRST,
+        from: on(ImageState::Undefined),
+        to: on(ImageState::ColourAttachment),
+    }]);
+    encoder.begin_render_pass(&RenderPass {
+        label: "slot",
+        colour: &[ColourAttachment {
+            target: Target { image: target, mip: 0, layer: 0 },
+            load: Load::Clear([0.0; 4]),
+            store: Store::Store,
+            local_read: false,
+        }],
+        depth: None,
+        reach: PassReach { slots: &[SLOT], buffers: &[] },
+    });
+    encoder.bind_graphics_pipeline(pipeline);
+    // `sample.slang`'s block: the slot, the samplers of either half, and the side.
+    encoder.push_slot(0, SLOT);
+    encoder.push_bytes(4, &sampler.0.to_le_bytes());
+    encoder.push_bytes(8, &sampler.0.to_le_bytes());
+    encoder.push_bytes(12, &SIDE.to_le_bytes());
+    encoder.draw(0..3, 0..1);
+    encoder.end_pass();
+    copy_out(&mut *encoder, target, ImageState::ColourAttachment, out, extent);
+    let [host, timeline] = [0, 1].map(|_| device.create_timeline(0).expect("a timeline"));
+    let release = TimelinePoint { timeline: host, value: 1 };
+    let done = TimelinePoint { timeline, value: 1 };
+    // Kept to the end: an encoder's drop waits for its submit.
+    let mut held = [encoder];
+    device
+        .submit(
+            QueueRole::Graphics,
+            Submit { encoders: &mut held, waits: &[release], signals: &[done] },
+        )
+        .expect("the submit");
+    let written = device.write_heap_slot(SLOT, images[1]);
+    device.signal_timeline(release).expect("the host's signal");
+    reached(&device, done);
+    let wrong = texels_not(&device, out, size, COLOURS[0]);
+    eprintln!("measured: the write under the pending frame {written:?}, {wrong} texels not its");
+    assert_eq!(wrong, 0, "texels not the image the frame was recorded with; the write {written:?}");
+    let refused = written.expect_err("a write of a slot a pending frame samples");
+    assert_eq!(Rule::of(&refused), Some(Rule::HeapWrite), "{refused}");
+    drop(held);
+    drop(device);
+    assert_eq!(sink.count(), 0, "{:?}", sink.texts());
+}
+
+/// Verification row 184 with this crate's own encoders: a point a submit signals is reached
+/// only once the lagging work before it has run. Each round a lagging dispatch writes the
+/// round's value through an address into a `Readback` buffer, then the point is signalled by
+/// a submit of no encoders after it, by the same submit after a render encoder's clear and a
+/// blit encoder's copy, or by the same submit after a second dispatch; the host waits for the
+/// point and reads the value. Metal runs a queue's command buffers at once where nothing
+/// orders them, so the point waits for the writer by the submit's chain of events alone
+/// (the README, "Queues by role").
+#[test]
+#[ignore = "needs a Metal device: cargo xtask gpu"]
+fn a_point_is_reached_only_after_the_lagging_work_before_it() {
+    const ROUNDS: u32 = 30;
+    const LAYOUTS: [&str; 3] = ["a later submit", "a clear and a copy", "a second dispatch"];
+    let sink = Arc::new(Counting::default());
+    let device = device(&sink);
+    let store = kernel(&device, "store.cs_main");
+    let lag = LagRate::store(&device, store, QueueRole::Graphics).lag(Duration::from_millis(10));
+    let buffer = |label, usage, memory| {
+        let desc = BufferDesc { label, size: 4, usage, memory, sharing: Sharing::Exclusive };
+        device.create_buffer(&desc).expect("a buffer")
+    };
+    let written = buffer(
+        "written",
+        BufferUsage::DEVICE_ADDRESS.union(BufferUsage::COPY_DESTINATION),
+        MemoryClass::Readback,
+    );
+    let scratch = buffer("scratch", BufferUsage::DEVICE_ADDRESS, MemoryClass::Device);
+    let copied = readback(&device, 4 * 4 * 4);
+    let extent = Extent { width: 4, height: 4 };
+    let image = device
+        .create_image(&ImageDesc {
+            label: "cleared",
+            format: Format::Rgba8Unorm,
+            extent,
+            mips: 1,
+            layers: 1,
+            usage: ImageUsage::COLOUR.union(ImageUsage::COPY_SOURCE),
+            memory: ImageMemory::Own,
+            sharing: Sharing::Exclusive,
+        })
+        .expect("an image");
+    let timeline = device.create_timeline(0).expect("a timeline");
+    // One dispatch of `store` writing `value` into `target` after `rounds`.
+    let dispatch = |encoder: &mut dyn Encoder, target, from, rounds: u32, value: u32| {
+        encoder.transition_buffers(&[BufferTransition {
+            buffer: target,
+            from: on(from),
+            to: on(BufferState::ShaderWrite),
+        }]);
+        let declared = [BufferReach { buffer: target, state: BufferState::ShaderWrite }];
+        encoder.begin_compute_pass(&ComputePass {
+            label: "order",
+            reach: PassReach { slots: &[], buffers: &declared },
+        });
+        encoder.bind_compute_pipeline(store);
+        encoder.push_address(0, target, 0);
+        encoder.push_bytes(8, &1u32.to_le_bytes());
+        encoder.push_bytes(12, &rounds.to_le_bytes());
+        encoder.push_bytes(16, &value.to_le_bytes());
+        encoder.dispatch([1, 1, 1]);
+        encoder.end_pass();
+    };
+    let mut early = [0; LAYOUTS.len()];
+    let mut value = 0;
+    for _ in 0..ROUNDS {
+        for (layout, wrong) in early.iter_mut().enumerate() {
+            value += 1;
+            let done = TimelinePoint { timeline, value: u64::from(value) };
+            let from = if value == 1 { BufferState::Undefined } else { BufferState::HostRead };
+            let mut writer = device.create_encoder(QueueRole::Graphics, "writer").expect("one");
+            dispatch(&mut *writer, written, from, lag.rounds(), value);
+            writer.transition_buffers(&[BufferTransition {
+                buffer: written,
+                from: on(BufferState::ShaderWrite),
+                to: on(BufferState::HostRead),
+            }]);
+            let mut later = device.create_encoder(QueueRole::Graphics, "later").expect("one");
+            match layout {
+                0 => {}
+                1 => {
+                    later.transition_images(&[ImageTransition {
+                        image,
+                        range: ImageRange::FIRST,
+                        from: on(ImageState::Undefined),
+                        to: on(ImageState::ColourAttachment),
+                    }]);
+                    later.begin_render_pass(&RenderPass {
+                        label: "clear",
+                        colour: &[ColourAttachment {
+                            target: Target { image, mip: 0, layer: 0 },
+                            load: Load::Clear([0.0, 1.0, 0.0, 1.0]),
+                            store: Store::Store,
+                            local_read: false,
+                        }],
+                        depth: None,
+                        reach: PassReach::NOTHING,
+                    });
+                    later.end_pass();
+                    copy_out(&mut *later, image, ImageState::ColourAttachment, copied, extent);
+                }
+                _ => dispatch(&mut *later, scratch, BufferState::Undefined, 0, value),
+            }
+            let mut encoders = if layout == 0 { vec![writer] } else { vec![writer, later] };
+            let signals: &[TimelinePoint] = if layout == 0 { &[] } else { &[done] };
+            device
+                .submit(
+                    QueueRole::Graphics,
+                    Submit { encoders: &mut encoders, waits: &[], signals },
+                )
+                .expect("the submit");
+            if layout == 0 {
+                let none: &mut [Box<dyn Encoder>] = &mut [];
+                device
+                    .submit(
+                        QueueRole::Graphics,
+                        Submit { encoders: none, waits: &[], signals: &[done] },
+                    )
+                    .expect("the empty submit");
+            }
+            reached(&device, done);
+            let mut got = 0;
+            device
+                .read_buffer(written, 0, 4, &mut |bytes| {
+                    got = u32::from_le_bytes(bytes.try_into().expect("a word"));
+                })
+                .expect("the read");
+            *wrong += usize::from(got != value);
+            drop(encoders);
+        }
+    }
+    eprintln!("measured: points reached before the lagging write, by layout: {early:?}");
+    let all: Vec<_> = LAYOUTS.iter().zip(early).collect();
+    assert!(early.iter().all(|&n| n == 0), "points reached before the write: {all:?}");
+    drop(device);
+    assert_eq!(sink.count(), 0, "{:?}", sink.texts());
 }

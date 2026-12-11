@@ -1,8 +1,10 @@
 //! The renderer on a Vulkan device (`README.md`, "Proof"): the rows that need a shader to
 //! run, each an ignored test that `cargo xtask gpu` runs in a process of its own under the
 //! Khronos layer and, under MoltenVK, Metal's API and shader validation, and judges by
-//! decision 5.10's rule: any message fails it. The shaders are `shaders/renderer/`'s, which
-//! the run cooks into the directory `LACTOSE_GPU_SHADERS` names.
+//! decision 5.10's rule: any message fails it. Its Metal step runs them again on native
+//! Metal, under Metal's API and shader validation, with the cooked MSL ([`on_metal`]). The
+//! shaders are `shaders/renderer/`'s, which the run cooks into the directory
+//! `LACTOSE_GPU_SHADERS` names.
 //!
 //! Under rhi-api the layer's synchronisation validation tracks no shader access, and every
 //! dependency between the scatter and the draw passes through device addresses, so a clean
@@ -48,6 +50,8 @@ use lactose_rhi_api::{
     ImageHandle, ImageMemory, ImageState, ImageUsage, MemoryClass, Message, MessageSink, PassReach,
     QueueRole, Rect, SAMPLERS_DEFAULT, Sharing, StageDesc, StateOn, Submit, TimelinePoint,
 };
+#[cfg(target_os = "macos")]
+use lactose_rhi_metal::MetalDevice;
 use lactose_rhi_vulkan::VulkanDevice;
 use lactose_task::{Executor, JobContext};
 
@@ -88,9 +92,15 @@ impl MessageSink for Kept {
     }
 }
 
-/// A device on the adapter `LACTOSE_GPU_ADAPTER` names, or the loader's first, with the
-/// default heap and sampler table and no surface.
-fn vulkan(sink: &Arc<Kept>) -> Arc<dyn Device> {
+/// Whether the run asks for native Metal: `LACTOSE_GPU_BACKEND` is `metal`, as the Metal step
+/// of `cargo xtask gpu` sets it. Otherwise the device is Vulkan's.
+fn on_metal() -> bool {
+    std::env::var("LACTOSE_GPU_BACKEND").is_ok_and(|backend| backend == "metal")
+}
+
+/// A device of the backend [`on_metal`] names, on the adapter `LACTOSE_GPU_ADAPTER` names or
+/// the first, with the default heap and sampler table and no surface.
+fn make_device(sink: &Arc<Kept>) -> Arc<dyn Device> {
     let request = DeviceRequest {
         adapter: std::env::var("LACTOSE_GPU_ADAPTER").ok(),
         surface: None,
@@ -99,14 +109,25 @@ fn vulkan(sink: &Arc<Kept>) -> Arc<dyn Device> {
         pipeline_cache: Vec::new(),
         messages: Arc::clone(sink) as _,
     };
+    if on_metal() {
+        #[cfg(target_os = "macos")]
+        return Arc::new(MetalDevice::new(request).expect("a Metal device"));
+        #[cfg(not(target_os = "macos"))]
+        panic!("native Metal is asked for off macOS");
+    }
     Arc::new(VulkanDevice::new(request).expect("a Vulkan device"))
 }
 
-/// The cooked shader `<dir>/<source>.<entry>`, which `cargo xtask gpu` cooks from
-/// `shaders/` into the directory `LACTOSE_GPU_SHADERS` names.
+/// The extension of the cooked shaders of the backend [`on_metal`] names.
+fn cooked_extension() -> &'static str {
+    if on_metal() { "msl" } else { "spirv" }
+}
+
+/// The cooked shader `<dir>/<source>.<entry>` for the device's backend, which `cargo xtask
+/// gpu` cooks from `shaders/` into the directory `LACTOSE_GPU_SHADERS` names.
 fn cooked(name: &str) -> CookedShader {
     let dir = std::env::var_os("LACTOSE_GPU_SHADERS").expect("LACTOSE_GPU_SHADERS is set");
-    let path = std::path::Path::new(&dir).join(format!("{name}.spirv"));
+    let path = std::path::Path::new(&dir).join(format!("{name}.{}", cooked_extension()));
     let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     CookedShader::decode(&bytes).expect("a cooked shader")
 }
@@ -122,7 +143,7 @@ fn run(test: &str, desc: Desc, body: impl FnOnce(&mut Gpu)) {
 /// [`run`]'s device and renderer, without its last word, for a test of several sessions.
 fn session(desc: Desc, body: impl FnOnce(&mut Gpu)) {
     let sink = Arc::new(Kept::default());
-    let device = vulkan(&sink);
+    let device = make_device(&sink);
     let mut gpu = Gpu::new(&device, desc);
     body(&mut gpu);
     gpu.finish();

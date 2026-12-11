@@ -431,6 +431,7 @@ cases! {
     dispatch_writes_through_an_address
     dispatches_of_one_pass_see_each_others_writes
     dispatch_indirect_reads_its_counts
+    indirect_draw_reads_indices_and_arguments_a_lagging_dispatch_wrote
 }
 
 cases! {

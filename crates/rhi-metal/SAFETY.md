@@ -88,10 +88,20 @@ close:
 ### Committed command buffers (`raw.rs`, `submit.rs`, `device.rs`)
 
 - A committed command buffer is `Committed`, `Send`: it is encoded no more, and the backend
-  reads its `status` and its `error` alone, properties Metal sets from its completion thread,
-  which `MTLCommandBuffer.h` declares atomic (`@property (readonly) MTLCommandBufferStatus
-  status;` and `@property (nullable, readonly) NSError *error;`, with no `nonatomic`).
-  `read_queue` reads them outside the records' lock, on counts it took under it.
+  reads its `status`, its `error`, and its `GPUStartTime` and `GPUEndTime` alone, properties
+  Metal sets from its completion thread, which `MTLCommandBuffer.h` declares atomic
+  (`@property (readonly) MTLCommandBufferStatus status;`, `@property (nullable, readonly)
+  NSError *error;` and `@property (readonly) CFTimeInterval GPUStartTime;`, `GPUEndTime`
+  alike, with no `nonatomic`). `read_queue` reads them outside the records' lock, on counts
+  it took under it, and the two times (`span`) only of a submit whose every command buffer
+  read ended, so that Metal has set both: a buffer whose `GPUEndTime` reads zero ran no
+  timed work and is left out. What `MetalDevice::gpu_time` reads is the numbers so kept
+  (`Timed`), never a command buffer let go.
+- `MetalDevice::gpu_time` calls `waitUntilCompleted` on the command buffers of a submit
+  whose queue's event has passed it but which no read has yet seen end: committed, past
+  their last command, so the wait returns once Metal's completion thread has run; it holds
+  no lock and blocks the calling thread alone, and the clones it waits on are dropped before
+  the second reading.
 - A command encoder's `useResource` does not retain the resource (`MTLRenderCommandEncoder.h`,
   `MTLComputeCommandEncoder.h`), so a submit keeps with its committed command buffers an
   `Arc` of every buffer, image and pipeline its encoders recorded, and its gates and point
@@ -195,7 +205,7 @@ Every lock is a `std::sync::Mutex`, taken through `lock`, which passes a poisoni
 |---|---|---|
 | `Shared::queues[q]` | nothing: the order of a queue's commits | `submit`, from its timelines' reads to the last commit |
 | `Shared::heap_state` | the samplers' objects and the retired ones | `write_heap_slot`, `clear_heap_slot`, `create_sampler`, `destroy_sampler`, and the device's making |
-| `Shared::records` (`Held`) | every record, and each queue's kept submits (`in_flight`) | every `Device` method that checks or updates a record; `read_queue`, twice, around its reads of status; `submit`'s checks and stamp, and the hold that keeps its command buffers |
+| `Shared::records` (`Held`) | every record, each queue's kept submits (`in_flight`), and each queue's latest 256 submits seen to end with their GPU intervals (`timed`) | every `Device` method that checks or updates a record; `read_queue`, twice, around its reads of status, the second adding the ended submits' intervals; `submit`'s checks and stamp, and the hold that keeps its command buffers; `MetalDevice::gpu_time`'s reading, once or twice, each after a read of the queues |
 | a table entry's (`table.rs`) | one handle's object | an insert or a removal, after the records' hold that allocated or freed the handle; each resolve, by a `Device` method or an encoder |
 | a heap slot's (`Shared::slots`) | one slot's image | a heap write, after its first records' hold; a pass that declares the slot, as it begins |
 
