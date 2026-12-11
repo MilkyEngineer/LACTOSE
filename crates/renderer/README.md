@@ -2023,12 +2023,11 @@ pass's imageblock on a tile-based GPU, plus the depth.
   held to four limits, each of which the specification lets be four:
   `maxColorAttachments` and `maxFragmentOutputAttachments` for the six outputs, and
   `maxPerStageDescriptorInputAttachments` and `maxDescriptorSetInputAttachments` for the
-  five inputs. `lactose-rhi-vulkan` reports `maxColorAttachments` alone today and makes
-  its input set's layout for that many, so on a device whose input limits are lower a
-  safe call breaks a rule of the API; the M1's drivers report 8, 8 and 256 or more. The
-  fix is `cull`'s first commit, with the suite's case: `colour_attachments` becomes the
-  least of the four, and this check of six then holds all of them ("The G-buffer's
-  calls").
+  five inputs. From `cull`'s first commit, with the suite's case, `lactose-rhi-vulkan`
+  reports `colour_attachments` as the least of the four, where it reported
+  `maxColorAttachments` alone and made its input set's layout for that many, so this
+  check of six holds all of them ("The G-buffer's calls"); the M1's drivers report 8, 8
+  and 256 or more.
 - **What the bytes cost.** Where the targets are memoryless they are tile memory and are
   never stored; under MoltenVK, whose local read ends and restarts the Metal pass (D154),
   and on a desktop GPU they are 28 bytes a pixel of device memory, 103 MB at 2560 by

@@ -444,6 +444,18 @@ const KHR_SURFACE_MAINTENANCE1: &CStr = c"VK_KHR_surface_maintenance1";
 /// `VK_KHR_swapchain_maintenance1`, as above.
 const KHR_SWAPCHAIN_MAINTENANCE1: &CStr = c"VK_KHR_swapchain_maintenance1";
 
+/// How many colour attachments a pass may have: the least of the four limits a pass's colour
+/// outputs and its inputs are held to. A pass of the G-buffer's form writes each attachment
+/// from the fragment stage and reads all but the first as an input attachment, and Vulkan's
+/// least for each of the four is 4 (the GPU review of `lighting-design`, G3).
+fn colour_attachments(limits: &vk::PhysicalDeviceLimits) -> u32 {
+    limits
+        .max_color_attachments
+        .min(limits.max_fragment_output_attachments)
+        .min(limits.max_per_stage_descriptor_input_attachments)
+        .min(limits.max_descriptor_set_input_attachments)
+}
+
 /// A viewport bound rounded inward to a whole texel.
 fn bounds(range: [f32; 2], vendor: u32) -> [i32; 2] {
     let low = range[0].ceil() as i32;
@@ -751,7 +763,7 @@ fn device(
     // writes its colour attachments; the sampler table's entries and its placeholder are all
     // live samplers. The heap's set layout is asked of the driver as it is made
     // (`Heap::new`), as a driver may support fewer descriptors in one set than these name.
-    let inputs = u64::from(limits.max_color_attachments.min(32));
+    let inputs = u64::from(colour_attachments(&limits).min(32));
     let fragment = u64::from(request.heap_slots) + u64::from(request.samplers) + 2 * inputs;
     let resource_limits = [
         (
@@ -947,7 +959,7 @@ fn device(
         },
         heap_slots: request.heap_slots,
         samplers: request.samplers,
-        colour_attachments: limits.max_color_attachments,
+        colour_attachments: colour_attachments(&limits),
         compute_groups: limits.max_compute_work_group_count,
         viewport_extent: limits.max_viewport_dimensions,
         viewport_bounds: bounds(limits.viewport_bounds_range, properties.vendor_id),
@@ -1052,8 +1064,8 @@ mod tests {
     use lactose_rhi_api::{Message, MessageSink, MessageSource};
 
     use super::{
-        APPLE, KHR_SWAPCHAIN_MAINTENANCE1, Sink, bounds, disabled_driver, families, on_message,
-        swapchain_extensions,
+        APPLE, KHR_SWAPCHAIN_MAINTENANCE1, Sink, bounds, colour_attachments, disabled_driver,
+        families, on_message, swapchain_extensions,
     };
 
     fn family(flags: vk::QueueFlags, count: u32) -> vk::QueueFamilyProperties {
@@ -1192,6 +1204,27 @@ mod tests {
         assert_eq!(bounds([-32768.0, 32767.0], APPLE), [-16384, 16383]);
         assert_eq!(bounds([-32768.0, 32767.0], 0x10DE), [-32768, 32767]);
         assert_eq!(bounds([-8192.5, 8191.5], 0x10DE), [-8192, 8191]);
+    }
+
+    /// Each of the four limits, alone the least, is the count reported.
+    #[test]
+    fn colour_attachments_are_the_least_of_the_four_limits() {
+        let limits = |outputs: [u32; 4]| vk::PhysicalDeviceLimits {
+            max_color_attachments: outputs[0],
+            max_fragment_output_attachments: outputs[1],
+            max_per_stage_descriptor_input_attachments: outputs[2],
+            max_descriptor_set_input_attachments: outputs[3],
+            ..Default::default()
+        };
+        // The M1's drivers' figures.
+        assert_eq!(colour_attachments(&limits([8, 8, 256, 256])), 8);
+        // Four figures that differ, each limit the least in turn.
+        for least in 0..4 {
+            let mut outputs = [12, 9, 7, 6];
+            outputs.rotate_right(least);
+            outputs[least] = 5;
+            assert_eq!(colour_attachments(&limits(outputs)), 5, "{outputs:?}");
+        }
     }
 
     /// A swapchain's maintenance extension is of a form the instance enabled for its

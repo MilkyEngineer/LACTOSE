@@ -45,6 +45,10 @@ pub(super) const BODIES: &[(&str, Body)] = &[
     ("two_threads_record_at_once", two_threads_record_at_once),
     ("triangle_matches_the_reference", triangle_matches_the_reference),
     ("local_read_sees_what_the_pass_wrote", local_read_sees_what_the_pass_wrote),
+    (
+        "g_buffer_of_six_targets_is_read_through_the_local_read",
+        g_buffer_of_six_targets_is_read_through_the_local_read,
+    ),
     ("clear_and_keep_load_as_described", clear_and_keep_load_as_described),
     ("viewport_and_scissor_place_the_triangles", viewport_and_scissor_place_the_triangles),
     ("draw_parameters_reach_the_shader", draw_parameters_reach_the_shader),
@@ -1508,6 +1512,130 @@ fn memoryless_g_buffer_is_lit_in_its_pass(ctx: &Ctx<'_>) -> Applies {
     }
     let got = local_read(ctx, &*device, written);
     compare(ctx, &got, "the G-buffer lit in its pass", lit);
+    Ok(())
+}
+
+/// The G-buffer's six targets in the renderer's formats: the lit target, then the five
+/// `targets.slang` writes and reads back through the local read.
+const SIX: [Format; 6] = [
+    Format::Rgba8Unorm,
+    Format::Rgba8Srgb,
+    Format::Rgba8Unorm,
+    Format::Rgba16Float,
+    Format::Rgba16Float,
+    Format::R32Float,
+];
+
+/// `targets.slang`'s readers, each writing one input to the lit target.
+const READERS: [&str; 5] = ["fs_base", "fs_normal", "fs_emissive", "fs_motion", "fs_distance"];
+
+/// `targets.slang`'s `normal_bytes`: the normal word's four bytes at pixel `(x, y)`, each of
+/// which takes all 256 values over the target.
+fn normal_bytes(x: u32, y: u32) -> [u8; 4] {
+    let i = x + W * y;
+    [
+        (i & 255) as u8,
+        ((i >> 4) & 255) as u8,
+        ((i * 167 + 89) & 255) as u8,
+        (((i >> 4) * 73 + 200) & 255) as u8,
+    ]
+}
+
+/// What `reader` leaves in the lit target at pixel `(x, y)`.
+fn read_back(reader: &str, x: u32, y: u32) -> [u8; 4] {
+    let (x8, y8) = (x as u8, y as u8);
+    match reader {
+        "fs_base" => [x8, y8, 200, 77],
+        "fs_normal" => normal_bytes(x, y),
+        "fs_emissive" => [x8, y8, (x + y) as u8, 52],
+        "fs_motion" => [x8, y8, 30, 47],
+        _ => [x8, y8, 150, 255],
+    }
+}
+
+/// One pass of `targets.slang`: the five written, the local read, then `reader` writes the
+/// lit target. Returns the lit target and, where the five have memory of their own, the
+/// normal target, stored and copied out.
+fn six_targets(
+    ctx: &Ctx<'_>,
+    device: &dyn Device,
+    memoryless: bool,
+    reader: &str,
+) -> (Vec<[u8; 4]>, Option<Vec<[u8; 4]>>) {
+    let output = target(ctx, device);
+    let usage = ImageUsage::COLOUR.union(ImageUsage::INPUT);
+    let written: Vec<ImageHandle> = SIX[1..]
+        .iter()
+        .enumerate()
+        .map(|(at, &format)| {
+            let desc = if memoryless {
+                let usage = usage.union(ImageUsage::TRANSIENT);
+                crate::ImageDesc {
+                    memory: ImageMemory::Memoryless,
+                    ..image_desc(format, EXTENT, usage)
+                }
+            } else if at == 1 {
+                image_desc(format, EXTENT, usage.union(ImageUsage::COPY_SOURCE))
+            } else {
+                image_desc(format, EXTENT, usage)
+            };
+            ctx.image(device, &desc)
+        })
+        .collect();
+    let masks = |lit: bool| -> Vec<(Format, WriteMask)> {
+        let mask = |at: usize| if (at == 0) == lit { WriteMask::ALL } else { WriteMask::NONE };
+        SIX.iter().enumerate().map(|(at, &format)| (format, mask(at))).collect()
+    };
+    let writes = pipeline(ctx, device, "targets", "fs_write", &masks(false), None, Cull::None, &[]);
+    let lights = pipeline(ctx, device, "targets", reader, &masks(true), None, Cull::None, &[]);
+    let mut encoder = ctx.encoder(device, G);
+    let mut transitions =
+        vec![image_to(output, ImageState::Undefined, ImageState::ColourAttachment, G)];
+    transitions.extend(
+        written.iter().map(|&w| image_to(w, ImageState::Undefined, ImageState::LocalRead, G)),
+    );
+    encoder.transition_images(&transitions);
+    let mut colour = vec![attachment(output, Load::Clear([0.0; 4]), Store::Store, false)];
+    colour.extend(written.iter().enumerate().map(|(at, &w)| {
+        let store = if !memoryless && at == 1 { Store::Store } else { Store::DontCare };
+        attachment(w, Load::Clear([0.0; 4]), store, true)
+    }));
+    begin(&mut *encoder, &colour, PassReach::NOTHING);
+    encoder.bind_graphics_pipeline(writes);
+    encoder.draw(0..3, 0..1);
+    encoder.local_read();
+    encoder.bind_graphics_pipeline(lights);
+    encoder.draw(0..3, 0..1);
+    encoder.end_pass();
+    let out = image_out(ctx, device, &mut *encoder, output, ImageState::ColourAttachment);
+    let normal = (!memoryless)
+        .then(|| image_out(ctx, device, &mut *encoder, written[1], ImageState::LocalRead));
+    run(ctx, device, G, &mut [encoder]);
+    (pixels(ctx, device, out), normal.map(|normal| pixels(ctx, device, normal)))
+}
+
+fn g_buffer_of_six_targets_is_read_through_the_local_read(ctx: &Ctx<'_>) -> Applies {
+    if ctx.set.colour_attachments < 6 {
+        return Err("fewer than six colour attachments");
+    }
+    let device = ctx.device();
+    // In memory of their own, then memoryless where the request keeps them across the local
+    // read or is not honoured.
+    let lost = ctx.set.memoryless_colour && !ctx.set.memoryless_survives_local_read;
+    for memoryless in [false, true] {
+        if memoryless && lost {
+            continue;
+        }
+        for reader in READERS {
+            let (lit, normal) = six_targets(ctx, &*device, memoryless, reader);
+            let what = format!("{reader} (memoryless {memoryless})");
+            compare(ctx, &lit, &what, |x, y| Some(read_back(reader, x, y)));
+            if let Some(normal) = normal {
+                let what = "the normal target, stored and copied out";
+                compare(ctx, &normal, what, |x, y| Some(normal_bytes(x, y)));
+            }
+        }
+    }
     Ok(())
 }
 

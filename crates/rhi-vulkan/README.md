@@ -57,7 +57,11 @@ images are colour attachments and nothing else, and nothing that ships turns it 
   above the heap and sampler table the request asks for: the update-after-bind sampled
   images and samplers, per stage and per set, `maxPerStageUpdateAfterBindResources` against
   the heap, the table and a pass's attachments together, and `maxSamplerAllocationCount`
-  against the table and its placeholder. It must offer host-visible memory. A lack is
+  against the table and its placeholder. `colour_attachments` is the least of the four limits
+  a pass's colour outputs and its inputs are held to, `maxColorAttachments`,
+  `maxFragmentOutputAttachments`, `maxPerStageDescriptorInputAttachments` and
+  `maxDescriptorSetInputAttachments`, since a pass of the G-buffer's form writes each
+  attachment and reads all but the first as an input. It must offer host-visible memory. A lack is
   `Unsupported`, naming it. Each optional capability the adapter offers is
   enabled and reported.
 - **Queues by role.** The graphics queue is the first of a family that draws and computes.
