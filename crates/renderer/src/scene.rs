@@ -256,10 +256,11 @@ pub struct SceneStats {
     /// The clusters those frames found no entry for.
     pub clusters_dropped: u64,
     /// The lights left out of a frame's set because the set was past
-    /// [`GBufferDesc::lights`](crate::GBufferDesc::lights) or no region was open: the sum
-    /// of [`LightStats::dropped`](crate::LightStats::dropped) over every call of
-    /// [`Renderer::lights`], which is [`Pool::Lights`]' `refused`. Zero on a renderer with
-    /// no lighting.
+    /// [`GBufferDesc::lights`](crate::GBufferDesc::lights): the sum of
+    /// [`LightStats::dropped`](crate::LightStats::dropped) over every call of
+    /// [`Renderer::lights`] made with a region open, which is [`Pool::Lights`]' `refused`
+    /// at every moment. A call made with no region open, whose every light is `dropped`,
+    /// adds nothing: no capacity turned those away. Zero on a renderer with no lighting.
     pub lights_dropped: u64,
 }
 
@@ -304,8 +305,10 @@ pub enum Pool {
     /// [`GBufferDesc::lights`](crate::GBufferDesc::lights), in records: the lights a
     /// frame is handed (D177). A pool of the frame: `used` is the records the last
     /// prepared frame is lit by and `peak` the most a frame was, and `refused` counts the
-    /// lights dropped, over every call of [`Renderer::lights`]. Its capacity is zero on a
-    /// renderer with no lighting, where nothing is counted.
+    /// lights the capacity left out, over every call of [`Renderer::lights`] made with a
+    /// region open; the lights of a call made with none are in that call's
+    /// [`LightStats`](crate::LightStats) alone. Its capacity is zero on a renderer with no
+    /// lighting, where nothing is counted.
     Lights,
 }
 

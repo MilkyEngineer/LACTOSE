@@ -240,9 +240,13 @@ impl Pipeline {
 /// G-buffer packs and the lighting consumes, on the deferred path and on the forward one
 /// (`docs/proposals/artist-surfaces.md`). **Its fields, their order, types, units and
 /// ranges are frozen** (decision 5.21, D177): a change is a cook break for every cooked
-/// surface. It is never in a buffer, so it has no byte layout; a shader declares it as the
-/// same fields in the same order (`README.md`, "The G-buffer's shader interface").
+/// surface. It is never in a buffer, and no byte of a frame is its layout; a shader
+/// declares it as the same fields in the same order (`README.md`, "The G-buffer's shader
+/// interface"). The order frozen is the order the fields are declared in here, and the
+/// type is `repr(C)` for that alone: its offsets then follow the declaration, so a build
+/// can hold the order by them, as `tests/lit_consumers.rs` does.
 #[derive(Clone, Copy, PartialEq, Debug)]
+#[repr(C)]
 pub struct SurfaceSample {
     /// The base colour, linear, each channel from zero to one.
     pub base_colour: [f32; 3],
@@ -379,8 +383,11 @@ impl GBufferTexel {
     ///   above zero and minus one below it. Each coordinate is `round((p * 0.5 + 0.5) *
     ///   65535)`, `x` in the word's bits 0 to 15 and `y` in bits 16 to 31. A stage writes
     ///   each byte `k` of the word to its channel as the float `(k + 0.25) / 255`, which a
-    ///   device stores as `k` whether its conversion rounds to nearest or truncates, so no
-    ///   device's rounding is in this word.
+    ///   device stores as `k` where its conversion rounds to nearest or truncates, as
+    ///   Metal's does by its specification and D3D-class hardware's by its rule of 0.6 of
+    ///   a unit: there no device's rounding is in this word. Vulkan's text allows either
+    ///   neighbour, `k` or `k + 1`, so on a Vulkan device a readback holds the word and
+    ///   the specification does not (`README.md`, "The G-buffer").
     /// - `emissive`: the three channels and the roughness, each as the nearest half
     ///   float, a channel above the largest finite half float as that.
     /// - `motion`: `motion`'s two components, each clamped to the finite half floats'

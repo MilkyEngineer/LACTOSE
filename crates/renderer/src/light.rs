@@ -67,7 +67,11 @@ pub struct LightStats {
     /// The lights that light nothing and have no record ([`LightRecord::of`] gave `None`).
     pub unlit: u32,
     /// The lights left out because the frame's records were full, or because no region
-    /// was open: the last of the set, in its order.
+    /// was open: the last of the set, in its order. Both causes are in this one count,
+    /// and the caller knows which, since [`Renderer::open`] told it whether a region is
+    /// open. The renderer's own counts, [`Pool::Lights`](crate::Pool::Lights)' `refused`
+    /// and [`SceneStats::lights_dropped`](crate::SceneStats::lights_dropped), have the
+    /// first cause alone.
     pub dropped: u32,
 }
 
@@ -359,11 +363,13 @@ impl Renderer {
     ///
     /// A light that lights nothing has no record and is counted in `unlit`. Lights beyond
     /// the frame's capacity (`GBufferDesc::lights`) are left out, the last of the set
-    /// first, and counted in `dropped`; with no region open every light is. Every call's
-    /// `dropped` is added to [`Pool::Lights`](crate::Pool::Lights)' `refused` and to
-    /// [`SceneStats::lights_dropped`](crate::SceneStats::lights_dropped), a call that
-    /// returns an error adding nothing; the pool's `used` is the records of the set the
-    /// last prepared frame is lit by.
+    /// first, and counted in `dropped`; with no region open every light is. The `dropped`
+    /// of a call made with a region open, which is what the capacity left out, is added
+    /// to [`Pool::Lights`](crate::Pool::Lights)' `refused` and to
+    /// [`SceneStats::lights_dropped`](crate::SceneStats::lights_dropped), which are equal
+    /// at every moment. A call made with no region open adds to neither, since no
+    /// capacity turned its lights away, and neither does a call that returns an error.
+    /// The pool's `used` is the records of the set the last prepared frame is lit by.
     ///
     /// # Errors
     ///

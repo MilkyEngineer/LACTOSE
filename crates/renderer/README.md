@@ -253,7 +253,7 @@ amendment. `tests/lit_consumers.rs` has a section for each that writes code.
 | Consumer | Needs | Given by |
 |---|---|---|
 | `cull` | The pass its sixteen draws go into, which it writes before `lighting` exists, with `with_g_buffer`, the G-buffer's two stages and the surface switch they call; the G-buffer pipelines' state and how sixteen are made from two stages; where the pass is in the frame; each rule of its stages as a function of the host, and each target read back on a device against it; the count of draws on null; what the pass asks of a backend that no case of rhi-api's suite shows, as its first commit | `Renderer::with_g_buffer` with `GBufferDesc::lighting` at `None`, a frame that ends at the G-buffer, in which the five targets have memory of their own and a copy pass reads one back on every backend; `ColourTargets::of(PassType::GBuffer, lit)`, `PassType::depth`, `Pipeline::cull`, `shader::AXES_CONSTANT`; `GBufferFrame::{geometry, targets}` and `DeclaredFrame::triangles`; "The geometry pass", whose draws are criterion 1(a)'s; `MaterialRecord::sample`, `MotionView::{step, motion, to_bytes}`, `GBufferTexel::{pack, surface, motion}` and "The G-buffer" for what a readback holds, "The standard surface" and "Motion"; "The G-buffer's calls", "What neither spike nor the suite shows": the suite's case of six colour attachments in `Target`'s formats, five read through the local read, and the four limits `Capabilities::colour_attachments` is the least of |
-| `lighting` | What `cull` leaves: every other stage's interface; the lights' hand-over, records, bins and pool; each of its stages' rules as a function of the host; the reference and its tolerance; the local read and its one draw in the pass `cull` wrote; the lit frame's memory on Metal with no target read back | `LightingShaders`, "The G-buffer's shader interface"; `Renderer::lights`, `LightRecord::of`, `LightHeader`, `LightBin`, `Pool::Lights`; `GBufferTexel::surface`, `ViewData::surface_point`, `LightRecord::bins`, `LightBin::of`, `SurfaceSample::lit`, `LightHeader::display`; `LIT_TOLERANCE` and "The lit image's reference", which reads `cull`'s `MaterialRecord::sample` and `GBufferTexel::pack`; "The geometry pass", steps 3 and "Memory", and "The G-buffer's calls"; `CompiledPlan::transient` for the five targets and the depth |
+| `lighting` | What `cull` leaves: every other stage's interface; the lights' hand-over, records, bins and pool; each of its stages' rules as a function of the host; the reference and its tolerance; the local read and its one draw in the pass `cull` wrote; the lit frame's memory on Metal with no target read back | `LightingShaders`, "The G-buffer's shader interface"; `Renderer::lights`, `LightRecord::of`, `LightHeader`, `LightBin`, `Pool::Lights`; `GBufferTexel::surface`, `ViewData::surface_point`, `LightRecord::bins`, `LightBin::of`, `SurfaceSample::lit`, `LightHeader::display`; `LIT_TOLERANCE` and "The lit image's reference", which reads `cull`'s `MaterialRecord::sample` and `GBufferTexel::pack`; "The geometry pass", steps 3 and "Memory", and "The G-buffer's calls"; `CompiledPlan::transient` for the five targets and the depth. Two tests of the scene compare the `used` of every pool across frames: `tests/scene_frames.rs`, whose `held()` leaves out `Samplers` and `ArrivalBytes` alone and whose departure comparisons run over the rest, and `tests/scene_consumers.rs`, over `Pool::ALL` across a refused `admit`. Their renderers are made without the lighting, where `Lights` stays zero. Once `lighting` gives the pool a `used`, a run of either on a renderer with the lighting must account for it: `Lights` is a pool of the frame, which no region's arrival or departure moves, so it is left out of those comparisons as `ArrivalBytes` is, or the frames compared are handed the same set |
 | `surface-dispatch` (the spike of decision 5.21) | The switch's one caller and its one return type, so that the spike changes what evaluates a material and nothing after it; the pass whose time it reads; the pipelines' creation time | `SurfaceSample`, frozen; `MaterialRecord::surface` and "The standard surface", where one function is the switch and each fragment stage calls it once; `GBufferFrame::geometry`; `Device::pipeline_stats` read before and after `with_g_buffer`, `PassType::PIPELINES` |
 | `terrain-design`, `terrain-impl`, and any provider that draws a lit surface | To draw into the G-buffer and be lit with the scene, from its own buffers and heap slots, with pipelines it makes itself; a test with no renderer | `RenderFeature::geometry`; `GeometryDraws::{buffer, slot, record}` and `GeometryRecorder`; `ColourTargets::of`, `PassType::depth`, `Target::{format, G_BUFFER_MASK}`; `GBufferTexel::pack`, the rule its fragment stage writes by; `HeapLayout::caller`, whose slots the client hands it; `FeatureView::with_g_buffer`, `GeometryDraws::{new, declare}` for its own test ("Providers in the geometry pass") |
 | `skin` | Whether the pre-pass keeps a pose of the frame before for the motion target: it does not. The motion target to read back, for the proof that a posed character whose instance and camera are still writes none | "Motion": a skinned vertex's motion is its instance's and the camera's. `MotionView::motion` takes the vertex the stage read, once. `GBufferFrame::targets` and `GBufferTexel::motion`, in a frame of a renderer made without the lighting, as `cull`'s readbacks are |
@@ -279,7 +279,8 @@ What this facade leaves to the lanes after it, since no signature here does:
 - **`surface-dispatch` and the decision after it: what a cooked surface reads.**
   `SurfaceInput` is the standard surface's and is not frozen.
 - **`budgets`: `GBufferDesc::lights`.** A number a file gives (decision 5.14), at most
-  `LightRecord::MAX`, read against `Pool::Lights`' `peak` and `refused`. A bin's 31 is
+  `LightRecord::MAX`, read against `Pool::Lights`' `peak` and `refused`, which counts
+  what the capacity left out and no set handed over with no region open. A bin's 31 is
   the record's layout and no capacity: no file can move it, and no counter reports a bin
   past it ("The bins").
 
@@ -1754,9 +1755,9 @@ numbers the caller allocates. `HeapLayout` divides it, lowest first:
   in each pool that could not hold it. `Entries`, `PaletteBones`, `ArrivalBytes` and
   `Lights` are pools of the frame: their `used` is the latest report's or the last
   prepared frame's. `Lights` counts lights and not requests: its `used` is the records
-  the last prepared frame is lit by, and its `refused` every light left out since the
-  renderer was made ("Lights"). `MemoryReport::compacted` is each pipeline's range, in
-  triangles.
+  the last prepared frame is lit by, and its `refused` every light the capacity left out
+  of a set since the renderer was made, and none that was handed over with no region
+  open ("Lights"). `MemoryReport::compacted` is each pipeline's range, in triangles.
 - **By class.** `device_bytes`, `upload_bytes` and `readback_bytes` are the sizes the
   renderer asked for, over every buffer it made, by `MemoryClass`; `image_bytes` the
   texel bytes of every image it holds. What a driver rounds up to is in none; the
@@ -1951,7 +1952,7 @@ pass's imageblock on a tile-based GPU, plus the depth.
 | Target | Format | Bytes | Holds | Why this format |
 |---|---|---|---|---|
 | 1, `Base` | `Rgba8Srgb` | 4 | The base colour in red, green and blue; the occlusion in alpha | A base colour is authored in eight bits through the sRGB function, and a target of that function keeps it in four bytes with no loss a texture did not have. Alpha is linear on every device |
-| 2, `Normal` | `Rgba8Unorm` | 4 | The shading normal, octahedral, as the four bytes of one word: `x` in bits 0 to 15, `y` in bits 16 to 31; red holds bits 0 to 7, green 8 to 15, blue 16 to 23 and alpha 24 to 31 | Sixteen bits a coordinate bounds the normal's error near `3e-5`, where eight bits a coordinate band a smooth highlight. The word is held as four bytes and not as `R32Uint`: MoltenVK 1.4.2 warns that blending is enabled on every pipeline with an integer attachment, though none is, and the suite and the gate fail on a driver's warning. The bytes are written and read by a rule no device's rounding enters, below |
+| 2, `Normal` | `Rgba8Unorm` | 4 | The shading normal, octahedral, as the four bytes of one word: `x` in bits 0 to 15, `y` in bits 16 to 31; red holds bits 0 to 7, green 8 to 15, blue 16 to 23 and alpha 24 to 31 | Sixteen bits a coordinate bounds the normal's error near `3e-5`, where eight bits a coordinate band a smooth highlight. The word is held as four bytes and not as `R32Uint`: MoltenVK 1.4.2 warns that blending is enabled on every pipeline with an integer attachment, though none is, and the suite and the gate fail on a driver's warning. The bytes are written and read by a rule that neither a rounding to nearest nor a truncation enters, below |
 | 3, `Emissive` | `Rgba16Float` | 8 | The emissive radiance in red, green and blue; the roughness in alpha | Radiance has no upper bound an eight-bit channel holds. The roughness, squared twice by the model, takes the precision the fourth channel has |
 | 4, `Motion` | `Rgba16Float` | 8 | The motion in red and green; the metallic factor in blue; the shading model in alpha | A motion is signed and is read to a fraction of a pixel: a half float holds a sixteenth of a pixel at 2560 across for a motion under 64 pixels. Its two free channels spare a sixth target |
 | 5, `Distance` | `R32Float` | 4 | The clip position's `w`: the distance from the eye along the view's forward axis, in metres. Zero where no surface was drawn | A local read reaches colour attachments and never the depth, so the position is rebuilt from a colour target; 32 bits hold the `w` the vertex stage computed |
@@ -1961,16 +1962,24 @@ pass's imageblock on a tile-based GPU, plus the depth.
   to `Rgba8Srgb` and to a half float is the device's: it may differ from `pack` by one
   unit of the texel where `pack` is at a tie or the device's sRGB function rounds another
   way, which "The lit image's reference" bounds. `surface` of a texel is exact.
-- **The normal's four bytes are no device's to round.** A stage writes byte `k` of the
-  word to its channel as the float `(k + 0.25) / 255` and reads a channel `v` back as
-  `round(v * 255)`. A conversion to eight bits that rounds to nearest stores `k`, and so
-  does one that truncates, since `k + 0.25` is a quarter above `k` and a quarter below
-  the half; what is read back is `k / 255`, whose nearest whole number of 255ths is `k`.
-  So the word a stage computed is the word the lighting reads, on every device, and the
-  target needs no blend state, no filter and no integer format. A readback's four bytes
-  are `GBufferTexel::normal`, little-endian. The rule is argued here and had run on no
-  backend when this was written: the review of this facade's fix round runs it first, on
-  the M1, and `cull`'s readback holds it on every device ("The G-buffer's calls").
+- **The normal's four bytes are no device's to round, where a device rounds to nearest
+  or truncates.** A stage writes byte `k` of the word to its channel as the float
+  `(k + 0.25) / 255` and reads a channel `v` back as `round(v * 255)`. A conversion to
+  eight bits that rounds to nearest stores `k`, and so does one that truncates, since
+  `k + 0.25` is a quarter above `k` and a quarter below the half; what is read back is
+  `k / 255`, whose nearest whole number of 255ths is `k`. So the word a stage computed
+  is the word the lighting reads on every device that rounds to nearest or truncates:
+  Metal by its specification, and D3D-class hardware by its rule of 0.6 of a unit.
+  Vulkan's text allows either neighbour, `k` or `k + 1`, so `cull`'s readback under
+  lavapipe and on the desktops holds it there, and the specification does not ("The
+  G-buffer's calls"). The target needs no blend state, no filter and no integer format.
+  A readback's four bytes are `GBufferTexel::normal`, little-endian.
+- **The rule has run on the M1.** The review of this facade's first fix round ran it
+  with each byte at all of its 256 values: exact on native Metal, under MoltenVK 1.4.2
+  and under KosmicKrisp (SDK 1.4.363.1), the largest error zero, and a rule of
+  `(k + 0.75) / 255` put 16,320 of the 16,384 bytes off by one. Before the `round` a
+  channel times 255 was up to 7.6e-6 from `k` on all three, so the `round` is required:
+  a stage that truncated what it read would not be safe.
 - **The cleared pixel** is every word zero (`GBufferTexel::CLEARED`). A surface's distance
   is above zero, since a fragment in front of the near plane has `w` above zero, so a
   distance of zero is "no surface" and `GBufferTexel::surface` gives `None` for it.
@@ -2000,7 +2009,11 @@ pass's imageblock on a tile-based GPU, plus the depth.
   time at 32 bytes, 1.28 ms at 36, 1.98 ms at 48 and 2.2 ms at 64. So a change of
   `Target::format` that takes the pass's colour past 32 bytes halves the tile: it comes
   to the planner before it merges, and a static assertion of `src/lib.rs` fails it
-  first. A 16-bit float lit target is such a change, to 36 bytes ("The lit target").
+  first, whichever half it is of. The five formats' bytes with either format
+  `Target::lit_format` takes are asserted to be 32. A 16-bit float lit target is such a
+  change, to 36 bytes ("The lit target"), and the same block asserts that
+  `Target::lit_format` refuses `Rgba16Float`, the one format of more than four bytes;
+  the other formats it refuses change no byte and are held by `tests/lit_values.rs`.
 - **Six attachments and five inputs.** `with_g_buffer` refuses a device whose
   `Capabilities::colour_attachments` is under six (`Unsupported`): a null device made
   with `Capabilities::LEAST`, which reports four, among them, so a null test of such a
@@ -2065,9 +2078,13 @@ pass's imageblock on a tile-based GPU, plus the depth.
 - **`SurfaceSample` is frozen** (decision 5.21, D177): its fields, their order, types,
   units and ranges, as its doc comments give them. It is what a surface's evaluation
   returns, what the G-buffer packs and what the lighting consumes, on the deferred path
-  and on the forward one. It is never in a buffer and has no byte layout; a shader
-  declares the same fields in the same order ("The G-buffer's shader interface"). A change
-  to it is a cook break for every cooked surface.
+  and on the forward one. It is never in a buffer, and no byte of a frame is its layout;
+  a shader declares the same fields in the same order ("The G-buffer's shader
+  interface"). A change to it is a cook break for every cooked surface.
+- **The order is frozen, and it is the order of the type's declaration**, which a
+  shader's struct follows. The host's type is `repr(C)` for that alone: its offsets then
+  follow the declaration, which the default representation does not promise, so a build
+  can hold the order by them.
 - **It stands whether `docs/proposals/artist-surfaces.md` is adopted or declined.**
   Adopted, a cooked surface is one more case that returns a `SurfaceSample`, and a second
   lighting model is a value of `model`. Declined, the standard surface is the only case
@@ -2090,8 +2107,9 @@ pass's imageblock on a tile-based GPU, plus the depth.
   decision's after it, and a change to it changes the call's second parameter and what
   each of its three callers fills, and no byte of a frame.
 - **The freeze is held by a build.** `tests/lit_consumers.rs` destructures a
-  `SurfaceSample` into its eight fields with each one's type, and asserts its 56 bytes,
-  so a field added, removed, renamed or retyped fails the crate's tests to compile.
+  `SurfaceSample` into its eight fields with each one's type, and asserts its 56 bytes
+  and each field's offset, so a field added, removed, renamed, retyped or moved fails
+  the crate's tests to compile.
 - **The standard surface** is `MaterialRecord::sample`, and case zero is its
   transcription, in 32-bit floats:
   - `base_colour` is the record's factor times the base texture's sample, and `alpha` the
@@ -2214,17 +2232,25 @@ G-buffer's bytes and the frame's cost are the ones a reader will find.
 - **The capacity** is `GBufferDesc::lights`, at most `LightRecord::MAX`, 1024. Lights
   beyond it are left out, the last of the set first, and counted in
   `LightStats::dropped`; with no region open every light is. `given` is `lit + unlit +
-  dropped`. Nothing grows.
+  dropped`. Nothing grows. `dropped` holds both causes in one count, and the caller
+  knows which, since `open` told it whether a region is open.
 - **The capacity is a pool of the report** (decision 5.14: a capacity chosen at load has
   its high-water mark and its refusals counted). `Renderer::memory` gives `Pool::Lights`:
   `capacity`, `GBufferDesc::lights`; `used`, the records of the set the last prepared
   frame is lit by, `LightStats::lit` of that set; `peak`, the most `used` was; and
-  `refused`, every call's `dropped` added up since the renderer was made, which
-  `Renderer::scene_stats` gives too, as `SceneStats::lights_dropped`. A call of `lights`
-  that returns an error adds to none of them, and a second set given to one frame adds
-  its `dropped` as the first did. So `memory-m3` and `budgets` read the lights as they
-  read every pool, and a frame that left lights out is counted whether or not its caller
-  kept the call's `LightStats`.
+  `refused`, the lights the capacity left out: the `dropped` of every call made with a
+  region open, added up since the renderer was made. `Renderer::scene_stats` gives the
+  same number as `SceneStats::lights_dropped`, and the two are equal at every moment.
+- **A set handed over with no region open is no refusal.** Its `LightStats::dropped` is
+  every light of the set, and it adds nothing to `refused` or to `lights_dropped`: no
+  capacity turned those lights away, `prepare` is refused until a region is open, and a
+  count that held them would rise with every frame a lagging device made wait, whatever
+  `GBufferDesc::lights` is. A call of `lights` that returns an error adds to no count
+  either, and a second set given to one frame with a region open adds its `dropped` as
+  the first did. So `memory-m3` and `budgets` read the lights as they read every pool:
+  a `refused` above zero says that `GBufferDesc::lights` was too small for a set a
+  frame was handed, and nothing else, and a frame that left lights out for the capacity
+  is counted whether or not its caller kept the call's `LightStats`.
 - **A region's light buffer** is `LightHeader::BYTES + lights * LightRecord::BYTES` bytes
   of `MemoryClass::Upload`, written in place as the ring is and read by the frame the
   region is sealed for; it counts in `MemoryReport::upload_bytes`. The bin table is one
@@ -2550,7 +2576,8 @@ scene: terrain first.
   where its view has no G-buffer, which is a test's mistake.
 - What does not fit is a value and a count: a light beyond the frame's capacity is
   `LightStats::dropped`, and is counted in `Pool::Lights`' `refused` and in
-  `SceneStats::lights_dropped`; a light beyond a bin's is in the bin's count.
+  `SceneStats::lights_dropped`; a light handed over with no region open is `dropped`
+  and in neither of those two; a light beyond a bin's is in the bin's count.
 - A light is never an error: one that lights nothing is `unlit`.
 - `declare` and `latch` return for the G-buffer only what they return already.
 
@@ -3034,13 +3061,16 @@ checked in either: this pass through rhi-api, at 64 by 64, on the M1's three bac
   emits them for SPIR-V and for MSL.
 - **What the probe showed.** With each input declared with four channels, every one of
   the five read back exactly on native Metal, MoltenVK and KosmicKrisp, and with the
-  five memoryless exactly on native Metal. It found the two things this facade's fix
-  round took: a one-channel input compiles to SPIR-V a validator refuses ("The
+  five memoryless exactly on native Metal. It found the two things this facade's first
+  fix round took: a one-channel input compiles to SPIR-V a validator refuses ("The
   G-buffer's shader interface"), and an integer target makes MoltenVK 1.4.2 warn that
   blending is enabled on every pipeline that has one, on which the suite and the gate
-  fail ("The G-buffer"). It ran the normal as `R32Uint`. The `Rgba8Unorm` target and its
-  write rule had run on no backend when this was written: the review of the fix round
-  reruns the probe with them on the M1, and the suite's case holds them from then on.
+  fail ("The G-buffer"). It ran the normal as `R32Uint`. The review of the first fix
+  round ran the probe again on the M1 with the `Rgba8Unorm` target and its write rule,
+  each byte at all of its 256 values: the normal exact on native Metal, under MoltenVK
+  1.4.2 and under KosmicKrisp (SDK 1.4.363.1), the five inputs exact on all three, and
+  MoltenVK without its warning. The suite's case holds them from `cull`'s first commit
+  on.
 - **The suite's case is `cull`'s first commit**, from the probe: a pass of six colour
   attachments in these formats, each of the five written by one draw and read through
   the local read by a second, each input compared exactly, passed by null and by both
@@ -3055,8 +3085,9 @@ checked in either: this pass through rhi-api, at 64 by 64, on the M1's three bac
 - **What the M1 cannot show**, and the first run of CI and of the desktops after
   `cull`'s merge does: the local read's barrier under lavapipe and the desktops'
   drivers; the conversions to `Rgba8Unorm`, to sRGB and to a half float on a driver that
-  is not Apple's, under which the normal's write rule is argued and not run; the four
-  limits there; and what the G-buffer's round trip through memory costs a discrete GPU.
+  is not Apple's, where the normal's write rule has not run and Vulkan's text does not
+  hold it, since it allows either neighbour ("The G-buffer"); the four limits there; and
+  what the G-buffer's round trip through memory costs a discrete GPU.
 - **`SV_IsFrontFace` and screen-space derivatives** through the cook to both targets, and
   that a back face is the same face on each backend under Vulkan's flipped viewport
   (`cull`'s first cook of the G-buffer's fragment stage and its readback of a back
@@ -3393,7 +3424,7 @@ nothing of the G-buffer is stored, which reads no target back.
 | Alpha: the stage discards, the surface does not | `cull`, device: an `ALPHA_TESTED` material at, above and below its cut-off, and the same material in a pipeline without the axis: the distance target read back, zero where the stage discarded and the quad's `w` where it did not | A discard in a pipeline without `ALPHA_TESTED`; a discard at the cut-off |
 | Motion: the value, the step, the first frame, a torn frame | `cull`, host: `MotionView::step` and `motion` by hand; `cull`, device: the motion target read back for an instance moved in the image plane under a still camera, a still instance under a camera moved in its image plane, the first frame and the frame after `torn`, against the host's `motion` within a half float's rounding | `before` kept across `torn`; the earlier position at this frame's fraction; a `step` of the difference where it is negative |
 | A skinned vertex's motion is its instance's | `skin`, device: a posed character whose instance does not move under a still camera, the motion target read back and zero, in a frame of a renderer made without the lighting. It is `skin`'s since `lighting` may merge before any pre-pass exists | A previous pose read from the output |
-| Lights: the record, the unlit, the dropped, the order, a failed call, the pool | `lighting`, host: `LightRecord::of` for each kind and each refusal; null: the light buffer read back after `lights` in two orders, after a set past the capacity, after a refused set, and with no call, and after each `Pool::Lights`' four counts and `SceneStats::lights_dropped` | A record for a light of no range; the first of a full set dropped; a set kept after a later one; a refused set's lights counted; `used` that counts the lights given |
+| Lights: the record, the unlit, the dropped, the order, a failed call, the pool | `lighting`, host: `LightRecord::of` for each kind and each refusal; null: the light buffer read back after `lights` in two orders, after a set past the capacity, after a refused set, and with no call, and after each `Pool::Lights`' four counts and `SceneStats::lights_dropped`, which is asserted equal to the pool's `refused` at every step; then a set handed over with no region open, whose `LightStats::dropped` is every light and which moves neither count | A record for a light of no range; the first of a full set dropped; a set kept after a later one; a refused set's lights counted; `used` that counts the lights given; a `lights_dropped` that is not the pool's `refused`; a set handed over with no region open counted as refused |
 | A light's position is its cell and offset | `lighting`, device: one light and one surface `2^25` cells from the origin against the same pair at it, the lit bytes equal | A light placed in absolute floats |
 | The binning: the rule, ascending indices, the count, one writer a word | `lighting`, device: the table read back by a copy pass and each bin compared with `LightRecord::bins` over the frame's records, masked at the count; host: `bins` against a 64-bit sphere test, never false where that is true by more than the rounding | A bin that tests a light's centre alone; indices in another order; a count clipped at 31 |
 | The pixel's bin | This branch: `LightBin::slice` at 0.1 m, just below 0.125 m and each slice's two ends (`tests/lit_values.rs`, and `src/lib.rs` at compile time). `lighting`, host: `LightBin::of` and `depths` at each slice's ends and at each column's and row's; device, by the lit image at pixels beside a bin's edge, and by a lit surface between the near plane and 0.125 m | A slice from a logarithm; rows from the bottom; a stage that subtracts 248 first in unsigned arithmetic, which leaves the nearest surface unlit |
@@ -3411,8 +3442,8 @@ nothing of the G-buffer is stored, which reads no target back.
 | The frame's bytes and formats are recorded | `measure-m3`: `Target::format`, `G_BUFFER_BYTES` and `DEPTH_BYTES` in the record, with the frame's time lit by none, 16 and 256 lights | A record that names the sketch's bytes |
 | Recovery | `recovery`: `with_g_buffer` on a new device after `with_scene`'s entries, a frame's lights given again, the first frame's motion zero | A light buffer kept from the lost device |
 | What is `Send` and `Sync` | This branch: the assertions of `src/lib.rs` | A recorder that is not `Send` |
-| `SurfaceSample` is frozen | This branch: `tests/lit_consumers.rs` destructures all eight fields with each one's type and holds the 56 bytes | A field added, removed, renamed or retyped, which fails that file's build |
-| The pass's colour is 32 bytes | This branch: a static assertion of `src/lib.rs` | A `Target::format` that takes the six past 32 bytes, which is the planner's to rule on ("The G-buffer") |
+| `SurfaceSample` is frozen | This branch: `tests/lit_consumers.rs` destructures all eight fields with each one's type and holds the 56 bytes and, the type being `repr(C)`, each field's offset | A field added, removed, renamed, retyped or moved, which fails that file's build |
+| The pass's colour is 32 bytes | This branch: the static assertions of `src/lib.rs`, that the five formats with each format `Target::lit_format` takes are 32 bytes and that it refuses `Rgba16Float` | A `Target::format` that takes the six past 32 bytes, or a `Target::lit_format` that takes a 16-bit float target, each of which is the planner's to rule on ("The G-buffer") |
 
 **`cull`'s device rows need no rasteriser.** Each is a readback over a surface whose
 sample is one value, which the host states without finding a triangle at a pixel:
@@ -3421,7 +3452,9 @@ sample is one value, which the host states without finding a triangle at a pixel
   the defaults or a texture of one texel: it has one clip `w`, one interpolated normal,
   one base colour, one alpha and, moved in the image plane, one motion. It covers the
   target, or a rectangle of it whose edges the test puts between pixel centres, and a
-  pixel within one of an edge is not compared.
+  pixel within one of an edge is not compared. The camera and the quad are within a few
+  metres of the cell's origin, and the target is the test's small one: the bounds below
+  are for that geometry and for no other.
 - **The bounds.** `Distance` is the quad's `w` within the rounding of a 32-bit
   interpolation, four units in the last place. `Base` is within one unit of each channel,
   and exact where the factors are texel centres. `Emissive`, the roughness, the metallic
@@ -3430,8 +3463,12 @@ sample is one value, which the host states without finding a triangle at a pixel
   normal is not the host's to the bit: over a quad whose texel is flat each coordinate
   is within one unit of its sixteen bits, and over a leaning quad, where the frame comes
   from the device's derivatives, the decoded normal is within 1/256 of the hand-worked
-  one in each component. Each mutation of those rows moves a component by the lean,
-  which the test's texel makes a quarter or more.
+  one in each component. That bound is the geometry's: the frame's error in 32-bit
+  floats is about the lean times a position's unit in the last place, over a pixel's
+  footprint, which `reviewer-gpu` puts at about 1e-5 for a target of 64 pixels and a
+  quad about 2 m away, and at about 1/256 at 2560 by 1440 with a position about 64 m
+  from the cell's origin and a lean of 0.8. Each mutation of those rows moves a
+  component by the lean, which the test's texel makes a quarter or more.
 - **What one value cannot show** is how a value changes across a triangle: the
   interpolation of the normal, of the texture coordinate and of `w` over a surface at a
   slant to the view axis. Those stay `lighting`'s, by the lit image against the

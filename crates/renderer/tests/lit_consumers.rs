@@ -5,6 +5,7 @@
 
 #![allow(dead_code, unused_variables, missing_docs, clippy::too_many_arguments)]
 
+use std::mem::offset_of;
 use std::sync::Arc;
 
 use lactose_core::{Result, StableKey};
@@ -187,9 +188,10 @@ fn the_spike_keeps(material: &MaterialRecord, input: &SurfaceInput) -> (u32, Sur
 }
 
 /// `SurfaceSample` is frozen (decision 5.21, D177): these eight fields, of these types,
-/// and no other. A field added, removed, renamed or retyped fails this function's build;
-/// their order is the type's declaration, which a shader's struct follows. It is 56 bytes
-/// of 4-byte scalars, in no buffer.
+/// in this order, and no other. A field added, removed, renamed or retyped fails this
+/// function's build, and a field moved fails the assertions after it: the order frozen is
+/// the type's declaration, which a shader's struct follows, and the type is `repr(C)` so
+/// that its offsets are that order. It is 56 bytes of 4-byte scalars, in no buffer.
 fn the_sample_s_eight_fields(sample: SurfaceSample) -> SurfaceSample {
     let SurfaceSample {
         base_colour,
@@ -208,7 +210,17 @@ fn the_sample_s_eight_fields(sample: SurfaceSample) -> SurfaceSample {
     SurfaceSample { base_colour, alpha, normal, roughness, emissive, metallic, occlusion, model }
 }
 
-const _: () = assert!(size_of::<SurfaceSample>() == 56);
+const _: () = {
+    assert!(size_of::<SurfaceSample>() == 56);
+    assert!(offset_of!(SurfaceSample, base_colour) == 0);
+    assert!(offset_of!(SurfaceSample, alpha) == 12);
+    assert!(offset_of!(SurfaceSample, normal) == 16);
+    assert!(offset_of!(SurfaceSample, roughness) == 28);
+    assert!(offset_of!(SurfaceSample, emissive) == 32);
+    assert!(offset_of!(SurfaceSample, metallic) == 44);
+    assert!(offset_of!(SurfaceSample, occlusion) == 48);
+    assert!(offset_of!(SurfaceSample, model) == 52);
+};
 
 // --- `measure-m3`: what `scene-500k` records ----------------------------------------------
 

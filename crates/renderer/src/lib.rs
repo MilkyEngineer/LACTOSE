@@ -396,7 +396,11 @@ const _: () = {
     // The G-buffer's bytes are its five formats' texels, and with the lit target's four
     // they are a pixel's colour: 32 bytes, the least any Apple GPU family allows a pass's
     // colour attachments together, and the most the M1 holds in a tile of 32 by 32
-    // (`README.md`, "The G-buffer"). A format that takes it past 32 fails here.
+    // (`README.md`, "The G-buffer"). A format that takes it past 32 fails here, whichever
+    // half it is of: one of the five's by the sum, and the lit target's by the last two
+    // lines, since the sum is 32 with either format `Target::lit_format` takes and the
+    // 16-bit float one, the only format of more than four bytes, is refused. The other
+    // formats it refuses change no byte and are `tests/lit_values.rs`' to hold.
     {
         let mut bytes = 0;
         let mut at = 0;
@@ -407,6 +411,8 @@ const _: () = {
         }
         assert!(bytes == Target::G_BUFFER_BYTES);
         assert!(bytes + Format::Rgba8Unorm.texel_bytes() == 32);
+        assert!(bytes + Format::Bgra8Unorm.texel_bytes() == 32);
+        assert!(!Target::lit_format(Format::Rgba16Float));
     }
     assert!(Target::DEPTH_BYTES == Format::Depth32Float.texel_bytes());
     // The masks name the attachments by their numbers: the lit target is zero and the
