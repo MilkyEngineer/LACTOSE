@@ -265,7 +265,12 @@ pub trait AssetCatalog: PublishedAssets {
     /// `Simulated`; the table then holds everything the region can reach. The answer is
     /// `Failed`, with the failure of the lowest such [`AssetId`], if [`AssetCatalog::newest`]
     /// is `Failed` for any asset in the set; otherwise `Pending` if any has no published
-    /// version; otherwise `Ready`. An empty set is ready.
+    /// version. Otherwise every member is current, and the answer turns on the
+    /// dependencies their current versions declare, transitively, that have no current
+    /// version: `Failed`, with the failure of the lowest such [`AssetId`], if `newest` is
+    /// `Failed` for any of them (amended with D175; `README.md`, "Residency", *What a set
+    /// reaches*); otherwise `Pending` if there is one; otherwise `Ready`. An empty set is
+    /// ready.
     fn resolve(&self, set: &AssetSet) -> Readiness<VersionTable>;
 
     /// A counter that increases with every publication, every change of an asset's current

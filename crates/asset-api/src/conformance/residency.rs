@@ -979,24 +979,37 @@ fn the_resident_budget_refuses_a_load<H: ResidencyHarness>(harness: &H, gate: &G
     }
 }
 
-/// D173 as amended with D175, "A hold's own loads": `pinned` of a hold is `Pending`, never
-/// `Failed`, while a load of the hold's own is in flight.
+/// D173 as amended with D175, "A hold's own loads": `pinned(hold)` is `Pending` where
+/// `resolve` of the hold's set then `pin` would answer `Failed` and a load of the hold's
+/// own is in flight for an asset the set lacks.
 ///
 /// Held for the lane that brings both stores to the amendment: neither answers so yet, so
 /// the check is in [`run_residency`]'s list for no store. That lane adds it there, takes
 /// this `expect` away, and gives the reference store one broken rule for each message
 /// below (`README.md`, "What holds each rule").
 ///
-/// The check holds the rule for a member's load. One case is described here and not
-/// written, since no store on the branch that wrote the check can run it: a dependency's
-/// load. A's first version declares C, is resident by a claim and is not current, A's later
-/// version being the current one, and C is unloaded. C is then given a recorded failure and
-/// no current version: the memory budget refuses a request for it, and the budget is
-/// lifted. With the gate closed, A's later version is withdrawn and a hold is taken on A,
-/// whose step makes the first version current and accepts C's load. `resolve` of the set is
-/// then `Failed` with C's refusal, and `pinned` of the hold must be `Pending`; with the gate
-/// open it is `Ready` with both versions. The lane writes it, with a store that counts the
-/// loads of members alone to break it.
+/// The check holds the rule for a member's load. Two cases of a dependency's load are
+/// described here and not written, since no store on the branch that wrote the check can
+/// run them. In both, A's first version declares C, is resident by a claim and is not
+/// current, A's later version being the current one, and C is unloaded. The lane writes
+/// both.
+///
+/// 1. *A failure recorded before.* C is given a recorded failure and no current version:
+///    the memory budget refuses a request for it, and the budget is lifted. With the gate
+///    closed, A's later version is withdrawn and a hold is taken on A, whose step makes
+///    the first version current and accepts C's load. The set lacks C alone, so `resolve`
+///    is `Failed` with C's refusal, by the amended rule for a dependency a set lacks, and
+///    `pinned` of the hold must be `Pending`. With the gate open both are `Ready`, with
+///    both versions. A store that counts the loads of members alone breaks it.
+/// 2. *The retry's own failure.* The memory budget has no room for C. A's later version is
+///    withdrawn and a hold is taken on A: its step makes the first version current, and
+///    the budget refuses C's load there. `resolve` and `pinned` are both `Failed` with
+///    that refusal, where both were `Pending` for good before the amendment. The budget is
+///    lifted and, with the gate closed, a second hold is taken on A. Its step asks for C
+///    again, though A is current, so the second hold is `Pending` while the first still
+///    answers the refusal; with the gate open both are `Ready`. A `resolve` that leaves a
+///    lacked dependency `Pending` breaks the first half, and a hold that asks for its
+///    members alone the second.
 #[expect(
     dead_code,
     reason = "D173's amendment (D175): in `run_residency`'s list once both stores answer so"
