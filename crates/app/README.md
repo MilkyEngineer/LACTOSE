@@ -2683,8 +2683,12 @@ crate may rely on from that lane's merge; "Proof for D175" names what holds it.
     loads*), and the region keeps its table as through any `Pending` between two tables.
     The failure is reported as above, the hold is kept and the region keeps its table;
     the hold answers `Ready` again, with a later table, once the dependency is current.
-    A failure recorded before reaches such a hold only in the case that paragraph leaves
-    outside. No `Lockstep` session meets it.
+    A failure recorded before the step in which the set came to lack the dependency
+    never reaches such a hold. That holds too where its set comes to reach, through a
+    version made current, an asset that was already current without a dependency: no
+    call asks for that dependency, the store asks for it at that step's end (*The ask at
+    a step's end*, in that README), and its load is the hold's own in the same way. No
+    `Lockstep` session meets either.
 - **Budgets** (decision 5.14). Four refusals, each a value (`StreamRefusal`), a counter
   (`StreamStats::refused_*`), one `warn` when it is reported and a test that provokes it.
   - *Regions resident at once*, `StreamBudget::regions`: the regions the driver holds
