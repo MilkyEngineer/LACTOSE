@@ -519,6 +519,18 @@ fn lagging_submit(
     waits: &[TimelinePoint],
     signals: &[TimelinePoint],
 ) -> Box<dyn Encoder> {
+    lagging_on(device, QueueRole::Graphics, store, rounds, waits, signals)
+}
+
+/// As [`lagging_submit`], to the queue that serves `role`.
+fn lagging_on(
+    device: &MetalDevice,
+    role: QueueRole,
+    store: ComputePipelineHandle,
+    rounds: u32,
+    waits: &[TimelinePoint],
+    signals: &[TimelinePoint],
+) -> Box<dyn Encoder> {
     let desc = BufferDesc {
         label: "lagging",
         size: 4,
@@ -527,11 +539,11 @@ fn lagging_submit(
         sharing: Sharing::Exclusive,
     };
     let scratch = device.create_buffer(&desc).expect("a buffer");
-    let mut encoder = device.create_encoder(QueueRole::Graphics, "lagging").expect("an encoder");
+    let mut encoder = device.create_encoder(role, "lagging").expect("an encoder");
     encoder.transition_buffers(&[BufferTransition {
         buffer: scratch,
-        from: on(BufferState::Undefined),
-        to: on(BufferState::ShaderWrite),
+        from: StateOn { state: BufferState::Undefined, queue: role },
+        to: StateOn { state: BufferState::ShaderWrite, queue: role },
     }]);
     let declared = [BufferReach { buffer: scratch, state: BufferState::ShaderWrite }];
     encoder.begin_compute_pass(&ComputePass {
@@ -547,9 +559,7 @@ fn lagging_submit(
     encoder.dispatch([1, 1, 1]);
     encoder.end_pass();
     let mut encoders = [encoder];
-    device
-        .submit(QueueRole::Graphics, Submit { encoders: &mut encoders, waits, signals })
-        .expect("the submit");
+    device.submit(role, Submit { encoders: &mut encoders, waits, signals }).expect("the submit");
     let [encoder] = encoders;
     encoder
 }
@@ -566,9 +576,11 @@ const LASTING: Duration = Duration::from_millis(100);
 /// The GPU time of work of a known length (decision 5.17 of the milestone 3 plan): a lone
 /// dispatch timed on the device to last [`LASTING`] reads at least half of it, and a frame
 /// of two submits, the second held by a point the host signals a gap after it sees the
-/// first's, reads at least the gap, since the first starts before its point and the second
-/// ends after the host's signal. Each reads no more than the host's time from before its
-/// first submit to the reading's return, which waits for its command buffers to end.
+/// first's, reads at least the gap and the second's own work, since the first starts before
+/// its point and the second's work starts after the host's signal. The second's work is the
+/// lone dispatch's, read nine tenths of: it runs after the GPU idled through the gap, which on
+/// the M1 lengthens a dispatch rather than shortens it. Each reads no more than the host's time from before its first
+/// submit to the reading's return, which waits for its command buffers to end.
 #[test]
 #[ignore = "needs a Metal device: cargo xtask gpu"]
 fn gpu_time_reads_work_of_a_known_length() {
@@ -590,6 +602,7 @@ fn gpu_time_reads_work_of_a_known_length() {
     eprintln!("measured: a lagging dispatch of {LASTING:?} read {read:?}, the host's {bracket:?}");
     let least = LASTING / 2;
     assert!(read >= least && read <= bracket, "{read:?} outside [{least:?}, {bracket:?}]");
+    let lone_read = read;
 
     let begun = Instant::now();
     let first = lagging_submit(&device, store, lag.rounds(), &[], &[point(timeline, 2)]);
@@ -603,7 +616,8 @@ fn gpu_time_reads_work_of_a_known_length() {
     let bracket = begun.elapsed();
     let read = read.expect("a frame of two submits overlaps nothing");
     eprintln!("measured: a frame of a {GAP:?} gap read {read:?}, the host's {bracket:?}");
-    assert!(read >= GAP && read <= bracket, "{read:?} outside [{GAP:?}, {bracket:?}]");
+    let least = GAP + lone_read * 9 / 10;
+    assert!(read >= least && read <= bracket, "{read:?} outside [{least:?}, {bracket:?}]");
     drop((lone, first, held));
     drop(device);
     assert_eq!(sink.count(), 0, "{:?}", sink.texts());
@@ -668,6 +682,149 @@ fn gpu_time_refuses_what_it_cannot_read() {
     drop(held);
     drop(device);
     assert_eq!(sink.count(), 0, "{:?}", sink.texts());
+}
+
+/// A frame of no points is refused; a frame of a submit with no encoder reads zero.
+#[test]
+#[ignore = "needs a Metal device: cargo xtask gpu"]
+fn gpu_time_of_no_points_is_refused_and_of_no_work_is_zero() {
+    let sink = Arc::new(Counting::default());
+    let device = device(&sink);
+    let refused = device.gpu_time(&[]).map_err(|error| error.kind());
+    assert_eq!(refused, Err(ErrorKind::InvalidData));
+    let timeline = device.create_timeline(0).expect("a timeline");
+    let done = TimelinePoint { timeline, value: 1 };
+    let none: &mut [Box<dyn Encoder>] = &mut [];
+    device
+        .submit(QueueRole::Graphics, Submit { encoders: none, waits: &[], signals: &[done] })
+        .expect("the empty submit");
+    reached(&device, done);
+    assert_eq!(device.gpu_time(&[done]).expect("the reading"), Some(Duration::ZERO));
+    drop(device);
+    assert_eq!(sink.count(), 0, "{:?}", sink.texts());
+}
+
+/// A graphics frame read while another submit is pending is refused, whichever queue that
+/// submit is on: one held behind a point the host signals, or one lagging on the compute
+/// queue, unheld. Once that submit has ended the frame reads a time.
+#[test]
+#[ignore = "needs a Metal device: cargo xtask gpu"]
+fn gpu_time_refuses_a_frame_beside_a_pending_submit_on_either_queue() {
+    let sink = Arc::new(Counting::default());
+    let device = device(&sink);
+    let store = kernel(&device, "store.cs_main");
+    // Far longer than a submit's return and a reading take on a loaded host.
+    let lag = LagRate::store(&device, store, QueueRole::Compute).lag(Duration::from_millis(500));
+    let [frame, host, other] = [0, 1, 2].map(|_| device.create_timeline(0).expect("a timeline"));
+    let point = |timeline, value| TimelinePoint { timeline, value };
+    let f = lagging_submit(&device, store, 1000, &[], &[point(frame, 1)]);
+    reached(&device, point(frame, 1));
+    assert!(device.gpu_time(&[point(frame, 1)]).expect("the reading").is_some());
+    let beside = [
+        (1, QueueRole::Graphics, 1, Some(point(host, 1))),
+        (2, QueueRole::Compute, 1, Some(point(host, 2))),
+        (3, QueueRole::Compute, lag.rounds(), None),
+    ];
+    for (value, role, rounds, held) in beside {
+        let waits: Vec<_> = held.into_iter().collect();
+        let pending = lagging_on(&device, role, store, rounds, &waits, &[point(other, value)]);
+        let read = device.gpu_time(&[point(frame, 1)]);
+        assert!(
+            read.as_ref().is_err_and(|error| Rule::of(error) == Some(Rule::Pending)),
+            "beside a pending {role:?} submit of {rounds} rounds: {read:?}"
+        );
+        if let Some(held) = held {
+            device.signal_timeline(held).expect("the host's signal");
+        }
+        reached(&device, point(other, value));
+        let read = device.gpu_time(&[point(frame, 1)]).expect("the reading");
+        assert!(read.is_some_and(|time| time > Duration::ZERO), "after it ended: {read:?}");
+        drop(pending);
+    }
+    drop(f);
+    drop(device);
+    assert_eq!(sink.count(), 0, "{:?}", sink.texts());
+}
+
+/// A graphics frame whose interval a compute submit's overlaps, the two started by one host
+/// signal, reads `None`; named as one frame, the two read a time. The overlap is shown under
+/// Metal API validation alone (`METAL_API_ALONE` in `cargo xtask gpu`): shader validation
+/// (`MTL_SHADER_VALIDATION=1`) runs the queues' work one at a time, so there the frame reads
+/// its own lag and the two together read both lags end to end.
+#[test]
+#[ignore = "needs a Metal device: cargo xtask gpu"]
+fn gpu_time_reads_none_for_a_frame_the_other_queue_overlapped() {
+    let sink = Arc::new(Counting::default());
+    let device = device(&sink);
+    let store = kernel(&device, "store.cs_main");
+    let lag = LagRate::store(&device, store, QueueRole::Graphics).lag(Duration::from_millis(50));
+    let [frame, other, host] = [0, 1, 2].map(|_| device.create_timeline(0).expect("a timeline"));
+    let point = |timeline, value| TimelinePoint { timeline, value };
+    let waits = [point(host, 1)];
+    let c =
+        lagging_on(&device, QueueRole::Compute, store, lag.rounds(), &waits, &[point(other, 1)]);
+    let f = lagging_submit(&device, store, lag.rounds(), &waits, &[point(frame, 1)]);
+    device.signal_timeline(point(host, 1)).expect("the host's signal");
+    reached(&device, point(frame, 1));
+    reached(&device, point(other, 1));
+    let alone = device.gpu_time(&[point(frame, 1)]).expect("the reading");
+    let both = device.gpu_time(&[point(frame, 1), point(other, 1)]).expect("the reading");
+    eprintln!("measured: two submits of 50 ms on two queues read {alone:?} alone, {both:?} as one");
+    let serialised = std::env::var("MTL_SHADER_VALIDATION").is_ok_and(|on| on == "1");
+    if serialised {
+        let (alone, both) = (alone.expect("a frame run alone"), both.expect("the two as one"));
+        assert!(
+            both >= alone + Duration::from_millis(40),
+            "run one at a time: {alone:?}, {both:?}"
+        );
+    } else {
+        assert_eq!(alone, None, "a frame the other queue's submit overlapped");
+        assert!(both.is_some_and(|time| time >= Duration::from_millis(25)), "as one: {both:?}");
+    }
+    drop((c, f));
+    drop(device);
+    assert_eq!(sink.count(), 0, "{:?}", sink.texts());
+}
+
+/// The window of submits a queue keeps timed: a graphics frame, then 257 short submits one
+/// after another on either queue. On its own queue the frame is let go after 256 of them and
+/// its point is no longer found; on the other queue it reads a time until the first of them
+/// is let go, ending after the frame began, when the frame is refused rather than read as
+/// overlapped. Either way the first of the 257 is no longer found.
+#[test]
+#[ignore = "needs a Metal device: cargo xtask gpu"]
+fn gpu_time_forgets_what_its_window_let_go_on_either_queue() {
+    const WINDOW: u64 = 256;
+    for role in [QueueRole::Graphics, QueueRole::Compute] {
+        let sink = Arc::new(Counting::default());
+        let device = device(&sink);
+        let store = kernel(&device, "store.cs_main");
+        let [frame, later] = [0, 1].map(|_| device.create_timeline(0).expect("a timeline"));
+        let point = |timeline, value| TimelinePoint { timeline, value };
+        let f = lagging_submit(&device, store, 1000, &[], &[point(frame, 1)]);
+        reached(&device, point(frame, 1));
+        drop(f);
+        let let_go = if role == QueueRole::Graphics { WINDOW } else { WINDOW + 1 };
+        for value in 1..=WINDOW + 1 {
+            let short = lagging_on(&device, role, store, 1, &[], &[point(later, value)]);
+            reached(&device, point(later, value));
+            drop(short);
+            let read = device.gpu_time(&[point(frame, 1)]);
+            if value < let_go {
+                let read = read.expect("the reading");
+                assert!(read.is_some(), "{role:?}, after {value}: {read:?}");
+            } else {
+                let refused = read.map_err(|error| error.kind());
+                assert_eq!(refused, Err(ErrorKind::NotFound), "{role:?}, after {value}");
+            }
+        }
+        let oldest = device.gpu_time(&[point(later, 1)]).map_err(|error| error.kind());
+        assert_eq!(oldest, Err(ErrorKind::NotFound), "{role:?}: the first of the 257");
+        let newest = device.gpu_time(&[point(later, WINDOW + 1)]).expect("the reading");
+        assert!(newest.is_some(), "{role:?}: the last of the 257");
+        drop(device);
+        assert_eq!(sink.count(), 0, "{:?}", sink.texts());
+    }
 }
 
 /// A fragment stage that spins `lag` rounds a pixel before it writes the push block's colour.
@@ -994,9 +1151,12 @@ fn a_pending_frame_samples_its_slot_as_recorded() {
 /// round's value through an address into a `Readback` buffer, then the point is signalled by
 /// a submit of no encoders after it, by the same submit after a render encoder's clear and a
 /// blit encoder's copy, or by the same submit after a second dispatch; the host waits for the
-/// point and reads the value. Metal runs a queue's command buffers at once where nothing
-/// orders them, so the point waits for the writer by the submit's chain of events alone
-/// (the README, "Queues by role").
+/// point and reads the value. On the M1 Metal's own order of a queue's command buffers keeps
+/// these layouts' points behind the write: none read early with the submit's chain of events
+/// removed, in any validator mode, and every one did where the point was signalled by the
+/// host at the commit (lane metal-suite's review). So the test holds the order a point
+/// promises, and not the chain, which is kept as a guard for a GPU that runs a queue's command
+/// buffers at once (the README, "Queues by role").
 #[test]
 #[ignore = "needs a Metal device: cargo xtask gpu"]
 fn a_point_is_reached_only_after_the_lagging_work_before_it() {

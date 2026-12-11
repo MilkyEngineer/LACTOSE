@@ -45,6 +45,9 @@ mod records;
 mod table;
 #[cfg(any(target_os = "macos", test))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "used by the macOS device alone"))]
+mod timing;
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "used by the macOS device alone"))]
 mod wait;
 
 #[cfg(target_os = "macos")]

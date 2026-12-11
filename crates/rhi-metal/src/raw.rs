@@ -118,8 +118,9 @@ pub(crate) struct Committed(pub(crate) Retained<ProtocolObject<dyn MTLCommandBuf
 // SAFETY: a committed command buffer is encoded no more; the backend reads its `status`, its
 // `error`, and its `GPUStartTime` and `GPUEndTime` alone, properties Metal sets from its own
 // completion thread, which `MTLCommandBuffer.h` declares atomic (no `nonatomic`), as a
-// completion handler, which runs on any thread, reads them (`SAFETY.md`, "Committed command
-// buffers").
+// completion handler, which runs on any thread, reads them; and calls `waitUntilCompleted`
+// from the thread that reads a frame's GPU time, which encodes nothing and blocks that thread
+// alone until Metal has ended the buffer (`SAFETY.md`, "Committed command buffers").
 unsafe impl Send for Committed {}
 
 pub(crate) type Device = ProtocolObject<dyn MTLDevice>;

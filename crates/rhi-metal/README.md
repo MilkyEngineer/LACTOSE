@@ -22,7 +22,7 @@ contract, and this file states only what the contract leaves to the backend.
 | Item | What it is |
 |---|---|
 | `MetalDevice::new(DeviceRequest)` | A device on the Metal device whose name contains the request's `adapter`, or on the system's default, with a heap and sampler table of the sizes the request asks for. `Unsupported` for a request with a surface; where there is no Metal device; for a device without tier 2 argument buffers, the Metal 3 family or an Apple GPU family, each one it lacks named; for a heap or a sampler table of no entries, a heap past 500,000 entries (Apple's limit of textures one tier 2 argument buffer reaches), or a sampler table that with its placeholder passes the device's `maxArgumentBufferSamplerCount`. `NotFound` for an adapter no device's name contains. `ResourceExhausted` where Metal makes no queue, event or argument buffer. A pipeline cache that fails a check starts empty and is no error |
-| `MetalDevice::gpu_time(&self, &[TimelinePoint]) -> Result<Option<Duration>>` | The GPU time of a frame (decision 5.17 of the milestone 3 plan): from the earliest GPU start to the latest GPU end (`GPUStartTime`, `GPUEndTime`) over the command buffers of the submits that signal the frame's points, or `None` where that interval overlaps the interval of another submit on either queue. A frame none of whose command buffers ran timed work reads zero. It is read once the frame has ended and before another submit is made, as a criterion's frames are submitted one at a time: a frame read while a submit of it, or another on either queue, is pending is refused (`pending`), since the other's interval is not known; a submit whose queue's event has passed it but which no read has yet seen end is waited for. The device keeps each queue's latest 256 submits seen to end, as their signals and intervals, not their command buffers; a point none of them signals, a host's signal among them, is `NotFound`. `DeviceLost` after a loss. Metal's interval leaves out a wait for an event at a command buffer's start and the time queued behind another, and counts a wait in its middle; another process's work in the interval is not seen |
+| `MetalDevice::gpu_time(&self, &[TimelinePoint]) -> Result<Option<Duration>>` | The GPU time of a frame (decision 5.17 of the milestone 3 plan): from the earliest GPU start to the latest GPU end (`GPUStartTime`, `GPUEndTime`) over the command buffers of the encoders of the submits that signal the frame's points, or `None` where that interval overlaps the interval of another submit on either queue. Each point names the one submit that signals it, so a frame of several submits is named by a point of each, as the render graph's `last_frame_points` gives them; a frame named by its last submit's point alone reads that submit's time, or `None` where the frame's other submits overlap it. Each submit's head, the command buffer that waits for its waits, is left out. A frame whose encoders recorded no command has no command buffer to read and reads zero. It is read once the frame has ended and before another submit is made, as a criterion's frames are submitted one at a time: a frame read while a submit of it, or another on either queue, is pending or being made is refused (`pending`), since the other's interval is not known; a submit whose queue's event has passed it but which no read has yet seen end is waited for. The device keeps each queue's latest 256 submits seen to end, as their signals and intervals, not their command buffers; a point none of them signals, a host's signal among them, is `NotFound`, as is a frame that began before the end of a submit either queue let go past the 256, since whether that one overlaps it is no longer known. `InvalidData` for a frame of no points; `DeviceLost` after a loss. Metal's interval leaves out a wait for an event at a command buffer's start and the time queued behind another, and counts a wait in its middle; another process's work in the interval is not seen. Each command buffer of the chain adds a floor to the reading ("Records", the floor per encoder) |
 
 `MetalDevice` is a `Device`; its encoders are `Box<dyn Encoder>`. Its sink is sent nothing:
 Metal API validation and shader validation write to standard error, where `cargo xtask gpu`
@@ -54,13 +54,18 @@ layer, which AppKit changes on the main thread alone. Until then `Harness::devic
   `Metal 3, Apple family <n>`, its highest.
 - **Queues by role.** Two `MTLCommandQueue`s: the graphics role's, and the compute role's own
   (`QueuePath::Own`); the present role shares the graphics queue. Command buffers of one
-  queue may run at once, so a submit chains its command buffers with events (`submit.rs`):
-  each encoder's waits for a gate the submit's head signals once its timeline waits are met,
-  and for the one before it to end; the last waits for the queue's own `MTLSharedEvent` to
-  reach the stamp before its own, then signals it to its stamp and the submit's points. The
-  queue's event therefore reaches a stamp once that submit and every submit before it on the
-  queue have ended, and what the device counts as pending is completion. Submits commit in
-  stamp order under the queue's lock.
+  queue may run at once, as far as Apple documents, so a submit chains its command buffers
+  with events (`submit.rs`): each encoder's waits for a gate the submit's head signals once
+  its timeline waits are met, and for the one before it to end; the last waits for the
+  queue's own `MTLSharedEvent` to reach the stamp before its own, then signals it to its
+  stamp and the submit's points. The queue's event therefore reaches a stamp once that
+  submit and every submit before it on the queue have ended, and what the device counts as
+  pending is completion. Submits commit in stamp order under the queue's lock. On the M1
+  Metal's own order holds without the chain: with its waits removed, no point of
+  verification row 184's layouts was reached early in 90 rounds under either validator mode
+  or none, where signalling the point from the host at the commit reached 90 of 90 early,
+  and every test of this crate passed. The chain is a guard for a GPU that runs a queue's
+  command buffers at once, unverified on the M1, and no test here fails without it.
 - **The queues' bound.** Each queue is made with `newCommandQueueWithMaxCommandBufferCount:`
   at 256 command buffers (`COMMAND_BUFFERS_MAX`), four times Metal's default. Metal blocks a
   thread that asks a queue holding that many for one more, as
@@ -119,11 +124,19 @@ layer, which AppKit changes on the main thread alone. Until then `Harness::devic
   `heap_is_sampled_past_slot_zero`. A readback shows a removal in some tests only, and
   fewer under API validation alone (the render encoder's buffers: 8 of the renderer's 14
   under both, 1 under API validation alone; the textures': none under API validation alone),
-  so the report is the evidence, not a readback. The GPU review of `metal-core` heard no
-  report from the same removals and read D45's premise as failing on macOS 27.2; at this
-  crate's head it holds.
-  The renderer's texture test is the exception: there the removed texture call fails its
-  readback under both validators with no report.
+  so the report is the evidence, not a readback. Shader validation writes its report as
+  Metal completes the command buffer, after the test's own wait for its point, so a process
+  hears it only if it outlives that write: the device's last drop commits an empty command
+  buffer to each queue it gave work and waits for it (`end_last` in `src/device.rs`), which
+  guarantees the write for a test that passes or unwinds, and is load-bearing for this
+  evidence. Without it the report was lost in 3 of 6 runs, or printed after the run's
+  result. The GPU review of `metal-core` ran before that wait was added, heard no report from
+  the same removals, and read D45's premise as failing on macOS 27.2; the wait explains the
+  reversal. A test whose failure aborts the process first is evidence by its readback alone:
+  the renderer's texture-slot test fails its assertion on an executor's worker, which aborts
+  the process (status 134) before the device drops, so the removed texture call fails its
+  readback under both validators with no report; with the assertion off, the same run writes
+  the report, with every pixel wrong.
 - **The local read** is framebuffer fetch: a fragment stage reads the attachment at its index
   as `[[color(n)]]`, and `local_read` records nothing. A draw whose pipeline reads an input
   with no attachment of its index marked is refused (`local-map`), which this backend checks
@@ -206,7 +219,14 @@ run a second time under API validation alone (`METAL_API_ALONE` in `tools/xtask`
 suite's `declared_reader_follows_a_lagging_writer` and
 `indirect_draw_reads_indices_and_arguments_a_lagging_dispatch_wrote`, and of
 `tests/device.rs` the aliases of one block, the heap slot under a pending frame, the point
-signalled after lagging work and `gpu_time_reads_work_of_a_known_length`.
+signalled after lagging work, `gpu_time_reads_work_of_a_known_length` and
+`gpu_time_reads_none_for_a_frame_the_other_queue_overlapped`; and the suite's
+`indirect_draw_reads_indices_and_arguments_a_dispatch_of_its_submit_wrote`, whose draw
+follows its dispatch in one submit as a frame's cull and draw do, which Metal's tracking of
+the indirect and index buffers alone orders. Of the aliases test, API validation alone is
+the reliable guard of a dropped wait for a block's fence: under both validators the GPU
+review's mutant was caught in 3, 1, 1 and 0 of 8 rounds over four runs, under API
+validation alone in 8 of 8.
 
 - `tests/conformance.rs`: every case of `lactose-rhi-api`'s suite, one test each, under the
   capabilities the device reports. The contract cases make their pipelines of the suite's
@@ -229,14 +249,21 @@ signalled after lagging work and `gpu_time_reads_work_of_a_known_length`.
   past a buffer through an address in push bytes, whose report the Metal step must hear;
   the GPU time of a lone lagging dispatch and of a frame of two submits around a gap the
   host holds, each read between its known length and the host's time, two frames in flight
-  read as `None` and a frame alone after them read as a time, and the reading's refusals;
+  read as `None` and a frame alone after them read as a time, a graphics frame a lagging
+  compute submit overlaps read as `None` under API validation alone and the two as one
+  frame read as a time (under shader validation, which runs the queues one at a time, the
+  two read end to end), a frame of no
+  points refused and one of no work read as zero, a frame read beside a submit pending on
+  either queue refused, and the window of 256 submits on either queue, past which the
+  oldest point and a frame that may overlap what was let go are `NotFound`;
   two images placed at one offset of one block, each in turn aliased, cleared, drawn by a
   lagging fragment stage and copied out, in one command buffer and in two, every texel its
   own colour (the blocks' fences alone order them); a write of a heap slot under a pending
   frame that samples it refused, and the frame's every pixel the image it was recorded with;
   and a point signalled after lagging work, by a later submit of no encoders, after a clear
   and a copy, or after a second dispatch, reached only once the work's value can be read
-  (verification row 184).
+  (verification row 184), which on the M1 holds by Metal's own order with or without the
+  chain ("Queues by role").
 - `tests/threads.rs`: command buffers released on threads with no autorelease pool, 300
   encoders each dropped, reset or refused at its submit with none submitted (Metal's
   autoreleased counts kept each such buffer for the thread's life, and the 65th blocked); a
@@ -247,10 +274,17 @@ signalled after lagging work and `gpu_time_reads_work_of_a_known_length`.
   drops outside its entry lock and a race of its generations on threads (`table.rs`), the
   holders' count (`holders.rs`), the waits' slices (`wait.rs`), a constant's size, the write
   mask and the cache's seal (`pipeline.rs`), and a dispatch's limit, an integer clear, a
-  copy's rows and the overlap of two regions (`encoder.rs`); and on a device, Metal's
-  blocking past a queue's bound and a completed submit's command buffers released on a thread
-  with no pool (`device.rs`). The nightly job runs those of `records.rs`, `table.rs`,
-  `holders.rs` and `wait.rs` under Miri on Linux ("What Miri covers" in `SAFETY.md`).
+  copy's rows and the overlap of two regions (`encoder.rs`), and the GPU-time reading's
+  decision over the records and each queue's kept intervals (`timing.rs`): a frame's span,
+  each refusal, the pending submit on either queue, a submit stamped and not yet kept, the
+  overlap from the other queue and the window on both; and on a device, Metal's blocking
+  past a queue's bound, a completed submit's command buffers released on a thread with no
+  pool, completed command buffers still held taking no place in a queue's bound (`SAFETY.md`,
+  "Committed command buffers"), the GPU time of the encoders' command buffers alone, the head
+  left out, a frame beside a submit stamped and not kept refused, and a lost device's
+  reading refused (`device.rs`). The nightly job runs those of `records.rs`, `table.rs`,
+  `holders.rs`, `wait.rs` and `timing.rs` under Miri on Linux ("What Miri covers" in
+  `SAFETY.md`).
 
 ## Records
 
@@ -259,13 +293,22 @@ shader validation together, every line on standard error counted.
 
 | Tests | Passed | Skipped | Failed |
 |---|---|---|---|
-| The suite's 188 cases | 143: 116 contract cases, the 4 loss cases among them, and 27 output cases | 45: 30 null alone, 9 no window, 2 SPIR-V, 2 a capability not reported (indirect count, creation feedback), compute sharing the graphics queue, the validators' canaries | 0 |
-| The device's own 13 | 13 | 0 | 0 |
+| The suite's 190 cases | 144: 116 contract cases, the 4 loss cases among them, and 28 output cases | 46: 31 null alone, 9 no window, 2 SPIR-V, 2 a capability not reported (indirect count, creation feedback), compute sharing the graphics queue, the validators' canaries | 0 |
+| The device's own 17 | 17 | 0 | 0 |
 | The threads' 5 | 5 | 0 | 0 |
-| The library's 2 on a device | 2 | 0 | 0 |
-| The 6 of `METAL_API_ALONE` again, under API validation alone | 6 | 0 | 0 |
-| The render graph's 11 device tests | 11 | 0 | 0 |
+| The library's 6 on a device | 6 | 0 | 0 |
+| The 8 of `METAL_API_ALONE` again, under API validation alone | 8 | 0 | 0 |
+| The render graph's 12 device tests | 12 | 0 | 0 |
 | The renderer's 14 device tests | 14 | 0 | 0 |
 
 The case of a dispatch at the `compute_groups` limit dispatches 4,194,304 groups in each
 dimension above that, as the suite does on every backend, and says so.
+
+The floor per encoder of `gpu_time` (decision 5.17 asks for it beside a raw reading): one
+dispatch of no lag a command buffer, with no validator, median of 15, read 83 us for one,
+120 us for 2, 180 us for 4, 381 us for 8, 625 us for 16 and 1.15 ms for 32, against 161 us
+for 32 dispatches in one encoder: about 33 us a command buffer of the chain, so a frame of
+16 to 32 jobs carries 0.6 to 1.2 ms of its reading as floor (the GPU review of lane
+`metal-suite`, `probe_gpu_time_floor_by_encoders`). After the GPU idles the reading grows:
+the head's hand-off to the first encoder read 0.39 to 0.69 ms, and a 100 ms dispatch after
+300 ms idle read 108 ms; the GPU's clock after idle is the suspected cause.
