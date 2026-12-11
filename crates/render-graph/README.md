@@ -36,7 +36,7 @@ consumer writes: a change that breaks one is a signature change to list.
 
 | Item | Purpose |
 |---|---|
-| `RenderGraph`, `GraphDesc`, `GraphStats` | The graph of one device: `new`, `device`, `compile`, `record`, `submit`, `last_frame`, `stats`; what it is made with; its counts |
+| `RenderGraph`, `GraphDesc`, `GraphStats` | The graph of one device: `new`, `device`, `compile`, `record`, `submit`, `last_frame`, `last_frame_points`, `stats`; what it is made with; its counts |
 | `FrameDecl` | One frame's declaration: `new`, `views`, `import_image`, `import_buffer`, `transient_image`, `render_pass`, `compute_pass`, `copy_pass` |
 | `ImageImport`, `BufferImport`, `TransientImage` | What an image or a buffer is declared with |
 | `ImageId`, `BufferId`, `PassId` | What a declaration hands back: a number in that declaration |
@@ -301,14 +301,17 @@ Three things these consumers must know that no signature shows:
   rhi-api accepts the call though nothing came before, and every later frame, where the
   transient that last used the bytes is one of the frame before.
 - On native Metal D158 fences placed images by block, so every encoder that uses a placed
-  transient waits for every earlier one that did, whether or not their bytes overlap. On
-  the M1 that costs nothing measured: two lagging render passes on two placed images whose
-  bytes do not meet, in one command buffer, took 509 to 515 ms of GPU time with the images
-  in one block and 509 to 516 ms with each in a block of its own, against 255 to 267 ms for
-  one pass, under API validation alone and with no validator (lane `metal-suite`'s probe,
-  `MetalDevice::gpu_time`): the GPU ran the two passes one after the other with no fence
-  between them. So the plan keeps its one block; a block for each group of transients that
-  share bytes is the remedy if a device is found that overlaps such passes.
+  transient waits for every earlier one that did, whether or not their bytes overlap. That
+  serialises passes the GPU could overlap: two lagging render passes on two placed 8x8
+  images whose bytes do not meet read 60.9 to 61.4 ms of GPU time with the images in one
+  block, against 30.6 to 31.2 ms with each in a block of its own and 30.5 to 30.9 ms for one
+  pass (3 rounds each, under API validation alone and with no validator, in one encoder or
+  two; the GPU review of lane `metal-suite`, `MetalDevice::gpu_time`). Passes that fill the
+  GPU do not overlap whatever the fences do: at 1024x1024 the same two passes took twice one
+  pass in one block and in two. The measurement is synthetic, the cost at a frame's scale is
+  not measured, and under shader validation every layout serialises. The plan keeps its one
+  block for now; whether to place a block per group of transients that share bytes awaits a
+  ruling, which the frame-scale measurement on Metal (`scene-500k`) decides.
 - **The graph does not judge a read before the first write.** A declaration whose pass
   keeps, copies from or locally reads a transient no earlier pass wrote compiles and
   records. Null refuses its submit (`undefined-read`); a device reads undefined bytes.
@@ -508,6 +511,14 @@ Three things these consumers must know that no signature shows:
   each frame submitted, so a point reached means that frame's submits, and every earlier
   frame's, have completed: those on the last submit's queue by submission order, and those
   on another queue by these waits.
+- `last_frame_points` names each submit of the last frame `submit` returned, in submission
+  order: on a graph with a timeline for each queue, the point each submit signalled on its
+  queue's (the last's, which signals the frame point too, among them); otherwise the frame
+  point, which its one submit signals. The frame point names the frame's completion, and on
+  a timeline signalled by one submit alone it names that submit and no other: a reading
+  per submit, such as native Metal's GPU time (`MetalDevice::gpu_time`), is given every
+  point of the list to read a frame of several submits whole. Amended at lane
+  `metal-suite`'s fix round, an accessor beside `last_frame`; no signature changed.
 - Across frames, under several queues, each submit of a frame waits for the last submit
   the graph made to the other queue before the frame, where it has made one: that covers
   every earlier frame's use, write and change there, and is how the graph makes the

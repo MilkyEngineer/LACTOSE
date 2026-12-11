@@ -76,21 +76,25 @@ fn on_metal() -> bool {
 /// A device of the backend [`on_metal`] names, on the adapter `LACTOSE_GPU_ADAPTER` names or
 /// the first, with the default heap and sampler table and no surface.
 fn make_device(sink: &Arc<Kept>) -> Arc<dyn Device> {
-    let request = DeviceRequest {
+    if on_metal() {
+        #[cfg(target_os = "macos")]
+        return Arc::new(MetalDevice::new(request(sink)).expect("a Metal device"));
+        #[cfg(not(target_os = "macos"))]
+        panic!("native Metal is asked for off macOS");
+    }
+    Arc::new(VulkanDevice::new(request(sink)).expect("a Vulkan device"))
+}
+
+/// The request of [`make_device`].
+fn request(sink: &Arc<Kept>) -> DeviceRequest {
+    DeviceRequest {
         adapter: std::env::var("LACTOSE_GPU_ADAPTER").ok(),
         surface: None,
         heap_slots: HEAP_SLOTS_DEFAULT,
         samplers: SAMPLERS_DEFAULT,
         pipeline_cache: Vec::new(),
         messages: Arc::clone(sink) as _,
-    };
-    if on_metal() {
-        #[cfg(target_os = "macos")]
-        return Arc::new(MetalDevice::new(request).expect("a Metal device"));
-        #[cfg(not(target_os = "macos"))]
-        panic!("native Metal is asked for off macOS");
     }
-    Arc::new(VulkanDevice::new(request).expect("a Vulkan device"))
 }
 
 /// The extension of the cooked shaders of the backend [`on_metal`] names.
@@ -1315,6 +1319,94 @@ fn the_waits_across_the_queues_are_measured() {
             "measured: one graph's frames took {:.2} of two graphs' unwaited time",
             both.as_secs_f64() / apart.as_secs_f64()
         );
+    });
+    passed(test, device, &sink);
+}
+
+/// A frame of a submit on each queue is read whole by native Metal's GPU time through the
+/// points its submits signalled (`RenderGraph::last_frame_points`): a lagging compute pass no
+/// graphics pass reads runs on the compute queue, beside a lagging graphics pass a render
+/// pass reads. The frame point names its last submit alone, which reads `None` where the
+/// other overlapped it, or that submit's time alone; the frame read whole holds a lag at
+/// least. Skipped off native Metal, the one backend that reads GPU time.
+#[test]
+#[ignore = "needs a Vulkan driver: cargo xtask gpu"]
+fn a_frame_on_both_queues_is_timed_whole_through_its_submits_points() {
+    let test = "a_frame_on_both_queues_is_timed_whole_through_its_submits_points";
+    if on_metal() {
+        #[cfg(target_os = "macos")]
+        timed_whole(test);
+    } else {
+        skipped(test, "GPU time is read on native Metal alone");
+    }
+}
+
+/// The body of [`a_frame_on_both_queues_is_timed_whole_through_its_submits_points`].
+#[cfg(target_os = "macos")]
+fn timed_whole(test: &'static str) {
+    const LASTING: Duration = Duration::from_millis(100);
+    let sink = Arc::new(Kept::default());
+    let metal = Arc::new(MetalDevice::new(request(&sink)).expect("a Metal device"));
+    let device: Arc<dyn Device> = Arc::clone(&metal) as _;
+    if !own_compute(&*device) {
+        skipped(test, "compute shares the graphics queue, so a frame is one submit");
+        return;
+    }
+    let store_pipeline = kernel(&*device, "store");
+    let on_compute = written(&*device, "on compute");
+    let on_graphics = written(&*device, "on graphics");
+    let target = image(&*device, "target", Sharing::Exclusive);
+    let lag = lag_of(&*device, store_pipeline, C, LASTING);
+    let shared = Arc::clone(&device);
+    in_job(move |ctx| {
+        let mut graph = graph(&shared, 1);
+        let mut decl = FrameDecl::new(1);
+        let id = decl.import_buffer(&fresh_buffer(
+            "on compute",
+            on_compute,
+            C,
+            BufferState::ShaderWrite,
+        ));
+        store(&mut decl, "compute lag", store_pipeline, id, (1, lag.rounds(), 7));
+        let id = decl.import_buffer(&fresh_buffer(
+            "on graphics",
+            on_graphics,
+            G,
+            BufferState::ShaderRead,
+        ));
+        store(&mut decl, "graphics lag", store_pipeline, id, (1, lag.rounds(), 7));
+        let drawn = decl.import_image(&image_import(
+            "target",
+            target,
+            on(ImageState::Undefined, G),
+            on(ImageState::ColourAttachment, G),
+        ));
+        decl.render_pass(
+            &RenderPassDecl {
+                label: "read",
+                colour: &[colour(drawn, Load::Clear([0.0; 4]))],
+                depth: None,
+                sampled: &[],
+                buffers: &[BufferUse { buffer: id, access: BufferAccess::Read }],
+                slots: &[],
+            },
+            |_| {},
+        );
+        let begun = Instant::now();
+        let point = frame(&mut graph, ctx, decl).expect("a frame");
+        let points = graph.last_frame_points().to_vec();
+        assert_eq!(points.len(), 2, "a submit on each queue: {points:?}");
+        for &point in &points {
+            reached(&*shared, point);
+        }
+        let whole = metal.gpu_time(&points).expect("the reading");
+        let bracket = begun.elapsed();
+        let alone = metal.gpu_time(&[point]).expect("the reading");
+        println!("measured: a frame of two {LASTING:?} lags read {whole:?} whole, {alone:?} alone");
+        let whole = whole.expect("a frame read whole overlaps nothing of another");
+        let least = LASTING / 2;
+        assert!(whole >= least && whole <= bracket, "{whole:?} outside [{least:?}, {bracket:?}]");
+        assert!(alone.is_none_or(|alone| alone < whole), "the last submit alone read {alone:?}");
     });
     passed(test, device, &sink);
 }
