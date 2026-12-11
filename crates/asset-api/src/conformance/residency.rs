@@ -988,11 +988,11 @@ fn the_resident_budget_refuses_a_load<H: ResidencyHarness>(harness: &H, gate: &G
 /// this `expect` away, and gives the reference store one broken rule for each message
 /// below (`README.md`, "What holds each rule").
 ///
-/// The check holds the rule for a member's load. Two cases of a dependency's load are
+/// The check holds the rule for a member's load. Four cases of a dependency's load are
 /// described here and not written, since no store on the branch that wrote the check can
-/// run them. In both, A's first version declares C, is resident by a claim and is not
+/// run them. In each, A's first version declares C, is resident by a claim and is not
 /// current, A's later version being the current one, and C is unloaded. The lane writes
-/// both.
+/// all four.
 ///
 /// 1. *A failure recorded before.* C is given a recorded failure and no current version:
 ///    the memory budget refuses a request for it, and the budget is lifted. With the gate
@@ -1010,6 +1010,24 @@ fn the_resident_budget_refuses_a_load<H: ResidencyHarness>(harness: &H, gate: &G
 ///    answers the refusal; with the gate open both are `Ready`. A `resolve` that leaves a
 ///    lacked dependency `Pending` breaks the first half, and a hold that asks for its
 ///    members alone the second.
+/// 3. *A dependency lacked later.* C is given a recorded failure as in the first case. A
+///    hold is taken on A while A's later version is current, and answers `Ready`. With the
+///    gate closed, A's later version is withdrawn and another call's `request_newest` of A
+///    makes the first version current and accepts C's load. The hold's set came to lack C
+///    in that step, so the load is the hold's own: `resolve` is `Failed` with C's refusal
+///    and `pinned` of the hold must be `Pending`, an answer that changed from `Ready` in
+///    a step that moved the generation. With the gate open both are `Ready`. A store that
+///    gives a hold no load of its own after its step but at a renaming breaks it.
+/// 4. *The order of a hold's step.* Here A's first version declares C and D, C the lower,
+///    and C's version declares E; all three are unloaded. A's later version is withdrawn,
+///    and a hold on A under a memory budget with no room makes the first version current:
+///    C's load and D's are refused. The budget is then given room for any two of the three
+///    loads and not for all and, with the gate closed, a second hold is taken on A. Its
+///    step asks for C whole, E with it, before it asks for D: C's load and E's are
+///    accepted and D's is refused. With the gate open C and E are current, and `pinned`
+///    of the second hold is `Failed` with D's refusal. A step that asks for every
+///    dependency the set lacks before any of theirs accepts C's and D's and refuses E's,
+///    so that D is current and the hold fails for C: it breaks the case.
 #[expect(
     dead_code,
     reason = "D173's amendment (D175): in `run_residency`'s list once both stores answer so"
