@@ -341,15 +341,18 @@ const METAL_BACKEND: (&str, &str) = ("LACTOSE_GPU_BACKEND", "metal");
 /// its pass under both validators: shader validation serialises the GPU's work, which hides a
 /// hazard a missing fence or wait leaves, and slows what a test times. Here: the lagging
 /// writers whose readers a fence, a refusal or the queue's order hold back (decision 5.18 of
-/// the milestone 3 plan), a point signalled after lagging work (verification row 184), and
-/// the GPU time of work of a known length.
+/// the milestone 3 plan), a point signalled after lagging work (verification row 184), the
+/// GPU time of work of a known length, and that of a frame another queue's work overlapped,
+/// which shader validation runs after it.
 const METAL_API_ALONE: &[&str] = &[
     "conformance::declared_reader_follows_a_lagging_writer",
     "conformance::indirect_draw_reads_indices_and_arguments_a_lagging_dispatch_wrote",
+    "conformance::indirect_draw_reads_indices_and_arguments_a_dispatch_of_its_submit_wrote",
     "device::aliases_of_one_block_follow_a_lagging_writer",
     "device::a_pending_frame_samples_its_slot_as_recorded",
     "device::a_point_is_reached_only_after_the_lagging_work_before_it",
     "device::gpu_time_reads_work_of_a_known_length",
+    "device::gpu_time_reads_none_for_a_frame_the_other_queue_overlapped",
 ];
 
 /// The client binary `gpu --client` runs.
@@ -762,13 +765,38 @@ fn run_metal_tests(
     let mut failed = Vec::new();
     for (at, (package, target, prefix)) in METAL_TESTS.into_iter().enumerate() {
         let binary = vulkan::test_binary(&context.cargo, &context.root, &bin, package, target)?;
-        let mut tests = vulkan::ignored_tests(&binary)?;
-        tests.retain(|test| test.starts_with(prefix));
+        let tests = match taken(vulkan::ignored_tests(&binary)?, (package, target, prefix)) {
+            Ok(tests) => tests,
+            Err(why) => {
+                eprintln!("gpu: {why}");
+                lines.push(format!("{package}: FAILED, {why}\n"));
+                failed.push(why);
+                continue;
+            }
+        };
         let order = if at == 0 { metal_order(&tests) } else { metal_rest(&tests) };
         let ran = Ran { package, binary: &binary, tests: &tests, shaders };
         run_metal_binary(&ran, order, &mut lines, &mut failed)?;
     }
     Ok((lines, failed))
+}
+
+/// The tests of `held`, a binary's ignored tests, that an entry of [`DEVICE_TESTS`] or
+/// [`METAL_TESTS`] takes by its prefix; or, where it takes none, the failure that names the
+/// entry: a module renamed or a binary emptied would otherwise pass its step with nothing run.
+fn taken(
+    held: Vec<String>,
+    (package, target, prefix): (&str, Option<&str>, &str),
+) -> Result<Vec<String>, String> {
+    let tests: Vec<String> = held.into_iter().filter(|test| test.starts_with(prefix)).collect();
+    if tests.is_empty() {
+        let target = target.map_or_else(|| "library".to_owned(), |target| format!("`{target}`"));
+        return Err(format!(
+            "{package}'s {target} test binary holds no ignored test named from `{prefix}`, and its \
+             entry of the step would run nothing"
+        ));
+    }
+    Ok(tests)
 }
 
 /// A test binary of the Metal step: its package, its path, the tests of it the step takes, and
@@ -913,8 +941,15 @@ fn run_vulkan(
     let bin = context.target_dir.join("gpu").join("bin");
     for (package, target, prefix) in DEVICE_TESTS {
         let binary = vulkan::test_binary(&context.cargo, &context.root, &bin, package, target)?;
-        let mut tests = vulkan::ignored_tests(&binary)?;
-        tests.retain(|test| test.starts_with(prefix));
+        let tests = match taken(vulkan::ignored_tests(&binary)?, (package, target, prefix)) {
+            Ok(tests) => tests,
+            Err(why) => {
+                eprintln!("gpu: {why}");
+                lines.push(format!("{package}: FAILED, {why}\n"));
+                failed.push(why);
+                continue;
+            }
+        };
         held.extend(tests.iter().cloned());
         // The run's canaries first: a layer that did not load reports nothing, and every
         // verdict after would pass for clean.
@@ -1684,7 +1719,7 @@ mod tests {
     use super::{
         ClientArm, DEVICE_INFO_TEST, DEVICE_TESTS, Failed, GpuArgs, METAL_API_ALONE, METAL_BACKEND,
         METAL_TESTS, NO_ADAPTER, PresentFigure, kept_device, locked_alone, locked_in, measure,
-        metal_order, metal_rest, metal_test_command, metal_tests_skipped, present_figure,
+        metal_order, metal_rest, metal_test_command, metal_tests_skipped, present_figure, taken,
         test_command, test_entry, unheld_alone, vulkan, vulkan_verdict,
     };
     use lactose_xtask::vulkan::{METAL_CANARIES, said};
@@ -1722,6 +1757,21 @@ mod tests {
         for (package, target, prefix) in &METAL_TESTS[2..] {
             assert!(DEVICE_TESTS.contains(&(package, *target, prefix)), "{package}");
         }
+    }
+
+    /// An entry of either step's device tests takes the binary's tests its prefix names, and
+    /// one that takes none fails, naming the entry, rather than pass with nothing run.
+    #[test]
+    fn an_entry_of_the_device_tests_that_takes_no_test_fails() {
+        let held = || ["device::a_test", "conformance::a_case"].map(str::to_owned).to_vec();
+        let entry = ("lactose-render-graph", Some("integration"), "device::");
+        assert_eq!(taken(held(), entry), Ok(vec!["device::a_test".to_owned()]));
+        assert_eq!(taken(held(), ("lactose-rhi-metal", None, "")), Ok(held()));
+        let renamed = taken(held(), ("lactose-renderer", Some("integration"), "devices::"));
+        let why = renamed.expect_err("an entry that takes no test");
+        assert!(why.contains("lactose-renderer") && why.contains("`devices::`"), "{why}");
+        let empty = taken(Vec::new(), ("lactose-rhi-metal", None, ""));
+        assert!(empty.is_err_and(|why| why.contains("library")));
     }
 
     /// The Metal step runs its device tests on the M1's device and none on the hosted runners'

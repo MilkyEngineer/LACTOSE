@@ -923,16 +923,20 @@ so each writes its report.
    system log, and both banners unless it says it skipped. The entries are
    appended to the report under `tests:`, with the count failed. On another device, such as
    the hosted runners' paravirtual one (`Metal 3 no`, verification row 188), or with
-   `--cooked`, which brings no cooked shaders, it runs none and the report says why. A test
+   `--cooked`, which brings no cooked shaders, it runs none and the report says why. An
+   entry of `METAL_TESTS` whose binary and prefix hold no ignored test fails the step,
+   named, as does an entry of the Vulkan step's `DEVICE_TESTS` (`taken` in `src/main.rs`),
+   so that a renamed module or binary is not a step that runs nothing and passes. A test
    that `METAL_API_ALONE` names runs a second time, after the pass under both, under API
    validation alone, with shader validation's variables cleared from what it inherits: there
    API validation's banner alone is asked for, and shader validation's counts as a line.
    Shader validation serialises the GPU's work, which hides a hazard that a dropped fence or
    wait leaves, and slows what a test times; so the named are the readbacks of decision 5.18
    of the milestone 3 plan whose writer lags (a declared reader after a lagging writer, an
-   indexed indirect draw after a lagging dispatch, the aliases of one block, a heap slot under
-   a pending frame), a point signalled after lagging work and the GPU time of work of a known
-   length. They are tests of `lactose-rhi-metal`'s `integration` binary, and a name it does
+   indexed indirect draw after a lagging dispatch, the same draw after a dispatch of its own
+   submit, as a frame's cull and draw are, the aliases of one block, a heap slot under a
+   pending frame), a point signalled after lagging work, the GPU time of work of a known
+   length, and the GPU time of a frame another queue's lagging submit overlaps. They are tests of `lactose-rhi-metal`'s `integration` binary, and a name it does
    not hold fails the step.
 
    Every test binary of the Metal and Vulkan steps, and of `measure`'s canaries, is run from
