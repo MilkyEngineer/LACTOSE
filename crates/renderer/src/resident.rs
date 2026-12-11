@@ -16,9 +16,10 @@ use lactose_rhi_api::{
 
 use crate::arena::{self, Ranges};
 use crate::cooked::{Material, Mesh, StaticBlock, Texture, TextureFormat, TextureUse};
+use crate::cull::{CullCounts, CullReport};
 use crate::records::{
     ClusterRecord, InstancePlace, LevelRecord, MaterialRecord, MeshRecord, PartRecord,
-    SceneInstance, TagEntry,
+    PipelineRange, SceneInstance, TagEntry,
 };
 use crate::scatter::ScatterEntry;
 use crate::scene::{
@@ -124,6 +125,9 @@ pub(crate) struct SceneObjects {
     pub(crate) cull: Option<CullObjects>,
     /// The tag and vacate stages, where the renderer was made with the scene's.
     pub(crate) stages: Option<[ComputePipelineHandle; 2]>,
+    /// The reset's, the cull's, the finish's and the compaction's pipelines, where the
+    /// renderer has the cull's stages.
+    pub(crate) cull_stages: Option<[ComputePipelineHandle; 4]>,
     /// The white texture and the flat normal.
     pub(crate) defaults: [ImageHandle; 2],
     /// The images a texture lane no texture takes names: `lanes` of each mip count from
@@ -327,6 +331,18 @@ pub(crate) struct Scene {
     triangles: [u32; crate::Pipeline::COUNT],
     /// The texel bytes of every image the scene holds.
     image_bytes: u64,
+    /// `SceneDesc::entries`: the entry table's capacity, `E`.
+    pub(crate) entries: u32,
+    /// The frames submitted with a cull.
+    cull_frames: u64,
+    /// For each region of the ring, the number among `cull_frames` of the frame whose
+    /// report it holds unread.
+    unread: Vec<Option<u64>>,
+    /// The latest report read.
+    latest: Option<CullReport>,
+    /// Each pipeline's range of the compacted buffer, by the reports read: `used` the
+    /// latest's drawn triangles, `peak` the most, `refused` the triangles dropped.
+    compacted: [PoolUse; crate::Pipeline::COUNT],
 }
 
 fn invalid(message: impl Into<String>) -> Error {
@@ -476,6 +492,9 @@ pub(crate) struct SceneParts {
     pub(crate) regions: Vec<SceneRegion>,
     pub(crate) image_bytes: u64,
     pub(crate) triangles: [u32; crate::Pipeline::COUNT],
+    pub(crate) entries: u32,
+    /// The ring's regions.
+    pub(crate) regions_count: usize,
 }
 
 impl Scene {
@@ -532,6 +551,11 @@ impl Scene {
             stats: SceneStats::default(),
             image_bytes: made.image_bytes,
             triangles: made.triangles,
+            entries: made.entries,
+            cull_frames: 0,
+            unread: vec![None; made.regions_count],
+            latest: None,
+            compacted: [PoolUse::default(); crate::Pipeline::COUNT],
         }
     }
 
@@ -1369,9 +1393,71 @@ impl Scene {
             }
         }
         report.image_bytes = self.image_bytes;
-        for (range, &capacity) in report.compacted.iter_mut().zip(&self.triangles) {
-            range.capacity = u64::from(capacity);
+        for ((range, &capacity), &read) in
+            report.compacted.iter_mut().zip(&self.triangles).zip(&self.compacted)
+        {
+            *range = PoolUse { capacity: u64::from(capacity), ..read };
         }
+    }
+
+    /// A frame of region `region` with a cull was submitted: its report is read once the
+    /// region's point is reached.
+    pub(crate) fn cull_submitted(&mut self, region: u32) {
+        if self.objects.cull.is_some() {
+            self.cull_frames += 1;
+            self.unread[region as usize] = Some(self.cull_frames);
+        }
+    }
+
+    /// Reads the report region `region` holds unread, its point reached, into the latest
+    /// report and the counts of a frame that dropped anything (`README.md`, "The cull's
+    /// outputs").
+    pub(crate) fn read_report(&mut self, device: &dyn Device, region: u32) -> Result<()> {
+        let Some(frame) = self.unread[region as usize] else { return Ok(()) };
+        let Some(report) = self.regions_buffers[region as usize].report else { return Ok(()) };
+        let len = u64::from(CullCounts::BYTES);
+        device.invalidate_buffer(report, 0, len)?;
+        let mut bytes = [0; CullCounts::BYTES as usize];
+        device.read_buffer(report, 0, len, &mut |read| bytes.copy_from_slice(read))?;
+        self.unread[region as usize] = None;
+        let counts = CullCounts::from_bytes(&bytes);
+        let ranges =
+            PipelineRange::table(&self.triangles).expect("`with_scene` held the range table");
+        let mut drawn = [0; crate::Pipeline::COUNT];
+        let mut dropped = [0; crate::Pipeline::COUNT];
+        for (axes, range) in (0..).zip(ranges) {
+            let pipeline = crate::Pipeline::new(axes).expect("sixteen pipelines");
+            let at = axes as usize;
+            drawn[at] = counts.drawn(pipeline, range);
+            dropped[at] = counts.dropped(pipeline, range);
+        }
+        let clusters_dropped = counts.clusters_dropped(self.entries);
+        let entries = self.pools.counts_mut(Pool::Entries);
+        entries.used = u64::from(counts.placed(self.entries));
+        entries.peak = entries.peak.max(entries.used);
+        entries.refused += u64::from(clusters_dropped);
+        for ((range, &drawn), &dropped) in self.compacted.iter_mut().zip(&drawn).zip(&dropped) {
+            range.used = u64::from(drawn);
+            range.peak = range.peak.max(range.used);
+            range.refused += u64::from(dropped);
+        }
+        let triangles: u64 = dropped.iter().map(|&count| u64::from(count)).sum();
+        if triangles > 0 || clusters_dropped > 0 {
+            self.stats.overflow_frames += 1;
+            self.stats.triangles_dropped += triangles;
+            self.stats.clusters_dropped += u64::from(clusters_dropped);
+        }
+        // Regions are read in the order their points are reached, which is the order the
+        // frames were submitted in, but a later report is never replaced by an earlier.
+        if self.latest.is_none_or(|latest| latest.frame < frame) {
+            self.latest = Some(CullReport { frame, counts, drawn, dropped, clusters_dropped });
+        }
+        Ok(())
+    }
+
+    /// The latest report read.
+    pub(crate) fn cull_report(&self) -> Option<CullReport> {
+        self.latest
     }
 
     /// The heap slots the scene has written and not cleared: the defaults' and each

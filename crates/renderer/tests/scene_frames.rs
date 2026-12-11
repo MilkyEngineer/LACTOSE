@@ -7,7 +7,7 @@
 //! here their dispatches and their entries are read from the log.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use lactose_asset_api::{Asset, AssetId, AssetRef, AssetVersion, UntypedHandle};
@@ -21,11 +21,11 @@ use lactose_render_graph::{
     RenderGraph,
 };
 use lactose_renderer::{
-    CameraLatch, FrameView, HeapLayout, InstancePlace, InstanceTurn, Material, MaterialRecord,
-    MaterialTexture, MemoryReport, Mesh, MeshCluster, MeshLevel, MeshPart, Opened, Pipeline, Pool,
-    Projection, RegionArrival, Renderer, RendererDesc, SceneDesc, SceneInstance, SceneShaders,
-    Shaders, SkinVertex, StaticBlock, StaticInstance, Texture, TextureFormat, TextureUse, Vertex,
-    shader,
+    CameraLatch, CullShaders, FrameView, HeapLayout, InstancePlace, InstanceTurn, Material,
+    MaterialRecord, MaterialTexture, MemoryReport, Mesh, MeshCluster, MeshLevel, MeshPart, Opened,
+    Pipeline, Pool, Projection, RegionArrival, Renderer, RendererDesc, SceneDesc, SceneInstance,
+    SceneShaders, Shaders, SkinVertex, StaticBlock, StaticInstance, Texture, TextureFormat,
+    TextureUse, Vertex, shader,
 };
 use lactose_rhi_api::{
     AddressMode, BufferCopy, BufferDesc, BufferHandle, BufferState, BufferUsage, CookedShader,
@@ -1711,4 +1711,115 @@ fn the_memory_report_counts_each_pool_and_the_classes_of_what_was_made() {
     assert_eq!(released.pool(Pool::StaticSlots).peak, 4, "the peak stays");
     assert_eq!(released.pool(Pool::Clusters).peak, 3);
     assert_eq!(released.pool(Pool::StaticSlots).refused, 1);
+}
+
+// ---- The cull ----
+
+/// The cull's four stages, as null takes them: each of its push block and workgroup.
+fn cull_stages() -> CullShaders<'static> {
+    static STAGES: OnceLock<[CookedShader; 4]> = OnceLock::new();
+    let [reset, cull, finish, compact] = STAGES.get_or_init(|| {
+        let stage = |push, group| CookedShader { workgroup: Some([group, 1, 1]), ..compute(push) };
+        [
+            stage(shader::RESET_PUSH_BYTES, 1),
+            stage(shader::CULL_PUSH_BYTES, shader::CULL_GROUP),
+            stage(shader::FINISH_PUSH_BYTES, 1),
+            stage(shader::COMPACT_PUSH_BYTES, shader::CLUSTER_TRIANGLES),
+        ]
+    });
+    CullShaders { reset, cull, finish, compact }
+}
+
+/// `roomy`, with the cull's stages.
+fn culled(scene: &mut SceneDesc<'_>) {
+    roomy(scene);
+    if let Some(shaders) = &mut scene.shaders {
+        shaders.cull = Some(cull_stages());
+    }
+}
+
+impl Frame {
+    /// The cull's dispatches: each one's first slot, slot count, fraction and entry
+    /// capacity, from its 16-byte tail at 48.
+    fn cull_runs(&self) -> Vec<(u32, u32, f32, u32)> {
+        let pushed = self.lines.iter().filter_map(|line| line.strip_prefix("push_bytes 48 "));
+        let tails = pushed.map(bytes).filter(|bytes| bytes.len() == 16);
+        tails
+            .map(|b| (word(&b, 0), word(&b, 1), f32::from_bits(word(&b, 2)), word(&b, 3)))
+            .collect()
+    }
+
+    /// The index of the first line for which `test` holds.
+    fn find(&self, what: &str, test: impl Fn(&str) -> bool) -> usize {
+        self.lines.iter().position(|line| test(line)).unwrap_or_else(|| {
+            panic!("no line of {what}: {:?}", self.lines);
+        })
+    }
+}
+
+/// A frame with the cull records its three passes after the arrivals and before the frame's
+/// draws, in "A frame with a scene"'s order: the reset, a cull dispatch for each run of
+/// slots held, the finish, the compaction's one indirect dispatch, and the copy of the
+/// counters into the region's report. The report is read at the `open` after the frame's
+/// point is reached, so it is a frame behind, and a torn frame is not counted.
+#[test]
+fn a_frame_with_the_cull_records_its_passes_and_its_report_is_read_a_frame_behind() {
+    run(|ctx| {
+        let mut rig = Rig::new(culled);
+        assert_eq!(rig.renderer.cull_report(), None);
+        ok(rig.renderer.admit(&arrival(1, &set("r1", 2, 3))));
+        rig.dynamic(1, &[(1, "r1-mesh"), (2, "r1-mesh")]);
+        let frames = rig.carry(ctx, 8);
+        let last = frames.last().expect("a frame");
+        // The dynamic slots below the extent, then the static ones from `D`.
+        assert_eq!(last.cull_runs(), [(0, 2, 1.0, 1024), (D, 3, 1.0, 1024)]);
+        // The frame's arrivals are its last copies into an image.
+        let arrivals = last.find("the arrivals", |line| line.starts_with("copy_buffer_to_image "));
+        // The reset is the first dispatch after them, of one group: the tag's is before.
+        let after = last.lines[arrivals..].iter().position(|line| line == "dispatch [1, 1, 1]");
+        let reset = arrivals + after.expect("the reset");
+        let cull = last.find("the cull", |line| {
+            line.strip_prefix("push_bytes 48 ").is_some_and(|pushed| bytes(pushed).len() == 16)
+        });
+        let finish = last.find("the finish", |line| line.starts_with("push_bytes 24 "));
+        let compaction = last.find("the compaction", |line| line.starts_with("dispatch_indirect "));
+        let report = last.find("the report", |line| {
+            line.starts_with("copy_buffer ") && line.ends_with("size: 144 }]")
+        });
+        let draw =
+            last.find("the triangle pass", |line| line.starts_with("draw_indexed_indirect "));
+        assert!(reset < cull && cull < finish, "{:?}", last.lines);
+        assert!(finish < compaction && compaction < report && report < draw, "{:?}", last.lines);
+        assert!(last.lines[compaction].ends_with(" 0"), "the arguments' first bytes");
+
+        // Each frame's report is read at the next `open`: `carry` waited for the last
+        // frame's point, and no `open` has followed it.
+        let submitted = frames.len() as u64;
+        assert_eq!(rig.renderer.cull_report().map(|report| report.frame), Some(submitted - 1));
+        ok(rig.frame(ctx));
+        assert_eq!(rig.renderer.cull_report().map(|report| report.frame), Some(submitted));
+        // A torn frame is not one of the cull's frames: the frame after it is `+ 2`.
+        rig.torn_frame();
+        assert_eq!(rig.renderer.cull_report().map(|report| report.frame), Some(submitted + 1));
+        ok(rig.frame(ctx));
+        rig.open();
+        let report = rig.renderer.cull_report().expect("a report");
+        assert_eq!(report.frame, submitted + 2);
+        // Null runs no stage: the counters it copied are its zeros.
+        assert_eq!(report.drawn, [0; Pipeline::COUNT]);
+        assert_eq!(report.clusters_dropped, 0);
+
+        // A frame whose point is not reached when the next region opens is read at a later
+        // `open`: before its point null refuses the read (`pending`).
+        let gate = rig.device.create_timeline(0).expect("a timeline");
+        let ready = TimelinePoint { timeline: gate, value: 1 };
+        let (waiting, _, _) = ok(rig.submit(ctx, |_| {}, Some(ready)));
+        rig.open();
+        assert_eq!(rig.renderer.cull_report().map(|report| report.frame), Some(submitted + 2));
+        ok(rig.device.signal_timeline(ready));
+        assert!(rig.device.wait_timeline(waiting, PATIENCE).expect("a wait"));
+        ok(rig.frame(ctx));
+        rig.open();
+        assert_eq!(rig.renderer.cull_report().map(|report| report.frame), Some(submitted + 4));
+    });
 }

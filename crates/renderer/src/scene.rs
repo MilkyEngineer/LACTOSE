@@ -3,14 +3,12 @@
 //! static instance block arrive and leave through, the heap's layout, what a frame adds to
 //! the declaration, and the memory report.
 //!
-//! **Status: built**, but for [`Renderer::cull_report`] and [`Renderer::cull_buffers`],
-//! which are `todo!()` and `cull`'s, and [`Renderer::palette`], which is `todo!()` and
-//! `skin`'s. `README.md`, from "The scene" on, is the full statement.
+//! **Status: built**, but for [`Renderer::palette`], which is `todo!()` and `skin`'s.
+//! `README.md`, from "The scene" on, is the full statement.
 
 #![allow(
     unused_variables,
-    reason = "facade: `palette`, `cull_report` and `cull_buffers` are `todo!()`; `cull` and \
-              `skin` remove this with the module's last one"
+    reason = "facade: `palette` is `todo!()`; `skin` removes this with the module's last one"
 )]
 
 use std::sync::Arc;
@@ -621,13 +619,15 @@ impl Renderer {
     /// until one has been read, and on a renderer with no cull.
     #[must_use]
     pub fn cull_report(&self) -> Option<CullReport> {
-        todo!()
+        self.scene.as_deref()?.cull_report()
     }
 
     /// The cull's outputs as the device's buffers, or `None` on a renderer with no cull.
     #[must_use]
     pub fn cull_buffers(&self) -> Option<CullBuffers> {
-        todo!()
+        let cull = self.scene.as_deref()?.objects.cull?;
+        let CullObjects { counters, entries, arguments, compacted, .. } = cull;
+        Some(CullBuffers { counters, entries, arguments, compacted })
     }
 }
 
@@ -810,6 +810,14 @@ pub(crate) fn make(
         }
         None => None,
     };
+    let cull_stages = match scene.shaders.as_ref().and_then(|shaders| shaders.cull.as_ref()) {
+        Some(shaders) => {
+            let stages = pipeline::make_cull(made.device, shaders)?;
+            made.compute.extend(stages);
+            Some(stages)
+        }
+        None => None,
+    };
     let first = scene.heap.texture_first();
     for (slot, &image) in (first..).zip(&defaults) {
         if let Err(error) = made.device.write_heap_slot(lactose_rhi_api::HeapSlot(slot), image) {
@@ -843,6 +851,7 @@ pub(crate) fn make(
         skinned,
         cull,
         stages,
+        cull_stages,
         defaults,
         scratch,
         samplers: vec![(resident::DEFAULT_SAMPLER, sampler)],
@@ -858,5 +867,7 @@ pub(crate) fn make(
         regions,
         image_bytes,
         triangles: scene.triangles,
+        entries: scene.entries,
+        regions_count: desc.regions as usize,
     }))
 }

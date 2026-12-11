@@ -19,7 +19,7 @@ use lactose_rhi_api::{
 
 use crate::batch::Builder;
 use crate::camera::{CameraData, CameraLatch, LatchedCamera};
-use crate::cull::ViewData;
+use crate::cull::{self, CullInputs, CullWork, ViewData};
 use crate::feature::{FeatureView, RenderFeature};
 use crate::pipeline::{self, DEPTH, Pipelines};
 use crate::records::{InstancePlace, InstanceTurn, SceneInstance, TagEntry};
@@ -555,17 +555,24 @@ impl Renderer {
         if self.regions.iter().any(|region| region.state == RegionState::Open) {
             return Ok(Opened::Ready);
         }
-        for region in &mut self.regions {
-            if let RegionState::Held { point, .. } = region.state
+        let mut reached = Vec::new();
+        for (index, region) in (0..).zip(&mut self.regions) {
+            if let RegionState::Held { point, order } = region.state
                 && self.device.timeline_value(point.timeline)? >= point.value
             {
                 region.state = RegionState::Free;
                 // Every frame of the renderer is submitted to one queue in order.
                 self.completed = self.completed.max(region.frame);
+                reached.push((order, index));
             }
         }
         if let Some(scene) = &mut self.scene {
             scene.open(&*self.device, self.completed)?;
+            // In the order the frames were submitted in.
+            reached.sort_unstable();
+            for (_, index) in reached {
+                scene.read_report(&*self.device, index)?;
+            }
         }
         if let Some(index) = self.regions.iter().position(|r| r.state == RegionState::Free) {
             self.generation = next_generation(self.generation);
@@ -921,6 +928,21 @@ impl Renderer {
             })
         });
 
+        let groups = self.per_dispatch / SCATTER_GROUP;
+        let cull = imported.and_then(|(scene, _, _, _, tables, _)| {
+            let objects = scene.objects.cull?;
+            let stages = scene.objects.cull_stages?;
+            let report = scene.regions_buffers[prepared.region as usize].report?;
+            let [meshes, clusters, _, indices, ..] = tables;
+            let inputs = CullInputs { camera, places, meshes, clusters, indices };
+            let dynamic = (0, self.slots.extent());
+            let statics = (self.slots.capacity(), scene.static_extent());
+            let runs = [dynamic, statics];
+            let work =
+                CullWork { stages, runs, groups, fraction: view.fraction, capacity: scene.entries };
+            Some(cull::declare(frame, objects, report, inputs, work))
+        });
+
         let mut buffers = Vec::new();
         match drawn {
             Some((vertices, indices, args)) => buffers.extend([
@@ -989,7 +1011,7 @@ impl Renderer {
                 skinned,
                 arrivals,
                 skin: None,
-                cull: None,
+                cull,
                 g_buffer: None,
             }
         });
@@ -1074,7 +1096,12 @@ impl Renderer {
         self.regions[frame.region as usize].state = held;
         let declared = core::mem::take(self.declared.get_mut()) != 0;
         if let Some(scene) = &mut self.scene {
-            if declared { scene.carried() } else { scene.torn() }
+            if declared {
+                scene.carried();
+                scene.cull_submitted(frame.region);
+            } else {
+                scene.torn();
+            }
         }
         if declared {
             self.fresh = false;
@@ -1167,6 +1194,7 @@ impl Drop for Renderer {
             }
             images = scene.images();
             computes.extend(objects.stages.into_iter().flatten());
+            computes.extend(objects.cull_stages.into_iter().flatten());
             samplers.extend(objects.samplers.iter().map(|&(_, index)| index));
         }
         for buffer in buffers {

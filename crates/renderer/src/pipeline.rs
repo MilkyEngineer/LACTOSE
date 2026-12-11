@@ -12,8 +12,9 @@ use lactose_rhi_api::{
 
 use crate::shader::{
     CELL_SIZE_CONSTANT, CLUSTER_TRIANGLES, COMPACT_PUSH_BYTES, CULL_GROUP, CULL_PUSH_BYTES,
-    FINISH_PUSH_BYTES, RESET_PUSH_BYTES, SCATTER_GROUP, SCATTER_PUSH_BYTES, SKIN_GROUP,
-    SKIN_PUSH_BYTES, SceneShaders, Shaders, TAG_PUSH_BYTES, TRIANGLE_PUSH_BYTES, VACATE_PUSH_BYTES,
+    CullShaders, FINISH_PUSH_BYTES, RESET_PUSH_BYTES, SCATTER_GROUP, SCATTER_PUSH_BYTES,
+    SKIN_GROUP, SKIN_PUSH_BYTES, SceneShaders, Shaders, TAG_PUSH_BYTES, TRIANGLE_PUSH_BYTES,
+    VACATE_PUSH_BYTES,
 };
 
 /// The depth image's format.
@@ -145,8 +146,8 @@ pub(crate) fn check_scene(shaders: &SceneShaders<'_>) -> Result<()> {
     Ok(())
 }
 
-/// The tag's pipeline, then the vacate's. The pre-pass's and the cull's are `skin`'s and
-/// `cull`'s to make.
+/// The tag's pipeline, then the vacate's. The pre-pass's is `skin`'s to make, and the
+/// cull's are [`make_cull`]'s.
 pub(crate) fn make_scene(
     device: &dyn Device,
     shaders: &SceneShaders<'_>,
@@ -164,4 +165,33 @@ pub(crate) fn make_scene(
             Err(error)
         }
     }
+}
+
+/// The cull's four pipelines: the reset's, the cull's, the finish's and the compaction's.
+/// On an error nothing is left made.
+pub(crate) fn make_cull(
+    device: &dyn Device,
+    shaders: &CullShaders<'_>,
+) -> Result<[ComputePipelineHandle; 4]> {
+    let stages = [
+        ("cheddar::reset", shaders.reset),
+        ("cheddar::cull", shaders.cull),
+        ("cheddar::finish", shaders.finish),
+        ("cheddar::compact", shaders.compact),
+    ];
+    let mut made = Vec::with_capacity(stages.len());
+    for (label, shader) in stages {
+        let stage = StageDesc { shader, constants: &[] };
+        match device.create_compute_pipeline(&ComputePipelineDesc { label, stage }) {
+            Ok(pipeline) => made.push(pipeline),
+            Err(error) => {
+                for pipeline in made {
+                    // A pipeline no submit has used is destroyed without refusal.
+                    let _ = device.destroy_compute_pipeline(pipeline);
+                }
+                return Err(error);
+            }
+        }
+    }
+    Ok([made[0], made[1], made[2], made[3]])
 }
