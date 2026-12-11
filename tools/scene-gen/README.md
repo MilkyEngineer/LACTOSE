@@ -1,0 +1,260 @@
+# lactose-scene-gen
+
+Test content generated from a seed (D178): the authored sources of milestone 3's proof scenes,
+byte for byte the same on every host, the scenes as values, and the builder a test places them
+with. The binary `scene-gen`, which `cargo xtask scene <name> <dir>` runs, writes a scene's
+sources under a directory. This file is the contract `cull`, `cook-region` and `stream-impl`
+are written against.
+
+| | |
+|---|---|
+| Tier | leaf, and in `[test_support]` of `crate-tiers.toml` |
+| Determinism boundary | outside; it runs no world and registers nothing in one |
+| Unsafe | none, `#![forbid(unsafe_code)]` in the library and the binary |
+
+**Status: `field-500k` and its reduced form.** The mesh sources, the placements, the
+stations, the builder's meshes and static block. A station's count calls `ViewData::cull`,
+which is `cull`'s and a `todo!()` until that lane merges ("Not in this crate yet").
+
+## Surface
+
+| Item | What it is |
+|---|---|
+| `SCENES` | The scenes by name, in byte order: `field-500k`, `field-5k` |
+| `sources(scene)` | A scene's files, each a `Source`, in byte order of the paths: what the command writes. `NotFound` for a name not in `SCENES` |
+| `digests(scene)` | Each source's digest, files and values, in byte order of the names ("Digests") |
+| `Source` | One file: its path below the sources directory, `/`-separated, and its bytes |
+| `Field` | A field's parameters, each a public field ("The field"), with `field_500k()`, `field_5k()`, `named(name)`, `validate()`, `sources()`, `placements()`, `view(station)`, `digests()` and `cook()` |
+| `Level` | One level of detail of every mesh: its triangles and its switch |
+| `Station` | A name and `ViewData::orbit`'s pose: the pivot, the yaw, the pitch and the boom |
+| `Placement` | One instance: its mesh's index, its simulation `Transform`, its scale, and whether it moves |
+| `MESHES` | 64, the meshes of a field |
+| `CookedField` | The field's mesh sources cooked by the cook's own code: `assets()`, `handles()`, `block(placements)` and `count(placements, view)` ("The builder") |
+| `StationCount` | What a view draws of the placements by the cull's rule: the survivors and their triangles |
+
+## The command line
+
+`scene-gen SCENE DIR` writes each source of `SCENE` to `DIR/<path>`, creating each directory,
+and prints each path on stdout in byte order. An unknown scene or a file it cannot write is one
+line on stderr, `scene-gen: ` then the error, and exit status 1; other arguments print the
+usage and exit 2. It deletes nothing, so a file a scene no longer writes stays where it was.
+`cargo xtask scene <name> <dir>` runs it through `cargo run --package lactose-scene-gen`, from
+the workspace's root, with `<dir>` taken against the caller's working directory
+(`tools/xtask/README.md`). The binary is a tool that ships in no build and installs no panic
+hook, as `lactose-xtask` installs none.
+
+Both scenes write the same files today, the 64 mesh sources: a field's sources depend on the
+seed and the levels alone, and the reduced form changes neither. A later source joins the list
+of the scene that holds it.
+
+## The field
+
+Decision 5.1 of the milestone 3 plan: instances on a jittered grid, 64 meshes of authored levels
+of detail drawn through four pipelines, and three stations. Its weight is these parameters, and
+no lane's constant: `cull` fits the stations' poses and the range to its count and checks them
+in as the defaults here.
+
+| Parameter | `field-500k` | Moves |
+|---|---|---|
+| `seed` | 1 | every mesh source, text and buffer, and the placements |
+| `instances` | 500,000 (`field-5k`: 5,000) | the placements |
+| `moving` | 50,000 (`field-5k`: 500) | the placements |
+| `spacing` | 4 m | the placements |
+| `levels[i].triangles` | 1,024, 128, 16 | every mesh source, text and buffer |
+| `levels[i].switch` | 0.1, 0.025, 0 | every mesh source's text |
+| `range` | 1,500 m | every station |
+| `projection` | `fov_y` pi/3, `near` 0.1 m, `far` 4,000 m | every station |
+| `extent` | 2560 by 1440 | every station |
+| each station's pose | below | that station |
+
+A switch is `MeshLevel::switch`, a projected size: with `fov_y` pi/3 and a mesh's radius of
+about one metre, 0.1 and 0.025 switch at about 17 m and 69 m. The stations, each `yaw` 0, which
+looks along -z:
+
+| Station | Pivot | Pitch | Boom |
+|---|---|---|---|
+| `near` | (0, 1.7, 0): in the field, at eye height | 0 | 0 |
+| `far` | (0, 0, 1400): above the field's +z edge, looking down it | -0.3 | 300 m |
+| `away` | (0, 1.7, -1430): beyond the field's -z edge, looking out of it | 0 | 0 |
+
+`Field::validate` refuses (`InvalidData`, naming the parameter): no instance, or more moving
+than instances; a spacing not above zero; no level or more than `Mesh::LEVELS_MAX`; a level's
+triangles without a tessellation ("The mesh sources") or above 2^20; a switch outside 0 to
+`MeshLevel::SWITCH_MAX` or not below the level before's; a range not above zero or above
+`ViewData::RANGE_MAX`; a `fov_y` not between zero and pi, a `near` not above zero, or a `far`
+not above `near` or not finite; an extent with a side of zero; a station's name empty, of a
+character other than a lowercase letter, a digit or `-`, or given twice; a station's pivot or
+yaw not finite, its pitch outside -pi/2 to pi/2, or its boom below zero or not finite. Every
+method that makes a source calls it first. Whether a station sees the field is not a rule
+here: `cull` fits the poses to its count.
+
+- **Placements**, in the order a block holds them. Instance `i` is at column `i % columns` and
+  row `i / columns` of a grid `columns = ceil(sqrt(instances))` wide and
+  `ceil(instances / columns)` deep, centred on the origin: `x = (column - (columns - 1) / 2 +
+  jx) * spacing`, `z` the same of the row and `jz`, `y = 0`, where each jitter is a draw in
+  `[-1/4, 1/4)`. It is turned about +y by a yaw drawn in `[0, 2 pi)`, as
+  `Quat::from_rotation_y`, its mesh is drawn from the 64, and its scale is one. Placement `i`
+  moves where `floor((i + 1) * moving / instances) > floor(i * moving / instances)`: exactly
+  `moving` of them, spread evenly. A moving placement's motion is a parameter of the test's
+  own system that moves it, and is not here.
+- **A station's view** is `Field::view`: `ViewData::orbit` of its pose, its pivot through
+  `RenderPosition::from_sim`, with the field's projection, extent and range.
+
+## The mesh sources
+
+Mesh `NN`, `00` to `63`, is `field/mesh-NN.gltf` and its one buffer, `field/mesh-NN.bin`, beside
+it. The cook names its assets for its path, so the mesh is `field/mesh-NN.mesh` and its one
+material `field/mesh-NN.0.material`, and their IDs are those names' (`tools/cook/README.md`,
+"Asset names").
+
+- **Shape.** An ellipsoid about the origin, its semi-axes along x, y and z each drawn in
+  `[0.6, 1.4)` m, the same at every level. A level of `T` triangles has `r` rings of vertices
+  between the two poles and `s` segments around +y, `T = 2 * s * r`: `r` is the largest divisor
+  of `T / 2` with `2 * r * r <= T / 2`, and `s = T / (2 * r)`, at least 3. So 1,024 is 16 rings
+  of 32, 128 is 4 of 16 and 16 is 2 of 4; a count that is odd, below 6, or gives fewer than
+  three segments has none. The vertices are the top pole, each ring from the top with its
+  segments from +x towards +z, then the bottom pole; ring `k` is at the polar angle `pi * k /
+  (r + 1)`. A normal is `(x / a², y / b², z / c²)` made unit. The triangles are the top fan,
+  two for each segment of each band, then the bottom fan, each counter-clockwise from outside.
+- **The document.** Node `i` names mesh `i`, the level `i`, with one primitive of `POSITION`,
+  `NORMAL`, `indices` and material 0, mode 4, and the mark `{"lactose": {"level": {"index": i,
+  "switch": <switch>}}}` in the mesh's `extras` (`tools/cook/README.md`, "The mesh kind"). The
+  one scene holds every node. The keys are written in this order: `asset` (`version` "2.0"),
+  `scene`, `scenes`, `nodes`, `meshes`, `materials`, `accessors`, `bufferViews`, `buffers`.
+- **The buffer.** For each level in order: the positions, the normals, then the indices, each
+  in a view of its own that starts on a four-byte boundary. Positions and normals are `FLOAT`
+  `VEC3`, the positions' accessor with `min` and `max`; indices are `UNSIGNED_SHORT` up to
+  65,535 vertices and `UNSIGNED_INT` past it.
+- **The material.** `baseColorFactor` three channels each drawn in `[0.2, 1.0)` and alpha 1,
+  `metallicFactor` 0, `roughnessFactor` 0.5. Mesh `NN`'s pipeline is `NN % 4`: `alphaMode`
+  `MASK` where bit 1 is set, which the cook gives `ALPHA_TESTED`, else `OPAQUE`, and
+  `doubleSided` where bit 2 is, which gives `TWO_SIDED`. So each of the four pipelines a static
+  mesh reaches draws sixteen meshes.
+
+## The builder
+
+`Field::cook` cooks the field's sources by `lactose_cook::cook_in_memory`, the code RICOTTA
+runs on the directory the command writes (`tools/cook/README.md`, "Sources held in memory"):
+the same names, IDs and versions, with no directory, pool or store. Each mesh and material is
+loaded through its loader. A test that places a scene relies on nothing else of the cook.
+
+- **`assets()`**: each asset's `Published` and `CookedAsset`, in byte order of the names.
+- **`handles()`**: each loaded, as an `UntypedHandle`, in the same order: what a region's
+  arrival hands `Renderer::admit` beside its block.
+- **`block(placements)`**: the static block of the placements it is handed. Its meshes are those
+  the static placements name, as `AssetRef`s in ascending ID order with the cook's IDs; its
+  instances are the static placements in their order, each `RenderTransform::from_sim` of the
+  placement's transform, its mesh the index of its mesh's ID among the block's, and its scale
+  narrowed once. Moving placements are left out. The block has passed `StaticBlock::validate`.
+  It knows no region: which placements make a region is `cook-region`'s rule, applied by the
+  caller. A placement whose mesh is not below `MESHES`, moving or not, is refused
+  (`InvalidData`).
+- **`count(placements, view)`**: what `view` draws of the placements, static and moving alike,
+  each at its transform with no motion. Each is an `InstancePlace` whose two positions are
+  `RenderTransform::from_sim`'s, of its scale narrowed once, `LIVE` and with no skin, culled by
+  `ViewData::cull` at fraction zero with its mesh's cooked radius and switches; a survivor adds
+  the triangles of the level the rule chose, the sum over that level's clusters.
+
+## Digests
+
+`digests.txt`, checked in beside this file, holds a line `<scene> <name> <digest>` for each
+source of each scene, the digest as `0x` and sixteen hexadecimal digits, in byte order of the
+names within a scene. The test `digests::each_source_hashes_to_its_checked_in_digest` compares
+it whole in the CI `check` job on Linux, Windows and macOS, and prints the file as the host
+computes it where any line differs. A change that moves a digest regenerates the file from that
+print and says which sources moved and why.
+
+- **A digest** is the xxh64, seed zero, of the name's length as a little-endian `u64`, the name,
+  the bytes' length as a little-endian `u64` and the bytes.
+- **The files** are named by their paths.
+- **The placements** are `values/placements`: for each in order, the mesh as a `u32`, the
+  translation's three and the rotation's four scalars and the scale, each its canonical bits
+  (`Scalar::to_canonical_bits`), and one byte, 1 for a moving placement and 0 for a static one.
+- **A station** is `values/stations/<name>`: the pivot's three scalars' canonical bits; the
+  yaw, the pitch and the boom; the range; the projection's `fov_y`, `near` and `far`, each an
+  `f32`'s bits; and the extent's width and height.
+
+Every integer and every float's bits are little-endian.
+
+## Determinism
+
+Every byte a scene writes or a digest reads is a function of the parameters alone, the same on
+every host. A later source module is held to these rules, and a change to one of them is an
+amendment of this section by the lane that makes it.
+
+- **Floats.** Every float is computed in `lactose-math`'s `Scalar` and its types, whose
+  transcendentals are the pinned `libm`'s, with `Scalar::sin_cos` for a rotation. It is narrowed
+  once: by `to_f32` where a buffer holds it or the JSON writes it, by `RenderTransform::from_sim`
+  at a block. The generator calls no `f32` or `f64` method that the platform's library answers,
+  and no fused multiply-add: `clippy.toml`, beside this file, refuses each, as the float
+  methods of `crates/core/clippy.toml` but for those that observe a NaN, and a lower and
+  upper bound is a compare and select.
+- **Numbers in JSON.** A number is written from an `f64` as Rust's `Display` writes it, the
+  shortest digits that read back to the value, without an exponent. A value that is an `f32` is
+  widened to `f64` first, and the `f32`'s own shortest decimal is never written: the cook reads
+  with serde_json's `float_roundtrip` to the correctly rounded `f64` and narrows once, so it
+  holds the generator's bits, where the `f32`'s decimal would be rounded twice. An integer is
+  written in decimal. Every number is finite; one that is not is a broken invariant.
+- **Keys.** An object's keys are written in the order "The mesh sources" states, and no map type
+  is serialised: the writer is the crate's own, so no cargo feature can reorder a map.
+- **Draws** are counter-based and keyed: the xxh64, with the seed as its seed, of the element's
+  index as a little-endian `u64`, the draw's number as a little-endian `u32` and the stream's
+  name. They hold no state, so a parameter moves only the streams it names and no draw depends
+  on the draws before it. A value in `[0, 1)` is `Scalar::unit_from_bits` of a draw, and one of
+  `n` choices is `draw * n / 2^64`. The streams: `mesh.axes` and `mesh.colour`, by mesh, three
+  draws each; `placement.mesh`, `placement.yaw` and `placement.jitter` (two draws, x then z), by
+  placement. They are not the simulation's generator: section 8.2's is reached through a world,
+  which the generator does not run.
+- **Bytes.** A buffer is little-endian by `to_le_bytes`. Text is UTF-8 with no byte-order mark,
+  the JSON on one line ending in `\n`. A path is `/`-separated, and the sources are listed in
+  byte order of their paths. No clock, host name or path of the machine reaches a byte.
+
+A host whose digest differs is a finding: this section then names the operation at fault and
+gains a line. A digest for each host is never the answer.
+
+## The scene source
+
+A file that states a scene's placements and regions is `cook-region`'s, and its format is
+stated in `tools/cook/README.md`. This crate writes none. `cook-region` adds its writer as a
+module here over the values above, keeps the placements' order and their transforms' bits, and
+states which scenes write one.
+
+## Limits of a test-support leaf
+
+- **A crate the generator reaches names it for its integration tests alone.** It depends on
+  `lactose-cook` and `lactose-renderer`, so `lactose-renderer`'s dev-dependency on it is a cycle,
+  which cargo permits: the renderer's integration tests link one build of the renderer, which
+  the generator's types are of, where a unit test would see a second build.
+- **No boundary crate's test links it** (`cargo xtask boundary`), so a recorded session over
+  generated content is a test of `lactose-app`.
+- **It registers nothing in a world**: no system, component or resource.
+
+## Not in this crate yet
+
+- **The station count** calls `ViewData::cull`, a `todo!()` until `cull` merges: the test
+  `station::each_station_counts_by_the_cull`, on `field-500k`, whose stations they are, is
+  ignored until then, and `cull` turns it on with the counts it fits.
+- **The block's bytes.** `block` returns the value, which has passed `StaticBlock::validate`.
+  Its bytes are `StaticBlock::encode` of that value once `cook-region` writes that body, a
+  `todo!()` until then, and this crate adds nothing for them: `cook-region` and `stream-impl`
+  compare a cooked block with that one call on the builder's value.
+- **The scene source**, `cook-region`'s; the characters, `pose`'s; the heights,
+  `terrain-impl`'s. Each joins as a module and a line of `SCENES` or of a scene's sources.
+
+## Proof for milestone 3
+
+| Claim | Test |
+|---|---|
+| Each source's bytes hash to the digest checked in, on each CI host | `digests::each_source_hashes_to_its_checked_in_digest` |
+| The command writes each source of a scene and nothing else | `digests::the_command_writes_each_source` |
+| Each parameter moves the sources its row names and no other | `parameters::each_parameter_moves_the_sources_it_names_and_no_other` |
+| Each parameter outside its rule is refused, and no source is made of it | `parameters::each_parameter_outside_its_rule_is_refused` |
+| The mesh sources cook, from the directory the command wrote and in memory, to the same names, IDs and versions | `cook::the_mesh_sources_cook_alike_from_the_directory_and_in_memory` |
+| Each cooked mesh has the levels, triangles, switches and pipeline asked for | `cook::each_cooked_mesh_has_the_levels_asked_for` |
+| A level past 65,535 vertices, of 32-bit indices, cooks | `cook::a_level_past_sixteen_bit_indices_cooks` |
+| The sources beside a file named as their directory are refused | `cook::the_sources_beside_a_file_named_as_their_directory_are_refused` |
+| A block the builder makes passes `StaticBlock::validate` and holds the static placements in order | `block::a_block_holds_the_static_placements_in_order_and_validates` |
+| A placement of a mesh the field lacks, moving or not, is refused | `block::a_placement_of_a_mesh_the_field_lacks_is_refused` |
+| `field-500k` builds whole: 450,000 static instances of 64 meshes | `block::the_full_field_builds` |
+| A float is written as its widened `f64`'s shortest decimal | `json::tests::a_float_is_written_widened` |
+| A draw and a placement depend on their key alone | `draw::tests::a_draw_depends_on_its_key_alone`, `field::tests::a_placement_does_not_depend_on_the_draws_before_it` |

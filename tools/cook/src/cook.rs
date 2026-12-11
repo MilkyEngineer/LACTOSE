@@ -1,7 +1,11 @@
-//! A directory of sources cooked into one pack (`README.md`, "The command line").
+//! A directory of sources cooked into one pack (`README.md`, "The command line"), and sources
+//! held in memory cooked by the same code (`README.md`, "Sources held in memory").
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound::{Included, Unbounded};
 use std::path::Path;
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
 
 use lactose_asset::{PackBuilder, Storage};
 use lactose_asset_api::{
@@ -101,38 +105,16 @@ pub async fn cook(
             format!("the pack's file name ends in `{PACK}`, which {} does not", pack.display()),
         ));
     }
-    let listed = list(io, sources).await?;
+    let read = Sources::Directory { io, root: sources };
+    let listed = list(read).await?;
     if listed.gltf.is_empty() && listed.shaders.is_empty() {
         return Err(Error::new(
             ErrorKind::NotFound,
             format!("no `{SOURCE}` or `{SLANG}` file under {}", sources.display()),
         ));
     }
-    let mut assets = Vec::new();
-    // Each texture once, by name, however many materials of however many sources use it.
-    let mut textures: BTreeMap<String, TextureRequest> = BTreeMap::new();
-    for path in &listed.gltf {
-        let bytes = io.read_file(sources.join(path)).await.map_err(at(path))?;
-        // A source that names no mesh is read as it was before the mesh kind.
-        if !Geometry::names_a_mesh(&bytes).map_err(at(path))? {
-            let cooked = SkeletonProcessor.process(&bytes).map_err(at(path))?;
-            let name = format!("{}{SKELETON}", path.strip_suffix(SOURCE).expect("a source"));
-            assets.push((name, cooked, None));
-            continue;
-        }
-        let source =
-            mesh_source(io, sources, &listed.files, path, &bytes).await.map_err(at(path))?;
-        assets.extend(source.assets.into_iter().map(|(name, cooked)| (name, cooked, None)));
-        textures.extend(source.textures.into_iter().map(|request| (request.name(), request)));
-    }
-    for (name, request) in textures {
-        let bytes = read_listed(io, sources, &listed.files, &request.image)
-            .await
-            .map_err(at(&request.image))?;
-        let texture = texture::texture(&bytes, request.format).map_err(at(&request.image))?;
-        let cooked = checked(TextureLoader, &texture, texture.encode(), [])?;
-        assets.push((name, cooked, None));
-    }
+    let gltf = gltf_assets(read, &listed).await?;
+    let mut assets: Vec<_> = gltf.into_iter().map(|(name, cooked)| (name, cooked, None)).collect();
     if let Some(first) = listed.shaders.first() {
         let Some(shaders) = shaders else {
             return Err(Error::new(
@@ -188,19 +170,123 @@ pub async fn cook(
     Ok(published)
 }
 
+/// Cooks `sources`, files held in memory, each a path below a sources directory and its
+/// bytes, by the code [`cook`] runs on a directory that holds them: the same listing, the
+/// same names, the same readers, the same IDs and so the same versions. Returns each asset
+/// [`cook`] would write, what it would publish and its cooked bytes, in byte order of the
+/// names; writes nothing and reads no file.
+///
+/// A path is `/`-separated names, none empty, `.` or `..` and none holding a backslash, and
+/// no path is the directory of another: what a directory's listing can give. The future
+/// [`cook`] runs is polled once here, on the calling thread, and never waits. Fails as
+/// [`cook`] fails for the same files, but for the pack's refusals, since this entry builds no
+/// pack: `PackBuilder::add`'s, among them a cooked asset over `lactose_io::MAX_READ_BYTES`
+/// (1 GiB), and `PackBuilder::finish`'s. Fails also with: `InvalidData` for a path that breaks
+/// the rule above; `Unsupported` for a shader source, which this entry does not cook; and
+/// `NotFound` if `sources` holds no `.gltf` file.
+pub fn cook_in_memory(
+    sources: &BTreeMap<String, Vec<u8>>,
+) -> Result<Vec<(Published, CookedAsset)>> {
+    let cooked = pin!(cook_held(sources));
+    // Over memory, `list` awaits nothing, and `gltf_assets` and `mesh_source` await nothing
+    // but `Sources::read`, directly or through `read_listed`: a read of memory is ready at
+    // once, so one poll ends the cook.
+    match cooked.poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(cooked) => cooked,
+        Poll::Pending => unreachable!("a read of memory never waits"),
+    }
+}
+
+/// [`cook_in_memory`]'s cook, a future that is ready at its first poll.
+async fn cook_held(sources: &BTreeMap<String, Vec<u8>>) -> Result<Vec<(Published, CookedAsset)>> {
+    let read = Sources::Memory(sources);
+    let listed = list(read).await?;
+    if let Some(shader) = listed.shaders.first() {
+        return Err(Error::new(
+            ErrorKind::Unsupported,
+            format!(
+                "{}: a shader source, which a cook of sources in memory does not cook",
+                shader.path
+            ),
+        ));
+    }
+    if listed.gltf.is_empty() {
+        return Err(Error::new(
+            ErrorKind::NotFound,
+            format!("no `{SOURCE}` file among the sources"),
+        ));
+    }
+    let mut assets = gltf_assets(read, &listed).await?;
+    assets.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let ids = identify(assets.iter().map(|(name, cooked)| (name.as_str(), cooked)))?;
+    let cooked = assets
+        .into_iter()
+        .zip(ids)
+        .map(|((name, cooked), id)| (Published { name, id, version: cooked.version() }, cooked));
+    Ok(cooked.collect())
+}
+
+/// Where a cook reads its sources.
+#[derive(Clone, Copy)]
+enum Sources<'a> {
+    /// The directory `root`, each file read through `io` when the cook reaches it.
+    Directory { io: &'a Io, root: &'a Path },
+    /// Each file's path below the sources and its bytes.
+    Memory(&'a BTreeMap<String, Vec<u8>>),
+}
+
+impl Sources<'_> {
+    /// The bytes of the listed file `path`, below the sources.
+    async fn read(self, path: &str) -> Result<Vec<u8>> {
+        match self {
+            Self::Directory { io, root } => io.read_file(root.join(path)).await.map_err(at(path)),
+            Self::Memory(files) => Ok(files.get(path).expect("a listed file").clone()),
+        }
+    }
+}
+
+/// The assets of every `.gltf` source of `listed`, each a name and the cooked asset, in no
+/// stated order: a skeleton, or a mesh, its materials and their textures, or both
+/// (`README.md`, "Several kinds from one source"). Each texture is cooked once, by name,
+/// however many materials of however many sources use it.
+async fn gltf_assets(read: Sources<'_>, listed: &Listed) -> Result<Vec<(String, CookedAsset)>> {
+    let mut assets = Vec::new();
+    let mut textures: BTreeMap<String, TextureRequest> = BTreeMap::new();
+    for path in &listed.gltf {
+        let bytes = read.read(path).await?;
+        // A source that names no mesh is read as it was before the mesh kind.
+        if !Geometry::names_a_mesh(&bytes).map_err(at(path))? {
+            let cooked = SkeletonProcessor.process(&bytes).map_err(at(path))?;
+            let name = format!("{}{SKELETON}", path.strip_suffix(SOURCE).expect("a source"));
+            assets.push((name, cooked));
+            continue;
+        }
+        let source = mesh_source(read, &listed.files, path, &bytes).await.map_err(at(path))?;
+        assets.extend(source.assets);
+        textures.extend(source.textures.into_iter().map(|request| (request.name(), request)));
+    }
+    for (name, request) in textures {
+        let bytes =
+            read_listed(read, &listed.files, &request.image).await.map_err(at(&request.image))?;
+        let texture = texture::texture(&bytes, request.format).map_err(at(&request.image))?;
+        let cooked = checked(TextureLoader, &texture, texture.encode(), [])?;
+        assets.push((name, cooked));
+    }
+    Ok(assets)
+}
+
 /// The assets of a source that names a mesh, and the textures its materials use.
 struct MeshSource {
     assets: Vec<(String, CookedAsset)>,
     textures: Vec<TextureRequest>,
 }
 
-/// The assets of the source at `path` below `sources`, `bytes`, which names a mesh: its
+/// The assets of the source at `path` below the sources, `bytes`, which names a mesh: its
 /// skeleton if a node is marked (`README.md`, "Several kinds from one source"), its mesh and
 /// its mesh's materials, each loaded back through its loader before it is returned; and
 /// the textures the materials use, which the caller cooks once for the whole cook.
 async fn mesh_source(
-    io: &Io,
-    sources: &Path,
+    read: Sources<'_>,
     files: &BTreeSet<String>,
     path: &str,
     bytes: &[u8],
@@ -229,7 +315,7 @@ async fn mesh_source(
         };
         let read = async {
             let file = geometry::resolve(path, uri)?;
-            let mut bytes = read_listed(io, sources, files, &file).await?;
+            let mut bytes = read_listed(read, files, &file).await?;
             if bytes.len() < buffer.byte_length {
                 return Err(invalid(format!(
                     "`{file}` holds {} bytes, where the buffer's `byteLength` is {}",
@@ -274,16 +360,11 @@ where
     Ok(cooked)
 }
 
-/// The bytes of the file `file` below `sources`, which a source's URI names: refused
+/// The bytes of the file `file` below the sources, which a source's URI names: refused
 /// (`NotFound`) unless the listing of the sources holds a file of exactly that path, so a
 /// URI that names a file in another case is refused on every host, as it would be on a
 /// file system that tells cases apart.
-async fn read_listed(
-    io: &Io,
-    sources: &Path,
-    files: &BTreeSet<String>,
-    file: &str,
-) -> Result<Vec<u8>> {
+async fn read_listed(read: Sources<'_>, files: &BTreeSet<String>, file: &str) -> Result<Vec<u8>> {
     if !files.contains(file) {
         return Err(Error::new(
             ErrorKind::NotFound,
@@ -292,7 +373,7 @@ async fn read_listed(
             ),
         ));
     }
-    io.read_file(sources.join(file)).await.map_err(at(file))
+    read.read(file).await
 }
 
 /// The ID of each of `assets`, named and cooked, in order: each name claimed once
@@ -377,63 +458,67 @@ struct Listed {
     files: BTreeSet<String>,
 }
 
-/// The sources below `sources`, their paths `/`-separated, in byte order: the order the
-/// cook reads them in, whatever order the platform lists a directory in.
-async fn list(io: &Io, sources: &Path) -> Result<Listed> {
+/// The sources `read` holds, their paths `/`-separated, in byte order: the order the cook
+/// reads them in, whatever order the platform lists a directory in.
+async fn list(read: Sources<'_>) -> Result<Listed> {
     let mut gltf = Vec::new();
     let mut slang = Vec::new();
     let mut files = BTreeSet::new();
-    let mut directories = vec![String::new()];
-    while let Some(directory) = directories.pop() {
-        let listed = sources.join(&directory);
-        for entry in io.read_dir(&listed).await.map_err(at(listed.display()))? {
-            let Some(name) = entry.name.to_str() else {
-                return Err(Error::new(
-                    ErrorKind::InvalidData,
-                    format!("{directory}{}: a name that is not UTF-8", entry.name.display()),
-                ));
-            };
-            let path = format!("{directory}{name}");
-            if let EntryKind::File = entry.kind {
-                files.insert(path.clone());
+    match read {
+        Sources::Directory { io, root } => {
+            let mut directories = vec![String::new()];
+            while let Some(directory) = directories.pop() {
+                let listed = root.join(&directory);
+                for entry in io.read_dir(&listed).await.map_err(at(listed.display()))? {
+                    let Some(name) = entry.name.to_str() else {
+                        return Err(Error::new(
+                            ErrorKind::InvalidData,
+                            format!(
+                                "{directory}{}: a name that is not UTF-8",
+                                entry.name.display()
+                            ),
+                        ));
+                    };
+                    let path = format!("{directory}{name}");
+                    match entry.kind {
+                        EntryKind::Directory => directories.push(format!("{path}/")),
+                        EntryKind::File => {
+                            file(name, &path, &mut gltf, &mut slang)?;
+                            files.insert(path);
+                        }
+                        EntryKind::Other => {
+                            return Err(Error::new(
+                                ErrorKind::Unsupported,
+                                format!("{path}: neither a file nor a directory"),
+                            ));
+                        }
+                    }
+                }
             }
-            match entry.kind {
-                EntryKind::Directory => directories.push(format!("{path}/")),
-                EntryKind::File if only_an_ending(name) => {
+        }
+        Sources::Memory(held) => {
+            for path in held.keys() {
+                let components: Vec<&str> = path.split('/').collect();
+                let broken = components
+                    .iter()
+                    .any(|name| matches!(*name, "" | "." | "..") || name.contains('\\'));
+                // The paths are in byte order, so the first at or after `path/` is below it if
+                // any is. Not the key after `path`: `-` sorts before `/`, so `path-x` can stand
+                // between them.
+                let below = format!("{path}/");
+                let next = held.range::<str, _>((Included(below.as_str()), Unbounded)).next();
+                if broken || next.is_some_and(|(next, _)| next.starts_with(&below)) {
                     return Err(Error::new(
                         ErrorKind::InvalidData,
                         format!(
-                            "{path}: a name that is only an ending, which would cook to an asset \
-                             whose file name is empty: give it a name before the ending"
+                            "{path}: not a file's path a directory could hold, `/`-separated \
+                             names, none empty, `.` or `..` and none holding `\\`"
                         ),
                     ));
                 }
-                EntryKind::File if let Some(renamed) = lowercase_ending(name) => {
-                    return Err(Error::new(
-                        ErrorKind::InvalidData,
-                        format!(
-                            "{path}: an ending the cooker reads in lowercase alone, so that an \
-                             asset's name is the same on every file system: rename it `{renamed}`"
-                        ),
-                    ));
-                }
-                EntryKind::File if name.ends_with(SOURCE) => gltf.push(path),
-                EntryKind::File if name.ends_with(BINARY) => {
-                    return Err(Error::new(
-                        ErrorKind::Unsupported,
-                        format!("{path}: a binary glTF, where the cooker reads `{SOURCE}`"),
-                    ));
-                }
-                EntryKind::File if name.ends_with(SLANG) && !path.starts_with(MODULES) => {
-                    slang.push(path);
-                }
-                EntryKind::File => {}
-                EntryKind::Other => {
-                    return Err(Error::new(
-                        ErrorKind::Unsupported,
-                        format!("{path}: neither a file nor a directory"),
-                    ));
-                }
+                let name = components.last().expect("a path has a component");
+                file(name, path, &mut gltf, &mut slang)?;
+                files.insert(path.clone());
             }
         }
     }
@@ -458,6 +543,41 @@ async fn list(io: &Io, sources: &Path) -> Result<Listed> {
         .collect();
     shaders.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     Ok(Listed { gltf, shaders, files })
+}
+
+/// The listing's rule for the file `name` at `path`: a `.gltf` source is pushed to `gltf`,
+/// a Slang source outside the imported modules to `slang`; a name that is only an ending or
+/// whose ending is not in lowercase, and a binary glTF, are refused.
+fn file(name: &str, path: &str, gltf: &mut Vec<String>, slang: &mut Vec<String>) -> Result<()> {
+    if only_an_ending(name) {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "{path}: a name that is only an ending, which would cook to an asset whose file \
+                 name is empty: give it a name before the ending"
+            ),
+        ));
+    }
+    if let Some(renamed) = lowercase_ending(name) {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "{path}: an ending the cooker reads in lowercase alone, so that an asset's name \
+                 is the same on every file system: rename it `{renamed}`"
+            ),
+        ));
+    }
+    if name.ends_with(SOURCE) {
+        gltf.push(path.to_owned());
+    } else if name.ends_with(BINARY) {
+        return Err(Error::new(
+            ErrorKind::Unsupported,
+            format!("{path}: a binary glTF, where the cooker reads `{SOURCE}`"),
+        ));
+    } else if name.ends_with(SLANG) && !path.starts_with(MODULES) {
+        slang.push(path.to_owned());
+    }
+    Ok(())
 }
 
 /// Whether `name` is `.gltf`, `.glb` or `.slang` alone, in any case.

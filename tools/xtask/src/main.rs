@@ -31,6 +31,7 @@ use lactose_xtask::heavy;
 use lactose_xtask::measure;
 use lactose_xtask::policy::Policy;
 use lactose_xtask::repo::Files;
+use lactose_xtask::scene;
 use lactose_xtask::slang;
 use lactose_xtask::tiers::TierFile;
 use lactose_xtask::vendor::{self, Repository};
@@ -85,6 +86,8 @@ cargo xtask <command>
                              loader's first); the names are in docs/results/README.md
   slang                      install the pinned Slang release under the target directory,
                              from tools/cook/slang.toml, and print its slangc's path
+  scene <name> <dir>         write the sources of the test scene <name> under <dir>, by
+                             running lactose-scene-gen's binary (tools/scene-gen/README.md)
   gpu [--driver <name>] [--adapter <name>] [--only <metal|vulkan>] [--gpu-assisted]
       [--cooked <dir>] [--client]
                              cook the engine shaders, or with --cooked take the code
@@ -229,6 +232,7 @@ fn main() -> ExitCode {
             Err(message) => ("slang", Err(message)),
         },
         ["gpu", ref rest @ ..] => ("gpu", run_gpu(rest)),
+        ["scene", scene, dir] => ("scene", write_scene(scene, dir).map(|()| Vec::new())),
         ["group", name] => match group_arguments(name) {
             Ok(arguments) => {
                 println!("{arguments}");
@@ -286,6 +290,14 @@ fn check_boundary() -> Checked {
     findings.extend(check_groups::check(&context.policy, &context.workspace));
     findings.extend(check_groups::check_workflow(&context.policy, &files));
     Ok(findings)
+}
+
+/// Writes the sources of the test scene `scene` under `dir`, taken against the working
+/// directory before the context makes the workspace's root the working directory.
+fn write_scene(scene: &str, dir: &str) -> Result<(), String> {
+    let dir = std::path::absolute(dir).map_err(|e| format!("{dir}: {e}"))?;
+    let context = Context::load()?;
+    scene::write(&context.cargo, &context.root, scene, &dir)
 }
 
 /// Installs the pinned Slang release under the target directory and returns its `slangc`.

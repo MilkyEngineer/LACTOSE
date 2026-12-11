@@ -29,6 +29,7 @@ process mounts what the cooker writes, is `lactose-asset`'s ("The cooked pack se
 | `ricotta [--slangc SLANGC] [--code DIR] SOURCES PACK` | The binary: "The command line" below |
 | `cook(io, sources, pack, shaders)` | The cook as a future over the pool, returning a `Published` per asset written; the binary drives it with `Executor::block_on` (D130) |
 | `Published` | One asset written: its name, its `AssetId` and its `AssetVersion` |
+| `cook_in_memory(sources)` | Sources held in memory, each a path and its bytes, cooked by the code `cook` runs to each asset `cook` would write, its `Published` and its `CookedAsset`; no shader, and nothing written ("Sources held in memory") |
 | `SkeletonProcessor` | The `Processor` of `Skeleton`: a `.gltf` file's bytes in, the skeleton byte form out |
 | `Slang` | The pinned `slangc`, checked by the version it reports, and on macOS `metal` found |
 | `Shaders` | What a cook of shader sources is given: the `Slang`, and an optional directory that also receives each shader's code as a file |
@@ -73,6 +74,27 @@ without `--slangc` is refused (`InvalidData`).
   path concerned, for a source its path below `SOURCES`, and then names the node), and
   exit status 1. A panic prints a crash report and aborts
   (architecture section 5.1).
+
+## Sources held in memory
+
+`cook_in_memory(sources)` cooks files held in memory, a map from each file's path below a
+sources directory to its bytes, by the code `cook` runs on a directory that holds the same
+files: one listing rule, the readers of every kind, the same IDs and the same cycle check.
+So each asset it returns has the name, the ID and the version `cook` publishes for it, and
+the bytes a pack would hold. `lactose-scene-gen`'s builder cooks its generated sources so,
+without a directory, a pool or a store, and its tests hold the two ways to one result.
+
+- **Paths.** Each is `/`-separated names, none empty, `.` or `..`, none holding `\`, and no
+  path is the directory of another: what a directory's listing could give (`InvalidData`
+  otherwise). The rules of "The command line" for names hold as they are written there.
+- **No shader.** A Slang source is refused (`Unsupported`): the shader kind runs `slangc` on
+  files. A map with no `.gltf` file is refused (`NotFound`).
+- **One body.** `cook` reads each file through the pool when it reaches it, so no whole
+  source tree is held in memory; the entry reads the map. The future is polled once on the
+  calling thread, and is ready then: nothing it awaits waits on memory.
+- **Output.** Each asset as `(Published, CookedAsset)`, in byte order of the names. Nothing
+  is written, and no pack is built, so the pack's refusals are not made: `PackBuilder::add`'s,
+  among them an asset over `lactose_io::MAX_READ_BYTES`, and `PackBuilder::finish`'s.
 
 ## Several kinds from one source
 

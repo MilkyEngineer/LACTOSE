@@ -26,12 +26,13 @@ of a manifest it writes under the target directory.
 | `heavy` | nothing: it bounds how many heavy commands run at once on one machine (below) |
 | `measure` | nothing: it runs the milestone measurements and writes their result files (below) |
 | `slang` | nothing: it installs the pinned Slang release under the target directory and prints its `slangc` (below) |
+| `scene <name> <dir>` | nothing: it writes the sources of the test scene `<name>` under `<dir>` by running `lactose-scene-gen`'s binary, `scene-gen`, through `cargo run`, so the driver links none of the generator (D178; `tools/scene-gen/README.md`) |
 | `gpu [--driver <name>] [--adapter <name>] [--only <metal\|vulkan>] [--gpu-assisted] [--cooked <dir>] [--client]` | the GPU run's rule of decision 5.10 of the milestone 2 plan: the Metal step on macOS and the Vulkan step (below); with no `--driver`, the M1's gate, under MoltenVK and KosmicKrisp; with `--client`, the release client on a window under each driver, plain, lagged and given an adapter no device has |
 
 Findings are printed to standard output as `path: message`, one per line, and nothing else
 is printed there. The exit status is 0 for none, 1 for findings and 2 when a check could not
-run. `heavy`, `measure` and `gpu` are not checks and are outside this contract, except that
-they too write nothing to standard output themselves. `slang` prints the path of `slangc`
+run. `heavy`, `measure`, `gpu` and `scene` are not checks and are outside this contract, except
+that they too write nothing to standard output themselves. `slang` prints the path of `slangc`
 there, and nothing else. Nor is `group`, which prints one line of cargo
 arguments there, and nothing when it exits with 2.
 

@@ -208,6 +208,7 @@ game/
   game-content/      boundary  data definitions shared by all three; inside the boundary because game-sim reads it
 tools/
   cook/              leaf      [RICOTTA] asset cooker: meshes, clusters, textures, materials, shaders, scenes, collision
+  scene-gen/         leaf      test content generated from a seed (D178): the proof scenes' sources, and the builder a test places them with; a test-support crate, run by `cargo xtask scene`
   xtask/             leaf      CI driver: tier check, boundary lint and feature-tree checks, SOUR mode runner, measurement runner (`cargo xtask measure`)
 ```
 
