@@ -1946,7 +1946,10 @@ the lit target's four and the depth's four: 32 bytes of colour and 36 in all for
   Apple3, 64 for Apple4 to Apple6, 128 from Apple7, which the M1 is). That is read from
   the table and measured by nothing here; `metal-suite`'s case shows the M1 takes the pass
   ("The G-buffer's calls"). `Capabilities::colour_attachments` is four at least, and
-  `with_g_buffer` refuses a device that reports fewer than six (`Unsupported`).
+  `with_g_buffer` refuses a device that reports fewer than six (`Unsupported`): a null
+  device made with `Capabilities::LEAST` among them, so a null test of such a renderer
+  gives its device six or more. Native Metal reports eight, and a Vulkan device its
+  `maxColorAttachments`.
 - **What the bytes cost.** Where the targets are memoryless they are tile memory and are
   never stored; under MoltenVK, whose local read ends and restarts the Metal pass (D154),
   and on a desktop GPU they are 28 bytes a pixel of device memory, 103 MB at 2560 by 1440,
