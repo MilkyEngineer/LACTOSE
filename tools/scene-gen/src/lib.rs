@@ -1,0 +1,46 @@
+//! Test content generated from a seed (D178): the proof scenes' authored sources, byte for
+//! byte the same on every host, the scenes as values, and the builder a test places them
+//! with. The binary `scene-gen`, which `cargo xtask scene` runs, writes a scene's sources.
+//!
+//! Leaf tier, outside the determinism boundary, and a test-support crate: any crate may name
+//! it as a dev-dependency, and a crate it reaches, `lactose-renderer` or `lactose-cook`,
+//! calls it from integration tests alone. It registers nothing in a world. See `README.md`,
+//! which states the scenes, the values and the rule that makes their bytes the same on
+//! every host as the contract.
+
+#![forbid(unsafe_code)]
+
+mod build;
+mod draw;
+mod field;
+mod json;
+mod mesh;
+
+use lactose_core::Result;
+
+pub use build::{CookedField, StationCount};
+pub use field::{Field, Level, MESHES, Placement, Station};
+
+/// The scenes by name, in byte order: `field-500k` and its reduced form `field-5k`.
+pub const SCENES: [&str; 2] = ["field-500k", "field-5k"];
+
+/// One file of a scene: its path below the sources directory, `/`-separated, and its bytes.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Source {
+    /// The path, `/`-separated names below the sources directory.
+    pub path: String,
+    /// The file's bytes.
+    pub bytes: Vec<u8>,
+}
+
+/// The sources of the scene `scene`, one of [`SCENES`], in byte order of the paths: what
+/// `cargo xtask scene` writes. `NotFound` for another name.
+pub fn sources(scene: &str) -> Result<Vec<Source>> {
+    Field::named(scene)?.sources()
+}
+
+/// The digest of each source of the scene `scene`, files and values, in byte order of their
+/// names (`README.md`, "Digests"). `NotFound` for a name not in [`SCENES`].
+pub fn digests(scene: &str) -> Result<Vec<(String, u64)>> {
+    Field::named(scene)?.digests()
+}

@@ -1,0 +1,48 @@
+[package]
+name = "lactose-scene-gen"
+description = "Test content generated from a seed: the proof scenes' authored sources, byte for byte the same on every host, the scenes as values, and the builder a test places them with."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+autotests = false
+
+[[bin]]
+name = "scene-gen"
+path = "src/main.rs"
+
+[dependencies]
+# `Published`, and `cook_in_memory`: the builder's meshes are the generated sources cooked by
+# the cook's own code (D178).
+lactose-cook.workspace = true
+# `AssetRef`, `CookedAsset`, `Loader` and `UntypedHandle`: what the builder hands a test.
+lactose-asset-api.workspace = true
+# `xxh64`, the keyed draws' hash and the digests', and the error taxonomy.
+lactose-core.workspace = true
+# Every float is a `Scalar`, its transcendentals the pinned `libm`'s, narrowed once.
+lactose-math.workspace = true
+# A placement's `Transform`, the simulation's own.
+lactose-physics-api.workspace = true
+# `RenderTransform::from_sim`, the one way a placement reaches a block.
+lactose-present-api.workspace = true
+# `StaticBlock`, `ViewData`, `Mesh` and the loaders: the cooked kinds the builder makes and
+# reads, and the cull's rule a station is counted by.
+lactose-renderer.workspace = true
+# `Extent`, a station's target.
+lactose-rhi-api.workspace = true
+
+[dev-dependencies]
+# The directory cook the in-memory cook is held to: `cook` runs over the pool, driven by
+# `Executor::block_on` as RICOTTA drives it.
+lactose-io.workspace = true
+lactose-task.workspace = true
+
+# The integration tests as one test binary, whose root declares the files of tests/ as
+# modules (D150).
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
+
+[lints]
+workspace = true

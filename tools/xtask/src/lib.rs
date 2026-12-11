@@ -12,7 +12,8 @@
 //! the packages of the group a CI check job builds. Nor is [`slang`]: it installs the pinned
 //! Slang release, which the binary's `gpu` command cooks the engine's shaders with. Nor is
 //! [`vulkan`]: it holds the pinned validation layer, the loader's environment for a driver
-//! and the rule a device test passes by, for the `gpu` command's Vulkan step.
+//! and the rule a device test passes by, for the `gpu` command's Vulkan step. Nor is
+//! [`scene`]: it writes a test scene's sources by running `lactose-scene-gen`'s binary.
 
 #![forbid(unsafe_code)]
 
@@ -27,6 +28,7 @@ pub mod pace;
 pub mod policy;
 pub mod repo;
 mod rust_source;
+pub mod scene;
 pub mod slang;
 pub mod test_targets;
 pub mod tiers;

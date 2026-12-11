@@ -46,6 +46,8 @@ lactose-input-host = { path = "crates/input-host" }
 lactose-rhi-metal = { path = "crates/rhi-metal" }
 lactose-rhi-null = { path = "crates/rhi-null" }
 lactose-rhi-vulkan = { path = "crates/rhi-vulkan" }
+lactose-cook = { path = "tools/cook" }
+lactose-scene-gen = { path = "tools/scene-gen" }
 
 # Third-party crates. Cargo.lock pins the exact versions; docs/verification.md lists the
 # claims that are re-checked against those versions.
