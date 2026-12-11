@@ -26,6 +26,7 @@ use lactose_rhi_api::{
 
 use crate::cull::{CullCounts, CullReport, ViewData};
 use crate::frame::{Made, Renderer, RendererDesc};
+use crate::gbuffer::GBufferFrame;
 use crate::pipeline;
 use crate::records::{
     ClusterRecord, InstancePlace, InstanceTurn, MaterialRecord, MeshRecord, Pipeline,
@@ -388,6 +389,9 @@ pub struct SceneFrame {
     pub skin: Option<PassId>,
     /// The cull, where the renderer has its stages.
     pub cull: Option<CullFrame>,
+    /// The G-buffer and its geometry pass, in a frame of a renderer made with one
+    /// ([`Renderer::with_g_buffer`]).
+    pub g_buffer: Option<GBufferFrame>,
 }
 
 /// What a frame's `declare` added for the cull, by ids.

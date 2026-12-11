@@ -6,6 +6,8 @@
 use lactose_render_graph::{BufferId, FrameDecl, ImageId};
 use lactose_rhi_api::Extent;
 
+use crate::gbuffer::GeometryDraws;
+
 /// What a provider's passes may use of the frame the renderer declared, by the ids of the
 /// declaration it is handed.
 ///
@@ -28,6 +30,15 @@ pub struct FeatureView {
     pub camera: BufferId,
     /// The target's extent.
     pub extent: Extent,
+    /// The G-buffer's five transients, in [`Target::G_BUFFER`](crate::Target::G_BUFFER)'s
+    /// order, in a frame of a renderer made with one, and `None` in any other. In
+    /// [`RenderFeature::geometry`] they are the targets the provider's draws write. In
+    /// [`RenderFeature::declare`] they are the images the geometry pass wrote and lit: a
+    /// provider's own pass that names one makes the frame keep it, which costs its memory
+    /// and its store on a device that would have held it in tile memory (`README.md`,
+    /// "Features"), so a provider names one for a debug view and for nothing a frame
+    /// needs.
+    pub g_buffer: Option<[ImageId; 5]>,
 }
 
 impl FeatureView {
@@ -38,7 +49,16 @@ impl FeatureView {
     /// signature and adds another beside it.
     #[must_use]
     pub const fn new(target: ImageId, depth: ImageId, camera: BufferId, extent: Extent) -> Self {
-        Self { target, depth, camera, extent }
+        Self { target, depth, camera, extent, g_buffer: None }
+    }
+
+    /// The view with a G-buffer of `targets`, ids of the same declaration, in
+    /// [`Target::G_BUFFER`](crate::Target::G_BUFFER)'s order: what a renderer made with a
+    /// G-buffer hands a provider, and what a provider's test of its
+    /// [`geometry`](RenderFeature::geometry) makes.
+    #[must_use]
+    pub const fn with_g_buffer(self, targets: [ImageId; 5]) -> Self {
+        Self { g_buffer: Some(targets), ..self }
     }
 }
 
@@ -61,4 +81,23 @@ pub trait RenderFeature: Send + Sync {
     /// What `frame` refuses, it refuses at `RenderGraph::compile`, naming the pass by its
     /// label.
     fn declare<'f>(&'f self, frame: &mut FrameDecl<'f>, view: &FeatureView);
+
+    /// Adds the provider's draws to the frame's geometry pass: surfaces written to the
+    /// G-buffer beside the scene's and lit with them. Called once a frame, before
+    /// [`declare`](Self::declare) and before the renderer declares the geometry pass, on
+    /// a renderer made with a G-buffer, and never on another. The default adds nothing.
+    ///
+    /// The provider imports the buffers its draws read into `frame`, names them and its
+    /// heap slots to `draws`, and gives `draws` a recorder; it declares no pass here.
+    /// `view.g_buffer` is `Some`, and `view.target` and `view.depth` are the pass's lit
+    /// target and its depth, neither written yet. As in `declare`, it reaches no device,
+    /// takes no lock and waits for nothing (`README.md`, "Features").
+    fn geometry<'f>(
+        &'f self,
+        frame: &mut FrameDecl<'f>,
+        view: &FeatureView,
+        draws: &mut GeometryDraws<'f>,
+    ) {
+        let _ = (frame, view, draws);
+    }
 }

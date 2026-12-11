@@ -85,8 +85,8 @@ pub struct Shaders<'a> {
 
 // The GPU scene's stages (`README.md`, "The scene's shader interface"). **Status: facade.**
 // The numbers are final; the shaders are `scene-impl`'s (`tag`, `vacate`), `cull`'s (`reset`,
-// `cull`, `finish`, `compact`) and `skin`'s, and the geometry stages are `lighting-design`'s
-// over the block [`GEOMETRY_PUSH_BYTES`] fixes the head of.
+// `cull`, `finish`, `compact`) and `skin`'s. The geometry pass's stages are below, over the
+// block [`GEOMETRY_PUSH_BYTES`] fixes.
 
 /// The most triangles a cluster has, and the compaction's workgroup size: a compute stage
 /// of `local_size (64, 1, 1)`, one workgroup for an entry and one invocation for a
@@ -161,7 +161,9 @@ pub const COMPACT_PUSH_BYTES: u32 = 56;
 /// (16), the turn stream (24), the vertices (32), the cluster table (40) and the material
 /// table (48); the frame's fraction as an `f32` (56), and four bytes of zero (60). The
 /// vertices are the vertex pool's, or the skinning pre-pass's output for a pipeline with
-/// `Pipeline::SKINNED`. Bytes from here to `PUSH_BYTES_MAX` are `lighting-design`'s.
+/// `Pipeline::SKINNED`. Every stage of the G-buffer and depth-only pass types declares
+/// this block and no more; a forward fragment stage's goes on
+/// ([`FORWARD_PUSH_BYTES`]).
 pub const GEOMETRY_PUSH_BYTES: u32 = 64;
 
 /// The bytes of the skinning pre-pass's push-constant block: the addresses of the vertex
@@ -170,6 +172,36 @@ pub const GEOMETRY_PUSH_BYTES: u32 = 64;
 /// pool (36) and in the output (40), its first palette record (44), its vertex count (48),
 /// and four bytes of zero (52). A stage of workgroup `(SKIN_GROUP, 1, 1)`.
 pub const SKIN_PUSH_BYTES: u32 = 56;
+
+// The geometry pass's and the lighting's stages (`README.md`, "The G-buffer's shader
+// interface"). **Status: facade.** The numbers are final; the G-buffer's two stages are
+// `cull`'s and the rest are `lighting`'s.
+
+/// The id of the specialisation constant every stage of the three pass types declares: the
+/// pipeline's axes, `Pipeline::index`, a `u32`. The renderer makes each pass type's sixteen
+/// pipelines from one cooked vertex stage and one cooked fragment stage by setting it, so a
+/// stage tests an axis as a constant and a driver compiles the branch away.
+pub const AXES_CONSTANT: u32 = 1;
+
+/// The bytes of a forward fragment stage's push-constant block: the geometry pass's head,
+/// then the addresses of the region's light buffer (64) and of the bin table (72), and the
+/// target's width (80) and height (84) in pixels, each a `u32`, by which the stage finds
+/// its pixel's bin. Nothing binds a forward pipeline at milestone 3.
+pub const FORWARD_PUSH_BYTES: u32 = 88;
+
+/// The binning's workgroup size: a compute stage of `local_size (64, 1, 1)`, one invocation
+/// for a bin. The dispatch is `(ceil(LightBin::COUNT / 64), 1, 1)`, which is `(216, 1, 1)`.
+pub const BIN_GROUP: u32 = 64;
+
+/// The bytes of the binning's push-constant block: the addresses of the view (0), the
+/// region's light buffer (8) and the bin table (16).
+pub const BIN_PUSH_BYTES: u32 = 24;
+
+/// The bytes of the lighting stage's push-constant block, which its fragment stage
+/// declares: the addresses of the view (0), the region's light buffer (8) and the bin
+/// table (16), and the target's width (24) and height (28) in pixels, each a `u32`. The
+/// renderer pushes all of it before the lighting's draw, whatever the draws before left.
+pub const LIGHTING_PUSH_BYTES: u32 = 32;
 
 /// The cooked compute stages a renderer with a GPU scene is made from, beside
 /// [`Shaders`]. Each is held to its push block's size, to no heap and no constant, and to

@@ -135,7 +135,9 @@ mod cooked;
 mod cull;
 mod feature;
 mod frame;
+mod gbuffer;
 mod key;
+mod light;
 #[cfg(all(test, feature = "loom"))]
 mod models;
 mod pipeline;
@@ -170,6 +172,14 @@ pub use cooked::{
 pub use cull::{CullCounts, CullMargin, CullReport, ViewData};
 pub use feature::{FeatureView, RenderFeature};
 pub use frame::{DeclaredFrame, FrameStats, FrameView, LOG_TARGET, Opened, Renderer, RendererDesc};
+pub use gbuffer::{
+    ColourTargets, GBufferDesc, GBufferFrame, GBufferTexel, GeometryDraws, GeometryRecorder,
+    LightingFrame, LightingShaders, MotionView, PassType, StagePair, SurfaceInput, SurfaceSample,
+    Target,
+};
+pub use light::{
+    LIT_TOLERANCE, LightBin, LightHeader, LightRecord, LightSet, LightStats, PlacedLight,
+};
 pub use records::{
     ClusterRecord, DrawEntry, DrawnInstance, InstancePlace, InstanceTurn, LevelRecord,
     MaterialRecord, MeshRecord, PartRecord, Pipeline, PipelineRange, SceneInstance, SkinVertex,
@@ -189,10 +199,11 @@ pub use staging::{ExtractSink, RemoteWriter};
 // silently (`README.md`, "Concurrency" and "Formats").
 const _: () = {
     use lactose_present_api::{InstanceSink, RenderTransform};
-    use lactose_rhi_api::PUSH_BYTES_MAX;
+    use lactose_rhi_api::{Format, PUSH_BYTES_MAX};
 
     const fn send_sync<T: ?Sized + Send + Sync>() {}
     const fn owned<T: Send + Sync + 'static>() {}
+    const fn send<T: Send>() {}
     const fn plain<T: Copy + Send + Sync + 'static>() {}
     // What `ExtractState::set_sink` takes in a box, and `World::insert_service` holds.
     const fn sink<T: InstanceSink + 'static>() {}
@@ -220,6 +231,10 @@ const _: () = {
         send_sync::<ScatterBatch<'r>>();
         send_sync::<SlotIter<'r>>();
         send_sync::<RegionIter<'r>>();
+        // A provider's draws are collected on the declaring job and recorded on the job
+        // that records the geometry pass: the collection is handed from one to the other,
+        // and holds only what is `Send`.
+        send::<GeometryDraws<'r>>();
     }
     borrowed(std::marker::PhantomData);
 
@@ -289,6 +304,25 @@ const _: () = {
     plain::<MaterialLoader>();
     plain::<TextureLoader>();
     plain::<StaticBlockLoader>();
+    // The G-buffer's and the lights' descriptions, records and reports are plain data.
+    plain::<PassType>();
+    plain::<Target>();
+    plain::<ColourTargets>();
+    plain::<SurfaceSample>();
+    plain::<SurfaceInput>();
+    plain::<GBufferTexel>();
+    plain::<MotionView>();
+    plain::<StagePair<'static>>();
+    plain::<GBufferDesc<'static>>();
+    plain::<LightingShaders<'static>>();
+    plain::<GBufferFrame>();
+    plain::<LightingFrame>();
+    plain::<PlacedLight>();
+    plain::<LightSet<'static>>();
+    plain::<LightStats>();
+    plain::<LightHeader>();
+    plain::<LightRecord>();
+    plain::<LightBin>();
     // A cooked asset is shared by every reader of the store's table, and a loader runs
     // on the store's workers: `Asset` and `Loader` ask for both, and naming them here
     // keeps the four kinds held to it.
@@ -356,6 +390,54 @@ const _: () = {
     assert!(shader::COMPACT_PUSH_BYTES <= PUSH_BYTES_MAX);
     assert!(shader::GEOMETRY_PUSH_BYTES <= PUSH_BYTES_MAX);
     assert!(shader::SKIN_PUSH_BYTES <= PUSH_BYTES_MAX);
+    // The G-buffer and the lights (`README.md`, "The G-buffer", "Lights" and "The bins").
+    // The pass types by the axes are the 48 pipelines of architecture section 12.5.
+    assert!(PassType::PIPELINES == 48);
+    // The G-buffer's bytes are its five formats' texels, and with the lit target's four
+    // they are a pixel's colour: 32 bytes, the least any Apple GPU family allows a pass's
+    // colour attachments together (`README.md`, "The G-buffer").
+    {
+        let mut bytes = 0;
+        let mut at = 0;
+        while at < Target::G_BUFFER.len() {
+            bytes += Target::G_BUFFER[at].format(Format::Rgba8Unorm).texel_bytes();
+            assert!(Target::G_BUFFER[at].index() == at as u32 + 1);
+            at += 1;
+        }
+        assert!(bytes == Target::G_BUFFER_BYTES);
+        assert!(bytes + Format::Rgba8Unorm.texel_bytes() == 32);
+    }
+    assert!(Target::DEPTH_BYTES == Format::Depth32Float.texel_bytes());
+    // The masks name the attachments by their numbers: the lit target is zero and the
+    // G-buffer's five are one to five.
+    assert!(Target::LIT_MASK == 1 << Target::Lit.index());
+    assert!(Target::G_BUFFER_MASK == (1 << Target::COUNT) - 2);
+    assert!(Target::ALL.len() == Target::COUNT && Target::G_BUFFER.len() + 1 == Target::COUNT);
+    // A shading model is a whole number a half float holds exactly: below 2^11.
+    assert!(SurfaceSample::MODELS == 1 << 11);
+    // The lit camera buffer is the view and then the motion's record, whose first bytes
+    // are a camera's.
+    assert!(MotionView::BYTES == CameraData::BYTES + 2 * 4);
+    assert!(MotionView::VIEW_BYTES == 208 + 88);
+    assert!(LightHeader::BYTES == 32);
+    assert!(LightRecord::BYTES == size_of::<RenderTransform>() as u32 - 16 + 10 * 4);
+    assert!(LightRecord::BYTES == 64);
+    assert!(LightBin::BYTES == 128 && LightBin::COUNT == 13_824);
+    assert!(LightBin::TABLE_BYTES == 1_769_472);
+    assert!(LightBin::index(31, 17, 23) == LightBin::COUNT - 1);
+    // The binning is one invocation for a bin, in whole workgroups within the least
+    // group count.
+    assert!(shader::BIN_GROUP <= lactose_rhi_api::WORKGROUP_INVOCATIONS_MAX);
+    assert!(LightBin::COUNT.is_multiple_of(shader::BIN_GROUP));
+    assert!(LightBin::COUNT / shader::BIN_GROUP <= 65535);
+    // Every lighting push block fits every backend's, and a forward stage's is the
+    // geometry pass's head, two addresses and the target's two sides.
+    assert!(shader::FORWARD_PUSH_BYTES <= PUSH_BYTES_MAX);
+    assert!(shader::FORWARD_PUSH_BYTES == shader::GEOMETRY_PUSH_BYTES + 2 * 8 + 2 * 4);
+    assert!(shader::FORWARD_PUSH_BYTES.is_multiple_of(8));
+    assert!(shader::BIN_PUSH_BYTES <= PUSH_BYTES_MAX);
+    assert!(shader::LIGHTING_PUSH_BYTES <= PUSH_BYTES_MAX);
+    assert!(shader::AXES_CONSTANT != shader::CELL_SIZE_CONSTANT);
     // The pipeline axes are distinct bits, and all four make the last pipeline.
     assert!(
         Pipeline::ALPHA_TESTED
