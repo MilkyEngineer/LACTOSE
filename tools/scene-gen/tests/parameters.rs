@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 
+use lactose_core::ErrorKind;
 use lactose_math::Scalar;
 use lactose_rhi_api::Extent;
 use lactose_scene_gen::Field;
@@ -84,4 +85,38 @@ fn each_parameter_moves_the_sources_it_names_and_no_other() {
         assert!(!named.is_empty(), "{parameter}");
         assert_eq!(moved, named, "{parameter}: moved what it does not name, or not what it names");
     }
+}
+
+/// Each parameter outside its rule is refused (`README.md`, "The field"), and so is every
+/// source made from it.
+#[test]
+fn each_parameter_outside_its_rule_is_refused() {
+    type Change = fn(&mut Field);
+    let changes: [(&str, Change); 15] = [
+        ("no instance", |f| (f.instances, f.moving) = (0, 0)),
+        ("more moving than instances", |f| f.moving = f.instances + 1),
+        ("a spacing of zero", |f| f.spacing = Scalar::ZERO),
+        ("no level", |f| f.levels.clear()),
+        ("nine levels", |f| f.levels = vec![f.levels[2]; 9]),
+        ("an odd count", |f| f.levels[0].triangles = 1023),
+        ("a count below six", |f| f.levels[2].triangles = 4),
+        ("a count above 2^20", |f| f.levels[0].triangles = (1 << 20) + 2),
+        ("a switch not below the one before", |f| f.levels[1].switch = 0.1),
+        ("a negative switch", |f| f.levels[2].switch = -0.0001),
+        ("a switch above the most", |f| f.levels[0].switch = 17.0),
+        ("a range of zero", |f| f.range = 0.0),
+        ("a range that is not finite", |f| f.range = f32::INFINITY),
+        ("a station named with a capital", |f| f.stations[0].name = "Near".to_owned()),
+        ("a station named twice", |f| f.stations[1].name = "near".to_owned()),
+    ];
+    for (parameter, change) in changes {
+        let mut field = Field::field_5k();
+        change(&mut field);
+        let error = field.validate().expect_err(parameter);
+        assert_eq!(error.kind(), ErrorKind::InvalidData, "{parameter}: {error}");
+        assert!(field.sources().is_err(), "{parameter}");
+        assert!(field.placements().is_err(), "{parameter}");
+    }
+    Field::field_5k().validate().unwrap();
+    Field::field_500k().validate().unwrap();
 }

@@ -240,6 +240,7 @@ states which scenes write one.
 | Each source's bytes hash to the digest checked in, on each CI host | `digests::each_source_hashes_to_its_checked_in_digest` |
 | The command writes each source of a scene and nothing else | `digests::the_command_writes_each_source` |
 | Each parameter moves the sources its row names and no other | `parameters::each_parameter_moves_the_sources_it_names_and_no_other` |
+| Each parameter outside its rule is refused, and no source is made of it | `parameters::each_parameter_outside_its_rule_is_refused` |
 | The mesh sources cook, from the directory the command wrote and in memory, to the same names, IDs and versions | `cook::the_mesh_sources_cook_alike_from_the_directory_and_in_memory` |
 | Each cooked mesh has the levels, triangles, switches and pipeline asked for | `cook::each_cooked_mesh_has_the_levels_asked_for` |
 | A block the builder makes passes `StaticBlock::validate` and holds the static placements in order | `block::a_block_holds_the_static_placements_in_order_and_validates` |
