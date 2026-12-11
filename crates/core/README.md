@@ -35,3 +35,22 @@ The vocabulary every other crate shares.
   by holding `AllocTag::X.scope()`. The executor carries the tag across threads.
 - Any thread that runs engine work calls `ThreadClass::enter` first. That includes threads the
   executor does not own.
+
+## Hash throughput
+
+`xxh64` reads each word as one load, so the one-shot call runs at the reference crate's
+speed. `tests/hash_throughput.rs`, an ignored test, prints both rates at 64 B, 4 KiB, 1 MiB
+and 64 MiB, each the median of 101 samples, and asserts the two hashes agree:
+`cargo nextest run -p lactose-core --release --test hash_throughput --run-ignored only
+--no-capture`, with `uptime` before and after.
+
+| GB/s (10^9 bytes) | 64 B | 4 KiB | 1 MiB | 64 MiB |
+|---|---|---|---|---|
+| `xxh64`, bytes indexed one by one (8b3e2cd) | 2.44 | 3.23 | 3.36 | 3.33 |
+| `xxh64`, whole words | 9.49 | 14.07 | 14.64 | 14.27 |
+| `xxhash_rust::xxh64::xxh64` | 9.56 | 14.30 | 14.64 | 14.52 |
+
+Apple M1, release, lane `xxh64-words`: load averages 3.81 3.76 8.08 for the first row, its
+reference beside it at 9.32, 14.23, 14.36 and 14.25; 3.55 3.72 7.89 for the second and third,
+the same before and after each run. A second run of the whole-word form at 3.35 3.67 7.85 gave
+9.66, 14.30, 14.37 and 14.29, the reference 9.68, 14.30, 14.37 and 14.32.
