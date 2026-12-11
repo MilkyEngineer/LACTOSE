@@ -209,7 +209,9 @@ impl Field {
         let fov = 0.0 < fov_y && fov_y < core::f32::consts::PI;
         if !(fov && 0.0 < near && near < far && far.is_finite()) {
             return invalid(format!(
-                "a projection of `fov_y` {fov_y}, `near` {near} m and `far` {far} m, where                  `fov_y` is between zero and pi, `near` above zero and `far` above `near` and                  finite"
+                "a projection of `fov_y` {fov_y}, `near` {near} m and `far` {far} m, where \
+                 `fov_y` is between zero and pi, `near` above zero and `far` above `near` and \
+                 finite"
             ));
         }
         let Extent { width, height } = self.extent;
@@ -236,7 +238,9 @@ impl Field {
                 && (0.0..f32::INFINITY).contains(&boom))
             {
                 return invalid(format!(
-                    "station `{name}`: a pivot of {pivot:?}, a yaw of {yaw}, a pitch of {pitch}                      and a boom of {boom} m, where the pivot and the yaw are finite, the pitch                      is from -pi/2 to pi/2 and the boom is zero or more and finite"
+                    "station `{name}`: a pivot of {pivot:?}, a yaw of {yaw}, a pitch of {pitch} \
+                     and a boom of {boom} m, where the pivot and the yaw are finite, the pitch \
+                     is from -pi/2 to pi/2 and the boom is zero or more and finite"
                 ));
             }
         }

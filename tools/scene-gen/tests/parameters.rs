@@ -124,6 +124,8 @@ fn each_parameter_outside_its_rule_is_refused() {
         change(&mut field);
         let error = field.validate().expect_err(parameter);
         assert_eq!(error.kind(), ErrorKind::InvalidData, "{parameter}: {error}");
+        // A message wrapped in the source reads with single spaces.
+        assert!(!error.message().contains("  "), "{parameter}: {error}");
         assert!(field.sources().is_err(), "{parameter}");
         assert!(field.placements().is_err(), "{parameter}");
     }
