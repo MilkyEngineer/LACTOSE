@@ -997,8 +997,10 @@ fn a_varying_or_constant_of_16_or_64_bits_or_centroid_or_sample_is_refused_by_na
 /// `CookedShader::decode`, on each of the engine's cooked shaders, against section 5.1's
 /// 0.5 ms slice. The median of 101 calls each. It is the store's one synchronous call: the
 /// call `ErasedLoader::load_checked` makes after the kind's and the cooked format's checks.
-/// The store hashes the bytes before it, through `VersionCheck` in pieces with a yield
-/// between them (D173), never in one call, so no hash is timed here.
+/// The store hashes the bytes for their version before it, through `VersionCheck` in pieces
+/// with a yield between them (D173), so the version hash is not timed here. The decode still
+/// checks the format's own xxh64 of the body in one call, and that is timed: at the larger
+/// files it is most of the figure.
 #[test]
 #[ignore = "a measurement: `--run-ignored only --release --no-capture`, after `cargo xtask slang`"]
 fn the_shader_kind_loads_against_the_slice() {
@@ -1009,7 +1011,7 @@ fn the_shader_kind_loads_against_the_slice() {
         let bytes = shader.encode().unwrap();
         let header = lactose_asset_api::CookedHeader::new(SHADER_KIND, COOKED_SHADER_VERSION, []);
         assert_eq!(header.version_of(&bytes), asset.version);
-        assert!(ShaderLoader.load(&bytes, &[]).unwrap().0 == *shader);
+        assert_eq!(ShaderLoader.load(&bytes, &[]).unwrap().0, *shader);
         let loader_us = median_us(|| {
             _ = ShaderLoader.load(&bytes, &[]).unwrap();
         });
