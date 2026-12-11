@@ -1309,14 +1309,24 @@ fn timestamps_around_a_lagging_dispatch_read_its_lag() {
 }
 
 /// The passes of a render pass test whose one draw lags: a full-screen triangle of
-/// `lag.slang` into a 256 x 256 target, whose fragment stage runs a given number of rounds.
+/// `lag.slang` into a 1024 x 1024 target, whose fragment stage runs a given number of rounds.
+///
+/// The target is large so that each fragment is short. The M1 runs about 16,384 of the
+/// fragments at once, so a pass of 100 ms ([`PASS`]) is some 64 waves of fragments of about
+/// 1.6 ms each. The M1 restarts its GPU, and either Vulkan driver loses the device, where a
+/// render pass's fragments each run long: at a load of 3, fragments of 100 ms (a 64 x 64
+/// target, one wave to the pass); at loads of 16 to 40, fragments of about 25 ms (a 256 x 256
+/// target, four waves to a pass of 100 ms), the pass lost a little under halfway through, in
+/// most runs of 16 rounds. Fragments of about 6 ms (a 512 x 512 target) held at loads of 3 and
+/// of 40 to 44, so this target's are a quarter of the longest seen to hold and a sixteenth of
+/// the shortest seen lost. A dispatch of one invocation of 100 ms is not lost.
 struct LagPass {
     image: ImageHandle,
     pipeline: GraphicsPipelineHandle,
 }
 
 impl LagPass {
-    const SIDE: u32 = 256;
+    const SIDE: u32 = 1024;
 
     /// The pipeline and its target, the target made a colour attachment.
     fn new(device: &VulkanDevice) -> Self {
@@ -1412,8 +1422,10 @@ fn timestamps_in_submits_around_a_lagging_render_pass_read_its_lag() {
     let sink = Arc::new(Counting::default());
     let device = device(&sink);
     let work = LagPass::new(&device);
+    // From 256 rounds, 2^28 over the target's fragments, so that a software driver's first
+    // run stays short.
     let rate =
-        LagRate::time(1 << 12, |lag| chained(&device, vec![vec![work.encoder(&device, lag)]]).1);
+        LagRate::time(1 << 8, |lag| chained(&device, vec![vec![work.encoder(&device, lag)]]).1);
     let lag = rate.lag(PASS);
     let stamps = device.create_timestamps(QueueRole::Graphics, 2).expect("a timestamp pool");
     let mut rounds = Vec::new();
