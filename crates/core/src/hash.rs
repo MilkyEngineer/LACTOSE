@@ -6,21 +6,13 @@ const P3: u64 = 0x1656_67B1_9E37_79F9;
 const P4: u64 = 0x85EB_CA77_C2B2_AE63;
 const P5: u64 = 0x27D4_EB2F_1656_67C5;
 
-const fn read_u64(data: &[u8], i: usize) -> u64 {
-    u64::from_le_bytes([
-        data[i],
-        data[i + 1],
-        data[i + 2],
-        data[i + 3],
-        data[i + 4],
-        data[i + 5],
-        data[i + 6],
-        data[i + 7],
-    ])
-}
-
-const fn read_u32(data: &[u8], i: usize) -> u32 {
-    u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]])
+/// The little-endian word at `at` in a stripe, read as one load. Every `at` is 0, 8, 16 or
+/// 24, so the word is always there and the compiler drops the check.
+const fn read_u64(stripe: &[u8; 32], at: usize) -> u64 {
+    match stripe.split_at(at).1.first_chunk() {
+        Some(word) => u64::from_le_bytes(*word),
+        None => unreachable!(),
+    }
 }
 
 const fn round(acc: u64, input: u64) -> u64 {
@@ -34,8 +26,10 @@ const fn merge_round(hash: u64, value: u64) -> u64 {
 /// The 64-bit xxHash of `data` with `seed`, identical to the reference implementation.
 #[must_use]
 pub const fn xxh64(data: &[u8], seed: u64) -> u64 {
+    // Each step takes whole words off the front of `rest`, so a stripe or a word costs one
+    // length check and one load where indexing would check every byte.
     let len = data.len();
-    let mut i = 0;
+    let mut rest = data;
     let mut hash;
 
     if len >= 32 {
@@ -43,12 +37,12 @@ pub const fn xxh64(data: &[u8], seed: u64) -> u64 {
         let mut v2 = seed.wrapping_add(P2);
         let mut v3 = seed;
         let mut v4 = seed.wrapping_sub(P1);
-        while i + 32 <= len {
-            v1 = round(v1, read_u64(data, i));
-            v2 = round(v2, read_u64(data, i + 8));
-            v3 = round(v3, read_u64(data, i + 16));
-            v4 = round(v4, read_u64(data, i + 24));
-            i += 32;
+        while let Some((stripe, tail)) = rest.split_first_chunk::<32>() {
+            v1 = round(v1, read_u64(stripe, 0));
+            v2 = round(v2, read_u64(stripe, 8));
+            v3 = round(v3, read_u64(stripe, 16));
+            v4 = round(v4, read_u64(stripe, 24));
+            rest = tail;
         }
         hash = v1
             .rotate_left(1)
@@ -65,20 +59,20 @@ pub const fn xxh64(data: &[u8], seed: u64) -> u64 {
 
     hash = hash.wrapping_add(len as u64);
 
-    while i + 8 <= len {
-        hash ^= round(0, read_u64(data, i));
+    while let Some((word, tail)) = rest.split_first_chunk::<8>() {
+        hash ^= round(0, u64::from_le_bytes(*word));
         hash = hash.rotate_left(27).wrapping_mul(P1).wrapping_add(P4);
-        i += 8;
+        rest = tail;
     }
-    if i + 4 <= len {
-        hash ^= (read_u32(data, i) as u64).wrapping_mul(P1);
+    if let Some((word, tail)) = rest.split_first_chunk::<4>() {
+        hash ^= (u32::from_le_bytes(*word) as u64).wrapping_mul(P1);
         hash = hash.rotate_left(23).wrapping_mul(P2).wrapping_add(P3);
-        i += 4;
+        rest = tail;
     }
-    while i < len {
-        hash ^= (data[i] as u64).wrapping_mul(P5);
+    while let [byte, tail @ ..] = rest {
+        hash ^= (*byte as u64).wrapping_mul(P5);
         hash = hash.rotate_left(11).wrapping_mul(P1);
-        i += 1;
+        rest = tail;
     }
 
     hash ^= hash >> 33;

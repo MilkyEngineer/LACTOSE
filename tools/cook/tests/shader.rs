@@ -8,9 +8,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Instant;
 
-use crate::common::Env;
+use crate::common::{Env, median_us};
 use lactose_asset::Store;
 use lactose_asset_api::{
     Asset, AssetCatalog, AssetId, AssetKind, AssetRef, ErasedLoader, LoadPriority, Loader,
@@ -994,29 +993,29 @@ fn a_varying_or_constant_of_16_or_64_bits_or_centroid_or_sample_is_refused_by_na
     }
 }
 
+/// Row 136: one call of the kind's loader's `load`, `ShaderLoader::load`, which is
+/// `CookedShader::decode`, on each of the engine's cooked shaders, against section 5.1's
+/// 0.5 ms slice. The median of 101 calls each. It is the store's one synchronous call: the
+/// call `ErasedLoader::load_checked` makes after the kind's and the cooked format's checks.
+/// The store hashes the bytes for their version before it, through `VersionCheck` in pieces
+/// with a yield between them (D173), so the version hash is not timed here. The decode still
+/// checks the format's own xxh64 of the body in one call, and that is timed: at the larger
+/// files it is most of the figure.
 #[test]
-#[ignore = "a measurement: `--run-ignored all --release --no-capture`, after `cargo xtask slang`"]
+#[ignore = "a measurement: `--run-ignored only --release --no-capture`, after `cargo xtask slang`"]
 fn the_shader_kind_loads_against_the_slice() {
-    // Row 136: the store's one synchronous call per load, the version hash and the decode,
-    // against section 5.1's 0.5 ms slice, for each cooked shader; the median of 101 calls.
     let env = Env::new("shader-load");
     let (published, loaded) = cook_and_load(&env, &root().join("shaders"));
-    let loader = ErasedLoader::new(ShaderLoader);
     for (asset, shader) in published.iter().zip(&loaded) {
         // The bytes the pack holds: the format's encoding is a function of the shader.
         let bytes = shader.encode().unwrap();
         let header = lactose_asset_api::CookedHeader::new(SHADER_KIND, COOKED_SHADER_VERSION, []);
-        let version = header.version_of(&bytes);
-        assert_eq!(version, asset.version);
-        let mut times: Vec<f64> = (0..101)
-            .map(|_| {
-                let start = Instant::now();
-                loader.load(asset.id, version, &header, &bytes).unwrap();
-                start.elapsed().as_secs_f64() * 1e6
-            })
-            .collect();
-        times.sort_by(f64::total_cmp);
-        println!("measure: shader_load_us.{} {:.2} ({} bytes)", asset.name, times[50], bytes.len());
+        assert_eq!(header.version_of(&bytes), asset.version);
+        assert_eq!(ShaderLoader.load(&bytes, &[]).unwrap().0, *shader);
+        let loader_us = median_us(|| {
+            _ = ShaderLoader.load(&bytes, &[]).unwrap();
+        });
+        println!("measure: shader_load_us.{} {loader_us:.2} ({} bytes)", asset.name, bytes.len());
     }
 }
 
