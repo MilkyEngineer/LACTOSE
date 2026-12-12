@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """The renderer's barrier mutations (docs/verification.md, the rows of the barrier between
-dispatches, the scatter-to-vertex barrier and the barrier across frames).
+dispatches, the scatter-to-vertex barrier and the barrier across frames), and the thirteen of
+the cull chain's sixteen hazards (crates/renderer/README.md, "The cull chain's hazards").
 
 Every dependency between the scatter and the draw passes through device addresses, which the
 Khronos layer's synchronisation validation does not track, and lavapipe runs each dispatch to
@@ -30,6 +31,15 @@ dependency; across frames, a write after a read is all the hazard needs, so that
 correct by the specification, and before the triangle pass it drops only the memory dependency
 on the streams, which desktop drivers carry out as a global cache operation. They run
 to record that; their survival does not show the barriers unneeded.
+
+The cull chain's runs are named `hazard-<row>` for the row of the README's table each drops
+the barrier of. Rows 1, 2 and 16 are one build, rhi-api's barrier between two dispatches,
+run with the reset, the cull and the vacate lagging in turn; rows 6 and 8 are one, the
+arguments' transition to `Indirect`. A transition that other rows share its two states with
+is dropped for the buffers the row names alone, which the mutant tells by the label the
+renderer made each with: the patch keeps each buffer's label in `lactose-rhi-vulkan`'s
+object. The README's last column says which can fail: a run marked review or null there is
+recorded and its survival shows nothing.
 
 Usage, from anywhere, under the GPU lock the host uses:
 
@@ -119,7 +129,109 @@ DROP_BETWEEN_DISPATCHES = (ENCODER, """        let ordered = pass.writes && pass
 """, """        let ordered = false && pass.writes && pass.dispatched;
 """)
 
+# The cull chain's hazards (crates/renderer/README.md, "The cull chain's hazards").
+DEVICE = "crates/rhi-vulkan/src/device.rs"
+RESET = "shaders/renderer/reset.slang"
+CULL = "shaders/renderer/cull.slang"
+FINISH = "shaders/renderer/finish.slang"
+COMPACT = "shaders/renderer/compact.slang"
+VACATE = "shaders/renderer/vacate.slang"
+
+# Each buffer's label kept in its object, for a drop of one buffer's transition.
+KEEP_LABEL = [
+    (DEVICE, """    mapping: Option<Mapping>,
+}
+""", """    mapping: Option<Mapping>,
+    pub(crate) label: String,
+}
+"""),
+    (DEVICE, """            exclusive: desc.sharing == Sharing::Exclusive,
+            mapping: None,
+        };
+""", """            exclusive: desc.sharing == Sharing::Exclusive,
+            mapping: None,
+            label: desc.label.to_owned(),
+        };
+"""),
+]
+
+
+def drop_buffer(source, destination, labels=None):
+    """The patches that drop each buffer transition from `source` to `destination`, of the
+    buffers made with one of `labels` where it names any, and keep its declaration."""
+    only = ""
+    if labels is not None:
+        names = ", ".join(f'"{label}"' for label in labels)
+        only = f"\n                && [{names}].contains(&object.label.as_str())"
+    drop = (ENCODER, """            let Some(object) = self.buffer(transition.buffer) else { return };
+""", f"""            let Some(object) = self.buffer(transition.buffer) else {{ return }};
+            if transition.from.state == BufferState::{source}
+                && transition.to.state == BufferState::{destination}{only}
+            {{
+                continue;
+            }}
+""")
+    return (KEEP_LABEL if labels is not None else []) + [drop]
+
+
+# A texture's closing transition in the arrivals pass.
+DROP_TEXTURE_CLOSE = (ENCODER, """            let Some(object) = self.image(transition.image) else { return };
+""", """            let Some(object) = self.image(transition.image) else { return };
+            if transition.from.state == ImageState::CopyDestination
+                && transition.to.state == ImageState::SampledRead
+            {
+                continue;
+            }
+""")
+
+# The lags of the cull chain's producers, spun as the scatter's is, whose result reaches a
+# write only where it meets a value it is not expected to meet. The reset and the finish are
+# one invocation each; of the cull, the compaction and the vacate one invocation in 4,096
+# spins, since a dispatch of them covers every slot or entry of a field of half a million.
+SPIN_ONE = """uint spin = 1u;
+    for (uint k = 0; k < (1u << 22); k++)
+        spin = spin * 1664525u + 1013904223u;
+"""
+SPIN_FEW = """uint spin = id.x;
+    for (uint k = 0; k < (id.x % 4096u == 0u ? (1u << 22) : 0u); k++)
+        spin = spin * 1664525u + 1013904223u;
+"""
+LAG_RESET = (RESET, """    for (uint word = 0; word < COUNTS_WORDS; word++)
+        push.counters[word] = 0;
+""", f"""    {SPIN_ONE}    for (uint word = 0; word < COUNTS_WORDS; word++)
+        push.counters[word] = spin == 0x9e3779b9u ? 1u : 0u;
+""")
+LAG_CULL = (CULL, """    uint lane = local.x;
+    uint slot = push.first + id.x;
+""", f"""    uint lane = local.x;
+    {SPIN_FEW}    uint slot = push.first + id.x + (spin == 0x9e3779b9u ? 1u : 0u);
+""")
+LAG_FINISH = (FINISH, """    push.arguments[0] = COMPACT_ROW;
+""", f"""    {SPIN_ONE}    push.arguments[0] = COMPACT_ROW + (spin == 0x9e3779b9u ? 1u : 0u);
+""")
+LAG_COMPACT = (COMPACT, """    uint entry = group.y * COMPACT_ROW + group.x;
+""", """    uint entry = group.y * COMPACT_ROW + group.x;
+    uint spin = entry;
+    for (uint k = 0; k < (entry % 4096u == 0u && local.x == 0u ? (1u << 22) : 0u); k++)
+        spin = spin * 1664525u + 1013904223u;
+    if (spin == 0x9e3779b9u)
+        return;
+""")
+LAG_VACATE = (VACATE, """    InstancePlace* place = push.places + (push.first + i);
+    place.flags = 0;
+""", """    uint spin = i;
+    for (uint k = 0; k < (i % 4096u == 0u ? (1u << 22) : 0u); k++)
+        spin = spin * 1664525u + 1013904223u;
+    InstancePlace* place = push.places + (push.first + i);
+    place.flags = spin == 0x9e3779b9u ? LIVE : 0u;
+""")
+
+STREAMS = ["cheddar::places", "cheddar::turns"]
+OUTPUTS = ["cheddar::counters", "cheddar::entry-table", "cheddar::arguments", "cheddar::compacted"]
+
 PACKAGE = "lactose-renderer"
+STATION = "device::cull::each_station_draws_the_references_triangles"
+TARGETS = "device::gbuffer::each_target_holds_the_stage_s_sample_packed"
 WORLD = "device::a_world_stepped_and_extracted_renders_as_the_reference"
 GIVEN = "device::slots_freed_by_one_run_and_given_by_the_next_hold_the_new_instances"
 MOVED = "device::a_held_frame_draws_its_own_records_though_the_next_frame_moves_them"
@@ -136,6 +248,41 @@ RUNS = [
     # The lag is the gate the test holds frame 1 behind, so the checkout unpatched is its
     # control.
     ("across-frames", [DROP_READ_TO_WRITE], MOVED, "control-unpatched", True),
+    # The cull chain's hazards: thirteen builds. A lagged row's control is its lag alone.
+    ("control-lag-reset", [LAG_RESET], None, None, False),
+    ("control-lag-cull", [LAG_CULL], None, None, False),
+    ("control-lag-vacate", [LAG_VACATE], None, None, False),
+    ("control-lag-finish", [LAG_FINISH], None, None, False),
+    ("control-lag-compact", [LAG_COMPACT], None, None, False),
+    ("hazard-1", [DROP_BETWEEN_DISPATCHES, LAG_RESET], STATION, "control-lag-reset", False),
+    ("hazard-2", [DROP_BETWEEN_DISPATCHES, LAG_CULL], STATION, "control-lag-cull", False),
+    ("hazard-16", [DROP_BETWEEN_DISPATCHES, LAG_VACATE], GIVEN, "control-lag-vacate", False),
+    ("hazard-3", drop_buffer("ShaderWrite", "ShaderRead", STREAMS), STATION,
+     "control-unpatched", True),
+    ("hazard-4", drop_buffer("CopyDestination", "ShaderRead",
+                             ["cheddar::meshes", "cheddar::clusters", "cheddar::index-pool",
+                              *STREAMS]), STATION, "control-unpatched", True),
+    ("hazard-5", drop_buffer("ShaderWrite", "ShaderRead",
+                             ["cheddar::counters", "cheddar::entry-table"]), STATION,
+     "control-unpatched", True),
+    ("hazard-6-8", [*drop_buffer("ShaderWrite", "Indirect"), LAG_FINISH], STATION,
+     "control-lag-finish", False),
+    ("hazard-7", [*drop_buffer("ShaderWrite", "Index"), LAG_COMPACT], TARGETS,
+     "control-lag-compact", False),
+    ("hazard-9", drop_buffer("ShaderWrite", "ShaderRead", ["cheddar::skinned"]), STATION,
+     "control-unpatched", True),
+    ("hazard-10", drop_buffer("Undefined", "ShaderWrite", OUTPUTS), STATION,
+     "control-unpatched", True),
+    ("hazard-11", drop_buffer("ShaderWrite", "CopyDestination", STREAMS), STATION,
+     "control-unpatched", True),
+    ("hazard-12", drop_buffer("CopyDestination", "ShaderRead",
+                              ["cheddar::vertex-pool", "cheddar::skins"]), STATION,
+     "control-unpatched", True),
+    ("hazard-13", drop_buffer("CopyDestination", "ShaderRead", ["cheddar::materials"]),
+     TARGETS, "control-unpatched", True),
+    ("hazard-14", [DROP_TEXTURE_CLOSE], TARGETS, "control-unpatched", True),
+    ("hazard-15", drop_buffer("ShaderWrite", "CopySource", ["cheddar::counters"]), STATION,
+     "control-unpatched", True),
 ]
 
 
