@@ -33,18 +33,20 @@ use lactose_input_host::{LatestSample, RawSample};
 use lactose_math::render::RenderPosition;
 use lactose_present_api::{ExtractPass, InstanceRow, InstanceSink, RenderTransform};
 use lactose_render_graph::{
-    BufferId, BufferImport, CopyPassDecl, FrameDecl, GraphDesc, ImageImport, RenderGraph,
+    BufferId, BufferImport, CopyPassDecl, FrameDecl, GraphDesc, ImageImport, RecordedFrame,
+    RenderGraph,
 };
 use lactose_renderer::{
     CameraLatch, ClusterRecord, CullCounts, CullReport, CullShaders, DrawEntry, FrameView,
-    GBufferDesc, HeapLayout, InstancePlace, InstanceTurn, Material, MaterialRecord, Mesh,
-    MeshCluster, MeshLevel, MeshPart, MeshRecord, Opened, Pipeline, PipelineRange, Projection,
-    RegionArrival, Renderer, RendererDesc, SceneDesc, SceneShaders, Shaders, SkinVertex, StagePair,
-    Vertex, ViewData,
+    GBufferDesc, HeapLayout, InstancePlace, InstanceTurn, LatchedCamera, Material, MaterialRecord,
+    Mesh, MeshCluster, MeshLevel, MeshPart, MeshRecord, Opened, Pipeline, PipelineRange, Pool,
+    Projection, RegionArrival, Renderer, RendererDesc, SceneDesc, SceneShaders, Shaders,
+    SkinVertex, StagePair, Vertex, ViewData,
 };
 use lactose_rhi_api::{
-    BufferCopy, BufferDesc, BufferUsage, Device, Extent, ImageDesc, ImageHandle, ImageMemory,
-    ImageState, ImageUsage, IndexedIndirectArgs, MemoryClass, QueueRole, Sharing, StateOn,
+    BufferCopy, BufferDesc, BufferHandle, BufferUsage, Device, Extent, ImageDesc, ImageHandle,
+    ImageMemory, ImageState, ImageUsage, IndexedIndirectArgs, MemoryClass, QueueRole, Sharing,
+    StateOn, TimelinePoint,
 };
 use lactose_scene_gen::{CookedField, Field, Placement, Station};
 use lactose_task::JobContext;
@@ -323,6 +325,8 @@ struct Rig {
     extent: Extent,
     projection: Projection,
     range: f32,
+    /// The fraction of the tick each frame is drawn at, one unless a test moves it.
+    fraction: f32,
     /// Each [`Out`]'s bytes, in [`OUTS`]' order.
     sizes: [u64; 11],
     ranges: [PipelineRange; Pipeline::COUNT],
@@ -339,6 +343,8 @@ struct Rig {
 /// What a frame read back.
 struct Read {
     view: ViewData,
+    /// The fraction the frame was drawn at.
+    fraction: f32,
     counts: CullCounts,
     /// Which of the renderer's frames with a cull it was.
     frame: u64,
@@ -429,6 +435,7 @@ impl Rig {
             extent: field.extent,
             projection: field.projection,
             range: field.range,
+            fraction: 1.0,
             sizes,
             ranges,
             entries,
@@ -557,9 +564,50 @@ impl Rig {
         device.destroy_buffer(upload).expect("a destroy");
     }
 
-    /// A frame from `pose` at fraction one, its cull's outputs and inputs read back where
-    /// `read` is set.
+    /// A frame from `pose` at the rig's fraction, its cull's outputs and inputs read back
+    /// where `read` is set.
     fn frame(&mut self, ctx: &mut JobContext<'_>, pose: Pose, read: bool) -> Option<Read> {
+        let (recorded, backs) = self.record(ctx, read);
+        let (point, camera) = self.send(recorded, pose);
+        let device = Arc::clone(self.device());
+        assert!(device.wait_timeline(point, PATIENCE).expect("a wait"), "the frame");
+        if !read {
+            return None;
+        }
+        let bytes: Vec<Vec<u8>> = backs
+            .into_iter()
+            .map(|(buffer, size)| {
+                let mut out = Vec::new();
+                device.invalidate_buffer(buffer, 0, size).expect("the invalidate");
+                device
+                    .read_buffer(buffer, 0, size, &mut |b| out.extend_from_slice(b))
+                    .expect("the read");
+                device.destroy_buffer(buffer).expect("a destroy");
+                out
+            })
+            .collect();
+        let (yaw, pitch) = (camera.yaw, camera.pitch);
+        let view = ViewData::orbit(
+            pose.pivot,
+            yaw,
+            pitch,
+            pose.boom,
+            self.projection,
+            self.extent,
+            self.range,
+        );
+        assert_eq!(view.camera, camera.data, "the view is the latched camera's");
+        let counts = CullCounts::from_bytes(bytes[0].as_slice().try_into().expect("144 bytes"));
+        Some(Read { view, fraction: self.fraction, counts, frame: self.culled, bytes })
+    }
+
+    /// The next frame opened, written, declared and recorded, with a copy of each of its
+    /// cull's outputs and inputs into a readback buffer where `read` is set.
+    fn record(
+        &mut self,
+        ctx: &mut JobContext<'_>,
+        read: bool,
+    ) -> (RecordedFrame, Vec<(BufferHandle, u64)>) {
         self.open();
         self.write();
         self.renderer.prepare().expect("the frame prepares");
@@ -576,7 +624,7 @@ impl Rig {
             handoff: None,
             ready: None,
         });
-        let view = FrameView { target, extent: self.extent, fraction: 1.0 };
+        let view = FrameView { target, extent: self.extent, fraction: self.fraction };
         let declared = self.renderer.declare(&mut decl, &view).expect("the frame declares");
         let scene = declared.scene.expect("a frame with a scene");
         let cull = scene.cull.expect("a frame with a cull");
@@ -636,7 +684,11 @@ impl Rig {
             );
         }
         let compiled = self.graph.compile(decl).expect("the frame compiles");
-        let recorded = self.graph.record(compiled, ctx).expect("the frame records");
+        (self.graph.record(compiled, ctx).expect("the frame records"), backs)
+    }
+
+    /// The recorded frame latched from `pose` and submitted: its point and its camera.
+    fn send(&mut self, recorded: RecordedFrame, pose: Pose) -> (TimelinePoint, LatchedCamera) {
         self.input.publish(RawSample { yaw: pose.yaw, pitch: pose.pitch, ..RawSample::IDLE });
         let latch = CameraLatch {
             pivot: pose.pivot,
@@ -648,35 +700,7 @@ impl Rig {
         let point = self.graph.submit(recorded).expect("the frame submits");
         self.renderer.submitted(point);
         self.culled += 1;
-        assert!(device.wait_timeline(point, PATIENCE).expect("a wait"), "the frame");
-        if !read {
-            return None;
-        }
-        let bytes: Vec<Vec<u8>> = backs
-            .into_iter()
-            .map(|(buffer, size)| {
-                let mut out = Vec::new();
-                device.invalidate_buffer(buffer, 0, size).expect("the invalidate");
-                device
-                    .read_buffer(buffer, 0, size, &mut |b| out.extend_from_slice(b))
-                    .expect("the read");
-                device.destroy_buffer(buffer).expect("a destroy");
-                out
-            })
-            .collect();
-        let (yaw, pitch) = (camera.yaw, camera.pitch);
-        let view = ViewData::orbit(
-            pose.pivot,
-            yaw,
-            pitch,
-            pose.boom,
-            self.projection,
-            self.extent,
-            self.range,
-        );
-        assert_eq!(view.camera, camera.data, "the view is the latched camera's");
-        let counts = CullCounts::from_bytes(bytes[0].as_slice().try_into().expect("144 bytes"));
-        Some(Read { view, counts, frame: self.culled, bytes })
+        (point, camera)
     }
 
     fn finish(self) {
@@ -959,7 +983,7 @@ fn compare(rig: &Rig, read: &Read, overflowed: bool) -> Compared {
         let mesh = live.then(|| &table[&place.mesh]);
         let judged = match mesh {
             Some(mesh) if !(mesh.skinned && place.skin == InstancePlace::NO_SKIN) => {
-                judge(&read.view, place, 1.0, mesh)
+                judge(&read.view, place, read.fraction, mesh)
             }
             _ => Judged { exact: None, allowed: vec![None] },
         };
@@ -1243,6 +1267,23 @@ fn a_frame_past_its_capacities_keeps_the_canary_and_counts_what_it_drops() {
                 u64::from(counts.clusters_dropped(rig.entries)),
                 "{what}"
             );
+            // The pools the report fills: the entry table's and each pipeline's range.
+            let memory = rig.renderer.memory();
+            let table = memory.pool(Pool::Entries);
+            assert_eq!(table.capacity, u64::from(rig.entries), "{what}: the entries' capacity");
+            assert_eq!(table.used, u64::from(counts.placed(rig.entries)), "{what}: entries used");
+            let refused = u64::from(counts.clusters_dropped(rig.entries));
+            assert_eq!(table.refused, refused, "{what}: entries refused");
+            assert!(table.peak >= table.used, "{what}: the entries' peak");
+            for (p, (range, pool)) in rig.ranges.iter().zip(memory.compacted).enumerate() {
+                let pipeline = Pipeline::new(p as u32).expect("below COUNT");
+                let (drawn, lost) =
+                    (counts.drawn(pipeline, *range), counts.dropped(pipeline, *range));
+                assert_eq!(pool.capacity, u64::from(range.capacity), "{what}: range {p}");
+                assert_eq!(pool.used, u64::from(drawn), "{what}: range {p}'s used");
+                assert_eq!(pool.refused, u64::from(lost), "{what}: range {p}'s refused");
+                assert!(pool.peak >= pool.used, "{what}: range {p}'s peak");
+            }
             rig.renderer.prepare().expect("the frame prepares");
             rig.renderer.torn();
             rig.finish();
@@ -1281,14 +1322,6 @@ fn instances_about_each_boundary_differ_only_within_its_margin() {
         let eye = view.eye.map(f64::from);
         // Along -z: yaw and pitch zero.
         let along = move |t: f64| -> [f64; 3] { [eye[0], eye[1], eye[2] - t] };
-        let place_at = |c: [f64; 3]| InstancePlace {
-            previous: position(c),
-            current: position(c),
-            scale: 1.0,
-            mesh: 0,
-            flags: InstancePlace::LIVE,
-            skin: InstancePlace::NO_SKIN,
-        };
         // Each boundary: its name, the plane it is or `None` for a distance, and the centre
         // at signed distance `delta` past it in metres, outside a plane, beyond the range
         // or beyond a switch for `delta` above zero.
@@ -1341,11 +1374,15 @@ fn instances_about_each_boundary_differ_only_within_its_margin() {
                 }
             }
         };
+        // `ulp(m)` from the test's own `m` ("The margin"), not from `ViewData::margin`: a
+        // build of other margins moves the reference's margin and leaves the sweep's unit.
         let unit = |b: usize, at: RenderPosition| -> f64 {
-            let place = InstancePlace { previous: at, current: at, ..place_at([0.0; 3]) };
-            let margins = view.margin(&place, mesh.radius);
-            let margin = boundaries[b].1.map_or(margins.distance, |i| margins.planes[i]);
-            f64::from(margin) / 64.0
+            let own = at.relative_to(view.camera.cell).iter().fold(64.0_f32, |m, x| m.max(x.abs()));
+            let m = match boundaries[b].1 {
+                Some(i) => own.max(view.planes[i][3].abs()).max(mesh.radius.abs()),
+                None => view.eye.iter().fold(own, |m, e| m.max(e.abs())),
+            };
+            f64::from(m.next_up() - m)
         };
         let steps: Vec<i32> = (-16..=16).filter(|k: &i32| k.abs() >= 2).collect();
         let mut rows = Vec::new();
@@ -1400,6 +1437,65 @@ fn instances_about_each_boundary_differ_only_within_its_margin() {
                 differed[b].len(),
                 steps.len(),
             );
+        }
+        rig.finish();
+    });
+}
+
+/// The interpolated centre: rows moved across the range between two ticks, drawn at a
+/// fraction strictly between them, are culled where the frame draws them. Each row is
+/// inside the range at the earlier tick and outside it at the later; at 0.375 the first
+/// ten are inside and the rest outside, so a cull at either tick's position fails.
+#[test]
+#[ignore = "needs a GPU; run by `cargo xtask gpu`"]
+fn rows_moved_across_the_range_are_culled_where_the_frame_draws_them() {
+    run("rows_moved_across_the_range_are_culled_where_the_frame_draws_them", |ctx, device| {
+        let content = Content::new(the_field(&**device));
+        let field = &content.field;
+        let pivot = RenderPosition { cell: [0; 3], offset: [0.0, 1.7, 0.0] };
+        let pose = Pose { pivot, yaw: 0.0, pitch: 0.0, boom: 0.0 };
+        let view =
+            ViewData::orbit(pivot, 0.0, 0.0, 0.0, field.projection, field.extent, field.range);
+        let eye = view.eye.map(f64::from);
+        let range = f64::from(view.range);
+        // Along -z, `t` metres from the eye; row `k`'s centre at 0.375 is `range - 19 + 2k`.
+        let along = |t: f64| position([eye[0], eye[1], eye[2] - t]);
+        let mesh = content.meshes[0].0;
+        let moved = |k: u64, t: f64, no_interpolate: bool| InstanceRow {
+            no_interpolate,
+            ..spare(k, mesh, along(t + 2.0 * k as f64))
+        };
+        let rows = 16;
+        let earlier: Vec<InstanceRow> = (0..rows).map(|k| moved(k, range - 49.0, true)).collect();
+        let later: Vec<InstanceRow> = (0..rows).map(|k| moved(k, range + 31.0, false)).collect();
+        let needed = (rows as u32 * 64, [rows as u32 * 1024; Pipeline::COUNT]);
+        let mut rig = Rig::new(device, &content, 0, rows as u32, needed);
+        rig.pass(&earlier, &[]);
+        rig.arrive(ctx, &content.assets(false), pose);
+        rig.pass(&later, &[]);
+        rig.fraction = 0.375;
+        rig.canary(ctx);
+        let read = rig.frame(ctx, pose, true).expect("a read");
+        assert_eq!(read.view, view, "the latched view is the one the rows were placed by");
+        let compared = compare(&rig, &read, false);
+        print("moved", &read, &compared);
+        let places: Vec<InstancePlace> = read
+            .of(Out::Places)
+            .as_chunks::<64>()
+            .0
+            .iter()
+            .map(InstancePlace::from_bytes)
+            .collect();
+        for (k, (from, to)) in earlier.iter().zip(&later).enumerate() {
+            let slot = places
+                .iter()
+                .position(|p| {
+                    p.flags & InstancePlace::LIVE != 0 && p.current == to.transform.position
+                })
+                .unwrap_or_else(|| panic!("row {k} holds a line"));
+            assert_eq!(places[slot].previous, from.transform.position, "row {k} moved");
+            let drawn = compared.outcomes[slot].0.is_some();
+            assert_eq!(drawn, k < 10, "row {k} is culled where it is drawn");
         }
         rig.finish();
     });
@@ -1549,4 +1645,174 @@ fn the_order_carried_leaves_no_live_line_naming_a_mesh_not_yet_whole() {
         }
         rig.finish();
     });
+}
+
+// ---- The frame's cost ----
+
+/// The far station's range at which the host's count is nearest `weight` triangles.
+#[cfg(target_os = "macos")]
+fn range_for(content: &Content, far: &Station, weight: u64) -> f32 {
+    let mut field = content.field.clone();
+    let (mut low, mut high) = (100.0_f32, 4000.0_f32);
+    for _ in 0..24 {
+        field.range = (low + high) / 2.0;
+        let count = content.cooked.count(&content.placements, &field.view(far));
+        if count.expect("a count").triangles < weight {
+            low = field.range;
+        } else {
+            high = field.range;
+        }
+    }
+    field.range
+}
+
+/// The frame without the lighting on native Metal, by the method of the milestone 3
+/// plan's `scene-500k`: ten seconds of frames submitted back to back, then sixty, each
+/// submitted as soon as the one before it completes and recorded while it runs, so that
+/// nothing on the host is between them but the wait, the latch and the submit. A frame's
+/// GPU time is from its first command buffer's GPU start to its last's GPU end
+/// (`MetalDevice::gpu_time`), at 2560 by 1440. The readings: `away`; `far` at 500,000,
+/// 1,000,000, 1,500,000 and 2,000,000 triangles, only the range moved; and `near`; each
+/// on a renderer of its own. The run prints each one's median, least, 90th percentile and
+/// greatest, and the host's interval from a frame's end to the next one's submit.
+///
+/// A measurement, not a check: it runs where `LACTOSE_GPU_CURVE` names a count of rounds,
+/// on native Metal without a validator, and anywhere else says it skipped.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "needs a GPU; run by `cargo xtask gpu`"]
+fn the_frames_gpu_time_at_each_station_and_weight() {
+    use std::time::{Duration, Instant};
+
+    use lactose_rhi_api::{DeviceRequest, HEAP_SLOTS_DEFAULT, SAMPLERS_DEFAULT};
+    use lactose_rhi_metal::MetalDevice;
+
+    const TEST: &str = "the_frames_gpu_time_at_each_station_and_weight";
+    let Ok(rounds) = std::env::var("LACTOSE_GPU_CURVE") else {
+        eprintln!("{TEST}: skipped, a measurement run by name with LACTOSE_GPU_CURVE set");
+        return;
+    };
+    let rounds: usize = rounds.parse().expect("LACTOSE_GPU_CURVE is a count of rounds");
+    // A validator serialises the GPU's work and slows it: such a reading is not the frame's.
+    let validated = ["MTL_DEBUG_LAYER", "MTL_SHADER_VALIDATION"]
+        .iter()
+        .any(|name| std::env::var(name).is_ok_and(|value| value != "0"));
+    assert!(super::on_metal() && !validated, "{TEST} reads native Metal with no validator");
+    let sink = Arc::new(Kept::default());
+    let request = DeviceRequest {
+        adapter: None,
+        surface: None,
+        heap_slots: HEAP_SLOTS_DEFAULT,
+        samplers: SAMPLERS_DEFAULT,
+        pipeline_cache: Vec::new(),
+        messages: Arc::clone(&sink) as _,
+    };
+    let metal = Arc::new(MetalDevice::new(request).expect("a Metal device"));
+    let device: Arc<dyn Device> = Arc::clone(&metal) as _;
+    let executor = executor(2);
+    let content = Arc::new(Content::new(Field::field_500k()));
+    let field = &content.field;
+    let far = field.stations.iter().find(|s| s.name == "far").expect("far").clone();
+    let own = field.range;
+    let mut readings = vec![("away", 0, own)];
+    for weight in [500_000, 1_000_000, 1_500_000, 2_000_000] {
+        // The 1,000,000 weight is the field's own range.
+        let range = if weight == 1_000_000 { own } else { range_for(&content, &far, weight) };
+        readings.push(("far", weight, range));
+    }
+    readings.push(("near", 1_000_000, own));
+    for round in 0..rounds {
+        for &(name, weight, range) in &readings {
+            let (content, device, far) = (Arc::clone(&content), Arc::clone(&device), far.clone());
+            // Each phase a job of its own, within `in_job`'s bound.
+            let (mut rig, pose) = in_job(&executor, move |ctx| {
+                let field = &content.field;
+                let at = field.stations.iter().find(|s| s.name == name).expect("a station");
+                let mut ranged = field.clone();
+                ranged.range = range;
+                // `away` draws nothing: its capacities are `far`'s at the same range.
+                let needed = content.needed(&[ranged.view(at), ranged.view(&far)]);
+                let rows = moving_rows(&content);
+                let statics = field.instances - field.moving;
+                let mut rig = Rig::new(&device, &content, statics, rows.len() as u32, needed);
+                rig.range = range;
+                let pose = Pose::of(at);
+                rig.pass(&rows, &[]);
+                rig.arrive(ctx, &content.assets(true), pose);
+                (rig, pose)
+            });
+            let (mut rig, warmed, last) = in_job(&executor, move |ctx| {
+                let started = Instant::now();
+                let mut warmed = 0;
+                let mut last = None;
+                while started.elapsed() < Duration::from_secs(10) {
+                    let (recorded, _) = rig.record(ctx, false);
+                    last = Some(rig.send(recorded, pose).0);
+                    warmed += 1;
+                }
+                (rig, warmed, last.expect("a frame"))
+            });
+            let metal = Arc::clone(&metal);
+            in_job(&executor, move |ctx| {
+                let device = Arc::clone(rig.device());
+                assert!(device.wait_timeline(last, PATIENCE).expect("a wait"), "the warm-up");
+                let mut frames = Vec::new();
+                let mut intervals = Vec::new();
+                let (mut recorded, _) = rig.record(ctx, false);
+                let mut ended = Instant::now();
+                for _ in 0..60 {
+                    let (point, _) = rig.send(recorded, pose);
+                    intervals.push(ended.elapsed().as_secs_f64() * 1e6);
+                    frames.push(rig.graph.last_frame_points().to_vec());
+                    recorded = rig.record(ctx, false).0;
+                    assert!(device.wait_timeline(point, PATIENCE).expect("a wait"), "a frame");
+                    ended = Instant::now();
+                }
+                let (point, _) = rig.send(recorded, pose);
+                assert!(device.wait_timeline(point, PATIENCE).expect("a wait"), "a frame");
+                // Read once every frame has ended, so that none is refused as pending.
+                let mut times: Vec<f64> = frames
+                    .iter()
+                    .map(|points| {
+                        let time = metal.gpu_time(points).expect("a reading");
+                        time.expect("no frame overlaps another").as_secs_f64() * 1e3
+                    })
+                    .collect();
+                let read = rig.frame(ctx, pose, true).expect("a read");
+                rig.open();
+                let overflowed = rig.renderer.scene_stats().overflow_frames;
+                assert_eq!(overflowed, 0, "{name} at {weight} is within its capacities");
+                let triangles: u64 = read.counts.reserved.iter().map(|&t| u64::from(t)).sum();
+                times.sort_by(f64::total_cmp);
+                intervals.sort_by(f64::total_cmp);
+                let at = |values: &[f64], q: f64| {
+                    values[((values.len() - 1) as f64 * q).round() as usize]
+                };
+                eprintln!(
+                    "round {round}, {name} at {weight}: range {range:.1} m, {triangles} \
+                     triangles of {} instances; {warmed} frames back to back in 10 s; 60 serial: \
+                     median {:.3} ms, least {:.3}, p90 {:.3}, greatest {:.3}; the host's \
+                     interval median {:.0} us, greatest {:.0}",
+                    read.counts.instances,
+                    at(&times, 0.5),
+                    at(&times, 0.0),
+                    at(&times, 0.9),
+                    at(&times, 1.0),
+                    at(&intervals, 0.5),
+                    at(&intervals, 1.0),
+                );
+                rig.renderer.prepare().expect("the frame prepares");
+                rig.renderer.torn();
+                rig.finish();
+            });
+        }
+    }
+    executor.shutdown();
+    drop(content);
+    drop(device);
+    assert_eq!(Arc::strong_count(&metal), 1, "the test holds the device's last reference");
+    drop(metal);
+    let texts = sink.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert!(texts.is_empty(), "the driver spoke: {texts:?}");
+    eprintln!("{TEST}: passed");
 }

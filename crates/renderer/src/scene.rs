@@ -434,8 +434,10 @@ pub struct CullFrame {
 }
 
 /// The cull's one set of outputs, as the device's buffers: what a test imports in a frame
-/// of its own to fill them with a canary before a frame of the renderer's. A caller that
-/// writes one outside a test breaks the frame that follows.
+/// of its own to fill the entry table, the arguments and the compacted buffer with a
+/// canary before a frame of the renderer's. The counters are not a copy's destination: the
+/// frame's reset writes them, and the report copies them. A caller that writes an output
+/// outside a test breaks the frame that follows.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct CullBuffers {
     /// The counters, `CullCounts::BYTES` long.

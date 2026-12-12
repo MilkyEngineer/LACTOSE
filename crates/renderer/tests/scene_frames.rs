@@ -1803,10 +1803,12 @@ fn a_frame_with_the_cull_records_its_passes_and_its_report_is_read_a_frame_behin
         assert_eq!(rig.renderer.cull_report(), None);
         ok(rig.renderer.admit(&arrival(1, &set("r1", 2, 3))));
         rig.dynamic(1, &[(1, "r1-mesh"), (2, "r1-mesh")]);
+        // A fraction strictly inside the tick, which each dispatch pushes as it is given.
+        rig.fraction = 0.375;
         let frames = rig.carry(ctx, 8);
         let last = frames.last().expect("a frame");
         // The dynamic slots below the extent, then the static ones from `D`.
-        assert_eq!(last.cull_runs(), [(0, 2, 1.0, 1024), (D, 3, 1.0, 1024)]);
+        assert_eq!(last.cull_runs(), [(0, 2, 0.375, 1024), (D, 3, 0.375, 1024)]);
         // The frame's arrivals are its last copies into an image.
         let arrivals = last.find("the arrivals", |line| line.starts_with("copy_buffer_to_image "));
         // The reset is the first dispatch after them, of one group: the tag's is before.
