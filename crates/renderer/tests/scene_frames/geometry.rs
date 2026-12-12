@@ -663,6 +663,8 @@ fn alone(
     let named: Vec<String> = handles(declared(begin)[3]);
     assert_eq!(named, [format!("{camera:?}"), format!("{:?}", provider.buffer)], "{begin}");
     assert_eq!(declared(begin)[2], format!("{:?}", [provider.slot]));
+    let colour = declared(begin)[0];
+    assert!(!colour.contains("true"), "no local read without the lighting: {colour}");
     let ours = ["bind_", "push_", "draw"];
     let kept = lines.iter().filter(|line| ours.iter().any(|prefix| line.starts_with(prefix)));
     Ok(kept.map(|line| line.replace(&format!("{camera:?}"), "CAMERA")).collect())
