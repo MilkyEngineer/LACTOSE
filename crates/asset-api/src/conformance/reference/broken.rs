@@ -128,6 +128,8 @@ pub(super) enum Rule {
     MasksForAnyOwnLoad,
     /// A renamed load stays the hold's own while a claim keeps it going.
     RenamingKeepsOwnLoads,
+    /// A load the step's end asks for is not the hold's own.
+    EndAsksAreNotOwn,
 }
 
 /// The broken rule, and what breaking some of them needs the store to remember.
@@ -225,5 +227,6 @@ mod tests {
         a_failure_of_any_version_skipped: SkipsForAnyVersionsFailure, "the step's end passes over no asset for another version's failure";
         any_own_load_masks: MasksForAnyOwnLoad, "a load of the hold's own masks only an asset the set lacks";
         a_renamed_load_kept_as_own: RenamingKeepsOwnLoads, "a renamed load is the hold's own no more";
+        an_end_ask_not_owned: EndAsksAreNotOwn, "the load the step's end accepts is the hold's own";
     }
 }

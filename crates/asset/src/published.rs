@@ -44,12 +44,17 @@ pub(crate) struct AssetEntry {
     pub(crate) versions: BTreeMap<u64, Answer>,
 }
 
-/// A live hold as `pinned` reads it.
+/// A live hold as `pinned` reads it. A step changes it in place where no published value
+/// shares it, and otherwise copies the two pointers and the count.
+#[derive(Clone)]
 pub(crate) struct HeldSet {
     pub(crate) set: Arc<AssetSet>,
     /// The loads in flight that are the hold's own (`lactose-asset-api`'s `README.md`,
-    /// "Residency", *A hold's own loads*), ascending.
-    pub(crate) own: Vec<Key>,
+    /// "Residency", *A hold's own loads*): each version's bits by its asset's, there being
+    /// at most one own load of an asset, the load of the version the index names.
+    pub(crate) own: SharedMap<u64>,
+    /// How many loads `own` holds.
+    pub(crate) owns: usize,
 }
 
 /// The value lookups read. A clone shares everything with the original; the store changes
@@ -195,9 +200,9 @@ impl Published {
             Readiness::Pending => Readiness::Pending,
             Readiness::Failed(failure) => Readiness::Failed(failure),
         };
-        if matches!(answer, Readiness::Failed(_)) && !held.own.is_empty() {
+        if matches!(answer, Readiness::Failed(_)) && held.owns > 0 {
             let (_, lacked) = self.reach(&held.set);
-            if held.own.iter().any(|&(id, _)| lacked.contains(&id)) {
+            if lacked.iter().any(|id| held.own.get(id.to_bits()).is_some()) {
                 return Some(Readiness::Pending);
             }
         }

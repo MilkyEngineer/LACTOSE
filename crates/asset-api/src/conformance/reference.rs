@@ -932,7 +932,7 @@ impl State {
             }
             self.swept = true;
         }
-        self.own_what_came_to_lack();
+        self.own_what_came_to_lack(&asked);
         self.asked.clear();
         self.failed.clear();
         self.broken.failed.clear();
@@ -989,14 +989,16 @@ impl State {
     }
 
     /// At the step's end, the load in flight for each asset a live hold's set came to lack
-    /// in the step is the hold's own, whoever's step it is.
-    fn own_what_came_to_lack(&mut self) {
+    /// in the step is the hold's own, whoever's step it is and whichever ask accepted it;
+    /// `end_asked` is what the step's end asked for.
+    fn own_what_came_to_lack(&mut self, end_asked: &BTreeSet<AssetId>) {
         let mut holds = std::mem::take(&mut self.holds);
         for (&hold, held) in &mut holds {
             let lacked = self.lacked(&held.set);
             for &id in lacked.difference(&held.lacked) {
                 let skipped = self.breaks(Rule::OwnLoadsAreMembers) && !held.set.contains(id)
-                    || self.breaks(Rule::OwnOnlyFromItsStep) && self.broken.taken != Some(hold);
+                    || self.breaks(Rule::OwnOnlyFromItsStep) && self.broken.taken != Some(hold)
+                    || self.breaks(Rule::EndAsksAreNotOwn) && end_asked.contains(&id);
                 let Some(key) = self.named_load(id).filter(|_| !skipped) else { continue };
                 let found = !self.broken.accepted.contains(&key);
                 if !(found && self.breaks(Rule::OwnIsWhatItsStepAccepted)) {

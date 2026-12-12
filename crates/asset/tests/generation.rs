@@ -6,14 +6,14 @@
 
 use crate::common;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use common::*;
 use lactose_asset::Store;
 use lactose_asset_api::{
-    AssetCatalog, AssetFailure, AssetId, AssetResidency, AssetSet, AssetVersion, LoadPriority,
-    PublishedAssets, Readiness,
+    AssetCatalog, AssetFailure, AssetId, AssetResidency, AssetSet, AssetVersion, Budgets,
+    LoadPriority, MemoryBudget, PublishedAssets, Readiness,
 };
 use lactose_core::ErrorKind;
 
@@ -214,6 +214,88 @@ fn readers_never_see_two_answers_under_one_generation() {
     let last = answers(&store, &ids, &exact);
     assert_eq!(last.newest[0], Readiness::Ready(version(a, VERSIONS - 1).version()));
     store.release(held).unwrap();
+    env.shutdown();
+}
+
+/// `pinned` reads a hold's answer and its own loads from one published value: readers
+/// that bracket it with two reads of the generation never see `Failed` while the hold's
+/// retry of a member refused before it is in flight or after it has ended, nor two
+/// answers within one generation. Each round refuses a member's load under a memory
+/// budget with no room, lifts the budget, and takes a hold whose retry is held at the gate
+/// while the readers look, and then let go. An answer and a mask read from two values
+/// answer the refusal in the step that ends the retry.
+#[test]
+fn pinned_reads_a_holds_answer_and_its_own_loads_from_one_value() {
+    const ROUNDS: usize = 40;
+    let env = Env::new("generation_pinned_readers");
+    let (loaders, gate) = test_loaders();
+    let store = env.store(loaders);
+    let member = |round: usize| id(&format!("member {round}"));
+    let content = |round: usize| format!("member {round}").into_bytes();
+    let assets: Vec<_> = (0..ROUNDS).map(|at| (member(at), gated(&content(at), []))).collect();
+    env.provide(&store, &assets);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let watched = Arc::new(Mutex::new(None));
+    let readers: Vec<_> = (0..3)
+        .map(|_| {
+            let (store, stop, watched) = (store.clone(), Arc::clone(&stop), Arc::clone(&watched));
+            std::thread::spawn(move || {
+                let (mut looks, mut wrong) = (0_u64, Vec::new());
+                let mut seen = std::collections::BTreeMap::new();
+                while !stop.load(Ordering::Relaxed) {
+                    let Some(held) = *watched.lock().unwrap() else { continue };
+                    let before = store.generation();
+                    let Some(answer) = store.pinned(held) else { continue };
+                    let after = store.generation();
+                    looks += 1;
+                    let answer = answer.map(|_| ());
+                    if matches!(answer, Readiness::Failed(_)) {
+                        wrong.push(format!("{held:?} answered {answer:?} at {before}..{after}"));
+                    }
+                    if before == after {
+                        let first = seen.entry((held, before)).or_insert_with(|| answer.clone());
+                        if *first != answer {
+                            wrong.push(format!("{held:?} answered {first:?} and {answer:?}"));
+                        }
+                    }
+                }
+                (looks, wrong)
+            })
+        })
+        .collect();
+
+    let budget = |resident_bytes| {
+        let memory = MemoryBudget { resident_bytes };
+        store.set_budgets(Budgets { memory, io: Budgets::UNBOUNDED.io });
+    };
+    for (round, (asset, cooked)) in assets.iter().enumerate() {
+        budget(1);
+        let refused = store.hold(&set_of([*asset]), NOW);
+        env.settle(&store);
+        assert!(matches!(store.pinned(refused), Some(Readiness::Failed(_))), "round {round}");
+        store.release(refused).unwrap();
+        budget(MemoryBudget::UNBOUNDED.resident_bytes);
+        gate.hold(&content(round));
+        let held = store.hold(&set_of([*asset]), NOW);
+        *watched.lock().unwrap() = Some(held);
+        gate.wait_entered(&content(round));
+        gate.open(&content(round));
+        env.settle(&store);
+        let ready = store.pinned(held).and_then(|answer| answer.ready());
+        let table = ready.expect("the retry is published");
+        assert_eq!(table.table().get(*asset), Some(cooked.version()));
+        *watched.lock().unwrap() = None;
+        store.release(held).unwrap();
+    }
+    stop.store(true, Ordering::Relaxed);
+    let mut looks = 0;
+    for reader in readers {
+        let (seen, wrong) = reader.join().unwrap();
+        assert!(wrong.is_empty(), "{wrong:?}");
+        looks += seen;
+    }
+    assert!(looks > 0, "the readers looked");
     env.shutdown();
 }
 

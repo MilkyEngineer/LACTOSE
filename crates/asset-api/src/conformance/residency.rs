@@ -1063,19 +1063,25 @@ fn the_resident_budget_refuses_a_load<H: ResidencyHarness>(harness: &H, gate: &G
 ///    so that D is current and the hold fails for C: it breaks the case.
 /// 5. *An asset behind a dependency that is current.* Here it is C whose first version,
 ///    which declares D, is resident by a claim and is not current, C's later version being
-///    the current one, and D is unloaded; A has one version, which declares C and is not
-///    resident. Under a memory budget with no room, C's later version is withdrawn and
-///    `request_newest` of C makes the first version current: D's load is refused, and
-///    nothing is in flight for D. The budget is lifted and a hold is taken on A. Its set
-///    reaches A alone, so its step asks for A and for nothing else. The step that publishes
-///    A is the one in which the set comes to lack D, and the store asks for D at that
-///    step's end: after `settle`, `pinned` is `Ready` with A, C and D. *Its retry.* The
-///    same, with the budget given room for A's load and not for D's before the hold is
-///    taken. The step that publishes A asks for D and is refused, `refused_resident` counts
-///    the refusal, and `pinned` is `Failed` with it. The hold is released, the budget is
-///    lifted, and a second hold on A is `Ready` after `settle`, D having been asked for in
-///    the same way. A store that asks for nothing at a step's end breaks both halves: every
-///    hold on A answers `Failed` with the refusal recorded before it was taken, for good.
+///    the current one, and D is unloaded; A has one version, of the kind the suite
+///    registers no loader for, which declares C. Under a memory budget with no room, C's
+///    later version is withdrawn and `request_newest` of C makes the first version current:
+///    D's load is refused, and nothing is in flight for D. The budget is lifted and, with
+///    the gate closed, a hold is taken on A. Its set reaches A alone, so its step asks for
+///    A and for nothing else, and publishes A, C being current: that step is the one in
+///    which the set comes to lack D, and the store asks for D at its end. D's load is held
+///    at the gate, and it is the hold's own: `newest` of A is `Ready`, `resolve` of A is
+///    `Failed` with D's refusal, and `pinned` must be `Pending`. With the gate open, after
+///    `settle`, `pinned` is `Ready` with A, C and D. *Its retry.* The same, with A's one
+///    version of a kind the suite loads, and the budget given room for A's load and not for
+///    D's before the hold is taken. The step that publishes A, the step of its load's end,
+///    asks for D and is refused, `refused_resident` counts the refusal, and `pinned` is
+///    `Failed` with it. The hold is released, the budget is lifted, and a second hold on A
+///    is `Ready` after `settle`, D having been asked for in the same way. A store that asks
+///    for nothing at a step's end breaks both halves: every hold on A answers `Failed` with
+///    the refusal recorded before it was taken, for good. A store that does not make the
+///    load the step's end accepts the hold's own breaks the first: `pinned` answers D's
+///    refusal while its retry is in flight.
 /// 6. *Room for one.* Here A's first version declares C and D, C the lower; each has one
 ///    version, of one size, which declares nothing, and both are unloaded. The memory
 ///    budget is given room for one of the two loads and not for both. A's later version is
@@ -1141,23 +1147,21 @@ fn the_resident_budget_refuses_a_load<H: ResidencyHarness>(harness: &H, gate: &G
 /// 11. *A hold's step before the step's end.* Here C's first version, which declares D,
 ///     and F's first version, which declares E, are each current again without that
 ///     dependency as in the fifth case, D's and E's loads refused; E is the lower of the
-///     two, and they are of one size. B's first version declares F and is resident by a
-///     claim; B has no current version, its later version having been current and
-///     unloaded. Each version of B is loaded by a hold under a memory budget with room for
-///     that version alone, so that E's load is refused again and E stays unloaded. A first
-///     hold, taken on B under a budget with no room while the index named the later version,
-///     answers its refusal. The later version is withdrawn, so the index names the first.
-///     A has one version, which declares B and is not resident. The memory budget is
-///     given room for A's load and one of D's and E's, and a second hold is taken on A
-///     and C. Its step accepts A's load, and the ask for B that load makes makes B's first
-///     version current, so that the first hold's set comes to lack E; then the step asks
-///     for D, which its own set lacks, and D's load is accepted; and the ask at the step's
-///     end asks for E, which is refused. After `settle` D is current and the first hold is
-///     `Failed` with E's refusal. A hold that asks for its members alone leaves D to the
-///     ask at the step's end, which takes E first as the lower: D is refused. Where no
-///     other hold comes to lack anything in the hold's step, the ask at its end makes the
-///     asks the hold's own step makes, in the same order, so this case is the one that
-///     tells the two apart.
+///     two, and they are of one size. B has one version, of the kind the suite registers
+///     no loader for, which declares F and X; X has one version, which declares nothing. A
+///     first hold is taken on B under a memory budget with no room: X's load is refused,
+///     and B fails with it. The budget is lifted and `request_newest` of X makes X current;
+///     nothing asks for B again, and nothing renames it. A has one version, which declares
+///     B and is not resident. The memory budget is given room for A's load and one of D's
+///     and E's, and a second hold is taken on A and C. Its step accepts A's load, and the
+///     ask for B that load makes publishes B, F and X being current, so that the first
+///     hold's set comes to lack E; then the step asks for D, which its own set lacks, and
+///     D's load is accepted; and the ask at the step's end asks for E, which is refused.
+///     After `settle` D is current and the first hold is `Failed` with E's refusal. A hold
+///     that asks for its members alone leaves D to the ask at the step's end, which takes E
+///     first as the lower: D is refused. Where no other hold comes to lack anything in the
+///     hold's step, the ask at its end makes the asks the hold's own step makes, in the
+///     same order, so this case is the one that tells the two apart.
 /// 12. *An own load the set no longer lacks.* A hold on A and on an asset the index does
 ///     not name makes A's first version current, and C's load, accepted in its step, is
 ///     its own; `pinned` is `Pending`. With the gate closed, `request` of C's version
@@ -1274,13 +1278,14 @@ fn assets<const N: usize>(case: &str) -> [AssetId; N] {
 /// what that call waits for. A step that makes a set lack an asset changes a current
 /// version, so a settle across which the generation stands accepted nothing of the kind.
 fn settle_whole<H: ResidencyHarness>(harness: &H) {
-    loop {
+    for _ in 0..64 {
         let before = generation(harness);
         harness.settle();
         if generation(harness) == before {
             return;
         }
     }
+    panic!("the generation still moves after 64 settles");
 }
 
 /// A version of the kind the suite registers no loader for.
@@ -1491,11 +1496,24 @@ fn current_without<H: ResidencyHarness>(
 }
 
 /// Case 5.
-fn an_asset_behind_a_dependency_that_is_current<H: ResidencyHarness>(harness: &H, _gate: &Gate) {
+fn an_asset_behind_a_dependency_that_is_current<H: ResidencyHarness>(harness: &H, gate: &Gate) {
     let [a, c, d] = assets("own/5");
     let (one, delta) = current_without(harness, c, d);
-    let alpha = offer(harness, a, text_with("alpha", [c]));
-    let held = hold(harness, [a], 0);
+    let alpha = offer(harness, a, art(5, [c]));
+    let held;
+    {
+        let _closed = gate.close();
+        let charged = stats(harness).charged_bytes;
+        held = hold(harness, [a], 0);
+        let published = harness.catalog().newest(a).ready().map(|handle| handle.version());
+        assert_eq!(published, Some(alpha), "A is published in the hold's step");
+        let asked = stats(harness).charged_bytes > charged;
+        assert!(asked, "the step's end asks for what the set came to lack");
+        let resolved = failure_of(harness.catalog().resolve(&set_of([a])));
+        assert_eq!(resolved, exhausted(d, delta), "the set lacks D, refused before");
+        let waits = is_pending(&pinned(harness, held));
+        assert!(waits, "the load the step's end accepts is the hold's own");
+    }
     settle_whole(harness);
     let message = "the step's end asks for what the set came to lack";
     let table = pinned(harness, held).ready().expect(message);
@@ -1646,41 +1664,33 @@ fn a_failure_of_another_version<H: ResidencyHarness>(harness: &H, _gate: &Gate) 
 
 /// Case 11.
 fn a_holds_step_before_the_steps_end<H: ResidencyHarness>(harness: &H, _gate: &Gate) {
-    let [a, b, c, e, d, f] = assets("own/11");
+    let [a, b, c, e, d, f, x] = assets("own/11");
     let (_, delta) = named_again(harness, c, &[(d, text("dd"))]);
     let (_, epsilon) = named_again(harness, f, &[(e, text("ee"))]);
     let (delta, epsilon) = (delta[0], epsilon[0]);
     current_again_refused(harness, &[c, f]);
 
-    // B's first version, resident by a claim, with no current version of B. Each hold has
-    // room for its version of B alone, so E, which B's first version reaches through F, is
-    // refused and stays unloaded.
-    let cooked = text_with("one", [f]);
-    room(harness, cooked.bytes.len() as u64);
-    let b_one = offer(harness, b, cooked);
-    let one_held = hold(harness, [b], 0);
-    settle_whole(harness);
-    harness.catalog().request(b, b_one, PRIORITY);
-    let cooked = text("two");
-    room(harness, cooked.bytes.len() as u64);
-    let b_two = offer(harness, b, cooked);
-    let two_held = hold(harness, [b], 0);
-    settle_whole(harness);
-    release(harness, one_held);
-    release(harness, two_held);
-    assert!(is_pending(&harness.catalog().newest(b)), "no version of B is current");
-    assert_eq!(failure_of(harness.catalog().newest(e)), exhausted(e, epsilon));
+    // B's one version is published in the step that accepts its load, once F and X are
+    // current; X's load is refused in the first hold's step, so B fails with it.
+    let chi = offer(harness, x, text("xx"));
+    let beta = offer(harness, b, art(11, [f, x]));
     room(harness, 0);
     let first = hold(harness, [b], 0);
     settle_whole(harness);
-    assert_eq!(failure_of(pinned(harness, first)), exhausted(b, b_two));
-    harness.withdraw(b, b_two);
+    assert!(matches!(pinned(harness, first), Readiness::Failed(_)), "B failed with X");
+    harness.residency().set_budgets(Budgets::UNBOUNDED);
+    harness.catalog().request_newest(x, PRIORITY);
+    settle_whole(harness);
+    assert_eq!(newest_text(harness, x), ready_text(chi, "xx"), "X is current");
+    assert!(matches!(harness.catalog().newest(b), Readiness::Failed(_)), "B is not retried");
+    assert_eq!(failure_of(harness.catalog().newest(e)), exhausted(e, epsilon));
 
     let cooked = text_with("alpha", [b]);
     room(harness, cooked.bytes.len() as u64 + 2);
     offer(harness, a, cooked);
     let second = hold(harness, [a, c], 0);
-    assert_eq!(newest_text(harness, b), ready_text(b_one, "one"), "made current by A's ask");
+    let made = harness.catalog().newest(b).ready().map(|handle| handle.version());
+    assert_eq!(made, Some(beta), "made current by A's ask");
     settle_whole(harness);
     let message = "a hold's step asks for what its set lacks before the step's end asks";
     assert_eq!(newest_text(harness, d), ready_text(delta, "dd"), "{message}");

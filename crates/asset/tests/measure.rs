@@ -448,3 +448,57 @@ fn a_region_sized_hold_and_release() {
         env.shutdown();
     }
 }
+
+/// A held region's reload: a hold of `members` assets, each resident and current, and then
+/// a pack that names a new version of every member, each of which the store loads and makes
+/// current, so that every member's current version is replaced in a step of its own. The
+/// new versions declare what the old ones did, nothing, so no step changes what the hold's
+/// set reaches or lacks. Timed from the mount until the store has settled, beside the same
+/// reload of assets that `request_newest` follows and no hold reaches.
+#[test]
+#[ignore = "a measurement: `--release --run-ignored only --no-capture`"]
+fn a_held_regions_reload() {
+    let version = |tag: &str, round: &str, members: usize| -> Vec<(AssetId, CookedAsset)> {
+        (0..members)
+            .map(|at| (id(&format!("{tag} {at}")), text(format!("{round}{at}").as_bytes(), [])))
+            .collect()
+    };
+    let members = 16_000;
+    let reload = |held: bool| {
+        let env = Env::long("measure_held_reload");
+        let (loaders, _) = test_loaders();
+        let store = env.store(loaders);
+        let tag = if held { "held" } else { "followed" };
+        let (first, second) = (version(tag, "a", members), version(tag, "b", members));
+        env.provide(&store, &first);
+        let set: AssetSet = first.iter().map(|(asset, _)| *asset).collect();
+        let hold = held.then(|| store.hold(&set, NOW));
+        if !held {
+            for (asset, _) in &first {
+                store.request_newest(*asset, NOW);
+            }
+        }
+        env.settle(&store);
+        let path = env.pack(&second, Storage::Raw);
+        let start = Instant::now();
+        env.mount(&store, path).unwrap();
+        env.settle(&store);
+        let took = start.elapsed();
+        for (asset, cooked) in [&second[0], &second[members - 1]] {
+            assert_eq!(store.newest(*asset).ready().unwrap().version(), cooked.version());
+        }
+        if let Some(hold) = hold {
+            assert!(store.pinned(hold).unwrap().ready().is_some(), "the hold is ready again");
+            store.release(hold).unwrap();
+        }
+        env.shutdown();
+        took
+    };
+    let (followed, held) = (reload(false), reload(true));
+    println!(
+        "{members} members reloaded: followed by `request_newest` {:.1} ms, held by one hold \
+         {:.1} ms",
+        ms(followed),
+        ms(held),
+    );
+}

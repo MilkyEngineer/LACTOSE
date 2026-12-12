@@ -39,6 +39,7 @@ use lactose_core::{Error, ErrorKind, Result};
 use lactose_io::File;
 use lactose_task::Task;
 
+use crate::map::SharedMap;
 use crate::pack::Entry;
 use crate::published::{Answer, AssetEntry, HeldSet, Published};
 use crate::trace::{LoadTrace, Trace};
@@ -763,8 +764,6 @@ pub(crate) struct Step<'a> {
     /// The assets whose current version the step changed and the holds' reaches have
     /// not yet followed.
     currents: Vec<AssetId>,
-    /// The hold the step took, whose set comes to lack in it everything it lacks at its end.
-    taken: Option<HoldId>,
     /// For each live hold and asset whose lacking the step changed, whether the set lacked
     /// the asset at the step's start: what a set comes to lack is read from these alone.
     lacks: BTreeMap<(HoldId, AssetId), bool>,
@@ -774,8 +773,6 @@ pub(crate) struct Step<'a> {
     /// The failures the step recorded where `newest` answers them: of the version the
     /// index names, or of the asset where the index names none.
     failed: BTreeSet<(AssetId, Option<u64>)>,
-    /// The holds whose own loads the step changed, to publish again at its end.
-    owned: BTreeSet<HoldId>,
 }
 
 impl<'a> Step<'a> {
@@ -791,12 +788,10 @@ impl<'a> Step<'a> {
             searches: 0,
             visits: Cell::new(0),
             currents: Vec::new(),
-            taken: None,
             lacks: BTreeMap::new(),
             asked: BTreeSet::new(),
             asked_at_end: BTreeSet::new(),
             failed: BTreeSet::new(),
-            owned: BTreeSet::new(),
         }
     }
 
@@ -846,7 +841,15 @@ impl<'a> Step<'a> {
         if old == version {
             return;
         }
-        self.currents.push(id);
+        // A version replaced by one that declares the same dependencies changes no hold's
+        // reach, nor what its set lacks: there is nothing for the holds to follow.
+        let declared = |at| self.state.published.resident(key(id, at)).map(|(d, _)| d);
+        let same = old.zip(version).is_some_and(|(old, new)| {
+            declared(old).zip(declared(new)).is_some_and(|(before, now)| before == now)
+        });
+        if !same {
+            self.currents.push(id);
+        }
         // The version that stops being current stops passing on its reach, and the one
         // that becomes current starts.
         let keys = [old, version].map(|at| at.map(|at| key(id, at)));
@@ -2256,16 +2259,13 @@ impl<'a> Step<'a> {
     }
 
     /// What a live hold's set came to lack in the step: what it lacks now and did not at
-    /// the step's start, and everything the set of the hold the step took lacks.
+    /// the step's start. A hold the step took lacked nothing at its start, its walk being
+    /// recorded against an empty reach.
     fn came_to_lack(&self) -> impl Iterator<Item = (HoldId, AssetId)> + '_ {
         let changed = self.lacks.iter().filter(|&(&(hold, id), &before)| {
             !before && self.state.holds.get(&hold).is_some_and(|held| held.lacked.contains(&id))
         });
-        let taken = self.taken.and_then(|hold| Some((hold, self.state.holds.get(&hold)?)));
-        let taken = taken
-            .into_iter()
-            .flat_map(|(hold, held)| held.lacked.iter().map(move |&id| (hold, id)));
-        changed.map(|(&at, _)| at).chain(taken)
+        changed.map(|(&at, _)| at)
     }
 
     /// The next ask at the step's end: of the assets a live hold's set came to lack in the
@@ -2282,8 +2282,7 @@ impl<'a> Step<'a> {
     }
 
     /// At the step's end, the load in flight for each asset a live hold's set came to lack
-    /// in the step is the hold's own, whoever's step it is; and the holds whose own loads
-    /// the step changed are published again.
+    /// in the step is the hold's own, whoever's step it is.
     fn own_what_came_to_lack(&mut self) {
         let came: Vec<(HoldId, AssetId)> = self.came_to_lack().collect();
         for (hold, id) in came {
@@ -2291,22 +2290,17 @@ impl<'a> Step<'a> {
                 self.own(hold, load);
             }
         }
-        for hold in std::mem::take(&mut self.owned) {
-            let Some(held) = self.state.holds.get(&hold) else { continue };
-            let value =
-                HeldSet { set: Arc::clone(&held.set), own: held.own.iter().copied().collect() };
-            if let Some(old) = self.out().holds.insert(hold.to_bits(), Arc::new(value)) {
-                self.effects.dropped.push(Box::new(old));
-            }
-        }
     }
 
-    /// Makes the load `load` an own load of `hold`.
+    /// Makes the load `load` an own load of `hold`, in the published hold as well.
     fn own(&mut self, hold: HoldId, load: Key) {
         let held = self.state.holds.get_mut(&hold).expect("an owner is live");
         if held.own.insert(load) {
             self.state.owners.entry(load).or_default().insert(hold);
-            self.owned.insert(hold);
+            let published = self.published_hold(hold);
+            let replaced = published.own.insert(load.0.to_bits(), load.1);
+            assert!(replaced.is_none(), "a hold owns at most one load of an asset");
+            published.owns += 1;
         }
     }
 
@@ -2317,9 +2311,18 @@ impl<'a> Step<'a> {
         for &hold in &owners {
             let held = self.state.holds.get_mut(&hold).expect("an owner is live");
             held.own.remove(&load);
-            self.owned.insert(hold);
+            let published = self.published_hold(hold);
+            published.own.remove(load.0.to_bits()).expect("an own load is published");
+            published.owns -= 1;
         }
         owners
+    }
+
+    /// The live hold's published value, to change: copied first where a published value
+    /// shares it, which copies two pointers and a count.
+    fn published_hold(&mut self, hold: HoldId) -> &mut HeldSet {
+        let held = self.out().holds.get_mut(hold.to_bits()).expect("a live hold is published");
+        Arc::make_mut(held)
     }
 
     /// The check the feature `test-hooks` builds: a sweep from the claims and holds alone,
@@ -2442,7 +2445,9 @@ impl<'a> Step<'a> {
             }
             let published = state.published.holds.get(hold.to_bits()).expect("published");
             assert!(Arc::ptr_eq(&published.set, &held.set));
-            assert!(published.own.iter().eq(&held.own), "the own loads of {hold:?}, published");
+            let own = |&(id, at): &Key| published.own.get(id.to_bits()) == Some(&at);
+            let message = format!("the own loads of {hold:?}, published");
+            assert!(held.own.iter().all(own) && published.owns == held.own.len(), "{message}");
         }
         assert_eq!(state.reached_by, reached_by, "the holds that reach each asset");
         assert_eq!(state.owners, owners, "the holds whose own each load is");
@@ -2481,8 +2486,10 @@ impl<'a> Step<'a> {
         };
         self.state.holds.insert(hold, taken);
         let out = self.out();
-        out.holds
-            .insert(hold.to_bits(), Arc::new(HeldSet { set: Arc::clone(&set), own: Vec::new() }));
+        out.holds.insert(
+            hold.to_bits(),
+            Arc::new(HeldSet { set: Arc::clone(&set), own: SharedMap::default(), owns: 0 }),
+        );
         out.stats.holds += 1;
         for member in set.iter() {
             self.state.held.entry(member).or_default().insert((priority, hold));
@@ -2492,17 +2499,18 @@ impl<'a> Step<'a> {
             self.newest(member, priority, "hold", false);
         }
         // A member the step found current, or made current, may be current without a
-        // dependency.
+        // dependency. The hold's reach is walked once, and each ask's changes are followed
+        // into it, so that an ask costs what it changes and not the whole reach.
+        self.follow_currents();
+        self.walk_hold(hold);
         loop {
-            let (_, lacked) = self.state.reach_of(&set);
-            let Some(lowest) = lacked.into_iter().find(|id| !self.asked.contains(id)) else {
+            let lacked = &self.state.holds[&hold].lacked;
+            let Some(&lowest) = lacked.iter().find(|id| !self.asked.contains(id)) else {
                 break;
             };
             self.newest(lowest, priority, "hold", false);
+            self.follow_currents();
         }
-        self.follow_currents();
-        self.walk_hold(hold);
-        self.taken = Some(hold);
         hold
     }
 
