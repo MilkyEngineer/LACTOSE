@@ -899,7 +899,11 @@ Everything is at target `silo` (`LOG_TARGET`), the store's codename (architectur
   reports was released ("Lookups"), on the thread that ran the step, in the step's order.
   A subscriber's callbacks never run under the lock. A subscriber must not call the
   store. Another thread can see a step's change (a lookup, a `Settled` resolving)
-  before the subscriber sees the step's events; a load's span closes only after them.
+  before the subscriber sees the step's events. A load's span closes only after its own
+  events, and the span of a load whose task ran the step only after all of the step's.
+  So the events of the step that ends the last load a `Settled` waits for, a renewal the
+  budgets refuse in that step among them, can be told after it resolved, and a test that
+  reads them after `settled()` waits until every `silo.load` span has closed.
 
 - `silo.mount` is created at the mount's first poll and closed when the future resolves
   or is dropped; its `io.open` span and its two `io.read` spans are created inside it.
