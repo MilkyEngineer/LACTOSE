@@ -25,8 +25,9 @@
 //! bytes do and not otherwise ([`BASELINE_FORMAT_VERSION`], [`OVERLAY_FORMAT_VERSION`],
 //! [`LAYOUT_FORMAT_VERSION`]). A decoder refuses every other version of its kind with
 //! `ErrorKind::VersionMismatch`. Format 2 of the baseline and of the overlay added the
-//! layout digest to each schema ([`ComponentSchema::layout_digest`]); a format-1 document
-//! is refused, and is re-cooked or re-saved.
+//! layout digest to each schema ([`ComponentSchema::layout_digest`]), and format 3 of the
+//! baseline its spawnable set; a document of an older format is refused, and is re-cooked
+//! or re-saved.
 //!
 //! Component and field bytes are opaque here: this crate stores them under their
 //! [`ComponentKey`] and [`FieldId`](lactose_core::FieldId), with the [`ComponentSchema`]
@@ -52,13 +53,12 @@ pub use schema::{ComponentSchema, FieldLayout, read_table, write_table};
 
 /// The format version of a [`Baseline`] document that this build writes and reads.
 ///
-/// Format 2 added the layout digest to each schema of the schema table. Format 3 adds the
-/// spawnable set ([`Baseline::spawnable`]) after the asset set, and is the lane
-/// `cook-region`'s change (D175): the constant moves there, in one change with
+/// Format 2 added the layout digest to each schema of the schema table. Format 3 added the
+/// spawnable set ([`Baseline::spawnable`]) after the asset set (D175), in one change with
 /// `lactose_asset::RegionBaseline`'s cooked format, the golden bytes of `tests/format.rs`
 /// and a test that a format-2 baseline is refused. A baseline of another format is
 /// `ErrorKind::VersionMismatch` and is re-cooked; nothing converts one.
-pub const BASELINE_FORMAT_VERSION: u16 = 2;
+pub const BASELINE_FORMAT_VERSION: u16 = 3;
 
 /// The format version of an [`Overlay`] document that this build writes and reads.
 ///
@@ -80,7 +80,7 @@ const _: () = {
     send_sync::<Overlay>();
     send_sync::<RegionLayout>();
     send_sync::<RegionLayoutLoader>();
-    assert!(BASELINE_FORMAT_VERSION == 2);
+    assert!(BASELINE_FORMAT_VERSION == 3);
     assert!(OVERLAY_FORMAT_VERSION == 2);
     assert!(LAYOUT_FORMAT_VERSION == 1);
 };
