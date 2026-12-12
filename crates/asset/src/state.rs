@@ -27,6 +27,7 @@ use std::cmp::Reverse;
 use std::collections::btree_map::Entry as MapEntry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::task::Waker;
@@ -762,8 +763,15 @@ pub(crate) struct Step<'a> {
     searches: u64,
     visits: Cell<u64>,
     /// The assets whose current version the step changed and the holds' reaches have
-    /// not yet followed.
+    /// not yet followed: replaced or withdrawn in a way that may take from a reach, or
+    /// made current where there was none.
     currents: Vec<AssetId>,
+    /// The assets whose current version the step replaced with one that declares what it
+    /// declared and more, with what it adds, which the holds' reaches have not yet followed.
+    extended: Vec<(AssetId, Vec<AssetId>)>,
+    /// The lowest asset a live hold's set came to lack since a hold's step last looked at
+    /// its own: below it, that look's asks still stand.
+    lacked_low: Option<AssetId>,
     /// For each live hold and asset whose lacking the step changed, whether the set lacked
     /// the asset at the step's start: what a set comes to lack is read from these alone.
     lacks: BTreeMap<(HoldId, AssetId), bool>,
@@ -788,6 +796,8 @@ impl<'a> Step<'a> {
             searches: 0,
             visits: Cell::new(0),
             currents: Vec::new(),
+            extended: Vec::new(),
+            lacked_low: None,
             lacks: BTreeMap::new(),
             asked: BTreeSet::new(),
             asked_at_end: BTreeSet::new(),
@@ -842,13 +852,18 @@ impl<'a> Step<'a> {
             return;
         }
         // A version replaced by one that declares the same dependencies changes no hold's
-        // reach, nor what its set lacks: there is nothing for the holds to follow.
+        // reach, nor what its set lacks: there is nothing for the holds to follow. One
+        // replaced by a version that declares more only adds to the reaches through it.
         let declared = |at| self.state.published.resident(key(id, at)).map(|(d, _)| d);
-        let same = old.zip(version).is_some_and(|(old, new)| {
-            declared(old).zip(declared(new)).is_some_and(|(before, now)| before == now)
+        let added = old.zip(version).and_then(|(old, new)| {
+            let (before, now) = declared(old).zip(declared(new))?;
+            let kept = before.iter().all(|dependency| now.contains(dependency));
+            kept.then(|| now.iter().filter(|d| !before.contains(d)).copied().collect::<Vec<_>>())
         });
-        if !same {
-            self.currents.push(id);
+        match added {
+            Some(added) if added.is_empty() => {}
+            Some(added) => self.extended.push((id, added)),
+            None => self.currents.push(id),
         }
         // The version that stops being current stops passing on its reach, and the one
         // that becomes current starts.
@@ -2193,12 +2208,15 @@ impl<'a> Step<'a> {
 
     /// Follows into each live hold's reach the changes the step made to current versions.
     /// A hold whose set lacked an asset that is now current reaches what the version
-    /// declares as well, and loses nothing; one that reached an asset's earlier version
-    /// is walked again whole. So the work follows the holds whose reach a change touched.
+    /// declares as well, and loses nothing, and so does one that reached a version replaced
+    /// by one that declares more; one that reached an asset's earlier version otherwise is
+    /// walked again whole. So the work follows the holds whose reach a change touched, and
+    /// what it added, unless it may have taken away.
     fn follow_currents(&mut self) {
-        if self.currents.is_empty() {
+        if self.currents.is_empty() && self.extended.is_empty() {
             return;
         }
+        let extended = std::mem::take(&mut self.extended);
         let changed: BTreeSet<AssetId> = self.currents.drain(..).collect();
         let mut whole = BTreeSet::new();
         let mut gained = Vec::new();
@@ -2217,24 +2235,57 @@ impl<'a> Step<'a> {
                 self.gain(hold, id);
             }
         }
-        for hold in whole {
+        for &hold in &whole {
             self.walk_hold(hold);
+        }
+        // A walk whole, and the reach of a hold that a gain reached the version through,
+        // already hold what a version adds: the extension finds nothing new there.
+        for (id, added) in extended {
+            let Some(holds) = self.state.reached_by.get(&id) else { continue };
+            let holds: Vec<HoldId> = holds.difference(&whole).copied().collect();
+            for hold in holds {
+                self.extend(hold, &added);
+            }
         }
     }
 
     /// `id`, which the set of `hold` lacked, is current: the set reaches what its version
     /// declares, and lacks what of that has no current version.
     fn gain(&mut self, hold: HoldId, id: AssetId) {
-        let State { holds, reached_by, published, .. } = &mut *self.state;
-        let held = holds.get_mut(&hold).expect("a hold the step follows is live");
+        let held = self.state.holds.get_mut(&hold).expect("a hold the step follows is live");
         if !held.lacked.remove(&id) {
             return;
         }
         self.lacks.entry((hold, id)).or_insert(true);
-        let mut walk = vec![id];
+        self.reach_on(hold, vec![id]);
+    }
+
+    /// The current version of an asset the set of `hold` reaches now declares `added` as
+    /// well: the set reaches what of that it did not, and what those reach.
+    fn extend(&mut self, hold: HoldId, added: &[AssetId]) {
+        let State { holds, reached_by, .. } = &mut *self.state;
+        let held = holds.get_mut(&hold).expect("a hold the step follows is live");
+        let mut walk = Vec::new();
+        for &dependency in added {
+            if held.reached.insert(dependency) {
+                reached_by.entry(dependency).or_default().insert(hold);
+                walk.push(dependency);
+            }
+        }
+        self.reach_on(hold, walk);
+    }
+
+    /// Walks on from `walk`, assets the set of `hold` reaches and whose own reach it has not
+    /// followed: through each current version to what it declares, and where an asset has
+    /// none, into what the set lacks.
+    fn reach_on(&mut self, hold: HoldId, mut walk: Vec<AssetId>) {
+        let State { holds, reached_by, published, .. } = &mut *self.state;
+        let held = holds.get_mut(&hold).expect("a hold the step follows is live");
         while let Some(at) = walk.pop() {
             let Some(dependencies) = current_dependencies(published, at) else {
-                held.lacked.insert(at);
+                if held.lacked.insert(at) {
+                    self.lacked_low = Some(self.lacked_low.map_or(at, |low| low.min(at)));
+                }
                 self.lacks.entry((hold, at)).or_insert(false);
                 continue;
             };
@@ -2261,6 +2312,9 @@ impl<'a> Step<'a> {
         }
         for &id in held.lacked.symmetric_difference(&lacked) {
             self.lacks.entry((hold, id)).or_insert(held.lacked.contains(&id));
+        }
+        if let Some(&low) = lacked.difference(&held.lacked).next() {
+            self.lacked_low = Some(self.lacked_low.map_or(low, |at| at.min(low)));
         }
         held.reached = reached;
         held.lacked = lacked;
@@ -2511,13 +2565,22 @@ impl<'a> Step<'a> {
         // into it, so that an ask costs what it changes and not the whole reach.
         self.follow_currents();
         self.walk_hold(hold);
+        // Each look resumes after the asset the last one asked for, since what lies before
+        // it was asked for, unless the set came to lack something lower since.
+        self.lacked_low = None;
+        let mut from = Bound::Unbounded;
         loop {
             let lacked = &self.state.holds[&hold].lacked;
-            let Some(&lowest) = lacked.iter().find(|id| !self.asked.contains(id)) else {
+            let mut unasked = lacked.range((from, Bound::Unbounded));
+            let Some(&lowest) = unasked.find(|id| !self.asked.contains(id)) else {
                 break;
             };
             self.newest(lowest, priority, "hold", false);
             self.follow_currents();
+            from = match self.lacked_low.take() {
+                Some(low) if low <= lowest => Bound::Included(low),
+                _ => Bound::Excluded(lowest),
+            };
         }
         hold
     }

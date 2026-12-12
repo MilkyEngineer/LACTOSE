@@ -708,20 +708,27 @@ too large for it.
 
 **What a hold's set lacks.** The store keeps, beside each live hold, what its set reaches
 through current versions and what of that it lacks, and for each asset the holds that
-reach it. A step notes each asset whose current version it changed, unless the version it
-replaced declares the same dependencies, which changes no set's reach; before each look at
-the step's end it follows those changes into the holds that reach them: a hold whose set
-lacked an asset that is now current reaches what the new version declares as well, walked
-from that version alone, and a hold that reached an asset's earlier version is walked again
-whole from its members. So a step's cost here follows the holds its changes touch, and the
-whole walk falls only on a step that unloads a current version a hold reaches or replaces it
-with one whose dependencies differ: a pack that reloads a held region whose versions declare
-what they did before walks no hold. A hold's own step walks its set's reach once, and
-follows each dependency it then asks for into that walk in the same way. What a set
-came to lack in the step is read from the changes the step made to what it lacks, and the
-step's end then asks as `crates/asset-api/README.md`, "Residency", *The ask at a step's end*,
-states, with the cause `"lacked"`, inside the same critical section and through the same
-calls as any other ask: it adds no lock, wait, spawn or wake under the store's lock. Its load
+reach it. A step notes each asset whose current version it changed, and follows those
+changes into the holds that reach them before each look at the step's end. A version
+replaced by one that declares the same dependencies changes no set's reach, and is not
+followed. One replaced by a version that declares what it did and more is followed from
+what it adds: each hold that reached the asset reaches the added dependencies and what they
+reach, walked from them alone, and lacks what of that has no current version. A hold whose
+set lacked an asset that is now current reaches what the new version declares as well,
+walked from that version alone. A hold that reached a version which was unloaded, or
+replaced by one that does not declare all it did, is walked again whole from its members,
+since what the version declared may still be reached another way. So a step's cost here
+follows the holds its changes touch and what the changes add, and the whole walk falls only
+on a step that takes a dependency away from a current version a hold reaches, or unloads
+one: a pack that reloads a held region whose versions declare what they did before, or more,
+walks no hold whole. A hold's own step walks its set's reach once, and follows each
+dependency it then asks for into that walk in the same way; each look for the next
+dependency to ask for resumes after the last it asked for, unless the set has come to lack a
+lower one since. What a set came to lack in the step is read from the changes the step made
+to what it lacks, and the step's end then asks as `crates/asset-api/README.md`, "Residency",
+*The ask at a step's end*, states, with the cause `"lacked"`, inside the same critical
+section and through the same calls as any other ask: it adds no lock, wait, spawn or wake
+under the store's lock. Its load
 is accepted in the step that made the set lack the asset, often the step of another load's
 end, so a `Settled` first polled before that step does not wait for it, as for any load
 accepted after its first poll; a caller that wants it ended waits again. A hold's
@@ -742,9 +749,9 @@ declares the version and a `Settled` first polled before wait through it. The en
 failure is recorded and moves the generation, and `newest`, `get` and `resolve` answer it
 meanwhile; `pinned` of that hold does not. A renewal renewed again hands its place on in the
 same way. Where the renewal is refused at its acceptance, nothing takes the place and the
-hold answers `Failed`. A hold that answered `Failed` before the renewed load was accepted did
-not have that load as its own, and does not have the renewal: it answers `Failed`, with the
-failure `resolve` names, until the renewal ends. A load that reads again from a source with
+hold answers `Failed`. A hold whose own the ended load was not, such as one whose own step
+the memory budget refused while a later call's retry is in flight, does not have the
+renewal, which changes nothing of its answer. A load that reads again from a source with
 the same header does not end, so it stays whose it was and records nothing.
 
 **The window and the pool.** A load's size is its entry's decoded length. The store spawns
@@ -797,7 +804,8 @@ waiting writer. Other steps wait behind it on the store's lock, and no lookup wa
 step's cost follows what it changes, not what the store holds: the value shares what a step
 leaves alone with the value before it. The one exception is the keeping of what the holds'
 sets lack: a step that unloads a current version a live hold reaches, or replaces it with
-one whose dependencies differ, walks that hold's reach whole ("What a hold's set lacks").
+one that does not declare all it did, walks that hold's reach whole ("What a hold's set
+lacks").
 `resolve`, `pinned` and `pin_table` each read one
 value, so their tables are consistent, and their cost follows the set's closure.
 
@@ -851,7 +859,8 @@ scratch copy (lane `residency-impl`).
 | A wait is woken by the step that cancels a load it waits for that never started | `tests/settling.rs`, `a_wait_is_woken_by_the_cancellation_of_a_load_that_never_started`: the wait's last load held back by the window behind a load of a higher priority accepted after the wait, and released | No wake at a cancellation |
 | A step's keeping follows what it changed | `tests/keeping.rs`, `a_steps_keeping_follows_what_it_changes_not_what_the_store_holds`: the items five small steps visit, counted by `Store::residency_work`, are the same in a store holding 100 assets under one hold and one holding 1,000, and at most 64 for each; so are a hold and a release of one more asset that declares a dependency 100 or 1,000 held assets share, and a mount that renames all 1,000 sharers, each reloaded, visits at most ten times what renaming 100 does; `a_renamed_loads_asked_priority_reaches_a_shared_dependency_after_a_release`, `a_shared_dependency_is_unheld_once_the_hold_that_reached_it_is_released`, `a_renaming_that_asks_more_of_a_reached_load_counts_what_it_passes_again` and `fifty_holds_released_at_once_keep_what_the_sweep_keeps`, the checked twin of `tests/memory.rs`'s fifty holds; and the check of "What a step keeps", which also counts again what each asset's dependants pass on, after every step of the tests built through `tests/common` and of the conformance suite | Every step's keeping lowering from every hold and claim, as a walk of the whole store does (the count); a lowering that walks every dependant of a shared dependency (the count); a release that lowers nothing (the check); the count not kept where a version becomes or stops being current, or where a load is taken out (the check); a load's count without what a renaming asked of it (the check, in the renamed load's test); what the region passes taken away without its holds (the check, in the unheld dependency's test); the count not kept where a renaming asks more of a load (the count's own `expect`, in the renaming's test) |
 | A hold follows what it reaches across a mount | `tests/mounts.rs`, `a_hold_follows_its_members_and_dependencies_across_a_mount` | A hold that follows nothing |
-| A renewal is the own load of each hold whose own the renewed load was, and of no other | `tests/mounts.rs`: `a_hold_is_pending_through_the_renewal_of_its_own_load` (a hold on a version whose load rule 2 renews: `Pending` before the mount; with the renewal in flight, `newest` and `resolve` `Failed` with the ended load's failure, `pinned` `Pending` and a `Settled` first polled before still waiting; `Ready` once the renewal ends) and `a_renewal_of_another_calls_load_is_not_an_earlier_holds_own` (a hold whose own step the memory budget refused, then a `request_newest` whose load is renewed: the hold is `Failed` while that load is in flight, `Failed` with the ended load's failure through the renewal, and `Ready` after it) | A load's end that takes the renewed load out of each hold's own loads and hands its place to nothing; a renewal made the own load of every hold whose set lacks its asset |
+| A renewal is the own load of each hold whose own the renewed load was, and of no other | `tests/mounts.rs`: `a_hold_is_pending_through_the_renewal_of_its_own_load` (a hold on a version whose load rule 2 renews: `Pending` before the mount; with the renewal in flight, `newest` and `resolve` `Failed` with the ended load's failure, `pinned` `Pending` and a `Settled` first polled before still waiting; `Ready` once the renewal ends); `a_renewal_of_another_calls_load_is_not_an_earlier_holds_own` (a hold whose own step the memory budget refused, then a `request_newest` whose load is renewed: the hold is `Failed` while that load is in flight, `Failed` with the ended load's failure through the renewal, and `Ready` after it); `a_renewal_refused_at_its_acceptance_takes_no_place` (the memory budget set to nothing before the renewed load ends: the hold `Failed` with the refusal); and `a_hold_is_pending_through_a_renewal_renewed_again` (three packs, the renewal renewed again: a reader on another thread finds the hold never `Failed`, and it is `Ready` after) | A load's end that takes the renewed load out of each hold's own loads and hands its place to nothing (the first and the fourth); a renewal made the own load of every hold whose set lacks its asset (the second); a renewal refused at its acceptance owned all the same (the third, `Pending` with nothing in flight) |
+| A reload follows what each replacement adds | `tests/mounts.rs`: `a_held_reload_that_adds_dependencies_extends_each_hold` (forty members under two holds reloaded from versions that add an asset already current, one nothing asked for and another member, then from versions of which half take `shared` away and half add `deep`; `Ready` after each, under the check) and `a_dependency_a_replacement_adds_without_a_current_version_is_the_holds_own` (a version made current again by a mount that declares one more dependency than the one it replaces, refused before: the hold `Pending` over the refusal while its load is in flight, `Ready` after; under the check) | An extension that reaches nothing (the check, in both); one that follows only the added dependencies that have a current version (the check, and the hold `Failed`, in the second) |
 | A stale run's result is dropped | `tests/settling.rs`, `a_stale_runs_result_is_dropped_while_a_later_run_of_its_version_is_in_flight`: one `Background` worker held in the first run's loader's call while the version is released and held again, and a second asset behind the second run in a window of one load; the second run reads and loads before the window lets the second asset in | A load's end that compares the version and not the run |
 | No loader's call begins for a load cancelled after its version check | `tests/settling.rs`, `a_load_cancelled_after_its_version_check_calls_no_loader`: the run held between its version check and its second check by `Store::pause_loads`, the hook of `src/hooks.rs`, while its hold is released | A second check that tests only that the store is closed |
 | A step's writer waits at a slot for at most one answer on each thread that reads | `src/published.rs`, `a_lookup_passes_a_slot_a_writer_wants`, also run under Miri: a lookup passes a marked slot, and while a read holds the first slot and a writer waits for it, every lookup answers from the second | A lookup that ignores the mark |

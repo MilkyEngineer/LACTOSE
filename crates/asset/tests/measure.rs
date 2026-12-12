@@ -502,3 +502,62 @@ fn a_held_regions_reload() {
         ms(held),
     );
 }
+
+/// A held region's reload whose new versions each declare one more dependency than the old,
+/// the same asset, current before the reload: a hold of `members` assets, then a pack that
+/// names a new version of every member, so that each step replaces a current version with
+/// one that declares more and the hold reaches the added asset through each. Timed from the
+/// mount until the store has settled, beside the same reload of assets that
+/// `request_newest` follows and no hold reaches, at three sizes.
+#[test]
+#[ignore = "a measurement: `--release --run-ignored only --no-capture`"]
+fn a_held_regions_reload_that_adds_a_dependency() {
+    let version = |tag: &str, round: &str, members: usize, added: Option<AssetId>| {
+        let versions = (0..members)
+            .map(|at| (id(&format!("{tag} {at}")), text(format!("{round}{at}").as_bytes(), added)));
+        versions.collect::<Vec<(AssetId, CookedAsset)>>()
+    };
+    for members in [1_000, 4_000, 16_000] {
+        let reload = |held: bool| {
+            let env = Env::long("measure_held_reload_adds");
+            let (loaders, _) = test_loaders();
+            let store = env.store(loaders);
+            let tag = if held { "held" } else { "followed" };
+            let added = id(&format!("{tag} added"));
+            let mut first = version(tag, "a", members, None);
+            first.push((added, text(b"added", [])));
+            let second = version(tag, "b", members, Some(added));
+            env.provide(&store, &first);
+            store.request_newest(added, NOW);
+            let set: AssetSet = first[..members].iter().map(|(asset, _)| *asset).collect();
+            let hold = held.then(|| store.hold(&set, NOW));
+            if !held {
+                for (asset, _) in &first[..members] {
+                    store.request_newest(*asset, NOW);
+                }
+            }
+            env.settle(&store);
+            let path = env.pack(&second, Storage::Raw);
+            let start = Instant::now();
+            env.mount(&store, path).unwrap();
+            env.settle(&store);
+            let took = start.elapsed();
+            for (asset, cooked) in [&second[0], &second[members - 1]] {
+                assert_eq!(store.newest(*asset).ready().unwrap().version(), cooked.version());
+            }
+            if let Some(hold) = hold {
+                assert!(store.pinned(hold).unwrap().ready().is_some(), "the hold is ready again");
+                store.release(hold).unwrap();
+            }
+            env.shutdown();
+            took
+        };
+        let (followed, held) = (reload(false), reload(true));
+        println!(
+            "{members} members reloaded, each new version declaring one more dependency: \
+             followed by `request_newest` {:.1} ms, held by one hold {:.1} ms",
+            ms(followed),
+            ms(held),
+        );
+    }
+}
