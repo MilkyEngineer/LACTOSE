@@ -737,14 +737,16 @@ pub(crate) fn make(
         let source = address.union(Usage::COPY_SOURCE);
         let counters =
             made.buffer("cheddar::counters", u64::from(CullCounts::BYTES), source, device)?;
+        // A copy's source for a readback and its destination for a test's canary
+        // (`Renderer::cull_buffers`).
         let size = (u64::from(scene.entries) + 1) * 16;
-        let entries = made.buffer("cheddar::entry-table", size, address, device)?;
+        let entries = made.buffer("cheddar::entry-table", size, filled, device)?;
         let size = u64::from(CullCounts::ARGUMENT_BYTES);
         let arguments =
-            made.buffer("cheddar::arguments", size, address.union(Usage::INDIRECT), device)?;
+            made.buffer("cheddar::arguments", size, filled.union(Usage::INDIRECT), device)?;
         let size = indices * 4;
         let compacted =
-            made.buffer("cheddar::compacted", size, address.union(Usage::INDEX), device)?;
+            made.buffer("cheddar::compacted", size, filled.union(Usage::INDEX), device)?;
         let size = lines(Pipeline::COUNT as u32, PipelineRange::BYTES);
         let table = made.buffer("cheddar::ranges", size, address, upload)?;
         let bytes: Vec<u8> = ranges

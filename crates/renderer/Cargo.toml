@@ -55,6 +55,9 @@ lactose-physics-api.workspace = true
 lactose-rhi-vulkan.workspace = true
 # `conformance::LagRate`, which sizes the `device` tests' lags by time on their device.
 lactose-rhi-api = { workspace = true, features = ["conformance"] }
+# The field of decision 5.1, placed through its builder, that the `device` tests of the
+# cull draw. Its library links this crate: the integration tests link one build of it.
+lactose-scene-gen.workspace = true
 
 # The device the `device` tests run the renderer on in the Metal step of `cargo xtask gpu`,
 # which asks for native Metal by `LACTOSE_GPU_BACKEND`.
