@@ -394,8 +394,9 @@ below.
 
 It is one JSON object in UTF-8, with whitespace between tokens free. Every object of it has
 exactly the keys stated here, each once and in any order: an unknown key, a key written twice,
-a key missing (but a placement's `guid`), an object written as an array and anything after the
-object are refused (`InvalidData`). The top-level object:
+a key missing (but a placement's `guid`), a `null` for any value (a placement's `guid` among
+them), an object written as an array and anything after the object are refused
+(`InvalidData`). The top-level object:
 
 | Key | Value |
 |---|---|
@@ -412,7 +413,7 @@ A region object:
 | `guid` | The region's authored GUID, as `scene`'s. The region's ID, `RegionId`, is the xxh64, seed zero, of its sixteen bytes |
 | `cell` | `[x, y]`, two integers in an `i32`: the region's cell in the atlas, `x` along the world's x and `y` along its z |
 | `seed` | An integer in a `u64`: the seed the region is created with in its cooked state |
-| `spawnable` | An array of mesh indices: the meshes a spawn or a migrant may name in the region beyond its residents' (`crates/bundle/README.md`, "A region's asset set") |
+| `spawnable` | An array of mesh indices, each once: the meshes a spawn or a migrant may name in the region beyond its residents' (`crates/bundle/README.md`, "A region's asset set") |
 
 A placement object:
 
@@ -421,7 +422,7 @@ A placement object:
 | `guid` | Present for a moving placement alone: its authored GUID, as `scene`'s. A moving placement is a row of its region's baseline, and a placement without one is a static instance of its region's block |
 | `mesh` | An index into `meshes` |
 | `translation` | `[x, y, z]`, in metres, in simulation space |
-| `rotation` | `[x, y, z, w]`, a quaternion whose squared length, in 64-bit floats, is within a thousandth of one |
+| `rotation` | `[x, y, z, w]`, a quaternion. A moving placement's is held to `lactose_physics_api`'s `Transform::validate`, as its row is: its squared length within `UNIT_TOLERANCE`, a millionth, of one, or the placement is refused naming the rule it breaks. A static placement's squared length, in 64-bit floats, is within a thousandth of one, the static block's slack |
 | `scale` | A uniform scale above zero; exactly one for a moving placement |
 
 - **Numbers hold the writer's bits.** Every number is read with serde_json's `float_roundtrip`
@@ -434,9 +435,10 @@ A placement object:
   past an `f64`, is refused.
 - **Refusals.** Each names the region by its index and cell, or the placement by its index
   (`InvalidData`): a GUID that is not 32 lowercase hexadecimal digits; a side not above zero;
-  a mesh path not ending in `.gltf` or listed twice; a mesh index past `meshes`; two regions
-  at one cell or of one ID; a rotation off unit length; a scale not above zero, or a moving
-  placement's not one. A mesh path that no `.gltf` source of the cook cooks to a mesh is
+  a mesh path not ending in `.gltf` or listed twice; a mesh index past `meshes`, or one a
+  region's `spawnable` lists twice; two regions at one cell or of one ID; a moving placement's
+  transform that `Transform::validate` refuses, or a static one's rotation off unit length by
+  more than the block's thousandth; a scale not above zero, or a moving placement's not one. A mesh path that no `.gltf` source of the cook cooks to a mesh is
   refused (`NotFound`).
 
 ## The step from a scene source to its regions
@@ -472,8 +474,8 @@ region by its ID and cell, the placement by its index or the mesh by its index a
   each part the region cooks to, and each mesh a row names; then `with_spawnable` of the
   region's spawnable set, its meshes' IDs, which leaves out those the asset set holds. It is
   published as `lactose_asset::RegionBaseline::cook` writes it, under
-  `RegionBaseline::name` of its content hash; regions whose baselines are equal publish one
-  asset.
+  `RegionBaseline::name` of its content hash. No two regions' baselines are equal: each
+  region's asset set holds its block, which is named by the region's ID.
 - **A set that omits a resident's asset is refused.** Before a baseline is published, every
   value of every row is read back from its column through its component's reflection, and
   each asset it references is looked up in the region's asset set: a set that omits one is
@@ -483,16 +485,18 @@ region by its ID and cell, the placement by its index or the mesh by its index a
   and its baseline's content hash (row 144), as `RegionLayout::cook` writes it.
 
 **Adding a part.** Each part of a region is a module under `src/region/` and one entry of
-`PARTS` there: a function of the region (its ID, its placements with their indices in the
-scene source, and what the cook made of each mesh the scene lists, `CookedMesh`) to the asset
+`PARTS` there: a function of the region (its ID, its cell and the scene's side, which bound
+it, its placements with their indices in the scene source, and what the cook made of each mesh
+the scene lists, `CookedMesh`) to the asset
 it cooks to and the asset's name, or to none where the region has none of it. The step adds
 the asset to the pack and its ID to the region's asset set, and is not changed for a part.
 The static block is the first part. Lane `cook-collision` adds a region's collision so
 (D174, "The collision kind" below): a module `src/region/collision.rs` whose part names its
 asset `collision_name(region)` and returns none for a region with no static collision, and its
-entry after the block's. What a part needs of a mesh's source beyond what `CookedMesh` holds,
-as the collision needs a source's export, it adds to `CookedMesh` where the `.gltf` sources
-are cooked.
+entry after the block's. A part that needs the region's bounds, as a collision's density rule
+or a terrain's export may, reads the cell and the side, and the step is not changed for it.
+What a part needs of a mesh's source beyond what `CookedMesh` holds, as the collision needs a
+source's export, it adds to `CookedMesh` where the `.gltf` sources are cooked.
 
 ## The collision kind
 
@@ -842,7 +846,7 @@ the SPIR-V and MSL of two hosts, and loads the macOS host's metallibs.
   arithmetic. `tests/region.rs`'s `the_region_assets_are_golden` holds every region asset of a
   scene by its version on each host of the `check` job, and
   `a_scene_source_cooks_to_the_same_bytes_twice_in_any_key_order` cooks one scene twice and
-  once with its keys reversed. `lactose-scene-gen`'s `two_cooks_of_a_scene_source_are_equal`
+  once with the keys of each of its objects reversed. `lactose-scene-gen`'s `two_cooks_of_a_scene_source_are_equal`
   cooks the streaming scene twice, and its digests hold each scene source's bytes on each
   host.
 
@@ -890,8 +894,8 @@ the SPIR-V and MSL of two hosts, and loads the macOS host's metallibs.
 | A URI resolved below the sources, percent-decoded, or refused | `src/geometry.rs`, `a_uri_resolves_below_the_sources_or_is_refused` |
 | A scene source cooks to each region's block, the static placements in order with their meshes in ID order, and its baseline, the moving knight a row with its two components and its mesh in the asset set, the spawnable set without what the asset set holds; the layout holds each region's ID, cell, seed and baseline hash | `tests/region.rs`, `a_scene_source_cooks_to_each_regions_block_and_baseline_and_the_layout` |
 | Every region asset of that scene, by its version: golden on each host | `tests/region.rs`, `the_region_assets_are_golden` |
-| Two cooks of a scene source, and one with its keys reversed and spaced, are equal | `tests/region.rs`, `a_scene_source_cooks_to_the_same_bytes_twice_in_any_key_order` |
-| Each refusal of a scene source: a placement in a cell no region is at, a static placement of a mesh with bones, a mesh no source cooks to, a mesh that is no `.gltf`, two regions at a cell or of one GUID, a spawnable mesh past the list, a moving placement scaled, a scale past the block's, two moving placements of one GUID, a region as an array, a missing key, and a second scene source | `tests/region.rs`, `each_refusal_of_a_scene_source` |
+| Two cooks of a scene source, and one with the keys of each of its objects reversed and spaced, are equal | `tests/region.rs`, `a_scene_source_cooks_to_the_same_bytes_twice_in_any_key_order` |
+| Each refusal of a scene source: a placement in a cell no region is at, a static placement of a mesh with bones, a mesh no source cooks to, a mesh that is no `.gltf`, two regions at a cell or of one GUID, a spawnable mesh past the list or listed twice, a moving placement scaled, a moving placement turned by a rotation `Transform::validate` refuses (`[0, 0, 0, 1.0004]` and `[0, 0.7071, 0, 0.7071]`, which a static placement may have), a GUID of `null`, a scale past the block's, two moving placements of one GUID, a region as an array, a missing key, and a second scene source | `tests/region.rs`, `each_refusal_of_a_scene_source` |
 | A region whose asset set omits a resident's asset is refused, and the same row with its mesh in the set is sealed | `src/region/mod.rs`, `a_region_whose_set_omits_a_residents_asset_is_refused` |
 | A number reads to the bits its writer's scalar held, `-0` with its sign; and each placement outside the rules is refused | `src/scene.rs`, `a_number_reads_to_the_bits_its_writer_held`, `a_placement_outside_the_rules_is_refused` |
 | `field-500k`'s and the streaming scene's sources cook; each region's cooked block equals `StaticBlock::encode` of the builder's block of the region's placements, byte for byte; the sets cover every mover but the streaming scene's migrant | `tools/scene-gen/README.md`, "Proof for milestone 3" |

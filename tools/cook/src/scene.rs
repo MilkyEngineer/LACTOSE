@@ -54,8 +54,9 @@ pub(crate) struct Placement {
     pub(crate) scale: Scalar,
 }
 
-/// How far a rotation's squared length may lie from one, in 64-bit floats: the static
-/// block's own slack (`crates/renderer/README.md`, "Cooked kinds").
+/// How far a static placement's rotation's squared length may lie from one, in 64-bit
+/// floats: the static block's own slack (`crates/renderer/README.md`, "Cooked kinds"). A
+/// moving placement's is held to `Transform::validate` instead, as its row is.
 const ROTATION_SLACK: f64 = 1.0e-3;
 
 #[derive(Deserialize)]
@@ -82,7 +83,7 @@ struct RegionFile {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PlacementFile {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     guid: Option<String>,
     mesh: u32,
     translation: [f64; 3],
@@ -135,8 +136,13 @@ impl Scene {
             if !cells.insert(region.cell) {
                 return Err(at("a cell another region is at".to_owned()));
             }
-            let spawnable = region.spawnable.into_iter().map(mesh).collect::<Result<_, _>>();
-            let spawnable = spawnable.map_err(|what| at(format!("its spawnable set: {what}")))?;
+            let mut spawnable = BTreeSet::new();
+            for index in region.spawnable {
+                let index = mesh(index).map_err(|what| at(format!("its spawnable set: {what}")))?;
+                if !spawnable.insert(index) {
+                    return Err(at(format!("its spawnable set: mesh {index}, listed twice")));
+                }
+            }
             regions.push(Region { id, cell: region.cell, seed: region.seed, spawnable });
         }
         let placements = file.placements.into_iter().enumerate().map(|(index, placement)| {
@@ -176,11 +182,19 @@ impl Placement {
         if !(translation.is_finite() && rotation.is_finite() && scale.is_finite()) {
             return Err("a translation, a rotation or a scale that is not finite".to_owned());
         }
-        let length: f64 = rotation.to_array().iter().map(|c| c.to_f64() * c.to_f64()).sum();
-        if (length - 1.0).abs() > ROTATION_SLACK {
-            return Err(format!(
-                "a rotation whose squared length, {length}, is not within a thousandth of one"
-            ));
+        let transform = Transform::new(translation, rotation);
+        if guid.is_some() {
+            // A moving placement is a row every backend must accept.
+            transform
+                .validate()
+                .map_err(|invalid| format!("a moving placement whose {invalid}"))?;
+        } else {
+            let length: f64 = rotation.to_array().iter().map(|c| c.to_f64() * c.to_f64()).sum();
+            if (length - 1.0).abs() > ROTATION_SLACK {
+                return Err(format!(
+                    "a rotation whose squared length, {length}, is not within a thousandth of one"
+                ));
+            }
         }
         if scale <= Scalar::ZERO || (guid.is_some() && scale != Scalar::ONE) {
             return Err(format!(
@@ -188,8 +202,15 @@ impl Placement {
                 file.scale
             ));
         }
-        Ok(Self { guid, mesh, transform: Transform::new(translation, rotation), scale })
+        Ok(Self { guid, mesh, transform, scale })
     }
+}
+
+/// A key that may be left out but, when present, is a string: `null` is refused.
+fn present<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> core::result::Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
 }
 
 /// An authored GUID written as 32 lowercase hexadecimal digits, the first byte first.
@@ -263,6 +284,12 @@ mod tests {
             ("a moving placement scaled", placement(&moving, "0,0,0,1", "2")),
             ("a scale of zero", placement("", "0,0,0,1", "0")),
             ("a rotation of no unit length", placement("", "0,0,0,0.9", "1")),
+            (
+                "a moving rotation past `Transform`'s tolerance",
+                placement(&moving, "0,0,0,1.0004", "1"),
+            ),
+            ("a moving rotation of four decimals", placement(&moving, "0,0.7071,0,0.7071", "1")),
+            ("a GUID of null", placement("\"guid\":null,", "0,0,0,1", "1")),
             ("a number past an `f64`", placement("", "0,0,0,1", "1e400")),
             (
                 "a mesh past the list",
@@ -283,5 +310,8 @@ mod tests {
             assert_eq!(error.kind(), lactose_core::ErrorKind::InvalidData, "{case}: {error}");
         }
         Scene::parse(source(&placement(&moving, "0,0,0,1", "1")).as_bytes()).unwrap();
+        // The block's slack, not `Transform`'s, holds a static placement.
+        Scene::parse(source(&placement("", "0,0.7071,0,0.7071", "1")).as_bytes()).unwrap();
+        Scene::parse(source(&placement("", "0,0,0,1.0004", "1")).as_bytes()).unwrap();
     }
 }

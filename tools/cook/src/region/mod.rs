@@ -18,6 +18,7 @@ use lactose_bundle::{
 };
 use lactose_core::{ComponentKey, Error, ErrorKind, FieldId, Result};
 use lactose_ecs::{RegionId, document_schema};
+use lactose_math::Scalar;
 use lactose_physics_api::Transform;
 use lactose_present_api::MeshInstance;
 use lactose_reflect::{AssetReference, FieldVisitor, Reflect, ScalarField};
@@ -39,6 +40,14 @@ pub(crate) struct CookedMesh {
 pub(crate) struct Region<'a> {
     /// The region's ID.
     pub(crate) id: RegionId,
+    /// The region's cell in the atlas, its x along the world's x and its y along the
+    /// world's z: the region holds each placement whose `floor(x / side)` and
+    /// `floor(z / side)`, in 64-bit floats, are these.
+    #[expect(dead_code, reason = "the block needs no bounds; a region's collision may (D174)")]
+    pub(crate) cell: [i32; 2],
+    /// The edge of the region's square cell, in metres, the scene's.
+    #[expect(dead_code, reason = "the block needs no bounds; a region's collision may (D174)")]
+    pub(crate) side: Scalar,
     /// The region's placements, each with its index in the scene source, in the source's
     /// order.
     pub(crate) placements: Vec<(usize, &'a Placement)>,
@@ -93,7 +102,6 @@ pub(crate) fn cook(
     let mut order: Vec<usize> = (0..scene.regions.len()).collect();
     order.sort_unstable_by_key(|&index| scene.regions[index].id);
     let mut assets = Vec::new();
-    let mut baselines = BTreeSet::new();
     let mut entries = Vec::with_capacity(order.len());
     let mut rows_of_the_world = BTreeSet::new();
     for index in order {
@@ -107,6 +115,8 @@ pub(crate) fn cook(
         };
         let region = Region {
             id: declared.id,
+            cell: declared.cell,
+            side: scene.side,
             placements: core::mem::take(&mut held[index]),
             meshes: &meshes,
         };
@@ -149,10 +159,9 @@ pub(crate) fn cook(
             seed: declared.seed,
             baseline: baseline.content_hash(),
         });
-        // Two regions with equal baselines publish one: equal cooked content is one asset.
-        if baselines.insert(id) {
-            assets.push((name, cooked));
-        }
+        // No two regions' baselines are equal: each region's asset set holds its block, whose
+        // name is the region's ID.
+        assets.push((name, cooked));
     }
     let (id, cooked) = RegionLayout::from_entries(entries)?.cook();
     assert_eq!(id, AssetId::from_name(RegionLayout::NAME), "the layout's ID is its name's");

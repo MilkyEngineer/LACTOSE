@@ -24,6 +24,11 @@ const HOME: &str = "1111111111111111111111111111111a";
 const WEST: &str = "2222222222222222222222222222222b";
 const KNIGHT: &str = "3333333333333333333333333333333c";
 
+/// A quarter turn about +y as a person writes it, to four decimals: its squared length lies
+/// within the block's thousandth of one and not within `Transform`'s millionth.
+#[expect(clippy::approx_constant, reason = "the rounding is the point")]
+const WRITTEN: f64 = 0.7071;
+
 /// Two regions of 64 m: `HOME` at (0, 0) holds two static quads and the moving knight, and
 /// `WEST` at (-1, 0) one static quad turned a quarter about +y, with the knight spawnable in
 /// both.
@@ -166,18 +171,38 @@ fn the_region_assets_are_golden() {
     assert_eq!(versions, golden);
 }
 
-/// Two cooks of the scene give equal bytes, and so does the scene written with its keys in
-/// reverse order and spaces between its tokens.
+/// `value` as JSON with every object's keys, at every depth, in descending order, and spaces
+/// and line breaks between its tokens.
+fn reversed(value: &Value) -> String {
+    match value {
+        Value::Object(map) => {
+            let keys: BTreeMap<&str, &Value> =
+                map.iter().map(|(key, value)| (key.as_str(), value)).collect();
+            let parts: Vec<String> = keys
+                .iter()
+                .rev()
+                .map(|(key, value)| format!("{key:?} : {}", reversed(value)))
+                .collect();
+            format!("{{ {} }}", parts.join(" ,\n"))
+        }
+        Value::Array(items) => {
+            format!("[ {} ]", items.iter().map(reversed).collect::<Vec<_>>().join(" , "))
+        }
+        other => other.to_string(),
+    }
+}
+
+/// Two cooks of the scene give equal bytes, and so does the scene written with the keys of
+/// each of its objects, the regions' and the placements' among them, in reverse order and
+/// spaces between its tokens.
 #[test]
 fn a_scene_source_cooks_to_the_same_bytes_twice_in_any_key_order() {
     let first = cooked();
     assert!(first == cooked(), "two cooks differ");
     let scene = scene();
-    let keys: BTreeMap<&str, &Value> =
-        scene.as_object().unwrap().iter().map(|(key, value)| (key.as_str(), value)).collect();
-    let parts: Vec<String> =
-        keys.iter().rev().map(|(key, value)| format!("{key:?} : {value}")).collect();
-    let text = format!("{{ {} }}\n", parts.join(" ,\n"));
+    let text = reversed(&scene) + "\n";
+    // A region's keys are reversed too: its last key leads it.
+    assert!(text.find("\"spawnable\"").unwrap() < text.find("\"guid\"").unwrap(), "{text}");
     let mut files = files(&scene);
     files.insert("world.scene".to_owned(), text.into_bytes());
     let second = cook_in_memory(&files).unwrap();
@@ -189,7 +214,7 @@ fn a_scene_source_cooks_to_the_same_bytes_twice_in_any_key_order() {
 #[test]
 fn each_refusal_of_a_scene_source() {
     type Edit = fn(&mut Value);
-    let cases: [(&str, Edit, ErrorKind, &str); 12] = [
+    let cases: [(&str, Edit, ErrorKind, &str); 16] = [
         (
             "a placement in a cell no region is at",
             |s| s["placements"][3]["translation"][0] = json!(64),
@@ -233,10 +258,34 @@ fn each_refusal_of_a_scene_source() {
             "its spawnable set",
         ),
         (
+            "a spawnable mesh listed twice",
+            |s| s["regions"][0]["spawnable"] = json!([1, 0, 1]),
+            ErrorKind::InvalidData,
+            "mesh 1, listed twice",
+        ),
+        (
             "a moving placement scaled",
             |s| s["placements"][1]["scale"] = json!(2),
             ErrorKind::InvalidData,
             "a moving one's is one",
+        ),
+        (
+            "a moving placement whose rotation is past `Transform`'s tolerance",
+            |s| s["placements"][1]["rotation"] = json!([0, 0, 0, 1.0004]),
+            ErrorKind::InvalidData,
+            "placement 1: a moving placement whose `Transform::rotation` is not a unit quaternion",
+        ),
+        (
+            "a moving placement turned by a quaternion of four decimals",
+            |s| s["placements"][1]["rotation"] = json!([0.0, WRITTEN, 0.0, WRITTEN]),
+            ErrorKind::InvalidData,
+            "placement 1: a moving placement whose `Transform::rotation` is not a unit quaternion",
+        ),
+        (
+            "a GUID of null",
+            |s| s["placements"][0]["guid"] = Value::Null,
+            ErrorKind::InvalidData,
+            "not the JSON of a scene source",
         ),
         (
             "a scale past the block's",
@@ -275,6 +324,13 @@ fn each_refusal_of_a_scene_source() {
         assert!(error.message().starts_with("world.scene: "), "{case}: {error}");
         assert!(error.message().contains(words), "{case}: `{words}` not in {error}");
     }
+
+    // The block's slack, a thousandth, holds a static placement: the rotations refused of
+    // the moving knight above cook on a static quad.
+    let mut turned = scene();
+    turned["placements"][0]["rotation"] = json!([0, 0, 0, 1.0004]);
+    turned["placements"][2]["rotation"] = json!([0.0, WRITTEN, 0.0, WRITTEN]);
+    cook_in_memory(&files(&turned)).unwrap();
 
     let mut two = files(&scene());
     two.insert("more/other.scene".to_owned(), b"{}".to_vec());

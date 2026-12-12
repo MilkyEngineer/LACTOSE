@@ -49,9 +49,8 @@ fn the_name_and_the_id_are_golden() {
     assert_eq!(cooked.bytes, baseline(&["x"]).encode());
 }
 
-/// The kind's format version is the document's, in the same change: the constant, and the
-/// version a cooked baseline's header carries against the one its bytes carry, in bytes four
-/// and five.
+/// The kind's format version is the document's: the constant, and the version a cooked
+/// baseline's header carries against the one its bytes carry, in bytes four and five.
 #[test]
 fn the_kinds_version_is_the_documents() {
     assert_eq!(RegionBaseline::FORMAT_VERSION, u32::from(BASELINE_FORMAT_VERSION));
