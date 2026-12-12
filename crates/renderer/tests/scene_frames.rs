@@ -339,7 +339,12 @@ struct Rig {
     boom: f32,
     /// The fraction the next frame is declared at.
     fraction: f32,
+    /// What the next frame calls between its `open` and its `prepare`: its lights.
+    before_prepare: Option<BeforePrepare>,
 }
+
+/// What a frame calls between its `open` and its `prepare`.
+type BeforePrepare = Box<dyn FnOnce(&mut Renderer)>;
 
 impl Rig {
     fn new(edit: impl FnOnce(&mut SceneDesc<'_>)) -> Self {
@@ -406,6 +411,7 @@ impl Rig {
             rows: None,
             boom: 4.0,
             fraction: 1.0,
+            before_prepare: None,
         }
     }
 
@@ -468,6 +474,9 @@ impl Rig {
         self.open();
         if let Some((tick, rows)) = self.rows.take() {
             crate::common::world_pass(&self.renderer, WorldKind::Server, Tick(tick), true, &rows);
+        }
+        if let Some(call) = self.before_prepare.take() {
+            call(&mut self.renderer);
         }
         self.device.take_submitted();
         self.renderer.prepare()?;
@@ -646,9 +655,10 @@ fn pools(report: &MemoryReport) -> Vec<(u64, u64, u64, u64)> {
 }
 
 /// The pools a region's arrival and departure count in: all but the samplers', whose
-/// entries are kept until the renderer is dropped, and the arrival buffer's, a frame's.
+/// entries are kept until the renderer is dropped, and the arrival buffer's and the
+/// lights', each a frame's.
 fn held(pool: Pool) -> bool {
-    !matches!(pool, Pool::Samplers | Pool::ArrivalBytes)
+    !matches!(pool, Pool::Samplers | Pool::ArrivalBytes | Pool::Lights)
 }
 
 /// The `used` of every pool a region counts in.

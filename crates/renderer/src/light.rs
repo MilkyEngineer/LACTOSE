@@ -2,26 +2,25 @@
 //! what a frame is given, the records the device reads, the bins a light is sorted into in
 //! camera-cell-relative space after the latch, and the standard model a surface is lit by.
 //!
-//! **Status: facade.** `README.md`, "Lights", "The bins" and "The standard model", is the
-//! full statement. The records' sizes, the grid's numbers and a distance's slice are
-//! built, since a shader and a buffer are sized by them; every other rule is a host
-//! function with a `todo!()` body, which `lighting` writes and its shaders transcribe.
+//! `README.md`, "Lights", "The bins" and "The standard model", is the full statement. Each
+//! rule is a host function here, which the binning's and the lighting's stages transcribe
+//! in `shaders/modules/lactose/light.slang`.
 
-#![allow(
-    dead_code,
-    unused_variables,
-    reason = "facade: the bodies are `todo!()`; `lighting` removes this with the module's \
-              last one"
-)]
+use core::f32::consts::PI;
+use std::sync::Arc;
 
-use lactose_core::Result;
+use lactose_core::{Error, ErrorKind, Result};
 use lactose_math::render::RenderPosition;
-use lactose_present_api::{Light, RenderTransform};
-use lactose_rhi_api::Extent;
+use lactose_present_api::{Light, LightKind, RenderTransform};
+use lactose_rhi_api::{
+    BufferHandle, ComputePipelineHandle, Device, Extent, GraphicsPipelineHandle,
+};
 
 use crate::cull::ViewData;
 use crate::frame::Renderer;
 use crate::gbuffer::SurfaceSample;
+use crate::records::Pipeline;
+use crate::scene::PoolUse;
 
 /// A light and where its entity is drawn this frame.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -98,7 +97,12 @@ impl LightHeader {
     /// The header's bytes, as the light buffer holds them.
     #[must_use]
     pub fn to_bytes(&self) -> [u8; 32] {
-        todo!()
+        let mut bytes = [0; 32];
+        bytes[..4].copy_from_slice(&self.count.to_le_bytes());
+        for (at, value) in self.ambient.iter().chain([&self.exposure]).enumerate() {
+            bytes[8 + 4 * at..12 + 4 * at].copy_from_slice(&value.to_le_bytes());
+        }
+        bytes
     }
 
     /// The texel the lighting stage writes for a lit radiance of `radiance`: each channel
@@ -108,7 +112,15 @@ impl LightHeader {
     /// alpha, whichever of the two formats the lit target has.
     #[must_use]
     pub fn display(&self, radiance: [f32; 3]) -> [u8; 4] {
-        todo!()
+        let channel = |radiance: f32| {
+            // `max` takes zero for a radiance that is not a number.
+            let x = (self.exposure * radiance.max(0.0)).min(1.0);
+            let encoded =
+                if x <= 0.003_130_8 { 12.92 * x } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 };
+            (encoded * 255.0).round() as u8
+        };
+        let [r, g, b] = radiance.map(channel);
+        [r, g, b, 255]
     }
 }
 
@@ -166,13 +178,74 @@ impl LightRecord {
     /// and a reference both read the record.
     #[must_use]
     pub fn of(light: &PlacedLight) -> Option<Self> {
-        todo!()
+        let PlacedLight { transform, light } = *light;
+        let positive = |x: f64| x.is_finite() && x > 0.0;
+        let (range, intensity) = (light.range.to_f64(), light.intensity.to_f64());
+        let color = light.color.to_array().map(|c| c.to_f64());
+        let rotation = transform.rotation.map(f64::from);
+        let length = rotation.iter().map(|c| c * c).sum::<f64>();
+        if !positive(range)
+            || !positive(intensity)
+            || color.iter().any(|c| !c.is_finite())
+            || !color.iter().any(|&c| c > 0.0)
+            || rotation.iter().any(|c| !c.is_finite())
+            || length == 0.0
+        {
+            return None;
+        }
+        let largest = f64::from(f32::MAX);
+        let colour = color.map(|c| (c.max(0.0) * intensity).min(largest) as f32);
+        let (cone_scale, cone_offset, direction) = match light.kind {
+            LightKind::Point => (0.0, 1.0, [0.0, 0.0, -1.0]),
+            LightKind::Spot => {
+                let outer = light.outer_angle.to_f64();
+                if !positive(outer) {
+                    return None;
+                }
+                let outer = outer.min(f64::from(Self::CONE_MAX));
+                // `max` and `min` take zero for an inner angle that is not a number.
+                let inner = light.inner_angle.to_f64().max(0.0).min(outer);
+                let scale = 1.0 / (inner.cos() - outer.cos()).max(1e-4);
+                let axis = turned(rotation, [0.0, 0.0, -1.0]);
+                let norm = axis.iter().map(|c| c * c).sum::<f64>().sqrt();
+                (scale as f32, (-outer.cos() * scale) as f32, axis.map(|c| (c / norm) as f32))
+            }
+        };
+        Some(Self {
+            position: transform.position,
+            range: range as f32,
+            cone_scale,
+            colour,
+            cone_offset,
+            direction,
+        })
     }
 
     /// The record's bytes, as the light buffer holds them.
     #[must_use]
     pub fn to_bytes(&self) -> [u8; 64] {
-        todo!()
+        let mut bytes = [0; 64];
+        let words = self.position.cell.map(i32::to_le_bytes).into_iter().chain(
+            [
+                self.position.offset[0],
+                self.position.offset[1],
+                self.position.offset[2],
+                self.range,
+                self.cone_scale,
+                self.colour[0],
+                self.colour[1],
+                self.colour[2],
+                self.cone_offset,
+                self.direction[0],
+                self.direction[1],
+                self.direction[2],
+            ]
+            .map(f32::to_le_bytes),
+        );
+        for (at, word) in words.enumerate() {
+            bytes[4 * at..4 * at + 4].copy_from_slice(&word);
+        }
+        bytes
     }
 
     /// Where the light is, in metres from the centre of the cell `cell`: the cells'
@@ -181,7 +254,7 @@ impl LightRecord {
     /// that a light is exact however far the camera's cell is from the world's origin.
     #[must_use]
     pub fn relative(&self, cell: [i32; 3]) -> [f32; 3] {
-        todo!()
+        self.position.relative_to(cell)
     }
 
     /// The binning's rule: whether the light is listed in bin `bin` of `view`. In 32-bit
@@ -211,7 +284,38 @@ impl LightRecord {
     /// root. `README.md`, "The bins", bounds what the rounding can change in the image.
     #[must_use]
     pub fn bins(&self, view: &ViewData, bin: u32) -> bool {
-        todo!()
+        let m = &view.camera.clip_from_cell;
+        let row = |r: usize| [m[r], m[4 + r], m[8 + r]];
+        let (r0, r1, r3) = (row(0), row(1), row(3));
+        let at = self.relative(view.camera.cell);
+        let c: [f32; 3] = core::array::from_fn(|axis| at[axis] - view.eye[axis]);
+        let (a, b, w, r) = (dot(r0, c), dot(r1, c), dot(r3, c), self.range);
+        let rr = r * r;
+        let [x, y, s] = LightBin::place(bin).map(|n| n as f32);
+        let (xl, xr) = (x / 16.0 - 1.0, (x + 1.0) / 16.0 - 1.0);
+        let (yt, yb) = (1.0 - y / 9.0, 1.0 - (y + 1.0) / 9.0);
+        let (x2, y2) = (dot(r0, r0), dot(r1, r1));
+        let out = |e: f32, outside: bool, bound: f32, length: f32| {
+            outside && e * e > rr * (length + bound * bound)
+        };
+        let e = a - xl * w;
+        if out(e, e < 0.0, xl, x2) {
+            return false;
+        }
+        let e = a - xr * w;
+        if out(e, e > 0.0, xr, x2) {
+            return false;
+        }
+        let e = b - yt * w;
+        if out(e, e > 0.0, yt, y2) {
+            return false;
+        }
+        let e = b - yb * w;
+        if out(e, e < 0.0, yb, y2) {
+            return false;
+        }
+        let [near, far] = LightBin::depths(s as u32);
+        !(w + r < near || w - r > far)
     }
 }
 
@@ -284,13 +388,24 @@ impl LightBin {
         if from_nearest < Self::SLICES - 1 { from_nearest } else { Self::SLICES - 1 }
     }
 
+    /// The distance slice `s` begins at, for `s` from 1 to 23: `2^(s / 2 - 3) * (1 + 0.5 *
+    /// (s % 2))`, each exact.
+    fn begins(s: u32) -> f32 {
+        let power = (s / 2) as i32 - 3;
+        2f32.powi(power) * if s % 2 == 1 { 1.5 } else { 1.0 }
+    }
+
     /// The depths `[near, far]` a slice spans, along the view's forward axis, in metres:
     /// `[0, 0.1875]` for slice 0, `[384, f32::MAX]` for slice 23, and for a slice `s`
     /// between, `near = 2^(s / 2 - 3) * (1 + 0.5 * (s % 2))` with `/` the integers', and
     /// `far` the `near` of the slice after. Each is exact.
     #[must_use]
     pub fn depths(slice: u32) -> [f32; 2] {
-        todo!()
+        match slice {
+            0 => [0.0, Self::NEAREST],
+            s if s >= Self::SLICES - 1 => [Self::begins(Self::SLICES - 1), f32::MAX],
+            s => [Self::begins(s), Self::begins(s + 1)],
+        }
     }
 
     /// The bin the lighting stage reads for a pixel of a target of `extent` whose
@@ -300,7 +415,10 @@ impl LightBin {
     /// the row's bounds exactly, whatever the extent.
     #[must_use]
     pub fn of(extent: Extent, pixel: [u32; 2], distance: f32) -> u32 {
-        todo!()
+        let column = (2 * u64::from(pixel[0]) + 1) * 16 / u64::from(extent.width);
+        let row = (2 * u64::from(pixel[1]) + 1) * 9 / u64::from(extent.height);
+        // Below 32 and 18 for a pixel inside the extent.
+        Self::index(column as u32, row as u32, Self::slice(distance))
     }
 }
 
@@ -343,7 +461,53 @@ impl SurfaceSample {
         header: &LightHeader,
         lights: &[LightRecord],
     ) -> [f32; 3] {
-        todo!()
+        let n = self.normal;
+        let v = normalize(core::array::from_fn(|axis| view.eye[axis] - point[axis]));
+        let nv = dot(n, v).max(1e-4);
+        let al = self.roughness.max(Self::ROUGHNESS_MIN);
+        let al = al * al;
+        let al2 = al * al;
+        let cd = self.base_colour.map(|c| c * (1.0 - self.metallic));
+        let f0 = self.base_colour.map(|c| 0.04 * (1.0 - self.metallic) + c * self.metallic);
+        let mut sum = [0.0_f32; 3];
+        for record in lights {
+            let at = record.relative(view.camera.cell);
+            let t: [f32; 3] = core::array::from_fn(|axis| at[axis] - point[axis]);
+            let d2 = dot(t, t);
+            let range2 = record.range * record.range;
+            if d2 >= range2 {
+                continue;
+            }
+            let length = d2.sqrt();
+            let l = t.map(|c| c / length);
+            let nl = dot(n, l);
+            if nl <= 0.0 {
+                continue;
+            }
+            let h = normalize(core::array::from_fn(|axis| l[axis] + v[axis]));
+            let nh = dot(n, h).clamp(0.0, 1.0);
+            let vh = dot(v, h).clamp(0.0, 1.0);
+            let k = nh * nh * (al2 - 1.0) + 1.0;
+            let d = al2 / (PI * k * k);
+            let visibility = 0.5 / (nl * (nv * (1.0 - al) + al) + nv * (nl * (1.0 - al) + al));
+            let grazing = (1.0 - vh).powi(5);
+            let ratio = d2 / range2;
+            let window = (1.0 - ratio * ratio).clamp(0.0, 1.0);
+            let window = window * window;
+            let toward = -dot(record.direction, l);
+            let cone = (toward * record.cone_scale + record.cone_offset).clamp(0.0, 1.0);
+            let cone = cone * cone;
+            let falloff = window * cone * nl / d2.max(1e-4);
+            for axis in 0..3 {
+                let fresnel = f0[axis] + (1.0 - f0[axis]) * grazing;
+                let reflected = cd[axis] / PI + d * visibility * fresnel;
+                sum[axis] += reflected * record.colour[axis] * falloff;
+            }
+        }
+        core::array::from_fn(|axis| {
+            let ambient = header.ambient[axis] * self.base_colour[axis] * self.occlusion;
+            self.emissive[axis] + ambient + sum[axis]
+        })
     }
 }
 
@@ -378,6 +542,132 @@ impl Renderer {
     /// for an exposure that is not finite or is not above zero; the frame then keeps the
     /// set it had.
     pub fn lights(&mut self, set: &LightSet<'_>) -> Result<LightStats> {
-        todo!()
+        let open = self.open_region();
+        let device = Arc::clone(self.device());
+        let Some(lighting) = &mut self.lighting else {
+            return Err(Error::new(ErrorKind::Unsupported, "a renderer with no lighting"));
+        };
+        if set.ambient.iter().any(|c| !c.is_finite() || *c < 0.0) {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "`LightSet::ambient`: each channel finite and zero or more",
+            ));
+        }
+        if !set.exposure.is_finite() || set.exposure <= 0.0 {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "`LightSet::exposure`: finite and above zero",
+            ));
+        }
+        let given = u32::try_from(set.lights.len()).unwrap_or(u32::MAX);
+        let Some(open) = open else {
+            return Ok(LightStats { given, lit: 0, unlit: 0, dropped: given });
+        };
+        let mut stats = LightStats { given, lit: 0, unlit: 0, dropped: 0 };
+        let mut records = Vec::with_capacity(set.lights.len().min(lighting.capacity as usize));
+        for light in set.lights {
+            match LightRecord::of(light) {
+                None => stats.unlit += 1,
+                Some(_) if stats.lit == lighting.capacity => stats.dropped += 1,
+                Some(record) => {
+                    records.push(record);
+                    stats.lit += 1;
+                }
+            }
+        }
+        let header = LightHeader { count: stats.lit, ambient: set.ambient, exposure: set.exposure };
+        lighting.write(&*device, open, &header, &records)?;
+        lighting.given = Some(stats.lit);
+        lighting.pool.refused += u64::from(stats.dropped);
+        Ok(stats)
+    }
+}
+
+/// The dot product of two vectors, in the order a shader's `dot` is written.
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// `v` over its length.
+fn normalize(v: [f32; 3]) -> [f32; 3] {
+    let length = dot(v, v).sqrt();
+    v.map(|c| c / length)
+}
+
+/// `v` turned by the quaternion `q`, `(x, y, z, w)`, of any length above zero: `q v q*`,
+/// which is the turn of the unit quaternion times the squared length.
+fn turned(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
+    let [x, y, z, w] = q;
+    let u = [x, y, z];
+    let uv = u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+    let uu = u[0] * u[0] + u[1] * u[1] + u[2] * u[2];
+    let cross = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+    core::array::from_fn(|axis| (w * w - uu) * v[axis] + 2.0 * uv * u[axis] + 2.0 * w * cross[axis])
+}
+
+/// What a renderer made with the lighting holds of it, beside the G-buffer's: the two pass
+/// types nothing binds, the lighting's and the binning's pipelines, each region's light
+/// buffer, the bin table, and the lights' pool.
+#[derive(Debug)]
+pub(crate) struct LightingObjects {
+    /// The depth-only pass type's pipelines, by `Pipeline::index`.
+    pub(crate) depth_only: [GraphicsPipelineHandle; Pipeline::COUNT],
+    /// The forward pass type's pipelines, by `Pipeline::index`.
+    pub(crate) forward: [GraphicsPipelineHandle; Pipeline::COUNT],
+    /// The lighting's pipeline.
+    pub(crate) lighting: GraphicsPipelineHandle,
+    /// The binning's pipeline.
+    pub(crate) bin: ComputePipelineHandle,
+    /// Each region's light buffer, by region.
+    pub(crate) buffers: Vec<BufferHandle>,
+    /// The bin table.
+    pub(crate) bins: BufferHandle,
+    /// `GBufferDesc::lights`.
+    pub(crate) capacity: u32,
+    /// The records of the set the open region was last given, where it was given one.
+    pub(crate) given: Option<u32>,
+    /// `Pool::Lights`.
+    pub(crate) pool: PoolUse,
+}
+
+impl LightingObjects {
+    /// Writes `header` and `records` to the start of region `region`'s light buffer and
+    /// flushes them.
+    pub(crate) fn write(
+        &self,
+        device: &dyn Device,
+        region: u32,
+        header: &LightHeader,
+        records: &[LightRecord],
+    ) -> Result<()> {
+        let buffer = self.buffers[region as usize];
+        let len =
+            u64::from(LightHeader::BYTES) + records.len() as u64 * u64::from(LightRecord::BYTES);
+        device.write_buffer(buffer, 0, len, &mut |bytes| {
+            let (head, rest) = bytes.split_at_mut(LightHeader::BYTES as usize);
+            head.copy_from_slice(&header.to_bytes());
+            let (chunks, _) = rest.as_chunks_mut::<{ LightRecord::BYTES as usize }>();
+            for (out, record) in chunks.iter_mut().zip(records) {
+                *out = record.to_bytes();
+            }
+        })?;
+        device.flush_buffer(buffer, 0, len)
+    }
+
+    /// What `prepare` does for the lights of region `region`, which it sealed: writes
+    /// [`LightSet::NONE`]'s header where the region was given no set, and makes the set's
+    /// records the pool's `used`.
+    pub(crate) fn seal(&mut self, device: &dyn Device, region: u32) -> Result<()> {
+        let lit = match self.given.take() {
+            Some(lit) => lit,
+            None => {
+                let LightSet { ambient, exposure, .. } = LightSet::NONE;
+                self.write(device, region, &LightHeader { count: 0, ambient, exposure }, &[])?;
+                0
+            }
+        };
+        self.pool.used = u64::from(lit);
+        self.pool.peak = self.pool.peak.max(self.pool.used);
+        Ok(())
     }
 }
