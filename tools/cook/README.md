@@ -22,8 +22,9 @@ scene source to its regions"). All go into one pack through `lactose-asset`'s `P
 the shader kind of milestone 2's `slang` row, the mesh, material and texture kinds of
 milestone 3's `cook-mesh` row, and a scene source's regions, milestone 3's `cook-region` row.
 This file is the contract of the command line, the source schema, the rule from a source to
-its kinds, the scene source and the rule from it to its regions, and the shader checks; the cooked pack set, the rule by which a
-process mounts what the cooker writes, is `lactose-asset`'s ("The cooked pack set" below).
+its kinds, the scene source and the rule from it to its regions, and the shader checks; the
+cooked pack set, the rule by which a process mounts what the cooker writes, is
+`lactose-asset`'s ("The cooked pack set" below).
 
 ## Surface
 

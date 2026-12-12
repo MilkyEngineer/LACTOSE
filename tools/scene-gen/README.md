@@ -217,8 +217,8 @@ amendment of this section by the lane that makes it.
   placement; `placement.guid`, two draws, by placement; `scene.guid`, two draws, at index zero;
   `region.guid`, two draws, and `region.seed`, one, by region, keyed by the cell as `x` in the
   high 32 bits and `y` in the low, each its `i32`'s two's-complement bits. A GUID is the first
-  draw's hexadecimal digits then the second's. They are not the simulation's generator: section 8.2's is reached through a world,
-  which the generator does not run.
+  draw's hexadecimal digits then the second's. They are not the simulation's generator:
+  section 8.2's is reached through a world, which the generator does not run.
 - **Bytes.** A buffer is little-endian by `to_le_bytes`. Text is UTF-8 with no byte-order mark,
   the JSON on one line ending in `\n`. A path is `/`-separated, and the sources are listed in
   byte order of their paths. No clock, host name or path of the machine reaches a byte.
