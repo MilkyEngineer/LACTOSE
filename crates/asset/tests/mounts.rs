@@ -903,7 +903,9 @@ fn a_hold_is_pending_through_a_renewal_renewed_again() {
     reader.0.store(true, Ordering::Relaxed);
     let failed = reader.1.join().expect("the reader");
     assert_eq!(renewals(capture, from), 2, "renewed twice");
-    assert!(failed.is_empty(), "the hold answered a failure its store retried: {failed:?}");
+    let first = failed.first();
+    let message = "the hold answered a failure its store retried";
+    assert!(failed.is_empty(), "{message}: {} times, first {first:?}", failed.len());
     store.release(hold).unwrap();
     env.shutdown();
 }
