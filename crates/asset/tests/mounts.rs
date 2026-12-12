@@ -910,8 +910,13 @@ fn a_hold_is_pending_through_a_renewal_renewed_again() {
     env.shutdown();
 }
 
-/// The loads of cause `"renew"` since span `from`.
+/// The loads of cause `"renew"` since span `from`, once every `silo.load` span has closed.
+/// A renewal's span is made after the lock of the step that renewed is released, on the
+/// thread that ran it, and a wait can resolve before (`README.md`, "Tracing"): a renewal
+/// the budgets refuse ends in that step, which ends the last load the wait waited for. The
+/// span of the load whose task ran that step closes only after the step's spans.
 fn renewals(capture: &common::capture::Capture, from: usize) -> usize {
+    capture.closed(0, "silo.load");
     let spans = capture.named(from, "silo.load").into_iter();
     spans.filter(|(_, span)| span.field("cause") == Some("renew")).count()
 }
