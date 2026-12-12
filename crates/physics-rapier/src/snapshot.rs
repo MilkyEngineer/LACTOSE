@@ -366,6 +366,10 @@ fn settled_as(collider: &Collider, settled: bool, wanted: bool, live: &Rapier) -
     match (settled, wanted) {
         (true, true) | (false, false) => {}
         (true, false) => taken.copy_from(collider),
+        // This restore steps on the solver pool and waits for it, as a step does, so it
+        // belongs where blocking is allowed; only a restore from bytes into a world that has
+        // not stepped since a bind reaches it, as the provided `restore_copy` of a wrapper
+        // that does not forward it makes. The `install` keeps rayon's global pool unstarted.
         (false, true) => {
             let mut alone = PhysicsWorld::new();
             alone.set_thread_pool(Some(Arc::clone(&live.pool)));

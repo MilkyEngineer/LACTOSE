@@ -1,15 +1,16 @@
 //! A region's collision on this backend (`crates/physics-api/README.md`, "A region's
 //! collision"; D174): another builder's structure and a held key refused, the builder held
 //! to the mesh rules, the listed queries, `physics-api`'s conformance run under every pool
-//! size and layout, the world's three queries against a bound mesh, and one mesh queried
-//! from four threads while a world steps on it. The
-//! bind's mass, flags and shared shape are the unit tests of `src/snapshot.rs`, which see
-//! the solver's collider set.
+//! size and layout, the world's three queries against a bound mesh, an unbind that ends each
+//! pair and wakes the body that slept on the mesh, and one mesh queried from four threads
+//! while a world steps on it. The bind's mass, flags and shared shape are the unit tests of
+//! `src/snapshot.rs`, which see the solver's collider set, and the pool sizes where Rapier's
+//! parallel paths run are `src/parallel.rs`'s, which reads the narrow phase.
 
 #![forbid(unsafe_code)]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::common::{self, Harness, OTHER_REGION, Options, REGION, table, tables, typed};
 use crate::support::{at, ball, create, s, snapshot, step};
@@ -22,9 +23,9 @@ use lactose_physics_api::conformance::{
     region_collision, terrain,
 };
 use lactose_physics_api::{
-    BuiltMesh, Collider, CollisionMesh, MeshHit, MeshSource, MeshSurface, MeshVersion,
-    PhysicsBackend, PhysicsConfig, QueryFilter, Ray, RigidBody, Shape, Transform, Velocity,
-    collision_asset, collision_key,
+    BuiltMesh, Collider, CollisionMesh, ContactPhase, MeshHit, MeshSource, MeshSurface,
+    MeshVersion, PhysicsBackend, PhysicsConfig, QueryFilter, Ray, RigidBody, Shape, Transform,
+    Velocity, collision_asset, collision_key,
 };
 use lactose_physics_rapier::mesh_builder;
 use lactose_sim::harness::{ChunkCapacity, layout_mode};
@@ -177,6 +178,47 @@ fn a_mesh_answers_the_listed_queries() {
     assert_eq!(mesh_queries(&again, 0).unwrap(), first);
 }
 
+/// An unbind ends each pair the collision was in as a removed fixed collider's would: a ball
+/// that asks for events and fell asleep on the mesh is told `Stopped` with `other` the
+/// collision's key at the next step, once, and that step finds it awake and falling.
+#[test]
+fn an_unbind_ends_each_pair_and_wakes_the_body_that_rested_on_it() {
+    let key = collision_key(REGION);
+    let ball_key = crate::support::key(1);
+    let mut backend = backend(1);
+    let built = mesh_builder().build(square(8)).unwrap();
+    backend.bind_collision(key, version(REGION, 1), MeshSurface::default(), &built).unwrap();
+    let mut events = ball();
+    events.events = true;
+    create(&mut *backend, ball_key, Some(RigidBody::dynamic()), Some(events), at(2.0, 0.6, 2.0));
+    let (mut tick, mut started) = (1, 0);
+    // Stepped until a step reports no body: the ball sleeps on the mesh.
+    loop {
+        assert!(tick < 600, "the ball never slept");
+        let output = step(&mut *backend, tick, &[]);
+        tick += 1;
+        started += output
+            .contacts
+            .iter()
+            .filter(|event| event.phase == ContactPhase::Started && event.other == key)
+            .count();
+        assert!(output.contacts.iter().all(|event| event.phase != ContactPhase::Stopped));
+        if output.bodies.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(started, 1);
+
+    backend.unbind_collision(key);
+    let output = step(&mut *backend, tick, &[]);
+    let stopped: Vec<_> =
+        output.contacts.iter().filter(|event| event.phase == ContactPhase::Stopped).collect();
+    assert_eq!(stopped.len(), 1, "{:?}", output.contacts);
+    assert_eq!((stopped[0].target, stopped[0].other), (ball_key, key));
+    let state = crate::support::state(&output, ball_key).expect("awake at the next step");
+    assert!(state.velocity.linear.y < Scalar::ZERO, "{state:?}");
+}
+
 #[test]
 fn a_region_collision_is_equal_under_every_pool_size_and_layout() {
     let layouts = [LayoutConfig::default(), layout_mode(ChunkCapacity::Rows(7), 5).unwrap()];
@@ -234,6 +276,16 @@ fn stepping_world(mesh: &UntypedHandle) -> Harness {
     h.run_with(tables([(REGION, table(std::slice::from_ref(mesh)))]))
 }
 
+/// Tells the readers to stop when dropped.
+struct Stop<'a>(&'a AtomicBool);
+
+impl Drop for Stop<'_> {
+    fn drop(&mut self) {
+        // Relaxed: the flag carries no other memory, and the scope joins every reader.
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 /// The world's hash and its physics snapshot's hash after a tick.
 fn hashes(h: &Harness) -> (Tick, u64, u64) {
     let physics = lactose_physics_api::snapshot(h.world()).unwrap().hash();
@@ -262,37 +314,56 @@ fn a_mesh_is_queried_from_four_threads_while_a_world_steps_on_it() {
     }
     drop(h);
 
-    // The same run while four threads ask, each from its own first row.
+    // The same run while four threads ask, each from its own first row. The world steps once
+    // every reader has begun, and counts the steps that began with a query in flight.
     let h = stepping_world(&handle);
     let bound = holders(&mesh);
     assert_eq!(bound, 2, "the asset and the solver it is bound into");
-    let stop = AtomicBool::new(false);
+    let (stop, began, busy) = (AtomicBool::new(false), AtomicUsize::new(0), AtomicUsize::new(0));
     let mut asked = vec![hashes(&h)];
-    let (h, answered) = std::thread::scope(|scope| {
+    let (h, answered, overlapped) = std::thread::scope(|scope| {
+        // Stops the readers however this closure ends, so that a panic on the stepping
+        // thread fails the test instead of leaving the scope joining readers that never end.
+        let stopping = Stop(&stop);
         let mut stepped = h;
         let readers: Vec<_> = (0..READERS)
             .map(|reader| {
-                let (mesh, stop) = (&mesh, &stop);
+                let (mesh, stop, began, busy) = (&mesh, &stop, &began, &busy);
                 scope.spawn(move || {
+                    // Relaxed, as every access to `began` and `busy`: each is read for its
+                    // own value alone and publishes no other memory, and the readers' results
+                    // reach the stepping thread through `join`.
+                    began.fetch_add(1, Ordering::Relaxed);
                     let mut rounds = 0_u64;
+                    // Relaxed: the flag carries no other memory.
                     while !stop.load(Ordering::Relaxed) || rounds == 0 {
                         let first = reader * 11 + usize::try_from(rounds % 5).unwrap();
-                        assert_eq!(mesh_queries(mesh, first).unwrap(), alone, "reader {reader}");
+                        busy.fetch_add(1, Ordering::Relaxed);
+                        let answer = mesh_queries(mesh, first);
+                        busy.fetch_sub(1, Ordering::Relaxed);
+                        assert_eq!(answer.unwrap(), alone, "reader {reader}");
                         rounds += 1;
                     }
                     rounds
                 })
             })
             .collect();
+        while began.load(Ordering::Relaxed) < READERS {
+            std::thread::yield_now();
+        }
+        let mut overlapped = 0_u32;
         for _ in 1..STEPPED {
+            overlapped += u32::from(busy.load(Ordering::Relaxed) > 0);
             stepped = stepped.run(1);
             asked.push(hashes(&stepped));
         }
-        stop.store(true, Ordering::Relaxed);
-        (stepped, readers.into_iter().map(|reader| reader.join().unwrap()).collect::<Vec<u64>>())
+        drop(stopping);
+        let answered: Vec<u64> = readers.into_iter().map(|reader| reader.join().unwrap()).collect();
+        (stepped, answered, overlapped)
     });
     assert_eq!(asked, quiet, "the stepping world's hashes, tick for tick");
     assert!(answered.iter().all(|&rounds| rounds > 0), "{answered:?}");
+    assert!(overlapped > 0, "no step began with a query in flight");
     assert_eq!(mesh.structure_hash(), structure);
     assert_eq!(holders(&mesh), bound);
     assert_eq!(mesh_queries(&mesh, 0).unwrap(), alone);

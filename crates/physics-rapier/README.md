@@ -320,7 +320,14 @@ leaves to this backend:
   slot is decoded as a ball of radius zero that stands in for it, and the collider the
   live world has bound under the key at that version, whose shape is the structure's own
   `Arc`, is put in its place, its change flags as the bytes record them (a collider not
-  yet stepped on since its bind has all set, one stepped on has none). A world that has
+  yet stepped on since its bind has all set, one stepped on has none). Bytes that record a
+  collider stepped on, restored into a world that has not stepped since its bind, take
+  one stepped alone in a world of its own on the solver pool, so that restore waits for
+  the pool as a step does and belongs where blocking is allowed; only the provided
+  `restore_copy` of a wrapper that does not forward it reaches that case in shipped code,
+  by the concurrency review's reading.
+  Writing the bytes while a collision is bound clones the collider set once, for the
+  stand-in's slot (its cost on row 147's sheet is below). A world that has
   never bound a collision writes the bytes it wrote before the collision existed, byte for
   byte: every recorded `::physics` stream of the scenes before it is unchanged.
 - **The copy** ("The copy" above) holds each bound structure by a clone of its `Arc`.
@@ -372,35 +379,41 @@ leaves to this backend:
   and its count are lane `cook-collision`'s, and the reading needs no count from the
   cook.
 
-  On an Apple M1, in the test profile (every dependency, Rapier and parry among them, at
-  `opt-level` 3), at load averages of 3.22, 4.50 and 9.60, one flat grid of 0.5 m cells a
-  row, the host bytes counted on the test thread's tag from before the load to after it,
-  the build and the last drop the median of eleven runs, five for the two largest:
+  On an Apple M1, in release (`--release`), at load
+  averages of 13.09, 17.94 and 18.10 before and 12.92, 17.82 and 18.06 after, one flat
+  grid of 0.5 m cells a row, the host bytes counted on the test thread's tag from before
+  the load to after it, the build and the last drop the median of eleven runs, five for
+  the two largest:
 
   | Triangles | Cooked bytes | Host bytes live | A cooked byte | Build | A triangle | Last drop, median and most |
   |---|---|---|---|---|---|---|
-  | 8,192 | 199,744 | 1,445,176 | 7.24 | 2.80 ms | 0.342 µs | 0.5 and 0.8 µs |
-  | 32,768 | 792,640 | 5,773,624 | 7.28 | 12.23 ms | 0.373 µs | 2.0 and 3.2 µs |
-  | 131,072 | 3,158,080 | 23,081,272 | 7.31 | 52.43 ms | 0.400 µs | 2.7 and 3.3 µs |
-  | 524,288 | 12,607,552 | 92,299,576 | 7.32 | 230.15 ms | 0.439 µs | 3.0 and 3.4 µs |
-  | 1,048,352 | 25,195,264 | 184,545,016 | 7.32 | 474.35 ms | 0.452 µs | 3.3 and 7.5 µs |
+  | 8,192 | 199,744 | 1,445,176 | 7.24 | 2.25 ms | 0.274 µs | 0.5 and 0.9 µs |
+  | 32,768 | 792,640 | 5,773,624 | 7.28 | 10.17 ms | 0.310 µs | 1.8 and 2.6 µs |
+  | 131,072 | 3,158,080 | 23,081,272 | 7.31 | 43.49 ms | 0.332 µs | 2.4 and 2.7 µs |
+  | 524,288 | 12,607,552 | 92,299,576 | 7.32 | 193.07 ms | 0.368 µs | 2.7 and 2.9 µs |
+  | 1,048,352 | 25,195,264 | 184,545,016 | 7.32 | 392.69 ms | 0.375 µs | 3.0 and 3.2 µs |
 
-  About 7.3 host bytes a cooked byte, and 0.34 to 0.45 µs a triangle to build. No figure
-  is budgeted yet, so the largest mesh is the probe's largest; its free took 7.5 µs at the
+  About 7.3 host bytes a cooked byte, and 0.27 to 0.38 µs a triangle to build. No figure
+  is budgeted yet, so the largest mesh is the probe's largest; its free took 3.2 µs at the
   most here, and the free on linux-x64 and windows-x64 is not measured yet. The take's
-  reading, three runs in the same profile at load averages from 2.28 to 2.42 over one
-  minute: the balls settle and are all awake from tick 11 to tick 32 and all asleep from
-  tick 33, and the ring is full from the first take. On the sheet, 3,200 triangles, each
-  ball holds 32 manifolds, the rule's limit, and 6 contact points: 1,600 manifolds and 300
-  points in 50 pairs, and 408,369 snapshot bytes. Awake, a take's median was 198.3, 132.3
-  and 117.1 µs and a step's 214.8, 164.9 and 125.7 µs; asleep, a take's 90.2, 59.6 and
-  62.2 µs and a step's 14.4, 8.8 and 11.6 µs. On a cuboid floor, 50 manifolds and 50
-  points, 95,991 bytes: awake, a take's median 23.6, 19.5 and 19.8 µs and a step's 55.4,
-  46.4 and 46.3 µs; asleep, 20.1, 17.5 and 17.6 µs and 12.3, 7.8 and 7.8 µs. So a slot's
-  take over a sheet at the rule's limit is above architecture section 22's 100 µs while
-  the balls are awake, a finding for `budgets`, and the manifolds and not the contact
-  points carry it: 32 times the floor's manifolds and 6 times its points cost 6 to 8
-  times its take.
+  reading, three runs in release at the same load: the balls settle and are all awake
+  from tick 11 to tick 32 and all asleep from tick 33, and the ring is full from the first
+  take. On the sheet, 3,200 triangles, each ball holds 32 manifolds, the rule's limit,
+  and 6 contact points: 1,600 manifolds and 300 points in 50 pairs, and 408,369 snapshot
+  bytes. Awake, a take's median was 87.5, 103.6 and 83.6 µs and a step's 103.7, 151.6 and
+  99.6 µs; asleep, a take's 44.6, 44.2 and 44.5 µs and a step's 8.1, 7.7 and 8.0 µs. On a
+  cuboid floor, 50 manifolds and 50 points, 95,991 bytes: awake, a take's median 17.4,
+  16.6 and 16.5 µs and a step's 37.7, 37.7 and 37.5 µs; asleep, 16.0, 15.2 and 15.9 µs
+  and 6.5, 6.4 and 6.7 µs. A first set at load averages of 38.20, 23.16 and 19.69 read an
+  awake take of 100.1 to 105.8 µs on the sheet and 19.0 to 21.6 µs on the floor. So a
+  slot's take over a sheet at the rule's limit reaches architecture section 22's 100 µs
+  while the balls are awake, a finding for `budgets`, and the manifolds and not the
+  contact points carry it: 32 times the floor's manifolds and 6 times its points cost 5 to
+  6 times its take. One write of the backend's bytes, which clones the collider set once
+  for the stand-in's slot while a collision is bound, took at the median 195.8 to 208.5 µs
+  awake and 180.4 to 181.7 µs asleep on the sheet, against 50.9 to 51.8 µs and 50.9 to
+  51.2 µs on the floor, which binds none: a note for `budgets`. A prediction slot is a
+  copy (D143) and writes no bytes.
 
   The concurrency review's earlier probe (one flat grid a row, built and dropped on a
   performance core of an Apple M1 at a load average of about 20):
@@ -435,7 +448,14 @@ leaves to this backend:
   million: a bound collision is one more leaf. The build, the bind and the queries reach
   no function of the library, and nothing calls `acos` or `cos`: the routes D174 refuses
   are not reached. The control, `recorded::a_server_scene`, which binds no mesh, reaches
-  the same site and no other.
+  the same site and no other. After the first review the same interposer ran over the unit
+  test `a_byte_restore_puts_the_structures_own_shape_where_the_bytes_name_it`, which takes
+  the stand-in's lone step once, and over `lactose-predict`'s
+  `a_rollback_over_a_region_collision_restores_no_mesh` and
+  `a_wrapped_backend_binds_a_region_collision_and_rolls_it_back`: the first made 80 calls,
+  every one `log2` from `optimization_config` under `Bvh::optimize_incremental`, called by
+  the broad phase's update or its deferred optimisation inside `detect_collisions`, the
+  same site; the two of `lactose-predict` called no function of the library.
 
 ## Known gaps
 

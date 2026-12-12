@@ -257,8 +257,8 @@ step and rebuilds the world there ("Reconciliation" below).
   figures are provisional until `budgets` sets them. The rule bounds a body's share and
   not a world's, so what a slot over a mesh is held to is `budgets`' to state from the
   reading of a slot's take over a mesh at the rule's limit (`lactose-physics-rapier`'s
-  README, the measurements: on an M1, fifty balls awake on a sheet at the limit took
-  117.1 to 198.3 µs a take, and asleep 59.6 to 90.2 µs). On a quiet
+  README, the measurements: on an M1, in release, fifty balls awake on a sheet at the
+  limit took 83.6 to 103.6 µs a take, and asleep 44.2 to 44.6 µs). On a quiet
   Apple M1 the slot of the spike's thrown scene at the bound of 64, its physics part as the
   backend's bytes,
   took 140.8 µs to snapshot, 135.2 µs of it the physics snapshot, and 193.0 µs to restore

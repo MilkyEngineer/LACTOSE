@@ -1,10 +1,12 @@
 //! Row 147's reading (`README.md`, "A region's collision", the measurements): fifty balls of
 //! radius 0.5 m at rest on a flat sheet of 0.5 m cells, which is at the limit of the cook's
 //! density rule, beside the same balls on a cuboid floor, each into a full ring of sixty
-//! copies. Printed, never asserted: the median of a copy taken while the ring is full and
-//! of the step, while the balls are awake and once they sleep, the bytes a snapshot writes,
-//! and the narrow phase's pairs, manifolds and contact points, read here since no public
-//! reading counts them.
+//! copies. Printed, never asserted: the median of a copy taken while the ring is full, of
+//! the step and of one write of the snapshot bytes, while the balls are awake and once they
+//! sleep, the bytes a snapshot writes, and the narrow phase's pairs, manifolds and contact
+//! points, read here since no public reading counts them. A write over the sheet clones the
+//! collider set once for the stand-in of its bound collision (`src/snapshot.rs`), which the
+//! floor's does not.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -117,12 +119,14 @@ fn contacts(backend: &Rapier) -> (usize, usize, usize) {
 
 /// Steps `backend` from tick one, taking a copy after each step into a ring of [`RING`]
 /// that drops its oldest, filled beforehand with copies of the world as created so it is
-/// full from the first take, and prints the reading: the ticks from [`SETTLE`] on while
-/// every ball is awake, and those once every ball sleeps.
+/// full from the first take, then writing the snapshot bytes once, and prints the reading:
+/// the ticks from [`SETTLE`] on while every ball is awake, and those once every ball
+/// sleeps.
 fn read(name: &str, mut backend: Rapier) {
     let mut ring: VecDeque<Box<dyn BackendCopy>> =
         (0..RING).map(|_| backend.copy().unwrap()).collect();
-    let (mut awake, mut asleep) = ((Vec::new(), Vec::new()), (Vec::new(), Vec::new()));
+    let (mut awake, mut asleep) =
+        ((Vec::new(), Vec::new(), Vec::new()), (Vec::new(), Vec::new(), Vec::new()));
     let mut awake_contacts = None;
     for tick in 1..=TICKS {
         let input = StepInput {
@@ -136,30 +140,41 @@ fn read(name: &str, mut backend: Rapier) {
         drop(ring.pop_front());
         let (copy, take) = timed(|| backend.copy().unwrap());
         ring.push_back(copy);
+        let mut written = Vec::new();
+        let ((), write) = timed(|| backend.snapshot(&mut written).unwrap());
+        drop(written);
         let moving = output.bodies.len();
         if tick > SETTLE && moving == 50 {
             awake.0.push(take);
             awake.1.push(step);
+            awake.2.push(write);
             awake_contacts = Some(contacts(&backend));
         } else if moving == 0 {
             asleep.0.push(take);
             asleep.1.push(step);
+            asleep.2.push(write);
         }
     }
     let asleep_contacts = contacts(&backend);
     let mut bytes = Vec::new();
     backend.snapshot(&mut bytes).unwrap();
     let (n_awake, n_asleep) = (awake.0.len(), asleep.0.len());
-    let reading = |(takes, steps): (Vec<Duration>, Vec<Duration>)| {
-        if takes.is_empty() { (f64::NAN, f64::NAN) } else { (median(takes), median(steps)) }
+    let reading = |(takes, steps, writes): (Vec<Duration>, Vec<Duration>, Vec<Duration>)| {
+        if takes.is_empty() {
+            (f64::NAN, f64::NAN, f64::NAN)
+        } else {
+            (median(takes), median(steps), median(writes))
+        }
     };
-    let ((awake_take, awake_step), (asleep_take, asleep_step)) = (reading(awake), reading(asleep));
+    let ((awake_take, awake_step, awake_write), (asleep_take, asleep_step, asleep_write)) =
+        (reading(awake), reading(asleep));
     println!(
         "row 147, {name}, into a full ring of {RING}: awake ({n_awake} ticks after {SETTLE}) take \
-         median {awake_take:.1} µs, step median {awake_step:.1} µs, (pairs with a manifold, \
-         manifolds, contact points) {awake_contacts:?}; asleep ({n_asleep} ticks) take median \
-         {asleep_take:.1} µs, step median {asleep_step:.1} µs, {asleep_contacts:?}; snapshot \
-         {} bytes",
+         median {awake_take:.1} µs, step median {awake_step:.1} µs, byte write median \
+         {awake_write:.1} µs, (pairs with a manifold, manifolds, contact points) \
+         {awake_contacts:?}; asleep ({n_asleep} ticks) take median {asleep_take:.1} µs, step \
+         median {asleep_step:.1} µs, byte write median {asleep_write:.1} µs, \
+         {asleep_contacts:?}; snapshot {} bytes",
         bytes.len(),
     );
 }

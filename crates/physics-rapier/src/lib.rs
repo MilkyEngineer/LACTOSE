@@ -27,6 +27,8 @@ mod convert;
 #[cfg(test)]
 mod cost;
 mod mesh;
+#[cfg(test)]
+mod parallel;
 mod query;
 mod snapshot;
 
