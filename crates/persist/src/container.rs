@@ -184,7 +184,8 @@ pub struct ContainerIndex {
     /// states beside that entry, strictly ascending by prediction key (container format
     /// 3; `README.md`, "Streaming"). What [`ContainerIndex::binds()`] joins and
     /// [`Container::carry`] gives a carried section. Reading an index allocates its
-    /// entries, this vector and one list for each entry that has a bind, and nothing else.
+    /// entries, the overlap check's view of them, this vector and one list for each entry
+    /// that has a bind, and nothing else.
     pub binds: Vec<Vec<(PredictionKey, NetId)>>,
 }
 
