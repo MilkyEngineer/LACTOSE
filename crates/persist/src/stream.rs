@@ -3,30 +3,24 @@
 //! current baseline, a section's asset table, a section carried from one save to the next
 //! without being read, and the binds beside the index.
 //!
-//! **Status: facade.** The signatures and the rules are final (`README.md`, "Streaming").
-//! [`RegionRecords::cooked`] runs; every other body is `todo!()` until the lane
-//! `persist-stream`, which owes them with container format 3 and its golden bytes. Nothing
-//! here names a store: a baseline is handed in as it always was, and whoever calls fetched
-//! it, so the crate stays pure over its arguments.
-
-#![allow(
-    dead_code,
-    unused_variables,
-    reason = "facade: streaming's part of a save is `todo!()` until `persist-stream` (D175), \
-              which removes this with the last of them"
-)]
+//! Nothing here names a store: a baseline is handed in as it always was, and whoever calls
+//! fetched it, so the crate stays pure over its arguments.
 
 use std::collections::BTreeMap;
 
 use lactose_asset_api::{AssetSet, VersionTable};
-use lactose_bundle::{Baseline, Record};
-use lactose_core::{NetId, PredictionKey, Result};
-use lactose_ecs::RegionId;
+use lactose_bundle::{Baseline, ComponentSchema, Record};
+use lactose_core::{Error, ErrorKind, FieldId, NetId, PlayerId, PredictionKey, Result, Tick};
+use lactose_ecs::{PredictedOrigin, RegionId};
+use lactose_reflect::{Persistence, Reflect};
 
-use crate::container::{Container, ContainerIndex, EncodedSection};
-use crate::diff::RegionRecords;
+use crate::codec::invalid;
+use crate::container::{
+    Container, ContainerIndex, EncodedSection, RegionIndexEntry, check_bytes, stated_binds,
+};
+use crate::diff::{RegionRecords, unknown};
 use crate::load::Loader;
-use crate::schema::SchemaTable;
+use crate::schema::{Saved, SchemaTable};
 
 impl RegionRecords {
     /// The records of a region in its cooked state: no overlay, no resource, no transient
@@ -72,7 +66,54 @@ impl RegionRecords {
     /// the table does not know and `VersionMismatch` for one carried at another schema or
     /// digest than the table's. One pass over the records; no baseline is read.
     pub fn assets(&self, schemas: &SchemaTable) -> Result<AssetSet> {
-        todo!("persist-stream: residents' assets read from a region's records (D175)")
+        self.check()?;
+        let region = self.region;
+        let mut assets = AssetSet::new();
+        // A value is read through the table's offsets, which the schema it is carried at
+        // was just shown to equal; a transient value is all zero and names nothing.
+        let mut read = |component, at: usize, bytes: &[u8]| {
+            if schemas.persistence(component) == Some(Persistence::Persistent) {
+                let saved = schemas.saved(component).expect("checked against the table");
+                saved.assets(at, bytes, &mut assets);
+            }
+        };
+        if let Some(overlay) = &self.overlay {
+            for schema in overlay.schemas() {
+                at_table(schemas, schema, region)?;
+            }
+            for record in overlay.records() {
+                match record {
+                    Record::Spawn { components, .. }
+                    | Record::SpawnFromBaseline { components, .. } => {
+                        for data in components {
+                            read(data.component, 0, &data.bytes);
+                        }
+                    }
+                    Record::AddComponent { data, .. } => read(data.component, 0, &data.bytes),
+                    Record::SetField { id, component, field, bytes } => {
+                        let schema = overlay.schema(*component).expect("checked by the overlay");
+                        let Some(layout) = schema.fields().iter().find(|f| f.id == *field) else {
+                            return Err(invalid(format!(
+                                "region {}: {id:?} sets field {} that its schema lacks",
+                                region.0, field.0
+                            )));
+                        };
+                        read(*component, layout.offset as usize, bytes);
+                    }
+                    Record::Destroy { .. }
+                    | Record::RemoveComponent { .. }
+                    | Record::OwnershipChange { .. } => {}
+                }
+            }
+        }
+        for (data, schema) in self.resources.iter().zip(&self.resource_schemas) {
+            at_table(schemas, schema, region)?;
+            read(data.component, 0, &data.bytes);
+        }
+        for &component in &self.transient_resources {
+            schemas.saved(component).ok_or_else(|| unknown(component))?;
+        }
+        Ok(assets)
     }
 
     /// The binds these records make when they load (D142): for every record that carries
@@ -86,7 +127,52 @@ impl RegionRecords {
     /// prediction key under two `NetId`s, and with `VersionMismatch` if the overlay's
     /// schema for the component lacks one of the three fields or gives one another size.
     pub fn binds(&self) -> Result<Vec<(PredictionKey, NetId)>> {
-        todo!("persist-stream: one section's binds, for the list beside the index (D175)")
+        self.check()?;
+        let key = PredictedOrigin::KEY;
+        let Some(overlay) = &self.overlay else { return Ok(Vec::new()) };
+        let Some(schema) = overlay.schema(key) else { return Ok(Vec::new()) };
+        let region = self.region;
+        let [player, input_tick, ordinal] = [1, 2, 3].map(|id| origin_field(schema, id, region));
+        let (player, input_tick, ordinal) = (player?, input_tick?, ordinal?);
+        let mut binds = Vec::new();
+        for record in overlay.records() {
+            let (id, components) = match record {
+                Record::Spawn { id, components } | Record::SpawnFromBaseline { id, components } => {
+                    (*id, components.as_slice())
+                }
+                Record::AddComponent { id, data } => (*id, core::slice::from_ref(data)),
+                Record::Destroy { .. }
+                | Record::RemoveComponent { .. }
+                | Record::SetField { .. }
+                | Record::OwnershipChange { .. } => continue,
+            };
+            // A record's components ascend by key (`check`).
+            let Ok(at) = components.binary_search_by_key(&key, |data| data.component) else {
+                continue;
+            };
+            let bytes = &components[at].bytes;
+            let word = |offset: usize| {
+                let word = bytes.get(offset..offset + 4).ok_or_else(|| {
+                    invalid(format!("region {}: {id:?} has a short `PredictedOrigin`", region.0))
+                })?;
+                Ok::<_, Error>(u32::from_le_bytes(word.try_into().expect("four bytes")))
+            };
+            let predicted = PredictionKey {
+                player: PlayerId(word(player)?),
+                input_tick: Tick(word(input_tick)?),
+                ordinal: word(ordinal)?,
+            };
+            binds.push((predicted, id));
+        }
+        binds.sort_unstable();
+        if let Some(pair) = binds.windows(2).find(|pair| pair[0].0 == pair[1].0) {
+            let ((predicted, first), (_, second)) = (pair[0], pair[1]);
+            return Err(invalid(format!(
+                "{predicted:?} is bound to {first:?} and to {second:?} in region {}",
+                region.0
+            )));
+        }
+        Ok(binds)
     }
 
     /// [`encode_section`](Self::encode_section) with the region's asset table in the
@@ -98,7 +184,44 @@ impl RegionRecords {
     ///
     /// Fails as `encode_section` fails and as `binds` fails.
     pub fn encode_section_with(&self, assets: Option<&VersionTable>) -> Result<EncodedSection> {
-        todo!("persist-stream: a section's asset table is container format 3's (D175)")
+        self.section(assets)
+    }
+}
+
+/// Fails with `NotFound` if the table lacks `schema`'s type, and with `VersionMismatch` if
+/// the table's schema of it is another: records are read at the table's schemas.
+fn at_table<'t>(
+    schemas: &'t SchemaTable,
+    schema: &ComponentSchema,
+    region: RegionId,
+) -> Result<&'t Saved> {
+    let component = schema.component();
+    let saved = schemas.saved(component).ok_or_else(|| unknown(component))?;
+    if *schema != saved.schema {
+        return Err(Error::new(
+            ErrorKind::VersionMismatch,
+            format!(
+                "region {}: type {:#018x} is not at the registry's schema: migrate the records \
+                 first",
+                region.0, component.0
+            ),
+        ));
+    }
+    Ok(saved)
+}
+
+/// The offset of `ecs::predicted_origin`'s field `id` in `schema`, the overlay's own, which
+/// must give it the four bytes of a `u32`.
+fn origin_field(schema: &ComponentSchema, id: u16, region: RegionId) -> Result<usize> {
+    match schema.fields().iter().find(|field| field.id == FieldId(id)) {
+        Some(field) if field.size == 4 => Ok(field.offset as usize),
+        _ => Err(Error::new(
+            ErrorKind::VersionMismatch,
+            format!(
+                "region {}: the schema of `ecs::predicted_origin` has no field {id} of four bytes",
+                region.0
+            ),
+        )),
     }
 }
 
@@ -137,7 +260,16 @@ impl Loader<'_> {
     /// resolved `staged.assets`. Fails as the three calls fail. Pure, and independent per
     /// region: a caller runs it on a background worker.
     pub fn stage(&self, records: &RegionRecords, baseline: &Baseline) -> Result<StagedRegion> {
-        todo!("persist-stream: migrate, rebase and the region's asset set (D175)")
+        let mut records = self.migrate(records)?;
+        let dropped = if records.baseline_hash == baseline.content_hash() {
+            Vec::new()
+        } else {
+            records.rebase(baseline, self.schemas())?
+        };
+        let mut assets = records.assets(self.schemas())?;
+        assets.extend(baseline.assets().iter());
+        assets.extend(baseline.spawnable().iter());
+        Ok(StagedRegion { records, dropped, assets })
     }
 }
 
@@ -160,7 +292,7 @@ impl EncodedSection {
     /// reader has every bind of a save without reading a section (verification row 159).
     #[must_use]
     pub fn binds(&self) -> &[(PredictionKey, NetId)] {
-        todo!("persist-stream: the binds beside the index (D175)")
+        &self.binds
     }
 
     /// Decodes the section: [`Container::decode_section`] over its entry and bytes, the
@@ -169,7 +301,9 @@ impl EncodedSection {
     /// otherwise, naming the region: the block and the section disagree). What a streamed
     /// load calls when the region is wanted, on a background worker.
     pub fn decode(&self) -> Result<SectionContent> {
-        todo!("persist-stream: a section read when its region loads (D175)")
+        let content = Container::read_section(&self.entry, &self.bytes)?;
+        stated_binds(&content.records, &self.binds)?;
+        Ok(content)
     }
 }
 
@@ -183,7 +317,16 @@ impl ContainerIndex {
     /// under two prediction keys, naming the key, the `NetId`s and the regions in index
     /// order, as `Loader::binds` does.
     pub fn binds(&self) -> Result<BTreeMap<PredictionKey, NetId>> {
-        todo!("persist-stream: the binds beside the index (D175)")
+        if self.binds.len() != self.regions.len() {
+            return Err(invalid(format!(
+                "an index of {} entries holds {} bind lists",
+                self.regions.len(),
+                self.binds.len()
+            )));
+        }
+        join(
+            self.regions.iter().map(|entry| entry.region).zip(self.binds.iter().map(Vec::as_slice)),
+        )
     }
 }
 
@@ -201,7 +344,20 @@ impl Container {
         region: RegionId,
         section: &[u8],
     ) -> Result<EncodedSection> {
-        todo!("persist-stream: a section carried to the next save unread (D175)")
+        let at =
+            index.regions.binary_search_by_key(&region, |entry| entry.region).map_err(|_| {
+                Error::new(ErrorKind::NotFound, format!("the index holds no region {}", region.0))
+            })?;
+        let entry = index.regions[at];
+        check_bytes(&entry, section)?;
+        let binds = index.binds.get(at).ok_or_else(|| {
+            invalid(format!("the index holds no bind list for region {}", region.0))
+        })?;
+        Ok(EncodedSection {
+            entry: RegionIndexEntry { offset: 0, ..entry },
+            bytes: section.to_vec(),
+            binds: binds.clone(),
+        })
     }
 
     /// Every bind of a save about to be assembled from `sections`, or of a save point
@@ -211,6 +367,38 @@ impl Container {
     pub fn binds<'s>(
         sections: impl IntoIterator<Item = &'s EncodedSection>,
     ) -> Result<BTreeMap<PredictionKey, NetId>> {
-        todo!("persist-stream: the binds beside the index (D175)")
+        join(sections.into_iter().map(|section| (section.entry.region, section.binds.as_slice())))
     }
+}
+
+/// The union of the bind lists of `lists`, each with its region, refusing what
+/// [`Loader::binds`] refuses with its messages, the regions named in the order given.
+fn join<'l>(
+    lists: impl IntoIterator<Item = (RegionId, &'l [(PredictionKey, NetId)])>,
+) -> Result<BTreeMap<PredictionKey, NetId>> {
+    let mut by_key: BTreeMap<PredictionKey, (NetId, RegionId)> = BTreeMap::new();
+    let mut by_net: BTreeMap<NetId, (PredictionKey, RegionId)> = BTreeMap::new();
+    for (region, list) in lists {
+        for &(predicted, id) in list {
+            if let Some(&(net, first)) = by_key.get(&predicted)
+                && net != id
+            {
+                return Err(invalid(format!(
+                    "{predicted:?} is bound to {net:?} in region {} and to {id:?} in region {}",
+                    first.0, region.0
+                )));
+            }
+            if let Some(&(other, first)) = by_net.get(&id)
+                && other != predicted
+            {
+                return Err(invalid(format!(
+                    "{id:?} is bound to {other:?} in region {} and to {predicted:?} in region {}",
+                    first.0, region.0
+                )));
+            }
+            by_key.insert(predicted, (id, region));
+            by_net.insert(id, (predicted, region));
+        }
+    }
+    Ok(by_key.into_iter().map(|(predicted, (net, _))| (predicted, net)).collect())
 }

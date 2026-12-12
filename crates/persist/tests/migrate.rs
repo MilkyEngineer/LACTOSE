@@ -260,11 +260,11 @@ fn v1_container(build: &Build, world: &World) -> Vec<u8> {
 /// with zstd (pinned by `Cargo.lock`), and the baseline hash with the baseline's format
 /// (`lactose_bundle::BASELINE_FORMAT_VERSION`); the test below says which.
 const V1_CONTAINER: &str = concat!(
-    // The preamble: magic, format 2, zero, a block of 103 bytes.
+    // The preamble: magic, format 3, zero, a block of 107 bytes.
     "4c534156",
-    "0200",
+    "0300",
     "0000",
-    "6700000000000000",
+    "6b00000000000000",
     // The header: engine 1.0.0, the version 1 table's schema hash, tick 12, counter 3, one
     // entry.
     "010000000000",
@@ -272,25 +272,27 @@ const V1_CONTAINER: &str = concat!(
     "0c000000",
     "0300000000000000",
     "01000000",
-    // The entry: region 7, seed, baseline hash, an overlay and its digest, offset 119, 206
-    // bytes compressed, 328 decompressed, the section's hash.
+    // The entry: region 7, seed, baseline hash, an overlay and its digest, offset 123, 207
+    // bytes compressed, 329 decompressed, the section's hash.
     "0700000000000000",
     "ed5e000000000000",
     "0a8e664fd8e074c4",
     "01",
     "1a30c76c45551275",
-    "7700000000000000",
-    "ce00000000000000",
-    "4801000000000000",
-    "cfe67e48e6bfe662",
+    "7b00000000000000",
+    "cf00000000000000",
+    "4901000000000000",
+    "fab76f923dba169e",
+    // The entry's bind list: empty.
+    "00000000",
     // The block's hash.
-    "f6bf9bfe583ec5a3",
+    "baa58edae1dde466",
     // The section: one zstd frame.
-    "28b52ffd60480025060054080700ed5e000a8e664fd8e074c401ed004c4f564c02c6d01cb2c7c78c0501",
+    "28b52ffd6049002d060064080700ed5e000a8e664fd8e074c401ed004c4f564c02c6d01cb2c7c78c0501",
     "00000010000000202489c647034092000008000000022e56cab3f382b2fe040000000f0a5ff9b7402091",
     "01030000000100000840fbffffff0102101070110100040180280000001a30c76c45551275d16d465f75",
-    "8a0a327cc96c20349a221704000000000000001b00491100248799e73f57e27c17e002e540c6a82e9002",
-    "592b943341a8980167c0a6694e1b4c55ff67704b8494b39b06f869f3622d4fa3c17870c700b0",
+    "8a0a327cc96c20349a22170400000000000000001b00491100248799e73f57e27c17e002e540c6a82e90",
+    "02592b943341a8980167c0a6694e1b4c55ff67704b8494b39b06f869f3622d4fa3c17870c700b0",
 );
 
 fn hex(bytes: &[u8]) -> String {
@@ -491,6 +493,13 @@ fn a_v1_save_of_a_type_the_baseline_carries_migrates_rebases_and_bundles_as_a_v2
     assert_eq!(health_of(2), Some(&health(u16::MAX)));
     assert_eq!(health_of(3), None);
     assert_eq!(health_of(4), Some(&health(12)));
+
+    // `stage` is that sequence in one call (verification row 144): the version 1 records
+    // against the re-cook, migrated, then rebased, and the set the re-cook's.
+    let staged = loader.stage(&old, &new_baseline).unwrap();
+    assert_eq!(staged.records, saved);
+    assert!(staged.dropped.is_empty());
+    assert_eq!(&staged.assets, new_baseline.assets());
 }
 
 /// Loads `records` under `build` and `migrations`, which must refuse with `kind` and a
