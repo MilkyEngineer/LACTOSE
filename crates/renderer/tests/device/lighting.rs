@@ -1289,14 +1289,14 @@ fn the_pipelines_are_made_at_load_cold_and_warm() {
 #[ignore = "needs a GPU; run by `cargo xtask gpu`"]
 fn the_binning_s_time_at_16_256_and_1024_lights() {
     const TEST: &str = "the_binning_s_time_at_16_256_and_1024_lights";
-    if std::env::var("LACTOSE_GPU_BINNING").is_err() || !on_metal() {
+    let measured = std::env::var("LACTOSE_GPU_BINNING").is_ok() && on_metal();
+    if !measured {
         eprintln!(
             "{TEST}: skipped, a measurement run by name on Metal with LACTOSE_GPU_BINNING set"
         );
-        return;
     }
     #[cfg(target_os = "macos")]
-    {
+    if measured {
         let validated = ["MTL_DEBUG_LAYER", "MTL_SHADER_VALIDATION"]
             .iter()
             .any(|name| std::env::var(name).is_ok_and(|value| value != "0"));
