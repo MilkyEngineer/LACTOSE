@@ -10,7 +10,8 @@
 //! run's. Beside them, `physics-api`'s conformance run with the hash of the backend's bytes
 //! at its end, a limited hinge driven against both its limits, with its own physics
 //! stream, and bodies on `conformance::terrain` bound as a region's collision, with its own
-//! physics stream and the terrain's `structure_hash` and query answers. Outside the runner the session is production and nothing is recorded.
+//! physics stream and the terrain's `structure_hash` and query answers. Outside the runner
+//! the session is production and nothing is recorded.
 
 #![forbid(unsafe_code)]
 

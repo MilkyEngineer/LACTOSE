@@ -1,7 +1,8 @@
 //! A region's collision on this backend (`crates/physics-api/README.md`, "A region's
 //! collision"; D174): another builder's structure and a held key refused, the builder held
 //! to the mesh rules, the listed queries, `physics-api`'s conformance run under every pool
-//! size and layout, and one mesh queried from four threads while a world steps on it. The
+//! size and layout, the world's three queries against a bound mesh, and one mesh queried
+//! from four threads while a world steps on it. The
 //! bind's mass, flags and shared shape are the unit tests of `src/snapshot.rs`, which see
 //! the solver's collider set.
 
@@ -11,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::common::{self, Harness, OTHER_REGION, Options, REGION, table, tables, typed};
-use crate::support::{at, ball, create, snapshot};
+use crate::support::{at, ball, create, s, snapshot, step};
 use lactose_asset_api::{AssetVersion, UntypedHandle};
 use lactose_core::{ErrorKind, Tick};
 use lactose_ecs::{Executor, LayoutConfig, RegionId, WorldKind};
@@ -22,8 +23,8 @@ use lactose_physics_api::conformance::{
 };
 use lactose_physics_api::{
     BuiltMesh, Collider, CollisionMesh, MeshHit, MeshSource, MeshSurface, MeshVersion,
-    PhysicsBackend, PhysicsConfig, Ray, RigidBody, Shape, Transform, Velocity, collision_asset,
-    collision_key,
+    PhysicsBackend, PhysicsConfig, QueryFilter, Ray, RigidBody, Shape, Transform, Velocity,
+    collision_asset, collision_key,
 };
 use lactose_physics_rapier::mesh_builder;
 use lactose_sim::harness::{ChunkCapacity, layout_mode};
@@ -121,6 +122,39 @@ fn another_builders_structure_is_refused() {
     let refused = backend.create_body(key, &desc).expect_err("a collision holds the key");
     assert_eq!(refused.kind(), ErrorKind::InvalidData);
     assert_eq!(snapshot(&*backend), bound);
+}
+
+/// The backend's three world queries meet a bound mesh, once a step has admitted it, and
+/// name it by its key: a ray, and a sphere, a capsule and a cuboid each swept down onto it
+/// and overlapping it where they rest.
+#[test]
+fn the_world_queries_meet_a_bound_mesh() {
+    let mut backend = backend(1);
+    let key = collision_key(REGION);
+    let built = mesh_builder().build(square(8)).unwrap();
+    backend.bind_collision(key, version(REGION, 1), MeshSurface::default(), &built).unwrap();
+    step(&mut *backend, 1, &[]);
+    let all = QueryFilter::ALL;
+
+    let down = Ray::new(Vec3::new(s(2.0), s(5.0), s(3.0)), -Vec3::Y, s(10.0));
+    let hit = backend.cast_ray(&down, &all).expect("the mesh");
+    assert_eq!((hit.body, hit.distance), (key, s(5.0)));
+    let shapes = [
+        (Shape::sphere(s(0.5)), 0.5),
+        (Shape::capsule(s(0.3), s(0.25)), 0.55),
+        (Shape::cuboid(Vec3::new(s(0.4), s(0.25), s(0.3))), 0.25),
+    ];
+    for (shape, reach) in shapes {
+        let swept = backend
+            .cast_shape(&shape, &at(2.0, 5.0, 3.0), -Vec3::Y, s(10.0), &all)
+            .unwrap_or_else(|| panic!("{shape:?} meets the mesh"));
+        assert_eq!(swept.body, key, "{shape:?}");
+        let travelled = swept.distance.to_f64();
+        assert!((travelled - (5.0 - reach)).abs() < 1e-6, "{shape:?}: {travelled}");
+        let mut hits = Vec::new();
+        backend.overlap(&shape, &at(2.0, reach - 0.1, 3.0), &all, &mut hits);
+        assert_eq!(hits, [key], "{shape:?}");
+    }
 }
 
 #[test]

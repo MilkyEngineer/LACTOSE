@@ -5,7 +5,8 @@
 //! entry point of a Slang source and each target, compiled by the pinned `slangc` and on
 //! macOS Apple's `metal`, and checked on what they emitted. From a scene source, at
 //! milestone 3, it cooks each region's static block and baseline and the world's region
-//! layout, after the meshes the scene names.
+//! layout, after the meshes the scene names. A source's collision export, the triangles of
+//! its mesh's finest level as a `MeshSource`, is a function of the cooked mesh and no asset.
 //!
 //! Leaf tier, outside the determinism boundary; the binary is `ricotta`. See `README.md`,
 //! which states the command line and the source schema as the contract, and `SAFETY.md`.
@@ -14,6 +15,7 @@
 #![forbid(unsafe_code)]
 
 mod codec;
+mod collision;
 mod cook;
 mod geometry;
 mod gltf;
@@ -30,6 +32,7 @@ mod space;
 mod spirv;
 mod texture;
 
+pub use collision::collision_export;
 pub use cook::{Published, SHADER_KIND, Shaders, cook, cook_in_memory};
 pub use shader::Slang;
 pub use skeleton::SkeletonProcessor;

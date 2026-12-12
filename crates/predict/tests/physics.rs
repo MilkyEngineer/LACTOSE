@@ -515,7 +515,8 @@ fn a_rollback_over_a_region_collision_restores_no_mesh() {
 
 /// `Flaky` wraps the test backend and forwards `bind_collision`, `unbind_collision`, `copy`
 /// and `restore_copy`: through it a region's collision is bound, not refused, a slot's copy
-/// carries it, and a rollback restores it bound, found by a query under its key.
+/// carries it, and a rollback across its region's unload restores it bound from the slot,
+/// found by a query under its key, and the re-simulation unbinds it again and binds nothing.
 #[test]
 fn a_wrapped_backend_binds_a_region_collision_and_rolls_it_back() {
     let builds = Arc::new(AtomicUsize::new(0));
@@ -533,20 +534,6 @@ fn a_wrapped_backend_binds_a_region_collision_and_rolls_it_back() {
     rig.step_to(15, looking);
     // The asset, the solver and the slots of 12 to 15.
     assert_eq!(holders(&mesh_of(&floor)), 2 + slots_in(&rig, 12..=15));
-
-    let mut frame = StagedFrame::new(Tick(14));
-    frame.substituted.insert(Tick(13));
-    rig.push(frame);
-    rig.step(looking(16));
-    let _ = calls.take();
-    let hash = rig.hash();
-    let reconciled = rig.reconcile();
-    assert_eq!(summaries(&reconciled)[0].0, Tick(12), "{:?}", summaries(&reconciled));
-    let during = calls.take();
-    assert_eq!(count(&during, &Call::Restore), 1);
-    assert_eq!(collision_calls(&during), [], "restored bound: nothing bound again");
-    assert_eq!(rig.hash(), hash);
-    assert_eq!(physics(&rig).collision(OTHER_REGION), Some(bound));
     let down = Ray::new(
         Vec3::new(Scalar::ONE, Scalar::from_i32(5), Scalar::ONE),
         -Vec3::Y,
@@ -554,6 +541,34 @@ fn a_wrapped_backend_binds_a_region_collision_and_rolls_it_back() {
     );
     let hit = physics(&rig).cast_ray(&down, &QueryFilter::ALL).expect("the floor");
     assert_eq!((hit.body, hit.distance), (key, Scalar::from_i32(5)));
-    assert_eq!(holders(&mesh_of(&floor)), 2 + slots_in(&rig, 12..=16));
+
+    // Its region unloaded at 16: the solver lets go of it.
+    step_collision(&mut rig, None, true);
+    step_collision(&mut rig, None, false);
+    assert_eq!(physics(&rig).collision(OTHER_REGION), None);
+    assert_eq!(physics(&rig).cast_ray(&down, &QueryFilter::ALL), None);
+    let unbound = collision_calls(&calls.take());
+    assert_eq!(unbound, [Call::UnbindCollision(key)]);
+    assert_eq!(holders(&mesh_of(&floor)), 1 + slots_in(&rig, 12..=15));
+
+    // A substitution of 13 rolls back to the slot of 12, before the unload, which held it
+    // bound: the wrapper's copy carries it across the unload, where the fake's bytes alone
+    // would be refused.
+    let mut frame = StagedFrame::new(Tick(14));
+    frame.substituted.insert(Tick(13));
+    rig.push(frame);
+    step_collision(&mut rig, None, false);
+    let _ = calls.take();
+    let hash = rig.hash();
+    let reconciled = rig.reconcile();
+    assert_eq!(summaries(&reconciled)[0].0, Tick(12), "{:?}", summaries(&reconciled));
+    let during = calls.take();
+    assert_eq!(during.first(), Some(&Call::Restore));
+    assert_eq!(count(&during, &Call::Restore), 1);
+    assert_eq!(collision_calls(&during), unbound, "restored bound: unbound again, never bound");
+    assert_eq!(rig.tick(), Tick(18));
+    assert_eq!(rig.hash(), hash);
+    assert_eq!(physics(&rig).collision(OTHER_REGION), None);
+    assert_eq!(holders(&mesh_of(&floor)), 1 + slots_in(&rig, 12..=15));
     assert_eq!(builds.load(Ordering::Relaxed), 1);
 }

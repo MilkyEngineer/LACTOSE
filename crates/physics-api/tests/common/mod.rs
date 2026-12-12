@@ -473,9 +473,9 @@ pub fn rows(world: &World) -> Vec<Row> {
 }
 
 /// The bundle that loads `region` back as a save would, with the table the region holds:
-/// its export as an overlay of whole rows over an empty baseline, which `lactose-sim`'s frame hands to `World::load_region`
-/// (rows stamped at the current point and logged as spawned, no epoch). The rows' keys
-/// are cooked, so each is a `SpawnFromBaseline`.
+/// its export as an overlay of whole rows over an empty baseline, which `lactose-sim`'s
+/// frame hands to `World::load_region` (rows stamped at the current point and logged as
+/// spawned, no epoch). The rows' keys are cooked, so each is a `SpawnFromBaseline`.
 pub fn bundle(world: &World, region: RegionId) -> RegionBundle {
     let export = world.export_region(region).unwrap();
     let schemas: Vec<ComponentSchema> =

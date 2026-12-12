@@ -9,8 +9,9 @@
 //! A backend's life (a pile above the narrow phase's broadcast threshold, stepped,
 //! snapshotted and restored into a second backend that steps on; then a region's collision
 //! built by `mesh_builder()` as a store's loader builds it, and the asset's two queries)
-//! leaves rayon's global pool unbuilt, so building it afterwards succeeds. The control shows the detector sees a started
-//! pool. Each test needs a process of its own, which nextest gives it.
+//! leaves rayon's global pool unbuilt, so building it afterwards succeeds. The control
+//! shows the detector sees a started pool. Each test needs a process of its own, which
+//! nextest gives it.
 
 #![forbid(unsafe_code)]
 
