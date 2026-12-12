@@ -483,15 +483,29 @@ fn a_block_list_that_is_not_its_sections_binds_is_refused() {
     reseal(&mut moved);
     let index = Container::index(&moved).unwrap();
     assert_eq!(index.binds().unwrap(), BTreeMap::from([first, second]));
-    for region in [REGION, OTHER] {
-        let error = Container::decode_region(&moved, region).unwrap_err();
+    // Every reader of a section's content refuses each of `regions` in `file`.
+    let refused = |file: &[u8], index: &ContainerIndex, regions: &[RegionId]| {
+        for &region in regions {
+            let error = Container::decode_region(file, region).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData, "{error}");
+            let carried = Container::carry(index, region, section_in(file, region)).unwrap();
+            let error = carried.decode().unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData, "{error}");
+        }
+        let error = Container::decode(file).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidData, "{error}");
-        let carried = Container::carry(&index, region, section_in(&moved, region)).unwrap();
-        let error = carried.decode().unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::InvalidData, "{error}");
-    }
-    let error = Container::decode(&moved).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::InvalidData, "{error}");
+    };
+    refused(&moved, &index, &[REGION, OTHER]);
+
+    // `REGION`'s key stated under another `NetId`: the list's length and keys are its
+    // section's, so only the comparison of whole binds refuses it.
+    let mut renamed = file.clone();
+    assert_eq!(renamed[LISTS_AT + 4 + 16], 0x21);
+    renamed[LISTS_AT + 4 + 16] = 0x24;
+    reseal(&mut renamed);
+    let index = Container::index(&renamed).unwrap();
+    assert_eq!(index.binds().unwrap()[&key(1)], NetId::from_bits(0x24).unwrap());
+    refused(&renamed, &index, &[REGION]);
 
     // A player over `u32::MAX`, which a narrowing read would take for player 4.
     let mut over = file.clone();
