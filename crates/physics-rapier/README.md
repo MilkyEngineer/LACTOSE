@@ -20,8 +20,8 @@ restated. This file states what they leave to the backend. Decision D119 is the 
 
 ## The two public items
 
-`mesh_builder() -> Box<dyn MeshBuilder>` is the second, a facade until lane `collision-impl`
-("A region's collision" below; D174). The first is
+`mesh_builder() -> Box<dyn MeshBuilder>` is the second ("A region's collision" below;
+D174). The first is
 `backend(pool: rayon::ThreadPool) -> Box<dyn PhysicsBackend>`. `app` builds the pool, since
 the boundary lint file bans here rayon's pool builders, Rapier's `configure_thread_pool` and
 `clear_thread_pool` (a test that builds a pool lifts the ban on its one item). Off the pool,
@@ -271,12 +271,10 @@ backend stepped on, and the copy restored steps as the first time.
 
 ## A region's collision
 
-**Status: facade** (D174). `crates/physics-api/README.md`, "A region's collision", is the
-contract, and its table "What holds each rule" names the tests. Until lane
-`collision-impl`, `mesh_builder()`'s `build` is `todo!()`, the backend implements neither
-`bind_collision` nor `unbind_collision`, and `tests/collision.rs`'s
-`the_backend_binds_no_mesh_yet` holds it to refusing every bind. What the contract leaves
-to this backend, and the lane owes:
+`crates/physics-api/README.md`, "A region's collision", is the contract (D174), and its
+table "What holds each rule" names the tests. `mesh_builder()` builds the structure below,
+and the backend implements `bind_collision` and `unbind_collision`. What the contract
+leaves to this backend:
 
 - **The structure** is a parry `TriMesh` over the source's vertices and triangles as
   given, made by `TriMesh::with_flags` with `TriMeshFlags::empty()`: the bounding volume
@@ -302,7 +300,7 @@ to this backend, and the lane owes:
   moves, and review holds a change to the type.
 - **The build's thread.** `mesh_builder()` takes no pool and starts no thread: `build`
   runs on the thread that called the loader, a store's `Background` worker, and makes no
-  rayon call, so it never starts the global pool (`tests/global_pool.rs` gains the build
+  rayon call, so it never starts the global pool (`tests/global_pool.rs` runs the build
   and the asset's two queries).
 - **The bind** is one solid collider whose shape is the structure's own `SharedShape`, a
   clone of its `Arc` and never of the mesh, at the origin, with the surface's friction,
@@ -318,9 +316,21 @@ to this backend, and the lane owes:
   not this builder's is refused with `InvalidData`.
 - **The bytes.** A bound collision is written as its key and its `MeshVersion`'s sixteen
   bytes where a collider's shape would be, and a restore from bytes takes the structure
-  from the world it replaces. A world that has never bound a collision writes the bytes
-  it writes today, byte for byte: every recorded `::physics` stream of the existing
-  scenes is unchanged by the lane.
+  from the world it replaces: Rapier's decoder builds every shape it reads anew, so the
+  slot is decoded as a ball of radius zero that stands in for it, and the collider the
+  live world has bound under the key at that version, whose shape is the structure's own
+  `Arc`, is put in its place, its change flags as the bytes record them (a collider not
+  yet stepped on since its bind has all set, one stepped on has none). Bytes that record a
+  collider stepped on, restored into a world that has not stepped since its bind, take
+  one stepped alone in a world of its own on the solver pool, so that restore waits for
+  the pool as a step does and belongs where blocking is allowed; only the provided
+  `restore_copy` of a wrapper that does not forward it reaches that case in shipped code,
+  by the concurrency review's reading.
+  Writing the bytes while a collision is bound clones the collider set once, for the
+  stand-in's slot, which shares the mesh: under 1 µs in release on row 147's sheet
+  (below). A world that has never bound a collision writes the bytes it wrote before the
+  collision existed, byte for byte: every recorded `::physics` stream of the scenes before
+  it is unchanged.
 - **The copy** ("The copy" above) holds each bound structure by a clone of its `Arc`.
 - **What grows with a mesh.** No vertex, triangle or node is in the bytes or in a copy.
   The narrow phase is in both (`src/snapshot.rs`), and against a triangle mesh it holds
@@ -343,25 +353,79 @@ to this backend, and the lane owes:
   ties the cook's count to the solver's: a ball of radius 0.5 m on a mesh at the rule's
   limit holds no more manifolds than the figure. The two figures are provisional, and
   `budgets` sets them.
-- **`structure_hash`** is over a byte image this file states once it exists: the
-  vertices and the triangles as stored and every node of the tree, bounds and links, in
-  storage order, so that a difference in any float the build computed changes it.
-- **The measurements** the lane owes, printed and not asserted. What the budget is set
-  from: the host bytes a cooked byte of a built mesh occupies, and the build's time a
-  triangle. The free's time at the largest budgeted mesh, on the three platforms: the
-  last holder of a structure may be a prediction slot evicted inside a tick, or
-  presentation, and nothing moves the free off a frame (`physics-api`'s README, "Who
-  holds it"), which is accepted at the cost below and is not yet known for an allocator
-  that hands the memory back to the system at once. And, on a quiet machine into a full
-  ring, a slot's take and the step over a mesh at the limit of the cook's density rule,
-  32 triangles' bounding boxes in a cube of edge 1.25 m: fifty balls of radius 0.5 m at
-  rest on a flat sheet at 0.5 m, which is at that limit, beside the same balls on a
-  primitive (the milestone 3 plan's row `collision-impl`). `budgets` sets the rule's two
-  figures from that reading; the rule and its count are lane `cook-collision`'s, and the
-  reading needs no count from the cook.
-  The concurrency review's probe gives the figures to expect (one flat grid a row, built
-  and dropped on a performance core of an Apple M1 at a load average of about 20; a
-  reviewer's probe on a loaded machine, which the lane's own measurement replaces):
+- **`structure_hash`** is `xxh64`, seed zero, of the `TriMesh`'s postcard encoding at the
+  pin (`parry3d-f64` 0.31.1 with its `serde-serialize` feature), taken once at the build:
+  the `Bvh` first, its nodes in storage order (each wide node's two halves, a node's
+  `mins` and `maxs` as three `f64`s each and its `children` and `data` as integers in
+  postcard's varint form), its parents, its leaf node indices, its incremental
+  optimisation state and its free wide nodes; then the vertices as stored, three `f64`s
+  each, and the triangles as three integers each; then the three `Option`s, each `None`,
+  and the flags, empty. So a difference in any float the build computed, or in the
+  tree's shape, changes it. A change of the parry pin that changes that encoding changes
+  the hash, and the recorded session's `structure_hash` with it.
+- **The measurements**, printed and not asserted, each run by hand (the ignored
+  `a_built_mesh_holds_its_host_bytes_and_is_freed_in_a_time` in `tests/memory.rs` and
+  `fifty_balls_at_rest_on_a_sheet_at_the_density_limit_and_on_a_primitive` in
+  `src/cost.rs`). What the budget is set from: the host bytes a cooked byte of a built
+  mesh occupies, and the build's time a triangle. The free's time at the largest budgeted
+  mesh, on the three platforms: the last holder of a structure may be a prediction slot
+  evicted inside a tick, or presentation, and nothing moves the free off a frame
+  (`physics-api`'s README, "Who holds it"), which is accepted at the cost below and is
+  not yet known for an allocator that hands the memory back to the system at once. And,
+  on a quiet machine into a full ring, a slot's take and the step over a mesh at the
+  limit of the cook's density rule, 32 triangles' bounding boxes in a cube of edge
+  1.25 m: fifty balls of radius 0.5 m at rest on a flat sheet at 0.5 m, which is at that
+  limit, beside the same balls on a primitive (the milestone 3 plan's row
+  `collision-impl`). `budgets` sets the rule's two figures from that reading; the rule
+  and its count are lane `cook-collision`'s, and the reading needs no count from the
+  cook.
+
+  On an Apple M1, in release (`--release`), at load
+  averages of 13.09, 17.94 and 18.10 before and 12.92, 17.82 and 18.06 after, one flat
+  grid of 0.5 m cells a row, the host bytes counted on the test thread's tag from before
+  the load to after it, the build and the last drop the median of eleven runs, five for
+  the two largest:
+
+  | Triangles | Cooked bytes | Host bytes live | A cooked byte | Build | A triangle | Last drop, median and most |
+  |---|---|---|---|---|---|---|
+  | 8,192 | 199,744 | 1,445,176 | 7.24 | 2.25 ms | 0.274 µs | 0.5 and 0.9 µs |
+  | 32,768 | 792,640 | 5,773,624 | 7.28 | 10.17 ms | 0.310 µs | 1.8 and 2.6 µs |
+  | 131,072 | 3,158,080 | 23,081,272 | 7.31 | 43.49 ms | 0.332 µs | 2.4 and 2.7 µs |
+  | 524,288 | 12,607,552 | 92,299,576 | 7.32 | 193.07 ms | 0.368 µs | 2.7 and 2.9 µs |
+  | 1,048,352 | 25,195,264 | 184,545,016 | 7.32 | 392.69 ms | 0.375 µs | 3.0 and 3.2 µs |
+
+  About 7.3 host bytes a cooked byte, and 0.27 to 0.38 µs a triangle to build. No figure
+  is budgeted yet, so the largest mesh is the probe's largest; its free took 3.2 µs at the
+  most here, and the free on linux-x64 and windows-x64 is not measured yet. The take's
+  reading, three runs in release at load averages of 13 to 18 on the M1's eight cores,
+  which is not quiet, so a quiet reading may be under these figures: the balls settle and
+  are all awake from tick 11 to tick 32 and all asleep from tick 33, and the ring is full
+  from the first take. On the sheet, 3,200 triangles, each ball holds 32 manifolds, the
+  rule's limit, and 6 contact points: 1,600 manifolds and 300 points in 50 pairs, and
+  408,369 snapshot bytes. Awake, a take's median was 87.5, 103.6 and 83.6 µs and a step's
+  103.7, 151.6 and 99.6 µs; asleep, a take's 44.6, 44.2 and 44.5 µs and a step's 8.1, 7.7
+  and 8.0 µs. On a cuboid floor, 50 manifolds and 50 points, 95,991 bytes: awake, a take's
+  median 17.4, 16.6 and 16.5 µs and a step's 37.7, 37.7 and 37.5 µs; asleep, 16.0, 15.2
+  and 15.9 µs and 6.5, 6.4 and 6.7 µs. A first set at load averages of 38.20, 23.16 and
+  19.69 read an awake take of 100.1 to 105.8 µs on the sheet and 19.0 to 21.6 µs on the
+  floor, and a later set at 8.26, 6.47 and 9.84 one of 85.9, 85.9 and 88.5 µs on the sheet
+  and 16.3, 16.8 and 15.9 µs on the floor. So a slot's take over a sheet at the rule's
+  limit, while the balls are awake, is a median take of 84 to 104 µs at loads 8 to 18, and
+  100 to 106 at 38, none of them quiet, against architecture section 22's 100 µs: a
+  finding for `budgets`, which owes a quiet re-read, and the manifolds and not the contact
+  points carry it: 32 times the floor's manifolds and 6 times its points cost 5 to 6 times
+  its take. One write of the backend's bytes took at the median 195.8 to 208.5 µs awake
+  and 180.4 to 181.7 µs asleep on the sheet, 408,369 bytes, against 50.9 to 51.8 µs and
+  50.9 to 51.2 µs on the floor, 95,991 bytes: the gap follows the bytes, which the sheet's
+  1,600 manifolds against the floor's 50 make, a note for `budgets`. While a collision is
+  bound the write also clones the collider set once for the stand-in's slot, which shares
+  the mesh, so the clone costs about the same on both scenes: the later set timed one
+  clone a tick, 0.88 µs at the median on the sheet and 1.00 µs on the floor in each of its
+  three runs, under 1% of the write. A prediction slot is a copy (D143) and writes no
+  bytes.
+
+  The concurrency review's earlier probe (one flat grid a row, built and dropped on a
+  performance core of an Apple M1 at a load average of about 20):
 
   | Triangles | Host bytes live | Build | Last drop, median | Collider-set clone |
   |---|---|---|---|---|
@@ -371,15 +435,36 @@ to this backend, and the lane owes:
   | 524,288 | 92,299,536 | 177 ms | 1.6 µs | 0.38 µs |
   | 1,048,352 | 184,544,976 | 308 ms | 1.3 µs | 0.42 µs |
 
-  About 0.3 µs a triangle to build, about 7.3 host bytes a cooked byte, a clone of the
-  collider set that does not grow with the mesh, and a last drop of 22 µs at the most.
-  Not measured: x86-64, Windows and Linux, where the free of 185 MB may take
-  milliseconds, and an efficiency core.
+  A clone of the collider set does not grow with the mesh, and the probe's last drop was
+  22 µs at the most. Not measured: x86-64, Windows and Linux, where the free of 185 MB may
+  take milliseconds, and an efficiency core.
 - **The build is sequential.** At the pin parry's build of a `TriMesh` with no flag
   (`TriMesh::with_flags`, the binned `Bvh` build and its refit) makes no rayon call and
   reaches no `libm` function, by the concurrency review's reading; the trace below is
   what shows it at run time.
-- **The trace** of D145 over the lane's tests, before its first recorded scene.
+- **The trace** of D145, on macOS, before the first recorded scene over a mesh, at load
+  averages of 2.32, 3.43 and 8.25: an interposer of sixteen functions of the platform
+  maths library, the seven the integration test binary imports (`acos`, `cos`, `exp`,
+  `fmod`, `log2`, `pow` and `sin`) among them, one test a process. The tests traced:
+  `recorded::a_region_collision_is_recorded`, whose terrain scene steps spheres, capsules
+  and cuboids in contact with a mesh; every test of `tests/collision.rs`, the build, the
+  asset's two queries and, in `the_world_queries_meet_a_bound_mesh`, the world's three
+  over a bound mesh; `reload::a_reload_in_place_over_a_collision_is_a_fresh_process`; the
+  unit tests `a_bound_mesh_has_no_mass_and_no_flag` and
+  `a_bound_mesh_is_the_structures_own_shape`; and `tests/global_pool.rs`. Every call is
+  `log2`, from `optimization_config` through `Bvh::optimize_incremental` of the broad
+  phase inside `detect_collisions`, the site D145 closed for every leaf count up to twenty
+  million: a bound collision is one more leaf. The build, the bind and the queries reach
+  no function of the library, and nothing calls `acos` or `cos`: the routes D174 refuses
+  are not reached. The control, `recorded::a_server_scene`, which binds no mesh, reaches
+  the same site and no other. After the first review the same interposer ran over the unit
+  test `a_byte_restore_puts_the_structures_own_shape_where_the_bytes_name_it`, which takes
+  the stand-in's lone step once, and over `lactose-predict`'s
+  `a_rollback_over_a_region_collision_restores_no_mesh` and
+  `a_wrapped_backend_binds_a_region_collision_and_rolls_it_back`: the first made 80 calls,
+  every one `log2` from `optimization_config` under `Bvh::optimize_incremental`, called by
+  the broad phase's update or its deferred optimisation inside `detect_collisions`, the
+  same site; the two of `lactose-predict` called no function of the library.
 
 ## Known gaps
 

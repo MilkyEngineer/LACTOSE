@@ -11,10 +11,10 @@ use crate::common;
 use common::*;
 use lactose_core::{Result, StableKey};
 use lactose_ecs::{Mut, Res, SystemSet, World, WorldKind, system};
-use lactose_math::Scalar;
+use lactose_math::{Scalar, Vec3};
 use lactose_physics_api::{
     CollisionGroups, Physics, PhysicsConfig, QueryFilter, Ray, Shape, Transform, Velocity,
-    register_systems, register_types, sets, setup,
+    collision_key, register_systems, register_types, sets, setup,
 };
 use lactose_reflect::component;
 use lactose_sim::{Registration, Simulation, SimulationBuilder, Stage, TickInput, TypeTable};
@@ -188,4 +188,56 @@ fn another_exclusive_post_system_fails_to_build_until_app_orders_it() {
         r.order(&sets::WRITE_BACK, &OTHER_EXCLUSIVE_SET);
     })
     .unwrap();
+}
+
+#[test]
+fn a_query_names_a_collision_by_its_key() {
+    let mut h = Harness::new(WorldKind::Server);
+    let below = key(1);
+    // A fixed sphere under a floor in group two.
+    h.spawn(below, (at(2, -2, 2), sphere()));
+    let mut floor = square(8, 0);
+    floor.surface.groups = CollisionGroups::new(2, u32::MAX);
+    h = h.run_with(tables([(REGION, table(&[mesh(REGION, 1, &floor)]))]));
+    let collided = collision_key(REGION);
+    let physics = h.physics();
+    assert_eq!(physics.collision_region(collided), Some(REGION));
+    assert_eq!(physics.collision_region(below), None);
+    assert!(!physics.is_body(collided));
+    assert_eq!(physics.body_count(), 1);
+
+    let down = Ray::new(v(2, 5, 2), v(0, -1, 0), Scalar::from_i32(100));
+    let hit = physics.cast_ray(&down, &QueryFilter::ALL).unwrap();
+    assert_eq!(
+        (hit.body, hit.distance, hit.point, hit.normal),
+        (collided, Scalar::from_i32(5), v(2, 0, 2), v(0, 1, 0))
+    );
+    // Excluded by its key, or left out by its groups, the floor lets the ray through.
+    let excluding = QueryFilter { exclude: Some(collided), ..QueryFilter::ALL };
+    let beyond = physics.cast_ray(&down, &excluding).unwrap();
+    assert_eq!((beyond.body, beyond.distance), (below, Scalar::from_f64(6.5)));
+    let group_one = QueryFilter { groups: CollisionGroups::new(1, 1), ..QueryFilter::ALL };
+    assert_eq!(physics.cast_ray(&down, &group_one).unwrap().body, below);
+    // From under it: the same triangle, its normal on the side the ray came from.
+    let up = Ray::new(v(5, -1, 5), v(0, 1, 0), Scalar::from_i32(100));
+    let under = physics.cast_ray(&up, &QueryFilter::ALL).unwrap();
+    assert_eq!((under.body, under.distance, under.normal), (collided, Scalar::ONE, v(0, -1, 0)));
+
+    let ball = Shape::sphere(Scalar::HALF);
+    let swept = physics
+        .cast_shape(&ball, &at(2, 5, 2), v(0, -1, 0), Scalar::from_i32(100), &QueryFilter::ALL)
+        .unwrap();
+    assert_eq!((swept.body, swept.distance), (collided, Scalar::from_f64(4.5)));
+    let mut hits = Vec::new();
+    let touching =
+        Transform::at(Vec3::new(Scalar::from_i32(2), Scalar::from_f64(0.25), Scalar::from_i32(2)));
+    physics.overlap(&ball, &touching, &QueryFilter::ALL, &mut hits);
+    assert_eq!(hits, [collided]);
+    // A shape that touches no triangle overlaps nothing: a mesh has no inside.
+    hits.clear();
+    physics.overlap(&ball, &at(2, 3, 2), &QueryFilter::ALL, &mut hits);
+    physics.overlap(&ball, &at(2, -5, 2), &QueryFilter::ALL, &mut hits);
+    assert_eq!(hits, []);
+    physics.overlap(&ball, &touching, &group_one, &mut hits);
+    assert_eq!(hits, []);
 }

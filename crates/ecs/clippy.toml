@@ -429,6 +429,18 @@ disallowed-methods = [
   { path = "rayon::str::ParallelString::par_split_ascii_whitespace", reason = "architecture section 16: off the solver pool, rayon starts its global pool, sized by the core count", allow-invalid = true },
   { path = "rayon::str::ParallelString::par_matches", reason = "architecture section 16: off the solver pool, rayon starts its global pool, sized by the core count", allow-invalid = true },
   { path = "rayon::str::ParallelString::par_match_indices", reason = "architecture section 16: off the solver pool, rayon starts its global pool, sized by the core count", allow-invalid = true },
+  # D174: a region's collision is one built structure that every world bound to it shares, read
+  # from any thread. No engine code reads how many hold it to decide anything, takes `&mut`
+  # through a shared one, or asks a bound collider's shape for its mass. The one count read is
+  # `lactose_physics_api::conformance::holders`, under its own `expect`; a buffer a crate owns
+  # alone, whose `get_mut` asserts it unshared, lifts the lint the same way on its one item.
+  { path = "std::sync::Arc::strong_count", reason = "D174: how many hold a shared value is not a simulation input" },
+  { path = "std::sync::Arc::get_mut", reason = "D174: a shared structure is never written through" },
+  { path = "std::sync::Arc::make_mut", reason = "D174: a shared structure is never written through, nor copied to be" },
+  { path = "parry3d_f64::shape::SharedShape::make_mut", reason = "D174: a bound collider's shape is the structure's own, never copied or written", allow-invalid = true },
+  { path = "rapier3d_f64::geometry::Collider::shape_mut", reason = "D174: a bound collider's shape is the structure's own, never copied or written", allow-invalid = true },
+  { path = "rapier3d_f64::geometry::Collider::volume", reason = "D174: a bound collision has no mass; nothing asks its shape for one", allow-invalid = true },
+  { path = "rapier3d_f64::geometry::Collider::density", reason = "D174: a bound collision has no mass; nothing asks its shape for one", allow-invalid = true },
 ]
 
 disallowed-types = [

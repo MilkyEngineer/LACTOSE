@@ -22,28 +22,39 @@
 //! # Ok(()) }
 //! ```
 
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
+use lactose_asset_api::{
+    Asset, AssetHandle, AssetId, AssetKind, AssetVersion, Loader, PinnedTable, UntypedHandle,
+    VersionTable,
+};
 use lactose_core::{EntityRef, Error, ErrorKind, NetId, PlayerId, Result, StableKey, Tick, xxh64};
 use lactose_ecs::{
     ChannelWriter, ClaimedBy, Commands, Executor, LayoutConfig, Mut, OwnedBy, RegionConfig,
     RegionId, RegionMode, Res, StableKeyOf, SystemSet, World, WorldKind, system,
 };
-use lactose_math::{Quat, Scalar, Vec3};
+use lactose_math::{Canonical, Quat, Scalar, Vec3};
 use lactose_sim::{
     CurrentTick, Registration, Simulation, SimulationBuilder, Stage, TickInput, TypeTable,
 };
 
-use crate::backend::{BodyDesc, BodyState, PhysicsBackend, StepInput, StepOutput};
-use crate::collision::{CollisionMesh, MeshBuilder};
+use crate::backend::{BackendCopy, BodyDesc, BodyState, PhysicsBackend, StepInput, StepOutput};
+use crate::collision::{
+    BoundCollision, BuiltMesh, CollisionMesh, CollisionMeshLoader, CollisionRefusal,
+    CollisionStats, MeshBuilder, MeshHit, MeshSource, MeshSurface, MeshVersion, collision_asset,
+    collision_key, collision_name,
+};
 use crate::command::{PhysicsCommand, PhysicsCommands, PhysicsExt};
 use crate::components::{
     BodyHandle, BodyType, Collider, Joint, JointHandle, JointKind, RigidBody, Shape, Transform,
     Velocity, locked_axes,
 };
-use crate::query::{QueryFilter, Ray};
+use crate::event::ContactPhase;
+use crate::query::{QueryFilter, Ray, RayHit, ShapeHit};
 use crate::service::{
-    PhysicsConfig, copy_and_backend_bytes, register_types, restore, setup, snapshot,
+    Physics, PhysicsConfig, copy_and_backend_bytes, register_types, restore, setup, snapshot,
 };
 use crate::systems::register_systems;
 use crate::validity::Invalid;
@@ -1176,9 +1187,8 @@ pub struct CollisionReport {
 /// [`MeshSource`]: crate::MeshSource
 /// [`MeshSource::encode`]: crate::MeshSource::encode
 /// [`CollisionMeshLoader`]: crate::CollisionMeshLoader
-#[expect(unused_variables, reason = "facade: `collision-impl` writes the body")]
 pub fn terrain(builder: Box<dyn MeshBuilder>) -> Result<CollisionMesh> {
-    todo!("collision-impl")
+    load(&CollisionMeshLoader::new(builder), &terrain_source())
 }
 
 /// How many hold the structure `mesh` was built into: one for the asset, one for each
@@ -1191,6 +1201,10 @@ pub fn terrain(builder: Box<dyn MeshBuilder>) -> Result<CollisionMesh> {
 /// counts holders of the structure the builder returned and cannot see a copy a backend
 /// made of what is inside it.
 #[must_use]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the one count the boundary's lint file allows: a test's reading of holders (D174)"
+)]
 pub fn holders(mesh: &CollisionMesh) -> usize {
     Arc::strong_count(mesh.built())
 }
@@ -1251,7 +1265,8 @@ pub fn holders(mesh: &CollisionMesh) -> usize {
 ///   vertex, triangle or node of the mesh. (With a body in reach they also carry its
 ///   contact state against the mesh, which a backend holds a triangle in reach; this
 ///   requirement has no body so that the meshes alone differ.) Each then restores those
-///   bytes and keeps its own mesh; a third, with nothing bound, refuses them with
+///   bytes and, stepped once, since a query admits a collision from a step, a ray from
+///   below finds its own mesh; a third, with nothing bound, refuses them with
 ///   `NotFound` and is unchanged; and the first, restoring the bytes of an empty world,
 ///   has nothing bound.
 ///
@@ -1264,7 +1279,6 @@ pub fn holders(mesh: &CollisionMesh) -> usize {
 /// [`CollisionMeshLoader`]: crate::CollisionMeshLoader
 /// [`collision_asset`]: crate::collision_asset
 /// [`collision_key`]: crate::collision_key
-#[expect(unused_variables, reason = "facade: `collision-impl` writes the body")]
 pub fn region_collision(
     executor: &Executor,
     new_backend: &dyn Fn() -> Box<dyn PhysicsBackend>,
@@ -1272,7 +1286,137 @@ pub fn region_collision(
     config: PhysicsConfig,
     layout: LayoutConfig,
 ) -> Result<CollisionReport> {
-    todo!("collision-impl")
+    let (loader, builds) = Counted::loader(builder);
+    let source = terrain_source();
+    let width = Scalar::from_u32(TERRAIN_CELLS);
+    let handle = |region: RegionId, bits: u64, source: &MeshSource| -> Result<UntypedHandle> {
+        let mesh = load(&loader, source)?;
+        Ok(UntypedHandle::new(collision_asset(region).id(), version(bits), mesh))
+    };
+    let first = handle(REGION, 1, &source)?;
+    let second = handle(REGION, 2, &raised(&source))?;
+    let beside = handle(BESIDE, 1, &moved(&source, width))?;
+    let over = handle(OVER, 1, &one_triangle_more(&source))?;
+    let typed = |handle: &UntypedHandle| {
+        handle
+            .clone()
+            .downcast::<CollisionMesh>()
+            .map_err(|failure| mismatch(format!("a mesh's handle is not a mesh: {failure:?}")))
+    };
+    let meshes = Meshes {
+        first: typed(&first)?,
+        second: typed(&second)?,
+        beside: typed(&beside)?,
+        over: typed(&over)?,
+    };
+    let arrived: BTreeMap<RegionId, PinnedTable> = [
+        (REGION, collision_table(REGION, 1, &first)?),
+        (BESIDE, collision_table(BESIDE, 1, &beside)?),
+        (OVER, collision_table(OVER, 1, &over)?),
+    ]
+    .into();
+    let reloaded = collision_table(REGION, 2, &second)?;
+    let input = |tick: u32| {
+        let mut input = TickInput::default();
+        if tick == 1 {
+            input.assets.clone_from(&arrived);
+        }
+        if tick == COLLISION_RELOAD_TICK {
+            input.assets.insert(REGION, reloaded.clone());
+        }
+        if tick == COLLISION_UNLOAD_TICK {
+            input.unloaded.insert(BESIDE);
+        }
+        input
+    };
+
+    let config = PhysicsConfig { region_collision_bytes: meshes.first.cooked_len(), ..config };
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let watched = Watched {
+        backend: new_backend(),
+        seen: Arc::clone(&seen),
+        collisions: [REGION, BESIDE, OVER].map(collision_key),
+    };
+    let mut types = TypeTable::new();
+    register_types(&mut types)?;
+    let mut simulation = SimulationBuilder::new(WorldKind::Prediction, types)
+        .layout(layout)
+        .setup(move |world| setup(world, Box::new(watched), config))
+        .systems(register_systems)
+        .systems(register_collision_scene)
+        .build()?;
+    let built = *simulation.world().layout();
+    if built != layout {
+        return Err(mismatch(format!("the world reports the layout {built:?}, not {layout:?}")));
+    }
+    spawn_collision_scene(simulation.world_mut())?;
+
+    let (mut first_run, mut physics, mut saved) = (Vec::new(), Vec::new(), None);
+    for tick in 1..=COLLISION_TICKS {
+        simulation = executor.block_on(simulation.step(executor, input(tick)))?;
+        first_run.push((simulation.tick(), simulation.hash()?));
+        physics.push((simulation.tick(), snapshot(simulation.world())?.hash()));
+        if tick == COLLISION_SNAPSHOT_TICK {
+            saved = Some((simulation.world().snapshot(), snapshot(simulation.world())?));
+        }
+        let moment = Moment { tick, saved: saved.is_some() };
+        check_collisions(simulation.world(), &meshes, moment, &format!("after tick {tick}"))?;
+    }
+    {
+        let seen = seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(wrong) = &seen.wrong {
+            return Err(mismatch(wrong.clone()));
+        }
+        if let Some(index) = (0..WALKERS).find(|&index| !seen.landed.contains(&walker(index))) {
+            return Err(mismatch(format!(
+                "walker {index} never started a contact with a collision"
+            )));
+        }
+    }
+    let (world_snapshot, physics_snapshot) = saved.expect("the run passes the snapshot tick");
+    let snapshot_bytes = physics_snapshot.size_in_bytes();
+    simulation.world_mut().restore(&world_snapshot)?;
+    restore(simulation.world_mut(), &physics_snapshot)?;
+    let restored = Moment { tick: COLLISION_SNAPSHOT_TICK, saved: true };
+    check_collisions(simulation.world(), &meshes, restored, "after the restore")?;
+
+    let mut resumed = Vec::new();
+    for tick in COLLISION_SNAPSHOT_TICK + 1..=COLLISION_TICKS {
+        simulation = executor.block_on(simulation.step(executor, input(tick)))?;
+        let hashes = (simulation.hash()?, snapshot(simulation.world())?.hash());
+        resumed.push((simulation.tick(), hashes.0));
+        let index = (tick - 1) as usize;
+        if hashes != (first_run[index].1, physics[index].1) {
+            return Err(mismatch(format!(
+                "after tick {tick} of the resumed run, the world and physics hashes \
+                 {:#018x} and {:#018x} differ from the first run's {:#018x} and {:#018x}",
+                hashes.0, hashes.1, first_run[index].1, physics[index].1
+            )));
+        }
+        let moment = Moment { tick, saved: true };
+        check_collisions(
+            simulation.world(),
+            &meshes,
+            moment,
+            &format!("after resumed tick {tick}"),
+        )?;
+        if let Some(wrong) = &seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner).wrong {
+            return Err(mismatch(wrong.clone()));
+        }
+    }
+    // Relaxed: every load ran on this thread (`Counted::build`).
+    let built = builds.load(Ordering::Relaxed);
+    if built != 4 {
+        return Err(mismatch(format!("the builder was called {built} times for four meshes")));
+    }
+    bytes_carry_the_reference(new_backend, &loader, &meshes.first)?;
+    Ok(CollisionReport {
+        first: first_run,
+        resumed,
+        physics,
+        snapshot_bytes,
+        structure_hash: meshes.first.structure_hash(),
+    })
 }
 
 /// Asks `mesh`, which [`terrain`] made, a fixed list of rays and sphere casts through
@@ -1295,16 +1439,38 @@ pub fn region_collision(
 /// height; rays past each side of the grid and rays whose `max_distance` ends short of
 /// the surface, which must miss; a sphere of radius one half cast down onto the inside of
 /// a triangle, which must stop where it first touches, at a distance within `1e-9` of the
-/// exact one; a sphere that starts touching, which must answer a distance of zero; a
-/// sphere cast along x above the highest vertex, which must miss; and each parameter the
+/// exact one; a sphere that starts touching, moving down, up or along x, which must answer
+/// a distance of zero whichever way it moves; a sphere cast along x above the highest
+/// vertex, which must miss; and each parameter the
 /// query-parameter rule refuses (an origin or centre that is not finite, a direction that
 /// does not normalise, a `max_distance` that is NaN, infinite or negative, a radius that
 /// is NaN, infinite, zero or negative), which must answer nothing.
 ///
 /// Fails with `InvalidData` naming the first row, in the order asked, answered otherwise.
-#[expect(unused_variables, reason = "facade: `collision-impl` writes the body")]
 pub fn mesh_queries(mesh: &CollisionMesh, first: usize) -> Result<u64> {
-    todo!("collision-impl")
+    let rows = query_rows(&terrain_source());
+    let mut answers = vec![None; rows.len()];
+    for index in (0..rows.len()).map(|step| (first + step) % rows.len()) {
+        let row = &rows[index];
+        let answer = row.ask(mesh);
+        if let Some(wrong) = row.wrong(answer) {
+            return Err(mismatch(format!("mesh_queries row {index}, {}: {wrong}", row.what)));
+        }
+        answers[index] = answer;
+    }
+    let mut bytes = Vec::new();
+    for answer in answers {
+        match answer {
+            None => bytes.push(0),
+            Some(hit) => {
+                bytes.push(1);
+                bytes.extend_from_slice(&hit.distance.to_canonical_bytes());
+                bytes.extend_from_slice(hit.point.to_canonical_bytes().as_ref());
+                bytes.extend_from_slice(hit.normal.to_canonical_bytes().as_ref());
+            }
+        }
+    }
+    Ok(xxh64(&bytes, 0))
 }
 
 /// Holds the loader and a builder to the mesh rules (`README.md`, "A region's collision"):
@@ -1317,20 +1483,22 @@ pub fn mesh_queries(mesh: &CollisionMesh, first: usize) -> Result<u64> {
 /// each mesh [`MeshSource::validate`] refuses, written by an encoder that does not
 /// validate, with `validate`'s own message: a friction and a restitution that are NaN,
 /// infinite and negative, no triangle, a vertex with a NaN (in a NaN's other encoding
-/// too) and with an infinite component, an index equal to the vertex count, a triangle
-/// that repeats an index, and one that names two equal vertices (`InvalidData`); and the
-/// terrain's bytes with one scalar written as `-0.0`, in turn a vertex's zero component,
-/// the friction and the restitution, each refused by the decode, naming the field
-/// (`InvalidData`): the cooked form holds no `-0.0`.
+/// too), with an infinite component and with a component just past `f32::MAX` in either
+/// sign, an index equal to the vertex count, a triangle that repeats an index, one that
+/// names two equal vertices, and one whose first and last vertices are equal
+/// (`InvalidData`); and the terrain's bytes with one scalar written as `-0.0`, in turn a
+/// vertex's zero component, the friction and the restitution, each refused by the decode,
+/// naming the field (`InvalidData`): the cooked form holds no `-0.0`.
 ///
 /// Accepted, built, and answering a ray onto them with a finite hit: a single triangle;
 /// three distinct collinear points beside a triangle with area; a vertex no triangle
 /// names; two equal triangles; two triangles that cross; a friction and a restitution of
-/// zero; a restitution above one; vertices a million units from the origin; and a source
-/// whose friction, restitution and several vertex components are `-0.0`, which
-/// [`MeshSource::encode`] writes as the bytes of the same source with `0.0` in their
-/// place. [`MeshSource::encode`] of each accepted mesh decodes to the same value, a
-/// `-0.0` read as `0.0`, and encodes again to the same bytes.
+/// zero; a restitution above one; vertices a million units from the origin; a triangle
+/// whose components reach `f32::MAX`; and a source whose friction, restitution and
+/// several vertex components are `-0.0`, which [`MeshSource::encode`] writes as the bytes
+/// of the same source with `0.0` in their place. [`MeshSource::encode`] of each accepted
+/// mesh decodes to the same value, a `-0.0` read as `0.0`, and encodes again to the same
+/// bytes.
 ///
 /// Of the value alone, with no bytes: [`MeshSource::validate`] and
 /// [`MeshSource::encode`] refuse a triangle whose two vertices differ only in the sign of
@@ -1341,7 +1509,1167 @@ pub fn mesh_queries(mesh: &CollisionMesh, first: usize) -> Result<u64> {
 /// [`CollisionMeshLoader`]: crate::CollisionMeshLoader
 /// [`MeshSource::validate`]: crate::MeshSource::validate
 /// [`MeshSource::encode`]: crate::MeshSource::encode
-#[expect(unused_variables, reason = "facade: `collision-impl` writes the body")]
 pub fn mesh_validity(builder: Box<dyn MeshBuilder>) -> Result<()> {
-    todo!("collision-impl")
+    let (loader, builds) = Counted::loader(builder);
+    let refused = |what: &str,
+                   bytes: &[u8],
+                   dependencies: &[AssetId],
+                   kind: ErrorKind,
+                   message: &dyn Fn(&str) -> bool| {
+        // Relaxed, here and below: every load runs on this thread (`Counted::build`).
+        let before = builds.load(Ordering::Relaxed);
+        let answer = match loader.load(bytes, dependencies) {
+            Ok(_) => Err(mismatch(format!("{what}: loaded, but the rules refuse it"))),
+            Err(error) if error.kind() != kind => Err(mismatch(format!(
+                "{what}: refused with {:?}, not {kind:?}: {error}",
+                error.kind()
+            ))),
+            Err(error) if !message(error.message()) => {
+                Err(mismatch(format!("{what}: refused with the message {:?}", error.message())))
+            }
+            Err(_) => Ok(()),
+        };
+        if answer.is_ok() && builds.load(Ordering::Relaxed) != before {
+            return Err(mismatch(format!("{what}: refused after a build")));
+        }
+        answer
+    };
+    let any = |_: &str| true;
+    let source = terrain_source();
+    let mut terrain = Vec::new();
+    source.encode(&mut terrain)?;
+    let vertices = source.vertices.len();
+
+    for length in 0..terrain.len() {
+        refused(
+            &format!("the terrain's first {length} bytes"),
+            &terrain[..length],
+            &[],
+            ErrorKind::InvalidData,
+            &any,
+        )?;
+    }
+    let mut longer = terrain.clone();
+    longer.push(0);
+    refused("the terrain's bytes and one more", &longer, &[], ErrorKind::InvalidData, &any)?;
+    refused(
+        "format version two",
+        &with_u32(&terrain, 0, 2),
+        &[],
+        ErrorKind::VersionMismatch,
+        &any,
+    )?;
+    let other_width = if Scalar::BYTES == 8 { 4 } else { 8 };
+    refused(
+        "another scalar width",
+        &with_u32(&terrain, 4, other_width),
+        &[],
+        ErrorKind::VersionMismatch,
+        &any,
+    )?;
+    refused(
+        "a vertex count the bytes cannot hold",
+        &with_u32(&terrain, VERTICES_AT, u32::MAX),
+        &[],
+        ErrorKind::InvalidData,
+        &any,
+    )?;
+    refused(
+        "a triangle count the bytes cannot hold",
+        &with_u32(&terrain, triangles_at(vertices), u32::MAX),
+        &[],
+        ErrorKind::InvalidData,
+        &any,
+    )?;
+    refused(
+        "a dependency",
+        &terrain,
+        &[collision_asset(REGION).id()],
+        ErrorKind::InvalidData,
+        &any,
+    )?;
+
+    let surfaced = |friction: Scalar, restitution: Scalar| MeshSource {
+        surface: MeshSurface { friction, restitution, ..MeshSurface::default() },
+        ..single()
+    };
+    let at_vertex = |component: Scalar| {
+        let mut source = single();
+        source.vertices[1].y = component;
+        source
+    };
+    let with_triangle = |triangle: [u32; 3], extra: Option<Vec3>| {
+        let mut source = single();
+        source.vertices.extend(extra);
+        source.triangles.push(triangle);
+        source
+    };
+    let (nan, infinite, negative) = (Scalar::NAN, Scalar::INFINITY, -Scalar::ONE);
+    // The next scalar past `f32::MAX` in magnitude, or an infinity where a scalar is an `f32`.
+    let over = Scalar::from_f64(f64::from(f32::MAX) * (1.0 + f64::EPSILON));
+    let invalid = [
+        ("a NaN friction", surfaced(nan, Scalar::ZERO)),
+        ("an infinite friction", surfaced(infinite, Scalar::ZERO)),
+        ("a negative friction", surfaced(negative, Scalar::ZERO)),
+        ("a NaN restitution", surfaced(Scalar::HALF, nan)),
+        ("an infinite restitution", surfaced(Scalar::HALF, infinite)),
+        ("a negative restitution", surfaced(Scalar::HALF, negative)),
+        ("no triangle", MeshSource { triangles: Vec::new(), ..single() }),
+        ("a vertex with a NaN", at_vertex(nan)),
+        ("a vertex with an infinite component", at_vertex(infinite)),
+        ("a component just over `f32::MAX`", at_vertex(over)),
+        ("a component just under `-f32::MAX`", at_vertex(-over)),
+        ("an index equal to the vertex count", with_triangle([0, 1, 3], None)),
+        ("a triangle that repeats an index", with_triangle([0, 2, 2], None)),
+        ("a triangle that names two equal vertices", with_triangle([0, 1, 3], Some(Vec3::Z))),
+        (
+            "a triangle whose first and last vertices are equal",
+            with_triangle([3, 1, 0], Some(Vec3::ZERO)),
+        ),
+    ];
+    for (what, source) in &invalid {
+        let expected = match source.validate() {
+            Ok(()) => return Err(mismatch(format!("{what}: `validate` accepts it"))),
+            Err(error) => error.message().to_owned(),
+        };
+        refused(what, &unchecked(source), &[], ErrorKind::InvalidData, &|message| {
+            message == expected
+        })?;
+    }
+    // A NaN's other encoding: the bit below the canonical NaN's payload flipped.
+    let other_nan = Scalar::NAN.to_canonical_bits() ^ 1;
+    let source = at_vertex(Scalar::ZERO);
+    let Err(expected) = at_vertex(nan).validate() else {
+        return Err(mismatch("a vertex with a NaN: `validate` accepts it"));
+    };
+    refused(
+        "a vertex with a NaN in another encoding",
+        &with_scalar(&unchecked(&source), VERTICES_AT + 4 + 4 * Scalar::BYTES, other_nan),
+        &[],
+        ErrorKind::InvalidData,
+        &|message| message == expected.message(),
+    )?;
+    let negative_zero = Scalar::from_f64(-0.0).to_canonical_bits();
+    for (what, at, field) in [
+        (
+            "a vertex's zero component written `-0.0`",
+            VERTICES_AT + 4,
+            "`MeshSource::vertices[0].x`",
+        ),
+        ("the friction written `-0.0`", FRICTION_AT, "`MeshSurface::friction`"),
+        ("the restitution written `-0.0`", RESTITUTION_AT, "`MeshSurface::restitution`"),
+    ] {
+        let bytes = with_scalar(&terrain, at, negative_zero);
+        refused(what, &bytes, &[], ErrorKind::InvalidData, &|message| message.contains(field))?;
+    }
+
+    let far = Scalar::from_i32(1_000_000);
+    let crossing = MeshSource {
+        vertices: vec![
+            Vec3::ZERO,
+            Vec3::Z * Scalar::TWO,
+            Vec3::X * Scalar::TWO,
+            Vec3::new(Scalar::HALF, -Scalar::ONE, Scalar::HALF),
+            Vec3::new(Scalar::HALF, Scalar::ONE, Scalar::HALF),
+            Vec3::new(Scalar::TWO, Scalar::ZERO, Scalar::TWO),
+        ],
+        triangles: vec![[0, 1, 2], [3, 4, 5]],
+        surface: MeshSurface::default(),
+    };
+    let most = Scalar::from_f32(f32::MAX);
+    let zero = Scalar::from_f64(-0.0);
+    let signed = MeshSource {
+        vertices: vec![
+            Vec3::new(zero, zero, zero),
+            Vec3::new(zero, zero, Scalar::ONE),
+            Vec3::new(Scalar::ONE, zero, zero),
+        ],
+        triangles: vec![[0, 1, 2]],
+        surface: MeshSurface { friction: zero, restitution: zero, ..MeshSurface::default() },
+    };
+    let accepted = [
+        ("a single triangle", single()),
+        (
+            "three distinct collinear points beside a triangle",
+            MeshSource {
+                vertices: [
+                    single().vertices,
+                    vec![Vec3::ONE, Vec3::ONE * Scalar::TWO, Vec3::ONE * Scalar::from_i32(3)],
+                ]
+                .concat(),
+                triangles: vec![[0, 1, 2], [3, 4, 5]],
+                surface: MeshSurface::default(),
+            },
+        ),
+        (
+            "a vertex no triangle names",
+            MeshSource { vertices: [single().vertices, vec![Vec3::ONE]].concat(), ..single() },
+        ),
+        ("two equal triangles", MeshSource { triangles: vec![[0, 1, 2], [0, 1, 2]], ..single() }),
+        ("two triangles that cross", crossing),
+        ("a friction and a restitution of zero", surfaced(Scalar::ZERO, Scalar::ZERO)),
+        ("a restitution above one", surfaced(Scalar::HALF, Scalar::TWO)),
+        (
+            "vertices a million units from the origin",
+            MeshSource {
+                vertices: single()
+                    .vertices
+                    .iter()
+                    .map(|&vertex| vertex + Vec3::ONE * far)
+                    .collect(),
+                ..single()
+            },
+        ),
+        (
+            "a triangle whose components reach `f32::MAX`",
+            MeshSource {
+                vertices: vec![Vec3::ZERO, Vec3::Z * most, Vec3::X * most],
+                triangles: vec![[0, 1, 2]],
+                surface: MeshSurface::default(),
+            },
+        ),
+        ("a source with `-0.0`s", signed),
+    ];
+    for (what, source) in &accepted {
+        let mut bytes = Vec::new();
+        source
+            .encode(&mut bytes)
+            .map_err(|error| mismatch(format!("{what}: `encode` refuses it: {error}")))?;
+        // Relaxed, here and below: every load runs on this thread (`Counted::build`).
+        let before = builds.load(Ordering::Relaxed);
+        let mesh = loader
+            .load(&bytes, &[])
+            .map_err(|error| mismatch(format!("{what}: refused: {error}")))?;
+        if builds.load(Ordering::Relaxed) != before + 1 {
+            return Err(mismatch(format!("{what}: not built once")));
+        }
+        // Down onto the first triangle's centroid, from above every vertex.
+        let (point, _) = centroid(source, 0);
+        let ray = Ray {
+            origin: Vec3::new(point.x, point.y + Scalar::from_i32(10), point.z),
+            direction: -Vec3::Y,
+            max_distance: Scalar::from_i32(100),
+        };
+        if !mesh.cast_ray(&ray).is_some_and(|hit| hit.distance.is_finite()) {
+            return Err(mismatch(format!(
+                "{what}: a ray onto it answers {:?}",
+                mesh.cast_ray(&ray)
+            )));
+        }
+        let decoded = MeshSource::decode(&bytes)?;
+        let mut again = Vec::new();
+        decoded.encode(&mut again)?;
+        if decoded != *source || again != bytes || unchecked(&decoded) != bytes {
+            return Err(mismatch(format!(
+                "{what}: does not decode to its value and encode again to its bytes"
+            )));
+        }
+    }
+    // A `-0.0` is written as `0.0`: the bytes are those of the source with `0.0` there.
+    let positive = MeshSource {
+        vertices: vec![Vec3::ZERO, Vec3::Z, Vec3::X],
+        triangles: vec![[0, 1, 2]],
+        surface: MeshSurface {
+            friction: Scalar::ZERO,
+            restitution: Scalar::ZERO,
+            ..MeshSurface::default()
+        },
+    };
+    let (mut ours, mut theirs) = (Vec::new(), Vec::new());
+    accepted[accepted.len() - 1].1.encode(&mut ours)?;
+    positive.encode(&mut theirs)?;
+    if ours != theirs {
+        return Err(mismatch("a source with `-0.0`s does not encode as the one with `0.0`s"));
+    }
+
+    let mut sign_only = single();
+    sign_only.vertices.push(Vec3::new(Scalar::from_f64(-0.0), Scalar::ZERO, Scalar::ZERO));
+    sign_only.triangles = vec![[0, 3, 1]];
+    let expected = "`MeshSource::triangles[0]` names two equal vertices";
+    if sign_only.validate().map_err(|error| error.message().to_owned()) != Err(expected.to_owned())
+    {
+        return Err(mismatch(
+            "two vertices that differ in the sign of a zero: `validate` accepts them",
+        ));
+    }
+    let mut out = vec![7];
+    if sign_only.encode(&mut out).is_ok() || out != [7] {
+        return Err(mismatch(
+            "two vertices that differ in the sign of a zero: `encode` writes them",
+        ));
+    }
+    Ok(())
+}
+
+// ---- A region's collision ----
+
+/// The second and third regions of [`region_collision`]; the first is the scene's
+/// `REGION`.
+const BESIDE: RegionId = RegionId(2);
+const OVER: RegionId = RegionId(3);
+
+/// An eighth of a unit: the terrain's step of height.
+const EIGHTH: Scalar = Scalar::from_f64(0.125);
+
+/// How far a query's answer may be from the exact one.
+const CLOSE: Scalar = Scalar::from_f64(1e-9);
+
+/// The vertex of the terrain a ray is cast down onto in [`region_collision`], and the one
+/// the second version raises an eighth: away from the walkers and the proxy.
+const PROBE: (u32, u32) = (2, 15);
+
+/// The `index`th walker of [`region_collision`].
+const fn walker(index: u32) -> StableKey {
+    key(200 + index as u64)
+}
+
+/// [`region_collision`]'s proxy, swept along x across both terrains.
+const SWEEPER: StableKey = key(300);
+
+/// The height of the terrain's vertex at (`x`, `z`).
+fn terrain_height(x: u32, z: u32) -> Scalar {
+    Scalar::from_u32((3 * x + 5 * z) % 4) * EIGHTH
+}
+
+/// The index of the terrain's vertex at (`x`, `z`).
+const fn terrain_vertex(x: u32, z: u32) -> usize {
+    (z * (TERRAIN_CELLS + 1) + x) as usize
+}
+
+/// [`terrain`]'s source, with its origin vertex `-0.0` in all three components.
+fn terrain_source() -> MeshSource {
+    let side = TERRAIN_CELLS + 1;
+    let mut vertices = Vec::with_capacity((side * side) as usize);
+    for z in 0..side {
+        for x in 0..side {
+            vertices.push(Vec3::new(
+                Scalar::from_u32(x),
+                terrain_height(x, z),
+                Scalar::from_u32(z),
+            ));
+        }
+    }
+    let negative = Scalar::from_f64(-0.0);
+    vertices[0] = Vec3::new(negative, negative, negative);
+    let mut triangles = Vec::with_capacity((2 * TERRAIN_CELLS * TERRAIN_CELLS) as usize);
+    for z in 0..TERRAIN_CELLS {
+        for x in 0..TERRAIN_CELLS {
+            let corner = |dx: u32, dz: u32| (z + dz) * side + x + dx;
+            let (v00, v10, v01, v11) = (corner(0, 0), corner(1, 0), corner(0, 1), corner(1, 1));
+            // Both wound so the normal of `(b - a) x (c - a)` points up.
+            triangles.push([v00, v11, v10]);
+            triangles.push([v00, v01, v11]);
+        }
+    }
+    MeshSource { vertices, triangles, surface: MeshSurface::default() }
+}
+
+/// The source moved `offset` along x.
+fn moved(source: &MeshSource, offset: Scalar) -> MeshSource {
+    let mut moved = source.clone();
+    for vertex in &mut moved.vertices {
+        vertex.x += offset;
+    }
+    moved
+}
+
+/// The source with one more triangle, a repeat of its first: twelve bytes longer.
+fn one_triangle_more(source: &MeshSource) -> MeshSource {
+    let mut longer = source.clone();
+    longer.triangles.push(source.triangles[0]);
+    longer
+}
+
+/// The source with the [`PROBE`] vertex an eighth higher.
+fn raised(source: &MeshSource) -> MeshSource {
+    let mut raised = source.clone();
+    raised.vertices[terrain_vertex(PROBE.0, PROBE.1)].y += EIGHTH;
+    raised
+}
+
+/// The source with [`PADDING_TRIANGLES`] more, a flat grid of 32 by 24 unit cells a
+/// hundred units below it.
+fn padded(source: &MeshSource) -> MeshSource {
+    const WIDE: u32 = 32;
+    const DEEP: u32 = PADDING_TRIANGLES / (2 * WIDE);
+    let mut padded = source.clone();
+    let first = padded.vertices.len() as u32;
+    let depth = Scalar::from_i32(-100);
+    for z in 0..=DEEP {
+        for x in 0..=WIDE {
+            padded.vertices.push(Vec3::new(Scalar::from_u32(x), depth, Scalar::from_u32(z)));
+        }
+    }
+    for z in 0..DEEP {
+        for x in 0..WIDE {
+            let corner = |dx: u32, dz: u32| first + (z + dz) * (WIDE + 1) + x + dx;
+            padded.triangles.push([corner(0, 0), corner(1, 1), corner(1, 0)]);
+            padded.triangles.push([corner(0, 0), corner(0, 1), corner(1, 1)]);
+        }
+    }
+    padded
+}
+
+/// Encodes `source` and loads the bytes through `loader`, as a store does.
+fn load(loader: &CollisionMeshLoader, source: &MeshSource) -> Result<CollisionMesh> {
+    let mut bytes = Vec::new();
+    source.encode(&mut bytes)?;
+    loader.load(&bytes, &[])
+}
+
+/// A builder that counts the builds it passes on to the one it wraps.
+struct Counted {
+    builder: Box<dyn MeshBuilder>,
+    builds: Arc<AtomicU32>,
+}
+
+impl Counted {
+    /// A loader over `builder`, and the count of its builds.
+    fn loader(builder: Box<dyn MeshBuilder>) -> (CollisionMeshLoader, Arc<AtomicU32>) {
+        let builds = Arc::new(AtomicU32::new(0));
+        let counted = Self { builder, builds: Arc::clone(&builds) };
+        (CollisionMeshLoader::new(Box::new(counted)), builds)
+    }
+}
+
+impl MeshBuilder for Counted {
+    fn build(&self, source: MeshSource) -> Result<Arc<dyn BuiltMesh>> {
+        // Relaxed, as every read of the count: it publishes no other memory, and each
+        // conformance run loads on the thread that reads it.
+        self.builds.fetch_add(1, Ordering::Relaxed);
+        self.builder.build(source)
+    }
+}
+
+/// An asset of another kind than a collision mesh, which each table of
+/// [`region_collision`] holds beside it.
+struct Note;
+
+impl Asset for Note {
+    const KIND: AssetKind = AssetKind::from_name("physics::conformance_note");
+    const FORMAT_VERSION: u32 = 1;
+}
+
+fn version(bits: u64) -> AssetVersion {
+    AssetVersion::from_bits(bits).expect("a version's bits are not zero")
+}
+
+/// `region`'s table holding `mesh` under [`collision_asset`] of the region, at `bits`, and
+/// a [`Note`].
+fn collision_table(region: RegionId, bits: u64, mesh: &UntypedHandle) -> Result<PinnedTable> {
+    let note = AssetId::from_name(&format!("{}.note", collision_name(region)));
+    let mut table = VersionTable::new();
+    table.set(collision_asset(region).id(), version(bits));
+    table.set(note, version(1));
+    let mut handles = vec![mesh.clone(), UntypedHandle::new(note, version(1), Note)];
+    handles.sort_unstable_by_key(UntypedHandle::id);
+    PinnedTable::from_handles(table, handles)
+        .ok_or_else(|| mismatch("a region's table does not match its handles"))
+}
+
+/// What the backend inside [`Watched`] reported that the run checks.
+#[derive(Default)]
+struct Seen {
+    /// The targets of `Started` contacts with a collision.
+    landed: BTreeSet<StableKey>,
+    /// The first report about a collision's key as a body or a target.
+    wrong: Option<String>,
+}
+
+/// The backend under test, every call forwarded, its step's output read on the way out.
+struct Watched {
+    backend: Box<dyn PhysicsBackend>,
+    seen: Arc<Mutex<Seen>>,
+    collisions: [StableKey; 3],
+}
+
+impl PhysicsBackend for Watched {
+    fn create_body(&mut self, key: StableKey, desc: &BodyDesc<'_>) -> Result<BodyHandle> {
+        self.backend.create_body(key, desc)
+    }
+    fn remove_body(&mut self, key: StableKey) {
+        self.backend.remove_body(key);
+    }
+    fn set_body(&mut self, key: StableKey, body: Option<&RigidBody>) {
+        self.backend.set_body(key, body);
+    }
+    fn set_collider(&mut self, key: StableKey, collider: Option<&Collider>) {
+        self.backend.set_collider(key, collider);
+    }
+    fn set_transform(&mut self, key: StableKey, transform: &Transform) {
+        self.backend.set_transform(key, transform);
+    }
+    fn set_velocity(&mut self, key: StableKey, velocity: &Velocity) {
+        self.backend.set_velocity(key, velocity);
+    }
+    fn set_frozen(&mut self, key: StableKey, frozen: bool) {
+        self.backend.set_frozen(key, frozen);
+    }
+    fn create_joint(
+        &mut self,
+        key: StableKey,
+        joint: &Joint,
+        body_a: StableKey,
+        body_b: StableKey,
+    ) -> Result<JointHandle> {
+        self.backend.create_joint(key, joint, body_a, body_b)
+    }
+    fn remove_joint(&mut self, key: StableKey) {
+        self.backend.remove_joint(key);
+    }
+    fn bind_collision(
+        &mut self,
+        key: StableKey,
+        version: MeshVersion,
+        surface: MeshSurface,
+        mesh: &Arc<dyn BuiltMesh>,
+    ) -> Result<()> {
+        self.backend.bind_collision(key, version, surface, mesh)
+    }
+    fn unbind_collision(&mut self, key: StableKey) {
+        self.backend.unbind_collision(key);
+    }
+    fn step(&mut self, input: &StepInput<'_>, output: &mut StepOutput) {
+        self.backend.step(input, output);
+        let mut seen = self.seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let collision = |key: &StableKey| self.collisions.contains(key);
+        let wrong = output
+            .bodies
+            .iter()
+            .find(|state| collision(&state.key))
+            .map(|state| format!("a body state for the collision {:?}", state.key))
+            .or_else(|| {
+                output
+                    .contacts
+                    .iter()
+                    .find(|event| collision(&event.target))
+                    .map(|event| format!("a contact event whose target is {:?}", event.target))
+            })
+            .or_else(|| {
+                output
+                    .triggers
+                    .iter()
+                    .find(|event| collision(&event.target))
+                    .map(|event| format!("a trigger event whose target is {:?}", event.target))
+            });
+        if seen.wrong.is_none() {
+            seen.wrong = wrong.map(|what| format!("at tick {}, {what}", input.tick.0));
+        }
+        for event in &output.contacts {
+            if event.phase == ContactPhase::Started && collision(&event.other) {
+                seen.landed.insert(event.target);
+            }
+        }
+    }
+    fn snapshot(&self, out: &mut Vec<u8>) -> Result<()> {
+        self.backend.snapshot(out)
+    }
+    fn restore(&mut self, bytes: &[u8]) -> Result<()> {
+        self.backend.restore(bytes)
+    }
+    fn copy(&self) -> Result<Box<dyn BackendCopy>> {
+        self.backend.copy()
+    }
+    fn restore_copy(&mut self, copy: &dyn BackendCopy) -> Result<()> {
+        self.backend.restore_copy(copy)
+    }
+    fn cast_ray(&self, ray: &Ray, filter: &QueryFilter) -> Option<RayHit> {
+        self.backend.cast_ray(ray, filter)
+    }
+    fn cast_shape(
+        &self,
+        shape: &Shape,
+        pose: &Transform,
+        direction: Vec3,
+        max_distance: Scalar,
+        filter: &QueryFilter,
+    ) -> Option<ShapeHit> {
+        self.backend.cast_shape(shape, pose, direction, max_distance, filter)
+    }
+    fn overlap(
+        &self,
+        shape: &Shape,
+        pose: &Transform,
+        filter: &QueryFilter,
+        hits: &mut Vec<StableKey>,
+    ) {
+        self.backend.overlap(shape, pose, filter, hits);
+    }
+}
+
+/// The meshes of [`region_collision`], each as the store's handle holds it.
+struct Meshes {
+    first: AssetHandle<CollisionMesh>,
+    second: AssetHandle<CollisionMesh>,
+    beside: AssetHandle<CollisionMesh>,
+    over: AssetHandle<CollisionMesh>,
+}
+
+/// Where [`region_collision`]'s timeline is: after which tick, and whether the snapshot
+/// is held.
+#[derive(Clone, Copy)]
+struct Moment {
+    tick: u32,
+    saved: bool,
+}
+
+impl Moment {
+    fn reloaded(self) -> bool {
+        self.tick >= COLLISION_RELOAD_TICK
+    }
+
+    fn unloaded(self) -> bool {
+        self.tick >= COLLISION_UNLOAD_TICK
+    }
+}
+
+/// [`region_collision`]'s checks of the bookkeeping, the walkers, the rays and the
+/// holders at `moment`; `when` names it in a failure.
+fn check_collisions(world: &World, meshes: &Meshes, moment: Moment, when: &str) -> Result<()> {
+    let fail = |what: String| Err(mismatch(format!("{when}: {what}")));
+    let physics = world
+        .service::<Physics>()
+        .ok_or_else(|| Error::new(ErrorKind::NotFound, "the world holds no `Physics`"))?;
+    let bound = |region: RegionId, mesh: &CollisionMesh, bits: u64| BoundCollision {
+        region,
+        key: collision_key(region),
+        mesh: MeshVersion { asset: collision_asset(region).id(), version: version(bits) },
+        cooked_len: mesh.cooked_len(),
+    };
+    let first = if moment.reloaded() {
+        bound(REGION, &meshes.second, 2)
+    } else {
+        bound(REGION, &meshes.first, 1)
+    };
+    let beside = (!moment.unloaded()).then(|| bound(BESIDE, &meshes.beside, 1));
+    let budget = meshes.first.cooked_len();
+    let refusal = CollisionRefusal::OverBudget { cooked_len: meshes.over.cooked_len(), budget };
+    for (region, expected) in [(REGION, Some(first)), (BESIDE, beside), (OVER, None)] {
+        if physics.collision(region) != expected {
+            return fail(format!(
+                "region {}'s collision is {:?}, not {expected:?}",
+                region.0,
+                physics.collision(region)
+            ));
+        }
+        let back = physics.collision_region(collision_key(region));
+        if back != expected.map(|bound| bound.region) {
+            return fail(format!("the key of region {}'s collision names {back:?}", region.0));
+        }
+        let refused = (region == OVER).then_some(refusal);
+        if physics.collision_refusal(region) != refused {
+            return fail(format!(
+                "region {}'s refusal is {:?}, not {refused:?}",
+                region.0,
+                physics.collision_refusal(region)
+            ));
+        }
+    }
+    let stats = CollisionStats {
+        bound: if moment.unloaded() { 1 } else { 2 },
+        cooked_bytes: first.cooked_len + beside.map_or(0, |bound| bound.cooked_len),
+        largest: first.cooked_len.max(beside.map_or(0, |bound| bound.cooked_len)),
+        refused: 1,
+        refusals: 1,
+    };
+    if physics.collision_stats() != stats {
+        return fail(format!("the stats are {:?}, not {stats:?}", physics.collision_stats()));
+    }
+    for index in 0..WALKERS {
+        let Some(at) = world.get::<Transform>(walker(index)) else {
+            return fail(format!("walker {index} is gone"));
+        };
+        if at.translation.y < Scalar::ZERO {
+            return fail(format!("walker {index} fell through, to {:?}", at.translation));
+        }
+    }
+    let down = |x: u32| Ray {
+        origin: Vec3::new(Scalar::from_u32(x), Scalar::from_i32(10), Scalar::from_u32(PROBE.1)),
+        direction: -Vec3::Y,
+        max_distance: Scalar::from_i32(100),
+    };
+    let height =
+        terrain_height(PROBE.0, PROBE.1) + if moment.reloaded() { EIGHTH } else { Scalar::ZERO };
+    match physics.cast_ray(&down(PROBE.0), &QueryFilter::ALL) {
+        Some(hit)
+            if hit.body == collision_key(REGION)
+                && (hit.distance - (Scalar::from_i32(10) - height)).abs() <= CLOSE => {}
+        other => return fail(format!("a ray down onto region one answers {other:?}")),
+    }
+    if let Some(hit) =
+        physics.cast_ray(&down(PROBE.0), &QueryFilter::excluding(collision_key(REGION)))
+    {
+        return fail(format!("a ray down onto region one excluding its collision hits {hit:?}"));
+    }
+    let width = TERRAIN_CELLS;
+    match (moment.unloaded(), physics.cast_ray(&down(PROBE.0 + width), &QueryFilter::ALL)) {
+        (true, None) => {}
+        (false, Some(hit)) if hit.body == collision_key(BESIDE) => {}
+        (_, other) => return fail(format!("a ray down onto region two answers {other:?}")),
+    }
+    let held_at_snapshot = |bound_then: bool| usize::from(moment.saved && bound_then);
+    for (what, mesh, bound, saved) in [
+        ("region one's first version", &meshes.first, !moment.reloaded(), held_at_snapshot(true)),
+        ("region one's second version", &meshes.second, moment.reloaded(), 0),
+        ("region two's mesh", &meshes.beside, !moment.unloaded(), held_at_snapshot(true)),
+        ("region three's mesh", &meshes.over, false, 0),
+    ] {
+        let expected = 1 + usize::from(bound) + saved;
+        if holders(mesh) != expected {
+            return fail(format!("{what} has {} holders, not {expected}", holders(mesh)));
+        }
+    }
+    Ok(())
+}
+
+fn register_collision_scene(registration: &mut Registration) {
+    registration.stage(Stage::Simulation).add(&SWEEP);
+}
+
+/// How far the proxy moves along x each tick.
+const SWEEP_STEP: Scalar = Scalar::from_f64(0.875);
+
+/// Moves the proxy along x across both terrains, as staged state moves a proxy.
+#[system(name = "physics_api::conformance::sweep", worlds = [server, prediction])]
+fn sweep(key: StableKeyOf, now: Res<CurrentTick>, pos: Mut<Transform>) {
+    if *key == SWEEPER {
+        pos.translation.x = Scalar::from_u32(now.get().0) * SWEEP_STEP - Scalar::ONE;
+    }
+}
+
+/// [`region_collision`]'s three regions, its walkers and its proxy.
+fn spawn_collision_scene(world: &mut World) -> Result<()> {
+    for (id, seed) in [(REGION, 7), (BESIDE, 8), (OVER, 9)] {
+        world.create_region(RegionConfig { id, seed, mode: RegionMode::Simulated })?;
+    }
+    let claim = ClaimedBy { player: PLAYER };
+    for index in 0..WALKERS {
+        let at = Vec3::new(
+            Scalar::from_u32(10 + index % 4),
+            scalar(0.9),
+            Scalar::from_u32(2 + 3 * (index / 4)),
+        );
+        let mut collider = Collider::new(Shape::capsule(scalar(0.25), scalar(0.25)));
+        collider.events = true;
+        let velocity = Velocity { linear: Vec3::X * Scalar::from_i32(5), angular: Vec3::ZERO };
+        world.spawn(
+            walker(index),
+            REGION,
+            (Transform::at(at), velocity, RigidBody::dynamic(), collider, claim),
+        )?;
+    }
+    let proxy = Transform::at(Vec3::new(-Scalar::ONE, scalar(1.5), Scalar::HALF));
+    let block = Collider::new(Shape::cuboid(Vec3::ONE * scalar(0.4)));
+    world.spawn(SWEEPER, REGION, (proxy, RigidBody::dynamic(), block))?;
+    Ok(())
+}
+
+/// [`region_collision`]'s last requirement: the bytes carry the reference and no vertex,
+/// triangle or node of a mesh, and the byte restore's rule.
+fn bytes_carry_the_reference(
+    new_backend: &dyn Fn() -> Box<dyn PhysicsBackend>,
+    loader: &CollisionMeshLoader,
+    terrain: &CollisionMesh,
+) -> Result<()> {
+    let padded = load(loader, &padded(&terrain_source()))?;
+    let key = collision_key(REGION);
+    let reference = MeshVersion { asset: collision_asset(REGION).id(), version: version(1) };
+    let mut plain = new_backend();
+    plain.bind_collision(key, reference, terrain.surface(), terrain.built())?;
+    let mut deep = new_backend();
+    deep.bind_collision(key, reference, padded.surface(), padded.built())?;
+    let written = bytes(&*plain)?;
+    if bytes(&*deep)? != written {
+        return Err(mismatch(
+            "two backends that differ only in the mesh under one reference write different bytes",
+        ));
+    }
+    // From below, the padded mesh is met a hundred units down and the terrain at its own
+    // height: each backend keeps its own mesh across the restore. A query admits a
+    // collision from the step after its bind, so each steps once before it is asked.
+    let up = Ray {
+        origin: Vec3::new(
+            Scalar::from_u32(PROBE.0),
+            Scalar::from_i32(-200),
+            Scalar::from_u32(PROBE.1),
+        ),
+        direction: Vec3::Y,
+        max_distance: Scalar::from_i32(400),
+    };
+    for (what, backend, depth) in [
+        ("the terrain's", &mut plain, Scalar::ZERO),
+        ("the padded terrain's", &mut deep, Scalar::from_i32(-100)),
+    ] {
+        backend.restore(&written).map_err(|error| {
+            mismatch(format!("{what} backend refuses the bytes of its own world: {error}"))
+        })?;
+        backend.step(&quiet(1, &[]), &mut StepOutput::default());
+        match backend.cast_ray(&up, &QueryFilter::ALL) {
+            Some(hit)
+                if hit.body == key
+                    && (hit.point.y < Scalar::from_i32(-50)) == (depth < Scalar::ZERO) => {}
+            other => {
+                return Err(mismatch(format!(
+                    "{what} backend, restored, answers {other:?} to a ray from below"
+                )));
+            }
+        }
+    }
+    let mut bare = new_backend();
+    let empty = bytes(&*bare)?;
+    match bare.restore(&written) {
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        other => {
+            return Err(mismatch(format!(
+                "a backend with nothing bound restores bytes that name a collision: {other:?}"
+            )));
+        }
+    }
+    if bytes(&*bare)? != empty {
+        return Err(mismatch("a refused byte restore changed the backend"));
+    }
+    let before = holders(terrain);
+    plain.restore(&empty)?;
+    if plain.cast_ray(&up, &QueryFilter::ALL).is_some() || holders(terrain) + 1 != before {
+        return Err(mismatch("a backend restoring an empty world's bytes keeps its collision"));
+    }
+    Ok(())
+}
+
+/// One row of [`mesh_queries`].
+struct QueryRow {
+    what: String,
+    query: Query,
+    expect: Expect,
+}
+
+enum Query {
+    Ray(Ray),
+    Sphere { center: Vec3, radius: Scalar, direction: Vec3, max_distance: Scalar },
+}
+
+enum Expect {
+    /// A hit at this distance within [`CLOSE`], with this normal within it if one is given.
+    Hit(Scalar, Option<Vec3>),
+    /// A hit at a distance of zero.
+    Touching,
+    Miss,
+}
+
+impl QueryRow {
+    fn ray(
+        what: impl Into<String>,
+        origin: Vec3,
+        direction: Vec3,
+        max: Scalar,
+        expect: Expect,
+    ) -> Self {
+        let ray = Ray { origin, direction, max_distance: max };
+        Self { what: what.into(), query: Query::Ray(ray), expect }
+    }
+
+    fn sphere(
+        what: impl Into<String>,
+        center: Vec3,
+        radius: Scalar,
+        direction: Vec3,
+        max_distance: Scalar,
+        expect: Expect,
+    ) -> Self {
+        let query = Query::Sphere { center, radius, direction, max_distance };
+        Self { what: what.into(), query, expect }
+    }
+
+    fn ask(&self, mesh: &CollisionMesh) -> Option<MeshHit> {
+        match self.query {
+            Query::Ray(ray) => mesh.cast_ray(&ray),
+            Query::Sphere { center, radius, direction, max_distance } => {
+                mesh.cast_sphere(center, radius, direction, max_distance)
+            }
+        }
+    }
+
+    /// What is wrong with `answer`, if anything.
+    fn wrong(&self, answer: Option<MeshHit>) -> Option<String> {
+        let near = |a: Scalar, b: Scalar| (a - b).abs() <= CLOSE;
+        match (&self.expect, answer) {
+            (Expect::Miss, None) => None,
+            (Expect::Touching, Some(hit)) if hit.distance == Scalar::ZERO => None,
+            (Expect::Hit(distance, normal), Some(hit))
+                if near(hit.distance, *distance)
+                    && normal.is_none_or(|normal| {
+                        (0..3)
+                            .all(|axis| near(hit.normal.to_array()[axis], normal.to_array()[axis]))
+                    }) =>
+            {
+                None
+            }
+            (_, answer) => Some(format!("answered {answer:?}")),
+        }
+    }
+}
+
+/// The point of the triangle at `index` of `source` that is its centroid, and the
+/// triangle's unit normal on the side `(b - a) x (c - a)` points to.
+fn centroid(source: &MeshSource, index: usize) -> (Vec3, Vec3) {
+    let [a, b, c] = source.triangles[index].map(|corner| source.vertices[corner as usize]);
+    let normal = (b - a).cross(c - a).try_normalize().unwrap_or(Vec3::Y);
+    ((a + b + c) / Scalar::from_i32(3), normal)
+}
+
+/// [`mesh_queries`]' list over the terrain `source` describes.
+fn query_rows(source: &MeshSource) -> Vec<QueryRow> {
+    let (ten, hundred) = (Scalar::from_i32(10), Scalar::from_i32(100));
+    let above = |x: Scalar, z: Scalar| Vec3::new(x, ten, z);
+    let mut rows = Vec::new();
+    for (x, z) in [(1, 2), (6, 9), (11, 4), (14, 13)] {
+        for half in 0..2 {
+            let index = 2 * (z * TERRAIN_CELLS + x) as usize + half;
+            let (point, up) = centroid(source, index);
+            rows.push(QueryRow::ray(
+                format!("a ray down onto triangle {index}"),
+                above(point.x, point.z),
+                -Vec3::Y,
+                hundred,
+                Expect::Hit(ten - point.y, Some(up)),
+            ));
+            rows.push(QueryRow::ray(
+                format!("a ray up onto triangle {index}"),
+                Vec3::new(point.x, -ten, point.z),
+                Vec3::Y,
+                hundred,
+                Expect::Hit(point.y + ten, Some(-up)),
+            ));
+        }
+    }
+    let edge = Vec3::new(scalar(6.5), Scalar::ZERO, scalar(9.5));
+    rows.push(QueryRow::ray(
+        "a ray down onto a shared edge",
+        above(edge.x, edge.z),
+        -Vec3::Y,
+        hundred,
+        Expect::Hit(ten - terrain_height(6, 9), None),
+    ));
+    rows.push(QueryRow::ray(
+        "a ray down onto a shared vertex",
+        above(Scalar::from_i32(7), Scalar::from_i32(10)),
+        -Vec3::Y,
+        hundred,
+        Expect::Hit(ten - terrain_height(7, 10), None),
+    ));
+    let (beyond, inside) = (scalar(16.5), Scalar::from_i32(8));
+    for (what, x, z) in [
+        ("a ray past the low x side", -Scalar::HALF, inside),
+        ("a ray past the high x side", beyond, inside),
+        ("a ray past the low z side", inside, -Scalar::HALF),
+        ("a ray past the high z side", inside, beyond),
+    ] {
+        rows.push(QueryRow::ray(what, above(x, z), -Vec3::Y, hundred, Expect::Miss));
+    }
+    let (point, _) = centroid(source, 2 * (9 * TERRAIN_CELLS + 6) as usize);
+    let short = scalar(0.01);
+    rows.push(QueryRow::ray(
+        "a ray down that ends short of the surface",
+        above(point.x, point.z),
+        -Vec3::Y,
+        ten - point.y - short,
+        Expect::Miss,
+    ));
+    rows.push(QueryRow::ray(
+        "a ray up that ends short of the surface",
+        Vec3::new(point.x, -ten, point.z),
+        Vec3::Y,
+        point.y + ten - short,
+        Expect::Miss,
+    ));
+    let radius = Scalar::HALF;
+    let center = Vec3::new(point.x, Scalar::from_i32(5), point.z);
+    let drop = sphere_drop(source, center, radius).unwrap_or(Scalar::NAN);
+    rows.push(QueryRow::sphere(
+        "a sphere cast down onto a triangle",
+        center,
+        radius,
+        -Vec3::Y,
+        Scalar::from_i32(20),
+        Expect::Hit(drop, None),
+    ));
+    // Touching whichever way it moves: towards the surface, away from it, and along it.
+    for (what, direction) in [
+        ("a sphere that starts touching", -Vec3::Y),
+        ("a sphere that starts touching and moves away", Vec3::Y),
+        ("a sphere that starts touching and moves along x", Vec3::X),
+    ] {
+        rows.push(QueryRow::sphere(
+            what,
+            Vec3::new(point.x, point.y + scalar(0.25), point.z),
+            radius,
+            direction,
+            Scalar::ONE,
+            Expect::Touching,
+        ));
+    }
+    rows.push(QueryRow::sphere(
+        "a sphere cast along x above the highest vertex",
+        Vec3::new(-Scalar::TWO, Scalar::ONE, inside),
+        radius,
+        Vec3::X,
+        Scalar::from_i32(40),
+        Expect::Miss,
+    ));
+    let origin = above(point.x, point.z);
+    let (nan, infinite) = (Scalar::NAN, Scalar::INFINITY);
+    for (what, origin, direction, max) in [
+        ("a ray from a NaN origin", Vec3::new(nan, ten, point.z), -Vec3::Y, hundred),
+        ("a ray from an infinite origin", Vec3::new(infinite, ten, point.z), -Vec3::Y, hundred),
+        ("a ray along a zero direction", origin, Vec3::ZERO, hundred),
+        (
+            "a ray along a NaN direction",
+            origin,
+            Vec3::new(Scalar::ZERO, nan, Scalar::ZERO),
+            hundred,
+        ),
+        ("a ray with a NaN length", origin, -Vec3::Y, nan),
+        ("a ray with an infinite length", origin, -Vec3::Y, infinite),
+        ("a ray with a negative length", origin, -Vec3::Y, -Scalar::ONE),
+    ] {
+        rows.push(QueryRow::ray(what, origin, direction, max, Expect::Miss));
+    }
+    let twenty = Scalar::from_i32(20);
+    for (what, center, radius, direction, max) in [
+        ("a sphere at a NaN centre", Vec3::new(point.x, nan, point.z), radius, -Vec3::Y, twenty),
+        (
+            "a sphere at an infinite centre",
+            Vec3::new(point.x, infinite, point.z),
+            radius,
+            -Vec3::Y,
+            twenty,
+        ),
+        ("a sphere along a zero direction", center, radius, Vec3::ZERO, twenty),
+        ("a sphere with a NaN length", center, radius, -Vec3::Y, nan),
+        ("a sphere with an infinite length", center, radius, -Vec3::Y, infinite),
+        ("a sphere with a negative length", center, radius, -Vec3::Y, -Scalar::ONE),
+        ("a sphere of NaN radius", center, nan, -Vec3::Y, twenty),
+        ("a sphere of infinite radius", center, infinite, -Vec3::Y, twenty),
+        ("a sphere of zero radius", center, Scalar::ZERO, -Vec3::Y, twenty),
+        ("a sphere of negative radius", center, -Scalar::HALF, -Vec3::Y, twenty),
+    ] {
+        rows.push(QueryRow::sphere(what, center, radius, direction, max, Expect::Miss));
+    }
+    rows
+}
+
+/// How far a sphere of `radius` at `center`, above every triangle of `source`, falls
+/// straight down before it first touches one: the least over every triangle's face, edges
+/// and corners, each in closed form.
+fn sphere_drop(source: &MeshSource, center: Vec3, radius: Scalar) -> Option<Scalar> {
+    let mut least: Option<Scalar> = None;
+    let mut consider = |distance: Scalar| {
+        if distance >= Scalar::ZERO && least.is_none_or(|least| distance < least) {
+            least = Some(distance);
+        }
+    };
+    for triangle in &source.triangles {
+        let [a, b, c] = triangle.map(|corner| source.vertices[corner as usize]);
+        // The face: the plane met at `radius` along its upward normal, the point met inside.
+        if let Some(normal) = (b - a).cross(c - a).try_normalize() {
+            let normal = if normal.y < Scalar::ZERO { -normal } else { normal };
+            if normal.y > Scalar::ZERO {
+                let distance = ((center - a).dot(normal) - radius) / normal.y;
+                let met = center - Vec3::Y * distance - normal * radius;
+                let inside = [(a, b), (b, c), (c, a)].iter().all(|&(from, to)| {
+                    let side = (to - from).cross(met - from).dot(normal);
+                    side >= Scalar::ZERO
+                }) || [(a, c), (c, b), (b, a)]
+                    .iter()
+                    .all(|&(from, to)| (to - from).cross(met - from).dot(normal) >= Scalar::ZERO);
+                if inside {
+                    consider(distance);
+                }
+            }
+        }
+        // Each edge: the centre's distance to the edge's line, across the line, is the
+        // radius; the root at which the sphere first meets it, if that is on the segment.
+        for (from, to) in [(a, b), (b, c), (c, a)] {
+            let axis = to - from;
+            let along = axis.length_squared();
+            let across = |v: Vec3| v - axis * (v.dot(axis) / along);
+            let (start, fall) = (across(center - from), across(-Vec3::Y));
+            let quadratic = fall.dot(fall);
+            if quadratic == Scalar::ZERO {
+                continue;
+            }
+            let half = start.dot(fall);
+            let discriminant = half * half - quadratic * (start.dot(start) - radius * radius);
+            if discriminant < Scalar::ZERO {
+                continue;
+            }
+            let distance = (-half - discriminant.sqrt()) / quadratic;
+            let t = (center - Vec3::Y * distance - from).dot(axis) / along;
+            if t >= Scalar::ZERO && t <= Scalar::ONE {
+                consider(distance);
+            }
+        }
+        // Each corner: met where it is the radius from the falling centre.
+        for corner in [a, b, c] {
+            let (dx, dz) = (center.x - corner.x, center.z - corner.z);
+            let reach = radius * radius - dx * dx - dz * dz;
+            if reach >= Scalar::ZERO {
+                consider(center.y - corner.y - reach.sqrt());
+            }
+        }
+    }
+    least
+}
+
+/// The bytes of `source` in the cooked form with nothing validated and every scalar
+/// written as it is: what an encoder that does not validate writes.
+fn unchecked(source: &MeshSource) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&CollisionMesh::FORMAT_VERSION.to_le_bytes());
+    out.extend_from_slice(&(Scalar::BYTES as u32).to_le_bytes());
+    out.extend_from_slice(&source.surface.friction.to_canonical_bytes());
+    out.extend_from_slice(&source.surface.restitution.to_canonical_bytes());
+    out.extend_from_slice(&source.surface.groups.membership.to_le_bytes());
+    out.extend_from_slice(&source.surface.groups.filter.to_le_bytes());
+    out.extend_from_slice(&(source.vertices.len() as u32).to_le_bytes());
+    for vertex in &source.vertices {
+        out.extend_from_slice(vertex.to_canonical_bytes().as_ref());
+    }
+    out.extend_from_slice(&(source.triangles.len() as u32).to_le_bytes());
+    for corner in source.triangles.iter().flatten() {
+        out.extend_from_slice(&corner.to_le_bytes());
+    }
+    out
+}
+
+/// One triangle with area on the x-z plane, wound up.
+fn single() -> MeshSource {
+    MeshSource {
+        vertices: vec![Vec3::ZERO, Vec3::Z, Vec3::X],
+        triangles: vec![[0, 1, 2]],
+        surface: MeshSurface::default(),
+    }
+}
+
+/// Byte offsets in the cooked form of a mesh of `vertices` vertices: the friction, the
+/// restitution, the vertex count, the first vertex, the triangle count.
+const FRICTION_AT: usize = 8;
+const RESTITUTION_AT: usize = 8 + Scalar::BYTES;
+const VERTICES_AT: usize = 16 + 2 * Scalar::BYTES;
+const fn triangles_at(vertices: usize) -> usize {
+    VERTICES_AT + 4 + 3 * Scalar::BYTES * vertices
+}
+
+/// `bytes` with the scalar at `at` replaced by `bits`.
+fn with_scalar(bytes: &[u8], at: usize, bits: lactose_math::ScalarBits) -> Vec<u8> {
+    let mut patched = bytes.to_vec();
+    patched[at..at + Scalar::BYTES].copy_from_slice(&bits.to_le_bytes());
+    patched
+}
+
+/// `bytes` with the `u32` at `at` replaced by `value`.
+fn with_u32(bytes: &[u8], at: usize, value: u32) -> Vec<u8> {
+    let mut patched = bytes.to_vec();
+    patched[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    patched
 }

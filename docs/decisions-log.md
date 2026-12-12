@@ -11726,6 +11726,50 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
   idle interval the M1 bears, owed at 1, 2 and 5 ms; the sketch's spread over quiet runs, of which
   there is one; `scene-500k`'s first file from a quiet window, which takes the sketch's place as the
   control.
+- Addendum (reviewer-gpu's diagnosis of the reading at `cull`, at `9ce26f6`, and the planner's
+  proposal on it; 13 December 2026): *`field-500k` weighs 500,000 triangles a station, and a band
+  reading is the release profile's, at an idle median of at most 1.4 ms, from a hold of about three
+  minutes of load.* The reading at `cull`, 4.62 to 4.63 ms at `far`, was built at
+  `profile.dev.opt-level=3` with debug assertions on. Side by side in one hold, with the 50,000 rows
+  moved, that build read 4.59 to 4.62 ms and the release profile 4.29 ms; with no row moved both
+  read 3.77 to 3.87 ms. The 0.31 to 0.33 ms are GPU stage time, and no reading says why. `cargo
+  xtask measure` builds what it measures in the release profile, so criterion 3's figure is a
+  release build's, and a band reading is too. In that profile, in holds that met the three
+  conditions, `far` at 966,080 triangles and without the lighting pass read 4.29 to 4.31 ms by the
+  plan's method. With no row moved it read 3.77 to 3.86 ms, 2.74 ms at 499,984 triangles and 4.88 to
+  4.92 ms at 1,500,000, and `near` 3.32 to 3.33 ms. The rows add 0.43 to 0.53 ms: the scatter's
+  0.354 to 0.359 and a cull pass 0.11 to 0.15 ms longer. With the sketch's 0.33 ms for the lighting
+  pass the frame at the plan's weight is about 4.6 ms. The excess is the fragment stage's, sized by
+  taking each piece of work out: the discard in the alpha-tested pipelines 0.54 ms, the tangent
+  frame 0.27, the four texture reads 0.22, and 0.93 with no material at all, which leaves the whole
+  frame at 3.6 to 3.7 ms. So no change to that stage keeps 1,000,000 triangles in the band. No
+  discard in the pipelines that are not alpha-tested, the alpha read first, and narrower targets
+  each saved under 0.2 ms. The count moves, as decision 5.1 has it: to 500,000 triangles at each
+  drawing station, where the line through the still frame's readings puts the whole frame at 3.50 to
+  3.60 ms. That is arithmetic until `lighting` reads it. The band of 2.0 to 3.6 ms, criterion 3's 4
+  ms, the ten seconds, the fragment stage and the G-buffer's layout stand. The method gains two
+  conditions and a rule. The fourth condition bounds the idle interval. The still frame read the
+  same with up to 1 ms added before each submit, at idle medians up to 1.42 ms, and the first
+  addendum's millisecond for a millisecond was the opt-level 3 build's loop with the rows moved. So
+  a band reading's idle median is at most 1.4 ms. With the rows moved the release loop's was 0.95 to
+  1.15 ms, and a loop that kept the GPU at work with fillers read within 0.02 ms of it, so
+  `scene-500k`'s loop is the committed one and no other is built. The fifth condition is the release
+  profile. The rule is the hold's length. On an M1 with no fan, seven minutes of load read 10 to 15%
+  longer from about the third minute, `pmset -g therm` warned of nothing, and the sketch showed it,
+  at 4.666 ms after. So a hold puts about three minutes of load on the GPU and no more, and begins
+  after 120 s with the GPU idle, and so does each reading of a GPU time in the quiet window. The
+  control stays the condition. The five holds of 166 to 199 s of load read it at 3.914 to 4.036 ms,
+  0.991 to 1.022 of its 3.949 ms, which is the spread the twentieth lacked. By the two new
+  conditions the reading of 12 December at `cull` is steering. Rules out a criterion read from a
+  build the measurement command does not make; a band reading whose frames waited longer than any
+  wait read not to move them; a second loop built for 0.02 ms; a sitting long enough to slow a
+  fanless M1 that reports no warning; a fragment stage changed to fit a scene that has no texture;
+  and a count under half the plan's first, which is another scene. What would change it:
+  `lighting`'s reading at 500,000 triangles over the band's top, which goes to the owner with the
+  saving of a stage that does no work for a texture a material lacks, the one change inside the
+  stage left unmeasured; an idle median over 1.4 ms at a criterion's reading, for which the loop
+  with fillers is the remedy; the cull pass's 0.11 to 0.15 ms with the rows moved proving to be the
+  loop's and not the rows', which puts 550,000 triangles at the band's top.
 
 **D171. `lactose-rhi-metal` without a window, and its device tests in the Metal step of `cargo xtask gpu`** (§3, §12.1, §20, §21, `lactose-rhi-metal`, `lactose-rhi-api`, `tools/xtask`, `crate-tiers.toml`, `tools/xtask/ci-policy.toml`, `.github/workflows/nightly.yml`)
 - Why: the milestone 3 plan's lane `metal-core`, under its decisions 5.16, 5.18 and 5.20, D158
@@ -12560,11 +12604,52 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
   conformance suite and no store's list runs, added to `run_residency` with a store that breaks
   each of its messages, and with the ten cases of a dependency's load that its comment describes
   written into it (verification, the rows on a hold's own loads and on a dependency a set
-  lacks). Until then `pinned` answers by `resolve`'s rule alone, a hold's step asks for its
-  members alone, no step asks at its end, a call asks for a version's dependencies from the
-  highest `AssetId` down and `resolve` leaves a lacked dependency `Pending`;
-  `crates/asset-api/README.md` says so, and the driver's test of a store's refusal stays
-  ignored.
+  lacks). Lane `residency-amend` built it in both stores
+  (2026-12-12): the check is `run_residency`'s thirty-third, with nineteen broken reference
+  stores, one for each of its messages. The driver's test of a store's refusal stays ignored
+  until `stream-impl` builds `Streamer`.
+- Addendum (lane `residency-amend`, after its first review, `reviewer`'s F4; 2026-12-12): *a load
+  that a store renews hands its place among a hold's own loads to its renewal.* The rule of the
+  addendum above ends "No other load accepted after the hold's step is the hold's own, whoever
+  asked for it", and `lactose-asset` accepts one such load by itself: where a mount gives a
+  version a source with another header while its load is in flight, and that load would fail with
+  a failure of the source, the store ends the load failed and in the same step accepts a load of
+  the newer entry in its place (`crates/asset/README.md`, "Mounting", rule 2). Built to the word,
+  the store took the ended load out of the hold's own loads and gave the renewal no place there.
+  So a hold on such a version answered `Pending`, then `Failed` with the ended load's failure
+  while the renewal was in flight, then `Ready`, with no retry (the review's probe, against the
+  store at `0ea882f`), while a load that declared the version and a `Settled` first polled before
+  waited through the same renewal. D175's driver acts on that `Failed`: `newest` of the asset is
+  the same failure and not `Pending`, so its second look repeats the first, the failure goes into
+  the frame, the region's load ends as `StreamRefusal::Load`, which is tried again only when the
+  region leaves the ring and enters it again, and the release of its hold cancels the renewal
+  where the hold alone wanted it. That is the defect the addendum above closed for a caller's
+  retry, met again for the store's own. The amendment. A store renews a load when it ends the load
+  failed and, in the same step, accepts another load of the same version in its place; the load
+  that renews one of the hold's own is the hold's own in its place. The rule's last sentence
+  stands, a renewal being named before it. The four consequences stand: a hold gains a renewal in
+  the step that records the renewed load's failure, so with a move of the generation, and is
+  `Pending` before that step and after it; a `Failed` from `pinned` is still the outcome of the
+  hold's own loads, and never a failure the store is itself retrying; and the renewal of a load
+  that was not the hold's own, a later call's retry, is not the hold's own, so an earlier hold's
+  `Failed` stands through it. `newest`, `get` and `resolve` are not masked, as before: the ended
+  load's failure is their answer until the renewal ends. A load that reads again from a source
+  with the same header never ended and stays whose it was, and a mount that comes after a load
+  has ended failed is a later call's retry, as before. The reference store renews nothing and the
+  suite's harness gives a version one source, so `run_residency` has no case and no broken store
+  for this; `lactose-asset`'s `tests/mounts.rs` holds it with
+  `a_hold_is_pending_through_the_renewal_of_its_own_load`,
+  `a_hold_is_pending_through_a_renewal_renewed_again`,
+  `a_renewal_of_another_calls_load_is_not_an_earlier_holds_own` and
+  `a_renewal_refused_at_its_acceptance_takes_no_place`, each with its mutation
+  (`crates/asset/README.md`, "Residency", "What holds these rules"). Rules out stating the
+  transient `Failed` in `lactose-asset`'s README instead, the review's other offer: no lookup
+  tells a renewal in flight from a failure that stands, so the driver could neither wait for it
+  nor retry it, and a pack mounted over a damaged one would fail a region it was mounted to
+  repair, by the moment its load ended. Rules out a hold that owns every load accepted for an
+  asset its set lacks: a later call's retry would then change an earlier hold's answer with no
+  move of the generation. No signature moves, and no `Lockstep` session meets a renewal, which
+  takes a mount after the store's first ask (D175).
 
 **D174. A region's static collision is one cooked `CollisionMesh`, bound into each world's solver by reference and with no row: no `ShapeKind::Mesh`, a name derived from the region, the structure built by the loader inside the boundary, a bind at the physics sync point from the region's table alone, a snapshot that carries an `Arc` and sixteen bytes and no part of the mesh, a bound in cooked bytes inside the boundary, and the route to `acos` closed by what is never computed** (§5.3, §8.2, §9.4, §10, §13, §14, §15.5, §16, `lactose-physics-api`, `lactose-physics-rapier`, `lactose-predict`, `tools/cook`, `tools/xtask`, `docs/plans/milestone-3.md`, `docs/verification.md`)
 - Why: the milestone 3 plan's row `collision-design` and its decisions 5.12 and 5.14 fix what

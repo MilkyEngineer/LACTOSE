@@ -31,7 +31,8 @@ lactose-ecs.workspace = true
 lactose-io.workspace = true
 # The scalar width of the build, and canonical bits for the byte form.
 lactose-math.workspace = true
-# A bone body's parts and the tolerance of a unit value; a moving placement's `Transform`.
+# A bone body's parts and the tolerance of a unit value; a moving placement's `Transform`;
+# `MeshSource`, the form a source's collision export takes (D174).
 lactose-physics-api.workspace = true
 # A moving placement's `MeshInstance`, and `RenderTransform::from_sim`, the one way a static
 # placement reaches its region's block.
@@ -60,6 +61,11 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 # The Slang pin, `slang.toml`, read for its version.
 toml.workspace = true
+
+[dev-dependencies]
+# The builder a source's collision export is loaded through in the tests, as a store loads a
+# region's collision.
+lactose-physics-rapier.workspace = true
 
 # The integration tests as one test binary, whose root declares the files of tests/ as
 # modules (D150).

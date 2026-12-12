@@ -172,7 +172,7 @@ fn a_skin_with_more_inverse_bind_matrices_than_joints_reads_the_first() {
 
 /// A grid of `n` by `n` quads in the source's `xz` plane, from 0 to 1, facing +Y: its
 /// positions, normals, texture coordinates and indices, two triangles a quad.
-fn grid(n: u32) -> [Vec<f32>; 3] {
+pub(crate) fn grid(n: u32) -> [Vec<f32>; 3] {
     let side = n + 1;
     let mut positions = Vec::new();
     let mut uvs = Vec::new();
@@ -187,7 +187,7 @@ fn grid(n: u32) -> [Vec<f32>; 3] {
     [positions, normals, uvs]
 }
 
-fn grid_indices(n: u32) -> Vec<u32> {
+pub(crate) fn grid_indices(n: u32) -> Vec<u32> {
     let side = n + 1;
     let at = |i: u32, j: u32| j * side + i;
     let quads = (0..n).flat_map(|j| (0..n).map(move |i| (i, j)));
@@ -199,7 +199,7 @@ fn grid_indices(n: u32) -> Vec<u32> {
 }
 
 /// A primitive of the grid `n` with `material`, its accessors added to `gltf`.
-fn grid_primitive(gltf: &mut Gltf, n: u32, material: Option<usize>) -> Value {
+pub(crate) fn grid_primitive(gltf: &mut Gltf, n: u32, material: Option<usize>) -> Value {
     let [positions, normals, uvs] = grid(n);
     let position = gltf.floats("VEC3", &positions);
     let normal = gltf.floats("VEC3", &normals);
@@ -279,7 +279,7 @@ fn levels_files(gltf: &Gltf) -> Vec<(String, Vec<u8>)> {
 }
 
 /// Each triangle of `mesh`'s level `level` as its three vertices, in the mesh's order.
-fn triangles(mesh: &Mesh, level: usize) -> Vec<[Vertex; 3]> {
+pub(crate) fn triangles(mesh: &Mesh, level: usize) -> Vec<[Vertex; 3]> {
     let first_part: u32 = mesh.levels[..level].iter().map(|level| level.parts).sum();
     let parts = &mesh.parts[first_part as usize..(first_part + mesh.levels[level].parts) as usize];
     let first_cluster: u32 =

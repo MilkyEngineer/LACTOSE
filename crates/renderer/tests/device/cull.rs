@@ -1158,6 +1158,7 @@ fn each_station_draws_the_references_triangles() {
         let field = &content.field;
         let views: Vec<ViewData> = field.stations.iter().map(|s| field.view(s)).collect();
         let needed = content.needed(&views);
+        eprintln!("device: {:?}", device.info());
         eprintln!("capacities: entries {}, triangles {:?}", needed.0, needed.1);
         let rows = moving_rows(&content);
         let statics = field.instances - field.moving;
@@ -1165,13 +1166,15 @@ fn each_station_draws_the_references_triangles() {
         let station = |name: &str| {
             Pose::of(field.stations.iter().find(|s| s.name == name).expect("a station"))
         };
-        // In front of `near`'s eye: a row that is removed, one of a mesh never admitted,
-        // and one of the mesh with bones, which no pre-pass skins.
+        // Six metres in front of `near`'s eye, which looks along -z: a row that is removed,
+        // one of a mesh never admitted, and one of the mesh with bones, which no pre-pass
+        // skins.
         let field_mesh = content.meshes[0].0;
         let never = AssetId::from_name("spare/never.mesh");
         let with_bones = AssetId::from_name("spare/skinned.mesh");
         let mut written = rows.clone();
-        let before = |x: f64| position([x, 1.7, -6.0]);
+        let eye = field.stations.iter().find(|s| s.name == "near").expect("near").pivot;
+        let before = |x: f64| position([eye.x.to_f64() + x, eye.y.to_f64(), eye.z.to_f64() - 6.0]);
         written.extend([
             spare(0, field_mesh, before(-1.0)),
             spare(1, never, before(0.0)),
@@ -1208,7 +1211,25 @@ fn each_station_draws_the_references_triangles() {
             assert_eq!(places[removed].flags & InstancePlace::LIVE, 0, "the removed row");
             assert!(removed < extent);
         }
+        // The field's mesh as the frame's table holds it, from the line of a moving row of
+        // it: the reference draws an ordinary instance of it at each of the three places, so
+        // that each is passed over for what its row is and not for where it stands.
+        let ordinary = content
+            .placements
+            .iter()
+            .filter(|placement| placement.moving)
+            .zip(&rows)
+            .find(|(placement, _)| placement.mesh == 0)
+            .map(|(_, row)| row.transform.position)
+            .expect("a moving row of the field's mesh");
+        let field_table = places
+            .iter()
+            .find(|place| place.current == ordinary)
+            .map(|place| table_mesh(&words(near.of(Out::Meshes)), place.mesh))
+            .expect("the moving row of the field's mesh holds a line");
         for slot in [Some(unmeshed), Some(unskinned), removed].into_iter().flatten() {
+            let judged = judge(&near.view, &places[slot], near.fraction, &field_table);
+            assert!(judged.exact.is_some(), "slot {slot} is in near's view");
             assert_eq!(compared.outcomes[slot].0, None, "slot {slot} is passed over");
         }
         eprintln!("passed over: removed {removed:?}, NO_MESH {unmeshed}, unskinned {unskinned}");
@@ -1702,14 +1723,15 @@ fn range_for(content: &Content, far: &Station, weight: u64) -> f32 {
 /// before, so that the frame scatters them as the criterion's does. A frame's GPU time is
 /// from its first command buffer's GPU start to its last's GPU end
 /// (`MetalDevice::gpu_time`), at 2560 by 1440; its idle interval is the time from its
-/// submit to the next frame's less its GPU time. The readings: `away`; `far` at 500,000,
-/// 1,000,000, 1,500,000 and 2,000,000 triangles, only the range moved; and `near`; each
-/// on a renderer of its own. The run prints each one's triangles, median, least, ninth
-/// decile and greatest, the idle interval's median and greatest, and those of the host's
-/// preparation of a frame: its open, its rows' write, `prepare`, the declaration and the
-/// record. Where the preparation outlasts the frame, the remainder is idle however the loop
-/// is ordered, so the reading is built with the workspace's crates optimised as their
-/// dependencies are (`--config profile.dev.opt-level=3`).
+/// submit to the next frame's less its GPU time. The readings: `away`; `far` at 500,000
+/// triangles, the field's own range, and at 1,000,000, 1,500,000 and 2,000,000, only the
+/// range moved; and `near`; each on a renderer of its own. The run prints each one's
+/// triangles, median, least, ninth decile and greatest, the idle interval's median and
+/// greatest, and those of the host's preparation of a frame: its open, its rows' write,
+/// `prepare`, the declaration and the record. Where the preparation outlasts the frame, the
+/// remainder is idle however the loop is ordered, so the reading is built with the
+/// workspace's crates optimised as their dependencies are (`--config
+/// profile.dev.opt-level=3`).
 ///
 /// A measurement, not a check: it runs where `LACTOSE_GPU_CURVE` names a count of rounds,
 /// on native Metal without a validator, and anywhere else says it skipped. Where
@@ -1768,8 +1790,8 @@ fn the_frames_gpu_time_at_each_station_and_weight() {
     let field = &content.field;
     let far = field.stations.iter().find(|s| s.name == "far").expect("far").clone();
     let own = field.range;
-    // The 1,000,000 weight is the field's own range; `away` draws nothing at it.
-    let weight_of = |name: &str| if name == "away" { 0 } else { 1_000_000 };
+    // The 500,000 weight is the field's own range; `away` draws nothing at it.
+    let weight_of = |name: &str| if name == "away" { 0 } else { 500_000 };
     let mut readings: Vec<(&str, u64, f32, Duration)> = Vec::new();
     if let Some(stations) = stations {
         readings
@@ -1777,12 +1799,12 @@ fn the_frames_gpu_time_at_each_station_and_weight() {
     } else {
         readings.push(("away", 0, own, Duration::ZERO));
         for weight in [500_000, 1_000_000, 1_500_000, 2_000_000] {
-            let range = if weight == 1_000_000 { own } else { range_for(&content, &far, weight) };
+            let range = if weight == 500_000 { own } else { range_for(&content, &far, weight) };
             readings.push(("far", weight, range, Duration::ZERO));
         }
-        readings.push(("near", 1_000_000, own, Duration::ZERO));
+        readings.push(("near", 500_000, own, Duration::ZERO));
     }
-    readings.extend(gaps.into_iter().map(|ms| ("far", 1_000_000, own, Duration::from_millis(ms))));
+    readings.extend(gaps.into_iter().map(|ms| ("far", 500_000, own, Duration::from_millis(ms))));
     // Two sets of the moving rows, the second each a centimetre along x from the first: a
     // frame writes the set its tick does not share with the frame before.
     let still = moving_rows(&content);

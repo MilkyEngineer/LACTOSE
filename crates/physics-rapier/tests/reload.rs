@@ -11,6 +11,8 @@
 //! toppling pile of 75 bodies of three shapes with a fixed and a limited spherical joint
 //! whose bodies are in different regions. And a kinematic character through a portal (D126):
 //! a `Transform` written in `Stage::Post` sweeps it, a carried `Teleport` places it.
+//! And a region's collision (D174): a reload in place over two bound meshes, with bodies and
+//! with none, and few movers among many leaves spawned after a reload with no body.
 
 #![forbid(unsafe_code)]
 
@@ -311,4 +313,238 @@ fn a_post_stage_transform_write_sweeps_where_a_carried_teleport_places() {
     assert_eq!(character.translation.x, exit().translation.x);
     assert_eq!(teleported, Some(Teleported(Tick(PORTAL_TICK + 1))));
     assert!((after.translation.x - before.translation.x).abs() < f(0.05), "moved: {after:?}");
+}
+
+// ---- A region's collision (D174) ----
+
+/// A flat sheet of two triangles at height zero, eight units square, from `x0` along x.
+fn sheet(x0: i32) -> lactose_physics_api::MeshSource {
+    let corner =
+        |x: i32, z: i32| Vec3::new(Scalar::from_i32(x0 + x), Scalar::ZERO, Scalar::from_i32(z));
+    lactose_physics_api::MeshSource {
+        vertices: vec![corner(0, 0), corner(8, 0), corner(0, 8), corner(8, 8)],
+        triangles: vec![[0, 3, 1], [0, 2, 3]],
+        surface: lactose_physics_api::MeshSurface::default(),
+    }
+}
+
+/// Region one's sheet from the origin and region two's beside it, each built by this
+/// backend's builder as a store loads it, and the tables that pin them.
+fn sheets() -> [(RegionId, lactose_asset_api::PinnedTable); 2] {
+    use lactose_asset_api::{Loader, UntypedHandle};
+    let loader =
+        lactose_physics_api::CollisionMeshLoader::new(lactose_physics_rapier::mesh_builder());
+    [(REGION, 0), (OTHER_REGION, 8)].map(|(region, x0)| {
+        let mut bytes = Vec::new();
+        sheet(x0).encode(&mut bytes).unwrap();
+        let loaded = loader.load(&bytes, &[]).unwrap();
+        let id = lactose_physics_api::collision_asset(region).id();
+        (region, table(&[UntypedHandle::new(id, version(1), loaded)]))
+    })
+}
+
+/// Balls rolling along z on both sheets, eight on each.
+fn rolling(h: &mut Harness) {
+    for (region, x0) in [(REGION, 0), (OTHER_REGION, 8)] {
+        for n in 0..8_i32 {
+            let place = Vec3::new(
+                f(f64::from(x0 + 1 + n % 4 * 2)),
+                f(0.5 + f64::from(n % 3)),
+                f(f64::from(1 + n / 4 * 3)),
+            );
+            let rolling =
+                Velocity { linear: Vec3::new(f(0.0), f(0.0), f(1.5)), angular: Vec3::ZERO };
+            let ball = Collider::new(Shape::sphere(Scalar::HALF));
+            let k = key(100 + 10 * region.0 + u64::try_from(n).unwrap());
+            h.world_mut()
+                .spawn(k, region, (Transform::at(place), rolling, RigidBody::dynamic(), ball))
+                .unwrap();
+        }
+    }
+}
+
+/// The world hash and the physics bytes' hash now and after each of `ticks` further ticks.
+fn bits(mut h: Harness, ticks: u32) -> Vec<(u32, u64, u64)> {
+    let now = |h: &Harness| {
+        let physics = lactose_physics_api::snapshot(h.world()).unwrap().hash();
+        (h.tick(), h.simulation.hash().unwrap(), physics)
+    };
+    let mut bits = vec![now(&h)];
+    for _ in 0..ticks {
+        h = h.run(1);
+        bits.push(now(&h));
+    }
+    bits
+}
+
+/// The world hashes of `bits`.
+fn worlds(bits: &[(u32, u64, u64)]) -> Vec<(u32, u64)> {
+    bits.iter().map(|&(tick, world, _)| (tick, world)).collect()
+}
+
+#[test]
+fn a_reload_in_place_over_a_collision_is_a_fresh_process() {
+    // Not a multiple of 8: with no body the reloaded solver keeps its broad phase's count of
+    // the steps taken, and when few leaves move among many Rapier runs the broad phase's
+    // optimiser only on steps whose count is a multiple of 8 (`broad_phase_bvh/update.rs`),
+    // so a reload off that cycle is the one whose later steps could differ from a fresh
+    // process's. `few_movers_among_many_...` below reaches that rule.
+    const T0: u32 = 37;
+    const TICKS: u32 = 120;
+    for with_bodies in [true, false] {
+        // Bodies from the start, or none until the frame after the reload, when the same
+        // balls are spawned into both worlds compared.
+        let original = || {
+            let mut h = harness(0);
+            if with_bodies {
+                rolling(&mut h);
+            }
+            h = h.run_with(tables(sheets())).run(T0 - 1);
+            assert_eq!(h.physics().collision_stats().bound, 2);
+            let bundles: Vec<_> =
+                REGIONS.iter().map(|&region| (region, bundle(h.world(), region))).collect();
+            (h, bundles)
+        };
+        let then = |mut h: Harness| {
+            if !with_bodies {
+                rolling(&mut h);
+            }
+            bits(h, TICKS)
+        };
+        let (twin, bundles) = original();
+        let fresh_load = fresh(T0).run_with(frame([], bundles.clone()));
+        assert_eq!(fresh_load.physics().collision_stats().bound, 2);
+        let fresh_bits = then(fresh_load);
+        if with_bodies {
+            let twin = then(twin.run(1));
+            assert_ne!(worlds(&twin), worlds(&fresh_bits), "the scene must depend on the solver");
+        }
+
+        // In place: every region unloaded and loaded again in one frame. With no body the
+        // sync sees no reload and nothing bound changes, so nothing restores the setup
+        // bytes; Rapier's broad phase counts the steps it has taken, so the backend's bytes
+        // then differ from a fresh process's while the world hashes do not, as for an
+        // emptied solver with no collision (D124's tests compare world hashes).
+        let (same, _) = original();
+        let same = then(same.run_with(frame(REGIONS, bundles.clone())));
+        if with_bodies {
+            assert_eq!(same, fresh_bits, "bodies, one frame");
+        } else {
+            assert_eq!(worlds(&same), worlds(&fresh_bits), "no body, one frame");
+        }
+
+        // Regions arriving in descending order: every region unloaded and region two's
+        // bundle loaded in one frame, region one's in the next, against a fresh process
+        // loading them so.
+        let (two, _) = original();
+        let [ours, theirs] = [bundles[0].clone(), bundles[1].clone()];
+        let two =
+            two.run_with(frame(REGIONS, [theirs.clone()])).run_with(frame([], [ours.clone()]));
+        let later = fresh(T0).run_with(frame([], [theirs])).run_with(frame([], [ours]));
+        assert_eq!(then(two), then(later), "bodies {with_bodies}, descending");
+    }
+
+    // With no body, collisions bound in descending order are the solver of those bound in
+    // ascending order, bit for bit, before and after a body arrives.
+    let [ours, theirs] = sheets();
+    let ascending = harness(0).run_with(tables([ours.clone()])).run_with(tables([theirs.clone()]));
+    let descending = harness(0).run_with(tables([theirs])).run_with(tables([ours]));
+    assert_eq!(ascending.physics().collision_stats().bound, 2);
+    let [ascending, descending] = [ascending, descending].map(|mut h| {
+        rolling(&mut h);
+        bits(h, TICKS)
+    });
+    assert_eq!(ascending, descending, "no body, either order");
+}
+
+/// The tiles of the few-movers scene: 16 by 16 fixed tiles of half a unit over region one's
+/// sheet, whose tops are the sheet's height.
+const TILES: u64 = 1000;
+/// The few-movers scene's fixed posts, far away, removed five at a time.
+const POSTS: u64 = 5000;
+
+/// Few movers among many leaves: 256 fixed tiles over the sheet, 40 fixed posts far from
+/// it, and sixteen balls, each dropped onto a corner of four tiles from heights 0.1 m
+/// apart and moving off across the seams. A falling ball meets its tiles in the step their
+/// pairs are made, where a rolling one meets the next tile steps after the pair: so the
+/// landings, on consecutive steps that cover every phase of the broad phase's eight-step
+/// cycle, are where a pair made a step late or in another order would change the world.
+/// Sixteen movers keep the broad phase in its moderate regime: 16 times 16 is under its
+/// 314 leaves (the tiles, the posts, the balls and the two bound regions' meshes), and five
+/// removals times 64 over them.
+fn few_movers(h: &mut Harness) {
+    let tile = Collider::new(Shape::cuboid(Vec3::new(f(0.25), f(0.1), f(0.25))));
+    for i in 0..16_u32 {
+        for j in 0..16_u32 {
+            let place =
+                Vec3::new(f(0.25 + 0.5 * f64::from(i)), f(-0.1), f(0.25 + 0.5 * f64::from(j)));
+            h.spawn(key(TILES + u64::from(i * 16 + j)), (Transform::at(place), tile));
+        }
+    }
+    let post = Collider::new(Shape::cuboid(Vec3::new(f(0.3), f(0.3), f(0.3))));
+    for p in 0..40_u32 {
+        let place = Vec3::new(f(100.0 + 2.0 * f64::from(p)), f(-50.0), f(100.0));
+        h.spawn(key(POSTS + u64::from(p)), (Transform::at(place), post));
+    }
+    for n in 0..16_u32 {
+        let place = Vec3::new(
+            f(1.5 + 1.5 * f64::from(n % 4)),
+            f(0.21 + 0.1 * f64::from(n)),
+            f(1.5 + 1.5 * f64::from(n / 4)),
+        );
+        // Six directions about a seventh of a turn apart.
+        let [x, z] = [[8, 0], [5, 6], [-1, 8], [-7, 3], [-6, -4], [2, -7]][n as usize % 6];
+        let rolling = Velocity {
+            linear: Vec3::new(f(f64::from(x) / 5.0), f(0.0), f(f64::from(z) / 5.0)),
+            angular: Vec3::ZERO,
+        };
+        let ball = Collider::new(Shape::sphere(f(0.2)));
+        h.spawn(
+            key(10 + u64::from(n)),
+            (Transform::at(place), rolling, RigidBody::dynamic(), ball),
+        );
+    }
+}
+
+/// The world hash now and after each of `ticks` further ticks, five posts despawned at once
+/// every 40 ticks, so the optimiser's every-eighth-step rule decides when it runs.
+fn few_movers_hashes(mut h: Harness, ticks: u32) -> Vec<(u32, u64)> {
+    let mut hashes = vec![(h.tick(), h.simulation.hash().unwrap())];
+    for t in 0..ticks {
+        if t % 40 == 7 && t / 40 < 8 {
+            for p in 0..5 {
+                h.world_mut().despawn(key(POSTS + u64::from(t / 40 * 5 + p))).unwrap();
+            }
+        }
+        h = h.run(1);
+        hashes.push((h.tick(), h.simulation.hash().unwrap()));
+    }
+    hashes
+}
+
+/// The reviewer's case of a reload in place with no body over a collision: few leaves move
+/// among many, where Rapier's broad phase runs its optimiser on every eighth step alone,
+/// and the reloaded solver has kept its count of the steps taken. After the reload the
+/// scene is spawned into it and into a fresh process loading the same bundles, at a tick
+/// off the eight-step cycle and at one on it, and the world hashes are equal tick for tick.
+#[test]
+fn few_movers_among_many_after_a_reload_in_place_over_a_collision_are_a_fresh_process() {
+    const TICKS: u32 = 320;
+    for t0 in [37, 43, 48] {
+        let original = || {
+            let h = harness(0).run_with(tables(sheets())).run(t0 - 1);
+            assert_eq!(h.physics().collision_stats().bound, 2);
+            let bundles: Vec<_> =
+                REGIONS.iter().map(|&region| (region, bundle(h.world(), region))).collect();
+            (h, bundles)
+        };
+        let then = |mut h: Harness| {
+            few_movers(&mut h);
+            few_movers_hashes(h, TICKS)
+        };
+        let (same, bundles) = original();
+        let fresh_load = then(fresh(t0).run_with(frame([], bundles.clone())));
+        let same = then(same.run_with(frame(REGIONS, bundles)));
+        assert_eq!(same, fresh_load, "t0 {t0}");
+    }
 }

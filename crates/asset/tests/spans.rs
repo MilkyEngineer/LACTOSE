@@ -120,6 +120,10 @@ fn a_mount_and_a_load_emit_the_spans_and_events_of_the_table() {
     let newer = text(b"newer x", [dependency]);
     env.provide(&store, &[(x, newer.clone())]);
     env.settle(&store);
+    // The newer version's `silo.publish` is told after the lock of the step on a background
+    // worker that published it, and can come after `settled()` resolved: its load's span
+    // closes only after it.
+    capture.closed(0, "silo.load");
     let events = capture.event_count();
     let from = capture.span_count();
     env.mount(&store, path).unwrap();

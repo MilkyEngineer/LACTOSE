@@ -12,9 +12,8 @@
 //!
 //! Implemented against the naive ECS and tested against a test backend (`tests/common`);
 //! the surface is frozen once `lactose-physics-rapier` passes [`conformance`]. A region's
-//! collision ([`CollisionMesh`] and what binds it, D174) is a facade: its signatures are
-//! final and its deciding bodies are `todo!()` until lane `collision-impl`, and no world
-//! binds a mesh before then.
+//! collision ([`CollisionMesh`] and what binds it, D174) is built: a world binds the mesh
+//! its region's table names, and one whose tables name none has the hashes it had before.
 //!
 //! # Where to start
 //!

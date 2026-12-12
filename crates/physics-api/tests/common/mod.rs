@@ -10,7 +10,9 @@ pub mod fake;
 
 use std::sync::Arc;
 
-use lactose_asset_api::AssetSet;
+use lactose_asset_api::{
+    AssetHandle, AssetSet, AssetVersion, Loader, PinnedTable, UntypedHandle, VersionTable,
+};
 use lactose_bundle::{Baseline, ComponentSchema, Overlay, Record};
 use lactose_core::{NetId, PlayerId, StableKey, Tick};
 use lactose_ecs::{
@@ -19,9 +21,10 @@ use lactose_ecs::{
 };
 use lactose_math::{Scalar, Vec3};
 use lactose_physics_api::{
-    Collider, ContactEvent, Joint, Physics, PhysicsBackend, PhysicsCommand, PhysicsCommands,
-    PhysicsConfig, PhysicsExt, RigidBody, Shape, Teleported, Transform, TriggerEvent, Velocity,
-    register_systems, register_types, sets, setup,
+    Collider, CollisionMesh, CollisionMeshLoader, ContactEvent, Joint, MeshSource, MeshSurface,
+    MeshVersion, Physics, PhysicsBackend, PhysicsCommand, PhysicsCommands, PhysicsConfig,
+    PhysicsExt, RigidBody, Shape, Teleported, Transform, TriggerEvent, Velocity, collision_asset,
+    collision_key, register_systems, register_types, sets, setup,
 };
 use lactose_reflect::component;
 use lactose_sim::{
@@ -469,10 +472,10 @@ pub fn rows(world: &World) -> Vec<Row> {
         .collect()
 }
 
-/// The bundle that loads `region` back as a save would: its export as an overlay of whole
-/// rows over an empty baseline, which `lactose-sim`'s frame hands to `World::load_region`
-/// (rows stamped at the current point and logged as spawned, no epoch). The rows' keys
-/// are cooked, so each is a `SpawnFromBaseline`.
+/// The bundle that loads `region` back as a save would, with the table the region holds:
+/// its export as an overlay of whole rows over an empty baseline, which `lactose-sim`'s
+/// frame hands to `World::load_region` (rows stamped at the current point and logged as
+/// spawned, no epoch). The rows' keys are cooked, so each is a `SpawnFromBaseline`.
 pub fn bundle(world: &World, region: RegionId) -> RegionBundle {
     let export = world.export_region(region).unwrap();
     let schemas: Vec<ComponentSchema> =
@@ -494,7 +497,7 @@ pub fn bundle(world: &World, region: RegionId) -> RegionBundle {
         overlay: Some(Arc::new(overlay)),
         resources: export.resources,
         transient_resources: export.transient_resources,
-        assets: None,
+        assets: world.region_assets(region).cloned(),
     }
 }
 
@@ -525,4 +528,66 @@ pub fn steps(calls: &[Call]) -> Vec<(Tick, Vec<PhysicsCommand>)> {
             _ => None,
         })
         .collect()
+}
+
+/// A flat square of two triangles at height `y`, from the origin to `size` along x and z,
+/// wound so its normal points up.
+pub fn square(size: i32, y: i32) -> MeshSource {
+    MeshSource {
+        vertices: vec![v(0, y, 0), v(size, y, 0), v(0, y, size), v(size, y, size)],
+        triangles: vec![[0, 3, 1], [0, 2, 3]],
+        surface: MeshSurface::default(),
+    }
+}
+
+/// `source` encoded and loaded through a loader over the test builder, as a store loads
+/// it, under `collision_asset(region)` at version `bits`.
+pub fn mesh(region: RegionId, bits: u64, source: &MeshSource) -> UntypedHandle {
+    let mut bytes = Vec::new();
+    source.encode(&mut bytes).unwrap();
+    let loaded = CollisionMeshLoader::new(Box::new(fake::Listed)).load(&bytes, &[]).unwrap();
+    UntypedHandle::new(collision_asset(region).id(), version(bits), loaded)
+}
+
+/// The mesh a handle from [`mesh`] holds.
+pub fn typed(handle: &UntypedHandle) -> AssetHandle<CollisionMesh> {
+    handle.clone().downcast().unwrap()
+}
+
+pub fn version(bits: u64) -> AssetVersion {
+    AssetVersion::from_bits(bits).unwrap()
+}
+
+/// What `collision_asset(region)` of `handle` is: the version a table pins it at.
+pub fn mesh_version(handle: &UntypedHandle) -> MeshVersion {
+    MeshVersion { asset: handle.id(), version: handle.version() }
+}
+
+/// A region's table holding `handles`.
+pub fn table(handles: &[UntypedHandle]) -> PinnedTable {
+    let mut versions = VersionTable::new();
+    for handle in handles {
+        versions.set(handle.id(), handle.version());
+    }
+    let mut handles = handles.to_vec();
+    handles.sort_unstable_by_key(UntypedHandle::id);
+    PinnedTable::from_handles(versions, handles).unwrap()
+}
+
+/// A tick input that installs `tables`, as the input sync point installs a store's.
+pub fn tables(tables: impl IntoIterator<Item = (RegionId, PinnedTable)>) -> TickInput {
+    TickInput { assets: tables.into_iter().collect(), ..TickInput::default() }
+}
+
+/// The collision calls of `calls`, in order.
+pub fn collision_calls(calls: &[Call]) -> Vec<Call> {
+    calls
+        .iter()
+        .filter(|call| matches!(call, Call::BindCollision { .. } | Call::UnbindCollision(_)))
+        .cloned()
+        .collect()
+}
+
+pub fn bind(region: RegionId, handle: &UntypedHandle) -> Call {
+    Call::BindCollision { key: collision_key(region), version: mesh_version(handle) }
 }

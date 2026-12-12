@@ -6,7 +6,8 @@
 //! among five fixed colliders and 59 proxies. The figures are printed; what is asserted,
 //! on the test thread's tag, is that asking a snapshot its size and hash leaves its live
 //! bytes where the take put them, and that dropping the slots returns them exactly to
-//! where they started.
+//! where they started. Beside it, ignored and run by hand, what a built region collision
+//! holds of the host and how long its build and its free take.
 
 #![forbid(unsafe_code)]
 // A binary that installs `TaggedAlloc` runs under Miri only with Tree Borrows
@@ -17,10 +18,14 @@
 mod common;
 
 use common::*;
+use lactose_asset_api::Loader as _;
 use lactose_core::{AllocTag, TaggedAlloc};
 use lactose_ecs::{ClaimedBy, WorldKind};
 use lactose_math::Scalar;
-use lactose_physics_api::{Collider, PhysicsBackend, RigidBody, Shape, Transform, Velocity};
+use lactose_physics_api::{
+    Collider, CollisionMeshLoader, MeshSource, MeshSurface, PhysicsBackend, RigidBody, Shape,
+    Transform, Velocity,
+};
 
 #[global_allocator]
 static ALLOCATOR: TaggedAlloc = TaggedAlloc::system();
@@ -138,4 +143,89 @@ fn a_ring_of_slots_holds_its_copies_and_gives_them_back() {
     assert_eq!(tagged(), with_worlds.0, "the physics snapshots give back all they held");
     drop(worlds);
     assert_eq!(tagged(), before.0, "the world snapshots give back all they held");
+}
+
+/// A flat grid of `side` by `side` cells of 0.5 m at height zero, two triangles a cell.
+fn grid(side: u32) -> MeshSource {
+    let corner = |i: u32, j: u32| {
+        lactose_math::Vec3::new(
+            s(0.5) * Scalar::from_u32(i),
+            Scalar::ZERO,
+            s(0.5) * Scalar::from_u32(j),
+        )
+    };
+    let at = |i: u32, j: u32| j * (side + 1) + i;
+    let vertices = (0..=side).flat_map(|j| (0..=side).map(move |i| corner(i, j))).collect();
+    let triangles = (0..side)
+        .flat_map(|j| (0..side).map(move |i| (i, j)))
+        .flat_map(|(i, j)| {
+            [[at(i, j), at(i, j + 1), at(i + 1, j)], [at(i + 1, j), at(i, j + 1), at(i + 1, j + 1)]]
+        })
+        .collect();
+    MeshSource { vertices, triangles, surface: MeshSurface::default() }
+}
+
+#[expect(clippy::disallowed_types, reason = "a measurement: printed, never asserted")]
+fn timed<T>(run: impl FnOnce() -> T) -> (T, std::time::Duration) {
+    let start = std::time::Instant::now();
+    let out = run();
+    (out, start.elapsed())
+}
+
+/// The machine's load averages, as `uptime` prints them.
+#[expect(clippy::disallowed_types, reason = "a measurement test that logs the machine's load")]
+fn load() -> String {
+    std::process::Command::new("uptime")
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        .unwrap_or_else(|error| format!("uptime failed: {error}"))
+}
+
+/// What a region's collision costs the host (`README.md`, "A region's collision", the
+/// measurements): for flat grids of 8 thousand to a million triangles, the host bytes a
+/// loaded mesh holds over its cooked bytes, counted on this thread's tag from before the
+/// load to after it; the build's time a triangle; and the time of the last drop, which
+/// frees the structure. Each time is the median of its repetitions. Printed, not asserted.
+#[test]
+#[ignore = "a measurement, run by hand in release"]
+fn a_built_mesh_holds_its_host_bytes_and_is_freed_in_a_time() {
+    println!("{}", load());
+    let _tag = AllocTag::Tools.scope();
+    let tagged = || ALLOCATOR.stats(AllocTag::Tools).live_bytes;
+    let loader = CollisionMeshLoader::new(lactose_physics_rapier::mesh_builder());
+    let builder = lactose_physics_rapier::mesh_builder();
+    for side in [64_u32, 128, 256, 512, 724] {
+        let source = grid(side);
+        let triangles = source.triangles.len();
+        let mut bytes = Vec::new();
+        source.encode(&mut bytes).unwrap();
+        let before = tagged();
+        let loaded = loader.load(&bytes, &[]).unwrap();
+        let host = tagged() - before;
+        drop(loaded);
+        let runs = if side >= 512 { 5 } else { 11 };
+        let mut builds = Vec::new();
+        let mut frees = Vec::new();
+        for _ in 0..runs {
+            let copy = source.clone();
+            let (built, build) = timed(|| builder.build(copy).unwrap());
+            let ((), free) = timed(|| drop(built));
+            builds.push(build);
+            frees.push(free);
+        }
+        builds.sort_unstable();
+        frees.sort_unstable();
+        let build = builds[runs / 2];
+        println!(
+            "collision mesh: {triangles} triangles, {} cooked bytes, {host} host bytes live \
+             ({:.2} a cooked byte); build median {:.2} ms ({:.3} µs a triangle); last drop \
+             median {:.1} µs, most {:.1} µs",
+            bytes.len(),
+            host as f64 / bytes.len() as f64,
+            build.as_secs_f64() * 1e3,
+            build.as_secs_f64() * 1e6 / triangles as f64,
+            frees[runs / 2].as_secs_f64() * 1e6,
+            frees[runs - 1].as_secs_f64() * 1e6,
+        );
+    }
 }

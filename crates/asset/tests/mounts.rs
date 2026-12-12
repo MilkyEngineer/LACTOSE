@@ -8,6 +8,8 @@ mod common;
 
 use std::future::Future;
 use std::pin::pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Waker};
 
 use common::capture::capture;
@@ -695,6 +697,453 @@ fn a_dependant_waits_through_the_renewal() {
     gate.open(b"extra");
     env.wait(settled);
     assert_eq!(newest_version(&store, d), expected);
+    env.shutdown();
+}
+
+/// The packs of the renewal tests: `a`'s version, whose load waits for `held`'s, is
+/// claimed by a pack whose header declares `held` alone, and a second pack holds it intact,
+/// declaring `extra` as well. Returns the packs and `a`'s version.
+fn renewed_packs(
+    env: &Env,
+    a: AssetId,
+    held: AssetId,
+    extra: AssetId,
+) -> (std::path::PathBuf, std::path::PathBuf, AssetVersion) {
+    let assets = sorted(vec![
+        (held, gated(b"hold", [])),
+        (a, text(b"payload", [held, extra])),
+        (extra, gated(b"extra", [])),
+    ]);
+    let damaged = sorted(vec![
+        (held, gated(b"hold", [])),
+        (a, text(b"payload", [held])),
+        (extra, gated(b"extra", [])),
+    ]);
+    let version = version_of(&assets, a);
+    (env.write(claiming(&damaged, a, version)), env.pack(&assets, Storage::Raw), version)
+}
+
+/// Whether `answer` is the failure of `a`'s version that the damaged source caught.
+fn caught(answer: &Readiness<impl Sized>, a: AssetId, version: AssetVersion) -> bool {
+    let failure = AssetFailure { id: a, version: Some(version), kind: ErrorKind::InvalidData };
+    matches!(answer, Readiness::Failed(found) if *found == failure)
+}
+
+/// A hold whose own load rule 2 renews has the renewal as its own in its place
+/// (`README.md`, "Residency", *A renewal and a hold*): `pinned` is `Pending` through the
+/// renewal, while `newest` and `resolve` answer the ended load's failure, as a wait first
+/// polled before waits through it; then `Ready`.
+#[test]
+fn a_hold_is_pending_through_the_renewal_of_its_own_load() {
+    // Two held calls at once at most, and a load's own steps beside them.
+    let env = Env::with_background_workers("mounts_renew_hold", 3);
+    let (loaders, gate) = test_loaders();
+    let store = env.store(loaders);
+    let (held, a, extra) = (id("held"), id("renewed"), id("extra"));
+    let (first, second, version) = renewed_packs(&env, a, held, extra);
+
+    env.mount(&store, first).unwrap();
+    gate.hold(b"hold");
+    gate.hold(b"extra");
+    let hold = store.hold(&set(&[a]), NOW);
+    gate.wait_entered(b"hold");
+    assert!(matches!(store.pinned(hold), Some(Readiness::Pending)), "the hold's load");
+    env.mount(&store, second).unwrap();
+    let mut settled = pin!(store.settled());
+    assert!(pending(settled.as_mut()));
+    gate.open(b"hold");
+    // The renewal asks for `extra`, which only the intact header declares.
+    gate.wait_entered(b"extra");
+    assert!(caught(&store.newest(a), a, version), "the ended load's failure");
+    assert!(caught(&store.resolve(&set(&[a])), a, version), "the ended load's failure");
+    let answer = store.pinned(hold).expect("a live hold");
+    assert!(matches!(answer, Readiness::Pending), "the renewal is the hold's own");
+    assert!(pending(settled.as_mut()), "the wait covers the renewal");
+    gate.open(b"extra");
+    env.wait(settled);
+    let table = store.pinned(hold).and_then(Readiness::ready).expect("the renewal is published");
+    assert_eq!(table.table().get(a), Some(version));
+    store.release(hold).unwrap();
+    env.shutdown();
+}
+
+/// The renewal of a load that was not a hold's own is not the hold's own: a hold whose own
+/// step the memory budget refused answers that refusal while a later call's retry is in
+/// flight, and the ended load's failure while its renewal is; then `Ready`.
+#[test]
+fn a_renewal_of_another_calls_load_is_not_an_earlier_holds_own() {
+    let env = Env::with_background_workers("mounts_renew_other", 3);
+    let (loaders, gate) = test_loaders();
+    let store = env.store(loaders);
+    let (held, a, extra) = (id("held"), id("renewed"), id("extra"));
+    let (first, second, version) = renewed_packs(&env, a, held, extra);
+
+    env.mount(&store, first).unwrap();
+    let memory = lactose_asset_api::MemoryBudget { resident_bytes: 0 };
+    store.set_budgets(lactose_asset_api::Budgets {
+        memory,
+        ..lactose_asset_api::Budgets::UNBOUNDED
+    });
+    let hold = store.hold(&set(&[a]), NOW);
+    let refused =
+        AssetFailure { id: a, version: Some(version), kind: ErrorKind::ResourceExhausted };
+    let answer = store.pinned(hold).expect("a live hold").map(|_| ());
+    assert_eq!(answer, Readiness::Failed(refused), "refused in the hold's step");
+    store.set_budgets(lactose_asset_api::Budgets::UNBOUNDED);
+    gate.hold(b"hold");
+    gate.hold(b"extra");
+    store.request_newest(a, NOW);
+    gate.wait_entered(b"hold");
+    let answer = store.pinned(hold).expect("a live hold");
+    assert_eq!(answer.map(|_| ()), Readiness::Failed(refused), "a later call's load");
+    env.mount(&store, second).unwrap();
+    gate.open(b"hold");
+    gate.wait_entered(b"extra");
+    let answer = store.pinned(hold).expect("a live hold");
+    let message = "the renewal of a load that was not the hold's own is not the hold's own";
+    assert!(caught(&answer, a, version), "{message}");
+    gate.open(b"extra");
+    env.settle(&store);
+    let table = store.pinned(hold).and_then(Readiness::ready).expect("the renewal is published");
+    assert_eq!(table.table().get(a), Some(version));
+    store.release(hold).unwrap();
+    env.shutdown();
+}
+
+/// A renewal the memory budget refuses at its acceptance takes no place (`README.md`,
+/// "Residency", *A renewal and a hold*): the hold answers the refusal, with nothing of its
+/// own in flight.
+#[test]
+fn a_renewal_refused_at_its_acceptance_takes_no_place() {
+    let capture = capture();
+    let env = Env::with_background_workers("mounts_renew_refused", 3);
+    let (loaders, gate) = test_loaders();
+    let store = env.store(loaders);
+    let (held, a, extra) = (id("held"), id("renewed"), id("extra"));
+    let (first, second, version) = renewed_packs(&env, a, held, extra);
+
+    env.mount(&store, first).unwrap();
+    gate.hold(b"hold");
+    let hold = store.hold(&set(&[a]), NOW);
+    gate.wait_entered(b"hold");
+    assert!(matches!(store.pinned(hold), Some(Readiness::Pending)), "the hold's load");
+    env.mount(&store, second).unwrap();
+    let memory = lactose_asset_api::MemoryBudget { resident_bytes: 0 };
+    store.set_budgets(lactose_asset_api::Budgets {
+        memory,
+        ..lactose_asset_api::Budgets::UNBOUNDED
+    });
+    let from = capture.span_count();
+    gate.open(b"hold");
+    env.settle(&store);
+    assert_eq!(renewals(capture, from), 1, "the load was renewed");
+    let refused =
+        AssetFailure { id: a, version: Some(version), kind: ErrorKind::ResourceExhausted };
+    let answer = store.pinned(hold).expect("a live hold").map(|_| ());
+    assert_eq!(answer, Readiness::Failed(refused), "a refused renewal takes no place");
+    store.release(hold).unwrap();
+    env.shutdown();
+}
+
+/// A renewal renewed again hands its place on (`README.md`, "Residency", *A renewal and a
+/// hold*): over three packs, the hold is `Pending` through both renewals and never
+/// `Failed`, which a reader on another thread looks for throughout, and then `Ready`.
+#[test]
+fn a_hold_is_pending_through_a_renewal_renewed_again() {
+    let capture = capture();
+    let env = Env::with_background_workers("mounts_renew_hold_again", 3);
+    let (loaders, gate) = test_loaders();
+    let store = env.store(loaders);
+    let (held, a, extra) = (id("held"), id("renewed"), id("extra"));
+    let make = |dependencies: Vec<AssetId>| {
+        sorted(vec![
+            (held, gated(b"hold", [])),
+            (a, text(b"payload", dependencies)),
+            (extra, gated(b"extra", [])),
+        ])
+    };
+    let assets = make(vec![held, extra]);
+    let version = version_of(&assets, a);
+    let first = env.write(claiming(&make(vec![held]), a, version));
+    let second = env.write(claiming(&make(vec![extra]), a, version));
+    let third = env.pack(&assets, Storage::Raw);
+
+    env.mount(&store, first).unwrap();
+    gate.hold(b"hold");
+    gate.hold(b"extra");
+    let from = capture.span_count();
+    let hold = store.hold(&set(&[a]), NOW);
+    let reader = {
+        let (store, stop) = (store.clone(), Arc::new(AtomicBool::new(false)));
+        let stopped = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            let mut failed = Vec::new();
+            while !stopped.load(Ordering::Relaxed) {
+                if let Some(Readiness::Failed(failure)) = store.pinned(hold) {
+                    failed.push(failure);
+                }
+            }
+            failed
+        });
+        (stop, thread)
+    };
+    gate.wait_entered(b"hold");
+    env.mount(&store, second).unwrap();
+    gate.open(b"hold");
+    // The first renewal asks for `extra`, which the second header declares.
+    gate.wait_entered(b"extra");
+    assert!(caught(&store.newest(a), a, version), "the first ended load's failure");
+    let answer = store.pinned(hold).expect("a live hold");
+    assert!(matches!(answer, Readiness::Pending), "the first renewal is the hold's own");
+    env.mount(&store, third).unwrap();
+    gate.open(b"extra");
+    env.settle(&store);
+    let table = store.pinned(hold).and_then(Readiness::ready).expect("the second renewal");
+    assert_eq!(table.table().get(a), Some(version));
+    reader.0.store(true, Ordering::Relaxed);
+    let failed = reader.1.join().expect("the reader");
+    assert_eq!(renewals(capture, from), 2, "renewed twice");
+    let first = failed.first();
+    let message = "the hold answered a failure its store retried";
+    assert!(failed.is_empty(), "{message}: {} times, first {first:?}", failed.len());
+    store.release(hold).unwrap();
+    env.shutdown();
+}
+
+/// The loads of cause `"renew"` since span `from`, once every `silo.load` span has closed.
+/// A renewal's span is made after the lock of the step that renewed is released, on the
+/// thread that ran it, and a wait can resolve before (`README.md`, "Tracing"): a renewal
+/// the budgets refuse ends in that step, which ends the last load the wait waited for. The
+/// span of the load whose task ran that step closes only after the step's spans.
+fn renewals(capture: &common::capture::Capture, from: usize) -> usize {
+    capture.closed(0, "silo.load");
+    let spans = capture.named(from, "silo.load").into_iter();
+    spans.filter(|(_, span)| span.field("cause") == Some("renew")).count()
+}
+
+/// A held set reloaded from packs whose versions add dependencies, then from one that adds
+/// some and takes others away (`README.md`, "What a hold's set lacks"): two holds follow
+/// each reload and are `Ready` after it, under the check of `test-hooks`, which walks every
+/// hold's reach whole after every step and compares it with what the step kept.
+#[test]
+fn a_held_reload_that_adds_dependencies_extends_each_hold() {
+    let env = Env::new("mounts_reload_adds");
+    let (loaders, _) = test_loaders();
+    let store = env.store(loaders);
+    let members: Vec<AssetId> = (0..40).map(|at| id(&format!("member {at}"))).collect();
+    let round = |tag: &str, declare: &dyn Fn(usize) -> Vec<AssetId>| {
+        let versions = members.iter().enumerate().map(|(at, &member)| {
+            let mut declared = declare(at);
+            declared.sort();
+            (member, text(format!("{tag}{at}").as_bytes(), declared))
+        });
+        versions.collect::<Vec<_>>()
+    };
+    let (shared, deep, fresh) = (id("shared"), id("deep"), id("fresh"));
+    let mut first = round("a", &|_| vec![]);
+    first.push((shared, text(b"shared", [deep])));
+    first.push((deep, text(b"deep", [])));
+    env.provide(&store, &first);
+    store.request_newest(shared, NOW);
+    let both = store.hold(&set(&members), NOW);
+    let half = store.hold(&set(&members[..20]), NOW);
+    env.settle(&store);
+
+    // Every member adds `shared`; every third `fresh`, which nothing asked for before; every
+    // fifth another member.
+    let mut second = round("b", &|at| {
+        let mut declared = vec![shared];
+        if at % 3 == 0 {
+            declared.push(fresh);
+        }
+        if at % 5 == 0 {
+            declared.push(members[(at + 7) % 40]);
+        }
+        declared
+    });
+    second.push((fresh, text(b"fresh", [])));
+    env.mount(&store, env.pack(&second, Storage::Raw)).unwrap();
+    env.settle(&store);
+    for hold in [both, half] {
+        assert!(store.pinned(hold).unwrap().ready().is_some(), "ready after the additions");
+    }
+    let reached = store.pinned(both).unwrap().ready().unwrap();
+    assert!(reached.table().get(fresh).is_some(), "the hold reaches what was added");
+
+    // Even members take `shared` away; odd ones add `deep` beside it.
+    let third = round("c", &|at| if at % 2 == 0 { vec![] } else { vec![shared, deep] });
+    env.mount(&store, env.pack(&third, Storage::Raw)).unwrap();
+    env.settle(&store);
+    for hold in [both, half] {
+        assert!(store.pinned(hold).unwrap().ready().is_some(), "ready after the mixed reload");
+    }
+    store.release(both).unwrap();
+    store.release(half).unwrap();
+    env.shutdown();
+}
+
+/// A version made current that declares a dependency the version it replaces did not, which
+/// has no current version (`README.md`, "What a hold's set lacks"): the hold's set comes to
+/// lack it in that step, the step asks for it, and its load is the hold's own, so the hold
+/// is `Pending` over the refusal recorded for it before, with the check of `test-hooks` on.
+#[test]
+fn a_dependency_a_replacement_adds_without_a_current_version_is_the_holds_own() {
+    let env = Env::new("mounts_adds_lacked");
+    let (loaders, gate) = test_loaders();
+    let store = env.store(loaders);
+    let (member, added) = (id("member"), id("added"));
+    let more = text(b"more", [added]);
+    let dependency = gated(b"added", []);
+    let (more_version, version) = (more.version(), dependency.version());
+    // The version that declares more, loaded for the hold and then claimed; once the mount
+    // of another makes that one current, it is not, and keeps nothing.
+    let assets = sorted(vec![(member, more.clone()), (added, dependency)]);
+    env.mount(&store, env.pack(&assets, Storage::Raw)).unwrap();
+    let hold = store.hold(&set(&[member]), NOW);
+    env.settle(&store);
+    store.request(member, more_version, NOW);
+    let fewer = text(b"fewer", []);
+    let fewer_version = fewer.version();
+    env.mount(&store, env.pack(&[(member, fewer)], Storage::Raw)).unwrap();
+    env.settle(&store);
+    assert_eq!(newest_version(&store, member), Readiness::Ready(fewer_version));
+    assert!(matches!(store.get(added, version), Readiness::Pending), "unloaded");
+    let memory = lactose_asset_api::MemoryBudget { resident_bytes: 0 };
+    store.set_budgets(lactose_asset_api::Budgets {
+        memory,
+        ..lactose_asset_api::Budgets::UNBOUNDED
+    });
+    store.request_newest(added, NOW);
+    let refused =
+        AssetFailure { id: added, version: Some(version), kind: ErrorKind::ResourceExhausted };
+    assert_eq!(store.newest(added).map(|_| ()), Readiness::Failed(refused), "refused");
+    store.set_budgets(lactose_asset_api::Budgets::UNBOUNDED);
+
+    gate.hold(b"added");
+    env.mount(&store, env.pack(&[(member, more)], Storage::Raw)).unwrap();
+    assert_eq!(newest_version(&store, member), Readiness::Ready(more_version), "current");
+    assert_eq!(store.newest(added).map(|_| ()), Readiness::Failed(refused));
+    assert_eq!(store.resolve(&set(&[member])).map(|_| ()), Readiness::Failed(refused));
+    let answer = store.pinned(hold).expect("a live hold");
+    let message = "the load of a dependency the replacement adds is the hold's own";
+    assert!(matches!(answer, Readiness::Pending), "{message}");
+    gate.open(b"added");
+    env.settle(&store);
+    let table = store.pinned(hold).and_then(Readiness::ready).expect("the dependency loaded");
+    assert_eq!(table.table().get(added), Some(version));
+    assert_eq!(table.table().get(member), Some(more_version));
+    store.release(hold).unwrap();
+    env.shutdown();
+}
+
+/// A hold's step asks for what its set comes to lack below the last asset it asked for
+/// (`README.md`, "What a hold's set lacks"): its ask for `asked` finds the named version
+/// resident and makes it current, and that version reaches a current version whose
+/// dependency, `lower`, has none. The step asks for `lower` as the hold's own, with the
+/// cause `"hold"`, not the ask at its end, with the check of `test-hooks` on. Each change
+/// before the hold is one mount or one call, settled and checked, so the test takes one
+/// path.
+#[test]
+fn a_hold_asks_for_what_it_comes_to_lack_below_the_last_asset_it_asked_for() {
+    let capture = capture();
+    let env = Env::new("mounts_lack_below");
+    let (loaders, _) = test_loaders();
+    let store = env.store(loaders);
+    let (member, asked, between) = (id("look member"), id("look asked"), id("look between"));
+    let lower = (0..)
+        .map(|at| id(&format!("look lower {at}")))
+        .find(|&lower| lower < asked)
+        .expect("a name below the asked asset");
+    let (member_one, asked_one) = (text(b"member one", [asked]), text(b"asked one", [between]));
+    let (between_one, lower_one) = (text(b"between one", [lower]), text(b"lower one", []));
+    let first = [
+        (member, member_one.version()),
+        (asked, asked_one.version()),
+        (between, between_one.version()),
+    ];
+    let lower_version = lower_one.version();
+    let assets = sorted(vec![
+        (member, member_one.clone()),
+        (asked, asked_one.clone()),
+        (between, between_one.clone()),
+        (lower, lower_one),
+    ]);
+    env.mount(&store, env.pack(&assets, Storage::Raw)).unwrap();
+    env.settle(&store);
+    let current = |id| newest_version(&store, id).ready();
+    let resident = |(id, version)| store.get(id, version).ready().is_some();
+
+    // The first versions loaded for a hold and claimed. Versions that declare nothing then
+    // replace them under the hold one at a time, from the hold's far end: `lower` is
+    // unloaded once `between` is replaced, and each first version stays resident, by its
+    // claim alone, without a current version once its replacement is unloaded.
+    let first_hold = store.hold(&set(&[member]), NOW);
+    env.settle(&store);
+    assert!(store.pinned(first_hold).unwrap().ready().is_some(), "all loaded");
+    for (id, version) in first {
+        store.request(id, version, NOW);
+    }
+    for (id, bytes) in
+        [(between, &b"between two"[..]), (asked, b"asked two"), (member, b"member two")]
+    {
+        let replacement = text(bytes, []);
+        let version = replacement.version();
+        env.mount(&store, env.pack(&[(id, replacement)], Storage::Raw)).unwrap();
+        env.settle(&store);
+        assert_eq!(current(id), Some(version), "the replacement is current");
+    }
+    assert!(matches!(store.get(lower, lower_version), Readiness::Pending), "unloaded");
+    store.release(first_hold).unwrap();
+    env.settle(&store);
+    for (id, version) in first {
+        assert_eq!(current(id), None, "no current version");
+        assert!(resident((id, version)), "the first version is resident");
+    }
+
+    // The first versions of `member` and `between` named again and made current by a hold
+    // whose asks for `asked` and `lower` the memory budget refuses.
+    let named = sorted(vec![(member, member_one), (between, between_one)]);
+    env.mount(&store, env.pack(&named, Storage::Raw)).unwrap();
+    env.settle(&store);
+    let memory = lactose_asset_api::MemoryBudget { resident_bytes: 0 };
+    store.set_budgets(lactose_asset_api::Budgets {
+        memory,
+        ..lactose_asset_api::Budgets::UNBOUNDED
+    });
+    let refused_hold = store.hold(&set(&[member, between]), NOW);
+    env.settle(&store);
+    store.set_budgets(lactose_asset_api::Budgets::UNBOUNDED);
+    store.release(refused_hold).unwrap();
+    env.settle(&store);
+    assert_eq!(current(member), Some(first[0].1), "made current again");
+    assert_eq!(current(between), Some(first[2].1), "made current again");
+    let refused = AssetFailure {
+        id: lower,
+        version: Some(lower_version),
+        kind: ErrorKind::ResourceExhausted,
+    };
+    assert_eq!(store.newest(lower).map(|_| ()), Readiness::Failed(refused), "refused");
+
+    // The first version of `asked` named again; nothing follows it, so it is not current.
+    env.mount(&store, env.pack(&[(asked, asked_one)], Storage::Raw)).unwrap();
+    env.settle(&store);
+    assert_eq!(current(asked), None, "not current");
+    assert!(resident(first[1]), "resident");
+    assert_eq!(store.newest(lower).map(|_| ()), Readiness::Failed(refused), "no load");
+
+    let from = capture.span_count();
+    let hold = store.hold(&set(&[member]), NOW);
+    let loads = capture.named(from, "silo.load");
+    let fields = |field| loads.iter().map(|(_, span)| span.field(field)).collect::<Vec<_>>();
+    let lower_bits = format!("{:#018x}", lower.to_bits());
+    assert_eq!(fields("asset"), [Some(lower_bits.as_str())], "the step's one load");
+    let message = "the step asks for what it comes to lack below the asset it asked for";
+    assert_eq!(fields("cause"), [Some("hold")], "{message}");
+    assert_eq!(current(asked), Some(first[1].1), "the ask made it current");
+    env.settle(&store);
+    let table = store.pinned(hold).and_then(Readiness::ready).expect("the set loaded");
+    assert_eq!(table.table().get(lower), Some(lower_version));
+    store.release(hold).unwrap();
     env.shutdown();
 }
 

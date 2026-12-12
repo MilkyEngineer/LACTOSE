@@ -8,8 +8,10 @@
 //! `conformance.rs` vary it. The prediction scene also rolls back and records the
 //! re-simulated ticks again in both streams, which the runner requires equal to the first
 //! run's. Beside them, `physics-api`'s conformance run with the hash of the backend's bytes
-//! at its end, and a limited hinge driven against both its limits, with its own physics
-//! stream. Outside the runner the session is production and nothing is recorded.
+//! at its end, a limited hinge driven against both its limits, with its own physics
+//! stream, and bodies on `conformance::terrain` bound as a region's collision, with its own
+//! physics stream and the terrain's `structure_hash` and query answers. Outside the runner
+//! the session is production and nothing is recorded.
 
 #![forbid(unsafe_code)]
 
@@ -497,4 +499,71 @@ fn a_limited_hinge_driven_against_its_limits() {
     assert!(lowest < lo + near && lowest > lo - slack, "lowest {lowest:?}");
     assert!(highest > hi - near && highest < hi + slack, "highest {highest:?}");
     assert!(at_lo > 0 && at_hi > 0, "{at_lo} {at_hi}");
+}
+
+/// Bodies over `conformance::terrain` bound as the region's collision.
+const TERRAIN_BODIES: u64 = 12;
+
+/// `conformance::terrain`, built by this backend's builder, bound as the harness region's
+/// collision from the first tick, under a dozen bodies of each kind the step meets a mesh
+/// with (spheres, capsules and cuboids) dropped and thrown across it; and the asset's table
+/// that binds it.
+fn terrain_scene(layout: LayoutConfig) -> (Harness, TickInput) {
+    let mut options = Options::new(WorldKind::Server);
+    options.layout = layout;
+    let mut h = options.build_with(backend(), CallLog::default());
+    let mesh = conformance::terrain(lactose_physics_rapier::mesh_builder()).unwrap();
+    let id = lactose_physics_api::collision_asset(REGION).id();
+    let handle = lactose_asset_api::UntypedHandle::new(id, version(1), mesh);
+    let s = Scalar::from_f64;
+    for n in 0..TERRAIN_BODIES {
+        let shape = match n % 3 {
+            0 => Shape::sphere(Scalar::HALF),
+            1 => Shape::capsule(s(0.3), s(0.25)),
+            _ => Shape::cuboid(Vec3::new(s(0.4), s(0.25), s(0.3))),
+        };
+        let (column, row) = (Scalar::from_u64(n % 4), Scalar::from_u64(n / 4));
+        let place =
+            Vec3::new(s(2.5) + s(3.5) * column, s(1.5) + s(0.4) * row, s(3.0) + s(4.0) * row);
+        let thrown =
+            Velocity { linear: Vec3::new(s(0.8), Scalar::ZERO, s(-0.5)), angular: Vec3::ZERO };
+        let body = (Transform::at(place), thrown, RigidBody::dynamic(), Collider::new(shape));
+        h.spawn(key(200 + n), body);
+    }
+    (h, tables([(REGION, table(&[handle]))]))
+}
+
+/// The terrain scene for [`TICKS`] ticks, recorded with its physics stream; then, in the
+/// world stream, the terrain's `structure_hash` at tick `TICKS + 1` and the hash
+/// `conformance::mesh_queries` answers at `TICKS + 2`, so architecture mode compares the
+/// built structure and the asset's queries across machines as well as the steps on them.
+/// Every body ends above the terrain's lowest point.
+#[test]
+fn a_region_collision_is_recorded() {
+    let test = "lactose_physics_rapier::sour::a_region_collision_is_recorded";
+    let physics_test = physics_stream(test);
+    let setup = SessionSetup::from_env().unwrap();
+    let (Harness { mut simulation, .. }, bind) = terrain_scene(setup.layout);
+    let mut recorder = setup.recorder(test, simulation.world().layout()).unwrap();
+    let mut physics = setup.recorder(&physics_test, simulation.world().layout()).unwrap();
+    let mut record =
+        |tick: lactose_core::Tick, hash: u64| recorder.record(tick.0, hash).map_err(protocol_error);
+    let mut inputs = vec![bind];
+    inputs.resize_with(TICKS as usize, TickInput::default);
+    for input in inputs {
+        simulation = run_recorded(&setup.executor, simulation, [input], &mut record).unwrap();
+        record_physics(&mut physics, &simulation).unwrap();
+    }
+    let stats =
+        simulation.world().service::<lactose_physics_api::Physics>().unwrap().collision_stats();
+    assert_eq!(stats.bound, 1, "{stats:?}");
+    let mesh = conformance::terrain(lactose_physics_rapier::mesh_builder()).unwrap();
+    recorder.record(TICKS + 1, mesh.structure_hash()).map_err(protocol_error).unwrap();
+    let queries = conformance::mesh_queries(&mesh, 0).unwrap();
+    recorder.record(TICKS + 2, queries).map_err(protocol_error).unwrap();
+    setup.finish(&[test, &physics_test]).unwrap();
+    for n in 0..TERRAIN_BODIES {
+        let place = simulation.world().get::<Transform>(key(200 + n)).unwrap().translation;
+        assert!(place.y > Scalar::ZERO, "body {n} at {place:?}");
+    }
 }
