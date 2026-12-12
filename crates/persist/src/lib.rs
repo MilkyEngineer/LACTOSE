@@ -15,9 +15,8 @@
 //!
 //! Implemented (D129): every item of the surface does what `README.md` states, and its
 //! "Proof for milestone 1" table names the tests that hold it, and "Proof for D142" those
-//! of [`Loader::binds`]. Streaming's part of a save (D175) is a facade: final signatures
-//! whose bodies are the lane `persist-stream`'s, with container format 3 (`README.md`,
-//! "Streaming").
+//! of [`Loader::binds`]. Streaming's part of a save (D175) is implemented with container
+//! format 3, and "Proof for D175" names its tests (`README.md`, "Streaming").
 //!
 //! # Where to start
 //!
@@ -131,7 +130,7 @@ const _: () = {
     copy::<LayoutDigest>();
     copy::<Loader<'_>>();
 
-    assert!(CONTAINER_FORMAT_VERSION == 2);
+    assert!(CONTAINER_FORMAT_VERSION == 3);
     assert!(PREAMBLE_BYTES == 16);
     assert!(MAX_SECTION_BYTES >= lactose_bundle::MAX_DOCUMENT_BYTES);
     assert!(MAX_CONTAINER_BYTES >= MAX_SECTION_BYTES);

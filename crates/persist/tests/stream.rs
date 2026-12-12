@@ -1,12 +1,9 @@
 //! A save under streaming (README, "Streaming"; D175): the records of a cooked region, the
 //! assets a region's records name, the load of records against the region's current
 //! baseline, a section's asset table, a section carried unread, and the binds beside the
-//! index.
-//!
-//! **Status: facade.** The first test runs. Every other is written against the final
-//! signatures and `#[ignore]`d with the lane `persist-stream`, which owes the bodies with
-//! container format 3, so no test that runs today reaches a `todo!()`; the lane takes the
-//! `#[ignore]`s off and pins format 3's golden bytes in `format.rs`.
+//! index; and section 15.5's "unload and reload a region; persistent columns match" for
+//! each record kind, through a section, `stage` and `bundle`. Format 3's golden bytes are
+//! in `format.rs`.
 
 #![forbid(unsafe_code)]
 
@@ -18,14 +15,14 @@ use std::sync::Arc;
 use common::*;
 use lactose_asset_api::{AssetId, AssetRef, AssetSet, AssetVersion, VersionTable};
 use lactose_bundle::{Baseline, BaselineRow, Record};
-use lactose_core::{ErrorKind, NetId, PlayerId, PredictionKey, StableKey, Tick};
+use lactose_core::{ErrorKind, FieldId, NetId, PlayerId, PredictionKey, StableKey, Tick};
 use lactose_ecs::{
     PredictedOrigin, RegionConfig, RegionId, RegionMode, World, WorldBuilder, WorldKind,
 };
 use lactose_persist::{
     Container, ContainerHeader, Loader, Migrations, RegionRecords, SchemaTable, SectionContent,
 };
-use lactose_reflect::{Registry, component, resource};
+use lactose_reflect::{Reflect, Registry, component, resource};
 use lactose_sim::RegionExport;
 
 /// A marker for typed asset references.
@@ -148,7 +145,6 @@ fn the_records_of_a_cooked_region_pass_check_and_bundle_over_their_baseline() {
 /// Verification row 66: `assets` reads every asset a record or a resource names, at the
 /// registry's schemas, and nothing a baseline row names untouched.
 #[test]
-#[ignore = "facade: `RegionRecords::assets` is `todo!()` until `persist-stream` (D175)"]
 fn the_assets_of_records_are_what_their_residents_name() {
     let (home, here) = (skinned_baseline(OTHER, 800), skinned_baseline(REGION, 700));
     let records = played(&home, &here);
@@ -167,7 +163,6 @@ fn the_assets_of_records_are_what_their_residents_name() {
 /// Verification row 144: records made against a baseline since re-cooked are staged onto
 /// the current one, and the set is the baseline's two sets with the residents' assets.
 #[test]
-#[ignore = "facade: `Loader::stage` is `todo!()` until `persist-stream` (D175)"]
 fn stage_migrates_rebases_and_reads_the_set() {
     let (home, here) = (skinned_baseline(OTHER, 800), skinned_baseline(REGION, 700));
     let records = played(&home, &here);
@@ -199,7 +194,6 @@ fn stage_migrates_rebases_and_reads_the_set() {
 
 /// A section carries the region's table, and its bytes cover it.
 #[test]
-#[ignore = "facade: a section's asset table is container format 3's, `persist-stream` (D175)"]
 fn a_section_carries_the_regions_asset_table() {
     let (home, here) = (skinned_baseline(OTHER, 800), skinned_baseline(REGION, 700));
     let records = played(&home, &here);
@@ -236,7 +230,6 @@ fn bound_sections() -> (ContainerHeader, Vec<RegionRecords>) {
 /// Verification row 159: the block states each section's binds, so a reader has every
 /// bind of the save from the index alone, equal to `Loader::binds` over every section.
 #[test]
-#[ignore = "facade: the binds beside the index are container format 3's, `persist-stream` (D175)"]
 fn the_index_holds_every_bind_of_the_save() {
     let (header, records) = bound_sections();
     let table = table_with_assets();
@@ -262,7 +255,6 @@ fn the_index_holds_every_bind_of_the_save() {
 /// A section goes from one save to the next unread, with its binds, and a damaged one is
 /// refused where it is carried.
 #[test]
-#[ignore = "facade: `Container::carry` is `todo!()` until `persist-stream` (D175)"]
 fn a_section_is_carried_to_the_next_save_without_being_read() {
     let (header, records) = bound_sections();
     let sections: Vec<_> = records.iter().map(|r| r.encode_section().unwrap()).collect();
@@ -296,7 +288,6 @@ fn a_section_is_carried_to_the_next_save_without_being_read() {
 /// The binds a block states are checked as `Loader::binds` checks the sections': one key
 /// under two `NetId`s across two sections is refused from the index alone.
 #[test]
-#[ignore = "facade: the binds beside the index are container format 3's, `persist-stream` (D175)"]
 fn binds_beside_the_index_refuse_what_no_export_holds() {
     let (_, mut records) = bound_sections();
     // The second region's section rebuilt to bind the first's key to another `NetId`.
@@ -320,4 +311,142 @@ fn binds_beside_the_index_refuse_what_no_export_holds() {
         by_key.extend(section.binds().iter().copied());
     }
     assert_eq!(by_key.len(), 2, "each section's own list is well-formed");
+}
+
+// ---- Section 15.5: unload and reload a region; persistent columns match ----
+
+/// The name of a record's kind.
+fn kind(record: &Record) -> &'static str {
+    match record {
+        Record::Spawn { .. } => "Spawn",
+        Record::SpawnFromBaseline { .. } => "SpawnFromBaseline",
+        Record::Destroy { .. } => "Destroy",
+        Record::AddComponent { .. } => "AddComponent",
+        Record::RemoveComponent { .. } => "RemoveComponent",
+        Record::SetField { .. } => "SetField",
+        Record::OwnershipChange { .. } => "OwnershipChange",
+    }
+}
+
+/// The bytes of `region`'s section in `file`, as a reader takes them at the entry's offset.
+fn section_in(file: &[u8], region: RegionId) -> &[u8] {
+    let index = Container::index(file).unwrap();
+    let entry = index.entry(region).unwrap();
+    &file[entry.offset as usize..(entry.offset + entry.compressed_bytes) as usize]
+}
+
+/// Section 15.5's test, as a streamed load runs it: region A holds a record of every kind
+/// an unload writes, is saved beside B, unloaded, and reloaded from the file through
+/// `carry`, `EncodedSection::decode`, `stage` and `bundle`; its export is the one it was
+/// saved from, in the world that unloaded it and in a fresh one built with the binds
+/// beside the index alone. The kinds: `Spawn` (a runtime spawn with an owner and a
+/// transient value, and a predicted spawn bound to a runtime `NetId`), `SpawnFromBaseline`
+/// (B's row moved in and changed), `Destroy` (a row despawned, and one moved to B),
+/// `AddComponent` (a component changed, one added, an owner set), `RemoveComponent` (a
+/// component removed, an owner cleared) and `OwnershipChange`. `SetField` is not among
+/// them: the diff writes a changed component whole and never `SetField` (D129), so no
+/// unload makes one; the test below loads one built by hand.
+#[test]
+fn a_region_unloaded_and_reloaded_through_its_section_keeps_its_persistent_columns() {
+    let Changed { mut world, table, .. } = changed();
+    let predicted = PredictionKey { player: PlayerId(2), input_tick: Tick(8), ordinal: 5 };
+    world.spawn(StableKey::Predicted(predicted), A, (pos(40, 40), Health(3))).unwrap();
+    let bound = world.allocate_net_id().unwrap();
+    world.bind(predicted, bound).unwrap();
+    let (here, home) = (baseline_a(), baseline_b());
+
+    let exported = world.export_region(A).unwrap();
+    let records = |region, baseline: &Baseline| {
+        let export = RegionExport { region, rows: world.export_region(region).unwrap() };
+        RegionRecords::from_export(&export, baseline, &table).unwrap()
+    };
+    let (saved_a, saved_b) = (records(A, &here), records(B, &home));
+    let kinds: Vec<&str> = saved_a.overlay.as_ref().unwrap().records().iter().map(kind).collect();
+    for expected in [
+        "Spawn",
+        "SpawnFromBaseline",
+        "Destroy",
+        "AddComponent",
+        "RemoveComponent",
+        "OwnershipChange",
+    ] {
+        assert!(kinds.contains(&expected), "{expected} is among {kinds:?}");
+    }
+    assert!(!kinds.contains(&"SetField"));
+    assert_eq!(saved_a.binds().unwrap(), [(predicted, bound)]);
+
+    let assets: VersionTable = [(asset(5), version(6))].into_iter().collect();
+    let header = ContainerHeader::new(Tick(4), world.next_net_id(), table.hash());
+    let sections = vec![
+        saved_a.encode_section_with(Some(&assets)).unwrap(),
+        saved_b.encode_section().unwrap(),
+    ];
+    let file = Container::assemble(&header, sections).unwrap();
+    world.unload_region(A).unwrap();
+
+    // At start: the front of the file, its binds, and every section carried. When A is
+    // wanted: its section decoded, staged over its current baseline, and bundled.
+    let block = Container::index_len(&file).unwrap();
+    let index = Container::index(&file[..block]).unwrap();
+    let binds = index.binds().unwrap();
+    let carried = Container::carry(&index, A, section_in(&file, A)).unwrap();
+    Container::carry(&index, B, section_in(&file, B)).unwrap();
+    let content = carried.decode().unwrap();
+    assert_eq!(content.assets, Some(assets));
+    assert_eq!(content.records, saved_a);
+    let migrations = Migrations::new();
+    let loader = Loader::new(&table, &migrations);
+    let staged = loader.stage(&content.records, &here).unwrap();
+    assert!(staged.dropped.is_empty());
+    assert_eq!(staged.records, saved_a);
+    let bundle =
+        loader.bundle(&staged.records, Arc::new(here), RegionMode::Simulated, None).unwrap();
+
+    load_into(&mut world, A, &bundle);
+    assert_eq!(world.export_region(A).unwrap(), exported, "reloaded in the world it left");
+
+    let mut fresh = bare_world();
+    for (&key, &id) in &binds {
+        fresh.bind(key, id).unwrap();
+    }
+    load_into(&mut fresh, A, &bundle);
+    assert_eq!(fresh.export_region(A).unwrap(), exported, "loaded alone in a fresh world");
+    assert_eq!(binds, BTreeMap::from([(predicted, bound)]));
+}
+
+/// The kind an unload never writes, `SetField`, built by hand: a field of a baseline row
+/// written in place loads through a section, `stage` and `bundle` to the column a world
+/// that wrote the whole component holds, and `stage` reads the asset the field names.
+#[test]
+fn a_set_field_loads_through_its_section_to_the_column_it_writes() {
+    let here = skinned_baseline(REGION, 700);
+    let table = table_with_assets();
+    let row = cooked(REGION, 1);
+    let set = Record::SetField {
+        id: row,
+        component: Skin::KEY,
+        field: FieldId(1),
+        bytes: 950u64.to_le_bytes().to_vec(),
+    };
+    let schemas = table.schema(Skin::KEY).cloned();
+    let overlay = lactose_bundle::Overlay::new(here.content_hash(), schemas, [set]).unwrap();
+    let records = RegionRecords {
+        overlay: Some(Arc::new(overlay)),
+        ..RegionRecords::cooked(REGION, seed_of(REGION), here.content_hash())
+    };
+    let content = records.encode_section().unwrap().decode().unwrap();
+    assert_eq!(content.records, records);
+    let migrations = Migrations::new();
+    let loader = Loader::new(&table, &migrations);
+    let staged = loader.stage(&content.records, &here).unwrap();
+    assert_eq!(staged.assets, AssetSet::from_iter([700, 950].map(asset)));
+    let baseline = Arc::new(here.clone());
+    let bundle = loader.bundle(&staged.records, baseline, RegionMode::Simulated, None).unwrap();
+
+    let mut loaded = world_with(&[]);
+    load_into(&mut loaded, REGION, &bundle);
+    let mut written = world_with(&[(REGION, &here)]);
+    written.insert(StableKey::Net(row), skin(950)).unwrap();
+    assert_eq!(loaded.export_region(REGION).unwrap(), written.export_region(REGION).unwrap());
+    assert_eq!(loaded.get::<Skin>(StableKey::Net(row)), Some(&skin(950)));
 }

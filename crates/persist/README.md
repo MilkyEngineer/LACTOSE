@@ -8,7 +8,7 @@ written under an older schema to the registry's.
 
 | | |
 |---|---|
-| Tier | backend; `lactose-asset` is the one backend crate it may name (`crate-tiers.toml`, for the streamed baseline at milestone 3), and it names no backend crate yet |
+| Tier | backend; it names no backend crate, and `crate-tiers.toml` gives it no `[exceptions]` edge: a baseline is an argument (D175) |
 | Determinism boundary | outside. It reads what the boundary exported and builds what the boundary loads, so it computes no float, reads no clock and orders everything by key, and its outputs are functions of its inputs on every machine ("Determinism" below); no boundary crate may depend on it |
 | Unsafe | none, `#![forbid(unsafe_code)]` |
 
@@ -24,17 +24,14 @@ loads", "Regions": `save_point`, `RegionExport`, `RegionBundle`, the load path) 
 `rebase`) are the contracts this crate builds on and never restates; `crates/net-api/
 README.md` ("The relevance message") is the one consumer contract it meets.
 
-D142 added `Loader::binds`, which "Proof for D142" holds. Nothing else of the surface
-changed, and the container's format did not.
+D142 added `Loader::binds`, which "Proof for D142" holds.
 
-**Streaming's part of a save (D175) is a facade.** `RegionRecords::{assets, binds,
-encode_section_with}`, `Loader::stage`, `EncodedSection::{binds, decode}`,
-`ContainerIndex::binds`, `Container::{carry, binds}` have final signatures and `todo!()`
-bodies until the lane `persist-stream`, which owes them with container format 3 and its
-golden bytes; `RegionRecords::cooked` runs. The rules are under "Streaming" below, and
-`tests/stream.rs` holds each in a test `#[ignore]`d with that lane's name, so no test that
-runs today reaches a `todo!()`. Nothing that ran before D175 behaves differently: this
-build still writes and reads format 2, byte for byte.
+**Streaming's part of a save (D175) is implemented.** `RegionRecords::{cooked, assets,
+binds, encode_section_with}`, `Loader::stage`, `EncodedSection::{binds, decode}`,
+`ContainerIndex::binds` and `Container::{carry, binds}` run, with container format 3: the
+binds beside the index and each section's asset table. The rules are under "Streaming"
+below and "Proof for D175" names the tests that hold them. This build writes and reads
+format 3 alone; a format-2 file is `VersionMismatch`, and no save had shipped.
 
 Amending a signature is allowed in the change that needs it. Say so in the change
 description and list what changed, because `app`, the game crates (their migrations), the
@@ -56,10 +53,10 @@ them writes: a change that breaks one is a signature change to list.
 | `Migrations`, `Migration`, `MigrateFn`, `FieldValues`, `FieldIds` | One registered step per (type, version) and the value a step edits by field ID; `migrate` for one value, `migrate_overlay` for a document |
 | `Loader` | The load side: records migrated to the registry's schemas, validated, and built into the `RegionBundle` the input sync point loads; `Loader::binds`, the binds of a saved world, which the world holds before its first region loads (D142) |
 | `RegionRecords::cooked` | The records of a region in its cooked state: what a region with no section loads from (D175) |
-| `RegionRecords::assets`, `Loader::stage`, `StagedRegion` | The assets a region's records name beyond its baseline, and the load's first half against the region's current baseline: migrate, rebase, and the region's whole asset set (D175, facade) |
-| `RegionRecords::encode_section_with`, `EncodedSection::decode`, `SectionContent` | A section with the region's asset table in it, written and read (D175, facade; container format 3) |
-| `RegionRecords::binds`, `EncodedSection::binds`, `ContainerIndex::binds`, `Container::binds` | The binds beside the index: every bind of a save without a section read (D175, facade; container format 3) |
-| `Container::carry` | A section taken from one save to the next without being decompressed (D175, facade) |
+| `RegionRecords::assets`, `Loader::stage`, `StagedRegion` | The assets a region's records name beyond its baseline, and the load's first half against the region's current baseline: migrate, rebase, and the region's whole asset set (D175) |
+| `RegionRecords::encode_section_with`, `EncodedSection::decode`, `SectionContent` | A section with the region's asset table in it, written and read (D175; container format 3) |
+| `RegionRecords::binds`, `EncodedSection::binds`, `ContainerIndex::binds`, `Container::binds` | The binds beside the index: every bind of a save without a section read (D175; container format 3) |
+| `Container::carry` | A section taken from one save to the next without being decompressed (D175) |
 
 Hidden plumbing: none. The private fields of every type are the implementation's to
 reshape.
@@ -469,9 +466,11 @@ export:
   the seed and the baseline hash, the overlay as `Overlay::encode` behind a presence
   byte, the resource schema table as `lactose_bundle::write_table` writes one (read back
   by `read_table`, so the two formats cannot drift), the resources as key and bytes of
-  the schema's size, and the transient keys ascending. Format 2 (D129) dropped format 1's
-  list of layout digests after the transient keys, since every schema now carries its
-  digest; a format-1 save is `VersionMismatch`. It returns an `EncodedSection`, which only it builds: the
+  the schema's size, the transient keys ascending, and the region's asset table behind a
+  presence byte (format 3, "Streaming" below). Format 2 (D129) dropped format 1's list of
+  layout digests after the transient keys, since every schema now carries its digest;
+  format 3 (D175) added the table and the binds beside the index; a file of another
+  format is `VersionMismatch`. It returns an `EncodedSection`, which only it builds: the
   bytes, and a `RegionIndexEntry` that states the region, seed, baseline hash and overlay
   digest the content states too, the compressed and decompressed sizes and the xxh64 of
   the compressed bytes, with `offset` zero until placed; the fields are read through
@@ -498,7 +497,8 @@ export:
   file will do) and refuses with `InvalidData` a block whose hash does not match, an index
   that is not strictly ascending by region, an entry whose section lies within the block,
   beyond `MAX_CONTAINER_BYTES` or over another's, or whose decompressed size exceeds
-  `MAX_SECTION_BYTES`; `decode_section(entry, section)` takes exactly the entry's
+  `MAX_SECTION_BYTES`, and a bind list the block states out of order ("Streaming"
+  below); `decode_section(entry, section)` takes exactly the entry's
   `compressed_bytes` at its `offset`, read by the caller, and refuses with `InvalidData` a
   slice of another length or hash (before decompressing), a frame that does not decompress
   to exactly `entry.bytes`, content that is not the canonical encodings `lactose-bundle`
@@ -508,8 +508,8 @@ export:
   other section. Nothing is allocated on the word of a count alone, and decoding one
   section costs at most its stated size plus `lactose-bundle`'s bound on its documents.
   `decode_region` and `decode` are the in-memory shorthands over a whole file: the index,
-  then one section (`NotFound` for a region the index lacks) or every section, failing on
-  the first that does; the corrupt-save path of section 19 reads the index and each
+  then one section (`NotFound` for a region the index lacks) or every section, each
+  checked against the binds the block states for it, failing on the first that does; the corrupt-save path of section 19 reads the index and each
   section itself and decides what to do with the regions that fail (`tests/sketch.rs`,
   `recover`).
 - `assemble` is deterministic within one build (equal inputs give equal bytes) and not
@@ -583,14 +583,14 @@ export:
   neither replicated nor corrected on a client (D141), and nothing there is saved.
 
 **Streaming** (architecture sections 14, 15.2 and 15.4; D175; `tests/stream.rs` holds each
-rule, ignored until `persist-stream`)
+rule)
 
 - This crate still names no store. A baseline reaches `Loader::stage` and `Loader::bundle`
   as the `Baseline` it always was; the caller fetched it
   (`lactose_asset::RegionBaseline::lookup`) and holds it. So every function here stays
   pure over its arguments, runs on whichever worker the caller chooses, and is tested
-  without a store; the `[exceptions]` edge to `lactose-asset` in `crate-tiers.toml` stays
-  unused.
+  without a store; `crate-tiers.toml` gives it no edge to `lactose-asset`, the
+  `[exceptions]` edge D175 left unused having gone with `persist-stream`.
 - `RegionRecords::cooked(region, seed, baseline_hash)` is a region in its cooked state:
   no overlay, no resource, no transient key. It passes `check`, and it is what a region
   with no section in the save and none kept by an unload loads from, with the seed and
@@ -620,19 +620,21 @@ rule, ignored until `persist-stream`)
   store has resolved and pinned `StagedRegion::assets`; `stage` validates nothing that
   `bundle` validates. The dropped records go nowhere yet ("Not in this crate yet", the
   re-homing pass): a caller counts and logs them.
-- Container format 3, which `persist-stream` writes (`CONTAINER_FORMAT_VERSION` moves
-  to 3 in that change, with golden bytes for a format-3 file and a test that the
-  format-2 golden bytes are refused with `VersionMismatch`; no save has shipped, so
-  nothing converts one). Two things move:
+- Container format 3 (`CONTAINER_FORMAT_VERSION` is 3; `tests/format.rs` pins a
+  format-3 file's golden bytes and refuses the format-2 golden bytes with
+  `VersionMismatch`; no save had shipped, so nothing converts one). Two things moved:
   - The block gains, after the last index entry and before its hash, one bind list for
     each entry, in index order: a `u32` count, then each bind as the prediction key's
     player (`u64`), input tick (`u32`) and ordinal (`u32`) and the `NetId` (`u64`),
-    strictly ascending by key. A reader refuses a list out of order (`InvalidData`).
-    The block's hash covers the lists.
+    strictly ascending by key. A reader refuses a list out of order, a player over
+    `u32::MAX` or a zero `NetId` (`InvalidData`). The block's hash covers the lists,
+    and an entry count is refused unless the block holds an entry and a list's count for
+    each.
   - A section's content gains, after the transient keys: the table's presence (`u8`,
     zero or one) and, when present, a `u32` count and each entry as asset ID and
-    version (`u64` each), strictly ascending by ID, the version never zero. The
-    section's hash in its entry covers it.
+    version (`u64` each), strictly ascending by ID, the ID never `AssetId::NONE` and the
+    version never zero; a reader refuses anything else (`InvalidData`). The section's
+    hash in its entry covers it.
   The preamble, the header fields, the index entry and everything else in a section
   are format 2's. The overlay inside a section keeps `lactose-bundle`'s own overlay
   format, which the baseline's format 3 does not move (`crates/bundle/README.md`,
@@ -644,8 +646,7 @@ rule, ignored until `persist-stream`)
   `encode_section` and `encode_section_with` compute them; `EncodedSection::binds`
   yields them; `assemble` writes them in the block in index order, and `index` reads
   them into the field `ContainerIndex::binds`, one list for each entry of `regions` in
-  the same order (the field is empty, with no list, while the format is 2, whose block
-  states none, so `index` allocates its entries and nothing else).
+  the same order, allocating a list only for an entry that has a bind.
   `ContainerIndex::binds()` is their union over a file, and `Container::binds(sections)`
   over sections not yet assembled; each is the value `Loader::binds` gives over every
   section of the same save, and each refuses what it refuses: one prediction key under
@@ -803,9 +804,8 @@ and 15.5; D124, D126)
   holds the policy; this crate's part is that a damaged section is refused on its own,
   before anything is read into a world, and the other sections stay readable.
 - A baseline fetched by this crate. D175 keeps the baseline an argument: the caller holds
-  it in its store and hands it to `Loader::stage` and `Loader::bundle`, so the
-  `[exceptions]` edge to `lactose-asset` stays unused and may be removed from
-  `crate-tiers.toml` when `persist-stream` merges without it.
+  it in its store and hands it to `Loader::stage` and `Loader::bundle`, so this crate has
+  no edge to `lactose-asset`; `persist-stream` removed the unused `[exceptions]` one.
 - The cooked-home check of a streamed load, at start: "Streaming" above says why the
   world's refusal at the second region's load stands in its place. A tool that reads
   every baseline of a cooked world can run `lactose_app`'s milestone 1 check offline.
@@ -822,35 +822,31 @@ and 15.5; D124, D126)
 
 ## Proof for D175
 
-Each row is a test of `tests/stream.rs`, by its name, and the sentence it holds. All but
-the first are `#[ignore]`d until `persist-stream` takes the ignore off with the bodies;
-none records under SOUR, since they run no simulation. `persist-stream` adds, in
-`tests/format.rs`, golden bytes for a format-3 container that holds a section with a
-table and binds, and a test that the format-2 golden bytes are refused with
-`VersionMismatch`; and section 15.5's "unload and reload a region; persistent columns
-match" for each record kind, through `EncodedSection::decode`, `stage` and `bundle`. It
-also restates one bound of `tests/container.rs`:
-`the_index_is_read_from_exactly_its_prefix` holds `index` to two allocations, its
-entries alone, which is why the field `ContainerIndex::binds` is empty at format 2; with
-format 3 the bound is the entries, the lists' vector and one list for each entry that
-has a bind.
+Each row is a test, by its name and file, and the sentence it holds. None records under
+SOUR, since none runs a simulation: the section 15.5 tests drive a `World` directly.
 
 The golden records of `tests/format.rs` name their baseline by a constant hash
-(`BASELINE_HASH`), as `lactose-bundle`'s golden overlay does, and no longer by the hash
-of a baseline the test builds. So the container's golden bytes pin the container's
-encoding alone: the baseline's move to format 3, which `cook-region` makes, moves none
-of them, and the only re-pin they are owed is `persist-stream`'s for container format 3.
-The constant is the hash that baseline had, so the change moved no golden byte.
+(`BASELINE_HASH`), as `lactose-bundle`'s golden overlay does, and not by the hash of a
+baseline the test builds. So the container's golden bytes pin the container's encoding
+alone: the baseline's move to format 3, which `cook-region` makes, moves none of them.
 
-| Test | What it holds | Runs from |
+| Test | What it holds | File |
 |---|---|---|
-| `the_records_of_a_cooked_region_pass_check_and_bundle_over_their_baseline` | `RegionRecords::cooked` passes `check`, bundles over its baseline with the seed given, and round-trips through a section | today |
-| `the_assets_of_records_are_what_their_residents_name` | Row 66: a runtime spawn's asset, a migrated cooked entity's, a component added to a cooked row and a resource's are read; `NONE` and what only an untouched baseline row names are not; a cooked region names nothing; a table that lacks a type is `NotFound` | `persist-stream` |
-| `stage_migrates_rebases_and_reads_the_set` | Row 144: against their own baseline the records come back equal with nothing dropped and the set is the baseline's with the residents'; against a re-cooked baseline the hash is the new one, the record of a row that is gone is returned as dropped, the set follows, and `bundle` takes the result | `persist-stream` |
-| `a_section_carries_the_regions_asset_table` | The table round-trips beside the records, `None` when none was given, the section's hash covers it, and `decode_section` still reads the records | `persist-stream` |
-| `the_index_holds_every_bind_of_the_save` | Row 159: a section's binds are its records'; `Container::binds` over the sections and `ContainerIndex::binds` over the front of the assembled file each equal `Loader::binds` over every section | `persist-stream` |
-| `a_section_is_carried_to_the_next_save_without_being_read` | `carry` gives the section as it was made; a save assembled from an encoded section and a carried one is byte for byte the save both were taken from; damaged bytes, short bytes and an unknown region are refused | `persist-stream` |
-| `binds_beside_the_index_refuse_what_no_export_holds` | One prediction key under two `NetId`s across two sections is `InvalidData` from the lists alone | `persist-stream` |
+| `the_records_of_a_cooked_region_pass_check_and_bundle_over_their_baseline` | `RegionRecords::cooked` passes `check`, bundles over its baseline with the seed given, and round-trips through a section | `stream.rs` |
+| `the_assets_of_records_are_what_their_residents_name` | Row 66: a runtime spawn's asset, a migrated cooked entity's, a component added to a cooked row and a resource's are read; `NONE` and what only an untouched baseline row names are not; a cooked region names nothing; a table that lacks a type is `NotFound` | `stream.rs` |
+| `stage_migrates_rebases_and_reads_the_set` | Row 144: against their own baseline the records come back equal with nothing dropped and the set is the baseline's with the residents'; against a re-cooked baseline the hash is the new one, the record of a row that is gone is returned as dropped, the set follows, and `bundle` takes the result | `stream.rs` |
+| `a_section_carries_the_regions_asset_table` | The table round-trips beside the records, `None` when none was given, the section's hash covers it, and `decode_section` still reads the records | `stream.rs` |
+| `the_index_holds_every_bind_of_the_save` | Row 159: a section's binds are its records'; `Container::binds` over the sections and `ContainerIndex::binds` over the front of the assembled file each equal `Loader::binds` over every section | `stream.rs` |
+| `a_section_is_carried_to_the_next_save_without_being_read` | `carry` gives the section as it was made; a save assembled from an encoded section and a carried one is byte for byte the save both were taken from; damaged bytes, short bytes and an unknown region are refused | `stream.rs` |
+| `binds_beside_the_index_refuse_what_no_export_holds` | One prediction key under two `NetId`s across two sections is `InvalidData` from the lists alone | `stream.rs` |
+| `a_region_unloaded_and_reloaded_through_its_section_keeps_its_persistent_columns` | Section 15.5, "unload and reload a region; persistent columns match", for every kind an unload writes: `Spawn` (a runtime spawn with an owner and a transient value, and a predicted spawn bound to a runtime `NetId`), `SpawnFromBaseline`, `Destroy` (despawned, and moved away), `AddComponent`, `RemoveComponent` and `OwnershipChange`. Region A is saved beside B with a table, unloaded, and reloaded through `index`, `carry`, `EncodedSection::decode`, `stage` and `bundle`; its export equals the one it was saved from, in the world that unloaded it and in a fresh world given only the binds beside the index | `stream.rs` |
+| `a_set_field_loads_through_its_section_to_the_column_it_writes` | The one kind no unload writes, since the diff writes a changed component whole (D129): a hand-built `SetField` of a baseline row's asset reference loads through a section, `stage` and `bundle` to the export of a world that wrote the whole component, and `stage`'s set names its asset | `stream.rs` |
+| `golden_container_bytes` | The golden bytes of a format-3 file whose one section holds a table of two assets and two binds, the binds ascending by key the other way from their `NetId`s; the index, `carry` and `decode` read back the records, the table and the binds | `format.rs` |
+| `the_format_2_golden_bytes_are_refused` | The last format-2 golden file is `VersionMismatch` from `index_len`, `index`, `decode` and `decode_region` | `format.rs` |
+| `the_section_and_the_block_are_laid_out_as_stated` | The table after the transient keys, absent and present, and the bind list after the last entry, are where `src/container.rs` states them | `format.rs` |
+| `the_index_is_read_from_exactly_its_prefix` | Reading the index allocates its entries, the overlap check's view of them, the lists' vector and one list for each entry that has a bind, and nothing for an empty list | `container.rs` |
+| `content_that_is_not_canonical_is_refused` | A table's presence byte of two, descending or repeated IDs, a zero ID and a zero version are `InvalidData` | `container.rs` |
+| `lying_counts_in_a_section_allocate_nothing_for_them` | A table's lying count allocates nothing for it | `container.rs` |
 
 ## Proof for D142
 
