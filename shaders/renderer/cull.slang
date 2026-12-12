@@ -32,11 +32,18 @@ struct CullPush
 // `CULL_GROUP`.
 static const uint GROUP = 64;
 
-// One word for each invocation: the demands, then the pipelines' set, then each pipeline's
-// placed triangles, each summed in turn.
+// One word for each invocation: the demands, then each pipeline's placed triangles, each
+// summed in turn.
 groupshared uint sums[GROUP];
 // The group's base, as the last invocation's add returned it.
 groupshared uint base[1];
+// One word for each invocation: the pipelines' set, an OR over the group, written once. Not
+// `sums`: Slang 2026.20's MSL moves a read of workgroup memory past the barrier that follows
+// it (its SPIR-V keeps the order), so on native Metal the set's read could follow the next
+// sum's write to `sums[0]`, and an invocation that read that sum took other pipelines than
+// its group's, leaving its entries unwritten. Each word the group reads after a barrier is
+// one no later code writes, or one the next write reaches only through another barrier.
+groupshared uint pipeline_set[GROUP];
 
 // The inclusive sum of `value` over the invocations up to `lane`, in invocation order; every
 // invocation of the group calls it.
@@ -157,16 +164,15 @@ void cs_main(uint3 id : SV_DispatchThreadID, uint3 local : SV_GroupThreadID, uni
     uint pipelines = 0;
     for (uint j = 0; j < parts; j++)
         pipelines |= 1u << push.meshes[part_first + j].words[0];
-    sums[lane] = pipelines;
+    pipeline_set[lane] = pipelines;
     GroupMemoryBarrierWithGroupSync();
     for (uint width = GROUP / 2; width > 0; width >>= 1)
     {
         if (lane < width)
-            sums[lane] = sums[lane] | sums[lane + width];
+            pipeline_set[lane] = pipeline_set[lane] | pipeline_set[lane + width];
         GroupMemoryBarrierWithGroupSync();
     }
-    uint set = sums[0];
-    GroupMemoryBarrierWithGroupSync();
+    uint set = pipeline_set[0];
 
     // Each pipeline of the set, in ascending order; `set` is the group's, so every invocation
     // takes the same turns.
