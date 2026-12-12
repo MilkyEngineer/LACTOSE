@@ -15,14 +15,16 @@ mod draw;
 mod field;
 mod json;
 mod mesh;
+mod scene;
 
 use lactose_core::Result;
 
 pub use build::{CookedField, StationCount};
 pub use field::{Field, Level, MESHES, Placement, Station};
 
-/// The scenes by name, in byte order: `field-500k` and its reduced form `field-5k`.
-pub const SCENES: &[&str] = &["field-500k", "field-5k"];
+/// The scenes by name, in byte order: `field-500k`, its reduced form `field-5k`, and
+/// `streaming`.
+pub const SCENES: &[&str] = &["field-500k", "field-5k", "streaming"];
 
 /// One file of a scene: its path below the sources directory, `/`-separated, and its bytes.
 #[derive(Clone, PartialEq, Eq, Debug)]

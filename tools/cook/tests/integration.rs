@@ -8,6 +8,7 @@ mod common;
 mod memory;
 mod mesh;
 mod refusals;
+mod region;
 mod shader;
 mod skeleton;
 mod texture;

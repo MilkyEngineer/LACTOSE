@@ -9,17 +9,19 @@ use std::task::{Context, Poll, Waker};
 
 use lactose_asset::{PackBuilder, Storage};
 use lactose_asset_api::{
-    AssetId, AssetKind, AssetVersion, CookedAsset, CookedHeader, Loader, Processor,
+    Asset, AssetId, AssetKind, AssetVersion, CookedAsset, CookedHeader, Loader, Processor,
 };
 use lactose_core::{Error, ErrorKind, Result};
 use lactose_io::{EntryKind, Io};
-use lactose_renderer::{MaterialLoader, MeshLoader, TextureLoader};
+use lactose_renderer::{MaterialLoader, Mesh, MeshLoader, TextureLoader};
 use lactose_rhi_api::COOKED_SHADER_VERSION;
 
 use crate::geometry::{self, Geometry};
 use crate::gltf::{Document, invalid};
 use crate::material::TextureRequest;
 use crate::mesh::{self, MESH};
+use crate::region::{self, CookedMesh};
+use crate::scene::Scene;
 use crate::shader::{self, LINK, MODULES, Slang, Source};
 use crate::skeleton::SkeletonProcessor;
 use crate::texture;
@@ -31,6 +33,9 @@ const SOURCE: &str = ".gltf";
 const BINARY: &str = ".glb";
 /// The file name ending of a Slang source: a shader, a link module or an imported module.
 const SLANG: &str = ".slang";
+/// The file name ending of a scene source, which the cooker cooks to its regions (`README.md`,
+/// "The scene source").
+const SCENE: &str = ".scene";
 /// The kind of a cooked shader, whose bytes are `CookedShader::encode`'s and whose format
 /// version is `COOKED_SHADER_VERSION`.
 pub const SHADER_KIND: AssetKind = AssetKind::from_name("rhi::shader");
@@ -107,13 +112,14 @@ pub async fn cook(
     }
     let read = Sources::Directory { io, root: sources };
     let listed = list(read).await?;
-    if listed.gltf.is_empty() && listed.shaders.is_empty() {
+    if listed.gltf.is_empty() && listed.shaders.is_empty() && listed.scene.is_none() {
         return Err(Error::new(
             ErrorKind::NotFound,
-            format!("no `{SOURCE}` or `{SLANG}` file under {}", sources.display()),
+            format!("no `{SOURCE}`, `{SLANG}` or `{SCENE}` file under {}", sources.display()),
         ));
     }
-    let gltf = gltf_assets(read, &listed).await?;
+    let mut gltf = gltf_assets(read, &listed).await?;
+    gltf.extend(scene_assets(read, &listed, &gltf).await?);
     let mut assets: Vec<_> = gltf.into_iter().map(|(name, cooked)| (name, cooked, None)).collect();
     if let Some(first) = listed.shaders.first() {
         let Some(shaders) = shaders else {
@@ -210,13 +216,14 @@ async fn cook_held(sources: &BTreeMap<String, Vec<u8>>) -> Result<Vec<(Published
             ),
         ));
     }
-    if listed.gltf.is_empty() {
+    if listed.gltf.is_empty() && listed.scene.is_none() {
         return Err(Error::new(
             ErrorKind::NotFound,
-            format!("no `{SOURCE}` file among the sources"),
+            format!("no `{SOURCE}` or `{SCENE}` file among the sources"),
         ));
     }
     let mut assets = gltf_assets(read, &listed).await?;
+    assets.extend(scene_assets(read, &listed, &assets).await?);
     assets.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     let ids = identify(assets.iter().map(|(name, cooked)| (name.as_str(), cooked)))?;
     let cooked = assets
@@ -273,6 +280,30 @@ async fn gltf_assets(read: Sources<'_>, listed: &Listed) -> Result<Vec<(String, 
         assets.push((name, cooked));
     }
     Ok(assets)
+}
+
+/// The assets of the scene source of `listed`, if it holds one: its regions' parts and
+/// baselines and the region layout (`README.md`, "The step from a scene source to its
+/// regions"), the meshes it names found among `assets`, the assets of the glTF sources.
+async fn scene_assets(
+    read: Sources<'_>,
+    listed: &Listed,
+    assets: &[(String, CookedAsset)],
+) -> Result<Vec<(String, CookedAsset)>> {
+    let Some(path) = &listed.scene else { return Ok(Vec::new()) };
+    let bytes = read.read(path).await?;
+    let scene = Scene::parse(&bytes).map_err(at(path))?;
+    let mut meshes = BTreeMap::new();
+    for (name, cooked) in assets {
+        if cooked.header.kind() != Mesh::KIND {
+            continue;
+        }
+        let mesh = Mesh::decode(&cooked.bytes).map_err(at(name))?;
+        let stem = name.strip_suffix(MESH).expect("a mesh's name ends in its kind's ending");
+        let cooked = CookedMesh { id: AssetId::from_name(name), skinned: mesh.bones != 0 };
+        meshes.insert(format!("{stem}{SOURCE}"), cooked);
+    }
+    region::cook(&scene, &meshes).map_err(at(path))
 }
 
 /// The assets of a source that names a mesh, and the textures its materials use.
@@ -345,7 +376,7 @@ async fn mesh_source(
 /// `bytes`, the encoding of `value`, as a cooked asset with `dependencies`, loaded back
 /// through `loader` first, so that an asset the runtime would refuse, or read as another
 /// value, is never cooked.
-fn checked<L: Loader>(
+pub(crate) fn checked<L: Loader>(
     loader: L,
     value: &L::Asset,
     bytes: Vec<u8>,
@@ -452,6 +483,8 @@ fn acyclic(graph: &BTreeMap<AssetId, (&str, &[AssetId])>) -> Result<()> {
 struct Listed {
     /// Each `.gltf` file.
     gltf: Vec<String>,
+    /// The one `.scene` file, if there is one.
+    scene: Option<String>,
     /// Each shader source and its link module.
     shaders: Vec<Source>,
     /// Every file, of every ending: what a source's URI may name.
@@ -463,6 +496,7 @@ struct Listed {
 async fn list(read: Sources<'_>) -> Result<Listed> {
     let mut gltf = Vec::new();
     let mut slang = Vec::new();
+    let mut scenes = Vec::new();
     let mut files = BTreeSet::new();
     match read {
         Sources::Directory { io, root } => {
@@ -483,7 +517,7 @@ async fn list(read: Sources<'_>) -> Result<Listed> {
                     match entry.kind {
                         EntryKind::Directory => directories.push(format!("{path}/")),
                         EntryKind::File => {
-                            file(name, &path, &mut gltf, &mut slang)?;
+                            file(name, &path, [&mut gltf, &mut slang, &mut scenes])?;
                             files.insert(path);
                         }
                         EntryKind::Other => {
@@ -517,12 +551,19 @@ async fn list(read: Sources<'_>) -> Result<Listed> {
                     ));
                 }
                 let name = components.last().expect("a path has a component");
-                file(name, path, &mut gltf, &mut slang)?;
+                file(name, path, [&mut gltf, &mut slang, &mut scenes])?;
                 files.insert(path.clone());
             }
         }
     }
     gltf.sort_unstable();
+    scenes.sort_unstable();
+    if let [first, second, ..] = &scenes[..] {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            format!("{second}: a second scene source beside {first}, where a cook reads one"),
+        ));
+    }
     let (links, shaders): (Vec<String>, Vec<String>) =
         slang.into_iter().partition(|path| path.ends_with(LINK));
     for link in &links {
@@ -542,13 +583,14 @@ async fn list(read: Sources<'_>) -> Result<Listed> {
         })
         .collect();
     shaders.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-    Ok(Listed { gltf, shaders, files })
+    Ok(Listed { gltf, scene: scenes.pop(), shaders, files })
 }
 
 /// The listing's rule for the file `name` at `path`: a `.gltf` source is pushed to `gltf`,
-/// a Slang source outside the imported modules to `slang`; a name that is only an ending or
-/// whose ending is not in lowercase, and a binary glTF, are refused.
-fn file(name: &str, path: &str, gltf: &mut Vec<String>, slang: &mut Vec<String>) -> Result<()> {
+/// a Slang source outside the imported modules to `slang` and a scene source to `scenes`; a
+/// name that is only an ending or whose ending is not in lowercase, and a binary glTF, are
+/// refused.
+fn file(name: &str, path: &str, [gltf, slang, scenes]: [&mut Vec<String>; 3]) -> Result<()> {
     if only_an_ending(name) {
         return Err(Error::new(
             ErrorKind::InvalidData,
@@ -576,21 +618,23 @@ fn file(name: &str, path: &str, gltf: &mut Vec<String>, slang: &mut Vec<String>)
         ));
     } else if name.ends_with(SLANG) && !path.starts_with(MODULES) {
         slang.push(path.to_owned());
+    } else if name.ends_with(SCENE) {
+        scenes.push(path.to_owned());
     }
     Ok(())
 }
 
-/// Whether `name` is `.gltf`, `.glb` or `.slang` alone, in any case.
+/// Whether `name` is `.gltf`, `.glb`, `.slang` or `.scene` alone, in any case.
 fn only_an_ending(name: &str) -> bool {
-    [SOURCE, BINARY, SLANG].iter().any(|ending| name.eq_ignore_ascii_case(ending))
+    [SOURCE, BINARY, SLANG, SCENE].iter().any(|ending| name.eq_ignore_ascii_case(ending))
 }
 
-/// `name` with its ending in lowercase, if it ends in `.gltf`, `.glb` or `.slang` written in
-/// another case (`.GLTF`, `.Glb`, `.Slang`).
+/// `name` with its ending in lowercase, if it ends in `.gltf`, `.glb`, `.slang` or `.scene`
+/// written in another case (`.GLTF`, `.Glb`, `.Slang`, `.Scene`).
 fn lowercase_ending(name: &str) -> Option<String> {
     let (stem, ending) = name.rsplit_once('.')?;
     let lower = ending.to_ascii_lowercase();
-    (lower != ending && [SOURCE, BINARY, SLANG].contains(&format!(".{lower}").as_str()))
+    (lower != ending && [SOURCE, BINARY, SLANG, SCENE].contains(&format!(".{lower}").as_str()))
         .then(|| format!("{stem}.{lower}"))
 }
 

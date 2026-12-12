@@ -33,6 +33,10 @@ lactose-renderer.workspace = true
 lactose-rhi-api.workspace = true
 
 [dev-dependencies]
+# `RegionBaseline::name`, the name a region's baseline is published under.
+lactose-asset.workspace = true
+# A cooked region's baseline and the region layout, read back by the scene source's tests.
+lactose-bundle.workspace = true
 # The directory cook the in-memory cook is held to: `cook` runs over the pool, driven by
 # `Executor::block_on` as RICOTTA drives it.
 lactose-io.workspace = true

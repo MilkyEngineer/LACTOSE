@@ -1,4 +1,4 @@
-//! The mesh sources cook, from the directory the command wrote and in memory, to the same
+//! A scene's sources cook, from the directory the command wrote and in memory, to the same
 //! names, IDs and versions (`README.md`, "The builder"); and each cooked mesh is the shape
 //! its parameters ask for.
 
@@ -14,8 +14,11 @@ use lactose_renderer::{Mesh, Pipeline};
 use lactose_scene_gen::{Field, Level, MESHES, sources};
 use lactose_task::Executor;
 
+/// `field-500k`'s sources, its mesh sources and its scene source, cook alike from the
+/// directory the command wrote and in memory; and the builder's cook is the meshes and
+/// materials of that cook.
 #[test]
-fn the_mesh_sources_cook_alike_from_the_directory_and_in_memory() {
+fn the_sources_cook_alike_from_the_directory_and_in_memory() {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("scene-gen").join("cook");
     match std::fs::remove_dir_all(&dir) {
         Ok(()) => {}
@@ -36,13 +39,26 @@ fn the_mesh_sources_cook_alike_from_the_directory_and_in_memory() {
     executor.shutdown();
     let published = published.expect("the directory cooks");
 
-    let cooked = Field::field_500k().cook().expect("the sources cook in memory");
-    let held: Vec<_> = cooked.assets().iter().map(|(published, _)| published.clone()).collect();
-    assert_eq!(held, published);
-    assert_eq!(published.len(), 2 * MESHES as usize, "a mesh and a material each");
+    let held: BTreeMap<String, Vec<u8>> =
+        Field::field_500k().sources().unwrap().into_iter().map(|s| (s.path, s.bytes)).collect();
+    let in_memory = cook_in_memory(&held).expect("the sources cook in memory");
+    let in_memory: Vec<_> = in_memory.into_iter().map(|(published, _)| published).collect();
+    assert_eq!(in_memory, published);
     for asset in &published {
         assert_eq!(asset.id, AssetId::from_name(&asset.name), "{}", asset.name);
     }
+    // A block and a baseline for each of the 144 regions, the baselines all distinct, and
+    // the layout.
+    let regions = published.iter().filter(|asset| asset.name.starts_with("regions/"));
+    let baselines = published.iter().filter(|asset| asset.name.starts_with("region_baseline/"));
+    assert_eq!([regions.count(), baselines.count()], [144, 144]);
+    assert!(published.iter().any(|asset| asset.name == "region_layout"));
+
+    let cooked = Field::field_500k().cook().expect("the mesh sources cook in memory");
+    let meshes: Vec<_> = cooked.assets().iter().map(|(published, _)| published.clone()).collect();
+    assert_eq!(meshes.len(), 2 * MESHES as usize, "a mesh and a material each");
+    let field = published.iter().filter(|asset| asset.name.starts_with("field/"));
+    assert!(field.eq(&meshes));
 }
 
 /// Each mesh has the field's levels, each level the triangles and the switch asked for, in
