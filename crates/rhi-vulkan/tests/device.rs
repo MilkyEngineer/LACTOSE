@@ -1311,15 +1311,23 @@ fn timestamps_around_a_lagging_dispatch_read_its_lag() {
 /// The passes of a render pass test whose one draw lags: a full-screen triangle of
 /// `lag.slang` into a 1024 x 1024 target, whose fragment stage runs a given number of rounds.
 ///
-/// The target is large so that each fragment is short. The M1 runs about 16,384 of the
-/// fragments at once, so a pass of 100 ms ([`PASS`]) is some 64 waves of fragments of about
-/// 1.6 ms each. The M1 restarts its GPU, and either Vulkan driver loses the device, where a
-/// render pass's fragments each run long: at a load of 3, fragments of 100 ms (a 64 x 64
-/// target, one wave to the pass); at loads of 16 to 40, fragments of about 25 ms (a 256 x 256
-/// target, four waves to a pass of 100 ms), the pass lost a little under halfway through, in
-/// most runs of 16 rounds. Fragments of about 6 ms (a 512 x 512 target) held at loads of 3 and
-/// of 40 to 44, so this target's are a quarter of the longest seen to hold and a sixteenth of
-/// the shortest seen lost. A dispatch of one invocation of 100 ms is not lost.
+/// The target is large so that each fragment is short: a pass of 100 ms ([`PASS`]) is, by an
+/// estimate of how many fragments the M1 runs at once, some 64 waves of about 1.6 ms each. The
+/// M1 restarts its GPU, and either Vulkan driver loses the device, where a render pass's
+/// fragments each run long: at a load of 3, fragments of 100 ms (a 64 x 64 target, one wave to
+/// the pass); at loads of 16 to 40, fragments of about 25 ms (a 256 x 256 target, four waves to
+/// a pass of 100 ms), the pass lost a little under halfway through, in most runs of 16 rounds.
+/// Fragments of about 6 ms (a 512 x 512 target) held at loads of 3 and of 41 to 44, and this
+/// target's of about 7 to 14 ms, in the timing's longest runs, held in 4 of 4 at loads of 20
+/// to 22, so this target's at the pass are a sixteenth of the shortest seen lost. A dispatch of
+/// one invocation of 100 ms is not lost.
+///
+/// The large target weakens the band's catch of MoltenVK's latch with the second timestamp
+/// written in the pass's encoder. Without Metal's validation, at 256 x 256 that layout latched
+/// at about a quarter of the pass and failed every run; at 1024 x 1024 it reads mostly 0.85 to
+/// 0.99 of the host's time, with sporadic early latches, and failed the band in 3 of 5 runs.
+/// With Metal's API and shader validation on, as the gate's MoltenVK step runs, even 256 x 256
+/// showed no quarter latch in 2 runs.
 struct LagPass {
     image: ImageHandle,
     pipeline: GraphicsPipelineHandle,
