@@ -2,8 +2,9 @@
 //! geometry pass's declaration with the local read and the lights, criterion 1(a)'s count
 //! with the lighting's one draw after the scene's and the providers', the plan's memory
 //! for the five targets and the depth, the 50 pipelines made at load and none after, each
-//! stage of the lighting held to its row, `with_g_buffer`'s and `lights`' refusals, and the
-//! light buffer and `Pool::Lights` after each hand-over.
+//! stage of the lighting held to its row, `with_g_buffer`'s and `lights`' refusals, the
+//! light buffer and `Pool::Lights` after each hand-over, a region's own light buffer, and
+//! its flush on memory that is not coherent.
 
 use lactose_math::{Scalar, Vec3};
 use lactose_present_api::Light;
@@ -668,5 +669,57 @@ fn lights_refuses_each_row() {
         }));
         ok(rig.frame(ctx));
         assert_eq!(counts(&rig.renderer), (4, 0, 0, 0));
+    });
+}
+
+/// One light buffer for each region: the first frame held by a gate, so that the second
+/// opens region 1, and each frame given its own set. Each frame's lighting draw pushes its
+/// own region's buffer, and each buffer holds its own frame's set, so a frame in flight
+/// never reads the next frame's lights.
+#[test]
+fn a_frame_in_the_second_region_is_lit_from_its_own_buffer() {
+    run(|ctx| {
+        let mut rig = lit_rig(six(), 4);
+        ok(rig.frame(ctx));
+        let (a, b) = (light(1.0, 5.0), light(2.0, 6.0));
+        let header = |count| LightHeader { count, ambient: [0.25, 0.5, 0.125], exposure: 2.0 };
+        let recorded = |lines| Frame {
+            tables: Vec::new(),
+            lines,
+            fresh: false,
+            heap: Vec::new(),
+            tags: Vec::new(),
+        };
+        hand_over(&mut rig, vec![(vec![a], 2.0)], vec![Ok(stats(1, 1, 0, 0))]);
+        let gate = TimelinePoint { timeline: ok(rig.device.create_timeline(0)), value: 1 };
+        let (first, _, _) = ok(rig.submit(ctx, |_| {}, Some(gate)));
+        let one = recorded(rig.device.take_submitted().concat());
+        assert!(!ok(rig.device.wait_timeline(first, Duration::ZERO)), "the first frame is held");
+        hand_over(&mut rig, vec![(vec![b, a], 2.0)], vec![Ok(stats(2, 2, 0, 0))]);
+        let (second, _, _) = ok(rig.submit(ctx, |_| {}, None));
+        let two = recorded(rig.device.take_submitted().concat());
+        ok(rig.device.signal_timeline(gate));
+        assert!(ok(rig.device.wait_timeline(second, PATIENCE)));
+        assert_ne!(lights_of(&one), lights_of(&two), "two regions, two light buffers");
+        assert_eq!(held(&rig.device, &one), (header(1), records(&[a])), "region 0's frame");
+        assert_eq!(held(&rig.device, &two), (header(2), records(&[b, a])), "region 1's frame");
+    });
+}
+
+/// A lit frame on a null whose host memory is not coherent, which refuses a submit that
+/// reads a range written and not flushed: with no set, where the light buffer holds the
+/// header `prepare` writes, and with one.
+#[test]
+fn a_lit_frame_flushes_its_lights_on_memory_that_is_not_coherent() {
+    run(|ctx| {
+        let device = Logged::of(Capabilities {
+            colour_attachments: 6,
+            coherent_host_memory: false,
+            ..Capabilities::LEAST
+        });
+        let mut rig = lit_rig(device, 4);
+        ok(rig.frame(ctx));
+        hand_over(&mut rig, vec![(vec![light(1.0, 5.0)], 2.0)], vec![Ok(stats(1, 1, 0, 0))]);
+        ok(rig.frame(ctx));
     });
 }

@@ -162,9 +162,11 @@ impl LightRecord {
     ///
     /// - `None` where the range or the intensity is not finite or is not above zero,
     ///   where a colour channel is not finite or none is above zero, where the rotation
-    ///   has a component that is not finite or a squared length of zero, and for a spot
-    ///   whose outer angle is not finite or is not above zero.
-    /// - `position` is the transform's. `range` is the light's, as the nearest `f32`.
+    ///   has a component that is not finite or a squared length of zero, for a spot
+    ///   whose outer angle is not finite or is not above zero, and where the range, or
+    ///   every channel of the colour, is zero as the nearest `f32`.
+    /// - `position` is the transform's. `range` is the light's, as the nearest `f32`; a
+    ///   range above the largest `f32` as that.
     /// - `colour` is each channel of `color`, a channel below zero as zero, times
     ///   `intensity`, as the nearest `f32`; a product above the largest `f32` as that.
     /// - A point light has a `cone_scale` of zero, a `cone_offset` of one and a
@@ -195,6 +197,12 @@ impl LightRecord {
         }
         let largest = f64::from(f32::MAX);
         let colour = color.map(|c| (c.max(0.0) * intensity).min(largest) as f32);
+        // The rule again after the casts: a record that lights nothing would still take a
+        // slot of the capacity and of each bin it reaches.
+        let range = range.min(largest) as f32;
+        if range <= 0.0 || !colour.iter().any(|&c| c > 0.0) {
+            return None;
+        }
         let (cone_scale, cone_offset, direction) = match light.kind {
             LightKind::Point => (0.0, 1.0, [0.0, 0.0, -1.0]),
             LightKind::Spot => {
@@ -213,7 +221,7 @@ impl LightRecord {
         };
         Some(Self {
             position: transform.position,
-            range: range as f32,
+            range,
             cone_scale,
             colour,
             cone_offset,

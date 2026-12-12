@@ -2251,7 +2251,9 @@ G-buffer's bytes and the frame's cost are the ones a reader will find.
   the rotation; and the cone's two angles become `cone_scale` and `cone_offset`, so no
   shader evaluates a cosine of an angle. A light that lights nothing (a range, an
   intensity or an outer angle that is not above zero or not finite, no colour, a
-  rotation of no length) has no record and is counted in `LightStats::unlit`.
+  rotation of no length) has no record and is counted in `LightStats::unlit`. The rule
+  is the record's own: it holds again after the casts, so a range or a colour that rounds
+  to zero as an `f32` lights nothing, and a range above the largest `f32` is the largest.
 - **The capacity** is `GBufferDesc::lights`, at most `LightRecord::MAX`, 1024. Lights
   beyond it are left out, the last of the set first, and counted in
   `LightStats::dropped`; with no region open every light is. `given` is `lit + unlit +
@@ -2575,8 +2577,8 @@ surface that is lit with the scene: terrain first.
   of "The cull chain's hazards", and as there native Metal holds it by its hazard
   tracking of a tracked buffer that each encoder declares. A region's light buffer is
   imported the same way, to `ShaderRead`, and no pass writes it.
-- **`declare` stays `&self`.** It reads the lights' count and the camera kept for the
-  motion, which `lights`, `latch`, `submitted` and `torn` write under `&mut`.
+- **`declare` stays `&self`.** It reads the region's light buffer and the camera kept
+  for the motion, which `lights`, `latch`, `submitted` and `torn` write under `&mut`.
 - **`GeometryDraws` is `Send`** and each recorder it holds is `Send`, since the graph
   records a pass on a job of its choosing (graph, "Recording"); `src/lib.rs` asserts it.
   A provider's recorder borrows the provider for the declaration's life and nothing

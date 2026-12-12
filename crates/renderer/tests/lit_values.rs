@@ -500,6 +500,35 @@ fn a_record_is_its_light_by_hand() {
     }
 }
 
+/// The rule holds after the casts: a light whose range, or every channel of whose colour,
+/// rounds to zero as an `f32` has no record, since it would light nothing and still take a
+/// slot of the capacity and of each bin it reaches.
+#[test]
+fn a_light_that_rounds_to_nothing_has_no_record() {
+    let position = at([0, 0, 0], [0.0, 0.0, 0.0]);
+    let cases = [
+        ("a range of 1e-50", point_light([1.0; 3], 1.0, 1.0e-50)),
+        ("a colour of 1e-46", point_light([1.0e-46; 3], 1.0, 5.0)),
+        ("an intensity of 1e-300", point_light([1.0; 3], 1.0e-300, 5.0)),
+    ];
+    for (what, light) in cases {
+        assert_eq!(LightRecord::of(&placed(light, position, UNTURNED)), None, "{what}");
+    }
+    // One channel above zero as an `f32` is a record.
+    let dim = point_light([1.0e-46, 0.0, 1.0], 1.0, 1.0e-40);
+    let record = LightRecord::of(&placed(dim, position, UNTURNED)).expect("a dim light");
+    assert!(record.range > 0.0 && record.colour == [0.0, 0.0, 1.0], "{record:?}");
+}
+
+/// A range above the largest `f32` is the largest, as a colour's product is: a light whose
+/// range is past every world lights everything, and does not vanish.
+#[test]
+fn a_range_past_f32_is_the_largest() {
+    let position = at([0, 0, 0], [0.0, 0.0, 0.0]);
+    let far = placed(point_light([1.0; 3], 1.0, 1.0e300), position, UNTURNED);
+    assert_eq!(LightRecord::of(&far).expect("a light").range, f32::MAX);
+}
+
 /// The header's and a record's bytes, word by word.
 #[test]
 fn the_header_and_a_record_are_their_bytes() {
@@ -947,5 +976,105 @@ fn the_standard_model_against_64_bit_floats() {
         let host = flat.lit(point, &view, &header, &[spot]);
         close(&format!("a spot at {angle}"), host, lit64(&flat, point, &view, &header, &[spot]));
         assert_eq!(host != unlit, reaches, "{angle}");
+    }
+}
+
+/// The standard model's three floors against `lit64`: a roughness of zero (a metal's
+/// highlight, its half vector a tenth of a radian from the normal), a normal facing a tenth
+/// away from the eye, and a light half a centimetre from the surface. Without its floor
+/// each reads far from the 64-bit model, which keeps them.
+#[test]
+fn the_model_s_three_floors_against_64_bit_floats() {
+    let view = a_view(Extent { width: 64, height: 36 });
+    let cell = view.camera.cell;
+    let point = [view.eye[0] - 3.0, view.eye[1] - 1.0, view.eye[2] - 4.0];
+    let to_eye = normalize64(core::array::from_fn(|a| f64::from(view.eye[a] - point[a])));
+    let across = normalize64([to_eye[2], 0.0, -to_eye[0]]);
+    let header = LightHeader { count: 0, ambient: [0.02, 0.03, 0.05], exposure: 1.0 };
+    let base = SurfaceSample {
+        base_colour: [0.6, 0.4, 0.2],
+        alpha: 1.0,
+        normal: to_eye.map(|c| c as f32),
+        roughness: 0.5,
+        emissive: [0.0; 3],
+        metallic: 0.0,
+        occlusion: 1.0,
+        model: SurfaceSample::STANDARD,
+    };
+    let near = |offset: [f64; 3]| -> [f32; 3] {
+        core::array::from_fn(|a| (f64::from(point[a]) + offset[a]) as f32)
+    };
+    // Roughness zero: a metal, the eye along the normal, the half vector 0.1 rad off it.
+    let h: [f64; 3] =
+        core::array::from_fn(|a| 0.1_f64.cos() * to_eye[a] + 0.1_f64.sin() * across[a]);
+    let hv = dot64(h, to_eye);
+    let l: [f64; 3] = core::array::from_fn(|a| 2.0 * hv * h[a] - to_eye[a]);
+    let smooth = SurfaceSample { roughness: 0.0, metallic: 1.0, ..base };
+    let light = a_point(cell, near(l.map(|c| 2.0 * c)), 6.0, [3.0; 3]);
+    let exact = lit64(&smooth, point, &view, &header, &[light]);
+    let unlit = lit64(&smooth, point, &view, &header, &[]);
+    assert!(exact[0] - unlit[0] > 1.0e-3, "the light reaches the highlight");
+    close("roughness zero", smooth.lit(point, &view, &header, &[light]), exact);
+    // A normal a tenth away from the eye, lit along it.
+    let away = normalize64(core::array::from_fn(|a| across[a] - 0.1 * to_eye[a]));
+    let leaning = SurfaceSample { normal: away.map(|c| c as f32), ..base };
+    let light = a_point(cell, near(away.map(|c| 2.0 * c)), 6.0, [3.0; 3]);
+    close(
+        "a normal facing away",
+        leaning.lit(point, &view, &header, &[light]),
+        lit64(&leaning, point, &view, &header, &[light]),
+    );
+    // A light half a centimetre from the surface, along its normal.
+    let light = a_point(cell, near(to_eye.map(|c| 0.005 * c)), 1.0, [1.0; 3]);
+    close(
+        "a light within a centimetre",
+        base.lit(point, &view, &header, &[light]),
+        lit64(&base, point, &view, &header, &[light]),
+    );
+}
+
+/// A light of the largest range, as `LightRecord::of` makes one past `f32`: `bins` lists it
+/// in every bin, as the sphere tested in 64-bit floats reaches each, and the model lights a
+/// point with it as `lit64` does, with no value that is not a number, wherever the light
+/// is. The range's square is infinite in 32-bit floats, and the stages' arithmetic takes it.
+#[test]
+fn the_bins_and_the_model_at_the_largest_range() {
+    let view = a_view(Extent { width: 64, height: 36 });
+    let cell = view.camera.cell;
+    let point = [view.eye[0] - 3.0, view.eye[1] - 1.0, view.eye[2] - 4.0];
+    let header = LightHeader { count: 0, ambient: [0.02, 0.03, 0.05], exposure: 1.0 };
+    let past = point_light([4.0, 3.0, 2.0], 1.0, 1.0e300);
+    let mut light = LightRecord::of(&placed(past, at(cell, [0.0; 3]), UNTURNED)).expect("a light");
+    assert_eq!(light.range, f32::MAX);
+    let eye = view.eye.map(f64::from);
+    for (what, offset) in [
+        ("near the point", [point[0] + 1.0, point[1] + 2.0, point[2] + 2.5]),
+        ("behind the eye", [view.eye[0] + 30.0, view.eye[1], view.eye[2] + 40.0]),
+        ("far ahead", [point[0] - 400.0, point[1], point[2] - 600.0]),
+    ] {
+        light.position = at(cell, offset);
+        let relative = relative64(light.position, cell);
+        let c: [f64; 3] = core::array::from_fn(|a| relative[a] - eye[a]);
+        let r = f64::from(light.range);
+        for bin in 0..LightBin::COUNT {
+            let reaches = bin_distances(&view, bin, c).iter().all(|&d| d > -r + 1.0e-3);
+            assert!(reaches && light.bins(&view, bin), "{what}: bin {bin} is not listed");
+        }
+        let toward = normalize64(core::array::from_fn(|a| f64::from(offset[a] - point[a])));
+        let sample = SurfaceSample {
+            base_colour: [0.6, 0.4, 0.2],
+            alpha: 1.0,
+            normal: toward.map(|c| c as f32),
+            roughness: 0.5,
+            emissive: [0.0; 3],
+            metallic: 0.0,
+            occlusion: 1.0,
+            model: SurfaceSample::STANDARD,
+        };
+        let shaded = sample.lit(point, &view, &header, &[light]);
+        assert!(shaded.iter().all(|c| c.is_finite()), "{what}: {shaded:?}");
+        let none = sample.lit(point, &view, &header, &[]);
+        assert!(shaded.iter().zip(none).all(|(l, n)| *l > n), "{what}: the light adds");
+        close(what, shaded, lit64(&sample, point, &view, &header, &[light]));
     }
 }
