@@ -3,25 +3,32 @@
 //! Two public items. [`backend`] takes the solver pool `app` builds and returns the
 //! [`PhysicsBackend`] the `physics-api` sync drives. [`mesh_builder`] returns the builder
 //! `physics-api`'s `CollisionMeshLoader` turns a region's cooked collision into this
-//! backend's structure with (D174; a facade until lane `collision-impl`, and the backend
-//! binds no mesh until then). Everything the trait's documentation and
-//! `crates/physics-api/README.md` state of a backend holds here; what this crate adds (where
-//! the mass comes from, how keys reach Rapier, the snapshot bytes) is in `README.md`.
+//! backend's structure with (D174), which the backend binds. Everything the trait's
+//! documentation and `crates/physics-api/README.md` state of a backend holds here; what this
+//! crate adds (where the mass comes from, how keys reach Rapier, the snapshot bytes) is in
+//! `README.md`.
 //!
 //! Every call records into a bookkeeping keyed by `StableKey`, and the next step applies it
 //! to the solver in ascending key order before it steps, so the solver's state, and with it
-//! every step and snapshot byte, does not depend on the order of the calls between two
-//! steps. It does depend on the row history (every create, remove, write and command, in
-//! order): a body's results depend on every body the world holds or held, far-away awake
-//! bodies that touch only each other included, and bit equality holds only between worlds
-//! whose row histories are identical.
+//! every step and snapshot byte, does not depend on the order of the body calls between two
+//! steps. A region's collision is bound and unbound at its call, which the sync makes in
+//! ascending region order (`README.md`, "A region's collision"). The state does depend on
+//! the row history (every create, remove, write and command, in order): a body's results
+//! depend on every body the world holds or held, far-away awake bodies that touch only each
+//! other included, and bit equality holds only between worlds whose row histories are
+//! identical.
 
 #![forbid(unsafe_code)]
 
 mod backend;
 mod book;
+mod collision;
 mod convert;
+#[cfg(test)]
+mod cost;
 mod mesh;
+#[cfg(test)]
+mod parallel;
 mod query;
 mod snapshot;
 
@@ -60,8 +67,8 @@ pub fn backend(pool: rayon::ThreadPool) -> Box<dyn PhysicsBackend> {
 /// The structure it builds is the only one [`backend`]'s worlds bind; they refuse another
 /// builder's with `InvalidData`. It takes no pool and starts no thread: a build runs on the
 /// thread that calls the loader, a store's background worker, whose floating-point state
-/// `ThreadClass::enter` set. **Facade** (D174): the build is `todo!()` until lane
-/// `collision-impl`, and until then no loader made of it may be registered with a store.
+/// `ThreadClass::enter` set (D174; `README.md`, "A region's collision", states the
+/// structure and its hash).
 #[must_use]
 pub fn mesh_builder() -> Box<dyn MeshBuilder> {
     Box::new(mesh::Builder)

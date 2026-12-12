@@ -13,17 +13,29 @@
 //! It reports each list in an order that depends on its "pool size", so the crate's sort is
 //! what makes the emission order. Its snapshot is its whole state as bytes, written and
 //! read field by field in canonical form, so a restore is a real decode.
+//!
+//! It binds a region's collision built by [`Listed`], the test builder, and no other
+//! structure: a bound mesh is a fixed collider that a body's bounding sphere touches where
+//! the sphere touches a triangle, which reports to the body alone, and which the queries
+//! hit under its key. Its snapshot bytes carry each bound mesh's key and `MeshVersion`
+//! after the state, and nothing when none is bound, so a world that binds none writes the
+//! bytes it wrote before the fake bound meshes. Its copy holds each bound mesh by a clone
+//! of its `Arc` (`README.md`, "A region's collision").
 
+use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
-use lactose_core::{Error, ErrorKind, NetId, PlayerId, PredictionKey, Result, StableKey, Tick};
+use lactose_core::{
+    Error, ErrorKind, NetId, PlayerId, PredictionKey, Result, StableKey, Tick, xxh64,
+};
 use lactose_math::{Canonical, Quat, Scalar, Vec3};
 use lactose_physics_api::{
-    BodyDesc, BodyHandle, BodyState, BodyType, Collider, CollisionGroups, ContactEvent,
-    ContactPhase, Invalid, Joint, JointHandle, JointKind, PhysicsBackend, PhysicsCommand,
-    QueryFilter, Ray, RayHit, RigidBody, Shape, ShapeHit, ShapeKind, StepInput, StepOutput,
-    Transform, TriggerEvent, Velocity,
+    BackendCopy, BodyDesc, BodyHandle, BodyState, BodyType, BuiltMesh, Collider, CollisionGroups,
+    ContactEvent, ContactPhase, Invalid, Joint, JointHandle, JointKind, MeshBuilder, MeshHit,
+    MeshSource, MeshSurface, MeshVersion, PhysicsBackend, PhysicsCommand, QueryFilter, Ray, RayHit,
+    RigidBody, Shape, ShapeHit, ShapeKind, StepInput, StepOutput, Transform, TriggerEvent,
+    Velocity,
 };
 
 /// One call the backend received.
@@ -55,20 +67,28 @@ pub enum Call {
     },
     Snapshot,
     Restore,
+    BindCollision {
+        key: StableKey,
+        version: MeshVersion,
+    },
+    UnbindCollision(StableKey),
 }
 
 impl Call {
     /// The key a body or joint call names; `None` for a step, snapshot or restore.
     pub fn key(&self) -> Option<StableKey> {
         match *self {
-            Call::CreateBody { key, .. } | Call::CreateJoint { key, .. } => Some(key),
+            Call::CreateBody { key, .. }
+            | Call::CreateJoint { key, .. }
+            | Call::BindCollision { key, .. } => Some(key),
             Call::RemoveBody(key)
             | Call::SetBody(key, _)
             | Call::SetCollider(key, _)
             | Call::SetTransform(key, _)
             | Call::SetVelocity(key, _)
             | Call::SetFrozen(key, _)
-            | Call::RemoveJoint(key) => Some(key),
+            | Call::RemoveJoint(key)
+            | Call::UnbindCollision(key) => Some(key),
             Call::Step { .. } | Call::Snapshot | Call::Restore => None,
         }
     }
@@ -150,11 +170,36 @@ struct State {
     touching: BTreeSet<(StableKey, StableKey)>,
     /// Sensor pairs overlapping after the last step, likewise.
     sensing: BTreeSet<(StableKey, StableKey)>,
+    /// Pairs of a body and a bound mesh touching after the last step, the body first: a
+    /// sensor's among them. Empty while no mesh is bound.
+    on_mesh: BTreeSet<(StableKey, StableKey)>,
+}
+
+/// A bound mesh: the reference the bytes carry, the surface, and the structure.
+#[derive(Clone)]
+struct Bound {
+    version: MeshVersion,
+    surface: MeshSurface,
+    mesh: Arc<dyn BuiltMesh>,
+}
+
+/// The fake's copy: its state, and each bound mesh by a clone of its `Arc`.
+struct FakeCopy {
+    state: State,
+    collisions: BTreeMap<StableKey, Bound>,
+}
+
+impl BackendCopy for FakeCopy {
+    fn encode(&self, out: &mut Vec<u8>) {
+        encode(&self.state, &self.collisions, out);
+    }
 }
 
 /// The test backend.
 pub struct Fake {
     state: State,
+    /// The bound meshes, by key.
+    collisions: BTreeMap<StableKey, Bound>,
     calls: CallLog,
     /// What a real backend's pool size would be: it changes the order the lists are
     /// reported in and nothing else.
@@ -166,7 +211,13 @@ pub struct Fake {
 
 impl Fake {
     pub fn new(calls: CallLog) -> Self {
-        Self { state: State::default(), calls, threads: 1, contacts: true }
+        Self {
+            state: State::default(),
+            collisions: BTreeMap::new(),
+            calls,
+            threads: 1,
+            contacts: true,
+        }
     }
 
     /// The same fake with a "pool" of `threads` threads.
@@ -325,6 +376,7 @@ impl PhysicsBackend for Fake {
         self.state.joints.retain(|_, joint| joint.body_a != key && joint.body_b != key);
         self.state.touching.retain(|&(a, b)| a != key && b != key);
         self.state.sensing.retain(|&(a, b)| a != key && b != key);
+        self.state.on_mesh.retain(|&(body, _)| body != key);
     }
 
     fn set_body(&mut self, key: StableKey, body: Option<&RigidBody>) {
@@ -528,19 +580,67 @@ impl PhysicsBackend for Fake {
 
     fn snapshot(&self, out: &mut Vec<u8>) -> Result<()> {
         self.calls.push(Call::Snapshot);
-        encode(&self.state, out);
+        encode(&self.state, &self.collisions, out);
         Ok(())
     }
 
     fn restore(&mut self, bytes: &[u8]) -> Result<()> {
         self.calls.push(Call::Restore);
-        let mut reader = Reader { bytes };
-        let state = decode(&mut reader)?;
-        if !reader.bytes.is_empty() {
-            return Err(invalid("trailing bytes after the fake's state"));
+        self.restore_bytes(bytes)
+    }
+
+    fn copy(&self) -> Result<Box<dyn BackendCopy>> {
+        self.calls.push(Call::Snapshot);
+        Ok(Box::new(FakeCopy { state: self.state.clone(), collisions: self.collisions.clone() }))
+    }
+
+    fn restore_copy(&mut self, copy: &dyn BackendCopy) -> Result<()> {
+        self.calls.push(Call::Restore);
+        let any: &dyn Any = copy;
+        if let Some(copy) = any.downcast_ref::<FakeCopy>() {
+            self.state = copy.state.clone();
+            self.collisions = copy.collisions.clone();
+            return Ok(());
         }
-        self.state = state;
+        let mut bytes = Vec::new();
+        copy.encode(&mut bytes);
+        self.restore_bytes(&bytes)
+    }
+
+    fn bind_collision(
+        &mut self,
+        key: StableKey,
+        version: MeshVersion,
+        surface: MeshSurface,
+        mesh: &Arc<dyn BuiltMesh>,
+    ) -> Result<()> {
+        self.calls.push(Call::BindCollision { key, version });
+        let structure: &dyn Any = &**mesh;
+        if structure.downcast_ref::<ListedMesh>().is_none() {
+            return Err(invalid("a structure the test builder did not make"));
+        }
+        if self.state.bodies.contains_key(&key) || self.collisions.contains_key(&key) {
+            return Err(invalid("a collision bound under a key the fake holds"));
+        }
+        self.collisions.insert(key, Bound { version, surface, mesh: Arc::clone(mesh) });
         Ok(())
+    }
+
+    fn unbind_collision(&mut self, key: StableKey) {
+        self.calls.push(Call::UnbindCollision(key));
+        if self.collisions.remove(&key).is_none() {
+            tracing::debug!(target: "physics", ?key, "the fake holds no such collision");
+            return;
+        }
+        // Its pairs end as a removed collider's do, and what rested on it wakes.
+        let (ended, kept) =
+            std::mem::take(&mut self.state.on_mesh).into_iter().partition(|&(_, mesh)| mesh == key);
+        self.state.on_mesh = kept;
+        for (body, _) in ended {
+            if let Some(held) = self.state.bodies.get_mut(&body) {
+                held.awake = true;
+            }
+        }
     }
 
     fn cast_ray(&self, ray: &Ray, filter: &QueryFilter) -> Option<RayHit> {
@@ -565,6 +665,20 @@ impl PhysicsBackend for Fake {
                 let point = ray.origin + ray.direction * distance;
                 let normal = (point - centre).try_normalize().unwrap_or(-ray.direction);
                 best = Some(RayHit { body: key, distance, point, normal });
+            }
+        }
+        for (&key, bound) in &self.collisions {
+            if !admits_mesh(filter, key, bound) {
+                continue;
+            }
+            let Some(hit) = bound.mesh.cast_ray(ray) else { continue };
+            if best.is_none_or(|best| (hit.distance, key) < (best.distance, best.body)) {
+                best = Some(RayHit {
+                    body: key,
+                    distance: hit.distance,
+                    point: hit.point,
+                    normal: hit.normal,
+                });
             }
         }
         best
@@ -602,6 +716,24 @@ impl PhysicsBackend for Fake {
                     Some(ShapeHit { body: key, distance, point: centre + normal * radius, normal });
             }
         }
+        for (&key, bound) in &self.collisions {
+            if !admits_mesh(filter, key, bound) {
+                continue;
+            }
+            let Some(hit) =
+                bound.mesh.cast_sphere(pose.translation, inflate, direction, max_distance)
+            else {
+                continue;
+            };
+            if best.is_none_or(|best| (hit.distance, key) < (best.distance, best.body)) {
+                best = Some(ShapeHit {
+                    body: key,
+                    distance: hit.distance,
+                    point: hit.point,
+                    normal: hit.normal,
+                });
+            }
+        }
         best
     }
 
@@ -626,6 +758,12 @@ impl PhysicsBackend for Fake {
                 found.push(key);
             }
         }
+        for (&key, bound) in &self.collisions {
+            if admits_mesh(filter, key, bound) && touches(bound, pose.translation, reach) {
+                found.push(key);
+            }
+        }
+        found.sort_unstable();
         // With a "pool", out of order, which `Physics::overlap` puts right; alone, as the
         // trait asks.
         if self.threads > 1 {
@@ -741,12 +879,361 @@ impl Fake {
         }
         self.state.touching = touching;
         self.state.sensing = sensing;
+        self.mesh_contacts(&colliders, output);
     }
+
+    /// Pairs of a body's bounding sphere and a bound mesh, reported to the body alone: a
+    /// sensor's as triggers, a solid collider's under its own `events` and threshold, with
+    /// the mesh's key as `other`. A fixed collider and a mesh are no pair.
+    fn mesh_contacts(
+        &mut self,
+        colliders: &[(StableKey, Body, Collider, Vec3, Scalar)],
+        output: &mut StepOutput,
+    ) {
+        let mut on_mesh = BTreeSet::new();
+        for &(key, body, collider, centre, radius) in colliders {
+            if body.kind() == BodyType::Fixed {
+                continue;
+            }
+            for (&mesh, bound) in &self.collisions {
+                if interacts(collider.groups, bound.surface.groups)
+                    && touches(bound, centre, radius)
+                {
+                    on_mesh.insert((key, mesh));
+                }
+            }
+        }
+        let find = |key: StableKey| colliders.iter().find(|entry| entry.0 == key).copied();
+        for (phase, pairs) in [
+            (
+                ContactPhase::Started,
+                on_mesh.difference(&self.state.on_mesh).copied().collect::<Vec<_>>(),
+            ),
+            (ContactPhase::Stopped, self.state.on_mesh.difference(&on_mesh).copied().collect()),
+        ] {
+            for (body, mesh) in pairs {
+                let Some(collider) = self.state.bodies.get(&body).and_then(|held| held.collider)
+                else {
+                    continue;
+                };
+                if collider.sensor {
+                    output.triggers.push(TriggerEvent { target: body, other: mesh, phase });
+                    continue;
+                }
+                if !collider.events {
+                    continue;
+                }
+                let (point, normal) = match (phase, find(body), self.collisions.get(&mesh)) {
+                    (ContactPhase::Started, Some(entry), Some(bound)) => bound
+                        .mesh
+                        .cast_sphere(entry.3, entry.4, Vec3::Y, Scalar::ZERO)
+                        .map_or((Vec3::ZERO, Vec3::Y), |hit| {
+                            (hit.point, (entry.3 - hit.point).try_normalize().unwrap_or(Vec3::Y))
+                        }),
+                    _ => (Vec3::ZERO, Vec3::ZERO),
+                };
+                output.contacts.push(ContactEvent {
+                    target: body,
+                    other: mesh,
+                    phase,
+                    point,
+                    normal,
+                    impulse: Scalar::ZERO,
+                });
+            }
+        }
+        for &(body, mesh) in &on_mesh {
+            let Some(entry) = find(body) else { continue };
+            let impulse = entry.1.velocity.linear.length();
+            if !entry.2.sensor && entry.2.events && impulse > entry.2.impact_threshold {
+                output.contacts.push(ContactEvent {
+                    target: body,
+                    other: mesh,
+                    phase: ContactPhase::Impact,
+                    point: entry.3,
+                    normal: Vec3::Y,
+                    impulse,
+                });
+            }
+        }
+        self.state.on_mesh = on_mesh;
+    }
+
+    /// Replaces the state with the one `bytes` hold, each bound mesh they name taken from
+    /// this fake under the same key with an equal version, or `NotFound` and nothing
+    /// changed (`PhysicsBackend::restore`).
+    fn restore_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        let mut reader = Reader { bytes };
+        let mut state = decode(&mut reader)?;
+        let mut named = Vec::new();
+        if !reader.bytes.is_empty() {
+            for _ in 0..reader.u32()? {
+                let key = reader.key()?;
+                let version = MeshVersion::decode(reader.take()?)
+                    .ok_or_else(|| invalid("not a mesh version"))?;
+                named.push((key, version));
+            }
+            for _ in 0..reader.u32()? {
+                state.on_mesh.insert((reader.key()?, reader.key()?));
+            }
+        }
+        if !reader.bytes.is_empty() {
+            return Err(invalid("trailing bytes after the fake's state"));
+        }
+        let mut collisions = BTreeMap::new();
+        for (key, version) in named {
+            match self.collisions.get(&key) {
+                Some(bound) if bound.version == version => {
+                    collisions.insert(key, bound.clone());
+                }
+                _ => {
+                    return Err(Error::new(
+                        ErrorKind::NotFound,
+                        "the bytes name a collision the fake does not hold",
+                    ));
+                }
+            }
+        }
+        self.state = state;
+        self.collisions = collisions;
+        Ok(())
+    }
+}
+
+/// Whether a query admits the bound mesh of `key`: not excluded, and its groups interact
+/// with the filter's. A mesh is solid, so `sensors` plays no part.
+fn admits_mesh(filter: &QueryFilter, key: StableKey, bound: &Bound) -> bool {
+    filter.exclude != Some(key) && interacts(filter.groups, bound.surface.groups)
+}
+
+/// Whether a sphere at `centre` of `radius` touches a triangle of the mesh.
+fn touches(bound: &Bound, centre: Vec3, radius: Scalar) -> bool {
+    bound.mesh.cast_sphere(centre, radius, Vec3::Y, Scalar::ZERO).is_some()
+}
+
+// ---- The test builder ----
+
+/// The test builder: the triangles kept as a list, every cast a walk of it in order, the
+/// hash over the list as given. The fake binds its structure and no other.
+pub struct Listed;
+
+impl MeshBuilder for Listed {
+    fn build(&self, source: MeshSource) -> Result<Arc<dyn BuiltMesh>> {
+        let mut bytes = Vec::new();
+        for vertex in &source.vertices {
+            bytes.extend_from_slice(vertex.to_canonical_bytes().as_ref());
+        }
+        for corner in source.triangles.iter().flatten() {
+            bytes.extend_from_slice(&corner.to_le_bytes());
+        }
+        let triangles = source
+            .triangles
+            .iter()
+            .map(|triangle| triangle.map(|corner| source.vertices[corner as usize]))
+            .collect();
+        Ok(Arc::new(ListedMesh { triangles, hash: xxh64(&bytes, 0) }))
+    }
+}
+
+/// What [`Listed`] builds: each triangle's three points, in the source's order.
+pub struct ListedMesh {
+    triangles: Vec<[Vec3; 3]>,
+    hash: u64,
+}
+
+/// How far outside a triangle's edges a hit still counts, in the units of the test: a ray
+/// onto a shared edge or vertex hits one of the triangles that share it.
+const EDGE: Scalar = Scalar::from_f64(1e-12);
+
+impl BuiltMesh for ListedMesh {
+    fn cast_ray(&self, ray: &Ray) -> Option<MeshHit> {
+        let mut best: Option<MeshHit> = None;
+        for &triangle in &self.triangles {
+            let Some((distance, normal)) = ray_triangle(ray.origin, ray.direction, triangle) else {
+                continue;
+            };
+            if distance <= ray.max_distance && best.is_none_or(|hit| distance < hit.distance) {
+                let point = ray.origin + ray.direction * distance;
+                best = Some(MeshHit { distance, point, normal });
+            }
+        }
+        best
+    }
+
+    fn cast_sphere(
+        &self,
+        center: Vec3,
+        radius: Scalar,
+        direction: Vec3,
+        max_distance: Scalar,
+    ) -> Option<MeshHit> {
+        let mut best: Option<(Scalar, Vec3)> = None;
+        for &triangle in &self.triangles {
+            let Some((distance, point)) = sphere_triangle(center, radius, direction, triangle)
+            else {
+                continue;
+            };
+            if distance <= max_distance && best.is_none_or(|(least, _)| distance < least) {
+                best = Some((distance, point));
+            }
+        }
+        best.map(|(distance, point)| {
+            let normal =
+                (center + direction * distance - point).try_normalize().unwrap_or(-direction);
+            MeshHit { distance, point, normal }
+        })
+    }
+
+    fn structure_hash(&self) -> u64 {
+        self.hash
+    }
+}
+
+/// Where along the unit `direction` from `origin` the triangle is hit, from either side,
+/// and its unit normal on the ray's side (Moller and Trumbore).
+fn ray_triangle(origin: Vec3, direction: Vec3, [a, b, c]: [Vec3; 3]) -> Option<(Scalar, Vec3)> {
+    let (e1, e2) = (b - a, c - a);
+    let p = direction.cross(e2);
+    let det = e1.dot(p);
+    if det == Scalar::ZERO {
+        return None;
+    }
+    let s = origin - a;
+    let u = s.dot(p) / det;
+    let q = s.cross(e1);
+    let v = direction.dot(q) / det;
+    if u < -EDGE || v < -EDGE || u + v > Scalar::ONE + EDGE {
+        return None;
+    }
+    let t = e2.dot(q) / det;
+    if t < Scalar::ZERO {
+        return None;
+    }
+    let normal = e1.cross(e2).try_normalize()?;
+    Some((t, if normal.dot(direction) > Scalar::ZERO { -normal } else { normal }))
+}
+
+/// The point of the triangle nearest `p` (Ericson, "Real-Time Collision Detection", 5.1.5).
+fn closest_point(p: Vec3, [a, b, c]: [Vec3; 3]) -> Vec3 {
+    let (ab, ac, ap) = (b - a, c - a, p - a);
+    let (d1, d2) = (ab.dot(ap), ac.dot(ap));
+    if d1 <= Scalar::ZERO && d2 <= Scalar::ZERO {
+        return a;
+    }
+    let bp = p - b;
+    let (d3, d4) = (ab.dot(bp), ac.dot(bp));
+    if d3 >= Scalar::ZERO && d4 <= d3 {
+        return b;
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= Scalar::ZERO && d1 >= Scalar::ZERO && d3 <= Scalar::ZERO {
+        return a + ab * (d1 / (d1 - d3));
+    }
+    let cp = p - c;
+    let (d5, d6) = (ab.dot(cp), ac.dot(cp));
+    if d6 >= Scalar::ZERO && d5 <= d6 {
+        return c;
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= Scalar::ZERO && d2 >= Scalar::ZERO && d6 <= Scalar::ZERO {
+        return a + ac * (d2 / (d2 - d6));
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= Scalar::ZERO && d4 - d3 >= Scalar::ZERO && d5 - d6 >= Scalar::ZERO {
+        return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
+    }
+    let scale = Scalar::ONE / (va + vb + vc);
+    a + ab * (vb * scale) + ac * (vc * scale)
+}
+
+/// The first contact of a sphere of `radius` at `center` moving along the unit
+/// `direction` with the triangle, as (distance, point): zero if it starts touching,
+/// otherwise the least over the face, the three edges and the three corners.
+fn sphere_triangle(
+    center: Vec3,
+    radius: Scalar,
+    direction: Vec3,
+    triangle: [Vec3; 3],
+) -> Option<(Scalar, Vec3)> {
+    let nearest = closest_point(center, triangle);
+    if (center - nearest).length_squared() <= radius * radius {
+        return Some((Scalar::ZERO, nearest));
+    }
+    let [a, b, c] = triangle;
+    let mut found = Vec::new();
+    if let Some(normal) = (b - a).cross(c - a).try_normalize() {
+        let side = normal.dot(center - a);
+        let normal = if side < Scalar::ZERO { -normal } else { normal };
+        let approach = -normal.dot(direction);
+        if approach > Scalar::ZERO {
+            let distance = (side.abs() - radius) / approach;
+            let point = center + direction * distance - normal * radius;
+            let inside = [(a, b), (b, c), (c, a)]
+                .iter()
+                .all(|&(from, to)| (to - from).cross(point - from).dot(normal) >= -EDGE);
+            if distance >= Scalar::ZERO && inside {
+                found.push((distance, point));
+            }
+        }
+    }
+    for (from, to) in [(a, b), (b, c), (c, a)] {
+        found.extend(sphere_segment(center, radius, direction, from, to));
+    }
+    for corner in triangle {
+        found.extend(sphere_point(center, radius, direction, corner));
+    }
+    found.into_iter().reduce(|best, next| if next.0 < best.0 { next } else { best })
+}
+
+/// The first contact of the moving sphere with the segment's inside, if any.
+fn sphere_segment(
+    center: Vec3,
+    radius: Scalar,
+    direction: Vec3,
+    from: Vec3,
+    to: Vec3,
+) -> Option<(Scalar, Vec3)> {
+    let axis = to - from;
+    let length_squared = axis.length_squared();
+    let across = |v: Vec3| v - axis * (v.dot(axis) / length_squared);
+    let (start, moving) = (across(center - from), across(direction));
+    let a = moving.dot(moving);
+    if a == Scalar::ZERO {
+        return None;
+    }
+    let b = start.dot(moving);
+    let c = start.dot(start) - radius * radius;
+    let discriminant = b * b - a * c;
+    if discriminant < Scalar::ZERO {
+        return None;
+    }
+    let distance = (-b - discriminant.sqrt()) / a;
+    let along = (center + direction * distance - from).dot(axis) / length_squared;
+    (distance >= Scalar::ZERO && along >= Scalar::ZERO && along <= Scalar::ONE)
+        .then(|| (distance, from + axis * along))
+}
+
+/// The first contact of the moving sphere with a point, if any.
+fn sphere_point(
+    center: Vec3,
+    radius: Scalar,
+    direction: Vec3,
+    point: Vec3,
+) -> Option<(Scalar, Vec3)> {
+    let offset = center - point;
+    let b = offset.dot(direction);
+    let c = offset.dot(offset) - radius * radius;
+    let discriminant = b * b - c;
+    if discriminant < Scalar::ZERO {
+        return None;
+    }
+    let distance = -b - discriminant.sqrt();
+    (distance >= Scalar::ZERO).then_some((distance, point))
 }
 
 // ---- The snapshot bytes: the state, field by field, canonical little-endian ----
 
-fn encode(state: &State, out: &mut Vec<u8>) {
+fn encode(state: &State, collisions: &BTreeMap<StableKey, Bound>, out: &mut Vec<u8>) {
     let mut w = Writer { out };
     w.u32(state.next_handle);
     w.u32(state.bodies.len() as u32);
@@ -785,6 +1272,21 @@ fn encode(state: &State, out: &mut Vec<u8>) {
             w.key(a);
             w.key(b);
         }
+    }
+    // Nothing while no mesh is bound, so such a world's bytes are what they were before
+    // the fake bound meshes.
+    if collisions.is_empty() {
+        return;
+    }
+    w.u32(collisions.len() as u32);
+    for (&key, bound) in collisions {
+        w.key(key);
+        w.out.extend_from_slice(&bound.version.encode());
+    }
+    w.u32(state.on_mesh.len() as u32);
+    for &(body, mesh) in &state.on_mesh {
+        w.key(body);
+        w.key(mesh);
     }
 }
 

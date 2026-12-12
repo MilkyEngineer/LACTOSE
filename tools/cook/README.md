@@ -500,14 +500,31 @@ source's export, it adds to `CookedMesh` where the `.gltf` sources are cooked.
 
 ## The collision kind
 
-**Declared, not cooked** (D174). `lactose-physics-api` declares the kind's shape
-(`crates/physics-api/README.md`, "A region's collision"). Nothing in this crate writes the
-kind today. Two lanes write it, by the milestone 3 plan's rows of their names:
+**A source's export is built; a region's asset is not cooked yet** (D174).
+`lactose-physics-api` holds the kind, its loader and its encoding
+(`crates/physics-api/README.md`, "A region's collision"). This crate holds a source's
+export, and no part of a region writes the kind yet. Two lanes write it, by the milestone 3
+plan's rows of their names:
 
-- **What lane `collision-impl` writes**: the kind, its encoding and a source's export.
+- **What lane `collision-impl` wrote**: the kind and its encoding, in
+  `lactose-physics-api`, and a source's export, `collision_export` in `src/collision.rs`.
   The export is, under `cook-mesh`'s rule from a source to its kinds, one mesh source's
   triangles as a `MeshSource` in the source's own space, which needs no region and no
-  placement.
+  placement. It is a function of the source's cooked mesh, `lactose_renderer::Mesh`, as
+  the mesh kind wrote and loaded it, so it reads what the mesh kind's reading reads and
+  nothing else: every triangle of the mesh's finest level, level 0, in the mesh's order,
+  each cluster's vertices in their order with the triangles' indices offset to them, and
+  `MeshSurface::default()`. Where a mesh has levels of detail, the export reads level 0's
+  triangles alone and none of a coarser level's. Its vertices are the drawn mesh's
+  positions, each `f32` widened to a scalar exactly: placed by their nodes in the
+  source's root space and turned into the engine's frame, as the mesh kind places and
+  turns them, so a placement that moves the drawn mesh moves its collision onto it. A
+  skinned mesh's are its bind pose. No vertex is welded: one that two clusters share is
+  written once for each. A triangle whose three widened positions are not three distinct
+  points (compared with `==`, as the mesh rules compare them), as one over a seam's split
+  vertex can be, covers nothing, and is left out, as the mesh kind leaves out a triangle
+  that names one vertex twice; its vertices are still written. The export is no asset; it
+  is checked by the mesh rules where it is written, by `MeshSource::encode`.
 - **What lane `cook-collision` writes**: the assembly of a region's one mesh (the two
   bullets "One asset a region" and "What goes in it" below), and the density rule with
   its count ("Its density" below). The assembly is a module under the step from a scene
@@ -853,8 +870,8 @@ the SPIR-V and MSL of two hosts, and loads the macOS host's metallibs.
 ## Not in this crate yet
 
 - The other kinds: the render skeleton, clips and state machines from glTF skins,
-  animations and the machine's source (lane `pose`), collision (`collision-impl`,
-  `cook-collision`) and terrain (architecture section 2's list), and `.glb`.
+  animations and the machine's source (lane `pose`), a region's collision (lane
+  `cook-collision`, from the export above) and terrain (architecture section 2's list), and `.glb`.
 - Of a scene: a placement of a skinned mesh as a static instance, which the block cannot
   draw; a component on a row beyond its transform and its mesh; a moving placement's scale;
   a region's terrain; and more than one scene source a cook.
@@ -899,6 +916,8 @@ the SPIR-V and MSL of two hosts, and loads the macOS host's metallibs.
 | A region whose asset set omits a resident's asset is refused, and the same row with its mesh in the set is sealed | `src/region/mod.rs`, `a_region_whose_set_omits_a_residents_asset_is_refused` |
 | A number reads to the bits its writer's scalar held, `-0` with its sign; and each placement outside the rules is refused | `src/scene.rs`, `a_number_reads_to_the_bits_its_writer_held`, `a_placement_outside_the_rules_is_refused` |
 | `field-500k`'s and the streaming scene's sources cook; each region's cooked block equals `StaticBlock::encode` of the builder's block of the region's placements, byte for byte; the sets cover every mover but the streaming scene's migrant | `tools/scene-gen/README.md`, "Proof for milestone 3" |
+| A source's collision export is the triangles its mesh kind draws, where it draws them, a quarter-turned, scaled and moved node's included; it is no asset of the source; it encodes to the cooked form as stated, field by field, and loads through `CollisionMeshLoader` over `lactose_physics_rapier::mesh_builder()` to the structure the builder makes of it, which a ray meets where the source puts it | `tests/collision.rs`, `a_source_exports_its_collision_in_the_stated_bytes` |
+| Of a source of two levels, the export reads level 0's triangles alone, in the mesh's order, and none of level 1's | `tests/collision.rs`, `the_export_reads_the_finest_level_alone` |
 | Row 136: one call of `MeshLoader` on a mesh of three levels of 1,024, 128 and 16 triangles and on a stated mesh of 65,536 vertices, and of `TextureLoader` on sRGB textures of 512, 1,024, 2,048 and `Texture::SIDE_MAX`, 4,096, texels a side with their mips: the kind's loader's `load` alone, the store's synchronous call, against the 0.5 ms slice | `tests/mesh.rs`, `the_mesh_kind_loads_against_the_slice`; `tests/texture.rs`, `the_texture_kind_loads_against_the_slice`; with `--run-ignored only --release --no-capture` |
 
 ## Proof for milestone 2

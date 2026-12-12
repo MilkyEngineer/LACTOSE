@@ -3,24 +3,25 @@
 //! work at the snapshot point carried across the restore, so the re-simulated syncs make
 //! the first run's calls); probe C (a correction named through `corrected` is pushed); the
 //! predict loop; a world restored alone and the 2^30 rebase diff without clearing (probe
-//! D); and the refusals.
+//! D); the refusals; and a region's collision, carried by its reference.
 
 #![forbid(unsafe_code)]
 
 use crate::common;
 
 use common::*;
+use lactose_asset_api::UntypedHandle;
 use lactose_core::{ErrorKind, NetId, StableKey, Tick};
 use lactose_ecs::{
     ClaimedBy, Executor, LayoutConfig, OwnedBy, RegionConfig, RegionMode, WorldKind,
 };
 use lactose_math::Scalar;
 use lactose_physics_api::conformance::{
-    BODIES, SNAPSHOT_TICK, TICKS, empty_restore, snapshot_restore,
+    BODIES, SNAPSHOT_TICK, TICKS, empty_restore, holders, snapshot_restore,
 };
 use lactose_physics_api::{
-    BodyType, Joint, JointKind, PhysicsBackend, PhysicsCommand, PhysicsConfig, RigidBody,
-    Transform, Velocity, corrected, restore, snapshot,
+    BodyType, Joint, JointKind, MeshSource, PhysicsBackend, PhysicsCommand, PhysicsConfig,
+    QueryFilter, Ray, RigidBody, Transform, Velocity, collision_key, corrected, restore, snapshot,
 };
 use lactose_sim::harness::{ChunkCapacity, layout_mode};
 use lactose_sim::{SimulationBuilder, TypeTable};
@@ -563,4 +564,101 @@ fn an_emptied_test_backend_steps_as_a_new_one() {
         .collect();
     assert_eq!(runs[0].len(), TICKS as usize);
     assert_eq!(runs[0], runs[1]);
+}
+
+// ---- A region's collision (`README.md`, "A region's collision") ----
+
+/// A harness with a body held in region two and `source` bound as region one's collision
+/// at `bits`.
+fn bound(source: &MeshSource, bits: u64) -> (Harness, UntypedHandle) {
+    let mut h = Harness::new(WorldKind::Server);
+    let other = RegionConfig { id: OTHER_REGION, seed: 2, mode: RegionMode::Simulated };
+    h.world_mut().create_region(other).unwrap();
+    let body = (at(20, 5, 0), Velocity::ZERO, floating(), sphere());
+    h.world_mut().spawn(key(1), OTHER_REGION, body).unwrap();
+    h = h.run(1);
+    let floor = mesh(REGION, bits, source);
+    h = h.run_with(tables([(REGION, table(std::slice::from_ref(&floor)))]));
+    h.calls.take();
+    (h, floor)
+}
+
+#[test]
+fn a_snapshot_carries_the_reference_and_a_restore_binds_nothing() {
+    let (mut h, floor) = bound(&square(4, 0), 1);
+    let built = typed(&floor);
+    // The asset and the solver.
+    assert_eq!(holders(&built), 2);
+    let world_snapshot = h.world().snapshot();
+    let physics_snapshot = snapshot(h.world()).unwrap();
+    // And the copy: taking it copied no mesh.
+    assert_eq!(holders(&built), 3);
+    let collided = collision_key(REGION);
+    let reference = mesh_version(&floor);
+
+    // The region goes, the body's region staying: the solver lets go, the copy holds on.
+    h = h.run_with(frame([REGION], []));
+    assert_eq!(collision_calls(&h.calls.take()), [Call::UnbindCollision(collided)]);
+    assert_eq!(h.physics().collision(REGION), None);
+    assert_eq!(holders(&built), 2);
+
+    // The restore hands the copy back and takes the bookkeeping: no bind, no unbind, no
+    // read of a table, nothing built.
+    h.world_mut().restore(&world_snapshot).unwrap();
+    restore(h.world_mut(), &physics_snapshot).unwrap();
+    assert_eq!(h.calls.take(), [Call::Restore]);
+    assert_eq!(h.physics().collision(REGION).map(|bound| bound.mesh), Some(reference));
+    assert_eq!(holders(&built), 3);
+    // A ray finds it in the restored solver.
+    let down = Ray::new(v(1, 5, 1), v(0, -1, 0), Scalar::from_i32(10));
+    let hit = h.physics().cast_ray(&down, &QueryFilter::ALL).unwrap();
+    assert_eq!((hit.body, hit.distance), (collided, Scalar::from_i32(5)));
+    // The re-simulated tick binds nothing again: what is bound is what is due.
+    h = h.run(1);
+    assert_eq!(collision_calls(&h.calls.take()), []);
+    drop(physics_snapshot);
+    assert_eq!(holders(&built), 2);
+
+    // The bytes hold the reference where a shape would be, and no vertex: two solvers that
+    // differ only in the mesh under one key and version write equal bytes.
+    let (other, _) = bound(&square(8, 3), 1);
+    let (ours, theirs) = (snapshot(h.world()).unwrap(), snapshot(other.world()).unwrap());
+    assert_eq!(ours.hash(), theirs.hash());
+    assert_eq!(ours.size_in_bytes(), theirs.size_in_bytes());
+    // And another version is other bytes.
+    let (moved, _) = bound(&square(4, 0), 2);
+    assert_ne!(snapshot(moved.world()).unwrap().hash(), ours.hash());
+}
+
+#[test]
+fn a_refusal_is_counted_once_across_a_rollback() {
+    let floor = mesh(REGION, 1, &square(4, 0));
+    let mut options = Options::new(WorldKind::Server);
+    options.config.region_collision_bytes = typed(&floor).cooked_len() - 1;
+    let mut h = options.build();
+    h.spawn_body(key(1), at(0, 5, 0));
+    h = h.run(1);
+    let world_before = h.world().snapshot();
+    let physics_before = snapshot(h.world()).unwrap();
+    let input = tables([(REGION, table(&[floor]))]);
+    h = h.run_with(input.clone()).run(1);
+    assert_eq!(h.physics().collision_stats().refusals, 1);
+    let world_after = h.world().snapshot();
+    let physics_after = snapshot(h.world()).unwrap();
+
+    // Rolled back over the tick that found it, and that tick simulated again: counted once.
+    h.world_mut().restore(&world_before).unwrap();
+    restore(h.world_mut(), &physics_before).unwrap();
+    assert_eq!(h.physics().collision_stats().refusals, 0);
+    assert_eq!(h.physics().collision_refusal(REGION), None);
+    h = h.run_with(input).run(1);
+    assert_eq!(h.physics().collision_stats().refusals, 1);
+
+    // Rolled back to after it: the refusal is held, and not found again.
+    h.world_mut().restore(&world_after).unwrap();
+    restore(h.world_mut(), &physics_after).unwrap();
+    assert!(h.physics().collision_refusal(REGION).is_some());
+    h = h.run(2);
+    let stats = h.physics().collision_stats();
+    assert_eq!((stats.refused, stats.refusals), (1, 1));
 }

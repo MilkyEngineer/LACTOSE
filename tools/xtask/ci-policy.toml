@@ -84,6 +84,8 @@ tests = [
   "lactose_physics_rapier::sour::a_limited_hinge_driven_against_its_limits::physics",
   "lactose_physics_rapier::sour::a_prediction_scene_with_a_rollback",
   "lactose_physics_rapier::sour::a_prediction_scene_with_a_rollback::physics",
+  "lactose_physics_rapier::sour::a_region_collision_is_recorded",
+  "lactose_physics_rapier::sour::a_region_collision_is_recorded::physics",
   "lactose_physics_rapier::sour::a_server_scene",
   "lactose_physics_rapier::sour::a_server_scene::physics",
   "lactose_physics_rapier::sour::the_conformance_run",

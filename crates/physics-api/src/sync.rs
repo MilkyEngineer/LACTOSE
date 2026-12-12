@@ -17,12 +17,15 @@ use lactose_math::{Canonical, Scalar};
 use lactose_reflect::Reflect;
 
 use crate::backend::{BodyDesc, BodyState, PhysicsBackend, StepInput};
+use crate::collision::{
+    BoundCollision, CollisionRefusal, MeshVersion, collision_asset, collision_key,
+};
 use crate::command::{PhysicsCommand, PhysicsCommands};
 use crate::components::{
     BodyHandle, BodyType, Collider, Joint, JointHandle, RigidBody, Teleported, Transform, Velocity,
 };
 use crate::event::{ContactEvent, TriggerEvent};
-use crate::service::{JointEntry, Physics, SyncState};
+use crate::service::{JointEntry, Physics, RegionCollision, SyncState};
 
 /// Which of the five columns the sync reads a key changed in.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
@@ -92,7 +95,8 @@ fn collect_changes(world: &World, mark: ChangeMark, rows: &mut Vec<(StableKey, C
 impl Physics {
     /// The sync (`README.md`, "The tick", step 2), with the channel the run took.
     pub(crate) fn sync(&mut self, world: &mut World, taken: ChannelTake<PhysicsCommands>) {
-        let Physics { backend, sync, cursor, mark, tick, commands, fresh, .. } = self;
+        let Physics { backend, config, sync, cursor, mark, tick, commands, fresh, .. } = self;
+        let budget = config.region_collision_bytes;
         *tick = world.tick();
         let held = !sync.bodies.is_empty();
         // The log since the cursor, or nothing when a full diff is due.
@@ -132,6 +136,16 @@ impl Physics {
             pass.empty(fresh);
         }
         pass.modes();
+        // After the modes and before any row (`README.md`, "A region's collision", when it
+        // is bound). A pass that bound or unbound anything while the solver holds no body
+        // is followed by the setup bytes and the collisions bound again in region order,
+        // so such a solver is the same whatever order its regions came in (D124). After a
+        // reload's emptying the pass itself bound into the setup bytes' world, in region
+        // order, so that solver is already the one the rule makes.
+        if pass.collisions(budget) && pass.sync.bodies.is_empty() && !reload {
+            pass.empty(fresh);
+            pass.collisions(budget);
+        }
         match incremental {
             Some((log, mark)) if !reload => {
                 let pending = mem::take(&mut pass.sync.pending_log);
@@ -165,6 +179,7 @@ impl Physics {
         let emptied = held && pass.sync.bodies.is_empty();
         if emptied && !reload {
             pass.empty(fresh);
+            pass.collisions(budget);
         }
         sync.diff_all = emptied;
         *cursor = Some(world.structural_log().cursor());
@@ -301,6 +316,32 @@ fn despawns_every_body(
         })
         .collect();
     despawned.len() == bodies.len()
+}
+
+/// What a region's table makes due at a sync.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Due {
+    /// No collision: the region is not loaded, or its table does not name it.
+    Nothing,
+    /// The table names it and it cannot be bound for this.
+    Refused(CollisionRefusal),
+    /// This version, of this cooked length, within the budget.
+    Mesh(MeshVersion, u64),
+}
+
+/// `region`'s collision as its table and the budget make it due: read from the region's
+/// pinned table by [`collision_asset`], and by nothing else.
+fn due(world: &World, region: RegionId, budget: u64) -> Due {
+    let asset = collision_asset(region);
+    let Some(table) = world.region_assets(region) else { return Due::Nothing };
+    let Some(version) = table.table().get(asset.id()) else { return Due::Nothing };
+    match table.get(asset) {
+        Err(failure) => Due::Refused(CollisionRefusal::Unreadable(failure.kind)),
+        Ok(mesh) if mesh.cooked_len() > budget => {
+            Due::Refused(CollisionRefusal::OverBudget { cooked_len: mesh.cooked_len(), budget })
+        }
+        Ok(mesh) => Due::Mesh(MeshVersion { asset: asset.id(), version }, mesh.cooked_len()),
+    }
 }
 
 /// Writes a component the sync or the write-back maintains; the row exists, so a failure
@@ -454,6 +495,113 @@ impl Pass<'_> {
             tracing::warn!(target: "physics", %error, "the backend refused its empty world");
         }
         self.sync.written.clear();
+        // The setup bytes name no collision, so the solver holds none now: the next pass
+        // binds each due one again. A refusal stays, so it is not counted again; a
+        // backend's is asked again, as a fresh solver's would be, and a world reloaded in
+        // place is a region loaded again.
+        self.sync.collisions.retain(|_, collision| match collision {
+            RegionCollision::Bound(_) => false,
+            RegionCollision::Refused(_, version) => {
+                *version = None;
+                true
+            }
+        });
+    }
+
+    /// The collision pass (`README.md`, "A region's collision"): in ascending region order,
+    /// over the loaded regions and those the bookkeeping holds a collision or a refusal
+    /// for, what is bound that is no longer due is unbound, then what is due and not bound
+    /// is bound, and each region's refusal is recorded. Whether it bound or unbound
+    /// anything.
+    fn collisions(&mut self, budget: u64) -> bool {
+        let mut regions: BTreeSet<RegionId> = self.world.regions().collect();
+        regions.extend(self.sync.collisions.keys().copied());
+        let mut changed = false;
+        for region in regions {
+            let held = self.sync.collisions.get(&region).copied();
+            let due = due(self.world, region, budget);
+            if let Some(RegionCollision::Bound(bound)) = held
+                && due != Due::Mesh(bound.mesh, bound.cooked_len)
+            {
+                self.backend.unbind_collision(bound.key);
+                self.sync.collisions.remove(&region);
+                changed = true;
+            }
+            let refusal = match due {
+                Due::Nothing => {
+                    self.sync.collisions.remove(&region);
+                    None
+                }
+                Due::Refused(refusal) => {
+                    self.sync.collisions.insert(region, RegionCollision::Refused(refusal, None));
+                    Some(refusal)
+                }
+                Due::Mesh(version, _) => match held {
+                    Some(RegionCollision::Bound(bound)) if bound.mesh == version => None,
+                    Some(RegionCollision::Refused(refusal @ CollisionRefusal::Backend(_), at))
+                        if at == Some(version) =>
+                    {
+                        Some(refusal)
+                    }
+                    _ => {
+                        let refused = self.bind(region, version);
+                        changed |= refused.is_none();
+                        refused
+                    }
+                },
+            };
+            let before = match held {
+                Some(RegionCollision::Refused(refusal, _)) => Some(refusal),
+                _ => None,
+            };
+            if let Some(refusal) = refusal
+                && before != Some(refusal)
+            {
+                self.sync.refusals += 1;
+                tracing::warn!(
+                    target: "physics",
+                    region = region.0,
+                    ?refusal,
+                    "a region's collision is refused; the region has no static collision"
+                );
+            }
+        }
+        changed
+    }
+
+    /// Binds the collision due for `region`, `version` of its asset, first removing the
+    /// body a row with its key was; the refusal if the backend refuses it.
+    fn bind(&mut self, region: RegionId, version: MeshVersion) -> Option<CollisionRefusal> {
+        let key = collision_key(region);
+        if self.sync.bodies.contains_key(&key) {
+            tracing::warn!(
+                target: "physics",
+                ?key,
+                "a row has a region collision's key; its body is removed while the collision is bound"
+            );
+            self.remove(key);
+        }
+        let mesh = self
+            .world
+            .region_assets(region)
+            .and_then(|table| table.get(collision_asset(region)).ok())
+            .expect("the pass found the region's collision due");
+        match self.backend.bind_collision(key, version, mesh.surface(), mesh.built()) {
+            Ok(()) => {
+                let bound =
+                    BoundCollision { region, key, mesh: version, cooked_len: mesh.cooked_len() };
+                self.sync.collisions.insert(region, RegionCollision::Bound(bound));
+                None
+            }
+            Err(error) => {
+                let refusal = CollisionRefusal::Backend(error.kind());
+                tracing::debug!(target: "physics", region = region.0, %error, "the backend refused a region's collision");
+                self.sync
+                    .collisions
+                    .insert(region, RegionCollision::Refused(refusal, Some(version)));
+                Some(refusal)
+            }
+        }
     }
 
     /// Every row against the bookkeeping, in ascending key order, when the cursor or the
@@ -506,12 +654,21 @@ impl Pass<'_> {
         }
     }
 
-    /// Whether the row is a body: a `Transform` and a `RigidBody` or a `Collider`.
+    /// Whether the row is a body: a `Transform` and a `RigidBody` or a `Collider`, under a
+    /// key no bound collision has.
     fn is_body_row(&self, key: StableKey) -> bool {
         let shaped =
             self.world.get::<RigidBody>(key).is_some() || self.world.get::<Collider>(key).is_some();
         if shaped && self.world.get::<Transform>(key).is_none() {
             tracing::debug!(target: "physics", ?key, "a body row without a `Transform` is skipped");
+            return false;
+        }
+        if shaped && self.sync.bound_collision(key).is_some() {
+            tracing::warn!(
+                target: "physics",
+                ?key,
+                "a body row with a bound region collision's key is skipped; it is retried when it changes"
+            );
             return false;
         }
         shaped
