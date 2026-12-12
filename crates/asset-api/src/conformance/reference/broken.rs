@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::VersionKey;
 use crate::handle::UntypedHandle;
+use crate::id::AssetId;
 use crate::residency::HoldId;
 use crate::version::AssetSet;
 
@@ -87,6 +88,46 @@ pub(super) enum Rule {
     WithdrawnLoadRunsUnrecorded,
     /// A version made current again asks for none of its dependencies.
     RecurrentAsksNothing,
+    /// `pinned` answers by `resolve`'s rule alone.
+    PinnedIsResolved,
+    /// A hold's own loads are those its own step accepted: none it found in flight.
+    OwnIsWhatItsStepAccepted,
+    /// `pinned` is `Pending` only where every asset the set lacks that has failed has a
+    /// load of the hold's own in flight: it waits for the failed member's load alone.
+    MasksOnlyEveryFailure,
+    /// `pinned` is `Pending` for every hold while the load of a member the set lacks is in
+    /// flight, whoever's it is.
+    MasksWhileAnyMemberLoads,
+    /// A renaming takes the hold's load from it and gives it none in its place.
+    RenamingForgetsOwnLoads,
+    /// A hold's own loads are its members' alone.
+    OwnLoadsAreMembers,
+    /// A hold's step asks for its members and for no dependency its set lacks.
+    HoldAsksMembersOnly,
+    /// `resolve` leaves a lacked dependency `Pending`, whatever failure is recorded for it.
+    LackedDependencyIsPending,
+    /// A hold gains no load of its own after its step but at a renaming.
+    OwnOnlyFromItsStep,
+    /// A hold's step asks for every dependency its set lacks before any of theirs.
+    HoldAsksBreadthFirst,
+    /// Nothing is asked for at a step's end.
+    AsksNothingAtStepEnd,
+    /// A call asks for a version's dependencies from the highest `AssetId` down.
+    AsksHighestFirst,
+    /// The step's end asks hold by hold, in the order the holds were taken, each at its
+    /// own priority.
+    AsksHoldByHold,
+    /// What the holds' sets came to lack is one record over all of them.
+    ComesToLackOverAllHolds,
+    /// The step's end looks once.
+    LooksOnceAtStepEnd,
+    /// The step's end passes over an asset for a failure of any of its versions.
+    SkipsForAnyVersionsFailure,
+    /// `pinned` is `Pending` while any load of the hold's own is in flight, whether or not
+    /// the set lacks its asset.
+    MasksForAnyOwnLoad,
+    /// A renamed load stays the hold's own while a claim keeps it going.
+    RenamingKeepsOwnLoads,
 }
 
 /// The broken rule, and what breaking some of them needs the store to remember.
@@ -101,6 +142,13 @@ pub(super) struct Broken {
     pub(super) releasing: Option<AssetSet>,
     /// [`Rule::WithdrawnLoadRunsUnrecorded`]: loads whose end is dropped.
     pub(super) dropped: BTreeSet<VersionKey>,
+    /// [`Rule::SkipsForAnyVersionsFailure`]: the assets the step under way recorded a
+    /// failure of, for any version.
+    pub(super) failed: BTreeSet<AssetId>,
+    /// [`Rule::OwnIsWhatItsStepAccepted`]: the loads the step under way accepted.
+    pub(super) accepted: BTreeSet<VersionKey>,
+    /// The hold the step under way took, if it took one.
+    pub(super) taken: Option<HoldId>,
 }
 
 #[cfg(test)]
@@ -159,5 +207,23 @@ mod tests {
         a_withdrawn_load_run_unrecorded: WithdrawnLoadRunsUnrecorded, "the hold was asked for again";
         a_recurrent_version_that_asks_nothing: RecurrentAsksNothing, "the dependency is current again";
         an_unnamed_claim_that_records_nothing: UnnamedClaimRecordsNothing, "an asset named by no source answers NotFound";
+        a_pinned_by_resolve_alone: PinnedIsResolved, "a hold is pending while its retry loads";
+        own_loads_only_accepted: OwnIsWhatItsStepAccepted, "a hold that found its load in flight is pending";
+        a_wait_for_every_failure: MasksOnlyEveryFailure, "a hold with a failed member is pending while another member loads";
+        pending_while_any_member_loads: MasksWhileAnyMemberLoads, "an earlier hold keeps its answer";
+        own_loads_forgotten_at_a_renaming: RenamingForgetsOwnLoads, "a hold is pending while the replacement of its load is in flight";
+        own_loads_of_members_alone: OwnLoadsAreMembers, "a hold is pending while its own load of a dependency is in flight";
+        a_hold_that_asks_for_its_members_alone: HoldAsksMembersOnly, "a hold's step asks for what its set lacks before the step's end asks";
+        a_lacked_dependency_left_pending: LackedDependencyIsPending, "`resolve` answers the failure of a dependency the set lacks";
+        own_loads_only_from_the_holds_step: OwnOnlyFromItsStep, "a load in flight for an asset the set comes to lack is the hold's own";
+        a_hold_that_asks_breadth_first: HoldAsksBreadthFirst, "a hold's step asks for each dependency whole before the next";
+        nothing_asked_at_a_steps_end: AsksNothingAtStepEnd, "the step's end asks for what the set came to lack";
+        asks_highest_first: AsksHighestFirst, "a call asks for a version's dependencies lowest first";
+        asks_hold_by_hold: AsksHoldByHold, "the step's end takes the lowest first, whichever hold lacks it";
+        one_record_over_all_holds: ComesToLackOverAllHolds, "a hold's set comes to lack an asset whatever another hold's lacked";
+        one_look_at_a_steps_end: LooksOnceAtStepEnd, "the step's end looks again after what its asks published";
+        a_failure_of_any_version_skipped: SkipsForAnyVersionsFailure, "the step's end passes over no asset for another version's failure";
+        any_own_load_masks: MasksForAnyOwnLoad, "a load of the hold's own masks only an asset the set lacks";
+        a_renamed_load_kept_as_own: RenamingKeepsOwnLoads, "a renamed load is the hold's own no more";
     }
 }

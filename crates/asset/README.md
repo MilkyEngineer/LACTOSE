@@ -525,21 +525,27 @@ is this crate's (D136), written by `PackBuilder` alone and read by `Store::mount
   does. An asset that is not followed is not reloaded, so its `newest` may stand at a
   version, or a failure, of a version the index named earlier, until `request_newest`
   asks.
-- `resolve(set)` reads one published value, so its table is consistent: `Failed` with
-  the failure of the lowest `AssetId` in `set` whose `newest` is `Failed`; else `Pending`
-  if any member's is `Pending`; else `Ready` with the current version of every member and
-  of every asset those versions declare as a dependency, transitively, or `Pending` if
-  one of those has no current version. That last is rare: a version published had a
-  current version of each dependency, but one of them can since have been unloaded and
-  the version made current again by a `request_newest`, a mount or a retirement, which
-  asks for that dependency again.
+- `resolve(set)` reads one published value, so its table is consistent. The set reaches
+  its members and every dependency that the current version of an asset it reaches
+  declares, and lacks what it reaches that has no current version. It answers for what
+  the set lacks, members first: `Failed` with the failure of the lowest `AssetId` among
+  the members whose `newest` is `Failed`; else `Pending` if the set lacks a member; else,
+  if it lacks a dependency, `Failed` with the failure of the lowest `AssetId` among the
+  lacked dependencies whose `newest` is `Failed`, and `Pending` if there is none; else
+  `Ready` with the current version of everything the set reaches. A lacked dependency is
+  rare: a version published had a current version of each dependency, but one of them can
+  since have been unloaded and the version made current again by a `request_newest`, a
+  hold, a mount or a retirement, which asks for that dependency again.
 - A table `resolve` returned pins while something keeps each of its versions:
   `PinnedTable::pin` over the same store is `Ready` for it until one is unloaded.
   `AssetResidency::pinned` of a live hold is the pin no unloading takes away: every
-  version it reaches is kept while the hold is live. It is `Pending` again, never a
-  table without a dependency, from a step that makes a version it reaches current again
-  while a dependency that version declares has no current version, until that one is
-  current again.
+  version it reaches is kept while the hold is live. It is `Pending` or `Failed` again,
+  never a table without a dependency, from a step that makes a version it reaches current
+  again while a dependency that version declares has no current version, until that one is
+  current again. `pinned(hold)` is `Pending` where `resolve` of the hold's set then `pin`
+  would answer `Failed` and a load of the hold's own is in flight for an asset the set
+  lacks, and otherwise what they answer, both read from the one published value, which
+  holds each live hold's set with its own loads.
 - A version stays available through `get` while something keeps it ("Residency").
   Handles and pinned tables own their assets and outlive its unloading and the store.
 
@@ -698,6 +704,26 @@ walk of the whole store from its claims and holds finds; this crate's tests and 
 conformance suite run with that check, except those that time a step or build a store
 too large for it.
 
+**What a hold's set lacks.** The store keeps, beside each live hold, what its set reaches
+through current versions and what of that it lacks, and for each asset the holds that
+reach it. A step notes each asset whose current version it changed; before each look at the
+step's end it follows those changes into the holds that reach them: a hold whose set lacked
+an asset that is now current reaches what the new version declares as well, walked from that
+version alone, and a hold that reached an asset's earlier version is walked again whole from
+its members. So a step's cost here follows the holds its changes touch, and the whole walk
+falls on the rare step that replaces or unloads a current version a hold reaches. What a set
+came to lack in the step is read from the changes the step made to what it lacks, and the
+step's end then asks as `crates/asset-api/README.md`, "Residency", *The ask at a step's end*,
+states, with the cause `"lacked"`, inside the same critical section and through the same
+calls as any other ask: it adds no lock, wait, spawn or wake under the store's lock. Its load
+is accepted in the step that made the set lack the asset, often the step of another load's
+end, so a `Settled` first polled before that step does not wait for it, as for any load
+accepted after its first poll; a caller that wants it ended waits again. A hold's
+own loads are kept beside it, with the holds whose own each load is, and published with its
+set, so that `pinned` reads both from one value. The check of `test-hooks` walks every live
+hold's reach whole after every step and compares it, the holds of each asset, and each hold's
+own loads and their published copy with what the step kept.
+
 **The window and the pool.** A load's size is its entry's decoded length. The store spawns
 a load's task, and so submits its read, only when the window admits the load, so a load
 that the window holds back has no task, no read and no buffer, and `io`'s queue stays
@@ -727,7 +753,8 @@ has the baseline's load against the slice with the hash out of it.
 
 **Lookups off the store's lock.** The store keeps what lookups read as one immutable value:
 the published versions with their handles, each asset's current version, the recorded
-failures, the live holds' sets, the generation and the residency reading. It holds that
+failures, the live holds' sets with their own loads, the generation and the residency
+reading. It holds that
 value in two slots, each a `std::sync::RwLock` over one `Arc` of it, as
 `crates/asset-api/README.md`, "Lookups and steps", states: a step builds the next value
 under the store's lock and, before it releases that lock, puts it into the first slot and
@@ -785,7 +812,7 @@ scratch copy (lane `residency-impl`).
 
 | Rule | Test | Mutation it catches |
 |---|---|---|
-| Everything `asset-api` states of a store with residency | `tests/conformance.rs`, `the_store_conforms_to_residency_over_raw_and_compressed_packs`: the suite's thirty-two checks, over raw and over compressed packs | Each of that suite's rules; for the two the reference store cannot break, a load published though it was cancelled inside its loader's call, and a waiting load started ahead of one before it |
+| Everything `asset-api` states of a store with residency | `tests/conformance.rs`, `the_store_conforms_to_residency_over_raw_and_compressed_packs`: the suite's thirty-three checks, over raw and over compressed packs; and `the_store_conforms_to_residency_under_chaos`: the same checks over raw packs on an executor with chaos scheduling on, with one worker of each kind and with four, for one seed each, or as many as `LACTOSE_RESIDENCY_CHAOS_SEEDS` names | Each of that suite's rules; for the two the reference store cannot break, a load published though it was cancelled inside its loader's call, and a waiting load started ahead of one before it |
 | A lookup waits behind no step and drops no content | `tests/locking.rs`, four cases, each call made through `returns` and each thread joined through `joined`, which end the test by exiting when a call has not returned or a thread not ended within `STUCK`, so each case is bounded and deterministic on a loaded machine. The step hook and the lookup hook are this crate's pause points (`src/hooks.rs`), built only with the feature `test-hooks`, which `crate-tiers.toml` lists under `[dev_only_features]` and only this crate's dev-dependency on itself turns on (`cfg(test)` does not reach the library from an integration test). (1) `every_lookup_returns_while_a_step_is_held`: a step held under the store's lock before either slot is written, then holding the first slot's write lock, while every lookup returns; a step that panics holding the first slot; then a step held holding the second slot's write lock, while every lookup returns and answers the held step's value through the poisoned first slot. (2) `content_a_release_unloads_is_dropped_outside_every_lock`: a release whose unloaded asset's `Drop` makes every lookup and a `request` of an id no pack holds, on the dropping thread, all of which return, the content dropped by the release before it returned. (3) `every_lookup_answers_in_each_shape`: `get`, `newest`, `resolve`, `generation`, `pinned`, `pin_table` and `stats`, in each shape of their answers, `pinned` and `pin_table` over several entries, and the same answers while a step is held at each slot. (4) `a_paused_lookup_holds_its_slot_and_drops_nothing`: a lookup paused inside its read, whose hook's `try_write` on its slot is refused with `WouldBlock`; a release that unloads content, on another thread; the lookup let go once the release has returned or after a grace of a second; the content's `Drop` ran once, on the release's thread, after the lookup was let go | Every lookup read under the store's lock (1); a slot waited for and not tried (1); a poisoned slot counted as a failed try, which spins (1); the replaced values and the unloaded content dropped under the store's lock, which leaves case 2's step stuck (2); a lookup that clones the value's `Arc` and reads it with no slot held, whose `try_write` succeeds (4) |
 | Answers and the generation change together, with unloading | `tests/generation.rs`, `readers_never_see_two_answers_under_one_generation`, with versions unloaded and loaded again under the readers, and a reader of `pinned` that is never `Pending` once `Ready` while its hold is live | The generation moved by a second publication of its own (the mutation mgen of row 145); the generation not moved by an unloading; `pinned` built from two values; the slots written after the store's lock is let go |
 | A cancelled load that had not started reads nothing | `tests/spans.rs`, `a_cancelled_load_that_had_not_started_reads_nothing`: no `io.read` span and no loader's call for it | A load's task spawned at its acceptance |
@@ -822,7 +849,7 @@ Everything is at target `silo` (`LOG_TARGET`), the store's codename (architectur
 | Name | Kind, level | Fields at creation | Recorded later |
 |---|---|---|---|
 | `silo.mount` | span, `INFO` | `path`, `place` | `assets` (entries in the pack), `requested` (loads the mount accepted), `error` |
-| `silo.load` | span, `INFO` | `asset`, `version`, `kind`, `priority`, `cause` (`"exact"`, `"newest"`, `"dependency"`, `"mount"`, `"renew"` (rule 2 onto another header), `"hold"`, or `"rename"` and `"retire"` (asked again by a renaming, at a mount or a retirement)) | `bytes` (the decoded length), `error` |
+| `silo.load` | span, `INFO` | `asset`, `version`, `kind`, `priority`, `cause` (`"exact"`, `"newest"`, `"dependency"`, `"mount"`, `"renew"` (rule 2 onto another header), `"hold"`, `"lacked"` (asked for at a step's end for what a hold's set came to lack), or `"rename"` and `"retire"` (asked again by a renaming, at a mount or a retirement)) | `bytes` (the decoded length), `error` |
 | `silo.publish` | event, `INFO`, inside the load's span | `asset`, `version`, `current` (whether it became the current version), `generation` | |
 | `silo.current` | event, `INFO` | `asset`, `version`, `generation`: an already published version became current, at a `request_newest` or a mount | |
 | a recorded failure | event, `WARN`, inside the load's span | `asset`, `version`, `kind`, `dependency`, the message | |

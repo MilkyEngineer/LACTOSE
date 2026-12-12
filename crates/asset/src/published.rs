@@ -12,7 +12,7 @@
 //! each thread that reads, however the lock orders readers and writers. The values a step
 //! takes out of the slots are dropped in its effects.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, TryLockError};
 use std::time::Duration;
@@ -44,13 +44,21 @@ pub(crate) struct AssetEntry {
     pub(crate) versions: BTreeMap<u64, Answer>,
 }
 
+/// A live hold as `pinned` reads it.
+pub(crate) struct HeldSet {
+    pub(crate) set: Arc<AssetSet>,
+    /// The loads in flight that are the hold's own (`lactose-asset-api`'s `README.md`,
+    /// "Residency", *A hold's own loads*), ascending.
+    pub(crate) own: Vec<Key>,
+}
+
 /// The value lookups read. A clone shares everything with the original; the store changes
 /// its own copy, which copies only the paths a step changes.
 #[derive(Clone, Default)]
 pub(crate) struct Published {
     pub(crate) assets: SharedMap<Arc<AssetEntry>>,
-    /// The set of each live hold, by the hold's bits.
-    pub(crate) holds: SharedMap<Arc<AssetSet>>,
+    /// Each live hold, by the hold's bits.
+    pub(crate) holds: SharedMap<Arc<HeldSet>>,
     pub(crate) generation: u64,
     pub(crate) stats: ResidencyStats,
 }
@@ -109,6 +117,8 @@ impl Published {
         }
     }
 
+    /// `resolve`: the members first, then what the set reaches (`lactose-asset-api`'s
+    /// `README.md`, "Residency", *What a set reaches*).
     pub(crate) fn resolve(&self, set: &AssetSet) -> Readiness<VersionTable> {
         let mut pending = false;
         for id in set.iter() {
@@ -121,22 +131,41 @@ impl Published {
         if pending {
             return Readiness::Pending;
         }
+        let (table, lacked) = self.reach(set);
+        if lacked.is_empty() {
+            return Readiness::Ready(table);
+        }
+        // A version made current again after a dependency of it was unloaded is current
+        // without it: the lowest lacked dependency that has failed is the answer.
+        for id in lacked {
+            if let Readiness::Failed(failure) = self.newest(id) {
+                return Readiness::Failed(failure);
+            }
+        }
+        Readiness::Pending
+    }
+
+    /// What `set` reaches through current versions: the current version of each asset it
+    /// reaches that has one, and the assets it lacks.
+    pub(crate) fn reach(&self, set: &AssetSet) -> (VersionTable, BTreeSet<AssetId>) {
         let mut table = VersionTable::new();
+        let mut lacked = BTreeSet::new();
         let mut walk: Vec<AssetId> = set.iter().collect();
         while let Some(id) = walk.pop() {
-            if table.get(id).is_some() {
+            if table.get(id).is_some() || lacked.contains(&id) {
                 continue;
             }
-            // A current version's dependencies are current, but for a version made current
-            // again after one of them was unloaded: until they load again the table waits.
-            let Some(current) = self.current(id) else { return Readiness::Pending };
+            let Some(current) = self.current(id) else {
+                lacked.insert(id);
+                continue;
+            };
             table.set(id, current);
             match self.answer((id, current.to_bits())) {
                 Some(Answer::Published { dependencies, .. }) => walk.extend(dependencies.iter()),
                 _ => unreachable!("a current version is resident"),
             }
         }
-        Readiness::Ready(table)
+        (table, lacked)
     }
 
     /// `PinnedTable::pin`'s answer, from this one value.
@@ -157,13 +186,22 @@ impl Published {
         Readiness::Ready(pinned.expect("one handle per entry, in the table's order"))
     }
 
+    /// `pinned`: `resolve` then `pin`, and `Pending` in place of `Failed` while a load of
+    /// the hold's own is in flight for an asset the set lacks.
     pub(crate) fn pinned(&self, hold: HoldId) -> Option<Readiness<PinnedTable>> {
-        let set = self.holds.get(hold.to_bits())?;
-        Some(match self.resolve(set) {
+        let held = self.holds.get(hold.to_bits())?;
+        let answer = match self.resolve(&held.set) {
             Readiness::Ready(table) => self.pin(&table),
             Readiness::Pending => Readiness::Pending,
             Readiness::Failed(failure) => Readiness::Failed(failure),
-        })
+        };
+        if matches!(answer, Readiness::Failed(_)) && !held.own.is_empty() {
+            let (_, lacked) = self.reach(&held.set);
+            if held.own.iter().any(|&(id, _)| lacked.contains(&id)) {
+                return Some(Readiness::Pending);
+            }
+        }
+        Some(answer)
     }
 }
 

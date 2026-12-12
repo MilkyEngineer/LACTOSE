@@ -21,8 +21,8 @@ impl AssetResidency for ReferenceStore {
 
     fn pinned(&self, hold: HoldId) -> Option<Readiness<PinnedTable>> {
         let state = self.state();
-        let set = &state.holds.get(&hold)?.set;
-        Some(state.pinned(set))
+        let held = state.holds.get(&hold)?;
+        Some(state.pinned(held))
     }
 
     fn release(&self, hold: HoldId) -> Result<()> {

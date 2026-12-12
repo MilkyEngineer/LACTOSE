@@ -21,7 +21,7 @@ use lactose_asset_api::{
     AssetCatalog, AssetId, AssetResidency, AssetVersion, CookedAsset, ErasedLoader,
 };
 use lactose_io::{Io, IoConfig};
-use lactose_task::Executor;
+use lactose_task::{ChaosConfig, Executor};
 
 /// A store over a directory of its own, on the executor and the pool every check shares.
 struct OnDisk {
@@ -177,4 +177,43 @@ fn the_store_conforms_to_residency_over_raw_and_compressed_packs() {
 
     io.shutdown();
     executor.shutdown();
+}
+
+/// The residency checks with the executor's chaos scheduling on, over one worker of each
+/// kind and over four: a step and the end of its loads race in every order the seeds give.
+/// `LACTOSE_RESIDENCY_CHAOS_SEEDS` sets how many seeds each worker count runs (one by
+/// default), from seed 1 up.
+#[test]
+fn the_store_conforms_to_residency_under_chaos() {
+    let seeds: u64 = std::env::var("LACTOSE_RESIDENCY_CHAOS_SEEDS")
+        .ok()
+        .map_or(1, |seeds| seeds.parse().expect("a count of seeds"));
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("conformance-residency-chaos");
+    for workers in [1, 4] {
+        for seed in 1..=seeds {
+            let config = ChaosConfig {
+                seed,
+                shuffle_steals: true,
+                inject_yields: true,
+                force_split: true,
+                record: false,
+            };
+            let executor = Executor::builder()
+                .frame_workers(workers)
+                .background_workers(workers)
+                .chaos(config)
+                .build()
+                .expect("an executor");
+            let platform = executor.platform().as_ref();
+            let io = Io::start(platform, IoConfig::for_platform(platform)).expect("the pool");
+            let checks = AtomicU64::new(0);
+            conformance::run_residency(|loaders| {
+                let check = checks.fetch_add(1, Ordering::Relaxed);
+                let dir = root.join(format!("{workers}-{seed}-{check}"));
+                OnDisk::new(&executor, &io, dir, false, loaders)
+            });
+            io.shutdown();
+            executor.shutdown();
+        }
+    }
 }
