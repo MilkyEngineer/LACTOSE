@@ -3,14 +3,15 @@
 //! to the mesh rules, the listed queries, `physics-api`'s conformance run under every pool
 //! size and layout, the world's three queries against a bound mesh, an unbind that ends each
 //! pair and wakes the body that slept on the mesh, and one mesh queried from four threads
-//! while a world steps on it. The bind's mass, flags and shared shape are the unit tests of
-//! `src/snapshot.rs`, which see the solver's collider set, and the pool sizes where Rapier's
-//! parallel paths run are `src/parallel.rs`'s, which reads the narrow phase.
+//! while a world steps on it, some ray asked wholly inside a tick. The bind's mass, flags and
+//! shared shape are the unit tests of `src/snapshot.rs`, which see the solver's collider set,
+//! and the pool sizes where Rapier's parallel paths run are `src/parallel.rs`'s, which reads
+//! the narrow phase.
 
 #![forbid(unsafe_code)]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use crate::common::{self, Harness, OTHER_REGION, Options, REGION, table, tables, typed};
 use crate::support::{at, ball, create, s, snapshot, step};
@@ -292,6 +293,12 @@ fn hashes(h: &Harness) -> (Tick, u64, u64) {
     (h.simulation.tick(), h.simulation.hash().unwrap(), physics)
 }
 
+/// Four threads ask the mesh's queries while a world bound to it steps, and their answers,
+/// the world's hashes and the mesh's own hash are those of each alone. The stepping thread
+/// makes an epoch odd for the whole of each tick, and a reader counts a single ray it asked
+/// between two equal odd readings of it: a ray asked wholly inside a tick. The test asserts
+/// one was, so a lock held for the whole tick that queries wait on fails it; a lock held over
+/// part of the step only, released before the tick returns, would not.
 #[test]
 #[expect(
     clippy::disallowed_methods,
@@ -304,6 +311,10 @@ fn a_mesh_is_queried_from_four_threads_while_a_world_steps_on_it() {
     // What one thread answers before any other starts.
     let alone = mesh_queries(&mesh, 0).unwrap();
     let structure = mesh.structure_hash();
+    // The ray each reader brackets: down onto the terrain.
+    let down = Ray::new(Vec3::new(s(5.5), s(4.0), s(7.5)), -Vec3::Y, s(8.0));
+    let hit = mesh.cast_ray(&down);
+    assert!(hit.is_some());
 
     // The run with no reader.
     let mut h = stepping_world(&handle);
@@ -315,22 +326,24 @@ fn a_mesh_is_queried_from_four_threads_while_a_world_steps_on_it() {
     drop(h);
 
     // The same run while four threads ask, each from its own first row. The world steps once
-    // every reader has begun, and counts the steps that began with a query in flight.
+    // every reader has begun, with the epoch odd for the whole of each tick.
     let h = stepping_world(&handle);
     let bound = holders(&mesh);
     assert_eq!(bound, 2, "the asset and the solver it is bound into");
-    let (stop, began, busy) = (AtomicBool::new(false), AtomicUsize::new(0), AtomicUsize::new(0));
+    let (stop, began) = (AtomicBool::new(false), AtomicUsize::new(0));
+    let (epoch, inside) = (AtomicU64::new(0), AtomicUsize::new(0));
     let mut asked = vec![hashes(&h)];
-    let (h, answered, overlapped) = std::thread::scope(|scope| {
+    let (h, answered) = std::thread::scope(|scope| {
         // Stops the readers however this closure ends, so that a panic on the stepping
         // thread fails the test instead of leaving the scope joining readers that never end.
         let stopping = Stop(&stop);
         let mut stepped = h;
         let readers: Vec<_> = (0..READERS)
             .map(|reader| {
-                let (mesh, stop, began, busy) = (&mesh, &stop, &began, &busy);
+                let (mesh, down, stop, began) = (&mesh, &down, &stop, &began);
+                let (epoch, inside) = (&epoch, &inside);
                 scope.spawn(move || {
-                    // Relaxed, as every access to `began` and `busy`: each is read for its
+                    // Relaxed, as every access to `began` and `inside`: each is read for its
                     // own value alone and publishes no other memory, and the readers' results
                     // reach the stepping thread through `join`.
                     began.fetch_add(1, Ordering::Relaxed);
@@ -338,10 +351,17 @@ fn a_mesh_is_queried_from_four_threads_while_a_world_steps_on_it() {
                     // Relaxed: the flag carries no other memory.
                     while !stop.load(Ordering::Relaxed) || rounds == 0 {
                         let first = reader * 11 + usize::try_from(rounds % 5).unwrap();
-                        busy.fetch_add(1, Ordering::Relaxed);
                         let answer = mesh_queries(mesh, first);
-                        busy.fetch_sub(1, Ordering::Relaxed);
                         assert_eq!(answer.unwrap(), alone, "reader {reader}");
+                        // SeqCst gives one total order of the bumps and the reads. The count
+                        // is evidence of timing and publishes nothing.
+                        let before = epoch.load(Ordering::SeqCst);
+                        let ray = mesh.cast_ray(down);
+                        let after = epoch.load(Ordering::SeqCst);
+                        if before == after && before % 2 == 1 {
+                            inside.fetch_add(1, Ordering::Relaxed);
+                        }
+                        assert_eq!(ray, hit, "reader {reader}");
                         rounds += 1;
                     }
                     rounds
@@ -351,19 +371,20 @@ fn a_mesh_is_queried_from_four_threads_while_a_world_steps_on_it() {
         while began.load(Ordering::Relaxed) < READERS {
             std::thread::yield_now();
         }
-        let mut overlapped = 0_u32;
         for _ in 1..STEPPED {
-            overlapped += u32::from(busy.load(Ordering::Relaxed) > 0);
+            // SeqCst, as the readers' loads: odd from just before the tick to just after it.
+            epoch.fetch_add(1, Ordering::SeqCst);
             stepped = stepped.run(1);
+            epoch.fetch_add(1, Ordering::SeqCst);
             asked.push(hashes(&stepped));
         }
         drop(stopping);
         let answered: Vec<u64> = readers.into_iter().map(|reader| reader.join().unwrap()).collect();
-        (stepped, answered, overlapped)
+        (stepped, answered)
     });
     assert_eq!(asked, quiet, "the stepping world's hashes, tick for tick");
     assert!(answered.iter().all(|&rounds| rounds > 0), "{answered:?}");
-    assert!(overlapped > 0, "no step began with a query in flight");
+    assert!(inside.load(Ordering::Relaxed) > 0, "no ray was asked wholly inside a tick");
     assert_eq!(mesh.structure_hash(), structure);
     assert_eq!(holders(&mesh), bound);
     assert_eq!(mesh_queries(&mesh, 0).unwrap(), alone);

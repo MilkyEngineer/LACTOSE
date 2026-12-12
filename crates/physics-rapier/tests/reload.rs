@@ -470,7 +470,8 @@ const POSTS: u64 = 5000;
 /// landings, on consecutive steps that cover every phase of the broad phase's eight-step
 /// cycle, are where a pair made a step late or in another order would change the world.
 /// Sixteen movers keep the broad phase in its moderate regime: 16 times 16 is under its
-/// 312 leaves, and five removals times 64 over them.
+/// 314 leaves (the tiles, the posts, the balls and the two bound regions' meshes), and five
+/// removals times 64 over them.
 fn few_movers(h: &mut Harness) {
     let tile = Collider::new(Shape::cuboid(Vec3::new(f(0.25), f(0.1), f(0.25))));
     for i in 0..16_u32 {

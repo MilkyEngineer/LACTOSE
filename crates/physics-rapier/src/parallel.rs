@@ -109,7 +109,10 @@ fn bodies(backend: &mut Rapier) {
 }
 
 /// After a step: the narrow phase's pairs that hold a manifold and an awake dynamic body,
-/// each a pair the step updated, and the most manifolds one pair holds.
+/// each a pair the step updated, and the most manifolds one pair holds. More than half the
+/// bodies here are awake while the count peaks, so the narrow phase takes every contact edge
+/// as a candidate and the count bounds its candidates from below; in a scene of mostly
+/// sleeping bodies it need not.
 fn reach(backend: &Rapier) -> (usize, usize) {
     let world = &backend.world;
     let awake = |collider: ColliderHandle| {

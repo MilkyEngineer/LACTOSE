@@ -202,19 +202,21 @@ fn the_export_offsets_each_clusters_triangles_to_its_own_vertices() {
     export.encode(&mut Vec::new()).unwrap();
 }
 
-/// A source the mesh kind accepts and draws, one of whose triangles names three distinct
+/// A source the mesh kind accepts and draws, three of whose triangles name three distinct
 /// vertices two of which share a position (a seam's split vertex, which differs in its
-/// texture coordinate): the export leaves that triangle out and keeps the other two, so it
-/// is written, where keeping it would fail the cook.
+/// texture coordinate), the shared position first and second, first and third, and second
+/// and third: the export leaves those three out and keeps the other two, so it is written,
+/// where keeping any of them would fail the cook.
 #[test]
 fn the_export_leaves_out_a_triangle_of_two_equal_positions() {
     let mut gltf = Gltf::default();
-    // A quad of two triangles, and a third over vertices 1 and 4, which share a position.
+    // A quad of two triangles, and three over vertices 1 and 4, which share a position, in
+    // each of the three places a pair of corners can take.
     let positions = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0];
     let position = gltf.floats("VEC3", &positions);
     let normal = gltf.floats("VEC3", &[0.0, 1.0, 0.0].repeat(5));
     let uv = gltf.floats("VEC2", &[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.5, 0.5]);
-    let indices = gltf.integers("SCALAR", 5123, &[0, 2, 1, 1, 2, 3, 0, 4, 1]);
+    let indices = gltf.integers("SCALAR", 5123, &[0, 2, 1, 1, 2, 3, 0, 4, 1, 4, 1, 2, 1, 2, 4]);
     gltf.json["meshes"] = json!([{ "primitives": [{
         "attributes": { "POSITION": position, "NORMAL": normal, "TEXCOORD_0": uv },
         "indices": indices,
@@ -222,7 +224,17 @@ fn the_export_leaves_out_a_triangle_of_two_equal_positions() {
     gltf.json["nodes"] = json!([{ "mesh": 0 }]);
     let mesh = cooked_mesh(gltf.files("props/seam"), "props/seam");
     let drawn = triangles(&mesh, 0);
-    assert_eq!(drawn.len(), 3, "the mesh kind draws the seam's triangle");
+    assert_eq!(drawn.len(), 5, "the mesh kind draws the seam's triangles");
+    // Each pair of corners is the equal pair in one drawn triangle.
+    let pairs: Vec<[bool; 3]> = drawn
+        .iter()
+        .map(|triangle| triangle.map(|vertex| widened(vertex.position)))
+        .map(|[a, b, c]| [a == b, a == c, b == c])
+        .filter(|equal| equal.contains(&true))
+        .collect();
+    for equal in [[true, false, false], [false, true, false], [false, false, true]] {
+        assert!(pairs.contains(&equal), "{pairs:?}");
+    }
     let export = collision_export(&mesh);
     export.encode(&mut Vec::new()).expect("the export is written");
     let distinct: Vec<[Vec3; 3]> = drawn

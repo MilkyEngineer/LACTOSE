@@ -4,9 +4,11 @@
 //! copies. Printed, never asserted: the median of a copy taken while the ring is full, of
 //! the step and of one write of the snapshot bytes, while the balls are awake and once they
 //! sleep, the bytes a snapshot writes, and the narrow phase's pairs, manifolds and contact
-//! points, read here since no public reading counts them. A write over the sheet clones the
-//! collider set once for the stand-in of its bound collision (`src/snapshot.rs`), which the
-//! floor's does not.
+//! points, read here since no public reading counts them, and the median of one clone of
+//! the collider set, which a write over the sheet makes once for the stand-in of its bound
+//! collision (`src/snapshot.rs`) and the floor's does not: the clone shares the mesh, so it
+//! costs the same on both scenes, and the gap between their writes follows the bytes each
+//! writes, which the manifolds make.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -127,7 +129,7 @@ fn read(name: &str, mut backend: Rapier) {
         (0..RING).map(|_| backend.copy().unwrap()).collect();
     let (mut awake, mut asleep) =
         ((Vec::new(), Vec::new(), Vec::new()), (Vec::new(), Vec::new(), Vec::new()));
-    let mut awake_contacts = None;
+    let (mut awake_contacts, mut clones) = (None, Vec::new());
     for tick in 1..=TICKS {
         let input = StepInput {
             tick: Tick(tick),
@@ -143,16 +145,20 @@ fn read(name: &str, mut backend: Rapier) {
         let mut written = Vec::new();
         let ((), write) = timed(|| backend.snapshot(&mut written).unwrap());
         drop(written);
+        let (cloned, clone) = timed(|| backend.world.colliders.clone());
+        drop(cloned);
         let moving = output.bodies.len();
         if tick > SETTLE && moving == 50 {
             awake.0.push(take);
             awake.1.push(step);
             awake.2.push(write);
+            clones.push(clone);
             awake_contacts = Some(contacts(&backend));
         } else if moving == 0 {
             asleep.0.push(take);
             asleep.1.push(step);
             asleep.2.push(write);
+            clones.push(clone);
         }
     }
     let asleep_contacts = contacts(&backend);
@@ -174,8 +180,9 @@ fn read(name: &str, mut backend: Rapier) {
          {awake_write:.1} µs, (pairs with a manifold, manifolds, contact points) \
          {awake_contacts:?}; asleep ({n_asleep} ticks) take median {asleep_take:.1} µs, step \
          median {asleep_step:.1} µs, byte write median {asleep_write:.1} µs, \
-         {asleep_contacts:?}; snapshot {} bytes",
+         {asleep_contacts:?}; snapshot {} bytes; collider set clone median {:.2} µs",
         bytes.len(),
+        median(clones),
     );
 }
 
