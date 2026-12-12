@@ -7,14 +7,16 @@
 //! time.
 //!
 //! A backend's life (a pile above the narrow phase's broadcast threshold, stepped,
-//! snapshotted and restored into a second backend that steps on) leaves rayon's global pool
-//! unbuilt, so building it afterwards succeeds. The control shows the detector sees a started
+//! snapshotted and restored into a second backend that steps on; then a region's collision
+//! built by `mesh_builder()` as a store's loader builds it, and the asset's two queries)
+//! leaves rayon's global pool unbuilt, so building it afterwards succeeds. The control shows the detector sees a started
 //! pool. Each test needs a process of its own, which nextest gives it.
 
 #![forbid(unsafe_code)]
 
 mod support;
 
+use lactose_physics_api::{Ray, conformance};
 use support::*;
 
 /// Steps, snapshots and restores two backends on pools of their own.
@@ -30,6 +32,11 @@ fn life() {
     for tick in 91..=120 {
         step(&mut *second, tick, &[]);
     }
+    let mesh = conformance::terrain(lactose_physics_rapier::mesh_builder()).unwrap();
+    let down = Ray { origin: v(5.5, 4.0, 7.5), direction: v(0.0, -1.0, 0.0), max_distance: s(8.0) };
+    assert!(mesh.cast_ray(&down).is_some());
+    let swept = mesh.cast_sphere(v(9.5, 4.0, 3.5), s(0.5), v(0.0, -1.0, 0.0), s(8.0));
+    assert!(swept.is_some());
 }
 
 /// Builds rayon's global pool, which succeeds only if nothing in this process started it.

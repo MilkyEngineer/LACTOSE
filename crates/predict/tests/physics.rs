@@ -1,24 +1,35 @@
 //! The physics around a rollback, with the physics test backend recording its calls:
 //! every restore is the world's then the physics', a correction tells the sync which rows
 //! it wrote, the tolerance for a dynamic body's rows (D124), `Teleported` is never
-//! compared or written, a proxy is swept along its history, and a slot whose physics
-//! snapshot failed restores the world alone.
+//! compared or written, a proxy is swept along its history, a slot whose physics
+//! snapshot failed restores the world alone, and a region's collision is restored by
+//! reference, never built or bound again by a rollback (D174).
 
 #![forbid(unsafe_code)]
 
 use crate::common;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use common::fake::{Call, CallLog, Fake};
+use common::fake::{Call, CallLog, Fake, Listed};
 use common::*;
+use lactose_asset_api::{
+    AssetHandle, AssetVersion, Loader, PinnedTable, UntypedHandle, VersionTable,
+};
 use lactose_core::{StableKey, Tick};
 use lactose_ecs::LayoutConfig;
 use lactose_input::PlayerInput;
 use lactose_math::{Scalar, Vec3};
 use lactose_net_api::StagedFrame;
-use lactose_physics_api::{PhysicsBackend, RigidBody, Teleported, Transform, Velocity};
+use lactose_physics_api::conformance::holders;
+use lactose_physics_api::{
+    BuiltMesh, CollisionMesh, CollisionMeshLoader, MeshBuilder, MeshSource, MeshSurface, Physics,
+    PhysicsBackend, QueryFilter, Ray, RigidBody, Teleported, Transform, Velocity, collision_asset,
+    collision_key,
+};
 use lactose_predict::Absorbed;
+use lactose_sim::TickInput;
 
 fn body(n: u64) -> StableKey {
     key(n)
@@ -358,4 +369,191 @@ fn a_slot_without_physics_restores_the_world_alone_and_is_counted() {
     assert!(ring.slot_bytes(Tick(15)).unwrap().physics > 0);
     assert_eq!(rig.p().stats().slots_without_physics, 1);
     assert_eq!(transform_of(&rig, body(5)), transform(4));
+}
+
+// ---- A region's collision in a rollback (D174) ----
+
+/// The test builder, counting the structures it builds.
+struct Counting(Arc<AtomicUsize>);
+
+impl MeshBuilder for Counting {
+    fn build(&self, source: MeshSource) -> lactose_core::Result<Arc<dyn BuiltMesh>> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Listed.build(source)
+    }
+}
+
+/// A flat square of side eight at height `y` from the origin, encoded and loaded through a
+/// loader over `builder` as a store loads it, under `collision_asset(OTHER_REGION)` at
+/// version `bits`.
+fn collision(builder: &Arc<AtomicUsize>, bits: u64, y: i32) -> UntypedHandle {
+    let corner =
+        |x: i32, z: i32| Vec3::new(Scalar::from_i32(x), Scalar::from_i32(y), Scalar::from_i32(z));
+    let source = MeshSource {
+        vertices: vec![corner(0, 0), corner(8, 0), corner(0, 8), corner(8, 8)],
+        triangles: vec![[0, 3, 1], [0, 2, 3]],
+        surface: MeshSurface::default(),
+    };
+    let mut bytes = Vec::new();
+    source.encode(&mut bytes).unwrap();
+    let loader = CollisionMeshLoader::new(Box::new(Counting(Arc::clone(builder))));
+    let loaded = loader.load(&bytes, &[]).unwrap();
+    let id = collision_asset(OTHER_REGION).id();
+    UntypedHandle::new(id, AssetVersion::from_bits(bits).unwrap(), loaded)
+}
+
+/// `OTHER_REGION`'s table reading `handle`.
+fn reading(handle: &UntypedHandle) -> PinnedTable {
+    let mut versions = VersionTable::new();
+    versions.set(handle.id(), handle.version());
+    PinnedTable::from_handles(versions, vec![handle.clone()]).unwrap()
+}
+
+/// One predicted tick with [`looking`]'s sample, installing `table` for `OTHER_REGION` if
+/// `Some` and unloading it if `unload`.
+fn step_collision(rig: &mut Rig, table: Option<PinnedTable>, unload: bool) {
+    let next = Tick(rig.tick().0 + 1);
+    let mut input = TickInput::default();
+    input.inputs.insert(PLAYER, looking(next.0).to_player_sample(next));
+    if let Some(table) = table {
+        input.assets.insert(OTHER_REGION, table);
+    }
+    if unload {
+        input.unloaded.insert(OTHER_REGION);
+    }
+    rig.try_step_with(input).expect("the step");
+}
+
+fn physics(rig: &Rig) -> &Physics {
+    rig.world().service::<Physics>().expect("the physics service")
+}
+
+fn mesh_of(handle: &UntypedHandle) -> AssetHandle<CollisionMesh> {
+    handle.clone().downcast().unwrap()
+}
+
+/// The bind and unbind calls in `calls`.
+fn collision_calls(calls: &[Call]) -> Vec<Call> {
+    calls
+        .iter()
+        .filter(|call| matches!(call, Call::BindCollision { .. } | Call::UnbindCollision(_)))
+        .cloned()
+        .collect()
+}
+
+/// How many of the ring's slots were taken at a tick in `ticks`: each holds, in its
+/// backend copy, the structure the solver had bound then.
+fn slots_in(rig: &Rig, ticks: std::ops::RangeInclusive<u32>) -> usize {
+    let ring = rig.p().ring();
+    ticks.filter(|&tick| ring.slot_bytes(Tick(tick)).is_some()).count()
+}
+
+/// A rollback restores what the slot held, across a region's unload and its collision's
+/// reload, with no bind, no table read and no build: the restore is the world's then the
+/// physics', the re-simulated ticks bind and unbind exactly as the first run's did, the
+/// builder is called no more, each mesh is held by the asset and the slots taken while it
+/// was bound and by nothing else, and the re-simulated world is the first run's.
+#[test]
+fn a_rollback_over_a_region_collision_restores_no_mesh() {
+    let builds = Arc::new(AtomicUsize::new(0));
+    let first = collision(&builds, 1, 0);
+    let second = collision(&builds, 2, 1);
+    let built = builds.load(Ordering::Relaxed);
+    assert_eq!(built, 2);
+    let (mut rig, calls) = physics_rig();
+    assert_eq!(rig.tick(), Tick(11));
+
+    // Bound at 12, reloaded at 14, its region unloaded at 17.
+    step_collision(&mut rig, Some(reading(&first)), false);
+    assert_eq!(physics(&rig).collision(OTHER_REGION).unwrap().mesh.version, first.version());
+    step_collision(&mut rig, None, false);
+    let _ = calls.take();
+    step_collision(&mut rig, Some(reading(&second)), false);
+    assert_eq!(physics(&rig).collision(OTHER_REGION).unwrap().mesh.version, second.version());
+    step_collision(&mut rig, None, false);
+    step_collision(&mut rig, None, false);
+    step_collision(&mut rig, None, true);
+    assert_eq!(physics(&rig).collision(OTHER_REGION), None);
+    step_collision(&mut rig, None, false);
+    step_collision(&mut rig, None, false);
+    step_collision(&mut rig, None, false);
+    assert_eq!(rig.tick(), Tick(20));
+    let straight = collision_calls(&calls.take());
+    let key = collision_key(OTHER_REGION);
+    assert_eq!(straight.len(), 3, "{straight:?}");
+    assert!(matches!(straight[2], Call::UnbindCollision(k) if k == key));
+    let holders_of = |rig: &Rig| {
+        let [first, second] = [&first, &second].map(|handle| holders(&mesh_of(handle)));
+        let expected = [1 + slots_in(rig, 12..=13), 1 + slots_in(rig, 14..=16)];
+        ([first, second], expected)
+    };
+    let (held, expected) = holders_of(&rig);
+    assert_eq!(held, expected, "before the rollback");
+    assert!(expected.iter().all(|&slots| slots > 1), "the ring holds the slots: {expected:?}");
+
+    // A substitution of 14, in a frame the next step pops, rolls back to the slot of 13,
+    // which held the first version bound and the region loaded.
+    let mut frame = StagedFrame::new(Tick(15));
+    frame.substituted.insert(Tick(14));
+    rig.push(frame);
+    step_collision(&mut rig, None, false);
+    let _ = calls.take();
+    let hash = rig.hash();
+    let reconciled = rig.reconcile();
+    assert_eq!(summaries(&reconciled)[0].0, Tick(13), "{:?}", summaries(&reconciled));
+    let during = calls.take();
+    assert_eq!(during.first(), Some(&Call::Restore));
+    assert_eq!(count(&during, &Call::Restore), 1);
+    assert_eq!(collision_calls(&during), straight, "the re-simulation's binds are the run's");
+    assert_eq!(rig.tick(), Tick(21));
+    assert_eq!(rig.hash(), hash, "the re-simulated world equals the straight run");
+    assert_eq!(physics(&rig).collision(OTHER_REGION), None);
+    assert_eq!(builds.load(Ordering::Relaxed), built, "a rollback builds nothing");
+    let (held, expected) = holders_of(&rig);
+    assert_eq!(held, expected, "after the rollback");
+}
+
+/// `Flaky` wraps the test backend and forwards `bind_collision`, `unbind_collision`, `copy`
+/// and `restore_copy`: through it a region's collision is bound, not refused, a slot's copy
+/// carries it, and a rollback restores it bound, found by a query under its key.
+#[test]
+fn a_wrapped_backend_binds_a_region_collision_and_rolls_it_back() {
+    let builds = Arc::new(AtomicUsize::new(0));
+    let floor = collision(&builds, 1, 0);
+    let calls = CallLog::default();
+    let fail = Arc::new(Mutex::new(false));
+    let flaky = Flaky { inner: Fake::new(calls.clone()).without_contacts(), fail };
+    let mut rig = rig_with(Box::new(flaky));
+    step_collision(&mut rig, Some(reading(&floor)), false);
+    let key = collision_key(OTHER_REGION);
+    let bound = physics(&rig).collision(OTHER_REGION).expect("bound through the wrapper");
+    assert_eq!((bound.key, bound.mesh.version), (key, floor.version()));
+    assert_eq!(physics(&rig).collision_stats().refusals, 0);
+    assert_eq!(collision_calls(&calls.take()).len(), 1);
+    rig.step_to(15, looking);
+    // The asset, the solver and the slots of 12 to 15.
+    assert_eq!(holders(&mesh_of(&floor)), 2 + slots_in(&rig, 12..=15));
+
+    let mut frame = StagedFrame::new(Tick(14));
+    frame.substituted.insert(Tick(13));
+    rig.push(frame);
+    rig.step(looking(16));
+    let _ = calls.take();
+    let hash = rig.hash();
+    let reconciled = rig.reconcile();
+    assert_eq!(summaries(&reconciled)[0].0, Tick(12), "{:?}", summaries(&reconciled));
+    let during = calls.take();
+    assert_eq!(count(&during, &Call::Restore), 1);
+    assert_eq!(collision_calls(&during), [], "restored bound: nothing bound again");
+    assert_eq!(rig.hash(), hash);
+    assert_eq!(physics(&rig).collision(OTHER_REGION), Some(bound));
+    let down = Ray::new(
+        Vec3::new(Scalar::ONE, Scalar::from_i32(5), Scalar::ONE),
+        -Vec3::Y,
+        Scalar::from_i32(10),
+    );
+    let hit = physics(&rig).cast_ray(&down, &QueryFilter::ALL).expect("the floor");
+    assert_eq!((hit.body, hit.distance), (key, Scalar::from_i32(5)));
+    assert_eq!(holders(&mesh_of(&floor)), 2 + slots_in(&rig, 12..=16));
+    assert_eq!(builds.load(Ordering::Relaxed), 1);
 }
