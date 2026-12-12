@@ -1130,6 +1130,7 @@ fn each_station_draws_the_references_triangles() {
         let field = &content.field;
         let views: Vec<ViewData> = field.stations.iter().map(|s| field.view(s)).collect();
         let needed = content.needed(&views);
+        eprintln!("device: {:?}", device.info());
         eprintln!("capacities: entries {}, triangles {:?}", needed.0, needed.1);
         let rows = moving_rows(&content);
         let statics = field.instances - field.moving;
@@ -1182,7 +1183,25 @@ fn each_station_draws_the_references_triangles() {
             assert_eq!(places[removed].flags & InstancePlace::LIVE, 0, "the removed row");
             assert!(removed < extent);
         }
+        // The field's mesh as the frame's table holds it, from the line of a moving row of
+        // it: the reference draws an ordinary instance of it at each of the three places, so
+        // that each is passed over for what its row is and not for where it stands.
+        let ordinary = content
+            .placements
+            .iter()
+            .filter(|placement| placement.moving)
+            .zip(&rows)
+            .find(|(placement, _)| placement.mesh == 0)
+            .map(|(_, row)| row.transform.position)
+            .expect("a moving row of the field's mesh");
+        let field_table = places
+            .iter()
+            .find(|place| place.current == ordinary)
+            .map(|place| table_mesh(&words(near.of(Out::Meshes)), place.mesh))
+            .expect("the moving row of the field's mesh holds a line");
         for slot in [Some(unmeshed), Some(unskinned), removed].into_iter().flatten() {
+            let judged = judge(&near.view, &places[slot], near.fraction, &field_table);
+            assert!(judged.exact.is_some(), "slot {slot} is in near's view");
             assert_eq!(compared.outcomes[slot].0, None, "slot {slot} is passed over");
         }
         eprintln!("passed over: removed {removed:?}, NO_MESH {unmeshed}, unskinned {unskinned}");
