@@ -876,13 +876,18 @@ dependencies = [
 name = "lactose-cook"
 version = "0.0.0"
 dependencies = [
+ "bytemuck",
  "lactose-anim",
  "lactose-asset",
  "lactose-asset-api",
+ "lactose-bundle",
  "lactose-core",
+ "lactose-ecs",
  "lactose-io",
  "lactose-math",
  "lactose-physics-api",
+ "lactose-present-api",
+ "lactose-reflect",
  "lactose-renderer",
  "lactose-rhi-api",
  "lactose-task",
@@ -1231,13 +1236,17 @@ dependencies = [
 name = "lactose-scene-gen"
 version = "0.0.0"
 dependencies = [
+ "bytemuck",
+ "lactose-asset",
  "lactose-asset-api",
+ "lactose-bundle",
  "lactose-cook",
  "lactose-core",
  "lactose-io",
  "lactose-math",
  "lactose-physics-api",
  "lactose-present-api",
+ "lactose-reflect",
  "lactose-renderer",
  "lactose-rhi-api",
  "lactose-task",

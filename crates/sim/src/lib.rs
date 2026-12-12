@@ -53,6 +53,7 @@ pub mod journal;
 mod region;
 mod schedule;
 mod simulation;
+mod stream;
 mod systems;
 mod time;
 
@@ -68,6 +69,7 @@ pub use schedule::{Pass, Registration, Stage, StageBuilder, sets};
 pub use simulation::{
     PassRun, RunError, SavePoint, SavePointRun, Simulation, SimulationBuilder, Step,
 };
+pub use stream::{RegionUrgency, ResidentAssets, StreamingTarget};
 pub use time::{CurrentTick, TICK_RATE_HZ, TickDelta, TimeScale};
 
 /// The thread-safety the contract promises, pinned so the implementation cannot lose it
@@ -95,5 +97,8 @@ const _: () = {
     send_sync::<RegionDigest>();
     send_sync::<RegionAtlas>();
     send_sync::<RegionLifecycle>();
+    send_sync::<ResidentAssets>();
+    send_sync::<RegionUrgency>();
+    send_sync::<StreamingTarget>();
     send_sync::<journal::Journal>();
 };

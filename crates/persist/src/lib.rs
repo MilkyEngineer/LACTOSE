@@ -15,7 +15,8 @@
 //!
 //! Implemented (D129): every item of the surface does what `README.md` states, and its
 //! "Proof for milestone 1" table names the tests that hold it, and "Proof for D142" those
-//! of [`Loader::binds`].
+//! of [`Loader::binds`]. Streaming's part of a save (D175) is implemented with container
+//! format 3, and "Proof for D175" names its tests (`README.md`, "Streaming").
 //!
 //! # Where to start
 //!
@@ -82,6 +83,7 @@ mod diff;
 mod load;
 mod migrate;
 mod schema;
+mod stream;
 
 pub use container::{
     CONTAINER_FORMAT_VERSION, Container, ContainerHeader, ContainerIndex, EncodedSection,
@@ -92,6 +94,7 @@ pub use diff::{RegionRecords, diff};
 pub use load::Loader;
 pub use migrate::{FieldIds, FieldValues, MigrateFn, Migration, Migrations};
 pub use schema::{LayoutDigest, SchemaHash, SchemaTable, Schemas};
+pub use stream::{SectionContent, StagedRegion};
 
 /// What the contract promises at the type level, pinned so the implementation cannot lose
 /// it without a compile error: the table, the migrations and a container are built once
@@ -115,6 +118,10 @@ const _: () = {
     send_sync::<Migration>();
     send_sync::<FieldValues>();
     send_sync::<Loader<'_>>();
+    // A staged region and a decoded section are made on a background worker and taken by
+    // the task that drives the frame (D175).
+    send_sync::<StagedRegion>();
+    send_sync::<SectionContent>();
 
     copy::<MigrateFn>();
     copy::<Migration>();
@@ -123,7 +130,7 @@ const _: () = {
     copy::<LayoutDigest>();
     copy::<Loader<'_>>();
 
-    assert!(CONTAINER_FORMAT_VERSION == 2);
+    assert!(CONTAINER_FORMAT_VERSION == 3);
     assert!(PREAMBLE_BYTES == 16);
     assert!(MAX_SECTION_BYTES >= lactose_bundle::MAX_DOCUMENT_BYTES);
     assert!(MAX_CONTAINER_BYTES >= MAX_SECTION_BYTES);

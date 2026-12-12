@@ -64,7 +64,8 @@ fn the_command_writes_each_source() {
         assert!(written == source.bytes, "{}", source.path);
     }
     let field = std::fs::read_dir(dir.join("field")).unwrap().count();
-    assert_eq!(field, expected.len());
+    assert_eq!(field, expected.len() - 1, "the mesh sources");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "the scene source and `field`");
 
     let unknown = Command::new(env!("CARGO_BIN_EXE_scene-gen")).arg("nowhere").arg(&dir).output();
     let unknown = unknown.expect("the command runs");

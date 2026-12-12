@@ -1,5 +1,5 @@
-//! `field-500k` and its reduced form (`README.md`, "The field"): the parameters, the mesh
-//! sources, the placements and the stations.
+//! `field-500k`, its reduced form and the streaming scene (`README.md`, "The field"): the
+//! parameters, the mesh sources, the placements and the stations.
 
 use lactose_core::{Error, ErrorKind, Result, xxh64};
 use lactose_math::render::RenderPosition;
@@ -11,6 +11,7 @@ use lactose_rhi_api::Extent;
 use crate::Source;
 use crate::draw;
 use crate::mesh::{self, Grid, Shape};
+use crate::scene;
 
 /// The meshes of a field, each its own source, sixteen for each of the four pipelines a
 /// static mesh can reach.
@@ -64,6 +65,13 @@ pub struct Field {
     pub extent: Extent,
     /// The stations, each named once.
     pub stations: Vec<Station>,
+    /// The edge of a region's square cell in the scene source, in metres, above zero
+    /// (`README.md`, "The scene source").
+    pub region: Scalar,
+    /// The placement that migrates, if one does: a moving placement's index, whose mesh is
+    /// the last, `MESHES - 1`, which no other placement draws (`README.md`, "The scene
+    /// source").
+    pub migrant: Option<u32>,
 }
 
 /// One level of detail of every mesh of a field.
@@ -111,8 +119,8 @@ pub struct Placement {
 impl Field {
     /// `field-500k` with the defaults `cull` fitted: 500,000 instances of which 50,000
     /// move, at 4 m, three levels of 1,024, 128 and 16 triangles switching at projected
-    /// sizes 0.1 and 0.025, a range of 1,100 m, and the stations `near`, `far` and `away`
-    /// (`README.md`, "The field").
+    /// sizes 0.1 and 0.025, a range of 1,100 m, the stations `near`, `far` and `away`,
+    /// regions of 256 m and no migrant (`README.md`, "The field").
     #[must_use]
     pub fn field_500k() -> Self {
         let at = |x: f64, y: f64, z: f64| {
@@ -143,6 +151,8 @@ impl Field {
                 station("far", at(0.0, 0.0, 1150.0), -0.3, 300.0),
                 station("away", at(0.0, 1.7, -1430.0), 0.0, 0.0),
             ],
+            region: Scalar::from_f64(256.0),
+            migrant: None,
         }
     }
 
@@ -153,12 +163,30 @@ impl Field {
         Self { instances: 5_000, moving: 500, ..Self::field_500k() }
     }
 
+    /// `streaming`: 40,000 instances of which 4,000 move, at 4 m, in regions of 128 m, the
+    /// station `near` alone, and the migrant placement 9, the first that moves (`README.md`,
+    /// "The scene source"); the rest is `field-500k`'s.
+    #[must_use]
+    pub fn streaming() -> Self {
+        let field = Self::field_500k();
+        let near = field.stations.iter().filter(|station| station.name == "near").cloned();
+        Self {
+            instances: 40_000,
+            moving: 4_000,
+            stations: near.collect(),
+            region: Scalar::from_f64(128.0),
+            migrant: Some(9),
+            ..field
+        }
+    }
+
     /// The field of the scene `name`, one of [`SCENES`](crate::SCENES). `NotFound` for
     /// another name.
     pub fn named(name: &str) -> Result<Self> {
         match name {
             "field-500k" => Ok(Self::field_500k()),
             "field-5k" => Ok(Self::field_5k()),
+            "streaming" => Ok(Self::streaming()),
             _ => Err(Error::new(ErrorKind::NotFound, format!("no scene `{name}`"))),
         }
     }
@@ -175,6 +203,17 @@ impl Field {
         }
         if !(self.spacing.is_finite() && self.spacing > Scalar::ZERO) {
             return invalid(format!("a spacing of {:?} m, where it is above zero", self.spacing));
+        }
+        if !(self.region.is_finite() && self.region > Scalar::ZERO) {
+            return invalid(format!("a region of {:?} m, where it is above zero", self.region));
+        }
+        if let Some(migrant) = self.migrant
+            && !(migrant < self.instances && self.moves(migrant))
+        {
+            return invalid(format!(
+                "a migrant placement {migrant}, where it is one of the {} instances that moves",
+                self.instances
+            ));
         }
         let levels = self.levels.len();
         if levels == 0 || levels > Mesh::LEVELS_MAX as usize {
@@ -247,10 +286,19 @@ impl Field {
         Ok(())
     }
 
-    /// The field's sources: for each mesh `NN` from `00` to `63`, `field/mesh-NN.gltf` and
-    /// the buffer beside it, `field/mesh-NN.bin`, in byte order of the paths. They depend on
-    /// the seed and the levels alone.
+    /// The field's sources, in byte order of the paths: the scene source `field.scene`, and
+    /// for each mesh `NN` from `00` to `63`, `field/mesh-NN.gltf` and the buffer beside it,
+    /// `field/mesh-NN.bin`. The mesh sources depend on the seed and the levels alone.
+    /// `InvalidData` for a migrant whose destination holds no region.
     pub fn sources(&self) -> Result<Vec<Source>> {
+        let mut sources = self.mesh_sources()?;
+        sources.push(scene::source(self, &self.placements()?)?);
+        sources.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        Ok(sources)
+    }
+
+    /// The mesh sources of [`sources`](Self::sources), in byte order of the paths.
+    pub(crate) fn mesh_sources(&self) -> Result<Vec<Source>> {
         self.validate()?;
         let levels: Vec<(Grid, f32)> = self
             .levels
@@ -297,14 +345,25 @@ impl Field {
         let x = (Scalar::from_u32(index % columns) - middle_x + shift(0)) * self.spacing;
         let z = (Scalar::from_u32(index / columns) - middle_z + shift(1)) * self.spacing;
         let yaw = draw::unit(self.seed, YAW, key, 0) * Scalar::TAU;
-        let (n, m) = (u64::from(self.instances), u64::from(self.moving));
+        // The migrant's mesh is the last, and no other placement draws it.
+        let mesh = match self.migrant {
+            Some(migrant) if migrant == index => MESHES - 1,
+            Some(_) => draw::choice(self.seed, MESH, key, 0, MESHES - 1),
+            None => draw::choice(self.seed, MESH, key, 0, MESHES),
+        };
         Placement {
-            mesh: draw::choice(self.seed, MESH, key, 0, MESHES),
+            mesh,
             transform: Transform::new(Vec3::new(x, Scalar::ZERO, z), Quat::from_rotation_y(yaw)),
             scale: Scalar::ONE,
-            // Exactly `moving` of them, evenly spread: where `floor(i * m / n)` steps.
-            moving: (key + 1) * m / n > key * m / n,
+            moving: self.moves(index),
         }
+    }
+
+    /// Whether placement `index` moves: exactly `moving` of them, evenly spread, where
+    /// `floor(i * moving / instances)` steps.
+    fn moves(&self, index: u32) -> bool {
+        let (key, n, m) = (u64::from(index), u64::from(self.instances), u64::from(self.moving));
+        (key + 1) * m / n > key * m / n
     }
 
     /// The view of `station`: `ViewData::orbit` of its pose, the pivot through

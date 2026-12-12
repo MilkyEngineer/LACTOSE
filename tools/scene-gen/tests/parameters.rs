@@ -11,14 +11,16 @@ use lactose_scene_gen::Field;
 /// Which sources a parameter moves.
 #[derive(Clone, Copy, Debug)]
 enum Moves {
-    /// Every mesh source, its text and its buffer, and the placements.
-    MeshesAndPlacements,
+    /// Every mesh source, its text and its buffer, the placements and the scene source.
+    MeshesPlacementsAndScene,
+    /// The placements and the scene source.
+    PlacementsAndScene,
+    /// The scene source.
+    Scene,
     /// Every mesh source, its text and its buffer.
     Meshes,
     /// Every mesh source's text alone.
     MeshTexts,
-    /// The placements.
-    Placements,
     /// Every station.
     Stations,
     /// The station of this name.
@@ -28,11 +30,14 @@ enum Moves {
 impl Moves {
     fn names(self, name: &str) -> bool {
         let mesh = name.starts_with("field/mesh-");
+        let scene = name == "field.scene";
+        let placements = name == "values/placements";
         match self {
-            Self::MeshesAndPlacements => mesh || name == "values/placements",
+            Self::MeshesPlacementsAndScene => mesh || placements || scene,
+            Self::PlacementsAndScene => placements || scene,
+            Self::Scene => scene,
             Self::Meshes => mesh,
             Self::MeshTexts => mesh && name.ends_with(".gltf"),
-            Self::Placements => name == "values/placements",
             Self::Stations => name.starts_with("values/stations/"),
             Self::Station(station) => name == format!("values/stations/{station}"),
         }
@@ -44,13 +49,15 @@ fn each_parameter_moves_the_sources_it_names_and_no_other() {
     let base = Field::field_5k();
     let before = base.digests().unwrap();
     let names: BTreeSet<&str> = before.iter().map(|(name, _)| name.as_str()).collect();
-    assert_eq!(names.len(), 2 * 64 + 1 + 3, "{names:?}");
+    assert_eq!(names.len(), 1 + 2 * 64 + 1 + 3, "{names:?}");
     type Change = fn(&mut Field);
-    let changes: [(&str, Change, Moves); 20] = [
-        ("seed", |f| f.seed += 1, Moves::MeshesAndPlacements),
-        ("instances", |f| f.instances += 1, Moves::Placements),
-        ("moving", |f| f.moving += 1, Moves::Placements),
-        ("spacing", |f| f.spacing = Scalar::from_f64(4.5), Moves::Placements),
+    let changes: [(&str, Change, Moves); 22] = [
+        ("seed", |f| f.seed += 1, Moves::MeshesPlacementsAndScene),
+        ("instances", |f| f.instances += 1, Moves::PlacementsAndScene),
+        ("moving", |f| f.moving += 1, Moves::PlacementsAndScene),
+        ("spacing", |f| f.spacing = Scalar::from_f64(4.5), Moves::PlacementsAndScene),
+        ("region", |f| f.region = Scalar::from_f64(200.0), Moves::Scene),
+        ("migrant", |f| f.migrant = Some(9), Moves::PlacementsAndScene),
         ("level 0 triangles", |f| f.levels[0].triangles = 1000, Moves::Meshes),
         ("level 1 triangles", |f| f.levels[1].triangles = 120, Moves::Meshes),
         ("level 2 triangles", |f| f.levels[2].triangles = 18, Moves::Meshes),
@@ -92,10 +99,14 @@ fn each_parameter_moves_the_sources_it_names_and_no_other() {
 #[test]
 fn each_parameter_outside_its_rule_is_refused() {
     type Change = fn(&mut Field);
-    let changes: [(&str, Change); 25] = [
+    let changes: [(&str, Change); 29] = [
         ("no instance", |f| (f.instances, f.moving) = (0, 0)),
         ("more moving than instances", |f| f.moving = f.instances + 1),
         ("a spacing of zero", |f| f.spacing = Scalar::ZERO),
+        ("a region of zero", |f| f.region = Scalar::ZERO),
+        ("a region that is not finite", |f| f.region = Scalar::INFINITY),
+        ("a migrant that does not move", |f| f.migrant = Some(0)),
+        ("a migrant past the instances", |f| f.migrant = Some(f.instances + 9)),
         ("no level", |f| f.levels.clear()),
         ("nine levels", |f| f.levels = vec![f.levels[2]; 9]),
         ("an odd count", |f| f.levels[0].triangles = 1023),
@@ -131,4 +142,19 @@ fn each_parameter_outside_its_rule_is_refused() {
     }
     Field::field_5k().validate().unwrap();
     Field::field_500k().validate().unwrap();
+    Field::streaming().validate().unwrap();
+}
+
+/// A migrant whose destination, the cell after its own along x, holds no placement: the
+/// parameters are valid, and the scene source is refused.
+#[test]
+fn a_migrant_with_no_destination_is_refused() {
+    // Placement 69 moves, at column 69 of 71: in the field's last cell along x.
+    let field = Field { migrant: Some(69), ..Field::field_5k() };
+    field.validate().unwrap();
+    assert!(field.placements().unwrap()[69].moving);
+    let error = field.sources().unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidData, "{error}");
+    assert!(error.message().contains("destination"), "{error}");
+    Field { migrant: Some(9), ..Field::field_5k() }.sources().unwrap();
 }

@@ -10,6 +10,13 @@
 //! against it: a region's release while its hold is still being taken, a second hold
 //! asked for while one is in flight, and a hold task that ended in a failure. A change
 //! that breaks a sketch is a signature change to list.
+//!
+//! The driver sketched here is D173's, and D175 supersedes it: `lactose_app::Streamer`
+//! gives a region to its world when the store has pinned its set, whether or not a
+//! renderer has admitted it, keeps each loaded region's `PinnedTable`, and looks at a
+//! hold again neither after a refused admission nor after a device loss
+//! (`crates/app/README.md`, "Streaming"). The sketch stands as the proof that D173's
+//! surface can be driven, not as the driver.
 
 #![forbid(unsafe_code)]
 #![allow(dead_code, unused_variables, missing_docs)]
@@ -727,7 +734,9 @@ fn the_log_target_is_the_codename() {
 fn the_format_version_and_the_baseline_kind_are_pinned() {
     assert_eq!(PACK_FORMAT_VERSION, 1);
     assert_eq!(RegionBaseline::KIND, AssetKind::from_name("region_baseline"));
-    assert_eq!(RegionBaseline::FORMAT_VERSION, 2);
+    assert_eq!(RegionBaseline::FORMAT_VERSION, 3);
+    // The kind's format is the document's, and the two move in one change (D175).
+    assert_eq!(RegionBaseline::FORMAT_VERSION, u32::from(lactose_bundle::BASELINE_FORMAT_VERSION));
     assert_ne!(RegionBaseline::KIND, SpawnTable::KIND);
 }
 

@@ -71,7 +71,9 @@ fn the_entry_refuses_what_the_listing_refuses_and_a_shader() {
         (".gltf", ErrorKind::InvalidData, "only an ending"),
         ("knight.glb", ErrorKind::Unsupported, "a binary glTF"),
         ("lit.slang", ErrorKind::Unsupported, "a shader source"),
-        ("knight.bin", ErrorKind::NotFound, "no `.gltf` file"),
+        ("knight.bin", ErrorKind::NotFound, "no `.gltf` or `.scene` file"),
+        ("world.Scene", ErrorKind::InvalidData, "rename it `world.scene`"),
+        (".scene", ErrorKind::InvalidData, "only an ending"),
     ];
     for (path, kind, message) in refused {
         let files = BTreeMap::from([(path.to_owned(), knight())]);

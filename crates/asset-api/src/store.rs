@@ -182,6 +182,13 @@ pub trait PublishedAssets: Send + Sync {
     /// only through [`AssetCatalog::request_newest`] or a reload of the store's own.
     /// Requesting something that failed retries it.
     ///
+    /// Where a call asks for dependencies of a version, it asks for them in ascending
+    /// `AssetId` order and makes each ask whole, with that dependency's own dependencies in
+    /// the same order, before the next (amended with D175; `README.md`, "What a store
+    /// charges", *The order of a call's asks*). Every call that asks does so,
+    /// [`AssetCatalog::request_newest`] and each ask made on a hold's account among them:
+    /// under a budget the order decides which load is refused.
+    ///
     /// A request is standing. What it names, and what it loads, stays resident for the
     /// store's life, or until [`AssetResidency::unload`](crate::AssetResidency::unload)
     /// names the version; and a request of a version that is published or loading for a
@@ -261,7 +268,12 @@ pub trait AssetCatalog: PublishedAssets {
     /// `Simulated`; the table then holds everything the region can reach. The answer is
     /// `Failed`, with the failure of the lowest such [`AssetId`], if [`AssetCatalog::newest`]
     /// is `Failed` for any asset in the set; otherwise `Pending` if any has no published
-    /// version; otherwise `Ready`. An empty set is ready.
+    /// version. Otherwise every member is current, and the answer turns on the
+    /// dependencies their current versions declare, transitively, that have no current
+    /// version: `Failed`, with the failure of the lowest such [`AssetId`], if `newest` is
+    /// `Failed` for any of them (amended with D175; `README.md`, "Residency", *What a set
+    /// reaches*); otherwise `Pending` if there is one; otherwise `Ready`. An empty set is
+    /// ready.
     fn resolve(&self, set: &AssetSet) -> Readiness<VersionTable>;
 
     /// A counter that increases with every publication, every change of an asset's current

@@ -96,9 +96,9 @@ impl RegionBaseline {
 impl Asset for RegionBaseline {
     const KIND: AssetKind = AssetKind::from_name("region_baseline");
 
-    /// The format of `Baseline::encode`. It moves when `lactose-bundle`'s document format
-    /// version does, in the same change.
-    const FORMAT_VERSION: u32 = 2;
+    /// The format of `Baseline::encode`: `lactose_bundle::BASELINE_FORMAT_VERSION`, widened,
+    /// so the two cannot part.
+    const FORMAT_VERSION: u32 = lactose_bundle::BASELINE_FORMAT_VERSION as u32;
 }
 
 /// The loader of [`RegionBaseline`]: `Baseline::decode` over the cooked bytes, a pure

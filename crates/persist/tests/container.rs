@@ -17,7 +17,10 @@ use std::sync::Arc;
 
 use common::*;
 use lactose_bundle::{Baseline, ComponentSchema};
-use lactose_core::{AllocTag, ComponentKey, ErrorKind, NetId, TaggedAlloc, Tick, xxh64};
+use lactose_core::{
+    AllocTag, ComponentKey, ErrorKind, NetId, PlayerId, PredictionKey, StableKey, TaggedAlloc,
+    Tick, xxh64,
+};
 use lactose_ecs::{RegionConfig, RegionId, RegionMode, World, WorldBuilder, WorldKind};
 use lactose_persist::{
     CONTAINER_FORMAT_VERSION, Container, ContainerHeader, Loader, MAX_CONTAINER_BYTES,
@@ -120,15 +123,47 @@ fn the_preamble_is_checked_first() {
     refused(Container::index_len(&over), ErrorKind::InvalidData, "a block of u64::MAX");
 }
 
+/// A container of three regions, two of which bind predicted spawns, the first two of
+/// them: what a block's bind lists are read from.
+fn bound_file() -> Vec<u8> {
+    let regions = [A, B, region_at(1, 1)];
+    let baselines = regions.map(baseline);
+    let loaded: Vec<_> = regions.iter().zip(&baselines).map(|(&r, b)| (r, &**b)).collect();
+    let mut world = loaded_world(&loaded);
+    for (ordinal, region) in [(1, A), (2, A), (3, B)] {
+        let key = PredictionKey { player: PlayerId(3), input_tick: Tick(5), ordinal };
+        world.spawn(StableKey::Predicted(key), region, (pos(1, 1),)).unwrap();
+        let id = world.allocate_net_id().unwrap();
+        world.bind(key, id).unwrap();
+    }
+    let records: Vec<_> = regions
+        .iter()
+        .zip(&baselines)
+        .map(|(&region, baseline)| records_in_world(&world, region, baseline))
+        .collect();
+    spliced(world.next_net_id().get(), &records.iter().collect::<Vec<_>>())
+}
+
 #[test]
 fn the_index_is_read_from_exactly_its_prefix() {
-    let bytes = file();
-    let len = Container::index_len(&bytes[..PREAMBLE_BYTES]).unwrap();
-    let (index, allocations) = counted(|| Container::index(&bytes[..len]).unwrap());
-    assert_eq!(index, Container::index(&bytes).unwrap());
-    assert!(allocations <= 2, "the index is one vector: {allocations} allocations");
-    let first = index.regions.first().unwrap();
-    assert_eq!(first.offset as usize, len, "the first section follows the block");
+    for bytes in [file(), bound_file()] {
+        let len = Container::index_len(&bytes[..PREAMBLE_BYTES]).unwrap();
+        let (index, allocations) = counted(|| Container::index(&bytes[..len]).unwrap());
+        assert_eq!(index, Container::index(&bytes).unwrap());
+        // Format 2's two (the entries, and the overlap check's view of them), the lists'
+        // vector, and one list for each entry that has a bind: nothing for an empty list.
+        let lists = index.binds.iter().filter(|list| !list.is_empty()).count() as u64;
+        assert_eq!(index.binds.len(), index.regions.len());
+        assert!(
+            allocations <= 3 + lists,
+            "the entries, the lists' vector and {lists} lists: {allocations} allocations"
+        );
+        let first = index.regions.first().unwrap();
+        assert_eq!(first.offset as usize, len, "the first section follows the block");
+    }
+    let index = Container::index(&bound_file()).unwrap();
+    let lens: Vec<usize> = index.binds.iter().map(Vec::len).collect();
+    assert_eq!(lens, [2, 1, 0], "the binds of each region, in index order");
 }
 
 #[test]
@@ -343,6 +378,14 @@ fn lying_counts_in_a_section_allocate_nothing_for_them() {
         content.extend_from_slice(&claim.to_le_bytes());
         content
     });
+    by_claim("the asset table's count", &|claim| {
+        let mut content = Vec::new();
+        header(&mut content);
+        content.extend_from_slice(&[0; 8]);
+        content.push(1);
+        content.extend_from_slice(&claim.to_le_bytes());
+        content
+    });
     by_claim("the overlay's length", &|claim| {
         let mut content = Vec::new();
         header(&mut content);
@@ -369,7 +412,8 @@ fn content_that_is_not_canonical_is_refused() {
     content.extend_from_slice(&5u64.to_le_bytes());
     content.extend_from_slice(&[0; 16]);
     content.push(0);
-    content.extend_from_slice(&[0; 8]);
+    // No resource schema, no transient key, no asset table.
+    content.extend_from_slice(&[0; 9]);
     let (entry, section) = section_of(&content);
     let records = Container::decode_section(&entry, &section).unwrap();
     assert_eq!(records.region, RegionId(5));
@@ -380,23 +424,43 @@ fn content_that_is_not_canonical_is_refused() {
     let mut presence = content.clone();
     presence[24] = 2;
     let mut schemas = content.clone();
-    schemas.truncate(content.len() - 8);
+    schemas.truncate(content.len() - 9);
     let schema = ComponentSchema::new(ComponentKey(7), 1, 0, 1, []).unwrap();
     lactose_bundle::write_table(&[schema.clone(), schema], &mut schemas);
     for key in [7u64, 7] {
         schemas.extend_from_slice(&key.to_le_bytes());
     }
-    schemas.extend_from_slice(&0u32.to_le_bytes());
+    schemas.extend_from_slice(&[0; 5]);
     let mut transient = content.clone();
-    transient.truncate(content.len() - 4);
+    transient.truncate(content.len() - 5);
     transient.extend_from_slice(&2u32.to_le_bytes());
     transient.extend_from_slice(&9u64.to_le_bytes());
     transient.extend_from_slice(&8u64.to_le_bytes());
+    transient.push(0);
+    let table = |entries: &[(u64, u64)]| {
+        let mut table = content.clone();
+        *table.last_mut().unwrap() = 1;
+        table.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        for &(id, version) in entries {
+            table.extend_from_slice(&id.to_le_bytes());
+            table.extend_from_slice(&version.to_le_bytes());
+        }
+        table
+    };
+    let (entry, section) = section_of(&table(&[(3, 1), (4, 1)]));
+    Container::decode_section(&entry, &section).unwrap();
+    let mut table_presence = content.clone();
+    *table_presence.last_mut().unwrap() = 2;
     for (what, bad) in [
         ("a byte after the content", trailing),
         ("a presence byte of two", presence),
         ("repeated resource schemas", schemas),
         ("descending transient keys", transient),
+        ("a table's presence byte of two", table_presence),
+        ("a table's descending IDs", table(&[(4, 1), (3, 1)])),
+        ("a table's repeated ID", table(&[(3, 1), (3, 2)])),
+        ("a table's zero ID", table(&[(0, 1), (3, 1)])),
+        ("a table's zero version", table(&[(3, 0)])),
     ] {
         let (entry, section) = section_of(&bad);
         refused(Container::decode_section(&entry, &section), ErrorKind::InvalidData, what);

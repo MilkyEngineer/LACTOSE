@@ -106,9 +106,13 @@ takes them: each a read-write lock over one reference to the state, whose other 
 of the store, on a `Background` worker or a tool's thread, writing one slot and then the other to
 exchange that reference. A frame thread never waits on a slot, only tries it, one and then the
 other, and holds the one it gets for one lookup's read of one state; the streaming driver makes one
-`generation` and one `stats` a frame and one `pinned` for each hold it looks at, which it does
-when the generation has moved, a hold is new, an admission was refused, or a renderer made
-anew after a device loss is owed each region's admission. A step's result reaches the frame
+`generation` for each poll, one poll before each tick and more only while a step waits for the
+driver, one `pinned` for each hold it looks at, which it does when the generation has moved or
+a hold is new, and, where a look answers `Failed`, one `newest` for each asset of that hold and
+then one `pinned` more: it keeps each loaded region's pinned table, so a refused admission and
+a renderer made anew after a device loss cost no look (D175). A step that waits for the driver
+in lockstep makes one `stats`, and whoever reports a store's counters one a frame. A step's
+result reaches the frame
 through its `Task`'s completion slot, which the frame thread locks, as D159's call reply is
 locked, held to store or take the output or to clone the waker, whose other holder is the
 `Background` worker that ends the task, and which is never held across a wake. None of them is
@@ -172,7 +176,7 @@ crates/
   nav-query/      F  boundary  navmesh queries
   physics-api/    F  boundary  the simulation `Transform`, `Velocity` and `Teleported` components, bodies, colliders, joints, queries, events, snapshot and restore
   asset-api/      F            AssetId, AssetRef, asset handle policy, loader and processor traits, version table types, published-assets, catalogue and residency store traits, streaming priority, memory budget and IO budget types
-  bundle/         F  boundary  region bundle format shared by cook, asset and persist: baseline rows, placement GUIDs, overlay records
+  bundle/         F  boundary  region bundle format shared by cook, asset and persist: baseline rows, placement GUIDs, overlay records; the cooked region layout (D175)
   present-api/    F            presentation components (mesh, light, decal, camera rig), VFX and audio request events, UI view-model, debug-draw buffer, presentation snapshot
   net-api/        F  boundary  the staged frame a client applies at the input sync point and its inbox, the replication gather and its frame, the relevance message, the remote-slot component
   net-host/       F            the host side of networking: quantised wire values, the handshake, the transport trait, packets and per-connection handles, per-client interest, the lock-free interpolation buffer with batch sampling, clock sync, control messages
@@ -197,7 +201,7 @@ crates/
   nav/            B            navmesh generation
   platform/       B            [PAIL] winit window and its handles, event pump, present thread
   debug-ui/       B            egui overlay, profiler view, determinism inspector
-  app/            A            library that assembles a runtime from foundation, backend and game crates
+  app/            A            library that assembles a runtime from foundation, backend and game crates; the streaming driver over the asset store (D175)
   app-client/     leaf         binary: app plus every client backend; registers RenderFeature providers
   app-server/     leaf         binary: app plus server backends only; CI denies rendering, presentation, platform, audio and UI crates, through normal and build dependencies, to it and to every assembly crate (today app), whether or not app-server exists (D83)
   app-headless/   leaf         binary: simulation only, for SOUR and tools
@@ -1222,6 +1226,10 @@ and ragdoll bodies.
   from milestone 5 and uncompressed until then (D170), resolved material blocks, compiled
   shaders, collision, region bundles. A region's cooked
   baseline is an asset of `asset`'s region-baseline kind, named by its content hash (D136).
+  The cooked region layout is one asset of `bundle`'s layout kind under a fixed name: each
+  region's atlas cell, the seed of its cooked state and the content hash of its current
+  baseline. A world reads it whole when it starts, and a re-cook publishes it again as a new
+  version (D175).
 - Assets are versioned and immutable after publish. A version is the content hash of the
   cooked header and bytes, so an asset ID and version name the same content on every machine
   and after every cook; versions are unordered and a store verifies the hash on load. Inside
@@ -1241,10 +1249,34 @@ and ragdoll bodies.
   the baseline does not hold (migrated in, or spawned at run time), and a spawnable set the
   baseline declares, so an owned item never loses its mesh by crossing a boundary and a spawn
   finds its assets in the region's table. A spawn that names an asset outside the table is a
-  tick-stamped asset failure. Until streaming lands in milestone 3 the set is the baseline's
-  alone, and nothing spawns or migrates an entity that names an asset outside it. A region
-  enters `Simulated` only when its set is published.
-  Streaming leads the player by a hard distance; the server holds a player at a region boundary
+  tick-stamped asset failure. The baseline declares its two sets, and a region's saved records
+  name the rest. An asset a resident's persistent component comes to name while its region is
+  loaded, by a spawn, a migration in or a component gained, is reported by the simulation at
+  the next input sync point; the driver widens the region's set, and the wider table enters as
+  a later one. The spawn and the gained component are the stamped failure; a resident that
+  migrated in is none, and reads its asset once the wider table has entered (D175). A region
+  the streaming driver loads enters a tick, in any mode, only with the pinned table of its
+  whole set, each asset of it published and resident, so it enters `Simulated` only when its
+  set is published; a bundle a caller's frame carries enters with the table its caller gave.
+- Streaming is driven from outside the boundary (D175). The region lifecycle of `sim` says
+  which regions are wanted, from the anchors, the pinned regions and a game's streaming
+  targets, and how urgently. `app`'s driver holds each wanted region's set in the store (D173)
+  and gives the world the region's bundle, its table and each failure through a tick's input,
+  so an arrival and an unload take effect at a tick boundary as recorded input, and no hold,
+  priority, budget or order of completion is state. A binary's step does not wait for the
+  driver, the first step after a start from a save excepted; a session that must reproduce
+  without its journal runs it in lockstep, where every step waits, inside a bound, until each
+  load asked for has ended, over a store whose index does not change once anything has been
+  asked of it, whose memory budget refuses nothing and whose IO window is set before the
+  driver's first hold and not changed. A shown world's driver offers each loaded region's
+  pinned set to the renderer in the frame's own turn, after the tick that loaded it, and the
+  world never waits for the renderer (D172).
+- A streaming budget is the driver's: the regions resident at once, and a region's bytes of
+  host memory by `AllocTag`. The bytes resident and the bytes of loads in flight are the
+  store's (D173), and the GPU's capacities the renderer's (D172). Each refusal is a value and
+  a counter, holds back the least urgent request, and unloads nothing: under `Anchored` the
+  policy alone unloads (D175).
+- Streaming leads the player by a hard distance; the server holds a player at a region boundary
   until the client acknowledges readiness, an acknowledgement that enters the server tick as a
   journaled input (milestone 4). A client-only asset failure is a tick-stamped event
   that makes the client request a resync rather than diverge.
@@ -1273,8 +1305,16 @@ The save is a set of typed records per region against the cooked baseline, each 
 `SetField`, `OwnershipChange` (a change of owning entity). A cooked entity that moves from
 region A to region B becomes `Destroy` in A's set and `SpawnFromBaseline` with its current
 fields in B's set, so B loads correctly without A. The baseline content hash is recorded per
-region, and the region's seed and persistent region resources are saved beside its records. Region unloading writes the same records, so unloading and saving are one code path,
-and the same records are what the server sends a client when the region becomes relevant
+region, and the region's seed and persistent region resources are saved beside its records.
+Region unloading writes the same records, so unloading and saving are one code path: the
+streaming driver diffs the export of the tick that unloaded the region against the baseline the
+region loaded over, which it holds in the store until the records are kept, and neither a save
+nor a reload of the region reads them before then (D175). A region reloads from those records,
+from its section of the save the session started from, or as its cooked state, against the
+baseline the cooked region layout names: migrated, rebased when the records name another
+baseline, and given the table the store pinned for the baseline's two sets and the assets the
+records' residents name. The same records are what the server sends a client when the region
+becomes relevant
 (section 9.3). The record format lives in `bundle` so `cook`, `asset`, `persist` and `net`
 share it. Each region state has
 one record set: a runtime-spawned or migrated entity is a `Spawn` or `SpawnFromBaseline`
@@ -1294,12 +1334,19 @@ of a component the save touched does not reach that entity until the diff writes
 
 At a sync point, copy persistent columns of every loaded region on worker tasks, serialise
 through `reflect`, diff into records, compress with zstd, write through `io` to a temporary
-file, sync, rename over the slot. World resources and session state (claims, anchors, pending
-joins) are not saved; on a load every player joins again.
+file, sync, rename over the slot. A region that is not loaded is written from the records its
+unload kept, or, where the session never loaded it, carried as its section of the save the
+session started from, its bytes as they were; a save point waits for an unload's diff that is
+in flight, and for no load (D175). World resources and session state (claims, anchors,
+streaming targets, pending joins) are not saved; on a load every player joins again.
 
 ### 15.4 Container and evolution
 
-Self-describing binary container with engine version, schema hash and a per-region index.
+Self-describing binary container with engine version, schema hash and a per-region index. The
+index block also holds each section's binds (D142), so a load reads every bind of a save
+without reading a section, and a section holds the asset table its region had, by which a
+load tells whether its store gives the region the same versions; a load reads a section when
+its region is wanted (D175).
 Baseline and overlay documents carry, for each component they hold, its schema version, element
 size, field layout (field ID, offset, size) and the digest of its full layout (D129), so the binary
 keeps no historical layouts. The digest tells what the field layout alone cannot, a same-size
@@ -1315,7 +1362,13 @@ type is taken by presence and never migrated (D129). After load, change ticks ar
 - Test: the original performs an in-place reload at tick T; a fresh process loads the save;
   both run K ticks and must hash identically. The fresh process may leave any saved region
   unloaded, as an `Anchored` resume does.
-- Test: unload and reload a region; persistent columns match.
+- Test: unload and reload a region; persistent columns match. Under streaming the test also
+  runs against a control that keeps the region loaded and steps nothing in it while the other
+  has it unloaded: the persistent columns match key by key, and the two world hashes are equal
+  at a tick after the reload at which the region is `Frozen` in both and at the last tick,
+  after both sessions have stepped the region again from the same tick. Nothing of the test's
+  region enters the physics backend, since a solver's results are equal between two worlds
+  only when their row histories are identical (section 16) (D175).
 - Test: load a save from the previous schema version through its migration.
 - Test: the fresh process is also compared against the un-reloaded original after K ticks,
   bit-exact for discrete state and within a stated tolerance for continuous state, so a

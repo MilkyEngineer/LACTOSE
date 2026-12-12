@@ -113,7 +113,6 @@ crates = [
 "lactose-debug-ui"     = { may_depend_on = ["lactose-renderer", "lactose-platform"], reason = "overlay draws through the renderer and reads window events" }
 "lactose-terrain"      = { may_depend_on = ["lactose-renderer"], reason = "clipmap passes through RenderFeature" }
 "lactose-ui"           = { may_depend_on = ["lactose-renderer", "lactose-render-graph"], reason = "UI pass through RenderFeature" }
-"lactose-persist"      = { may_depend_on = ["lactose-asset"], reason = "overlay diffing needs the loaded cooked baseline" }
 
 # The dependency allowlist of the determinism boundary (architecture section 8.2), enforced by
 # `cargo xtask boundary`. A boundary crate may always depend on another boundary crate, subject

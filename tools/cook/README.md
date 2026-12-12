@@ -8,7 +8,9 @@ and `Texture`, the textures from PNG images, by one rule from a source to its ki
 ("Several kinds from one source"). From milestone 2 it cooks `rhi-api`'s `CookedShader`,
 one for each entry point of a Slang source and each target, compiled by the pinned Slang
 release and on macOS by Apple's `metal`, and checked on what they emitted ("The shader
-kind"). All go into one pack through `lactose-asset`'s `PackBuilder`.
+kind"). From milestone 3 it also cooks a scene source to its regions: each region's static
+block and baseline, and the world's region layout ("The scene source", "The step from a
+scene source to its regions"). All go into one pack through `lactose-asset`'s `PackBuilder`.
 
 | | |
 |---|---|
@@ -16,11 +18,13 @@ kind"). All go into one pack through `lactose-asset`'s `PackBuilder`.
 | Determinism boundary | outside |
 | Unsafe | none, `#![forbid(unsafe_code)]` in the library and the binary; architecture section 21 lists `tools/cook` for the FFI to Slang and compression libraries, and Slang runs as a subprocess instead: `SAFETY.md` |
 
-**Status: five kinds, one pack per run.** The skeleton of milestone 1, the shader kind of
-milestone 2's `slang` row, and the mesh, material and texture kinds of milestone 3's
-`cook-mesh` row. This file is the contract of the command line, the source schema, the rule
-from a source to its kinds, and the shader checks; the cooked pack set, the rule by which a
-process mounts what the cooker writes, is `lactose-asset`'s ("The cooked pack set" below).
+**Status: five kinds and a scene's regions, one pack per run.** The skeleton of milestone 1,
+the shader kind of milestone 2's `slang` row, the mesh, material and texture kinds of
+milestone 3's `cook-mesh` row, and a scene source's regions, milestone 3's `cook-region` row.
+This file is the contract of the command line, the source schema, the rule from a source to
+its kinds, the scene source and the rule from it to its regions, and the shader checks; the
+cooked pack set, the rule by which a process mounts what the cooker writes, is
+`lactose-asset`'s ("The cooked pack set" below).
 
 ## Surface
 
@@ -56,8 +60,10 @@ without `--slangc` is refused (`InvalidData`).
   (`InvalidData`). So is a name ending in `.gltf` or `.glb` in any other case, `.GLTF` or
   `.Glb` (`InvalidData`, naming the file renamed): the endings are read in lowercase
   alone, so that a source is a source, and its asset's name the same, on every file
-  system. `.slang` is held to the same rules. A tree with no source is refused
-  (`NotFound`).
+  system. `.slang` and `.scene` are held to the same rules. A file whose name ends in
+  `.scene` is a scene source ("The scene source"); a tree holds at most one, and a second is
+  refused (`InvalidData`, naming both). A tree with no `.gltf`, `.slang` or `.scene` file is
+  refused (`NotFound`).
 - **Asset names.** An asset's name is its source's path below `SOURCES`, its components
   joined by `/`, with `.gltf` replaced by its kind's ending: `SOURCES/characters/knight.gltf`
   is `characters/knight.skeleton` and `characters/knight.mesh`, and each ID is
@@ -88,7 +94,8 @@ without a directory, a pool or a store, and its tests hold the two ways to one r
   path is the directory of another: what a directory's listing could give (`InvalidData`
   otherwise). The rules of "The command line" for names hold as they are written there.
 - **No shader.** A Slang source is refused (`Unsupported`): the shader kind runs `slangc` on
-  files. A map with no `.gltf` file is refused (`NotFound`).
+  files. A map with no `.gltf` and no `.scene` file is refused (`NotFound`). A scene source
+  cooks as it does from a directory.
 - **One body.** `cook` reads each file through the pool when it reaches it, so no whole
   source tree is held in memory; the entry reads the map. The future is polled once on the
   calling thread, and is ready then: nothing it awaits waits on memory.
@@ -376,6 +383,121 @@ dependency.
   device test reads with no pack reader, which a backend crate may not depend on
   (`cargo xtask gpu`, `lactose-rhi-vulkan`).
 
+## The scene source
+
+A scene source states one world's regions and its placements, and carries each placement so
+that the cook holds the bits its writer held, in its writer's order (D178). It is the one file
+below `SOURCES` whose name ends in `.scene`, at any depth, held to the rules of "The command
+line" for names. `lactose-scene-gen` writes one for each of its scenes
+(`tools/scene-gen/README.md`, "The scene source"), and a person can write one by the rules
+below.
+
+It is one JSON object in UTF-8, with whitespace between tokens free. Every object of it has
+exactly the keys stated here, each once and in any order: an unknown key, a key written twice,
+a key missing (but a placement's `guid`), a `null` for any value (a placement's `guid` among
+them), an object written as an array and anything after the object are refused
+(`InvalidData`). The top-level object:
+
+| Key | Value |
+|---|---|
+| `scene` | The scene's authored GUID: 32 lowercase hexadecimal digits, the first byte first. It is the first part of each moving placement's cooked ID |
+| `side` | The edge of a region's square cell in metres: a number above zero |
+| `meshes` | An array of strings, each the path below `SOURCES` of a `.gltf` source that cooks to a mesh, each once. A placement names a mesh by its index here |
+| `regions` | An array of region objects |
+| `placements` | An array of placement objects, in the order the cook keeps |
+
+A region object:
+
+| Key | Value |
+|---|---|
+| `guid` | The region's authored GUID, as `scene`'s. The region's ID, `RegionId`, is the xxh64, seed zero, of its sixteen bytes |
+| `cell` | `[x, y]`, two integers in an `i32`: the region's cell in the atlas, `x` along the world's x and `y` along its z |
+| `seed` | An integer in a `u64`: the seed the region is created with in its cooked state |
+| `spawnable` | An array of mesh indices, each once: the meshes a spawn or a migrant may name in the region beyond its residents' (`crates/bundle/README.md`, "A region's asset set") |
+
+A placement object:
+
+| Key | Value |
+|---|---|
+| `guid` | Present for a moving placement alone: its authored GUID, as `scene`'s. A moving placement is a row of its region's baseline, and a placement without one is a static instance of its region's block |
+| `mesh` | An index into `meshes` |
+| `translation` | `[x, y, z]`, in metres, in simulation space |
+| `rotation` | `[x, y, z, w]`, a quaternion. A moving placement's is held to `lactose_physics_api`'s `Transform::validate`, as its row is: its squared length within `UNIT_TOLERANCE`, a millionth, of one, or the placement is refused naming the rule it breaks. A static placement's squared length, in 64-bit floats, is within a thousandth of one, the static block's slack |
+| `scale` | A uniform scale above zero; exactly one for a moving placement |
+
+- **Numbers hold the writer's bits.** Every number is read with serde_json's `float_roundtrip`
+  to its correctly rounded `f64`, then narrowed once to the build's `Scalar`
+  (`Scalar::from_f64`). So a writer that holds a `Scalar` writes its value widened exactly to
+  an `f64`, as the shortest decimal that reads back to that `f64` (Rust's `Display`, which
+  writes a negative zero as `-0`), and the cook holds the writer's bits, the sign of a zero
+  among them. A value rounded on its way, through an `f32`'s decimal for one, is another
+  value, and the cook holds that one. A number that is not finite in the build's scalar, or
+  past an `f64`, is refused.
+- **Refusals.** Each names the region by its index and cell, or the placement by its index
+  (`InvalidData`): a GUID that is not 32 lowercase hexadecimal digits; a side not above zero;
+  a mesh path not ending in `.gltf` or listed twice; a mesh index past `meshes`, or one a
+  region's `spawnable` lists twice; two regions at one cell or of one ID; a moving placement's
+  transform that `Transform::validate` refuses, or a static one's rotation off unit length by
+  more than the block's thousandth; a scale not above zero, or a moving placement's not one.
+  A mesh path that no `.gltf` source of the cook cooks to a mesh is refused (`NotFound`).
+
+## The step from a scene source to its regions
+
+The cook reads the scene source after every `.gltf` source has cooked, and cooks it to each
+region's parts and baseline and to the world's region layout. Nothing is written unless every
+region cooks, and every refusal names the scene source's path, then what it is about: the
+region by its ID and cell, the placement by its index or the mesh by its index and path.
+
+- **The region rule.** A placement is in the region whose cell is `(floor(x / side),
+  floor(z / side))`: its translation's x and z and the side, each its `Scalar` widened exactly
+  to an `f64`, divided and floored in `f64`, each operation correctly rounded. A placement in a
+  cell no region is at, or in one outside an `i32`, is refused (`InvalidData`). A region that
+  holds no placement cooks to a block of no instance and a baseline of no row.
+- **Order.** The regions are cooked in ascending order of their IDs, and a region's
+  placements are kept in the scene source's order, in its block and in its rows.
+- **The block**, the first of a region's parts: `regions/` and the region's ID as sixteen
+  lowercase hexadecimal digits, `.block`, kind `render::static_block` at `StaticBlock`'s
+  version (`crates/renderer/README.md`, "Cooked kinds"). Its meshes are those the region's
+  static placements name, in ascending order of their IDs; its instances are its static
+  placements in order, each `RenderTransform::from_sim` of the placement's transform, its
+  mesh's index among the block's and its scale narrowed once to `f32`. It depends on its
+  meshes, and is loaded back through `StaticBlockLoader` before it is added. So it is, byte
+  for byte, `StaticBlock::encode` of the block `lactose-scene-gen`'s builder makes of the
+  region's placements. A static placement of a mesh with bones, and a block
+  `StaticBlock::validate` refuses, are refused (`InvalidData`).
+- **The rows.** A moving placement is a row: its cooked ID `cooked_net_id(scene, guid, [])`
+  (`crates/bundle/README.md`, "Cooked identity"), and two components, `lactose_physics_api`'s
+  `Transform` of its translation and rotation and `lactose_present_api`'s `MeshInstance` of
+  its mesh, each by its reflected schema. Two moving placements of one cooked ID in the world
+  are refused (`InvalidData`).
+- **The baseline.** `Baseline::from_rows` of the region's rows, with its asset set: the ID of
+  each part the region cooks to, and each mesh a row names; then `with_spawnable` of the
+  region's spawnable set, its meshes' IDs, which leaves out those the asset set holds. It is
+  published as `lactose_asset::RegionBaseline::cook` writes it, under
+  `RegionBaseline::name` of its content hash. No two regions' baselines are equal: each
+  region's asset set holds its block, which is named by the region's ID.
+- **A set that omits a resident's asset is refused.** Before a baseline is published, every
+  value of every row is read back from its column through its component's reflection, and
+  each asset it references is looked up in the region's asset set: a set that omits one is
+  refused (`InvalidData`, naming the row and the asset), whatever code made the set. The
+  spawnable set does not answer for a resident.
+- **The layout**, `RegionLayout::NAME`: an entry for each region, its ID, its cell, its seed
+  and its baseline's content hash (row 144), as `RegionLayout::cook` writes it.
+
+**Adding a part.** Each part of a region is a module under `src/region/` and one entry of
+`PARTS` there: a function of the region (its ID, its cell and the scene's side, which bound
+it, its placements with their indices in the scene source, and what the cook made of each mesh
+the scene lists, `CookedMesh`) to the asset
+it cooks to and the asset's name, or to none where the region has none of it. The step adds
+the asset to the pack and its ID to the region's asset set, and is not changed for a part.
+The static block is the first part. Lane `cook-collision` adds a region's collision so
+(D174, "The collision kind" below): a module `src/region/collision.rs` whose part names its
+asset `collision_name(region)` and returns none for a region with no static collision, and its
+entry after the block's. A part that needs the region's bounds, as a collision's density rule
+or a terrain's export may, reads the cell and the side, and the step is not changed for it.
+What a part needs of a mesh's source beyond what `CookedMesh` holds, as the collision needs a
+source's export, it adds to `CookedMesh` where the `.gltf` sources are cooked.
+
 ## The collision kind
 
 **Declared, not cooked** (D174). `lactose-physics-api` declares the kind's shape
@@ -389,7 +511,8 @@ kind today. Two lanes write it, by the milestone 3 plan's rows of their names:
 - **What lane `cook-collision` writes**: the assembly of a region's one mesh (the two
   bullets "One asset a region" and "What goes in it" below), and the density rule with
   its count ("Its density" below). The assembly is a module under the step from a scene
-  source to its regions, which lane `cook-region` owns, and it takes its parts from the
+  source to its regions, which lane `cook-region` owns ("Adding a part" above), and it
+  takes its parts from the
   cook modules that register one: the scenery's, from `collision-impl`'s export, and
   later the terrain's. It follows both lanes, since it needs the region's placements,
   which are the region step's output, and the encoding and a source's export.
@@ -716,13 +839,25 @@ the SPIR-V and MSL of two hosts, and loads the macOS host's metallibs.
   every committed image (`tests/mesh.rs`, `tests/texture.rs`). A host whose cook writes
   another byte fails there. `a_mesh_source_cooks_to_the_same_bytes_twice` cooks one tree
   twice, once written in reverse order, and compares the packs.
+- **Regions.** The regions are cooked in ascending order of their IDs, and every set and map
+  of the step is a `BTreeSet` or a `BTreeMap`; the region rule is `f64` division and floor,
+  each correctly rounded, and a placement's values reach a block through
+  `RenderTransform::from_sim` and a row through the scalars' bytes, with no other
+  arithmetic. `tests/region.rs`'s `the_region_assets_are_golden` holds every region asset of a
+  scene by its version on each host of the `check` job, and
+  `a_scene_source_cooks_to_the_same_bytes_twice_in_any_key_order` cooks one scene twice and
+  once with the keys of each of its objects reversed. `lactose-scene-gen`'s
+  `two_cooks_of_a_scene_source_are_equal` cooks the streaming scene twice, and its digests
+  hold each scene source's bytes on each host.
 
 ## Not in this crate yet
 
 - The other kinds: the render skeleton, clips and state machines from glTF skins,
-  animations and the machine's source (lane `pose`), scenes and regions (`cook-region`),
-  collision (`collision-impl`, `cook-collision`) and terrain (architecture section 2's
-  list), and `.glb`.
+  animations and the machine's source (lane `pose`), collision (`collision-impl`,
+  `cook-collision`) and terrain (architecture section 2's list), and `.glb`.
+- Of a scene: a placement of a skinned mesh as a static instance, which the block cannot
+  draw; a component on a row beyond its transform and its mesh; a moving placement's scale;
+  a region's terrain; and more than one scene source a cook.
 - Of meshes and textures: generated levels of detail and a mesh simplifier, and
   block-compressed textures (decision 5.8, D170); JPEG and other image formats (D176);
   morph targets, sparse accessors, more than four influences, a second texture
@@ -757,6 +892,13 @@ the SPIR-V and MSL of two hosts, and loads the macOS host's metallibs.
 | Weights quantised to sum to 255, ties to the first, each byte its share rounded down or up, over two million sets; clusters within both bounds, each closed at the bound and not before, holding every vertex they name; the least radius | `src/mesh.rs`'s tests |
 | The sRGB curve round trip, and the mips' means, linear and sRGB, on a side of one and an odd side | `src/texture.rs`'s tests |
 | A URI resolved below the sources, percent-decoded, or refused | `src/geometry.rs`, `a_uri_resolves_below_the_sources_or_is_refused` |
+| A scene source cooks to each region's block, the static placements in order with their meshes in ID order, and its baseline, the moving knight a row with its two components and its mesh in the asset set, the spawnable set without what the asset set holds; the layout holds each region's ID, cell, seed and baseline hash | `tests/region.rs`, `a_scene_source_cooks_to_each_regions_block_and_baseline_and_the_layout` |
+| Every region asset of that scene, by its version: golden on each host | `tests/region.rs`, `the_region_assets_are_golden` |
+| Two cooks of a scene source, and one with the keys of each of its objects reversed and spaced, are equal | `tests/region.rs`, `a_scene_source_cooks_to_the_same_bytes_twice_in_any_key_order` |
+| Each refusal of a scene source: a placement in a cell no region is at, a static placement of a mesh with bones, a mesh no source cooks to, a mesh that is no `.gltf`, two regions at a cell or of one GUID, a spawnable mesh past the list or listed twice, a moving placement scaled, a moving placement turned by a rotation `Transform::validate` refuses (`[0, 0, 0, 1.0004]` and `[0, 0.7071, 0, 0.7071]`, which a static placement may have), a GUID of `null`, a scale past the block's, two moving placements of one GUID, a region as an array, a missing key, and a second scene source | `tests/region.rs`, `each_refusal_of_a_scene_source` |
+| A region whose asset set omits a resident's asset is refused, and the same row with its mesh in the set is sealed | `src/region/mod.rs`, `a_region_whose_set_omits_a_residents_asset_is_refused` |
+| A number reads to the bits its writer's scalar held, `-0` with its sign; and each placement outside the rules is refused | `src/scene.rs`, `a_number_reads_to_the_bits_its_writer_held`, `a_placement_outside_the_rules_is_refused` |
+| `field-500k`'s and the streaming scene's sources cook; each region's cooked block equals `StaticBlock::encode` of the builder's block of the region's placements, byte for byte; the sets cover every mover but the streaming scene's migrant | `tools/scene-gen/README.md`, "Proof for milestone 3" |
 | Row 136: one call of `MeshLoader` on a mesh of three levels of 1,024, 128 and 16 triangles and on a stated mesh of 65,536 vertices, and of `TextureLoader` on sRGB textures of 512, 1,024, 2,048 and `Texture::SIDE_MAX`, 4,096, texels a side with their mips: the kind's loader's `load` alone, the store's synchronous call, against the 0.5 ms slice | `tests/mesh.rs`, `the_mesh_kind_loads_against_the_slice`; `tests/texture.rs`, `the_texture_kind_loads_against_the_slice`; with `--run-ignored only --release --no-capture` |
 
 ## Proof for milestone 2

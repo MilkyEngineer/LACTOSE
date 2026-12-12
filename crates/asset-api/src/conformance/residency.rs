@@ -1014,6 +1014,201 @@ fn the_resident_budget_refuses_a_load<H: ResidencyHarness>(harness: &H, gate: &G
     }
 }
 
+/// D173 as amended with D175, "A hold's own loads": `pinned(hold)` is `Pending` where
+/// `resolve` of the hold's set then `pin` would answer `Failed` and a load of the hold's
+/// own is in flight for an asset the set lacks.
+///
+/// Held for the lane that brings both stores to the amendment: neither answers so yet, so
+/// the check is in [`run_residency`]'s list for no store. That lane adds it there, takes
+/// this `expect` away, and gives the reference store one broken rule for each message
+/// below (`README.md`, "What holds each rule").
+///
+/// The check holds the rule for a member's load. Ten cases of a dependency's load are
+/// described here and not written, since no store on the branch that wrote the check can
+/// run them. In the first four and the sixth, A's first version declares C, is resident by
+/// a claim and is not current, A's later version being the current one, and C is unloaded;
+/// the fifth and the last four say what differs. The lane writes all ten.
+///
+/// 1. *A failure recorded before.* C is given a recorded failure and no current version:
+///    the memory budget refuses a request for it, and the budget is lifted. With the gate
+///    closed, A's later version is withdrawn and a hold is taken on A, whose step makes
+///    the first version current and accepts C's load. The set lacks C alone, so `resolve`
+///    is `Failed` with C's refusal, by the amended rule for a dependency a set lacks, and
+///    `pinned` of the hold must be `Pending`. With the gate open both are `Ready`, with
+///    both versions. A store that counts the loads of members alone breaks it.
+/// 2. *The retry's own failure.* The memory budget has no room for C. A's later version is
+///    withdrawn and a hold is taken on A: its step makes the first version current, and
+///    the budget refuses C's load there. `resolve` and `pinned` are both `Failed` with
+///    that refusal, where both were `Pending` for good before the amendment. The budget is
+///    lifted and, with the gate closed, a second hold is taken on A. Its step asks for C
+///    again, though A is current, so the second hold is `Pending` while the first still
+///    answers the refusal; with the gate open both are `Ready`. A `resolve` that leaves a
+///    lacked dependency `Pending` breaks the first half, and a hold that asks for its
+///    members alone the second.
+/// 3. *A dependency lacked later.* C is given a recorded failure as in the first case. A
+///    hold is taken on A while A's later version is current, and answers `Ready`. With the
+///    gate closed, A's later version is withdrawn and another call's `request_newest` of A
+///    makes the first version current and accepts C's load. The hold's set came to lack C
+///    in that step, so the load is the hold's own: `resolve` is `Failed` with C's refusal
+///    and `pinned` of the hold must be `Pending`, an answer that changed from `Ready` in
+///    a step that moved the generation. With the gate open both are `Ready`. A store that
+///    gives a hold no load of its own after its step but at a renaming breaks it.
+/// 4. *The order of a hold's step.* Here A's first version declares C and D, C the lower,
+///    and C's version declares E; all three are unloaded. A's later version is withdrawn,
+///    and a hold on A under a memory budget with no room makes the first version current:
+///    C's load and D's are refused. The budget is then given room for any two of the three
+///    loads and not for all and, with the gate closed, a second hold is taken on A. Its
+///    step asks for C whole, E with it, before it asks for D: C's load and E's are
+///    accepted and D's is refused. With the gate open C and E are current, and `pinned`
+///    of the second hold is `Failed` with D's refusal. A step that asks for every
+///    dependency the set lacks before any of theirs accepts C's and D's and refuses E's,
+///    so that D is current and the hold fails for C: it breaks the case.
+/// 5. *An asset behind a dependency that is current.* Here it is C whose first version,
+///    which declares D, is resident by a claim and is not current, C's later version being
+///    the current one, and D is unloaded; A has one version, which declares C and is not
+///    resident. Under a memory budget with no room, C's later version is withdrawn and
+///    `request_newest` of C makes the first version current: D's load is refused, and
+///    nothing is in flight for D. The budget is lifted and a hold is taken on A. Its set
+///    reaches A alone, so its step asks for A and for nothing else. The step that publishes
+///    A is the one in which the set comes to lack D, and the store asks for D at that
+///    step's end: after `settle`, `pinned` is `Ready` with A, C and D. *Its retry.* The
+///    same, with the budget given room for A's load and not for D's before the hold is
+///    taken. The step that publishes A asks for D and is refused, `refused_resident` counts
+///    the refusal, and `pinned` is `Failed` with it. The hold is released, the budget is
+///    lifted, and a second hold on A is `Ready` after `settle`, D having been asked for in
+///    the same way. A store that asks for nothing at a step's end breaks both halves: every
+///    hold on A answers `Failed` with the refusal recorded before it was taken, for good.
+/// 6. *Room for one.* Here A's first version declares C and D, C the lower; each has one
+///    version, of one size, which declares nothing, and both are unloaded. The memory
+///    budget is given room for one of the two loads and not for both. A's later version is
+///    withdrawn and a hold is taken on A: its step makes the first version current and asks
+///    for C before D, so C's load is accepted and D's is refused. After `settle` C is
+///    current and `pinned` is `Failed` with D's refusal. The lane writes it a second time
+///    for a version whose load the step accepts: neither version of A's is resident, the
+///    budget has room for A's load and one more, and the refusal is recorded for D and none
+///    for C; `pinned` is there `Failed` with A's own failure, which carries A's id and the
+///    kind `ResourceExhausted`, and not with D's refusal. A call that asks for a version's
+///    dependencies from the highest `AssetId` down accepts D's load and refuses C's in
+///    both: it breaks the case, and both stores ask so until the lane turns them.
+/// 7. *One order over the holds.* Here C's first version, which declares D, is made current
+///    again without D as in the fifth case, and so is the first version of another asset,
+///    F, which declares E. D is the higher of D and E; the two are unloaded and of one
+///    size, and each has a refusal recorded and nothing in flight. G is unloaded, of that
+///    size, and declares nothing. A has one version, which declares C and G, and B one,
+///    which declares F and G; both are of the kind the suite registers no loader for, so
+///    one step, the one that publishes G, publishes both. The memory budget is given room
+///    for two loads of that size and not for three. A hold is taken on A, and then one on
+///    B. In the step that publishes G the first hold's set comes to lack D and the second's
+///    E, and the store asks for E first, as the lower, whichever hold lacks it: E's load is
+///    accepted and D's is refused. After `settle` the first hold is `Failed` with D's
+///    refusal and the second is `Ready`. A store that asks hold by hold, in the order the
+///    holds were taken, accepts D's load and refuses E's, so that the first hold is `Ready`
+///    and the second fails: it breaks the case.
+/// 8. *A second hold.* The fifth case's retry as far as its refusal, with the hold that
+///    answers `Failed` kept and not released. The budget is lifted. B has one version,
+///    which declares C and is not resident, and a second hold is taken on B. The step that
+///    publishes B is the one in which the second hold's set comes to lack D, though the
+///    first hold's set lacked D before the second was taken, and the store asks for D at
+///    that step's end: after `settle` the second hold is `Ready` with B, C and D, and the
+///    first with A, C and D. A store that keeps what the holds' sets came to lack as one
+///    record over all of them asks for nothing there: both holds answer `Failed` with the
+///    refusal recorded before the second was taken, for good.
+/// 9. *A second look.* Here C's first version, which declares D, is resident by a claim and
+///    is not current, C's later version being the current one, as in the fifth case; D's
+///    one version is unloaded and withdrawn, so that the index names none. C's later
+///    version is withdrawn and `request_newest` of C makes the first version current:
+///    `NotFound` is recorded for D, and nothing is in flight for it. B's first version,
+///    which declares E, is made current again in the same way, with `NotFound` recorded for
+///    E. D is then given a version of the kind the suite registers no loader for, which
+///    declares B, and E a version that declares nothing; A has one version, which declares
+///    C and is not resident. A hold is taken on A. The step that publishes A is the one in
+///    which its set comes to lack D, and the store asks for D at that step's end. D is
+///    published from the index in that same step, B being current, and the set then lacks
+///    E, which only a second look finds: the store asks for E too, and after `settle`
+///    `pinned` is `Ready` with all five. A store that looks once at a step's end leaves the
+///    hold `Failed` with the `NotFound` recorded for E before the hold was taken, for good.
+/// 10. *A failure of another version.* The fifth case's first half, with an older version
+///     of D in the source, provided before the one the index names: it declares A, and its
+///     loader fails its content with `InvalidData`. After the budget is lifted and before
+///     the hold is taken, `request` of the older version accepts its load, and A's with it.
+///     That load waits for A's, so it ends, failed, no earlier than the step that publishes
+///     A, and in the reference store in that step, which is the one in which the hold's set
+///     comes to lack D. The failure is not one of the version the index names for D, so the
+///     store asks for D at that step's end: after `settle` `pinned` is `Ready` with A, C
+///     and D. A store that passes over an asset for a failure of any of its versions leaves
+///     the hold `Failed` with the refusal recorded before it was taken, for good.
+#[expect(
+    dead_code,
+    reason = "D173's amendment (D175): in `run_residency`'s list once both stores answer so"
+)]
+fn a_hold_is_pending_while_a_load_of_its_own_is_in_flight<H: ResidencyHarness>(
+    harness: &H,
+    gate: &Gate,
+) {
+    let b = offer(harness, B, text("bravo"));
+    // The memory budget refuses B's load, in the step that asked: the hold has no load in
+    // flight, and the refusal is the answer.
+    resident(harness, 1);
+    let refused = hold(harness, [B], 0);
+    harness.settle();
+    assert_eq!(failure_of(pinned(harness, refused)), exhausted(B, b), "a refusal is the answer");
+
+    // There is room now. A second hold asks again; its load is accepted and cannot end.
+    harness.residency().set_budgets(Budgets::UNBOUNDED);
+    let before = generation(harness);
+    let (retry, found, mixed, two);
+    {
+        let _closed = gate.close();
+        retry = hold(harness, [B], 0);
+        assert_eq!(generation(harness), before, "accepting a load moves nothing");
+        let recorded = failure_of(harness.catalog().newest(B));
+        assert_eq!(recorded, exhausted(B, b), "a load in flight leaves `newest` its failure");
+        let resolved = failure_of(harness.catalog().resolve(&set_of([B])));
+        assert_eq!(resolved, exhausted(B, b), "a load in flight leaves `resolve` its failure");
+        assert!(is_pending(&pinned(harness, retry)), "a hold is pending while its retry loads");
+
+        // A hold that accepts nothing, because the load it wants is already in flight.
+        found = hold(harness, [B], 0);
+        let waits = is_pending(&pinned(harness, found));
+        assert!(waits, "a hold that found its load in flight is pending");
+
+        // The hold taken before the retry was accepted has no load of its own.
+        let earlier = failure_of(pinned(harness, refused));
+        assert_eq!(earlier, exhausted(B, b), "an earlier hold keeps its answer");
+        assert_eq!(generation(harness), before, "and nothing has moved");
+
+        // A member that has failed is not answered for while another member's load is in
+        // flight, whichever of the two is the lower.
+        mixed = hold(harness, [B, MISSING], 0);
+        assert!(generation(harness) > before, "the missing member's failure is recorded");
+        let waits = is_pending(&pinned(harness, mixed));
+        assert!(waits, "a hold with a failed member is pending while another member loads");
+
+        // The index names another version of B: the load is renamed, and its replacement
+        // is the load of each hold that had the first as its own.
+        two = offer(harness, B, text("bravo two"));
+        let recorded = failure_of(harness.catalog().newest(B));
+        assert_eq!(recorded, exhausted(B, b), "a renaming leaves `newest` its failure");
+        for held in [retry, found, mixed] {
+            let waits = is_pending(&pinned(harness, held));
+            assert!(waits, "a hold is pending while the replacement of its load is in flight");
+        }
+    }
+    harness.settle();
+
+    let expected = table_of([(B, two)]);
+    for held in [refused, retry, found] {
+        let table = pinned(harness, held).ready().expect("the retry is published");
+        assert_eq!(table.table(), &expected);
+    }
+    let of_missing = failed(MISSING, None, ErrorKind::NotFound);
+    assert_eq!(failure_of(pinned(harness, mixed)), Some(of_missing), "then as `resolve` answers");
+    assert_eq!(newest_text(harness, B), ready_text(two, "bravo two"));
+    for held in [refused, retry, found, mixed] {
+        release(harness, held);
+    }
+}
+
 fn an_accepted_load_is_charged_before_it_ends<H: ResidencyHarness>(harness: &H, gate: &Gate) {
     let a = offer(harness, A, text("alpha"));
     let b = offer(harness, B, text("bravo"));

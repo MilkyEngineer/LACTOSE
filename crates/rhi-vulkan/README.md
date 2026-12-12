@@ -342,7 +342,16 @@ between them, each submit waiting on the one before. The dispatch and the render
 about 100 ms on any GPU, their rounds timed on the device first under the test's own
 validation; a timestamp latched a quarter of the work early or late falls under the band once
 a round lasts 40 ms on the host, and each round is held to that first, so that a lag that
-fell short fails as one. Fixed at about 21 ms on the M1, the pass ran in 4.3 to 7.5 ms on the
+fell short fails as one. The render pass draws into a 1024 x 1024 target, by an estimate of
+how many fragments the M1 runs at once some 64 waves of about 1.6 ms each: the M1 restarts its
+GPU, and either driver loses the device, where a render pass's fragments each run long, at
+loads of 16 to 40 a 256 x 256 target's of about 25 ms in most runs of 16 rounds. The large
+target weakens the band's catch of MoltenVK's latch with the second timestamp in the pass's
+encoder: without Metal's validation, at 256 x 256 it latched at about a quarter of the pass
+and failed every run, and at 1024 x 1024 it reads mostly 0.85 to 0.99 of the host's time, with
+sporadic early latches, and failed the band in 3 of 5 runs; with Metal's API and shader
+validation on, as the gate's MoltenVK step runs, even 256 x 256 showed no quarter latch in 2
+runs. Fixed at about 21 ms on the M1, the pass ran in 4.3 to 7.5 ms on the
 desktop's RX 9060 XT under GPU-assisted validation, and with a band the first and slowest
 round set the fastest fell under it. The pair then reads the work with the queue's handoffs
 between the three submits, about 0.4 ms under MoltenVK and 0.7 ms under KosmicKrisp around an
