@@ -491,6 +491,13 @@ fn a_v1_save_of_a_type_the_baseline_carries_migrates_rebases_and_bundles_as_a_v2
     assert_eq!(health_of(2), Some(&health(u16::MAX)));
     assert_eq!(health_of(3), None);
     assert_eq!(health_of(4), Some(&health(12)));
+
+    // `stage` is that sequence in one call (verification row 144): the version 1 records
+    // against the re-cook, migrated, then rebased, and the set the re-cook's.
+    let staged = loader.stage(&old, &new_baseline).unwrap();
+    assert_eq!(staged.records, saved);
+    assert!(staged.dropped.is_empty());
+    assert_eq!(&staged.assets, new_baseline.assets());
 }
 
 /// Loads `records` under `build` and `migrations`, which must refuse with `kind` and a

@@ -20,7 +20,8 @@ use lactose_ecs::{
     PredictedOrigin, RegionConfig, RegionId, RegionMode, World, WorldBuilder, WorldKind,
 };
 use lactose_persist::{
-    Container, ContainerHeader, Loader, Migrations, RegionRecords, SchemaTable, SectionContent,
+    Container, ContainerHeader, ContainerIndex, Loader, Migrations, RegionIndexEntry,
+    RegionRecords, SchemaTable, SectionContent,
 };
 use lactose_reflect::{Reflect, Registry, component, resource};
 use lactose_sim::RegionExport;
@@ -257,7 +258,11 @@ fn the_index_holds_every_bind_of_the_save() {
 #[test]
 fn a_section_is_carried_to_the_next_save_without_being_read() {
     let (header, records) = bound_sections();
-    let sections: Vec<_> = records.iter().map(|r| r.encode_section().unwrap()).collect();
+    let table: VersionTable = [(asset(901), version(3))].into_iter().collect();
+    let sections = vec![
+        records[0].encode_section().unwrap(),
+        records[1].encode_section_with(Some(&table)).unwrap(),
+    ];
     let bytes = Container::assemble(&header, sections.clone()).unwrap();
     let block = Container::index_len(&bytes[..lactose_persist::PREAMBLE_BYTES]).unwrap();
     let index = Container::index(&bytes[..block]).unwrap();
@@ -269,7 +274,9 @@ fn a_section_is_carried_to_the_next_save_without_being_read() {
     };
     let carried = Container::carry(&index, OTHER, slice(OTHER)).unwrap();
     assert_eq!(carried, sections[1], "the section as it was made, `offset` zero");
-    assert_eq!(carried.decode().unwrap().records, records[1]);
+    assert_eq!(carried.binds(), index.binds[1], "the binds the block states");
+    let content = SectionContent { records: records[1].clone(), assets: Some(table) };
+    assert_eq!(carried.decode().unwrap(), content);
 
     // The next save: one region played on and encoded again, the other carried.
     let next = Container::assemble(&header, vec![sections[0].clone(), carried]).unwrap();
@@ -283,6 +290,15 @@ fn a_section_is_carried_to_the_next_save_without_being_read() {
     assert_eq!(error.kind(), ErrorKind::InvalidData, "{error}");
     let error = Container::carry(&index, RegionId(99), slice(OTHER)).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::NotFound, "{error}");
+
+    // `carry` reads no content: under an index whose entries state another seed than
+    // their sections, which `decode` refuses, the bytes are still carried as they lie.
+    let reseeded = |entry: &RegionIndexEntry| RegionIndexEntry { seed: entry.seed ^ 1, ..*entry };
+    let lying =
+        ContainerIndex { regions: index.regions.iter().map(reseeded).collect(), ..index.clone() };
+    let carried = Container::carry(&lying, OTHER, slice(OTHER)).unwrap();
+    assert_eq!(carried.bytes(), slice(OTHER));
+    assert_eq!(carried.decode().unwrap_err().kind(), ErrorKind::InvalidData);
 }
 
 /// The binds a block states are checked as `Loader::binds` checks the sections': one key
