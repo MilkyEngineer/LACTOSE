@@ -180,3 +180,62 @@ fn the_export_reads_the_finest_level_alone() {
     assert_eq!(export.vertices, vertices.into_iter().map(widened).collect::<Vec<_>>());
     assert_eq!(export.triangles, faces, "level 0's eight triangles and none of level 1's two");
 }
+
+/// A grid of 512 triangles, which the mesh kind cooks to more than one cluster: the export's
+/// triangles are the drawn ones, position for position, so each cluster's indices are offset
+/// to its own vertices.
+#[test]
+fn the_export_offsets_each_clusters_triangles_to_its_own_vertices() {
+    let mut gltf = Gltf::default();
+    let primitive = grid_primitive(&mut gltf, 16, None);
+    gltf.json["meshes"] = json!([{ "primitives": [primitive] }]);
+    gltf.json["nodes"] = json!([{ "mesh": 0 }]);
+    let mesh = cooked_mesh(gltf.files("props/big"), "props/big");
+    assert!(mesh.clusters.len() > 1, "one cluster");
+    let export = collision_export(&mesh);
+    let drawn: Vec<Vec3> =
+        triangles(&mesh, 0).iter().flatten().map(|vertex| widened(vertex.position)).collect();
+    let exported: Vec<Vec3> =
+        export.triangles.iter().flatten().map(|&index| export.vertices[index as usize]).collect();
+    assert_eq!(exported.len(), 3 * 512);
+    assert_eq!(exported, drawn);
+    export.encode(&mut Vec::new()).unwrap();
+}
+
+/// A source the mesh kind accepts and draws, one of whose triangles names three distinct
+/// vertices two of which share a position (a seam's split vertex, which differs in its
+/// texture coordinate): the export leaves that triangle out and keeps the other two, so it
+/// is written, where keeping it would fail the cook.
+#[test]
+fn the_export_leaves_out_a_triangle_of_two_equal_positions() {
+    let mut gltf = Gltf::default();
+    // A quad of two triangles, and a third over vertices 1 and 4, which share a position.
+    let positions = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0];
+    let position = gltf.floats("VEC3", &positions);
+    let normal = gltf.floats("VEC3", &[0.0, 1.0, 0.0].repeat(5));
+    let uv = gltf.floats("VEC2", &[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.5, 0.5]);
+    let indices = gltf.integers("SCALAR", 5123, &[0, 2, 1, 1, 2, 3, 0, 4, 1]);
+    gltf.json["meshes"] = json!([{ "primitives": [{
+        "attributes": { "POSITION": position, "NORMAL": normal, "TEXCOORD_0": uv },
+        "indices": indices,
+    }] }]);
+    gltf.json["nodes"] = json!([{ "mesh": 0 }]);
+    let mesh = cooked_mesh(gltf.files("props/seam"), "props/seam");
+    let drawn = triangles(&mesh, 0);
+    assert_eq!(drawn.len(), 3, "the mesh kind draws the seam's triangle");
+    let export = collision_export(&mesh);
+    export.encode(&mut Vec::new()).expect("the export is written");
+    let distinct: Vec<[Vec3; 3]> = drawn
+        .iter()
+        .map(|triangle| triangle.map(|vertex| widened(vertex.position)))
+        .filter(|[a, b, c]| a != b && b != c && a != c)
+        .collect();
+    assert_eq!(distinct.len(), 2);
+    let exported: Vec<[Vec3; 3]> = export
+        .triangles
+        .iter()
+        .map(|triangle| triangle.map(|index| export.vertices[index as usize]))
+        .collect();
+    assert_eq!(exported, distinct);
+    assert_eq!(export.vertices.len(), mesh.vertices.len(), "every vertex is still written");
+}

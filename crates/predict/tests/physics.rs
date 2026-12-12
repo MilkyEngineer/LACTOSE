@@ -378,6 +378,8 @@ struct Counting(Arc<AtomicUsize>);
 
 impl MeshBuilder for Counting {
     fn build(&self, source: MeshSource) -> lactose_core::Result<Arc<dyn BuiltMesh>> {
+        // Relaxed, as every read of the count: it publishes no other memory, and the tests
+        // load on the thread that reads it.
         self.0.fetch_add(1, Ordering::Relaxed);
         Listed.build(source)
     }

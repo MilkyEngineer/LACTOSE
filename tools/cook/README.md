@@ -520,8 +520,11 @@ plan's rows of their names:
   source's root space and turned into the engine's frame, as the mesh kind places and
   turns them, so a placement that moves the drawn mesh moves its collision onto it. A
   skinned mesh's are its bind pose. No vertex is welded: one that two clusters share is
-  written once for each. The export is no asset; it is checked by the mesh rules where
-  it is written, by `MeshSource::encode`.
+  written once for each. A triangle whose three widened positions are not three distinct
+  points (compared with `==`, as the mesh rules compare them), as one over a seam's split
+  vertex can be, covers nothing, and is left out, as the mesh kind leaves out a triangle
+  that names one vertex twice; its vertices are still written. The export is no asset; it
+  is checked by the mesh rules where it is written, by `MeshSource::encode`.
 - **What lane `cook-collision` writes**: the assembly of a region's one mesh (the two
   bullets "One asset a region" and "What goes in it" below), and the density rule with
   its count ("Its density" below). The assembly is a module under the step from a scene

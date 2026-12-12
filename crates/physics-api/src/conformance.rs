@@ -1404,6 +1404,7 @@ pub fn region_collision(
             return Err(mismatch(wrong.clone()));
         }
     }
+    // Relaxed: every load ran on this thread (`Counted::build`).
     let built = builds.load(Ordering::Relaxed);
     if built != 4 {
         return Err(mismatch(format!("the builder was called {built} times for four meshes")));
@@ -1438,8 +1439,9 @@ pub fn region_collision(
 /// height; rays past each side of the grid and rays whose `max_distance` ends short of
 /// the surface, which must miss; a sphere of radius one half cast down onto the inside of
 /// a triangle, which must stop where it first touches, at a distance within `1e-9` of the
-/// exact one; a sphere that starts touching, which must answer a distance of zero; a
-/// sphere cast along x above the highest vertex, which must miss; and each parameter the
+/// exact one; a sphere that starts touching, moving down, up or along x, which must answer
+/// a distance of zero whichever way it moves; a sphere cast along x above the highest
+/// vertex, which must miss; and each parameter the
 /// query-parameter rule refuses (an origin or centre that is not finite, a direction that
 /// does not normalise, a `max_distance` that is NaN, infinite or negative, a radius that
 /// is NaN, infinite, zero or negative), which must answer nothing.
@@ -1481,20 +1483,22 @@ pub fn mesh_queries(mesh: &CollisionMesh, first: usize) -> Result<u64> {
 /// each mesh [`MeshSource::validate`] refuses, written by an encoder that does not
 /// validate, with `validate`'s own message: a friction and a restitution that are NaN,
 /// infinite and negative, no triangle, a vertex with a NaN (in a NaN's other encoding
-/// too) and with an infinite component, an index equal to the vertex count, a triangle
-/// that repeats an index, and one that names two equal vertices (`InvalidData`); and the
-/// terrain's bytes with one scalar written as `-0.0`, in turn a vertex's zero component,
-/// the friction and the restitution, each refused by the decode, naming the field
-/// (`InvalidData`): the cooked form holds no `-0.0`.
+/// too), with an infinite component and with a component just past `f32::MAX` in either
+/// sign, an index equal to the vertex count, a triangle that repeats an index, one that
+/// names two equal vertices, and one whose first and last vertices are equal
+/// (`InvalidData`); and the terrain's bytes with one scalar written as `-0.0`, in turn a
+/// vertex's zero component, the friction and the restitution, each refused by the decode,
+/// naming the field (`InvalidData`): the cooked form holds no `-0.0`.
 ///
 /// Accepted, built, and answering a ray onto them with a finite hit: a single triangle;
 /// three distinct collinear points beside a triangle with area; a vertex no triangle
 /// names; two equal triangles; two triangles that cross; a friction and a restitution of
-/// zero; a restitution above one; vertices a million units from the origin; and a source
-/// whose friction, restitution and several vertex components are `-0.0`, which
-/// [`MeshSource::encode`] writes as the bytes of the same source with `0.0` in their
-/// place. [`MeshSource::encode`] of each accepted mesh decodes to the same value, a
-/// `-0.0` read as `0.0`, and encodes again to the same bytes.
+/// zero; a restitution above one; vertices a million units from the origin; a triangle
+/// whose components reach `f32::MAX`; and a source whose friction, restitution and
+/// several vertex components are `-0.0`, which [`MeshSource::encode`] writes as the bytes
+/// of the same source with `0.0` in their place. [`MeshSource::encode`] of each accepted
+/// mesh decodes to the same value, a `-0.0` read as `0.0`, and encodes again to the same
+/// bytes.
 ///
 /// Of the value alone, with no bytes: [`MeshSource::validate`] and
 /// [`MeshSource::encode`] refuse a triangle whose two vertices differ only in the sign of
@@ -1512,6 +1516,7 @@ pub fn mesh_validity(builder: Box<dyn MeshBuilder>) -> Result<()> {
                    dependencies: &[AssetId],
                    kind: ErrorKind,
                    message: &dyn Fn(&str) -> bool| {
+        // Relaxed, here and below: every load runs on this thread (`Counted::build`).
         let before = builds.load(Ordering::Relaxed);
         let answer = match loader.load(bytes, dependencies) {
             Ok(_) => Err(mismatch(format!("{what}: loaded, but the rules refuse it"))),
@@ -1600,6 +1605,8 @@ pub fn mesh_validity(builder: Box<dyn MeshBuilder>) -> Result<()> {
         source
     };
     let (nan, infinite, negative) = (Scalar::NAN, Scalar::INFINITY, -Scalar::ONE);
+    // The next scalar past `f32::MAX` in magnitude, or an infinity where a scalar is an `f32`.
+    let over = Scalar::from_f64(f64::from(f32::MAX) * (1.0 + f64::EPSILON));
     let invalid = [
         ("a NaN friction", surfaced(nan, Scalar::ZERO)),
         ("an infinite friction", surfaced(infinite, Scalar::ZERO)),
@@ -1610,9 +1617,15 @@ pub fn mesh_validity(builder: Box<dyn MeshBuilder>) -> Result<()> {
         ("no triangle", MeshSource { triangles: Vec::new(), ..single() }),
         ("a vertex with a NaN", at_vertex(nan)),
         ("a vertex with an infinite component", at_vertex(infinite)),
+        ("a component just over `f32::MAX`", at_vertex(over)),
+        ("a component just under `-f32::MAX`", at_vertex(-over)),
         ("an index equal to the vertex count", with_triangle([0, 1, 3], None)),
         ("a triangle that repeats an index", with_triangle([0, 2, 2], None)),
         ("a triangle that names two equal vertices", with_triangle([0, 1, 3], Some(Vec3::Z))),
+        (
+            "a triangle whose first and last vertices are equal",
+            with_triangle([3, 1, 0], Some(Vec3::ZERO)),
+        ),
     ];
     for (what, source) in &invalid {
         let expected = match source.validate() {
@@ -1663,6 +1676,7 @@ pub fn mesh_validity(builder: Box<dyn MeshBuilder>) -> Result<()> {
         triangles: vec![[0, 1, 2], [3, 4, 5]],
         surface: MeshSurface::default(),
     };
+    let most = Scalar::from_f32(f32::MAX);
     let zero = Scalar::from_f64(-0.0);
     let signed = MeshSource {
         vertices: vec![
@@ -1706,6 +1720,14 @@ pub fn mesh_validity(builder: Box<dyn MeshBuilder>) -> Result<()> {
                 ..single()
             },
         ),
+        (
+            "a triangle whose components reach `f32::MAX`",
+            MeshSource {
+                vertices: vec![Vec3::ZERO, Vec3::Z * most, Vec3::X * most],
+                triangles: vec![[0, 1, 2]],
+                surface: MeshSurface::default(),
+            },
+        ),
         ("a source with `-0.0`s", signed),
     ];
     for (what, source) in &accepted {
@@ -1713,6 +1735,7 @@ pub fn mesh_validity(builder: Box<dyn MeshBuilder>) -> Result<()> {
         source
             .encode(&mut bytes)
             .map_err(|error| mismatch(format!("{what}: `encode` refuses it: {error}")))?;
+        // Relaxed, here and below: every load runs on this thread (`Counted::build`).
         let before = builds.load(Ordering::Relaxed);
         let mesh = loader
             .load(&bytes, &[])
@@ -1911,6 +1934,8 @@ impl Counted {
 
 impl MeshBuilder for Counted {
     fn build(&self, source: MeshSource) -> Result<Arc<dyn BuiltMesh>> {
+        // Relaxed, as every read of the count: it publishes no other memory, and each
+        // conformance run loads on the thread that reads it.
         self.builds.fetch_add(1, Ordering::Relaxed);
         self.builder.build(source)
     }
@@ -2468,14 +2493,21 @@ fn query_rows(source: &MeshSource) -> Vec<QueryRow> {
         Scalar::from_i32(20),
         Expect::Hit(drop, None),
     ));
-    rows.push(QueryRow::sphere(
-        "a sphere that starts touching",
-        Vec3::new(point.x, point.y + scalar(0.25), point.z),
-        radius,
-        -Vec3::Y,
-        Scalar::ONE,
-        Expect::Touching,
-    ));
+    // Touching whichever way it moves: towards the surface, away from it, and along it.
+    for (what, direction) in [
+        ("a sphere that starts touching", -Vec3::Y),
+        ("a sphere that starts touching and moves away", Vec3::Y),
+        ("a sphere that starts touching and moves along x", Vec3::X),
+    ] {
+        rows.push(QueryRow::sphere(
+            what,
+            Vec3::new(point.x, point.y + scalar(0.25), point.z),
+            radius,
+            direction,
+            Scalar::ONE,
+            Expect::Touching,
+        ));
+    }
     rows.push(QueryRow::sphere(
         "a sphere cast along x above the highest vertex",
         Vec3::new(-Scalar::TWO, Scalar::ONE, inside),

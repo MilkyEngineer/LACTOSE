@@ -149,7 +149,8 @@ impl MeshSource {
     /// `InvalidData` naming what failed and, for a vertex or a triangle, its index:
     /// `surface.friction` then `surface.restitution` finite and zero or positive (`-0.0`
     /// counts as zero); at least one triangle; at most `u32::MAX` vertices and at most
-    /// `u32::MAX` triangles; every component of every vertex finite, in vertex order; then
+    /// `u32::MAX` triangles; every component of every vertex finite and then at most
+    /// `f32::MAX` in magnitude, in vertex order; then
     /// for each triangle in order, every index below the vertex count, and its three
     /// vertices three distinct points: no two of them equal in all three components
     /// (`-0.0` equals `0.0`), so a triangle that repeats an index or names two equal
@@ -187,6 +188,11 @@ impl MeshSource {
                 if !component.is_finite() {
                     return Err(invalid(format!(
                         "`MeshSource::vertices[{index}].{axis}` is not finite"
+                    )));
+                }
+                if component > COMPONENT_MAX || component < -COMPONENT_MAX {
+                    return Err(invalid(format!(
+                        "`MeshSource::vertices[{index}].{axis}` is over `f32::MAX` in magnitude"
                     )));
                 }
             }
@@ -312,6 +318,11 @@ const SCALAR_BYTES: u32 = Scalar::BYTES as u32;
 
 /// The names of a vertex's three components, in their order.
 const AXES: [&str; 3] = ["x", "y", "z"];
+
+/// The largest magnitude the mesh rules accept in a vertex's component. Past it a
+/// difference of two components can overflow, and a build's or a query's answer then holds
+/// a NaN whose bits are the host's; a cook's `f32` positions, widened, never reach it.
+const COMPONENT_MAX: Scalar = Scalar::from_f32(f32::MAX);
 
 /// The length of the cooked form of `vertices` vertices and `triangles` triangles:
 /// `24 + 2S + 3SV + 12T`.
