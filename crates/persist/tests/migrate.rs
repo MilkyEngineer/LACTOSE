@@ -257,7 +257,8 @@ fn v1_container(build: &Build, world: &World) -> Vec<u8> {
 /// The container a version 1 build wrote, pinned: the records of [`v1_world`] (a health
 /// of 40 added to a cooked row, -5 and 70000 spawned) under the version 1 table. The
 /// schema hash and the zstd frame make these bytes move with the world's own types and
-/// with zstd (pinned by `Cargo.lock`); the test below says which.
+/// with zstd (pinned by `Cargo.lock`), and the baseline hash with the baseline's format
+/// (`lactose_bundle::BASELINE_FORMAT_VERSION`); the test below says which.
 const V1_CONTAINER: &str = concat!(
     // The preamble: magic, format 3, zero, a block of 107 bytes.
     "4c534156",
@@ -275,21 +276,21 @@ const V1_CONTAINER: &str = concat!(
     // bytes compressed, 329 decompressed, the section's hash.
     "0700000000000000",
     "ed5e000000000000",
-    "4b4c066e28555151",
+    "0a8e664fd8e074c4",
     "01",
-    "0a897003705fa367",
+    "1a30c76c45551275",
     "7b00000000000000",
     "cf00000000000000",
     "4901000000000000",
-    "b2304a235fe69245",
+    "fab76f923dba169e",
     // The entry's bind list: empty.
     "00000000",
     // The block's hash.
-    "a0fb5532fa020208",
+    "baa58edae1dde466",
     // The section: one zstd frame.
-    "28b52ffd6049002d060064080700ed5e004b4c066e2855515101ed004c4f564c02c6d01cb2c7c78c0501",
+    "28b52ffd6049002d060064080700ed5e000a8e664fd8e074c401ed004c4f564c02c6d01cb2c7c78c0501",
     "00000010000000202489c647034092000008000000022e56cab3f382b2fe040000000f0a5ff9b7402091",
-    "01030000000100000840fbffffff0102101070110100040180280000000a897003705fa367d16d465f75",
+    "01030000000100000840fbffffff0102101070110100040180280000001a30c76c45551275d16d465f75",
     "8a0a327cc96c20349a22170400000000000000001b00491100248799e73f57e27c17e002e540c6a82e90",
     "02592b943341a8980167c0a6694e1b4c55ff67704b8494b39b06f869f3622d4fa3c17870c700b0",
 );
@@ -335,7 +336,8 @@ fn the_v1_container_is_what_a_v1_build_writes() {
         hex(&written),
         V1_CONTAINER,
         "a change to the world's own types moves the schema hash at offset 22, a zstd \
-         upgrade moves the frame: re-pin; a change to the records is a format change"
+         upgrade moves the frame, a baseline format moves the baseline hash at offset 62 and \
+         every hash after it: re-pin; a change to the records is a format change"
     );
     let records = v1_records();
     assert_eq!(

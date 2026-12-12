@@ -4,6 +4,7 @@
 
 mod material;
 mod mesh;
+mod static_block;
 mod texture;
 
 use core::fmt::Debug;

@@ -1,6 +1,6 @@
 [package]
 name = "lactose-cook"
-description = "The asset cooker: a directory of authored sources cooked into one pack of the store's format, a sim skeleton, a mesh, its materials and their textures from glTF sources and a shader from each Slang entry point."
+description = "The asset cooker: a directory of authored sources cooked into one pack of the store's format, a sim skeleton, a mesh, its materials and their textures from glTF sources, a shader from each Slang entry point, and a scene source's regions."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,18 +16,28 @@ path = "src/main.rs"
 # The kind cooked at milestone 1, `Skeleton` and its parts, and the loader every cooked
 # skeleton is decoded through before it is written (architecture section 17, D128).
 lactose-anim.workspace = true
-# The pack writer: the cooker states no frame rule and no index layout (D136).
+# The pack writer: the cooker states no frame rule and no index layout (D136); and
+# `RegionBaseline`, the name and kind a region's baseline is published under.
 lactose-asset.workspace = true
 # `Processor`, `CookedAsset`, `AssetId::from_name` and `AssetVersion` (architecture
 # section 14, D98).
 lactose-asset-api.workspace = true
+# A region's baseline, its rows and their cooked IDs, and the region layout (D175).
+lactose-bundle.workspace = true
 lactose-core.workspace = true
+# `RegionId`, and the schema a world loads a baseline's component against.
+lactose-ecs.workspace = true
 # Every file is listed, read and written through the pool (architecture section 14, D130).
 lactose-io.workspace = true
 # The scalar width of the build, and canonical bits for the byte form.
 lactose-math.workspace = true
-# A bone body's parts and the tolerance of a unit value.
+# A bone body's parts and the tolerance of a unit value; a moving placement's `Transform`.
 lactose-physics-api.workspace = true
+# A moving placement's `MeshInstance`, and `RenderTransform::from_sim`, the one way a static
+# placement reaches its region's block.
+lactose-present-api.workspace = true
+# A component's key, schema and asset references, read through its visitor.
+lactose-reflect.workspace = true
 # The cooked shader format the shader kind writes, and the heap's form and limits its checks
 # hold Slang's output to (decision 5.8 of the milestone 2 plan).
 lactose-rhi-api.workspace = true
@@ -36,6 +46,8 @@ lactose-rhi-api.workspace = true
 lactose-renderer.workspace = true
 # `Executor::block_on` drives the pool's futures in the binary (D130).
 lactose-task.workspace = true
+# A component's bytes in a baseline's row.
+bytemuck.workspace = true
 # The sRGB curve of a colour texture's mips, the same bits on every host (`pow`).
 libm.workspace = true
 # The PNG decoder of the texture kind (D176): integer arithmetic alone, so a texture's texels

@@ -507,7 +507,7 @@ fn refused(
 }
 
 /// One node, one mesh, one primitive of a quad with a textured material: it cooks.
-fn quad() -> Vec<(String, Vec<u8>)> {
+pub(crate) fn quad() -> Vec<(String, Vec<u8>)> {
     let mut gltf = Gltf::default();
     let primitive = grid_primitive(&mut gltf, 1, Some(0));
     gltf.json["meshes"] = json!([{ "primitives": [primitive] }]);

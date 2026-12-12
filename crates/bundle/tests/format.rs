@@ -165,7 +165,29 @@ fn unhex(text: &str) -> Vec<u8> {
     text.split_whitespace().map(|byte| u8::from_str_radix(byte, 16).unwrap()).collect()
 }
 
+/// `small_baseline` at format 3: the asset set, an empty spawnable set, the schema table and
+/// the archetypes.
 const GOLDEN_BASELINE: &str = "\
+4c 42 41 53 03 00 00 00 02 00 00 00 11 00 00 00\n\
+00 00 00 00 22 00 00 00 00 00 00 00 00 00 00 00\n\
+03 00 00 00 0a 00 00 00 00 00 00 00 01 00 00 00\n\
+04 00 00 00 0a 00 00 00 00 00 6e d1 02 00 00 00\n\
+01 00 00 00 00 00 02 00 00 00 04 00 02 00 00 00\n\
+02 00 00 00 0b 00 00 00 00 00 00 00 03 00 00 00\n\
+02 00 00 00 0b 00 00 00 00 00 6e d1 01 00 00 00\n\
+01 00 00 00 00 00 02 00 00 00 0c 00 00 00 00 00\n\
+00 00 01 00 00 00 00 00 00 00 0c 00 00 00 00 00\n\
+6e d1 00 00 00 00 02 00 00 00 02 00 00 00 0a 00\n\
+00 00 00 00 00 00 0b 00 00 00 00 00 00 00 02 00\n\
+00 00 01 00 00 00 00 00 00 80 02 00 00 00 00 00\n\
+00 80 01 01 01 01 02 02 02 02 b1 b1 b2 b2 02 00\n\
+00 00 0a 00 00 00 00 00 00 00 0c 00 00 00 00 00\n\
+00 00 01 00 00 00 03 00 00 00 00 00 00 80 03 03\n\
+03 03 98 85 77 4b eb bd af 88";
+
+/// `small_baseline` as format 2 wrote it, before the spawnable set: a well-sealed document of
+/// a format this build refuses.
+const FORMAT_2_BASELINE: &str = "\
 4c 42 41 53 02 00 00 00 02 00 00 00 11 00 00 00\n\
 00 00 00 00 22 00 00 00 00 00 00 00 03 00 00 00\n\
 0a 00 00 00 00 00 00 00 01 00 00 00 04 00 00 00\n\
@@ -247,7 +269,7 @@ fn baseline_matches_its_golden_bytes() {
     let bytes = small_baseline().encode();
     assert_eq!(hex(&bytes), GOLDEN_BASELINE);
     assert_eq!(Baseline::decode(&unhex(GOLDEN_BASELINE)).unwrap(), small_baseline());
-    assert_eq!(small_baseline().content_hash(), 0x65aa_7595_e22b_f014);
+    assert_eq!(small_baseline().content_hash(), 0x88af_bdeb_4b77_8598);
 }
 
 #[test]
@@ -320,7 +342,7 @@ fn overlay_round_trips_and_orders_its_records() {
 #[test]
 fn empty_documents_round_trip() {
     let baseline = Baseline::from_rows(AssetSet::new(), schemas(), []).unwrap();
-    assert_eq!(baseline.encode(), sealed(b"LBAS", &[0; 12]));
+    assert_eq!(baseline.encode(), sealed(b"LBAS", &[0; 16]));
     assert_eq!(Baseline::decode(&baseline.encode()).unwrap(), baseline);
     let overlay = Overlay::new(0, schemas(), []).unwrap();
     assert_eq!(overlay.encode(), sealed(b"LOVL", &[0; 16]));
@@ -726,10 +748,16 @@ fn check_against_judges_what_needs_the_baseline() {
     .unwrap();
 }
 
-/// Frames `body` as a document: header, body and a correct hash.
+/// Frames `body` as a document: header at its kind's version, body and a correct hash.
 fn sealed(magic: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    let version = match magic {
+        b"LBAS" => BASELINE_FORMAT_VERSION,
+        b"LOVL" => OVERLAY_FORMAT_VERSION,
+        _ => LAYOUT_FORMAT_VERSION,
+    };
     let mut bytes = magic.to_vec();
-    bytes.extend_from_slice(&[2, 0, 0, 0]);
+    bytes.extend_from_slice(&version.to_le_bytes());
+    bytes.extend_from_slice(&[0, 0]);
     bytes.extend_from_slice(body);
     reseal(&mut bytes);
     bytes
@@ -776,7 +804,7 @@ fn decode_checks_the_frame() {
     assert_eq!(Baseline::decode(&overlay).unwrap_err().kind(), ErrorKind::InvalidData);
 
     let mut future = baseline[..baseline.len() - 8].to_vec();
-    future[4] = 3;
+    future[4] = 4;
     reseal(&mut future);
     assert_eq!(Baseline::decode(&future).unwrap_err().kind(), ErrorKind::VersionMismatch);
 
@@ -805,7 +833,7 @@ fn a_format_1_document_is_refused() {
     assert_eq!(error.kind(), ErrorKind::VersionMismatch, "{error}");
     let error = Overlay::decode(&overlay).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::VersionMismatch, "{error}");
-    // The format-2 bytes of the same content, relabelled as format 1, are refused too.
+    // The format-3 bytes of the same content, relabelled as format 1, are refused too.
     let mut relabelled = small_baseline().encode();
     relabelled.truncate(relabelled.len() - 8);
     relabelled[4] = 1;
@@ -905,7 +933,7 @@ fn decode_rejects_well_sealed_documents_that_are_not_canonical() {
             column.to_vec(),
         ])
     };
-    let good = join(&[words(&[0]), a_table.clone(), words(&[1]), archetype(&[c1, c2], &[1, 2])]);
+    let good = join(&[words(&[0, 0]), a_table.clone(), words(&[1]), archetype(&[c1, c2], &[1, 2])]);
     let one_byte = [schema(A, 7, 1, &[field(1, 0, 1)])];
     let expected = Baseline::from_rows(
         AssetSet::new(),
@@ -917,14 +945,25 @@ fn decode_rejects_well_sealed_documents_that_are_not_canonical() {
     let with_archetypes = |assets: Vec<u8>, table: &[u8], archetypes: &[Vec<u8>]| {
         join(&[assets, table.to_vec(), words(&[archetypes.len() as u32]), archetypes.concat()])
     };
-    let no_assets = || words(&[0]);
+    // Both sets empty: the asset set, then the spawnable set.
+    let no_assets = || words(&[0, 0]);
     let no_table = table(&[]);
     let one_row = || [archetype(&[c1], &[1])];
+    let spawnable = |ids: &[u64]| join(&[words(&[0, ids.len() as u32]), quads(ids)]);
     let bad_baselines = [
         // Asset sets: descending, duplicated, zero.
-        with_archetypes(join(&[words(&[2]), quads(&[2, 1])]), &no_table, &[]),
-        with_archetypes(join(&[words(&[2]), quads(&[1, 1])]), &no_table, &[]),
-        with_archetypes(join(&[words(&[1]), quads(&[0])]), &no_table, &[]),
+        with_archetypes(join(&[words(&[2]), quads(&[2, 1]), words(&[0])]), &no_table, &[]),
+        with_archetypes(join(&[words(&[2]), quads(&[1, 1]), words(&[0])]), &no_table, &[]),
+        with_archetypes(join(&[words(&[1]), quads(&[0]), words(&[0])]), &no_table, &[]),
+        // Spawnable sets: descending, duplicated, zero, and one that shares an asset.
+        with_archetypes(spawnable(&[2, 1]), &no_table, &[]),
+        with_archetypes(spawnable(&[1, 1]), &no_table, &[]),
+        with_archetypes(spawnable(&[0]), &no_table, &[]),
+        with_archetypes(
+            join(&[words(&[1]), quads(&[7]), words(&[2]), quads(&[5, 7])]),
+            &no_table,
+            &[],
+        ),
         // A schema nothing uses, and a table that is descending or repeats a component.
         with_archetypes(no_assets(), &a_table, &[]),
         with_archetypes(
@@ -979,11 +1018,13 @@ fn decode_rejects_well_sealed_documents_that_are_not_canonical() {
         ),
         // A column shorter than its rows.
         with_archetypes(no_assets(), &a_table, &[archetype(&[c1, c2], &[1])]),
-        // Counts that the remaining bytes cannot hold.
+        // Counts that the remaining bytes cannot hold: the two sets', the table's, a
+        // schema's fields', the archetypes'.
         join(&[words(&[u32::MAX])]),
         join(&[words(&[0, u32::MAX])]),
-        join(&[words(&[0, 1]), quads(&[0x0A]), words(&[7, 1, u32::MAX])]),
         join(&[words(&[0, 0, u32::MAX])]),
+        join(&[words(&[0, 0, 1]), quads(&[0x0A]), words(&[7, 1, u32::MAX])]),
+        join(&[words(&[0, 0, 0, u32::MAX])]),
         with_archetypes(no_assets(), &a_table, &[join(&[words(&[u32::MAX])])]),
         with_archetypes(
             no_assets(),
@@ -1079,11 +1120,19 @@ fn decode_rejects_well_sealed_documents_that_are_not_canonical() {
 /// One of the two decoders, as a function that reports the re-encoding of what it accepted.
 type Decoder = fn(&[u8]) -> lactose_core::Result<Vec<u8>>;
 
-fn decoders() -> [(Decoder, Vec<u8>); 2] {
+fn decoders() -> [(Decoder, Vec<u8>); 4] {
     [
         (
             |bytes| Baseline::decode(bytes).map(|document| document.encode()),
             small_baseline().encode(),
+        ),
+        (
+            |bytes| Baseline::decode(bytes).map(|document| document.encode()),
+            spawning_baseline().encode(),
+        ),
+        (
+            |bytes| RegionLayout::decode(bytes).map(|document| document.encode()),
+            small_layout().encode(),
         ),
         (
             |bytes| Overlay::decode(bytes).map(|document| document.encode()),
@@ -1173,16 +1222,13 @@ fn decode_survives_seeded_corruption() {
     }
 }
 
-// Streaming's part of the format (`README.md`, "Formats" and "A region's asset set"; D175).
-// What runs today holds what the facade already promises: the documents' versions are
-// their own, and a baseline of this build declares no spawnable set. What is written and
-// does not run is `cook-region`'s, each `#[ignore]`d with that lane's name so that no test
-// that runs reaches a `todo!()`; the lane takes the `#[ignore]`s off, pins the golden
-// bytes these name, and adds the layout to `decoders()` above.
+// Streaming's part of the format (`README.md`, "Formats" and "A region's asset set"; D175):
+// the documents' versions are their own, the baseline's format 3 declares a spawnable set,
+// and the layout is a document of its own, each with golden bytes.
 
 /// Each kind of document carries its own version in bytes four and five, and the overlay's
-/// is not the baseline's by construction: `cook-region` moves the baseline's to 3 and this
-/// test's overlay half does not change.
+/// is not the baseline's by construction: the baseline's moved to 3 and this test's overlay
+/// half did not change.
 #[test]
 fn each_document_carries_the_version_of_its_kind() {
     let baseline = small_baseline().encode();
@@ -1193,10 +1239,10 @@ fn each_document_carries_the_version_of_its_kind() {
     assert_eq!(<RegionLayout as Asset>::FORMAT_VERSION, u32::from(LAYOUT_FORMAT_VERSION));
 }
 
-/// A baseline of format 2 declares no spawnable set, built or decoded, so a region of this
-/// build spawns from its asset set alone.
+/// A baseline built from rows declares no spawnable set until `with_spawnable` gives it
+/// one, and its format-3 bytes hold an empty one.
 #[test]
-fn a_format_2_baseline_declares_no_spawnable_set() {
+fn a_baseline_from_rows_declares_no_spawnable_set() {
     assert!(small_baseline().spawnable().is_empty());
     assert!(Baseline::decode(&unhex(GOLDEN_BASELINE)).unwrap().spawnable().is_empty());
 }
@@ -1212,33 +1258,50 @@ fn entry(region: u64, x: i32, y: i32) -> LayoutEntry {
     LayoutEntry { region, x, y, seed: 0x5EED_0000 + region, baseline: 0xBA5E_0000 + region }
 }
 
+/// Three regions given out of order, one at a negative cell.
+fn small_layout() -> RegionLayout {
+    RegionLayout::from_entries([entry(9, 1, 0), entry(3, -1, 2), entry(5, 0, 0)]).expect("a layout")
+}
+
+/// `small_layout`'s bytes: the frame, a count of three, and the entries of regions 3, 5 and
+/// 9, each its region, its cell's x and y, its seed and its baseline.
+const GOLDEN_LAYOUT: &str = "\
+4c 4c 41 59 01 00 00 00 03 00 00 00 03 00 00 00\n\
+00 00 00 00 ff ff ff ff 02 00 00 00 03 00 ed 5e\n\
+00 00 00 00 03 00 5e ba 00 00 00 00 05 00 00 00\n\
+00 00 00 00 00 00 00 00 00 00 00 00 05 00 ed 5e\n\
+00 00 00 00 05 00 5e ba 00 00 00 00 09 00 00 00\n\
+00 00 00 00 01 00 00 00 00 00 00 00 09 00 ed 5e\n\
+00 00 00 00 09 00 5e ba 00 00 00 00 01 82 61 5b\n\
+c4 d7 28 46";
+
 /// The layout's golden bytes: three regions given out of order, one at a negative cell.
-/// `cook-region` pins the bytes and the content hash here.
 #[test]
-#[ignore = "facade: the layout's codec is `todo!()` until `cook-region` (D175)"]
 fn layout_matches_its_golden_bytes() {
-    let layout = RegionLayout::from_entries([entry(9, 1, 0), entry(3, -1, 2), entry(5, 0, 0)])
-        .expect("a layout");
+    let layout = small_layout();
     let regions: Vec<u64> = layout.entries().iter().map(|entry| entry.region).collect();
     assert_eq!(regions, [3, 5, 9], "entries ascend by region whatever the order given");
     assert_eq!(layout.entry(3), Some(&entry(3, -1, 2)));
     assert_eq!(layout.entry(4), None);
     let bytes = layout.encode();
+    assert_eq!(hex(&bytes), GOLDEN_LAYOUT);
     assert_eq!(&bytes[..4], b"LLAY");
     assert_eq!(bytes[4..8], [1, 0, 0, 0]);
     // The frame, a count and three entries of 32 bytes.
     assert_eq!(bytes.len(), 8 + 4 + 3 * 32 + 8);
     assert_eq!(xxh64(&bytes[..bytes.len() - 8], 0), layout.content_hash());
-    assert_eq!(RegionLayout::decode(&bytes).expect("the round trip"), layout);
+    assert_eq!(layout.content_hash(), 0x4628_d7c4_5b61_8201);
+    assert_eq!(RegionLayout::decode(&unhex(GOLDEN_LAYOUT)).expect("the golden bytes"), layout);
     let (id, cooked) = layout.cook();
     assert_eq!(id, RegionLayout::ID);
     assert_eq!(cooked.bytes, bytes);
+    assert_eq!(cooked.header.kind(), <RegionLayout as Asset>::KIND);
+    assert_eq!(cooked.header.format_version(), 1);
     assert!(cooked.header.dependencies().is_empty());
 }
 
 /// A layout places a region once and a cell once, built or decoded.
 #[test]
-#[ignore = "facade: the layout's codec is `todo!()` until `cook-region` (D175)"]
 fn a_layout_refuses_a_region_or_a_cell_placed_twice() {
     let twice = RegionLayout::from_entries([entry(3, 0, 0), entry(3, 1, 0)]).unwrap_err();
     assert_eq!(twice.kind(), ErrorKind::InvalidData, "{twice}");
@@ -1248,12 +1311,44 @@ fn a_layout_refuses_a_region_or_a_cell_placed_twice() {
     let mut same = entry(4, 1, 0);
     same.baseline = entry(3, 0, 0).baseline;
     RegionLayout::from_entries([entry(3, 0, 0), same]).expect("a shared baseline");
-    assert!(RegionLayout::from_entries([]).expect("no region").entries().is_empty());
+    let empty = RegionLayout::from_entries([]).expect("no region");
+    assert!(empty.entries().is_empty());
+    assert_eq!(empty.encode(), sealed(b"LLAY", &[0; 4]));
+    assert_eq!(RegionLayout::decode(&empty.encode()).expect("no region"), empty);
+
+    // The same refusals of well-sealed bytes, and entries out of order.
+    let layout = |entries: &[LayoutEntry]| {
+        let mut body = words(&[entries.len() as u32]);
+        for entry in entries {
+            body.extend(quads(&[entry.region]));
+            body.extend(words(&[entry.x.cast_unsigned(), entry.y.cast_unsigned()]));
+            body.extend(quads(&[entry.seed, entry.baseline]));
+        }
+        RegionLayout::decode(&sealed(b"LLAY", &body))
+    };
+    let good = layout(&[entry(3, -1, 2), entry(5, 0, 0)]).expect("ascending");
+    assert_eq!(good, RegionLayout::from_entries([entry(5, 0, 0), entry(3, -1, 2)]).unwrap());
+    let bad = [
+        vec![entry(5, 0, 0), entry(3, -1, 2)],
+        vec![entry(3, 0, 0), entry(3, 1, 0)],
+        vec![entry(3, 0, 0), entry(4, 0, 0)],
+    ];
+    for (index, entries) in bad.iter().enumerate() {
+        let error = layout(entries).expect_err(&format!("layout case {index}"));
+        assert_eq!(error.kind(), ErrorKind::InvalidData, "layout case {index}: {error}");
+    }
+    let error = RegionLayout::decode(&sealed(b"LLAY", &words(&[u32::MAX]))).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidData, "{error}");
+    let mut future = small_layout().encode();
+    future.truncate(future.len() - 8);
+    future[4] = 2;
+    reseal(&mut future);
+    let error = RegionLayout::decode(&future).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::VersionMismatch, "{error}");
 }
 
 /// The loader is the decoder, and a layout declares no dependencies.
 #[test]
-#[ignore = "facade: the layout's codec is `todo!()` until `cook-region` (D175)"]
 fn the_layout_loader_is_the_decoder() {
     let layout = RegionLayout::from_entries([entry(5, 0, 0)]).expect("a layout");
     let loaded = RegionLayoutLoader.load(&layout.encode(), &[]).expect("the load");
@@ -1268,32 +1363,89 @@ fn asset(bits: u64) -> AssetId {
     AssetId::from_bits(bits)
 }
 
+/// `small_baseline` declaring the spawnable set 0x50 and 0x51.
+fn spawning_baseline() -> Baseline {
+    small_baseline()
+        .with_spawnable(AssetSet::from_iter([asset(0x51), asset(0x50)]))
+        .expect("the declaration")
+}
+
+/// `spawning_baseline`'s bytes at format 3: the asset set, then the spawnable set, then the
+/// schema table and the archetypes as `GOLDEN_BASELINE` has them.
+const GOLDEN_SPAWNING_BASELINE: &str = "\
+4c 42 41 53 03 00 00 00 02 00 00 00 11 00 00 00\n\
+00 00 00 00 22 00 00 00 00 00 00 00 02 00 00 00\n\
+50 00 00 00 00 00 00 00 51 00 00 00 00 00 00 00\n\
+03 00 00 00 0a 00 00 00 00 00 00 00 01 00 00 00\n\
+04 00 00 00 0a 00 00 00 00 00 6e d1 02 00 00 00\n\
+01 00 00 00 00 00 02 00 00 00 04 00 02 00 00 00\n\
+02 00 00 00 0b 00 00 00 00 00 00 00 03 00 00 00\n\
+02 00 00 00 0b 00 00 00 00 00 6e d1 01 00 00 00\n\
+01 00 00 00 00 00 02 00 00 00 0c 00 00 00 00 00\n\
+00 00 01 00 00 00 00 00 00 00 0c 00 00 00 00 00\n\
+6e d1 00 00 00 00 02 00 00 00 02 00 00 00 0a 00\n\
+00 00 00 00 00 00 0b 00 00 00 00 00 00 00 02 00\n\
+00 00 01 00 00 00 00 00 00 80 02 00 00 00 00 00\n\
+00 80 01 01 01 01 02 02 02 02 b1 b1 b2 b2 02 00\n\
+00 00 0a 00 00 00 00 00 00 00 0c 00 00 00 00 00\n\
+00 00 01 00 00 00 03 00 00 00 00 00 00 80 03 03\n\
+03 03 ab 7b 28 10 21 f0 33 27";
+
 /// The spawnable set is disjoint from the asset set whatever the cooker passes, it is part
-/// of the content hash, and it round-trips. `cook-region` pins format 3's golden bytes
-/// beside this.
+/// of the content hash, and it round-trips; format 3's golden bytes hold it after the asset
+/// set.
 #[test]
-#[ignore = "facade: `Baseline::with_spawnable` is `todo!()` until `cook-region` (D175)"]
 fn a_baseline_declares_its_spawnable_set() {
     let plain = small_baseline();
     let held = plain.assets().iter().next().expect("the small baseline names an asset");
-    let spawnable = AssetSet::from_iter([asset(0x51), held, asset(0x50)]);
+    let spawnable = AssetSet::from_iter([asset(0x51), held, AssetId::NONE, asset(0x50)]);
     let declared = plain.clone().with_spawnable(spawnable).expect("the declaration");
     let ids: Vec<AssetId> = declared.spawnable().iter().collect();
     assert_eq!(ids, [asset(0x50), asset(0x51)], "what `assets` holds is listed there alone");
     assert_eq!(declared.assets(), plain.assets());
     assert_ne!(declared.content_hash(), plain.content_hash());
+    assert_eq!(declared, spawning_baseline());
     assert_eq!(Baseline::decode(&declared.encode()).expect("the round trip"), declared);
+
+    let bytes = declared.encode();
+    assert_eq!(hex(&bytes), GOLDEN_SPAWNING_BASELINE);
+    assert_eq!(xxh64(&bytes[..bytes.len() - 8], 0), declared.content_hash());
+    assert_eq!(declared.content_hash(), 0x2733_f021_1028_7bab);
+    let decoded = Baseline::decode(&unhex(GOLDEN_SPAWNING_BASELINE)).expect("the golden bytes");
+    assert_eq!(decoded, declared);
+    // The two sets are the only difference from the plain golden: its bytes with the
+    // spawnable part inserted after the asset set, and resealed.
+    let mut plain_bytes = unhex(GOLDEN_BASELINE);
+    plain_bytes.truncate(plain_bytes.len() - 8);
+    let sets_end = 8 + 4 + 2 * 8;
+    let mut expected = plain_bytes[..sets_end].to_vec();
+    expected.extend(words(&[2]));
+    expected.extend(quads(&[0x50, 0x51]));
+    expected.extend_from_slice(&plain_bytes[sets_end + 4..]);
+    reseal(&mut expected);
+    assert_eq!(bytes, expected);
+
     let cleared = declared.with_spawnable(AssetSet::new()).expect("no spawnable set");
     assert_eq!(cleared.content_hash(), plain.content_hash());
+    assert_eq!(cleared, plain);
 }
 
-/// Format 2, the format before the spawnable set, is refused once the baseline's format is
-/// 3, as format 1 is today; an overlay of format 2 still decodes.
+/// Format 2, the format before the spawnable set, is refused now that the baseline's format
+/// is 3, as format 1 is; an overlay of format 2 still decodes. The format-2 bytes are the
+/// format-3 ones but for the version and the empty spawnable set's count.
 #[test]
-#[ignore = "facade: the baseline's format 3 is `cook-region`'s (D175)"]
 fn a_format_2_baseline_is_refused_and_a_format_2_overlay_is_read() {
     assert_eq!(BASELINE_FORMAT_VERSION, 3);
-    let error = Baseline::decode(&unhex(GOLDEN_BASELINE)).unwrap_err();
+    let error = Baseline::decode(&unhex(FORMAT_2_BASELINE)).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::VersionMismatch, "{error}");
     assert_eq!(Overlay::decode(&unhex(GOLDEN_OVERLAY)).expect("format 2"), small_overlay());
+
+    let format_2 = unhex(FORMAT_2_BASELINE);
+    let format_3 = unhex(GOLDEN_BASELINE);
+    let sets_end = 8 + 4 + 2 * 8;
+    assert_eq!(format_2[..4], format_3[..4]);
+    assert_eq!((format_2[4], format_3[4]), (2, 3));
+    assert_eq!(format_2[5..sets_end], format_3[5..sets_end]);
+    assert_eq!(format_3[sets_end..sets_end + 4], [0; 4], "an empty spawnable set");
+    assert_eq!(format_2[sets_end..format_2.len() - 8], format_3[sets_end + 4..format_3.len() - 8]);
 }

@@ -46,11 +46,12 @@ pub struct StationCount {
 }
 
 impl Field {
-    /// The field's sources cooked by `lactose_cook::cook_in_memory`, the code RICOTTA runs on
-    /// the directory `cargo xtask scene` writes: each mesh and its one material, with the
-    /// cook's names, IDs and versions, and each loaded through its kind's loader.
+    /// The field's mesh sources cooked by `lactose_cook::cook_in_memory`, the code RICOTTA
+    /// runs on the directory `cargo xtask scene` writes: each mesh and its one material, with
+    /// the cook's names, IDs and versions, and each loaded through its kind's loader. The
+    /// scene source is left out, so no region is cooked here.
     pub fn cook(&self) -> Result<CookedField> {
-        let sources = self.sources()?;
+        let sources = self.mesh_sources()?;
         let held: BTreeMap<String, Vec<u8>> =
             sources.into_iter().map(|source| (source.path, source.bytes)).collect();
         let assets = cook_in_memory(&held)?;

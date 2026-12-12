@@ -1,23 +1,18 @@
 //! The cooked region layout (architecture section 14; D175): which regions a cooked world
 //! has, and for each its atlas cell, its seed and the content hash of its current baseline.
-//!
-//! **Status: facade.** The signatures and the rules are final. The bodies that read or write
-//! the document are `todo!()` until the lane `cook-region`, which owes them with the golden
-//! bytes of `tests/format.rs`; the accessors run.
 
-#![allow(
-    dead_code,
-    unused_variables,
-    reason = "facade: the layout's codec is `todo!()` until `cook-region` (D175), which \
-              removes this with the last of them"
-)]
+use std::collections::BTreeMap;
 
 use lactose_asset_api::{Asset, AssetId, AssetKind, CookedAsset, Loader};
-use lactose_core::Result;
+use lactose_core::{Error, ErrorKind, Result};
 
 use crate::LAYOUT_FORMAT_VERSION;
+use crate::codec::{Reader, Writer, invalid};
 
 const MAGIC: [u8; 4] = *b"LLAY";
+
+/// The bytes of one entry: the region, the cell's two axes, the seed and the baseline.
+const ENTRY_LEN: usize = 32;
 
 /// One region of a cooked world, as the layout places it.
 ///
@@ -87,7 +82,11 @@ impl RegionLayout {
     /// would exceed [`MAX_DOCUMENT_BYTES`](crate::MAX_DOCUMENT_BYTES). A layout of no
     /// region is a document.
     pub fn from_entries(entries: impl IntoIterator<Item = LayoutEntry>) -> Result<Self> {
-        todo!("cook-region: the region layout document (D175)")
+        let mut entries: Vec<LayoutEntry> = entries.into_iter().collect();
+        entries.sort_unstable_by_key(|entry| entry.region);
+        placed_once(&entries)?;
+        let (_, hash) = seal(&entries)?;
+        Ok(Self { entries, hash })
     }
 
     /// Every region, in ascending `region` order.
@@ -113,7 +112,7 @@ impl RegionLayout {
     /// The canonical encoding. Equal layouts encode to equal bytes.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        todo!("cook-region: the region layout document (D175)")
+        seal(&self.entries).expect("a constructed layout fits its document").0
     }
 
     /// Decodes and validates untrusted bytes.
@@ -124,7 +123,23 @@ impl RegionLayout {
     /// not the canonical encoding of a layout, a region named twice and a shared cell
     /// among them. A successful decode re-encodes to exactly `bytes`. It never panics.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        todo!("cook-region: the region layout document (D175)")
+        let (mut reader, hash) = Reader::open(bytes, MAGIC, LAYOUT_FORMAT_VERSION)?;
+        let count = reader.count(ENTRY_LEN)?;
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
+            let region = reader.u64()?;
+            let x = reader.u32()?.cast_signed();
+            let y = reader.u32()?.cast_signed();
+            let seed = reader.u64()?;
+            let baseline = reader.u64()?;
+            if entries.last().is_some_and(|last: &LayoutEntry| last.region >= region) {
+                return Err(invalid("layout entries are not strictly ascending by region"));
+            }
+            entries.push(LayoutEntry { region, x, y, seed, baseline });
+        }
+        reader.finish()?;
+        placed_once(&entries)?;
+        Ok(Self { entries, hash })
     }
 
     /// What the cooker adds to a pack for this layout: [`RegionLayout::ID`], and
@@ -134,8 +149,46 @@ impl RegionLayout {
     /// baseline when its region is wanted.
     #[must_use]
     pub fn cook(&self) -> (AssetId, CookedAsset) {
-        todo!("cook-region: the region layout document (D175)")
+        (Self::ID, CookedAsset::new::<Self>(self.encode(), []))
     }
+}
+
+/// Refuses `entries`, ascending by region, where a region appears twice or two regions
+/// share a cell, naming them.
+fn placed_once(entries: &[LayoutEntry]) -> Result<()> {
+    if let Some(pair) = entries.windows(2).find(|pair| pair[0].region == pair[1].region) {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            format!("region {:#018x} is placed twice in the layout", pair[0].region),
+        ));
+    }
+    let mut cells = BTreeMap::new();
+    for entry in entries {
+        if let Some(other) = cells.insert((entry.x, entry.y), entry.region) {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "regions {other:#018x} and {:#018x} are both at cell ({}, {})",
+                    entry.region, entry.x, entry.y
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The canonical encoding of `entries`, strictly ascending by region, and its hash.
+fn seal(entries: &[LayoutEntry]) -> Result<(Vec<u8>, u64)> {
+    let mut writer = Writer::new(MAGIC, LAYOUT_FORMAT_VERSION);
+    writer.count(entries.len());
+    for entry in entries {
+        writer.u64(entry.region);
+        writer.u32(entry.x.cast_unsigned());
+        writer.u32(entry.y.cast_unsigned());
+        writer.u64(entry.seed);
+        writer.u64(entry.baseline);
+    }
+    writer.finish()
 }
 
 impl Asset for RegionLayout {
@@ -158,6 +211,9 @@ impl Loader for RegionLayoutLoader {
     /// Fails as [`RegionLayout::decode`] fails, and with `ErrorKind::InvalidData` if
     /// `dependencies` is not empty.
     fn load(&self, bytes: &[u8], dependencies: &[AssetId]) -> Result<RegionLayout> {
-        todo!("cook-region: the region layout document (D175)")
+        if !dependencies.is_empty() {
+            return Err(invalid("a region layout declares no dependencies"));
+        }
+        RegionLayout::decode(bytes)
     }
 }

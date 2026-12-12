@@ -4,16 +4,7 @@
 //! `lactose-present-api` cannot name the runtime mesh type and gives it to this crate
 //! (D157); `tools/cook` and a client binary are leaf crates and name it here.
 //!
-//! **Status: partly built.** `README.md`, "Cooked kinds", states each kind's bytes and every
-//! refusal. The `validate` bodies are built (`scene-impl`), and the mesh's, the material's
-//! and the texture's `encode`, `decode` and loaders (`cook-mesh`); the block's three are
-//! `todo!()`, `cook-region`'s.
-
-#![allow(
-    unused_variables,
-    reason = "facade: the block's `decode` and loader are `todo!()`; `cook-region` removes \
-              this with them"
-)]
+//! `README.md`, "Cooked kinds", states each kind's bytes and every refusal.
 
 use core::fmt::Display;
 
@@ -777,12 +768,43 @@ impl StaticBlock {
     /// are compared by, byte for byte.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        todo!()
+        let count = |count: usize| u32::try_from(count).expect("a count `validate` holds");
+        let mut out = Vec::with_capacity(12 + 8 * self.meshes.len() + 48 * self.instances.len());
+        put(
+            &mut out,
+            [Self::FORMAT_VERSION, count(self.meshes.len()), count(self.instances.len())],
+        );
+        for mesh in &self.meshes {
+            out.extend_from_slice(&mesh.id().to_bits().to_le_bytes());
+        }
+        for instance in &self.instances {
+            let RenderTransform { position, rotation } = instance.transform;
+            put(&mut out, position.cell.map(i32::cast_unsigned));
+            put(&mut out, position.offset.map(f32::to_bits));
+            put(&mut out, rotation.map(f32::to_bits));
+            put(&mut out, [instance.mesh, instance.scale.to_bits()]);
+        }
+        out
     }
 
     /// The block `bytes` hold, as [`Mesh::decode`] reads a mesh.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        todo!()
+        let mut bytes = Reader::open::<Self>("static block", bytes)?;
+        let [meshes, instances] = [bytes.u32()?, bytes.u32()?];
+        bytes.rest(u64::from(meshes) * 8 + u64::from(instances) * 48)?;
+        let block = Self {
+            meshes: bytes.list(meshes, Reader::asset)?,
+            instances: bytes.list(instances, |bytes| {
+                let cell = [bytes.u32()?, bytes.u32()?, bytes.u32()?].map(u32::cast_signed);
+                let offset = [bytes.f32()?, bytes.f32()?, bytes.f32()?];
+                let rotation = [bytes.f32()?, bytes.f32()?, bytes.f32()?, bytes.f32()?];
+                let transform =
+                    RenderTransform { position: RenderPosition { cell, offset }, rotation };
+                Ok(StaticInstance { transform, mesh: bytes.u32()?, scale: bytes.f32()? })
+            })?,
+        };
+        block.validate()?;
+        Ok(block)
     }
 }
 
@@ -800,7 +822,9 @@ impl Loader for StaticBlockLoader {
     type Asset = StaticBlock;
 
     fn load(&self, bytes: &[u8], dependencies: &[AssetId]) -> Result<StaticBlock> {
-        todo!()
+        let block = StaticBlock::decode(bytes)?;
+        held("static block", dependencies, block.meshes.iter().map(|mesh| mesh.id()))?;
+        Ok(block)
     }
 }
 

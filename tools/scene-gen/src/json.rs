@@ -44,7 +44,8 @@ impl Json {
         out
     }
 
-    fn write(&self, out: &mut String) {
+    /// Appends the value's text to `out`, with no space between tokens.
+    pub(crate) fn write(&self, out: &mut String) {
         match self {
             Self::Integer(value) => out.push_str(&value.to_string()),
             Self::Number(value) => {

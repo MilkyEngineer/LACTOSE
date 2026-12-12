@@ -104,7 +104,7 @@ impl Archetype {
 /// | Part | Layout |
 /// |---|---|
 /// | asset set | `u32` count, then each [`AssetId`] as `u64`, strictly ascending, never zero |
-/// | spawnable set, from format 3 | as the asset set, and sharing no ID with it. Format 2, which this build writes, has no such part, and a format-2 baseline spawns from nothing beyond its asset set (`README.md`, "Formats") |
+/// | spawnable set | as the asset set, and sharing no ID with it. Format 3's, which this build writes and reads; format 2 had no such part, and a format-2 baseline is refused (`README.md`, "Formats") |
 /// | schema table | `u32` count, then each schema, strictly ascending by component key; exactly the components some archetype has |
 /// | schema | `u64` component key, `u32` schema version, `u32` element size, `u64` layout digest, `u32` field count, then per field `u16` field ID, `u32` offset, `u32` size, strictly ascending by field ID ([`write_table`](crate::write_table)) |
 /// | archetypes | `u32` count, then each archetype, strictly ascending by component key list |
@@ -114,8 +114,7 @@ impl Archetype {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Baseline {
     assets: AssetSet,
-    /// Disjoint from `assets`. Empty in every baseline this build makes or reads, since
-    /// format 2 has no part for it.
+    /// Disjoint from `assets`.
     spawnable: AssetSet,
     schemas: Vec<ComponentSchema>,
     archetypes: Vec<Archetype>,
@@ -168,7 +167,7 @@ impl Baseline {
             let ids = group.iter().map(|(_, row)| row.id).collect();
             archetypes.push(Archetype { ids, columns, bytes });
         }
-        Self::assemble(assets, schemas, archetypes, None)
+        Self::assemble(assets, AssetSet::new(), schemas, archetypes, None)
     }
 
     /// The region's cooked asset set: every asset the region needs in its cooked state.
@@ -189,7 +188,8 @@ impl Baseline {
     /// content has one document. A region's asset set holds both
     /// (`README.md`, "A region's asset set").
     ///
-    /// Empty for every baseline this build makes or decodes: the part is format 3's.
+    /// Empty for a baseline [`from_rows`](Self::from_rows) makes, until
+    /// [`with_spawnable`](Self::with_spawnable) declares one.
     #[must_use]
     pub fn spawnable(&self) -> &AssetSet {
         &self.spawnable
@@ -198,15 +198,19 @@ impl Baseline {
     /// This baseline declaring `spawnable` as its spawnable set, in place of the one it
     /// has: the same rows, schemas and asset set, a new content hash unless the set is
     /// the one it had. Every ID of `spawnable` that [`assets`](Self::assets) holds is left
-    /// out, so the two stay disjoint whatever the cooker passes.
+    /// out, so the two stay disjoint whatever the cooker passes, and so is
+    /// `AssetId::NONE`, which names no asset and which no decoder accepts in a set.
     ///
     /// Fails with `ErrorKind::ResourceExhausted` if the encoding would exceed
     /// [`MAX_DOCUMENT_BYTES`](crate::MAX_DOCUMENT_BYTES), and never otherwise.
-    ///
-    /// Format 3's, with [`BASELINE_FORMAT_VERSION`]'s move: `todo!()` until `cook-region`.
-    #[allow(unused_variables, reason = "facade: the body is `cook-region`'s (D175)")]
-    pub fn with_spawnable(self, spawnable: AssetSet) -> Result<Self> {
-        todo!("cook-region: the spawnable set is baseline format 3's (D175)")
+    pub fn with_spawnable(mut self, spawnable: AssetSet) -> Result<Self> {
+        let spawnable: AssetSet =
+            spawnable.iter().filter(|&id| !id.is_none() && !self.assets.contains(id)).collect();
+        if spawnable != self.spawnable {
+            self.hash = seal(&self.assets, &spawnable, &self.schemas, &self.archetypes)?.1;
+            self.spawnable = spawnable;
+        }
+        Ok(self)
     }
 
     /// The schema of every component some row has, strictly ascending by component.
@@ -252,7 +256,7 @@ impl Baseline {
     /// The canonical encoding. Equal baselines encode to equal bytes.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let sealed = seal(&self.assets, &self.schemas, &self.archetypes);
+        let sealed = seal(&self.assets, &self.spawnable, &self.schemas, &self.archetypes);
         sealed.expect("the size was checked when the baseline was built").0
     }
 
@@ -266,15 +270,11 @@ impl Baseline {
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let (mut reader, hash) = Reader::open(bytes, MAGIC, BASELINE_FORMAT_VERSION)?;
 
-        let mut assets = AssetSet::new();
-        let mut previous = AssetId::NONE;
-        for _ in 0..reader.count(8)? {
-            let id = AssetId::from_bits(reader.u64()?);
-            if id <= previous {
-                return Err(invalid("asset set is not strictly ascending and free of zero"));
-            }
-            assets.insert(id);
-            previous = id;
+        let assets = read_set(&mut reader, "asset set is not strictly ascending and free of zero")?;
+        let spawnable =
+            read_set(&mut reader, "spawnable set is not strictly ascending and free of zero")?;
+        if spawnable.iter().any(|id| assets.contains(id)) {
+            return Err(invalid("the spawnable set shares an asset with the asset set"));
         }
 
         // Strictly ascending, so the lookups below can be binary searches.
@@ -306,13 +306,14 @@ impl Baseline {
             archetypes.push(Archetype { ids, columns, bytes });
         }
         reader.finish()?;
-        Self::assemble(assets, schemas, archetypes, Some(hash))
+        Self::assemble(assets, spawnable, schemas, archetypes, Some(hash))
     }
 
     /// Checks every invariant the canonical form promises and completes the document.
     /// `hash` is the trailing hash when the parts were decoded from sealed bytes.
     fn assemble(
         assets: AssetSet,
+        spawnable: AssetSet,
         schemas: Vec<ComponentSchema>,
         archetypes: Vec<Archetype>,
         hash: Option<u64>,
@@ -345,21 +346,40 @@ impl Baseline {
 
         let hash = match hash {
             Some(hash) => hash,
-            None => seal(&assets, &schemas, &archetypes)?.1,
+            None => seal(&assets, &spawnable, &schemas, &archetypes)?.1,
         };
-        Ok(Self { assets, spawnable: AssetSet::new(), schemas, archetypes, index, hash })
+        Ok(Self { assets, spawnable, schemas, archetypes, index, hash })
     }
+}
+
+/// An asset set as a baseline holds it: a count, then each ID, strictly ascending and
+/// never zero, refused with `message` otherwise.
+fn read_set(reader: &mut Reader<'_>, message: &'static str) -> Result<AssetSet> {
+    let mut set = AssetSet::new();
+    let mut previous = AssetId::NONE;
+    for _ in 0..reader.count(8)? {
+        let id = AssetId::from_bits(reader.u64()?);
+        if id <= previous {
+            return Err(invalid(message));
+        }
+        set.insert(id);
+        previous = id;
+    }
+    Ok(set)
 }
 
 fn seal(
     assets: &AssetSet,
+    spawnable: &AssetSet,
     schemas: &[ComponentSchema],
     archetypes: &[Archetype],
 ) -> Result<(Vec<u8>, u64)> {
     let mut writer = Writer::new(MAGIC, BASELINE_FORMAT_VERSION);
-    writer.count(assets.len());
-    for id in assets.iter() {
-        writer.u64(id.to_bits());
+    for set in [assets, spawnable] {
+        writer.count(set.len());
+        for id in set.iter() {
+            writer.u64(id.to_bits());
+        }
     }
     writer.schemas(schemas);
     writer.count(archetypes.len());

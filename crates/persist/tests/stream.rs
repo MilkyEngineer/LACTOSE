@@ -332,6 +332,29 @@ fn stage_migrates_rebases_and_reads_the_set() {
     loader.bundle(&staged.records, Arc::new(patched), RegionMode::Frozen, None).unwrap();
 }
 
+/// Verification rows 66 and 144: the set `stage` reads holds the current baseline's
+/// spawnable set (format 3, D175), the part of a region's set its asset set leaves out.
+#[test]
+fn stage_holds_the_baselines_spawnable_set() {
+    let (home, here) = (skinned_baseline(OTHER, 800), skinned_baseline(REGION, 700));
+    let records = played(&home, &here);
+    let table = table_with_assets();
+    let migrations = Migrations::new();
+    let loader = Loader::new(&table, &migrations);
+
+    // Re-cooked with a spawnable set: 950 is spawnable alone, and 701, which the asset set
+    // already holds, is left out of the spawnable set by `with_spawnable`.
+    let schemas = here.schemas().to_vec();
+    let rows = [BaselineRow { id: cooked(REGION, 1), components: vec![data(skin(701))] }];
+    let spawning = Baseline::from_rows(AssetSet::from_iter([asset(701)]), schemas, rows)
+        .unwrap()
+        .with_spawnable(AssetSet::from_iter([asset(950), asset(701)]))
+        .unwrap();
+    assert_eq!(spawning.spawnable(), &AssetSet::from_iter([asset(950)]));
+    let staged = loader.stage(&records, &spawning).unwrap();
+    assert_eq!(staged.assets, AssetSet::from_iter([701, 800, 900, 903, 950].map(asset)));
+}
+
 /// A section carries the region's table, and its bytes cover it.
 #[test]
 fn a_section_carries_the_regions_asset_table() {

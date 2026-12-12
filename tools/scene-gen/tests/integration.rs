@@ -7,4 +7,5 @@ mod block;
 mod cook;
 mod digests;
 mod parameters;
+mod region;
 mod station;

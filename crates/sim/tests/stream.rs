@@ -4,9 +4,9 @@
 //!
 //! **Status: facade.** Every test here is written against the final signatures and
 //! `#[ignore]`d with the lane that owes its body, so no test that runs today reaches a
-//! `todo!()`: `cook-region` builds a layout, `stream-impl` registers `StreamingTarget`,
-//! reads it in the policy, and fills the lifecycle's two outputs. Each lane takes its
-//! `#[ignore]`s off. None of these records under SOUR: what they hold is session state.
+//! `todo!()`: `stream-impl` registers `StreamingTarget`, reads it in the policy, and fills
+//! the lifecycle's two outputs. Each lane takes its `#[ignore]`s off; `cook-region`, which
+//! builds a layout, has. None of these records under SOUR: what they hold is session state.
 
 #![forbid(unsafe_code)]
 
@@ -100,7 +100,6 @@ fn loads(requests: &[RegionRequest]) -> BTreeSet<RegionId> {
 /// `RegionAtlas::from_layout` is the one reading of a layout's integers as a region and a
 /// cell, and gives the atlas `insert` would.
 #[test]
-#[ignore = "facade: `RegionLayout::from_entries` is `todo!()` until `cook-region` (D175)"]
 fn an_atlas_reads_a_cooked_layout() {
     let entry = |region: u64, x: i32, y: i32| LayoutEntry { region, x, y, seed: 1, baseline: 2 };
     let layout = RegionLayout::from_entries([entry(9, 1, 0), entry(3, -1, 2), entry(5, 0, 0)])

@@ -16,13 +16,10 @@ the region layout an asset of a store (`Asset`, `AssetId`, `AssetKind`, `CookedA
 bytes are opaque here, stored under their `ComponentKey` and `FieldId`, and a region and its
 cell are plain integers.
 
-**Status: implemented, with streaming's part a facade (D175).** The baseline and the
-overlay run and are tested as before, at the bytes they had. What D175 adds has final
-signatures and rules: the format version of each kind of document, `Baseline::spawnable`
-and the accessors of `RegionLayout` run; `Baseline::with_spawnable`, and the constructor,
-the codec, `cook` and the loader of `RegionLayout`, are `todo!()` until the lane
-`cook-region`. `tests/format.rs` holds each of their rules in a test `#[ignore]`d with that
-lane's name, so no test that runs today reaches a `todo!()`.
+**Status: implemented (D175).** The baseline at format 3, with its spawnable set, the
+overlay at the bytes it had, and the region layout at format 1, each with golden bytes in
+`tests/format.rs`. `tools/cook` writes a world's baselines and its layout from a scene
+source (`tools/cook/README.md`, "The step from a scene source to its regions").
 
 ## What it holds
 
@@ -33,7 +30,7 @@ lane's name, so no test that runs today reaches a `todo!()`.
 | `write_table`, `read_table` | A schema table's bytes as the documents carry them, for a format that embeds one (`lactose-persist`'s section) |
 | `Baseline`, `Archetype`, `Column`, `BaselineRow` | A region's cooked entities as columns of raw component bytes per archetype, with the region's asset set |
 | `Baseline::assets`, `Baseline::spawnable`, `Baseline::with_spawnable` | The two asset sets a baseline declares: what the cooked region holds, and what may be spawned in it (D175; the second from baseline format 3) |
-| `RegionLayout`, `LayoutEntry`, `RegionLayoutLoader` | The cooked region layout: each region's cell, seed and current baseline, one asset under `RegionLayout::NAME` (D175, facade) |
+| `RegionLayout`, `LayoutEntry`, `RegionLayoutLoader` | The cooked region layout: each region's cell, seed and current baseline, one asset under `RegionLayout::NAME` (D175) |
 | `BASELINE_FORMAT_VERSION`, `OVERLAY_FORMAT_VERSION`, `LAYOUT_FORMAT_VERSION` | The format version of each kind of document, each its own |
 | `Overlay`, `Record` | The seven record kinds of architecture section 15.2, keyed by `NetId` |
 | `ComponentData` | One component's bytes |
@@ -115,9 +112,9 @@ converts a document from one format to another.
 
 | Document | Magic | This build | What moves it next | Rule when it moves |
 |---|---|---|---|---|
-| `Baseline` | `LBAS` | 2 | Format 3 (`cook-region`, D175): the spawnable set, a second ID list after the asset set | `BASELINE_FORMAT_VERSION` and `lactose_asset::RegionBaseline`'s `FORMAT_VERSION` move in one change; a format-2 baseline is refused and re-cooked; the change pins golden bytes for format 3 and a test that the format-2 bytes are refused |
-| `Overlay` | `LOVL` | 2 | Nothing in milestone 3 | An overlay names its baseline by content hash and holds none of its bytes, so the baseline's format 3 does not move it: a save's sections and a relevance message keep their bytes, and `overlay_matches_its_golden_bytes` does not change in `cook-region`'s diff |
-| `RegionLayout` | `LLAY` | 1 | New at format 1 (`cook-region`, D175) | The change that fills the codec pins its golden bytes; `RegionLayout`'s `Asset::FORMAT_VERSION` is `LAYOUT_FORMAT_VERSION` by definition |
+| `Baseline` | `LBAS` | 3 | Nothing in milestone 3. Format 3 (`cook-region`, D175) added the spawnable set, a second ID list after the asset set | `lactose_asset::RegionBaseline`'s `FORMAT_VERSION` is `BASELINE_FORMAT_VERSION`, widened, by definition, and `lactose-asset`'s `the_kinds_version_is_the_documents` holds a cooked header's version to the bytes'; a baseline of another format is refused and re-cooked; the change pins golden bytes for the new format and a test that the old format's bytes are refused (`a_format_2_baseline_is_refused_and_a_format_2_overlay_is_read`) |
+| `Overlay` | `LOVL` | 2 | Nothing in milestone 3 | An overlay names its baseline by content hash and holds none of its bytes, so the baseline's format 3 did not move it: a save's sections and a relevance message kept their bytes, and `overlay_matches_its_golden_bytes` did not change in `cook-region`'s diff |
+| `RegionLayout` | `LLAY` | 1 | Nothing in milestone 3. New at format 1 (`cook-region`, D175) | `layout_matches_its_golden_bytes` pins its golden bytes; `RegionLayout`'s `Asset::FORMAT_VERSION` is `LAYOUT_FORMAT_VERSION` by definition |
 
 Before D175 the two documents shared one private version constant, both at 2. Splitting it
 changed no byte: the golden bytes of `tests/format.rs` are the ones they were.
@@ -158,15 +155,16 @@ the values and whatever the column; `lactose-persist`'s `RegionRecords::rebase` 
 result and diffs it again to the canonical set.
 
 **Encoding.** Little-endian, `u32` counts, a magic and format version in front and the xxh64
-of everything before it at the end. This build writes and reads format 2 of the baseline and
-of the overlay, which added the layout digest to each schema of the table; a format-1
-document is refused with `VersionMismatch`, so a document cooked before it is re-cooked
-("Formats" above has each kind's version and what moves it). That trailing hash is the
-content hash, and a document keeps it, so `content_hash` and `digest` cost nothing. The
-layout tables are in the crate documentation and on `Baseline`, `Overlay` and
-`RegionLayout`; golden bytes for the baseline and the overlay are pinned in
-`tests/format.rs`, and `cook-region` pins the layout's and format 3's there. Compression is
-not part of the format: `io` and `persist` wrap these bytes.
+of everything before it at the end. This build writes and reads format 3 of the baseline,
+which added the spawnable set, format 2 of the overlay, which added the layout digest to each
+schema of the table, and format 1 of the layout; a document of another format is refused
+with `VersionMismatch`, so a document cooked before it is re-cooked ("Formats" above has
+each kind's version and what moves it). That trailing hash is the content hash, and a
+document keeps it, so `content_hash` and `digest` cost nothing. The layout tables are in the
+crate documentation and on `Baseline`, `Overlay` and `RegionLayout`; golden bytes for the
+baseline, with and without a spawnable set, the overlay and the layout are pinned in
+`tests/format.rs`. Compression is not part of the format: `io` and `persist` wrap these
+bytes.
 
 **Untrusted input.** `decode` returns `lactose_core::Error` and never panics. It refuses more
 than `MAX_DOCUMENT_BYTES` (256 MiB) before reading anything, checks every count against the

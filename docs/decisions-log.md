@@ -14134,3 +14134,100 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
 - Driven by: the milestone 3 plan's lane `metal-suite` and decisions 5.17 and 5.18; D45,
   D158, D160, D170, D171; the reviews of `metal-core` and `metal-suite`; verification rows
   18, 184, 188, 202, 218, 219, 223, 225, 226, 247, 267 and 270.
+
+**D181. A scene source's region is named by its authored GUID, and its `RegionId` is the xxh64, seed zero, of the GUID's sixteen bytes; a placement is in the region of its cell, the floor of its x and of its z over the region's side in 64-bit floats; a region's spawnable set is declared by the scene source; what a region cooks to beside its baseline is a list of parts, each a module under the cook's step; and the cook refuses a region whose asset set omits an asset a resident's component names, read back through each component's reflection** (§7, §14, §15, `tools/cook`, `tools/scene-gen`, `lactose-bundle`, `lactose-asset`, `lactose-renderer`)
+- Why: D175 gave `cook-region` the baseline's format 3, the region layout and the cook's
+  refusal, and left open four things the step from a scene source to its regions must settle:
+  how the cooker derives a region's ID from its authored GUID (`lactose_ecs::RegionId`'s
+  documentation says it does, and not how), which placements make a region (D178 gave the
+  rule to this lane), where a region's spawnable set comes from, and how a later part, a
+  region's collision first (D174), joins the step. The scene source's format is in
+  `tools/cook/README.md`, "The scene source", by D178, and is not restated here.
+  - *The ID is a hash of the GUID alone*: `lactose_core::xxh64` with seed zero over the
+    GUID's sixteen bytes in the order the source writes them, first byte first. A region
+    keeps its ID when its cell, its seed, its placements or the regions around it change, so
+    a save's sections, the layout and a re-cook agree on it. Two regions of one ID or of one
+    cell are refused. The other choices: the cell as the ID renames every region a save holds
+    when a world is re-tiled; a half of the GUID keeps only the bytes it keeps, so two
+    hand-written GUIDs that differ in the other half collide.
+  - *The region rule.* A placement is in the region whose cell is `(floor(x / side),
+    floor(z / side))`, its translation's `Scalar`s widened exactly to `f64`, divided and
+    floored in `f64`, each operation correctly rounded on every host. The regions are
+    declared by the source, each with its GUID, its cell and its seed, and not inferred from
+    the placements: a region's ID and seed are authored, a region may hold no placement, and
+    a placement in a cell no region is at is refused, not dropped. The regions cook in
+    ascending order of their IDs and a region's placements in the source's order, so a
+    block's instances and a baseline's rows are the source's order.
+  - *The spawnable set is declared per region by the scene source*, as mesh indices, and the
+    cook leaves out what the region's asset set already holds (`Baseline::with_spawnable`).
+    The other choice, the cook inferring each region's set from the movers of the rest of the
+    world, makes a region's baseline a function of every other region, so a change to one
+    re-cooks every baseline; and a world could not then hold a migrant whose asset its
+    destination omits on purpose, which `memory-m3`'s readmission needs.
+  - *Parts.* What a region cooks to beside its baseline is a list, `PARTS` in
+    `tools/cook/src/region/mod.rs`, of functions from the region (its ID, its cell and the
+    scene's side, which bound it, its placements with their indices in the source, and what
+    the cook made of each mesh the source lists) to a named asset or to none. The step adds
+    the asset to the pack and its ID to the region's asset set, and does not change for a
+    part, one that needs the region's bounds among them, as a collision's density rule or a
+    terrain's export may. The static block is the first part, named
+    `regions/<the ID as sixteen hexadecimal digits>.block`; `cook-collision` adds a region's
+    collision as the second, under `collision_name(region)` (D174).
+  - *A moving placement is held to `Transform::validate`, a static one to the block's slack.*
+    A moving placement is a row whose `Transform` every physics backend must accept
+    (`crates/physics-api/README.md`, "Validity"), so its rotation's squared length is within
+    `UNIT_TOLERANCE`, a millionth, of one, or the placement is refused naming the rule it
+    breaks; a static placement is an instance of the block, which renders a rotation within a
+    thousandth. The other choice, the block's thousandth for both, cooks rows physics
+    refuses, a hand-written `[0, 0.7071, 0, 0.7071]` among them.
+  - *D175's container.* D175's "Nor is the container's" holds for `lactose-persist`'s
+    `tests/format.rs`, whose golden records name their baseline by a constant hash, and not
+    for its `tests/migrate.rs`, which hashes a test-built baseline: its pinned version 1
+    container carries that baseline's hash, which format 3 moves, and is re-pinned here.
+  - *The refusal reads the rows back.* Before a baseline is published, every value of every
+    row is decoded from its column through its component's reflection, and each asset
+    reference it holds is looked up in the region's asset set. The set is made by the same
+    code that wrote the rows, so a check of that code's bookkeeping would pass whatever it
+    forgot; reading the bytes back holds whatever a later component brings.
+  - *The streaming scene's migrant.* `lactose-scene-gen`'s `streaming` scene, 40,000
+    instances in regions of 128 m, has one: placement 9, the first that moves, of mesh 63,
+    which no other placement draws, in cell (-3, -4), whose destination is the cell after it
+    along x. No region's sets name mesh 63 but the migrant's home's, so the migrant brings its
+    destination an asset its asset set and spawnable set omit. Every other mover's mesh is in
+    each region's asset set or spawnable set, in `streaming` and in `field-500k`.
+  - *What holds it.* In `lactose-cook`: `tests/region.rs`'s
+    `a_scene_source_cooks_to_each_regions_block_and_baseline_and_the_layout`,
+    `the_region_assets_are_golden` (every region asset of a two-region scene by its version),
+    `a_scene_source_cooks_to_the_same_bytes_twice_in_any_key_order` and
+    `each_refusal_of_a_scene_source`; `src/region/mod.rs`'s
+    `a_region_whose_set_omits_a_residents_asset_is_refused`; and `src/scene.rs`'s
+    `a_number_reads_to_the_bits_its_writer_held` and
+    `a_placement_outside_the_rules_is_refused`. In `lactose-scene-gen`'s `region` module:
+    each region of `field-500k` (144) and of `streaming` (64) cooks to `StaticBlock::encode`
+    of the builder's block of its placements, byte for byte, its rows' transforms holding the
+    placements' bits; the sets cover every mover but the migrant; two cooks are equal. In
+    `lactose-bundle`'s `tests/format.rs`, `lactose-asset`'s `tests/baseline.rs` and
+    `lactose-renderer`'s `tests/cooked/static_block.rs`, the golden bytes of format 3, the
+    layout and the block, and `the_kinds_version_is_the_documents`. Eleven mutants, each applied
+    to a scratch copy with `patch -p1`, checked with `cmp` and reversed, each caught: a layout
+    entry's y written before its x, by `layout_matches_its_golden_bytes` and five more; the
+    spawnable set written before the asset set, by `baseline_matches_its_golden_bytes` and
+    eight more; a block instance's scale written before its mesh, by
+    `the_static_block_is_its_golden_bytes_at_version_one` and five more; the baseline's
+    format version moved, the kind's following it, by `baseline_matches_its_golden_bytes`
+    and six more; the kind's version set apart from the document's, by
+    `the_kinds_version_is_the_documents` and `the_name_and_the_id_are_golden`; the
+    spawnable set dropped, by the cook's two region-bytes tests and the generator's two set
+    tests; the refusal removed, by `a_region_whose_set_omits_a_residents_asset_is_refused`;
+    a placement rounded
+    through an `f32`'s decimal in the scene source, by both block tests of the generator and
+    its digest test; each region's placements reversed, by the cook's two region-bytes tests
+    and the generator's two block tests; the migrant given mesh 0, by
+    `the_streaming_scene_has_one_migrant_its_destination_does_not_name`; and a moving
+    placement's rotation held to the block's thousandth again, by
+    `a_placement_outside_the_rules_is_refused` and `each_refusal_of_a_scene_source`.
+  - *What would change it.* A world whose regions are not one square grid, such as terrain
+    tiles of another size, which moves the region rule; or a region whose identity must
+    survive its GUID being re-authored.
+- Driven by: the milestone 3 plan's row `cook-region`; D174, D175 and D178; verification rows
+  66 and 144.

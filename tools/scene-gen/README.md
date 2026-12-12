@@ -12,19 +12,20 @@ are written against.
 | Determinism boundary | outside; it runs no world and registers nothing in one |
 | Unsafe | none, `#![forbid(unsafe_code)]` in the library and the binary |
 
-**Status: `field-500k` and its reduced form.** The mesh sources, the placements, the
-stations, the builder's meshes and static block. A station's count calls `ViewData::cull`,
-which is `cull`'s and a `todo!()` until that lane merges ("Not in this crate yet").
+**Status: `field-500k`, its reduced form and the streaming scene.** The mesh sources, the
+placements, the stations, the scene source with its regions, the builder's meshes and static
+block. A station's count calls `ViewData::cull`, which is `cull`'s and a `todo!()` until that
+lane merges ("Not in this crate yet").
 
 ## Surface
 
 | Item | What it is |
 |---|---|
-| `SCENES` | The scenes by name, in byte order: `field-500k`, `field-5k` |
+| `SCENES` | The scenes by name, in byte order: `field-500k`, `field-5k`, `streaming` |
 | `sources(scene)` | A scene's files, each a `Source`, in byte order of the paths: what the command writes. `NotFound` for a name not in `SCENES` |
 | `digests(scene)` | Each source's digest, files and values, in byte order of the names ("Digests") |
 | `Source` | One file: its path below the sources directory, `/`-separated, and its bytes |
-| `Field` | A field's parameters, each a public field ("The field"), with `field_500k()`, `field_5k()`, `named(name)`, `validate()`, `sources()`, `placements()`, `view(station)`, `digests()` and `cook()` |
+| `Field` | A field's parameters, each a public field ("The field"), with `field_500k()`, `field_5k()`, `streaming()`, `named(name)`, `validate()`, `sources()`, `placements()`, `view(station)`, `digests()` and `cook()` |
 | `Level` | One level of detail of every mesh: its triangles and its switch |
 | `Station` | A name and `ViewData::orbit`'s pose: the pivot, the yaw, the pitch and the boom |
 | `Placement` | One instance: its mesh's index, its simulation `Transform`, its scale, and whether it moves |
@@ -43,9 +44,10 @@ the workspace's root, with `<dir>` taken against the caller's working directory
 (`tools/xtask/README.md`). The binary is a tool that ships in no build and installs no panic
 hook, as `lactose-xtask` installs none.
 
-Both scenes write the same files today, the 64 mesh sources: a field's sources depend on the
-seed and the levels alone, and the reduced form changes neither. A later source joins the list
-of the scene that holds it.
+Every scene writes the same files, the 64 mesh sources and its scene source, `field.scene`
+("The scene source"). The mesh sources depend on the seed and the levels alone, which no scene
+of `SCENES` changes, so they are the same bytes in each; the scene source is each scene's own.
+A later source joins the list of the scene that holds it.
 
 ## The field
 
@@ -56,16 +58,18 @@ in as the defaults here.
 
 | Parameter | `field-500k` | Moves |
 |---|---|---|
-| `seed` | 1 | every mesh source, text and buffer, and the placements |
-| `instances` | 500,000 (`field-5k`: 5,000) | the placements |
-| `moving` | 50,000 (`field-5k`: 500) | the placements |
-| `spacing` | 4 m | the placements |
+| `seed` | 1 | every mesh source, text and buffer, the placements and the scene source |
+| `instances` | 500,000 (`field-5k`: 5,000; `streaming`: 40,000) | the placements and the scene source |
+| `moving` | 50,000 (`field-5k`: 500; `streaming`: 4,000) | the placements and the scene source |
+| `spacing` | 4 m | the placements and the scene source |
+| `region` | 256 m (`streaming`: 128 m) | the scene source |
+| `migrant` | none (`streaming`: placement 9) | the placements and the scene source |
 | `levels[i].triangles` | 1,024, 128, 16 | every mesh source, text and buffer |
 | `levels[i].switch` | 0.1, 0.025, 0 | every mesh source's text |
 | `range` | 1,500 m | every station |
 | `projection` | `fov_y` pi/3, `near` 0.1 m, `far` 4,000 m | every station |
 | `extent` | 2560 by 1440 | every station |
-| each station's pose | below | that station |
+| each station's pose | below (`streaming`: `near` alone) | that station |
 
 A switch is `MeshLevel::switch`, a projected size: with `fov_y` pi/3 and a mesh's radius of
 about one metre, 0.1 and 0.025 switch at about 17 m and 69 m. The stations, each `yaw` 0, which
@@ -81,7 +85,8 @@ looks along -z:
 than instances; a spacing not above zero; no level or more than `Mesh::LEVELS_MAX`; a level's
 triangles without a tessellation ("The mesh sources") or above 2^20; a switch outside 0 to
 `MeshLevel::SWITCH_MAX` or not below the level before's; a range not above zero or above
-`ViewData::RANGE_MAX`; a `fov_y` not between zero and pi, a `near` not above zero, or a `far`
+`ViewData::RANGE_MAX`; a region not above zero or not finite; a migrant that is not a
+placement that moves; a `fov_y` not between zero and pi, a `near` not above zero, or a `far`
 not above `near` or not finite; an extent with a side of zero; a station's name empty, of a
 character other than a lowercase letter, a digit or `-`, or given twice; a station's pivot or
 yaw not finite, its pitch outside -pi/2 to pi/2, or its boom below zero or not finite. Every
@@ -93,7 +98,9 @@ here: `cull` fits the poses to its count.
   `ceil(instances / columns)` deep, centred on the origin: `x = (column - (columns - 1) / 2 +
   jx) * spacing`, `z` the same of the row and `jz`, `y = 0`, where each jitter is a draw in
   `[-1/4, 1/4)`. It is turned about +y by a yaw drawn in `[0, 2 pi)`, as
-  `Quat::from_rotation_y`, its mesh is drawn from the 64, and its scale is one. Placement `i`
+  `Quat::from_rotation_y`, its mesh is drawn from the 64, and its scale is one. With a
+  migrant, the migrant's mesh is the last, mesh 63, and every other placement's is drawn from
+  the first 63, so no other placement names it. Placement `i`
   moves where `floor((i + 1) * moving / instances) > floor(i * moving / instances)`: exactly
   `moving` of them, spread evenly. A moving placement's motion is a parameter of the test's
   own system that moves it, and is not here.
@@ -167,6 +174,7 @@ print and says which sources moved and why.
 - **A digest** is the xxh64, seed zero, of the name's length as a little-endian `u64`, the name,
   the bytes' length as a little-endian `u64` and the bytes.
 - **The files** are named by their paths.
+- **The scene source** is a file, `field.scene`, named by its path.
 - **The placements** are `values/placements`: for each in order, the mesh as a `u32`, the
   translation's three and the rotation's four scalars and the scale, each its canonical bits
   (`Scalar::to_canonical_bits`), and one byte, 1 for a moving placement and 0 for a static one.
@@ -194,7 +202,10 @@ amendment of this section by the lane that makes it.
   widened to `f64` first, and the `f32`'s own shortest decimal is never written: the cook reads
   with serde_json's `float_roundtrip` to the correctly rounded `f64` and narrows once, so it
   holds the generator's bits, where the `f32`'s decimal would be rounded twice. An integer is
-  written in decimal. Every number is finite; one that is not is a broken invariant.
+  written in decimal. Every number is finite; one that is not is a broken invariant. The
+  scene source writes each `Scalar` so, widened exactly to an `f64` by `to_f64`, so the cook,
+  narrowing once by `Scalar::from_f64`, holds the bits the placements hold, the sign of a zero
+  among them.
 - **Keys.** An object's keys are written in the order "The mesh sources" states, and no map type
   is serialised: the writer is the crate's own, so no cargo feature can reorder a map.
 - **Draws** are counter-based and keyed: the xxh64, with the seed as its seed, of the element's
@@ -203,8 +214,11 @@ amendment of this section by the lane that makes it.
   on the draws before it. A value in `[0, 1)` is `Scalar::unit_from_bits` of a draw, and one of
   `n` choices is `draw * n / 2^64`. The streams: `mesh.axes` and `mesh.colour`, by mesh, three
   draws each; `placement.mesh`, `placement.yaw` and `placement.jitter` (two draws, x then z), by
-  placement. They are not the simulation's generator: section 8.2's is reached through a world,
-  which the generator does not run.
+  placement; `placement.guid`, two draws, by placement; `scene.guid`, two draws, at index zero;
+  `region.guid`, two draws, and `region.seed`, one, by region, keyed by the cell as `x` in the
+  high 32 bits and `y` in the low, each its `i32`'s two's-complement bits. A GUID is the first
+  draw's hexadecimal digits then the second's. They are not the simulation's generator:
+  section 8.2's is reached through a world, which the generator does not run.
 - **Bytes.** A buffer is little-endian by `to_le_bytes`. Text is UTF-8 with no byte-order mark,
   the JSON on one line ending in `\n`. A path is `/`-separated, and the sources are listed in
   byte order of their paths. No clock, host name or path of the machine reaches a byte.
@@ -214,10 +228,27 @@ gains a line. A digest for each host is never the answer.
 
 ## The scene source
 
-A file that states a scene's placements and regions is `cook-region`'s, and its format is
-stated in `tools/cook/README.md`. This crate writes none. `cook-region` adds its writer as a
-module here over the values above, keeps the placements' order and their transforms' bits, and
-states which scenes write one.
+Every scene writes `field.scene`, its placements and regions in the format
+`tools/cook/README.md` states ("The scene source"), from the values above: the cook reads it
+after the mesh sources and cooks each region's block and baseline and the world's layout from
+it ("The step from a scene source to its regions").
+
+- **The head.** `scene` is the scene's GUID; `side` the field's `region`; `meshes` the 64 mesh
+  sources, `field/mesh-NN.gltf`, in order, so a placement's mesh index is its mesh's.
+- **The regions.** One at each cell the cook's region rule puts a placement in, in ascending
+  order of the cells, each with its drawn GUID and seed. Every region's spawnable set is the
+  same: the mesh of every moving placement but the migrant, in ascending order. The cook leaves
+  out of it what the region's asset set holds.
+- **The placements**, every placement in its order, a moving one with its drawn GUID, each
+  with its mesh, its translation, its rotation and its scale.
+- **The migrant.** `streaming` has exactly one migrant: placement 9, the first that moves, of
+  mesh 63, in the cell `(-3, -4)` of 128 m. Its destination is the cell after its own along x,
+  `(-2, -4)`. No other placement is of mesh 63, so no region's asset set or spawnable set names
+  it but the migrant's home's, where it is a resident, and no block draws it: when the
+  migrant crosses into its destination, it brings an asset its destination's sets do not name
+  (`crates/bundle/README.md`, "A region's asset set"). Every other mover's mesh is in every
+  region's asset set or spawnable set. A migrant whose destination holds no placement, and so
+  no region, is refused (`InvalidData`). `field-500k` and `field-5k` have no migrant.
 
 ## Limits of a test-support leaf
 
@@ -234,12 +265,10 @@ states which scenes write one.
 - **The station count** calls `ViewData::cull`, a `todo!()` until `cull` merges: the test
   `station::each_station_counts_by_the_cull`, on `field-500k`, whose stations they are, is
   ignored until then, and `cull` turns it on with the counts it fits.
-- **The block's bytes.** `block` returns the value, which has passed `StaticBlock::validate`.
-  Its bytes are `StaticBlock::encode` of that value once `cook-region` writes that body, a
-  `todo!()` until then, and this crate adds nothing for them: `cook-region` and `stream-impl`
-  compare a cooked block with that one call on the builder's value.
-- **The scene source**, `cook-region`'s; the characters, `pose`'s; the heights,
-  `terrain-impl`'s. Each joins as a module and a line of `SCENES` or of a scene's sources.
+- **The characters**, `pose`'s; the heights, `terrain-impl`'s. Each joins as a module and a
+  line of `SCENES` or of a scene's sources.
+- **The migrant's motion**: the scene source places it; the test that moves it across, and
+  what the streaming does with its asset, are `stream-impl`'s.
 
 ## Proof for milestone 3
 
@@ -249,7 +278,12 @@ states which scenes write one.
 | The command writes each source of a scene and nothing else | `digests::the_command_writes_each_source` |
 | Each parameter moves the sources its row names and no other | `parameters::each_parameter_moves_the_sources_it_names_and_no_other` |
 | Each parameter outside its rule is refused, and no source is made of it | `parameters::each_parameter_outside_its_rule_is_refused` |
-| The mesh sources cook, from the directory the command wrote and in memory, to the same names, IDs and versions | `cook::the_mesh_sources_cook_alike_from_the_directory_and_in_memory` |
+| The sources cook, from the directory the command wrote and in memory, to the same names, IDs and versions, the builder's assets among them, with 144 regions' blocks and baselines and the layout | `cook::the_sources_cook_alike_from_the_directory_and_in_memory` |
+| Each region's cooked block is, byte for byte, `StaticBlock::encode` of the builder's block of the region's placements by the cook's region rule, with a row for each moving placement whose transform holds the placement's bits; a region at each occupied cell and no other | `region::each_region_of_field_500k_cooks_to_the_builders_block`, `region::each_region_of_the_streaming_scene_cooks_to_the_builders_block` |
+| Each region's asset set is its block and its residents' meshes, and its spawnable set every other mover's mesh | `region::each_region_of_field_500k_covers_every_mover` |
+| `streaming`'s migrant is its one mover of mesh 63, which only its home's sets name and no block draws, and its destination's sets do not name | `region::the_streaming_scene_has_one_migrant_its_destination_does_not_name` |
+| Two cooks of a scene source give the same assets | `region::two_cooks_of_a_scene_source_are_equal` |
+| A migrant with no destination is refused | `parameters::a_migrant_with_no_destination_is_refused` |
 | Each cooked mesh has the levels, triangles, switches and pipeline asked for | `cook::each_cooked_mesh_has_the_levels_asked_for` |
 | A level past 65,535 vertices, of 32-bit indices, cooks | `cook::a_level_past_sixteen_bit_indices_cooks` |
 | The sources beside a file named as their directory are refused | `cook::the_sources_beside_a_file_named_as_their_directory_are_refused` |
