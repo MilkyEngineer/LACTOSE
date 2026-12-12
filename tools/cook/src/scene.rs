@@ -22,6 +22,9 @@ pub(crate) struct Scene {
     /// The glTF source of each mesh a placement names by its index here, a path below the
     /// sources, each once.
     pub(crate) meshes: Vec<String>,
+    /// The meshes, by index, whose static placements enter their region's collision: the
+    /// `collision` key's, empty where the source has none.
+    pub(crate) collision: BTreeSet<u32>,
     /// The regions, in the source's order, each at a cell of its own and of an ID of its
     /// own.
     pub(crate) regions: Vec<Region>,
@@ -65,6 +68,9 @@ struct SceneFile {
     scene: String,
     side: f64,
     meshes: Vec<String>,
+    /// Optional, and refused as `null` as any value is: `Vec`'s own reading refuses it.
+    #[serde(default)]
+    collision: Vec<u32>,
     #[serde(deserialize_with = "json::objects")]
     regions: Vec<RegionFile>,
     #[serde(deserialize_with = "json::objects")]
@@ -122,6 +128,14 @@ impl Scene {
                 Err(format!("mesh {mesh}, where the scene lists {count}"))
             }
         };
+        let mut collision = BTreeSet::new();
+        for index in file.collision {
+            let at = |what: String| invalid(format!("`collision`: {what}"));
+            let index = mesh(index).map_err(at)?;
+            if !collision.insert(index) {
+                return Err(at(format!("mesh {index}, listed twice")));
+            }
+        }
         let mut ids = BTreeSet::new();
         let mut cells = BTreeSet::new();
         let mut regions = Vec::with_capacity(file.regions.len());
@@ -150,7 +164,7 @@ impl Scene {
                 .map_err(|what| invalid(format!("placement {index}: {what}")))
         });
         let placements = placements.collect::<Result<_>>()?;
-        Ok(Self { guid, side, meshes: file.meshes, regions, placements })
+        Ok(Self { guid, side, meshes: file.meshes, collision, regions, placements })
     }
 
     /// The cell of the region that holds `placement`: `floor(x / side)` and
