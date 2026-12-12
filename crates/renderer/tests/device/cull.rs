@@ -37,9 +37,10 @@ use lactose_render_graph::{
 };
 use lactose_renderer::{
     CameraLatch, ClusterRecord, CullCounts, CullReport, CullShaders, DrawEntry, FrameView,
-    GBufferDesc, HeapLayout, InstancePlace, Material, Mesh, MeshCluster, MeshLevel, MeshPart,
-    MeshRecord, Opened, Pipeline, PipelineRange, Projection, RegionArrival, Renderer, RendererDesc,
-    SceneDesc, SceneShaders, Shaders, SkinVertex, StagePair, Vertex, ViewData,
+    GBufferDesc, HeapLayout, InstancePlace, InstanceTurn, Material, MaterialRecord, Mesh,
+    MeshCluster, MeshLevel, MeshPart, MeshRecord, Opened, Pipeline, PipelineRange, Projection,
+    RegionArrival, Renderer, RendererDesc, SceneDesc, SceneShaders, Shaders, SkinVertex, StagePair,
+    Vertex, ViewData,
 };
 use lactose_rhi_api::{
     BufferCopy, BufferDesc, BufferUsage, Device, Extent, ImageDesc, ImageHandle, ImageMemory,
@@ -81,6 +82,8 @@ struct Content {
     /// The field's meshes by their index among its 64, and their IDs.
     meshes: Vec<(AssetId, Mesh)>,
     skinned: Mesh,
+    /// The scene's `arrival_bytes`.
+    arrival_bytes: u32,
 }
 
 impl Content {
@@ -96,7 +99,7 @@ impl Content {
         meshes.sort_by_key(|&(index, ..)| index);
         assert!(meshes.iter().enumerate().all(|(at, &(index, ..))| at == index));
         let meshes = meshes.into_iter().map(|(_, id, mesh)| (id, mesh)).collect();
-        Self { field, placements, cooked, meshes, skinned: skinned() }
+        Self { field, placements, cooked, meshes, skinned: skinned(), arrival_bytes: 32 << 20 }
     }
 
     /// The field's assets with its static block where `block` is set, and the test's, for
@@ -145,7 +148,7 @@ impl Content {
             triangles,
             skinned_vertices: self.skinned.vertices.len() as u32,
             palette_bones: self.skinned.bones,
-            arrival_bytes: 32 << 20,
+            arrival_bytes: self.arrival_bytes,
             texture_lanes: 1,
             heap: HEAP,
             shaders: Some(shaders),
@@ -153,7 +156,7 @@ impl Content {
     }
 
     /// The entries and the triangles of each pipeline the host's rule draws of the field
-    /// from the heaviest of `views`, with room for the instances within a margin.
+    /// from the heaviest of `views`, plus a quarter: decision 5.6's provisional capacity.
     fn needed(&self, views: &[ViewData]) -> (u32, [u32; Pipeline::COUNT]) {
         let loads: Vec<Vec<Load>> = self.meshes.iter().map(|(_, mesh)| loads(mesh)).collect();
         let mut entries = 0;
@@ -185,8 +188,9 @@ impl Content {
                 *most = (*most).max(now);
             }
         }
-        // A sixteenth over, for the instances within a margin the device may draw finer.
-        let room = |n: u32| n + n / 16 + 64;
+        // A quarter over, the provisional capacity of decision 5.6, which also holds the
+        // instances within a margin the device may draw finer.
+        let room = |n: u32| n + n.div_ceil(4);
         (room(entries), triangles.map(|t| if t == 0 { 0 } else { room(t) }))
     }
 }
@@ -196,13 +200,13 @@ fn mesh_index(name: &str) -> Option<usize> {
     name.strip_prefix("field/mesh-")?.strip_suffix(".mesh")?.parse().ok()
 }
 
-fn handle<T: lactose_asset_api::Asset>(name: &str, asset: T) -> UntypedHandle {
+pub(super) fn handle<T: lactose_asset_api::Asset>(name: &str, asset: T) -> UntypedHandle {
     let version = AssetVersion::from_bits(1).expect("non-zero");
     UntypedHandle::new(AssetId::from_name(name), version, asset)
 }
 
 /// A material of factors alone.
-fn plain() -> Material {
+pub(super) fn plain() -> Material {
     Material {
         surface: 0,
         base_colour: [1.0; 4],
@@ -291,9 +295,12 @@ enum Out {
     Clusters,
     Indices,
     Places,
+    Vertices,
+    Materials,
+    Turns,
 }
 
-const OUTS: [Out; 8] = [
+const OUTS: [Out; 11] = [
     Out::Counters,
     Out::Entries,
     Out::Arguments,
@@ -302,6 +309,9 @@ const OUTS: [Out; 8] = [
     Out::Clusters,
     Out::Indices,
     Out::Places,
+    Out::Vertices,
+    Out::Materials,
+    Out::Turns,
 ];
 
 /// A renderer with a G-buffer and a scene on the test's device, and its graph.
@@ -314,7 +324,7 @@ struct Rig {
     projection: Projection,
     range: f32,
     /// Each [`Out`]'s bytes, in [`OUTS`]' order.
-    sizes: [u64; 8],
+    sizes: [u64; 11],
     ranges: [PipelineRange; Pipeline::COUNT],
     entries: u32,
     /// The report `open` left, read after each open.
@@ -407,6 +417,9 @@ impl Rig {
             u64::from(scene.clusters) * u64::from(ClusterRecord::BYTES),
             u64::from(scene.index_bytes),
             lines * u64::from(InstancePlace::BYTES),
+            u64::from(scene.vertices) * u64::from(Vertex::BYTES),
+            u64::from(scene.materials) * u64::from(MaterialRecord::BYTES),
+            lines * u64::from(InstanceTurn::BYTES),
         ];
         Self {
             renderer,
@@ -570,7 +583,7 @@ impl Rig {
         let device = Arc::clone(self.device());
         let mut backs = Vec::new();
         if read {
-            let sources: [BufferId; 8] = [
+            let sources: [BufferId; 11] = [
                 cull.counters,
                 cull.entries,
                 cull.arguments,
@@ -579,6 +592,9 @@ impl Rig {
                 scene.clusters,
                 scene.indices,
                 declared.places,
+                scene.vertices,
+                scene.materials,
+                declared.turns,
             ];
             let mut copies = Vec::new();
             for (source, size) in sources.into_iter().zip(self.sizes) {
@@ -672,7 +688,7 @@ impl Rig {
     }
 }
 
-fn on<S>(state: S) -> StateOn<S> {
+pub(super) fn on<S>(state: S) -> StateOn<S> {
     StateOn { state, queue: QueueRole::Graphics }
 }
 
@@ -704,7 +720,7 @@ fn spare(n: u64, mesh: AssetId, position: RenderPosition) -> InstanceRow {
 
 /// The point `metres` from the origin's centre as a cell and an offset within it, each
 /// offset rounded once.
-fn position(metres: [f64; 3]) -> RenderPosition {
+pub(super) fn position(metres: [f64; 3]) -> RenderPosition {
     let size = f64::from(RenderPosition::CELL_SIZE);
     let cell = metres.map(|x| (x / size).round());
     RenderPosition {
@@ -714,7 +730,10 @@ fn position(metres: [f64; 3]) -> RenderPosition {
 }
 
 /// Runs `body` in a job with the test's device, then fails the test on any message.
-fn run(test: &str, body: impl FnOnce(&mut JobContext<'_>, &Arc<dyn Device>) + Send + 'static) {
+pub(super) fn run(
+    test: &str,
+    body: impl FnOnce(&mut JobContext<'_>, &Arc<dyn Device>) + Send + 'static,
+) {
     let sink = Arc::new(Kept::default());
     let device = make_device(&sink);
     let executor = executor(2);
@@ -1352,6 +1371,152 @@ fn instances_about_each_boundary_differ_only_within_its_margin() {
                 differed[b].len(),
                 steps.len(),
             );
+        }
+        rig.finish();
+    });
+}
+
+// ---- The order carried, on a device ----
+
+/// The spans of the tables' bytes, as `(out, range)`, that the mesh whose record is `mesh`
+/// in `reference` takes: its records, its levels' parts, their clusters, each cluster's
+/// local indices and the vertices they reach, and each cluster's material record.
+fn mesh_spans(reference: &Read, mesh: u32) -> Vec<(Out, core::ops::Range<usize>)> {
+    let records = words(reference.of(Out::Meshes));
+    let clusters = words(reference.of(Out::Clusters));
+    let indices = reference.of(Out::Indices);
+    let record = |i: u32| &records[i as usize * 4..i as usize * 4 + 4];
+    let line = |i: u32, bytes: u32| (i * bytes) as usize..((i + 1) * bytes) as usize;
+    let mut spans = Vec::new();
+    let levels = record(mesh)[1];
+    for at in mesh..=mesh + levels {
+        spans.push((Out::Meshes, line(at, MeshRecord::BYTES)));
+    }
+    for level in mesh + 1..=mesh + levels {
+        let level = record(level);
+        for part in level[1]..level[1] + level[2] {
+            spans.push((Out::Meshes, line(part, MeshRecord::BYTES)));
+            let part = record(part);
+            for at in part[1]..part[1] + part[2] {
+                spans.push((Out::Clusters, line(at, ClusterRecord::BYTES)));
+                let c = cluster(&clusters, at);
+                let local = c.index_first as usize..(c.index_first + 3 * c.triangles) as usize;
+                let reach = indices[local.clone()].iter().max().map_or(0, |&i| u32::from(i) + 1);
+                spans.push((Out::Indices, local));
+                let vertices = c.vertex_first * Vertex::BYTES;
+                let end = (c.vertex_first + reach) * Vertex::BYTES;
+                spans.push((Out::Vertices, vertices as usize..end as usize));
+                spans.push((Out::Materials, line(c.material, MaterialRecord::BYTES)));
+            }
+        }
+    }
+    spans
+}
+
+/// "The order carried" on a device (the scene's proof; `scene-impl`'s null test
+/// `the_order_carried_leaves_no_live_line_naming_a_mesh_not_yet_whole`): a region of the
+/// field's 64 meshes and a block of some of its static instances, with two dynamic rows,
+/// carried under a small `arrival_bytes`, every table and stream read back after each
+/// frame. On each readback every `LIVE` line that names a mesh names one whose records,
+/// clusters, indices, vertices and material records are the reference's, the same calls
+/// carried whole, and every `LIVE` static line and its turn line are the reference's. The
+/// field's materials name no texture but the defaults, so no slot is checked here; null's
+/// test checks them.
+#[test]
+#[ignore = "needs a GPU; run by `cargo xtask gpu`"]
+fn the_order_carried_leaves_no_live_line_naming_a_mesh_not_yet_whole() {
+    run("the_order_carried_leaves_no_live_line_naming_a_mesh_not_yet_whole", |ctx, device| {
+        let mut content = Content::new(Field::field_5k());
+        let fixed: Vec<Placement> =
+            content.placements.iter().filter(|p| !p.moving).take(256).cloned().collect();
+        let mut assets = content.cooked.handles().to_vec();
+        assets.push(handle("field/block", content.cooked.block(&fixed).expect("a block")));
+        let pose = Pose::of(&content.field.stations[0]);
+        let (first, last) = (content.meshes[0].0, content.meshes[63].0);
+        let rows = [
+            spare(0, first, position([0.0, 1.7, -6.0])),
+            spare(1, last, position([2.0, 1.7, -6.0])),
+        ];
+        let capacities = (64, [64; Pipeline::COUNT]);
+        let dynamic = rows.len() as u32;
+        let statics = fixed.len() as u32;
+
+        // The reference: the same calls carried whole.
+        let mut whole = Rig::new(device, &content, statics, dynamic, capacities);
+        whole.pass(&rows, &[]);
+        whole.arrive(ctx, &assets, pose);
+        let reference = whole.frame(ctx, pose, true).expect("a read");
+        whole.finish();
+        let all = content.all_meshes();
+        let bytes: usize = all
+            .map(|m| {
+                m.vertices.len() * Vertex::BYTES as usize + m.indices.len() + m.clusters.len() * 24
+            })
+            .sum();
+        // Some forty frames' worth, and never below the largest unit a frame carries whole.
+        content.arrival_bytes = SceneDesc::LARGEST_WHOLE_UNIT.max((bytes / 40) as u32 & !3);
+
+        let mut rig = Rig::new(device, &content, statics, dynamic, capacities);
+        rig.pass(&rows, &[]);
+        rig.renderer
+            .admit(&RegionArrival { region: REGION, assets: &assets })
+            .expect("the region is admitted");
+        let mut named = std::collections::BTreeSet::new();
+        let mut frames = 0;
+        loop {
+            let read = rig.frame(ctx, pose, true).expect("a read");
+            frames += 1;
+            let lines = read.of(Out::Places).len() / InstancePlace::BYTES as usize;
+            for slot in 0..lines {
+                let line = |out: Out, bytes: u32| {
+                    let span = slot * bytes as usize..(slot + 1) * bytes as usize;
+                    (read.of(out)[span.clone()].to_vec(), reference.of(out)[span].to_vec())
+                };
+                let (bytes, expected) = line(Out::Places, InstancePlace::BYTES);
+                let place = InstancePlace::from_bytes(bytes.as_slice().try_into().expect("a line"));
+                if place.flags & InstancePlace::LIVE == 0 {
+                    continue;
+                }
+                if slot >= dynamic as usize {
+                    assert_eq!(bytes, expected, "frame {frames}: static slot {slot}");
+                    let (turn, expected) = line(Out::Turns, InstanceTurn::BYTES);
+                    assert_eq!(turn, expected, "frame {frames}: slot {slot}'s turn line");
+                }
+                if place.mesh == InstancePlace::NO_MESH {
+                    continue;
+                }
+                named.insert(place.mesh);
+                for (out, span) in mesh_spans(&reference, place.mesh) {
+                    assert_eq!(
+                        read.of(out)[span.clone()],
+                        reference.of(out)[span.clone()],
+                        "frame {frames}: slot {slot}'s mesh {}: {out:?} at {span:?}",
+                        place.mesh
+                    );
+                }
+            }
+            if rig.renderer.scene_stats().pending == 0 {
+                break;
+            }
+            assert!(frames < 400, "the region arrives within 400 frames");
+        }
+        eprintln!(
+            "carried in {frames} frames of {} bytes; meshes named {}",
+            content.arrival_bytes,
+            named.len()
+        );
+        assert!(frames > 10, "a small budget carries over many frames: {frames}");
+        let last = rig.frame(ctx, pose, true).expect("a read");
+        for out in [
+            Out::Meshes,
+            Out::Clusters,
+            Out::Indices,
+            Out::Places,
+            Out::Vertices,
+            Out::Materials,
+            Out::Turns,
+        ] {
+            assert!(last.of(out) == reference.of(out), "the tables carried whole: {out:?}");
         }
         rig.finish();
     });

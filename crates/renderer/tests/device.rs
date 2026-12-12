@@ -61,6 +61,7 @@ use crate::common::{
 };
 
 mod cull;
+mod gbuffer;
 mod scene;
 
 /// The strides of the place, turn and base streams, each read back into a buffer of its own.

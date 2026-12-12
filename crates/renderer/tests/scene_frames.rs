@@ -21,11 +21,11 @@ use lactose_render_graph::{
     RenderGraph,
 };
 use lactose_renderer::{
-    CameraLatch, CullShaders, FrameView, GBufferDesc, HeapLayout, InstancePlace, InstanceTurn,
-    Material, MaterialRecord, MaterialTexture, MemoryReport, Mesh, MeshCluster, MeshLevel,
-    MeshPart, Opened, Pipeline, Pool, Projection, RegionArrival, Renderer, RendererDesc, SceneDesc,
-    SceneInstance, SceneShaders, Shaders, SkinVertex, StaticBlock, StaticInstance, Texture,
-    TextureFormat, TextureUse, Vertex, shader,
+    CameraLatch, CullCounts, CullShaders, DrawEntry, FrameView, GBufferDesc, HeapLayout,
+    InstancePlace, InstanceTurn, Material, MaterialRecord, MaterialTexture, MemoryReport, Mesh,
+    MeshCluster, MeshLevel, MeshPart, Opened, Pipeline, Pool, Projection, RegionArrival, Renderer,
+    RendererDesc, SceneDesc, SceneInstance, SceneShaders, Shaders, SkinVertex, StaticBlock,
+    StaticInstance, Texture, TextureFormat, TextureUse, Vertex, shader,
 };
 use lactose_rhi_api::{
     AddressMode, BufferCopy, BufferDesc, BufferHandle, BufferState, BufferUsage, CookedShader,
@@ -1855,5 +1855,166 @@ fn a_frame_with_the_cull_records_its_passes_and_its_report_is_read_a_frame_behin
         ok(rig.frame(ctx));
         rig.open();
         assert_eq!(rig.renderer.cull_report().map(|report| report.frame), Some(submitted + 4));
+    });
+}
+
+/// The canary of decision 5.6's overflow rule on null (the scene's proof, "The overflow
+/// rule"): the device test's arrangement held to null's rules. A copy fills the entry table,
+/// the arguments and the compacted indices with a canary before a frame, a word of its own
+/// at each offset, and the frame reads them back after its passes. Null runs no stage, so
+/// each holds the canary whole after the frame: no pass of the renderer's writes them but
+/// the cull's stages, and the readback reads what the frame left. The counters are the
+/// reset's, which no canary reaches; the report of null's zeros is
+/// `a_frame_with_the_cull_records_its_passes_and_its_report_is_read_a_frame_behind`'s.
+#[test]
+fn the_cull_s_outputs_keep_a_canary_through_a_frame_null_runs_no_stage_over() {
+    run(|ctx| {
+        let mut capacity = (0, [0; Pipeline::COUNT]);
+        let mut rig = Rig::new(|scene| {
+            culled(scene);
+            capacity = (scene.entries, scene.triangles);
+        });
+        ok(rig.renderer.admit(&arrival(1, &set("r1", 2, 3))));
+        rig.dynamic(1, &[(1, "r1-mesh"), (2, "r1-mesh")]);
+        rig.carry(ctx, 8);
+        rig.open();
+
+        let buffers = rig.renderer.cull_buffers().expect("a renderer with a cull");
+        let (entries, triangles) = capacity;
+        let indices: u64 = triangles.iter().map(|&t| u64::from(t) * 3).sum();
+        let outputs = [
+            (buffers.entries, u64::from(entries.max(1)) * u64::from(DrawEntry::BYTES)),
+            (buffers.arguments, u64::from(CullCounts::ARGUMENT_BYTES)),
+            (buffers.compacted, indices.max(1) * 4),
+        ];
+        // Word `k` of output `o` is `0xca00_0000 | o << 20 | k`, so a word moved or taken
+        // from another output shows.
+        let canary = |o: u32, size: u64| -> Vec<u8> {
+            let words = (0..size / 4).map(|k| 0xca00_0000 | o << 20 | k as u32);
+            words.flat_map(u32::to_le_bytes).collect()
+        };
+        let mut decl = FrameDecl::new(1);
+        let mut copies = Vec::new();
+        let mut uploads = Vec::new();
+        for (o, &(buffer, size)) in (0..).zip(&outputs) {
+            let upload = ok(rig.device.create_buffer(&BufferDesc {
+                label: "canary",
+                size,
+                usage: BufferUsage::COPY_SOURCE,
+                memory: MemoryClass::Upload,
+                sharing: Sharing::Exclusive,
+            }));
+            let bytes = canary(o, size);
+            ok(rig.device.write_buffer(upload, 0, size, &mut |to| to.copy_from_slice(&bytes)));
+            ok(rig.device.flush_buffer(upload, 0, size));
+            let mut import = |buffer, last| {
+                decl.import_buffer(&BufferImport {
+                    label: "canary",
+                    buffer,
+                    sharing: Sharing::Exclusive,
+                    initial: on(BufferState::Undefined),
+                    last: on(last),
+                    ready: None,
+                })
+            };
+            let source = import(upload, BufferState::CopySource);
+            let destination = import(buffer, BufferState::CopyDestination);
+            copies.push((source, destination, size));
+            uploads.push(upload);
+        }
+        let sources: Vec<BufferId> = copies.iter().map(|copy| copy.0).collect();
+        let destinations: Vec<BufferId> = copies.iter().map(|copy| copy.1).collect();
+        let pass = CopyPassDecl {
+            label: "canary",
+            image_sources: &[],
+            image_destinations: &[],
+            buffer_sources: &sources,
+            buffer_destinations: &destinations,
+        };
+        decl.copy_pass(&pass, move |copy| {
+            for &(source, destination, size) in &copies {
+                let all = BufferCopy { source_offset: 0, destination_offset: 0, size };
+                copy.copy_buffer(source, destination, &[all]);
+            }
+        });
+        let compiled = ok(rig.graph.compile(decl));
+        let recorded = ok(rig.graph.record(compiled, ctx));
+        let point = ok(rig.graph.submit(recorded));
+        assert!(rig.device.wait_timeline(point, PATIENCE).expect("a wait"), "the canary");
+
+        // The frame, each output read back after the renderer's passes.
+        ok(rig.renderer.prepare());
+        let mut decl = FrameDecl::new(1);
+        let target = decl.import_image(&ImageImport {
+            label: "target",
+            image: rig.target,
+            mips: 1,
+            layers: 1,
+            sharing: Sharing::Exclusive,
+            initial: on(ImageState::Undefined),
+            last: on(ImageState::ColourAttachment),
+            handoff: None,
+            ready: None,
+        });
+        let view = FrameView { target, extent: EXTENT, fraction: 1.0 };
+        let declared = ok(rig.renderer.declare(&mut decl, &view));
+        let cull = declared.scene.and_then(|scene| scene.cull).expect("a frame with a cull");
+        let sources = [cull.entries, cull.arguments, cull.compacted];
+        let mut copies = Vec::new();
+        let mut backs = Vec::new();
+        for (&source, &(_, size)) in sources.iter().zip(&outputs) {
+            let back = ok(rig.device.create_buffer(&BufferDesc {
+                label: "read back",
+                size,
+                usage: BufferUsage::COPY_DESTINATION,
+                memory: MemoryClass::Readback,
+                sharing: Sharing::Exclusive,
+            }));
+            let id = decl.import_buffer(&BufferImport {
+                label: "read back",
+                buffer: back,
+                sharing: Sharing::Exclusive,
+                initial: on(BufferState::Undefined),
+                last: on(BufferState::HostRead),
+                ready: None,
+            });
+            copies.push((source, id, size));
+            backs.push((back, size));
+        }
+        let destinations: Vec<BufferId> = copies.iter().map(|copy| copy.1).collect();
+        let pass = CopyPassDecl {
+            label: "read back",
+            image_sources: &[],
+            image_destinations: &[],
+            buffer_sources: &sources,
+            buffer_destinations: &destinations,
+        };
+        decl.copy_pass(&pass, move |copy| {
+            for &(source, destination, size) in &copies {
+                let all = BufferCopy { source_offset: 0, destination_offset: 0, size };
+                copy.copy_buffer(source, destination, &[all]);
+            }
+        });
+        let compiled = ok(rig.graph.compile(decl));
+        let recorded = ok(rig.graph.record(compiled, ctx));
+        let latch = CameraLatch {
+            pivot: RenderPosition::default(),
+            input: &rig.input,
+            boom: rig.boom,
+            projection: PROJECTION,
+        };
+        ok(rig.renderer.latch(&latch));
+        let point = ok(rig.graph.submit(recorded));
+        rig.renderer.submitted(point);
+        assert!(rig.device.wait_timeline(point, PATIENCE).expect("a wait"), "the frame");
+        for (o, &(back, size)) in (0..).zip(&backs) {
+            let mut bytes = Vec::new();
+            ok(rig.device.invalidate_buffer(back, 0, size));
+            ok(rig.device.read_buffer(back, 0, size, &mut |read| bytes.extend_from_slice(read)));
+            assert!(bytes == canary(o, size), "output {o} keeps the canary whole");
+        }
+        for buffer in uploads.into_iter().chain(backs.into_iter().map(|(back, _)| back)) {
+            ok(rig.device.destroy_buffer(buffer));
+        }
     });
 }
