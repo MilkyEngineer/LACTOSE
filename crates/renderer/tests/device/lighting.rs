@@ -458,9 +458,19 @@ pub(super) fn lighting_stages() -> [lactose_rhi_api::CookedShader; 7] {
     .map(cooked)
 }
 
-/// What `Rig::made` makes, and the device's pipeline statistics before and after
-/// `with_g_buffer`.
-fn made(device: &Arc<dyn Device>, lights: Option<u32>) -> (Renderer, PipelineStats, PipelineStats) {
+/// The heap slots a rig's scene takes: its textures, the two defaults first.
+const RIG_SLOTS: u32 = 4;
+
+/// What `Rig::new` makes, and the device's pipeline statistics before and after
+/// `with_g_buffer`. The device has one heap, so a rig's scene takes the `RIG_SLOTS` slots
+/// after the `rig` rigs before it: the rigs of one test live at once, each written at its
+/// first frame, and a later rig's `with_scene` would otherwise write the defaults an earlier
+/// rig samples.
+fn made(
+    device: &Arc<dyn Device>,
+    lights: Option<u32>,
+    rig: u32,
+) -> (Renderer, PipelineStats, PipelineStats) {
     let [scatter, vertex, fragment, tag, vacate, reset, cull, finish, compact, gv, gf] = [
         "renderer/scatter.cs_main",
         "renderer/triangle.vs_main",
@@ -492,7 +502,7 @@ fn made(device: &Arc<dyn Device>, lights: Option<u32>) -> (Renderer, PipelineSta
         skin_vertices: 0,
         materials: meshes + 1,
         // The two defaults and the two leaning textures.
-        textures: 4,
+        textures: RIG_SLOTS,
         texture_bytes: 64,
         entries: 64,
         triangles: [128; Pipeline::COUNT],
@@ -500,7 +510,7 @@ fn made(device: &Arc<dyn Device>, lights: Option<u32>) -> (Renderer, PipelineSta
         palette_bones: 0,
         arrival_bytes: 1 << 16,
         texture_lanes: 1,
-        heap: HeapLayout { caller: 0, transients: 0 },
+        heap: HeapLayout { caller: rig * RIG_SLOTS, transients: 0 },
         shaders: Some(shaders),
     };
     let pair = |vertex, fragment| StagePair { vertex, fragment };
@@ -523,9 +533,10 @@ fn made(device: &Arc<dyn Device>, lights: Option<u32>) -> (Renderer, PipelineSta
 }
 
 impl Rig {
-    /// A lit rig of a capacity of `lights` lights, its target `extent`.
-    fn new(device: &Arc<dyn Device>, extent: Extent, lights: u32) -> Self {
-        let (renderer, ..) = made(device, Some(lights));
+    /// A lit rig of a capacity of `lights` lights, its target `extent`, the `rig`th of the
+    /// rigs that live at once on `device`.
+    fn new(device: &Arc<dyn Device>, extent: Extent, lights: u32, rig: u32) -> Self {
+        let (renderer, ..) = made(device, Some(lights), rig);
         let graph = RenderGraph::new(Arc::clone(device), &GraphDesc { jobs: 2, plans: 4 })
             .expect("a graph");
         let target = device
@@ -737,18 +748,18 @@ impl Rig {
     }
 }
 
-/// `device::cull`'s `run`, with the test's `N` lit rigs made on the test thread and handed
-/// in, outside `in_job`'s bound, so that the bound still catches a wait inside a frame: each
-/// rig makes 58 pipelines, which GPU-assisted validation instruments one by one, and the
-/// first compile of the lighting's stages in a process has run past the bound under Metal's
-/// shader validation on a loaded machine.
+/// `device::cull`'s `run`, with the test's `N` lit rigs made on the test thread, each on its
+/// own slots of the heap (`made`), and handed in, outside `in_job`'s bound, so that the bound
+/// still catches a wait inside a frame: each rig makes 58 pipelines, which GPU-assisted
+/// validation instruments one by one, and the first compile of the lighting's stages in a
+/// process has run past the bound under Metal's shader validation on a loaded machine.
 fn run<const N: usize>(
     test: &str,
     body: impl FnOnce(&mut JobContext<'_>, &Arc<dyn Device>, [Rig; N]) + Send + 'static,
 ) {
     let sink = Arc::new(Kept::default());
     let device = make_device(&sink);
-    let rigs = core::array::from_fn(|_| Rig::new(&device, EXTENT, 64));
+    let rigs = core::array::from_fn(|n| Rig::new(&device, EXTENT, 64, n as u32));
     let executor = executor(2);
     let held = Arc::clone(&device);
     in_job(&executor, move |ctx| body(ctx, &held, rigs));
@@ -1328,7 +1339,7 @@ fn the_pipelines_are_made_at_load_cold_and_warm() {
     for (what, lights) in [("cold, unlit", None), ("cold", Some(64)), ("warm", Some(64))] {
         let start = if what == "warm" { std::mem::take(&mut cache) } else { Vec::new() };
         let device = device_from(&sink, start);
-        let (renderer, before, after) = made(&device, lights);
+        let (renderer, before, after) = made(&device, lights, 0);
         let count = after.pipelines - before.pipelines;
         let time = after.creation - before.creation;
         eprintln!(
@@ -1342,7 +1353,7 @@ fn the_pipelines_are_made_at_load_cold_and_warm() {
         drop(renderer);
         if lights.is_some() {
             // Made before the job, as `run` makes its rigs.
-            let rig = Rig::new(&device, EXTENT, 64);
+            let rig = Rig::new(&device, EXTENT, 64, 0);
             let held = Arc::clone(&device);
             in_job(&executor, move |ctx| {
                 let set = Set { lights: sixteen(0), ambient: [0.02; 3], exposure: 0.5 };
@@ -1421,7 +1432,7 @@ fn the_binning_s_time_at_16_256_and_1024_lights() {
                         light_at(at, 0, point([1.0; 3], 1.0, 4.0))
                     })
                     .collect();
-                let mut rig = Rig::new(&device, wide, 1024);
+                let mut rig = Rig::new(&device, wide, 1024, 0);
                 rig.arrive(ctx, pivot(0));
                 rig.set = Some(Set { lights, ambient: [0.0; 3], exposure: 1.0 });
                 for _ in 0..10 {
