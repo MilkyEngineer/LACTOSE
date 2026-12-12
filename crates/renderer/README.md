@@ -41,9 +41,10 @@ line of it; the cull's rule with the bound on its 32-bit error; the cull's outpu
 overflow rule; the skinning pre-pass; the heap's layout; the memory report; and the entry a
 recovery rebuilds through. Every signature of it is final. `scene-impl` built the pools and
 tables, arrival and departure, the tag and the vacate, the heap's slots, the memory report,
-the swap of the instance record and the kinds' `validate`; the cull, the skinning pre-pass,
-`palette`, `cull_report`, `cull_buffers`, and the kinds' `encode`, `decode` and loaders are
-`todo!()`, each its lane's ("The scene's proof"). No call milestone 2's code makes reaches
+the swap of the instance record and the kinds' `validate`; `cull` built the cull, its
+compaction and indirect draws, `cull_report` and `cull_buffers`; the skinning pre-pass,
+`palette`, and the kinds' `encode`, `decode` and loaders are `todo!()`, each its lane's ("The
+scene's proof"). No call milestone 2's code makes reaches
 one, and a renderer made by `Renderer::new` behaves as it did.
 It is stated in "The GPU scene (facade)" under "Surface", "What each consumer of the scene
 needs", "A frame with a scene", the sections from "The scene" to "The scene's errors", "The
@@ -52,17 +53,18 @@ sentence of those is one `scene-impl`, `cull` and `skin` meet and a dependent la
 on. `tests/scene_consumers.rs` is the compile-only sketch of what each consumer writes, and
 `tests/scene_values.rs` and `tests/scene_frames.rs` run the bodies that are real.
 
-**The G-buffer and the lights. Status: facade.** Milestone 3's surface for the geometry pass,
-the G-buffer, `SurfaceSample`, the lights, their bins and the lighting is declared beside the
-scene's (the milestone 3 plan's row `lighting-design`, decisions 5.2, 5.8 and 5.21; D177;
-architecture section 12.5). Every signature of it is final. The targets, their formats,
-the pipeline states of the three pass types and a distance's slice are built, since a
-pipeline and a shader are written against them; every body that decides anything else is
-`todo!()`: `cull` writes the geometry pass, the G-buffer's sixteen pipelines and the host
-functions their two stages transcribe, `lighting` the rest ("What each consumer of the
-G-buffer needs", "The G-buffer's proof"). No call a test makes today reaches one, and a
-renderer made by `Renderer::new` or `Renderer::with_scene` behaves as it did, but that its
-memory report has a sixteenth pool, `Pool::Lights`, with every count zero.
+**The G-buffer and the lights. Status: partly built.** Milestone 3's surface for the
+geometry pass, the G-buffer, `SurfaceSample`, the lights, their bins and the lighting is
+declared beside the scene's (the milestone 3 plan's row `lighting-design`, decisions 5.2, 5.8
+and 5.21; D177; architecture section 12.5). Every signature of it is final. The targets, their
+formats, the pipeline states of the three pass types and a distance's slice are built, since a
+pipeline and a shader are written against them. `cull` built the geometry pass without the
+lighting, the G-buffer's sixteen pipelines, their two stages and the host functions those
+transcribe; every body of the lights and the lighting is `todo!()`, `lighting`'s ("What each
+consumer of the G-buffer needs", "The G-buffer's proof"), which `with_g_buffer` given the
+lighting and `lights` reach. A renderer made by `Renderer::new` or `Renderer::with_scene`
+behaves as it did, but that its memory report has a sixteenth pool, `Pool::Lights`, with every
+count zero.
 It is stated in "The G-buffer and the lights (facade)" under "Surface", "What each consumer of
 the G-buffer needs", "A frame with a G-buffer", the sections from "The geometry pass" to "The
 G-buffer's errors", "The G-buffer's shader interface", "The G-buffer's calls", "Of the
@@ -311,8 +313,8 @@ Step 1 for the next frame may come any time after step 3.
 
 ### A frame with a scene
 
-**Status: built (`scene-impl`)**, but for the cull's and the skinning's passes, which are
-`cull`'s and `skin`'s. The six steps stand. A renderer with a scene adds to them:
+**Status: built (`scene-impl`, `cull`)**, but for the skinning's pass, which is `skin`'s. The
+six steps stand. A renderer with a scene adds to them:
 
 - **Between frames.** `Renderer::admit` and `Renderer::release`, on the job that drives the
   renderer, at any point `prepare` could be called. Each takes effect at the next
@@ -408,7 +410,8 @@ where the others are pushed the vertex pool.
 
 ### A frame with a G-buffer
 
-**Status: facade.** The six steps stand, with a scene's additions. A renderer made by
+**Status: built without the lighting (`cull`)**; `lights` and the lighting are
+`lighting`'s. The six steps stand, with a scene's additions. A renderer made by
 `Renderer::with_g_buffer` adds to them:
 
 - **After the writers, before `prepare`.** `Renderer::lights`, with the frame's lights, where
@@ -1068,7 +1071,8 @@ table, which already holds each instance's mesh; it adds no field to the row.
 ### The scene
 
 **Status: built** where `scene-impl` holds the rule, as is every section from here to "The
-scene's errors"; a rule `cull`, `skin` or `recovery` holds is still theirs to build. Each
+scene's errors", and so is each rule `cull` holds; a rule `skin` or `recovery` holds is still
+theirs to build. Each
 rule names the lane whose test holds it; "The scene's proof" lists them.
 
 - A renderer has a GPU scene where `Renderer::with_scene` made it. One made by
@@ -1644,6 +1648,16 @@ milestone 2, so rows 1, 2 and 16 may fail there too; that is a record, not the p
 | 15 | The cull's counters | The report's copy, then the host's read at `open` | The counters, `ShaderWrite` then `CopySource`; the report buffer, copy destination then `HostRead`, read once the region's point is reached | Null, where the report is left outside `HostRead` or read before its point (`read_buffer`, `state` or `pending`). The counters' barrier, review: the report buffer's import opens before the report's pass |
 | 16 | The scatter's earlier dispatches: the first frame's vacate over every slot, the placements, the tags | Its later dispatches over the same lines | The barrier between two dispatches of the scatter's pass | Lag, in the vacate: a dynamic instance placed in the first frame reads back without `LIVE` |
 
+**On the M1** (lane `cull`), each of the thirteen builds and its control run twice under
+KosmicKrisp with the Khronos layer's core and synchronisation validation, over the station
+test, the G-buffer's targets and the slots given again: every control passes. The barrier
+between two dispatches dropped fails the station test, at "pipeline 0's arguments", and the
+targets' test, in all six runs, whichever producer lags, so the M1 does not tell rows 1 and 2
+apart, and row 16's named test, the slots given again, passes. Every other row's mutant
+passes, rows 6, 7 and 8 lagged among them. The validators say nothing in any run. The lagged
+rows' proof stays the desktop's and the laptop's (`tools/xtask/barrier-mutations.py`,
+`--run hazard-<row>`).
+
 On native Metal hazard 10 rests on Metal's hazard tracking, not on a transition: every
 buffer of the scene is a tracked buffer, declared by each encoder that reaches it
 (rhi-api, "What a pass declares"), and none is placed in a heap or untracked (D158), which
@@ -1845,7 +1859,8 @@ given again by the frames that follow, as a palette is. The first frame after it
 
 ### The geometry pass
 
-**Status: facade.** The one render pass a renderer with a G-buffer draws its scene in and,
+**Status: built without the lighting (`cull`)**; the local read and the lighting's draw are
+`lighting`'s. The one render pass a renderer with a G-buffer draws its scene in and,
 with the lighting, lights it in. It is one pass so that on a tile-based GPU the G-buffer is
 written and read in tile memory and never stored (architecture section 12.5; the plan's
 section 1, "Deferred tile-local lighting").
@@ -1947,7 +1962,8 @@ section 1, "Deferred tile-local lighting").
 
 ### The G-buffer
 
-**Status: facade.** Five colour targets, 28 bytes a pixel (`Target::G_BUFFER_BYTES`), beside
+**Status: built (`cull`)**, but for what the lighting's local read gives the targets, which is
+`lighting`'s. Five colour targets, 28 bytes a pixel (`Target::G_BUFFER_BYTES`), beside
 the lit target's four and the depth's four: 32 bytes of colour for a pixel, which is the
 pass's imageblock on a tile-based GPU, plus the depth.
 
@@ -2074,7 +2090,8 @@ pass's imageblock on a tile-based GPU, plus the depth.
 
 ### The standard surface
 
-**Status: facade.**
+**Status: built (`cull`)**: `MaterialRecord::sample`, the surface stage's one call and the
+G-buffer's packing; `SurfaceSample::lit` is `lighting`'s ("The standard model").
 
 - **`SurfaceSample` is frozen** (decision 5.21, D177): its fields, their order, types,
   units and ranges, as its doc comments give them. It is what a surface's evaluation
@@ -2161,7 +2178,7 @@ pass's imageblock on a tile-based GPU, plus the depth.
 
 ### Motion
 
-**Status: facade.** The motion is a target of the G-buffer and no pass of its own
+**Status: built (`cull`).** The motion is a target of the G-buffer and no pass of its own
 (architecture section 12.5). Nothing reads it at milestone 3: it is written so that the
 G-buffer's bytes and the frame's cost are the ones a reader will find.
 
@@ -2482,8 +2499,8 @@ pixel centres".
 
 ### Providers in the geometry pass
 
-**Status: facade.** How a `RenderFeature` provider draws a surface that is lit with the
-scene: terrain first.
+**Status: built without the lighting (`cull`).** How a `RenderFeature` provider draws a
+surface that is lit with the scene: terrain first.
 
 - **A provider's lit draws are inside the geometry pass.** A pass of the provider's own
   that wrote the G-buffer would end the renderer's pass before the lighting read it: the
@@ -2678,8 +2695,8 @@ link-time constant and the cell size stays a specialisation constant, which the 
 
 ### The scene's shader interface
 
-**Status: partly built.** The tag and the vacate exist (`scene-impl`); the cull's four and
-the pre-pass do not yet. The stages are `SceneShaders`' and
+**Status: partly built.** The tag and the vacate (`scene-impl`) and the cull's four
+(`cull`) exist; the pre-pass does not yet. The stages are `SceneShaders`' and
 `CullShaders`', each a compute stage cooked for each target as the scatter is, held by
 `with_scene` to its push block's size, to its workgroup, and to no heap and no constant.
 `scene-impl` writes the tag and the vacate, `cull` the four of the cull, `skin` the
@@ -2734,10 +2751,18 @@ assertions of `src/lib.rs` and `tests/scene_values.rs` hold each size.
   pushed address, and a group's sums are in workgroup-shared memory. `cull`'s shaders
   consume every atomic's result: Slang 2026.20 binds a discarded one, in its MSL, to a
   variable nothing reads, which the cook's `metal -Werror` refuses (`reviewer-gpu`'s
-  probe), and the cook's flags stay as they are. That Slang emits
-  both for SPIR-V and for Metal from a pointer into a physical storage buffer is not
-  shown by either spike or by milestone 2: `cull`'s first cook shows it or reports
-  ("The scene's calls").
+  probe), and the cook's flags stay as they are. `cull`'s first cook shows that Slang
+  emits both for SPIR-V and for Metal from a pointer into a physical storage buffer, its
+  SPIR-V valid under `spirv-val` for Vulkan 1.2 and 1.3, with and without scalar block
+  layout ("The scene's calls").
+- No word of workgroup memory that a group reads after a barrier is written again before
+  another barrier. Slang 2026.20's MSL moves a read of workgroup memory past the barrier
+  that follows it, where its SPIR-V keeps the order, so on native Metal such a read can
+  see the next write: the cull's pipeline set, read from the word the next sum writes,
+  took other pipelines than its group's and left entries unwritten, which failed the
+  station test on the M1 in 7 runs of 12 without validation and in none under Metal's
+  validators, which serialise the GPU's work. The set has a word
+  array of its own (`shaders/renderer/cull.slang`).
 - A geometry pipeline's vertex stage reads `SV_VulkanVertexID` alone: the draw has one
   instance and a base vertex of zero, so the ID is the compacted index on every backend.
 
@@ -2769,7 +2794,8 @@ capacity and writes at `range.first_index + 3 * (first_triangle + t)`, the index
 
 ### The G-buffer's shader interface
 
-**Status: facade.** No stage exists yet. The stages are `GBufferDesc`'s and
+**Status: partly built.** The G-buffer's two stages exist (`cull`); the lighting's do not
+yet. The stages are `GBufferDesc`'s and
 `LightingShaders`', cooked for each target as the triangle's are, and `with_g_buffer` holds
 each to its row below: its kind, its push block's size, its constants, its `inputs` and
 `outputs`, and for the binning its workgroup. `cull` writes the G-buffer's two and
@@ -3332,14 +3358,16 @@ It also owes:
 
 ### The scene's proof
 
-**Status: `scene-impl`'s rows held.** `scene-design`'s proof was compile-only: the crate's
-gates, the static assertions of `src/lib.rs`, `tests/scene_values.rs`, which runs the bodies
-that are real (the index form, `Pipeline`, `HeapLayout`, `CullCounts::draw_offset`,
+**Status: `scene-impl`'s and `cull`'s rows held.** `scene-design`'s proof was compile-only: the
+crate's gates, the static assertions of `src/lib.rs`, `tests/scene_values.rs`, which runs the
+bodies that are real (the index form, `Pipeline`, `HeapLayout`, `CullCounts::draw_offset`,
 `MaterialRecord::texture_word`, the sizes and the dispatch bounds), and
 `tests/scene_consumers.rs`, which compiles what each consumer writes and runs none of it.
 `scene-impl`'s rows are held by `tests/scene_frames.rs`, `tests/scene_kinds.rs`,
-`tests/scene_records.rs`, `tests/camera.rs`, the device module `device::scene` and the crate's unit tests. No test that
-runs reaches a `todo!()`.
+`tests/scene_records.rs`, `tests/camera.rs`, the device module `device::scene` and the crate's
+unit tests. `cull`'s rows are held by the device module `device::cull`, the null tests of
+`tests/scene_frames.rs` under "The cull", and `lactose-scene-gen`'s
+`station::each_station_counts_by_the_cull`. No test that runs reaches a `todo!()`.
 
 Each rule above is held by a test of the lane that builds it, and is written so that
 removing it fails that test. The tests are modules of the `integration` binary (D150); a
@@ -3369,15 +3397,15 @@ native Metal. The names are the lane's to choose; the mutation is what the lane 
 | The heap: the layout, the defaults, a slot's life, a material's words | `scene-impl`, null and device: a material with each use present and absent read back; a texture sampled in the frame that carries it and released | A slot written after its pass began (`heap-layout`); a slot outside the range |
 | The memory report | `scene-impl`, null: each pool's four counts through arrivals, refusals and releases; the classes against the sizes asked for | A `peak` that follows `used` down |
 | `ViewData::orbit` is the camera's sample, and its planes its frustum | `scene-impl`, host: the first 80 bytes against `CameraData::orbit`; the corners of the frustum on each plane. `the_views_numbers_are_its_own_narrowed_once` is a change detector: a build from the unnarrowed matrix gives the same bits | Planes from another sample |
-| The cull's rule, by step | `cull`, device against the 64-bit reference, as a multiset of triangles for each pipeline at every station of `field-500k` (criterion 1(b)); the plan's four logic mutations | Each mutation: a frustum plane flipped, the level of detail off by one, a cluster's index base wrong, a pipeline's count dropped |
+| The cull's rule, by step | `cull`, device against the 64-bit reference, as a multiset of triangles for each pipeline at every station of `field-500k` (criterion 1(b)); the plan's four logic mutations. **Done** (`cull`): `device::cull::each_station_draws_the_references_triangles` at `near`, `far` and `away`, and on native Metal each mutation fails it: a plane flipped, "the device drew None, the reference allows [Some(2)]"; the level off by one, "the device drew Some(1), the reference allows [Some(0)]"; the index base, "the triangles drawn are not the reference's"; a count dropped, "pipeline 1's arguments" | Each mutation: a frustum plane flipped, the level of detail off by one, a cluster's index base wrong, a pipeline's count dropped |
 | Every product of the rule is finite | This branch: `scene_values::the_cull_bounds_keep_every_product_finite`, which reads `Mesh::RADIUS_MAX`, `StaticInstance::SCALE_MAX` and `MeshLevel::SWITCH_MAX` and takes each product at its worst, the switch's at its pinned 16; `scene-impl`'s refusal just past each bound, in "Each kind's refusals" | A constant changed without the proof; a bound raised past the largest float; a `validate` without the bound or with another |
-| The margin | `cull`, device: every instance whose outcome differs from the reference is within its boundary's `ViewData::margin`, over the station and over instances placed in 64-bit floats on a sweep from 0.25 to 2 `ulp(m)` in steps of 0.125 on each side of each plane, of the range and of a level's switch | Margins of one `ulp` on a device that misclassifies a placed instance more than one `ulp(m)` from its boundary, which takes an error at that instance larger than its distance; a cull that divides |
-| What the cull passes over | `cull`, device: lines without `LIVE`, with `NO_MESH`, and unskinned among the drawn | A cull that reads a mesh record first |
-| One draw for a pipeline | `cull`, null: a wrapper over the encoder counts one `draw_indexed_indirect` with a count of one for each pipeline with a cluster, and no other draw outside a provider's passes and draws (criterion 1(a)); in a lit frame `lighting` counts the lighting's one draw beside them ("The G-buffer's proof") | A draw for a cluster or an instance |
-| The overflow rule | `cull`, device: the outputs filled with a canary, capacities below the station's count, for the entries and for a range; `drawn + dropped` against the reference | A compaction that does not clip; a count taken before the clip |
+| The margin | `cull`, device: every instance whose outcome differs from the reference is within its boundary's `ViewData::margin`, over the station and over instances placed in 64-bit floats on a sweep from 0.25 to 2 `ulp(m)` in steps of 0.125 on each side of each plane, of the range and of a level's switch. **Done** (`cull`): `device::cull::instances_about_each_boundary_differ_only_within_its_margin` and the station test; on native Metal, MoltenVK and KosmicKrisp alike, no instance of a station differs from the exact rule, and of the sweep's 240 within a margin 5 differ, 3 of 30 about the range, the farthest 0.5 `ulp(m)` from it, and 2 of 30 about a level's switch, the farthest 0.338 `ulp(m)`; none about a plane | Margins of one `ulp` on a device that misclassifies a placed instance more than one `ulp(m)` from its boundary, which takes an error at that instance larger than its distance; a cull that divides |
+| What the cull passes over | `cull`, device: lines without `LIVE`, with `NO_MESH`, and unskinned among the drawn. **Done** (`cull`): three rows in view of `near` in the station test, each asserted drawn nowhere; a cull that draws a line without `LIVE` fails it on native Metal, "slot 50000 drew with no mesh or no LIVE" | A cull that reads a mesh record first |
+| One draw for a pipeline | `cull`, null: a wrapper over the encoder counts one `draw_indexed_indirect` with a count of one for each pipeline with a cluster, and no other draw outside a provider's passes and draws (criterion 1(a)); in a lit frame `lighting` counts the lighting's one draw beside them ("The G-buffer's proof"). **Done** (`cull`): `scene_frames::geometry::a_frame_draws_once_for_each_pipeline_with_a_resident_part` | A draw for a cluster or an instance |
+| The overflow rule | `cull`, device: the outputs filled with a canary, capacities below the station's count, for the entries and for a range; `drawn + dropped` against the reference. **Done** (`cull`): `device::cull::a_frame_past_its_capacities_keeps_the_canary_and_counts_what_it_drops`, the capacities half the need at `near`, and on null `scene_frames::the_cull_s_outputs_keep_a_canary_through_a_frame_null_runs_no_stage_over`. A compaction that writes one index past its range fails the first on native Metal, "pipeline 1: a triangle outside its entry's". A count taken before the clip is not run on the M1: its draw would fetch indices past the compacted buffer | A compaction that does not clip; a count taken before the clip |
 | The 32-bit check | `scene-impl`, null: a mesh one triangle past the bound | No check |
-| The report | `cull`, device: `cull_report` one frame behind, none for a torn frame | A report read before the region's point |
-| The sixteen hazards | `cull`: each row of "The cull chain's hazards" where its last column says, a lagged run on the desktop or the laptop or a null test; a row marked review is held by review and not by a test, and the M1 fails none of the lagged mutants | Each dropped barrier, thirteen builds: rows 1, 2 and 16 one build, run with each producer lagging, and rows 6 and 8 one; a closing state left out (14); a report outside `HostRead` or read before its point (15) |
+| The report | `cull`, device: `cull_report` one frame behind, none for a torn frame. **Done** (`cull`), on null: `scene_frames::a_frame_with_the_cull_records_its_passes_and_its_report_is_read_a_frame_behind`, which a report read before its point fails at null's `pending`; on a device the overflow test's report and `SceneStats` | A report read before the region's point |
+| The sixteen hazards | `cull`: each row of "The cull chain's hazards" where its last column says, a lagged run on the desktop or the laptop or a null test; a row marked review is held by review and not by a test, and under MoltenVK and native Metal the M1 fails none of the lagged mutants. **Done on the M1, owed on the desktop and the laptop** (`cull`): the null rows by `scene_frames`' tests; the thirteen builds in `tools/xtask/barrier-mutations.py`, whose runs under KosmicKrisp the paragraph after the hazards' table gives | Each dropped barrier, thirteen builds: rows 1, 2 and 16 one build, run with each producer lagging, and rows 6 and 8 one; a closing state left out (14); a report outside `HostRead` or read before its point (15) |
 | Skinning: the pre-pass's rule, the palettes dropped, the range's life | `skin`, device against `SkinVertex::apply` within its bound; null for the counts | A palette skinned for another bone count; a range kept after its slot is freed; a mesh change that keeps the skin |
 | The reach | `skin`, device: a character posed at its reach at the frustum's edge is drawn while a vertex is in view | The rest pose's radius as the bound |
 | Recovery's entries | `recovery`: `regions` on a lost renderer, then `with_scene`, `admit` and a full extract on a new device | A `regions` that calls the device |
@@ -3391,16 +3419,18 @@ retag makes over 100,000 held slots, and how a cycle of regions fragments each p
 
 ### The G-buffer's proof
 
-**Status: compile-only.** `lighting-design`'s proof is the crate's gates, the static
-assertions of `src/lib.rs` (each record's size, the G-buffer's bytes against
-`Target::format` and the pass's 32 bytes of colour, the push blocks against
-`PUSH_BYTES_MAX`, the bin table's size and the binning's groups, the masks,
-`LightBin::slice` at its ends, `Pool::Lights`' place, what is `Send` and `Sync`),
-`tests/lit_values.rs`, which runs the bodies that are real (`Target`, `PassType`,
-`ColourTargets`, `Pipeline::cull`, `LightBin::index`, `place` and `slice`, the constants,
-`Pool::Lights`, `FeatureView::with_g_buffer`, `GeometryDraws::new`), and
-`tests/lit_consumers.rs`, which compiles what each consumer writes and runs none of it. No
-test that runs reaches a `todo!()`.
+**Status: `cull`'s rows held.** `lighting-design`'s proof is the crate's gates, the static
+assertions of `src/lib.rs` (each record's size, the G-buffer's bytes against `Target::format`
+and the pass's 32 bytes of colour, the push blocks against `PUSH_BYTES_MAX`, the bin table's
+size and the binning's groups, the masks, `LightBin::slice` at its ends, `Pool::Lights`' place,
+what is `Send` and `Sync`), `tests/lit_values.rs`, which runs the bodies that are real
+(`Target`, `PassType`, `ColourTargets`, `Pipeline::cull`, `LightBin::index`, `place` and
+`slice`, the constants, `Pool::Lights`, `FeatureView::with_g_buffer`, `GeometryDraws::new`), and
+`tests/lit_consumers.rs`, which compiles what each consumer writes and runs none of it. `cull`'s
+rows are held by the device module `device::gbuffer`, the null tests of
+`tests/scene_frames/geometry.rs`, and the host tests of `tests/lit_values.rs`; the lighting's
+are `lighting`'s, and `with_g_buffer` given the lighting, `lights` and `ViewData::surface_point`
+still reach a `todo!()`, which no test that runs reaches.
 
 Each rule above is held by a test of the lane that builds it, written so that removing the
 rule fails the test, as "The scene's proof" has it. A row marked device runs under `cargo
@@ -3418,16 +3448,16 @@ nothing of the G-buffer is stored, which reads no target back.
 | The head is pushed whole and the vertices' address where `SKINNED` changes | `cull`, null: the pushes counted and their bytes read from the wrapper, over a scene with skinned and unskinned pipelines interleaved | The address pushed once; the head pushed for every pipeline |
 | The G-buffer is never stored where it is memoryless | `lighting`, null: `CompiledPlan::transient` gives `Memoryless` for the five and the depth under a set that survives the local read, and other memory under one that does not; `lighting`, device, on native Metal: the lit frame under the gate's two validation passes (decision 5.18), which refuse a memoryless attachment that is stored, in a test that also reads that frame's plan for the five and the depth and reads no target back, since a readback is a kept use | A second pass of the renderer's that names a target; a store action of `Store` |
 | A kept use stores the target | `lighting`, null: a frame with a caller's copy pass over one target, the plan's memory and store for it | A target left memoryless under a later use |
-| Without the lighting the lit target is the clear | `cull`, device: the lit target read back | A lighting draw in an unlit renderer |
-| Each target's bytes: `GBufferTexel::pack` | `cull`, host: `pack` and `surface` against values worked by hand, each channel's ends and a tie, the normal's four bytes in their order, a motion past a half float's range; `cull`, device, in the frame without the lighting: each of the five targets read back by a copy pass over a surface of one sample, against `pack` of that sample worked by hand, within the bounds below | A channel in another target; the normal's two halves swapped, or its bytes in another order; a distance of the fragment's depth |
+| Without the lighting the lit target is the clear | `cull`, device: the lit target read back. **Done**: `device::gbuffer::each_target_holds_the_stage_s_sample_packed`, which a clear of another colour fails | A lighting draw in an unlit renderer |
+| Each target's bytes: `GBufferTexel::pack` | `cull`, host: `pack` and `surface` against values worked by hand, each channel's ends and a tie, the normal's four bytes in their order, a motion past a half float's range; `cull`, device, in the frame without the lighting: each of the five targets read back by a copy pass over a surface of one sample, against `pack` of that sample worked by hand, within the bounds below. **Done**: `tests/lit_values.rs` and `device::gbuffer::each_target_holds_the_stage_s_sample_packed`. The largest differences, the same on native Metal, MoltenVK and KosmicKrisp: `Base` 0; a half float, one unit; the normal's word, one unit of a coordinate, and the decoded normal within 1.97e-5 of the host's; `Distance` 0 units. The roughness and the metallic factor swapped fail the host's tests and the device's; the normal's halves swapped fail the device's, "lean u"; a distance of the depth fails it, "factors" | A channel in another target; the normal's two halves swapped, or its bytes in another order; a distance of the fragment's depth |
 | The cleared pixel is no surface | `lighting`, device: a frame of an empty scene, the lit target the clear at every pixel | A lighting stage that shades a distance of zero |
 | The position from the distance | `lighting`, host: `surface_point` of a pixel and its `w` against the point the reference's rasteriser interpolated, within the rounding of 32-bit floats; device, by the lit image | A position from the depth; a pixel's corner in place of its centre |
 | The lit target's formats and the display's bytes | `lighting`: `with_g_buffer` with each `Format` as the target, null; `display` against the sRGB function in 64-bit floats, host | An `Srgb` target accepted; an exposure applied after the encoding |
-| The standard surface: each factor, the clamps, the occlusion, the normal's decoding and its green | `cull`, host: `MaterialRecord::sample` against values worked by hand, the flat texel giving `n`, a sum of no length giving `n`; `cull`, device: the normal target read back over a quad whose normal texture leans along `u` and over one whose texture leans along `v`, against the normal worked by hand; `lighting`, device: the same quads lit from each side | Green along `v`; the scale on `m.z`; no clamp |
-| The derivative frame, on both backends and both faces | `cull`, device: the normal target of the leaning quads read back, drawn facing the eye, mirrored in `u`, and as the back face of a `TWO_SIDED` pipeline, each against a normal worked by hand from "The standard surface" and from no reference; `lighting`, device: the lit side compared with the reference | A frame without the determinant's sign; a back face whose normal is not reversed; a back face whose `n` is negated before the frame is built, which mirrors the lean |
+| The standard surface: each factor, the clamps, the occlusion, the normal's decoding and its green | `cull`, host: `MaterialRecord::sample` against values worked by hand, the flat texel giving `n`, a sum of no length giving `n`; `cull`, device: the normal target read back over a quad whose normal texture leans along `u` and over one whose texture leans along `v`, against the normal worked by hand; `lighting`, device: the same quads lit from each side. **Done** for `cull`'s part: green along `v` fails `lit_values::the_standard_surface_by_hand` and the device's "lean v"; the scale on `m.z` fails both, "lean u" on the device | Green along `v`; the scale on `m.z`; no clamp |
+| The derivative frame, on both backends and both faces | `cull`, device: the normal target of the leaning quads read back, drawn facing the eye, mirrored in `u`, and as the back face of a `TWO_SIDED` pipeline, each against a normal worked by hand from "The standard surface" and from no reference; `lighting`, device: the lit side compared with the reference. **Done** for `cull`'s part, on native Metal, MoltenVK and KosmicKrisp: no determinant's sign fails "lean u"; a back face not reversed, and `n` negated before the frame, fail "lean u, the back face" | A frame without the determinant's sign; a back face whose normal is not reversed; a back face whose `n` is negated before the frame is built, which mirrors the lean |
 | The surface switch is one call | `cull`: a review of the module and of its stage's one call; `lighting`: the same of each stage it adds; `surface-dispatch` replaces the body alone and the frame's bytes stay | A stage that reads `MaterialRecord::surface` beside the call |
-| Alpha: the stage discards, the surface does not | `cull`, device: an `ALPHA_TESTED` material at, above and below its cut-off, and the same material in a pipeline without the axis: the distance target read back, zero where the stage discarded and the quad's `w` where it did not | A discard in a pipeline without `ALPHA_TESTED`; a discard at the cut-off |
-| Motion: the value, the step, the first frame, a torn frame | `cull`, host: `MotionView::step` and `motion` by hand; `cull`, device: the motion target read back for an instance moved in the image plane under a still camera, a still instance under a camera moved in its image plane, the first frame and the frame after `torn`, against the host's `motion` within a half float's rounding | `before` kept across `torn`; the earlier position at this frame's fraction; a `step` of the difference where it is negative |
+| Alpha: the stage discards, the surface does not | `cull`, device: an `ALPHA_TESTED` material at, above and below its cut-off, and the same material in a pipeline without the axis: the distance target read back, zero where the stage discarded and the quad's `w` where it did not. **Done**: `device::gbuffer::each_target_holds_the_stage_s_sample_packed`; a discard without `ALPHA_TESTED` fails "alpha below its cut-off, not alpha-tested", and one at the cut-off "alpha at its cut-off" | A discard in a pipeline without `ALPHA_TESTED`; a discard at the cut-off |
+| Motion: the value, the step, the first frame, a torn frame | `cull`, host: `MotionView::step` and `motion` by hand; `cull`, device: the motion target read back for an instance moved in the image plane under a still camera, a still instance under a camera moved in its image plane, the first frame and the frame after `torn`, against the host's `motion` within a half float's rounding. **Done**: `lit_values::the_motion_and_its_step_by_hand`, `scene_frames::geometry::the_latch_writes_the_motion_record_after_the_view` and `device::gbuffer::the_motion_target_holds_the_host_s_motion`, each within one unit of a half float on the three; `before` kept across `torn` fails the latch's test and the device's "the first frame after torn", the earlier position at this fraction "an instance moved", and a `step` of the difference where it is negative the latch's test and the host's | `before` kept across `torn`; the earlier position at this frame's fraction; a `step` of the difference where it is negative |
 | A skinned vertex's motion is its instance's | `skin`, device: a posed character whose instance does not move under a still camera, the motion target read back and zero, in a frame of a renderer made without the lighting. It is `skin`'s since `lighting` may merge before any pre-pass exists | A previous pose read from the output |
 | Lights: the record, the unlit, the dropped, the order, a failed call, the pool | `lighting`, host: `LightRecord::of` for each kind and each refusal; null: the light buffer read back after `lights` in two orders, after a set past the capacity, after a refused set, and with no call, and after each `Pool::Lights`' four counts and `SceneStats::lights_dropped`, which is asserted equal to the pool's `refused` at every step; then a set handed over with no region open, whose `LightStats::dropped` is every light and which moves neither count | A record for a light of no range; the first of a full set dropped; a set kept after a later one; a refused set's lights counted; `used` that counts the lights given; a `lights_dropped` that is not the pool's `refused`; a set handed over with no region open counted as refused |
 | A light's position is its cell and offset | `lighting`, device: one light and one surface `2^25` cells from the origin against the same pair at it, the lit bytes equal | A light placed in absolute floats |
