@@ -34,10 +34,12 @@ public struct LightRecord
 // 32nd byte, and only the first `header.count` are the frame's. A pointer to the header is
 // what a stage holds, never a struct of the header and an array of records: Slang 2026.20's
 // SPIR-V target fails an internal assertion where a function indexes such an array through a
-// pointer it is given.
+// pointer it is given. The address is moved as an integer: SPIRV-Cross, under MoltenVK 1.4.2,
+// writes a cast of the pointer `lights + 1` as a cast of the header it points at, which MSL
+// refuses.
 public LightRecord* light_records(LightHeader* lights)
 {
-    return (LightRecord*)(lights + 1);
+    return (LightRecord*)((uint64_t)lights + 32);
 }
 
 // 128 bytes: `LightBin`.
