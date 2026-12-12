@@ -1031,6 +1031,117 @@ fn a_dependency_a_replacement_adds_without_a_current_version_is_the_holds_own() 
     env.shutdown();
 }
 
+/// A hold's step asks for what its set comes to lack below the last asset it asked for
+/// (`README.md`, "What a hold's set lacks"): its ask for `asked` finds the named version
+/// resident and makes it current, and that version reaches a current version whose
+/// dependency, `lower`, has none. The step asks for `lower` as the hold's own, with the
+/// cause `"hold"`, not the ask at its end, with the check of `test-hooks` on. Each change
+/// before the hold is one mount or one call, settled and checked, so the test takes one
+/// path.
+#[test]
+fn a_hold_asks_for_what_it_comes_to_lack_below_the_last_asset_it_asked_for() {
+    let capture = capture();
+    let env = Env::new("mounts_lack_below");
+    let (loaders, _) = test_loaders();
+    let store = env.store(loaders);
+    let (member, asked, between) = (id("look member"), id("look asked"), id("look between"));
+    let lower = (0..)
+        .map(|at| id(&format!("look lower {at}")))
+        .find(|&lower| lower < asked)
+        .expect("a name below the asked asset");
+    let (member_one, asked_one) = (text(b"member one", [asked]), text(b"asked one", [between]));
+    let (between_one, lower_one) = (text(b"between one", [lower]), text(b"lower one", []));
+    let first = [
+        (member, member_one.version()),
+        (asked, asked_one.version()),
+        (between, between_one.version()),
+    ];
+    let lower_version = lower_one.version();
+    let assets = sorted(vec![
+        (member, member_one.clone()),
+        (asked, asked_one.clone()),
+        (between, between_one.clone()),
+        (lower, lower_one),
+    ]);
+    env.mount(&store, env.pack(&assets, Storage::Raw)).unwrap();
+    env.settle(&store);
+    let current = |id| newest_version(&store, id).ready();
+    let resident = |(id, version)| store.get(id, version).ready().is_some();
+
+    // The first versions loaded for a hold and claimed. Versions that declare nothing then
+    // replace them under the hold one at a time, from the hold's far end: `lower` is
+    // unloaded once `between` is replaced, and each first version stays resident, by its
+    // claim alone, without a current version once its replacement is unloaded.
+    let first_hold = store.hold(&set(&[member]), NOW);
+    env.settle(&store);
+    assert!(store.pinned(first_hold).unwrap().ready().is_some(), "all loaded");
+    for (id, version) in first {
+        store.request(id, version, NOW);
+    }
+    for (id, bytes) in
+        [(between, &b"between two"[..]), (asked, b"asked two"), (member, b"member two")]
+    {
+        let replacement = text(bytes, []);
+        let version = replacement.version();
+        env.mount(&store, env.pack(&[(id, replacement)], Storage::Raw)).unwrap();
+        env.settle(&store);
+        assert_eq!(current(id), Some(version), "the replacement is current");
+    }
+    assert!(matches!(store.get(lower, lower_version), Readiness::Pending), "unloaded");
+    store.release(first_hold).unwrap();
+    env.settle(&store);
+    for (id, version) in first {
+        assert_eq!(current(id), None, "no current version");
+        assert!(resident((id, version)), "the first version is resident");
+    }
+
+    // The first versions of `member` and `between` named again and made current by a hold
+    // whose asks for `asked` and `lower` the memory budget refuses.
+    let named = sorted(vec![(member, member_one), (between, between_one)]);
+    env.mount(&store, env.pack(&named, Storage::Raw)).unwrap();
+    env.settle(&store);
+    let memory = lactose_asset_api::MemoryBudget { resident_bytes: 0 };
+    store.set_budgets(lactose_asset_api::Budgets {
+        memory,
+        ..lactose_asset_api::Budgets::UNBOUNDED
+    });
+    let refused_hold = store.hold(&set(&[member, between]), NOW);
+    env.settle(&store);
+    store.set_budgets(lactose_asset_api::Budgets::UNBOUNDED);
+    store.release(refused_hold).unwrap();
+    env.settle(&store);
+    assert_eq!(current(member), Some(first[0].1), "made current again");
+    assert_eq!(current(between), Some(first[2].1), "made current again");
+    let refused = AssetFailure {
+        id: lower,
+        version: Some(lower_version),
+        kind: ErrorKind::ResourceExhausted,
+    };
+    assert_eq!(store.newest(lower).map(|_| ()), Readiness::Failed(refused), "refused");
+
+    // The first version of `asked` named again; nothing follows it, so it is not current.
+    env.mount(&store, env.pack(&[(asked, asked_one)], Storage::Raw)).unwrap();
+    env.settle(&store);
+    assert_eq!(current(asked), None, "not current");
+    assert!(resident(first[1]), "resident");
+    assert_eq!(store.newest(lower).map(|_| ()), Readiness::Failed(refused), "no load");
+
+    let from = capture.span_count();
+    let hold = store.hold(&set(&[member]), NOW);
+    let loads = capture.named(from, "silo.load");
+    let fields = |field| loads.iter().map(|(_, span)| span.field(field)).collect::<Vec<_>>();
+    let lower_bits = format!("{:#018x}", lower.to_bits());
+    assert_eq!(fields("asset"), [Some(lower_bits.as_str())], "the step's one load");
+    let message = "the step asks for what it comes to lack below the asset it asked for";
+    assert_eq!(fields("cause"), [Some("hold")], "{message}");
+    assert_eq!(current(asked), Some(first[1].1), "the ask made it current");
+    env.settle(&store);
+    let table = store.pinned(hold).and_then(Readiness::ready).expect("the set loaded");
+    assert_eq!(table.table().get(lower), Some(lower_version));
+    store.release(hold).unwrap();
+    env.shutdown();
+}
+
 /// Two loads renewed in one step each keep their own place: a wait first polled before
 /// both resolves only once both renewals have ended.
 #[test]
