@@ -34,9 +34,9 @@ holds each rule" names runs. `lactose-physics-rapier` binds a mesh and the test 
 binds one by reference; a backend that implements neither method binds none
 (`a_backend_that_binds_no_mesh_refuses_the_bind_and_ignores_the_unbind`). A world whose
 tables name no collision binds none, and its hashes are what they were before the
-collision pass existed. No asset of the kind is cooked yet: lane `cook-collision` cooks a
-region's from the cook's source export (`tools/cook/README.md`, "The collision kind"), and
-`lactose-app`'s loader list does not yet name the kind's loader (lane `stream-impl`).
+collision pass existed. The cook writes a region's from its static scenery's source exports
+(`tools/cook/README.md`, "The collision kind"; lane `cook-collision`), and `lactose-app`'s
+loader list does not yet name the kind's loader (lane `stream-impl`).
 
 Amending a signature is allowed in the change that needs it. Say so in the change
 description and list what changed, because `physics-rapier`, `predict`, `anim`,
@@ -115,7 +115,7 @@ constructors and accessors are `#[doc(hidden)]`: the backend's, not game code's.
 | The boom (lane `boom`, in the client's presentation schedule) | The one immutable asset, queried with no world | `CollisionMesh::cast_sphere` and `cast_ray` on `&CollisionMesh`, read from a region's `PinnedTable` by `collision_asset(region)` or from an `AssetHandle<CollisionMesh>`; `CollisionMesh` is `Send + Sync`, has no `&mut` method and answers from every thread while solvers that hold it step ("A region's collision", the threads bullet) |
 | `sim`, `persist`, `app` (lane `stream-design`) | When a region's collision enters a solver and leaves it, at a tick boundary, as recorded state; what the driver must do for it | Nothing to call: the region's table, which arrives in `TickInput::assets` or a `RegionBundle` and is installed at the input sync point, is the whole input, and the physics sync point of the same tick binds or unbinds. The table names `collision_asset(region)`, so the region's `AssetSet` does and the store's hold on the set keeps it resident ("A region's collision", the binding and the store bullets) |
 | The cook (lane `collision-impl`'s kind, encoding and source export, under `cook-mesh`'s rule from a source to its kinds; lane `cook-collision`'s assembly of a region's mesh, as a module under `cook-region`'s step, and its density rule) | The collision kind's declared shape, and where a part's surface comes from | Kind `physics::collision_mesh`, `FORMAT_VERSION` 1, the ending `.collision`, the bytes `MeshSource::encode` writes, no dependency, one asset a region under `collision_name(region)` ("A region's collision", the cooked form; `tools/cook/README.md`, "The collision kind"). glTF carries no friction, restitution or collision groups, so a mesh source's export carries `MeshSurface::default()` unless `cook-mesh`'s rule comes to name a convention for stating another; every part of a region carries the same surface or the region is refused |
-| `budgets` | The bound on a region's collision inside the boundary, its refusal as a value and a counter, and the figures to set its number from; what the figure does not bound | `PhysicsConfig::region_collision_bytes` in cooked bytes, the store's size of a version, beside the region's budget of host bytes by `AllocTag`, which stands outside the boundary and is not this crate's; `CollisionRefusal::OverBudget`; `CollisionStats::{refusals, cooked_bytes, largest}`; the test that provokes it is in the table below. The density of a mesh's triangles under a body, which the snapshot, the copy and the step grow with, is bounded by the cook's density rule (`tools/cook/README.md`, "Its density") and by nothing here. Lane `cook-collision` holds the rule and its count; its two figures are provisional and `budgets`' to set beside this one; no loader and no bind reads them ("A region's collision", what a bound collision costs) |
+| `budgets` | The bound on a region's collision inside the boundary, its refusal as a value and a counter, and the figures to set its number from; what the figure does not bound | `PhysicsConfig::region_collision_bytes` in cooked bytes, the store's size of a version, beside the region's budget of host bytes by `AllocTag`, which stands outside the boundary and is not this crate's; `CollisionRefusal::OverBudget`; `CollisionStats::{refusals, cooked_bytes, largest}`; the test that provokes it is in the table below. The density of a mesh's triangles under a body, which the snapshot, the copy and the step grow with, is bounded by the cook's density rule (`tools/cook/README.md`, "Its density") and by nothing here. The cook holds the rule, and this crate its count and its two figures, `density_count`, `DENSITY_EDGE` and `DENSITY_LIMIT` ("A region's collision", the density count); the figures are provisional and `budgets`' to set beside this one; no loader and no bind reads them ("A region's collision", what a bound collision costs) |
 | `game-sim` (lane `characters`, criterion 5(a)) | 256 characters walking a cooked terrain's collision for 600 ticks, the hash equal on three platforms | A character's capsule is a row; the terrain is its region's bound collision, which it rests on and slides over as on a fixed collider; `Physics::cast_ray` down answers the collision's key and the ground's height; a contact's `other` is the collision's key, told from an entity by `Physics::collision_region` |
 | The scalar decision | Nothing here depends on the width | "The scalar" below |
 
@@ -911,14 +911,42 @@ rule" below names the test that holds each sentence)
   The cube holds what a body whose box is up to 1 m across reaches on Rapier, so such a
   body holds at most 32 manifolds against one region (`lactose-physics-rapier`'s README,
   "What grows with a mesh", has the reach). Of the table's rows the rule admits the
-  cells of 2 m and 1 m and refuses the three finer. The rule and its count are lane
-  `cook-collision`'s, checked on the region's assembled mesh (`tools/cook/README.md`,
-  "The collision kind"); the two figures are provisional, and `budgets` sets them. No
+  cells of 2 m and 1 m and refuses the three finer. The rule is the cook's, checked on
+  the region's assembled mesh (`tools/cook/README.md`, "The collision kind") by this
+  crate's count and figures ("The density count" below); the two figures are provisional,
+  and `budgets` sets them. No
   loader and no bind reads them, so the rule is no input to a simulation, and this crate
   states the cost and enforces no density. The rule bounds a body's share and not a
   world's: a slot's cost over a mesh is its bodies near the mesh times that share, and
   the bound of 64 on rows in a prediction world bounds how many bodies meet a mesh
   there, not how many triangles each meets.
+- **The density count.** `density_count(mesh: &MeshSource, edge: Scalar) -> DensityCount`
+  gives the greatest number of `mesh`'s triangles' bounding boxes that one window meets,
+  `boxes`, and the low corner of a window that reaches it, `corner`, the least such corner
+  by x, then y, then z. The rule's figures are `DENSITY_EDGE`, 1.25 m, and
+  `DENSITY_LIMIT`, 32, each a figure of the cook's rule, provisional and `budgets`' to set.
+  A triangle's box is closed. The window is a cube of edge `edge` and a fifth of it, 1.5 m
+  for `DENSITY_EDGE`, open on its far side: a box is in the window when, on every axis, its
+  high side is at or above the window's low corner and its low side is below the far side,
+  strictly, compared exactly and not as the sum rounds. Every closed cube of edge `edge`
+  lies in a window, so the count is never below the cube's greatest count, which the
+  solver's is never above; every window lies in a closed cube of edge 1.5 m, so the count is
+  never above that cube's. That is its margin, and the cook may refuse a region within it. A
+  flat sheet of square cells of 2 m, 1 m, 0.5 m or 0.25 m, two triangles a cell, whose
+  vertices are exact in binary, counts as the cube does, 8, 18, 32 and 98, wherever it is
+  laid; at 0.125 m it counts 338 against the cube's 288. A sheet whose vertices round may
+  count more, since the far side is compared exactly: moved by (0.1, 0, 0.3), the 0.5 m
+  sheet counts 50, where a cube of edge 1.25 m meets no more than 32 of its boxes, and the
+  0.25 m sheet 128. Its time and memory grow with the triangles and with how many boxes lie
+  near each, and not with a triangle's size: the boxes near each are found through a grid of
+  cells in levels of doubling edge, each box at the level of its size. In release on an Apple M1 at a load of
+  about 24, a 0.5 m sheet of 4,608 triangles took 33 ms, and of 131,072 triangles, a region
+  of 128 m, 0.65 s. Its arithmetic is IEEE addition, subtraction,
+  division, floor and comparison, so its answer is the same on every host, and it is a
+  function of the boxes and not of the triangles' order. It is stated for a mesh
+  `MeshSource::validate` accepts. It counts and refuses nothing, and nothing in this crate
+  calls it: its readers are the cook, which compares it with the limit, and
+  `lactose-physics-rapier`'s test of the rule in the solver (`src/density.rs`).
 - **Its key.** In a solver, in a query's hit and in an event's `other`, a region's
   collision is `collision_key(region)`: the cooked `Net` key of `xxh64`, seed zero, over
   the bytes `physics::region_collision` and the region's ID as eight little-endian bytes.
@@ -1129,7 +1157,7 @@ and neither collision method: the backend that binds no mesh.
 | Three readers at once. Four threads each run `conformance::mesh_queries` of one mesh in a loop, each from a `first` of its own so each asks in its own order, while a world that has the mesh bound steps, which steps once every reader has begun. Each reader also asks one ray between two readings of an epoch the stepping thread makes odd for the whole of each tick, and the test asserts that some ray was asked wholly inside a tick, which shows the queries ran while ticks did, though not that they ran beside the tick's own work, since a ray that wins a lock the tick takes while the tick waits for it counts: every value every thread returns equals the value one thread returned before any other started; the stepping world's hashes equal, tick for tick, those of the same run with no reader; and `structure_hash` and `holders` are afterwards what they were before. A cache that changes no answer, or any lock the tick takes, passes this test, and review holds that the query path takes none (`lactose-physics-rapier`'s `src/mesh.rs` holds no lock, cell or atomic): the backend's README states its structure's fields and what its pinned crates hold, and review holds the rest | `a_mesh_is_queried_from_four_threads_while_a_world_steps_on_it` | `lactose-physics-rapier`, `tests/collision.rs` |
 | No engine code reads a structure's count to decide anything, takes `&mut` through a shared structure, or asks a bound collider's shape for its mass | Bans in the boundary `clippy.toml`, which is one text copied into every boundary crate and pinned by `tools/xtask`: `Arc::strong_count`, `Arc::get_mut`, `Arc::make_mut`, `SharedShape::make_mut`, `Collider::shape_mut`, `Collider::volume` and `Collider::density`, in the reference file, every crate's copy and the pinned list together; `conformance::holders` carries the one `#[expect]` for the count, and a test that needs another states why | `crates/core/clippy.toml` and its copies; `tools/xtask/src/boundary.rs` |
 | A recorded session over a cooked mesh hashes equal on three platforms, in every SOUR mode: the world hashes, the physics hashes, `structure_hash` and `mesh_queries`' hash | `lactose_physics_rapier::sour::a_region_collision_is_recorded` and its `::physics` stream, listed in `tools/xtask/ci-policy.toml` in the same commit (D145) | `lactose-physics-rapier`, `tests/sour.rs` |
-| The cook writes the kind in the stated bytes: a source's export encodes and loads; a region's one mesh is written under its name, its parts in an order that is a function of the sources, and parts whose surfaces differ are refused; a region's collision over the cook's density rule (`tools/cook/README.md`, "Its density") is refused at the cook | `a_source_exports_its_collision_in_the_stated_bytes`, `the_export_reads_the_finest_level_alone`, `the_export_offsets_each_clusters_triangles_to_its_own_vertices` and `the_export_leaves_out_a_triangle_of_two_equal_positions`, `collision-impl`'s. Lane `cook-collision`'s: `the_collision_kind_writes_a_region_mesh_under_its_name`, and the density rule's two tests, which that lane names when it writes them: the cook's refusal of a region over the rule, by a mesh of equal triangles, and the manifolds a ball of radius 0.5 m holds on a mesh at the rule's limit, counted in the solver and never above the figure | `tools/cook`; the count in the solver, `lactose-physics-rapier`, `tests/collision.rs` |
+| The cook writes the kind in the stated bytes: a source's export encodes and loads; a region's one mesh is written under its name, its parts in an order that is a function of the sources, and parts whose surfaces differ are refused; a region's collision over the cook's density rule (`tools/cook/README.md`, "Its density") is refused at the cook | `a_source_exports_its_collision_in_the_stated_bytes`, `the_export_reads_the_finest_level_alone`, `the_export_offsets_each_clusters_triangles_to_its_own_vertices` and `the_export_leaves_out_a_triangle_of_two_equal_positions`, `collision-impl`'s. Lane `cook-collision`'s: `the_collision_kind_writes_a_region_mesh_under_its_name`, and the density rule's two tests: the cook's refusal of a region over the rule, by a mesh of equal triangles, `a_region_collision_over_the_density_rule_is_refused`, and the manifolds a ball of radius 0.5 m holds on a mesh at the rule's limit, counted in the solver and never above the figure, `a_body_holds_no_more_manifolds_than_the_density_rule_admits`; the count's own, in `src/density.rs` here | `tools/cook`, `tests/region.rs`; the count in the solver, `lactose-physics-rapier`, a unit test under its `src/`, `src/density.rs`, since no test outside that crate's `src/` can count a pair's manifolds in the backend's world |
 
 **The scalar** (architecture section 16)
 
@@ -1146,8 +1174,9 @@ and neither collision method: the backend that binds no mesh.
 
 ## Not in this crate yet
 
-- A region's collision cooked (D174): no asset of the kind is cooked until lane
-  `cook-collision`, and until then static scenery is primitives.
+- A region's terrain in its collision (D174): the cook writes a region's static scenery
+  into it, and a terrain's part joins the cook's list of the collision's parts (lane
+  `terrain-impl`).
 - A mesh as a `Collider` row's shape: a `ShapeKind::Mesh` with an `AssetRef<CollisionMesh>`
   field on `Shape`, for a mesh that moves, is instanced or belongs to an entity. Not built,
   by decision (D174): a region's cooked scenery is bound with no row, so nothing needs
@@ -1173,9 +1202,14 @@ and neither collision method: the backend that binds no mesh.
   not one of the mesh rules of `MeshSource::validate`, and a mesh over it loads and binds
   as any other: this crate has no `PhysicsConfig` term and no `CollisionRefusal` for
   density. What would bring one is a mesh that reaches a store from a cook other than the
-  tree's, which moves the check to the bind. The count the rule needs is `cook-collision`'s
-  to write; one written in this crate, beside `MeshSource::validate` and not in it, is an
-  amendment of this surface that lane's merge calls out (architecture section 20).
+  tree's, which moves the check to the bind. The count the rule needs is in this crate,
+  beside `MeshSource::validate` and not in it, with the rule's two figures as constants
+  (`density_count`, `DENSITY_EDGE`, `DENSITY_LIMIT`): lane `cook-collision`'s amendment of this
+  surface (architecture section 20). They are here so that the cook and the solver's test in
+  `lactose-physics-rapier` read one count and one pair of figures, and a figure `budgets`
+  moves moves both. Nothing a world runs calls the count or reads a figure: no loader, no
+  bind, no `validate` and no `encode`. The count refuses nothing, and the comparison with the
+  limit is the cook's.
 - Several colliders on one body: child rows carrying `Collider` and a reference to the
   body, when a shape needs it. One collider per entity today.
 - Continuous collision detection for fast projectiles: a `RigidBody` field with a schema
