@@ -109,9 +109,9 @@ pub struct Placement {
 }
 
 impl Field {
-    /// `field-500k` with the defaults `cull` fits from: 500,000 instances of which 50,000
+    /// `field-500k` with the defaults `cull` fitted: 500,000 instances of which 50,000
     /// move, at 4 m, three levels of 1,024, 128 and 16 triangles switching at projected
-    /// sizes 0.1 and 0.025, a range of 1,500 m, and the stations `near`, `far` and `away`
+    /// sizes 0.1 and 0.025, a range of 1,100 m, and the stations `near`, `far` and `away`
     /// (`README.md`, "The field").
     #[must_use]
     pub fn field_500k() -> Self {
@@ -135,12 +135,12 @@ impl Field {
                 Level { triangles: 128, switch: 0.025 },
                 Level { triangles: 16, switch: 0.0 },
             ],
-            range: 1500.0,
+            range: 1100.0,
             projection: Projection { fov_y: core::f32::consts::FRAC_PI_3, near: 0.1, far: 4000.0 },
             extent: Extent { width: 2560, height: 1440 },
             stations: vec![
                 station("near", at(0.0, 1.7, 0.0), 0.0, 0.0),
-                station("far", at(0.0, 0.0, 1400.0), -0.3, 300.0),
+                station("far", at(0.0, 0.0, 1150.0), -0.3, 300.0),
                 station("away", at(0.0, 1.7, -1430.0), 0.0, 0.0),
             ],
         }

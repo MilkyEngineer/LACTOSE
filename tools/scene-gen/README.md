@@ -14,7 +14,7 @@ are written against.
 
 **Status: `field-500k` and its reduced form.** The mesh sources, the placements, the
 stations, the builder's meshes and static block. A station's count calls `ViewData::cull`,
-which is `cull`'s and a `todo!()` until that lane merges ("Not in this crate yet").
+which is `cull`'s.
 
 ## Surface
 
@@ -51,8 +51,11 @@ of the scene that holds it.
 
 Decision 5.1 of the milestone 3 plan: instances on a jittered grid, 64 meshes of authored levels
 of detail drawn through four pipelines, and three stations. Its weight is these parameters, and
-no lane's constant: `cull` fits the stations' poses and the range to its count and checks them
-in as the defaults here.
+no lane's constant: `cull` fitted the stations' poses and the range to its count, and they are
+the defaults here. By `ViewData::cull`'s rule, as `count` takes it, `near` draws 1,031,472
+triangles of 60,540 survivors at every level and `far` 966,080 of 60,380, the coarsest level
+alone: each within a tenth of 1,000,000, which `station::each_station_counts_by_the_cull`
+holds.
 
 | Parameter | `field-500k` | Moves |
 |---|---|---|
@@ -62,7 +65,7 @@ in as the defaults here.
 | `spacing` | 4 m | the placements |
 | `levels[i].triangles` | 1,024, 128, 16 | every mesh source, text and buffer |
 | `levels[i].switch` | 0.1, 0.025, 0 | every mesh source's text |
-| `range` | 1,500 m | every station |
+| `range` | 1,100 m | every station |
 | `projection` | `fov_y` pi/3, `near` 0.1 m, `far` 4,000 m | every station |
 | `extent` | 2560 by 1440 | every station |
 | each station's pose | below | that station |
@@ -74,7 +77,7 @@ looks along -z:
 | Station | Pivot | Pitch | Boom |
 |---|---|---|---|
 | `near` | (0, 1.7, 0): in the field, at eye height | 0 | 0 |
-| `far` | (0, 0, 1400): above the field's +z edge, looking down it | -0.3 | 300 m |
+| `far` | (0, 0, 1150): its eye 89 m up and 25 m beyond the field's +z edge, looking down it | -0.3 | 300 m |
 | `away` | (0, 1.7, -1430): beyond the field's -z edge, looking out of it | 0 | 0 |
 
 `Field::validate` refuses (`InvalidData`, naming the parameter): no instance, or more moving
@@ -231,9 +234,6 @@ states which scenes write one.
 
 ## Not in this crate yet
 
-- **The station count** calls `ViewData::cull`, a `todo!()` until `cull` merges: the test
-  `station::each_station_counts_by_the_cull`, on `field-500k`, whose stations they are, is
-  ignored until then, and `cull` turns it on with the counts it fits.
 - **The block's bytes.** `block` returns the value, which has passed `StaticBlock::validate`.
   Its bytes are `StaticBlock::encode` of that value once `cook-region` writes that body, a
   `todo!()` until then, and this crate adds nothing for them: `cook-region` and `stream-impl`
