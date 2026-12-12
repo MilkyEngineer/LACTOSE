@@ -3436,26 +3436,47 @@ retag makes over 100,000 held slots, and how a cycle of regions fragments each p
 
 **The frame's cost by stage** (`cull`, decision 5.1's band) was read on the M1 on native
 Metal without a validator, at 2560 by 1440 with no lighting, by the milestone 3 plan's
-method: 10 s back to back, then 60 frames each submitted as the last completes.
-`device::cull::the_frames_gpu_time_at_each_station_and_weight` reads the frame, run by name
-with `LACTOSE_GPU_CURVE` set to its rounds. The stages are Metal counter samples at each
-pass's boundaries, from a build instrumented for it and not committed. Each figure below is
-the range of two rounds' medians over the 60 frames, in ms (`away`'s stages, one round's).
-The geometry pass's two stages overlap, so the pass is less than their sum:
+method, on 12 December 2026 with nothing else running (load averages 2.91 at the hold's start
+and 2.45 at its end). `device::cull::the_frames_gpu_time_at_each_station_and_weight` reads
+it, run by name with `LACTOSE_GPU_CURVE` set to its rounds: at each station 10 s back to back,
+then 60 frames, each prepared and recorded while the one before it is on the GPU and
+submitted when that one completes, with 50,000 rows moved every frame. Each frame's time is
+`MetalDevice::gpu_time`'s; the idle interval is the time from one submit to the next less
+the first frame's time, and the preparation is the host's open, write, `prepare`,
+declaration and record of one frame. Each figure is the range of three rounds' medians over
+the 60 frames, in ms:
 
-| Station, triangles | Reset, cull, finish | Compaction | Vertex | Fragment | Geometry pass | Frame |
-|---|---|---|---|---|---|---|
-| `away`, none | 0.82 | 0.01 | 0.00 | 0.22 | 0.24 | 1.13 |
-| `far`, 499,984 | 1.02-1.15 | 0.19-0.25 | 0.73-0.95 | 2.33-3.06 | 3.26-4.22 | 4.55-5.81 |
-| `far`, 966,080 | 1.10-1.13 | 0.35-0.47 | 1.32-1.70 | 3.20-3.77 | 4.76-5.31 | 6.23-7.03 |
-| `near`, 1,031,472 | 0.96-1.12 | 0.37-0.48 | 1.39-1.69 | 1.87-2.37 | 3.31-4.01 | 4.79-5.63 |
-| `far`, 1,500,000 | 1.27-1.30 | 0.72 | 2.43-2.49 | 4.34-4.71 | 6.66-7.26 | 8.72-9.37 |
-| `far`, 2,000,000 | 1.07-1.46 | 0.72-0.96 | 2.52-3.15 | 3.73-4.71 | 6.30-7.88 | 8.20-10.37 |
+| Station, triangles | Frame | Idle interval | Preparation |
+|---|---|---|---|
+| `away`, none | 1.87-1.89 | 3.88-3.95 | 5.72-5.80 |
+| `far`, 499,984 | 4.42-4.46 | 1.52-1.58 | 5.91-5.98 |
+| `far`, 966,080 | 4.67-4.81 | 1.38-1.57 | 6.14-6.19 |
+| `near`, 1,031,488 | 4.57-4.73 | 1.45-1.75 | 6.18-6.27 |
+| `far`, 1,500,000 | 5.34-5.74 | 0.98-1.13 | 6.31-6.85 |
+| `far`, 2,000,000 | 6.26-7.21 | 0.35-0.37 | 6.51-7.25 |
 
-The machine's speed moved by 1.5 times within one hold of the GPU and 1.8 times across
-four, under other agents' load, so the absolute figures are of that day.
-`docs/verification.md`'s row on the band gives the curve's eight rounds and its ratio to
-`reviewer-gpu`'s sketch, run beside it in the same holds.
+The preparation outlasts the frame at every station, so each frame waits on the host and
+the remainder is idle however the loop is ordered. The reading's binary is built with the
+workspace's crates optimised as their dependencies are (`--config
+profile.dev.opt-level=3`); at the dev profile's level 1, at `far` in an earlier hold, the
+preparation read 15.9 ms, the idle interval 6.7 ms and the frame 9.06 ms.
+
+The stages are Metal counter samples at each pass's boundaries, from a build instrumented
+for it and not committed, one round's medians in the same hold. The instrumented frame is
+slower than the committed one, and the geometry pass's two stages overlap, so the pass is
+less than their sum:
+
+| Station, triangles | Scatter | Reset, cull, finish | Compaction | Vertex | Fragment | Geometry pass | Frame |
+|---|---|---|---|---|---|---|---|
+| `away`, none | 0.30 | 1.09 | 0.01 | <0.01 | 0.40 | 0.42 | 1.92 |
+| `far`, 966,080 | 0.29 | 0.92 | 0.29 | 1.16 | 2.26 | 3.53 | 5.19 |
+| `near`, 1,031,472 | 0.29 | 1.01 | 0.37 | 1.38 | 1.72 | 3.11 | 4.86 |
+
+`reviewer-gpu`'s sketch, run beside it in the same hold, read 3.945 ms at `far` before the
+rounds and 4.150 ms after them, and 1.683 ms at `away`. At `far` its stages are the frame's
+but for the scatter, 0.19 ms, and the fragment stage, 1.25 ms with its lighting pass against
+the frame's 2.26 ms without one. `docs/verification.md`'s row on the band gives the reading
+against the band.
 
 ### The G-buffer's proof
 

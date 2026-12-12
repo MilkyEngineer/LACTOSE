@@ -1667,17 +1667,28 @@ fn range_for(content: &Content, far: &Station, weight: u64) -> f32 {
 }
 
 /// The frame without the lighting on native Metal, by the method of the milestone 3
-/// plan's `scene-500k`: ten seconds of frames submitted back to back, then sixty, each
-/// submitted as soon as the one before it completes and recorded while it runs, so that
-/// nothing on the host is between them but the wait, the latch and the submit. A frame's
-/// GPU time is from its first command buffer's GPU start to its last's GPU end
-/// (`MetalDevice::gpu_time`), at 2560 by 1440. The readings: `away`; `far` at 500,000,
+/// plan's `scene-500k` as D170's addendum reads it. At each reading, ten seconds of frames
+/// submitted back to back, without waiting for one to complete; then, with no pause, sixty,
+/// each prepared and recorded while the one before it is on the GPU and submitted when that
+/// one has completed. Every frame writes the field's moving rows, each moved since the frame
+/// before, so that the frame scatters them as the criterion's does. A frame's GPU time is
+/// from its first command buffer's GPU start to its last's GPU end
+/// (`MetalDevice::gpu_time`), at 2560 by 1440; its idle interval is the time from its
+/// submit to the next frame's less its GPU time. The readings: `away`; `far` at 500,000,
 /// 1,000,000, 1,500,000 and 2,000,000 triangles, only the range moved; and `near`; each
-/// on a renderer of its own. The run prints each one's median, least, 90th percentile and
-/// greatest, and the host's interval from a frame's end to the next one's submit.
+/// on a renderer of its own. The run prints each one's triangles, median, least, ninth
+/// decile and greatest, the idle interval's median and greatest, and those of the host's
+/// preparation of a frame: its open, its rows' write, `prepare`, the declaration and the
+/// record. Where the preparation outlasts the frame, the remainder is idle however the loop
+/// is ordered, so the reading is built with the workspace's crates optimised as their
+/// dependencies are (`--config profile.dev.opt-level=3`).
 ///
 /// A measurement, not a check: it runs where `LACTOSE_GPU_CURVE` names a count of rounds,
-/// on native Metal without a validator, and anywhere else says it skipped.
+/// on native Metal without a validator, and anywhere else says it skipped. Where
+/// `LACTOSE_GPU_CURVE_AT` names stations (`far,near`), it reads those alone, at the field's
+/// own range. Where `LACTOSE_GPU_CURVE_GAPS` names milliseconds (`1,2,5`), it then reads
+/// `far` at the field's own range once for each, with that wait added between a frame's
+/// completion and the next one's submit.
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "needs a GPU; run by `cargo xtask gpu`"]
@@ -1693,6 +1704,14 @@ fn the_frames_gpu_time_at_each_station_and_weight() {
         return;
     };
     let rounds: usize = rounds.parse().expect("LACTOSE_GPU_CURVE is a count of rounds");
+    let listed = |name: &str| std::env::var(name).ok().filter(|list| !list.is_empty());
+    let stations: Option<Vec<&'static str>> = listed("LACTOSE_GPU_CURVE_AT").map(|list| {
+        let named = |at: &str| ["away", "far", "near"].into_iter().find(|&name| name == at);
+        list.split(',').map(|at| named(at).expect("away, far or near")).collect()
+    });
+    let gaps: Vec<u64> = listed("LACTOSE_GPU_CURVE_GAPS").map_or_else(Vec::new, |list| {
+        list.split(',').map(|ms| ms.parse().expect("whole milliseconds")).collect()
+    });
     // A validator serialises the GPU's work and slows it: such a reading is not the frame's.
     let validated = ["MTL_DEBUG_LAYER", "MTL_SHADER_VALIDATION"]
         .iter()
@@ -1714,16 +1733,37 @@ fn the_frames_gpu_time_at_each_station_and_weight() {
     let field = &content.field;
     let far = field.stations.iter().find(|s| s.name == "far").expect("far").clone();
     let own = field.range;
-    let mut readings = vec![("away", 0, own)];
-    for weight in [500_000, 1_000_000, 1_500_000, 2_000_000] {
-        // The 1,000,000 weight is the field's own range.
-        let range = if weight == 1_000_000 { own } else { range_for(&content, &far, weight) };
-        readings.push(("far", weight, range));
+    // The 1,000,000 weight is the field's own range; `away` draws nothing at it.
+    let weight_of = |name: &str| if name == "away" { 0 } else { 1_000_000 };
+    let mut readings: Vec<(&str, u64, f32, Duration)> = Vec::new();
+    if let Some(stations) = stations {
+        readings
+            .extend(stations.into_iter().map(|name| (name, weight_of(name), own, Duration::ZERO)));
+    } else {
+        readings.push(("away", 0, own, Duration::ZERO));
+        for weight in [500_000, 1_000_000, 1_500_000, 2_000_000] {
+            let range = if weight == 1_000_000 { own } else { range_for(&content, &far, weight) };
+            readings.push(("far", weight, range, Duration::ZERO));
+        }
+        readings.push(("near", 1_000_000, own, Duration::ZERO));
     }
-    readings.push(("near", 1_000_000, own));
+    readings.extend(gaps.into_iter().map(|ms| ("far", 1_000_000, own, Duration::from_millis(ms))));
+    // Two sets of the moving rows, the second each a centimetre along x from the first: a
+    // frame writes the set its tick does not share with the frame before.
+    let still = moving_rows(&content);
+    let moved: Vec<InstanceRow> = still
+        .iter()
+        .map(|row| {
+            let mut row = *row;
+            row.transform.position.offset[0] += 0.01;
+            row
+        })
+        .collect();
+    let sets = Arc::new([still, moved]);
     for round in 0..rounds {
-        for &(name, weight, range) in &readings {
+        for &(name, weight, range, gap) in &readings {
             let (content, device, far) = (Arc::clone(&content), Arc::clone(&device), far.clone());
+            let held = Arc::clone(&sets);
             // Each phase a job of its own, within `in_job`'s bound.
             let (mut rig, pose) = in_job(&executor, move |ctx| {
                 let field = &content.field;
@@ -1732,44 +1772,56 @@ fn the_frames_gpu_time_at_each_station_and_weight() {
                 ranged.range = range;
                 // `away` draws nothing: its capacities are `far`'s at the same range.
                 let needed = content.needed(&[ranged.view(at), ranged.view(&far)]);
-                let rows = moving_rows(&content);
                 let statics = field.instances - field.moving;
-                let mut rig = Rig::new(&device, &content, statics, rows.len() as u32, needed);
+                let rows = held[0].len() as u32;
+                let mut rig = Rig::new(&device, &content, statics, rows, needed);
                 rig.range = range;
                 let pose = Pose::of(at);
-                rig.pass(&rows, &[]);
+                rig.pass(&held[0], &[]);
                 rig.arrive(ctx, &content.assets(true), pose);
                 (rig, pose)
             });
-            let (mut rig, warmed, last) = in_job(&executor, move |ctx| {
+            let (held, metal) = (Arc::clone(&sets), Arc::clone(&metal));
+            in_job(&executor, move |ctx| {
+                let device = Arc::clone(rig.device());
+                // The next frame opened, its moved rows written, prepared and recorded.
+                let moved = |rig: &mut Rig, ctx: &mut JobContext<'_>| {
+                    rig.pass(&held[(rig.tick % 2) as usize], &[]);
+                    rig.record(ctx, false).0
+                };
                 let started = Instant::now();
                 let mut warmed = 0;
                 let mut last = None;
                 while started.elapsed() < Duration::from_secs(10) {
-                    let (recorded, _) = rig.record(ctx, false);
+                    let recorded = moved(&mut rig, ctx);
                     last = Some(rig.send(recorded, pose).0);
                     warmed += 1;
                 }
-                (rig, warmed, last.expect("a frame"))
-            });
-            let metal = Arc::clone(&metal);
-            in_job(&executor, move |ctx| {
-                let device = Arc::clone(rig.device());
-                assert!(device.wait_timeline(last, PATIENCE).expect("a wait"), "the warm-up");
+                let mut waited = last.expect("a frame");
+                let mut recorded = moved(&mut rig, ctx);
                 let mut frames = Vec::new();
-                let mut intervals = Vec::new();
-                let (mut recorded, _) = rig.record(ctx, false);
-                let mut ended = Instant::now();
-                for _ in 0..60 {
+                let mut submits = Vec::new();
+                let mut prepared = Vec::new();
+                // Sixty frames and a sixty-first, whose submit closes the sixtieth's interval.
+                for sent in 0..=60 {
+                    assert!(device.wait_timeline(waited, PATIENCE).expect("a wait"), "a frame");
+                    let completed = Instant::now();
+                    while completed.elapsed() < gap {
+                        core::hint::spin_loop();
+                    }
                     let (point, _) = rig.send(recorded, pose);
-                    intervals.push(ended.elapsed().as_secs_f64() * 1e6);
+                    submits.push(Instant::now());
                     frames.push(rig.graph.last_frame_points().to_vec());
-                    recorded = rig.record(ctx, false).0;
-                    assert!(device.wait_timeline(point, PATIENCE).expect("a wait"), "a frame");
-                    ended = Instant::now();
+                    waited = point;
+                    if sent == 60 {
+                        break;
+                    }
+                    let began = Instant::now();
+                    recorded = moved(&mut rig, ctx);
+                    prepared.push(began.elapsed().as_secs_f64() * 1e3);
                 }
-                let (point, _) = rig.send(recorded, pose);
-                assert!(device.wait_timeline(point, PATIENCE).expect("a wait"), "a frame");
+                assert!(device.wait_timeline(waited, PATIENCE).expect("a wait"), "a frame");
+                frames.pop();
                 // Read once every frame has ended, so that none is refused as pending.
                 let mut times: Vec<f64> = frames
                     .iter()
@@ -1778,28 +1830,39 @@ fn the_frames_gpu_time_at_each_station_and_weight() {
                         time.expect("no frame overlaps another").as_secs_f64() * 1e3
                     })
                     .collect();
+                let mut idle: Vec<f64> = times
+                    .iter()
+                    .zip(submits.windows(2))
+                    .map(|(time, pair)| (pair[1] - pair[0]).as_secs_f64() * 1e3 - time)
+                    .collect();
                 let read = rig.frame(ctx, pose, true).expect("a read");
                 rig.open();
                 let overflowed = rig.renderer.scene_stats().overflow_frames;
                 assert_eq!(overflowed, 0, "{name} at {weight} is within its capacities");
                 let triangles: u64 = read.counts.reserved.iter().map(|&t| u64::from(t)).sum();
                 times.sort_by(f64::total_cmp);
-                intervals.sort_by(f64::total_cmp);
+                idle.sort_by(f64::total_cmp);
+                prepared.sort_by(f64::total_cmp);
                 let at = |values: &[f64], q: f64| {
                     values[((values.len() - 1) as f64 * q).round() as usize]
                 };
                 eprintln!(
-                    "round {round}, {name} at {weight}: range {range:.1} m, {triangles} \
-                     triangles of {} instances; {warmed} frames back to back in 10 s; 60 serial: \
-                     median {:.3} ms, least {:.3}, p90 {:.3}, greatest {:.3}; the host's \
-                     interval median {:.0} us, greatest {:.0}",
+                    "round {round}, {name} at {weight}, {} ms added: range {range:.1} m, \
+                     {triangles} triangles of {} instances, {} rows moved a frame; {warmed} \
+                     frames back to back in 10 s; 60 serial: median {:.3} ms, least {:.3}, \
+                     p90 {:.3}, greatest {:.3}; idle interval median {:.3} ms, greatest {:.3}; \
+                     preparation median {:.3} ms, greatest {:.3}",
+                    gap.as_millis(),
                     read.counts.instances,
+                    held[0].len(),
                     at(&times, 0.5),
                     at(&times, 0.0),
                     at(&times, 0.9),
                     at(&times, 1.0),
-                    at(&intervals, 0.5),
-                    at(&intervals, 1.0),
+                    at(&idle, 0.5),
+                    at(&idle, 1.0),
+                    at(&prepared, 0.5),
+                    at(&prepared, 1.0),
                 );
                 rig.renderer.prepare().expect("the frame prepares");
                 rig.renderer.torn();
