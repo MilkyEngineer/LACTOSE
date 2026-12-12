@@ -14,7 +14,7 @@ use lactose_asset_api::{
     Asset, AssetCatalog, AssetFailure, AssetRef, AssetSet, CookedAsset, ErasedLoader, LoadPriority,
     Loader, PinnedTable, PublishedAssets, Readiness,
 };
-use lactose_bundle::Baseline;
+use lactose_bundle::{BASELINE_FORMAT_VERSION, Baseline};
 use lactose_core::ErrorKind;
 use lactose_ecs::{RegionConfig, RegionId, RegionMode, WorldKind};
 use lactose_sim::{SimulationBuilder, TypeTable};
@@ -47,6 +47,17 @@ fn the_name_and_the_id_are_golden() {
     assert_eq!(cooked.header.format_version(), 3);
     assert!(cooked.header.dependencies().is_empty());
     assert_eq!(cooked.bytes, baseline(&["x"]).encode());
+}
+
+/// The kind's format version is the document's, in the same change: the constant, and the
+/// version a cooked baseline's header carries against the one its bytes carry, in bytes four
+/// and five.
+#[test]
+fn the_kinds_version_is_the_documents() {
+    assert_eq!(RegionBaseline::FORMAT_VERSION, u32::from(BASELINE_FORMAT_VERSION));
+    let (_, cooked) = RegionBaseline::cook(&baseline(&["x"]));
+    let in_bytes = u16::from_le_bytes([cooked.bytes[4], cooked.bytes[5]]);
+    assert_eq!(cooked.header.format_version(), u32::from(in_bytes));
 }
 
 #[test]

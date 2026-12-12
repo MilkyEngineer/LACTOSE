@@ -10,6 +10,8 @@ use lactose_asset_api::{AssetId, CookedAsset};
 use lactose_bundle::{Baseline, LayoutEntry, RegionLayout};
 use lactose_cook::cook_in_memory;
 use lactose_math::Scalar;
+use lactose_physics_api::Transform;
+use lactose_reflect::Reflect;
 use lactose_renderer::StaticBlock;
 use lactose_scene_gen::{Field, MESHES, Placement};
 
@@ -78,7 +80,8 @@ fn mesh(index: u32) -> AssetId {
 
 /// Each region's cooked block equals `StaticBlock::encode` of the builder's block of the
 /// region's placements, byte for byte, and its baseline holds a row for each of its moving
-/// placements; every occupied cell is a region of the layout, and no other is.
+/// placements, whose transform holds the placement's bits; every occupied cell is a region of
+/// the layout, and no other is.
 fn blocks_equal_the_builders(field: Field) -> usize {
     let builder = field.cook().unwrap();
     let cooked = Cooked::of(field);
@@ -91,8 +94,21 @@ fn blocks_equal_the_builders(field: Field) -> usize {
         assert!(*bytes == block.encode(), "the block of the region at {cell:?}");
         assert_eq!(StaticBlock::decode(bytes).unwrap(), block, "{cell:?}");
         let baseline = cooked.baseline(entry);
-        let rows: usize = baseline.archetypes().iter().map(|archetype| archetype.ids().len()).sum();
-        assert_eq!(rows, placements.iter().filter(|p| p.moving).count(), "{cell:?}");
+        // The rows are in the baseline's order, by ID, so the transforms compare as sorted
+        // byte strings.
+        let mut rows: Vec<&[u8]> = (baseline.archetypes().iter())
+            .flat_map(|archetype| {
+                let column = archetype.column(Transform::KEY).expect("a row's transform");
+                column.bytes.chunks_exact(column.element_size as usize)
+            })
+            .collect();
+        let mut expected: Vec<&[u8]> = (placements.iter())
+            .filter(|p| p.moving)
+            .map(|p| bytemuck::bytes_of(&p.transform))
+            .collect();
+        rows.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(rows, expected, "{cell:?}: a row's transform holds its placement's bits");
     }
     regions.len()
 }

@@ -33,6 +33,8 @@ lactose-renderer.workspace = true
 lactose-rhi-api.workspace = true
 
 [dev-dependencies]
+# A row's component bytes, held to the placement's transform's by the scene source's tests.
+bytemuck.workspace = true
 # `RegionBaseline::name`, the name a region's baseline is published under.
 lactose-asset.workspace = true
 # A cooked region's baseline and the region layout, read back by the scene source's tests.
@@ -41,6 +43,8 @@ lactose-bundle.workspace = true
 # `Executor::block_on` as RICOTTA drives it.
 lactose-io.workspace = true
 lactose-task.workspace = true
+# `Reflect::KEY`, which names a row's transform column.
+lactose-reflect.workspace = true
 
 # The integration tests as one test binary, whose root declares the files of tests/ as
 # modules (D150).

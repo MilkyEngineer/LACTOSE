@@ -112,9 +112,9 @@ converts a document from one format to another.
 
 | Document | Magic | This build | What moves it next | Rule when it moves |
 |---|---|---|---|---|
-| `Baseline` | `LBAS` | 3 | Nothing in milestone 3. Format 3 (`cook-region`, D175) added the spawnable set, a second ID list after the asset set | `BASELINE_FORMAT_VERSION` and `lactose_asset::RegionBaseline`'s `FORMAT_VERSION` move in one change, which `lactose-asset`'s tests hold; a baseline of another format is refused and re-cooked; the change pins golden bytes for the new format and a test that the old format's bytes are refused (`a_format_2_baseline_is_refused_and_a_format_2_overlay_is_read`) |
+| `Baseline` | `LBAS` | 3 | Nothing in milestone 3. Format 3 (`cook-region`, D175) added the spawnable set, a second ID list after the asset set | `BASELINE_FORMAT_VERSION` and `lactose_asset::RegionBaseline`'s `FORMAT_VERSION` move in one change, which `lactose-asset`'s `the_kinds_version_is_the_documents` holds; a baseline of another format is refused and re-cooked; the change pins golden bytes for the new format and a test that the old format's bytes are refused (`a_format_2_baseline_is_refused_and_a_format_2_overlay_is_read`) |
 | `Overlay` | `LOVL` | 2 | Nothing in milestone 3 | An overlay names its baseline by content hash and holds none of its bytes, so the baseline's format 3 did not move it: a save's sections and a relevance message kept their bytes, and `overlay_matches_its_golden_bytes` did not change in `cook-region`'s diff |
-| `RegionLayout` | `LLAY` | 1 | Nothing in milestone 3. New at format 1 (`cook-region`, D175) | Its golden bytes are `layout_matches_its_golden_bytes`'; `RegionLayout`'s `Asset::FORMAT_VERSION` is `LAYOUT_FORMAT_VERSION` by definition |
+| `RegionLayout` | `LLAY` | 1 | Nothing in milestone 3. New at format 1 (`cook-region`, D175) | `layout_matches_its_golden_bytes` pins its golden bytes; `RegionLayout`'s `Asset::FORMAT_VERSION` is `LAYOUT_FORMAT_VERSION` by definition |
 
 Before D175 the two documents shared one private version constant, both at 2. Splitting it
 changed no byte: the golden bytes of `tests/format.rs` are the ones they were.
@@ -159,12 +159,12 @@ of everything before it at the end. This build writes and reads format 3 of the 
 which added the spawnable set, format 2 of the overlay, which added the layout digest to each
 schema of the table, and format 1 of the layout; a document of another format is refused
 with `VersionMismatch`, so a document cooked before it is re-cooked ("Formats" above has
-each kind's version and what moves it). That trailing hash is the
-content hash, and a document keeps it, so `content_hash` and `digest` cost nothing. The
-layout tables are in the crate documentation and on `Baseline`, `Overlay` and
-`RegionLayout`; golden bytes for the baseline, with and without a spawnable set, the overlay
-and the layout are pinned in `tests/format.rs`. Compression is
-not part of the format: `io` and `persist` wrap these bytes.
+each kind's version and what moves it). That trailing hash is the content hash, and a
+document keeps it, so `content_hash` and `digest` cost nothing. The layout tables are in the
+crate documentation and on `Baseline`, `Overlay` and `RegionLayout`; golden bytes for the
+baseline, with and without a spawnable set, the overlay and the layout are pinned in
+`tests/format.rs`. Compression is not part of the format: `io` and `persist` wrap these
+bytes.
 
 **Untrusted input.** `decode` returns `lactose_core::Error` and never panics. It refuses more
 than `MAX_DOCUMENT_BYTES` (256 MiB) before reading anything, checks every count against the
