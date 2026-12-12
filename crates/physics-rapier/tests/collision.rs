@@ -297,8 +297,10 @@ fn hashes(h: &Harness) -> (Tick, u64, u64) {
 /// the world's hashes and the mesh's own hash are those of each alone. The stepping thread
 /// makes an epoch odd for the whole of each tick, and a reader counts a single ray it asked
 /// between two equal odd readings of it: a ray asked wholly inside a tick. The test asserts
-/// one was, so a lock held for the whole tick that queries wait on fails it; a lock held over
-/// part of the step only, released before the tick returns, would not.
+/// one was, which shows the queries ran while ticks did. It does not show they ran beside the
+/// tick's own work: a lock the tick takes, over the whole tick or any part of it, passes,
+/// since a ray that wins the lock while the tick waits for it counts. Review holds that the
+/// query path takes none (`src/mesh.rs` holds no lock, cell or atomic).
 #[test]
 #[expect(
     clippy::disallowed_methods,

@@ -409,10 +409,10 @@ leaves to this backend:
   and 6.5, 6.4 and 6.7 µs. A first set at load averages of 38.20, 23.16 and 19.69 read an
   awake take of 100.1 to 105.8 µs on the sheet and 19.0 to 21.6 µs on the floor, and a
   later set at 8.26, 6.47 and 9.84 one of 85.9, 85.9 and 88.5 µs on the sheet and 16.3,
-  16.8 and 15.9 µs on the floor. So a slot's take over a sheet at the rule's limit
-  reaches architecture section 22's 100 µs while the balls are awake at loads of 13 and
-  over, and comes within 15% of it at 8, a finding for `budgets`, which owes a quiet
-  re-read, and the manifolds and not the contact points carry it: 32 times the floor's
+  16.8 and 15.9 µs on the floor. So a slot's take over a sheet at the rule's limit, while
+  the balls are awake, is a median take of 84 to 104 µs at loads 8 to 18, and 100 to 106
+  at 38, none of them quiet, against architecture section 22's 100 µs: a finding for
+  `budgets`, which owes a quiet re-read, and the manifolds and not the contact points carry it: 32 times the floor's
   manifolds and 6 times its points cost 5 to 6 times its take. One write of the backend's
   bytes took at the median 195.8 to 208.5 µs awake and 180.4 to 181.7 µs asleep on the
   sheet, 408,369 bytes, against 50.9 to 51.8 µs and 50.9 to 51.2 µs on the floor, 95,991
