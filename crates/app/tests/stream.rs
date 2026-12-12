@@ -1,0 +1,929 @@
+//! Region streaming over the store (README, "Streaming"; D175): the driver's rules, each
+//! on the driver itself over a store whose answers the test gates.
+//!
+//! **Status: facade.** Every test here is written against the final signatures and
+//! `#[ignore]`d with the lane `stream-impl`, which owes the bodies; `content`, which
+//! cooks a world into a store, is `todo!()` until that lane gives this crate
+//! `lactose-asset` (the region baseline's kind and its loader), and every test begins
+//! with it. So no test that runs today reaches a `todo!()`. The tests that record under
+//! SOUR, criterion 4's with its control among them, and the tests of a hold's name are
+//! `stream-impl`'s to add beside these. The tests of the scene's turn over the renderer
+//! itself are its to add in `lactose-app-client`, whose tests name the null backend the
+//! renderer runs on there and this crate's do not (README, "Proof for D175").
+//!
+//! Two things delay a load here, and they are not the same. A [`Gate`] answers `Pending`
+//! in the store's place: the store behind it has finished, and the test decides when the
+//! driver hears of it. [`Loads`] keeps the store's own loads from ending, so every answer
+//! is the store's own for a load in flight: what the test of the store's refusal needs,
+//! since the answer it is about is the one a store gives a hold taken to try again.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::Duration;
+
+use lactose_app::{
+    CookedWorld, RegionScene, StoredRegion, StreamBudget, StreamConfig, StreamFrame, StreamPace,
+    StreamRefusal, Streamer, Workers, simulation_loaders, start_executor,
+};
+use lactose_asset_api::{
+    Asset, AssetCatalog, AssetFailure, AssetId, AssetKind, AssetResidency, AssetSet, AssetVersion,
+    Budgets, ErasedLoader, HoldId, LoadPriority, MemoryBudget, PinnedTable, PublishedAssets,
+    Readiness, ResidencyStats, UntypedHandle, VersionTable,
+};
+use lactose_bundle::{Baseline, ComponentData};
+use lactose_core::{AllocTag, ComponentKey, Error, ErrorKind, Result, Tick};
+use lactose_ecs::{RegionConfig, RegionId, RegionMode, WorldBuilder, WorldKind};
+use lactose_persist::{Migrations, SchemaTable};
+use lactose_reflect::Registry;
+use lactose_sim::{RegionExport, RegionUrgency, ResidentAssets, TickInput};
+use lactose_task::Executor;
+
+const A: RegionId = RegionId(1);
+const B: RegionId = RegionId(2);
+const C: RegionId = RegionId(3);
+
+/// A store in front of another, whose holds answer `Pending` while an asset of their set
+/// is closed here: how a test delays one asset, and ends two regions' loads in either
+/// order. Opening moves the generation, as a store's own publish does. Its lookups agree
+/// with each other as a store's do: a closed asset is `Pending` to `newest` as well. It
+/// refuses nothing: a refusal in these tests is the store's own.
+struct Gate {
+    inner: Arc<dyn AssetResidency>,
+    state: Mutex<Gated>,
+}
+
+#[derive(Default)]
+struct Gated {
+    closed: BTreeSet<AssetId>,
+    /// Each live hold's set, and whether the hold has answered anything but `Pending`.
+    sets: BTreeMap<u64, (AssetSet, bool)>,
+    /// The sets of the holds that have answered, in the order of their first answer that
+    /// was not `Pending`.
+    returned: Vec<AssetSet>,
+    moves: u64,
+}
+
+impl Gate {
+    fn state(&self) -> std::sync::MutexGuard<'_, Gated> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn close(&self, asset: AssetId) {
+        self.state().closed.insert(asset);
+    }
+
+    fn open(&self, asset: AssetId) {
+        let mut state = self.state();
+        state.closed.remove(&asset);
+        state.moves += 1;
+    }
+
+    /// The live holds whose set names `asset`.
+    fn naming(&self, asset: AssetId) -> usize {
+        self.state().sets.values().filter(|(set, _)| set.contains(asset)).count()
+    }
+
+    /// The sets of the holds that have answered, in the order they first did.
+    fn returned(&self) -> Vec<AssetSet> {
+        self.state().returned.clone()
+    }
+}
+
+impl PublishedAssets for Gate {
+    fn request(&self, id: AssetId, version: AssetVersion, priority: LoadPriority) {
+        self.inner.request(id, version, priority);
+    }
+
+    fn get(&self, id: AssetId, version: AssetVersion) -> Readiness<UntypedHandle> {
+        self.inner.get(id, version)
+    }
+}
+
+impl AssetCatalog for Gate {
+    fn request_newest(&self, id: AssetId, priority: LoadPriority) {
+        self.inner.request_newest(id, priority);
+    }
+
+    fn newest(&self, id: AssetId) -> Readiness<UntypedHandle> {
+        if self.state().closed.contains(&id) {
+            return Readiness::Pending;
+        }
+        self.inner.newest(id)
+    }
+
+    fn resolve(&self, set: &AssetSet) -> Readiness<VersionTable> {
+        self.inner.resolve(set)
+    }
+
+    fn generation(&self) -> u64 {
+        self.inner.generation() + self.state().moves
+    }
+}
+
+impl AssetResidency for Gate {
+    fn hold(&self, set: &AssetSet, priority: LoadPriority) -> HoldId {
+        let hold = self.inner.hold(set, priority);
+        self.state().sets.insert(hold.to_bits(), (set.clone(), false));
+        hold
+    }
+
+    fn pinned(&self, hold: HoldId) -> Option<Readiness<PinnedTable>> {
+        let mut state = self.state();
+        let (set, _) = state.sets.get(&hold.to_bits())?;
+        let closed = set.iter().any(|asset| state.closed.contains(&asset));
+        drop(state);
+        let answer = if closed { Readiness::Pending } else { self.inner.pinned(hold)? };
+        if !matches!(answer, Readiness::Pending) {
+            state = self.state();
+            let state = &mut *state;
+            if let Some((set, answered)) = state.sets.get_mut(&hold.to_bits())
+                && !*answered
+            {
+                *answered = true;
+                state.returned.push(set.clone());
+            }
+        }
+        Some(answer)
+    }
+
+    fn release(&self, hold: HoldId) -> Result<()> {
+        self.state().sets.remove(&hold.to_bits());
+        self.inner.release(hold)
+    }
+
+    fn unload(&self, id: AssetId, version: AssetVersion) {
+        self.inner.unload(id, version);
+    }
+
+    fn set_budgets(&self, budgets: Budgets) {
+        self.inner.set_budgets(budgets);
+    }
+
+    fn stats(&self) -> ResidencyStats {
+        self.inner.stats()
+    }
+}
+
+/// What keeps the store's own loads in flight. While it is closed the loader `content`
+/// registers for the blob kind does not return, so a blob's load that the store accepted
+/// stays accepted, charged and unpublished, and every lookup answers as the store does for
+/// a load in flight. A [`Gate`] cannot stand in for it: a hold the gate delays is `Pending`
+/// by the gate's own rule, whatever the store behind it would say.
+#[derive(Default)]
+struct Loads {
+    closed: Mutex<bool>,
+    opened: Condvar,
+}
+
+impl Loads {
+    fn closed(&self) -> std::sync::MutexGuard<'_, bool> {
+        self.closed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Closes the loads until the guard is dropped, a failed assertion included: a
+    /// loader left waiting here would keep the test's executor from ending.
+    fn close(&self) -> Closed<'_> {
+        *self.closed() = true;
+        Closed(self)
+    }
+
+    /// Returns once the loads are open: the first thing the blob kind's loader does.
+    #[expect(dead_code, reason = "facade: the loader `content` registers calls it (`stream-impl`)")]
+    fn wait(&self) {
+        let mut closed = self.closed();
+        while *closed {
+            closed = self.opened.wait(closed).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+/// [`Loads`] closed: dropping it opens them and wakes every loader that waits.
+#[must_use = "the loads open again where the guard is dropped"]
+struct Closed<'a>(&'a Loads);
+
+impl Drop for Closed<'_> {
+    fn drop(&mut self) {
+        *self.0.closed() = false;
+        self.0.opened.notify_all();
+    }
+}
+
+/// The length of each blob `content` cooks: many times an empty baseline's cooked bytes, so
+/// that a memory budget with half of it to spare admits a region's baseline and refuses
+/// the region's own blob.
+const BLOB_BYTES: u64 = 64 * 1024;
+
+/// A cooked world in a gated store, and what a driver over it is built with.
+struct Content {
+    cooked: CookedWorld,
+    gate: Arc<Gate>,
+    /// Open unless a test closes it.
+    loads: Arc<Loads>,
+    schemas: Arc<SchemaTable>,
+    migrations: Arc<Migrations>,
+    /// Each region's baseline, as cooked.
+    baselines: BTreeMap<RegionId, Arc<Baseline>>,
+}
+
+/// The one asset region `region`'s baseline names that no other region's does.
+fn asset_of(region: RegionId) -> AssetId {
+    AssetId::from_name(&format!("stream_test/{}", region.0))
+}
+
+/// The asset every region's baseline names.
+fn shared() -> AssetId {
+    AssetId::from_name("stream_test/shared")
+}
+
+/// An asset no baseline names, published: what a migrated resident brings.
+fn stray() -> AssetId {
+    AssetId::from_name("stream_test/stray")
+}
+
+/// An asset no pack names, one for each region: what a resident names that the store
+/// cannot give.
+fn missing(region: RegionId) -> AssetId {
+    AssetId::from_name(&format!("stream_test/missing/{}", region.0))
+}
+
+/// A kind `lactose_app::simulation_loaders` names, published from the index with no
+/// loader registered, under this ID, which region `C`'s set names when `unloadable`.
+fn unloadable() -> AssetId {
+    AssetId::from_name("stream_test/unloadable")
+}
+
+/// Cooks `regions` into a pack, region `i` at cell `(i, 0)`, each an empty baseline
+/// whose set is `asset_of` it and `shared`, with `stray` and `unloadable` published beside
+/// them and no `missing` asset named anywhere; the layout names every region; the store
+/// over the pack is behind a [`Gate`], its index fixed before anything is asked of it and
+/// its memory budget unbounded, as `Lockstep` asks. Each `asset_of`, `shared` and `stray`
+/// is a blob of the kind `stream_test/blob`, [`BLOB_BYTES`] long, whose loader waits for
+/// [`Content::loads`] before it returns. Schemas of an empty registry.
+fn content(regions: &[RegionId]) -> Content {
+    todo!(
+        "stream-impl: cook {regions:?} into a `lactose-asset` store, which this crate \
+           does not name until that lane adds the dependency (D175)"
+    )
+}
+
+fn executor() -> Executor {
+    start_executor(Workers { frame_workers: Some(2), ..Workers::default() }).unwrap()
+}
+
+/// A driver over `content` whose config names `pace`. No test of this file steps a world,
+/// so the pace changes nothing the driver does here: it says which kind of session the
+/// test's polls stand for. `Lockstep` where a test compares what a wait put into its
+/// frame. `Free` where it delays an asset past a frame, which a `Lockstep` step would
+/// wait out, and where it reads a probe or has the store's memory budget refuse, under
+/// neither of which `Lockstep`'s claim holds (`README.md`, "Streaming", *Determinism*).
+fn driver(
+    executor: &Executor,
+    content: &Content,
+    budget: StreamBudget,
+    probe: Option<fn(AllocTag) -> u64>,
+    pace: StreamPace,
+) -> Streamer {
+    let config = StreamConfig { budget, probe, pace };
+    let (schemas, migrations) = (Arc::clone(&content.schemas), Arc::clone(&content.migrations));
+    Streamer::new(executor, content.cooked.clone(), schemas, migrations, config, BTreeMap::new())
+}
+
+/// `Lockstep`'s wait, as `Server::step` makes it, and for a `Free` test the frames a world
+/// would step until the driver is settled, folded into one input: polls into the one
+/// frame until then, and orders what the polls reported, since the order in which they
+/// reported it follows the order work ended in: the regions that entered ascending, the
+/// refusals by region and, for one region, as they arose, and the failures by asset,
+/// version and kind. `open` is called before the first poll for whose number `held`
+/// answers `false`, and the wait does not end before it: how a test keeps a gate closed
+/// inside a wait. Returns what the wait did.
+fn settle_after(
+    driver: &mut Streamer,
+    input: &mut TickInput,
+    held: impl Fn(u32) -> bool,
+    open: impl FnOnce(),
+) -> StreamFrame {
+    let mut all = StreamFrame::default();
+    let mut open = Some(open);
+    for polls in 1..=5_000 {
+        if !held(polls)
+            && let Some(open) = open.take()
+        {
+            open();
+        }
+        let mut frame = driver.poll(input).unwrap();
+        all.entered.append(&mut frame.entered);
+        all.refusals.append(&mut frame.refusals);
+        if open.is_none() && driver.settled() {
+            all.entered.sort_unstable();
+            all.refusals.sort_by_key(region_of);
+            input.failures.sort_by_key(|failure| {
+                let version = failure.version.map_or(0, AssetVersion::to_bits);
+                (failure.id, version, failure.kind.to_u8())
+            });
+            return all;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    panic!("the driver did not settle");
+}
+
+fn settle(driver: &mut Streamer, input: &mut TickInput) -> StreamFrame {
+    settle_after(driver, input, |_| false, || ())
+}
+
+fn region_of(refusal: &StreamRefusal) -> RegionId {
+    match *refusal {
+        StreamRefusal::Regions { region, .. }
+        | StreamRefusal::HostBytes { region, .. }
+        | StreamRefusal::Store { region, .. }
+        | StreamRefusal::Scene { region, .. }
+        | StreamRefusal::Loader { region, .. }
+        | StreamRefusal::Load { region, .. } => region,
+    }
+}
+
+/// What `Server::step` tells the driver after a step whose sync point loaded every bundle
+/// of `input`.
+fn accept(driver: &mut Streamer, input: &TickInput) {
+    for (&region, bundle) in &input.loaded {
+        driver.accepted(region, Arc::clone(&bundle.baseline));
+    }
+}
+
+/// Polls `frames` times, a millisecond apart, into `input`: a driver that is waiting.
+fn wait(driver: &mut Streamer, input: &mut TickInput, frames: u32) {
+    for _ in 0..frames {
+        let frame = driver.poll(input).unwrap();
+        assert!(frame.refusals.is_empty(), "{:?}", frame.refusals);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Polls into `input`, a millisecond apart and with nothing to report, until `done`.
+fn wait_until(driver: &mut Streamer, input: &mut TickInput, done: impl Fn() -> bool) {
+    for _ in 0..5_000 {
+        if done() {
+            return;
+        }
+        wait(driver, input, 1);
+    }
+    panic!("what the test waited for did not come");
+}
+
+fn near(distance: u32) -> RegionUrgency {
+    RegionUrgency { priority: 0, distance }
+}
+
+/// Decision 5.11 and the plan's proof for `stream-impl`: a region never enters before its
+/// set is published, shown by delaying one asset.
+#[test]
+#[ignore = "facade: `Streamer` is `todo!()` until `stream-impl` (D175)"]
+fn a_region_does_not_enter_before_its_set_is_pinned() {
+    let content = content(&[A]);
+    let executor = executor();
+    let mut driver = driver(&executor, &content, StreamBudget::UNBOUNDED, None, StreamPace::Free);
+    content.gate.close(asset_of(A));
+    driver.request(A, near(1));
+
+    let mut input = TickInput::default();
+    wait(&mut driver, &mut input, 50);
+    assert!(input.loaded.is_empty() && !driver.settled(), "the baseline alone is not the set");
+
+    content.gate.open(asset_of(A));
+    let frame = settle(&mut driver, &mut input);
+    assert_eq!(frame.entered, [A]);
+    let bundle = &input.loaded[&A];
+    let table = bundle.assets.as_ref().expect("a region enters with its table").table();
+    assert!(table.get(asset_of(A)).is_some());
+    assert_eq!(bundle.baseline.content_hash(), content.baselines[&A].content_hash());
+    assert_eq!(driver.stats().entered, 1);
+}
+
+/// Everything of one bundle that a frame holds, as values that compare.
+#[derive(PartialEq, Eq, Debug)]
+struct Entered {
+    seed: u64,
+    mode: RegionMode,
+    baseline: u64,
+    overlay: Option<u64>,
+    resources: Vec<ComponentData>,
+    transient_resources: Vec<ComponentKey>,
+    table: Option<VersionTable>,
+}
+
+/// Everything one step is given and told: the frame the wait filled, whole, and what the
+/// wait reported.
+#[derive(PartialEq, Eq, Debug)]
+struct Step {
+    loaded: BTreeMap<RegionId, Entered>,
+    assets: BTreeMap<RegionId, VersionTable>,
+    failures: Vec<AssetFailure>,
+    unloaded: BTreeSet<RegionId>,
+    frame: StreamFrame,
+}
+
+fn step_of(input: &TickInput, frame: StreamFrame) -> Step {
+    let entered = |bundle: &lactose_sim::RegionBundle| Entered {
+        seed: bundle.seed,
+        mode: bundle.mode,
+        baseline: bundle.baseline.content_hash(),
+        overlay: bundle.overlay.as_ref().map(|overlay| overlay.digest()),
+        resources: bundle.resources.clone(),
+        transient_resources: bundle.transient_resources.clone(),
+        table: bundle.assets.as_ref().map(|pinned| pinned.table().clone()),
+    };
+    Step {
+        loaded: input.loaded.iter().map(|(&region, bundle)| (region, entered(bundle))).collect(),
+        assets: input.assets.iter().map(|(&r, pinned)| (r, pinned.table().clone())).collect(),
+        failures: input.failures.clone(),
+        unloaded: input.unloaded.clone(),
+        frame,
+    }
+}
+
+/// One session of five steps over three regions under a regions budget of two, with every
+/// hold on a set of region `last` answering last in each wait: the gate keeps
+/// `asset_of(last)` closed for the first fifty polls of every wait, and in the first wait
+/// until the other region's set has answered as well, and every such set names it.
+/// Returns each step, and which of `A` and `B` had a hold on its set answer first.
+fn session_with_last(last: RegionId) -> (Vec<Step>, RegionId) {
+    let content = content(&[A, B, C]);
+    let executor = executor();
+    let budget = StreamBudget { regions: 2, ..StreamBudget::UNBOUNDED };
+    let mut driver = driver(&executor, &content, budget, None, StreamPace::Lockstep);
+    let other = if last == A { B } else { A };
+    let answered = || content.gate.returned().iter().any(|set| set.contains(asset_of(other)));
+    let mut steps = Vec::new();
+    let mut step = |driver: &mut Streamer| {
+        let mut input = TickInput::default();
+        content.gate.close(asset_of(last));
+        let held = |polls: u32| polls <= 50 || (steps.is_empty() && !answered());
+        let open = || content.gate.open(asset_of(last));
+        let frame = settle_after(driver, &mut input, held, open);
+        accept(driver, &input);
+        steps.push(step_of(&input, frame));
+    };
+
+    // The least urgent is asked for first, and is the one the budget holds back.
+    driver.request(C, near(3));
+    driver.request(B, near(2));
+    driver.request(A, near(1));
+    step(&mut driver);
+
+    // A resident brings each region an asset its table lacks: a later table for each.
+    for region in [B, A] {
+        let assets = AssetSet::from_iter([stray()]);
+        driver.widen(ResidentAssets { tick: Tick(1), region, assets });
+    }
+    step(&mut driver);
+
+    // And one the store cannot give: two failures in one wait, and no table moves.
+    for region in [B, A] {
+        let assets = AssetSet::from_iter([missing(region)]);
+        driver.widen(ResidentAssets { tick: Tick(2), region, assets });
+    }
+    step(&mut driver);
+
+    // A unloads and is wanted again at once: its records first, then its load from them,
+    // ahead of C, which still waits.
+    driver.unloaded(export_of(A, &content.baselines[&A]));
+    driver.request(A, near(1));
+    step(&mut driver);
+
+    // B goes for good, and C has room at last.
+    driver.unloaded(export_of(B, &content.baselines[&B]));
+    step(&mut driver);
+
+    let first = content
+        .gate
+        .returned()
+        .iter()
+        .find_map(|set| [A, B].into_iter().find(|&region| set.contains(asset_of(region))))
+        .expect("a hold on a region's set answered");
+    (steps, first)
+}
+
+/// *Determinism*: the frames of a `Lockstep` session, and what each wait reports, are the
+/// same whichever region's holds answer last. The two sessions differ in nothing else, and
+/// the gate shows that they did differ in that.
+#[test]
+#[ignore = "facade: `Streamer` is `todo!()` until `stream-impl` (D175)"]
+fn the_order_loads_end_in_does_not_reach_a_lockstep_frame() {
+    let (with_a_last, first_a) = session_with_last(A);
+    let (with_b_last, first_b) = session_with_last(B);
+    assert_eq!((first_a, first_b), (B, A), "the two sessions' holds answered in opposite orders");
+
+    let [loads, widens, fails, reload, last] = &with_a_last[..] else {
+        panic!("five steps: {with_a_last:?}");
+    };
+    assert_eq!(loads.frame.entered, [A, B]);
+    assert_eq!(loads.frame.refusals, [StreamRefusal::Regions { region: C, budget: 2 }]);
+    assert!(loads.loaded.values().all(|entered| entered.table.is_some()));
+    assert_eq!(widens.assets.keys().copied().collect::<Vec<_>>(), [A, B]);
+    assert!(widens.assets.values().all(|table| table.get(stray()).is_some()));
+    let mut failed = [missing(A), missing(B)];
+    failed.sort_unstable();
+    assert_eq!(fails.failures.iter().map(|failure| failure.id).collect::<Vec<_>>(), failed);
+    assert!(fails.assets.is_empty() && fails.frame.refusals.is_empty());
+    assert_eq!(reload.frame.entered, [A], "the more urgent of the two that waited");
+    assert!(reload.frame.refusals.is_empty(), "C's refusal is reported once");
+    assert_eq!(last.frame.entered, [C]);
+
+    assert_eq!(with_a_last, with_b_last);
+}
+
+/// Decision 5.14: the regions budget refuses with a value and a counter, the less urgent
+/// request waits whichever was made first, and it starts when a region goes.
+#[test]
+#[ignore = "facade: `Streamer` is `todo!()` until `stream-impl` (D175)"]
+fn the_regions_budget_refuses_the_least_urgent_and_tries_again() {
+    let content = content(&[A, B]);
+    let executor = executor();
+    let budget = StreamBudget { regions: 1, ..StreamBudget::UNBOUNDED };
+    let mut driver = driver(&executor, &content, budget, None, StreamPace::Lockstep);
+    driver.request(B, near(3));
+    driver.request(A, near(1));
+    let mut input = TickInput::default();
+    let frame = settle(&mut driver, &mut input);
+    assert_eq!(frame.entered, [A], "the nearer region is the one that loads");
+    assert_eq!(frame.refusals, [StreamRefusal::Regions { region: B, budget: 1 }]);
+    assert_eq!((driver.stats().refused_regions, driver.stats().resident), (1, 1));
+    accept(&mut driver, &input);
+
+    // A unloads: an empty world's export of it is enough for the diff.
+    driver.unloaded(export_of(A, &content.baselines[&A]));
+    let mut input = TickInput::default();
+    let frame = settle(&mut driver, &mut input);
+    assert_eq!(frame.entered, [B]);
+    assert!(frame.refusals.is_empty(), "a refusal is reported once");
+    assert!(matches!(driver.stored().get(&A), Some(StoredRegion::Records { .. })));
+    assert_eq!(driver.stats().resident_peak, 1);
+}
+
+/// An empty world's export of `region` over `baseline`.
+fn export_of(region: RegionId, baseline: &Baseline) -> RegionExport {
+    let mut world =
+        WorldBuilder::new(WorldKind::Server, Arc::new(Registry::new())).build().unwrap();
+    world.create_region(RegionConfig { id: region, seed: 1, mode: RegionMode::Frozen }).unwrap();
+    world.load_region(region, baseline, None).unwrap();
+    RegionExport { region, rows: world.export_region(region).unwrap() }
+}
+
+/// What the probe below reads under `AllocTag::Ecs`. A test is a process of its own under
+/// nextest, so nothing else moves it.
+static LIVE: AtomicU64 = AtomicU64::new(0);
+
+fn probe(tag: AllocTag) -> u64 {
+    if tag == AllocTag::Ecs { LIVE.load(Ordering::Relaxed) } else { 0 }
+}
+
+/// Decision 5.14: a region's budget in host bytes by tag, measured from the floor the
+/// driver sampled when it was built, in arithmetic that saturates, and read again at each
+/// poll.
+#[test]
+#[ignore = "facade: `Streamer` is `todo!()` until `stream-impl` (D175)"]
+fn the_region_budget_refuses_by_tag() {
+    let content = content(&[A, B]);
+    let executor = executor();
+    let mut region_bytes = [u64::MAX; AllocTag::COUNT];
+    region_bytes[AllocTag::Ecs as usize] = 999;
+    let budget = StreamBudget { regions: u32::MAX, region_bytes };
+    LIVE.store(4096, Ordering::Relaxed);
+    let mut driver = driver(&executor, &content, budget, Some(probe), StreamPace::Free);
+    // The process has grown by 1000 bytes of `Ecs` with no region resident: one region's
+    // share is 999.
+    LIVE.store(5096, Ordering::Relaxed);
+    driver.request(A, near(1));
+    let mut input = TickInput::default();
+    let frame = settle(&mut driver, &mut input);
+    let over = StreamRefusal::HostBytes { region: A, tag: AllocTag::Ecs, live: 1000, limit: 999 };
+    assert_eq!(frame.refusals, [over]);
+    assert!(input.loaded.is_empty());
+    assert_eq!(driver.stats().refused_host_bytes, 1);
+
+    // The reading falls with no region let go, below the floor itself: the next poll
+    // reads it, as zero, and the region loads. Nothing is reported a second time.
+    LIVE.store(100, Ordering::Relaxed);
+    let frame = settle(&mut driver, &mut input);
+    assert_eq!((frame.entered, frame.refusals), (vec![A], vec![]));
+    accept(&mut driver, &input);
+
+    // With a region resident, a tag with no limit still has none: its product saturates.
+    // `Ecs` has room for two regions' share now.
+    LIVE.store(4096 + 1998, Ordering::Relaxed);
+    driver.request(B, near(1));
+    let mut input = TickInput::default();
+    let frame = settle(&mut driver, &mut input);
+    assert_eq!((frame.entered, frame.refusals), (vec![B], vec![]));
+    assert_eq!(driver.stats().refused_host_bytes, 1);
+}
+
+/// A store's own budget refusal is a hold's failure: reported to the world once, as
+/// architecture section 14's event, and tried again when the driver has let another
+/// region go, and not before.
+///
+/// The refusal is the store's own, by its memory budget; the gate delays and refuses
+/// nothing. The retried load is then kept in flight inside the store over many polls,
+/// where `newest` still answers the failure of the try before. The region enters only
+/// over a store that answers a hold taken to try again `Pending` (D173 as amended with
+/// D175, "A hold's own loads"): over one that answers `pinned` by `resolve`'s rule alone
+/// the driver reads the old failure as the retry's and releases, and the store cancels
+/// the retry.
+#[test]
+#[ignore = "facade: `Streamer` is `todo!()` until `stream-impl`, and a store answers a retried \
+            hold `Pending` only once it meets D173's amendment (D175)"]
+fn a_stores_refusal_is_reported_once_and_tried_again() {
+    let content = content(&[A, B]);
+    let executor = executor();
+    let mut driver = driver(&executor, &content, StreamBudget::UNBOUNDED, None, StreamPace::Free);
+    let store = &content.cooked.store;
+    driver.request(B, near(1));
+    let mut input = TickInput::default();
+    settle(&mut driver, &mut input);
+    accept(&mut driver, &input);
+
+    // Room for what B keeps and for A's baseline, and none for A's own blob.
+    let room = store.stats().charged_bytes + BLOB_BYTES / 2;
+    let memory = MemoryBudget { resident_bytes: room };
+    store.set_budgets(Budgets { memory, ..Budgets::UNBOUNDED });
+    driver.request(A, near(1));
+    let mut input = TickInput::default();
+    let frame = settle(&mut driver, &mut input);
+    let [StreamRefusal::Store { region: A, failure }] = frame.refusals[..] else {
+        panic!("{:?}", frame.refusals);
+    };
+    assert_eq!((failure.id, failure.kind), (asset_of(A), ErrorKind::ResourceExhausted));
+    assert_eq!(input.failures, [failure]);
+    assert_eq!((driver.stats().refused_store, store.stats().refused_resident), (1, 1));
+
+    // The store has room now, and the driver has let nothing go: the refused load's own
+    // release starts no try, and a raised budget is nothing the driver sees.
+    store.set_budgets(Budgets::UNBOUNDED);
+    let mut input = TickInput::default();
+    wait(&mut driver, &mut input, 50);
+    assert!(input.loaded.is_empty() && driver.settled(), "nothing was let go");
+    assert_eq!((content.gate.naming(asset_of(A)), store.stats().refused_resident), (0, 1));
+
+    // B goes while the store's loads are kept from ending. A is held again: its blob is
+    // accepted and stays in flight, the store's `newest` still answers the refusal, and
+    // the new hold does not.
+    let closed = content.loads.close();
+    let cancelled = store.stats().cancelled;
+    driver.unloaded(export_of(B, &content.baselines[&B]));
+    let mut input = TickInput::default();
+    wait_until(&mut driver, &mut input, || content.gate.naming(asset_of(A)) == 1);
+    wait(&mut driver, &mut input, 50);
+    assert!(matches!(store.newest(asset_of(A)), Readiness::Failed(old) if old == failure));
+    assert!(input.loaded.is_empty() && !driver.settled(), "the retry is still loading");
+    assert_eq!(store.stats().cancelled, cancelled, "the retry was not given up");
+    assert_eq!(content.gate.naming(asset_of(A)), 1, "by the one hold that waits for it");
+
+    drop(closed);
+    let frame = settle(&mut driver, &mut input);
+    assert_eq!((frame.entered, frame.refusals), (vec![A], vec![]));
+    assert!(input.failures.is_empty(), "a failure enters once");
+    assert_eq!((driver.stats().refused_store, store.stats().refused_resident), (1, 1));
+}
+
+/// Verification, the row on loaders: a table with an index-only handle of a simulation
+/// kind is refused, and a region outside the layout is.
+#[test]
+#[ignore = "facade: `Streamer` is `todo!()` until `stream-impl` (D175)"]
+fn a_region_with_no_loader_or_no_layout_entry_is_refused() {
+    let content = content(&[A, C]);
+    let executor = executor();
+    let mut driver =
+        driver(&executor, &content, StreamBudget::UNBOUNDED, None, StreamPace::Lockstep);
+    driver.request(C, near(1));
+    driver.request(RegionId(99), near(1));
+    let mut input = TickInput::default();
+    let frame = settle(&mut driver, &mut input);
+    assert!(input.loaded.is_empty());
+    // By region, whichever was found first: the layout's at the first poll, the loader's
+    // only once the set is pinned.
+    let [StreamRefusal::Loader { region, asset, kind }, outside] = frame.refusals[..] else {
+        panic!("{:?}", frame.refusals);
+    };
+    assert_eq!((region, asset), (C, unloadable()));
+    assert_ne!(kind, AssetKind::from_name("stream_test/blob"));
+    assert_eq!(outside, StreamRefusal::Load { region: RegionId(99), kind: ErrorKind::NotFound });
+    assert_eq!((driver.stats().refused_loader, driver.stats().refused_load), (1, 1));
+}
+
+/// Verification, the row on loaders: one list for every binary whose worlds step, with a
+/// loader for each kind of the engine's that a system reads through a region's table, and
+/// the layout's. A kind added to an engine crate with no line here is a region refused in
+/// one binary and stepped in another.
+#[test]
+#[ignore = "facade: `simulation_loaders` is `todo!()` until `stream-impl`, and its collision \
+            loader waits for `collision-impl` (D174, D175)"]
+fn the_loader_list_names_every_simulation_kind_of_the_engine() {
+    let kinds: Vec<AssetKind> = simulation_loaders().iter().map(ErasedLoader::kind).collect();
+    let owed = [
+        <lactose_anim::Clip as Asset>::KIND,
+        <lactose_anim::StateMachine as Asset>::KIND,
+        <lactose_anim::Skeleton as Asset>::KIND,
+        <lactose_physics_api::CollisionMesh as Asset>::KIND,
+        <lactose_bundle::RegionLayout as Asset>::KIND,
+    ];
+    for kind in owed {
+        assert_eq!(kinds.iter().filter(|&&listed| listed == kind).count(), 1, "{kind:?}");
+    }
+    assert_eq!(kinds.len(), owed.len(), "a loader the list's test does not name");
+}
+
+/// A scene that records what it is given, refuses the regions it is told to as a full
+/// pool does, refuses an asset at two versions as the renderer does, and can be made anew.
+/// It frees what it releases at once, which a renderer does not do for a texture: the
+/// turn's rules that follow from that are held over the renderer itself (README, "Proof
+/// for D175").
+#[derive(Default)]
+struct Scene {
+    held: BTreeMap<RegionId, Vec<(AssetId, AssetVersion)>>,
+    refuse: BTreeSet<RegionId>,
+    epoch: u64,
+    calls: Vec<(char, RegionId)>,
+}
+
+impl Scene {
+    /// The bytes an admission queues here: a hundred for each asset new to the scene.
+    const ASSET_BYTES: u64 = 100;
+
+    fn holds(&self, region: RegionId, asset: AssetId) -> bool {
+        self.held.get(&region).is_some_and(|set| set.iter().any(|&(id, _)| id == asset))
+    }
+}
+
+impl RegionScene for Scene {
+    fn admit(&mut self, region: RegionId, assets: &[UntypedHandle]) -> Result<u64> {
+        self.calls.push(('a', region));
+        if self.refuse.contains(&region) {
+            return Err(Error::new(ErrorKind::ResourceExhausted, "the scene's pool is full"));
+        }
+        if self.held.contains_key(&region) {
+            return Err(Error::new(ErrorKind::InvalidData, "the region is held"));
+        }
+        let set: Vec<_> = assets.iter().map(|handle| (handle.id(), handle.version())).collect();
+        let held = || self.held.values().flatten();
+        if set.iter().any(|&(id, version)| held().any(|&(other, at)| other == id && at != version))
+        {
+            return Err(Error::new(ErrorKind::VersionMismatch, "an asset at two versions"));
+        }
+        let new = set.iter().filter(|&&(id, _)| held().all(|&(other, _)| other != id)).count();
+        self.held.insert(region, set);
+        Ok(new as u64 * Self::ASSET_BYTES)
+    }
+
+    fn release(&mut self, region: RegionId) -> Result<()> {
+        self.calls.push(('r', region));
+        self.held.remove(&region).map(drop).ok_or_else(|| Error::new(ErrorKind::NotFound, "none"))
+    }
+
+    fn epoch(&self) -> u64 {
+        self.epoch
+    }
+}
+
+/// How a region's arrival reaches the scene and leaves it: after the world has it, whole,
+/// in the driver's order; a pool's refusal that region's alone and offered again; a
+/// widened set as a release and an admit in one turn, and unheld, never admitted with the
+/// older table, where a pool refuses that admit; every region again after the scene is
+/// made anew; the bytes each admission queued counted.
+#[test]
+#[ignore = "facade: `Streamer` is `todo!()` until `stream-impl` (D175)"]
+fn a_scene_follows_the_loaded_regions() {
+    let content = content(&[A, B]);
+    let executor = executor();
+    let mut driver =
+        driver(&executor, &content, StreamBudget::UNBOUNDED, None, StreamPace::Lockstep);
+    let mut scene = Scene::default();
+    scene.refuse.insert(B);
+    driver.request(B, near(2));
+    driver.request(A, near(1));
+    assert!(driver.sync_scene(&mut scene).is_empty() && scene.calls.is_empty());
+
+    // The world's entry does not wait for the scene, and the scene's refusal of B does
+    // not hold A back.
+    let mut input = TickInput::default();
+    assert_eq!(settle(&mut driver, &mut input).entered, [A, B]);
+    assert!(driver.sync_scene(&mut scene).is_empty(), "offered only once the world has them");
+    accept(&mut driver, &input);
+    let refusals = driver.sync_scene(&mut scene);
+    assert_eq!(refusals, [StreamRefusal::Scene { region: B, kind: ErrorKind::ResourceExhausted }]);
+    assert_eq!(scene.calls, [('a', A), ('a', B)], "the most urgent first");
+    assert!(scene.holds(A, asset_of(A)) && scene.holds(A, shared()));
+    // A's own asset, the shared one and its baseline were new to the scene.
+    let first = driver.stats().admitted_bytes;
+    assert_eq!((driver.stats().admitted, first), (1, 3 * Scene::ASSET_BYTES));
+    assert!(driver.settled(), "nothing of the scene's is waited for");
+
+    // Offered again in the next turn, and reported once.
+    scene.refuse.clear();
+    assert!(driver.sync_scene(&mut scene).is_empty());
+    assert_eq!(scene.held.len(), 2);
+    assert!(driver.sync_scene(&mut scene).is_empty());
+    assert_eq!(scene.calls.len(), 3, "a region shown is not offered again");
+    let both = driver.stats().admitted_bytes;
+    assert_eq!(both, first + 2 * Scene::ASSET_BYTES, "the shared asset is queued once");
+
+    // A resident brings an asset A's table lacks: the world gets the wider table, then
+    // the scene gets A again, released and admitted in one turn. The pool refuses that
+    // admit: A is held by no scene, and is not admitted with the table it had.
+    let assets = AssetSet::from_iter([stray()]);
+    driver.widen(ResidentAssets { tick: Tick(4), region: A, assets });
+    let mut input = TickInput::default();
+    settle(&mut driver, &mut input);
+    assert!(input.assets[&A].table().get(stray()).is_some());
+    scene.calls.clear();
+    scene.refuse.insert(A);
+    let refusals = driver.sync_scene(&mut scene);
+    assert_eq!(refusals, [StreamRefusal::Scene { region: A, kind: ErrorKind::ResourceExhausted }]);
+    assert_eq!(scene.calls, [('r', A), ('a', A)]);
+    assert!(!scene.held.contains_key(&A));
+    assert_eq!((driver.stats().widened, driver.stats().readmitted), (1, 0));
+
+    // The next turn offers it again, with the wider table, and counts what that queued.
+    scene.refuse.clear();
+    scene.calls.clear();
+    assert!(driver.sync_scene(&mut scene).is_empty());
+    assert_eq!(scene.calls, [('a', A)]);
+    assert!(scene.holds(A, stray()));
+    let stats = driver.stats();
+    assert_eq!((stats.readmitted, stats.readmitted_bytes), (1, 3 * Scene::ASSET_BYTES));
+    assert_eq!(stats.admitted_bytes, both + stats.readmitted_bytes);
+
+    // The scene is made anew: nothing is loaded twice, every region is admitted again.
+    let looks = driver.stats().looks;
+    scene.held.clear();
+    scene.epoch += 1;
+    scene.calls.clear();
+    assert!(driver.sync_scene(&mut scene).is_empty());
+    assert_eq!(scene.calls, [('a', A), ('a', B)]);
+    assert_eq!(driver.stats().looks, looks, "the driver kept each region's pinned table");
+    assert_eq!(driver.stats().readmitted, 1, "a scene made anew held nothing");
+
+    // B unloads: the scene lets it go in the next turn, whatever the diff is doing.
+    driver.unloaded(export_of(B, &content.baselines[&B]));
+    scene.calls.clear();
+    assert!(driver.sync_scene(&mut scene).is_empty());
+    assert_eq!(scene.calls, [('r', B)]);
+}
+
+/// Section 15.2: an unload is the save's diff, the records are kept before the holds are
+/// released, they stay stored until the world has loaded the region again, a bundle the
+/// world refuses loses nothing, and the holds end with the driver.
+#[test]
+#[ignore = "facade: `Streamer` is `todo!()` until `stream-impl` (D175)"]
+fn an_unload_keeps_its_records_and_the_region_loads_from_them() {
+    let content = content(&[A]);
+    let executor = executor();
+    let mut driver =
+        driver(&executor, &content, StreamBudget::UNBOUNDED, None, StreamPace::Lockstep);
+    driver.request(A, near(1));
+    let mut input = TickInput::default();
+    settle(&mut driver, &mut input);
+    assert!(driver.baseline(A).is_none(), "not loaded until the world says so");
+    accept(&mut driver, &input);
+    assert!(driver.baseline(A).is_some() && driver.stored().is_empty());
+    let held = content.cooked.store.stats().holds;
+    assert!(held >= 1);
+
+    driver.unloaded(export_of(A, &content.baselines[&A]));
+    assert!(!driver.settled(), "the diff is owed");
+    driver.request(A, near(1));
+    let mut input = TickInput::default();
+    let frame = settle(&mut driver, &mut input);
+    assert_eq!(frame.entered, [A], "the request waited for the records and loaded from them");
+    assert_eq!(driver.stats().unloaded, 1);
+    assert_eq!(input.loaded[&A].seed, 1, "the export's seed, not the layout's");
+    let stored =
+        |driver: &Streamer| matches!(driver.stored().get(&A), Some(StoredRegion::Records { .. }));
+    assert!(stored(&driver), "a bundle in a frame is not a loaded region");
+
+    // The world refuses the bundle: the records are where they were, the load has ended
+    // and is not offered again while the request stands.
+    driver.refused(A);
+    let mut input = TickInput::default();
+    let frame = settle(&mut driver, &mut input);
+    assert!(frame.entered.is_empty() && frame.refusals.is_empty() && stored(&driver));
+
+    // A `Cancel` and a new request try again, and the world's acceptance is what takes
+    // the region out of the stored ones.
+    driver.cancel(A);
+    driver.request(A, near(1));
+    let mut input = TickInput::default();
+    assert_eq!(settle(&mut driver, &mut input).entered, [A]);
+    assert!(stored(&driver));
+    accept(&mut driver, &input);
+    assert!(driver.stored().is_empty(), "a loaded region is never stored");
+
+    drop(driver);
+    for _ in 0..5_000 {
+        if content.cooked.store.stats().holds == 0 {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    panic!("the driver's holds outlived it");
+}

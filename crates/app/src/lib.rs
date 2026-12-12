@@ -16,6 +16,10 @@
 //! against this surface. `tests/shown.rs` is the compile-only sketch of what
 //! `lactose-app-client` writes against the shown frame, with criterion 3's (a) and (b) and
 //! the frame's job, which run; `tests/frame/` is the rest of the shown frame's proof.
+//!
+//! Region streaming over the asset store (D175) is a facade: module `stream` holds its
+//! final signatures, whose bodies are the lane `stream-impl`'s, and `README.md`,
+//! "Streaming", its rules. Nothing else in this crate calls into it yet.
 
 #![forbid(unsafe_code)]
 
@@ -29,6 +33,7 @@ mod runtime;
 mod save;
 mod server;
 mod shown;
+mod stream;
 mod world;
 
 pub use client::{Client, ClientError, ClientFrame, ClientOutput, build_client};
@@ -47,6 +52,11 @@ pub use shown::{
     PresentSide, RECORD_RESERVATION, Region, RenderSide, Rendered, SHED_DEPTH, Shown, ShownError,
     ShownFlush, ShownFrame, ShownKept, ShownOutput, ShownStats, ShownStep, ShownStop, Stopped,
     Submitted, TARGETS, TargetIndex, build_shown,
+};
+pub use stream::{
+    CookedWorld, HostProbe, RegionScene, SETTLE_LIMIT, StoredRegion, StreamBudget, StreamConfig,
+    StreamFrame, StreamPace, StreamRefusal, StreamStats, Streamer, load_priority,
+    simulation_loaders,
 };
 pub use world::{Start, WorldConfig};
 
@@ -130,4 +140,36 @@ const _: () = {
     impl<T: ?Sized> NoPlainError<()> for T {}
     impl<T: Into<lactose_core::Error>> NoPlainError<u8> for T {}
     let () = <ShownError as NoPlainError<_>>::HOLDS;
+
+    // Streaming (D175). The cooked world is cloned into every world of a binary and
+    // its store is called from background tasks; the driver moves with the `Server`
+    // that owns it, between the workers that poll the timer root, and is never
+    // shared; a stored region is shared with the task that encodes or decodes it; the
+    // configuration, a refusal and the counts are plain data. `RegionScene` is asked
+    // for nothing: it is reached through the `&mut` of the one task that owns the
+    // render side, whose own bound is `Send`.
+    send_sync::<CookedWorld>();
+    send::<Streamer>();
+    send_sync::<StoredRegion>();
+    send_sync::<StreamFrame>();
+    copy::<StreamConfig>();
+    copy::<StreamBudget>();
+    copy::<StreamPace>();
+    copy::<StreamRefusal>();
+    copy::<StreamStats>();
+    copy::<HostProbe>();
+    // An unbounded budget refuses nothing under any tag, and a pinned region's loads are
+    // at the store's highest priority: none outranks them, though a source of priority 15
+    // or more in a region's own cell shares that priority.
+    assert!(StreamBudget::UNBOUNDED.regions == u32::MAX);
+    let mut tag = 0;
+    while tag < StreamBudget::UNBOUNDED.region_bytes.len() {
+        assert!(StreamBudget::UNBOUNDED.region_bytes[tag] == u64::MAX);
+        tag += 1;
+    }
+    assert!(load_priority(lactose_sim::RegionUrgency::PINNED).0 == u8::MAX);
+    // One wait for the driver is bounded, at the sixty seconds the suites give a load:
+    // long enough for a recorded session's loads, and short enough that a load which
+    // never ends fails with its region named before a test runner gives up on the process.
+    assert!(SETTLE_LIMIT.as_secs() == 60 && SETTLE_LIMIT.as_nanos() > TICK_PERIOD.as_nanos());
 };

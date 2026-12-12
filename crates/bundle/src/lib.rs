@@ -1,19 +1,19 @@
 //! The region bundle format shared by the cooker, the asset store, saves and the network:
-//! cooked identity, [`Baseline`] rows and [`Overlay`] records, with one canonical binary
-//! encoding each.
+//! cooked identity, [`Baseline`] rows, [`Overlay`] records and the [`RegionLayout`] of a
+//! cooked world, with one canonical binary encoding each.
 //!
 //! Foundation tier, inside the determinism boundary. See `README.md`.
 //!
 //! # Encoding
 //!
-//! Both documents share a frame:
+//! The documents share a frame:
 //!
 //! | Bytes | Contents |
 //! |---|---|
-//! | 4 | magic: `LBAS` for a baseline, `LOVL` for an overlay |
-//! | 2 | format version, currently 2 |
+//! | 4 | magic: `LBAS` for a baseline, `LOVL` for an overlay, `LLAY` for a region layout |
+//! | 2 | the format version of that kind of document |
 //! | 2 | zero |
-//! | ... | the body, laid out as [`Baseline`] and [`Overlay`] describe |
+//! | ... | the body, laid out as [`Baseline`], [`Overlay`] and [`RegionLayout`] describe |
 //! | 8 | xxh64, seed zero, of every preceding byte |
 //!
 //! Every integer is little-endian and every count is a `u32`. A document has exactly one
@@ -21,9 +21,12 @@
 //! check and the document's content hash. Compression is applied outside, by `io` and
 //! `persist`.
 //!
-//! A decoder refuses every other format version with `ErrorKind::VersionMismatch`. Format 2
-//! added the layout digest to each schema ([`ComponentSchema::layout_digest`]); a format-1
-//! document is refused, and is re-cooked or re-saved.
+//! Each kind of document has a format version of its own, which moves when that kind's
+//! bytes do and not otherwise ([`BASELINE_FORMAT_VERSION`], [`OVERLAY_FORMAT_VERSION`],
+//! [`LAYOUT_FORMAT_VERSION`]). A decoder refuses every other version of its kind with
+//! `ErrorKind::VersionMismatch`. Format 2 of the baseline and of the overlay added the
+//! layout digest to each schema ([`ComponentSchema::layout_digest`]); a format-1 document
+//! is refused, and is re-cooked or re-saved.
 //!
 //! Component and field bytes are opaque here: this crate stores them under their
 //! [`ComponentKey`] and [`FieldId`](lactose_core::FieldId), with the [`ComponentSchema`]
@@ -36,14 +39,51 @@
 mod baseline;
 mod codec;
 mod identity;
+mod layout;
 mod overlay;
 mod schema;
 
 pub use baseline::{Archetype, Baseline, BaselineRow, Column};
 pub use identity::{AuthoredGuid, cooked_net_id};
 use lactose_core::ComponentKey;
+pub use layout::{LayoutEntry, RegionLayout, RegionLayoutLoader};
 pub use overlay::{Overlay, Record};
 pub use schema::{ComponentSchema, FieldLayout, read_table, write_table};
+
+/// The format version of a [`Baseline`] document that this build writes and reads.
+///
+/// Format 2 added the layout digest to each schema of the schema table. Format 3 adds the
+/// spawnable set ([`Baseline::spawnable`]) after the asset set, and is the lane
+/// `cook-region`'s change (D175): the constant moves there, in one change with
+/// `lactose_asset::RegionBaseline`'s cooked format, the golden bytes of `tests/format.rs`
+/// and a test that a format-2 baseline is refused. A baseline of another format is
+/// `ErrorKind::VersionMismatch` and is re-cooked; nothing converts one.
+pub const BASELINE_FORMAT_VERSION: u16 = 2;
+
+/// The format version of an [`Overlay`] document that this build writes and reads.
+///
+/// Format 2 added the layout digest to each schema of the schema table. It does not move
+/// with the baseline's: an overlay names its baseline by content hash and holds none of
+/// its bytes, so a save's sections and a relevance message keep their bytes across the
+/// baseline's format 3 (`README.md`, "Formats").
+pub const OVERLAY_FORMAT_VERSION: u16 = 2;
+
+/// The format version of a [`RegionLayout`] document. Format 1 is its first.
+pub const LAYOUT_FORMAT_VERSION: u16 = 1;
+
+// What the contract promises at the type level, so that no change loses it silently: the
+// documents cross threads (a store's loader makes one on a background worker and a world
+// reads it at a sync point), and the three versions are the ones `README.md` states.
+const _: () = {
+    const fn send_sync<T: Send + Sync>() {}
+    send_sync::<Baseline>();
+    send_sync::<Overlay>();
+    send_sync::<RegionLayout>();
+    send_sync::<RegionLayoutLoader>();
+    assert!(BASELINE_FORMAT_VERSION == 2);
+    assert!(OVERLAY_FORMAT_VERSION == 2);
+    assert!(LAYOUT_FORMAT_VERSION == 1);
+};
 
 /// The largest component value a document may carry, in bytes. A component row must fit
 /// one 16 KiB chunk (architecture section 6).

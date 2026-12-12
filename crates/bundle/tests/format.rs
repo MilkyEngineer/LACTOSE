@@ -5,10 +5,12 @@
 
 use core::num::NonZeroU64;
 
-use lactose_asset_api::{AssetId, AssetSet};
+use lactose_asset_api::{Asset, AssetId, AssetKind, AssetSet, Loader};
 use lactose_bundle::{
-    Archetype, Baseline, BaselineRow, ComponentData, ComponentSchema, FieldLayout,
-    MAX_COMPONENT_BYTES, MAX_DOCUMENT_BYTES, Overlay, Record, read_table, write_table,
+    Archetype, BASELINE_FORMAT_VERSION, Baseline, BaselineRow, ComponentData, ComponentSchema,
+    FieldLayout, LAYOUT_FORMAT_VERSION, LayoutEntry, MAX_COMPONENT_BYTES, MAX_DOCUMENT_BYTES,
+    OVERLAY_FORMAT_VERSION, Overlay, Record, RegionLayout, RegionLayoutLoader, read_table,
+    write_table,
 };
 use lactose_core::{ComponentKey, ErrorKind, FieldId, NetId, xxh64};
 
@@ -1169,4 +1171,129 @@ fn decode_survives_seeded_corruption() {
         // must get through; if none do, the generator is not reaching past the frame.
         assert!(accepted > 100, "only {accepted} corrupted documents were well-formed");
     }
+}
+
+// Streaming's part of the format (`README.md`, "Formats" and "A region's asset set"; D175).
+// What runs today holds what the facade already promises: the documents' versions are
+// their own, and a baseline of this build declares no spawnable set. What is written and
+// does not run is `cook-region`'s, each `#[ignore]`d with that lane's name so that no test
+// that runs reaches a `todo!()`; the lane takes the `#[ignore]`s off, pins the golden
+// bytes these name, and adds the layout to `decoders()` above.
+
+/// Each kind of document carries its own version in bytes four and five, and the overlay's
+/// is not the baseline's by construction: `cook-region` moves the baseline's to 3 and this
+/// test's overlay half does not change.
+#[test]
+fn each_document_carries_the_version_of_its_kind() {
+    let baseline = small_baseline().encode();
+    assert_eq!(baseline[4..6], BASELINE_FORMAT_VERSION.to_le_bytes());
+    let overlay = small_overlay().encode();
+    assert_eq!(overlay[4..6], OVERLAY_FORMAT_VERSION.to_le_bytes());
+    assert_eq!(OVERLAY_FORMAT_VERSION, 2, "an overlay's bytes are a save's and the wire's");
+    assert_eq!(<RegionLayout as Asset>::FORMAT_VERSION, u32::from(LAYOUT_FORMAT_VERSION));
+}
+
+/// A baseline of format 2 declares no spawnable set, built or decoded, so a region of this
+/// build spawns from its asset set alone.
+#[test]
+fn a_format_2_baseline_declares_no_spawnable_set() {
+    assert!(small_baseline().spawnable().is_empty());
+    assert!(Baseline::decode(&unhex(GOLDEN_BASELINE)).unwrap().spawnable().is_empty());
+}
+
+/// The layout is one asset under one name, of a kind of its own.
+#[test]
+fn the_layout_is_published_under_one_name() {
+    assert_eq!(RegionLayout::ID, AssetId::from_name("region_layout"));
+    assert_eq!(<RegionLayout as Asset>::KIND, AssetKind::from_name("region_layout"));
+}
+
+fn entry(region: u64, x: i32, y: i32) -> LayoutEntry {
+    LayoutEntry { region, x, y, seed: 0x5EED_0000 + region, baseline: 0xBA5E_0000 + region }
+}
+
+/// The layout's golden bytes: three regions given out of order, one at a negative cell.
+/// `cook-region` pins the bytes and the content hash here.
+#[test]
+#[ignore = "facade: the layout's codec is `todo!()` until `cook-region` (D175)"]
+fn layout_matches_its_golden_bytes() {
+    let layout = RegionLayout::from_entries([entry(9, 1, 0), entry(3, -1, 2), entry(5, 0, 0)])
+        .expect("a layout");
+    let regions: Vec<u64> = layout.entries().iter().map(|entry| entry.region).collect();
+    assert_eq!(regions, [3, 5, 9], "entries ascend by region whatever the order given");
+    assert_eq!(layout.entry(3), Some(&entry(3, -1, 2)));
+    assert_eq!(layout.entry(4), None);
+    let bytes = layout.encode();
+    assert_eq!(&bytes[..4], b"LLAY");
+    assert_eq!(bytes[4..8], [1, 0, 0, 0]);
+    // The frame, a count and three entries of 32 bytes.
+    assert_eq!(bytes.len(), 8 + 4 + 3 * 32 + 8);
+    assert_eq!(xxh64(&bytes[..bytes.len() - 8], 0), layout.content_hash());
+    assert_eq!(RegionLayout::decode(&bytes).expect("the round trip"), layout);
+    let (id, cooked) = layout.cook();
+    assert_eq!(id, RegionLayout::ID);
+    assert_eq!(cooked.bytes, bytes);
+    assert!(cooked.header.dependencies().is_empty());
+}
+
+/// A layout places a region once and a cell once, built or decoded.
+#[test]
+#[ignore = "facade: the layout's codec is `todo!()` until `cook-region` (D175)"]
+fn a_layout_refuses_a_region_or_a_cell_placed_twice() {
+    let twice = RegionLayout::from_entries([entry(3, 0, 0), entry(3, 1, 0)]).unwrap_err();
+    assert_eq!(twice.kind(), ErrorKind::InvalidData, "{twice}");
+    let shared = RegionLayout::from_entries([entry(3, 0, 0), entry(4, 0, 0)]).unwrap_err();
+    assert_eq!(shared.kind(), ErrorKind::InvalidData, "{shared}");
+    // Two regions may share a baseline: equal cooked content is one asset.
+    let mut same = entry(4, 1, 0);
+    same.baseline = entry(3, 0, 0).baseline;
+    RegionLayout::from_entries([entry(3, 0, 0), same]).expect("a shared baseline");
+    assert!(RegionLayout::from_entries([]).expect("no region").entries().is_empty());
+}
+
+/// The loader is the decoder, and a layout declares no dependencies.
+#[test]
+#[ignore = "facade: the layout's codec is `todo!()` until `cook-region` (D175)"]
+fn the_layout_loader_is_the_decoder() {
+    let layout = RegionLayout::from_entries([entry(5, 0, 0)]).expect("a layout");
+    let loaded = RegionLayoutLoader.load(&layout.encode(), &[]).expect("the load");
+    assert_eq!(loaded, layout);
+    let error = RegionLayoutLoader.load(&layout.encode(), &[asset(7)]).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidData, "{error}");
+    let error = RegionLayoutLoader.load(&[0; 16], &[]).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidData, "{error}");
+}
+
+fn asset(bits: u64) -> AssetId {
+    AssetId::from_bits(bits)
+}
+
+/// The spawnable set is disjoint from the asset set whatever the cooker passes, it is part
+/// of the content hash, and it round-trips. `cook-region` pins format 3's golden bytes
+/// beside this.
+#[test]
+#[ignore = "facade: `Baseline::with_spawnable` is `todo!()` until `cook-region` (D175)"]
+fn a_baseline_declares_its_spawnable_set() {
+    let plain = small_baseline();
+    let held = plain.assets().iter().next().expect("the small baseline names an asset");
+    let spawnable = AssetSet::from_iter([asset(0x51), held, asset(0x50)]);
+    let declared = plain.clone().with_spawnable(spawnable).expect("the declaration");
+    let ids: Vec<AssetId> = declared.spawnable().iter().collect();
+    assert_eq!(ids, [asset(0x50), asset(0x51)], "what `assets` holds is listed there alone");
+    assert_eq!(declared.assets(), plain.assets());
+    assert_ne!(declared.content_hash(), plain.content_hash());
+    assert_eq!(Baseline::decode(&declared.encode()).expect("the round trip"), declared);
+    let cleared = declared.with_spawnable(AssetSet::new()).expect("no spawnable set");
+    assert_eq!(cleared.content_hash(), plain.content_hash());
+}
+
+/// Format 2, the format before the spawnable set, is refused once the baseline's format is
+/// 3, as format 1 is today; an overlay of format 2 still decodes.
+#[test]
+#[ignore = "facade: the baseline's format 3 is `cook-region`'s (D175)"]
+fn a_format_2_baseline_is_refused_and_a_format_2_overlay_is_read() {
+    assert_eq!(BASELINE_FORMAT_VERSION, 3);
+    let error = Baseline::decode(&unhex(GOLDEN_BASELINE)).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::VersionMismatch, "{error}");
+    assert_eq!(Overlay::decode(&unhex(GOLDEN_OVERLAY)).expect("format 2"), small_overlay());
 }

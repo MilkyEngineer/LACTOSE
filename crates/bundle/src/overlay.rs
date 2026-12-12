@@ -7,7 +7,7 @@ use lactose_core::{ComponentKey, Error, ErrorKind, FieldId, NetId, Result};
 
 use crate::codec::{Reader, Writer, invalid, strictly_ascending};
 use crate::schema::{self, ComponentSchema};
-use crate::{Baseline, ComponentData};
+use crate::{Baseline, ComponentData, OVERLAY_FORMAT_VERSION};
 
 const MAGIC: [u8; 4] = *b"LOVL";
 
@@ -423,7 +423,7 @@ impl Overlay {
     /// not the canonical encoding of an overlay. A successful decode re-encodes to exactly
     /// `bytes`.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let (mut reader, hash) = Reader::open(bytes, MAGIC)?;
+        let (mut reader, hash) = Reader::open(bytes, MAGIC, OVERLAY_FORMAT_VERSION)?;
         let baseline_hash = reader.u64()?;
 
         // Strictly ascending, so the lookups below can be binary searches.
@@ -662,7 +662,7 @@ fn seal(
     schemas: &[ComponentSchema],
     records: &[Record],
 ) -> Result<(Vec<u8>, u64)> {
-    let mut writer = Writer::new(MAGIC);
+    let mut writer = Writer::new(MAGIC, OVERLAY_FORMAT_VERSION);
     writer.u64(baseline_hash);
     writer.schemas(schemas);
     writer.count(records.len());

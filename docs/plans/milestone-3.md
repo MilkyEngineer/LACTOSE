@@ -207,7 +207,7 @@ a brief is written from: it names every lane whose merge a proof of the row requ
 | Lane | What it does | Needs | Proof it owes | Runs |
 |---|---|---|---|---|
 | `measure-m3` | `cargo xtask measure` gains `scene-500k`, `scene-frame`, `region-cycle` and `memory-m3` (section 4), with a file for each driver and `--backend metal` for a measurement that runs on `rhi-metal` (decision 5.18). `scene-500k` reads `field-500k` in its cooked form, through the store. The Vulkan reading's two layouts, with the graph's amendment that lends a caller its submit's first and last encoder (decision 5.17). A header gains the machine's memory, the GPU's dedicated memory, an Apple GPU's core count, and the power and thermal fields of section 4. With `reviewer-gpu` | `cull`, `lighting`, `metal-suite`, `metal-layer`, `stream-impl`, `characters` | Each measurement runs on the M1 and writes a file the checks of `docs/results/README.md` accept. No criterion file is written on battery, where the GPU's reading of time fails its own test, on Metal where a frame's interval overlapped another's, or where any sample taken during the run shows a thermal or power cap that was not active at its start (section 4) | 8 |
-| `budgets` | A planner's decision: section 22.1's budgets as numbers, rows 119 and 138's rulings, and what bounds a region's collision: its figure in cooked bytes and the density rule's two figures (D174, decision 5.12) | `memory-m3` on the M1 and the laptop, and `collision-impl`'s reading for row 147 | The entry and its amendments, and each budget's refusal named by test | 3 |
+| `budgets` | A planner's decision: section 22.1's budgets as numbers, the texture pool's headroom among them, and whether the next plan asks the renderer for an arrival that extends a held region (decision 5.14, D175); rows 119 and 138's rulings; and what bounds a region's collision: its figure in cooked bytes and the density rule's two figures (D174, decision 5.12) | `memory-m3` on the M1 and the laptop, and `collision-impl`'s reading for row 147 | The entry and its amendments, and each budget's refusal named by test | 3 |
 | The exit | Section 7's steps: the files, the criteria review by `reviewer` and `reviewer-gpu`, the project review the owner opted into, and their fix round | Every queue drained | Section 7 | about 12 |
 
 **Order.** Queues R, G, S and W start together once the hash is recorded: `metal-core`,
@@ -385,7 +385,7 @@ nothing has yet measured the discrete side at all.
 | `scene-500k` | `field-500k` (decision 5.1) in its cooked form at 2560 by 1440, offscreen. Ten seconds of frames submitted back to back, so that the GPU's clocks and temperature settle. Then sixty frames at each of three stations, each submitted after the one before it has completed. The frame's GPU time with no light in the scene, by the device's own clock: the raw figure, the reading's layout, and on a bracketed Vulkan reading the empty frame's floor beside it (decisions 5.2 and 5.17). Beside it: the same frame under 256 lights, with the largest count a light bin holds and how many bins hold more than 31 (decision 5.14); the triangles each station draws; the cull's verdict against the host's reference; the lit target's format and the G-buffer's bytes for each pixel; each transient of the frame's plan by its memory, and each block's bytes (decision 5.22); the pipelines created and their creation time, cold and warm, with the cache's hits and misses, a Metal archive's reload with fail-on-miss, and on Vulkan the creation feedback's time for each stage | 2 ms on the stand-in on Vulkan (criterion 2). 4 ms on the M1 on Metal (criterion 3). Nothing under MoltenVK, KosmicKrisp or lavapipe |
 | `scene-frame` | The client's fixed-frame mode over the reduced scene, and over the characters on the terrain | Criteria 1(c) and 5(b): the comparison holds or the file is not written |
 | `region-cycle` | A region of 100,000 rows, each overlay record kind among them, unloaded and reloaded sixty times in the headless binary. The unload's diff, the reload's decode and apply, the baseline's resident bytes, the overlay's size whole-component and field-level (row 119), the lookup lock's contention (row 145), the hash's cost over the loaded regions (row 84) | No criterion: criterion 4 is a test. It feeds `budgets` |
-| `memory-m3` | `field-500k` with the streaming ring full, the characters and the terrain. The peak of each `AllocTag`, the renderer's report by pool, the graph's placed block, each compacted buffer's high-water mark against its capacity, the loads in flight | The floor of question 3, by `budgets` |
+| `memory-m3` | `field-500k` with the streaming ring full, the characters and the terrain. The peak of each `AllocTag`, the renderer's report by pool, the graph's placed block, each compacted buffer's high-water mark against its capacity, the loads in flight. Then the anchor crosses a region border with the ring full, and a migrant widens the set of a region the scene holds, which is released and admitted again (D175): the bytes that readmission queues again, the frames its static instances go undrawn, the texture pool's slots and bytes across it, and the scene's longest turn on the frame's task, as steering | The floor of question 3, by `budgets`. The texture pool's headroom, and whether the renderer is asked for an arrival that extends a held region (decision 5.14) |
 
 A file is checked in as `docs/results/README.md` rules, with its machine, date, commit, topology,
 workers, load, driver and adapter. A file from the stand-in says so in its first line, with the
@@ -733,6 +733,24 @@ needs the baseline resident. The streaming budget is the regions resident at onc
 of loads in flight. Each has a refusal that is a value and a counter, and a test that provokes
 it. The numbers are a planner's decision, `budgets`, taken from `memory-m3` on the M1 and the
 laptop against the floor the owner names (question 3), before the exit.
+
+The texture pool's two capacities carry headroom, and `budgets` owns the rule (D175). The
+renderer refuses an arrival for a region it holds, and a released texture keeps its slot and
+its bytes until a later frame (D172). So a held region whose asset set widens is released and
+admitted again whole in one turn of the scene, and until the old textures are freed the pool
+holds that region's own textures twice. `budgets` sets the pool's slots and its bytes no lower
+than `memory-m3`'s high-water mark of each plus the largest region's own textures. A lane that
+builds a streaming scene before `budgets` merges sizes the pool by the same rule over its own
+content. A readmission refused all the same is the GPU budget's refusal: its region stays
+loaded and stepping, undrawn, and is offered again in later turns, one refused region a turn.
+The entry that would remove the cost, an arrival that extends a region the renderer holds, is
+no lane's in this milestone: no criterion reads it, and nothing has measured what it would
+save. `memory-m3` records what a readmission queues again and how many frames its region's
+static instances go undrawn, and `budgets` says from that whether the next plan asks the
+renderer for the entry. What would change it: the headroom not fitting question 3's floor, or
+a criterion's file holding a frame in which a readmission leaves a region undrawn. Either
+brings the entry forward as a design round of the renderer's own before `budgets`, and the
+owner is asked for its runs then.
 
 The floor this plan recommends has three figures. A Mac with 8 GB of unified memory, the
 smallest M1. A PC with 16 GB of RAM. A discrete card with 8 GB. The PC's two are the laptop's

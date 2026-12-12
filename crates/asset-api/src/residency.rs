@@ -155,6 +155,13 @@ pub struct ResidencyStats {
 /// is cancelled, and every accepted load ends: no setting of the budgets leaves one
 /// waiting for ever.
 ///
+/// A set **reaches** its members, and every dependency that the current version of an
+/// asset it reaches declares. It **lacks** each asset it reaches that has no current
+/// version: a member until a version of it is current, and a dependency where a version
+/// was made current without it, as a version that stayed resident by a claim while
+/// another was current can be once its dependency was unloaded (amended with D175;
+/// `README.md`, "Residency", *What a set reaches*).
+///
 /// # Calls and threads
 ///
 /// Every method may be called from any thread, and none waits for IO, for a load or for a
@@ -174,6 +181,36 @@ pub trait AssetResidency: AssetCatalog {
     /// hold on an empty set keeps nothing and is still a hold. Taking a hold never fails:
     /// what cannot be loaded is a failure value in the answers.
     ///
+    /// In the same step it then does the same for each dependency the set lacks, the lowest
+    /// [`AssetId`] first, until the set lacks none the step has not asked for (amended with
+    /// D175): a member the step found current, or made current, may be current without a
+    /// dependency. Each of those asks is made whole before the next is chosen: what
+    /// `request_newest` of the asset asks for in turn, its own dependencies among them,
+    /// comes before the step looks again at what the set lacks and takes the lowest
+    /// dependency it has not asked for. Under a budget the order in which loads are
+    /// accepted decides which of them is refused, so this is one order in every store. So
+    /// at the end of a hold's step every asset its set lacks has a load in flight or a
+    /// failure that step recorded for the version the index names for it, or for the asset
+    /// where the index names none.
+    ///
+    /// The end of every step asks on the live holds' account (amended with D175;
+    /// `README.md`, "Residency", *The ask at a step's end*). A hold's set comes to lack an
+    /// asset in a step when it lacks the asset at the end of that step and did not lack it
+    /// at the end of the step before; in the step that takes the hold it comes to lack
+    /// every asset it lacks at that step's end. At the end of every step the store asks for
+    /// each asset that a live hold's set has come to lack in that step and that has neither
+    /// a load in flight as the load of the version the index names for it nor a failure
+    /// that step recorded for the version the index names for it, or for the asset where
+    /// the index names none. It asks as a hold's step asks for a dependency: it does what
+    /// `request_newest` does, at the highest priority among the live holds whose sets lack
+    /// the asset, and places no claim. It takes the lowest such `AssetId` first, whichever
+    /// holds lack it, makes that ask whole, and looks again, until no such asset is left.
+    /// The asks are part of the step: what one accepts is in flight at the step's end, and
+    /// is the hold's own ([`AssetResidency::pinned`]). So at the end of every step, each
+    /// asset a live hold's set came to lack in it has a load in flight or a failure that
+    /// step recorded for the version the index names for it, or for the asset where the
+    /// index names none.
+    ///
     /// The hold keeps following its set. When another version of a member, or of a
     /// dependency, becomes current, the hold keeps that one and no longer the one it
     /// replaced, in the same step. Whether the store starts the load of a newly named
@@ -182,7 +219,9 @@ pub trait AssetResidency: AssetCatalog {
     /// asks for in that step as the trait states, whether or not a claim keeps the renamed
     /// load going; taking a second hold on the same set asks again, and
     /// retries what failed, and the first can then be released with nothing unloaded or
-    /// cancelled that the second keeps or wants.
+    /// cancelled that the second keeps or wants. The second hold answers `Pending` while
+    /// what it retried is in flight, and never the failure before it
+    /// ([`AssetResidency::pinned`]).
     ///
     /// That is also how a hold's priority is changed. A second hold at a higher priority
     /// raises every waiting load both want, and a release takes back what its hold
@@ -199,6 +238,33 @@ pub trait AssetResidency: AssetCatalog {
     /// since a hold keeps resident everything its table names. While
     /// [`AssetCatalog::generation`] is unchanged and the hold is live, the answer is the
     /// same. A caller looks again when the generation moves.
+    ///
+    /// One case differs (amended with D175; `README.md`, "Residency", *A hold's own
+    /// loads*). A load is a hold's **own** when, at the end of the step that took the hold,
+    /// it was in flight as the load of the version the index names for an asset the hold's
+    /// set lacked, whether that step accepted it or found it in flight. So is a load
+    /// accepted or found in flight, in any later step, for an asset the hold's set comes
+    /// to lack in that step: the load that is in flight at the end of that step as the
+    /// load of the version the index names for the asset, whoever's step it is. A load
+    /// stops being the hold's own when the index renames it, and the load of the newly
+    /// named version, where the store accepts it or finds it in flight in that step on
+    /// the hold's account, is the hold's own in its place. No other load accepted after
+    /// the hold's step is the hold's own, whoever asked for it.
+    ///
+    /// `pinned(hold)` is `Pending` where `resolve` of the hold's set then `pin` would
+    /// answer `Failed` and a load of the hold's own is in flight for an asset the set
+    /// lacks. In every other case it is what `resolve` then `pin` would answer.
+    ///
+    /// [`AssetCatalog::newest`], [`PublishedAssets::get`](crate::PublishedAssets::get) and
+    /// `resolve` keep the recorded failure meanwhile, as a load in flight changes none of
+    /// them. So a hold taken to retry a failure is `Pending` until its retry ends; a
+    /// `Failed` answer is the outcome of every load the hold waited for, with `newest`
+    /// `Pending` for no member; and a hold taken before a retry was accepted keeps its
+    /// answer until the generation moves. No case is outside: an asset the set comes to
+    /// reach through a dependency that was already current without it, which no call asks
+    /// for, is asked for at the end of the step in which the set comes to lack it
+    /// ([`AssetResidency::hold`]), so a `Failed` answer never carries a failure recorded
+    /// before the hold's own step.
     fn pinned(&self, hold: HoldId) -> Option<Readiness<PinnedTable>>;
 
     /// Releases `hold`: it stops keeping and wanting, and in the same step every version

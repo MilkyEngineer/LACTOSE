@@ -21,6 +21,14 @@ and what the two design reviews changed. `crates/ecs/README.md` is the storage c
 this crate builds on and never restates: what it says about the input sync point, regions,
 snapshots, exports and change tracking holds here unchanged.
 
+**Streaming (D175) is a facade.** `RegionAtlas::from_layout`, `RegionUrgency` and the
+declaration of `StreamingTarget` run; `RegionLifecycle::urgency` and
+`RegionLifecycle::take_resident_assets` are `todo!()`, and `StreamingTarget` is not yet
+registered or read, until the lane `stream-impl`. The signatures and the rules under
+"Streaming" below are final, and `tests/stream.rs` holds each rule in a test that is
+`#[ignore]`d with the lane that owes it, so no test that runs today reaches a `todo!()`.
+Nothing that ran before D175 behaves differently.
+
 Amending a signature is allowed in the change that needs it. Say so in the change description
 and list what changed, because `app`, `predict`, `net`, `persist`, `physics-api`, `anim`,
 `input` and the game crates are written against this surface. `tests/consumers.rs` and
@@ -46,6 +54,10 @@ breaks one is a signature change to list.
 | `RegionBundle` | What a frame carries for a region that loads |
 | `RegionControl`, `RegionAtlas`, `RegionCell`, `Within`, `RegionPolicy`, `StreamingAnchor` | Activation, streaming, release and pinned regions: the server's policy and its inputs |
 | `RegionLifecycle`, `RegionRequest`, `RegionExport`, `LoadFailure`, `SessionFailure`, `AssetFailureEvent` | The lifecycle's state and outputs |
+| `RegionAtlas::from_layout` | The atlas of a cooked world, from `lactose_bundle::RegionLayout` (D175) |
+| `StreamingTarget` | A region a game system wants loaded ahead of any anchor: the frame-level request of verification row 84 (D175, facade) |
+| `RegionUrgency`, `RegionLifecycle::urgency` | How urgently a requested region is wanted, from the priority and the distance of what wants it: what a streaming driver orders its loads by (D175, facade) |
+| `ResidentAssets`, `RegionLifecycle::take_resident_assets` | The assets a loaded region's residents name beyond its table, for the driver to add to the region's set (D175, facade) |
 | `Hashers`, `Simulation::world_hash`, `Simulation::hash` | The world hash of architecture section 8.3 |
 | `RegionDigest`, `DigestRows`, `Differences`, `FieldDifference` | The field-level diff produced on a mismatch |
 | `TickDelta`, `CurrentTick`, `TimeScale`, `TICK_RATE_HZ` | Time as the simulation sees it |
@@ -77,6 +89,8 @@ slot, the lifecycle slot, the save slot). No consumer can name a system or the l
 | `predict` | The deterministic step to re-run; snapshot, restore, horizon; the proxy update at the sync point | `step` with the ring's `TickInput`s; `world_mut()` between runs; `StagedState` in the prediction world; `StreamingAnchor` on the local player's entity; `app` runs `run_passes` on the prediction world too |
 | `persist` | Save at a sync point into records; load through the one path an unload uses; a world that holds the save's binds before its first region loads | `save_point` → `SavePoint { tick, next_net_id, regions }`; `SimulationBuilder::{tick, next_net_id, binds}` plus `TickInput::loaded`; `RegionLifecycle::take_exports` on unload |
 | Region lifecycle | Policy inputs and outputs as data, testable without `net` or `asset` | Inputs: `StreamingAnchor` rows, joins, `RegionPolicy`, `RegionAtlas`, pinned regions, `TickInput::{loaded, assets}`; outputs: `RegionLifecycle::{take_requests, take_exports, take_load_failures, take_session_failures, take_asset_failures}` and the modes on the world |
+| The streaming driver (`app`, lane `stream-impl`) | The atlas of the cooked world; which region to load first when a budget holds loads back; the assets a region's residents name that its table lacks; the tick a spawn named one | `RegionAtlas::from_layout`; `RegionLifecycle::urgency` for each region it is loading; `RegionLifecycle::take_resident_assets`; `take_asset_failures`. It asks nothing of a store here: `take_requests` and `take_exports` are unchanged, and what it answers with is `TickInput::{loaded, assets, failures}` |
+| `game-sim` (teleport and respawn, row 84) | A region loaded before the entity moves there, with no anchor near it; a way to tell when it is | A `StreamingTarget` on any row of a loaded region; `World::region_mode(region)` is `Some` once it loaded; the move and the removal of the target are the game's second phase ([sketch](#streaming)) |
 | The world hash | `world_hash(region) -> u64`, per-type hashers from the erased registry, a diff on mismatch | `Simulation::world_hash`, `Hashers` filled by `TypeTable::register`, `RegionDigest::diff` |
 | SOUR | Build from the session, run ticks, record a hash per tick, write the chaos log | `harness::layout_mode`, `harness::layout_mode_of`, `harness::run_recorded`, `Simulation::hash`; the glue is `tests/sour_glue.rs` |
 | Journal replay | A place for the types | `journal` |
@@ -455,6 +469,109 @@ does not export, and `take_exports` is always empty there.
   regions within the radius in ascending `RegionId` order, the centre's region included,
   at a cost of the smaller of the atlas and the (2r + 1)² cells within radius r.
 
+<a id="streaming"></a>
+**Streaming** (architecture section 14; D175; `tests/stream.rs` holds each rule, ignored
+until the lane named there)
+
+The lifecycle neither names nor reads a store. A driver outside the boundary
+(`lactose-app`'s `Streamer`) answers its requests from one, and everything the driver
+decides by (a priority, a budget, the order its loads finished in) stays outside. What
+this crate adds for it is three reads of the lifecycle and one component.
+
+- `RegionAtlas::from_layout(layout)` inserts every entry of a cooked layout as
+  `RegionId(entry.region)` at `RegionCell { x, y }`, and is the one reading of the
+  layout's integers as those types. A layout that decoded never makes it fail.
+- `StreamingTarget { region, priority }` is read where the anchors are, at
+  `sim::apply_region_policy` under `Anchored`. For each row of a loaded region that has
+  one, every region of the atlas within the streaming radius of `region`'s cell joins the
+  wanted set and every region within the release radius joins the kept set, exactly as
+  for an anchor residing in `region`; none joins the active set. A bundle for a region
+  within the release radius of a target's cell is wanted, as one within that of an
+  anchor is (step 3 of `sim::apply_frame_regions`). So a target's region and its ring
+  load `Frozen` and stay loaded with no anchor near, and unload at the sync point after
+  the last target and anchor that kept them is gone. A target whose region the atlas
+  lacks is logged at target `curd` and wants nothing. Under `Directed` a target has no
+  effect. A target a system adds in tick `T` is read at the sync point of tick `T + 1`.
+- A target is session state, `derived` like `StreamingAnchor`: not saved, not hashed, not
+  replicated, and absent after a load. The game's own persistent record of what it is
+  waiting for is the truth, and the game's system writes the target from it each tick it
+  is wanted, which is what restores it after a load. The teleport stays two-phase in the
+  game: phase one records the destination and adds the target; phase two, in a later
+  tick, sees the destination loaded, moves the entity (`Commands::move_to_region`) and
+  removes the target. The entity's own `StreamingAnchor` activates the region at the
+  next sync point. A move commanded before the region is loaded is still dropped and
+  logged by the ECS (D117).
+
+  ```rust,ignore
+  // Phase one, where the game decides the teleport: a persistent record and the target.
+  cmd.insert(key, PendingTeleport { to });
+  cmd.insert(key, StreamingTarget::new(to, 0));
+
+  // Phase two, an exclusive system of the game at a sync point of a later tick.
+  if world.region_mode(pending.to).is_some() {
+      world.move_to_region(key, pending.to)?;
+      world.remove::<StreamingTarget>(key)?;
+      world.remove::<PendingTeleport>(key)?;
+  } else if world.get::<StreamingTarget>(key).is_none() {
+      // After a load: the record is saved, the target is not.
+      world.insert(key, StreamingTarget::new(pending.to, 0))?;
+  }
+  ```
+
+  The sketch is the shape `game-sim` writes, not a compiled system.
+- `RegionLifecycle::urgency(region)` is `Some` exactly for a requested region. Its value
+  is the greatest `RegionUrgency` over the sources within the release radius of the
+  region at the last sync point: each `StreamingAnchor` row at its region's cell with the
+  anchor's priority, each held `Join` at its region's cell with priority zero, each
+  `StreamingTarget` row at its target's cell with the target's priority; a pinned region
+  is `RegionUrgency::PINNED`. `RegionUrgency`'s order is priority first, then the nearer.
+  `PINNED` is the greatest value, at or above every other: a source of priority
+  `u32::MAX` in the region's own cell equals it, and no priority is reserved.
+- A priority decides nothing inside the boundary: the wanted, kept and active sets, every
+  mode and every hash are the same at every priority, and the lifecycle only reports it.
+- `RegionLifecycle::take_resident_assets()`, on a `Server` world: at every input sync
+  point, after the frame's bundles and tables, the lifecycle reads the structural log's
+  entries since the previous sync point. For each entity a `Spawned` entry put in a
+  loaded region that has a table, each a `Moved` entry moved into one, and each that
+  gained a component by an `Added` entry, it reads the asset references the entity's
+  persistent components hold at any depth (the gained component's alone for `Added`).
+  Each ID that is not `AssetId::NONE` and that the region's table does not name joins
+  one `ResidentAssets { tick, region, assets }` for that region and sync point; the
+  entries come out in sync-point order and ascending by region within one. An entity
+  already despawned or moved on when the sync point reads the entry is passed over.
+- One rule decides which fields name a region's assets, for this reader and for a save's
+  (`lactose_persist::RegionRecords::assets`): the fields a save writes, which are those
+  of persistent components and of persistent region resources. A transient or a derived
+  component is read by neither; an asset one names is the game's to keep inside the
+  region's table, and a read of it outside the table fails as section 14 says, with no
+  event. So a region that stays loaded and one that reloads from its records come to the
+  same set for the same residents. This reader is the narrower of the two in what it
+  sees, not in what it reads: it learns of a value from the structural log, so a region
+  resource, and a field written in place, widen a reload's set and not the live one
+  ("Not in this crate yet"). A test that compares a reloaded region's table with one
+  that stayed loaded, as criterion 4's control does, keeps both out of what it names
+  beyond the baseline's set.
+- A spawn, or a gained component, that names such an asset is the tick-stamped asset
+  failure of section 14: one `AssetFailureEvent` for each ID, ascending, stamped with the
+  sync point's tick, its failure `{ id, version: None, kind: NotFound }`, taken with the
+  frame's own through `take_asset_failures`. An entity that moved in is none: its assets
+  were in the table of the region it left. The entity stays where it is either way; a
+  read of the asset through the region's table fails until a table that names it enters
+  through `TickInput::assets`, which is the driver's answer.
+- A world that is not `Server` reports no resident assets: its regions carry the tables
+  its server's regions have. The stamped failure reaches a client as any asset failure
+  does, through `TickInput::failures` at the tick the server stamped (`net`, milestone 4).
+- What the hash sees of streaming is what `Simulation::hash` already covers: which regions
+  are loaded and, for each, its mode, seed, asset table and rows. So the tick at which a
+  bundle, a table or an unload entered is in the hash, and each enters as recorded input:
+  a `TickInput`, which a journal holds. What it never sees: a `RegionRequest`, an urgency,
+  a priority, a `ResidentAssets`, a `StreamingTarget` or an anchor, and the order in which
+  the entries of one frame were produced, since `TickInput::{loaded, assets, unloaded}` are
+  keyed by `RegionId` and applied ascending. Two sessions given equal frames are equal at
+  every tick whatever each one's driver did between frames; what makes the frames equal
+  when IO completes in another order is the driver's rule (`crates/app/README.md`,
+  "Streaming").
+
 **Saves and loads** (architecture sections 15.2 and 15.3)
 
 - `save_point` runs the save pass, whose one system `sim::save_copy` forks one child per
@@ -705,13 +822,20 @@ another build.
 - The overload ladder itself: `app` climbs it on `TickBudget::behind` and turns
   `RegionPolicy::activation_radius`; decimation by tick parity is an ECS attribute flag
   when first needed (`docs/verification.md`); join refusal is `net`'s.
-- A teleport or respawn into an unloaded region: a two-phase operation the game performs,
-  loading ahead (a spawned anchor, a held `Join` or a pinned region brings the region in)
-  and moving once it is loaded; a move commanded before that is dropped and logged by the
-  ECS (D117). `docs/verification.md` holds the item in the `lactose-sim` row, which gates
-  milestone 3: "Teleport and respawn across the streaming ring are two-phase in the game;
-  decide with `game-sim` whether `sim` needs a frame-level request for a region a game
-  system wants ahead of any anchor".
+- A teleport or respawn as one operation: it stays two-phase in the game (D175). What
+  `sim` gives it is `StreamingTarget`, the request for a region ahead of any anchor
+  ("Streaming" above); a move commanded before the region is loaded is dropped and logged
+  by the ECS (D117).
+- A resident asset named by a field written in place, or by a persistent region
+  resource: `take_resident_assets` reads the structural log, and neither a write to an
+  `AssetRef` field of a component an entity already has nor a write to a resource leaves
+  an entry there. A save writes both, so the set of a region that reloads names the
+  asset and the live region's table does not. Until a game needs it, a system that
+  changes which asset an entity names does so by `Commands::insert` of the whole
+  component, which the log sees as `Added`, or names an asset of the region's spawnable
+  set; and a region resource names only assets of that set. Reading the change ticks of
+  every column and every resource that holds an `AssetRef`, at every sync point, is what
+  it would cost.
 - Section 14's hold of a player at a region boundary until the client acknowledges
   readiness: `net`'s at milestone 4, with no field here.
 - A fold of `physics-api::snapshot` bytes into the world hash: not built, by decision. A
@@ -719,8 +843,25 @@ another build.
   section 8.3, D145).
 - The journal writer, reader and replay driver, and the digest tool that compares two
   digests across machines; the types are here.
-- Per-anchor streaming priority (`StreamingAnchor::priority` is zero) and streaming
-  budgets, milestone 3.
+- A streaming budget: the driver's, outside the boundary (`crates/app/README.md`,
+  "Streaming"). The lifecycle requests every region the policy wants and never holds one
+  back; `StreamingAnchor::priority` and `RegionLifecycle::urgency` are what the driver
+  orders by.
+
+## Proof for D175
+
+Each row is a test, by its name, and the sentence it holds. All but the first are
+`#[ignore]`d until the lane in the last column takes the ignore off with the body the test
+calls; none records under SOUR, since what they hold is session state the hash never sees.
+The recorded proof of streaming is `lactose-app`'s (`crates/app/README.md`, "Streaming").
+
+| Test | What it holds | File | Runs from |
+|---|---|---|---|
+| `a_higher_priority_outranks_any_distance_and_the_nearer_wins_a_tie` | `RegionUrgency`'s order, and `PINNED` at or above every other value | `src/stream.rs` | today |
+| `an_atlas_reads_a_cooked_layout` | `from_layout` gives the atlas `insert` would, for entries given out of order and for no entry | `tests/stream.rs` | `cook-region` |
+| `a_streaming_target_loads_its_region_frozen_ahead_of_any_anchor` | Row 84: a target on a marker row of a pinned region requests its region's streaming ring once, the ring loads `Frozen` and stays loaded with no anchor, unloads once the target is removed, and a target the atlas lacks wants nothing | `tests/stream.rs` | `stream-impl` |
+| `a_requested_region_reports_its_best_source` | `urgency` for a pinned region, a held join, a region at distance one and one not requested; a target's higher priority beats a nearer anchor; two runs that differ only in priority have equal hashes and equal modes at every tick | `tests/stream.rs` | `stream-impl` |
+| `a_resident_that_names_an_asset_beyond_the_table_is_reported` | Row 66's live half: a spawn naming an asset its region's table lacks is one `ResidentAssets` entry and one failure stamped with the sync point's tick; a resident that moved in is in the entry and is no failure; `NONE`, an asset the table names and an asset only a transient component names are left out; nothing is reported twice, and nothing once a table names it | `tests/stream.rs` | `stream-impl` |
 
 ## Proof for D142
 

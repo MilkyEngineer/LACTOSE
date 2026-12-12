@@ -10,6 +10,13 @@
 //! against it: a region's release while its hold is still being taken, a second hold
 //! asked for while one is in flight, and a hold task that ended in a failure. A change
 //! that breaks a sketch is a signature change to list.
+//!
+//! The driver sketched here is D173's, and D175 supersedes it: `lactose_app::Streamer`
+//! gives a region to its world when the store has pinned its set, whether or not a
+//! renderer has admitted it, keeps each loaded region's `PinnedTable`, and looks at a
+//! hold again neither after a refused admission nor after a device loss
+//! (`crates/app/README.md`, "Streaming"). The sketch stands as the proof that D173's
+//! surface can be driven, not as the driver.
 
 #![forbid(unsafe_code)]
 #![allow(dead_code, unused_variables, missing_docs)]
