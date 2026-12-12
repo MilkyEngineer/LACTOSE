@@ -3437,9 +3437,11 @@ retag makes over 100,000 held slots, and how a cycle of regions fragments each p
 **The frame's cost by stage** (`cull`, decision 5.1's band) was read on the M1 on native
 Metal without a validator, at 2560 by 1440 with no lighting, by the milestone 3 plan's
 method, on 12 December 2026 with nothing else running (load averages 2.91 at the hold's start
-and 2.45 at its end). `device::cull::the_frames_gpu_time_at_each_station_and_weight` reads
-it, run by name with `LACTOSE_GPU_CURVE` set to its rounds: at each station 10 s back to back,
-then 60 frames, each prepared and recorded while the one before it is on the GPU and
+and 2.45 at its end). These figures are steering: `reviewer-gpu`'s sketch, run beside them,
+read 4.150 ms at `far` after the rounds, outside a twentieth of its 3.949 ms of 9 December,
+and the band's reading, in a later hold that day, is `docs/verification.md`'s row on the
+band. `device::cull::the_frames_gpu_time_at_each_station_and_weight` reads it, run by name
+with `LACTOSE_GPU_CURVE` set to its rounds: at each station 10 s back to back, then 60 frames, each prepared and recorded while the one before it is on the GPU and
 submitted when that one completes, with 50,000 rows moved every frame. Each frame's time is
 `MetalDevice::gpu_time`'s; the idle interval is the time from one submit to the next less
 the first frame's time, and the preparation is the host's open, write, `prepare`,
@@ -3463,8 +3465,9 @@ preparation read 15.9 ms, the idle interval 6.7 ms and the frame 9.06 ms.
 
 The stages are Metal counter samples at each pass's boundaries, from a build instrumented
 for it and not committed, one round's medians in the same hold. The instrumented frame is
-slower than the committed one, and the geometry pass's two stages overlap, so the pass is
-less than their sum:
+slower than the committed one, and it too waited on the host: at `far` and `near` its
+preparation read 6.5 to 6.7 ms and its idle interval 1.6 to 1.7 ms. The geometry pass is the
+span from the vertex stage's start to the fragment stage's end, not the two stages' sum:
 
 | Station, triangles | Scatter | Reset, cull, finish | Compaction | Vertex | Fragment | Geometry pass | Frame |
 |---|---|---|---|---|---|---|---|
@@ -3475,8 +3478,7 @@ less than their sum:
 `reviewer-gpu`'s sketch, run beside it in the same hold, read 3.945 ms at `far` before the
 rounds and 4.150 ms after them, and 1.683 ms at `away`. At `far` its stages are the frame's
 but for the scatter, 0.19 ms, and the fragment stage, 1.25 ms with its lighting pass against
-the frame's 2.26 ms without one. `docs/verification.md`'s row on the band gives the reading
-against the band.
+the frame's 2.26 ms without one.
 
 ### The G-buffer's proof
 

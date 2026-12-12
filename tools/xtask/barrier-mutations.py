@@ -98,6 +98,21 @@ MARK = f"""{{
                 }}
             }}
 """
+# The validators' canaries a control's report must hold and pass, by their report entries'
+# exact names: another test whose name speaks of a canary, such as the renderer's capacity
+# test, is not one.
+CANARIES = frozenset(f"lactose-rhi-vulkan {test}" for test in (
+    "canary::canary_thread_safety_validation_reports_a_queue_used_on_two_threads",
+    "conformance::each_validator_reports_its_canary",
+    "device::canary_core_validation_reports_a_wrong_layout",
+    "device::canary_gpu_assisted_validation_reports_a_read_past_a_buffer",
+    "device::canary_gpu_assisted_validation_reports_a_slot_past_the_heap",
+    "device::canary_load_after_store_validation_reports_a_kept_target",
+    "device::canary_metal_shader_validation_reports_a_read_past_a_buffer",
+    "device::canary_synchronisation_validation_reports_a_race",
+    "device::canary_synchronisation_validation_reports_a_race_across_queues",
+    "device::canary_synchronisation_validation_reports_a_race_across_submits",
+))
 # What the copy leaves out, at any depth; an output directory under one of the first three is
 # left out with it.
 LEFT_OUT = ("target", ".scratchpad", ".claude", ".git")
@@ -489,9 +504,7 @@ def control_verdict(report, tests):
         if word != "passed":
             failures.append(f"{test}: {detail}")
     # A test's entry is `<package> <test>: <word>`, at the start of its line.
-    canaries = [line for line in report.splitlines()
-                if line.startswith("lactose-") and " " in line
-                and "canary" in line.split(" ", 1)[1].split(": ", 1)[0]]
+    canaries = [line for line in report.splitlines() if line.split(": ", 1)[0] in CANARIES]
     failures += [line for line in canaries if ": FAILED" in line]
     if not canaries:
         failures.append("no canary's entry")
