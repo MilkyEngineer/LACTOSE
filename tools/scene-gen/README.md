@@ -52,11 +52,17 @@ A later source joins the list of the scene that holds it.
 
 Decision 5.1 of the milestone 3 plan: instances on a jittered grid, 64 meshes of authored levels
 of detail drawn through four pipelines, and three stations. Its weight is these parameters, and
-no lane's constant: `cull` fitted the stations' poses and the range to its count, and they are
-the defaults here. By `ViewData::cull`'s rule, as `count` takes it, `near` draws 1,031,472
-triangles of 60,540 survivors at every level and `far` 966,080 of 60,380, the coarsest level
-alone: each within a tenth of 1,000,000, which `station::each_station_counts_by_the_cull`
-holds.
+no lane's constant: the range and the stations' poses are fitted to its count, and they are the
+defaults here. The count is 500,000 triangles at each drawing station (D170's second addendum).
+By `ViewData::cull`'s rule, as `count` takes it, `near` draws 499,936 triangles of 27,242
+survivors at every level, 25 at the finest and 347 at the middle one, and `far` 500,256 of
+31,266, the coarsest level alone: each within a tenth of 500,000, which
+`station::each_station_counts_by_the_cull` holds.
+
+The first weight was 1,000,000 triangles a station, to which `cull` fitted a range of 1,100 m
+and `near` at the origin, where it drew 1,031,472 triangles of 60,540 survivors and `far`
+966,080 of 60,380. `field-5k` and `streaming` keep that range and those stations, so that their
+sources and digests did not move with the weight: each names them in its own constructor.
 
 | Parameter | `field-500k` | Moves |
 |---|---|---|
@@ -68,10 +74,10 @@ holds.
 | `migrant` | none (`streaming`: placement 9) | the placements and the scene source |
 | `levels[i].triangles` | 1,024, 128, 16 | every mesh source, text and buffer |
 | `levels[i].switch` | 0.1, 0.025, 0 | every mesh source's text |
-| `range` | 1,100 m | every station |
+| `range` | 791 m (`field-5k` and `streaming`: 1,100 m, the first weight's) | every station |
 | `projection` | `fov_y` pi/3, `near` 0.1 m, `far` 4,000 m | every station |
 | `extent` | 2560 by 1440 | every station |
-| each station's pose | below (`streaming`: `near` alone) | that station |
+| each station's pose | below (`field-5k`: the first weight's; `streaming`: its `near` alone) | that station |
 
 A switch is `MeshLevel::switch`, a projected size: with `fov_y` pi/3 and a mesh's radius of
 about one metre, 0.1 and 0.025 switch at about 17 m and 69 m. The stations, each `yaw` 0, which
@@ -79,9 +85,12 @@ looks along -z:
 
 | Station | Pivot | Pitch | Boom |
 |---|---|---|---|
-| `near` | (0, 1.7, 0): in the field, at eye height | 0 | 0 |
+| `near` | (0, 1.7, -740): in the field, at eye height, about 670 m short of its -z edge, which its range reaches past | 0 | 0 |
 | `far` | (0, 0, 1150): its eye 89 m up and 25 m beyond the field's +z edge, looking down it | -0.3 | 300 m |
 | `away` | (0, 1.7, -1430): beyond the field's -z edge, looking out of it | 0 | 0 |
+
+The first weight's stations, which `field-5k` keeps and whose `near` is `streaming`'s, are these
+but for `near`, at (0, 1.7, 0): in the middle of the field.
 
 `Field::validate` refuses (`InvalidData`, naming the parameter): no instance, or more moving
 than instances; a spacing not above zero; no level or more than `Mesh::LEVELS_MAX`; a level's
@@ -93,7 +102,7 @@ not above `near` or not finite; an extent with a side of zero; a station's name 
 character other than a lowercase letter, a digit or `-`, or given twice; a station's pivot or
 yaw not finite, its pitch outside -pi/2 to pi/2, or its boom below zero or not finite. Every
 method that makes a source calls it first. Whether a station sees the field is not a rule
-here: `cull` fits the poses to its count.
+here: the poses are fitted to the count.
 
 - **Placements**, in the order a block holds them. Instance `i` is at column `i % columns` and
   row `i / columns` of a grid `columns = ceil(sqrt(instances))` wide and

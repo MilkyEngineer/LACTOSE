@@ -33,6 +33,10 @@ const COLOUR_SPAN: Scalar = Scalar::from_f64(0.8);
 /// scene's need.
 const TRIANGLES_MAX: u32 = 1 << 20;
 
+/// The range of `field-500k`'s first weight, 1,000,000 triangles a station, which `field-5k`
+/// and `streaming` keep (`README.md`, "The field").
+const FIRST_RANGE: f32 = 1100.0;
+
 /// The draws' streams (`README.md`, "Determinism").
 const AXES: &str = "mesh.axes";
 const COLOUR: &str = "mesh.colour";
@@ -117,22 +121,13 @@ pub struct Placement {
 }
 
 impl Field {
-    /// `field-500k` with the defaults `cull` fitted: 500,000 instances of which 50,000
-    /// move, at 4 m, three levels of 1,024, 128 and 16 triangles switching at projected
-    /// sizes 0.1 and 0.025, a range of 1,100 m, the stations `near`, `far` and `away`,
-    /// regions of 256 m and no migrant (`README.md`, "The field").
+    /// `field-500k` with the defaults fitted to 500,000 triangles a station (D170's second
+    /// addendum): 500,000 instances of which 50,000 move, at 4 m, three levels of 1,024, 128
+    /// and 16 triangles switching at projected sizes 0.1 and 0.025, a range of 791 m, the
+    /// stations `near`, `far` and `away`, regions of 256 m and no migrant (`README.md`, "The
+    /// field").
     #[must_use]
     pub fn field_500k() -> Self {
-        let at = |x: f64, y: f64, z: f64| {
-            Vec3::new(Scalar::from_f64(x), Scalar::from_f64(y), Scalar::from_f64(z))
-        };
-        let station = |name: &str, pivot: Vec3, pitch: f32, boom: f32| Station {
-            name: name.to_owned(),
-            pivot,
-            yaw: 0.0,
-            pitch,
-            boom,
-        };
         Self {
             seed: 1,
             instances: 500_000,
@@ -143,11 +138,11 @@ impl Field {
                 Level { triangles: 128, switch: 0.025 },
                 Level { triangles: 16, switch: 0.0 },
             ],
-            range: 1100.0,
+            range: 791.0,
             projection: Projection { fov_y: core::f32::consts::FRAC_PI_3, near: 0.1, far: 4000.0 },
             extent: Extent { width: 2560, height: 1440 },
             stations: vec![
-                station("near", at(0.0, 1.7, 0.0), 0.0, 0.0),
+                station("near", at(0.0, 1.7, -740.0), 0.0, 0.0),
                 station("far", at(0.0, 0.0, 1150.0), -0.3, 300.0),
                 station("away", at(0.0, 1.7, -1430.0), 0.0, 0.0),
             ],
@@ -156,27 +151,35 @@ impl Field {
         }
     }
 
-    /// `field-5k`: `field-500k` with 5,000 instances of which 500 move, the rest unchanged.
-    /// Its mesh sources are `field-500k`'s.
+    /// `field-5k`: `field-500k` with 5,000 instances of which 500 move, and the range and
+    /// the stations of `field-500k`'s first weight, which it keeps; the rest unchanged. Its
+    /// mesh sources are `field-500k`'s.
     #[must_use]
     pub fn field_5k() -> Self {
-        Self { instances: 5_000, moving: 500, ..Self::field_500k() }
+        Self {
+            instances: 5_000,
+            moving: 500,
+            range: FIRST_RANGE,
+            stations: first_stations(),
+            ..Self::field_500k()
+        }
     }
 
     /// `streaming`: 40,000 instances of which 4,000 move, at 4 m, in regions of 128 m, the
-    /// station `near` alone, and the migrant placement 9, the first that moves (`README.md`,
-    /// "The scene source"); the rest is `field-500k`'s.
+    /// station `near` of `field-500k`'s first weight alone, at that weight's range, and the
+    /// migrant placement 9, the first that moves (`README.md`, "The scene source"); the rest
+    /// is `field-500k`'s.
     #[must_use]
     pub fn streaming() -> Self {
-        let field = Self::field_500k();
-        let near = field.stations.iter().filter(|station| station.name == "near").cloned();
+        let near = first_stations().into_iter().filter(|station| station.name == "near");
         Self {
             instances: 40_000,
             moving: 4_000,
+            range: FIRST_RANGE,
             stations: near.collect(),
             region: Scalar::from_f64(128.0),
             migrant: Some(9),
-            ..field
+            ..Self::field_500k()
         }
     }
 
@@ -430,6 +433,26 @@ impl Field {
         bytes.extend_from_slice(&self.extent.height.to_le_bytes());
         bytes
     }
+}
+
+/// The stations of `field-500k`'s first weight, 1,000,000 triangles a station, which
+/// `field-5k` and `streaming` keep (`README.md`, "The field").
+fn first_stations() -> Vec<Station> {
+    vec![
+        station("near", at(0.0, 1.7, 0.0), 0.0, 0.0),
+        station("far", at(0.0, 0.0, 1150.0), -0.3, 300.0),
+        station("away", at(0.0, 1.7, -1430.0), 0.0, 0.0),
+    ]
+}
+
+/// A point of the simulation's space, in metres.
+fn at(x: f64, y: f64, z: f64) -> Vec3 {
+    Vec3::new(Scalar::from_f64(x), Scalar::from_f64(y), Scalar::from_f64(z))
+}
+
+/// A station that looks along -z: a yaw of zero.
+fn station(name: &str, pivot: Vec3, pitch: f32, boom: f32) -> Station {
+    Station { name: name.to_owned(), pivot, yaw: 0.0, pitch, boom }
 }
 
 /// The path of mesh `index` below the sources, without its ending.
