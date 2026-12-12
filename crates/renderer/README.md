@@ -1509,13 +1509,16 @@ device's outcome may differ from it only within `ViewData::margin` of a boundary
   margin. The station's instances alone come near no boundary closely enough to tell a
   margin of one `ulp(m)` from 64 (`reviewer-gpu` found none differ on the M1), so the
   test adds instances placed in 64-bit floats on a sweep from 0.25 to 2 `ulp(m)` in steps
-  of 0.125, on each side of each plane, of the range and of a level's switch. A device
-  that misclassifies a placed instance more than one `ulp(m)` from its boundary, which
-  takes an error at that instance larger than its distance, fails a build of the margins
-  at `1 * ulp(m)`. The M1's largest error, 1.65
-  `ulp(m)` for a plane under fast math, is beyond one: the sweep places instances at
-  1.125 to 1.625 `ulp(m)`, where an error that size fails that build. If a device needs
-  more than 64, the constant changes here and in D172, not in the test.
+  of 0.125, on each side of each plane, of the range and of a level's switch. The test
+  takes `ulp(m)` from its own `m`, with the 32-bit float's `next_up`, and not from
+  `ViewData::margin`, so that a build of the margins at `1 * ulp(m)` does not pass by
+  construction. A device that misclassifies a placed instance more than one `ulp(m)` from
+  its boundary, which takes an error at that instance larger than its distance, fails that
+  build. The M1's largest difference is 0.5 `ulp(m)`, about the range, under native Metal,
+  MoltenVK and KosmicKrisp alike, and none about a plane, so the M1 cannot fail a 1-ulp
+  build: on the M1 the sweep shows that a difference stays within its margin, not that
+  64 is needed. If a device needs more than 64, the constant changes here and in D172,
+  not in the test.
 
 ### The cull's outputs
 
@@ -1648,15 +1651,21 @@ milestone 2, so rows 1, 2 and 16 may fail there too; that is a record, not the p
 | 15 | The cull's counters | The report's copy, then the host's read at `open` | The counters, `ShaderWrite` then `CopySource`; the report buffer, copy destination then `HostRead`, read once the region's point is reached | Null, where the report is left outside `HostRead` or read before its point (`read_buffer`, `state` or `pending`). The counters' barrier, review: the report buffer's import opens before the report's pass |
 | 16 | The scatter's earlier dispatches: the first frame's vacate over every slot, the placements, the tags | Its later dispatches over the same lines | The barrier between two dispatches of the scatter's pass | Lag, in the vacate: a dynamic instance placed in the first frame reads back without `LIVE` |
 
-**On the M1** (lane `cull`), each of the thirteen builds and its control run twice under
-KosmicKrisp with the Khronos layer's core and synchronisation validation, over the station
-test, the G-buffer's targets and the slots given again: every control passes. The barrier
-between two dispatches dropped fails the station test, at "pipeline 0's arguments", and the
-targets' test, in all six runs, whichever producer lags, so the M1 does not tell rows 1 and 2
-apart, and row 16's named test, the slots given again, passes. Every other row's mutant
-passes, rows 6, 7 and 8 lagged among them. The validators say nothing in any run. The lagged
-rows' proof stays the desktop's and the laptop's (`tools/xtask/barrier-mutations.py`,
-`--run hazard-<row>`).
+**On the M1** (lane `cull`), under KosmicKrisp with the Khronos layer's core and
+synchronisation validation, row 16 is caught and rows 1 and 2 are not told apart. The
+barrier between two dispatches dropped fails the station test, at "pipeline 0's arguments",
+and the targets' test, in both runs with the reset lagging and both with the cull lagging,
+so the M1 cannot say which of the two rows a failure is. Row 16's test is the scene's first
+frame, `device::scene::a_scenes_first_frame_places_after_vacating_every_line`, the only one
+that vacates; with the vacate lagging it reads a placed instance back without `LIVE`
+("torn first"), and its process left the mark of the dropped barrier. The test it named
+before, the slots given again, never vacates, so its pass there said nothing of row 16.
+Every other row's mutant passed twice, rows 6, 7 and 8 lagged among them, in runs made
+before the marks, so whether each dropped its barrier in its named test's process is not
+shown. Every control passes, judged on its mutants' named tests and the canaries; the
+validators say nothing in any run. The lagged rows' proof stays the desktop's and the
+laptop's (`tools/xtask/barrier-mutations.py`, `--run hazard-<row>`, which reads NOT BITTEN
+where the named test's process left no mark).
 
 On native Metal hazard 10 rests on Metal's hazard tracking, not on a transition: every
 buffer of the scene is a tracked buffer, declared by each encoder that reaches it
@@ -2762,7 +2771,16 @@ assertions of `src/lib.rs` and `tests/scene_values.rs` hold each size.
   took other pipelines than its group's and left entries unwritten, which failed the
   station test on the M1 in 7 runs of 12 without validation and in none under Metal's
   validators, which serialise the GPU's work. The set has a word
-  array of its own (`shaders/renderer/cull.slang`).
+  array of its own (`shaders/renderer/cull.slang`). The same MSL moves `group_add`'s read
+  of `base[0]` past its second barrier (`reviewer-gpu`); it is right because no write of
+  `base[0]` comes before a later barrier, which is this rule, and nothing in the
+  shader's order holds it beyond that.
+- **Each change of the Slang pin** diffs the renderer's compute MSL, as the cook writes it
+  for native Metal, against the last pin's, for a load of threadgroup memory moved past a
+  barrier (`threadgroup_barrier`) that it was before in the source, and holds each such
+  load to the rule above before the pin moves. A race of that kind is hidden by shader
+  validation, so the Metal step of `cargo xtask gpu` runs the station test a second time
+  under API validation alone (`METAL_API_ALONE` in `tools/xtask`).
 - A geometry pipeline's vertex stage reads `SV_VulkanVertexID` alone: the draw has one
   instance and a base vertex of zero, so the ID is the compacted index on every backend.
 
@@ -3399,7 +3417,7 @@ native Metal. The names are the lane's to choose; the mutation is what the lane 
 | `ViewData::orbit` is the camera's sample, and its planes its frustum | `scene-impl`, host: the first 80 bytes against `CameraData::orbit`; the corners of the frustum on each plane. `the_views_numbers_are_its_own_narrowed_once` is a change detector: a build from the unnarrowed matrix gives the same bits | Planes from another sample |
 | The cull's rule, by step | `cull`, device against the 64-bit reference, as a multiset of triangles for each pipeline at every station of `field-500k` (criterion 1(b)); the plan's four logic mutations. **Done** (`cull`): `device::cull::each_station_draws_the_references_triangles` at `near`, `far` and `away`, and on native Metal each mutation fails it: a plane flipped, "the device drew None, the reference allows [Some(2)]"; the level off by one, "the device drew Some(1), the reference allows [Some(0)]"; the index base, "the triangles drawn are not the reference's"; a count dropped, "pipeline 1's arguments" | Each mutation: a frustum plane flipped, the level of detail off by one, a cluster's index base wrong, a pipeline's count dropped |
 | Every product of the rule is finite | This branch: `scene_values::the_cull_bounds_keep_every_product_finite`, which reads `Mesh::RADIUS_MAX`, `StaticInstance::SCALE_MAX` and `MeshLevel::SWITCH_MAX` and takes each product at its worst, the switch's at its pinned 16; `scene-impl`'s refusal just past each bound, in "Each kind's refusals" | A constant changed without the proof; a bound raised past the largest float; a `validate` without the bound or with another |
-| The margin | `cull`, device: every instance whose outcome differs from the reference is within its boundary's `ViewData::margin`, over the station and over instances placed in 64-bit floats on a sweep from 0.25 to 2 `ulp(m)` in steps of 0.125 on each side of each plane, of the range and of a level's switch. **Done** (`cull`): `device::cull::instances_about_each_boundary_differ_only_within_its_margin` and the station test; on native Metal, MoltenVK and KosmicKrisp alike, no instance of a station differs from the exact rule, and of the sweep's 240 within a margin 5 differ, 3 of 30 about the range, the farthest 0.5 `ulp(m)` from it, and 2 of 30 about a level's switch, the farthest 0.338 `ulp(m)`; none about a plane | Margins of one `ulp` on a device that misclassifies a placed instance more than one `ulp(m)` from its boundary, which takes an error at that instance larger than its distance; a cull that divides |
+| The margin | `cull`, device: every instance whose outcome differs from the reference is within its boundary's `ViewData::margin`, over the station and over instances placed in 64-bit floats on a sweep from 0.25 to 2 `ulp(m)` in steps of 0.125 on each side of each plane, of the range and of a level's switch. **Done** (`cull`): `device::cull::instances_about_each_boundary_differ_only_within_its_margin` and the station test; on native Metal, MoltenVK and KosmicKrisp alike, no instance of a station differs from the exact rule, and of the sweep's 240 within a margin 5 differ, 3 of 30 about the range, the farthest 0.5 `ulp(m)` from it, and 2 of 30 about a level's switch, the farthest 0.338 `ulp(m)`; none about a plane. The test takes `ulp(m)` from its own `m` with `next_up`, not from `ViewData::margin`; the M1's largest difference is 0.5 `ulp(m)`, so the M1 cannot fail a 1-ulp build, and the row's failure is owed to a device that misclassifies past one `ulp(m)` | Margins of one `ulp` on a device that misclassifies a placed instance more than one `ulp(m)` from its boundary, which takes an error at that instance larger than its distance; a cull that divides |
 | What the cull passes over | `cull`, device: lines without `LIVE`, with `NO_MESH`, and unskinned among the drawn. **Done** (`cull`): three rows in view of `near` in the station test, each asserted drawn nowhere; a cull that draws a line without `LIVE` fails it on native Metal, "slot 50000 drew with no mesh or no LIVE" | A cull that reads a mesh record first |
 | One draw for a pipeline | `cull`, null: a wrapper over the encoder counts one `draw_indexed_indirect` with a count of one for each pipeline with a cluster, and no other draw outside a provider's passes and draws (criterion 1(a)); in a lit frame `lighting` counts the lighting's one draw beside them ("The G-buffer's proof"). **Done** (`cull`): `scene_frames::geometry::a_frame_draws_once_for_each_pipeline_with_a_resident_part` | A draw for a cluster or an instance |
 | The overflow rule | `cull`, device: the outputs filled with a canary, capacities below the station's count, for the entries and for a range; `drawn + dropped` against the reference. **Done** (`cull`): `device::cull::a_frame_past_its_capacities_keeps_the_canary_and_counts_what_it_drops`, the capacities half the need at `near`, and on null `scene_frames::the_cull_s_outputs_keep_a_canary_through_a_frame_null_runs_no_stage_over`. A compaction that writes one index past its range fails the first on native Metal, "pipeline 1: a triangle outside its entry's". A count taken before the clip is not run on the M1: its draw would fetch indices past the compacted buffer | A compaction that does not clip; a count taken before the clip |
@@ -3414,8 +3432,30 @@ native Metal. The names are the lane's to choose; the mutation is what the lane 
 It also owes, as steering and not as bounds: `scene-impl`, the cost of `admit` for
 `field-500k`'s set and of `prepare`'s arrival copy at each `arrival_bytes`, the walk a
 retag makes over 100,000 held slots, and how a cycle of regions fragments each pool;
-`cull`, the frame's cost by stage at each station (decision 5.1's band); `pose` and
-`skin`, 256 characters.
+`pose` and `skin`, 256 characters.
+
+**The frame's cost by stage** (`cull`, decision 5.1's band) was read on the M1 on native
+Metal without a validator, at 2560 by 1440 with no lighting, by the milestone 3 plan's
+method: 10 s back to back, then 60 frames each submitted as the last completes.
+`device::cull::the_frames_gpu_time_at_each_station_and_weight` reads the frame, run by name
+with `LACTOSE_GPU_CURVE` set to its rounds. The stages are Metal counter samples at each
+pass's boundaries, from a build instrumented for it and not committed. Each figure below is
+the range of two rounds' medians over the 60 frames, in ms (`away`'s stages, one round's).
+The geometry pass's two stages overlap, so the pass is less than their sum:
+
+| Station, triangles | Reset, cull, finish | Compaction | Vertex | Fragment | Geometry pass | Frame |
+|---|---|---|---|---|---|---|
+| `away`, none | 0.82 | 0.01 | 0.00 | 0.22 | 0.24 | 1.13 |
+| `far`, 499,984 | 1.02-1.15 | 0.19-0.25 | 0.73-0.95 | 2.33-3.06 | 3.26-4.22 | 4.55-5.81 |
+| `far`, 966,080 | 1.10-1.13 | 0.35-0.47 | 1.32-1.70 | 3.20-3.77 | 4.76-5.31 | 6.23-7.03 |
+| `near`, 1,031,472 | 0.96-1.12 | 0.37-0.48 | 1.39-1.69 | 1.87-2.37 | 3.31-4.01 | 4.79-5.63 |
+| `far`, 1,500,000 | 1.27-1.30 | 0.72 | 2.43-2.49 | 4.34-4.71 | 6.66-7.26 | 8.72-9.37 |
+| `far`, 2,000,000 | 1.07-1.46 | 0.72-0.96 | 2.52-3.15 | 3.73-4.71 | 6.30-7.88 | 8.20-10.37 |
+
+The machine's speed moved by 1.5 times within one hold of the GPU and 1.8 times across
+four, under other agents' load, so the absolute figures are of that day.
+`docs/verification.md`'s row on the band gives the curve's eight rounds and its ratio to
+`reviewer-gpu`'s sketch, run beside it in the same holds.
 
 ### The G-buffer's proof
 
