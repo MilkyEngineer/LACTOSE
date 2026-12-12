@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 
+use lactose_asset_api::{AssetId, AssetSet};
 use lactose_bundle::{ComponentSchema, MAX_COMPONENT_BYTES};
 use lactose_core::{ComponentKey, Error, ErrorKind, Result, xxh64};
 pub use lactose_ecs::LayoutDigest;
@@ -74,6 +75,9 @@ pub(crate) struct Saved {
     /// The offset of every `Scalar` leaf at any depth, ascending: what
     /// [`Saved::canonicalise`] rewrites.
     scalars: Vec<usize>,
+    /// The offset of every asset reference at any depth (`FieldKind::AssetRef`), ascending:
+    /// what [`Saved::assets`] reads.
+    assets: Vec<usize>,
 }
 
 impl Saved {
@@ -90,6 +94,21 @@ impl Saved {
             let bits = ScalarBits::from_le_bytes((&*leaf).try_into().expect("a scalar's width"));
             let canonical = Scalar::from_canonical_bits(bits).to_canonical_bits();
             leaf.copy_from_slice(&canonical.to_le_bytes());
+        }
+    }
+
+    /// Adds the ID of every asset reference within `bytes` to `out`: `bytes` is one value of
+    /// this type from its byte `at` on, the whole value with `at` zero or one field of it.
+    /// [`AssetId::NONE`] names nothing and is left out (`AssetSet::insert`). A reference
+    /// that `bytes` does not hold whole is not read.
+    pub(crate) fn assets(&self, at: usize, bytes: &[u8], out: &mut AssetSet) {
+        for &offset in &self.assets {
+            let Some(leaf) = offset.checked_sub(at).and_then(|from| bytes.get(from..from + 8))
+            else {
+                continue;
+            };
+            let bits = u64::from_le_bytes(leaf.try_into().expect("an asset ID's width"));
+            out.insert(AssetId::from_bits(bits));
         }
     }
 
@@ -259,12 +278,33 @@ fn saved_of(info: &TypeInfo) -> Result<Saved> {
             ),
         ));
     }
-    let mut scalars = Vec::new();
+    let (mut scalars, mut assets) = (Vec::new(), Vec::new());
     for field in info.layout().fields() {
         let (kind, tag) = (field.kind(), field.type_name());
         scalar_leaves(info.name(), &kind, tag, field.offset(), field.size(), &mut scalars)?;
+        asset_leaves(&kind, field.offset(), field.size(), &mut assets);
     }
-    Ok(Saved { schema: document_schema(info)?, scalars })
+    Ok(Saved { schema: document_schema(info)?, scalars, assets })
+}
+
+/// Collects the offset of every asset reference of a field of `kind` at `offset`, at any
+/// depth, in layout order, which is ascending.
+fn asset_leaves(kind: &FieldKind, offset: usize, size: usize, out: &mut Vec<usize>) {
+    match kind {
+        FieldKind::AssetRef { .. } => out.push(offset),
+        FieldKind::Struct(info) => {
+            for field in info.fields() {
+                asset_leaves(&field.kind(), offset + field.offset(), field.size(), out);
+            }
+        }
+        FieldKind::Array { element, len, .. } => {
+            let element_size = size.checked_div(*len).unwrap_or(0);
+            for index in 0..*len {
+                asset_leaves(element, offset + index * element_size, element_size, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Collects the offset of every `Scalar` leaf of a field of `kind` at `offset`, refusing a

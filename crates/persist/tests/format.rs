@@ -2,7 +2,7 @@
 //! field from the layout `src/container.rs` states, then pinned as golden bytes, so any
 //! change to the encoding fails here and moves `CONTAINER_FORMAT_VERSION`. The section's
 //! schema table is written by `lactose_bundle::write_table`, the encoding a document embeds,
-//! byte for byte.
+//! byte for byte. The golden file of format 2 is kept, refused.
 
 #![forbid(unsafe_code)]
 
@@ -12,12 +12,13 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use common::*;
+use lactose_asset_api::{AssetId, AssetVersion, VersionTable};
 use lactose_bundle::{ComponentData, Overlay, Record};
-use lactose_core::{NetId, Tick, xxh64};
-use lactose_ecs::RegionId;
+use lactose_core::{ErrorKind, NetId, PlayerId, Tick, xxh64};
+use lactose_ecs::{PredictedOrigin, RegionId};
 use lactose_persist::{
     CONTAINER_FORMAT_VERSION, Container, ContainerHeader, EngineVersion, PREAMBLE_BYTES,
-    RegionRecords, SchemaHash, SchemaTable,
+    RegionRecords, SchemaHash, SchemaTable, SectionContent,
 };
 use lactose_reflect::{Reflect, Registry};
 
@@ -28,6 +29,7 @@ fn table() -> SchemaTable {
     registry.register::<Weather>().unwrap();
     registry.register::<Score>().unwrap();
     registry.register::<Rain>().unwrap();
+    registry.register::<PredictedOrigin>().unwrap();
     SchemaTable::from_registry(&registry).unwrap()
 }
 
@@ -40,11 +42,24 @@ const REGION: RegionId = RegionId(5);
 /// built until then, at baseline format 2, so the golden bytes below did not move.
 const BASELINE_HASH: u64 = 0x8b51_683e_c65c_b09e;
 
-/// Records with an overlay, two resources and a transient key.
+fn origin(ordinal: u32) -> PredictedOrigin {
+    PredictedOrigin { player: PlayerId(4), input_tick: Tick(6), ordinal }
+}
+
+/// Records with an overlay, two resources and a transient key, and two predicted spawns
+/// whose keys ascend the other way from their `NetId`s.
 fn records(table: &SchemaTable) -> RegionRecords {
     let spawned = NetId::from_bits(3).unwrap();
     let records = [
         Record::Spawn { id: spawned, components: vec![data(Health(7))] },
+        Record::Spawn {
+            id: NetId::from_bits(4).unwrap(),
+            components: vec![data(origin(2)), data(Health(1))],
+        },
+        Record::Spawn {
+            id: NetId::from_bits(5).unwrap(),
+            components: vec![data(origin(1)), data(Health(1))],
+        },
         Record::AddComponent { id: NetId::cooked(77), data: data(Health(2)) },
     ];
     let overlay = Overlay::new(BASELINE_HASH, table.schemas().cloned(), records).unwrap();
@@ -63,6 +78,12 @@ fn records(table: &SchemaTable) -> RegionRecords {
     };
     records.check().unwrap();
     records
+}
+
+/// The region's asset table: two entries.
+fn assets() -> VersionTable {
+    let entry = |id, version| (AssetId::from_bits(id), AssetVersion::from_bits(version).unwrap());
+    [entry(0x12, 0x22), entry(0x11, 0x21)].into_iter().collect()
 }
 
 fn header() -> ContainerHeader {
@@ -97,7 +118,7 @@ fn bundle_table(schemas: &[lactose_bundle::ComponentSchema]) -> Vec<u8> {
 
 /// The section's content, written out from the layout the container's documentation
 /// states.
-fn expected_content(records: &RegionRecords) -> Vec<u8> {
+fn expected_content(records: &RegionRecords, assets: Option<&VersionTable>) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&records.region.0.to_le_bytes());
     out.extend_from_slice(&records.seed.to_le_bytes());
@@ -115,6 +136,17 @@ fn expected_content(records: &RegionRecords) -> Vec<u8> {
     for key in &records.transient_resources {
         out.extend_from_slice(&key.0.to_le_bytes());
     }
+    match assets {
+        Some(table) => {
+            out.push(1);
+            out.extend_from_slice(&(table.len() as u32).to_le_bytes());
+            for (id, version) in table.iter() {
+                out.extend_from_slice(&id.to_bits().to_le_bytes());
+                out.extend_from_slice(&version.to_bits().to_le_bytes());
+            }
+        }
+        None => out.push(0),
+    }
     out
 }
 
@@ -122,9 +154,12 @@ fn expected_content(records: &RegionRecords) -> Vec<u8> {
 fn the_section_and_the_block_are_laid_out_as_stated() {
     let table = table();
     let records = records(&table);
-    let section = records.encode_section().unwrap();
+    let bare = records.encode_section().unwrap();
+    let content = zstd::bulk::decompress(bare.bytes(), 1 << 20).unwrap();
+    assert_eq!(content, expected_content(&records, None));
+    let section = records.encode_section_with(Some(&assets())).unwrap();
     let content = zstd::bulk::decompress(section.bytes(), 1 << 20).unwrap();
-    assert_eq!(content, expected_content(&records));
+    assert_eq!(content, expected_content(&records, Some(&assets())));
     // One frame, its content size stated, no checksum.
     assert_eq!(
         zstd::zstd_safe::get_frame_content_size(section.bytes()).unwrap(),
@@ -138,7 +173,8 @@ fn the_section_and_the_block_are_laid_out_as_stated() {
     expected.extend_from_slice(b"LSAV");
     expected.extend_from_slice(&CONTAINER_FORMAT_VERSION.to_le_bytes());
     expected.extend_from_slice(&0u16.to_le_bytes());
-    let block_len = 30 + 65 + 8;
+    // The header, one entry, its bind list of two, the hash.
+    let block_len = 30 + 65 + 4 + 2 * 24 + 8;
     expected.extend_from_slice(&(block_len as u64).to_le_bytes());
     for part in [1u16, 2, 3] {
         expected.extend_from_slice(&part.to_le_bytes());
@@ -156,6 +192,13 @@ fn the_section_and_the_block_are_laid_out_as_stated() {
     expected.extend_from_slice(&(section.bytes().len() as u64).to_le_bytes());
     expected.extend_from_slice(&(content.len() as u64).to_le_bytes());
     expected.extend_from_slice(&xxh64(section.bytes(), 0).to_le_bytes());
+    expected.extend_from_slice(&2u32.to_le_bytes());
+    for (ordinal, net) in [(1u32, 5u64), (2, 4)] {
+        expected.extend_from_slice(&4u64.to_le_bytes());
+        expected.extend_from_slice(&6u32.to_le_bytes());
+        expected.extend_from_slice(&ordinal.to_le_bytes());
+        expected.extend_from_slice(&net.to_le_bytes());
+    }
     let hash = xxh64(&expected[PREAMBLE_BYTES..], 0);
     expected.extend_from_slice(&hash.to_le_bytes());
     expected.extend_from_slice(section.bytes());
@@ -202,11 +245,10 @@ fn the_schema_table_is_the_bundle_encoding() {
     assert_eq!(&content.unwrap()[8 * 3 + 1..8 * 3 + 1 + expected.len()], expected.as_slice());
 }
 
-/// The golden file: `encode_section` at the pinned level, assembled. zstd is pinned by
-/// `Cargo.lock`; a zstd upgrade that changes these bytes changes no content, and the
-/// test above still holds, so such an upgrade re-pins this one (README: a save's identity
-/// is its content, never the file's bytes).
-const GOLDEN: &str = concat!(
+/// The golden file of container format 2, the last this crate wrote before format 3: the
+/// records of [`records`] without its two predicted spawns, under a table without
+/// `ecs::predicted_origin`. A format-3 reader refuses it by its version alone.
+const FORMAT_2: &str = concat!(
     // The preamble: magic, format 2, zero, a block of 103 bytes.
     "4c534156",
     "0200",
@@ -239,14 +281,95 @@ const GOLDEN: &str = concat!(
     "1a62b1640058",
 );
 
+/// The golden file: `encode_section_with` at the pinned level, with the region's table
+/// and its binds, assembled. zstd is pinned by `Cargo.lock`; a zstd upgrade that changes
+/// these bytes changes no content, and the test above still holds, so such an upgrade
+/// re-pins this one (README: a save's identity is its content, never the file's bytes).
+const GOLDEN: &str = concat!(
+    // The preamble: magic, format 3, zero, a block of 155 bytes.
+    "4c534156",
+    "0300",
+    "0000",
+    "9b00000000000000",
+    // The header: engine 1.2.3, schema hash, tick 77, counter 9, one entry.
+    "010002000300",
+    "efcdab8967452301",
+    "4d000000",
+    "0900000000000000",
+    "01000000",
+    // The entry: region 5, seed, baseline hash, an overlay and its digest, offset 171,
+    // 263 bytes compressed, 454 decompressed, the section's hash.
+    "0500000000000000",
+    "4433221100000000",
+    "9eb05cc63e68518b",
+    "01",
+    "f1ba48d95b139746",
+    "ab00000000000000",
+    "0701000000000000",
+    "c601000000000000",
+    "1f4604db1d332850",
+    // The entry's bind list: two, ascending by key, each the player as a `u64`, the input
+    // tick, the ordinal and the `NetId`: (4, 6, 1) to 5, then (4, 6, 2) to 4.
+    "02000000",
+    "0400000000000000",
+    "06000000",
+    "01000000",
+    "0500000000000000",
+    "0400000000000000",
+    "06000000",
+    "02000000",
+    "0400000000000000",
+    // The block's hash.
+    "4be80767cb6efded",
+    // The section: one zstd frame, the table of two assets at the end of its content.
+    "28b52ffd60c600ed0700b4090500443322119eb05cc63e68518b01080100004c4f564c0279976723299a",
+    "39370c000000488a74ee5dc1edbd03000000000004000000020300082e56cab3f382b2fe0f0a5ff9b740",
+    "20910101070406010501044d80f1ba48d95b139746d16d465f758a0a327cc96c20349a2217afd58182e3",
+    "7d7a5ff8063b7ab0cc619e0809224213b3a189627701000000210000001200000022000000000000002d",
+    "209002a9b2f2080213e499037cecd96bae4ea1768047e69eb5bcaf85b4c5913ce8e7e7f2bb2b8ade1543",
+    "3b5648eb602fe67758d128843101c79109ac4fe622020440c731089d77bd00e9c091531b88db3877992e",
+    "9f2b30c208d89345b08905",
+);
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn unhex(hex: &str) -> Vec<u8> {
+    (0..hex.len()).step_by(2).map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap()).collect()
+}
+
 #[test]
 fn golden_container_bytes() {
     let table = table();
     let records = records(&table);
+    let section = records.encode_section_with(Some(&assets())).unwrap();
+    let file = Container::assemble(&header(), vec![section.clone()]).unwrap();
+    assert_eq!(hex(&file), GOLDEN);
+    // Read back: the records, the table and the binds, and the whole-file reader passes
+    // over the table.
+    let index = Container::index(&file).unwrap();
+    let net = |bits| NetId::from_bits(bits).unwrap();
+    let key =
+        |ordinal| lactose_core::PredictionKey { player: PlayerId(4), input_tick: Tick(6), ordinal };
+    assert_eq!(index.binds, [vec![(key(1), net(5)), (key(2), net(4))]]);
+    let carried = Container::carry(&index, REGION, &file[index.regions[0].offset as usize..]);
+    let content = carried.unwrap().decode().unwrap();
+    assert_eq!(content, SectionContent { records: records.clone(), assets: Some(assets()) });
     let mut container = Container::new(header());
     container.insert(records).unwrap();
-    let file = container.encode().unwrap();
-    let hex: String = file.iter().map(|byte| format!("{byte:02x}")).collect();
-    assert_eq!(hex, GOLDEN);
     assert_eq!(Container::decode(&file).unwrap(), container);
+}
+
+#[test]
+fn the_format_2_golden_bytes_are_refused() {
+    let file = unhex(FORMAT_2);
+    for error in [
+        Container::index_len(&file).unwrap_err(),
+        Container::index(&file).unwrap_err(),
+        Container::decode(&file).unwrap_err(),
+        Container::decode_region(&file, REGION).unwrap_err(),
+    ] {
+        assert_eq!(error.kind(), ErrorKind::VersionMismatch, "{error}");
+    }
 }
