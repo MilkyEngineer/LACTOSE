@@ -2458,8 +2458,9 @@ pixel centres".
   rasterised on the host. It stays an exact comparison where that scene's materials are
   emissive alone, each channel zero or one, with no light, no ambient and an exposure of
   one: every value on the path is then exact in its format and the texel is 0 or 255.
-  The plan's reduced scene is `lighting`'s and `scene-frame`'s to give those materials;
-  a lit reduced scene is held to `LIT_TOLERANCE` instead.
+  The plan's reduced scene of 64 instances is given those materials by `lighting`'s
+  device test, which builds it, and by `characters`, which draws it in the client's
+  fixed-frame mode; a lit reduced scene is held to `LIT_TOLERANCE` instead.
 
 ### The pipelines made at load
 
@@ -2577,6 +2578,18 @@ surface that is lit with the scene: terrain first.
   of "The cull chain's hazards", and as there native Metal holds it by its hazard
   tracking of a tracked buffer that each encoder declares. A region's light buffer is
   imported the same way, to `ShaderRead`, and no pass writes it.
+- **The lighting's barriers dropped** (`tools/xtask/barrier-mutations.py`, each with its
+  declaration kept). One run can fail: `lighting-local-read`, the Vulkan encoder's local
+  read returned before its barrier. Three are recorded only, as G5 of `renderer-impl`
+  rules. `lighting-bins`, the table's transition from `ShaderWrite` to `ShaderRead` dropped
+  with the binning made to lag: the transients' and the depth's imports from `Undefined`
+  ride in the same call and leave the binning a full execution dependency before the
+  fragment stage, so the dropped entry loses only the write's visibility to that stage's
+  read, and the declaration it comes from is held on null
+  (`scene_frames::geometry::lighting::the_lit_pass_reads_the_five_locally_and_names_the_lights_once`,
+  which lists `cheddar::bins` among the geometry pass's buffers, each read). And
+  `lighting-bins-across-frames` and `lighting-lights`, of hazard 10's class. A recorded
+  run still runs on every driver, and a catch on a desktop is recorded as a catch.
 - **`declare` stays `&self`.** It reads the region's light buffer and the camera kept
   for the motion, which `lights`, `latch`, `submitted` and `torn` write under `&mut`.
 - **`GeometryDraws` is `Send`** and each recorder it holds is `Send`, since the graph
@@ -3461,7 +3474,11 @@ The preparation outlasts the frame at every station, so each frame waits on the 
 the remainder is idle however the loop is ordered. The reading's binary is built with the
 workspace's crates optimised as their dependencies are (`--config
 profile.dev.opt-level=3`); at the dev profile's level 1, at `far` in an earlier hold, the
-preparation read 15.9 ms, the idle interval 6.7 ms and the frame 9.06 ms.
+preparation read 15.9 ms, the idle interval 6.7 ms and the frame 9.06 ms. The table is the
+first reading's, at opt-level 3 and at the plan's first weight, and is steering. Since D170's
+second addendum the band is read in the release profile on the frame lit by none, each reading
+listed by `LACTOSE_GPU_CURVE_READINGS`, and the figures are `docs/verification.md`'s row on
+the band.
 
 The stages are Metal counter samples at each pass's boundaries, from a build instrumented
 for it and not committed, one round's medians in the same hold. The instrumented frame is

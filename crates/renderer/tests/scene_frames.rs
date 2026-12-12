@@ -1192,6 +1192,50 @@ fn the_first_frames_compile_one_plan_and_vacate_every_line_before_the_scatter() 
     });
 }
 
+/// A full pass and an incremental pass that write the same rows, and leave no row unwritten,
+/// record the same frame: the same scatter over the same bytes of the ring, and every other
+/// command alike but for the handles' generations, each rig's own. `SceneStats` counts no row the scatter wrote, so the two are compared where
+/// every command is recorded. `device::cull`'s reading of the frame's time moves every
+/// moving row by a full pass and some of them by an incremental one.
+#[test]
+fn a_full_and_an_incremental_pass_of_the_same_rows_record_the_same_frame() {
+    use lactose_present_api::{ExtractPass, InstanceSink};
+
+    run(|ctx| {
+        let instances = [(1, "r1-mesh"), (2, "r1-mesh"), (3, "r1-mesh")];
+        let mut recorded = Vec::new();
+        for full in [true, false] {
+            let mut rig = Rig::new(roomy);
+            ok(rig.renderer.admit(&arrival(1, &set("r1", 2, 2))));
+            rig.dynamic(1, &instances);
+            rig.carry(ctx, 8);
+            rig.dynamic(2, &instances);
+            if !full {
+                let (tick, rows) = rig.rows.take().expect("the pass's rows");
+                rig.before_prepare = Some(Box::new(move |renderer: &mut Renderer| {
+                    let mut sink = renderer.sink();
+                    let tick = Tick(tick);
+                    sink.begin(ExtractPass { kind: WorldKind::Server, tick, full: false });
+                    sink.write(&rows);
+                    sink.end();
+                }));
+            }
+            let frame = ok(rig.frame(ctx));
+            let scatter = first_line(&frame, "push_bytes 40 ");
+            let rows = frame.lines[..scatter]
+                .iter()
+                .rev()
+                .find_map(|line| line.strip_prefix("push_address 24 "))
+                .expect("the scatter's rows");
+            let ring = rig.device.written_to(rows.rsplit_once(' ').expect("an offset").0);
+            assert!(!ring.is_empty(), "the rows were written to the ring");
+            let lines: Vec<String> = frame.lines.iter().map(|line| plain(line)).collect();
+            recorded.push((lines, ring));
+        }
+        assert!(recorded[0] == recorded[1], "a full and an incremental pass record alike");
+    });
+}
+
 /// The first frame's seed goes only to a table the frame carries no bytes into: a set of no
 /// texture admitted before the first frame is carried into tables equal to those of the same set
 /// admitted after an empty first frame, whose seed lay under nothing. A seed copied beside

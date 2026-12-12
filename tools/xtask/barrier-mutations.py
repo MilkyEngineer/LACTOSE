@@ -358,13 +358,18 @@ RUNS = [
     ("hazard-14", [DROP_TEXTURE_CLOSE], TARGETS, "control-unpatched", True),
     ("hazard-15", drop_buffer("ShaderWrite", "CopySource", ["cheddar::counters"]), STATION,
      "control-unpatched", True),
-    # The lighting's: the bin table between the binning and the lighting, lagged; the local
-    # read's barrier, which on the M1 only MoltenVK's readback can show ("The G-buffer's
-    # calls"); and, recorded only, the bin table's and the light buffer's imports from
-    # `Undefined`, which are hazard 10's class and the host's write before the submit.
+    # The lighting's. One can fail: the local read's barrier, which on the M1 only MoltenVK's
+    # readback can show ("The G-buffer's calls"). Three are recorded only, as G5 rules. The
+    # bin table between the binning and the lighting, lagged: the transients' and the depth's
+    # imports from `Undefined` ride in the same call and leave the binning a full execution
+    # dependency before the fragment stage, so the dropped entry loses only the write's
+    # visibility to that stage's read, which no driver on the M1 nor lavapipe carries out
+    # apart; its declaration is held on null. And the bin table's and the light buffer's
+    # imports from `Undefined`, which are hazard 10's class and the host's write before the
+    # submit.
     ("control-lag-bin", [LAG_BIN, LAG_BIN_END], None, None, False),
     ("lighting-bins", [*drop_buffer("ShaderWrite", "ShaderRead", ["cheddar::bins"]), LAG_BIN,
-                       LAG_BIN_END], LIT, "control-lag-bin", False),
+                       LAG_BIN_END], LIT, "control-lag-bin", True),
     ("lighting-local-read", [DROP_LOCAL_READ], LIT, "control-unpatched", False),
     ("lighting-bins-across-frames", drop_buffer("Undefined", "ShaderWrite", ["cheddar::bins"]),
      LIT, "control-unpatched", True),
