@@ -74,8 +74,9 @@ const BIN_TABLE: u64 = LightBin::COUNT as u64 * LightBin::BYTES as u64;
 /// milestone 2's margin (`README.md`, "The lit image's reference").
 const MARGIN: f64 = 0.25;
 
-/// The normal texel that leans along `u`, as `device::gbuffer`'s.
+/// The normal texels that lean along `u` and along `v`, as `device::gbuffer`'s.
 const LEAN_U: [u8; 4] = [192, 128, 255, 255];
+const LEAN_V: [u8; 4] = [128, 192, 255, 255];
 
 // ---- The content ----
 
@@ -108,8 +109,8 @@ fn texture(texel: [u8; 4]) -> Texture {
     }
 }
 
-/// The leaning material: `factors` and a normal texture of one texel, [`LEAN_U`].
-fn leaning() -> Material {
+/// A leaning material: `factors` and `texture`, a normal texture of one texel.
+fn leaning(texture: &str) -> Material {
     let sampler = SamplerDesc {
         magnify: Filter::Nearest,
         minify: Filter::Nearest,
@@ -117,7 +118,7 @@ fn leaning() -> Material {
         address_u: AddressMode::ClampToEdge,
         address_v: AddressMode::ClampToEdge,
     };
-    let lean = AssetRef::new(AssetId::from_name("lit/lean-u.texture"));
+    let lean = AssetRef::new(AssetId::from_name(texture));
     let mut material = factors([150, 150, 150], 0.0, 0.5, [0.0; 3]);
     material.normal_scale = 0.75;
     material.textures[TextureUse::Normal.index()] =
@@ -162,7 +163,7 @@ struct Kind {
 
 const FLAT: [u8; 3] = [128, 128, 255];
 
-const KINDS: [Kind; 7] = [
+const KINDS: [Kind; 8] = [
     Kind {
         mesh: "lit/wall.mesh",
         material: "lit/wall.material",
@@ -198,10 +199,18 @@ const KINDS: [Kind; 7] = [
     Kind {
         mesh: "lit/lean-u.mesh",
         material: "lit/lean-u.material",
-        made: leaning,
+        made: || leaning("lit/lean-u.texture"),
         axes: Pipeline::TWO_SIDED,
         half: 1.5,
         normal: [LEAN_U[0], LEAN_U[1], LEAN_U[2]],
+    },
+    Kind {
+        mesh: "lit/lean-v.mesh",
+        material: "lit/lean-v.material",
+        made: || leaning("lit/lean-v.texture"),
+        axes: Pipeline::TWO_SIDED,
+        half: 1.5,
+        normal: [LEAN_V[0], LEAN_V[1], LEAN_V[2]],
     },
     Kind {
         mesh: "lit/white.mesh",
@@ -226,7 +235,10 @@ fn kind(mesh: &str) -> &'static Kind {
 }
 
 fn assets() -> Vec<UntypedHandle> {
-    let mut assets = vec![handle("lit/lean-u.texture", texture(LEAN_U))];
+    let mut assets = vec![
+        handle("lit/lean-u.texture", texture(LEAN_U)),
+        handle("lit/lean-v.texture", texture(LEAN_V)),
+    ];
     let mut materials = Vec::new();
     for kind in &KINDS {
         if !materials.contains(&kind.material) {
@@ -421,8 +433,8 @@ fn made(device: &Arc<dyn Device>, lights: Option<u32>) -> (Renderer, PipelineSta
         index_bytes: meshes * 6 * 4,
         skin_vertices: 0,
         materials: meshes + 1,
-        // The two defaults and the leaning texture.
-        textures: 3,
+        // The two defaults and the two leaning textures.
+        textures: 4,
         texture_bytes: 64,
         entries: 16,
         triangles: [16; Pipeline::COUNT],
@@ -1105,15 +1117,21 @@ fn a_surface_nearer_than_the_first_slice_s_end_is_lit() {
     });
 }
 
-/// The quad whose normal texture leans along `u`, two-sided, drawn facing the eye and
-/// turned to show its back face, each lit by a light on the side the eye sees: the
-/// reference's image, which reverses the back face's normal after the texel.
+/// The quads whose normal textures lean along `u` and along `v`, two-sided, each drawn
+/// facing the eye and turned to show its back face, lit by lights on the side the eye
+/// sees: the reference's image, which reverses the back face's normal after the texel.
 #[test]
 #[ignore = "needs a GPU; run by `cargo xtask gpu`"]
-fn the_leaning_quad_is_lit_on_either_face() {
-    run("the_leaning_quad_is_lit_on_either_face", |ctx, device| {
-        for (what, rotation) in [("facing", UNTURNED), ("the back face", about_y(180.0))] {
-            let scene = [Placed { mesh: "lit/lean-u.mesh", at: [0.0; 3], rotation }];
+fn the_leaning_quads_are_lit_on_either_face() {
+    run("the_leaning_quads_are_lit_on_either_face", |ctx, device| {
+        let back = about_y(180.0);
+        for (what, mesh, rotation) in [
+            ("lean u, facing", "lit/lean-u.mesh", UNTURNED),
+            ("lean u, the back face", "lit/lean-u.mesh", back),
+            ("lean v, facing", "lit/lean-v.mesh", UNTURNED),
+            ("lean v, the back face", "lit/lean-v.mesh", back),
+        ] {
+            let scene = [Placed { mesh, at: [0.0; 3], rotation }];
             let lights = vec![
                 light_at([-0.8, 0.3, 1.0], 0, point([1.0, 0.8, 0.6], 1.0, 3.0)),
                 light_at([0.9, -0.4, 0.6], 0, spot([0.6, 0.8, 1.0], 2.0, 3.0, 0.4, 0.6)),
