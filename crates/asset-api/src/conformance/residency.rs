@@ -81,7 +81,7 @@ pub trait ResidencyHarness: Harness {
 ///
 /// Panics on the first violated requirement.
 pub fn run_residency<H: ResidencyHarness>(make: impl Fn(Vec<ErasedLoader>) -> H) {
-    let checks: [fn(&H, &Gate); 32] = [
+    let checks: [fn(&H, &Gate); 33] = [
         a_hold_publishes_its_set,
         a_release_unloads_what_only_it_kept,
         unloaded_content_is_dropped_with_its_last_handle,
@@ -114,6 +114,7 @@ pub fn run_residency<H: ResidencyHarness>(make: impl Fn(Vec<ErasedLoader>) -> H)
         a_withdrawn_load_a_hold_wanted_is_asked_for_again,
         a_withdrawn_load_only_a_claim_wanted_runs_on_unnamed,
         a_version_current_again_asks_for_its_dependencies,
+        a_hold_is_pending_while_a_load_of_its_own_is_in_flight,
     ];
     for check in checks {
         let gate = Arc::new(Gate::default());
@@ -1018,16 +1019,12 @@ fn the_resident_budget_refuses_a_load<H: ResidencyHarness>(harness: &H, gate: &G
 /// `resolve` of the hold's set then `pin` would answer `Failed` and a load of the hold's
 /// own is in flight for an asset the set lacks.
 ///
-/// Held for the lane that brings both stores to the amendment: neither answers so yet, so
-/// the check is in [`run_residency`]'s list for no store. That lane adds it there, takes
-/// this `expect` away, and gives the reference store one broken rule for each message
-/// below (`README.md`, "What holds each rule").
-///
-/// The check holds the rule for a member's load. Ten cases of a dependency's load are
-/// described here and not written, since no store on the branch that wrote the check can
-/// run them. In the first four and the sixth, A's first version declares C, is resident by
-/// a claim and is not current, A's later version being the current one, and C is unloaded;
-/// the fifth and the last four say what differs. The lane writes all ten.
+/// The check holds the rule for a member's load first, then for a dependency's in ten
+/// cases, and then three more cases of the rules beside it. Each case has assets of its
+/// own, named here by their roles: where a case says which of two is the lower, its roles
+/// are given its assets in ascending order. In the first four and the sixth, A's first
+/// version declares C, is resident by a claim and is not current, A's later version being
+/// the current one, and C is unloaded; the fifth and the last four say what differs.
 ///
 /// 1. *A failure recorded before.* C is given a recorded failure and no current version:
 ///    the memory budget refuses a request for it, and the budget is lifted. With the gate
@@ -1043,8 +1040,9 @@ fn the_resident_budget_refuses_a_load<H: ResidencyHarness>(harness: &H, gate: &G
 ///    lifted and, with the gate closed, a second hold is taken on A. Its step asks for C
 ///    again, though A is current, so the second hold is `Pending` while the first still
 ///    answers the refusal; with the gate open both are `Ready`. A `resolve` that leaves a
-///    lacked dependency `Pending` breaks the first half, and a hold that asks for its
-///    members alone the second.
+///    lacked dependency `Pending` breaks the first half. A hold that asks for its members
+///    alone does not break the second: the ask at its step's end asks for C in the same
+///    step, and the eleventh case is the one that tells the two apart.
 /// 3. *A dependency lacked later.* C is given a recorded failure as in the first case. A
 ///    hold is taken on A while A's later version is current, and answers `Ready`. With the
 ///    gate closed, A's later version is withdrawn and another call's `request_newest` of A
@@ -1065,19 +1063,25 @@ fn the_resident_budget_refuses_a_load<H: ResidencyHarness>(harness: &H, gate: &G
 ///    so that D is current and the hold fails for C: it breaks the case.
 /// 5. *An asset behind a dependency that is current.* Here it is C whose first version,
 ///    which declares D, is resident by a claim and is not current, C's later version being
-///    the current one, and D is unloaded; A has one version, which declares C and is not
-///    resident. Under a memory budget with no room, C's later version is withdrawn and
-///    `request_newest` of C makes the first version current: D's load is refused, and
-///    nothing is in flight for D. The budget is lifted and a hold is taken on A. Its set
-///    reaches A alone, so its step asks for A and for nothing else. The step that publishes
-///    A is the one in which the set comes to lack D, and the store asks for D at that
-///    step's end: after `settle`, `pinned` is `Ready` with A, C and D. *Its retry.* The
-///    same, with the budget given room for A's load and not for D's before the hold is
-///    taken. The step that publishes A asks for D and is refused, `refused_resident` counts
-///    the refusal, and `pinned` is `Failed` with it. The hold is released, the budget is
-///    lifted, and a second hold on A is `Ready` after `settle`, D having been asked for in
-///    the same way. A store that asks for nothing at a step's end breaks both halves: every
-///    hold on A answers `Failed` with the refusal recorded before it was taken, for good.
+///    the current one, and D is unloaded; A has one version, of the kind the suite
+///    registers no loader for, which declares C. Under a memory budget with no room, C's
+///    later version is withdrawn and `request_newest` of C makes the first version current:
+///    D's load is refused, and nothing is in flight for D. The budget is lifted and, with
+///    the gate closed, a hold is taken on A. Its set reaches A alone, so its step asks for
+///    A and for nothing else, and publishes A, C being current: that step is the one in
+///    which the set comes to lack D, and the store asks for D at its end. D's load is held
+///    at the gate, and it is the hold's own: `newest` of A is `Ready`, `resolve` of A is
+///    `Failed` with D's refusal, and `pinned` must be `Pending`. With the gate open, after
+///    `settle`, `pinned` is `Ready` with A, C and D. *Its retry.* The same, with A's one
+///    version of a kind the suite loads, and the budget given room for A's load and not for
+///    D's before the hold is taken. The step that publishes A, the step of its load's end,
+///    asks for D and is refused, `refused_resident` counts the refusal, and `pinned` is
+///    `Failed` with it. The hold is released, the budget is lifted, and a second hold on A
+///    is `Ready` after `settle`, D having been asked for in the same way. A store that asks
+///    for nothing at a step's end breaks both halves: every hold on A answers `Failed` with
+///    the refusal recorded before it was taken, for good. A store that does not make the
+///    load the step's end accepts the hold's own breaks the first: `pinned` answers D's
+///    refusal while its retry is in flight.
 /// 6. *Room for one.* Here A's first version declares C and D, C the lower; each has one
 ///    version, of one size, which declares nothing, and both are unloaded. The memory
 ///    budget is given room for one of the two loads and not for both. A's later version is
@@ -1089,7 +1093,7 @@ fn the_resident_budget_refuses_a_load<H: ResidencyHarness>(harness: &H, gate: &G
 ///    for C; `pinned` is there `Failed` with A's own failure, which carries A's id and the
 ///    kind `ResourceExhausted`, and not with D's refusal. A call that asks for a version's
 ///    dependencies from the highest `AssetId` down accepts D's load and refuses C's in
-///    both: it breaks the case, and both stores ask so until the lane turns them.
+///    both, and breaks the case.
 /// 7. *One order over the holds.* Here C's first version, which declares D, is made current
 ///    again without D as in the fifth case, and so is the first version of another asset,
 ///    F, which declares E. D is the higher of D and E; the two are unloaded and of one
@@ -1137,10 +1141,46 @@ fn the_resident_budget_refuses_a_load<H: ResidencyHarness>(harness: &H, gate: &G
 ///     store asks for D at that step's end: after `settle` `pinned` is `Ready` with A, C
 ///     and D. A store that passes over an asset for a failure of any of its versions leaves
 ///     the hold `Failed` with the refusal recorded before it was taken, for good.
-#[expect(
-    dead_code,
-    reason = "D173's amendment (D175): in `run_residency`'s list once both stores answer so"
-)]
+///
+/// The three cases beside them:
+///
+/// 11. *A hold's step before the step's end.* Here C's first version, which declares D,
+///     and F's first version, which declares E, are each current again without that
+///     dependency as in the fifth case, D's and E's loads refused; E is the lower of the
+///     two, and they are of one size. B has one version, of the kind the suite registers
+///     no loader for, which declares F and X; X has one version, which declares nothing. A
+///     first hold is taken on B under a memory budget with no room: X's load is refused,
+///     and B fails with it. The budget is lifted and `request_newest` of X makes X current;
+///     nothing asks for B again, and nothing renames it. A has one version, which declares
+///     B and is not resident. The memory budget is given room for A's load and one of D's
+///     and E's, and a second hold is taken on A and C. Its step accepts A's load, and the
+///     ask for B that load makes publishes B, F and X being current, so that the first
+///     hold's set comes to lack E; then the step asks for D, which its own set lacks, and
+///     D's load is accepted; and the ask at the step's end asks for E, which is refused.
+///     After `settle` D is current and the first hold is `Failed` with E's refusal. A hold
+///     that asks for its members alone leaves D to the ask at the step's end, which takes E
+///     first as the lower: D is refused. Where no other hold comes to lack anything in the
+///     hold's step, the ask at its end makes the asks the hold's own step makes, in the
+///     same order, so this case is the one that tells the two apart.
+/// 12. *An own load the set no longer lacks.* A hold on A and on an asset the index does
+///     not name makes A's first version current, and C's load, accepted in its step, is
+///     its own; `pinned` is `Pending`. With the gate closed, `request` of C's version
+///     keeps C's load going, the index names A's later version again and `request_newest`
+///     of A makes it current. The set lacks C no more, so `pinned` is `Failed` with the
+///     other member's `NotFound`, though C's load is still in flight. A store that is
+///     `Pending` while any load of the hold's own is in flight answers `Pending`, and then
+///     `Failed` when `unload` of C cancels that load, which moves no generation.
+/// 13. *A renamed load a claim keeps going.* A's load is refused once, and the memory
+///     budget is given room for that load alone. With the gate closed, a hold on A accepts
+///     the load, which is its own, and `request` of the version keeps it going. The index
+///     then names a later version of A, whose load the renaming refuses. The renamed load
+///     is the hold's own no more, and it has none in its place, so `pinned` is `Failed`
+///     with the later version's refusal; after `settle` it still is. A store that keeps the
+///     renamed load as the hold's own answers `Pending` while the gate is closed.
+///
+/// No case renews a load (`README.md`, "Residency", *A hold's own loads*): the harness
+/// gives a version one source and the reference store renews nothing, so that sentence of
+/// the rule is held by `lactose-asset`'s own tests of its mounts.
 fn a_hold_is_pending_while_a_load_of_its_own_is_in_flight<H: ResidencyHarness>(
     harness: &H,
     gate: &Gate,
@@ -1207,6 +1247,506 @@ fn a_hold_is_pending_while_a_load_of_its_own_is_in_flight<H: ResidencyHarness>(
     for held in [refused, retry, found, mixed] {
         release(harness, held);
     }
+
+    let cases: [fn(&H, &Gate); 13] = [
+        a_failure_recorded_before,
+        the_retrys_own_failure,
+        a_dependency_lacked_later,
+        the_order_of_a_holds_step,
+        an_asset_behind_a_dependency_that_is_current,
+        room_for_one,
+        one_order_over_the_holds,
+        a_second_hold,
+        a_second_look,
+        a_failure_of_another_version,
+        a_holds_step_before_the_steps_end,
+        an_own_load_the_set_no_longer_lacks,
+        a_renamed_load_a_claim_keeps_going,
+    ];
+    for case in cases {
+        case(harness, gate);
+        harness.residency().set_budgets(Budgets::UNBOUNDED);
+    }
+}
+
+/// `N` assets of one case of a check, apart from every other case's, in ascending order.
+fn assets<const N: usize>(case: &str) -> [AssetId; N] {
+    let mut ids = core::array::from_fn(|n| AssetId::from_name(&format!("conformance/{case}/{n}")));
+    ids.sort_unstable();
+    ids
+}
+
+/// Settles until a settle moves the generation no more. The ask at a step's end accepts
+/// its load in the step that made the set lack the asset, which in a store that loads on
+/// workers is the step of a load's end, after the call to `settle` began and so outside
+/// what that call waits for. A step that makes a set lack an asset changes a current
+/// version, so a settle across which the generation stands accepted nothing of the kind.
+fn settle_whole<H: ResidencyHarness>(harness: &H) {
+    for _ in 0..64 {
+        let before = generation(harness);
+        harness.settle();
+        if generation(harness) == before {
+            return;
+        }
+    }
+    panic!("the generation still moves after 64 settles");
+}
+
+/// A version of the kind the suite registers no loader for.
+fn art(byte: u8, dependencies: impl IntoIterator<Item = AssetId>) -> CookedAsset {
+    CookedAsset { header: CookedHeader::new(Art::KIND, 7, dependencies), bytes: vec![byte] }
+}
+
+/// Brings `id` to where its first version, which declares `dependencies`, is resident by
+/// a claim and not current, its later version is current and claimed, and every
+/// dependency is unloaded. Holds load each version and are released, and `request` claims
+/// each once it is resident, so that no request follows `id` or a dependency: a store that
+/// reloads what a request follows asks for nothing when the index changes afterwards.
+/// Returns the two versions and the dependencies'.
+fn later_current<H: ResidencyHarness>(
+    harness: &H,
+    id: AssetId,
+    dependencies: &[(AssetId, CookedAsset)],
+) -> (AssetVersion, AssetVersion, Vec<AssetVersion>) {
+    let versions: Vec<AssetVersion> = dependencies
+        .iter()
+        .map(|(dependency, cooked)| offer(harness, *dependency, cooked.clone()))
+        .collect();
+    let declared = dependencies.iter().map(|&(dependency, _)| dependency);
+    let one = offer(harness, id, text_with("one", declared));
+    let first = hold(harness, [id], 0);
+    settle_whole(harness);
+    harness.catalog().request(id, one, PRIORITY);
+    let two = offer(harness, id, text("two"));
+    let second = hold(harness, [id], 0);
+    settle_whole(harness);
+    harness.catalog().request(id, two, PRIORITY);
+    release(harness, first);
+    release(harness, second);
+    assert_eq!(newest_text(harness, id), ready_text(two, "two"), "the later version is current");
+    for (&(dependency, _), &version) in dependencies.iter().zip(&versions) {
+        let unloaded = is_pending(&harness.catalog().get(dependency, version));
+        assert!(unloaded, "a version that is not current keeps nothing");
+    }
+    (one, two, versions)
+}
+
+/// [`later_current`], and the later version withdrawn, so that the index names the first
+/// again. Whatever makes the first version current makes it current without its
+/// dependencies. Returns its version and theirs.
+fn named_again<H: ResidencyHarness>(
+    harness: &H,
+    id: AssetId,
+    dependencies: &[(AssetId, CookedAsset)],
+) -> (AssetVersion, Vec<AssetVersion>) {
+    let (one, two, versions) = later_current(harness, id, dependencies);
+    harness.withdraw(id, two);
+    (one, versions)
+}
+
+/// Makes current each of `ids`, whose versions the index names are resident and not
+/// current, through a hold under a memory budget with no room, so that a refusal is
+/// recorded for each dependency they make current without; then releases the hold and
+/// lifts the budget.
+fn current_again_refused<H: ResidencyHarness>(harness: &H, ids: &[AssetId]) {
+    resident(harness, stats(harness).charged_bytes);
+    let held = hold(harness, ids.iter().copied(), 0);
+    settle_whole(harness);
+    release(harness, held);
+    harness.residency().set_budgets(Budgets::UNBOUNDED);
+}
+
+/// Records a refusal for the version the index names for `id`, which has no current
+/// version and no load in flight, and lifts the budget again.
+fn refuse<H: ResidencyHarness>(harness: &H, id: AssetId, version: AssetVersion) {
+    current_again_refused(harness, &[id]);
+    assert_eq!(failure_of(harness.catalog().newest(id)), exhausted(id, version));
+}
+
+/// Sets the memory budget to the charge and `room` bytes more.
+fn room<H: ResidencyHarness>(harness: &H, room: u64) {
+    resident(harness, stats(harness).charged_bytes + room);
+}
+
+/// Case 1 of the check's comment.
+fn a_failure_recorded_before<H: ResidencyHarness>(harness: &H, gate: &Gate) {
+    let [a, c] = assets("own/1");
+    let (one, versions) = named_again(harness, a, &[(c, text("gamma"))]);
+    let gamma = versions[0];
+    refuse(harness, c, gamma);
+    let held;
+    {
+        let _closed = gate.close();
+        held = hold(harness, [a], 0);
+        assert_eq!(newest_text(harness, a), ready_text(one, "one"), "current again");
+        let resolved = failure_of(harness.catalog().resolve(&set_of([a])));
+        let message = "`resolve` answers the failure of a dependency the set lacks";
+        assert_eq!(resolved, exhausted(c, gamma), "{message}");
+        let waits = is_pending(&pinned(harness, held));
+        assert!(waits, "a hold is pending while its own load of a dependency is in flight");
+    }
+    settle_whole(harness);
+    let table = pinned(harness, held).ready().expect("the dependency is published");
+    assert_eq!(table.table(), &table_of([(a, one), (c, gamma)]));
+    release(harness, held);
+}
+
+/// Case 2.
+fn the_retrys_own_failure<H: ResidencyHarness>(harness: &H, gate: &Gate) {
+    let [a, c] = assets("own/2");
+    let (one, versions) = named_again(harness, a, &[(c, text("gamma"))]);
+    let gamma = versions[0];
+    room(harness, 0);
+    let first = hold(harness, [a], 0);
+    settle_whole(harness);
+    assert_eq!(newest_text(harness, a), ready_text(one, "one"), "current again");
+    let resolved = failure_of(harness.catalog().resolve(&set_of([a])));
+    assert_eq!(resolved, exhausted(c, gamma), "`resolve` answers the refusal of the hold's step");
+    assert_eq!(failure_of(pinned(harness, first)), exhausted(c, gamma), "and so does the hold");
+
+    harness.residency().set_budgets(Budgets::UNBOUNDED);
+    let second;
+    {
+        let _closed = gate.close();
+        second = hold(harness, [a], 0);
+        let waits = is_pending(&pinned(harness, second));
+        assert!(waits, "a second hold asks again for a dependency its set lacks");
+        let kept = failure_of(pinned(harness, first));
+        assert_eq!(kept, exhausted(c, gamma), "while the first keeps its answer");
+    }
+    settle_whole(harness);
+    for held in [first, second] {
+        let table = pinned(harness, held).ready().expect("the retry is published");
+        assert_eq!(table.table(), &table_of([(a, one), (c, gamma)]));
+    }
+    release(harness, first);
+    release(harness, second);
+}
+
+/// Case 3.
+fn a_dependency_lacked_later<H: ResidencyHarness>(harness: &H, gate: &Gate) {
+    let [a, c] = assets("own/3");
+    let (one, two, versions) = later_current(harness, a, &[(c, text("gamma"))]);
+    let gamma = versions[0];
+    refuse(harness, c, gamma);
+    let held = hold(harness, [a], 0);
+    settle_whole(harness);
+    let table = pinned(harness, held).ready().expect("the later version is current");
+    assert_eq!(table.table(), &table_of([(a, two)]));
+    {
+        let _closed = gate.close();
+        // A store that reloads what a hold follows makes the first version current at the
+        // withdrawal, and one that does not at the request.
+        let before = generation(harness);
+        harness.withdraw(a, two);
+        harness.catalog().request_newest(a, PRIORITY);
+        assert!(generation(harness) > before, "the first version is current again");
+        let resolved = failure_of(harness.catalog().resolve(&set_of([a])));
+        assert_eq!(resolved, exhausted(c, gamma), "`resolve` answers the earlier refusal");
+        let message = "a load in flight for an asset the set comes to lack is the hold's own";
+        assert!(is_pending(&pinned(harness, held)), "{message}");
+    }
+    settle_whole(harness);
+    let table = pinned(harness, held).ready().expect("the dependency is published");
+    assert_eq!(table.table(), &table_of([(a, one), (c, gamma)]));
+    release(harness, held);
+}
+
+/// Case 4.
+fn the_order_of_a_holds_step<H: ResidencyHarness>(harness: &H, gate: &Gate) {
+    let [a, c, d, e] = assets("own/4");
+    let epsilon = offer(harness, e, text("ee"));
+    let declared = [(c, text_with("cc", [e])), (d, text("dd"))];
+    let (one, versions) = named_again(harness, a, &declared);
+    let (gamma, delta) = (versions[0], versions[1]);
+    harness.residency().unload(e, epsilon);
+    room(harness, 0);
+    let first = hold(harness, [a], 0);
+    settle_whole(harness);
+    assert_eq!(newest_text(harness, a), ready_text(one, "one"), "current again");
+    assert_eq!(failure_of(pinned(harness, first)), exhausted(c, gamma), "both are refused");
+
+    // Room for any two of the three loads.
+    room(harness, 4);
+    let second;
+    {
+        let _closed = gate.close();
+        let refused = stats(harness).refused_resident;
+        second = hold(harness, [a], 0);
+        assert_eq!(stats(harness).refused_resident, refused + 1, "two of the three fit");
+    }
+    settle_whole(harness);
+    let message = "a hold's step asks for each dependency whole before the next";
+    assert_eq!(newest_text(harness, c), ready_text(gamma, "cc"), "{message}");
+    assert_eq!(newest_text(harness, e), ready_text(epsilon, "ee"), "{message}");
+    assert_eq!(failure_of(pinned(harness, second)), exhausted(d, delta));
+    release(harness, first);
+    release(harness, second);
+}
+
+/// Brings `c` to where its first version, which declares `d`, is current again without
+/// it, `d`'s load refused, and nothing is in flight for `d`: the start of cases 5, 8 and
+/// 10. Returns the two versions.
+fn current_without<H: ResidencyHarness>(
+    harness: &H,
+    c: AssetId,
+    d: AssetId,
+) -> (AssetVersion, AssetVersion) {
+    let (one, versions) = named_again(harness, c, &[(d, text("delta"))]);
+    current_again_refused(harness, &[c]);
+    assert_eq!(newest_text(harness, c), ready_text(one, "one"), "current again");
+    assert_eq!(failure_of(harness.catalog().newest(d)), exhausted(d, versions[0]));
+    (one, versions[0])
+}
+
+/// Case 5.
+fn an_asset_behind_a_dependency_that_is_current<H: ResidencyHarness>(harness: &H, gate: &Gate) {
+    let [a, c, d] = assets("own/5");
+    let (one, delta) = current_without(harness, c, d);
+    let alpha = offer(harness, a, art(5, [c]));
+    let held;
+    {
+        let _closed = gate.close();
+        let charged = stats(harness).charged_bytes;
+        held = hold(harness, [a], 0);
+        let published = harness.catalog().newest(a).ready().map(|handle| handle.version());
+        assert_eq!(published, Some(alpha), "A is published in the hold's step");
+        let asked = stats(harness).charged_bytes > charged;
+        assert!(asked, "the step's end asks for what the set came to lack");
+        let resolved = failure_of(harness.catalog().resolve(&set_of([a])));
+        assert_eq!(resolved, exhausted(d, delta), "the set lacks D, refused before");
+        let waits = is_pending(&pinned(harness, held));
+        assert!(waits, "the load the step's end accepts is the hold's own");
+    }
+    settle_whole(harness);
+    let message = "the step's end asks for what the set came to lack";
+    let table = pinned(harness, held).ready().expect(message);
+    assert_eq!(table.table(), &table_of([(a, alpha), (c, one), (d, delta)]));
+    release(harness, held);
+
+    // Its retry.
+    let [a, c, d] = assets("own/5/retry");
+    let (one, delta) = current_without(harness, c, d);
+    let cooked = text_with("alpha", [c]);
+    room(harness, cooked.bytes.len() as u64);
+    let alpha = offer(harness, a, cooked);
+    let refused = stats(harness).refused_resident;
+    let first = hold(harness, [a], 0);
+    settle_whole(harness);
+    let now = stats(harness).refused_resident;
+    assert_eq!(now, refused + 1, "the step's end asks for what the set came to lack, refused");
+    assert_eq!(failure_of(pinned(harness, first)), exhausted(d, delta));
+    release(harness, first);
+    harness.residency().set_budgets(Budgets::UNBOUNDED);
+    let second = hold(harness, [a], 0);
+    settle_whole(harness);
+    let table = pinned(harness, second).ready().expect("and asks again for a second hold");
+    assert_eq!(table.table(), &table_of([(a, alpha), (c, one), (d, delta)]));
+    release(harness, second);
+}
+
+/// Case 6.
+fn room_for_one<H: ResidencyHarness>(harness: &H, _gate: &Gate) {
+    let [a, c, d] = assets("own/6");
+    let (one, versions) = named_again(harness, a, &[(c, text("cc")), (d, text("dd"))]);
+    let (gamma, delta) = (versions[0], versions[1]);
+    room(harness, 2);
+    let held = hold(harness, [a], 0);
+    settle_whole(harness);
+    assert_eq!(newest_text(harness, a), ready_text(one, "one"), "current again");
+    let message = "a call asks for a version's dependencies lowest first";
+    assert_eq!(newest_text(harness, c), ready_text(gamma, "cc"), "{message}");
+    assert_eq!(failure_of(pinned(harness, held)), exhausted(d, delta));
+    release(harness, held);
+
+    // A version whose load the step accepts.
+    let [a, c, d] = assets("own/6/accepted");
+    let gamma = offer(harness, c, text("cc"));
+    let delta = offer(harness, d, text("dd"));
+    let cooked = text_with("one", [c, d]);
+    room(harness, cooked.bytes.len() as u64 + 2);
+    let one = offer(harness, a, cooked);
+    let held = hold(harness, [a], 0);
+    settle_whole(harness);
+    let own = Some(failed(a, Some(one), ErrorKind::ResourceExhausted));
+    assert_eq!(failure_of(pinned(harness, held)), own, "the hold answers A's own failure");
+    assert_eq!(failure_of(harness.catalog().get(c, gamma)), None, "{message}");
+    assert_eq!(failure_of(harness.catalog().get(d, delta)), exhausted(d, delta), "{message}");
+    release(harness, held);
+}
+
+/// Case 7.
+fn one_order_over_the_holds<H: ResidencyHarness>(harness: &H, _gate: &Gate) {
+    let [a, b, c, e, d, f, g] = assets("own/7");
+    let (_, delta) = named_again(harness, c, &[(d, text("dd"))]);
+    let (f_one, epsilon) = named_again(harness, f, &[(e, text("ee"))]);
+    let (delta, epsilon) = (delta[0], epsilon[0]);
+    current_again_refused(harness, &[c, f]);
+    assert_eq!(failure_of(harness.catalog().newest(d)), exhausted(d, delta));
+    assert_eq!(failure_of(harness.catalog().newest(e)), exhausted(e, epsilon));
+    let gee = offer(harness, g, text("gg"));
+    offer(harness, a, art(1, [c, g]));
+    let beta = offer(harness, b, art(2, [f, g]));
+    room(harness, 4);
+    let refused = stats(harness).refused_resident;
+    let first = hold(harness, [a], 0);
+    let second = hold(harness, [b], 0);
+    settle_whole(harness);
+    assert_eq!(stats(harness).refused_resident, refused + 1, "room for two of the three");
+    let message = "the step's end takes the lowest first, whichever hold lacks it";
+    let table = pinned(harness, second).ready().expect(message);
+    assert_eq!(table.table(), &table_of([(b, beta), (e, epsilon), (f, f_one), (g, gee)]));
+    assert_eq!(failure_of(pinned(harness, first)), exhausted(d, delta));
+    release(harness, first);
+    release(harness, second);
+}
+
+/// Case 8.
+fn a_second_hold<H: ResidencyHarness>(harness: &H, _gate: &Gate) {
+    let [a, b, c, d] = assets("own/8");
+    let (one, delta) = current_without(harness, c, d);
+    let cooked = text_with("alpha", [c]);
+    room(harness, cooked.bytes.len() as u64);
+    let alpha = offer(harness, a, cooked);
+    let first = hold(harness, [a], 0);
+    settle_whole(harness);
+    assert_eq!(failure_of(pinned(harness, first)), exhausted(d, delta));
+    harness.residency().set_budgets(Budgets::UNBOUNDED);
+    let beta = offer(harness, b, text_with("beta", [c]));
+    let second = hold(harness, [b], 0);
+    settle_whole(harness);
+    let message = "a hold's set comes to lack an asset whatever another hold's lacked";
+    let table = pinned(harness, second).ready().expect(message);
+    assert_eq!(table.table(), &table_of([(b, beta), (c, one), (d, delta)]));
+    let table = pinned(harness, first).ready().expect("and the first hold has it too");
+    assert_eq!(table.table(), &table_of([(a, alpha), (c, one), (d, delta)]));
+    release(harness, first);
+    release(harness, second);
+}
+
+/// Case 9.
+fn a_second_look<H: ResidencyHarness>(harness: &H, _gate: &Gate) {
+    let [a, b, c, d, e] = assets("own/9");
+    let unnamed = |id| Some(failed(id, None, ErrorKind::NotFound));
+    let (c_one, versions) = named_again(harness, c, &[(d, text("d one"))]);
+    harness.withdraw(d, versions[0]);
+    let (b_one, versions) = named_again(harness, b, &[(e, text("e one"))]);
+    harness.withdraw(e, versions[0]);
+    let current = hold(harness, [b, c], 0);
+    settle_whole(harness);
+    release(harness, current);
+    assert_eq!(failure_of(harness.catalog().newest(d)), unnamed(d), "the index names no D");
+    assert_eq!(failure_of(harness.catalog().newest(e)), unnamed(e), "the index names no E");
+    let delta = offer(harness, d, art(7, [b]));
+    let epsilon = offer(harness, e, text("ee"));
+    let alpha = offer(harness, a, text_with("alpha", [c]));
+    let held = hold(harness, [a], 0);
+    settle_whole(harness);
+    let message = "the step's end looks again after what its asks published";
+    let table = pinned(harness, held).ready().expect(message);
+    let expected = [(a, alpha), (b, b_one), (c, c_one), (d, delta), (e, epsilon)];
+    assert_eq!(table.table(), &table_of(expected));
+    release(harness, held);
+}
+
+/// Case 10.
+fn a_failure_of_another_version<H: ResidencyHarness>(harness: &H, _gate: &Gate) {
+    let [a, c, d] = assets("own/10");
+    let other = offer(harness, d, CookedAsset::new::<Text>(vec![0xFF, 0xFE], [a]));
+    let (one, delta) = current_without(harness, c, d);
+    let alpha = offer(harness, a, text_with("alpha", [c]));
+    harness.catalog().request(d, other, PRIORITY);
+    let held = hold(harness, [a], 0);
+    settle_whole(harness);
+    let invalid = Some(failed(d, Some(other), ErrorKind::InvalidData));
+    assert_eq!(failure_of(harness.catalog().get(d, other)), invalid, "the other version failed");
+    let message = "the step's end passes over no asset for another version's failure";
+    let table = pinned(harness, held).ready().expect(message);
+    assert_eq!(table.table(), &table_of([(a, alpha), (c, one), (d, delta)]));
+    release(harness, held);
+}
+
+/// Case 11.
+fn a_holds_step_before_the_steps_end<H: ResidencyHarness>(harness: &H, _gate: &Gate) {
+    let [a, b, c, e, d, f, x] = assets("own/11");
+    let (_, delta) = named_again(harness, c, &[(d, text("dd"))]);
+    let (_, epsilon) = named_again(harness, f, &[(e, text("ee"))]);
+    let (delta, epsilon) = (delta[0], epsilon[0]);
+    current_again_refused(harness, &[c, f]);
+
+    // B's one version is published in the step that accepts its load, once F and X are
+    // current; X's load is refused in the first hold's step, so B fails with it.
+    let chi = offer(harness, x, text("xx"));
+    let beta = offer(harness, b, art(11, [f, x]));
+    room(harness, 0);
+    let first = hold(harness, [b], 0);
+    settle_whole(harness);
+    assert!(matches!(pinned(harness, first), Readiness::Failed(_)), "B failed with X");
+    harness.residency().set_budgets(Budgets::UNBOUNDED);
+    harness.catalog().request_newest(x, PRIORITY);
+    settle_whole(harness);
+    assert_eq!(newest_text(harness, x), ready_text(chi, "xx"), "X is current");
+    assert!(matches!(harness.catalog().newest(b), Readiness::Failed(_)), "B is not retried");
+    assert_eq!(failure_of(harness.catalog().newest(e)), exhausted(e, epsilon));
+
+    let cooked = text_with("alpha", [b]);
+    room(harness, cooked.bytes.len() as u64 + 2);
+    offer(harness, a, cooked);
+    let second = hold(harness, [a, c], 0);
+    let made = harness.catalog().newest(b).ready().map(|handle| handle.version());
+    assert_eq!(made, Some(beta), "made current by A's ask");
+    settle_whole(harness);
+    let message = "a hold's step asks for what its set lacks before the step's end asks";
+    assert_eq!(newest_text(harness, d), ready_text(delta, "dd"), "{message}");
+    assert_eq!(failure_of(pinned(harness, first)), exhausted(e, epsilon));
+    release(harness, first);
+    release(harness, second);
+}
+
+/// Case 12.
+fn an_own_load_the_set_no_longer_lacks<H: ResidencyHarness>(harness: &H, gate: &Gate) {
+    let [a, c, missing] = assets("own/12");
+    let (_, versions) = named_again(harness, a, &[(c, text("gamma"))]);
+    let gamma = versions[0];
+    let held;
+    {
+        let _closed = gate.close();
+        held = hold(harness, [a, missing], 0);
+        let waits = is_pending(&pinned(harness, held));
+        assert!(waits, "a hold is pending while its own load of a dependency is in flight");
+        harness.catalog().request(c, gamma, PRIORITY);
+        let two = offer(harness, a, text("two"));
+        harness.catalog().request_newest(a, PRIORITY);
+        assert_eq!(newest_text(harness, a), ready_text(two, "two"), "current again");
+        let answer = failure_of(pinned(harness, held));
+        let unnamed = Some(failed(missing, None, ErrorKind::NotFound));
+        assert_eq!(answer, unnamed, "a load of the hold's own masks only an asset the set lacks");
+        harness.residency().unload(c, gamma);
+    }
+    settle_whole(harness);
+    release(harness, held);
+}
+
+/// Case 13.
+fn a_renamed_load_a_claim_keeps_going<H: ResidencyHarness>(harness: &H, gate: &Gate) {
+    let [a] = assets("own/13");
+    let one = offer(harness, a, text("bravo"));
+    refuse(harness, a, one);
+    room(harness, 5);
+    let held;
+    let two;
+    {
+        let _closed = gate.close();
+        held = hold(harness, [a], 0);
+        assert!(is_pending(&pinned(harness, held)), "a hold is pending while its retry loads");
+        harness.catalog().request(a, one, PRIORITY);
+        two = offer(harness, a, text("bravo two"));
+        let answer = failure_of(pinned(harness, held));
+        assert_eq!(answer, exhausted(a, two), "a renamed load is the hold's own no more");
+    }
+    settle_whole(harness);
+    assert_eq!(failure_of(pinned(harness, held)), exhausted(a, two), "and its end changes nothing");
+    release(harness, held);
 }
 
 fn an_accepted_load_is_charged_before_it_ends<H: ResidencyHarness>(harness: &H, gate: &Gate) {

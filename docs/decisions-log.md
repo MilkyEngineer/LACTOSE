@@ -12560,11 +12560,52 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
   conformance suite and no store's list runs, added to `run_residency` with a store that breaks
   each of its messages, and with the ten cases of a dependency's load that its comment describes
   written into it (verification, the rows on a hold's own loads and on a dependency a set
-  lacks). Until then `pinned` answers by `resolve`'s rule alone, a hold's step asks for its
-  members alone, no step asks at its end, a call asks for a version's dependencies from the
-  highest `AssetId` down and `resolve` leaves a lacked dependency `Pending`;
-  `crates/asset-api/README.md` says so, and the driver's test of a store's refusal stays
-  ignored.
+  lacks). Lane `residency-amend` built it in both stores
+  (2026-12-12): the check is `run_residency`'s thirty-third, with nineteen broken reference
+  stores, one for each of its messages. The driver's test of a store's refusal stays ignored
+  until `stream-impl` builds `Streamer`.
+- Addendum (lane `residency-amend`, after its first review, `reviewer`'s F4; 2026-12-12): *a load
+  that a store renews hands its place among a hold's own loads to its renewal.* The rule of the
+  addendum above ends "No other load accepted after the hold's step is the hold's own, whoever
+  asked for it", and `lactose-asset` accepts one such load by itself: where a mount gives a
+  version a source with another header while its load is in flight, and that load would fail with
+  a failure of the source, the store ends the load failed and in the same step accepts a load of
+  the newer entry in its place (`crates/asset/README.md`, "Mounting", rule 2). Built to the word,
+  the store took the ended load out of the hold's own loads and gave the renewal no place there.
+  So a hold on such a version answered `Pending`, then `Failed` with the ended load's failure
+  while the renewal was in flight, then `Ready`, with no retry (the review's probe, against the
+  store at `0ea882f`), while a load that declared the version and a `Settled` first polled before
+  waited through the same renewal. D175's driver acts on that `Failed`: `newest` of the asset is
+  the same failure and not `Pending`, so its second look repeats the first, the failure goes into
+  the frame, the region's load ends as `StreamRefusal::Load`, which is tried again only when the
+  region leaves the ring and enters it again, and the release of its hold cancels the renewal
+  where the hold alone wanted it. That is the defect the addendum above closed for a caller's
+  retry, met again for the store's own. The amendment. A store renews a load when it ends the load
+  failed and, in the same step, accepts another load of the same version in its place; the load
+  that renews one of the hold's own is the hold's own in its place. The rule's last sentence
+  stands, a renewal being named before it. The four consequences stand: a hold gains a renewal in
+  the step that records the renewed load's failure, so with a move of the generation, and is
+  `Pending` before that step and after it; a `Failed` from `pinned` is still the outcome of the
+  hold's own loads, and never a failure the store is itself retrying; and the renewal of a load
+  that was not the hold's own, a later call's retry, is not the hold's own, so an earlier hold's
+  `Failed` stands through it. `newest`, `get` and `resolve` are not masked, as before: the ended
+  load's failure is their answer until the renewal ends. A load that reads again from a source
+  with the same header never ended and stays whose it was, and a mount that comes after a load
+  has ended failed is a later call's retry, as before. The reference store renews nothing and the
+  suite's harness gives a version one source, so `run_residency` has no case and no broken store
+  for this; `lactose-asset`'s `tests/mounts.rs` holds it with
+  `a_hold_is_pending_through_the_renewal_of_its_own_load`,
+  `a_hold_is_pending_through_a_renewal_renewed_again`,
+  `a_renewal_of_another_calls_load_is_not_an_earlier_holds_own` and
+  `a_renewal_refused_at_its_acceptance_takes_no_place`, each with its mutation
+  (`crates/asset/README.md`, "Residency", "What holds these rules"). Rules out stating the
+  transient `Failed` in `lactose-asset`'s README instead, the review's other offer: no lookup
+  tells a renewal in flight from a failure that stands, so the driver could neither wait for it
+  nor retry it, and a pack mounted over a damaged one would fail a region it was mounted to
+  repair, by the moment its load ended. Rules out a hold that owns every load accepted for an
+  asset its set lacks: a later call's retry would then change an earlier hold's answer with no
+  move of the generation. No signature moves, and no `Lockstep` session meets a renewal, which
+  takes a mount after the store's first ask (D175).
 
 **D174. A region's static collision is one cooked `CollisionMesh`, bound into each world's solver by reference and with no row: no `ShapeKind::Mesh`, a name derived from the region, the structure built by the loader inside the boundary, a bind at the physics sync point from the region's table alone, a snapshot that carries an `Arc` and sixteen bytes and no part of the mesh, a bound in cooked bytes inside the boundary, and the route to `acos` closed by what is never computed** (§5.3, §8.2, §9.4, §10, §13, §14, §15.5, §16, `lactose-physics-api`, `lactose-physics-rapier`, `lactose-predict`, `tools/cook`, `tools/xtask`, `docs/plans/milestone-3.md`, `docs/verification.md`)
 - Why: the milestone 3 plan's row `collision-design` and its decisions 5.12 and 5.14 fix what

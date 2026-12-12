@@ -248,8 +248,11 @@ pub trait AssetResidency: AssetCatalog {
     /// load of the version the index names for the asset, whoever's step it is. A load
     /// stops being the hold's own when the index renames it, and the load of the newly
     /// named version, where the store accepts it or finds it in flight in that step on
-    /// the hold's account, is the hold's own in its place. No other load accepted after
-    /// the hold's step is the hold's own, whoever asked for it.
+    /// the hold's account, is the hold's own in its place. A store **renews** a load when
+    /// it ends the load failed and, in the same step, accepts another load of the same
+    /// version in its place. The load that renews one of the hold's own is the hold's own
+    /// in its place. No other load accepted after the hold's step is the hold's own,
+    /// whoever asked for it.
     ///
     /// `pinned(hold)` is `Pending` where `resolve` of the hold's set then `pin` would
     /// answer `Failed` and a load of the hold's own is in flight for an asset the set

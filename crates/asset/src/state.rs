@@ -27,6 +27,7 @@ use std::cmp::Reverse;
 use std::collections::btree_map::Entry as MapEntry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::task::Waker;
@@ -39,8 +40,9 @@ use lactose_core::{Error, ErrorKind, Result};
 use lactose_io::File;
 use lactose_task::Task;
 
+use crate::map::SharedMap;
 use crate::pack::Entry;
-use crate::published::{Answer, AssetEntry, Published};
+use crate::published::{Answer, AssetEntry, HeldSet, Published};
 use crate::trace::{LoadTrace, Trace};
 
 /// The loaders, one per kind, fixed for the store's life.
@@ -175,6 +177,13 @@ type Queued = (Reverse<LoadPriority>, u64, Key);
 struct Hold {
     set: Arc<AssetSet>,
     priority: LoadPriority,
+    /// The loads in flight that are the hold's own (`lactose-asset-api`'s `README.md`,
+    /// "Residency", *A hold's own loads*).
+    own: BTreeSet<Key>,
+    /// What the set reaches through current versions, and of that what it lacks, as of
+    /// the last change to a current version a step has followed (`Step::follow_currents`).
+    reached: BTreeSet<AssetId>,
+    lacked: BTreeSet<AssetId>,
 }
 
 /// A dependency to ask for as by `request_newest`, at its dependant's priority, with a
@@ -330,6 +339,21 @@ fn reaches<'s>(
     }
 }
 
+/// `hold` reaches `id` no more.
+fn forget_reach(reached_by: &mut BTreeMap<AssetId, BTreeSet<HoldId>>, id: AssetId, hold: HoldId) {
+    let holds = reached_by.get_mut(&id).expect("a reached asset has its holds");
+    holds.remove(&hold);
+    if holds.is_empty() {
+        reached_by.remove(&id);
+    }
+}
+
+/// The dependencies the current version of `id` declares, if it has one.
+fn current_dependencies(published: &Published, id: AssetId) -> Option<&[AssetId]> {
+    let version = published.current(id)?;
+    Some(published.resident(key(id, version)).expect("a current version is resident").0)
+}
+
 /// What `key`, reached by `reach`, passes on to its dependencies: a load its reach at its
 /// own priority, which counts what a renaming asked; a current version its reach.
 fn passed(loads: &BTreeMap<Key, Load>, key: Key, reach: Reach) -> Reach {
@@ -456,6 +480,10 @@ pub(crate) struct State {
     holds: BTreeMap<HoldId, Hold>,
     /// For each asset a live hold names, those holds, by priority.
     held: BTreeMap<AssetId, BTreeSet<(LoadPriority, HoldId)>>,
+    /// For each asset a live hold's set reaches, those holds; and for each load in flight
+    /// that is a hold's own, those holds.
+    reached_by: BTreeMap<AssetId, BTreeSet<HoldId>>,
+    owners: BTreeMap<Key, BTreeSet<HoldId>>,
     /// What reaches each wanted load and each kept version: its claim, and its asset's
     /// reach where it is the asset's current version or the load of its named version.
     /// Changed only through `put_reach`, which keeps `incoming`.
@@ -543,6 +571,28 @@ impl State {
 
     fn is_current(&self, key: Key) -> bool {
         self.published.current(key.0).map(AssetVersion::to_bits) == Some(key.1)
+    }
+
+    /// What `set` reaches through current versions, and of that what it lacks
+    /// (`lactose-asset-api`'s `README.md`, "Residency", *What a set reaches*).
+    fn reach_of(&self, set: &AssetSet) -> (BTreeSet<AssetId>, BTreeSet<AssetId>) {
+        let mut reached: BTreeSet<AssetId> = set.iter().collect();
+        let mut walk: Vec<AssetId> = set.iter().collect();
+        let mut lacked = BTreeSet::new();
+        while let Some(id) = walk.pop() {
+            let Some(dependencies) = current_dependencies(&self.published, id) else {
+                lacked.insert(id);
+                continue;
+            };
+            walk.extend(dependencies.iter().copied().filter(|&at| reached.insert(at)));
+        }
+        (reached, lacked)
+    }
+
+    /// The highest priority among the live holds whose sets lack `id`, if any does.
+    fn lacking(&self, id: AssetId) -> Option<LoadPriority> {
+        let holds = self.reached_by.get(&id)?.iter().map(|hold| &self.holds[hold]);
+        holds.filter(|held| held.lacked.contains(&id)).map(|held| held.priority).max()
     }
 
     /// Whether a request follows `id`, or a live hold names or reaches it.
@@ -712,6 +762,25 @@ pub(crate) struct Step<'a> {
     /// Cycle searches this step made, and the loads they visited.
     searches: u64,
     visits: Cell<u64>,
+    /// The assets whose current version the step changed and the holds' reaches have
+    /// not yet followed: replaced or withdrawn in a way that may take from a reach, or
+    /// made current where there was none.
+    currents: Vec<AssetId>,
+    /// The assets whose current version the step replaced with one that declares what it
+    /// declared and more, with what it adds, which the holds' reaches have not yet followed.
+    extended: Vec<(AssetId, Vec<AssetId>)>,
+    /// The lowest asset a live hold's set came to lack since a hold's step last looked at
+    /// its own: below it, that look's asks still stand.
+    lacked_low: Option<AssetId>,
+    /// For each live hold and asset whose lacking the step changed, whether the set lacked
+    /// the asset at the step's start: what a set comes to lack is read from these alone.
+    lacks: BTreeMap<(HoldId, AssetId), bool>,
+    /// What the step asked for as `request_newest` asks, and of that what its end did.
+    asked: BTreeSet<AssetId>,
+    asked_at_end: BTreeSet<AssetId>,
+    /// The failures the step recorded where `newest` answers them: of the version the
+    /// index names, or of the asset where the index names none.
+    failed: BTreeSet<(AssetId, Option<u64>)>,
 }
 
 impl<'a> Step<'a> {
@@ -726,6 +795,13 @@ impl<'a> Step<'a> {
             lowered: Vec::new(),
             searches: 0,
             visits: Cell::new(0),
+            currents: Vec::new(),
+            extended: Vec::new(),
+            lacked_low: None,
+            lacks: BTreeMap::new(),
+            asked: BTreeSet::new(),
+            asked_at_end: BTreeSet::new(),
+            failed: BTreeSet::new(),
         }
     }
 
@@ -774,6 +850,23 @@ impl<'a> Step<'a> {
         let old = self.state.published.current(id);
         if old == version {
             return;
+        }
+        // A version replaced by one that declares the same dependencies changes no hold's
+        // reach, nor what its set lacks: there is nothing for the holds to follow. One
+        // replaced by a version that declares more only adds to the reaches through it.
+        // A version's dependencies are its header's, which `CookedHeader::new` keeps sorted
+        // and without duplicates, so each list is searched rather than scanned.
+        let declared = |at| self.state.published.resident(key(id, at)).map(|(d, _)| d);
+        let added = old.zip(version).and_then(|(old, new)| {
+            let (before, now) = declared(old).zip(declared(new))?;
+            let kept = before.iter().all(|dependency| now.binary_search(dependency).is_ok());
+            let more = now.iter().filter(|d| before.binary_search(d).is_err());
+            kept.then(|| more.copied().collect::<Vec<_>>())
+        });
+        match added {
+            Some(added) if added.is_empty() => {}
+            Some(added) => self.extended.push((id, added)),
+            None => self.currents.push(id),
         }
         // The version that stops being current stops passing on its reach, and the one
         // that becomes current starts.
@@ -899,6 +992,7 @@ impl<'a> Step<'a> {
         cause: &'static str,
         claim: bool,
     ) {
+        self.asked.insert(id);
         if claim {
             self.state.claim_followed.insert(id);
         }
@@ -906,6 +1000,7 @@ impl<'a> Step<'a> {
             let load = LoadTrace::new(id, None, None, priority, cause);
             let failure = AssetFailure { id, version: None, kind: ErrorKind::NotFound };
             self.entry_mut(id).newest_failure = Some(failure);
+            self.failed.insert((id, None));
             self.move_generation();
             let message = "no mounted pack holds the asset".into();
             self.effects.traces.push(Trace::Failure { load, failure, dependency: None, message });
@@ -922,9 +1017,11 @@ impl<'a> Step<'a> {
                 return;
             }
             // A version made current again may declare one whose current version was
-            // unloaded meanwhile: that one is asked for again.
+            // unloaded meanwhile: that one is asked for again, the lowest first off the
+            // stack.
             let missing: Vec<AssetId> = dependencies
                 .iter()
+                .rev()
                 .copied()
                 .filter(|&dependency| self.state.published.current(dependency).is_none())
                 .collect();
@@ -982,6 +1079,7 @@ impl<'a> Step<'a> {
             self.record(key, Answer::Failed { failure, cause: Cause::Refused });
             if self.state.named_version(id) == Some(version) {
                 self.entry_mut(id).newest_failure = Some(failure);
+                self.failed.insert((id, Some(key.1)));
             }
             self.move_generation();
             let message = message.into();
@@ -1004,7 +1102,8 @@ impl<'a> Step<'a> {
         // A retried failure stays the answer until the retry ends; only rule 3's index
         // forgets it now.
         self.forget_failed_for(key);
-        for &dependency in entry.header.dependencies() {
+        // Pushed highest first, so that the lowest is asked for first, and whole.
+        for &dependency in entry.header.dependencies().iter().rev() {
             self.state.waiters.entry(dependency).or_default().insert(key);
             let current = self.state.published.current(dependency).is_some();
             if !current || claim && !self.state.claim_followed.contains(&dependency) {
@@ -1268,11 +1367,25 @@ impl<'a> Step<'a> {
         if let Some(load) = self.state.named_load(id) {
             self.raised.push(Seed::Node(load));
         }
-        let Some(load) = earlier.and_then(|earlier| self.state.loads.get(&key(id, earlier))) else {
+        let Some(old) = earlier.map(|earlier| key(id, earlier)) else { return };
+        if !self.state.loads.contains_key(&old) {
             return;
-        };
-        let priority = load.priority;
-        self.lowered.push(Seed::Node(key(id, load.version)));
+        }
+        // The renamed load is no hold's own from here, whatever keeps it going; the load
+        // the renaming accepts or finds in flight in its place is, for each hold it was.
+        let owners = self.disown(old);
+        self.ask_renamed(id, old);
+        if let Some(replacement) = self.state.named_load(id) {
+            for hold in owners {
+                self.own(hold, replacement);
+            }
+        }
+    }
+
+    /// What the renaming of the load `old` of `id` asks for in its place.
+    fn ask_renamed(&mut self, id: AssetId, old: Key) {
+        let priority = self.state.loads[&old].priority;
+        self.lowered.push(Seed::Node(old));
         let Some(version) = self.state.named_version(id) else {
             // Named by no pack, with no current version: `newest` answers the failure a
             // request would record, whatever wanted the load. One a claim wants goes on.
@@ -1302,16 +1415,27 @@ impl<'a> Step<'a> {
 
     /// Ends what can end, deciding cycles once nothing else can, and while the step has
     /// added to or taken from what reaches something, finds the keeping again below it;
-    /// then starts what the window admits.
+    /// then asks for what a live hold's set came to lack in the step, the lowest first,
+    /// looking again after each ask has ended what it can (`lactose-asset-api`'s
+    /// `README.md`, "Residency", *The ask at a step's end*); then starts what the window
+    /// admits.
     pub(crate) fn settle(&mut self) {
         loop {
             self.progress();
-            if self.raised.is_empty() && self.lowered.is_empty() {
-                break;
+            if !self.raised.is_empty() || !self.lowered.is_empty() {
+                self.raise();
+                self.lower();
+                continue;
             }
-            self.raise();
-            self.lower();
+            self.follow_currents();
+            let Some((id, priority)) = self.next_end_ask() else { break };
+            // An ask accepts a load of the named version, makes a version current or
+            // records a failure of the version the index names (or of the asset where it
+            // names none), and each of the three takes the asset out of the next look.
+            assert!(self.asked_at_end.insert(id), "the step's end asks for {id:?} once");
+            self.newest(id, priority, "lacked", false);
         }
+        self.own_what_came_to_lack();
         #[cfg(feature = "test-hooks")]
         if self.state.check {
             self.check_keeping();
@@ -1709,6 +1833,7 @@ impl<'a> Step<'a> {
 
     /// Takes the load `key` out of the loads, the queue, the window and the waits.
     fn remove_load(&mut self, key: Key) -> Load {
+        self.disown(key);
         self.state.tally(key, false);
         let load = self.state.loads.remove(&key).expect("an ending load is in flight");
         self.state.tally(key, true);
@@ -1746,6 +1871,8 @@ impl<'a> Step<'a> {
             }
             Some(source) => Some((source, self.state.loads[&key].priority)),
         };
+        // The holds whose own the load was, which its renewal takes over.
+        let owners = if renewed.is_some() { self.disown(key) } else { BTreeSet::new() };
         let load = self.remove_load(key);
         let Load { id, version, entry, pack, own, seq, task, trace, size, asked, .. } = load;
         if renewed.is_none() {
@@ -1807,11 +1934,18 @@ impl<'a> Step<'a> {
         }
         if named {
             self.entry_mut(id).newest_failure = Some(failure);
+            self.failed.insert((id, Some(key.1)));
         }
         self.effects.traces.push(Trace::Failure { load: trace, failure, dependency, message });
         if let Some((source, priority)) = renewed {
             self.accept(&source, priority, "renew", Some(seq), false);
             self.ask_dependencies();
+            // A renewal the budgets refused has no place to take.
+            if self.state.loads.contains_key(&key) {
+                for hold in owners {
+                    self.own(hold, key);
+                }
+            }
         }
         self.touch(id);
         self.wake_settled();
@@ -2073,6 +2207,189 @@ impl<'a> Step<'a> {
         }
     }
 
+    // ---- What the holds' sets lack ----
+
+    /// Follows into each live hold's reach the changes the step made to current versions.
+    /// A hold whose set lacked an asset that is now current reaches what the version
+    /// declares as well, and loses nothing, and so does one that reached a version replaced
+    /// by one that declares more; one that reached an asset's earlier version otherwise is
+    /// walked again whole. So the work follows the holds whose reach a change touched, and
+    /// what it added, unless it may have taken away.
+    fn follow_currents(&mut self) {
+        if self.currents.is_empty() && self.extended.is_empty() {
+            return;
+        }
+        let extended = std::mem::take(&mut self.extended);
+        let changed: BTreeSet<AssetId> = self.currents.drain(..).collect();
+        let mut whole = BTreeSet::new();
+        let mut gained = Vec::new();
+        for id in changed {
+            let Some(holds) = self.state.reached_by.get(&id) else { continue };
+            for &hold in holds {
+                if !self.state.holds[&hold].lacked.contains(&id) {
+                    whole.insert(hold);
+                } else if self.state.published.current(id).is_some() {
+                    gained.push((hold, id));
+                }
+            }
+        }
+        for (hold, id) in gained {
+            if !whole.contains(&hold) {
+                self.gain(hold, id);
+            }
+        }
+        for &hold in &whole {
+            self.walk_hold(hold);
+        }
+        // A walk whole, and the reach of a hold that a gain reached the version through,
+        // already hold what a version adds: the extension finds nothing new there.
+        for (id, added) in extended {
+            let Some(holds) = self.state.reached_by.get(&id) else { continue };
+            let holds: Vec<HoldId> = holds.difference(&whole).copied().collect();
+            for hold in holds {
+                self.extend(hold, &added);
+            }
+        }
+    }
+
+    /// `id`, which the set of `hold` lacked, is current: the set reaches what its version
+    /// declares, and lacks what of that has no current version.
+    fn gain(&mut self, hold: HoldId, id: AssetId) {
+        let held = self.state.holds.get_mut(&hold).expect("a hold the step follows is live");
+        if !held.lacked.remove(&id) {
+            return;
+        }
+        self.lacks.entry((hold, id)).or_insert(true);
+        self.reach_on(hold, vec![id]);
+    }
+
+    /// The current version of an asset the set of `hold` reaches now declares `added` as
+    /// well: the set reaches what of that it did not, and what those reach.
+    fn extend(&mut self, hold: HoldId, added: &[AssetId]) {
+        let State { holds, reached_by, .. } = &mut *self.state;
+        let held = holds.get_mut(&hold).expect("a hold the step follows is live");
+        let mut walk = Vec::new();
+        for &dependency in added {
+            if held.reached.insert(dependency) {
+                reached_by.entry(dependency).or_default().insert(hold);
+                walk.push(dependency);
+            }
+        }
+        self.reach_on(hold, walk);
+    }
+
+    /// Walks on from `walk`, assets the set of `hold` reaches and whose own reach it has not
+    /// followed: through each current version to what it declares, and where an asset has
+    /// none, into what the set lacks.
+    fn reach_on(&mut self, hold: HoldId, mut walk: Vec<AssetId>) {
+        let State { holds, reached_by, published, .. } = &mut *self.state;
+        let held = holds.get_mut(&hold).expect("a hold the step follows is live");
+        while let Some(at) = walk.pop() {
+            let Some(dependencies) = current_dependencies(published, at) else {
+                if held.lacked.insert(at) {
+                    self.lacked_low = Some(self.lacked_low.map_or(at, |low| low.min(at)));
+                }
+                self.lacks.entry((hold, at)).or_insert(false);
+                continue;
+            };
+            for &dependency in dependencies {
+                if held.reached.insert(dependency) {
+                    reached_by.entry(dependency).or_default().insert(hold);
+                    walk.push(dependency);
+                }
+            }
+        }
+    }
+
+    /// Walks the reach of the set of `hold` again whole.
+    fn walk_hold(&mut self, hold: HoldId) {
+        let set = Arc::clone(&self.state.holds[&hold].set);
+        let (reached, lacked) = self.state.reach_of(&set);
+        let State { holds, reached_by, .. } = &mut *self.state;
+        let held = holds.get_mut(&hold).expect("a hold the step follows is live");
+        for id in held.reached.difference(&reached) {
+            forget_reach(reached_by, *id, hold);
+        }
+        for &id in reached.difference(&held.reached) {
+            reached_by.entry(id).or_default().insert(hold);
+        }
+        for &id in held.lacked.symmetric_difference(&lacked) {
+            self.lacks.entry((hold, id)).or_insert(held.lacked.contains(&id));
+        }
+        if let Some(&low) = lacked.difference(&held.lacked).next() {
+            self.lacked_low = Some(self.lacked_low.map_or(low, |at| at.min(low)));
+        }
+        held.reached = reached;
+        held.lacked = lacked;
+    }
+
+    /// What a live hold's set came to lack in the step: what it lacks now and did not at
+    /// the step's start. A hold the step took lacked nothing at its start, its walk being
+    /// recorded against an empty reach.
+    fn came_to_lack(&self) -> impl Iterator<Item = (HoldId, AssetId)> + '_ {
+        let changed = self.lacks.iter().filter(|&(&(hold, id), &before)| {
+            !before && self.state.holds.get(&hold).is_some_and(|held| held.lacked.contains(&id))
+        });
+        changed.map(|(&at, _)| at)
+    }
+
+    /// The next ask at the step's end: of the assets a live hold's set came to lack in the
+    /// step that have neither the load of the version the index names in flight nor a
+    /// failure the step recorded where `newest` answers it, the lowest, at the highest
+    /// priority among the live holds whose sets lack it.
+    fn next_end_ask(&self) -> Option<(AssetId, LoadPriority)> {
+        let candidates: BTreeSet<AssetId> = self.came_to_lack().map(|(_, id)| id).collect();
+        let id = candidates.into_iter().find(|&id| {
+            let named = self.state.named_version(id).map(AssetVersion::to_bits);
+            self.state.named_load(id).is_none() && !self.failed.contains(&(id, named))
+        })?;
+        Some((id, self.state.lacking(id).expect("a set lacks it")))
+    }
+
+    /// At the step's end, the load in flight for each asset a live hold's set came to lack
+    /// in the step is the hold's own, whoever's step it is.
+    fn own_what_came_to_lack(&mut self) {
+        let came: Vec<(HoldId, AssetId)> = self.came_to_lack().collect();
+        for (hold, id) in came {
+            if let Some(load) = self.state.named_load(id) {
+                self.own(hold, load);
+            }
+        }
+    }
+
+    /// Makes the load `load` an own load of `hold`, in the published hold as well.
+    fn own(&mut self, hold: HoldId, load: Key) {
+        let held = self.state.holds.get_mut(&hold).expect("an owner is live");
+        if held.own.insert(load) {
+            self.state.owners.entry(load).or_default().insert(hold);
+            let published = self.published_hold(hold);
+            let replaced = published.own.insert(load.0.to_bits(), load.1);
+            assert!(replaced.is_none(), "a hold owns at most one load of an asset");
+            published.owns += 1;
+        }
+    }
+
+    /// The load `load` is no hold's own: it ends, or the index renames it. Returns the
+    /// holds whose it was.
+    fn disown(&mut self, load: Key) -> BTreeSet<HoldId> {
+        let owners = self.state.owners.remove(&load).unwrap_or_default();
+        for &hold in &owners {
+            let held = self.state.holds.get_mut(&hold).expect("an owner is live");
+            held.own.remove(&load);
+            let published = self.published_hold(hold);
+            published.own.remove(load.0.to_bits()).expect("an own load is published");
+            published.owns -= 1;
+        }
+        owners
+    }
+
+    /// The live hold's published value, to change: copied first where a published value
+    /// shares it, which copies two pointers and a count.
+    fn published_hold(&mut self, hold: HoldId) -> &mut HeldSet {
+        let held = self.out().holds.get_mut(hold.to_bits()).expect("a live hold is published");
+        Arc::make_mut(held)
+    }
+
     /// The check the feature `test-hooks` builds: a sweep from the claims and holds alone,
     /// which must find what the incremental keeping found.
     #[cfg(feature = "test-hooks")]
@@ -2176,6 +2493,29 @@ impl<'a> Step<'a> {
             }
         }
         assert_eq!(state.incoming, counted, "what each asset's dependants pass on, counted");
+
+        // What each hold's set reaches and lacks, walked whole, and its own loads.
+        let mut reached_by: BTreeMap<AssetId, BTreeSet<HoldId>> = BTreeMap::new();
+        let mut owners: BTreeMap<Key, BTreeSet<HoldId>> = BTreeMap::new();
+        for (&hold, held) in &state.holds {
+            let (reached, lacked) = state.reach_of(&held.set);
+            assert_eq!(held.reached, reached, "what the set of {hold:?} reaches");
+            assert_eq!(held.lacked, lacked, "what the set of {hold:?} lacks");
+            for &id in &reached {
+                reached_by.entry(id).or_default().insert(hold);
+            }
+            for &load in &held.own {
+                assert!(state.loads.contains_key(&load), "an own load is in flight");
+                owners.entry(load).or_default().insert(hold);
+            }
+            let published = state.published.holds.get(hold.to_bits()).expect("published");
+            assert!(Arc::ptr_eq(&published.set, &held.set));
+            let own = |&(id, at): &Key| published.own.get(id.to_bits()) == Some(&at);
+            let message = format!("the own loads of {hold:?}, published");
+            assert!(held.own.iter().all(own) && published.owns == held.own.len(), "{message}");
+        }
+        assert_eq!(state.reached_by, reached_by, "the holds that reach each asset");
+        assert_eq!(state.owners, owners, "the holds whose own each load is");
     }
 
     /// Takes a resident version out of the answers; its content is dropped after the lock
@@ -2196,14 +2536,25 @@ impl<'a> Step<'a> {
         stats.unloaded += 1;
     }
 
-    /// `AssetResidency::hold`.
+    /// `AssetResidency::hold`: the members, then each dependency the set lacks, the
+    /// lowest first and each ask whole, until it lacks none the step has not asked for.
     pub(crate) fn hold(&mut self, set: &AssetSet, priority: LoadPriority) -> HoldId {
         self.state.last_hold += 1;
         let hold = HoldId::from_bits(self.state.last_hold).expect("a count from one");
         let set = Arc::new(set.clone());
-        self.state.holds.insert(hold, Hold { set: Arc::clone(&set), priority });
+        let taken = Hold {
+            set: Arc::clone(&set),
+            priority,
+            own: BTreeSet::new(),
+            reached: BTreeSet::new(),
+            lacked: BTreeSet::new(),
+        };
+        self.state.holds.insert(hold, taken);
         let out = self.out();
-        out.holds.insert(hold.to_bits(), Arc::clone(&set));
+        out.holds.insert(
+            hold.to_bits(),
+            Arc::new(HeldSet { set: Arc::clone(&set), own: SharedMap::default(), owns: 0 }),
+        );
         out.stats.holds += 1;
         for member in set.iter() {
             self.state.held.entry(member).or_default().insert((priority, hold));
@@ -2212,17 +2563,49 @@ impl<'a> Step<'a> {
         for member in set.iter() {
             self.newest(member, priority, "hold", false);
         }
+        // A member the step found current, or made current, may be current without a
+        // dependency. The hold's reach is walked once, and each ask's changes are followed
+        // into it, so that an ask costs what it changes and not the whole reach.
+        self.follow_currents();
+        self.walk_hold(hold);
+        // Each look resumes after the asset the last one asked for, since what lies before
+        // it was asked for, unless the set came to lack something lower since.
+        self.lacked_low = None;
+        let mut from = Bound::Unbounded;
+        loop {
+            let lacked = &self.state.holds[&hold].lacked;
+            let mut unasked = lacked.range((from, Bound::Unbounded));
+            let Some(&lowest) = unasked.find(|id| !self.asked.contains(id)) else {
+                break;
+            };
+            self.newest(lowest, priority, "hold", false);
+            self.follow_currents();
+            from = match self.lacked_low.take() {
+                Some(low) if low <= lowest => Bound::Included(low),
+                _ => Bound::Excluded(lowest),
+            };
+        }
         hold
     }
 
     /// `AssetResidency::release`.
     pub(crate) fn release(&mut self, hold: HoldId) -> Result<()> {
-        let Some(Hold { set, priority }) = self.state.holds.remove(&hold) else {
+        let Some(Hold { set, priority, own, reached, .. }) = self.state.holds.remove(&hold) else {
             return Err(Error::new(
                 ErrorKind::NotFound,
                 "no live hold of this store has that name",
             ));
         };
+        for id in reached {
+            forget_reach(&mut self.state.reached_by, id, hold);
+        }
+        for load in own {
+            let owners = self.state.owners.get_mut(&load).expect("an own load has its owners");
+            owners.remove(&hold);
+            if owners.is_empty() {
+                self.state.owners.remove(&load);
+            }
+        }
         for member in set.iter() {
             let holds = self.state.held.get_mut(&member).expect("a member is held");
             holds.remove(&(priority, hold));

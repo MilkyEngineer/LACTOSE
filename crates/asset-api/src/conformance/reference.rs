@@ -92,6 +92,12 @@ impl Load {
 struct Hold {
     set: AssetSet,
     priority: LoadPriority,
+    /// The loads in flight that are the hold's own (`README.md`, "Residency", *A hold's
+    /// own loads*).
+    own: BTreeSet<VersionKey>,
+    /// What the set lacked at the end of the step before, against which the end of a step
+    /// finds what the set came to lack in it: nothing for a hold the step under way took.
+    lacked: BTreeSet<AssetId>,
 }
 
 /// A dependency asked for as by `request_newest`, at its dependant's priority, with a
@@ -175,6 +181,11 @@ struct State {
     next_seq: u64,
     /// Whether the step may have ended some keeping or wanting, or moved a priority.
     swept: bool,
+    /// What the step under way has asked for as `request_newest` asks.
+    asked: BTreeSet<AssetId>,
+    /// The failures the step under way recorded where `newest` answers them: of the
+    /// version the index names, or of the asset where the index names none.
+    failed: BTreeSet<(AssetId, Option<u64>)>,
     /// The one rule a store in this crate's tests of the suite breaks; none in any other.
     broken: Broken,
 }
@@ -218,6 +229,8 @@ impl ReferenceStore {
                 stats: ResidencyStats::default(),
                 next_seq: 0,
                 swept: true,
+                asked: BTreeSet::new(),
+                failed: BTreeSet::new(),
                 broken: Broken { rule, ..Broken::default() },
             }),
         }
@@ -312,15 +325,36 @@ impl State {
         if pending {
             return Readiness::Pending;
         }
-        // Every member has a current version. A current version's dependencies have one
-        // too, unless one was unloaded while the version was not current and the version
-        // was made current again: that dependency is asked for again, and is pending.
+        // Every member has a current version. A dependency is lacked where a version was
+        // made current without it: the lowest lacked one that has failed is the answer.
+        let (reached, lacked) = self.reach(set);
+        if !lacked.is_empty() {
+            if !self.breaks(Rule::LackedDependencyIsPending) {
+                for &id in &lacked {
+                    if let Readiness::Failed(failure) = self.newest(id) {
+                        return Readiness::Failed(failure);
+                    }
+                }
+            }
+            return Readiness::Pending;
+        }
         let mut table = VersionTable::new();
+        for id in reached {
+            table.set(id, self.current[&id]);
+        }
+        Readiness::Ready(table)
+    }
+
+    /// What `set` reaches through current versions, and of that what it lacks.
+    fn reach(&self, set: &AssetSet) -> (BTreeSet<AssetId>, BTreeSet<AssetId>) {
         let mut reached: BTreeSet<AssetId> = set.iter().collect();
         let mut queue: Vec<AssetId> = set.iter().collect();
+        let mut lacked = BTreeSet::new();
         while let Some(id) = queue.pop() {
-            let Some(&version) = self.current.get(&id) else { return Readiness::Pending };
-            table.set(id, version);
+            let Some(&version) = self.current.get(&id) else {
+                lacked.insert(id);
+                continue;
+            };
             let resident = self.resident(key_of(id, version)).expect("a current version");
             for &dependency in &resident.dependencies {
                 if reached.insert(dependency) {
@@ -328,11 +362,43 @@ impl State {
                 }
             }
         }
-        Readiness::Ready(table)
+        (reached, lacked)
+    }
+
+    fn lacked(&self, set: &AssetSet) -> BTreeSet<AssetId> {
+        self.reach(set).1
+    }
+
+    /// `pinned(hold)`: `resolve` of the set, pinned from the same state, and `Pending`
+    /// instead of `Failed` while a load of the hold's own is in flight for an asset the
+    /// set lacks.
+    fn pinned(&self, hold: &Hold) -> Readiness<PinnedTable> {
+        let answer = self.pin(&hold.set);
+        if matches!(answer, Readiness::Failed(_)) && self.waits_for_own(hold) {
+            return Readiness::Pending;
+        }
+        answer
+    }
+
+    fn waits_for_own(&self, hold: &Hold) -> bool {
+        let lacked = self.lacked(&hold.set);
+        let own = |id: AssetId| hold.own.iter().any(|key| key.0 == id);
+        if self.breaks(Rule::PinnedIsResolved) {
+            false
+        } else if self.breaks(Rule::MasksForAnyOwnLoad) {
+            !hold.own.is_empty()
+        } else if self.breaks(Rule::MasksWhileAnyMemberLoads) {
+            lacked.iter().any(|&id| hold.set.contains(id) && self.named_load(id).is_some())
+        } else if self.breaks(Rule::MasksOnlyEveryFailure) {
+            let failed = |id: AssetId| matches!(self.newest(id), Readiness::Failed(_));
+            lacked.iter().all(|&id| !failed(id) || own(id)) && lacked.iter().any(|&id| own(id))
+        } else {
+            lacked.iter().any(|&id| own(id))
+        }
     }
 
     /// `resolve` of the set, pinned from the same state.
-    fn pinned(&self, set: &AssetSet) -> Readiness<PinnedTable> {
+    fn pin(&self, set: &AssetSet) -> Readiness<PinnedTable> {
         match self.resolve(set) {
             Readiness::Ready(table) => {
                 let handles = table
@@ -384,6 +450,10 @@ impl State {
         let version = failure.version.expect("a load's failure names its version");
         if self.index.get(&failure.id) == Some(&version) {
             self.newest_failure.insert(failure.id, failure);
+            self.failed.insert((failure.id, Some(version.to_bits())));
+        }
+        if self.breaks(Rule::SkipsForAnyVersionsFailure) {
+            self.broken.failed.insert(failure.id);
         }
         self.outcomes.insert(key_of(failure.id, version), Outcome::Failed(failure));
         self.generation += 1;
@@ -419,11 +489,16 @@ impl State {
     /// `AssetCatalog::request_newest`, with a claim, and what a hold asks for its members,
     /// without one.
     fn newest_once(&mut self, id: AssetId, priority: LoadPriority, claim: bool) {
+        self.asked.insert(id);
         let Some(&version) = self.index.get(&id) else {
             // A request for the newest version of an asset the index does not name is a
             // failed load, recorded every time it is made.
             self.newest_failure
                 .insert(id, AssetFailure { id, version: None, kind: ErrorKind::NotFound });
+            self.failed.insert((id, None));
+            if self.breaks(Rule::SkipsForAnyVersionsFailure) {
+                self.broken.failed.insert(id);
+            }
             self.generation += 1;
             self.touch(id);
             return;
@@ -433,13 +508,17 @@ impl State {
             self.claim(key, priority);
         }
         if let Some(resident) = self.resident(key) {
-            // A dependency unloaded while the version was not current is asked for again.
-            let missing: Vec<AssetId> = resident
+            // A dependency unloaded while the version was not current is asked for again,
+            // the lowest first off the stack.
+            let mut missing: Vec<AssetId> = resident
                 .dependencies
                 .iter()
                 .copied()
                 .filter(|dependency| !self.current.contains_key(dependency))
                 .collect();
+            if !self.breaks(Rule::AsksHighestFirst) {
+                missing.reverse();
+            }
             // Only a request for the newest version makes a published one current: the
             // index may have come back to a version that was published earlier.
             if self.current.insert(id, version) != Some(version) {
@@ -528,11 +607,19 @@ impl State {
                 Some(Ok(UntypedHandle::from_index(id, version, kind)))
             }
         };
-        for &dependency in cooked.header.dependencies() {
+        // Pushed highest first, so that the lowest is asked for first, and whole.
+        let mut dependencies = cooked.header.dependencies().to_vec();
+        if !self.breaks(Rule::AsksHighestFirst) {
+            dependencies.reverse();
+        }
+        for dependency in dependencies {
             self.waiters.entry(dependency).or_default().insert(key);
             if !self.current.contains_key(&dependency) {
                 self.asks.push(Ask { id: dependency, priority, claim });
             }
+        }
+        if self.breaks(Rule::OwnIsWhatItsStepAccepted) {
+            self.broken.accepted.insert(key);
         }
         if claim {
             self.claim(key, priority);
@@ -545,8 +632,35 @@ impl State {
     /// The index names another version of `id`, or none, where it named `old`: the
     /// renaming rule for a load of `old` that a hold or a dependant wanted.
     fn renamed(&mut self, id: AssetId, old: Option<AssetVersion>) {
-        let Some(load) = old.and_then(|old| self.loads.get(&key_of(id, old))) else { return };
-        let priority = load.priority;
+        let Some(old) = old.map(|old| key_of(id, old)).filter(|old| self.loads.contains_key(old))
+        else {
+            return;
+        };
+        // The renamed load is no hold's own from here, whatever keeps it going; the load
+        // the step accepts or finds in flight in its place is, for each hold it was.
+        let mut owners = Vec::new();
+        for (&hold, held) in &mut self.holds {
+            let owned = if self.broken.rule == Some(Rule::RenamingKeepsOwnLoads) {
+                held.own.contains(&old)
+            } else {
+                held.own.remove(&old)
+            };
+            if owned {
+                owners.push(hold);
+            }
+        }
+        self.ask_renamed(id, old);
+        let replacement =
+            self.named_load(id).filter(|_| !self.breaks(Rule::RenamingForgetsOwnLoads));
+        for hold in owners {
+            let held = self.holds.get_mut(&hold).expect("an owner is live");
+            held.own.extend(replacement);
+        }
+    }
+
+    /// What the renaming of the load `old` asks for in its place.
+    fn ask_renamed(&mut self, id: AssetId, old: VersionKey) {
+        let priority = self.loads[&old].priority;
         let held = self.holds.values().any(|hold| hold.set.contains(id));
         let declared = self.waiters.get(&id).is_some_and(|waiting| !waiting.is_empty())
             || self.outcomes.iter().any(|(&(owner, version), outcome)| {
@@ -554,7 +668,7 @@ impl State {
                     && self.is_current((owner, version))
             });
         self.swept = true;
-        let claimed = old.is_some_and(|old| self.claims.contains_key(&key_of(id, old)));
+        let claimed = self.claims.contains_key(&old);
         if self.breaks(Rule::RenameAsksNothing)
             || claimed && self.breaks(Rule::RenameAsksOnlyWhereItCancels)
         {
@@ -692,6 +806,9 @@ impl State {
 
     fn remove_load(&mut self, key: VersionKey) -> Load {
         let load = self.loads.remove(&key).expect("an ending load is in flight");
+        for held in self.holds.values_mut() {
+            held.own.remove(&key);
+        }
         let queued = self.queued(load.priority, load.seq, key);
         self.waiting.remove(&queued);
         for dependency in load.dependencies() {
@@ -784,16 +901,113 @@ impl State {
     }
 
     /// Ends the step: ends what can end and, while the step may have ended some keeping or
-    /// wanting, sweeps.
+    /// wanting, sweeps; then asks for what a live hold's set came to lack in the step, the
+    /// lowest first, looking again after each ask has ended what it can.
     fn finish_step(&mut self) {
+        let mut asked = BTreeSet::new();
+        let mut looked = false;
         loop {
             self.progress();
-            if !self.swept {
+            if self.swept {
+                self.swept = false;
+                self.sweep();
+                continue;
+            }
+            if looked && self.breaks(Rule::LooksOnceAtStepEnd) {
                 break;
             }
-            self.swept = false;
-            self.sweep();
+            looked = true;
+            let mut any = false;
+            while let Some((id, priority)) = self.next_end_ask() {
+                assert!(asked.insert(id), "the step's end asks for {id:?} a second time");
+                self.newest_once(id, priority, false);
+                self.ask_dependencies();
+                any = true;
+                if !self.breaks(Rule::LooksOnceAtStepEnd) {
+                    break;
+                }
+            }
+            if !any {
+                break;
+            }
+            self.swept = true;
         }
+        self.own_what_came_to_lack(&asked);
+        self.asked.clear();
+        self.failed.clear();
+        self.broken.failed.clear();
+        self.broken.accepted.clear();
+        self.broken.taken = None;
+    }
+
+    /// The next ask at the step's end: of the assets a live hold's set came to lack in the
+    /// step that have neither the load of the version the index names in flight nor a
+    /// failure the step recorded where `newest` answers it, the lowest, at the highest
+    /// priority among the live holds whose sets lack it.
+    fn next_end_ask(&self) -> Option<(AssetId, LoadPriority)> {
+        if self.breaks(Rule::AsksNothingAtStepEnd) {
+            return None;
+        }
+        let over_all: BTreeSet<AssetId> = if self.breaks(Rule::ComesToLackOverAllHolds) {
+            self.holds.values().flat_map(|held| held.lacked.iter().copied()).collect()
+        } else {
+            BTreeSet::new()
+        };
+        let mut lacking: BTreeMap<AssetId, LoadPriority> = BTreeMap::new();
+        let mut asks = BTreeSet::new();
+        let mut first = None;
+        for held in self.holds.values() {
+            let lacked = self.lacked(&held.set);
+            for &id in &lacked {
+                let priority = lacking.entry(id).or_insert(held.priority);
+                *priority = (*priority).max(held.priority);
+            }
+            let before =
+                if self.breaks(Rule::ComesToLackOverAllHolds) { &over_all } else { &held.lacked };
+            for &id in lacked.difference(before) {
+                if self.named_load(id).is_none() && !self.failed_in_step(id) {
+                    asks.insert(id);
+                    first.get_or_insert((id, held.priority));
+                }
+            }
+        }
+        if self.breaks(Rule::AsksHoldByHold) {
+            return first;
+        }
+        let &id = asks.first()?;
+        Some((id, lacking[&id]))
+    }
+
+    /// Whether the step recorded a failure of the version the index names for `id`, or of
+    /// the asset where the index names none.
+    fn failed_in_step(&self, id: AssetId) -> bool {
+        if self.breaks(Rule::SkipsForAnyVersionsFailure) && self.broken.failed.contains(&id) {
+            return true;
+        }
+        let named = self.index.get(&id).map(|version| version.to_bits());
+        self.failed.contains(&(id, named))
+    }
+
+    /// At the step's end, the load in flight for each asset a live hold's set came to lack
+    /// in the step is the hold's own, whoever's step it is and whichever ask accepted it;
+    /// `end_asked` is what the step's end asked for.
+    fn own_what_came_to_lack(&mut self, end_asked: &BTreeSet<AssetId>) {
+        let mut holds = std::mem::take(&mut self.holds);
+        for (&hold, held) in &mut holds {
+            let lacked = self.lacked(&held.set);
+            for &id in lacked.difference(&held.lacked) {
+                let skipped = self.breaks(Rule::OwnLoadsAreMembers) && !held.set.contains(id)
+                    || self.breaks(Rule::OwnOnlyFromItsStep) && self.broken.taken != Some(hold)
+                    || self.breaks(Rule::EndAsksAreNotOwn) && end_asked.contains(&id);
+                let Some(key) = self.named_load(id).filter(|_| !skipped) else { continue };
+                let found = !self.broken.accepted.contains(&key);
+                if !(found && self.breaks(Rule::OwnIsWhatItsStepAccepted)) {
+                    held.own.insert(key);
+                }
+            }
+            held.lacked = lacked;
+        }
+        self.holds = holds;
     }
 
     /// Finds again, from the claims and holds alone, what is kept and what is wanted at
@@ -1020,7 +1234,10 @@ impl State {
     fn hold(&mut self, set: &AssetSet, priority: LoadPriority) -> HoldId {
         self.last_hold += 1;
         let hold = HoldId::from_bits(self.last_hold).expect("a count from one");
-        self.holds.insert(hold, Hold { set: set.clone(), priority });
+        let taken =
+            Hold { set: set.clone(), priority, own: BTreeSet::new(), lacked: BTreeSet::new() };
+        self.holds.insert(hold, taken);
+        self.broken.taken = Some(hold);
         let mut members: Vec<AssetId> = set.iter().collect();
         if self.breaks(Rule::HoldTakesMembersDescending) {
             members.reverse();
@@ -1029,6 +1246,22 @@ impl State {
             self.newest_once(member, priority, false);
             if self.breaks(Rule::HoldSkipsDependencies) {
                 self.asks.clear();
+            }
+            self.ask_dependencies();
+        }
+        // Then each dependency the set lacks, the lowest first and each ask whole, until it
+        // lacks none the step has not asked for: a member found current, or made current,
+        // may be current without one.
+        while !self.breaks(Rule::HoldAsksMembersOnly) {
+            let unasked: Vec<AssetId> =
+                self.lacked(set).into_iter().filter(|id| !self.asked.contains(id)).collect();
+            let Some(&lowest) = unasked.first() else { break };
+            if self.breaks(Rule::HoldAsksBreadthFirst) {
+                for id in unasked {
+                    self.newest_once(id, priority, false);
+                }
+            } else {
+                self.newest_once(lowest, priority, false);
             }
             self.ask_dependencies();
         }
