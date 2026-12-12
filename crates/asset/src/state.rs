@@ -854,11 +854,14 @@ impl<'a> Step<'a> {
         // A version replaced by one that declares the same dependencies changes no hold's
         // reach, nor what its set lacks: there is nothing for the holds to follow. One
         // replaced by a version that declares more only adds to the reaches through it.
+        // A version's dependencies are its header's, which `CookedHeader::new` keeps sorted
+        // and without duplicates, so each list is searched rather than scanned.
         let declared = |at| self.state.published.resident(key(id, at)).map(|(d, _)| d);
         let added = old.zip(version).and_then(|(old, new)| {
             let (before, now) = declared(old).zip(declared(new))?;
-            let kept = before.iter().all(|dependency| now.contains(dependency));
-            kept.then(|| now.iter().filter(|d| !before.contains(d)).copied().collect::<Vec<_>>())
+            let kept = before.iter().all(|dependency| now.binary_search(dependency).is_ok());
+            let more = now.iter().filter(|d| before.binary_search(d).is_err());
+            kept.then(|| more.copied().collect::<Vec<_>>())
         });
         match added {
             Some(added) if added.is_empty() => {}
