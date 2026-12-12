@@ -131,9 +131,9 @@ field-500k field/mesh-62.gltf 0xccb2b1ef8e499ff7
 field-500k field/mesh-63.bin 0x37587c380696e826
 field-500k field/mesh-63.gltf 0x0d04822f15db8214
 field-500k values/placements 0x7589ecad582e00ec
-field-500k values/stations/away 0x215125e4350d64e7
-field-500k values/stations/far 0xbf0adf7a86e678f7
-field-500k values/stations/near 0x9633f840d0a5721f
+field-500k values/stations/away 0x807f0f2e64d78e9d
+field-500k values/stations/far 0xdd7a17374e684f44
+field-500k values/stations/near 0x8d0d1a26041704c1
 field-5k field.scene 0x958c740bca8a7758
 field-5k field/mesh-00.bin 0x3401f4a1abd0c622
 field-5k field/mesh-00.gltf 0x1181949777795104

@@ -3446,8 +3446,9 @@ frames, each prepared and recorded while the one before it is on the GPU and sub
 that one completes, with 50,000 rows moved every frame. Each frame's time is
 `MetalDevice::gpu_time`'s; the idle interval is the time from one submit to the next less the
 first frame's time, and the preparation is the host's open, write, `prepare`, declaration and
-record of one frame. Each figure is the range of three rounds' medians over the 60 frames, in
-ms:
+record of one frame. The stations and the range were `field-500k`'s at its first weight, of
+1,000,000 triangles a station; its defaults now draw 500,000 (D170's second addendum). Each
+figure is the range of three rounds' medians over the 60 frames, in ms:
 
 | Station, triangles | Frame | Idle interval | Preparation |
 |---|---|---|---|
