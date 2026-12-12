@@ -398,3 +398,8 @@ streaming field/mesh-63.bin 0x37587c380696e826
 streaming field/mesh-63.gltf 0x0d04822f15db8214
 streaming values/placements 0xef7166c9bd3c65de
 streaming values/stations/near 0x9633f840d0a5721f
+wall wall.scene 0x4412bde36ce34388
+wall wall/floor.bin 0x1ae5e4ce6c2761e0
+wall wall/floor.gltf 0xabc5871129d42330
+wall wall/wall.bin 0x1963b1c8756cad2b
+wall wall/wall.gltf 0xbc7c269fba07227e

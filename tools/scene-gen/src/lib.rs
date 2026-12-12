@@ -16,15 +16,16 @@ mod field;
 mod json;
 mod mesh;
 mod scene;
+mod wall;
 
 use lactose_core::Result;
 
 pub use build::{CookedField, StationCount};
 pub use field::{Field, Level, MESHES, Placement, Station};
 
-/// The scenes by name, in byte order: `field-500k`, its reduced form `field-5k`, and
-/// `streaming`.
-pub const SCENES: &[&str] = &["field-500k", "field-5k", "streaming"];
+/// The scenes by name, in byte order: `field-500k`, its reduced form `field-5k`,
+/// `streaming`, and `wall`, which is no field.
+pub const SCENES: &[&str] = &["field-500k", "field-5k", "streaming", "wall"];
 
 /// One file of a scene: its path below the sources directory, `/`-separated, and its bytes.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -38,11 +39,17 @@ pub struct Source {
 /// The sources of the scene `scene`, one of [`SCENES`], in byte order of the paths: what
 /// `cargo xtask scene` writes. `NotFound` for another name.
 pub fn sources(scene: &str) -> Result<Vec<Source>> {
+    if scene == wall::NAME {
+        return Ok(wall::sources());
+    }
     Field::named(scene)?.sources()
 }
 
 /// The digest of each source of the scene `scene`, files and values, in byte order of their
 /// names (`README.md`, "Digests"). `NotFound` for a name not in [`SCENES`].
 pub fn digests(scene: &str) -> Result<Vec<(String, u64)>> {
+    if scene == wall::NAME {
+        return Ok(wall::digests());
+    }
     Field::named(scene)?.digests()
 }
