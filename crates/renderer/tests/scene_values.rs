@@ -3,13 +3,15 @@
 //! `todo!()`.
 
 use lactose_asset_api::Asset;
+use lactose_math::render::RenderPosition;
 use lactose_renderer::{
     BoneTransform, ClusterRecord, CullCounts, DrawEntry, HeapLayout, InstancePlace, InstanceTurn,
     LevelRecord, Material, MaterialRecord, MemoryReport, Mesh, MeshLevel, MeshRecord, PartRecord,
-    Pipeline, PipelineRange, Pool, PoolUse, SceneInstance, SceneStats, SkinVertex, StaticBlock,
-    StaticInstance, TagEntry, Texture, TextureFormat, TextureUse, Vertex, ViewData, shader,
+    Pipeline, PipelineRange, Pool, PoolUse, Projection, SceneInstance, SceneStats, SkinVertex,
+    StaticBlock, StaticInstance, TagEntry, Texture, TextureFormat, TextureUse, Vertex, ViewData,
+    shader,
 };
-use lactose_rhi_api::{Format, IndexedIndirectArgs, PUSH_BYTES_MAX};
+use lactose_rhi_api::{Extent, Format, IndexedIndirectArgs, PUSH_BYTES_MAX};
 
 #[test]
 fn the_cull_reads_one_line_of_sixty_four_bytes() {
@@ -206,4 +208,33 @@ fn the_cull_bounds_keep_every_product_finite() {
     // allow a switch of about 2^23.
     let switch = MeshLevel::SWITCH_MAX;
     assert!(switch * switch * d2 < 2.0_f32.powi(88));
+}
+
+#[test]
+fn the_reference_culls_at_the_frames_fraction_and_passes_over_a_line_without_live() {
+    // In front of the eye, along -z: 10 m out at the earlier tick and 1,000 m at the later,
+    // with a range of 100 m. `z` metres from the origin, as cells of 64.
+    let at = |z: f32| {
+        let cell = (z / 64.0).round();
+        RenderPosition { cell: [0, 0, cell as i32], offset: [0.0, 1.7, z - cell * 64.0] }
+    };
+    let pivot = RenderPosition { cell: [0; 3], offset: [0.0, 1.7, 0.0] };
+    let projection = Projection { fov_y: core::f32::consts::FRAC_PI_3, near: 0.1, far: 4000.0 };
+    let extent = Extent { width: 2560, height: 1440 };
+    let view = ViewData::orbit(pivot, 0.0, 0.0, 0.0, projection, extent, 100.0);
+    let place = InstancePlace {
+        previous: at(-10.0),
+        current: at(-1000.0),
+        scale: 1.0,
+        mesh: 0,
+        flags: InstancePlace::LIVE,
+        skin: InstancePlace::NO_SKIN,
+    };
+    let switches = [0.0];
+    assert_eq!(view.cull(&place, 0.0, 1.0, &switches), Some(0), "at the earlier position");
+    assert_eq!(view.cull(&place, 0.05, 1.0, &switches), Some(0), "59.5 m out, within range");
+    assert_eq!(view.cull(&place, 0.5, 1.0, &switches), None, "505 m out, past the range");
+    assert_eq!(view.cull(&place, 1.0, 1.0, &switches), None, "at the later position");
+    let unlive = InstancePlace { flags: 0, current: at(-10.0), ..place };
+    assert_eq!(view.cull(&unlive, 0.0, 1.0, &switches), None, "a line without LIVE");
 }

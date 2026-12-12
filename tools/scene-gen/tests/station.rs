@@ -1,13 +1,11 @@
-//! A station's count on the host, by the cull's rule (`README.md`, "The builder"). The rule,
-//! `ViewData::cull`, is `cull`'s and a `todo!()` until it merges, so the test is ignored until
-//! then; `cull` fits the defaults to its count. The stations are `field-500k`'s: `far` looks
-//! down the field from beyond its +z edge, 1,400 m out, where `field-5k`, about 280 m across,
-//! has no placement within its range.
+//! A station's count on the host, by the cull's rule (`README.md`, "The builder"): the counts
+//! `cull` fitted the defaults to. The stations are `field-500k`'s: `far` looks down the field
+//! from just beyond its +z edge, where `field-5k`, about 280 m across, has no placement within
+//! its range.
 
 use lactose_scene_gen::{Field, StationCount};
 
 #[test]
-#[ignore = "`ViewData::cull` is `cull`'s, a `todo!()` until it merges"]
 fn each_station_counts_by_the_cull() {
     let field = Field::field_500k();
     let placements = field.placements().unwrap();
@@ -18,9 +16,15 @@ fn each_station_counts_by_the_cull() {
     };
     // `away` looks out of the field: nothing survives.
     assert_eq!(count("away"), StationCount { survivors: 0, triangles: 0 });
-    for name in ["near", "far"] {
-        let StationCount { survivors, triangles } = count(name);
-        assert!(survivors > 0 && survivors <= field.instances, "{name}: {survivors}");
-        assert!(triangles >= u64::from(survivors) * 16, "{name}: {triangles}");
+    let near = count("near");
+    let far = count("far");
+    assert_eq!(near, StationCount { survivors: 60_540, triangles: 1_031_472 });
+    assert_eq!(far, StationCount { survivors: 60_380, triangles: 966_080 });
+    // Decision 5.1: each drawing station within a tenth of 1,000,000 triangles; `far` at
+    // the coarsest level alone, 16 triangles a survivor, and `near` at finer ones too.
+    for StationCount { triangles, .. } in [near, far] {
+        assert!((900_000..=1_100_000).contains(&triangles), "{triangles}");
     }
+    assert_eq!(far.triangles, u64::from(far.survivors) * 16);
+    assert!(near.triangles > u64::from(near.survivors) * 16);
 }

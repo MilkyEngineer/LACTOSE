@@ -3,14 +3,12 @@
 //! static instance block arrive and leave through, the heap's layout, what a frame adds to
 //! the declaration, and the memory report.
 //!
-//! **Status: built**, but for [`Renderer::cull_report`] and [`Renderer::cull_buffers`],
-//! which are `todo!()` and `cull`'s, and [`Renderer::palette`], which is `todo!()` and
-//! `skin`'s. `README.md`, from "The scene" on, is the full statement.
+//! **Status: built**, but for [`Renderer::palette`], which is `todo!()` and `skin`'s.
+//! `README.md`, from "The scene" on, is the full statement.
 
 #![allow(
     unused_variables,
-    reason = "facade: `palette`, `cull_report` and `cull_buffers` are `todo!()`; `cull` and \
-              `skin` remove this with the module's last one"
+    reason = "facade: `palette` is `todo!()`; `skin` removes this with the module's last one"
 )]
 
 use std::sync::Arc;
@@ -436,8 +434,10 @@ pub struct CullFrame {
 }
 
 /// The cull's one set of outputs, as the device's buffers: what a test imports in a frame
-/// of its own to fill them with a canary before a frame of the renderer's. A caller that
-/// writes one outside a test breaks the frame that follows.
+/// of its own to fill the entry table, the arguments and the compacted buffer with a
+/// canary before a frame of the renderer's. The counters are not a copy's destination: the
+/// frame's reset writes them, and the report copies them. A caller that writes an output
+/// outside a test breaks the frame that follows.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct CullBuffers {
     /// The counters, `CullCounts::BYTES` long.
@@ -473,7 +473,7 @@ impl Renderer {
         desc: &RendererDesc<'_>,
         scene: &SceneDesc<'_>,
     ) -> Result<Self> {
-        Self::make(device, desc, Some(scene))
+        Self::make(device, desc, Some(scene), None)
     }
 
     /// Takes a region's arrival (decision 5.7): reserves, in every pool at once, what the
@@ -621,13 +621,15 @@ impl Renderer {
     /// until one has been read, and on a renderer with no cull.
     #[must_use]
     pub fn cull_report(&self) -> Option<CullReport> {
-        todo!()
+        self.scene.as_deref()?.cull_report()
     }
 
     /// The cull's outputs as the device's buffers, or `None` on a renderer with no cull.
     #[must_use]
     pub fn cull_buffers(&self) -> Option<CullBuffers> {
-        todo!()
+        let cull = self.scene.as_deref()?.objects.cull?;
+        let CullObjects { counters, entries, arguments, compacted, .. } = cull;
+        Some(CullBuffers { counters, entries, arguments, compacted })
     }
 }
 
@@ -727,7 +729,9 @@ pub(crate) fn make(
             device,
         )?,
     ];
-    let skinned = made.buffer("cheddar::skinned", guarded(scene.skinned_vertices), read, device)?;
+    // A copy's destination for the seed of a renderer with a G-buffer.
+    let skinned =
+        made.buffer("cheddar::skinned", guarded(scene.skinned_vertices), filled, device)?;
     let has_cull = scene.shaders.is_some_and(|shaders| shaders.cull.is_some());
     let cull = if has_cull {
         let ranges = PipelineRange::table(&scene.triangles).expect("`check` holds the table");
@@ -735,14 +739,16 @@ pub(crate) fn make(
         let source = address.union(Usage::COPY_SOURCE);
         let counters =
             made.buffer("cheddar::counters", u64::from(CullCounts::BYTES), source, device)?;
+        // A copy's source for a readback and its destination for a test's canary
+        // (`Renderer::cull_buffers`).
         let size = (u64::from(scene.entries) + 1) * 16;
-        let entries = made.buffer("cheddar::entry-table", size, address, device)?;
+        let entries = made.buffer("cheddar::entry-table", size, filled, device)?;
         let size = u64::from(CullCounts::ARGUMENT_BYTES);
         let arguments =
-            made.buffer("cheddar::arguments", size, address.union(Usage::INDIRECT), device)?;
+            made.buffer("cheddar::arguments", size, filled.union(Usage::INDIRECT), device)?;
         let size = indices * 4;
         let compacted =
-            made.buffer("cheddar::compacted", size, address.union(Usage::INDEX), device)?;
+            made.buffer("cheddar::compacted", size, filled.union(Usage::INDEX), device)?;
         let size = lines(Pipeline::COUNT as u32, PipelineRange::BYTES);
         let table = made.buffer("cheddar::ranges", size, address, upload)?;
         let bytes: Vec<u8> = ranges
@@ -810,6 +816,14 @@ pub(crate) fn make(
         }
         None => None,
     };
+    let cull_stages = match scene.shaders.as_ref().and_then(|shaders| shaders.cull.as_ref()) {
+        Some(shaders) => {
+            let stages = pipeline::make_cull(made.device, shaders)?;
+            made.compute.extend(stages);
+            Some(stages)
+        }
+        None => None,
+    };
     let first = scene.heap.texture_first();
     for (slot, &image) in (first..).zip(&defaults) {
         if let Err(error) = made.device.write_heap_slot(lactose_rhi_api::HeapSlot(slot), image) {
@@ -843,6 +857,7 @@ pub(crate) fn make(
         skinned,
         cull,
         stages,
+        cull_stages,
         defaults,
         scratch,
         samplers: vec![(resident::DEFAULT_SAMPLER, sampler)],
@@ -858,5 +873,7 @@ pub(crate) fn make(
         regions,
         image_bytes,
         triangles: scene.triangles,
+        entries: scene.entries,
+        regions_count: desc.regions as usize,
     }))
 }

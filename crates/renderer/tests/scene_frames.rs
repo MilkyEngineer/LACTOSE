@@ -7,7 +7,7 @@
 //! here their dispatches and their entries are read from the log.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use lactose_asset_api::{Asset, AssetId, AssetRef, AssetVersion, UntypedHandle};
@@ -21,11 +21,11 @@ use lactose_render_graph::{
     RenderGraph,
 };
 use lactose_renderer::{
-    CameraLatch, FrameView, HeapLayout, InstancePlace, InstanceTurn, Material, MaterialRecord,
-    MaterialTexture, MemoryReport, Mesh, MeshCluster, MeshLevel, MeshPart, Opened, Pipeline, Pool,
-    Projection, RegionArrival, Renderer, RendererDesc, SceneDesc, SceneInstance, SceneShaders,
-    Shaders, SkinVertex, StaticBlock, StaticInstance, Texture, TextureFormat, TextureUse, Vertex,
-    shader,
+    CameraLatch, CullCounts, CullShaders, DrawEntry, FrameView, GBufferDesc, HeapLayout,
+    InstancePlace, InstanceTurn, Material, MaterialRecord, MaterialTexture, MemoryReport, Mesh,
+    MeshCluster, MeshLevel, MeshPart, Opened, Pipeline, Pool, Projection, RegionArrival, Renderer,
+    RendererDesc, SceneDesc, SceneInstance, SceneShaders, Shaders, SkinVertex, StaticBlock,
+    StaticInstance, Texture, TextureFormat, TextureUse, Vertex, shader,
 };
 use lactose_rhi_api::{
     AddressMode, BufferCopy, BufferDesc, BufferHandle, BufferState, BufferUsage, CookedShader,
@@ -36,6 +36,8 @@ use lactose_task::JobContext;
 
 use crate::common::logged::Logged;
 use crate::common::{PATIENCE, TARGET, executor, in_job, key, null_shader, null_shaders, ok};
+
+mod geometry;
 
 /// The dynamic slots, `D`, and the static, `S`.
 const D: u32 = 8;
@@ -83,6 +85,15 @@ fn stages() -> [CookedShader; 2] {
 /// `Renderer::with_scene` on `device` with null's shaders and the scene's, `edit` applied to
 /// the capacities first.
 fn make(device: Arc<dyn Device>, edit: impl FnOnce(&mut SceneDesc<'_>)) -> Result<Renderer> {
+    make_with(device, edit, None)
+}
+
+/// `make`, or with `g_buffer` `Renderer::with_g_buffer`.
+fn make_with(
+    device: Arc<dyn Device>,
+    edit: impl FnOnce(&mut SceneDesc<'_>),
+    g_buffer: Option<&GBufferDesc<'_>>,
+) -> Result<Renderer> {
     let [scatter, vertex, fragment] = null_shaders();
     let shaders =
         Shaders { scatter: &scatter, vertex: &vertex, fragment: &fragment, target: TARGET };
@@ -91,7 +102,10 @@ fn make(device: Arc<dyn Device>, edit: impl FnOnce(&mut SceneDesc<'_>)) -> Resul
     let mut scene = capacities(4096);
     scene.shaders = Some(SceneShaders { tag: &tag, vacate: &vacate, skin: None, cull: None });
     edit(&mut scene);
-    Renderer::with_scene(device, &desc, &scene)
+    match g_buffer {
+        Some(g_buffer) => Renderer::with_g_buffer(device, &desc, &scene, g_buffer),
+        None => Renderer::with_scene(device, &desc, &scene),
+    }
 }
 
 /// `make` with no edit, but with `tag` and `vacate` for the scene's stages.
@@ -321,6 +335,10 @@ struct Rig {
     plans: u32,
     /// The rows of the next frame's server pass.
     rows: Option<(u32, Vec<InstanceRow>)>,
+    /// The boom the next frame latches.
+    boom: f32,
+    /// The fraction the next frame is declared at.
+    fraction: f32,
 }
 
 impl Rig {
@@ -329,11 +347,25 @@ impl Rig {
     }
 
     fn on(device: Arc<Logged>, edit: impl FnOnce(&mut SceneDesc<'_>)) -> Self {
+        Self::made(device, edit, None)
+    }
+
+    /// A rig of `make_with`'s renderer.
+    fn made(
+        device: Arc<Logged>,
+        edit: impl FnOnce(&mut SceneDesc<'_>),
+        g_buffer: Option<&GBufferDesc<'_>>,
+    ) -> Self {
         let mut sized = [0; TABLES];
-        let renderer = ok(make(device.clone(), |desc| {
-            edit(desc);
-            sized = sizes(desc);
-        }));
+        let made = make_with(
+            device.clone(),
+            |desc| {
+                edit(desc);
+                sized = sizes(desc);
+            },
+            g_buffer,
+        );
+        let renderer = ok(made);
         let readbacks = sized
             .iter()
             .map(|&size| {
@@ -372,6 +404,8 @@ impl Rig {
             readbacks,
             plans: 0,
             rows: None,
+            boom: 4.0,
+            fraction: 1.0,
         }
     }
 
@@ -439,8 +473,8 @@ impl Rig {
         self.renderer.prepare()?;
         let heap = self.device.take_heap();
         between(&mut self.renderer);
-        let recorded =
-            record(&self.renderer, &mut self.graph, self.target, &self.readbacks, ready, ctx);
+        let view = (self.target, self.fraction);
+        let recorded = record(&self.renderer, &mut self.graph, view, &self.readbacks, ready, ctx);
         let (recorded, fresh) = match recorded {
             Ok(recorded) => recorded,
             Err(error) => {
@@ -452,7 +486,7 @@ impl Rig {
         let latch = CameraLatch {
             pivot: RenderPosition::default(),
             input: &self.input,
-            boom: 4.0,
+            boom: self.boom,
             projection: PROJECTION,
         };
         self.renderer.latch(&latch)?;
@@ -510,7 +544,7 @@ impl Rig {
 fn record(
     renderer: &Renderer,
     graph: &mut RenderGraph,
-    image: ImageHandle,
+    (image, fraction): (ImageHandle, f32),
     readbacks: &[(BufferHandle, u64)],
     ready: Option<TimelinePoint>,
     ctx: &mut JobContext<'_>,
@@ -540,7 +574,7 @@ fn record(
             })
         })
         .collect();
-    let view = FrameView { target, extent: EXTENT, fraction: 1.0 };
+    let view = FrameView { target, extent: EXTENT, fraction };
     let declared = renderer.declare(&mut decl, &view)?;
     let scene = declared.scene.expect("a renderer with a scene");
     let sources = [
@@ -1711,4 +1745,278 @@ fn the_memory_report_counts_each_pool_and_the_classes_of_what_was_made() {
     assert_eq!(released.pool(Pool::StaticSlots).peak, 4, "the peak stays");
     assert_eq!(released.pool(Pool::Clusters).peak, 3);
     assert_eq!(released.pool(Pool::StaticSlots).refused, 1);
+}
+
+// ---- The cull ----
+
+/// The cull's four stages, as null takes them: each of its push block and workgroup.
+fn cull_stages() -> CullShaders<'static> {
+    static STAGES: OnceLock<[CookedShader; 4]> = OnceLock::new();
+    let [reset, cull, finish, compact] = STAGES.get_or_init(|| {
+        let stage = |push, group| CookedShader { workgroup: Some([group, 1, 1]), ..compute(push) };
+        [
+            stage(shader::RESET_PUSH_BYTES, 1),
+            stage(shader::CULL_PUSH_BYTES, shader::CULL_GROUP),
+            stage(shader::FINISH_PUSH_BYTES, 1),
+            stage(shader::COMPACT_PUSH_BYTES, shader::CLUSTER_TRIANGLES),
+        ]
+    });
+    CullShaders { reset, cull, finish, compact }
+}
+
+/// `roomy`, with the cull's stages.
+fn culled(scene: &mut SceneDesc<'_>) {
+    roomy(scene);
+    if let Some(shaders) = &mut scene.shaders {
+        shaders.cull = Some(cull_stages());
+    }
+}
+
+impl Frame {
+    /// The cull's dispatches: each one's first slot, slot count, fraction and entry
+    /// capacity, from its 16-byte tail at 48.
+    fn cull_runs(&self) -> Vec<(u32, u32, f32, u32)> {
+        let pushed = self.lines.iter().filter_map(|line| line.strip_prefix("push_bytes 48 "));
+        let tails = pushed.map(bytes).filter(|bytes| bytes.len() == 16);
+        tails
+            .map(|b| (word(&b, 0), word(&b, 1), f32::from_bits(word(&b, 2)), word(&b, 3)))
+            .collect()
+    }
+
+    /// The index of the first line for which `test` holds.
+    fn find(&self, what: &str, test: impl Fn(&str) -> bool) -> usize {
+        self.lines.iter().position(|line| test(line)).unwrap_or_else(|| {
+            panic!("no line of {what}: {:?}", self.lines);
+        })
+    }
+}
+
+/// A frame with the cull records its three passes after the arrivals and before the frame's
+/// draws, in "A frame with a scene"'s order: the reset, a cull dispatch for each run of
+/// slots held, the finish, the compaction's one indirect dispatch, and the copy of the
+/// counters into the region's report. The report is read at the `open` after the frame's
+/// point is reached, so it is a frame behind, and a torn frame is not counted.
+#[test]
+fn a_frame_with_the_cull_records_its_passes_and_its_report_is_read_a_frame_behind() {
+    run(|ctx| {
+        let mut rig = Rig::new(culled);
+        assert_eq!(rig.renderer.cull_report(), None);
+        ok(rig.renderer.admit(&arrival(1, &set("r1", 2, 3))));
+        rig.dynamic(1, &[(1, "r1-mesh"), (2, "r1-mesh")]);
+        // A fraction strictly inside the tick, which each dispatch pushes as it is given.
+        rig.fraction = 0.375;
+        let frames = rig.carry(ctx, 8);
+        let last = frames.last().expect("a frame");
+        // The dynamic slots below the extent, then the static ones from `D`.
+        assert_eq!(last.cull_runs(), [(0, 2, 0.375, 1024), (D, 3, 0.375, 1024)]);
+        // The frame's arrivals are its last copies into an image.
+        let arrivals = last.find("the arrivals", |line| line.starts_with("copy_buffer_to_image "));
+        // The reset is the first dispatch after them, of one group: the tag's is before.
+        let after = last.lines[arrivals..].iter().position(|line| line == "dispatch [1, 1, 1]");
+        let reset = arrivals + after.expect("the reset");
+        let cull = last.find("the cull", |line| {
+            line.strip_prefix("push_bytes 48 ").is_some_and(|pushed| bytes(pushed).len() == 16)
+        });
+        let finish = last.find("the finish", |line| line.starts_with("push_bytes 24 "));
+        let compaction = last.find("the compaction", |line| line.starts_with("dispatch_indirect "));
+        let report = last.find("the report", |line| {
+            line.starts_with("copy_buffer ") && line.ends_with("size: 144 }]")
+        });
+        let draw =
+            last.find("the triangle pass", |line| line.starts_with("draw_indexed_indirect "));
+        assert!(reset < cull && cull < finish, "{:?}", last.lines);
+        assert!(finish < compaction && compaction < report && report < draw, "{:?}", last.lines);
+        assert!(last.lines[compaction].ends_with(" 0"), "the arguments' first bytes");
+
+        // Each frame's report is read at the next `open`: `carry` waited for the last
+        // frame's point, and no `open` has followed it.
+        let submitted = frames.len() as u64;
+        assert_eq!(rig.renderer.cull_report().map(|report| report.frame), Some(submitted - 1));
+        ok(rig.frame(ctx));
+        assert_eq!(rig.renderer.cull_report().map(|report| report.frame), Some(submitted));
+        // A torn frame is not one of the cull's frames: the frame after it is `+ 2`.
+        rig.torn_frame();
+        assert_eq!(rig.renderer.cull_report().map(|report| report.frame), Some(submitted + 1));
+        ok(rig.frame(ctx));
+        rig.open();
+        let report = rig.renderer.cull_report().expect("a report");
+        assert_eq!(report.frame, submitted + 2);
+        // Null runs no stage: the counters it copied are its zeros.
+        assert_eq!(report.drawn, [0; Pipeline::COUNT]);
+        assert_eq!(report.clusters_dropped, 0);
+
+        // A frame whose point is not reached when the next region opens is read at a later
+        // `open`: before its point null refuses the read (`pending`).
+        let gate = rig.device.create_timeline(0).expect("a timeline");
+        let ready = TimelinePoint { timeline: gate, value: 1 };
+        let (waiting, _, _) = ok(rig.submit(ctx, |_| {}, Some(ready)));
+        rig.open();
+        assert_eq!(rig.renderer.cull_report().map(|report| report.frame), Some(submitted + 2));
+        ok(rig.device.signal_timeline(ready));
+        assert!(rig.device.wait_timeline(waiting, PATIENCE).expect("a wait"));
+        ok(rig.frame(ctx));
+        rig.open();
+        assert_eq!(rig.renderer.cull_report().map(|report| report.frame), Some(submitted + 4));
+    });
+}
+
+/// The canary of decision 5.6's overflow rule on null (the scene's proof, "The overflow
+/// rule"): the device test's arrangement held to null's rules. A copy fills the entry table,
+/// the arguments and the compacted indices with a canary before a frame, a word of its own
+/// at each offset, and the frame reads them back after its passes. Null runs no stage, so
+/// each holds the canary whole after the frame: no pass of the renderer's writes them but
+/// the cull's stages, and the readback reads what the frame left. The counters are the
+/// reset's, which no canary reaches; the report of null's zeros is
+/// `a_frame_with_the_cull_records_its_passes_and_its_report_is_read_a_frame_behind`'s.
+#[test]
+fn the_cull_s_outputs_keep_a_canary_through_a_frame_null_runs_no_stage_over() {
+    run(|ctx| {
+        let mut capacity = (0, [0; Pipeline::COUNT]);
+        let mut rig = Rig::new(|scene| {
+            culled(scene);
+            capacity = (scene.entries, scene.triangles);
+        });
+        ok(rig.renderer.admit(&arrival(1, &set("r1", 2, 3))));
+        rig.dynamic(1, &[(1, "r1-mesh"), (2, "r1-mesh")]);
+        rig.carry(ctx, 8);
+        rig.open();
+
+        let buffers = rig.renderer.cull_buffers().expect("a renderer with a cull");
+        let (entries, triangles) = capacity;
+        let indices: u64 = triangles.iter().map(|&t| u64::from(t) * 3).sum();
+        let outputs = [
+            (buffers.entries, u64::from(entries.max(1)) * u64::from(DrawEntry::BYTES)),
+            (buffers.arguments, u64::from(CullCounts::ARGUMENT_BYTES)),
+            (buffers.compacted, indices.max(1) * 4),
+        ];
+        // Word `k` of output `o` is `0xca00_0000 | o << 20 | k`, so a word moved or taken
+        // from another output shows.
+        let canary = |o: u32, size: u64| -> Vec<u8> {
+            let words = (0..size / 4).map(|k| 0xca00_0000 | o << 20 | k as u32);
+            words.flat_map(u32::to_le_bytes).collect()
+        };
+        let mut decl = FrameDecl::new(1);
+        let mut copies = Vec::new();
+        let mut uploads = Vec::new();
+        for (o, &(buffer, size)) in (0..).zip(&outputs) {
+            let upload = ok(rig.device.create_buffer(&BufferDesc {
+                label: "canary",
+                size,
+                usage: BufferUsage::COPY_SOURCE,
+                memory: MemoryClass::Upload,
+                sharing: Sharing::Exclusive,
+            }));
+            let bytes = canary(o, size);
+            ok(rig.device.write_buffer(upload, 0, size, &mut |to| to.copy_from_slice(&bytes)));
+            ok(rig.device.flush_buffer(upload, 0, size));
+            let mut import = |buffer, last| {
+                decl.import_buffer(&BufferImport {
+                    label: "canary",
+                    buffer,
+                    sharing: Sharing::Exclusive,
+                    initial: on(BufferState::Undefined),
+                    last: on(last),
+                    ready: None,
+                })
+            };
+            let source = import(upload, BufferState::CopySource);
+            let destination = import(buffer, BufferState::CopyDestination);
+            copies.push((source, destination, size));
+            uploads.push(upload);
+        }
+        let sources: Vec<BufferId> = copies.iter().map(|copy| copy.0).collect();
+        let destinations: Vec<BufferId> = copies.iter().map(|copy| copy.1).collect();
+        let pass = CopyPassDecl {
+            label: "canary",
+            image_sources: &[],
+            image_destinations: &[],
+            buffer_sources: &sources,
+            buffer_destinations: &destinations,
+        };
+        decl.copy_pass(&pass, move |copy| {
+            for &(source, destination, size) in &copies {
+                let all = BufferCopy { source_offset: 0, destination_offset: 0, size };
+                copy.copy_buffer(source, destination, &[all]);
+            }
+        });
+        let compiled = ok(rig.graph.compile(decl));
+        let recorded = ok(rig.graph.record(compiled, ctx));
+        let point = ok(rig.graph.submit(recorded));
+        assert!(rig.device.wait_timeline(point, PATIENCE).expect("a wait"), "the canary");
+
+        // The frame, each output read back after the renderer's passes.
+        ok(rig.renderer.prepare());
+        let mut decl = FrameDecl::new(1);
+        let target = decl.import_image(&ImageImport {
+            label: "target",
+            image: rig.target,
+            mips: 1,
+            layers: 1,
+            sharing: Sharing::Exclusive,
+            initial: on(ImageState::Undefined),
+            last: on(ImageState::ColourAttachment),
+            handoff: None,
+            ready: None,
+        });
+        let view = FrameView { target, extent: EXTENT, fraction: 1.0 };
+        let declared = ok(rig.renderer.declare(&mut decl, &view));
+        let cull = declared.scene.and_then(|scene| scene.cull).expect("a frame with a cull");
+        let sources = [cull.entries, cull.arguments, cull.compacted];
+        let mut copies = Vec::new();
+        let mut backs = Vec::new();
+        for (&source, &(_, size)) in sources.iter().zip(&outputs) {
+            let back = ok(rig.device.create_buffer(&BufferDesc {
+                label: "read back",
+                size,
+                usage: BufferUsage::COPY_DESTINATION,
+                memory: MemoryClass::Readback,
+                sharing: Sharing::Exclusive,
+            }));
+            let id = decl.import_buffer(&BufferImport {
+                label: "read back",
+                buffer: back,
+                sharing: Sharing::Exclusive,
+                initial: on(BufferState::Undefined),
+                last: on(BufferState::HostRead),
+                ready: None,
+            });
+            copies.push((source, id, size));
+            backs.push((back, size));
+        }
+        let destinations: Vec<BufferId> = copies.iter().map(|copy| copy.1).collect();
+        let pass = CopyPassDecl {
+            label: "read back",
+            image_sources: &[],
+            image_destinations: &[],
+            buffer_sources: &sources,
+            buffer_destinations: &destinations,
+        };
+        decl.copy_pass(&pass, move |copy| {
+            for &(source, destination, size) in &copies {
+                let all = BufferCopy { source_offset: 0, destination_offset: 0, size };
+                copy.copy_buffer(source, destination, &[all]);
+            }
+        });
+        let compiled = ok(rig.graph.compile(decl));
+        let recorded = ok(rig.graph.record(compiled, ctx));
+        let latch = CameraLatch {
+            pivot: RenderPosition::default(),
+            input: &rig.input,
+            boom: rig.boom,
+            projection: PROJECTION,
+        };
+        ok(rig.renderer.latch(&latch));
+        let point = ok(rig.graph.submit(recorded));
+        rig.renderer.submitted(point);
+        assert!(rig.device.wait_timeline(point, PATIENCE).expect("a wait"), "the frame");
+        for (o, &(back, size)) in (0..).zip(&backs) {
+            let mut bytes = Vec::new();
+            ok(rig.device.invalidate_buffer(back, 0, size));
+            ok(rig.device.read_buffer(back, 0, size, &mut |read| bytes.extend_from_slice(read)));
+            assert!(bytes == canary(o, size), "output {o} keeps the canary whole");
+        }
+        for buffer in uploads.into_iter().chain(backs.into_iter().map(|(back, _)| back)) {
+            ok(rig.device.destroy_buffer(buffer));
+        }
+    });
 }

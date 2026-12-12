@@ -1,7 +1,7 @@
 //! The renderer: what it is made with, and the steps a frame takes through it.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use lactose_core::{Error, ErrorKind, Result};
 use lactose_ecs::WorldKind;
@@ -19,8 +19,11 @@ use lactose_rhi_api::{
 
 use crate::batch::Builder;
 use crate::camera::{CameraData, CameraLatch, LatchedCamera};
-use crate::cull::ViewData;
+use crate::cull::{self, CullInputs, CullWork, ViewData};
 use crate::feature::{FeatureView, RenderFeature};
+use crate::gbuffer::{
+    self, GBufferDesc, GBufferFrame, GBufferObjects, GeometryDraws, GeometryInputs, MotionView,
+};
 use crate::pipeline::{self, DEPTH, Pipelines};
 use crate::records::{InstancePlace, InstanceTurn, SceneInstance, TagEntry};
 use crate::resident::{LANE_MIPS, Pack, Scene, Table};
@@ -238,6 +241,9 @@ pub struct Renderer {
     /// clears it; every call but `declare` reaches it through `&mut self`, which orders it
     /// after every `declare`.
     declared: AtomicU64,
+    /// The prepared frame's declared fraction, as its bits: set by `declare` beside
+    /// `declared`, and read by `latch` under `&mut self`.
+    fraction: AtomicU32,
     /// The providers, in registration order.
     features: Vec<Box<dyn RenderFeature>>,
     /// The regions' buffers but their rows, which `staging` holds, and their states.
@@ -273,6 +279,8 @@ pub struct Renderer {
     per_dispatch: u32,
     /// The GPU scene, where `Renderer::with_scene` made one.
     pub(crate) scene: Option<Box<Scene>>,
+    /// The G-buffer, where `Renderer::with_g_buffer` made one.
+    g_buffer: Option<GBufferObjects>,
     /// The bytes of every buffer the renderer made, by `MemoryClass`: `Device`, `Upload`
     /// and `Readback`.
     pub(crate) class_bytes: [u64; 3],
@@ -380,15 +388,17 @@ impl Renderer {
     /// the cooked format carries, is held to
     /// [`SCATTER_GROUP`](crate::shader::SCATTER_GROUP): `new` refuses any other.
     pub fn new(device: Arc<dyn Device>, desc: &RendererDesc<'_>) -> Result<Self> {
-        Self::make(device, desc, None)
+        Self::make(device, desc, None, None)
     }
 
-    /// [`new`](Self::new), and with `scene` what `Renderer::with_scene` adds: every check
-    /// of both before any object is made, and nothing left made after an error.
+    /// [`new`](Self::new), with `scene` what `Renderer::with_scene` adds, and with
+    /// `g_buffer` what `Renderer::with_g_buffer` adds to that: every check of each before
+    /// any object is made, and nothing left made after an error.
     pub(crate) fn make(
         device: Arc<dyn Device>,
         desc: &RendererDesc<'_>,
         scene: Option<&SceneDesc<'_>>,
+        g_buffer: Option<&GBufferDesc<'_>>,
     ) -> Result<Self> {
         if desc.instances == 0 || desc.rows == 0 {
             return Err(invalid("a renderer holds at least one instance and one row"));
@@ -404,6 +414,9 @@ impl Renderer {
             Some(scene) => crate::scene::check(&*device, desc, scene)?,
             None => 0,
         };
+        if let (Some(scene), Some(g_buffer)) = (scene, g_buffer) {
+            gbuffer::check(&*device, desc, scene, g_buffer)?;
+        }
         let mut made = Made::new(&*device);
         let address = BufferUsage::DEVICE_ADDRESS;
         let upload = MemoryClass::Upload;
@@ -416,7 +429,12 @@ impl Renderer {
             let entries = made.buffer("cheddar::entries", size, address, upload)?;
             let size = u64::from(IndexedIndirectArgs::BYTES);
             let args = made.buffer("cheddar::args", size, BufferUsage::INDIRECT, upload)?;
-            let size = u64::from(if scene.is_some() { ViewData::BYTES } else { CameraData::BYTES });
+            let size = match (scene, g_buffer) {
+                (Some(_), Some(_)) => MotionView::VIEW_BYTES,
+                (Some(_), None) => ViewData::BYTES,
+                (None, _) => CameraData::BYTES,
+            };
+            let size = u64::from(size);
             let camera = made.buffer("cheddar::camera", size, address, upload)?;
             regions.push(Region { entries, args, camera, state: RegionState::Free, frame: 0 });
         }
@@ -467,6 +485,18 @@ impl Renderer {
         };
         let groups = device.capabilities().compute_groups[0].max(1);
         let per_dispatch = groups.min(u32::MAX / SCATTER_GROUP) * SCATTER_GROUP;
+        // Before the scene's objects, which write the heap's slots: an error after those
+        // would leave a slot naming an image that could not then be destroyed.
+        let g_buffer = match (g_buffer, &desc.shaders) {
+            (Some(g_buffer), Some(shaders)) => {
+                let pipelines =
+                    pipeline::make_g_buffer(&*device, &g_buffer.g_buffer, shaders.target)?;
+                made.graphics.extend(pipelines);
+                let lit = shaders.target;
+                Some(GBufferObjects { pipelines, lit, kept: None, latched: None })
+            }
+            _ => None,
+        };
         let scene = match scene {
             Some(scene) => {
                 // The rows and the batch of each region: a frame with a scene declares
@@ -485,6 +515,7 @@ impl Renderer {
             staging,
             slots: SlotTable::new(desc.instances),
             declared: AtomicU64::new(0),
+            fraction: AtomicU32::new(0),
             features: Vec::new(),
             regions,
             generation: 1,
@@ -502,6 +533,7 @@ impl Renderer {
             completed: 0,
             per_dispatch,
             scene,
+            g_buffer,
             class_bytes,
             dynamic: PoolUse { capacity: u64::from(desc.instances), ..PoolUse::default() },
         })
@@ -555,17 +587,24 @@ impl Renderer {
         if self.regions.iter().any(|region| region.state == RegionState::Open) {
             return Ok(Opened::Ready);
         }
-        for region in &mut self.regions {
-            if let RegionState::Held { point, .. } = region.state
+        let mut reached = Vec::new();
+        for (index, region) in (0..).zip(&mut self.regions) {
+            if let RegionState::Held { point, order } = region.state
                 && self.device.timeline_value(point.timeline)? >= point.value
             {
                 region.state = RegionState::Free;
                 // Every frame of the renderer is submitted to one queue in order.
                 self.completed = self.completed.max(region.frame);
+                reached.push((order, index));
             }
         }
         if let Some(scene) = &mut self.scene {
             scene.open(&*self.device, self.completed)?;
+            // In the order the frames were submitted in.
+            reached.sort_unstable();
+            for (_, index) in reached {
+                scene.read_report(&*self.device, index)?;
+            }
         }
         if let Some(index) = self.regions.iter().position(|r| r.state == RegionState::Free) {
             self.generation = next_generation(self.generation);
@@ -769,6 +808,7 @@ impl Renderer {
         if self.declared.compare_exchange(0, word, Ordering::Relaxed, Ordering::Relaxed).is_err() {
             return Err(invalid("the prepared frame is already declared"));
         }
+        self.fraction.store(view.fraction.to_bits(), Ordering::Relaxed);
 
         let region = &self.regions[prepared.region as usize];
         let mut import = |label, buffer, initial, last| {
@@ -798,7 +838,9 @@ impl Renderer {
         let rows = reads_rows.then(|| {
             import("cheddar::rows", self.staging.buffer(prepared.region), Undefined, ShaderRead)
         });
-        let drawn = (scene.is_some() || self.slots.extent() > 0).then(|| {
+        // A frame with a G-buffer draws in the geometry pass, and has no triangle pass.
+        let triangle_pass = self.g_buffer.is_none();
+        let drawn = (triangle_pass && (scene.is_some() || self.slots.extent() > 0)).then(|| {
             let vertices = import("cheddar::vertices", self.vertices, Undefined, ShaderRead);
             let indices = import("cheddar::indices", self.indices, Undefined, Index);
             let args = import("cheddar::args", region.args, Undefined, Indirect);
@@ -885,95 +927,151 @@ impl Renderer {
                 }
             })
         });
-        let arrivals = imported.zip(lanes).map(|((scene, pack, _, arrival, tables, _), lanes)| {
-            let [meshes, clusters, vertices, indices, skins, materials] = tables;
-            let destinations =
-                [meshes, clusters, vertices, indices, skins, materials, places, turns];
-            let mut copies = Vec::new();
-            for (at, &destination) in destinations.iter().enumerate() {
-                let mut regions = pack.copies[at].clone();
-                // The seed: four zero bytes from past what the frame packs.
-                if pack.first && at < Table::SEEDED && regions.is_empty() {
-                    let source_offset = u64::from(scene.arrival_bytes());
-                    regions.push(BufferCopy { source_offset, destination_offset: 0, size: 4 });
+        let arrivals =
+            imported.zip(lanes).map(|((scene, pack, _, arrival, tables, skinned), lanes)| {
+                let [meshes, clusters, vertices, indices, skins, materials] = tables;
+                let mut destinations =
+                    vec![meshes, clusters, vertices, indices, skins, materials, places, turns];
+                // The geometry pass names the pre-pass's output in every frame, where no
+                // pre-pass may run to write it: the seed is its first write ("Nothing is read
+                // undefined").
+                if !triangle_pass {
+                    destinations.push(skinned);
                 }
-                if !regions.is_empty() {
-                    copies.push((destination, regions));
-                }
-            }
-            let images: Vec<ImageId> = lanes.iter().map(|&(lane, _)| lane).collect();
-            let pass = CopyPassDecl {
-                label: "cheddar::arrivals",
-                image_sources: &[],
-                image_destinations: &images,
-                buffer_sources: &[arrival],
-                buffer_destinations: &destinations,
-            };
-            frame.copy_pass(&pass, move |recorder| {
-                for (destination, regions) in &copies {
-                    recorder.copy_buffer(arrival, *destination, regions);
-                }
-                for &(lane, regions) in &lanes {
+                let mut copies = Vec::new();
+                for (at, &destination) in destinations.iter().enumerate() {
+                    let mut regions = pack.copies.get(at).cloned().unwrap_or_default();
+                    let seeded = at < Table::SEEDED || at == Table::COUNT;
+                    // The seed: four zero bytes from past what the frame packs.
+                    if pack.first && seeded && regions.is_empty() {
+                        let source_offset = u64::from(scene.arrival_bytes());
+                        regions.push(BufferCopy { source_offset, destination_offset: 0, size: 4 });
+                    }
                     if !regions.is_empty() {
-                        recorder.copy_buffer_to_image(arrival, lane, regions);
+                        copies.push((destination, regions));
                     }
                 }
-            })
-        });
-
-        let mut buffers = Vec::new();
-        match drawn {
-            Some((vertices, indices, args)) => buffers.extend([
-                read(places),
-                read(turns),
-                read(camera),
-                read(vertices),
-                BufferUse { buffer: indices, access: BufferAccess::Index },
-                BufferUse { buffer: args, access: BufferAccess::Indirect },
-            ]),
-            None if scatter.is_some() => buffers.extend([read(places), read(turns)]),
-            None => {}
-        }
-        let colour = [ColourUse {
-            image: view.target,
-            mip: 0,
-            layer: 0,
-            load: Load::Clear(CLEAR),
-            local_read: false,
-        }];
-        let pass = RenderPassDecl {
-            label: "cheddar::triangles",
-            colour: &colour,
-            depth: Some(DepthUse { image: depth, mip: 0, layer: 0, load: Load::Clear(1.0) }),
-            sampled: &[],
-            buffers: &buffers,
-            slots: &[],
-        };
-        let fraction = view.fraction;
-        let triangles = frame.render_pass(&pass, move |recorder| {
-            recorder.set_viewport(Viewport {
-                x: 0.0,
-                y: 0.0,
-                width: extent.width as f32,
-                height: extent.height as f32,
-                near: 0.0,
-                far: 1.0,
+                let images: Vec<ImageId> = lanes.iter().map(|&(lane, _)| lane).collect();
+                let pass = CopyPassDecl {
+                    label: "cheddar::arrivals",
+                    image_sources: &[],
+                    image_destinations: &images,
+                    buffer_sources: &[arrival],
+                    buffer_destinations: &destinations,
+                };
+                frame.copy_pass(&pass, move |recorder| {
+                    for (destination, regions) in &copies {
+                        recorder.copy_buffer(arrival, *destination, regions);
+                    }
+                    for &(lane, regions) in &lanes {
+                        if !regions.is_empty() {
+                            recorder.copy_buffer_to_image(arrival, lane, regions);
+                        }
+                    }
+                })
             });
-            recorder.set_scissor(Rect { x: 0, y: 0, extent });
-            let Some((vertices, indices, args)) = drawn else { return };
-            recorder.bind_pipeline(pipelines.triangles);
-            recorder.bind_index_buffer(indices, 0);
-            recorder.push_address(0, places, 0);
-            recorder.push_address(8, turns, 0);
-            recorder.push_address(16, camera, 0);
-            recorder.push_address(24, vertices, 0);
-            let mut tail = [0; 8];
-            tail[..4].copy_from_slice(&fraction.to_le_bytes());
-            recorder.push_bytes(32, &tail);
-            recorder.draw_indexed_indirect(args, 0, 1, IndexedIndirectArgs::BYTES);
+
+        let groups = self.per_dispatch / SCATTER_GROUP;
+        let cull = imported.and_then(|(scene, _, _, _, tables, _)| {
+            let objects = scene.objects.cull?;
+            let stages = scene.objects.cull_stages?;
+            let report = scene.regions_buffers[prepared.region as usize].report?;
+            let [meshes, clusters, _, indices, ..] = tables;
+            let inputs = CullInputs { camera, places, meshes, clusters, indices };
+            let dynamic = (0, self.slots.extent());
+            let statics = (self.slots.capacity(), scene.static_extent());
+            let runs = [dynamic, statics];
+            let work =
+                CullWork { stages, runs, groups, fraction: view.fraction, capacity: scene.entries };
+            Some(cull::declare(frame, objects, report, inputs, work))
         });
 
-        let feature_view = FeatureView::new(view.target, depth, camera, extent);
+        let mut feature_view = FeatureView::new(view.target, depth, camera, extent);
+        let mut g_buffer_frame = None;
+        let triangles = if let Some(objects) = &self.g_buffer {
+            let (scene, _, _, _, tables, skinned) =
+                imported.expect("a renderer with a G-buffer has a scene");
+            let cull = cull.expect("a renderer with a G-buffer has the cull");
+            let targets = gbuffer::transients(frame, extent, objects.lit);
+            feature_view = feature_view.with_g_buffer(targets);
+            let mut draws = GeometryDraws::new();
+            for feature in &self.features {
+                feature.geometry(frame, &feature_view, &mut draws);
+            }
+            let [_, clusters, vertices, _, _, materials] = tables;
+            let inputs = GeometryInputs {
+                view: feature_view,
+                entries: cull.entries,
+                places,
+                turns,
+                vertices,
+                skinned,
+                clusters,
+                materials,
+                compacted: cull.compacted,
+                arguments: cull.arguments,
+                drawn: scene.drawn_pipelines(),
+                fraction: view.fraction,
+            };
+            let slots = scene.listed_slots(region.frame);
+            let geometry =
+                gbuffer::declare_geometry(frame, inputs, objects.pipelines, slots, draws);
+            g_buffer_frame = Some(GBufferFrame { targets, geometry, lighting: None });
+            geometry
+        } else {
+            let mut buffers = Vec::new();
+            match drawn {
+                Some((vertices, indices, args)) => buffers.extend([
+                    read(places),
+                    read(turns),
+                    read(camera),
+                    read(vertices),
+                    BufferUse { buffer: indices, access: BufferAccess::Index },
+                    BufferUse { buffer: args, access: BufferAccess::Indirect },
+                ]),
+                None if scatter.is_some() => buffers.extend([read(places), read(turns)]),
+                None => {}
+            }
+            let colour = [ColourUse {
+                image: view.target,
+                mip: 0,
+                layer: 0,
+                load: Load::Clear(CLEAR),
+                local_read: false,
+            }];
+            let pass = RenderPassDecl {
+                label: "cheddar::triangles",
+                colour: &colour,
+                depth: Some(DepthUse { image: depth, mip: 0, layer: 0, load: Load::Clear(1.0) }),
+                sampled: &[],
+                buffers: &buffers,
+                slots: &[],
+            };
+            let fraction = view.fraction;
+            frame.render_pass(&pass, move |recorder| {
+                recorder.set_viewport(Viewport {
+                    x: 0.0,
+                    y: 0.0,
+                    width: extent.width as f32,
+                    height: extent.height as f32,
+                    near: 0.0,
+                    far: 1.0,
+                });
+                recorder.set_scissor(Rect { x: 0, y: 0, extent });
+                let Some((vertices, indices, args)) = drawn else { return };
+                recorder.bind_pipeline(pipelines.triangles);
+                recorder.bind_index_buffer(indices, 0);
+                recorder.push_address(0, places, 0);
+                recorder.push_address(8, turns, 0);
+                recorder.push_address(16, camera, 0);
+                recorder.push_address(24, vertices, 0);
+                let mut tail = [0; 8];
+                tail[..4].copy_from_slice(&fraction.to_le_bytes());
+                recorder.push_bytes(32, &tail);
+                recorder.draw_indexed_indirect(args, 0, 1, IndexedIndirectArgs::BYTES);
+            })
+        };
+
         for feature in &self.features {
             feature.declare(frame, &feature_view);
         }
@@ -989,8 +1087,8 @@ impl Renderer {
                 skinned,
                 arrivals,
                 skin: None,
-                cull: None,
-                g_buffer: None,
+                cull,
+                g_buffer: g_buffer_frame,
             }
         });
         Ok(DeclaredFrame { places, turns, bases, camera, depth, scatter, triangles, scene })
@@ -1030,7 +1128,13 @@ impl Renderer {
             Some(scene) => {
                 let (yaw, pitch, range) = (sample.yaw, sample.pitch, scene.range);
                 let view = ViewData::orbit(pivot, yaw, pitch, boom, projection, extent, range);
-                (view.camera, view.to_bytes().to_vec())
+                let mut bytes = view.to_bytes().to_vec();
+                if let Some(objects) = &mut self.g_buffer {
+                    let now = f32::from_bits(*self.fraction.get_mut());
+                    bytes.extend_from_slice(&objects.motion(view.camera, now).to_bytes());
+                    objects.latched = Some((view.camera, now));
+                }
+                (view.camera, bytes)
             }
             None => {
                 let data =
@@ -1074,7 +1178,16 @@ impl Renderer {
         self.regions[frame.region as usize].state = held;
         let declared = core::mem::take(self.declared.get_mut()) != 0;
         if let Some(scene) = &mut self.scene {
-            if declared { scene.carried() } else { scene.torn() }
+            if declared {
+                scene.carried();
+                scene.cull_submitted(frame.region);
+            } else {
+                scene.torn();
+            }
+        }
+        if let Some(objects) = &mut self.g_buffer {
+            // A frame declared and not latched leaves nothing for the next one's motion.
+            objects.kept = objects.latched.take().filter(|_| declared);
         }
         if declared {
             self.fresh = false;
@@ -1099,6 +1212,10 @@ impl Renderer {
         self.fresh = true;
         if let Some(scene) = &mut self.scene {
             scene.forget();
+        }
+        if let Some(objects) = &mut self.g_buffer {
+            objects.kept = None;
+            objects.latched = None;
         }
     }
 
@@ -1167,6 +1284,7 @@ impl Drop for Renderer {
             }
             images = scene.images();
             computes.extend(objects.stages.into_iter().flatten());
+            computes.extend(objects.cull_stages.into_iter().flatten());
             samplers.extend(objects.samplers.iter().map(|&(_, index)| index));
         }
         for buffer in buffers {
@@ -1183,6 +1301,11 @@ impl Drop for Renderer {
             computes.push(pipelines.scatter);
             if let Err(error) = device.destroy_graphics_pipeline(pipelines.triangles) {
                 log("the triangle pipeline's destroy", &error);
+            }
+        }
+        for pipeline in self.g_buffer.iter().flat_map(|objects| objects.pipelines) {
+            if let Err(error) = device.destroy_graphics_pipeline(pipeline) {
+                log("a G-buffer pipeline's destroy", &error);
             }
         }
         for pipeline in computes {
@@ -1292,7 +1415,7 @@ pub(crate) struct Made<'d> {
     buffers: Vec<BufferHandle>,
     pub(crate) images: Vec<ImageHandle>,
     pub(crate) compute: Vec<ComputePipelineHandle>,
-    graphics: Vec<GraphicsPipelineHandle>,
+    pub(crate) graphics: Vec<GraphicsPipelineHandle>,
     pub(crate) samplers: Vec<SamplerIndex>,
     /// The bytes of the buffers made, by `MemoryClass`: `Device`, `Upload`, `Readback`.
     bytes: [u64; 3],

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """The renderer's barrier mutations (docs/verification.md, the rows of the barrier between
-dispatches, the scatter-to-vertex barrier and the barrier across frames).
+dispatches, the scatter-to-vertex barrier and the barrier across frames), and the thirteen of
+the cull chain's sixteen hazards (crates/renderer/README.md, "The cull chain's hazards").
 
 Every dependency between the scatter and the draw passes through device addresses, which the
 Khronos layer's synchronisation validation does not track, and lavapipe runs each dispatch to
@@ -8,18 +9,27 @@ completion, so neither shows a dropped barrier. Each run here copies this checko
 no .git) into a fresh directory, drops one barrier in `lactose-rhi-vulkan`'s encoder, adds to
 the scatter shader the lag it needs where it needs one, and runs `cargo xtask gpu --only
 vulkan` there, which cooks the copy's `shaders/` and runs every device test. A mutant is
-caught where the test named for it fails and its control passed. Each mutant's control runs
-before it: its lag alone, or the checkout unpatched where it adds no lag. A control keeps
-every barrier and must pass every test. `--run` of a mutant runs its control too. The
-checkout is never touched.
+caught where the test named for it fails, its process dropped the barrier, and its control
+passed. Each mutant's control runs before it: its lag alone, or the checkout unpatched where
+it adds no lag. A control keeps every barrier and passes where every test its mutants name
+passes and no canary of the report fails: another test's failure, such as a driver's flaky
+one, says nothing of those barriers. `--run` of a mutant runs its control too. The checkout
+is never touched.
+
+Each patched branch that drops a barrier writes a mark the first time it does, into
+`<out>/marks/<run>/`, emptied before each run: a file named by the process's id, holding the
+driver's manifest and the process's arguments, which name the test the gate runs. A mutant
+whose named test left no mark under a driver never dropped its barrier there, and its pass or
+failure shows nothing of it.
 
 The verdict is read from the gate's report under the copies' target directory,
 `<out>/target/gpu/<driver>-vulkan[-gpu-assisted].txt`, removed before each run, under each
 driver the run took: `caught` on the named test's `FAILED` line alone, `MISSED` on its
 `passed` line, `KILLED` where the test ran past its deadline, which shows nothing of the
-barrier, `NOT JUDGED` where its control did not pass under that driver, and `NOT RUN` on no
-such line (its `skipped` line, or no report). The gate prints no passing test's line to the
-console, so its log says nothing of a mutant that was missed.
+barrier, `NOT BITTEN` where its process left no mark, `NOT JUDGED` where its control did not
+pass under that driver, and `NOT RUN` on no such line (its `skipped` line, or no report). The
+gate prints no passing test's line to the console, so its log says nothing of a mutant that
+was missed.
 
 The barrier between dispatches is the one that matters: nothing else orders two dispatches of
 the scatter. On the M1 it is missed under MoltenVK, whose serial compute encoder orders the
@@ -30,6 +40,16 @@ dependency; across frames, a write after a read is all the hazard needs, so that
 correct by the specification, and before the triangle pass it drops only the memory dependency
 on the streams, which desktop drivers carry out as a global cache operation. They run
 to record that; their survival does not show the barriers unneeded.
+
+The cull chain's runs are named `hazard-<row>` for the row of the README's table each drops
+the barrier of. Rows 1, 2 and 16 are one build, rhi-api's barrier between two dispatches,
+run with the reset, the cull and the vacate lagging in turn, row 16 named for a scene's
+first frame, the only one that vacates; rows 6 and 8 are one, the
+arguments' transition to `Indirect`. A transition that other rows share its two states with
+is dropped for the buffers the row names alone, which the mutant tells by the label the
+renderer made each with: the patch keeps each buffer's label in `lactose-rhi-vulkan`'s
+object. The README's last column says which can fail: a run marked review or null there is
+recorded and its survival shows nothing.
 
 Usage, from anywhere, under the GPU lock the host uses:
 
@@ -44,7 +64,7 @@ runs and their controls alone, in the order below. It writes each run's log,
 `<out>/<run>.log`, and the verdicts as lines of tab-separated values to standard output and to
 `<out>/barrier-mutations.tsv`: the run, its control, the driver, the gate's exit status, the
 verdict and what the report says of it. It exits 1 where a control failed or a mutant was
-killed, not judged or not run, 2 where a patch does not apply, and 0 otherwise: a mutant
+killed, not bitten, not judged or not run, 2 where a patch does not apply, and 0 otherwise: a mutant
 missed is the record, not a failure of the script.
 """
 
@@ -58,6 +78,41 @@ import tempfile
 CHECKOUT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 ENCODER = "crates/rhi-vulkan/src/encoder.rs"
 SCATTER = "shaders/renderer/scatter.slang"
+# The directory each mutant's process writes its mark into the first time its patched branch
+# drops a barrier: a file named by the process's id, of the driver's manifest
+# (`VK_DRIVER_FILES`, which the gate sets) and the process's arguments, a line each. A test
+# run by the gate is named in its arguments (`--exact <test>`).
+MARKS = "LACTOSE_BARRIER_MARKS"
+MARK = f"""{{
+                static MARKED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if let Some(dir) = std::env::var_os("{MARKS}") {{
+                    if !MARKED.swap(true, std::sync::atomic::Ordering::Relaxed) {{
+                        let driver = std::env::var("VK_DRIVER_FILES").unwrap_or_default();
+                        let args: Vec<String> = std::env::args().collect();
+                        let name = std::process::id().to_string();
+                        let mark = std::path::Path::new(&dir).join(name);
+                        let text = format!("{{driver}}\\n{{}}\\n", args.join("\\n"));
+                        let _ = std::fs::write(mark, text);
+                    }}
+                }}
+            }}
+"""
+# The validators' canaries a control's report must hold and pass, by their report entries'
+# exact names: another test whose name speaks of a canary, such as the renderer's capacity
+# test, is not one.
+CANARIES = frozenset(f"lactose-rhi-vulkan {test}" for test in (
+    "canary::canary_thread_safety_validation_reports_a_queue_used_on_two_threads",
+    "conformance::each_validator_reports_its_canary",
+    "device::canary_core_validation_reports_a_wrong_layout",
+    "device::canary_gpu_assisted_validation_reports_a_read_past_a_buffer",
+    "device::canary_gpu_assisted_validation_reports_a_slot_past_the_heap",
+    "device::canary_load_after_store_validation_reports_a_kept_target",
+    "device::canary_metal_shader_validation_reports_a_read_past_a_buffer",
+    "device::canary_synchronisation_validation_reports_a_race",
+    "device::canary_synchronisation_validation_reports_a_race_across_queues",
+    "device::canary_synchronisation_validation_reports_a_race_across_submits",
+))
 # What the copy leaves out, at any depth; an output directory under one of the first three is
 # left out with it.
 LEFT_OUT = ("target", ".scratchpad", ".claude", ".git")
@@ -101,7 +156,7 @@ DROP_WRITE_TO_READ = (ENCODER, """            let Some(object) = self.buffer(tra
             if transition.from.state == BufferState::ShaderWrite
                 && transition.to.state == BufferState::ShaderRead
             {
-                continue;
+                """ + MARK + """                continue;
             }
 """)
 # The import's transition from `ShaderRead` to `ShaderWrite`: the frame before's draw to this
@@ -111,18 +166,123 @@ DROP_READ_TO_WRITE = (ENCODER, """            let Some(object) = self.buffer(tra
             if transition.from.state == BufferState::ShaderRead
                 && transition.to.state == BufferState::ShaderWrite
             {
-                continue;
+                """ + MARK + """                continue;
             }
 """)
 # The barrier between two dispatches of a compute pass that declares a buffer `ShaderWrite`.
 DROP_BETWEEN_DISPATCHES = (ENCODER, """        let ordered = pass.writes && pass.dispatched;
-""", """        let ordered = false && pass.writes && pass.dispatched;
+""", """        let ordered = pass.writes && pass.dispatched;
+        if ordered """ + MARK + """        let ordered = false;
 """)
 
+# The cull chain's hazards (crates/renderer/README.md, "The cull chain's hazards").
+DEVICE = "crates/rhi-vulkan/src/device.rs"
+RESET = "shaders/renderer/reset.slang"
+CULL = "shaders/renderer/cull.slang"
+FINISH = "shaders/renderer/finish.slang"
+COMPACT = "shaders/renderer/compact.slang"
+VACATE = "shaders/renderer/vacate.slang"
+
+# Each buffer's label kept in its object, for a drop of one buffer's transition.
+KEEP_LABEL = [
+    (DEVICE, """    mapping: Option<Mapping>,
+}
+""", """    mapping: Option<Mapping>,
+    pub(crate) label: String,
+}
+"""),
+    (DEVICE, """            exclusive: desc.sharing == Sharing::Exclusive,
+            mapping: None,
+        };
+""", """            exclusive: desc.sharing == Sharing::Exclusive,
+            mapping: None,
+            label: desc.label.to_owned(),
+        };
+"""),
+]
+
+
+def drop_buffer(source, destination, labels=None):
+    """The patches that drop each buffer transition from `source` to `destination`, of the
+    buffers made with one of `labels` where it names any, and keep its declaration."""
+    only = ""
+    if labels is not None:
+        names = ", ".join(f'"{label}"' for label in labels)
+        only = f"\n                && [{names}].contains(&object.label.as_str())"
+    drop = (ENCODER, """            let Some(object) = self.buffer(transition.buffer) else { return };
+""", f"""            let Some(object) = self.buffer(transition.buffer) else {{ return }};
+            if transition.from.state == BufferState::{source}
+                && transition.to.state == BufferState::{destination}{only}
+            {{
+                {MARK}                continue;
+            }}
+""")
+    return (KEEP_LABEL if labels is not None else []) + [drop]
+
+
+# A texture's closing transition in the arrivals pass.
+DROP_TEXTURE_CLOSE = (ENCODER, """            let Some(object) = self.image(transition.image) else { return };
+""", """            let Some(object) = self.image(transition.image) else { return };
+            if transition.from.state == ImageState::CopyDestination
+                && transition.to.state == ImageState::SampledRead
+            {
+                """ + MARK + """                continue;
+            }
+""")
+
+# The lags of the cull chain's producers, spun as the scatter's is, whose result reaches a
+# write only where it meets a value it is not expected to meet. The reset and the finish are
+# one invocation each; of the cull, the compaction and the vacate one invocation in 4,096
+# spins, since a dispatch of them covers every slot or entry of a field of half a million.
+SPIN_ONE = """uint spin = 1u;
+    for (uint k = 0; k < (1u << 22); k++)
+        spin = spin * 1664525u + 1013904223u;
+"""
+SPIN_FEW = """uint spin = id.x;
+    for (uint k = 0; k < (id.x % 4096u == 0u ? (1u << 22) : 0u); k++)
+        spin = spin * 1664525u + 1013904223u;
+"""
+LAG_RESET = (RESET, """    for (uint word = 0; word < COUNTS_WORDS; word++)
+        push.counters[word] = 0;
+""", f"""    {SPIN_ONE}    for (uint word = 0; word < COUNTS_WORDS; word++)
+        push.counters[word] = spin == 0x9e3779b9u ? 1u : 0u;
+""")
+LAG_CULL = (CULL, """    uint lane = local.x;
+    uint slot = push.first + id.x;
+""", f"""    uint lane = local.x;
+    {SPIN_FEW}    uint slot = push.first + id.x + (spin == 0x9e3779b9u ? 1u : 0u);
+""")
+LAG_FINISH = (FINISH, """    push.arguments[0] = COMPACT_ROW;
+""", f"""    {SPIN_ONE}    push.arguments[0] = COMPACT_ROW + (spin == 0x9e3779b9u ? 1u : 0u);
+""")
+LAG_COMPACT = (COMPACT, """    uint entry = group.y * COMPACT_ROW + group.x;
+""", """    uint entry = group.y * COMPACT_ROW + group.x;
+    uint spin = entry;
+    for (uint k = 0; k < (entry % 4096u == 0u && local.x == 0u ? (1u << 22) : 0u); k++)
+        spin = spin * 1664525u + 1013904223u;
+    if (spin == 0x9e3779b9u)
+        return;
+""")
+LAG_VACATE = (VACATE, """    InstancePlace* place = push.places + (push.first + i);
+    place.flags = 0;
+""", """    uint spin = i;
+    for (uint k = 0; k < (i % 4096u == 0u ? (1u << 22) : 0u); k++)
+        spin = spin * 1664525u + 1013904223u;
+    InstancePlace* place = push.places + (push.first + i);
+    place.flags = spin == 0x9e3779b9u ? LIVE : 0u;
+""")
+
+STREAMS = ["cheddar::places", "cheddar::turns"]
+OUTPUTS = ["cheddar::counters", "cheddar::entry-table", "cheddar::arguments", "cheddar::compacted"]
+
 PACKAGE = "lactose-renderer"
+STATION = "device::cull::each_station_draws_the_references_triangles"
+TARGETS = "device::gbuffer::each_target_holds_the_stage_s_sample_packed"
 WORLD = "device::a_world_stepped_and_extracted_renders_as_the_reference"
 GIVEN = "device::slots_freed_by_one_run_and_given_by_the_next_hold_the_new_instances"
 MOVED = "device::a_held_frame_draws_its_own_records_though_the_next_frame_moves_them"
+# A renderer with scene stages, whose first frame vacates every line: `GIVEN`'s has none.
+VACATED = "device::scene::a_scenes_first_frame_places_after_vacating_every_line"
 
 # (name, patches, the test that must fail, or None for a control, which must pass every
 # test; its control, run before it; whether G5 says it cannot fail)
@@ -136,6 +296,41 @@ RUNS = [
     # The lag is the gate the test holds frame 1 behind, so the checkout unpatched is its
     # control.
     ("across-frames", [DROP_READ_TO_WRITE], MOVED, "control-unpatched", True),
+    # The cull chain's hazards: thirteen builds. A lagged row's control is its lag alone.
+    ("control-lag-reset", [LAG_RESET], None, None, False),
+    ("control-lag-cull", [LAG_CULL], None, None, False),
+    ("control-lag-vacate", [LAG_VACATE], None, None, False),
+    ("control-lag-finish", [LAG_FINISH], None, None, False),
+    ("control-lag-compact", [LAG_COMPACT], None, None, False),
+    ("hazard-1", [DROP_BETWEEN_DISPATCHES, LAG_RESET], STATION, "control-lag-reset", False),
+    ("hazard-2", [DROP_BETWEEN_DISPATCHES, LAG_CULL], STATION, "control-lag-cull", False),
+    ("hazard-16", [DROP_BETWEEN_DISPATCHES, LAG_VACATE], VACATED, "control-lag-vacate", False),
+    ("hazard-3", drop_buffer("ShaderWrite", "ShaderRead", STREAMS), STATION,
+     "control-unpatched", True),
+    ("hazard-4", drop_buffer("CopyDestination", "ShaderRead",
+                             ["cheddar::meshes", "cheddar::clusters", "cheddar::index-pool",
+                              *STREAMS]), STATION, "control-unpatched", True),
+    ("hazard-5", drop_buffer("ShaderWrite", "ShaderRead",
+                             ["cheddar::counters", "cheddar::entry-table"]), STATION,
+     "control-unpatched", True),
+    ("hazard-6-8", [*drop_buffer("ShaderWrite", "Indirect"), LAG_FINISH], STATION,
+     "control-lag-finish", False),
+    ("hazard-7", [*drop_buffer("ShaderWrite", "Index"), LAG_COMPACT], TARGETS,
+     "control-lag-compact", False),
+    ("hazard-9", drop_buffer("ShaderWrite", "ShaderRead", ["cheddar::skinned"]), STATION,
+     "control-unpatched", True),
+    ("hazard-10", drop_buffer("Undefined", "ShaderWrite", OUTPUTS), STATION,
+     "control-unpatched", True),
+    ("hazard-11", drop_buffer("ShaderWrite", "CopyDestination", STREAMS), STATION,
+     "control-unpatched", True),
+    ("hazard-12", drop_buffer("CopyDestination", "ShaderRead",
+                              ["cheddar::vertex-pool", "cheddar::skins"]), STATION,
+     "control-unpatched", True),
+    ("hazard-13", drop_buffer("CopyDestination", "ShaderRead", ["cheddar::materials"]),
+     TARGETS, "control-unpatched", True),
+    ("hazard-14", [DROP_TEXTURE_CLOSE], TARGETS, "control-unpatched", True),
+    ("hazard-15", drop_buffer("ShaderWrite", "CopySource", ["cheddar::counters"]), STATION,
+     "control-unpatched", True),
 ]
 
 
@@ -265,13 +460,28 @@ def entry(report, test):
     return words[0], words[0]
 
 
-def verdict(report, test, masked, control_passed):
+def bitten(marks, test, driver, alone):
+    """Whether a process of `test` under `driver` left a mark in `marks`: its patched branch
+    dropped a barrier. A run of one driver takes any mark; one of several reads the driver
+    from the manifest each mark names, which holds the driver's name on macOS."""
+    for path in glob.glob(os.path.join(marks, "*")):
+        lines = read(path).splitlines()
+        if not lines or test not in lines[1:]:
+            continue
+        if alone or driver.casefold() in lines[0].casefold():
+            return True
+    return False
+
+
+def verdict(report, test, masked, control_passed, bit):
     """The mutant's verdict on the named test's line in the gate's report, and that line."""
     word, detail = entry(report, test)
     if word is None:
         return "NOT RUN", detail
     if word.startswith("FAILED") and "past its deadline" in word:
         return "KILLED", detail
+    if not bit:
+        return "NOT BITTEN, its test's process dropped no barrier", detail
     if not control_passed:
         return "NOT JUDGED, its control did not pass", detail
     if word.startswith("FAILED"):
@@ -281,11 +491,26 @@ def verdict(report, test, masked, control_passed):
     return "NOT RUN", detail
 
 
-def failed_count(report):
-    for line in (report or "").splitlines():
-        if line.startswith("failed: "):
-            return line[len("failed: "):]
-    return None
+def control_verdict(report, tests):
+    """A control's verdict under one driver, and why: it passes where each of `tests`, the
+    tests its mutants name, passed, and no canary of the report failed. Another test's
+    failure, such as a flaky one of a driver's, says nothing of the barriers its mutants
+    drop, and the gate's log names it."""
+    if report is None:
+        return False, "no report"
+    failures = []
+    for test in tests:
+        word, detail = entry(report, test)
+        if word != "passed":
+            failures.append(f"{test}: {detail}")
+    # A test's entry is `<package> <test>: <word>`, at the start of its line.
+    canaries = [line for line in report.splitlines() if line.split(": ", 1)[0] in CANARIES]
+    failures += [line for line in canaries if ": FAILED" in line]
+    if not canaries:
+        failures.append("no canary's entry")
+    if failures:
+        return False, "; ".join(failures)
+    return True, f"{len(tests)} named and {len(canaries)} canaries' entries pass"
 
 
 def parse(argv):
@@ -346,8 +571,12 @@ def main():
         # An earlier run's report would be read as this one's.
         for stale in glob.glob(os.path.join(target, "gpu", "*-vulkan*.txt")):
             os.remove(stale)
+        # An earlier run's marks would be read as this one's.
+        marks = os.path.join(out, "marks", name)
+        shutil.rmtree(marks, ignore_errors=True)
+        os.makedirs(marks)
         log = os.path.join(out, f"{name}.log")
-        env = dict(os.environ, CARGO_TARGET_DIR=target)
+        env = dict(os.environ, CARGO_TARGET_DIR=target, **{MARKS: marks})
         print(f"barrier-mutations: {name} in {tree}", file=sys.stderr, flush=True)
         with open(log, "wb") as sink:
             code = subprocess.run(["cargo", "xtask", "gpu", "--only", "vulkan", *gpu_args],
@@ -359,16 +588,18 @@ def main():
             report = read(path) if os.path.isfile(path) else None
             if must_fail is None:
                 # The exit status is the whole gate's, under every driver; the report is this
-                # driver's.
-                failed = failed_count(report)
-                passes = failed == "0"
+                # driver's. The control is judged on the tests its mutants name, of every run
+                # whether chosen or not, so that its verdict does not hang on the choice.
+                named = sorted({run[2] for run in RUNS if run[3] == name})
+                passes, detail = control_verdict(report, named)
                 said = "control passes" if passes else "CONTROL FAILED"
-                detail = "no report" if report is None else f"failed: {failed}"
                 failing |= not passes
                 if passes:
                     passed.add((name, driver))
             else:
-                said, detail = verdict(report, must_fail, masked, (control, driver) in passed)
+                bit = bitten(marks, must_fail, driver, len(names) == 1)
+                said, detail = verdict(report, must_fail, masked, (control, driver) in passed,
+                                       bit)
                 failing |= not (said == "caught" or said.startswith("MISSED"))
             rows.append((name, control or "none", driver, str(code), said, detail))
             print("\t".join(rows[-1]), flush=True)

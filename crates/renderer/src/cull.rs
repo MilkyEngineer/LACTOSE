@@ -4,23 +4,26 @@
 //! with the bound on what that arithmetic can get wrong; and the counters the cull leaves,
 //! with the overflow rule as functions of them.
 //!
-//! **Status: partly built.** `README.md`, "The cull" and "The cull's outputs", is the full
-//! statement. The bodies of [`ViewData`] are built (`scene-impl`), since the latch writes
-//! the view; the cull's rule and those of [`CullCounts`] are `todo!()`, `cull`'s.
-
-#![allow(
-    dead_code,
-    unused_variables,
-    reason = "facade: the cull's bodies are `todo!()`; `cull` removes this with the \
-              module's last one"
-)]
+//! **Status: built.** `README.md`, "The cull" and "The cull's outputs", is the full
+//! statement. The bodies of [`ViewData`]'s view are `scene-impl`'s, since the latch writes
+//! it; the cull's rule and those of [`CullCounts`] are `cull`'s.
 
 use lactose_math::render::RenderPosition;
 use lactose_math::{Scalar, Vec3};
 use lactose_rhi_api::{Extent, IndexedIndirectArgs};
 
+use lactose_render_graph::{
+    BufferAccess, BufferId, BufferImport, BufferUse, ComputePassDecl, CopyPassDecl, FrameDecl,
+};
+use lactose_rhi_api::{
+    BufferCopy, BufferHandle, BufferState, ComputePipelineHandle, QueueRole, Sharing, StateOn,
+};
+
 use crate::camera::{CameraData, Orbit, Projection};
 use crate::records::{InstancePlace, Pipeline, PipelineRange};
+use crate::resident::CullObjects;
+use crate::scene::CullFrame;
+use crate::shader::{COMPACT_ROW, CULL_GROUP};
 
 /// What the latch writes to a frame's camera buffer when the renderer has a scene: the
 /// camera, and what the cull needs of the same latched view. Its first 80 bytes are
@@ -166,7 +169,26 @@ impl ViewData {
         radius: f32,
         switches: &[f32],
     ) -> Option<u32> {
-        todo!()
+        if place.flags & InstancePlace::LIVE == 0 {
+            return None;
+        }
+        let c = place.centre(fraction, self.camera.cell);
+        let r = radius * place.scale;
+        let t: [f32; 3] = core::array::from_fn(|axis| c[axis] - self.eye[axis]);
+        let d2 = t[0] * t[0] + t[1] * t[1] + t[2] * t[2];
+        if d2 > self.range * self.range {
+            return None;
+        }
+        for [x, y, z, d] in self.planes {
+            if x * c[0] + y * c[1] + z * c[2] + d < -r {
+                return None;
+            }
+        }
+        let s = r * self.lod_scale;
+        let size = s * s;
+        let level = switches.iter().position(|&switch| size >= switch * switch * d2)?;
+        // At most `Mesh::LEVELS_MAX` levels.
+        Some(level as u32)
     }
 
     /// The margins of decision 5.5 for one instance, in metres, one for each boundary
@@ -183,8 +205,22 @@ impl ViewData {
     /// level's switch distance `r * lod_scale / switch` (`README.md`, "The margin").
     #[must_use]
     pub fn margin(&self, place: &InstancePlace, radius: f32) -> CullMargin {
-        todo!()
+        let cell = self.camera.cell;
+        let positions = place.previous.relative_to(cell).into_iter();
+        let positions = positions.chain(place.current.relative_to(cell));
+        let own = positions.fold(64.0_f32, |m, coordinate| m.max(coordinate.abs()));
+        let r = (radius * place.scale).abs();
+        let margin = |m: f32| 64.0 * ulp(m);
+        CullMargin {
+            planes: self.planes.map(|plane| margin(own.max(plane[3].abs()).max(r))),
+            distance: margin(self.eye.iter().fold(own, |m, e| m.max(e.abs()))),
+        }
     }
+}
+
+/// The gap from `m`, finite and at least one, to the next 32-bit float above it.
+fn ulp(m: f32) -> f32 {
+    m.next_up() - m
 }
 
 /// [`ViewData::margin`]'s margins for one instance, in metres, one for each boundary of
@@ -236,14 +272,27 @@ impl CullCounts {
     /// Reads the counters from the bytes a readback returned.
     #[must_use]
     pub fn from_bytes(bytes: &[u8; 144]) -> Self {
-        todo!()
+        let word = |at: usize| {
+            u32::from_le_bytes([
+                bytes[4 * at],
+                bytes[4 * at + 1],
+                bytes[4 * at + 2],
+                bytes[4 * at + 3],
+            ])
+        };
+        Self {
+            reserved: core::array::from_fn(word),
+            unplaced: core::array::from_fn(|at| word(Pipeline::COUNT + at)),
+            entries: word(32),
+            instances: word(33),
+        }
     }
 
     /// The entries written to a table of `capacity`: `min(entries, capacity)`. Every one
     /// of them was written by the frame the counters are of.
     #[must_use]
     pub fn placed(&self, capacity: u32) -> u32 {
-        todo!()
+        self.entries.min(capacity)
     }
 
     /// The triangles `pipeline` draws from `range`: `min(reserved, range.capacity)`. Every
@@ -251,7 +300,7 @@ impl CullCounts {
     /// are of, and no index at or above three times the capacity was written at all.
     #[must_use]
     pub fn drawn(&self, pipeline: Pipeline, range: PipelineRange) -> u32 {
-        todo!()
+        self.reserved[pipeline.index() as usize].min(range.capacity)
     }
 
     /// The triangles of `pipeline` that survived the cull and are not drawn: `reserved -
@@ -259,27 +308,37 @@ impl CullCounts {
     /// pipeline's surviving clusters, whatever overflowed (decision 5.6).
     #[must_use]
     pub fn dropped(&self, pipeline: Pipeline, range: PipelineRange) -> u32 {
-        todo!()
+        let at = pipeline.index() as usize;
+        // Counters read back are data: a sum past `u32::MAX` saturates and never panics.
+        (self.reserved[at] - self.drawn(pipeline, range)).saturating_add(self.unplaced[at])
     }
 
     /// The clusters that survived the cull and took no entry: `entries - placed`.
     #[must_use]
     pub fn clusters_dropped(&self, capacity: u32) -> u32 {
-        todo!()
+        self.entries - self.placed(capacity)
     }
 
     /// What the finish writes as `pipeline`'s draw: `3 * drawn` indices, one instance,
     /// `range.first_index`, a base vertex of zero and a first instance of zero.
     #[must_use]
     pub fn arguments(&self, pipeline: Pipeline, range: PipelineRange) -> IndexedIndirectArgs {
-        todo!()
+        IndexedIndirectArgs {
+            // `drawn` is at most the capacity, three times which is within the buffer's
+            // `u32` indices (`PipelineRange::table`).
+            index_count: 3 * self.drawn(pipeline, range),
+            instance_count: 1,
+            first_index: range.first_index,
+            base_vertex: 0,
+            first_instance: 0,
+        }
     }
 
     /// What the finish writes as the compaction's dispatch counts for a table of
     /// `capacity`: `(COMPACT_ROW, max(1, ceil(placed / COMPACT_ROW)), 1)`.
     #[must_use]
     pub fn compaction(&self, capacity: u32) -> [u32; 3] {
-        todo!()
+        [COMPACT_ROW, self.placed(capacity).div_ceil(COMPACT_ROW).max(1), 1]
     }
 }
 
@@ -298,4 +357,167 @@ pub struct CullReport {
     pub dropped: [u32; Pipeline::COUNT],
     /// [`CullCounts::clusters_dropped`] against the renderer's entry table.
     pub clusters_dropped: u32,
+}
+
+/// What the cull's passes read that the frame imported before them.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CullInputs {
+    /// The camera buffer: the view.
+    pub(crate) camera: BufferId,
+    /// The place stream.
+    pub(crate) places: BufferId,
+    /// The mesh table.
+    pub(crate) meshes: BufferId,
+    /// The cluster table.
+    pub(crate) clusters: BufferId,
+    /// The index pool.
+    pub(crate) indices: BufferId,
+}
+
+/// What the cull's passes are declared over in one frame.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CullWork {
+    /// The reset's, the cull's, the finish's and the compaction's pipelines.
+    pub(crate) stages: [ComputePipelineHandle; 4],
+    /// The runs of slots culled, `(first, count)`: the dynamic slots below the slot
+    /// table's extent, then the static ones to the end of the highest run held.
+    pub(crate) runs: [(u32, u32); 2],
+    /// The most groups one dispatch has.
+    pub(crate) groups: u32,
+    /// The frame's fraction.
+    pub(crate) fraction: f32,
+    /// The entry table's capacity, `E`.
+    pub(crate) capacity: u32,
+}
+
+/// Declares the cull's three passes into `frame`, as "A frame with a scene" orders them:
+/// the cull (the reset, the cull's dispatches, the finish), the compaction, and the copy of
+/// the counters into the region's report. Every output and the report are imported here,
+/// from `Undefined` on the graphics queue; the report is left in `HostRead`.
+pub(crate) fn declare(
+    frame: &mut FrameDecl<'_>,
+    objects: CullObjects,
+    report: BufferHandle,
+    inputs: CullInputs,
+    work: CullWork,
+) -> CullFrame {
+    use BufferState::{HostRead, ShaderRead, Undefined};
+    let mut import = |label, buffer, last| {
+        frame.import_buffer(&BufferImport {
+            label,
+            buffer,
+            sharing: Sharing::Exclusive,
+            initial: StateOn { state: Undefined, queue: QueueRole::Graphics },
+            last: StateOn { state: last, queue: QueueRole::Graphics },
+            ready: None,
+        })
+    };
+    let counters = import("cheddar::counters", objects.counters, ShaderRead);
+    let entries = import("cheddar::entry-table", objects.entries, ShaderRead);
+    let arguments = import("cheddar::arguments", objects.arguments, ShaderRead);
+    let compacted = import("cheddar::compacted", objects.compacted, ShaderRead);
+    let ranges = import("cheddar::ranges", objects.ranges, ShaderRead);
+    let report = import("cheddar::report", report, HostRead);
+    let read = |buffer| BufferUse { buffer, access: BufferAccess::Read };
+    let write = |buffer| BufferUse { buffer, access: BufferAccess::Write };
+
+    let CullInputs { camera, places, meshes, clusters, indices } = inputs;
+    let buffers = [
+        read(camera),
+        read(places),
+        read(meshes),
+        read(clusters),
+        read(ranges),
+        write(counters),
+        write(entries),
+        write(arguments),
+    ];
+    let pass =
+        ComputePassDecl { label: "cheddar::cull", sampled: &[], buffers: &buffers, slots: &[] };
+    let [reset, cull_stage, finish, compact] = work.stages;
+    let capacity = work.capacity.to_le_bytes();
+    let cull = frame.compute_pass(&pass, move |recorder| {
+        recorder.bind_pipeline(reset);
+        recorder.push_address(0, counters, 0);
+        recorder.dispatch([1, 1, 1]);
+        recorder.bind_pipeline(cull_stage);
+        // A dispatch's slots: at most its groups' invocations.
+        let per = work.groups.saturating_mul(CULL_GROUP);
+        for (first, count) in work.runs {
+            let mut at = 0;
+            while at < count {
+                let run = (count - at).min(per);
+                recorder.push_address(0, camera, 0);
+                recorder.push_address(8, places, 0);
+                recorder.push_address(16, meshes, 0);
+                recorder.push_address(24, clusters, 0);
+                recorder.push_address(32, counters, 0);
+                recorder.push_address(40, entries, 0);
+                let mut tail = [0; 16];
+                tail[..4].copy_from_slice(&(first + at).to_le_bytes());
+                tail[4..8].copy_from_slice(&run.to_le_bytes());
+                tail[8..12].copy_from_slice(&work.fraction.to_le_bytes());
+                tail[12..].copy_from_slice(&capacity);
+                recorder.push_bytes(48, &tail);
+                recorder.dispatch([run.div_ceil(CULL_GROUP), 1, 1]);
+                at += run;
+            }
+        }
+        recorder.bind_pipeline(finish);
+        recorder.push_address(0, counters, 0);
+        recorder.push_address(8, ranges, 0);
+        recorder.push_address(16, arguments, 0);
+        let mut tail = [0; 8];
+        tail[..4].copy_from_slice(&capacity);
+        recorder.push_bytes(24, &tail);
+        recorder.dispatch([1, 1, 1]);
+    });
+
+    let buffers = [
+        read(entries),
+        read(clusters),
+        read(indices),
+        read(ranges),
+        read(counters),
+        write(compacted),
+        BufferUse { buffer: arguments, access: BufferAccess::Indirect },
+    ];
+    let pass =
+        ComputePassDecl { label: "cheddar::compact", sampled: &[], buffers: &buffers, slots: &[] };
+    let compact_pass = frame.compute_pass(&pass, move |recorder| {
+        recorder.bind_pipeline(compact);
+        recorder.push_address(0, entries, 0);
+        recorder.push_address(8, clusters, 0);
+        recorder.push_address(16, indices, 0);
+        recorder.push_address(24, ranges, 0);
+        recorder.push_address(32, compacted, 0);
+        recorder.push_address(40, counters, 0);
+        let mut tail = [0; 8];
+        tail[..4].copy_from_slice(&capacity);
+        recorder.push_bytes(48, &tail);
+        recorder.dispatch_indirect(arguments, 0);
+    });
+
+    let pass = CopyPassDecl {
+        label: "cheddar::report",
+        image_sources: &[],
+        image_destinations: &[],
+        buffer_sources: &[counters],
+        buffer_destinations: &[report],
+    };
+    let size = u64::from(CullCounts::BYTES);
+    let reported = frame.copy_pass(&pass, move |recorder| {
+        let region = BufferCopy { source_offset: 0, destination_offset: 0, size };
+        recorder.copy_buffer(counters, report, &[region]);
+    });
+    CullFrame {
+        counters,
+        entries,
+        arguments,
+        compacted,
+        report,
+        cull,
+        compact: compact_pass,
+        reported,
+    }
 }

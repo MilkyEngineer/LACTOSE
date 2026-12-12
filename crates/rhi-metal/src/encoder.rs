@@ -108,6 +108,11 @@ struct Given {
     /// The cull mode set, which a later pipeline of the pass sets again only where it differs:
     /// Metal API validation reports a redundant `setCullMode`.
     cull: Option<MTLCullMode>,
+    /// The depth-stencil state object set, by its address, which a later pipeline of the
+    /// pass sets again only where it is another object: Metal API validation reports a
+    /// redundant `setDepthStencilState`, and the device gives pipelines of one depth
+    /// description one object.
+    depth: Option<usize>,
     viewport: bool,
     scissor: bool,
     /// The push-constant block's bytes as they are, for the vertex stage and the fragment
@@ -611,7 +616,10 @@ impl MetalEncoder {
                 encoder.setCullMode(pipeline.cull);
             }
             if let Some(state) = &pipeline.depth_state {
-                encoder.setDepthStencilState(Some(state));
+                let object = core::ptr::from_ref::<ProtocolObject<_>>(state).addr();
+                if given.depth.replace(object) != Some(object) {
+                    encoder.setDepthStencilState(Some(state));
+                }
             }
         }
         if !core::mem::replace(&mut given.viewport, true) {

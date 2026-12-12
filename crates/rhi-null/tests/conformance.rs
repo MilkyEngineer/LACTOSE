@@ -361,6 +361,7 @@ cases! {
     two_threads_record_at_once
     triangle_matches_the_reference
     local_read_sees_what_the_pass_wrote
+    g_buffer_of_six_targets_is_read_through_the_local_read
     clear_and_keep_load_as_described
     viewport_and_scissor_place_the_triangles
     draw_parameters_reach_the_shader

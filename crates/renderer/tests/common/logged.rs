@@ -12,7 +12,7 @@ use std::time::Duration;
 use lactose_core::{Error, ErrorKind, Result};
 use lactose_rhi_api::{
     BufferCopy, BufferDesc, BufferHandle, BufferImageCopy, BufferTransition, Capabilities,
-    ComputePass, ComputePipelineDesc, ComputePipelineHandle, Device, DeviceInfo, Encoder,
+    ComputePass, ComputePipelineDesc, ComputePipelineHandle, Device, DeviceInfo, Encoder, Format,
     GraphicsPipelineDesc, GraphicsPipelineHandle, HeapSlot, ImageDesc, ImageHandle,
     ImageTransition, MemoryBlockDesc, MemoryBlockHandle, MemoryClass, PipelineStats, Placement,
     QueueRole, Rect, RenderPass, SamplerDesc, SamplerIndex, Submit, Swapchain, SwapchainDesc,
@@ -32,6 +32,8 @@ struct State {
     live: [i64; KINDS.len()],
     /// The creates attempted so far, of every kind.
     creates: u64,
+    /// The kind of each create attempted, by its index in [`KINDS`].
+    kinds: Vec<usize>,
     /// The number of the create that fails, counted from one.
     fail_at: Option<u64>,
     heap: Vec<String>,
@@ -42,6 +44,12 @@ struct State {
     buffers: BTreeMap<String, (MemoryClass, u64)>,
     /// Each sampler made, with the index it was given.
     samplers: Vec<(SamplerDesc, SamplerIndex)>,
+    /// Each buffer's label, by the handle's `Debug`.
+    labels: BTreeMap<String, String>,
+    /// Each image made: its label, its format and its handle.
+    images: Vec<(String, Format, ImageHandle)>,
+    /// Each graphics pipeline made, as [`Logged::graphics`] gives it, in the order made.
+    graphics: Vec<String>,
 }
 
 /// A null device of the least capabilities, with the default heap and sampler table,
@@ -58,9 +66,18 @@ impl Logged {
         Self::claiming(HEAP_SLOTS_DEFAULT)
     }
 
+    /// A device of `capabilities`, with the default heap and sampler table.
+    pub fn of(capabilities: Capabilities) -> Arc<Self> {
+        Self::made(capabilities, None)
+    }
+
     /// A device that reports `heap_slots` and holds the default heap: for a check made
     /// before any slot is written.
     pub fn claiming(heap_slots: u32) -> Arc<Self> {
+        Self::made(Capabilities::LEAST, Some(heap_slots))
+    }
+
+    fn made(capabilities: Capabilities, heap_slots: Option<u32>) -> Arc<Self> {
         let request = DeviceRequest {
             adapter: None,
             surface: None,
@@ -69,7 +86,8 @@ impl Logged {
             pipeline_cache: Vec::new(),
             messages: Arc::new(Silent),
         };
-        let inner = NullDevice::new(request, Capabilities::LEAST).expect("a null device");
+        let inner = NullDevice::new(request, capabilities).expect("a null device");
+        let heap_slots = heap_slots.unwrap_or(inner.capabilities().heap_slots);
         let reported = Capabilities { heap_slots, ..*inner.capabilities() };
         Arc::new(Self { inner, reported, state: Mutex::new(State::default()) })
     }
@@ -84,11 +102,42 @@ impl Logged {
         lock(&self.state).creates
     }
 
+    /// The kind of each create attempted, in order, as [`KINDS`] names it: the create
+    /// [`fail_at`](Self::fail_at) numbers `n` is the `n`-th.
+    pub fn created(&self) -> Vec<&'static str> {
+        lock(&self.state).kinds.iter().map(|&kind| KINDS[kind]).collect()
+    }
+
     /// Makes the create numbered `at`, counted from one over every kind, fail, or none.
     pub fn fail_at(&self, at: Option<u64>) {
         let mut state = lock(&self.state);
         state.creates = 0;
+        state.kinds.clear();
         state.fail_at = at;
+    }
+
+    /// The label of the buffer whose handle's `Debug` is `buffer`, as a logged line names it.
+    pub fn label(&self, buffer: &str) -> Option<String> {
+        lock(&self.state).labels.get(buffer).cloned()
+    }
+
+    /// The `Debug` of each live buffer labelled `label`, as a logged line names it.
+    pub fn labelled(&self, label: &str) -> Vec<String> {
+        let state = lock(&self.state);
+        let live = |(buffer, _): &(&String, &String)| state.buffers.contains_key(*buffer);
+        let named = state.labels.iter().filter(|(_, of)| *of == label).filter(live);
+        named.map(|(buffer, _)| buffer.clone()).collect()
+    }
+
+    /// Each image made so far: its label, its format and its handle.
+    pub fn images(&self) -> Vec<(String, Format, ImageHandle)> {
+        lock(&self.state).images.clone()
+    }
+
+    /// Each graphics pipeline made so far, as a line: its handle, its label, its cull, its
+    /// colour targets, its depth and each stage's constants.
+    pub fn graphics(&self) -> Vec<String> {
+        lock(&self.state).graphics.clone()
     }
 
     /// The heap's writes and clears so far, and forgets them.
@@ -127,6 +176,7 @@ impl Logged {
         {
             let mut state = lock(&self.state);
             state.creates += 1;
+            state.kinds.push(kind);
             if state.fail_at == Some(state.creates) {
                 return Err(Error::new(ErrorKind::ResourceExhausted, "the test's failed create"));
             }
@@ -214,7 +264,20 @@ impl Encoder for LoggedEncoder {
     }
 
     fn begin_render_pass(&mut self, pass: &RenderPass<'_>) {
-        self.log("begin_render_pass".to_owned());
+        let colour: Vec<_> = pass
+            .colour
+            .iter()
+            .map(|attachment| (attachment.target.image, attachment.load, attachment.local_read))
+            .collect();
+        let depth = pass.depth.map(|attachment| attachment.load);
+        let buffers: Vec<_> =
+            pass.reach.buffers.iter().map(|reach| (reach.buffer, reach.state)).collect();
+        let slots = pass.reach.slots;
+        self.log(format!(
+            "begin_render_pass {} colour {colour:?} depth {depth:?} slots {slots:?} buffers \
+             {buffers:?}",
+            pass.label
+        ));
         self.inner().begin_render_pass(pass);
     }
 
@@ -343,7 +406,9 @@ impl Device for Logged {
 
     fn create_buffer(&self, desc: &BufferDesc<'_>) -> Result<BufferHandle> {
         let buffer = self.create(0, || self.inner.create_buffer(desc))?;
-        lock(&self.state).buffers.insert(format!("{buffer:?}"), (desc.memory, desc.size));
+        let mut state = lock(&self.state);
+        state.buffers.insert(format!("{buffer:?}"), (desc.memory, desc.size));
+        state.labels.insert(format!("{buffer:?}"), desc.label.to_owned());
         Ok(buffer)
     }
 
@@ -400,7 +465,9 @@ impl Device for Logged {
     }
 
     fn create_image(&self, desc: &ImageDesc<'_>) -> Result<ImageHandle> {
-        self.create(1, || self.inner.create_image(desc))
+        let image = self.create(1, || self.inner.create_image(desc))?;
+        lock(&self.state).images.push((desc.label.to_owned(), desc.format, image));
+        Ok(image)
     }
 
     fn destroy_image(&self, image: ImageHandle) -> Result<()> {
@@ -453,7 +520,16 @@ impl Device for Logged {
         &self,
         desc: &GraphicsPipelineDesc<'_>,
     ) -> Result<GraphicsPipelineHandle> {
-        self.create(3, || self.inner.create_graphics_pipeline(desc))
+        let pipeline = self.create(3, || self.inner.create_graphics_pipeline(desc))?;
+        let colour: Vec<_> =
+            desc.colour.iter().map(|target| (target.format, target.write_mask)).collect();
+        let fragment = desc.fragment.map(|stage| stage.constants);
+        let line = format!(
+            "{pipeline:?} {} {:?} colour {colour:?} depth {:?} vertex {:?} fragment {fragment:?}",
+            desc.label, desc.cull, desc.depth, desc.vertex.constants
+        );
+        lock(&self.state).graphics.push(line);
+        Ok(pipeline)
     }
 
     fn create_compute_pipeline(

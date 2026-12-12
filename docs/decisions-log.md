@@ -11700,6 +11700,32 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
   where one is made, still fails the run. Decision 5.18's "the pass in which a missing residency
   call fails" is read so, and so is the proof of rows 219 and 225 on Metal. D45 and architecture
   section 12.1 stand: they rest on what Metal tracks, not on what a validator reports.
+- Addendum (reviewer-gpu's review of lane `cull`, G1, and the planner's proposal on the band;
+  12 December 2026): *on the M1 a frame's GPU time is read with the GPU not left idle before it, and
+  decision 5.1's band is read only on a quiet machine, beside a control.* The M1's GPU lowers its
+  clocks while it idles. Lane `cull`'s frame at `far`, 966,080 triangles, without the lighting pass,
+  read 3.78 to 4.48 ms with each frame submitted as the one before it completed and 8.37 to 9.51 ms
+  with 10 to 100 ms of host time between frames, every stage about doubled; `away`, which draws
+  nothing, read about 1.5 ms either way. The lane's first curve, 9.47 to 9.81 ms at `far`, was read
+  between such gaps and is no reading. So "frames submitted one at a time" is read as: each of the
+  sixty is prepared and recorded while the one before it is on the GPU and submitted when that one
+  has completed, with nothing between the completion and the submit but the wait's return and the
+  reading; the ten seconds back to back run at each station and end where its sixty frames begin;
+  and the idle interval, the time from one submit to the next less the first frame's GPU time, is
+  recorded beside each median. The machine moves the figure as well. The review's sketch of the
+  plan's weight, one binary, read 3.949 ms at `far` on 9 December 2026 at a load average of 1.84 and
+  5.09 to 5.77 ms on 12 December at 9 to 39, and its stages did not slow alike: the cull by 1.7 to
+  2.0 times, the vertex stage by 1.1 to 1.2. So a reading is the band's only with nothing else
+  running, as in the quiet window, and with that sketch's `far`, run before and after it in the same
+  hold, within a twentieth of 3.949 ms; any other reading is steering, recorded raw beside the
+  sketch's, corrected by no ratio, and it moves nothing. The weight of 1,000,000 triangles, the band
+  of 2.0 to 3.6 ms and the ten seconds stand. No reading of the engine met these conditions when
+  this was written. Rules out a criterion's figure read between idle gaps, a band read on a loaded
+  machine, a count moved on arithmetic, and a warm-up shortened after a miss: in one hold the frame
+  read 3.78 to 4.48 ms after two seconds and 5.12 to 5.24 ms after ten. What would change it: the
+  idle interval the M1 bears, owed at 1, 2 and 5 ms; the sketch's spread over quiet runs, of which
+  there is one; `scene-500k`'s first file from a quiet window, which takes the sketch's place as the
+  control.
 
 **D171. `lactose-rhi-metal` without a window, and its device tests in the Metal step of `cargo xtask gpu`** (§3, §12.1, §20, §21, `lactose-rhi-metal`, `lactose-rhi-api`, `tools/xtask`, `crate-tiers.toml`, `tools/xtask/ci-policy.toml`, `.github/workflows/nightly.yml`)
 - Why: the milestone 3 plan's lane `metal-core`, under its decisions 5.16, 5.18 and 5.20, D158
@@ -14134,6 +14160,12 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
 - Driven by: the milestone 3 plan's lane `metal-suite` and decisions 5.17 and 5.18; D45,
   D158, D160, D170, D171; the reviews of `metal-core` and `metal-suite`; verification rows
   18, 184, 188, 202, 218, 219, 223, 225, 226, 247, 267 and 270.
+- Addendum (lane `cull`, fix round 1; 12 December 2026): *`METAL_API_ALONE` names each test with
+  the index in `METAL_TESTS` of its binary, and holds nine:* the eight of `lactose-rhi-metal`'s
+  `integration` binary, and the renderer's
+  `device::cull::each_station_draws_the_references_triangles`, which a return of Slang 2026.20's
+  workgroup-memory race fails, and which shader validation hides. A name its binary does not
+  hold fails the step.
 
 **D181. A scene source's region is named by its authored GUID, and its `RegionId` is the xxh64, seed zero, of the GUID's sixteen bytes; a placement is in the region of its cell, the floor of its x and of its z over the region's side in 64-bit floats; a region's spawnable set is declared by the scene source; what a region cooks to beside its baseline is a list of parts, each a module under the cook's step; and the cook refuses a region whose asset set omits an asset a resident's component names, read back through each component's reflection** (§7, §14, §15, `tools/cook`, `tools/scene-gen`, `lactose-bundle`, `lactose-asset`, `lactose-renderer`)
 - Why: D175 gave `cook-region` the baseline's format 3, the region layout and the cook's

@@ -226,7 +226,10 @@ follows its dispatch in one submit as a frame's cull and draw do, which Metal's 
 the indirect and index buffers alone orders. Of the aliases test, API validation alone is
 the reliable guard of a dropped wait for a block's fence: under both validators the GPU
 review's mutant was caught in 3, 1, 1 and 0 of 8 rounds over four runs, under API
-validation alone in 8 of 8.
+validation alone in 8 of 8. The renderer's cull at each station runs a second time too,
+after the renderer's binary's pass: a workgroup-memory race the shader compiler once put in
+its MSL is hidden by shader validation (`lactose-renderer`'s README, "The scene's shader
+interface").
 
 - `tests/conformance.rs`: every case of `lactose-rhi-api`'s suite, one test each, under the
   capabilities the device reports. The contract cases make their pipelines of the suite's
@@ -288,18 +291,20 @@ validation alone in 8 of 8.
 
 ## Records
 
-The M1 (macOS 27.2.1, Xcode 27.2), by the gate, `cargo xtask gpu`: Metal API validation and
-shader validation together, every line on standard error counted.
+The M1 (macOS 27.2.1, Xcode 27.2), by the gate, `cargo xtask gpu`, at lane `cull` on
+12 December 2026: Metal API validation and shader validation together, every line on
+standard error counted.
 
 | Tests | Passed | Skipped | Failed |
 |---|---|---|---|
-| The suite's 190 cases | 144: 116 contract cases, the 4 loss cases among them, and 28 output cases | 46: 31 null alone, 9 no window, 2 SPIR-V, 2 a capability not reported (indirect count, creation feedback), compute sharing the graphics queue, the validators' canaries | 0 |
+| The suite's 191 cases | 145: 116 contract cases, the 4 loss cases among them, and 29 output cases | 46: 31 null alone, 9 no window, 2 SPIR-V, 2 a capability not reported (indirect count, creation feedback), compute sharing the graphics queue, the validators' canaries | 0 |
 | The device's own 17 | 17 | 0 | 0 |
 | The threads' 5 | 5 | 0 | 0 |
 | The library's 6 on a device | 6 | 0 | 0 |
-| The 8 of `METAL_API_ALONE` again, under API validation alone | 8 | 0 | 0 |
+| This crate's 8 of `METAL_API_ALONE` again, under API validation alone | 8 | 0 | 0 |
 | The render graph's 12 device tests | 12 | 0 | 0 |
-| The renderer's 14 device tests | 14 | 0 | 0 |
+| The renderer's 22 device tests | 21 | 1: the frame's GPU time at each station and weight, a measurement run by name | 0 |
+| The renderer's cull at each station, of `METAL_API_ALONE`, again under API validation alone | 1 | 0 | 0 |
 
 The case of a dispatch at the `compute_groups` limit dispatches 4,194,304 groups in each
 dimension above that, as the suite does on every backend, and says so.

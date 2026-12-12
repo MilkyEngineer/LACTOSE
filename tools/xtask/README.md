@@ -935,9 +935,12 @@ so each writes its report.
    (a declared reader after a lagging writer, an indexed indirect draw after a lagging dispatch, the
    same draw after a dispatch of its own submit, as a frame's cull and draw are, the aliases of one
    block, a heap slot under a pending frame), a point signalled after lagging work, the GPU time of
-   work of a known length, and the GPU time of a frame another queue's lagging submit overlaps. They
-   are tests of `lactose-rhi-metal`'s `integration` binary, and a name it does not hold fails the
-   step.
+   work of a known length, and the GPU time of a frame another queue's lagging submit overlaps, all
+   of `lactose-rhi-metal`'s `integration` binary; and of the renderer's, the cull at each station,
+   whose workgroup memory a compiler that moves a read past a barrier races, which shader
+   validation hides (`crates/renderer/README.md`, "The scene's shader interface"). Each is named
+   with the index in `METAL_TESTS` of its binary, runs after that binary's pass, and fails the step
+   where that binary does not hold it.
 
    Every test binary of the Metal and Vulkan steps, and of `measure`'s canaries, is run from
    a hard link (a copy where the file system cannot link) in `target/gpu/bin/`
