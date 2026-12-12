@@ -438,8 +438,8 @@ A placement object:
   a mesh path not ending in `.gltf` or listed twice; a mesh index past `meshes`, or one a
   region's `spawnable` lists twice; two regions at one cell or of one ID; a moving placement's
   transform that `Transform::validate` refuses, or a static one's rotation off unit length by
-  more than the block's thousandth; a scale not above zero, or a moving placement's not one. A mesh path that no `.gltf` source of the cook cooks to a mesh is
-  refused (`NotFound`).
+  more than the block's thousandth; a scale not above zero, or a moving placement's not one.
+  A mesh path that no `.gltf` source of the cook cooks to a mesh is refused (`NotFound`).
 
 ## The step from a scene source to its regions
 
@@ -846,9 +846,9 @@ the SPIR-V and MSL of two hosts, and loads the macOS host's metallibs.
   arithmetic. `tests/region.rs`'s `the_region_assets_are_golden` holds every region asset of a
   scene by its version on each host of the `check` job, and
   `a_scene_source_cooks_to_the_same_bytes_twice_in_any_key_order` cooks one scene twice and
-  once with the keys of each of its objects reversed. `lactose-scene-gen`'s `two_cooks_of_a_scene_source_are_equal`
-  cooks the streaming scene twice, and its digests hold each scene source's bytes on each
-  host.
+  once with the keys of each of its objects reversed. `lactose-scene-gen`'s
+  `two_cooks_of_a_scene_source_are_equal` cooks the streaming scene twice, and its digests
+  hold each scene source's bytes on each host.
 
 ## Not in this crate yet
 

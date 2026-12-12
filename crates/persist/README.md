@@ -828,14 +828,17 @@ SOUR, since none runs a simulation: the section 15.5 tests drive a `World` direc
 The golden records of `tests/format.rs` name their baseline by a constant hash
 (`BASELINE_HASH`), as `lactose-bundle`'s golden overlay does, and not by the hash of a
 baseline the test builds. So the container's golden bytes pin the container's encoding
-alone: the baseline's move to format 3, which `cook-region` makes, moves none of them.
+alone: the baseline's move to format 3, which `cook-region` makes, moves none of them. The
+version 1 container that `tests/migrate.rs` pins is another matter: it holds the hash of a
+baseline the test builds, so a baseline format moves its bytes, and format 3 re-pinned them.
 
 | Test | What it holds | File |
 |---|---|---|
 | `the_records_of_a_cooked_region_pass_check_and_bundle_over_their_baseline` | `RegionRecords::cooked` passes `check`, bundles over its baseline with the seed given, and round-trips through a section | `stream.rs` |
 | `the_assets_of_records_are_what_their_residents_name` | Row 66: a runtime spawn's asset, a migrated cooked entity's, a component added to a cooked row and a resource's are read; `NONE` and what only an untouched baseline row names are not; a cooked region names nothing; a table that lacks a type is `NotFound` | `stream.rs` |
 | `the_assets_of_records_are_read_at_any_depth_and_at_a_fields_offset` | Row 66 at any depth: a reference inside a `#[value]` struct and two inside an array, behind a plain field, are read; a `SetField` is read at its field's offset, so a plain field after a reference names nothing and a nested struct's reference is read; a transient value whose bytes are not zero names nothing; records at another version of a type the table holds are `VersionMismatch` | `stream.rs` |
-| `stage_migrates_rebases_and_reads_the_set` | Row 144: against their own baseline the records come back equal with nothing dropped and the set is the baseline's with the residents'; against a re-cooked baseline the hash is the new one, the record of a row that is gone is returned as dropped, the set follows, and `bundle` takes the result. The set's third part, `Baseline::spawnable`, is not held: a baseline with a spawnable set needs `cook-region`'s `Baseline::with_spawnable`, and the test that holds it lands when `cook-region` merges | `stream.rs` |
+| `stage_migrates_rebases_and_reads_the_set` | Row 144: against their own baseline the records come back equal with nothing dropped and the set is the baseline's with the residents'; against a re-cooked baseline the hash is the new one, the record of a row that is gone is returned as dropped, the set follows, and `bundle` takes the result. The set's third part, `Baseline::spawnable`, is held by the row below | `stream.rs` |
+| `stage_holds_the_baselines_spawnable_set` | Rows 66 and 144: against a re-cooked baseline with a spawnable set (`Baseline::with_spawnable`, which leaves out what the asset set holds), the set is the baseline's asset set, its spawnable set and the residents' assets | `stream.rs` |
 | `a_section_carries_the_regions_asset_table` | The table round-trips beside the records, `None` when none was given, the section's hash covers it, and `decode_section` still reads the records | `stream.rs` |
 | `the_index_holds_every_bind_of_the_save` | Row 159: a section's binds are its records'; `Container::binds` over the sections and `ContainerIndex::binds` over the front of the assembled file each equal `Loader::binds` over every section | `stream.rs` |
 | `a_section_is_carried_to_the_next_save_without_being_read` | `carry` gives the section as it was made; a save assembled from an encoded section and a carried one is byte for byte the save both were taken from; damaged bytes, short bytes and an unknown region are refused | `stream.rs` |

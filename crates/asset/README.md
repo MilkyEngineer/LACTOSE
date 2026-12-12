@@ -623,7 +623,8 @@ is this crate's (D136), written by `PackBuilder` alone and read by `Store::mount
   `Baseline::encode`'s, no declared dependencies. `RegionBaselineLoader` is
   `Baseline::decode`, and refuses declared dependencies with `InvalidData`. The cooked
   format version is `lactose-bundle`'s `BASELINE_FORMAT_VERSION`, widened, so it moves
-  with the document's; a baseline in another document format is `VersionMismatch` from the decode either way.
+  with the document's; a baseline in another document format is `VersionMismatch` from
+  the decode either way.
 - A baseline's declared name is `RegionBaseline::name(content_hash)`: `region_baseline/`
   followed by its `Baseline::content_hash` as sixteen lower-case hexadecimal digits. Its
   `AssetId` is `RegionBaseline::id(content_hash)`, `AssetId::from_name` of that name, so

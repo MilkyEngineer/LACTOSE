@@ -56,8 +56,8 @@ pub use schema::{ComponentSchema, FieldLayout, read_table, write_table};
 /// Format 2 added the layout digest to each schema of the schema table. Format 3 added the
 /// spawnable set ([`Baseline::spawnable`]) after the asset set (D175), with the golden
 /// bytes of `tests/format.rs` and a test that a format-2 baseline is refused;
-/// `lactose_asset::RegionBaseline`'s cooked format is this constant. A baseline of another format is
-/// `ErrorKind::VersionMismatch` and is re-cooked; nothing converts one.
+/// `lactose_asset::RegionBaseline`'s cooked format is this constant. A baseline of another
+/// format is `ErrorKind::VersionMismatch` and is re-cooked; nothing converts one.
 pub const BASELINE_FORMAT_VERSION: u16 = 3;
 
 /// The format version of an [`Overlay`] document that this build writes and reads.
