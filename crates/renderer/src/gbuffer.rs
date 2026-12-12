@@ -4,37 +4,36 @@
 //! states, what a renderer with a G-buffer is made with and what its frame declares, and how
 //! a provider draws into the same targets.
 //!
-//! **Status: facade.** `README.md`, "The geometry pass", "The G-buffer" and "Motion", is the
-//! full statement. The plain data here is built: the targets, their formats and the pipeline
-//! states are constants a dependent crate makes its own pipelines from. Every body that
-//! decides anything is `todo!()`: `cull` writes the geometry pass, its sixteen pipelines
-//! and the host functions their two stages transcribe (`MaterialRecord::sample`,
-//! `GBufferTexel`'s three and `MotionView`'s three), `lighting` the rest.
+//! **Status: built without the lighting.** `README.md`, "The geometry pass", "The G-buffer"
+//! and "Motion", is the full statement. The targets, their formats, the pipeline states, the
+//! geometry pass, its sixteen pipelines, the motion record and the host functions the two
+//! stages transcribe (`MaterialRecord::sample`, `GBufferTexel`'s three and `MotionView`'s
+//! three) are built. `ViewData::surface_point` and a renderer made with
+//! `GBufferDesc::lighting` reach `todo!()`: they are `lighting`'s.
 
-#![allow(
-    dead_code,
-    unused_variables,
-    reason = "facade: the bodies are `todo!()`; `cull` and `lighting` remove this with the \
-              module's last one"
-)]
-
+use std::array;
 use std::ops::Range;
 use std::sync::Arc;
 
-use lactose_core::Result;
-use lactose_render_graph::{BufferId, BufferUse, FrameDecl, ImageId, PassId, RenderRecorder};
+use lactose_core::{Error, ErrorKind, Result};
+use lactose_render_graph::{
+    BufferAccess, BufferId, BufferUse, ColourUse, DepthUse, FrameDecl, ImageId, PassId,
+    RenderPassDecl, RenderRecorder, TransientImage,
+};
 use lactose_rhi_api::{
     ColourTargetDesc, Compare, CookedShader, Cull, DepthDesc, Device, Extent, Format,
-    GraphicsPipelineHandle, HeapSlot, WriteMask,
+    GraphicsPipelineHandle, HeapSlot, IndexedIndirectArgs, Load, Rect, Viewport, WriteMask,
 };
 
 use crate::camera::CameraData;
-use crate::cull::ViewData;
+use crate::cull::{CullCounts, ViewData};
 use crate::feature::FeatureView;
 use crate::frame::{Renderer, RendererDesc};
-use crate::pipeline::DEPTH;
+use crate::light::LightRecord;
+use crate::pipeline::{self, DEPTH};
 use crate::records::{MaterialRecord, Pipeline};
 use crate::scene::SceneDesc;
+use crate::shader::CLEAR;
 
 /// One of the three pass types of architecture section 12.5. With the sixteen material
 /// axes of [`Pipeline`] they give the 48 graphics pipelines, all made at load; milestone 3
@@ -334,7 +333,24 @@ impl MaterialRecord {
     /// nothing else: the texel is applied first and the result reversed.
     #[must_use]
     pub fn sample(&self, input: &SurfaceInput) -> SurfaceSample {
-        todo!()
+        let unit = |x: f32| x.clamp(0.0, 1.0);
+        let mut m = input.normal.map(|s| (s * 255.0 - 128.0) / 127.0);
+        m[0] *= self.normal_scale;
+        m[1] *= self.normal_scale;
+        let [t, b, n] = input.frame;
+        let sum: [f32; 3] = array::from_fn(|a| m[0] * t[a] - m[1] * b[a] + m[2] * n[a]);
+        let length = sum[0] * sum[0] + sum[1] * sum[1] + sum[2] * sum[2];
+        let normal = if length > 0.0 { sum.map(|x| x / length.sqrt()) } else { n };
+        SurfaceSample {
+            base_colour: array::from_fn(|c| unit(self.base_colour[c] * input.base[c])),
+            alpha: unit(self.base_colour[3] * input.base[3]),
+            normal,
+            roughness: unit(self.roughness * input.surface[1]),
+            emissive: array::from_fn(|c| self.emissive[c] * input.emissive[c]),
+            metallic: unit(self.metallic * input.surface[2]),
+            occlusion: 1.0 + self.occlusion * (input.surface[0] - 1.0),
+            model: SurfaceSample::STANDARD,
+        }
     }
 }
 
@@ -402,7 +418,17 @@ impl GBufferTexel {
     /// bounds.
     #[must_use]
     pub fn pack(sample: &SurfaceSample, motion: [f32; 2], distance: f32) -> Self {
-        todo!()
+        let byte = |x: f32| (x * 255.0).round_ties_even() as u8;
+        let [c0, c1, c2] = sample.base_colour.map(|c| byte(srgb_encode(c)));
+        let [mx, my] = motion.map(|m| half(m.clamp(-HALF_MAX, HALF_MAX)));
+        let [e0, e1, e2] = sample.emissive.map(half);
+        Self {
+            base: [c0, c1, c2, byte(sample.occlusion)],
+            normal: octahedral(sample.normal),
+            emissive: [e0, e1, e2, half(sample.roughness)],
+            motion: [mx, my, half(sample.metallic), half(sample.model as f32)],
+            distance,
+        }
     }
 
     /// The sample the lighting stage reads back: each field decoded exactly from its
@@ -414,14 +440,108 @@ impl GBufferTexel {
     /// wrote: a distance of zero.
     #[must_use]
     pub fn surface(&self) -> Option<SurfaceSample> {
-        todo!()
+        if self.distance == 0.0 {
+            return None;
+        }
+        let [c0, c1, c2, occlusion] = self.base.map(|b| f32::from(b) / 255.0);
+        let [e0, e1, e2, roughness] = self.emissive.map(float);
+        let [_, _, metallic, model] = self.motion.map(float);
+        Some(SurfaceSample {
+            base_colour: [c0, c1, c2].map(srgb_decode),
+            alpha: 1.0,
+            normal: from_octahedral(self.normal),
+            roughness,
+            emissive: [e0, e1, e2],
+            metallic,
+            occlusion,
+            // A whole number below `SurfaceSample::MODELS`, which a half float holds exactly.
+            model: model as u32,
+        })
     }
 
     /// The motion the pixel holds: the first two half floats of the `Motion` target.
     #[must_use]
     pub fn motion(&self) -> [f32; 2] {
-        todo!()
+        [float(self.motion[0]), float(self.motion[1])]
     }
+}
+
+/// The largest finite half float.
+const HALF_MAX: f32 = 65504.0;
+
+/// `x` through the sRGB transfer function, for `x` from zero to one.
+fn srgb_encode(x: f32) -> f32 {
+    if x <= 0.003_130_8 { 12.92 * x } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 }
+}
+
+/// The sRGB transfer function's inverse, as a device decodes an `Rgba8Srgb` texel.
+fn srgb_decode(x: f32) -> f32 {
+    if x <= 0.040_45 { x / 12.92 } else { ((x + 0.055) / 1.055).powf(2.4) }
+}
+
+/// The nearest half float to `x`, ties to even, as its bits; a value past the finite range
+/// is the largest finite half float of its sign, and no value here is not a number.
+fn half(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let x = x.abs().min(HALF_MAX);
+    // Below 2^-14 a half float is subnormal, a whole number of 2^-24; at and above it a
+    // half float has ten bits after its leading one, as an `f32` has 23, so rounding the
+    // `f32`'s bits by thirteen is the half float's rounding. Either result's carry into
+    // the exponent is the next half float up, which the encoding makes the same bits.
+    let magnitude = if x < f32::from_bits(0x3880_0000) {
+        (x * 16_777_216.0).round_ties_even() as u16
+    } else {
+        let bits = x.to_bits();
+        let kept = bits >> 13;
+        let rest = bits & 0x1fff;
+        let up = rest > 0x1000 || (rest == 0x1000 && kept & 1 == 1);
+        let rounded = kept + u32::from(up);
+        // The exponent rebased from the `f32`'s bias of 127 to the half's of 15.
+        (rounded - ((127 - 15) << 10)) as u16
+    };
+    sign | magnitude
+}
+
+/// The half float of bits `h`, exactly.
+fn float(h: u16) -> f32 {
+    let sign = if h & 0x8000 == 0 { 1.0 } else { -1.0 };
+    let exponent = i32::from((h >> 10) & 0x1f);
+    let fraction = f32::from(h & 0x3ff);
+    let magnitude = match exponent {
+        0 => fraction * 2f32.powi(-24),
+        31 if fraction == 0.0 => f32::INFINITY,
+        31 => f32::NAN,
+        _ => (1.0 + fraction / 1024.0) * 2f32.powi(exponent - 15),
+    };
+    sign * magnitude
+}
+
+/// `s` of [`GBufferTexel::pack`]: one at or above zero, minus one below it.
+fn sign(x: f32) -> f32 {
+    if x >= 0.0 { 1.0 } else { -1.0 }
+}
+
+/// The normal's word, as [`GBufferTexel::pack`] states it.
+fn octahedral(n: [f32; 3]) -> u32 {
+    let sum = n[0].abs() + n[1].abs() + n[2].abs();
+    let mut p = [n[0] / sum, n[1] / sum];
+    if n[2] < 0.0 {
+        p = [(1.0 - p[1].abs()) * sign(p[0]), (1.0 - p[0].abs()) * sign(p[1])];
+    }
+    let [x, y] = p.map(|c| ((c * 0.5 + 0.5) * 65535.0).round_ties_even() as u32);
+    x | y << 16
+}
+
+/// The normal of a word, as [`GBufferTexel::surface`] states it.
+fn from_octahedral(word: u32) -> [f32; 3] {
+    let [x, y] = [word & 0xffff, word >> 16].map(|c| c as f32 / 65535.0 * 2.0 - 1.0);
+    let mut n = [x, y, 1.0 - x.abs() - y.abs()];
+    let t = (-n[2]).max(0.0);
+    n[0] -= sign(n[0]) * t;
+    n[1] -= sign(n[1]) * t;
+    let length = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+    n.map(|c| c / length)
 }
 
 /// What the latch writes after [`ViewData`] in the camera buffer of a renderer with a
@@ -452,13 +572,17 @@ impl MotionView {
     /// every frame at one fraction, a tick apart, and has a step of one.
     #[must_use]
     pub fn step(before: f32, now: f32) -> f32 {
-        todo!()
+        let step = now - before;
+        if step > 0.0 { step } else { step + 1.0 }
     }
 
     /// The record's bytes, as the camera buffer holds them after the view.
     #[must_use]
     pub fn to_bytes(&self) -> [u8; 88] {
-        todo!()
+        let mut bytes = [0; 88];
+        bytes[..80].copy_from_slice(&self.before.to_bytes());
+        bytes[80..84].copy_from_slice(&self.step.to_le_bytes());
+        bytes
     }
 
     /// The motion a fragment holds: `now.xy / now.w - before.xy / before.w`, in clip
@@ -480,7 +604,12 @@ impl MotionView {
     /// bones' (`README.md`, "Motion").
     #[must_use]
     pub fn motion(now: [f32; 4], before: [f32; 4]) -> [f32; 2] {
-        todo!()
+        if before[3] > 0.0 {
+            array::from_fn(|axis| now[axis] / now[3] - before[axis] / before[3])
+        } else {
+            // A `w` that is not above zero, NaN among them.
+            [0.0; 2]
+        }
     }
 }
 
@@ -507,6 +636,7 @@ impl ViewData {
     /// matrix and no other. A jittered projection brings its offset to `x` and `y` here
     /// and in the stage, which is a change of this function and of no record.
     #[must_use]
+    #[allow(unused_variables, reason = "facade: the body is `todo!()`, `lighting`'s")]
     pub fn surface_point(&self, extent: Extent, pixel: [u32; 2], distance: f32) -> [f32; 3] {
         todo!()
     }
@@ -626,7 +756,23 @@ impl<'f> GeometryDraws<'f> {
     /// Where `view.g_buffer` is `None`: the test made its view with
     /// [`FeatureView::with_g_buffer`].
     pub fn declare(self, frame: &mut FrameDecl<'f>, view: &FeatureView, label: &str) -> PassId {
-        todo!()
+        let targets = view.g_buffer.expect("a view with a G-buffer: `FeatureView::with_g_buffer`");
+        let colour = colour_uses(view.target, targets, false);
+        let mut buffers = vec![BufferUse { buffer: view.camera, access: BufferAccess::Read }];
+        buffers.extend_from_slice(&self.buffers);
+        let pass = RenderPassDecl {
+            label,
+            colour: &colour,
+            depth: Some(depth_use(view.depth)),
+            sampled: &[],
+            buffers: &buffers,
+            slots: &self.slots,
+        };
+        let (extent, recorders) = (view.extent, self.recorders);
+        frame.render_pass(&pass, move |recorder| {
+            whole_extent(recorder, extent);
+            record_draws(recorder, recorders);
+        })
     }
 
     /// Adds a buffer the provider's draws use to the geometry pass's declaration: `Read`
@@ -641,14 +787,14 @@ impl<'f> GeometryDraws<'f> {
     /// one the renderer's pass names, fails the frame's compile
     /// (`crates/render-graph/README.md`).
     pub fn buffer(&mut self, buffer: BufferUse) {
-        todo!()
+        self.buffers.push(buffer);
     }
 
     /// Adds a heap slot the provider's draws sample to the geometry pass's `slots`. The
     /// slot is one of [`HeapLayout::caller`](crate::HeapLayout::caller)'s, which the
     /// client gave the provider and the provider keeps in `SampledRead` for the pass.
     pub fn slot(&mut self, slot: HeapSlot) {
-        todo!()
+        self.slots.push(slot);
     }
 
     /// Adds the provider's draws: `recorder` is called once, on the job that records the
@@ -659,7 +805,7 @@ impl<'f> GeometryDraws<'f> {
     /// pushes its head only before a resident mesh's first draw, so a frame with no
     /// resident mesh, and [`declare`](Self::declare)'s pass, have pushed nothing.
     pub fn record(&mut self, recorder: impl FnOnce(&mut GeometryRecorder<'_, '_>) + Send + 'f) {
-        todo!()
+        self.recorders.push(Box::new(recorder));
     }
 }
 
@@ -690,37 +836,37 @@ pub struct GeometryRecorder<'a, 'r> {
 impl GeometryRecorder<'_, '_> {
     /// As `RenderRecorder::bind_pipeline`.
     pub fn bind_pipeline(&mut self, pipeline: GraphicsPipelineHandle) {
-        todo!()
+        self.recorder.bind_pipeline(pipeline);
     }
 
     /// As `RenderRecorder::bind_index_buffer`.
     pub fn bind_index_buffer(&mut self, buffer: BufferId, offset: u64) {
-        todo!()
+        self.recorder.bind_index_buffer(buffer, offset);
     }
 
     /// As `RenderRecorder::push_bytes`.
     pub fn push_bytes(&mut self, offset: u32, bytes: &[u8]) {
-        todo!()
+        self.recorder.push_bytes(offset, bytes);
     }
 
     /// As `RenderRecorder::push_address`.
     pub fn push_address(&mut self, offset: u32, buffer: BufferId, byte_offset: u64) {
-        todo!()
+        self.recorder.push_address(offset, buffer, byte_offset);
     }
 
     /// As `RenderRecorder::push_slot`.
     pub fn push_slot(&mut self, offset: u32, slot: HeapSlot) {
-        todo!()
+        self.recorder.push_slot(offset, slot);
     }
 
     /// As `RenderRecorder::draw`.
     pub fn draw(&mut self, vertices: Range<u32>, instances: Range<u32>) {
-        todo!()
+        self.recorder.draw(vertices, instances);
     }
 
     /// As `RenderRecorder::draw_indexed`.
     pub fn draw_indexed(&mut self, indices: Range<u32>, base_vertex: i32, instances: Range<u32>) {
-        todo!()
+        self.recorder.draw_indexed(indices, base_vertex, instances);
     }
 
     /// As `RenderRecorder::draw_indexed_indirect`.
@@ -731,7 +877,7 @@ impl GeometryRecorder<'_, '_> {
         count: u32,
         stride: u32,
     ) {
-        todo!()
+        self.recorder.draw_indexed_indirect(arguments, offset, count, stride);
     }
 
     /// As `RenderRecorder::draw_indexed_indirect_count`, on a device that reports
@@ -746,7 +892,14 @@ impl GeometryRecorder<'_, '_> {
         max_count: u32,
         stride: u32,
     ) {
-        todo!()
+        self.recorder.draw_indexed_indirect_count(
+            arguments,
+            offset,
+            count,
+            count_offset,
+            max_count,
+            stride,
+        );
     }
 }
 
@@ -779,6 +932,214 @@ impl Renderer {
         scene: &SceneDesc<'_>,
         g_buffer: &GBufferDesc<'_>,
     ) -> Result<Self> {
-        todo!()
+        Self::make(device, desc, Some(scene), Some(g_buffer))
     }
+}
+
+/// What a renderer made with a G-buffer holds of it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GBufferObjects {
+    /// The G-buffer pass type's pipelines, by `Pipeline::index`.
+    pub(crate) pipelines: [GraphicsPipelineHandle; Pipeline::COUNT],
+    /// The lit target's format, `Shaders::target`.
+    pub(crate) lit: Format,
+    /// The camera the last frame ended by `submitted` latched and the fraction it was
+    /// declared at: the next frame's `MotionView`. `None` in the first frame and after a
+    /// torn one.
+    pub(crate) kept: Option<(CameraData, f32)>,
+    /// The prepared frame's, from its latch until it ends.
+    pub(crate) latched: Option<(CameraData, f32)>,
+}
+
+impl GBufferObjects {
+    /// The `MotionView` of a frame that latches `camera` at the fraction `now`.
+    pub(crate) fn motion(&self, camera: CameraData, now: f32) -> MotionView {
+        match self.kept {
+            Some((before, then)) => MotionView { before, step: MotionView::step(then, now) },
+            None => MotionView { before: camera, step: 0.0 },
+        }
+    }
+}
+
+/// `with_g_buffer`'s checks beyond `with_scene`'s, before any object is made: `desc` and
+/// `scene` have passed those.
+pub(crate) fn check(
+    device: &dyn Device,
+    desc: &RendererDesc<'_>,
+    scene: &SceneDesc<'_>,
+    g_buffer: &GBufferDesc<'_>,
+) -> Result<()> {
+    let invalid = |message| Error::new(ErrorKind::InvalidData, message);
+    let unsupported = |message| Error::new(ErrorKind::Unsupported, message);
+    let (Some(shaders), Some(stages)) = (&desc.shaders, &scene.shaders) else {
+        return Err(invalid(
+            "a renderer with a G-buffer has the renderer's and the scene's shaders",
+        ));
+    };
+    if stages.cull.is_none() {
+        return Err(invalid("a renderer with a G-buffer has the cull's shaders"));
+    }
+    if g_buffer.lights > LightRecord::MAX {
+        return Err(invalid("`GBufferDesc::lights` is at most `LightRecord::MAX`"));
+    }
+    if g_buffer.lighting.is_none() && g_buffer.lights != 0 {
+        return Err(invalid("`GBufferDesc::lights` is zero without the lighting"));
+    }
+    if device.capabilities().colour_attachments < Target::COUNT as u32 {
+        return Err(unsupported("the geometry pass has six colour attachments"));
+    }
+    if !Target::lit_format(shaders.target) {
+        return Err(unsupported("`Shaders::target` is not a lit target's format"));
+    }
+    pipeline::check_g_buffer(&g_buffer.g_buffer)?;
+    if g_buffer.lighting.is_some() {
+        todo!("the lighting's stages, pipelines and buffers: `lighting`'s")
+    }
+    Ok(())
+}
+
+/// The six colour attachments of a geometry pass: `target` cleared to `CLEAR`, and the
+/// five of `targets` cleared to zero, each a local-read attachment where `local_read`.
+fn colour_uses(target: ImageId, targets: [ImageId; 5], local_read: bool) -> [ColourUse; 6] {
+    let lit =
+        ColourUse { image: target, mip: 0, layer: 0, load: Load::Clear(CLEAR), local_read: false };
+    let mut colour = [lit; Target::COUNT];
+    for (at, image) in colour[1..].iter_mut().zip(targets) {
+        *at = ColourUse { image, mip: 0, layer: 0, load: Load::Clear([0.0; 4]), local_read };
+    }
+    colour
+}
+
+/// A geometry pass's depth, cleared to one.
+fn depth_use(image: ImageId) -> DepthUse {
+    DepthUse { image, mip: 0, layer: 0, load: Load::Clear(1.0) }
+}
+
+/// A viewport and a scissor over the whole of `extent`.
+fn whole_extent(recorder: &mut RenderRecorder<'_>, extent: Extent) {
+    recorder.set_viewport(Viewport {
+        x: 0.0,
+        y: 0.0,
+        width: extent.width as f32,
+        height: extent.height as f32,
+        near: 0.0,
+        far: 1.0,
+    });
+    recorder.set_scissor(Rect { x: 0, y: 0, extent });
+}
+
+/// Runs the providers' recorders, in the order they were given.
+fn record_draws(recorder: &mut RenderRecorder<'_>, recorders: Vec<GeometryRecording<'_>>) {
+    let mut geometry = GeometryRecorder { recorder };
+    for draws in recorders {
+        draws(&mut geometry);
+    }
+}
+
+/// The G-buffer's five transients of a frame at `extent` over a lit target of `lit`.
+pub(crate) fn transients(frame: &mut FrameDecl<'_>, extent: Extent, lit: Format) -> [ImageId; 5] {
+    Target::G_BUFFER.map(|target| {
+        frame.transient_image(&TransientImage {
+            label: target.label(),
+            format: target.format(lit),
+            extent,
+            mips: 1,
+            layers: 1,
+        })
+    })
+}
+
+/// What a renderer's geometry pass reads, by the frame's ids.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GeometryInputs {
+    /// The view of the frame, with its G-buffer.
+    pub(crate) view: FeatureView,
+    pub(crate) entries: BufferId,
+    pub(crate) places: BufferId,
+    pub(crate) turns: BufferId,
+    /// The vertex pool.
+    pub(crate) vertices: BufferId,
+    /// The skinning pre-pass's output.
+    pub(crate) skinned: BufferId,
+    pub(crate) clusters: BufferId,
+    pub(crate) materials: BufferId,
+    pub(crate) compacted: BufferId,
+    pub(crate) arguments: BufferId,
+    /// The pipelines a resident mesh has a part in, a bit for each by `Pipeline::index`.
+    pub(crate) drawn: u32,
+    pub(crate) fraction: f32,
+}
+
+/// Declares a renderer's geometry pass without the lighting (`README.md`, "The geometry
+/// pass"): the scene's draws, one for each pipeline of `inputs.drawn`, then `draws`'.
+/// `slots` are the scene's listed slots.
+pub(crate) fn declare_geometry<'f>(
+    frame: &mut FrameDecl<'f>,
+    inputs: GeometryInputs,
+    pipelines: [GraphicsPipelineHandle; Pipeline::COUNT],
+    mut slots: Vec<HeapSlot>,
+    draws: GeometryDraws<'f>,
+) -> PassId {
+    let GeometryInputs { view, entries, places, turns, vertices, skinned, clusters, .. } = inputs;
+    let (materials, compacted, arguments) = (inputs.materials, inputs.compacted, inputs.arguments);
+    let targets = view.g_buffer.expect("the renderer's view has its G-buffer");
+    let colour = colour_uses(view.target, targets, false);
+    let read = |buffer| BufferUse { buffer, access: BufferAccess::Read };
+    let mut buffers = vec![
+        read(view.camera),
+        read(entries),
+        read(places),
+        read(turns),
+        read(vertices),
+        read(skinned),
+        read(clusters),
+        read(materials),
+        BufferUse { buffer: compacted, access: BufferAccess::Index },
+        BufferUse { buffer: arguments, access: BufferAccess::Indirect },
+    ];
+    buffers.extend_from_slice(&draws.buffers);
+    slots.extend_from_slice(&draws.slots);
+    let pass = RenderPassDecl {
+        label: "cheddar::geometry",
+        colour: &colour,
+        depth: Some(depth_use(view.depth)),
+        sampled: &[],
+        buffers: &buffers,
+        slots: &slots,
+    };
+    let (extent, drawn, fraction, recorders) =
+        (view.extent, inputs.drawn, inputs.fraction, draws.recorders);
+    frame.render_pass(&pass, move |recorder| {
+        whole_extent(recorder, extent);
+        let mut skinned_before = None;
+        for pipeline in (0..).map_while(Pipeline::new) {
+            if drawn & 1 << pipeline.index() == 0 {
+                continue;
+            }
+            recorder.bind_pipeline(pipelines[pipeline.index() as usize]);
+            recorder.bind_index_buffer(compacted, 0);
+            let skinning = pipeline.has(Pipeline::SKINNED);
+            let pool = if skinning { skinned } else { vertices };
+            match skinned_before {
+                None => {
+                    recorder.push_address(0, view.camera, 0);
+                    recorder.push_address(8, entries, 0);
+                    recorder.push_address(16, places, 0);
+                    recorder.push_address(24, turns, 0);
+                    recorder.push_address(32, pool, 0);
+                    recorder.push_address(40, clusters, 0);
+                    recorder.push_address(48, materials, 0);
+                    let mut tail = [0; 8];
+                    tail[..4].copy_from_slice(&fraction.to_le_bytes());
+                    recorder.push_bytes(56, &tail);
+                }
+                Some(before) if before != skinning => recorder.push_address(32, pool, 0),
+                Some(_) => {}
+            }
+            skinned_before = Some(skinning);
+            let offset = u64::from(CullCounts::draw_offset(pipeline));
+            recorder.draw_indexed_indirect(arguments, offset, 1, IndexedIndirectArgs::BYTES);
+        }
+        record_draws(recorder, recorders);
+    })
 }

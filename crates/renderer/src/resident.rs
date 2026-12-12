@@ -187,6 +187,8 @@ struct MeshEntry {
     vertices: (u64, u64),
     indices: (u64, u64),
     skins: (u64, u64),
+    /// The pipelines its parts name, a bit for each by `Pipeline::index`.
+    pipelines: u32,
     /// From the `prepare` whose frame carries the mesh's last byte.
     resident: bool,
 }
@@ -893,6 +895,10 @@ impl Scene {
                 vertices: at[2],
                 indices: at[3],
                 skins: at[4],
+                pipelines: mesh
+                    .parts
+                    .iter()
+                    .fold(0, |bits, part| bits | 1 << part.pipeline.index()),
                 resident: false,
             };
             let records: Vec<u32> =
@@ -1458,6 +1464,35 @@ impl Scene {
     /// The latest report read.
     pub(crate) fn cull_report(&self) -> Option<CullReport> {
         self.latest
+    }
+
+    /// The pipelines a resident mesh has a part in, a bit for each by `Pipeline::index`:
+    /// those the geometry pass draws.
+    pub(crate) fn drawn_pipelines(&self) -> u32 {
+        let resident = self.meshes.values().filter(|entry| entry.resident);
+        resident.fold(0, |bits, entry| bits | entry.pipelines)
+    }
+
+    /// The heap slots a pass of frame `frame` that samples materials lists: the defaults'
+    /// once they are carried, by this frame or an earlier one, and each written texture's,
+    /// a leaving one's while `frame` is at or before the last frame that may list it
+    /// (`README.md`, "The heap", "What a pass lists"). Before the defaults are carried
+    /// their images are undefined, and a provider's draw in the geometry pass would
+    /// sample them.
+    pub(crate) fn listed_slots(&self, frame: u64) -> Vec<HeapSlot> {
+        let first = self.heap.texture_first();
+        let carried = match self.queue.iter().find(|item| item.of == Of::Defaults) {
+            // Carried whole by this frame: the arrivals pass copies them before any draw.
+            Some(item) => self.pack.as_ref().is_some_and(|pack| {
+                pack.advanced.iter().any(|&(id, done)| id == item.id && done == item.total)
+            }),
+            None => true,
+        };
+        let defaults = [first, first + 1].into_iter().filter(|_| carried);
+        let leaving = self.leaving.iter().filter(|(_, last)| *last >= frame);
+        let leaving = leaving.map(|(entry, _)| entry);
+        let textures = self.textures.values().chain(leaving).filter(|entry| entry.written);
+        defaults.chain(textures.map(|entry| entry.slot)).map(HeapSlot).collect()
     }
 
     /// The heap slots the scene has written and not cleared: the defaults' and each

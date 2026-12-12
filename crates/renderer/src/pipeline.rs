@@ -10,11 +10,13 @@ use lactose_rhi_api::{
     GraphicsPipelineDesc, GraphicsPipelineHandle, ShaderStage, StageDesc, WriteMask,
 };
 
+use crate::gbuffer::{ColourTargets, PassType, StagePair, Target};
+use crate::records::Pipeline;
 use crate::shader::{
-    CELL_SIZE_CONSTANT, CLUSTER_TRIANGLES, COMPACT_PUSH_BYTES, CULL_GROUP, CULL_PUSH_BYTES,
-    CullShaders, FINISH_PUSH_BYTES, RESET_PUSH_BYTES, SCATTER_GROUP, SCATTER_PUSH_BYTES,
-    SKIN_GROUP, SKIN_PUSH_BYTES, SceneShaders, Shaders, TAG_PUSH_BYTES, TRIANGLE_PUSH_BYTES,
-    VACATE_PUSH_BYTES,
+    AXES_CONSTANT, CELL_SIZE_CONSTANT, CLUSTER_TRIANGLES, COMPACT_PUSH_BYTES, CULL_GROUP,
+    CULL_PUSH_BYTES, CullShaders, FINISH_PUSH_BYTES, GEOMETRY_PUSH_BYTES, RESET_PUSH_BYTES,
+    SCATTER_GROUP, SCATTER_PUSH_BYTES, SKIN_GROUP, SKIN_PUSH_BYTES, SceneShaders, Shaders,
+    TAG_PUSH_BYTES, TRIANGLE_PUSH_BYTES, VACATE_PUSH_BYTES,
 };
 
 /// The depth image's format.
@@ -44,6 +46,26 @@ fn hold(
     outputs: u32,
     workgroup: Option<[u32; 3]>,
 ) -> Result<()> {
+    let row = Row { stage, push, constants, outputs, workgroup, heap: false };
+    hold_row(name, shader, &row)
+}
+
+/// A stage's row of an interface table.
+struct Row<'a> {
+    stage: ShaderStage,
+    /// The push block's bytes it may have.
+    push: &'a [u32],
+    constants: &'a [ConstantSlot],
+    outputs: u32,
+    workgroup: Option<[u32; 3]>,
+    /// Whether it may use the heap: a fragment stage of the three pass types alone, whose
+    /// heap's form and length the pipeline's creation holds to the device.
+    heap: bool,
+}
+
+/// Holds one shader's reflection to `row`, and to no input attachment.
+fn hold_row(name: &str, shader: &CookedShader, row: &Row<'_>) -> Result<()> {
+    let Row { stage, push, constants, outputs, workgroup, heap } = *row;
     if shader.stage != stage {
         return Err(refuse(name, "stage", format_args!("{:?}, not {stage:?}", shader.stage)));
     }
@@ -51,7 +73,7 @@ fn hold(
         let bytes = shader.push_bytes;
         return Err(refuse(name, "push block", format_args!("{bytes} bytes, not {push:?}")));
     }
-    if shader.heap.is_some() {
+    if shader.heap.is_some() && !heap {
         return Err(refuse(name, "heap", "the interface uses none"));
     }
     for slot in &shader.constants {
@@ -194,4 +216,60 @@ pub(crate) fn make_cull(
         }
     }
     Ok([made[0], made[1], made[2], made[3]])
+}
+
+/// Holds the G-buffer pass type's two stages to their rows of "The G-buffer's shader
+/// interface": the vertex stage's head, constants 0 and 1 and no heap; the fragment
+/// stage's head and constant 1, no input and the five targets' outputs.
+pub(crate) fn check_g_buffer(stages: &StagePair<'_>) -> Result<()> {
+    let cell = ConstantSlot { id: CELL_SIZE_CONSTANT, ty: ConstantType::Float };
+    let axes = ConstantSlot { id: AXES_CONSTANT, ty: ConstantType::Uint };
+    let push = [GEOMETRY_PUSH_BYTES];
+    let vertex = ShaderStage::Vertex;
+    hold("G-buffer vertex", stages.vertex, vertex, &push, &[cell, axes], 0, None)?;
+    let row = Row {
+        stage: ShaderStage::Fragment,
+        push: &push,
+        constants: &[axes],
+        outputs: Target::G_BUFFER_MASK,
+        workgroup: None,
+        heap: true,
+    };
+    hold_row("G-buffer fragment", stages.fragment, &row)
+}
+
+/// The G-buffer pass type's sixteen pipelines, by `Pipeline::index`, over a lit target of
+/// `lit`: each stage specialised by its axes, the vertex stage also by the cell size. On
+/// an error nothing is left made.
+pub(crate) fn make_g_buffer(
+    device: &dyn Device,
+    stages: &StagePair<'_>,
+    lit: Format,
+) -> Result<[GraphicsPipelineHandle; Pipeline::COUNT]> {
+    let colour = ColourTargets::of(PassType::GBuffer, lit);
+    let cell =
+        Constant { id: CELL_SIZE_CONSTANT, value: ConstantValue::Float(RenderPosition::CELL_SIZE) };
+    let mut made = Vec::with_capacity(Pipeline::COUNT);
+    for pipeline in (0..).map_while(Pipeline::new) {
+        let axes = Constant { id: AXES_CONSTANT, value: ConstantValue::Uint(pipeline.index()) };
+        let desc = GraphicsPipelineDesc {
+            label: "cheddar::g-buffer",
+            vertex: StageDesc { shader: stages.vertex, constants: &[cell, axes] },
+            fragment: Some(StageDesc { shader: stages.fragment, constants: &[axes] }),
+            colour: colour.as_slice(),
+            depth: Some(PassType::GBuffer.depth()),
+            cull: pipeline.cull(),
+        };
+        match device.create_graphics_pipeline(&desc) {
+            Ok(one) => made.push(one),
+            Err(error) => {
+                for pipeline in made {
+                    // A pipeline no submit has used is destroyed without refusal.
+                    let _ = device.destroy_graphics_pipeline(pipeline);
+                }
+                return Err(error);
+            }
+        }
+    }
+    Ok(made.try_into().expect("sixteen pipelines"))
 }

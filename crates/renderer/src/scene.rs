@@ -471,7 +471,7 @@ impl Renderer {
         desc: &RendererDesc<'_>,
         scene: &SceneDesc<'_>,
     ) -> Result<Self> {
-        Self::make(device, desc, Some(scene))
+        Self::make(device, desc, Some(scene), None)
     }
 
     /// Takes a region's arrival (decision 5.7): reserves, in every pool at once, what the
@@ -727,7 +727,9 @@ pub(crate) fn make(
             device,
         )?,
     ];
-    let skinned = made.buffer("cheddar::skinned", guarded(scene.skinned_vertices), read, device)?;
+    // A copy's destination for the seed of a renderer with a G-buffer.
+    let skinned =
+        made.buffer("cheddar::skinned", guarded(scene.skinned_vertices), filled, device)?;
     let has_cull = scene.shaders.is_some_and(|shaders| shaders.cull.is_some());
     let cull = if has_cull {
         let ranges = PipelineRange::table(&scene.triangles).expect("`check` holds the table");

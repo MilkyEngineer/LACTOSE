@@ -21,11 +21,11 @@ use lactose_render_graph::{
     RenderGraph,
 };
 use lactose_renderer::{
-    CameraLatch, CullShaders, FrameView, HeapLayout, InstancePlace, InstanceTurn, Material,
-    MaterialRecord, MaterialTexture, MemoryReport, Mesh, MeshCluster, MeshLevel, MeshPart, Opened,
-    Pipeline, Pool, Projection, RegionArrival, Renderer, RendererDesc, SceneDesc, SceneInstance,
-    SceneShaders, Shaders, SkinVertex, StaticBlock, StaticInstance, Texture, TextureFormat,
-    TextureUse, Vertex, shader,
+    CameraLatch, CullShaders, FrameView, GBufferDesc, HeapLayout, InstancePlace, InstanceTurn,
+    Material, MaterialRecord, MaterialTexture, MemoryReport, Mesh, MeshCluster, MeshLevel,
+    MeshPart, Opened, Pipeline, Pool, Projection, RegionArrival, Renderer, RendererDesc, SceneDesc,
+    SceneInstance, SceneShaders, Shaders, SkinVertex, StaticBlock, StaticInstance, Texture,
+    TextureFormat, TextureUse, Vertex, shader,
 };
 use lactose_rhi_api::{
     AddressMode, BufferCopy, BufferDesc, BufferHandle, BufferState, BufferUsage, CookedShader,
@@ -36,6 +36,8 @@ use lactose_task::JobContext;
 
 use crate::common::logged::Logged;
 use crate::common::{PATIENCE, TARGET, executor, in_job, key, null_shader, null_shaders, ok};
+
+mod geometry;
 
 /// The dynamic slots, `D`, and the static, `S`.
 const D: u32 = 8;
@@ -83,6 +85,15 @@ fn stages() -> [CookedShader; 2] {
 /// `Renderer::with_scene` on `device` with null's shaders and the scene's, `edit` applied to
 /// the capacities first.
 fn make(device: Arc<dyn Device>, edit: impl FnOnce(&mut SceneDesc<'_>)) -> Result<Renderer> {
+    make_with(device, edit, None)
+}
+
+/// `make`, or with `g_buffer` `Renderer::with_g_buffer`.
+fn make_with(
+    device: Arc<dyn Device>,
+    edit: impl FnOnce(&mut SceneDesc<'_>),
+    g_buffer: Option<&GBufferDesc<'_>>,
+) -> Result<Renderer> {
     let [scatter, vertex, fragment] = null_shaders();
     let shaders =
         Shaders { scatter: &scatter, vertex: &vertex, fragment: &fragment, target: TARGET };
@@ -91,7 +102,10 @@ fn make(device: Arc<dyn Device>, edit: impl FnOnce(&mut SceneDesc<'_>)) -> Resul
     let mut scene = capacities(4096);
     scene.shaders = Some(SceneShaders { tag: &tag, vacate: &vacate, skin: None, cull: None });
     edit(&mut scene);
-    Renderer::with_scene(device, &desc, &scene)
+    match g_buffer {
+        Some(g_buffer) => Renderer::with_g_buffer(device, &desc, &scene, g_buffer),
+        None => Renderer::with_scene(device, &desc, &scene),
+    }
 }
 
 /// `make` with no edit, but with `tag` and `vacate` for the scene's stages.
@@ -321,6 +335,10 @@ struct Rig {
     plans: u32,
     /// The rows of the next frame's server pass.
     rows: Option<(u32, Vec<InstanceRow>)>,
+    /// The boom the next frame latches.
+    boom: f32,
+    /// The fraction the next frame is declared at.
+    fraction: f32,
 }
 
 impl Rig {
@@ -329,11 +347,25 @@ impl Rig {
     }
 
     fn on(device: Arc<Logged>, edit: impl FnOnce(&mut SceneDesc<'_>)) -> Self {
+        Self::made(device, edit, None)
+    }
+
+    /// A rig of `make_with`'s renderer.
+    fn made(
+        device: Arc<Logged>,
+        edit: impl FnOnce(&mut SceneDesc<'_>),
+        g_buffer: Option<&GBufferDesc<'_>>,
+    ) -> Self {
         let mut sized = [0; TABLES];
-        let renderer = ok(make(device.clone(), |desc| {
-            edit(desc);
-            sized = sizes(desc);
-        }));
+        let made = make_with(
+            device.clone(),
+            |desc| {
+                edit(desc);
+                sized = sizes(desc);
+            },
+            g_buffer,
+        );
+        let renderer = ok(made);
         let readbacks = sized
             .iter()
             .map(|&size| {
@@ -372,6 +404,8 @@ impl Rig {
             readbacks,
             plans: 0,
             rows: None,
+            boom: 4.0,
+            fraction: 1.0,
         }
     }
 
@@ -439,8 +473,8 @@ impl Rig {
         self.renderer.prepare()?;
         let heap = self.device.take_heap();
         between(&mut self.renderer);
-        let recorded =
-            record(&self.renderer, &mut self.graph, self.target, &self.readbacks, ready, ctx);
+        let view = (self.target, self.fraction);
+        let recorded = record(&self.renderer, &mut self.graph, view, &self.readbacks, ready, ctx);
         let (recorded, fresh) = match recorded {
             Ok(recorded) => recorded,
             Err(error) => {
@@ -452,7 +486,7 @@ impl Rig {
         let latch = CameraLatch {
             pivot: RenderPosition::default(),
             input: &self.input,
-            boom: 4.0,
+            boom: self.boom,
             projection: PROJECTION,
         };
         self.renderer.latch(&latch)?;
@@ -510,7 +544,7 @@ impl Rig {
 fn record(
     renderer: &Renderer,
     graph: &mut RenderGraph,
-    image: ImageHandle,
+    (image, fraction): (ImageHandle, f32),
     readbacks: &[(BufferHandle, u64)],
     ready: Option<TimelinePoint>,
     ctx: &mut JobContext<'_>,
@@ -540,7 +574,7 @@ fn record(
             })
         })
         .collect();
-    let view = FrameView { target, extent: EXTENT, fraction: 1.0 };
+    let view = FrameView { target, extent: EXTENT, fraction };
     let declared = renderer.declare(&mut decl, &view)?;
     let scene = declared.scene.expect("a renderer with a scene");
     let sources = [

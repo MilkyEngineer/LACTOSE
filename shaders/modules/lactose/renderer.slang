@@ -169,3 +169,82 @@ public float3 centre(InstancePlace* place, float fraction, int3 cell, float cell
     float3 to = relative_at(place.current_cell, place.current_offset, cell, cell_size);
     return from + (to - from) * fraction;
 }
+
+// 72 bytes: `MaterialRecord`. A texture word is the heap slot in its low 24 bits and the
+// sampler's index in its high 8, one word for each `TextureUse`: the base colour, the normal,
+// the surface and the emissive texture.
+public struct MaterialRecord
+{
+    public float base_colour[4];
+    public float emissive[3];
+    public float alpha_cutoff;
+    public float metallic;
+    public float roughness;
+    public float normal_scale;
+    public float occlusion;
+    public uint textures[4];
+    public uint surface;
+    public uint reserved;
+};
+
+// `MaterialRecord::SLOT_BITS`.
+public static const uint SLOT_BITS = 24;
+
+// 32 bytes: `Vertex`, of the vertex pool and of the skinning pre-pass's output.
+public struct Vertex
+{
+    public float position[3];
+    public float normal[3];
+    public float uv[2];
+};
+
+// 88 bytes at byte 208 of the camera buffer of a renderer with a G-buffer: `MotionView`.
+public struct MotionView
+{
+    public CameraData before;
+    public float step;
+    public uint reserved;
+};
+
+// 296 bytes: a G-buffer renderer's camera buffer, `MotionView::VIEW_BYTES`.
+public struct GeometryView
+{
+    public ViewData view;
+    public MotionView motion;
+};
+
+// `Pipeline`'s four axes.
+public static const uint ALPHA_TESTED = 1;
+public static const uint TWO_SIDED = 2;
+public static const uint SKINNED_PIPELINE = 4;
+public static const uint VERTEX_DEFORMED = 8;
+
+// `InstanceTurn::drawn`: `normalize(p + (c' - p) * fraction)`, `c'` the current rotation
+// negated where its dot product with the previous one is negative, `x y z w`.
+public float4 turn_drawn(InstanceTurn* turn, float fraction)
+{
+    float4 p = float4(turn.previous[0], turn.previous[1], turn.previous[2], turn.previous[3]);
+    float4 c = float4(turn.current[0], turn.current[1], turn.current[2], turn.current[3]);
+    if (dot(p, c) < 0.0)
+        c = -c;
+    float4 q = p + (c - p) * fraction;
+    return q / sqrt(dot(q, q));
+}
+
+// `CellTransform::apply`'s rotation: `v` turned by the unit quaternion `q`.
+public float3 rotate(float4 q, float3 v)
+{
+    float3 inner = cross(q.xyz, v) + q.w * v;
+    return v + 2.0 * cross(q.xyz, inner);
+}
+
+// `SceneInstance::drawn(fraction, cell)` and `DrawnInstance::apply(vertex)`: the vertex,
+// scaled, turned and moved to its instance's place at `fraction`, in metres from the centre of
+// `cell`.
+public float3 drawn_apply(
+    InstancePlace* place, InstanceTurn* turn, float fraction, int3 cell, float cell_size,
+    float3 vertex)
+{
+    float3 position = centre(place, fraction, cell, cell_size);
+    return position + rotate(turn_drawn(turn, fraction), vertex * place.scale);
+}
