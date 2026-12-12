@@ -506,6 +506,7 @@ impl Rig {
     /// An incremental server pass for the next frame that writes `rows` and removes
     /// nothing: every row it does not write stays in the scene, where a full pass would
     /// free its slot.
+    #[cfg(target_os = "macos")]
     fn part(&mut self, rows: &[InstanceRow]) {
         assert!(self.next.is_none(), "one pass a frame");
         self.next = Some((rows.to_vec(), Vec::new(), false));
