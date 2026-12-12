@@ -1,11 +1,12 @@
 //! The snapshot bytes (`README.md`, "The snapshot bytes"): a four-byte tag, then the
 //! postcard encoding of the bookkeeping and every serialised part of Rapier's world, with
-//! the collider set's shapes carried as `Shape` values.
+//! the collider set's shapes carried as `Shape` values and a bound collision's as its
+//! `MeshVersion`.
 //!
 //! Rapier's `ColliderSet` keeps its fields private, so the shapes are swapped through an
 //! image of its serde layout: the set is encoded with Rapier's own derive, decoded as
 //! [`SetImage`] (whose fields mirror the set's, in order, with the shape type a parameter),
-//! and each `SharedShape` exchanged for the `Shape` it was built from. Reading runs the
+//! and each `SharedShape` exchanged for the [`Slot`] that stands for it. Reading runs the
 //! same exchange backwards and decodes the result with Rapier's derive. Postcard is not
 //! self-describing, so the image is correct exactly when its field order and types match
 //! the pinned Rapier's; the round-trip test of the collider set's bytes checks it.
@@ -13,33 +14,80 @@
 //! The copy a prediction slot holds ([`WorldCopy`]) is the same parts cloned, written
 //! through the same encoder when its bytes are asked for.
 
+use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::Arc;
 
 use lactose_core::{Error, ErrorKind, Result};
-use lactose_physics_api::{BackendCopy, Shape};
+use lactose_physics_api::{BackendCopy, MeshVersion, Shape};
 use rapier3d_f64::dynamics::{
     CCDSolver, ImpulseJointSet, IntegrationParameters, IslandManager, MultibodyJointSet,
     RigidBodySet, SoftBodySet, SoftMeshRef,
 };
 use rapier3d_f64::geometry::{
-    BroadPhaseBvh, ColliderChanges, ColliderFlags, ColliderHandle, ColliderMassProps,
+    BroadPhaseBvh, Collider, ColliderChanges, ColliderFlags, ColliderHandle, ColliderMassProps,
     ColliderMaterial, ColliderParent, ColliderPosition, ColliderSet, ColliderType,
     ModifiedColliders, NarrowPhase, SharedShape,
 };
 use rapier3d_f64::math::Vector;
 use rapier3d_f64::pipeline::{CollisionPipeline, PhysicsPipeline, PhysicsWorld};
 use rayon::ThreadPool;
+use serde::de::{self, Deserializer, Visitor};
+use serde::ser::Serializer;
 use serde::{Deserialize, Serialize};
 
 use crate::backend::Rapier;
-use crate::book::{Book, Plain};
-use crate::convert::{key_code, shape_of, shared_shape};
+use crate::book::{Book, Key, Plain};
+use crate::collision::{Bound, Collisions};
+use crate::convert::{key_code, key_from_code, shape_of, shared_shape};
 
 /// The first bytes of every snapshot: the format and its version.
 const TAG: &[u8; 4] = b"LPR1";
 
 fn invalid(message: &'static str) -> Error {
     Error::new(ErrorKind::InvalidData, message)
+}
+
+/// What stands in a collider's shape slot: a primitive's value, as `Plain` writes it, or a
+/// bound collision's version, as `MeshVersion::encode` writes it. Each is a byte string,
+/// told apart on reading by its length.
+enum Slot {
+    Shape(Plain<Shape>),
+    Mesh(MeshVersion),
+}
+
+const _: () = assert!(size_of::<Shape>() != MeshVersion::ENCODED_LEN);
+
+impl Serialize for Slot {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Shape(shape) => shape.serialize(serializer),
+            Self::Mesh(version) => serializer.serialize_bytes(&version.encode()),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Slot {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Bytes;
+        impl Visitor<'_> for Bytes {
+            type Value = Slot;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "a shape's {} bytes or a mesh version's", size_of::<Shape>())
+            }
+            fn visit_bytes<E: de::Error>(self, bytes: &[u8]) -> Result<Slot, E> {
+                if let Ok(version) = <[u8; MeshVersion::ENCODED_LEN]>::try_from(bytes) {
+                    return MeshVersion::decode(version)
+                        .map(Slot::Mesh)
+                        .ok_or_else(|| E::custom("not the bytes of a mesh version"));
+                }
+                bytemuck::checked::try_pod_read_unaligned(bytes)
+                    .map(|shape| Slot::Shape(Plain(shape)))
+                    .map_err(|_| E::custom("not the bytes of a row value"))
+            }
+        }
+        deserializer.deserialize_bytes(Bytes)
+    }
 }
 
 /// Rapier's `Collider`, field for field, with the shape type a parameter.
@@ -84,17 +132,18 @@ struct SetImage<S> {
 }
 
 impl<S> SetImage<S> {
-    /// The image with each shape exchanged by `swap`, or `None` when one cannot be.
-    fn map<T>(self, swap: impl Fn(S) -> Option<T>) -> Option<SetImage<T>> {
+    /// The image with each shape exchanged by `swap`, which is given the collider's handle
+    /// and `user_data` with it, or the first error `swap` returns.
+    fn map<T>(self, mut swap: impl FnMut((u32, u32), u128, S) -> Result<T>) -> Result<SetImage<T>> {
         let mut items = Vec::with_capacity(self.colliders.items.len());
-        for entry in self.colliders.items {
+        for (index, entry) in (0..).zip(self.colliders.items) {
             items.push(match entry {
                 EntryImage::Free { next_free } => EntryImage::Free { next_free },
                 EntryImage::Occupied { generation, value: c } => EntryImage::Occupied {
                     generation,
                     value: ColliderImage {
                         coll_type: c.coll_type,
-                        shape: swap(c.shape)?,
+                        shape: swap((index, generation), c.user_data, c.shape)?,
                         mprops: c.mprops,
                         changes: c.changes,
                         parent: c.parent,
@@ -109,7 +158,7 @@ impl<S> SetImage<S> {
                 },
             });
         }
-        Some(SetImage {
+        Ok(SetImage {
             colliders: ArenaImage {
                 items,
                 generation: self.colliders.generation,
@@ -119,6 +168,14 @@ impl<S> SetImage<S> {
             modified_colliders: self.modified_colliders,
             removed_colliders: self.removed_colliders,
         })
+    }
+
+    /// The image of the collider at `handle`, if the arena holds it.
+    fn collider_mut(&mut self, (index, generation): (u32, u32)) -> Option<&mut ColliderImage<S>> {
+        match self.colliders.items.get_mut(usize::try_from(index).ok()?)? {
+            EntryImage::Occupied { generation: held, value } if *held == generation => Some(value),
+            _ => None,
+        }
     }
 }
 
@@ -132,7 +189,7 @@ struct WorldRef<'a> {
     broad_phase: &'a BroadPhaseBvh,
     narrow_phase: &'a NarrowPhase,
     bodies: &'a RigidBodySet,
-    colliders: SetImage<Plain<Shape>>,
+    colliders: SetImage<Slot>,
     impulse_joints: &'a ImpulseJointSet,
     multibody_joints: &'a MultibodyJointSet,
     soft_bodies: &'a SoftBodySet,
@@ -148,38 +205,182 @@ struct WorldOwned {
     broad_phase: BroadPhaseBvh,
     narrow_phase: NarrowPhase,
     bodies: RigidBodySet,
-    colliders: SetImage<Plain<Shape>>,
+    colliders: SetImage<Slot>,
     impulse_joints: ImpulseJointSet,
     multibody_joints: MultibodyJointSet,
     soft_bodies: SoftBodySet,
 }
 
-/// The collider set with its shapes as values. Fails on a shape this crate did not build,
-/// which no call can put in the world.
-fn shapes_out(colliders: &ColliderSet) -> Result<SetImage<Plain<Shape>>> {
+/// The collisions unbound since the last step, written after the world only when there
+/// are any, as (collider index, generation, key code) in handle order.
+type Unbound = Vec<(u32, u32, u128)>;
+
+/// Rapier's encoding of `colliders`, decoded as the image, with each shape as built.
+fn image_of(colliders: &ColliderSet) -> Result<SetImage<SharedShape>> {
     let bytes =
         postcard::to_allocvec(colliders).map_err(|_| invalid("the collider set did not encode"))?;
-    let image: SetImage<SharedShape> = postcard::from_bytes(&bytes)
-        .map_err(|_| invalid("the collider set's image does not match the solver's layout"))?;
-    image
-        .map(|shape| shape_of(&shape).map(Plain))
-        .ok_or_else(|| invalid("a collider's shape is not one this backend builds"))
+    postcard::from_bytes(&bytes)
+        .map_err(|_| invalid("the collider set's image does not match the solver's layout"))
 }
 
-/// The collider set from its image, each shape built from its value by the constructor
-/// `set_collider` uses.
-fn shapes_in(image: SetImage<Plain<Shape>>) -> Result<ColliderSet> {
-    let image = image
-        .map(|Plain(shape)| shape.validate().is_ok().then(|| shared_shape(&shape)))
-        .ok_or_else(|| invalid("a carried shape is not a valid Shape"))?;
+/// The collider set with each shape as its slot: a value, or the version of the collision
+/// whose collider `meshes` names by handle. Fails on a shape this crate did not build,
+/// which no call can put in the world.
+fn shapes_out(
+    colliders: &ColliderSet,
+    meshes: &BTreeMap<(u32, u32), MeshVersion>,
+) -> Result<SetImage<Slot>> {
+    let image = if meshes.is_empty() { image_of(colliders)? } else { stand_in(colliders, meshes)? };
+    image.map(|handle, _, shape| match meshes.get(&handle) {
+        Some(&version) => Ok(Slot::Mesh(version)),
+        None => shape_of(&shape)
+            .map(|shape| Slot::Shape(Plain(shape)))
+            .ok_or_else(|| invalid("a collider's shape is not one this backend builds")),
+    })
+}
+
+/// The image of `colliders` with no triangle mesh encoded: Rapier's derive writes a shape
+/// whole, so on a clone each bound collision's shape is swapped for a ball first, and what
+/// the swap marked is unmarked in the image.
+///
+/// The backend changes a bound collision's collider at its insert alone, so the collider
+/// is either as inserted, every change flag set and in the modified list, or as a step
+/// left it, no flag set and not listed. The swap sets `SHAPE` and, on the second, the
+/// listing flag and lists it last; the image is given back the state it had.
+fn stand_in(
+    colliders: &ColliderSet,
+    meshes: &BTreeMap<(u32, u32), MeshVersion>,
+) -> Result<SetImage<SharedShape>> {
+    let mut swapped = colliders.clone();
+    for &(index, generation) in meshes.keys() {
+        let handle = ColliderHandle::from_raw_parts(index, generation);
+        let collider = swapped
+            .get_mut(handle)
+            .ok_or_else(|| invalid("a bound collision's collider is not in the solver"))?;
+        collider.set_shape(SharedShape::ball(0.0));
+    }
+    let mut image = image_of(&swapped)?;
+    let swap_marks = ColliderChanges::SHAPE | ColliderChanges::IN_MODIFIED_SET;
+    let mut listed = Vec::new();
+    for &handle in meshes.keys() {
+        let collider = image
+            .collider_mut(handle)
+            .ok_or_else(|| invalid("a bound collision's collider is not in the solver"))?;
+        if collider.changes == swap_marks {
+            collider.changes = ColliderChanges::empty();
+            listed.push(ColliderHandle::from_raw_parts(handle.0, handle.1));
+        } else if collider.changes != ColliderChanges::all() {
+            return Err(invalid("a bound collision's collider was changed after its insert"));
+        }
+    }
+    let modified = &image.modified_colliders;
+    let kept = modified.len().checked_sub(listed.len());
+    let Some(kept) = kept.filter(|&kept| modified[kept..] == listed[..]) else {
+        return Err(invalid("a bound collision's collider was changed after its insert"));
+    };
+    // The list has no constructor but its decoder, whose encoding is the handles'.
+    image.modified_colliders = postcard::from_bytes(
+        &postcard::to_allocvec(&modified[..kept]).map_err(|_| invalid("a list did not encode"))?,
+    )
+    .map_err(|_| invalid("a list did not decode"))?;
+    Ok(image)
+}
+
+/// The collider set from its image, each primitive built from its value by the
+/// constructor `set_collider` uses and each collision's collider the one `live` has bound
+/// under the collider's key at the slot's version, with the change flags the image
+/// records, and the collisions so taken. Fails with `NotFound` for a collision `live` does
+/// not hold so.
+///
+/// Rapier's decoder builds every shape it reads anew, so a collision's slot is decoded as
+/// a ball, and the collider `live` holds, which shares the structure's `Arc`, is put in
+/// its place afterwards. The stand-in is decoded marked as listed among the modified
+/// colliders, so putting the collider in lists nothing: the list is the image's.
+fn shapes_in(image: SetImage<Slot>, live: &Rapier) -> Result<(ColliderSet, Collisions)> {
+    let mut taken = Collisions::default();
+    let mut image = image.map(|(index, generation), code, slot| match slot {
+        Slot::Shape(Plain(shape)) => {
+            shape.validate().map_err(|_| invalid("a carried shape is not a valid Shape"))?;
+            Ok(shared_shape(&shape))
+        }
+        Slot::Mesh(version) => {
+            let key = key_from_code(code).ok_or_else(|| invalid("a collision with no key"))?;
+            let Some(bound) =
+                live.collisions.bound.get(&Key(key)).filter(|bound| bound.version == version)
+            else {
+                return Err(Error::new(
+                    ErrorKind::NotFound,
+                    "the bytes name a collision this backend has not bound at that version",
+                ));
+            };
+            let collider = ColliderHandle::from_raw_parts(index, generation);
+            let mesh = Arc::clone(&bound.mesh);
+            // Settled as the image records it, below.
+            let bound = Bound { version, mesh, collider, settled: false };
+            if taken.bound.insert(Key(key), bound).is_some() {
+                return Err(invalid("the bytes name one collision twice"));
+            }
+            Ok(SharedShape::ball(0.0))
+        }
+    })?;
+    let mut placed = Vec::with_capacity(taken.bound.len());
+    for (key, bound) in &mut taken.bound {
+        let stand_in = image
+            .collider_mut(bound.collider.into_raw_parts())
+            .ok_or_else(|| invalid("a collision's collider is not in the set"))?;
+        bound.settled = match stand_in.changes {
+            changes if changes == ColliderChanges::empty() => true,
+            changes if changes == ColliderChanges::all() => false,
+            _ => return Err(invalid("a bound collision's collider was changed after its insert")),
+        };
+        stand_in.changes |= ColliderChanges::IN_MODIFIED_SET;
+        // `shapes_in`'s caller found the key bound in `live` at this version.
+        let held = &live.collisions.bound[key];
+        let collider = live
+            .world
+            .colliders
+            .get(held.collider)
+            .ok_or_else(|| invalid("a bound collision's collider is not in the solver"))?;
+        placed.push((bound.collider, settled_as(collider, held.settled, bound.settled, live)));
+    }
     let bytes =
         postcard::to_allocvec(&image).map_err(|_| invalid("the collider set did not encode"))?;
-    postcard::from_bytes(&bytes).map_err(|_| invalid("not the bytes of a collider set"))
+    let mut colliders: ColliderSet =
+        postcard::from_bytes(&bytes).map_err(|_| invalid("not the bytes of a collider set"))?;
+    for (handle, collider) in placed {
+        let slot = colliders.get_mut(handle).ok_or_else(|| invalid("a collider was lost"))?;
+        *slot = collider;
+    }
+    Ok((colliders, taken))
+}
+
+/// `collider`, a bound collision's in `live`, whose change flags are clear when `settled`
+/// and all set otherwise, with its flags clear when `wanted` and all set otherwise. Every
+/// field but the flags is the same for every world that binds the key at a version, and
+/// the shape is the structure's own `Arc` in each. The flags are set by
+/// `Collider::copy_from`, and only a step clears them, so a settled collider for a world
+/// that has not stepped since the bind is one stepped alone in a world of its own, on the
+/// solver pool.
+fn settled_as(collider: &Collider, settled: bool, wanted: bool, live: &Rapier) -> Collider {
+    let mut taken = collider.clone();
+    match (settled, wanted) {
+        (true, true) | (false, false) => {}
+        (true, false) => taken.copy_from(collider),
+        (false, true) => {
+            let mut alone = PhysicsWorld::new();
+            alone.set_thread_pool(Some(Arc::clone(&live.pool)));
+            let handle = alone.insert_collider(taken, None);
+            live.pool.install(|| alone.step());
+            taken = alone.colliders[handle].clone();
+        }
+    }
+    taken
 }
 
 /// What the bytes are written from, by reference: the live world's parts or a copy's.
 struct Parts<'a> {
     book: &'a Book,
+    collisions: &'a Collisions,
     gravity: Vector,
     integration_parameters: &'a IntegrationParameters,
     islands: &'a IslandManager,
@@ -193,9 +394,10 @@ struct Parts<'a> {
 }
 
 impl<'a> Parts<'a> {
-    fn of(book: &'a Book, world: &'a PhysicsWorld) -> Self {
+    fn of(book: &'a Book, collisions: &'a Collisions, world: &'a PhysicsWorld) -> Self {
         Self {
             book,
+            collisions,
             gravity: world.gravity,
             integration_parameters: &world.integration_parameters,
             islands: &world.islands,
@@ -211,7 +413,7 @@ impl<'a> Parts<'a> {
 }
 
 pub(crate) fn write(backend: &Rapier, out: &mut Vec<u8>) -> Result<()> {
-    encode(&Parts::of(&backend.book, &backend.world), out)
+    encode(&Parts::of(&backend.book, &backend.collisions, &backend.world), out)
 }
 
 fn encode(parts: &Parts<'_>, out: &mut Vec<u8>) -> Result<()> {
@@ -223,14 +425,27 @@ fn encode(parts: &Parts<'_>, out: &mut Vec<u8>) -> Result<()> {
         broad_phase: parts.broad_phase,
         narrow_phase: parts.narrow_phase,
         bodies: parts.bodies,
-        colliders: shapes_out(parts.colliders)?,
+        colliders: shapes_out(parts.colliders, &parts.collisions.by_collider())?,
         impulse_joints: parts.impulse_joints,
         multibody_joints: parts.multibody_joints,
         soft_bodies: parts.soft_bodies,
     };
+    let unbound: Unbound = parts
+        .collisions
+        .unbound
+        .iter()
+        .map(|(&(index, generation), &key)| (index, generation, key_code(key)))
+        .collect();
     let start = out.len();
     out.extend_from_slice(TAG);
-    if postcard::serialize_with_flavor(&image, Append(out)).is_err() {
+    let written = postcard::serialize_with_flavor(&image, Append(out)).and_then(|()| {
+        if unbound.is_empty() {
+            Ok(())
+        } else {
+            postcard::serialize_with_flavor(&unbound, Append(out))
+        }
+    });
+    if written.is_err() {
         out.truncate(start);
         return Err(invalid("the physics world did not encode"));
     }
@@ -259,9 +474,10 @@ impl postcard::ser_flavors::Flavor for Append<'_> {
 }
 
 /// The copy a prediction slot holds (`README.md`, "The copy"; D143): every set of the world
-/// cloned whole, and the bookkeeping, each collider's shape shared with the world it was
-/// taken of, since a shape is never changed once built. The pipelines and the CCD solver
-/// are workspace, as the bytes treat them, and are not copied.
+/// cloned whole, the bookkeeping, and the collisions, each collider's shape shared with the
+/// world it was taken of, since a shape is never changed once built, and each bound
+/// structure held by a clone of its `Arc`. The pipelines and the CCD solver are workspace,
+/// as the bytes treat them, and are not copied.
 ///
 /// A whole clone carries what the bytes skip: the narrow phase's pool of up to 2,048
 /// retired contact pairs, which a restore from bytes empties and a restore from a copy
@@ -271,6 +487,7 @@ impl postcard::ser_flavors::Flavor for Append<'_> {
 /// taken in 189 µs and dropped in 111 µs where the write took 179 µs (one-minute load 10).
 pub(crate) struct WorldCopy {
     book: Book,
+    collisions: Collisions,
     gravity: Vector,
     integration_parameters: IntegrationParameters,
     islands: IslandManager,
@@ -283,9 +500,9 @@ pub(crate) struct WorldCopy {
     soft_bodies: SoftBodySet,
 }
 
-/// A copy of `backend`'s world and bookkeeping. Refuses, with the write's error, a
-/// collider whose shape this backend did not build, which is what the write refuses of
-/// the world's data, so that encoding the copy later cannot fail on it.
+/// A copy of `backend`'s world, bookkeeping and collisions. Refuses, with the write's
+/// error, a collider whose shape this backend did not build, which is what the write
+/// refuses of the world's data, so that encoding the copy later cannot fail on it.
 pub(crate) fn copy(backend: &Rapier) -> Result<WorldCopy> {
     // Every field named, so that a field a Rapier bump adds fails the build here rather
     // than being left out of the copy.
@@ -304,11 +521,17 @@ pub(crate) fn copy(backend: &Rapier) -> Result<WorldCopy> {
         soft_bodies,
         ccd_solver: _,
     } = &backend.world;
-    if colliders.iter().any(|(_, collider)| shape_of(collider.shared_shape()).is_none()) {
+    let meshes = backend.collisions.by_collider();
+    let unbuilt = colliders.iter().any(|(handle, collider)| {
+        !meshes.contains_key(&handle.into_raw_parts())
+            && shape_of(collider.shared_shape()).is_none()
+    });
+    if unbuilt {
         return Err(invalid("a collider's shape is not one this backend builds"));
     }
     Ok(WorldCopy {
         book: backend.book.clone(),
+        collisions: backend.collisions.clone(),
         gravity: *gravity,
         integration_parameters: *integration_parameters,
         islands: islands.clone(),
@@ -351,12 +574,18 @@ impl WorldCopy {
     pub(crate) fn book(&self) -> &Book {
         &self.book
     }
+
+    /// The collisions the copy holds.
+    pub(crate) fn collisions(&self) -> &Collisions {
+        &self.collisions
+    }
 }
 
 impl BackendCopy for WorldCopy {
     fn encode(&self, out: &mut Vec<u8>) {
         let parts = Parts {
             book: &self.book,
+            collisions: &self.collisions,
             gravity: self.gravity,
             integration_parameters: &self.integration_parameters,
             islands: &self.islands,
@@ -369,22 +598,40 @@ impl BackendCopy for WorldCopy {
             soft_bodies: &self.soft_bodies,
         };
         // The shapes were checked when the copy was taken; what else the write refuses
-        // (the encoder, the collider image's layout) is the build's, which the round-trip
-        // test holds.
+        // (the encoder, the collider image's layout, a collision's collider changed after
+        // its insert) is the build's, which the round-trip tests hold.
         if let Err(error) = encode(&parts, out) {
             panic!("a copy of the physics world did not encode: {error}");
         }
     }
 }
 
-/// The world and bookkeeping `bytes` hold, checked against each other, with a fresh
-/// pipeline on `pool`.
-pub(crate) fn read(bytes: &[u8], pool: &Arc<ThreadPool>) -> Result<(PhysicsWorld, Book)> {
+/// The world, bookkeeping and collisions `bytes` hold, checked against each other, with a
+/// fresh pipeline on `live`'s pool, each collision's collider taken from `live`. Fails with
+/// `NotFound` when the bytes name a collision `live` does not hold under the same key and
+/// version.
+pub(crate) fn read(bytes: &[u8], live: &Rapier) -> Result<(PhysicsWorld, Book, Collisions)> {
     let body = bytes.strip_prefix(TAG).ok_or_else(|| invalid("not a physics snapshot"))?;
     let (image, rest): (WorldOwned, _) =
         postcard::take_from_bytes(body).map_err(|_| invalid("not the bytes of a physics world"))?;
-    if !rest.is_empty() {
-        return Err(invalid("bytes after the physics world"));
+    let unbound: Unbound = if rest.is_empty() {
+        Vec::new()
+    } else {
+        let after = || invalid("bytes after the physics world");
+        let (unbound, rest): (Unbound, _) = postcard::take_from_bytes(rest).map_err(|_| after())?;
+        // Written only when there are any.
+        if unbound.is_empty() || !rest.is_empty() {
+            return Err(after());
+        }
+        unbound
+    };
+    let (colliders, mut collisions) = shapes_in(image.colliders, live)?;
+    for (index, generation, code) in unbound {
+        let key = key_from_code(code).ok_or_else(|| invalid("an unbound collision with no key"))?;
+        let fresh = collisions.unbound.insert((index, generation), key).is_none();
+        if !fresh || colliders.get(ColliderHandle::from_raw_parts(index, generation)).is_some() {
+            return Err(invalid("an unbound collision's collider is still in the solver"));
+        }
     }
     let mut world = PhysicsWorld {
         gravity: image.gravity,
@@ -395,23 +642,27 @@ pub(crate) fn read(bytes: &[u8], pool: &Arc<ThreadPool>) -> Result<(PhysicsWorld
         broad_phase: image.broad_phase,
         narrow_phase: image.narrow_phase,
         bodies: image.bodies,
-        colliders: shapes_in(image.colliders)?,
+        colliders,
         impulse_joints: image.impulse_joints,
         multibody_joints: image.multibody_joints,
         soft_bodies: image.soft_bodies,
         ccd_solver: CCDSolver::new(),
     };
-    world.set_thread_pool(Some(Arc::clone(pool)));
-    check(&world, &image.book)?;
-    Ok((world, image.book))
+    world.set_thread_pool(Some(Arc::clone(&live.pool)));
+    check(&world, &image.book, &collisions)?;
+    Ok((world, image.book, collisions))
 }
 
-/// Whether the bookkeeping and the world name each other: every handle the bookkeeping
-/// holds is in the world under its key, and the world holds nothing else.
-fn check(world: &PhysicsWorld, book: &Book) -> Result<()> {
+/// Whether the bookkeeping, the collisions and the world name each other: every handle the
+/// bookkeeping and the collisions hold is in the world under its key, and the world holds
+/// nothing else.
+fn check(world: &PhysicsWorld, book: &Book, collisions: &Collisions) -> Result<()> {
     let mismatch = || invalid("the bookkeeping and the physics world disagree");
     let (mut bodies, mut colliders, mut joints) = (0, 0, 0);
     for (key, entry) in &book.bodies {
+        if collisions.bound.contains_key(key) {
+            return Err(mismatch());
+        }
         let code = key_code(key.0);
         let Some(live) = entry.live else {
             if entry.transform.is_none() {
@@ -439,6 +690,13 @@ fn check(world: &PhysicsWorld, book: &Book) -> Result<()> {
         }
         bodies += 1;
         colliders += usize::from(live.collider.is_some());
+    }
+    for (key, bound) in &collisions.bound {
+        let collider = world.colliders.get(bound.collider).ok_or_else(mismatch)?;
+        if collider.user_data != key_code(key.0) || collider.parent().is_some() {
+            return Err(mismatch());
+        }
+        colliders += 1;
     }
     for (key, entry) in &book.joints {
         if !book.bodies.contains_key(&entry.body_a) || !book.bodies.contains_key(&entry.body_b) {
@@ -470,11 +728,18 @@ fn check(world: &PhysicsWorld, book: &Book) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use lactose_asset_api::AssetVersion;
     use lactose_core::{NetId, StableKey, Tick};
+    use lactose_ecs::RegionId;
     use lactose_math::{Scalar, Vec3};
     use lactose_physics_api::{
-        BodyDesc, Collider, PhysicsBackend, RigidBody, StepInput, StepOutput, Transform,
+        BodyDesc, BuiltMesh, Collider, MeshBuilder, MeshSource, MeshSurface, PhysicsBackend,
+        RigidBody, StepInput, StepOutput, Transform, collision_asset, collision_key,
     };
+    use rapier3d_f64::dynamics::MassProperties;
+    use rapier3d_f64::geometry::TriMeshFlags;
+
+    use crate::mesh::Structure;
 
     use super::*;
 
@@ -538,7 +803,7 @@ mod tests {
         let backend = stepped();
         let mut bytes = Vec::new();
         backend.snapshot(&mut bytes).unwrap();
-        let (world, book) = read(&bytes, &backend.pool).unwrap();
+        let (world, book, _) = read(&bytes, &backend).unwrap();
         // Rapier's own encoding of the set (change flags, mass properties and shapes
         // included) is what it was: the image's layout is the set's, and each rebuilt shape
         // is the one the value was built into, with no flag, wake or mass update.
@@ -595,7 +860,7 @@ mod tests {
                 broad_phase: &world.broad_phase,
                 narrow_phase: &world.narrow_phase,
                 bodies: &world.bodies,
-                colliders: shapes_out(&world.colliders).unwrap(),
+                colliders: shapes_out(&world.colliders, &BTreeMap::new()).unwrap(),
                 impulse_joints: &world.impulse_joints,
                 multibody_joints: &world.multibody_joints,
                 soft_bodies: &world.soft_bodies,
@@ -604,12 +869,149 @@ mod tests {
             bytes.extend(postcard::to_allocvec(&image).unwrap());
             bytes
         };
-        assert!(read(&written(&backend.book), &backend.pool).is_ok());
-        let error = read(&written(&wrong), &backend.pool).err().unwrap();
+        assert!(read(&written(&backend.book), &backend).is_ok());
+        let error = read(&written(&wrong), &backend).err().unwrap();
         assert_eq!(error.kind(), ErrorKind::InvalidData);
         // A body the book does not name is refused too.
         let mut short = backend.book.clone();
         short.doomed_bodies.clear();
-        assert!(read(&written(&short), &backend.pool).is_err());
+        assert!(read(&written(&short), &backend).is_err());
+    }
+
+    /// `stepped()` with a flat square of two triangles under the bodies bound as region
+    /// one's collision, not yet stepped on, and the structure and key it is bound under.
+    fn bound() -> (Rapier, Arc<dyn BuiltMesh>, StableKey) {
+        let corner =
+            |x: i32, z: i32| Vec3::new(Scalar::from_i32(x), Scalar::ZERO, Scalar::from_i32(z));
+        let source = MeshSource {
+            vertices: vec![corner(-8, -8), corner(8, -8), corner(-8, 8), corner(8, 8)],
+            triangles: vec![[0, 3, 1], [0, 2, 3]],
+            surface: MeshSurface::default(),
+        };
+        let mesh = crate::mesh::Builder.build(source).unwrap();
+        let (backend, key) = bound_to(&mesh);
+        (backend, mesh, key)
+    }
+
+    /// `stepped()` with `mesh` bound as region one's collision, and its key.
+    fn bound_to(mesh: &Arc<dyn BuiltMesh>) -> (Rapier, StableKey) {
+        let mut backend = stepped();
+        let key = collision_key(RegionId(1));
+        let version = MeshVersion {
+            asset: collision_asset(RegionId(1)).id(),
+            version: AssetVersion::from_bits(1).unwrap(),
+        };
+        backend.bind_collision(key, version, MeshSurface::default(), mesh).unwrap();
+        (backend, key)
+    }
+
+    fn step(backend: &mut Rapier, tick: u32) {
+        let input = StepInput {
+            tick: Tick(tick),
+            dt: Scalar::from_f64(1.0 / 60.0),
+            gravity: Vec3::new(Scalar::ZERO, Scalar::from_i32(-10), Scalar::ZERO),
+            commands: &[],
+        };
+        backend.step(&input, &mut StepOutput::default());
+    }
+
+    #[test]
+    fn a_bound_mesh_has_no_mass_and_no_flag() {
+        let (mut backend, _mesh, key) = bound();
+        let handle = backend.collisions.bound[&Key(key)].collider;
+        for tick in [None, Some(2), Some(3)] {
+            if let Some(tick) = tick {
+                step(&mut backend, tick);
+            }
+            // The mass stated, zero, so the solver computes none from the shape: read from
+            // the collider's image, since every public reading of it is a computation.
+            let mut image =
+                shapes_out(&backend.world.colliders, &backend.collisions.by_collider()).unwrap();
+            let collider = image.collider_mut(handle.into_raw_parts()).unwrap();
+            let zero = ColliderMassProps::MassProperties(Box::<MassProperties>::default());
+            assert!(collider.mprops == zero, "after {tick:?}");
+            assert!(collider.parent.is_none(), "a collision is attached to no body");
+            assert_eq!(collider.user_data, key_code(key));
+            // No flag, so nothing but the hierarchy was computed.
+            let collider = &backend.world.colliders[handle];
+            let mesh = collider.shape().as_trimesh().expect("a collision's shape is its mesh");
+            assert_eq!(mesh.flags(), TriMeshFlags::empty());
+            assert!(mesh.pseudo_normals().is_none());
+            assert!(mesh.topology().is_none());
+            assert!(mesh.connected_components().is_none());
+        }
+        // No body carries the collision's key, and the bookkeeping names none.
+        assert!(!backend.book.bodies.contains_key(&Key(key)));
+    }
+
+    #[test]
+    fn a_bound_mesh_is_the_structures_own_shape() {
+        let (mut backend, mesh, key) = bound();
+        let structure = Structure::of(&mesh).unwrap();
+        let own = |colliders: &ColliderSet, handle: ColliderHandle| {
+            Arc::ptr_eq(&colliders[handle].shared_shape().0, &structure.shape().0)
+        };
+        let handle = backend.collisions.bound[&Key(key)].collider;
+        assert!(own(&backend.world.colliders, handle), "in the live world");
+        step(&mut backend, 2);
+        assert!(own(&backend.world.colliders, handle), "stepped");
+
+        let taken = copy(&backend).unwrap();
+        assert!(own(&taken.colliders, handle), "in a copy");
+        let held = backend.copy().unwrap();
+        step(&mut backend, 3);
+        backend.unbind_collision(key);
+        step(&mut backend, 4);
+        assert!(backend.collisions.bound.is_empty());
+        backend.restore_copy(&*held).unwrap();
+        let handle = backend.collisions.bound[&Key(key)].collider;
+        assert!(own(&backend.world.colliders, handle), "after restore_copy");
+
+        let mut bytes = Vec::new();
+        backend.snapshot(&mut bytes).unwrap();
+        step(&mut backend, 3);
+        backend.restore(&bytes).unwrap();
+        let handle = backend.collisions.bound[&Key(key)].collider;
+        assert!(own(&backend.world.colliders, handle), "after a byte restore");
+        // The world's one clone of the structure is the bookkeeping's.
+        assert!(Arc::ptr_eq(&backend.collisions.bound[&Key(key)].mesh, &mesh));
+    }
+
+    #[test]
+    fn a_byte_restore_puts_the_structures_own_shape_where_the_bytes_name_it() {
+        // Written before and after the first step on the mesh, restored into a world that
+        // has and has not stepped since its bind: the collider is the replaced world's,
+        // with the change flags of the world written, which steps as that world does.
+        let snapshot = |backend: &Rapier| {
+            let mut bytes = Vec::new();
+            backend.snapshot(&mut bytes).unwrap();
+            bytes
+        };
+        for written_settled in [false, true] {
+            for live_settled in [false, true] {
+                let case = format!("written settled {written_settled}, live {live_settled}");
+                let (mut written, mesh, key) = bound();
+                if written_settled {
+                    step(&mut written, 2);
+                }
+                let bytes = snapshot(&written);
+                let (mut live, _) = bound_to(&mesh);
+                if live_settled {
+                    step(&mut live, 2);
+                    step(&mut live, 3);
+                }
+                live.restore(&bytes).unwrap();
+                let handle = live.collisions.bound[&Key(key)].collider;
+                let shape = &live.world.colliders[handle].shared_shape().0;
+                assert!(Arc::ptr_eq(shape, &Structure::of(&mesh).unwrap().shape().0), "{case}");
+                assert_eq!(live.collisions.bound[&Key(key)].settled, written_settled, "{case}");
+                assert_eq!(snapshot(&live), bytes, "{case}: the restored world's bytes");
+                for tick in 3..40 {
+                    step(&mut written, tick);
+                    step(&mut live, tick);
+                    assert_eq!(snapshot(&live), snapshot(&written), "{case}, tick {tick}");
+                }
+            }
+        }
     }
 }

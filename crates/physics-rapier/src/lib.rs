@@ -20,6 +20,7 @@
 
 mod backend;
 mod book;
+mod collision;
 mod convert;
 mod mesh;
 mod query;

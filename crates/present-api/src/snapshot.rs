@@ -195,6 +195,10 @@ impl SnapshotWriter {
     /// The buffer a pass writes: the unpublished snapshot if a pass since the last
     /// publication wrote one, else a buffer from the channel, not a cut. `full` records that
     /// a full pass wrote it.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the writer's own buffer, asserted unshared; no structure is shared through it"
+    )]
     pub(crate) fn buffer(&mut self, full: bool) -> &mut PresentSnapshot {
         self.pending_full |= full;
         let fresh = self.pending.is_none();
@@ -241,6 +245,10 @@ impl SnapshotWriter {
 impl Exchange {
     /// The snapshot half of [`SnapshotWriter::publish`]: `snapshot`, written by passes of
     /// which one was full if `full`, becomes the newest published.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the writer's own buffer, asserted unshared; no structure is shared through it"
+    )]
     fn publish(&mut self, mut snapshot: Arc<PresentSnapshot>, full: bool) {
         let number = self.publications;
         self.publications += 1;

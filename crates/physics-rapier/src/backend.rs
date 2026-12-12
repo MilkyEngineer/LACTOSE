@@ -8,9 +8,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use lactose_core::{Error, ErrorKind, Result, StableKey};
 use lactose_math::{Scalar, Vec3};
 use lactose_physics_api::{
-    BackendCopy, BodyDesc, BodyHandle, BodyState, Collider, CollisionGroups, ContactEvent,
-    ContactPhase, Joint, JointHandle, JointKind, PhysicsBackend, PhysicsCommand, QueryFilter, Ray,
-    RayHit, RigidBody, Shape, ShapeHit, StepInput, StepOutput, Transform, TriggerEvent, Velocity,
+    BackendCopy, BodyDesc, BodyHandle, BodyState, BuiltMesh, Collider, CollisionGroups,
+    ContactEvent, ContactPhase, Joint, JointHandle, JointKind, MeshSurface, MeshVersion,
+    PhysicsBackend, PhysicsCommand, QueryFilter, Ray, RayHit, RigidBody, Shape, ShapeHit,
+    StepInput, StepOutput, Transform, TriggerEvent, Velocity,
 };
 use rapier3d_f64::dynamics::{
     FixedJointBuilder, GenericJoint, JointAxis, LockedAxes, MassProperties, PrismaticJointBuilder,
@@ -26,10 +27,12 @@ use rapier3d_f64::pipeline::{ActiveEvents, EventHandler, PhysicsWorld};
 use rayon::ThreadPool;
 
 use crate::book::{BodyEntry, Book, Desc, JointEntry, Key, Live, MassPlan, Plain};
+use crate::collision::{Bound, Collisions};
 use crate::convert::{
     key_code, key_from_code, pose, rotation, same, same_pose, same_vector, shared_shape, transform,
     vec3, vector,
 };
+use crate::mesh::Structure;
 use crate::query;
 use crate::snapshot::WorldCopy;
 
@@ -49,13 +52,14 @@ pub(crate) struct Rapier {
     pub(crate) world: PhysicsWorld,
     pub(crate) pool: Arc<ThreadPool>,
     pub(crate) book: Book,
+    pub(crate) collisions: Collisions,
 }
 
 impl Rapier {
     pub(crate) fn new(pool: Arc<ThreadPool>) -> Self {
         let mut world = PhysicsWorld::new();
         world.set_thread_pool(Some(Arc::clone(&pool)));
-        Self { world, pool, book: Book::default() }
+        Self { world, pool, book: Book::default(), collisions: Collisions::default() }
     }
 }
 
@@ -79,7 +83,8 @@ struct Moved {
 
 impl PhysicsBackend for Rapier {
     fn create_body(&mut self, key: StableKey, desc: &BodyDesc<'_>) -> Result<BodyHandle> {
-        if self.book.bodies.contains_key(&Key(key)) {
+        if self.book.bodies.contains_key(&Key(key)) || self.collisions.bound.contains_key(&Key(key))
+        {
             tracing::warn!(target: CONTRACT_TARGET, ?key, "create_body for a key the backend holds");
             return Err(invalid("create_body for a key the backend already holds"));
         }
@@ -239,6 +244,49 @@ impl PhysicsBackend for Rapier {
         }
     }
 
+    fn bind_collision(
+        &mut self,
+        key: StableKey,
+        version: MeshVersion,
+        surface: MeshSurface,
+        mesh: &Arc<dyn BuiltMesh>,
+    ) -> Result<()> {
+        if self.book.bodies.contains_key(&Key(key)) || self.collisions.bound.contains_key(&Key(key))
+        {
+            tracing::warn!(target: CONTRACT_TARGET, ?key, "bind_collision for a key the backend holds");
+            return Err(invalid("bind_collision for a key the backend already holds"));
+        }
+        let Some(structure) = Structure::of(mesh) else {
+            tracing::warn!(target: CONTRACT_TARGET, ?key, "refused collision: another builder's structure");
+            return Err(invalid("a collision mesh this backend's builder did not make"));
+        };
+        // The mass stated zero, so the solver never asks the shape for its own (the route
+        // to `acos`); no events of its own and the default pair types, as a fixed collider
+        // whose `events` is false.
+        let collider = ColliderBuilder::new(structure.shape().clone())
+            .friction(surface.friction.to_f64())
+            .restitution(surface.restitution.to_f64())
+            .collision_groups(groups(surface.groups))
+            .mass_properties(MassProperties::default())
+            .user_data(key_code(key))
+            .build();
+        let handle = self.world.insert_collider(collider, None);
+        let bound = Bound { version, mesh: Arc::clone(mesh), collider: handle, settled: false };
+        self.collisions.bound.insert(Key(key), bound);
+        Ok(())
+    }
+
+    fn unbind_collision(&mut self, key: StableKey) {
+        let Some(bound) = self.collisions.bound.remove(&Key(key)) else {
+            tracing::debug!(target: CONTRACT_TARGET, ?key, "unbind_collision for a key the backend does not hold");
+            return;
+        };
+        // Removed now, as a fixed collider is; the next step ends its pairs and wakes what
+        // rested on it, and names it by this key in the `Stopped` it reports.
+        self.world.remove_collider(bound.collider);
+        self.collisions.unbound.insert(bound.collider.into_raw_parts(), key);
+    }
+
     fn step(&mut self, input: &StepInput<'_>, output: &mut StepOutput) {
         // Not a step: for a dt that is not positive Rapier runs no dynamics but still takes the
         // writes applied below, and a non-finite dt or gravity would reach every moving body.
@@ -247,6 +295,7 @@ impl PhysicsBackend for Rapier {
             return;
         }
         let mut moved = Moved::default();
+        let collisions = self.collisions.colliders();
         let removed = self.flush(&mut moved);
         let forced = self.apply_commands(input.commands, &mut moved);
         if !same_vector(self.world.gravity, vector(input.gravity)) {
@@ -255,7 +304,11 @@ impl PhysicsBackend for Rapier {
         self.world.integration_parameters.dt = input.dt.to_f64();
 
         let mut candidates = self.moving();
-        let collector = Collector { removed: &removed, events: Mutex::new(Vec::new()) };
+        let collector = Collector {
+            removed: &removed,
+            collisions: &collisions,
+            events: Mutex::new(Vec::new()),
+        };
         // Entered here, Rapier's own `install` runs inline on the solver thread that steps,
         // so the check reads that thread, not the caller (`README.md`, "Known gaps").
         let world = &mut self.world;
@@ -266,6 +319,10 @@ impl PhysicsBackend for Rapier {
             );
             world.step_with_events(&(), &collector);
         });
+        // The step cleared every listed collider's change flags, each collision's among them.
+        for bound in self.collisions.bound.values_mut() {
+            bound.settled = true;
+        }
         let events = collector.events.into_inner().unwrap_or_else(PoisonError::into_inner);
 
         for handle in forced {
@@ -309,9 +366,10 @@ impl PhysicsBackend for Rapier {
     }
 
     fn restore(&mut self, bytes: &[u8]) -> Result<()> {
-        let (world, book) = crate::snapshot::read(bytes, &self.pool)?;
+        let (world, book, collisions) = crate::snapshot::read(bytes, self)?;
         self.world = world;
         self.book = book;
+        self.collisions = collisions;
         Ok(())
     }
 
@@ -326,6 +384,7 @@ impl PhysicsBackend for Rapier {
             .ok_or_else(|| Error::new(ErrorKind::InvalidData, "not a copy this backend took"))?;
         self.world = copy.world(&self.pool);
         self.book = copy.book().clone();
+        self.collisions = copy.collisions().clone();
         Ok(())
     }
 
@@ -385,12 +444,13 @@ impl Rapier {
 
     /// Applies the bookkeeping's waiting work to the solver: joint removals, body removals,
     /// then every dirty body, then the waiting joints, each in ascending key order. Returns
-    /// the colliders it removed, by handle, so the step's events can name them.
+    /// the colliders it removed and those unbound since the last step, by handle, so the
+    /// step's events can name them.
     fn flush(&mut self, moved: &mut Moved) -> BTreeMap<(u32, u32), StableKey> {
         for (_, handle) in std::mem::take(&mut self.book.doomed_joints) {
             self.world.impulse_joints.remove(handle, true);
         }
-        let mut removed = BTreeMap::new();
+        let mut removed = std::mem::take(&mut self.collisions.unbound);
         for (key, live) in std::mem::take(&mut self.book.doomed_bodies) {
             if let Some(collider) = live.collider {
                 removed.insert(collider.into_raw_parts(), key.0);
@@ -688,34 +748,31 @@ impl Rapier {
     /// Turns the solver's events into the trait's: `Started` and `Stopped` to both sides,
     /// `Impact` to each side whose own collider has `events` and whose threshold the pair's
     /// impulse exceeds, triggers to both sides, each at most once per (`target`, `other`,
-    /// `phase`).
+    /// `phase`). A side that is a region's collision is never a target.
     fn report_events(&self, events: Vec<Raw>, output: &mut StepOutput) {
         for raw in events {
             match raw {
                 Raw::Contact { a, b, phase, point, normal, impulse } => {
                     let (point, impulse) = (vec3(point), Scalar::from_f64(impulse));
                     let normal = vec3(normal);
-                    output.contacts.push(ContactEvent {
-                        target: a,
-                        other: b,
-                        phase,
-                        point,
-                        normal: -normal,
-                        impulse,
-                    });
-                    output.contacts.push(ContactEvent {
-                        target: b,
-                        other: a,
-                        phase,
-                        point,
-                        normal,
-                        impulse,
-                    });
+                    for (target, other, normal) in [(a, b, -normal), (b, a, normal)] {
+                        if !target.collision {
+                            output.contacts.push(ContactEvent {
+                                target: target.key,
+                                other: other.key,
+                                phase,
+                                point,
+                                normal,
+                                impulse,
+                            });
+                        }
+                    }
                 }
                 Raw::Force { a, b, point, normal, impulse } => {
                     let (point, impulse) = (vec3(point), Scalar::from_f64(impulse));
                     let normal = vec3(normal);
                     for (target, other, normal) in [(a, b, -normal), (b, a, normal)] {
+                        let (target, other) = (target.key, other.key);
                         if self.impact_threshold(target).is_some_and(|limit| impulse > limit) {
                             output.contacts.push(ContactEvent {
                                 target,
@@ -729,8 +786,12 @@ impl Rapier {
                     }
                 }
                 Raw::Trigger { a, b, phase } => {
-                    output.triggers.push(TriggerEvent { target: a, other: b, phase });
-                    output.triggers.push(TriggerEvent { target: b, other: a, phase });
+                    for (target, other) in [(a, b), (b, a)] {
+                        if !target.collision {
+                            let (target, other) = (target.key, other.key);
+                            output.triggers.push(TriggerEvent { target, other, phase });
+                        }
+                    }
                 }
             }
         }
@@ -942,45 +1003,39 @@ fn generic_joint(joint: &Joint, code: u128) -> GenericJoint {
 
 // ---- Events ----
 
+/// One side of a solver event: its key, and whether it is a region's collision, which is
+/// never an event's target.
+#[derive(Clone, Copy)]
+pub(crate) struct Side {
+    key: StableKey,
+    collision: bool,
+}
+
 /// One solver event, keyed, before it becomes the trait's.
 pub(crate) enum Raw {
-    Contact {
-        a: StableKey,
-        b: StableKey,
-        phase: ContactPhase,
-        point: Vector,
-        normal: Vector,
-        impulse: f64,
-    },
-    Force {
-        a: StableKey,
-        b: StableKey,
-        point: Vector,
-        normal: Vector,
-        impulse: f64,
-    },
-    Trigger {
-        a: StableKey,
-        b: StableKey,
-        phase: ContactPhase,
-    },
+    Contact { a: Side, b: Side, phase: ContactPhase, point: Vector, normal: Vector, impulse: f64 },
+    Force { a: Side, b: Side, point: Vector, normal: Vector, impulse: f64 },
+    Trigger { a: Side, b: Side, phase: ContactPhase },
 }
 
 /// Collects the step's events. The solver may call it from its threads; the order it
 /// collects in is undone by [`Rapier::report_events`]' sort.
 struct Collector<'a> {
-    /// The colliders removed at the start of the step, which the solver reports a `Stopped`
-    /// for after they are gone.
+    /// The colliders removed at the start of the step or unbound since the last, which the
+    /// solver reports a `Stopped` for after they are gone.
     removed: &'a BTreeMap<(u32, u32), StableKey>,
+    /// The colliders of the region collisions, bound or unbound since the last step.
+    collisions: &'a BTreeSet<(u32, u32)>,
     events: Mutex<Vec<Raw>>,
 }
 
 impl Collector<'_> {
-    fn key(&self, colliders: &ColliderSet, handle: ColliderHandle) -> Option<StableKey> {
-        match colliders.get(handle) {
+    fn key(&self, colliders: &ColliderSet, handle: ColliderHandle) -> Option<Side> {
+        let key = match colliders.get(handle) {
             Some(collider) => key_from_code(collider.user_data),
             None => self.removed.get(&handle.into_raw_parts()).copied(),
-        }
+        }?;
+        Some(Side { key, collision: self.collisions.contains(&handle.into_raw_parts()) })
     }
 
     fn push(&self, raw: Raw) {

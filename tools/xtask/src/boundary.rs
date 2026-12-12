@@ -55,14 +55,15 @@ const PIN_FLAGS: [&str; 2] = ["-C", "target-cpu=x86-64-v3"];
 /// Every entry of the reference lint file that is neither a thread route nor in
 /// [`NOT_THREAD_ROUTES`], in the file's order: the float methods and the trait routes to them,
 /// the executor's worker index and the methods of its re-export, files, the environment,
-/// subprocesses and the network, CPUID, the types, the residency view of `lactose_asset_api`
+/// subprocesses and the network, CPUID, the count and the write through a shared `Arc` (D174),
+/// the types, the residency view of `lactose_asset_api`
 /// and its hold names, and the macros of run-time CPU feature detection.
 /// The check requires the reference's entries to be exactly this list, [`THREAD_ROUTES`] and
 /// [`NOT_THREAD_ROUTES`], each in the table [`pinned_table`] names, so a ban deleted from the
 /// reference and every copy is reported, and so is one moved to another table, where clippy
 /// no longer applies it, or one added without being pinned here. `allow-invalid` keeps clippy
 /// quiet about an entry whatever happens to it, and no test uses most of them.
-const REQUIRED_LINT_PATHS: [&str; 281] = [
+const REQUIRED_LINT_PATHS: [&str; 284] = [
     "f32::min",
     "f32::max",
     "f32::clamp",
@@ -309,6 +310,9 @@ const REQUIRED_LINT_PATHS: [&str; 281] = [
     "core::arch::x86_64::__cpuid",
     "core::arch::x86_64::__cpuid_count",
     "core::arch::x86_64::__get_cpuid_max",
+    "std::sync::Arc::strong_count",
+    "std::sync::Arc::get_mut",
+    "std::sync::Arc::make_mut",
     "std::time::Instant",
     "std::time::SystemTime",
     "std::collections::HashMap",
@@ -518,8 +522,9 @@ const THREAD_PREFIXES: [&str; 4] = ["rayon::", "rapier3d_f64::", "parry3d_f64::"
 
 /// The reference's entries under [`THREAD_PREFIXES`] that start no thread: rayon's worker
 /// index, Rapier's multibody paths into `matrixmultiply`, the Rapier and parry angles that call
-/// the platform library, the core count and thread-local state.
-const NOT_THREAD_ROUTES: [&str; 11] = [
+/// the platform library, the core count, thread-local state, and the Rapier and parry methods
+/// that write through a shared shape or ask a collider's shape for its mass (D174).
+const NOT_THREAD_ROUTES: [&str; 15] = [
     "rayon::current_thread_index",
     "rayon::ThreadPool::current_thread_index",
     "rapier3d_f64::dynamics::Multibody::inverse_kinematics",
@@ -531,6 +536,10 @@ const NOT_THREAD_ROUTES: [&str; 11] = [
     "parry3d_f64::math::VectorExt::angle",
     "std::thread::available_parallelism",
     "std::thread::LocalKey",
+    "parry3d_f64::shape::SharedShape::make_mut",
+    "rapier3d_f64::geometry::Collider::shape_mut",
+    "rapier3d_f64::geometry::Collider::volume",
+    "rapier3d_f64::geometry::Collider::density",
 ];
 
 /// The entries of the reference lint file, by path prefix, that keep the outside world out:

@@ -13,7 +13,7 @@ use lactose_math::{Scalar, Vec3};
 use lactose_sim::TypeTable;
 
 use crate::backend::{BackendCopy, PhysicsBackend, StepOutput};
-use crate::collision::{BoundCollision, CollisionRefusal, CollisionStats};
+use crate::collision::{BoundCollision, CollisionRefusal, CollisionStats, MeshVersion};
 use crate::command::PhysicsCommand;
 use crate::components::{
     BodyHandle, Collider, Joint, JointHandle, RigidBody, Shape, Teleported, Transform, Velocity,
@@ -120,6 +120,21 @@ pub(crate) struct SyncState {
     /// whole-world load, `set_tick`, the stamp rebase). A stale cursor or mark at the sync
     /// itself has the same effect.
     pub(crate) diff_all: bool,
+    /// Each region's collision as the last sync left it: bound, or refused. A region with
+    /// neither has no entry (`README.md`, "A region's collision").
+    pub(crate) collisions: BTreeMap<RegionId, RegionCollision>,
+    /// [`CollisionStats::refusals`].
+    pub(crate) refusals: u64,
+}
+
+/// What the sync holds of one region's collision.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum RegionCollision {
+    /// Bound in the solver.
+    Bound(BoundCollision),
+    /// Refused, with the version a `Backend` refusal was given for: the backend is not
+    /// asked again while the region's table reads it.
+    Refused(CollisionRefusal, Option<MeshVersion>),
 }
 
 impl SyncState {
@@ -128,6 +143,19 @@ impl SyncState {
         let index = self.written.binary_search_by_key(&key, |entry| entry.0).ok()?;
         let (_, transform, velocity) = self.written[index];
         Some((transform, velocity))
+    }
+
+    /// The region whose collision is bound under `key`. A walk of the regions' entries:
+    /// a solver holds a collision a region, and a collision's key is a cooked one, so a
+    /// key of another kind is answered without it.
+    pub(crate) fn bound_collision(&self, key: StableKey) -> Option<RegionId> {
+        if !matches!(key, StableKey::Net(net) if net.is_cooked()) {
+            return None;
+        }
+        self.collisions.iter().find_map(|(&region, collision)| match collision {
+            RegionCollision::Bound(bound) if bound.key == key => Some(region),
+            _ => None,
+        })
     }
 }
 
@@ -213,33 +241,48 @@ impl Physics {
     /// stops being so (`README.md`, "A region's collision"). A function of the regions and
     /// their tables as the last sync found them, whatever the region's mode.
     #[must_use]
-    #[expect(unused_variables, reason = "facade: `collision-impl` writes the body")]
     pub fn collision(&self, region: RegionId) -> Option<BoundCollision> {
-        todo!("collision-impl")
+        match self.sync.collisions.get(&region)? {
+            RegionCollision::Bound(bound) => Some(*bound),
+            RegionCollision::Refused(..) => None,
+        }
     }
 
     /// The region whose bound collision `key` is: what a kernel asks of a hit's `body` or
     /// an event's `other` to tell a region's static collision from an entity. `None` for
     /// every other key, an entity's included.
     #[must_use]
-    #[expect(unused_variables, reason = "facade: `collision-impl` writes the body")]
     pub fn collision_region(&self, key: StableKey) -> Option<RegionId> {
-        todo!("collision-impl")
+        self.sync.bound_collision(key)
     }
 
     /// Why `region`'s collision is not bound though its table names it, as the last sync
     /// found it; `None` for a region with its collision bound, with no collision in its
     /// table, or not loaded.
     #[must_use]
-    #[expect(unused_variables, reason = "facade: `collision-impl` writes the body")]
     pub fn collision_refusal(&self, region: RegionId) -> Option<CollisionRefusal> {
-        todo!("collision-impl")
+        match self.sync.collisions.get(&region)? {
+            RegionCollision::Refused(refusal, _) => Some(*refusal),
+            RegionCollision::Bound(_) => None,
+        }
     }
 
     /// The bound collisions and the refusals in figures, as the last sync left them.
     #[must_use]
     pub fn collision_stats(&self) -> CollisionStats {
-        todo!("collision-impl")
+        let mut stats =
+            CollisionStats { refusals: self.sync.refusals, ..CollisionStats::default() };
+        for collision in self.sync.collisions.values() {
+            match collision {
+                RegionCollision::Bound(bound) => {
+                    stats.bound += 1;
+                    stats.cooked_bytes += bound.cooked_len;
+                    stats.largest = stats.largest.max(bound.cooked_len);
+                }
+                RegionCollision::Refused(..) => stats.refused += 1,
+            }
+        }
+        stats
     }
 
     /// The first hit along `ray` among the colliders `filter` admits, in the state the

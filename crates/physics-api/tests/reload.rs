@@ -17,6 +17,7 @@
 use crate::common;
 
 use common::*;
+use lactose_asset_api::UntypedHandle;
 use lactose_core::{StableKey, Tick};
 use lactose_ecs::{
     ChannelWriter, Mut, RegionConfig, RegionId, RegionMode, Res, StableKeyOf, WorldKind, system,
@@ -466,4 +467,122 @@ fn a_post_stage_reaction_carried_by_a_row_lands_at_the_same_step_on_every_path()
     let (_, later) = follow(later, frame([], loaded), TICKS);
     assert_eq!(two_frames, later, "two frames");
     assert_eq!(two_frames.0.first(), Some(&(Tick(T0 + 2), vec![impulse])));
+}
+
+// ---- A region's collision in a fresh solver (`README.md`, "A region's collision") ----
+
+/// Each region's mesh, a floor under the scene, and the tables that hold them.
+fn collisions() -> ([UntypedHandle; 2], TickInput) {
+    let ours = mesh(REGION, 1, &square(4, -3));
+    let theirs = mesh(OTHER_REGION, 1, &square(4, -3));
+    let input = tables([
+        (REGION, table(std::slice::from_ref(&ours))),
+        (OTHER_REGION, table(std::slice::from_ref(&theirs))),
+    ]);
+    ([ours, theirs], input)
+}
+
+/// The calls after the last `Call::Restore` of `calls`.
+fn after_restore(calls: &[Call]) -> &[Call] {
+    let at = calls.iter().rposition(|call| *call == Call::Restore).expect("a restore");
+    &calls[at + 1..]
+}
+
+#[test]
+fn an_emptied_solver_gets_its_collisions_bound_again_in_region_order() {
+    let (a, b) = (key(5), key(6));
+    let mut h = Harness::new(WorldKind::Server);
+    let other = RegionConfig { id: OTHER_REGION, seed: 2, mode: RegionMode::Simulated };
+    h.world_mut().create_region(other).unwrap();
+    h.spawn(a, (at(0, 0, 0), Velocity::ZERO, floating(), sphere()));
+    h.spawn(b, (at(3, 0, 0), Velocity::ZERO, floating(), sphere()));
+    let ([ours, theirs], input) = collisions();
+    h = h.run_with(input).run(2);
+    h.calls.take();
+    // No row is despawned, but neither is a body any more: the solver is emptied, and the
+    // setup bytes it is restored to name no collision.
+    for body in [a, b] {
+        h.world_mut().remove::<Transform>(body).unwrap();
+    }
+    h = h.run(1);
+    let calls = sync_calls(&h.calls.take());
+    let mut expected = vec![Call::RemoveBody(a), Call::RemoveBody(b), Call::Restore];
+    expected.extend([bind(REGION, &ours), bind(OTHER_REGION, &theirs)]);
+    assert_eq!(calls, expected);
+    assert!(
+        h.physics().collision(REGION).is_some() && h.physics().collision(OTHER_REGION).is_some()
+    );
+    // The next sync's full diff creates the bodies on them, and binds nothing again.
+    for (body, x) in [(b, 3), (a, 0)] {
+        h.world_mut().insert(body, at(x, 0, 0)).unwrap();
+    }
+    h = h.run(1);
+    let calls = h.take();
+    assert_eq!(created(&calls), [a, b]);
+    assert_eq!(collision_calls(&calls), []);
+}
+
+#[test]
+fn collisions_bound_in_any_order_with_no_body_are_held_in_region_order() {
+    let ([ours, theirs], _) = collisions();
+    let (one, two) = (bind(REGION, &ours), bind(OTHER_REGION, &theirs));
+    let empty = || {
+        let mut h = Harness::new(WorldKind::Server);
+        let other = RegionConfig { id: OTHER_REGION, seed: 2, mode: RegionMode::Simulated };
+        h.world_mut().create_region(other).unwrap();
+        h.calls.take();
+        h
+    };
+    // Region two's table first, then region one's; and the other way round. Each pass
+    // that binds into a solver with no body is followed by the setup bytes and every due
+    // collision bound again, in region order.
+    let mut a = empty().run_with(tables([(OTHER_REGION, table(std::slice::from_ref(&theirs)))]));
+    assert_eq!(sync_calls(&a.calls.take()), [two.clone(), Call::Restore, two.clone()]);
+    a = a.run_with(tables([(REGION, table(std::slice::from_ref(&ours)))]));
+    let held = [Call::Restore, one.clone(), two.clone()];
+    assert_eq!(sync_calls(&a.calls.take())[..], [std::slice::from_ref(&one), &held[..]].concat());
+
+    let mut b = empty().run_with(tables([(REGION, table(std::slice::from_ref(&ours)))]));
+    assert_eq!(sync_calls(&b.calls.take()), [one.clone(), Call::Restore, one]);
+    b = b.run_with(tables([(OTHER_REGION, table(std::slice::from_ref(&theirs)))]));
+    assert_eq!(sync_calls(&b.calls.take())[..], [&[two][..], &held[..]].concat());
+
+    // The same solver whatever the order: the same bytes, and the same world after a body
+    // falls onto region one's floor.
+    for h in [&mut a, &mut b] {
+        h.spawn(key(5), (at(1, 0, 1), Velocity::ZERO, RigidBody::dynamic(), sphere()));
+    }
+    run_equal(a, b, 10);
+}
+
+#[test]
+fn a_reload_in_place_over_a_collision_is_a_fresh_process() {
+    let ([ours, theirs], input) = collisions();
+    let mut h = scene().run_with(input).run(T0);
+    assert_eq!(h.physics().collision_stats().bound, 2);
+    let all = [REGION, OTHER_REGION];
+    // Each bundle carries its region's table, as a save's does.
+    let loaded = bundles(&h, &all);
+    h.calls.take();
+    h = h.run_with(frame(all, loaded.clone()));
+    let calls = h.calls.take();
+
+    // The fresh process loads the same bundles at the same tick: its pass binds into a
+    // solver with no body, so the setup bytes are restored and both bound again.
+    let mut other = fresh(T0 + 1);
+    other = other.run_with(frame([], loaded));
+    let fresh_calls = other.calls.take();
+    let (one, two) = (bind(REGION, &ours), bind(OTHER_REGION, &theirs));
+    assert_eq!(fresh_calls[..3], [one.clone(), two.clone(), Call::Restore]);
+
+    // Every held body removed in key order and the setup bytes restored, with no unbind:
+    // the bytes name no collision. Then the pass binds both into that solver, in region
+    // order, before any row, and the rest is the fresh process's calls.
+    let mut expected = removed(&BODIES);
+    expected.push(Call::Restore);
+    expected.extend(after_restore(&fresh_calls).iter().cloned());
+    assert_eq!(calls, expected);
+    assert_eq!(after_restore(&calls)[..2], [one, two]);
+    assert_eq!(h.physics().collision_stats(), other.physics().collision_stats());
+    run_equal(h, other, 20);
 }

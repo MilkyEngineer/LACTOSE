@@ -3,24 +3,11 @@
 //! implements to build one and to answer queries of it, and what [`Physics`] reports of the
 //! collisions its solver holds.
 //!
-//! **Status: facade.** `README.md`, "A region's collision", is the full statement; every
-//! signature here is final and every deciding body is `todo!()`, which lane
-//! `collision-impl` writes with the sync's collision pass, the backend's two methods and the
-//! builder in `lactose-physics-rapier`. The three functions that name a region's collision
-//! ([`collision_name`], [`collision_asset`], [`collision_key`]) and [`MeshVersion`]'s sixteen
-//! bytes are the contract itself and are written. Nothing that runs today reaches a
-//! `todo!()` here: no value of [`CollisionMesh`] can be made, since its one constructor is
-//! [`CollisionMeshLoader`]'s `load`, and the tests that call the conformance cases are
-//! ignored.
+//! `README.md`, "A region's collision", is the full statement. The sync's collision pass is
+//! in `sync.rs`, and a backend's builder and binding are its own (`lactose-physics-rapier`'s
+//! `mesh_builder()`).
 //!
 //! [`Physics`]: crate::Physics
-
-#![allow(
-    dead_code,
-    unused_variables,
-    reason = "facade: every deciding body is `todo!()`; `collision-impl` removes this with \
-              the module's last one"
-)]
 
 use std::any::Any;
 use std::sync::Arc;
@@ -28,9 +15,9 @@ use std::sync::Arc;
 use lactose_asset_api::{
     Asset, AssetId, AssetKind, AssetRef, AssetVersion, Loader, SimulationAsset,
 };
-use lactose_core::{ErrorKind, NetId, Result, StableKey, xxh64};
+use lactose_core::{Error, ErrorKind, NetId, Result, StableKey, xxh64};
 use lactose_ecs::RegionId;
-use lactose_math::{Scalar, Vec3};
+use lactose_math::{Canonical, Scalar, Vec3};
 
 use crate::components::CollisionGroups;
 use crate::query::Ray;
@@ -171,7 +158,54 @@ impl MeshSource {
     /// or an IEEE comparison and nothing is computed, so the answer is the same on every
     /// host.
     pub fn validate(&self) -> Result<()> {
-        todo!("collision-impl")
+        for (field, value) in [
+            ("MeshSurface::friction", self.surface.friction),
+            ("MeshSurface::restitution", self.surface.restitution),
+        ] {
+            if !value.is_finite() {
+                return Err(invalid(format!("`{field}` is not finite")));
+            }
+            if value < Scalar::ZERO {
+                return Err(invalid(format!("`{field}` is not zero or positive")));
+            }
+        }
+        if self.triangles.is_empty() {
+            return Err(invalid("`MeshSource::triangles` holds no triangle".into()));
+        }
+        let count = self.vertices.len();
+        if u32::try_from(count).is_err() {
+            return Err(invalid(format!("`MeshSource::vertices` holds {count}, over `u32::MAX`")));
+        }
+        if u32::try_from(self.triangles.len()).is_err() {
+            return Err(invalid(format!(
+                "`MeshSource::triangles` holds {}, over `u32::MAX`",
+                self.triangles.len()
+            )));
+        }
+        for (index, vertex) in self.vertices.iter().enumerate() {
+            for (component, axis) in vertex.to_array().into_iter().zip(AXES) {
+                if !component.is_finite() {
+                    return Err(invalid(format!(
+                        "`MeshSource::vertices[{index}].{axis}` is not finite"
+                    )));
+                }
+            }
+        }
+        for (index, triangle) in self.triangles.iter().enumerate() {
+            if let Some(&corner) = triangle.iter().find(|&&corner| corner as usize >= count) {
+                return Err(invalid(format!(
+                    "`MeshSource::triangles[{index}]` names vertex {corner} of {count}"
+                )));
+            }
+            // IEEE comparisons of finite components, in which `-0.0` equals `0.0`.
+            let [a, b, c] = triangle.map(|corner| self.vertices[corner as usize]);
+            if a == b || b == c || a == c {
+                return Err(invalid(format!(
+                    "`MeshSource::triangles[{index}]` names two equal vertices"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Appends the cooked bytes of the mesh to `out`: what the cook's collision kind
@@ -183,9 +217,29 @@ impl MeshSource {
     /// minima and maxima of the vertices' components, and which zero a minimum of `0.0`
     /// and `-0.0` gives can differ between the pinned targets. So the bytes are a function
     /// of the value with each `-0.0` read as `0.0`, and equal on every host.
-    #[expect(clippy::ptr_arg, reason = "facade: the body appends to `out`")]
     pub fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
-        todo!("collision-impl")
+        self.validate()?;
+        out.reserve(cooked_len(self.vertices.len(), self.triangles.len()));
+        out.extend_from_slice(&CollisionMesh::FORMAT_VERSION.to_le_bytes());
+        out.extend_from_slice(&SCALAR_BYTES.to_le_bytes());
+        scalar(out, self.surface.friction);
+        scalar(out, self.surface.restitution);
+        out.extend_from_slice(&self.surface.groups.membership.to_le_bytes());
+        out.extend_from_slice(&self.surface.groups.filter.to_le_bytes());
+        // `validate` bounds both counts by `u32::MAX`.
+        out.extend_from_slice(&(self.vertices.len() as u32).to_le_bytes());
+        for vertex in &self.vertices {
+            for component in vertex.to_array() {
+                scalar(out, component);
+            }
+        }
+        out.extend_from_slice(&(self.triangles.len() as u32).to_le_bytes());
+        for triangle in &self.triangles {
+            for corner in triangle {
+                out.extend_from_slice(&corner.to_le_bytes());
+            }
+        }
+        Ok(())
     }
 
     /// The mesh `bytes` hold: the reverse of [`encode`](Self::encode), bit for bit, reading
@@ -199,7 +253,129 @@ impl MeshSource {
     /// [`validate`](Self::validate) next, which refuses the canonical NaN every NaN
     /// decodes to.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        todo!("collision-impl")
+        let mut reader = Reader { bytes };
+        let version = reader.u32(|| "the format version".into())?;
+        if version != CollisionMesh::FORMAT_VERSION {
+            return Err(Error::new(
+                ErrorKind::VersionMismatch,
+                format!(
+                    "a collision mesh of format version {version}; this build reads {}",
+                    CollisionMesh::FORMAT_VERSION
+                ),
+            ));
+        }
+        let width = reader.u32(|| "the scalar width".into())?;
+        if width != SCALAR_BYTES {
+            return Err(Error::new(
+                ErrorKind::VersionMismatch,
+                format!(
+                    "a collision mesh of {width}-byte scalars; this build's are {SCALAR_BYTES}"
+                ),
+            ));
+        }
+        let friction = reader.scalar(|| "`MeshSurface::friction`".into())?;
+        let restitution = reader.scalar(|| "`MeshSurface::restitution`".into())?;
+        let membership = reader.u32(|| "`CollisionGroups::membership`".into())?;
+        let filter = reader.u32(|| "`CollisionGroups::filter`".into())?;
+        let surface =
+            MeshSurface { friction, restitution, groups: CollisionGroups::new(membership, filter) };
+        let count = reader.count("`MeshSource::vertices`", 3 * Scalar::BYTES)?;
+        let mut vertices = Vec::with_capacity(count);
+        for index in 0..count {
+            let mut components = [Scalar::ZERO; 3];
+            for (component, axis) in components.iter_mut().zip(AXES) {
+                *component = reader.scalar(|| format!("`MeshSource::vertices[{index}].{axis}`"))?;
+            }
+            vertices.push(Vec3::from_array(components));
+        }
+        let count = reader.count("`MeshSource::triangles`", 12)?;
+        let mut triangles = Vec::with_capacity(count);
+        for index in 0..count {
+            let mut triangle = [0; 3];
+            for corner in &mut triangle {
+                *corner = reader.u32(|| format!("`MeshSource::triangles[{index}]`"))?;
+            }
+            triangles.push(triangle);
+        }
+        if !reader.bytes.is_empty() {
+            return Err(invalid(format!(
+                "{} bytes after the last triangle of a collision mesh",
+                reader.bytes.len()
+            )));
+        }
+        Ok(Self { vertices, triangles, surface })
+    }
+}
+
+/// The cooked form's scalar width, S.
+const SCALAR_BYTES: u32 = Scalar::BYTES as u32;
+
+/// The names of a vertex's three components, in their order.
+const AXES: [&str; 3] = ["x", "y", "z"];
+
+/// The length of the cooked form of `vertices` vertices and `triangles` triangles:
+/// `24 + 2S + 3SV + 12T`.
+const fn cooked_len(vertices: usize, triangles: usize) -> usize {
+    24 + 2 * Scalar::BYTES + 3 * Scalar::BYTES * vertices + 12 * triangles
+}
+
+fn invalid(message: String) -> Error {
+    Error::new(ErrorKind::InvalidData, message)
+}
+
+/// Appends `value`'s canonical bits, a `-0.0` as `0.0`.
+fn scalar(out: &mut Vec<u8>, value: Scalar) {
+    // An IEEE comparison, true of both zeros: either is written as `0.0`.
+    let value = if value == Scalar::ZERO { Scalar::ZERO } else { value };
+    out.extend_from_slice(&value.to_canonical_bytes());
+}
+
+/// The canonical bits of `-0.0`.
+const NEGATIVE_ZERO: lactose_math::ScalarBits = Scalar::from_f64(-0.0).to_canonical_bits();
+
+/// The cooked form read field by field: integers and canonical bits, nothing computed.
+struct Reader<'a> {
+    bytes: &'a [u8],
+}
+
+impl Reader<'_> {
+    /// The next `N` bytes; `field` names what they are for a refusal, and is called only
+    /// then, so a mesh's thousands of fields allocate no name.
+    fn take<const N: usize>(&mut self, field: impl Fn() -> String) -> Result<[u8; N]> {
+        let Some((head, rest)) = self.bytes.split_first_chunk::<N>() else {
+            return Err(invalid(format!("a collision mesh's bytes end inside {}", field())));
+        };
+        self.bytes = rest;
+        Ok(*head)
+    }
+
+    fn u32(&mut self, field: impl Fn() -> String) -> Result<u32> {
+        self.take(field).map(u32::from_le_bytes)
+    }
+
+    /// A scalar, which `field` names for a refusal.
+    fn scalar(&mut self, field: impl Fn() -> String) -> Result<Scalar> {
+        let value = Scalar::from_canonical_bytes(self.take(&field)?);
+        if value.to_canonical_bits() == NEGATIVE_ZERO {
+            return Err(invalid(format!(
+                "{} is `-0.0`, which the cooked form never holds",
+                field()
+            )));
+        }
+        Ok(value)
+    }
+
+    /// A count of items of `width` bytes each, refused before anything is allocated for
+    /// them if the bytes left cannot hold that many.
+    fn count(&mut self, field: &str, width: usize) -> Result<usize> {
+        let count = self.u32(|| format!("the length of {field}"))? as usize;
+        if count.checked_mul(width).is_none_or(|needed| needed > self.bytes.len()) {
+            return Err(invalid(format!(
+                "{field} holds {count}, more than the {} bytes left can",
+                self.bytes.len()
+            )));
+        }
+        Ok(count)
     }
 }
 
@@ -340,7 +516,8 @@ impl CollisionMesh {
     /// thread, while any world that has the mesh bound steps.
     #[must_use]
     pub fn cast_ray(&self, ray: &Ray) -> Option<MeshHit> {
-        todo!("collision-impl")
+        let usable = ray.origin.is_finite() && sweep(ray.direction, ray.max_distance);
+        if usable { self.built.cast_ray(ray) } else { None }
     }
 
     /// The first triangle a sphere of `radius` centred at `center` touches as it moves
@@ -356,8 +533,21 @@ impl CollisionMesh {
         direction: Vec3,
         max_distance: Scalar,
     ) -> Option<MeshHit> {
-        todo!("collision-impl")
+        let usable = center.is_finite()
+            && sweep(direction, max_distance)
+            && radius.is_finite()
+            && radius > Scalar::ZERO;
+        if usable { self.built.cast_sphere(center, radius, direction, max_distance) } else { None }
     }
+}
+
+/// The query-parameter rule on a sweep (`README.md`, "Validity"): a direction that
+/// normalises, and a `max_distance` finite and zero or positive.
+fn sweep(direction: Vec3, max_distance: Scalar) -> bool {
+    direction.is_finite()
+        && direction.try_normalize().is_some()
+        && max_distance.is_finite()
+        && max_distance >= Scalar::ZERO
 }
 
 /// The loader of [`CollisionMesh`]: decodes, validates and builds. `app` registers one
@@ -396,7 +586,17 @@ impl Loader for CollisionMeshLoader {
             lactose_core::thread_class::fp::is_deterministic(),
             "a collision mesh is loaded without the deterministic floating-point state"
         );
-        todo!("collision-impl")
+        let source = MeshSource::decode(bytes)?;
+        if !dependencies.is_empty() {
+            return Err(invalid(format!(
+                "a collision mesh names no other asset, and {} were declared",
+                dependencies.len()
+            )));
+        }
+        source.validate()?;
+        let surface = source.surface;
+        let built = self.builder.build(source)?;
+        Ok(CollisionMesh { surface, cooked_len: bytes.len() as u64, built })
     }
 }
 

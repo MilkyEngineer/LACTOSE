@@ -14,7 +14,7 @@ use lactose_ecs::{Events, SystemSet, WorldKind, system};
 use lactose_math::{Scalar, Vec3};
 use lactose_physics_api::{
     Collider, ContactEvent, ContactPhase, PhysicsConfig, Shape, Transform, TriggerEvent, Velocity,
-    register_systems, register_types, setup,
+    collision_key, register_systems, register_types, setup,
 };
 use lactose_sim::{Registration, SimulationBuilder, Stage, TypeTable};
 
@@ -151,4 +151,50 @@ fn a_reader_ordered_before_the_step_fails_to_build() {
         r.stage(Stage::Post).add(&SIMULATION_READER);
     })
     .unwrap();
+}
+
+#[test]
+fn a_collision_sends_events_to_the_body_alone() {
+    use ContactPhase::{Impact, Started};
+    let (reporting, quiet, sensor) = (key(1), key(2), key(3));
+    let mut h = Options::new(WorldKind::Server).build();
+    // Each sphere's centre 0.4 above the floor, so each touches it from the first step;
+    // the reporting one slides at one unit a second, over its threshold of one half.
+    let low = |x: f64| {
+        Transform::at(Vec3::new(Scalar::from_f64(x), Scalar::from_f64(0.4), Scalar::from_f64(2.0)))
+    };
+    let sliding = Velocity { linear: v(1, 0, 0), angular: Vec3::ZERO };
+    let events = Collider::new(Shape::sphere(Scalar::HALF)).with_events(Scalar::HALF);
+    h.spawn(reporting, (low(1.0), sliding, floating(), events));
+    h.spawn(quiet, (low(4.0), sliding, floating(), sphere()));
+    let sensing = Collider::new(Shape::sphere(Scalar::HALF)).sensor();
+    h.spawn(sensor, (low(6.0), Velocity::ZERO, floating(), sensing));
+    h = h.run(1);
+    let floor = mesh(REGION, 1, &square(8, 0));
+    h = h.run_with(tables([(REGION, table(&[floor]))])).run(2);
+    // Unbound: each pair it was in ends as a removed collider's does, which on the test
+    // backend sends nothing.
+    h = h.run_with(tables([(REGION, table(&[]))])).run(1);
+    let collided = collision_key(REGION);
+
+    let recorded = h.recorded();
+    let contacts: Vec<_> =
+        recorded.contacts.iter().map(|(t, e)| (*t, e.target, e.other, e.phase)).collect();
+    let triggers: Vec<_> =
+        recorded.triggers.iter().map(|(t, e)| (*t, e.target, e.other, e.phase)).collect();
+    assert_eq!(
+        contacts,
+        [
+            (2, reporting, collided, Started),
+            (2, reporting, collided, Impact),
+            (3, reporting, collided, Impact),
+            (4, reporting, collided, Impact),
+        ]
+    );
+    assert_eq!(triggers, [(2, sensor, collided, Started)]);
+    // The contact's normal points from the floor to the body, and its point is on the
+    // floor under it.
+    let started = &recorded.contacts[0].1;
+    assert_eq!(started.normal, Vec3::Y);
+    assert_eq!(started.point.y, Scalar::ZERO);
 }

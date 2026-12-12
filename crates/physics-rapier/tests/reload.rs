@@ -312,3 +312,140 @@ fn a_post_stage_transform_write_sweeps_where_a_carried_teleport_places() {
     assert_eq!(teleported, Some(Teleported(Tick(PORTAL_TICK + 1))));
     assert!((after.translation.x - before.translation.x).abs() < f(0.05), "moved: {after:?}");
 }
+
+// ---- A region's collision (D174) ----
+
+/// A flat sheet of two triangles at height zero, eight units square, from `x0` along x.
+fn sheet(x0: i32) -> lactose_physics_api::MeshSource {
+    let corner =
+        |x: i32, z: i32| Vec3::new(Scalar::from_i32(x0 + x), Scalar::ZERO, Scalar::from_i32(z));
+    lactose_physics_api::MeshSource {
+        vertices: vec![corner(0, 0), corner(8, 0), corner(0, 8), corner(8, 8)],
+        triangles: vec![[0, 3, 1], [0, 2, 3]],
+        surface: lactose_physics_api::MeshSurface::default(),
+    }
+}
+
+/// Region one's sheet from the origin and region two's beside it, each built by this
+/// backend's builder as a store loads it, and the tables that pin them.
+fn sheets() -> [(RegionId, lactose_asset_api::PinnedTable); 2] {
+    use lactose_asset_api::{Loader, UntypedHandle};
+    let loader =
+        lactose_physics_api::CollisionMeshLoader::new(lactose_physics_rapier::mesh_builder());
+    [(REGION, 0), (OTHER_REGION, 8)].map(|(region, x0)| {
+        let mut bytes = Vec::new();
+        sheet(x0).encode(&mut bytes).unwrap();
+        let loaded = loader.load(&bytes, &[]).unwrap();
+        let id = lactose_physics_api::collision_asset(region).id();
+        (region, table(&[UntypedHandle::new(id, version(1), loaded)]))
+    })
+}
+
+/// Balls rolling along z on both sheets, eight on each.
+fn rolling(h: &mut Harness) {
+    for (region, x0) in [(REGION, 0), (OTHER_REGION, 8)] {
+        for n in 0..8_i32 {
+            let place = Vec3::new(
+                f(f64::from(x0 + 1 + n % 4 * 2)),
+                f(0.5 + f64::from(n % 3)),
+                f(f64::from(1 + n / 4 * 3)),
+            );
+            let rolling =
+                Velocity { linear: Vec3::new(f(0.0), f(0.0), f(1.5)), angular: Vec3::ZERO };
+            let ball = Collider::new(Shape::sphere(Scalar::HALF));
+            let k = key(100 + 10 * region.0 + u64::try_from(n).unwrap());
+            h.world_mut()
+                .spawn(k, region, (Transform::at(place), rolling, RigidBody::dynamic(), ball))
+                .unwrap();
+        }
+    }
+}
+
+/// The world hash and the physics bytes' hash now and after each of `ticks` further ticks.
+fn bits(mut h: Harness, ticks: u32) -> Vec<(u32, u64, u64)> {
+    let now = |h: &Harness| {
+        let physics = lactose_physics_api::snapshot(h.world()).unwrap().hash();
+        (h.tick(), h.simulation.hash().unwrap(), physics)
+    };
+    let mut bits = vec![now(&h)];
+    for _ in 0..ticks {
+        h = h.run(1);
+        bits.push(now(&h));
+    }
+    bits
+}
+
+/// The world hashes of `bits`.
+fn worlds(bits: &[(u32, u64, u64)]) -> Vec<(u32, u64)> {
+    bits.iter().map(|&(tick, world, _)| (tick, world)).collect()
+}
+
+#[test]
+fn a_reload_in_place_over_a_collision_is_a_fresh_process() {
+    const T0: u32 = 40;
+    const TICKS: u32 = 120;
+    for with_bodies in [true, false] {
+        // Bodies from the start, or none until the frame after the reload, when the same
+        // balls are spawned into both worlds compared.
+        let original = || {
+            let mut h = harness(0);
+            if with_bodies {
+                rolling(&mut h);
+            }
+            h = h.run_with(tables(sheets())).run(T0 - 1);
+            assert_eq!(h.physics().collision_stats().bound, 2);
+            let bundles: Vec<_> =
+                REGIONS.iter().map(|&region| (region, bundle(h.world(), region))).collect();
+            (h, bundles)
+        };
+        let then = |mut h: Harness| {
+            if !with_bodies {
+                rolling(&mut h);
+            }
+            bits(h, TICKS)
+        };
+        let (twin, bundles) = original();
+        let fresh_load = fresh(T0).run_with(frame([], bundles.clone()));
+        assert_eq!(fresh_load.physics().collision_stats().bound, 2);
+        let fresh_bits = then(fresh_load);
+        if with_bodies {
+            let twin = then(twin.run(1));
+            assert_ne!(worlds(&twin), worlds(&fresh_bits), "the scene must depend on the solver");
+        }
+
+        // In place: every region unloaded and loaded again in one frame. With no body the
+        // sync sees no reload and nothing bound changes, so nothing restores the setup
+        // bytes; Rapier's broad phase counts the steps it has taken, so the backend's bytes
+        // then differ from a fresh process's while the world hashes do not, as for an
+        // emptied solver with no collision (D124's tests compare world hashes).
+        let (same, _) = original();
+        let same = then(same.run_with(frame(REGIONS, bundles.clone())));
+        if with_bodies {
+            assert_eq!(same, fresh_bits, "bodies, one frame");
+        } else {
+            assert_eq!(worlds(&same), worlds(&fresh_bits), "no body, one frame");
+        }
+
+        // Regions arriving in descending order: every region unloaded and region two's
+        // bundle loaded in one frame, region one's in the next, against a fresh process
+        // loading them so.
+        let (two, _) = original();
+        let [ours, theirs] = [bundles[0].clone(), bundles[1].clone()];
+        let two =
+            two.run_with(frame(REGIONS, [theirs.clone()])).run_with(frame([], [ours.clone()]));
+        let later = fresh(T0).run_with(frame([], [theirs])).run_with(frame([], [ours]));
+        assert_eq!(then(two), then(later), "bodies {with_bodies}, descending");
+    }
+
+    // With no body, collisions bound in descending order are the solver of those bound in
+    // ascending order, bit for bit, before and after a body arrives.
+    let [ours, theirs] = sheets();
+    let ascending = harness(0).run_with(tables([ours.clone()])).run_with(tables([theirs.clone()]));
+    let descending = harness(0).run_with(tables([theirs])).run_with(tables([ours]));
+    assert_eq!(ascending.physics().collision_stats().bound, 2);
+    let [ascending, descending] = [ascending, descending].map(|mut h| {
+        rolling(&mut h);
+        bits(h, TICKS)
+    });
+    assert_eq!(ascending, descending, "no body, either order");
+}
