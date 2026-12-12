@@ -3441,12 +3441,13 @@ and 2.45 at its end). These figures are steering: `reviewer-gpu`'s sketch, run b
 read 4.150 ms at `far` after the rounds, outside a twentieth of its 3.949 ms of 9 December,
 and the band's reading, in a later hold that day, is `docs/verification.md`'s row on the
 band. `device::cull::the_frames_gpu_time_at_each_station_and_weight` reads it, run by name
-with `LACTOSE_GPU_CURVE` set to its rounds: at each station 10 s back to back, then 60 frames, each prepared and recorded while the one before it is on the GPU and
-submitted when that one completes, with 50,000 rows moved every frame. Each frame's time is
-`MetalDevice::gpu_time`'s; the idle interval is the time from one submit to the next less
-the first frame's time, and the preparation is the host's open, write, `prepare`,
-declaration and record of one frame. Each figure is the range of three rounds' medians over
-the 60 frames, in ms:
+with `LACTOSE_GPU_CURVE` set to its rounds: at each station 10 s back to back, then 60
+frames, each prepared and recorded while the one before it is on the GPU and submitted when
+that one completes, with 50,000 rows moved every frame. Each frame's time is
+`MetalDevice::gpu_time`'s; the idle interval is the time from one submit to the next less the
+first frame's time, and the preparation is the host's open, write, `prepare`, declaration and
+record of one frame. Each figure is the range of three rounds' medians over the 60 frames, in
+ms:
 
 | Station, triangles | Frame | Idle interval | Preparation |
 |---|---|---|---|
