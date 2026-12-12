@@ -698,6 +698,116 @@ fn a_dependant_waits_through_the_renewal() {
     env.shutdown();
 }
 
+/// The packs of the renewal tests: `a`'s version, whose load waits for `held`'s, is
+/// claimed by a pack whose header declares `held` alone, and a second pack holds it intact,
+/// declaring `extra` as well. Returns the packs and `a`'s version.
+fn renewed_packs(
+    env: &Env,
+    a: AssetId,
+    held: AssetId,
+    extra: AssetId,
+) -> (std::path::PathBuf, std::path::PathBuf, AssetVersion) {
+    let assets = sorted(vec![
+        (held, gated(b"hold", [])),
+        (a, text(b"payload", [held, extra])),
+        (extra, gated(b"extra", [])),
+    ]);
+    let damaged = sorted(vec![
+        (held, gated(b"hold", [])),
+        (a, text(b"payload", [held])),
+        (extra, gated(b"extra", [])),
+    ]);
+    let version = version_of(&assets, a);
+    (env.write(claiming(&damaged, a, version)), env.pack(&assets, Storage::Raw), version)
+}
+
+/// Whether `answer` is the failure of `a`'s version that the damaged source caught.
+fn caught(answer: &Readiness<impl Sized>, a: AssetId, version: AssetVersion) -> bool {
+    let failure = AssetFailure { id: a, version: Some(version), kind: ErrorKind::InvalidData };
+    matches!(answer, Readiness::Failed(found) if *found == failure)
+}
+
+/// A hold whose own load rule 2 renews has the renewal as its own in its place
+/// (`README.md`, "Residency", *A renewal and a hold*): `pinned` is `Pending` through the
+/// renewal, while `newest` and `resolve` answer the ended load's failure, as a wait first
+/// polled before waits through it; then `Ready`.
+#[test]
+fn a_hold_is_pending_through_the_renewal_of_its_own_load() {
+    // Two held calls at once at most, and a load's own steps beside them.
+    let env = Env::with_background_workers("mounts_renew_hold", 3);
+    let (loaders, gate) = test_loaders();
+    let store = env.store(loaders);
+    let (held, a, extra) = (id("held"), id("renewed"), id("extra"));
+    let (first, second, version) = renewed_packs(&env, a, held, extra);
+
+    env.mount(&store, first).unwrap();
+    gate.hold(b"hold");
+    gate.hold(b"extra");
+    let hold = store.hold(&set(&[a]), NOW);
+    gate.wait_entered(b"hold");
+    assert!(matches!(store.pinned(hold), Some(Readiness::Pending)), "the hold's load");
+    env.mount(&store, second).unwrap();
+    let mut settled = pin!(store.settled());
+    assert!(pending(settled.as_mut()));
+    gate.open(b"hold");
+    // The renewal asks for `extra`, which only the intact header declares.
+    gate.wait_entered(b"extra");
+    assert!(caught(&store.newest(a), a, version), "the ended load's failure");
+    assert!(caught(&store.resolve(&set(&[a])), a, version), "the ended load's failure");
+    let answer = store.pinned(hold).expect("a live hold");
+    assert!(matches!(answer, Readiness::Pending), "the renewal is the hold's own");
+    assert!(pending(settled.as_mut()), "the wait covers the renewal");
+    gate.open(b"extra");
+    env.wait(settled);
+    let table = store.pinned(hold).and_then(Readiness::ready).expect("the renewal is published");
+    assert_eq!(table.table().get(a), Some(version));
+    store.release(hold).unwrap();
+    env.shutdown();
+}
+
+/// The renewal of a load that was not a hold's own is not the hold's own: a hold whose own
+/// step the memory budget refused answers that refusal while a later call's retry is in
+/// flight, and the ended load's failure while its renewal is; then `Ready`.
+#[test]
+fn a_renewal_of_another_calls_load_is_not_an_earlier_holds_own() {
+    let env = Env::with_background_workers("mounts_renew_other", 3);
+    let (loaders, gate) = test_loaders();
+    let store = env.store(loaders);
+    let (held, a, extra) = (id("held"), id("renewed"), id("extra"));
+    let (first, second, version) = renewed_packs(&env, a, held, extra);
+
+    env.mount(&store, first).unwrap();
+    let memory = lactose_asset_api::MemoryBudget { resident_bytes: 0 };
+    store.set_budgets(lactose_asset_api::Budgets {
+        memory,
+        ..lactose_asset_api::Budgets::UNBOUNDED
+    });
+    let hold = store.hold(&set(&[a]), NOW);
+    let refused =
+        AssetFailure { id: a, version: Some(version), kind: ErrorKind::ResourceExhausted };
+    let answer = store.pinned(hold).expect("a live hold").map(|_| ());
+    assert_eq!(answer, Readiness::Failed(refused), "refused in the hold's step");
+    store.set_budgets(lactose_asset_api::Budgets::UNBOUNDED);
+    gate.hold(b"hold");
+    gate.hold(b"extra");
+    store.request_newest(a, NOW);
+    gate.wait_entered(b"hold");
+    let answer = store.pinned(hold).expect("a live hold");
+    assert_eq!(answer.map(|_| ()), Readiness::Failed(refused), "a later call's load");
+    env.mount(&store, second).unwrap();
+    gate.open(b"hold");
+    gate.wait_entered(b"extra");
+    let answer = store.pinned(hold).expect("a live hold");
+    let message = "the renewal of a load that was not the hold's own is not the hold's own";
+    assert!(caught(&answer, a, version), "{message}");
+    gate.open(b"extra");
+    env.settle(&store);
+    let table = store.pinned(hold).and_then(Readiness::ready).expect("the renewal is published");
+    assert_eq!(table.table().get(a), Some(version));
+    store.release(hold).unwrap();
+    env.shutdown();
+}
+
 /// Two loads renewed in one step each keep their own place: a wait first polled before
 /// both resolves only once both renewals have ended.
 #[test]

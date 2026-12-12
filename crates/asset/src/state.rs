@@ -1853,6 +1853,8 @@ impl<'a> Step<'a> {
             }
             Some(source) => Some((source, self.state.loads[&key].priority)),
         };
+        // The holds whose own the load was, which its renewal takes over.
+        let owners = if renewed.is_some() { self.disown(key) } else { BTreeSet::new() };
         let load = self.remove_load(key);
         let Load { id, version, entry, pack, own, seq, task, trace, size, asked, .. } = load;
         if renewed.is_none() {
@@ -1920,6 +1922,12 @@ impl<'a> Step<'a> {
         if let Some((source, priority)) = renewed {
             self.accept(&source, priority, "renew", Some(seq), false);
             self.ask_dependencies();
+            // A renewal the budgets refused has no place to take.
+            if self.state.loads.contains_key(&key) {
+                for hold in owners {
+                    self.own(hold, key);
+                }
+            }
         }
         self.touch(id);
         self.wake_settled();

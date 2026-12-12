@@ -1177,6 +1177,10 @@ fn the_resident_budget_refuses_a_load<H: ResidencyHarness>(harness: &H, gate: &G
 ///     is the hold's own no more, and it has none in its place, so `pinned` is `Failed`
 ///     with the later version's refusal; after `settle` it still is. A store that keeps the
 ///     renamed load as the hold's own answers `Pending` while the gate is closed.
+///
+/// No case renews a load (`README.md`, "Residency", *A hold's own loads*): the harness
+/// gives a version one source and the reference store renews nothing, so that sentence of
+/// the rule is held by `lactose-asset`'s own tests of its mounts.
 fn a_hold_is_pending_while_a_load_of_its_own_is_in_flight<H: ResidencyHarness>(
     harness: &H,
     gate: &Gate,
