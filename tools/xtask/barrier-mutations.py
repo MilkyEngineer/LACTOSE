@@ -9,18 +9,27 @@ completion, so neither shows a dropped barrier. Each run here copies this checko
 no .git) into a fresh directory, drops one barrier in `lactose-rhi-vulkan`'s encoder, adds to
 the scatter shader the lag it needs where it needs one, and runs `cargo xtask gpu --only
 vulkan` there, which cooks the copy's `shaders/` and runs every device test. A mutant is
-caught where the test named for it fails and its control passed. Each mutant's control runs
-before it: its lag alone, or the checkout unpatched where it adds no lag. A control keeps
-every barrier and must pass every test. `--run` of a mutant runs its control too. The
-checkout is never touched.
+caught where the test named for it fails, its process dropped the barrier, and its control
+passed. Each mutant's control runs before it: its lag alone, or the checkout unpatched where
+it adds no lag. A control keeps every barrier and passes where every test its mutants name
+passes and no canary of the report fails: another test's failure, such as a driver's flaky
+one, says nothing of those barriers. `--run` of a mutant runs its control too. The checkout
+is never touched.
+
+Each patched branch that drops a barrier writes a mark the first time it does, into
+`<out>/marks/<run>/`, emptied before each run: a file named by the process's id, holding the
+driver's manifest and the process's arguments, which name the test the gate runs. A mutant
+whose named test left no mark under a driver never dropped its barrier there, and its pass or
+failure shows nothing of it.
 
 The verdict is read from the gate's report under the copies' target directory,
 `<out>/target/gpu/<driver>-vulkan[-gpu-assisted].txt`, removed before each run, under each
 driver the run took: `caught` on the named test's `FAILED` line alone, `MISSED` on its
 `passed` line, `KILLED` where the test ran past its deadline, which shows nothing of the
-barrier, `NOT JUDGED` where its control did not pass under that driver, and `NOT RUN` on no
-such line (its `skipped` line, or no report). The gate prints no passing test's line to the
-console, so its log says nothing of a mutant that was missed.
+barrier, `NOT BITTEN` where its process left no mark, `NOT JUDGED` where its control did not
+pass under that driver, and `NOT RUN` on no such line (its `skipped` line, or no report). The
+gate prints no passing test's line to the console, so its log says nothing of a mutant that
+was missed.
 
 The barrier between dispatches is the one that matters: nothing else orders two dispatches of
 the scatter. On the M1 it is missed under MoltenVK, whose serial compute encoder orders the
@@ -34,7 +43,8 @@ to record that; their survival does not show the barriers unneeded.
 
 The cull chain's runs are named `hazard-<row>` for the row of the README's table each drops
 the barrier of. Rows 1, 2 and 16 are one build, rhi-api's barrier between two dispatches,
-run with the reset, the cull and the vacate lagging in turn; rows 6 and 8 are one, the
+run with the reset, the cull and the vacate lagging in turn, row 16 named for a scene's
+first frame, the only one that vacates; rows 6 and 8 are one, the
 arguments' transition to `Indirect`. A transition that other rows share its two states with
 is dropped for the buffers the row names alone, which the mutant tells by the label the
 renderer made each with: the patch keeps each buffer's label in `lactose-rhi-vulkan`'s
@@ -54,7 +64,7 @@ runs and their controls alone, in the order below. It writes each run's log,
 `<out>/<run>.log`, and the verdicts as lines of tab-separated values to standard output and to
 `<out>/barrier-mutations.tsv`: the run, its control, the driver, the gate's exit status, the
 verdict and what the report says of it. It exits 1 where a control failed or a mutant was
-killed, not judged or not run, 2 where a patch does not apply, and 0 otherwise: a mutant
+killed, not bitten, not judged or not run, 2 where a patch does not apply, and 0 otherwise: a mutant
 missed is the record, not a failure of the script.
 """
 
@@ -68,6 +78,26 @@ import tempfile
 CHECKOUT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 ENCODER = "crates/rhi-vulkan/src/encoder.rs"
 SCATTER = "shaders/renderer/scatter.slang"
+# The directory each mutant's process writes its mark into the first time its patched branch
+# drops a barrier: a file named by the process's id, of the driver's manifest
+# (`VK_DRIVER_FILES`, which the gate sets) and the process's arguments, a line each. A test
+# run by the gate is named in its arguments (`--exact <test>`).
+MARKS = "LACTOSE_BARRIER_MARKS"
+MARK = f"""{{
+                static MARKED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if let Some(dir) = std::env::var_os("{MARKS}") {{
+                    if !MARKED.swap(true, std::sync::atomic::Ordering::Relaxed) {{
+                        let driver = std::env::var("VK_DRIVER_FILES").unwrap_or_default();
+                        let args: Vec<String> = std::env::args().collect();
+                        let name = std::process::id().to_string();
+                        let mark = std::path::Path::new(&dir).join(name);
+                        let text = format!("{{driver}}\\n{{}}\\n", args.join("\\n"));
+                        let _ = std::fs::write(mark, text);
+                    }}
+                }}
+            }}
+"""
 # What the copy leaves out, at any depth; an output directory under one of the first three is
 # left out with it.
 LEFT_OUT = ("target", ".scratchpad", ".claude", ".git")
@@ -111,7 +141,7 @@ DROP_WRITE_TO_READ = (ENCODER, """            let Some(object) = self.buffer(tra
             if transition.from.state == BufferState::ShaderWrite
                 && transition.to.state == BufferState::ShaderRead
             {
-                continue;
+                """ + MARK + """                continue;
             }
 """)
 # The import's transition from `ShaderRead` to `ShaderWrite`: the frame before's draw to this
@@ -121,12 +151,13 @@ DROP_READ_TO_WRITE = (ENCODER, """            let Some(object) = self.buffer(tra
             if transition.from.state == BufferState::ShaderRead
                 && transition.to.state == BufferState::ShaderWrite
             {
-                continue;
+                """ + MARK + """                continue;
             }
 """)
 # The barrier between two dispatches of a compute pass that declares a buffer `ShaderWrite`.
 DROP_BETWEEN_DISPATCHES = (ENCODER, """        let ordered = pass.writes && pass.dispatched;
-""", """        let ordered = false && pass.writes && pass.dispatched;
+""", """        let ordered = pass.writes && pass.dispatched;
+        if ordered """ + MARK + """        let ordered = false;
 """)
 
 # The cull chain's hazards (crates/renderer/README.md, "The cull chain's hazards").
@@ -168,7 +199,7 @@ def drop_buffer(source, destination, labels=None):
             if transition.from.state == BufferState::{source}
                 && transition.to.state == BufferState::{destination}{only}
             {{
-                continue;
+                {MARK}                continue;
             }}
 """)
     return (KEEP_LABEL if labels is not None else []) + [drop]
@@ -180,7 +211,7 @@ DROP_TEXTURE_CLOSE = (ENCODER, """            let Some(object) = self.image(tran
             if transition.from.state == ImageState::CopyDestination
                 && transition.to.state == ImageState::SampledRead
             {
-                continue;
+                """ + MARK + """                continue;
             }
 """)
 
@@ -235,6 +266,8 @@ TARGETS = "device::gbuffer::each_target_holds_the_stage_s_sample_packed"
 WORLD = "device::a_world_stepped_and_extracted_renders_as_the_reference"
 GIVEN = "device::slots_freed_by_one_run_and_given_by_the_next_hold_the_new_instances"
 MOVED = "device::a_held_frame_draws_its_own_records_though_the_next_frame_moves_them"
+# A renderer with scene stages, whose first frame vacates every line: `GIVEN`'s has none.
+VACATED = "device::scene::a_scenes_first_frame_places_after_vacating_every_line"
 
 # (name, patches, the test that must fail, or None for a control, which must pass every
 # test; its control, run before it; whether G5 says it cannot fail)
@@ -256,7 +289,7 @@ RUNS = [
     ("control-lag-compact", [LAG_COMPACT], None, None, False),
     ("hazard-1", [DROP_BETWEEN_DISPATCHES, LAG_RESET], STATION, "control-lag-reset", False),
     ("hazard-2", [DROP_BETWEEN_DISPATCHES, LAG_CULL], STATION, "control-lag-cull", False),
-    ("hazard-16", [DROP_BETWEEN_DISPATCHES, LAG_VACATE], GIVEN, "control-lag-vacate", False),
+    ("hazard-16", [DROP_BETWEEN_DISPATCHES, LAG_VACATE], VACATED, "control-lag-vacate", False),
     ("hazard-3", drop_buffer("ShaderWrite", "ShaderRead", STREAMS), STATION,
      "control-unpatched", True),
     ("hazard-4", drop_buffer("CopyDestination", "ShaderRead",
@@ -412,13 +445,28 @@ def entry(report, test):
     return words[0], words[0]
 
 
-def verdict(report, test, masked, control_passed):
+def bitten(marks, test, driver, alone):
+    """Whether a process of `test` under `driver` left a mark in `marks`: its patched branch
+    dropped a barrier. A run of one driver takes any mark; one of several reads the driver
+    from the manifest each mark names, which holds the driver's name on macOS."""
+    for path in glob.glob(os.path.join(marks, "*")):
+        lines = read(path).splitlines()
+        if not lines or test not in lines[1:]:
+            continue
+        if alone or driver.casefold() in lines[0].casefold():
+            return True
+    return False
+
+
+def verdict(report, test, masked, control_passed, bit):
     """The mutant's verdict on the named test's line in the gate's report, and that line."""
     word, detail = entry(report, test)
     if word is None:
         return "NOT RUN", detail
     if word.startswith("FAILED") and "past its deadline" in word:
         return "KILLED", detail
+    if not bit:
+        return "NOT BITTEN, its test's process dropped no barrier", detail
     if not control_passed:
         return "NOT JUDGED, its control did not pass", detail
     if word.startswith("FAILED"):
@@ -428,11 +476,28 @@ def verdict(report, test, masked, control_passed):
     return "NOT RUN", detail
 
 
-def failed_count(report):
-    for line in (report or "").splitlines():
-        if line.startswith("failed: "):
-            return line[len("failed: "):]
-    return None
+def control_verdict(report, tests):
+    """A control's verdict under one driver, and why: it passes where each of `tests`, the
+    tests its mutants name, passed, and no canary of the report failed. Another test's
+    failure, such as a flaky one of a driver's, says nothing of the barriers its mutants
+    drop, and the gate's log names it."""
+    if report is None:
+        return False, "no report"
+    failures = []
+    for test in tests:
+        word, detail = entry(report, test)
+        if word != "passed":
+            failures.append(f"{test}: {detail}")
+    # A test's entry is `<package> <test>: <word>`, at the start of its line.
+    canaries = [line for line in report.splitlines()
+                if line.startswith("lactose-") and " " in line
+                and "canary" in line.split(" ", 1)[1].split(": ", 1)[0]]
+    failures += [line for line in canaries if ": FAILED" in line]
+    if not canaries:
+        failures.append("no canary's entry")
+    if failures:
+        return False, "; ".join(failures)
+    return True, f"{len(tests)} named and {len(canaries)} canaries' entries pass"
 
 
 def parse(argv):
@@ -493,8 +558,12 @@ def main():
         # An earlier run's report would be read as this one's.
         for stale in glob.glob(os.path.join(target, "gpu", "*-vulkan*.txt")):
             os.remove(stale)
+        # An earlier run's marks would be read as this one's.
+        marks = os.path.join(out, "marks", name)
+        shutil.rmtree(marks, ignore_errors=True)
+        os.makedirs(marks)
         log = os.path.join(out, f"{name}.log")
-        env = dict(os.environ, CARGO_TARGET_DIR=target)
+        env = dict(os.environ, CARGO_TARGET_DIR=target, **{MARKS: marks})
         print(f"barrier-mutations: {name} in {tree}", file=sys.stderr, flush=True)
         with open(log, "wb") as sink:
             code = subprocess.run(["cargo", "xtask", "gpu", "--only", "vulkan", *gpu_args],
@@ -506,16 +575,18 @@ def main():
             report = read(path) if os.path.isfile(path) else None
             if must_fail is None:
                 # The exit status is the whole gate's, under every driver; the report is this
-                # driver's.
-                failed = failed_count(report)
-                passes = failed == "0"
+                # driver's. The control is judged on the tests its mutants name, of every run
+                # whether chosen or not, so that its verdict does not hang on the choice.
+                named = sorted({run[2] for run in RUNS if run[3] == name})
+                passes, detail = control_verdict(report, named)
                 said = "control passes" if passes else "CONTROL FAILED"
-                detail = "no report" if report is None else f"failed: {failed}"
                 failing |= not passes
                 if passes:
                     passed.add((name, driver))
             else:
-                said, detail = verdict(report, must_fail, masked, (control, driver) in passed)
+                bit = bitten(marks, must_fail, driver, len(names) == 1)
+                said, detail = verdict(report, must_fail, masked, (control, driver) in passed,
+                                       bit)
                 failing |= not (said == "caught" or said.startswith("MISSED"))
             rows.append((name, control or "none", driver, str(code), said, detail))
             print("\t".join(rows[-1]), flush=True)

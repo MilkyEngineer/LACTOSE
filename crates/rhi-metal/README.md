@@ -226,7 +226,10 @@ follows its dispatch in one submit as a frame's cull and draw do, which Metal's 
 the indirect and index buffers alone orders. Of the aliases test, API validation alone is
 the reliable guard of a dropped wait for a block's fence: under both validators the GPU
 review's mutant was caught in 3, 1, 1 and 0 of 8 rounds over four runs, under API
-validation alone in 8 of 8.
+validation alone in 8 of 8. The renderer's cull at each station runs a second time too,
+after the renderer's binary's pass: a workgroup-memory race the shader compiler once put in
+its MSL is hidden by shader validation (`lactose-renderer`'s README, "The scene's shader
+interface").
 
 - `tests/conformance.rs`: every case of `lactose-rhi-api`'s suite, one test each, under the
   capabilities the device reports. The contract cases make their pipelines of the suite's
@@ -297,7 +300,7 @@ shader validation together, every line on standard error counted.
 | The device's own 17 | 17 | 0 | 0 |
 | The threads' 5 | 5 | 0 | 0 |
 | The library's 6 on a device | 6 | 0 | 0 |
-| The 8 of `METAL_API_ALONE` again, under API validation alone | 8 | 0 | 0 |
+| This crate's 8 of `METAL_API_ALONE` again, under API validation alone | 8 | 0 | 0 |
 | The render graph's 12 device tests | 12 | 0 | 0 |
 | The renderer's 14 device tests | 14 | 0 | 0 |
 

@@ -348,23 +348,26 @@ const METAL_TESTS: [(&str, Option<&str>, &str); 4] = [
 /// (`vulkan::CLEARED`).
 const METAL_BACKEND: (&str, &str) = ("LACTOSE_GPU_BACKEND", "metal");
 
-/// The device tests of `lactose-rhi-metal`'s integration binary, the first of
-/// [`METAL_TESTS`], that the Metal step runs a second time, under API validation alone, after
-/// its pass under both validators: shader validation serialises the GPU's work, which hides a
-/// hazard a missing fence or wait leaves, and slows what a test times. Here: the lagging
-/// writers whose readers a fence, a refusal or the queue's order hold back (decision 5.18 of
-/// the milestone 3 plan), a point signalled after lagging work (verification row 184), the
-/// GPU time of work of a known length, and that of a frame another queue's work overlapped,
-/// which shader validation runs after it.
-const METAL_API_ALONE: &[&str] = &[
-    "conformance::declared_reader_follows_a_lagging_writer",
-    "conformance::indirect_draw_reads_indices_and_arguments_a_lagging_dispatch_wrote",
-    "conformance::indirect_draw_reads_indices_and_arguments_a_dispatch_of_its_submit_wrote",
-    "device::aliases_of_one_block_follow_a_lagging_writer",
-    "device::a_pending_frame_samples_its_slot_as_recorded",
-    "device::a_point_is_reached_only_after_the_lagging_work_before_it",
-    "device::gpu_time_reads_work_of_a_known_length",
-    "device::gpu_time_reads_none_for_a_frame_the_other_queue_overlapped",
+/// The device tests that the Metal step runs a second time, under API validation alone, after
+/// their binary's pass under both validators, each with the index in [`METAL_TESTS`] of its
+/// binary: shader validation serialises the GPU's work, which hides a hazard a missing fence
+/// or wait leaves, and slows what a test times. Of `lactose-rhi-metal`'s integration binary:
+/// the lagging writers whose readers a fence, a refusal or the queue's order hold back
+/// (decision 5.18 of the milestone 3 plan), a point signalled after lagging work (verification
+/// row 184), the GPU time of work of a known length, and that of a frame another queue's work
+/// overlapped, which shader validation runs after it. Of the renderer's: the cull at each
+/// station, whose workgroup memory a compiler that moves a read past a barrier races, a race
+/// shader validation hides (`crates/renderer/README.md`, "The scene's shader interface").
+const METAL_API_ALONE: &[(usize, &str)] = &[
+    (0, "conformance::declared_reader_follows_a_lagging_writer"),
+    (0, "conformance::indirect_draw_reads_indices_and_arguments_a_lagging_dispatch_wrote"),
+    (0, "conformance::indirect_draw_reads_indices_and_arguments_a_dispatch_of_its_submit_wrote"),
+    (0, "device::aliases_of_one_block_follow_a_lagging_writer"),
+    (0, "device::a_pending_frame_samples_its_slot_as_recorded"),
+    (0, "device::a_point_is_reached_only_after_the_lagging_work_before_it"),
+    (0, "device::gpu_time_reads_work_of_a_known_length"),
+    (0, "device::gpu_time_reads_none_for_a_frame_the_other_queue_overlapped"),
+    (3, "device::cull::each_station_draws_the_references_triangles"),
 ];
 
 /// The client binary `gpu --client` runs.
@@ -763,11 +766,11 @@ fn metal_packages() -> String {
 /// The device tests of the Metal step: every ignored test of each binary of [`METAL_TESTS`]
 /// that its prefix takes, in a process of its own, on the system's default Metal device,
 /// under both validators, the first binary's canaries first ([`vulkan::METAL_API_CANARY`],
-/// [`vulkan::METAL_CANARY`]) and each of [`METAL_API_ALONE`] again after its pass, under API
-/// validation alone ([`metal_test_command`]). Each reads the suite's cooked `shaders` and is
-/// judged by decision 5.10's rule ([`vulkan::judge_metal`]). Returns the report's entries and
-/// the tests that failed; a canary or a test of [`METAL_API_ALONE`] the binary does not hold
-/// is one.
+/// [`vulkan::METAL_CANARY`]) and each of [`METAL_API_ALONE`] again after its binary's pass,
+/// under API validation alone ([`metal_test_command`]). Each reads the suite's cooked
+/// `shaders` and is judged by decision 5.10's rule ([`vulkan::judge_metal`]). Returns the
+/// report's entries and the tests that failed; a canary or a test of [`METAL_API_ALONE`] its
+/// binary does not hold is one.
 fn run_metal_tests(
     context: &Context,
     shaders: &Path,
@@ -786,7 +789,7 @@ fn run_metal_tests(
                 continue;
             }
         };
-        let order = if at == 0 { metal_order(&tests) } else { metal_rest(&tests) };
+        let order = metal_order(at, &tests);
         let ran = Ran { package, binary: &binary, tests: &tests, shaders };
         run_metal_binary(&ran, order, &mut lines, &mut failed)?;
     }
@@ -831,10 +834,9 @@ fn run_metal_binary(
     let Ran { package, binary, tests, shaders } = *ran;
     for (validators, test) in order {
         if !tests.iter().any(|held| held == test) {
-            lines.push(format!(
-                "{test}: FAILED, a test the Metal step names no test binary holds\n"
-            ));
-            eprintln!("gpu: {test}: a test the Metal step names no test binary holds");
+            let why = format!("a test the Metal step names {package}'s binary does not hold");
+            lines.push(format!("{test}: FAILED, {why}\n"));
+            eprintln!("gpu: {test}: {why}");
             failed.push(test.to_owned());
             continue;
         }
@@ -856,24 +858,24 @@ fn run_metal_binary(
     Ok(())
 }
 
-/// The order the Metal step runs the first binary's `tests` in, each with its validators: API
-/// validation's canary, then shader validation's, then the others, under both; then each of
-/// [`METAL_API_ALONE`] under API validation alone. Each canary is named whether `tests` holds
-/// it or not, so that a run without it fails.
-fn metal_order(tests: &[String]) -> Vec<(vulkan::MetalValidators, &str)> {
-    let canaries = [vulkan::METAL_API_CANARY.0, vulkan::METAL_CANARY.0];
+/// The order the Metal step runs the `tests` of the binary at `index` in [`METAL_TESTS`] in,
+/// each with its validators: the first binary's API validation canary, then its shader
+/// validation canary, then every other test, under both; then each of [`METAL_API_ALONE`]
+/// of that binary, under API validation alone. Each canary and each of [`METAL_API_ALONE`] is
+/// named whether `tests` holds it or not, so that a run without it fails.
+fn metal_order(index: usize, tests: &[String]) -> Vec<(vulkan::MetalValidators, &str)> {
+    let canaries: &[&str] =
+        if index == 0 { &[vulkan::METAL_API_CANARY.0, vulkan::METAL_CANARY.0] } else { &[] };
     let both = canaries
-        .into_iter()
+        .iter()
+        .copied()
         .chain(tests.iter().map(String::as_str).filter(|test| !canaries.contains(test)))
         .map(|test| (vulkan::MetalValidators::Both, test));
-    let alone = METAL_API_ALONE.iter().map(|test| (vulkan::MetalValidators::ApiAlone, *test));
+    let alone = METAL_API_ALONE
+        .iter()
+        .filter(|(at, _)| *at == index)
+        .map(|(_, test)| (vulkan::MetalValidators::ApiAlone, *test));
     both.chain(alone).collect()
-}
-
-/// The order the Metal step runs a later binary's `tests` in: each once, under both
-/// validators.
-fn metal_rest(tests: &[String]) -> Vec<(vulkan::MetalValidators, &str)> {
-    tests.iter().map(|test| (vulkan::MetalValidators::Both, test.as_str())).collect()
 }
 
 /// The process of the Metal step's device test `test` of `binary`, under `validators`, with the
@@ -1731,8 +1733,8 @@ mod tests {
     use super::{
         ClientArm, DEVICE_INFO_TEST, DEVICE_TESTS, Failed, GpuArgs, METAL_API_ALONE, METAL_BACKEND,
         METAL_TESTS, NO_ADAPTER, PresentFigure, kept_device, locked_alone, locked_in, measure,
-        metal_order, metal_rest, metal_test_command, metal_tests_skipped, present_figure, taken,
-        test_command, test_entry, unheld_alone, vulkan, vulkan_verdict,
+        metal_order, metal_test_command, metal_tests_skipped, present_figure, taken, test_command,
+        test_entry, unheld_alone, vulkan, vulkan_verdict,
     };
     use lactose_xtask::vulkan::{METAL_CANARIES, said};
     use std::path::Path;
@@ -1740,27 +1742,42 @@ mod tests {
 
     /// The Metal step runs API validation's canary, then shader validation's, first, each
     /// named whether the binary holds it or not, then every other test once under both
-    /// validators, then the API-alone pass; then the library's tests, each once under both.
+    /// validators, then the binary's API-alone pass; then each later binary's tests once under
+    /// both, and its own API-alone pass. Each binary is named its own tests alone.
     #[test]
     fn the_metal_step_runs_its_canaries_first_and_each_test_once_under_both() {
         let (api, shader) = (vulkan::METAL_API_CANARY.0, vulkan::METAL_CANARY.0);
         let tests = ["conformance::a_case", shader, api, "device::a_test"].map(str::to_owned);
         let both = vulkan::MetalValidators::Both;
-        let alone = METAL_API_ALONE.iter().map(|test| (vulkan::MetalValidators::ApiAlone, *test));
+        let api_alone = vulkan::MetalValidators::ApiAlone;
+        let alone = |index: usize| {
+            let of = METAL_API_ALONE.iter().filter(move |(at, _)| *at == index);
+            of.map(move |(_, test)| (api_alone, *test))
+        };
         let expected: Vec<_> =
             [(both, api), (both, shader), (both, "conformance::a_case"), (both, "device::a_test")]
                 .into_iter()
-                .chain(alone.clone())
+                .chain(alone(0))
                 .collect();
-        assert_eq!(metal_order(&tests), expected);
+        assert_eq!(metal_order(0, &tests), expected);
         let without = ["device::a_test".to_owned()];
         let expected: Vec<_> = [(both, api), (both, shader), (both, "device::a_test")]
             .into_iter()
-            .chain(alone)
+            .chain(alone(0))
             .collect();
-        assert_eq!(metal_order(&without), expected);
+        assert_eq!(metal_order(0, &without), expected);
+        assert_eq!(alone(0).count(), 8, "the rhi-metal binary's");
         let library = ["device::tests::a_test".to_owned()];
-        assert_eq!(metal_rest(&library), [(both, "device::tests::a_test")]);
+        assert_eq!(metal_order(1, &library), [(both, "device::tests::a_test")]);
+        // The renderer's binary: no canary, its tests, then its station test alone again.
+        let station = "device::cull::each_station_draws_the_references_triangles";
+        let renderer = ["device::a_test".to_owned(), station.to_owned()];
+        assert_eq!(
+            metal_order(3, &renderer),
+            [(both, "device::a_test"), (both, station), (api_alone, station)]
+        );
+        assert_eq!(METAL_TESTS[3], ("lactose-renderer", Some("integration"), "device::"));
+        assert!(METAL_API_ALONE.iter().all(|(at, _)| *at < METAL_TESTS.len()));
         assert_eq!(
             METAL_TESTS[..2],
             [("lactose-rhi-metal", Some("integration"), ""), ("lactose-rhi-metal", None, "")]
