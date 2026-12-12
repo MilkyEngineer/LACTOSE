@@ -747,6 +747,32 @@ pub(super) fn run(
     eprintln!("{test}: passed");
 }
 
+/// [`run`] for a test of several cases: `setup` on the test thread, then each case a job of
+/// its own, so that `in_job`'s bound holds each case and not their sum.
+fn run_cases<T: Send + Sync + 'static>(
+    test: &str,
+    setup: impl FnOnce(&Arc<dyn Device>) -> T,
+    cases: usize,
+    body: impl Fn(&mut JobContext<'_>, &Arc<dyn Device>, &T, usize) + Send + Sync + 'static,
+) {
+    let sink = Arc::new(Kept::default());
+    let device = make_device(&sink);
+    let executor = executor(2);
+    let shared = Arc::new(setup(&device));
+    let body = Arc::new(body);
+    for case in 0..cases {
+        let (held, shared, body) = (Arc::clone(&device), Arc::clone(&shared), Arc::clone(&body));
+        in_job(&executor, move |ctx| body(ctx, &held, &shared, case));
+    }
+    executor.shutdown();
+    drop(shared);
+    assert_eq!(Arc::strong_count(&device), 1, "the test holds the device's last reference");
+    drop(device);
+    let texts = sink.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert!(texts.is_empty(), "the layer or the driver spoke: {texts:?}");
+    eprintln!("{test}: passed");
+}
+
 fn words(bytes: &[u8]) -> Vec<u32> {
     bytes.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect()
 }
@@ -1161,22 +1187,25 @@ fn each_station_draws_the_references_triangles() {
 /// The overflow rule: a frame at `near` with too few entries, and one with too small a
 /// range for each pipeline it draws. Below `3 * drawn` no index is the canary and at or
 /// above it every one is; each triangle drawn is written once and is of an allowed level;
-/// `drawn + dropped` is within the reference's; and the next open counts the overflow.
+/// `drawn + dropped` is within the reference's; and the next open counts the overflow. Each
+/// case is a job of its own.
 #[test]
 #[ignore = "needs a GPU; run by `cargo xtask gpu`"]
 fn a_frame_past_its_capacities_keeps_the_canary_and_counts_what_it_drops() {
-    run("a_frame_past_its_capacities_keeps_the_canary_and_counts_what_it_drops", |ctx, device| {
-        let content = Content::new(the_field(&**device));
-        let field = &content.field;
-        let near = field.stations.iter().find(|s| s.name == "near").expect("near");
-        let (entries, triangles) = content.needed(&[field.view(near)]);
-        let rows = moving_rows(&content);
-        let statics = field.instances - field.moving;
-        let half = triangles.map(|t| t / 2);
-        for (what, capacities) in
-            [("entries", (entries / 2, triangles)), ("ranges", (entries, half))]
-        {
-            let mut rig = Rig::new(device, &content, statics, rows.len() as u32, capacities);
+    run_cases(
+        "a_frame_past_its_capacities_keeps_the_canary_and_counts_what_it_drops",
+        |device| Content::new(the_field(&**device)),
+        2,
+        |ctx, device, content, case| {
+            let field = &content.field;
+            let near = field.stations.iter().find(|s| s.name == "near").expect("near");
+            let (entries, triangles) = content.needed(&[field.view(near)]);
+            let rows = moving_rows(content);
+            let statics = field.instances - field.moving;
+            let half = triangles.map(|t| t / 2);
+            let (what, capacities) =
+                [("entries", (entries / 2, triangles)), ("ranges", (entries, half))][case];
+            let mut rig = Rig::new(device, content, statics, rows.len() as u32, capacities);
             rig.pass(&rows, &[]);
             let away = Pose::of(field.stations.iter().find(|s| s.name == "away").expect("away"));
             rig.arrive(ctx, &content.assets(true), away);
@@ -1217,8 +1246,8 @@ fn a_frame_past_its_capacities_keeps_the_canary_and_counts_what_it_drops() {
             rig.renderer.prepare().expect("the frame prepares");
             rig.renderer.torn();
             rig.finish();
-        }
-    });
+        },
+    );
 }
 
 /// The margin: instances placed in 64-bit floats on a sweep from 0.25 to 2 `ulp(m)`, in
