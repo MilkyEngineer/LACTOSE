@@ -11770,6 +11770,41 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
   stage left unmeasured; an idle median over 1.4 ms at a criterion's reading, for which the loop
   with fillers is the remedy; the cull pass's 0.11 to 0.15 ms with the rows moved proving to be the
   loop's and not the rows', which puts 550,000 triangles at the band's top.
+- Addendum (reviewer-gpu's reading of the band's frame by stage at `59277d8`, the planner's two
+  questions and the owner's two answers; 13 December 2026): *on Metal a criterion's loop keeps the
+  GPU at work between frames, the band is read a fourth time in that loop, and it closes where every
+  round at each drawing station reads under 3.65 ms.* `lighting` read the band's frame at 3.69 to
+  3.96 ms at `far` and 3.59 to 3.70 ms at `near`, and the owner had the rows' cost read by stage
+  before any lane: a scratch copy with counter samples at stage boundaries, in five holds that met
+  the control, as steering. In the committed loop the host prepares a frame in 5.0 to 5.3 ms, the
+  GPU waits 1.2 to 1.5 ms a frame, and `far` read 3.76 to 3.86 ms in eight rounds of four holds.
+  With the wait filled, by four compute dispatches of about 0.2 ms kept in flight on the graphics
+  queue from a frame's end to the next submit, `far` read 3.639 and 3.620 ms, 3.600 and 3.617 ms,
+  and 3.618 and 3.627 ms in three holds, 0.145 to 0.235 ms under the committed loop round by round;
+  `near` read 3.27 to 3.31 ms in three holds, and 0.46 to 0.52 ms under it in the two that read
+  both. The difference is the geometry pass's fragment stage, and the still frame read 3.04 ms
+  committed and 3.05 and 3.08 ms filled. With 1 ms added before each submit the committed loop read
+  5.92 and 6.44 ms and the filled one 3.60 and 3.62 ms. So the band's reading held the frame and the
+  host's shortfall: the GPU's clocks fall while it waits, a mechanism named by its effect, no clock
+  being read. The second addendum's bound of 1.4 ms was the still frame's, and its fillers, two of
+  about 1 ms, left 0.79 to 0.80 ms of the interval uncovered. The rows' own work on the GPU is 0.57
+  to 0.61 ms, and no change to the scatter returns 0.2 ms of it. The owner then ruled, the same day.
+  The fourth condition, an idle median of at most 1.4 ms, becomes the GPU kept at work between
+  frames, in the ten seconds and in the sixty frames, with no filler overlapping a frame.
+  `scene-500k`'s loop on Metal is that one: the second addendum's "no other is built" goes, and the
+  second loop it ruled out for 0.02 ms is built for 0.19 and 0.48 ms. Lane `band-fillers` builds the
+  fillers into the committed loop and reads the band a fourth time, in three rounds, by the other
+  four conditions and the hold's rule. The band closes where every round at each drawing station
+  reads under 3.65 ms: the top is read to its own tenth, a judgement made knowing that the stage
+  reading puts `far` at 3.60 to 3.64 ms. Criterion 3's 4 ms, the band of 2.0 to 3.6 ms, the count,
+  the fragment stage, the G-buffer's layout, the release profile, the control and the hold's length
+  stand, and on Vulkan the loop is the committed one. Rules out a criterion's figure that follows
+  the host's preparation; a `prepare` forked to shorten a GPU reading; the band closed on a scratch
+  copy's figures; and a top moved by more than the tenth it is written to. What would change it: a
+  round of the fourth reading at 3.65 ms or over, which goes to the owner with the row that carries
+  the previous placement, sized at 0.125 ms with the GPU kept at work; a filler read to overlap a
+  frame, which is no reading; the stand-in's GPU read to slow while it waits for the host, which
+  brings the fillers to criterion 2's loop.
 
 **D171. `lactose-rhi-metal` without a window, and its device tests in the Metal step of `cargo xtask gpu`** (§3, §12.1, §20, §21, `lactose-rhi-metal`, `lactose-rhi-api`, `tools/xtask`, `crate-tiers.toml`, `tools/xtask/ci-policy.toml`, `.github/workflows/nightly.yml`)
 - Why: the milestone 3 plan's lane `metal-core`, under its decisions 5.16, 5.18 and 5.20, D158

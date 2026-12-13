@@ -385,7 +385,7 @@ nothing has yet measured the discrete side at all.
 
 | Measurement | Workload | Read against |
 |---|---|---|
-| `scene-500k` | `field-500k` (decision 5.1) in its cooked form at 2560 by 1440, offscreen. At each of three stations, ten seconds of frames submitted back to back, without waiting for one to complete, so that the GPU's clocks and temperature settle. Then, with no pause, sixty frames at that station. Each is prepared and recorded while the one before it is on the GPU, and submitted when that one has completed, so that nothing lies between a frame's completion and the next frame's submit but the wait's return and the reading. The frame's GPU time with no light in the scene, by the device's own clock: the raw figure, the reading's layout, the idle interval beside each median (the time from one submit to the next less the first frame's GPU time, as its median and its maximum), on Metal a mark on a station whose idle median is over 1.4 ms, and on a bracketed Vulkan reading the empty frame's floor beside it (decisions 5.2 and 5.17). Beside it: the same frame under 256 lights, with the largest count a light bin holds and how many bins hold more than 31 (decision 5.14); the triangles each station draws; the cull's verdict against the host's reference; the lit target's format and the G-buffer's bytes for each pixel; each transient of the frame's plan by its memory, and each block's bytes (decision 5.22); the pipelines created and their creation time, cold and warm, with the cache's hits and misses, a Metal archive's reload with fail-on-miss, and on Vulkan the creation feedback's time for each stage | 2 ms on the stand-in on Vulkan (criterion 2). 4 ms on the M1 on Metal (criterion 3). Nothing under MoltenVK, KosmicKrisp or lavapipe |
+| `scene-500k` | `field-500k` (decision 5.1) in its cooked form at 2560 by 1440, offscreen. At each of three stations, ten seconds of frames submitted back to back, without waiting for one to complete, so that the GPU's clocks and temperature settle. Then, with no pause, sixty frames at that station. Each is prepared and recorded while the one before it is on the GPU, and submitted when that one has completed, so that nothing lies between a frame's completion and the next frame's submit but the wait's return and the reading. On Metal the GPU is kept at work in the ten seconds and in the sixty frames alike, and the ten seconds' frames are submitted as the sixty are: from a frame's submit a filler keeps compute dispatches in flight on the graphics queue, each waiting for that frame's completion, the host waits for those in flight before the next submit, and a frame whose interval another submit overlaps has no figure and fails the reading (decision 5.17). The frame's GPU time with no light in the scene, by the device's own clock: the raw figure, the reading's layout, the idle interval beside each median (the time from one submit to the next less the first frame's GPU time, as its median and its maximum), on Metal the fillers each interval held, as their median and their least, and on a bracketed Vulkan reading the empty frame's floor beside it (decisions 5.2 and 5.17). Beside it: the same frame under 256 lights, with the largest count a light bin holds and how many bins hold more than 31 (decision 5.14); the triangles each station draws; the cull's verdict against the host's reference; the lit target's format and the G-buffer's bytes for each pixel; each transient of the frame's plan by its memory, and each block's bytes (decision 5.22); the pipelines created and their creation time, cold and warm, with the cache's hits and misses, a Metal archive's reload with fail-on-miss, and on Vulkan the creation feedback's time for each stage | 2 ms on the stand-in on Vulkan (criterion 2). 4 ms on the M1 on Metal (criterion 3). Nothing under MoltenVK, KosmicKrisp or lavapipe |
 | `scene-frame` | The client's fixed-frame mode over the reduced scene, and over the characters on the terrain | Criteria 1(c) and 5(b): the comparison holds or the file is not written |
 | `region-cycle` | A region of 100,000 rows, each overlay record kind among them, unloaded and reloaded sixty times in the headless binary. The unload's diff, the reload's decode and apply, the baseline's resident bytes, the overlay's size whole-component and field-level (row 119), the lookup lock's contention (row 145), the hash's cost over the loaded regions (row 84) | No criterion: criterion 4 is a test. It feeds `budgets` |
 | `memory-m3` | `field-500k` with the streaming ring full, the characters and the terrain. The peak of each `AllocTag`, the renderer's report by pool, the graph's placed block, each compacted buffer's high-water mark against its capacity, the loads in flight. Then the anchor crosses a region border with the ring full, and a migrant widens the set of a region the scene holds, which is released and admitted again (D175): the bytes that readmission queues again, the frames its static instances go undrawn, the texture pool's slots and bytes across it, and the scene's longest turn on the frame's task, as steering | The floor of question 3, by `budgets`. The texture pool's headroom, and whether the renderer is asked for an arrival that extends a held region (decision 5.14) |
@@ -485,12 +485,14 @@ drawing station, from half of criterion 3's budget to nine tenths of it. Under t
 proves little. Over it the criterion's file has less than a tenth to spare for what a steering run
 does not show. By the line above, the first weight sat at the band's top with 128-byte records and
 well inside it with the 64-byte line, which is why decision 5.7 asks for the line. The band is read
-up to three times, by `scene-500k`'s method (section 4), and never under a Vulkan driver on the M1,
+up to four times, by `scene-500k`'s method (section 4), and never under a Vulkan driver on the M1,
 whose local read stores the G-buffer (D154). A reading is the band's only under five conditions. It
 is `scene-500k`'s method. Nothing else is running, as in the quiet window. The review's sketch at
 the plan's first weight, run before and after it in the same hold, reads `far` within a twentieth of
-its 3.949 ms of 9 December 2026. The idle interval's median is at most 1.4 ms, the longest under
-which the frame was read not to move. And it is built in the release profile, as `cargo xtask
+its 3.949 ms of 9 December 2026. The GPU is kept at work between frames, by the fillers that
+decision 5.17 describes. Until the owner's ruling of 13 December 2026 the condition was an idle
+median of at most 1.4 ms, the longest under which the still frame was read not to move, and the
+moved frame moved under it. And the reading is built in the release profile, as `cargo xtask
 measure` builds. Any other reading is steering. It is recorded raw beside the sketch's, no ratio
 corrects it, and it moves nothing. A hold is built to pass the control: about three minutes of load
 on the GPU and no more, begun after 120 s with the GPU idle. The machine moves the figure by more
@@ -518,6 +520,15 @@ hold of seven minutes read 10 to 15% longer from its third minute, with no therm
   G-buffer stay as they are until the owner has it. It read `far` at 3.69 to 3.96 ms and `near` at
   3.59 to 3.70 ms, and by the rule fixed before the holds the excess is GPU work. The figures are
   the verification row's on the weight of `field-500k`, and the owner is asked again with them.
+- At `band-fillers`, on `rhi-metal`, in the loop that keeps the GPU at work between frames. It is
+  the fourth reading, by the owner's ruling of 13 December 2026. The owner had the rows' cost read
+  by stage first, and that reading found 0.19 ms of `far`'s excess and 0.48 ms of `near`'s in the
+  loop and not in the frame: the host prepares for longer than the frame runs, and the GPU's clocks
+  fall while it waits (decision 5.17). It puts `near` at 3.3 ms and `far` at 3.60 to 3.64 ms with
+  the wait filled. The band closes where every one of three rounds at each drawing station reads
+  under 3.65 ms: the top is read to the band's own tenth, a judgement made knowing the figure. A
+  round at 3.65 ms or over goes to the owner, with the scatter's row carrying the previous placement
+  sized at 0.125 ms, and moves nothing.
 
 A reading outside the band stops no lane. The owner is asked with the curve, and the count
 moves by a decision and by no lane. This rules out a criterion met on a scene whose instances
@@ -846,7 +857,8 @@ signature, which `metal-core` then rebases onto.
 
 **5.17 Each backend reads GPU time itself, on frames submitted one at a time.** `rhi-api` has no
 query, and gains none. A criterion's frame is submitted after the frame before it has completed
-on the GPU, after ten seconds of frames back to back. With frames in flight a reading is not the
+on the GPU, after ten seconds of frames back to back, or on Metal of the filled loop below. With
+frames in flight a reading is not the
 frame's. The sketch read a command buffer's interval at 9.67 to 9.74 ms with three frames in
 flight, against 5.11 ms one at a time, and the counter samples at stage boundaries grew the same
 way. The spacing between frames in flight was 5.12 ms, so reading one at a time costs no
@@ -863,15 +875,28 @@ before it is on the GPU. The idle interval, the time from one submit to the next
 frame's GPU time, is recorded beside each median, so that a reading taken between gaps shows as one.
 The ten seconds run at each station and end where its sixty frames begin. They stay ten: in one hold
 the same frame read 3.78 to 4.48 ms after two seconds and 5.12 to 5.24 ms after ten, and a warm-up
-shortened after a reading is a method tuned to a miss. The idle interval the M1 bears is bounded by
-a reading. In the release profile the frame with no row moved read the same with up to 1 ms added
-before each submit, at idle medians up to 1.42 ms. With the 50,000 rows moved the host prepared a
-frame in 5.2 to 5.4 ms and the loop's own idle median was 0.95 to 1.15 ms (the verification row on
-the weight of `field-500k`). So `scene-500k`'s loop is this one, and `measure-m3` builds no other: a
-loop that kept the GPU at work with fillers read within 0.02 ms of it. On Metal the file marks a
-station whose idle median is over 1.4 ms. Idling has only ever lengthened a frame, so such a figure
-can be too long and not too short. The figure is a release build's: the same loop built at
-`profile.dev.opt-level=3` read 0.3 ms longer with the rows moved.
+shortened after a reading is a method tuned to a miss. The idle interval the M1 bears was bounded by
+two readings at the first weight, and neither holds at 500,000 triangles. In the release profile the
+frame with no row moved read the same with up to 1 ms added before each submit, at idle medians up
+to 1.42 ms. With the 50,000 rows moved the host prepared a frame in 5.2 to 5.4 ms, the loop's own
+idle median was 0.95 to 1.15 ms, and a loop with fillers read within 0.02 ms of it (the verification
+row on the weight of `field-500k`). At 500,000 triangles the frame is shorter and the host is not:
+the GPU waits 1.2 to 1.5 ms a frame, a filled loop read 0.19 ms shorter at `far` and 0.48 ms at
+`near`, and 1 ms added before each submit read 5.9 to 6.4 ms against 3.6 ms filled (reviewer-gpu's
+stage reading of 13 December 2026, steering). So on Metal `scene-500k`'s loop keeps the GPU at work
+in what the host leaves between a frame's completion and the next frame's submit (D170's third
+addendum). From a frame's submit a filler thread keeps four compute dispatches of about 0.2 ms in
+flight on the graphics queue, each waiting for that frame's completion. When the next frame is
+recorded and the one before it has completed, the host stops the thread, waits for the dispatches in
+flight, reads the completed frame's GPU time and submits. The ten seconds run the same loop. No
+filler overlaps a frame: the reading below gives no figure for a frame whose interval overlaps
+another submit's, and a frame with no figure fails the reading. Lane `band-fillers` builds the loop
+in `lactose-renderer`'s device test, and `measure-m3` builds `scene-500k`'s from it. On Metal the
+file records the fillers each interval held and marks no station at 1.4 ms. On Vulkan the loop is
+the committed one: no reading says a discrete GPU slows while it waits. Idling has only ever
+lengthened a frame, so a figure read without the fillers can be too long and not too short. The
+figure is a release build's: the same loop built at `profile.dev.opt-level=3` read 0.3 ms longer
+with the rows moved.
 
 On Metal the frame's time runs from the earliest GPU start to the latest GPU end over the
 command buffers of the submits the caller names. `lactose-rhi-metal` exports that reading, and
