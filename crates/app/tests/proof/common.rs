@@ -149,10 +149,30 @@ pub struct Content {
 
 impl Content {
     pub fn new() -> Arc<Self> {
+        Self::naming(None)
+    }
+
+    /// The same content, but `region`'s baseline names `asset`, which no pack holds: every
+    /// hold of the region's set fails by the store's own answer.
+    pub fn unpublished(region: RegionId, asset: AssetId) -> Arc<Self> {
+        Self::naming(Some((region, asset)))
+    }
+
+    fn naming(unpublished: Option<(RegionId, AssetId)>) -> Arc<Self> {
         let baseline = Arc::new(Baseline::from_rows(AssetSet::new(), [], []).expect("empty"));
+        let naming = unpublished.map(|(region, asset)| {
+            let mut set = AssetSet::new();
+            set.insert(asset);
+            (region, Baseline::from_rows(set, [], []).expect("empty"))
+        });
+        let of = |region: u64| match &naming {
+            Some((named, other)) if named.0 == region => other,
+            _ => &*baseline,
+        };
         let cells = (100..125i32)
-            .map(|region| (region as u64, (region - 100) % 5, (region - 100) / 5, &*baseline))
-            .chain((1..=20i32).map(|region| (region as u64, 10 + region, 10, &*baseline)));
+            .map(|region| (region as u64, (region - 100) % 5, (region - 100) / 5))
+            .chain((1..=20i32).map(|region| (region as u64, 10 + region, 10)))
+            .map(|(region, x, y)| (region, x, y, of(region)));
         let packed = packed(cells, ready);
         Arc::new(Self { baseline, cooked: packed.cooked.clone(), _packed: packed })
     }

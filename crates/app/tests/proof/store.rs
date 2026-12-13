@@ -5,10 +5,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use lactose_app::{
-    CookedWorld, SavedWorld, Server, Start, StoredRegion, WorldConfig, build_server,
+    CookedWorld, SavedWorld, Server, Start, StoredRegion, StreamRefusal, WorldConfig, build_server,
     load as app_load,
 };
 use lactose_asset::RegionBaseline;
+use lactose_asset_api::{AssetId, Readiness};
 use lactose_bundle::{ComponentData, Overlay, Record};
 use lactose_core::{
     ComponentKey, EntityRef, ErrorKind, NetId, PlayerId, PredictionKey, StableKey, Tick,
@@ -82,6 +83,7 @@ fn loads(requests: &[RegionRequest]) -> BTreeSet<u64> {
 
 #[test]
 fn a_directed_unload_is_kept_and_a_fresh_load_takes_it_back() {
+    let log = capture();
     let executor = executor(2);
     let content = Content::new();
     let server = server(&executor, WorldConfig::headless(), Start::Fresh, &content);
@@ -115,6 +117,7 @@ fn a_directed_unload_is_kept_and_a_fresh_load_takes_it_back() {
 
     // A frame loading it fresh, `Frozen`, loads the stored state with the frame's mode and
     // table.
+    assert_eq!(logged(&log, tracing::Level::INFO, "loads the saved state"), 0);
     let (server, out) = step(&executor, server, {
         let mut fresh = TickInput::default();
         fresh.loaded.insert(RegionId(1), content.bundle(RegionId(1), RegionMode::Frozen));
@@ -129,6 +132,7 @@ fn a_directed_unload_is_kept_and_a_fresh_load_takes_it_back() {
         Some(table_of(RegionId(1)))
     );
     assert_eq!(counter(&server, key), Some(4), "the saved row, not the cooked baseline");
+    assert_eq!(logged(&log, tracing::Level::INFO, "loads the saved state"), 1);
     server.shutdown();
     executor.shutdown();
 }
@@ -332,6 +336,86 @@ fn a_directed_resume_whose_region_cannot_load_fails_its_first_step() {
         "the region enters with its whole set's table"
     );
     resumed.shutdown();
+    executor.shutdown();
+}
+
+/// An asset no pack holds, named by the baseline of [`Content::unpublished`].
+const UNPUBLISHED: AssetId = AssetId::from_name("proof/unpublished");
+
+/// A resumed pinned region is never requested, so one loaded without its table would wait
+/// frozen with nothing in the output to say so. Its table need not pin at the build, only
+/// before the first step ends its wait ("A start from a save"): the build succeeds, the
+/// region's hold fails by the store's own answer, and the first step fails with that
+/// failure's kind, the server kept and nothing stepped, as often as it is tried. A later
+/// resume over a store that pins the table loads the region.
+#[test]
+fn an_anchored_resume_whose_pinned_table_cannot_be_pinned_fails_its_first_step() {
+    let executor = executor(2);
+    let content = Content::new();
+    let saved = saved_pinned(&executor, &content);
+    let later = Content::unpublished(RegionId(100), UNPUBLISHED);
+    let mut resumed = server(&executor, anchored([100]), Start::Loaded(saved.clone()), &later);
+    let tick = resumed.tick();
+    for _ in 0..2 {
+        let failed = try_step(&executor, resumed, TickInput::default()).err().expect("fails");
+        assert_eq!(failed.error.kind(), ErrorKind::NotFound, "the hold's own: {}", failed.error);
+        assert!(failed.error.to_string().contains("saved region 100"), "{}", failed.error);
+        resumed = failed.server.expect("the server is kept");
+        assert_eq!(resumed.tick(), tick, "nothing stepped");
+        assert!(loaded(&resumed).is_empty());
+        assert_eq!(kept(&resumed), BTreeSet::from([100]), "the saved state is kept");
+    }
+    assert!(
+        matches!(later.cooked.store.newest(UNPUBLISHED), Readiness::Failed(_)),
+        "the pin was tried"
+    );
+    resumed.shutdown();
+    let resumed = server(&executor, anchored([100]), Start::Loaded(saved), &content);
+    let (resumed, out) = step(&executor, resumed, TickInput::default());
+    assert!(out.failures.is_empty(), "{out:?}");
+    assert_eq!(loaded(&resumed), BTreeSet::from([100]), "a later build that pins loads it");
+    resumed.shutdown();
+    executor.shutdown();
+}
+
+/// A table whose pin fails at a store answer never reaches the world without its table.
+/// Before D175 such a region loaded `Frozen` with no table and took one through
+/// `TickInput::assets`; D175 replaced that rule ("A start from a save"; a region the driver
+/// loads never enters a tick without the table of its whole set). Now the hold's failure
+/// goes into the frame once, the region is `StreamRefusal::Load` with the failure's kind
+/// and is not tried again while its request stands, its stored state is kept, and the
+/// regions around it load with their tables.
+#[test]
+fn a_failed_pin_at_a_store_answer_refuses_the_region_and_loads_no_table() {
+    let executor = executor(2);
+    let content = Content::new();
+    let saved = saved_grid(&executor, &content);
+    let later = Content::unpublished(RegionId(112), UNPUBLISHED);
+    let server = server(&executor, anchored([]), Start::Loaded(saved), &later);
+    let (server, out) =
+        step(&executor, server, session(1, SessionEvent::Join { region: RegionId(124) }));
+    assert!(out.failures.is_empty(), "{out:?}");
+    let near: BTreeSet<u64> = [112, 113, 114, 117, 118, 119, 122, 123, 124].into();
+    assert_eq!(loads(&out.requests), near);
+    let (mut server, out) = step(&executor, server, TickInput::default());
+    let refused = StreamRefusal::Load { region: RegionId(112), kind: ErrorKind::NotFound };
+    assert_eq!(out.refusals, vec![refused], "{out:?}");
+    let failed: Vec<_> = out.failures.assets.iter().map(|event| event.failure.id).collect();
+    assert_eq!(failed, vec![UNPUBLISHED], "{out:?}");
+    let others: BTreeSet<u64> = near.iter().copied().filter(|&region| region != 112).collect();
+    for _ in 0..2 {
+        assert_eq!(loaded(&server), others, "112 does not enter");
+        assert!(kept(&server).contains(&112), "its stored state is kept");
+        let world = server.simulation().world();
+        assert!(world.region_mode(RegionId(112)).is_none());
+        for &region in &others {
+            assert!(world.region_assets(RegionId(region)).is_some(), "{region} has its table");
+        }
+        let out;
+        (server, out) = step(&executor, server, TickInput::default());
+        assert!(out.failures.is_empty() && out.refusals.is_empty(), "once: {out:?}");
+    }
+    server.shutdown();
     executor.shutdown();
 }
 

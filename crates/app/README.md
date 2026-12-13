@@ -3363,7 +3363,7 @@ facade changes no manifest.
   (next bullet).
 - A frame's own `loaded` entry for a region the store holds, or has queued, loads the
   stored state: the entry lends its `mode` and, when `Some`, its `assets`; its `baseline`,
-  `overlay`, `resources` and `transient_resources` are dropped, and
+  `overlay`, `resources` and `transient_resources` are dropped and logged at `info`, and
   the baseline recorded for the region is the stored one. A stored state that cannot be
   bundled (as at a request) is a `LoadFailure` at that step, the entry dropped and the
   records kept. The rule is in that direction

@@ -620,7 +620,7 @@ impl Streamer {
         info!(
             target: LOG_TARGET,
             region = region.0,
-            "a frame's bundle for a stored region loads the stored state"
+            "a frame's bundle for a saved region loads the saved state"
         );
         let built = (|| {
             let records = match stored {
