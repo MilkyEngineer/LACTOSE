@@ -44,6 +44,7 @@ mod recorded;
 mod reload;
 mod retries;
 mod scene_order;
+mod steps;
 
 const A: RegionId = RegionId(1);
 const B: RegionId = RegionId(2);
@@ -91,6 +92,23 @@ struct Gated {
     newest_of_bad: Vec<(AssetId, bool)>,
     /// The `generation` calls made: one in each poll of a driver over the gate.
     generations: u64,
+    /// Each step of the store (`request`, `request_newest`, `hold`, `release`, `unload`,
+    /// `set_budgets`), with the name of the thread it was called on, in call order.
+    steps: Vec<(&'static str, Option<String>)>,
+    /// The `pinned` and `newest` calls, in call order.
+    looks: Vec<Look>,
+}
+
+/// A `pinned` call, by its hold and whether it answered `Failed`, or a `newest` call.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Look {
+    Pinned { hold: u64, failed: bool },
+    Newest(AssetId),
+}
+
+/// Records a step of the store on the calling thread.
+fn step_on_thread(state: &mut Gated, step: &'static str) {
+    state.steps.push((step, std::thread::current().name().map(str::to_owned)));
 }
 
 /// A look answered as a store answers `pinned` by `resolve`'s rule alone (C15): the first
@@ -204,6 +222,7 @@ impl Gate {
 
 impl PublishedAssets for Gate {
     fn request(&self, id: AssetId, version: AssetVersion, priority: LoadPriority) {
+        step_on_thread(&mut self.state(), "request");
         self.inner.request(id, version, priority);
     }
 
@@ -214,10 +233,12 @@ impl PublishedAssets for Gate {
 
 impl AssetCatalog for Gate {
     fn request_newest(&self, id: AssetId, priority: LoadPriority) {
+        step_on_thread(&mut self.state(), "request_newest");
         self.inner.request_newest(id, priority);
     }
 
     fn newest(&self, id: AssetId) -> Readiness<UntypedHandle> {
+        self.state().looks.push(Look::Newest(id));
         let answer = if self.state().closed.contains(&id) {
             Readiness::Pending
         } else {
@@ -243,6 +264,7 @@ impl AssetCatalog for Gate {
 impl AssetResidency for Gate {
     fn hold(&self, set: &AssetSet, priority: LoadPriority) -> HoldId {
         let mut state = self.state();
+        step_on_thread(&mut state, "hold");
         state.holds += 1;
         state.held_back += 1;
         while state.holding {
@@ -270,6 +292,8 @@ impl AssetResidency for Gate {
             self.state().publish_after_pending = None;
             self.open(asset);
         }
+        let failed = matches!(answer, Readiness::Failed(_));
+        self.state().looks.push(Look::Pinned { hold: hold.to_bits(), failed });
         if !matches!(answer, Readiness::Pending) {
             state = self.state();
             let state = &mut *state;
@@ -285,6 +309,7 @@ impl AssetResidency for Gate {
 
     fn release(&self, hold: HoldId) -> Result<()> {
         let mut state = self.state();
+        step_on_thread(&mut state, "release");
         if let Some((set, _)) = state.sets.remove(&hold.to_bits()) {
             state.log.push((false, set));
         }
@@ -294,10 +319,12 @@ impl AssetResidency for Gate {
     }
 
     fn unload(&self, id: AssetId, version: AssetVersion) {
+        step_on_thread(&mut self.state(), "unload");
         self.inner.unload(id, version);
     }
 
     fn set_budgets(&self, budgets: Budgets) {
+        step_on_thread(&mut self.state(), "set_budgets");
         self.inner.set_budgets(budgets);
     }
 
