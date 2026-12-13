@@ -88,6 +88,10 @@ fn the_driver_looks_once_per_hold_recorded_and_per_move_and_live_hold() {
     settle(&mut driver, &mut input);
     accept(&mut driver, &input);
     assert_eq!(driver.stats().looks, pinned(), "every look is a `pinned` call");
+    // Loads the driver did not start, C's among them, may still end and move the
+    // generation; the counting starts once none is in flight and a poll has seen the last.
+    executor.block_on(content.store.settled());
+    wait(&mut driver, &mut input, 1);
 
     // No move: no look, and one generation read a poll.
     let (looks, generations) = (pinned(), content.gate.state().generations);

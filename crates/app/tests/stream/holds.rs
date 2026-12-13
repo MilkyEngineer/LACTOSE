@@ -119,7 +119,9 @@ fn a_driver_dropped_while_a_hold_is_gated_leaves_no_hold() {
     content.gate.let_holds_in();
     eventually(|| content.gate.releases() == 1);
     assert_eq!(content.gate.holds(), 1);
-    assert_eq!(content.cooked.store.stats().holds, 0);
+    // The gate counts a release as it enters, before the store's `release` has run, and
+    // the detached release ends on its own worker.
+    eventually(|| content.cooked.store.stats().holds == 0);
 }
 
 /// *A poll*, step 1: the generation is read once, before any look. The gate publishes the
