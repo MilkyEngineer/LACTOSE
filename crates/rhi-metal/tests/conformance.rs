@@ -6,8 +6,9 @@
 //!
 //! The contract cases make their pipelines of the suite's MSL stand-ins
 //! (`Harness::shader_target`), and the output cases of the suite's shaders cooked as MSL.
-//! The swapchain's cases are skipped by the suite, as a device with no surface makes them
-//! (`ErrorKind::Unsupported`). The case of the validators' canaries is Vulkan's, and its test
+//! The swapchain's cases present to a layer no window shows (`MetalDevice::headless`), and
+//! those the suite runs on null alone it skips here. The case of the validators' canaries is
+//! Vulkan's, and its test
 //! says it skipped, and why: the Metal step of `cargo xtask gpu` runs Metal's canaries
 //! itself. One case the suite gives a backend that renders nothing alone, the refusal of an
 //! input read of another attachment, runs here too, through a harness that says the device
@@ -16,7 +17,7 @@
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use lactose_core::{Error, ErrorKind, Result};
+use lactose_core::Result;
 use lactose_rhi_api::conformance::{self, CASES, Case, CaseKind, Harness, Outcome};
 use lactose_rhi_api::{
     Capabilities, CookedShader, Device, DeviceRequest, Message, MessageSink, QueueRole,
@@ -61,14 +62,11 @@ impl Harness for Metal {
         messages: Arc<dyn MessageSink>,
         presents: bool,
     ) -> Result<Box<dyn Device>> {
-        // Nothing presents yet: the surface and the swapchain are lane `metal-layer`'s.
+        let request = request(Arc::new(Shown(messages)));
         if presents {
-            return Err(Error::new(
-                ErrorKind::Unsupported,
-                "no surface: the backend presents to none yet",
-            ));
+            return Ok(Box::new(MetalDevice::headless(request)?));
         }
-        Ok(Box::new(MetalDevice::new(request(Arc::new(Shown(messages))))?))
+        Ok(Box::new(MetalDevice::new(request)?))
     }
 
     fn device_with_cache(

@@ -33,18 +33,20 @@ use crate::encoder::{CommandBuffer, Gate, MetalEncoder};
 use crate::heap::{self, Buffer, Heap, Sampler, Texture};
 use crate::holders::Holders;
 use crate::pipeline::{self, Cache, Reads};
-use crate::raw::{self, Committed, Event, Mtl, Queue, RAW_QUEUES, none, unsupported};
+use crate::raw::{self, Committed, Event, Mtl, QUEUE_NAMES, Queue, RAW_QUEUES, none, unsupported};
 use crate::records::{
     BlockRec, BufferRec, ImageRec, PipelineRec, QUEUES, Records, Stamps, TimelineRec, queue_index,
     stale,
 };
+use crate::surface::{self, Surface, View};
+use crate::swapchain::MetalSwapchain;
 use crate::table::Table;
 use crate::timing::{self, Decision, QueueView, Timed, TimedSubmit};
 use crate::{lock, submit, wait};
 
 /// The largest extent of a texture a side on every Apple family of the Metal 3 family, and
 /// the most layers of an array texture ("Metal feature set tables").
-const TEXTURE_SIDE_MAX: u32 = 16384;
+pub(crate) const TEXTURE_SIDE_MAX: u32 = 16384;
 const TEXTURE_LAYERS_MAX: u32 = 2048;
 
 /// A buffer as its handle resolves.
@@ -131,6 +133,27 @@ impl ImageObj {
 
     pub(crate) fn placed(&self) -> bool {
         self.block.is_some()
+    }
+
+    /// A drawable's texture as an image: one mip and one layer, in no block.
+    pub(crate) fn drawable(
+        texture: Mtl<Texture>,
+        format: Format,
+        extent: Extent,
+        usage: ImageUsage,
+    ) -> Self {
+        Self {
+            texture,
+            view: None,
+            block: None,
+            format,
+            extent,
+            mips: 1,
+            layers: 1,
+            usage,
+            memoryless_request: false,
+            memoryless: false,
+        }
     }
 }
 
@@ -235,7 +258,8 @@ pub(crate) struct Shared {
     pub(crate) device: Mtl<raw::Device>,
     pub(crate) caps: Capabilities,
     info: DeviceInfo,
-    /// The command queue of each records queue the layout gives its own: graphics, compute.
+    /// The command queue of each records queue: graphics, compute, and present, which a
+    /// device with a surface alone gives the present role.
     pub(crate) raw_queues: [Mtl<Queue>; RAW_QUEUES],
     /// Each queue's own event: the stamp of the last submit whose command buffers all ended.
     pub(crate) events: [Mtl<Event>; RAW_QUEUES],
@@ -265,7 +289,31 @@ pub(crate) struct Shared {
     /// slot resolves as it begins.
     pub(crate) slots: Box<[Mutex<SlotEntry>]>,
     cache: Cache,
+    /// Whether a swapchain sized now takes copies into its drawables' usage: from the
+    /// `swapchain-copies` feature, and turned off by `MetalDevice::set_swapchain_copies`.
+    copies: AtomicBool,
+    /// The window tests' switches (`MetalDevice::set_acquire_hook`,
+    /// `MetalDevice::set_present_hook`).
+    #[cfg(feature = "swapchain-copies")]
+    switches: Switches,
+    /// The layer the device presents to, if it was made with one. Last: dropped after every
+    /// object above, it takes the layer out of its view and then lets the window go.
+    pub(crate) surface: Option<Surface>,
 }
+
+/// The window tests' switches, each behind a leaf lock no driver call is made under.
+#[cfg(feature = "swapchain-copies")]
+#[derive(Default)]
+struct Switches {
+    /// Called inside each acquire, with no lock held, just before `nextDrawable`.
+    acquire: Mutex<Option<Hook>>,
+    /// Called inside each present, under the present queue's lock, before its commits.
+    present: Mutex<Option<Hook>>,
+}
+
+/// A window test's call inside an acquire or a present.
+#[cfg(feature = "swapchain-copies")]
+pub(crate) type Hook = Arc<dyn Fn() + Send + Sync>;
 
 impl Shared {
     pub(crate) fn records(&self) -> MutexGuard<'_, Held> {
@@ -445,6 +493,9 @@ impl Shared {
         if self.caps.queues.compute == QueuePath::Own {
             read[1] = self.read_queue(1);
         }
+        if self.caps.queues.present == QueuePath::Own {
+            read[2] = self.read_queue(2);
+        }
         read
     }
 
@@ -555,7 +606,7 @@ impl Shared {
                 format!(
                     "the {} command queue holds {COMMAND_BUFFERS_MAX} command buffers the device \
                      has not seen end",
-                    ["graphics", "compute"][queue]
+                    QUEUE_NAMES[queue]
                 ),
             ));
         }
@@ -575,6 +626,25 @@ impl Shared {
         }
     }
 
+    /// Whether a swapchain sized now takes copies into its drawables' usage.
+    pub(crate) fn copies(&self) -> bool {
+        // Relaxed: as `MetalDevice::set_swapchain_copies`'s.
+        self.copies.load(Ordering::Relaxed)
+    }
+
+    /// The call each acquire makes just before `nextDrawable`, if the window tests set one.
+    #[cfg(feature = "swapchain-copies")]
+    pub(crate) fn acquire_hook(&self) -> Option<Hook> {
+        lock(&self.switches.acquire).clone()
+    }
+
+    /// The call each present makes under the present queue's lock, if the window tests set
+    /// one; read before the present takes the lock.
+    #[cfg(feature = "swapchain-copies")]
+    pub(crate) fn present_hook(&self) -> Option<Hook> {
+        lock(&self.switches.present).clone()
+    }
+
     /// Keeps a submit's command buffers, committed, and what they reach, in the hold after
     /// its commits.
     pub(crate) fn keep(records: &mut Held, queue: usize, flight: Flight) {
@@ -589,7 +659,7 @@ impl Shared {
         let read = self.read_queues();
         let held = self.records();
         let queues: [QueueView<'_>; RAW_QUEUES] = core::array::from_fn(|queue| QueueView {
-            name: ["graphics", "compute"][queue],
+            name: QUEUE_NAMES[queue],
             passed: read[queue].unwrap_or(0),
             unended: held.in_flight[queue]
                 .iter()
@@ -609,6 +679,14 @@ impl Shared {
             ),
         })
     }
+}
+
+/// What a device presents to.
+enum Target {
+    /// The window's view, read on the main thread.
+    Window(View),
+    /// A layer no window shows.
+    Headless,
 }
 
 /// What one reading of a frame's GPU time found.
@@ -682,23 +760,56 @@ impl MetalDevice {
     /// error. A pipeline cache in the request is checked against the device's identity and
     /// opened, and its payload, which this backend leaves empty, is not read.
     ///
+    /// A request with a surface makes a `CAMetalLayer` the sublayer of its AppKit window's
+    /// view, which the device's swapchain presents to, and gives the present role a command
+    /// queue of its own (`Capabilities::queues.present` `Own`). It is called on the main
+    /// thread, AppKit's; the layer is taken out of the view on the main thread once the
+    /// last of the device, its encoders and its swapchain is dropped, at once where that is
+    /// the main thread and from the main thread's queue otherwise (the README, "The layer's
+    /// threads").
+    ///
     /// # Errors
     ///
-    /// `ErrorKind::Unsupported` for a request with a surface, which this backend does not
-    /// present to yet; where there is no Metal device; for a device without tier 2 argument
-    /// buffers, the Metal 3 family or an Apple family (each one it lacks named in the
-    /// message); for a heap or sampler table of no entries, a heap past 500,000 entries, or a
-    /// sampler table that with its placeholder passes the device's
-    /// `maxArgumentBufferSamplerCount`. `ErrorKind::NotFound` for an adapter no device's
-    /// name contains. `ErrorKind::ResourceExhausted` where the driver makes no queue, event
-    /// or argument buffer. A pipeline cache that fails a check starts the cache empty and is
-    /// no error.
+    /// `ErrorKind::Unsupported` for a surface whose window handle is unavailable or not
+    /// AppKit's, or that is given off the main thread, each refused before any layer is made;
+    /// where there is no Metal device; for a device without tier 2 argument buffers, the
+    /// Metal 3 family or an Apple family (each one it lacks named in the message); for a heap
+    /// or sampler table of no entries, a heap past 500,000 entries, or a sampler table that
+    /// with its placeholder passes the device's `maxArgumentBufferSamplerCount`.
+    /// `ErrorKind::NotFound` for an adapter no device's name contains.
+    /// `ErrorKind::ResourceExhausted` where the driver makes no queue, event or argument
+    /// buffer. A pipeline cache that fails a check starts the cache empty and is no error.
     pub fn new(request: DeviceRequest) -> Result<Self> {
-        objc2::rc::autoreleasepool(|_| Self::open(&request))
+        objc2::rc::autoreleasepool(|_| {
+            let view = request.surface.as_ref().map(surface::read).transpose()?;
+            Self::open(&request, view.map(Target::Window))
+        })
     }
 
-    fn open(request: &DeviceRequest) -> Result<Self> {
-        let opened = raw::open(request)?;
+    /// Makes a device as [`new`](Self::new) does that presents to a `CAMetalLayer` no
+    /// window shows, for tests that need a swapchain and no window, on any thread. Its
+    /// swapchain's images reach no display, and it reports no display times.
+    ///
+    /// # Errors
+    ///
+    /// As [`new`](Self::new)'s; `ErrorKind::InvalidData` for a request that names a window,
+    /// which is the caller's error.
+    pub fn headless(request: DeviceRequest) -> Result<Self> {
+        if request.surface.is_some() {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "a headless device of a request that names a window",
+            ));
+        }
+        objc2::rc::autoreleasepool(|_| Self::open(&request, Some(Target::Headless)))
+    }
+
+    fn open(request: &DeviceRequest, target: Option<Target>) -> Result<Self> {
+        let opened = raw::open(request, target.is_some())?;
+        let surface = target.map(|target| match target {
+            Target::Window(view) => Surface::on_view(view, &opened.device),
+            Target::Headless => Surface::headless(&opened.device),
+        });
         let caps = opened.caps;
         let heap = Heap::new(&opened.device, caps.heap_slots, caps.samplers)?;
         let (cache, start) = Cache::open(&opened.info.adapter, &request.pipeline_cache);
@@ -708,7 +819,7 @@ impl MetalDevice {
             info: opened.info,
             raw_queues: opened.queues,
             events: opened.events,
-            live: [AtomicUsize::new(0), AtomicUsize::new(0)],
+            live: [AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0)],
             queues: [Mutex::new(()), Mutex::new(()), Mutex::new(())],
             heap_state: Mutex::new(HeapState {
                 samplers: (0..caps.samplers).map(|_| None).collect(),
@@ -717,8 +828,8 @@ impl MetalDevice {
             heap,
             records: Mutex::new(Held {
                 records: Records::new(caps.heap_slots, caps.samplers, start),
-                in_flight: [VecDeque::new(), VecDeque::new()],
-                timed: [Timed::new(), Timed::new()],
+                in_flight: [VecDeque::new(), VecDeque::new(), VecDeque::new()],
+                timed: [Timed::new(), Timed::new(), Timed::new()],
             }),
             lost: AtomicBool::new(false),
             holders: Holders::new(),
@@ -730,8 +841,50 @@ impl MetalDevice {
             timelines: Table::new(),
             slots: (0..caps.heap_slots).map(|_| Mutex::new(None)).collect(),
             cache,
+            copies: AtomicBool::new(cfg!(feature = "swapchain-copies")),
+            #[cfg(feature = "swapchain-copies")]
+            switches: Switches::default(),
+            surface,
         };
         Ok(Self { shared: Arc::new(shared) })
+    }
+
+    /// Whether a swapchain sized after this call has copies in its drawables' usage, which
+    /// the `swapchain-copies` feature turns on: off, its drawables are colour attachments
+    /// alone and the layer `framebufferOnly`, as the contract names them, for a window test
+    /// that presents as a shipped build does.
+    #[doc(hidden)]
+    #[cfg(feature = "swapchain-copies")]
+    pub fn set_swapchain_copies(&self, on: bool) {
+        // Relaxed: read by a later `create_swapchain` or `resize`, which the caller orders
+        // after this call.
+        self.shared.copies.store(on, Ordering::Relaxed);
+    }
+
+    /// Sets the call each acquire makes where it waits, just before `nextDrawable`, with no
+    /// lock held, or takes it away. For the window tests' acquire held where it waits: the
+    /// layer does not make `nextDrawable` wait out its bound on demand, since it vends
+    /// drawables past its cap, held or not (the README's "The swapchain").
+    #[doc(hidden)]
+    #[cfg(feature = "swapchain-copies")]
+    pub fn set_acquire_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        let before = core::mem::replace(&mut *lock(&self.shared.switches.acquire), hook);
+        drop(before);
+    }
+
+    /// Sets the call each present makes under the present queue's lock, before its commits,
+    /// or takes it away. For the window tests' present held inside its queue.
+    #[doc(hidden)]
+    #[cfg(feature = "swapchain-copies")]
+    pub fn set_present_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        let before = core::mem::replace(&mut *lock(&self.shared.switches.present), hook);
+        drop(before);
+    }
+
+    /// What the device holds, for the unit tests' calls below the contract.
+    #[cfg(test)]
+    pub(crate) fn shared(&self) -> &Arc<Shared> {
+        &self.shared
     }
 
     /// The GPU time of a frame (decision 5.17 of the milestone 3 plan): from the earliest GPU
@@ -1148,7 +1301,7 @@ impl Device for MetalDevice {
                 if let Some(handle) = placed {
                     records.blocks.live_mut(handle, "a memory block")?.images += 1;
                 }
-                records.images.insert(ImageRec { stamps: [0; QUEUES], slots: 0, placed })?
+                records.images.insert(ImageRec::new(placed))?
             };
             self.shared.images.insert(handle, Arc::new(object));
             Ok(handle)
@@ -1166,6 +1319,9 @@ impl Device for MetalDevice {
                 if records.pending(&rec.stamps) {
                     return Err(Rule::Pending.refuse("an image destroyed under a pending submit"));
                 }
+            }
+            if rec.swapchain {
+                return Err(Rule::Swapchain.refuse("a destroy of a swapchain's image"));
             }
             let placed = rec.placed;
             records.images.remove(image);
@@ -1218,7 +1374,7 @@ impl Device for MetalDevice {
                 )
             })?;
             let fence = || device.newFence().map(Mtl::new).ok_or_else(|| none("newFence"));
-            let object = BlockObj { heap: Mtl::new(heap), fences: [fence()?, fence()?] };
+            let object = BlockObj { heap: Mtl::new(heap), fences: [fence()?, fence()?, fence()?] };
             let handle = {
                 let mut records = self.records();
                 alive(&records)?;
@@ -1569,8 +1725,11 @@ impl Device for MetalDevice {
     fn create_swapchain(&self, desc: &SwapchainDesc) -> Result<Box<dyn Swapchain>> {
         objc2::rc::autoreleasepool(|_| {
             alive(&self.records())?;
-            let _ = desc;
-            Err(unsupported("a swapchain of a device made with no surface"))
+            if self.shared.surface.is_none() {
+                return Err(unsupported("a swapchain of a device made with no surface"));
+            }
+            let made = MetalSwapchain::new(&self.shared, desc.extent)?;
+            Ok(Box::new(made) as Box<dyn Swapchain>)
         })
     }
 }

@@ -21,7 +21,7 @@
 //! head alone, which waits and signals in that order.
 
 use core::any::Any;
-use std::sync::Arc;
+use std::sync::{Arc, MutexGuard};
 
 use lactose_core::Result;
 use lactose_rhi_api::{QueueRole, Rule, Submit, TimelinePoint};
@@ -32,7 +32,7 @@ use crate::device::{Flight, Shared, TimelineObj, alive, lost};
 use crate::encoder::{CommandBuffer, MetalEncoder};
 use crate::lock;
 use crate::raw::{Committed, Mtl, as_event, retain};
-use crate::records::{Records, stale};
+use crate::records::{Records, Release, stale};
 
 /// The encoders of `submit` as Metal's, `None` for one of another backend.
 fn encoders<'a>(submit: &'a Submit<'_>) -> impl Iterator<Item = Option<&'a MetalEncoder>> {
@@ -75,6 +75,13 @@ fn check(shared: &Shared, records: &Records, role: QueueRole, submit: &Submit<'_
             || encoder.compute.keys().any(|h| records.compute.get(*h).is_none());
         if stale_handle {
             return Err(Rule::Destroyed.refuse("a handle destroyed after it was recorded"));
+        }
+        let drawable =
+            encoder.images.keys().any(|h| records.images.get(*h).is_some_and(|rec| rec.swapchain));
+        if drawable && role != QueueRole::Present {
+            return Err(
+                Rule::PresentQueue.refuse("a swapchain image on an encoder of another role")
+            );
         }
         for &(slot, image) in &encoder.slots {
             records.check_slot(slot.0 as usize, image)?;
@@ -165,19 +172,62 @@ impl Drop for Head<'_> {
     }
 }
 
+/// A submit checked and stamped in its hold, holding its queue's lock, which its commits are
+/// made under: what [`send`] chains and commits.
+pub(crate) struct Staged<'a> {
+    shared: &'a Shared,
+    queue: usize,
+    seq: u64,
+    waits: Vec<(Arc<TimelineObj>, u64)>,
+    signals: Vec<(Arc<TimelineObj>, u64)>,
+    head: Head<'a>,
+    _queue: MutexGuard<'a, ()>,
+}
+
+impl Staged<'_> {
+    /// The submit's stamp on its queue.
+    pub(crate) const fn seq(&self) -> u64 {
+        self.seq
+    }
+}
+
+/// What [`stage`] made of a submit.
+pub(crate) enum Staging<'a> {
+    Staged(Staged<'a>),
+    /// A present's walk left this point undecided: nothing is stamped, and the queue's lock is
+    /// given up with the staging.
+    Undecided(TimelinePoint),
+}
+
 /// Submits to the queue that serves `role`. In a pool of its own: nothing Metal returns
 /// autoreleased outlives the call (`SAFETY.md`, "Autorelease").
 pub(crate) fn submit(shared: &Shared, role: QueueRole, submit: Submit<'_>) -> Result<()> {
-    objc2::rc::autoreleasepool(|_| submit_pooled(shared, role, submit))
+    objc2::rc::autoreleasepool(|_| {
+        if role == QueueRole::Present {
+            alive(&shared.records())?;
+            return Err(Rule::PresentQueue.refuse(
+                "a submit to the present role, which is reached through the swapchain alone",
+            ));
+        }
+        let mut submit = submit;
+        match stage(shared, role, &mut submit, false)? {
+            Staging::Staged(staged) => send(staged, &mut submit, |_| {}),
+            Staging::Undecided(_) => unreachable!("a submit with no walk is never undecided"),
+        }
+    })
 }
 
-fn submit_pooled(shared: &Shared, role: QueueRole, submit: Submit<'_>) -> Result<()> {
-    if role == QueueRole::Present {
-        alive(&shared.records())?;
-        return Err(Rule::PresentQueue
-            .refuse("a submit to the present role, which is reached through the swapchain alone"));
-    }
-    let mut submit = submit;
+/// Checks a submit to the queue that serves `role`, stamps it and what its encoders name, and
+/// marks the encoders taken, in one hold of the records under the queue's lock, which the
+/// staging keeps. With `walk`, a present's, it stamps only once the records' walk finds the
+/// submit released (`Records::release`), and otherwise gives up the queue's lock with the
+/// point the walk could not decide. Called in the caller's pool.
+pub(crate) fn stage<'a>(
+    shared: &'a Shared,
+    role: QueueRole,
+    submit: &mut Submit<'_>,
+    walk: bool,
+) -> Result<Staging<'a>> {
     let queue = shared.queue_of(role);
     // Read before the head is counted: a read gives back the queue's ended command buffers.
     let read = shared.read_queues();
@@ -185,26 +235,40 @@ fn submit_pooled(shared: &Shared, role: QueueRole, submit: Submit<'_>) -> Result
     // Made and counted before the queue's lock and the checks: past the queue's bound it is
     // refused here, so that no submit blocks in Metal, under the lock least of all; and
     // nothing after the stamp can fail. A refused submit releases it uncommitted.
-    let mut head = Head { shared, queue, buffer: Some(shared.command_buffer(queue)?) };
-    let _queue = lock(&shared.queues[queue]);
+    let head = Head { shared, queue, buffer: Some(shared.command_buffer(queue)?) };
+    let held = lock(&shared.queues[queue]);
     let points: Vec<_> = submit
         .waits
         .iter()
         .chain(submit.signals)
         .filter_map(|point| shared.read_timeline(point.timeline))
         .collect();
-    let (seq, waits, signals) = {
-        let mut records = shared.records();
-        alive(&records)?;
-        records.fold(&read, &points);
-        check(shared, &records, role, &submit)?;
-        records.check_points(queue, submit.waits, submit.signals)?;
-        let waits = events(shared, submit.waits)?;
-        let signals = events(shared, submit.signals)?;
-        let seq = records.stamp(queue, submit.waits, submit.signals);
-        commit(&mut records, queue, seq, &mut submit);
-        (seq, waits, signals)
-    };
+    let mut records = shared.records();
+    alive(&records)?;
+    records.fold(&read, &points);
+    check(shared, &records, role, submit)?;
+    records.check_points(queue, submit.waits, submit.signals)?;
+    if walk && let Release::Undecided(point) = records.release(queue, submit.waits)? {
+        return Ok(Staging::Undecided(point));
+    }
+    let waits = events(shared, submit.waits)?;
+    let signals = events(shared, submit.signals)?;
+    let seq = records.stamp(queue, submit.waits, submit.signals);
+    commit(&mut records, queue, seq, submit);
+    drop(records);
+    Ok(Staging::Staged(Staged { shared, queue, seq, waits, signals, head, _queue: held }))
+}
+
+/// Chains a staged submit's command buffers and commits them, under its queue's lock, after
+/// `last` has encoded on its last command buffer: a present's `presentDrawable:`, which
+/// Metal takes before the commit alone. Keeps the command buffers and receives the stamp in
+/// one hold after the commits.
+pub(crate) fn send(
+    staged: Staged<'_>,
+    submit: &mut Submit<'_>,
+    last: impl FnOnce(&CommandBuffer),
+) -> Result<()> {
+    let Staged { shared, queue, seq, waits, signals, mut head, _queue } = staged;
     for (object, value) in &waits {
         head.buffer().encodeWaitForEvent_value(as_event(&object.event), *value);
     }
@@ -226,7 +290,7 @@ fn submit_pooled(shared: &Shared, role: QueueRole, submit: Submit<'_>) -> Result
         }
     }
     let own = as_event(&shared.events[queue]);
-    let last = chain.last().map_or(head.buffer(), |(buffer, _)| &**buffer);
+    let ending = chain.last().map_or(head.buffer(), |(buffer, _)| &**buffer);
     for (at, (buffer, encoder)) in chain.iter().enumerate() {
         if let Some((_, before)) = at.checked_sub(1).map(|before| &chain[before]) {
             buffer.encodeWaitForEvent_value(&before.gate, before.generation + 1);
@@ -235,11 +299,12 @@ fn submit_pooled(shared: &Shared, role: QueueRole, submit: Submit<'_>) -> Result
             buffer.encodeSignalEvent_value(&encoder.gate, encoder.generation + 1);
         }
     }
-    last.encodeWaitForEvent_value(own, seq - 1);
-    last.encodeSignalEvent_value(own, seq);
+    ending.encodeWaitForEvent_value(own, seq - 1);
+    ending.encodeSignalEvent_value(own, seq);
     for (object, value) in &signals {
-        last.encodeSignalEvent_value(as_event(&object.event), *value);
+        ending.encodeSignalEvent_value(as_event(&object.event), *value);
     }
+    last(ending);
     for (object, _) in waits.into_iter().chain(signals) {
         reached.push(object);
     }

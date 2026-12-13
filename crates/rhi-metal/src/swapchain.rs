@@ -1,0 +1,437 @@
+//! The swapchain over the layer's drawables: an acquire that takes the next drawable with no
+//! lock held, an image handle of its own for each drawable from its acquire to its present,
+//! a present that is the present role's submit with `presentDrawable:` on its last command
+//! buffer, made once its walk of the records finds it released, and the display times its
+//! drawables' presented handlers report (the README, "The swapchain").
+
+use core::ptr::NonNull;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use lactose_core::Result;
+use lactose_rhi_api::{
+    Acquired, DisplayTime, Extent, Format, ImageHandle, ImageUsage, PresentId, Presented,
+    QueueRole, Rule, Submit, Swapchain, TimelinePoint,
+};
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2_metal::{MTLCommandBuffer, MTLDrawable};
+use objc2_quartz_core::CAMetalDrawable;
+
+use crate::device::{ImageObj, Shared, TEXTURE_SIDE_MAX, alive, lost};
+use crate::display::{Reports, Timing};
+use crate::raw::Mtl;
+use crate::records::ImageRec;
+use crate::submit::{self, Staging};
+use crate::surface::DRAWABLES;
+
+/// The bound of a present's wait for its submit's release and of a `resize`'s wait for the
+/// swapchain's presents: `nextDrawable`'s own, which bounds an acquire.
+const BOUND: Duration = Duration::from_secs(1);
+
+/// The format of every swapchain's images: the layer's pixel format.
+const FORMAT: Format = Format::Bgra8Unorm;
+
+/// The widest bracket of two `Instant` reads that the host clock's read between them is
+/// paired within, if one of `PAIRING_TRIES` is: the pairing's error is half the bracket.
+const PAIRING: Duration = Duration::from_micros(10);
+const PAIRING_TRIES: usize = 100;
+
+/// A drawable the layer gave, used by the thread that holds the swapchain alone.
+pub(crate) struct Drawable(Retained<ProtocolObject<dyn CAMetalDrawable>>);
+
+// SAFETY: a drawable is used by one thread at a time: the swapchain's, which `Swapchain`'s
+// `Send` and not `Sync` makes one, through `&mut self`. Its count is atomic, and Metal releases
+// presented drawables on threads of its own (`SAFETY.md`, "The drawable").
+unsafe impl Send for Drawable {}
+
+/// The acquired drawable and the image handle the caller names it by.
+struct Acquisition {
+    image: ImageHandle,
+    drawable: Drawable,
+}
+
+pub(crate) struct MetalSwapchain {
+    shared: Arc<Shared>,
+    /// The extent its drawables are made at; 0×0 until the layer's drawables are first
+    /// sized.
+    extent: Extent,
+    /// Made or resized at an empty surface: `Stale` from `acquire` until a `resize` finds the
+    /// surface not empty.
+    stale: bool,
+    usage: ImageUsage,
+    acquired: Option<Acquisition>,
+    /// The id of the last present taken.
+    presented: Option<PresentId>,
+    /// The stamp of the last present on the present queue.
+    last: u64,
+    /// Where the swapchain reports display times from: `None` on a layer no window shows,
+    /// whose drawables are never displayed.
+    timing: Option<(Arc<Reports>, Timing)>,
+}
+
+impl MetalSwapchain {
+    /// Makes the device's swapchain, sizing the layer's drawables to `extent`, clamped to
+    /// the largest texture.
+    pub(crate) fn new(shared: &Arc<Shared>, extent: Extent) -> Result<Self> {
+        if extent.width == 0 || extent.height == 0 {
+            return Err(Rule::Bounds.refuse("a swapchain extent with a zero dimension"));
+        }
+        let surface = shared.surface.as_ref().expect("a swapchain is made on a surface alone");
+        {
+            let mut records = shared.records();
+            alive(&records)?;
+            if records.swapchain {
+                return Err(Rule::Swapchain.refuse("a second swapchain for a device that has one"));
+            }
+            records.swapchain = true;
+        }
+        let timing = if surface.shown { host_clock() } else { None };
+        let mut made = Self {
+            shared: shared.hold(),
+            extent: Extent { width: 0, height: 0 },
+            stale: true,
+            usage: ImageUsage::COLOUR,
+            acquired: None,
+            presented: None,
+            last: 0,
+            timing: timing.map(|base| (Arc::new(Reports::new()), Timing::new(base))),
+        };
+        made.size(extent);
+        Ok(made)
+    }
+
+    /// The queue the present role is served by.
+    fn queue(&self) -> usize {
+        self.shared.queue_of(QueueRole::Present)
+    }
+
+    /// Sizes the drawables to `extent`, clamped, where the surface is not empty; otherwise
+    /// leaves the swapchain stale with the drawables it had, none for a new one.
+    fn size(&mut self, extent: Extent) {
+        let extent = Extent {
+            width: extent.width.min(TEXTURE_SIDE_MAX),
+            height: extent.height.min(TEXTURE_SIDE_MAX),
+        };
+        let copies = self.shared.copies();
+        let surface = self.shared.surface.as_ref().expect("a swapchain is made on a surface alone");
+        if surface.resize(extent, copies) {
+            self.extent = extent;
+            self.stale = false;
+            self.usage = if copies {
+                ImageUsage::COLOUR
+                    .union(ImageUsage::COPY_SOURCE)
+                    .union(ImageUsage::COPY_DESTINATION)
+            } else {
+                ImageUsage::COLOUR
+            };
+        } else {
+            self.stale = true;
+        }
+    }
+
+    /// Gives up the acquired drawable unpresented, if any: its handle is stale from now on,
+    /// and the layer takes the drawable back as its last count goes.
+    fn give_up(&mut self) {
+        if let Some(acquisition) = self.acquired.take() {
+            self.forget(acquisition.image);
+        }
+    }
+
+    /// Forgets an acquired drawable's handle: in the records, then in the table.
+    fn forget(&self, image: ImageHandle) {
+        self.shared.records().images.remove(image);
+        self.shared.images.remove(image);
+    }
+
+    /// Waits within `deadline` for the swapchain's own presents: `Some(true)` once the present
+    /// queue has completed the last, `Some(false)` for a loss.
+    fn presents_done(&self, deadline: Instant) -> Option<bool> {
+        self.shared.wait_queue(self.queue(), self.last, Some(deadline))
+    }
+}
+
+/// An `Instant` and the host clock a drawable's `presentedTime` is on, `CLOCK_UPTIME_RAW`: the
+/// clock of `mach_absolute_time` and of `CACurrentMediaTime`, and `Instant`'s on macOS. The
+/// clock is read between two `Instant`s, again until they are within `PAIRING` or for
+/// `PAIRING_TRIES` reads, and the narrowest read is paired with its bracket's midpoint.
+fn host_clock() -> Option<(Instant, u64)> {
+    let mut best: Option<(Duration, Instant, u64)> = None;
+    for _ in 0..PAIRING_TRIES {
+        let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        let before = Instant::now();
+        // SAFETY: a read of a clock into a local.
+        let read = unsafe { libc::clock_gettime(libc::CLOCK_UPTIME_RAW, &mut time) };
+        let after = Instant::now();
+        if read != 0 {
+            return None;
+        }
+        let seconds = u64::try_from(time.tv_sec).ok()?;
+        let nanos = u64::try_from(time.tv_nsec).ok()?;
+        let clock = seconds.checked_mul(1_000_000_000)?.checked_add(nanos)?;
+        let bracket = after.saturating_duration_since(before);
+        if best.is_none_or(|(narrowest, ..)| bracket < narrowest) {
+            best = Some((bracket, before + bracket / 2, clock));
+        }
+        if bracket <= PAIRING {
+            break;
+        }
+    }
+    best.map(|(_, instant, clock)| (instant, clock))
+}
+
+impl Swapchain for MetalSwapchain {
+    fn format(&self) -> Format {
+        FORMAT
+    }
+
+    fn extent(&self) -> Extent {
+        self.extent
+    }
+
+    fn image_count(&self) -> u32 {
+        if self.extent.width == 0 { 0 } else { DRAWABLES as u32 }
+    }
+
+    fn acquire(&mut self) -> Result<Acquired> {
+        objc2::rc::autoreleasepool(|_| {
+            alive(&self.shared.records())?;
+            if self.acquired.is_some() {
+                return Err(Rule::Swapchain
+                    .refuse("an acquire while the acquired image is not yet presented"));
+            }
+            if self.stale {
+                return Ok(Acquired::Stale);
+            }
+            let surface = self.shared.surface.as_ref().expect("a swapchain has a surface");
+            #[cfg(feature = "swapchain-copies")]
+            if let Some(hook) = self.shared.acquire_hook() {
+                hook();
+            }
+            // With no lock held: `nextDrawable` blocks until a drawable is free, for about a
+            // second at most while `allowsNextDrawableTimeout` is true, and then returns nil.
+            // SAFETY: a call of a live layer, whose device and size are set.
+            let Some(drawable) = (unsafe { surface.layer().nextDrawable() }) else {
+                return Ok(Acquired::None);
+            };
+            // SAFETY: a property read of a live drawable.
+            let texture = unsafe { drawable.texture() };
+            let object = ImageObj::drawable(Mtl::new(texture), FORMAT, self.extent, self.usage);
+            let image = {
+                let mut records = self.shared.records();
+                alive(&records)?;
+                records.images.insert(ImageRec { swapchain: true, ..ImageRec::new(None) })?
+            };
+            self.shared.images.insert(image, Arc::new(object));
+            self.acquired = Some(Acquisition { image, drawable: Drawable(drawable) });
+            Ok(Acquired::Image(image))
+        })
+    }
+
+    fn present(&mut self, image: ImageHandle, mut submit: Submit<'_>) -> Result<Presented> {
+        let deadline = Instant::now() + BOUND;
+        let shared = Arc::clone(&self.shared);
+        #[cfg(feature = "swapchain-copies")]
+        let hook = shared.present_hook();
+        objc2::rc::autoreleasepool(|_| {
+            loop {
+                alive(&shared.records())?;
+                if self.acquired.as_ref().is_none_or(|acquired| acquired.image != image) {
+                    return Err(Rule::Swapchain
+                        .refuse("a present of an image that is not the acquired one"));
+                }
+                let point = match submit::stage(&shared, QueueRole::Present, &mut submit, true)? {
+                    Staging::Staged(staged) => {
+                        let seq = staged.seq();
+                        let id = self.presented.map_or(1, |PresentId(last)| last + 1);
+                        let acquisition = self.acquired.take().expect("checked acquired above");
+                        let drawable = &acquisition.drawable.0;
+                        let presented: &ProtocolObject<dyn MTLDrawable> =
+                            ProtocolObject::from_ref(&**drawable);
+                        let reports = self.timing.as_ref().map(|(reports, _)| Arc::clone(reports));
+                        // The handler is added and the drawable presented on the submit's last
+                        // command buffer before its commit, which Metal requires of both.
+                        let sent = submit::send(staged, &mut submit, |last| {
+                            if let Some(reports) = reports {
+                                report(presented, reports, id);
+                            }
+                            last.presentDrawable(presented);
+                            #[cfg(feature = "swapchain-copies")]
+                            if let Some(hook) = &hook {
+                                hook();
+                            }
+                        });
+                        self.forget(acquisition.image);
+                        self.last = seq;
+
+                        sent?;
+                        self.presented = Some(PresentId(id));
+                        return Ok(Presented::Shown);
+                    }
+                    Staging::Undecided(point) => point,
+                };
+                // The wait is made with no lock held: the submit that signals the point may
+                // need its queue's.
+                if Instant::now() >= deadline || !wait_point(&shared, point, deadline)? {
+                    return Err(Rule::Pending.refuse(format!(
+                        "a present whose submit is not released within the bound: it waits for \
+                         {} on a timeline nothing has signalled or promised by a released submit",
+                        point.value
+                    )));
+                }
+            }
+        })
+    }
+
+    fn resize(&mut self, extent: Extent) -> Result<()> {
+        let deadline = Instant::now() + BOUND;
+        objc2::rc::autoreleasepool(|_| {
+            alive(&self.shared.records())?;
+            if extent.width == 0 || extent.height == 0 {
+                return Err(Rule::Bounds.refuse("a swapchain extent with a zero dimension"));
+            }
+            match self.presents_done(deadline) {
+                Some(true) => {}
+                Some(false) => return Err(lost()),
+                None => {
+                    return Err(
+                        Rule::Pending.refuse("a resize while a present is pending past the bound")
+                    );
+                }
+            }
+            // The acquired drawable is given up before the size is set, as a driver gives up
+            // its images on Vulkan (`lactose-rhi-api`'s `resize`).
+            self.give_up();
+            self.size(extent);
+            Ok(())
+        })
+    }
+
+    fn last_present(&self) -> Option<PresentId> {
+        self.presented
+    }
+
+    fn display_times(&mut self, times: &mut Vec<DisplayTime>) -> bool {
+        let Some((reports, timing)) = &mut self.timing else { return false };
+        timing.report(reports, times);
+        true
+    }
+}
+
+/// Waits until `point` is reached or `deadline` passes: `false` at the deadline. A timeline
+/// destroyed meanwhile is no wait: the next walk refuses it.
+fn wait_point(shared: &Shared, point: TimelinePoint, deadline: Instant) -> Result<bool> {
+    let Some(object) = shared.timelines.resolve(point.timeline) else { return Ok(true) };
+    match shared.wait_event(&object.event, point.value, Some(deadline)) {
+        Some(reached) if reached => Ok(true),
+        Some(_) => Err(lost()),
+        None => Ok(false),
+    }
+}
+
+/// A drawable's presented handler, as `addPresentedHandler:` takes it.
+type Handler = block2::Block<dyn Fn(NonNull<ProtocolObject<dyn MTLDrawable>>)>;
+
+/// Adds the handler that records `drawable`'s `presentedTime` as present `id`'s, on a thread
+/// of Metal's once the display has taken it or let it go. It holds the record alone, never
+/// the drawable.
+fn report(drawable: &ProtocolObject<dyn MTLDrawable>, reports: Arc<Reports>, id: u64) {
+    let handler = block2::RcBlock::new(move |shown: NonNull<ProtocolObject<dyn MTLDrawable>>| {
+        // SAFETY: Metal passes the live drawable the handler was added to, for the call.
+        let seconds = unsafe { shown.as_ref().presentedTime() };
+        reports.record(id, seconds);
+    });
+    let block: *const Handler = &*handler;
+    // SAFETY: a live drawable, not yet presented; Metal copies the block, which holds what it
+    // captures by its own counts, and calls it once, on a thread of its own: it touches the
+    // record under its leaf lock alone (`SAFETY.md`, "The handler").
+    unsafe { drawable.addPresentedHandler(block.cast_mut()) };
+}
+
+impl Drop for MetalSwapchain {
+    fn drop(&mut self) {
+        // A present's submit is waited for by the device's last holder, as an encoder's is;
+        // the drawable it presents is Core Animation's from its commit.
+        objc2::rc::autoreleasepool(|_| self.give_up());
+        self.shared.records().swapchain = false;
+        self.shared.let_go();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use lactose_rhi_api::{
+        Acquired, Device, DeviceRequest, Extent, HEAP_SLOTS_DEFAULT, ImageHandle, Message,
+        MessageSink, Presented, QueuePath, SAMPLERS_DEFAULT, Submit, Swapchain, SwapchainDesc,
+    };
+
+    use crate::MetalDevice;
+    use crate::surface::DRAWABLES;
+
+    const DESC: SwapchainDesc = SwapchainDesc { extent: Extent { width: 64, height: 64 } };
+
+    struct Silent;
+
+    impl MessageSink for Silent {
+        fn message(&self, message: &Message<'_>) {
+            panic!("the device sent {message:?}");
+        }
+    }
+
+    fn headless() -> MetalDevice {
+        MetalDevice::headless(DeviceRequest {
+            adapter: std::env::var("LACTOSE_GPU_ADAPTER").ok(),
+            surface: None,
+            heap_slots: HEAP_SLOTS_DEFAULT,
+            samplers: SAMPLERS_DEFAULT,
+            pipeline_cache: Vec::new(),
+            messages: Arc::new(Silent),
+        })
+        .expect("a headless Metal device")
+    }
+
+    /// The next drawable: a layer no window shows is never stale.
+    fn acquire(swapchain: &mut dyn Swapchain) -> ImageHandle {
+        loop {
+            match swapchain.acquire().expect("an acquire") {
+                Acquired::Image(image) => return image,
+                Acquired::None => {}
+                Acquired::Stale => panic!("a layer no window shows is stale"),
+            }
+        }
+    }
+
+    /// The swapchain's image count is the drawable cap the layer holds, read back from it.
+    #[test]
+    #[ignore = "needs a Metal device: cargo xtask gpu"]
+    fn the_layer_holds_the_drawable_cap_the_swapchain_reports() {
+        let device = headless();
+        let swapchain = device.create_swapchain(&DESC).expect("a swapchain");
+        let surface = device.shared().surface.as_ref().expect("a headless device's layer");
+        assert_eq!(surface.drawables(), DRAWABLES, "the cap, read back from the layer");
+        assert_eq!(swapchain.image_count() as usize, surface.drawables());
+    }
+
+    /// A device with a surface serves the present role with a queue of its own: each present's
+    /// submit is stamped there and none on the graphics queue. A layer no window shows has no
+    /// source of display times.
+    #[test]
+    #[ignore = "needs a Metal device: cargo xtask gpu"]
+    fn presents_are_submitted_on_the_present_queue_alone() {
+        let device = headless();
+        assert_eq!(device.capabilities().queues.present, QueuePath::Own);
+        let mut swapchain = device.create_swapchain(&DESC).expect("a swapchain");
+        for _ in 0..3 {
+            let image = acquire(&mut *swapchain);
+            let none = Submit { encoders: &mut [], waits: &[], signals: &[] };
+            assert_eq!(swapchain.present(image, none).expect("a present"), Presented::Shown);
+        }
+        let mut times = Vec::new();
+        assert!(!swapchain.display_times(&mut times), "a layer no window shows reports none");
+        let records = device.shared().records();
+        assert_eq!(records.queues[2].received, 3, "each present on the present queue");
+        assert_eq!(records.queues[0].received, 0, "none on the graphics queue");
+    }
+}

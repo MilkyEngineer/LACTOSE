@@ -165,9 +165,15 @@ pub(crate) fn refused(call: &str, error: &NSError) -> Error {
     Error::new(ErrorKind::InvalidData, format!("{call}: {}", error.localizedDescription()))
 }
 
-/// The queues of the layout the backend reports: the graphics role's, and the compute role's
-/// own. The present role shares the graphics queue, and no submit reaches it.
-pub(crate) const RAW_QUEUES: usize = 2;
+/// The command queues a device opens, one for each records queue: the graphics role's, the
+/// compute role's own, and the present role's own, by which a device with a surface serves the
+/// present role (`Capabilities::queues.present` `Own`) and which no other role's submit
+/// reaches. A device with no surface reports the present role shared and leaves its queue
+/// unused.
+pub(crate) const RAW_QUEUES: usize = 3;
+
+/// The command queues' names, by index, for a refusal.
+pub(crate) const QUEUE_NAMES: [&str; RAW_QUEUES] = ["graphics", "compute", "present"];
 
 /// The most entries the heap may have: Apple's limit of textures reachable through one tier 2
 /// argument buffer ("Metal feature set tables", Apple6 and later).
@@ -183,11 +189,9 @@ pub(crate) struct Opened {
     pub(crate) info: DeviceInfo,
 }
 
-/// Makes the device a request names against the required set, with its queues.
-pub(crate) fn open(request: &DeviceRequest) -> Result<Opened> {
-    if request.surface.is_some() {
-        return Err(unsupported("a surface: this Metal backend presents to none yet"));
-    }
+/// Makes the device a request names against the required set, with its queues; with
+/// `presents` for a device with a surface, whose present role a queue of its own serves.
+pub(crate) fn open(request: &DeviceRequest, presents: bool) -> Result<Opened> {
     let device = adapter(request.adapter.as_deref())?;
     let name = device.name().to_string();
     let lacking = missing(&device);
@@ -220,8 +224,8 @@ pub(crate) fn open(request: &DeviceRequest) -> Result<Opened> {
             .ok_or_else(|| none("newCommandQueueWithMaxCommandBufferCount:"))
     };
     let event = || device.newSharedEvent().map(Mtl::new).ok_or_else(|| none("newSharedEvent"));
-    let queues = [queue()?, queue()?];
-    let events = [event()?, event()?];
+    let queues = [queue()?, queue()?, queue()?];
+    let events = [event()?, event()?, event()?];
     let caps = Capabilities {
         multi_draw_indirect: false,
         indirect_count: false,
@@ -230,7 +234,10 @@ pub(crate) fn open(request: &DeviceRequest) -> Result<Opened> {
         memoryless_depth: true,
         memoryless_survives_local_read: true,
         coherent_host_memory: true,
-        queues: QueueLayout { compute: QueuePath::Own, present: QueuePath::Shared },
+        queues: QueueLayout {
+            compute: QueuePath::Own,
+            present: if presents { QueuePath::Own } else { QueuePath::Shared },
+        },
         heap_slots: request.heap_slots,
         samplers: request.samplers,
         colour_attachments: COLOUR_ATTACHMENTS,
