@@ -40,6 +40,7 @@ mod failures;
 mod holds;
 mod order;
 mod retries;
+mod scene_order;
 
 const A: RegionId = RegionId(1);
 const B: RegionId = RegionId(2);
@@ -358,8 +359,26 @@ struct Content {
     migrations: Arc<Migrations>,
     /// Each region's baseline, as cooked.
     baselines: BTreeMap<RegionId, Arc<Baseline>>,
+    /// The store behind the gate, for a test that mounts another pack, and the directory
+    /// its packs are in.
+    store: Arc<Store>,
+    dir: PathBuf,
     /// The store's own executor and pool, which outlive every driver of the test.
     _store: (Executor, Io),
+}
+
+impl Content {
+    /// Mounts a pack that holds [`shared`] at another version, as a later cook does: every
+    /// hold that names it comes to answer with the new version, each at its next look.
+    fn publish_shared_again(&self) {
+        let mut pack = PackBuilder::new();
+        let bytes = vec![1; usize::try_from(BLOB_BYTES).unwrap()];
+        pack.add(shared(), &CookedAsset::new::<Blob>(bytes, []), Storage::Raw).unwrap();
+        let path = self.dir.join("shared.pack");
+        let (executor, io) = &self._store;
+        executor.block_on(io.replace(path.clone(), pack.finish().unwrap())).unwrap();
+        executor.block_on(self.store.mount(path)).unwrap();
+    }
 }
 
 /// The blob kind: bytes the store charges and no reader looks into.
@@ -554,7 +573,7 @@ fn content_naming(regions: &[RegionId], naming: &[(RegionId, AssetId)]) -> Conte
         ErasedLoader::new(BlobLoader(Arc::clone(&loads))),
         ErasedLoader::new(RegionLayoutLoader),
     ];
-    let store = Store::new(executor.clone(), io.clone(), loaders).unwrap();
+    let store = Arc::new(Store::new(executor.clone(), io.clone(), loaders).unwrap());
     // The index is fixed before anything is asked of the store.
     executor.block_on(store.mount(path)).unwrap();
     store.request_newest(RegionLayout::ID, LoadPriority(255));
@@ -564,9 +583,10 @@ fn content_naming(regions: &[RegionId], naming: &[(RegionId, AssetId)]) -> Conte
     };
     let layout = layout.downcast::<RegionLayout>().unwrap();
     let gate =
-        Arc::new(Gate { inner: Arc::new(store), state: Mutex::default(), opened: Condvar::new() });
+        Arc::new(Gate { inner: store.clone(), state: Mutex::default(), opened: Condvar::new() });
     let cooked = CookedWorld { store: Arc::clone(&gate) as Arc<dyn AssetResidency>, layout };
-    Content { cooked, gate, loads, faults, schemas, migrations, baselines, _store: (executor, io) }
+    let _store = (executor, io);
+    Content { cooked, gate, loads, faults, schemas, migrations, baselines, store, dir, _store }
 }
 
 /// The ID of `region`'s baseline in `content`, the one asset of its load's first hold.
@@ -1061,6 +1081,8 @@ fn the_loader_list_names_every_simulation_kind_of_the_engine() {
 struct Scene {
     held: BTreeMap<RegionId, Vec<(AssetId, AssetVersion)>>,
     refuse: BTreeSet<RegionId>,
+    /// Where set, the regions the pool has room for: an admit beyond them is refused.
+    pool: Option<usize>,
     epoch: u64,
     calls: Vec<(char, RegionId)>,
 }
@@ -1077,7 +1099,7 @@ impl Scene {
 impl RegionScene for Scene {
     fn admit(&mut self, region: RegionId, assets: &[UntypedHandle]) -> Result<u64> {
         self.calls.push(('a', region));
-        if self.refuse.contains(&region) {
+        if self.refuse.contains(&region) || self.pool.is_some_and(|room| self.held.len() >= room) {
             return Err(Error::new(ErrorKind::ResourceExhausted, "the scene's pool is full"));
         }
         if self.held.contains_key(&region) {
