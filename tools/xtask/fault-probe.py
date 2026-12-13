@@ -165,6 +165,11 @@ def parse(argv):
         sys.exit("fault-probe: the output directory is inside the checkout, which the copy "
                  "would take in: give one outside it, or under its `target`, `.scratchpad` or "
                  "`.claude`")
+    # The copy is made afresh at one path, whose last run's copy is removed first: a checkout
+    # at or under it, such as a copy an interrupted run left and run from, would be deleted.
+    if SHARED.below(CHECKOUT, os.path.join(out, "tree-fault-probe")) is not None:
+        sys.exit("fault-probe: the checkout is `<out dir>/tree-fault-probe`, or inside it, "
+                 "which the probe removes to make its copy: give another output directory")
     # Cargo names a workspace's crates by their paths within it and judges them fresh by their
     # sources' times, so the probe's client built into the checkout's own target directory is
     # what the checkout's next build runs, unrebuilt.
