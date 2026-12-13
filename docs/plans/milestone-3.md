@@ -528,7 +528,10 @@ hold of seven minutes read 10 to 15% longer from its third minute, with no therm
   the wait filled. The band closes where every one of three rounds at each drawing station reads
   under 3.65 ms: the top is read to the band's own tenth, a judgement made knowing the figure. A
   round at 3.65 ms or over goes to the owner, with the scatter's row carrying the previous placement
-  sized at 0.125 ms, and moves nothing.
+  sized at 0.125 ms, and moves nothing. It was read on 13 December 2026: `far` at 3.509 to
+  3.543 ms and `near` at 3.203 to 3.241 ms, every round under 3.65 ms, the sketch's `far` at
+  3.938 ms before and 3.957 ms after, so the band closes. The figures are the verification
+  row's on the weight of `field-500k`.
 
 A reading outside the band stops no lane. The owner is asked with the curve, and the count
 moves by a decision and by no lane. This rules out a criterion met on a scene whose instances
