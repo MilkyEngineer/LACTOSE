@@ -2,11 +2,7 @@
 //! that loads a region ahead of any anchor, the urgency a requested region reports, and
 //! the assets a resident names beyond its region's table.
 //!
-//! **Status: facade.** Every test here is written against the final signatures and
-//! `#[ignore]`d with the lane that owes its body, so no test that runs today reaches a
-//! `todo!()`: `stream-impl` registers `StreamingTarget`, reads it in the policy, and fills
-//! the lifecycle's two outputs. Each lane takes its `#[ignore]`s off; `cook-region`, which
-//! builds a layout, has. None of these records under SOUR: what they hold is session state.
+//! None of these records under SOUR: what they hold is session state.
 
 #![forbid(unsafe_code)]
 
@@ -17,7 +13,7 @@ use std::collections::BTreeSet;
 use common::*;
 use lactose_asset_api::{AssetFailure, AssetId, AssetRef, AssetSet};
 use lactose_bundle::{LayoutEntry, RegionLayout};
-use lactose_core::{ErrorKind, NetId, StableKey};
+use lactose_core::{ErrorKind, NetId, StableKey, Tick};
 use lactose_ecs::{Executor, RegionId, RegionMode, WorldKind};
 use lactose_reflect::component;
 use lactose_sim::{
@@ -56,8 +52,7 @@ fn net(id: u64) -> StableKey {
 const POLICY: RegionPolicy =
     RegionPolicy { activation_radius: 0, streaming_radius: 1, release_radius: 2 };
 
-/// The game, with `Skin` and, once `stream-impl` registers it in `sim`'s own types, the
-/// streaming target.
+/// The game, with `Skin`; the streaming target is among `sim`'s own types.
 fn streaming_game(pinned: bool) -> SimulationBuilder {
     let mut types = types();
     types.register::<Skin>().unwrap();
@@ -117,7 +112,6 @@ fn an_atlas_reads_a_cooked_layout() {
 /// anchor near, keeps them loaded, and stops when it is removed; under `Directed` it does
 /// nothing. The game's second phase reads `World::region_mode`.
 #[test]
-#[ignore = "facade: `StreamingTarget` is registered and read by `stream-impl` (D175)"]
 fn a_streaming_target_loads_its_region_frozen_ahead_of_any_anchor() {
     let executor = executor();
     let mut driver = Driver::default();
@@ -162,7 +156,6 @@ fn a_streaming_target_loads_its_region_frozen_ahead_of_any_anchor() {
 /// A requested region reports the best of its sources: priority first, then distance, and
 /// a pinned region above all. A priority changes no region's mode and no hash.
 #[test]
-#[ignore = "facade: `RegionLifecycle::urgency` is `todo!()` until `stream-impl` (D175)"]
 fn a_requested_region_reports_its_best_source() {
     let executor = executor();
     let west = region_at(0, 2);
@@ -180,18 +173,25 @@ fn a_requested_region_reports_its_best_source() {
         simulation = drive(&executor, &mut driver, simulation, TickInput::default());
         let key = player_entity(simulation.world_mut(), lactose_core::PlayerId(1)).unwrap();
         simulation.world_mut().insert(key, StreamingAnchor { priority }).unwrap();
-        // A target beside it, at a higher priority and a greater distance from `near`.
-        let target = StreamingTarget::new(region_at(3, 2), priority + 1);
+        // A target beside it, at a higher priority and a greater distance from `between`.
+        let target = StreamingTarget::new(region_at(4, 2), priority + 1);
         simulation.world_mut().insert(key, target).unwrap();
+        // The anchor moves one region east, so `between` is newly wanted; no load is
+        // answered from here, so it stays requested.
+        simulation.world_mut().move_to_region(key, near).unwrap();
+        driver.delay = u32::MAX;
         let mut hashes = Vec::new();
         for _ in 0..4 {
             simulation = drive(&executor, &mut driver, simulation, TickInput::default());
             hashes.push((simulation.hash().unwrap(), loaded(&simulation)));
         }
         let lifecycle = simulation.lifecycle();
-        // `near` is within the release radius of both: the target's priority wins.
+        // `between` is within the release radius of both: the target's priority wins.
+        let between = region_at(2, 2);
+        assert!(lifecycle.is_requested(between));
         let best = RegionUrgency { priority: priority + 1, distance: 2 };
-        assert_eq!(lifecycle.urgency(near).filter(|_| lifecycle.is_requested(near)), Some(best));
+        assert_eq!(lifecycle.urgency(between), Some(best));
+        assert_eq!(lifecycle.urgency(near), None, "loaded, so not requested");
         hashes
     };
     assert_eq!(run(0), run(7), "a priority reaches no row, no mode and no hash");
@@ -201,8 +201,6 @@ fn a_requested_region_reports_its_best_source() {
 /// is reported for the driver and is the tick-stamped failure; a resident that moved in is
 /// reported and is no failure; a table that names the asset ends the reports.
 #[test]
-#[ignore = "facade: `RegionLifecycle::take_resident_assets` is `todo!()` until `stream-impl` \
-            (D175)"]
 fn a_resident_that_names_an_asset_beyond_the_table_is_reported() {
     let executor = executor();
     let mut driver = Driver::default();
@@ -213,8 +211,9 @@ fn a_resident_that_names_an_asset_beyond_the_table_is_reported() {
     assert!(simulation.lifecycle_mut().take_resident_assets().is_empty());
     assert!(simulation.lifecycle_mut().take_asset_failures().is_empty());
 
-    // The driver's table for a region names one asset: the region's own number.
-    let tick = simulation.world().tick();
+    // The driver's table for a region names one asset: the region's own number. The
+    // reports are stamped with the next step's tick, whose sync point finds them.
+    let tick = Tick(simulation.world().tick().0 + 1);
     let world = simulation.world_mut();
     world.spawn(net(0x7000_0010), centre, (skin(900),)).unwrap();
     world.spawn(net(0x7000_0011), centre, (skin(centre.0),)).unwrap();

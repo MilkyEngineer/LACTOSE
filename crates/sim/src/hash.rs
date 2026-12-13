@@ -17,6 +17,7 @@ use lactose_reflect::{
 };
 
 use crate::region::{RegionPolicy, StreamingAnchor};
+use crate::stream::StreamingTarget;
 use crate::time::{CurrentTick, TickDelta, TimeScale};
 
 /// Hashes one value of one registered type: the row's origin key (`None` for a region
@@ -548,7 +549,7 @@ impl TypeTable {
     /// [`ClaimedBy`](lactose_ecs::ClaimedBy), [`PredictedOrigin`](lactose_ecs::PredictedOrigin))
     /// and this crate's own ([`TickDelta`](crate::TickDelta), [`CurrentTick`](crate::CurrentTick),
     /// [`TimeScale`](crate::TimeScale), [`RegionPolicy`](crate::RegionPolicy),
-    /// [`StreamingAnchor`](crate::StreamingAnchor)).
+    /// [`StreamingAnchor`](crate::StreamingAnchor), [`StreamingTarget`](crate::StreamingTarget)).
     #[must_use]
     pub fn new() -> Self {
         let mut table =
@@ -563,6 +564,7 @@ impl TypeTable {
             table.register::<TimeScale>(),
             table.register::<RegionPolicy>(),
             table.register::<StreamingAnchor>(),
+            table.register::<StreamingTarget>(),
         ];
         for result in registered {
             result.expect("the world's and this crate's own types register");

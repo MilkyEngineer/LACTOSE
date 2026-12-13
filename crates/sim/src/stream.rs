@@ -3,28 +3,20 @@
 //! requested region is wanted, and the assets a loaded region's residents name beyond its
 //! table.
 //!
-//! **Status: facade.** The signatures and the rules are final (`README.md`, "Streaming").
-//! [`RegionAtlas::from_layout`], [`RegionUrgency`]'s order and the declarations run; the
-//! two lifecycle outputs are `todo!()` until the lane `stream-impl`, which also registers
-//! [`StreamingTarget`] and reads it in the policy. Nothing here is hashed, saved or
-//! replicated, and nothing here names a store: the driver is `lactose-app`'s.
-
-#![allow(
-    dead_code,
-    unused_variables,
-    reason = "facade: the lifecycle's streaming outputs are `todo!()` until `stream-impl` \
-              (D175), which removes this with the last of them"
-)]
+//! Nothing here is hashed, saved or replicated, and nothing here names a store: the driver
+//! is `lactose-app`'s.
 
 use core::cmp::Ordering;
 
-use lactose_asset_api::AssetSet;
-use lactose_bundle::RegionLayout;
-use lactose_core::{PlainArray, Result, Tick};
-use lactose_ecs::RegionId;
-use lactose_reflect::{Padding, ZeroByte, component};
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::region::{RegionAtlas, RegionCell, RegionLifecycle};
+use lactose_asset_api::{AssetFailure, AssetId, AssetSet};
+use lactose_bundle::RegionLayout;
+use lactose_core::{ComponentKey, ErrorKind, PlainArray, Result, StableKey, Tick};
+use lactose_ecs::{LogCursor, RegionId, StructuralChange, World};
+use lactose_reflect::{FieldKind, Padding, Persistence, TypeRole, ZeroByte, component};
+
+use crate::region::{AssetFailureEvent, RegionAtlas, RegionCell, RegionLifecycle};
 
 impl RegionAtlas {
     /// The atlas of a cooked world: every region of `layout` at its cell, read as
@@ -69,8 +61,7 @@ impl RegionAtlas {
 /// after a load. What the hash sees of a target is what it sees of an anchor: the regions
 /// that are loaded at each tick.
 ///
-/// `stream-impl` registers it in `register_types` and reads it in the policy; until then
-/// it is declared and no world knows it.
+/// Every world knows it: [`TypeTable::new`](crate::TypeTable::new) registers it.
 #[component(key = "sim::streaming_target", derived)]
 #[derive(PartialEq, Eq, Debug)]
 pub struct StreamingTarget {
@@ -161,7 +152,7 @@ impl RegionLifecycle {
     /// is still loading, and moves the load's priority when the value does.
     #[must_use]
     pub fn urgency(&self, region: RegionId) -> Option<RegionUrgency> {
-        todo!("stream-impl: the policy records each requested region's urgency (D175)")
+        self.urgencies.get(&region).copied().filter(|_| self.is_requested(region))
     }
 
     /// Takes the assets that residents named beyond their region's table since the last
@@ -199,7 +190,141 @@ impl RegionLifecycle {
     /// reload's set names what they name and the live region's does not (`README.md`,
     /// "Not in this crate yet").
     pub fn take_resident_assets(&mut self) -> Vec<ResidentAssets> {
-        todo!("stream-impl: the sync point reads residents' assets from the log (D175)")
+        core::mem::take(&mut self.resident_assets)
+    }
+
+    /// Starts a `Server` world's reading of residents at `cursor`, the log's end once the
+    /// builder has set the world up.
+    pub(crate) fn start_reading_residents(&mut self, cursor: LogCursor) {
+        self.residents_read = Some(cursor);
+    }
+
+    /// The log position the reader of residents still needs, for the trim after a step:
+    /// `None` on a world that reads none.
+    pub(crate) fn residents_cursor(&self) -> Option<LogCursor> {
+        self.residents_read
+    }
+
+    /// At the input sync point of a `Server` world, after the frame's bundles and tables:
+    /// the reading [`take_resident_assets`](Self::take_resident_assets) states.
+    pub(crate) fn read_residents(&mut self, world: &World) {
+        let Some(cursor) = self.residents_read.as_mut() else { return };
+        let fields = self.asset_fields.get_or_insert_with(|| AssetFields::of(world));
+        let Some(entries) = world.structural_log().since(cursor) else {
+            // A restore or a whole-world load emptied the log: a loaded world's sets come
+            // with its regions, so reading starts again at the end.
+            tracing::debug!(target: "curd", "the structural log was emptied: residents read from its end");
+            *cursor = world.structural_log().cursor();
+            return;
+        };
+        let tick = world.tick();
+        let mut found: BTreeMap<RegionId, AssetSet> = BTreeMap::new();
+        let mut failed: BTreeSet<AssetId> = BTreeSet::new();
+        for entry in entries {
+            // The entity, where it must still reside, the components to read (all, or the
+            // gained one) and whether a name is a failure.
+            let (key, region, only, failure) = match entry.change {
+                StructuralChange::Spawned { key, region } => (key, region, None, true),
+                StructuralChange::Moved { key, to, .. } => (key, to, None, false),
+                StructuralChange::Added { key, component } => {
+                    let Some(region) = world.region_of(key) else { continue };
+                    (key, region, Some(component), true)
+                }
+                StructuralChange::Despawned { .. } | StructuralChange::Removed { .. } => continue,
+            };
+            if world.region_of(key) != Some(region) {
+                continue;
+            }
+            let Some(table) = world.region_assets(region) else { continue };
+            let table = table.table();
+            let mut named = Vec::new();
+            fields.read(world, key, only, &mut named);
+            for id in named {
+                if id.is_none() || table.get(id).is_some() {
+                    continue;
+                }
+                found.entry(region).or_default().insert(id);
+                if failure {
+                    failed.insert(id);
+                }
+            }
+        }
+        for (region, assets) in found {
+            self.resident_assets.push(ResidentAssets { tick, region, assets });
+        }
+        for id in failed {
+            let failure = AssetFailure { id, version: None, kind: ErrorKind::NotFound };
+            self.push_asset_failure(AssetFailureEvent { tick, failure });
+        }
+    }
+}
+
+/// The asset references of the registry's persistent components: for each one that holds
+/// any, the byte offset of every `FieldKind::AssetRef` leaf at any depth. The fields a save
+/// writes, as `lactose_persist` collects them.
+#[derive(Debug)]
+pub(crate) struct AssetFields {
+    components: Vec<(ComponentKey, Vec<usize>)>,
+}
+
+impl AssetFields {
+    fn of(world: &World) -> Self {
+        let mut components = Vec::new();
+        for info in world.registry().iter() {
+            if info.role() != TypeRole::Component || info.persistence() != Persistence::Persistent {
+                continue;
+            }
+            let mut offsets = Vec::new();
+            for field in info.layout().fields() {
+                asset_leaves(&field.kind(), field.offset(), field.size(), &mut offsets);
+            }
+            if !offsets.is_empty() {
+                components.push((info.key(), offsets));
+            }
+        }
+        Self { components }
+    }
+
+    /// Adds to `out` every asset ID `key`'s persistent components hold, or `only`'s alone.
+    fn read(
+        &self,
+        world: &World,
+        key: StableKey,
+        only: Option<ComponentKey>,
+        out: &mut Vec<AssetId>,
+    ) {
+        for (component, offsets) in &self.components {
+            if only.is_some_and(|only| only != *component) {
+                continue;
+            }
+            let Some(bytes) = world.get_erased(key, *component) else { continue };
+            for &offset in offsets {
+                if let Some(leaf) = bytes.get(offset..offset + 8) {
+                    let bits = u64::from_le_bytes(leaf.try_into().expect("an asset ID's width"));
+                    out.push(AssetId::from_bits(bits));
+                }
+            }
+        }
+    }
+}
+
+/// Collects the offset of every asset reference of a field of `kind` at `offset`, at any
+/// depth, in layout order.
+fn asset_leaves(kind: &FieldKind, offset: usize, size: usize, out: &mut Vec<usize>) {
+    match kind {
+        FieldKind::AssetRef { .. } => out.push(offset),
+        FieldKind::Struct(info) => {
+            for field in info.fields() {
+                asset_leaves(&field.kind(), offset + field.offset(), field.size(), out);
+            }
+        }
+        FieldKind::Array { element, len, .. } => {
+            let element_size = size.checked_div(*len).unwrap_or(0);
+            for index in 0..*len {
+                asset_leaves(element, offset + index * element_size, element_size, out);
+            }
+        }
+        _ => {}
     }
 }
 

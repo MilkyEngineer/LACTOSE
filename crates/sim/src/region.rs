@@ -8,10 +8,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use lactose_asset_api::AssetFailure;
 use lactose_core::{Error, ErrorKind, PlayerId, Result, Tick};
-use lactose_ecs::{RegionConfig, RegionId, RegionMode, RegionRows, World, WorldKind};
+use lactose_ecs::{LogCursor, RegionConfig, RegionId, RegionMode, RegionRows, World, WorldKind};
 use lactose_reflect::{Persistence, Registry, TypeRole, component, resource};
 
 use crate::input::{RegionBundle, SessionApplier, SessionEvent, TickInput};
+use crate::stream::{AssetFields, RegionUrgency, ResidentAssets, StreamingTarget};
 
 /// A region's place on the world grid, in regions. The radii of [`RegionPolicy`] are
 /// distances between cells.
@@ -320,6 +321,14 @@ pub struct RegionLifecycle {
     load_failures: Vec<LoadFailure>,
     session_failures: Vec<SessionFailure>,
     asset_failures: Vec<AssetFailureEvent>,
+    /// Each requested region's urgency as the last policy found it (`stream.rs`).
+    pub(crate) urgencies: BTreeMap<RegionId, RegionUrgency>,
+    /// A `Server` world's position in the structural log: the end at build, then the end
+    /// at each input sync point. `None` on any other world, which reads no residents.
+    pub(crate) residents_read: Option<LogCursor>,
+    /// The asset fields of the registry's persistent components, built at the first read.
+    pub(crate) asset_fields: Option<AssetFields>,
+    pub(crate) resident_assets: Vec<ResidentAssets>,
 }
 
 impl RegionLifecycle {
@@ -333,6 +342,10 @@ impl RegionLifecycle {
             load_failures: Vec::new(),
             session_failures: Vec::new(),
             asset_failures: Vec::new(),
+            urgencies: BTreeMap::new(),
+            residents_read: None,
+            asset_fields: None,
+            resident_assets: Vec::new(),
         }
     }
 
@@ -402,6 +415,11 @@ impl RegionLifecycle {
         core::mem::take(&mut self.asset_failures)
     }
 
+    /// Stamps one more asset failure.
+    pub(crate) fn push_asset_failure(&mut self, event: AssetFailureEvent) {
+        self.asset_failures.push(event);
+    }
+
     // ---- The input sync point (README, "Regions") ----
 
     /// `sim::apply_frame_regions`: the frame's failures, unloads, bundles, tables and
@@ -454,8 +472,12 @@ impl RegionLifecycle {
                 SessionEvent::Leave => None,
             })
             .collect();
+        // A target's cell counts as an anchor's does here: its ring is wanted.
         let anchors = match &self.control {
-            RegionControl::Anchored { atlas, .. } => self.anchor_cells(world, atlas, &joins),
+            RegionControl::Anchored { atlas, .. } => {
+                let sources = self.sources(world, atlas, &joins, false);
+                sources.anchors.into_keys().chain(sources.targets.into_keys()).collect()
+            }
             RegionControl::Directed => BTreeSet::new(),
         };
         let release = Radii::clamped(policy).release;
@@ -506,6 +528,10 @@ impl RegionLifecycle {
                 count = modes.len(),
                 "the frame's modes are ignored under `Anchored`"
             );
+        }
+
+        if world.kind() == WorldKind::Server {
+            self.read_residents(world);
         }
     }
 
@@ -647,23 +673,29 @@ impl RegionLifecycle {
         }
     }
 
-    /// `sim::apply_region_policy`: under `Anchored`, unloads, cancels, requests and modes;
-    /// under `Directed`, nothing.
+    /// `sim::apply_region_policy`: under `Anchored`, unloads, cancels, requests, modes and
+    /// each requested region's urgency; under `Directed`, nothing.
     pub(crate) fn apply_policy(&mut self, world: &mut World, policy: &RegionPolicy) {
         let RegionControl::Anchored { atlas, pinned } = &self.control else {
             return;
         };
         let radii = Radii::clamped(policy);
-        let anchors = self.anchor_cells(world, atlas, &[]);
-        let within = |radius: u32| {
+        let sources = self.sources(world, atlas, &[], true);
+        // Targets want and keep, and activate nothing.
+        let within = |radius: u32, targets: bool| {
             let mut set = pinned.clone();
-            for &cell in &anchors {
+            let targets = if targets { Some(&sources.targets) } else { None };
+            for &cell in sources.anchors.keys().chain(targets.into_iter().flat_map(|t| t.keys())) {
                 set.extend(atlas.within(cell, radius));
             }
             set
         };
-        let (active, wanted, kept) =
-            (within(radii.activation), within(radii.streaming), within(radii.release));
+        let (active, wanted, kept) = (
+            within(radii.activation, false),
+            within(radii.streaming, true),
+            within(radii.release, true),
+        );
+        let mut urgencies = BTreeMap::new();
 
         let loaded: Vec<RegionId> = world.regions().collect();
         for &region in loaded.iter().filter(|region| !kept.contains(region)) {
@@ -686,23 +718,63 @@ impl RegionLifecycle {
             let mode = if simulated { RegionMode::Simulated } else { RegionMode::Frozen };
             world.set_region_mode(region, mode).expect("the region is loaded");
         }
+
+        let RegionControl::Anchored { atlas, pinned } = &self.control else {
+            return;
+        };
+        for &region in &self.requested {
+            let urgency = if pinned.contains(&region) {
+                Some(RegionUrgency::PINNED)
+            } else {
+                atlas.cell(region).and_then(|cell| sources.urgency(cell, radii.release))
+            };
+            if let Some(urgency) = urgency {
+                urgencies.insert(region, urgency);
+            }
+        }
+        self.urgencies = urgencies;
     }
 
-    /// The cells of every anchor: the regions of the rows with [`StreamingAnchor`], of the
-    /// held joins and of `joins`, whatever their mode.
-    fn anchor_cells(
+    /// The cells the policy measures from: the regions of the rows with
+    /// [`StreamingAnchor`], of the held joins and of `joins` (priority zero), whatever their
+    /// mode; and the target regions of the rows with [`StreamingTarget`]. A target whose
+    /// region the atlas lacks wants nothing, and is logged if `log`.
+    fn sources(
         &self,
         world: &World,
         atlas: &RegionAtlas,
         joins: &[RegionId],
-    ) -> BTreeSet<RegionCell> {
-        let mut regions: BTreeSet<RegionId> = BTreeSet::new();
+        log: bool,
+    ) -> Sources {
+        let mut sources = Sources::default();
+        let add = |cells: &mut BTreeMap<RegionCell, u32>, region: RegionId, priority: u32| {
+            if let Some(cell) = atlas.cell(region) {
+                let best = cells.entry(cell).or_insert(priority);
+                *best = (*best).max(priority);
+            }
+        };
         for column in world.columns::<StreamingAnchor>() {
-            regions.extend(column.regions());
+            for (&region, anchor) in column.regions().iter().zip(column.values()) {
+                add(&mut sources.anchors, region, anchor.priority);
+            }
         }
-        regions.extend(self.held_joins.values());
-        regions.extend(joins);
-        regions.into_iter().filter_map(|region| atlas.cell(region)).collect()
+        for &region in self.held_joins.values().chain(joins) {
+            add(&mut sources.anchors, region, 0);
+        }
+        for column in world.columns::<StreamingTarget>() {
+            for (key, target) in column.keys().iter().zip(column.values()) {
+                if log && atlas.cell(target.region).is_none() {
+                    tracing::warn!(
+                        target: "curd",
+                        ?key,
+                        region = target.region.0,
+                        "a streaming target names a region the atlas lacks: it wants nothing"
+                    );
+                }
+                add(&mut sources.targets, target.region, target.priority);
+            }
+        }
+        sources
     }
 
     /// Unloads `region`: on a `Server` world it is exported first and released after.
@@ -728,6 +800,27 @@ impl RegionLifecycle {
         if server {
             self.requests.push(RegionRequest::Release { region });
         }
+    }
+}
+
+/// The cells the policy measures from, each with the greatest priority of a source there.
+#[derive(Default)]
+struct Sources {
+    /// Anchors and joins: they activate, want and keep.
+    anchors: BTreeMap<RegionCell, u32>,
+    /// Streaming targets: they want and keep.
+    targets: BTreeMap<RegionCell, u32>,
+}
+
+impl Sources {
+    /// The greatest urgency of a source within `release` of `cell`.
+    fn urgency(&self, cell: RegionCell, release: u32) -> Option<RegionUrgency> {
+        self.anchors
+            .iter()
+            .chain(&self.targets)
+            .map(|(&source, &priority)| RegionUrgency { priority, distance: source.distance(cell) })
+            .filter(|urgency| urgency.distance <= release)
+            .max()
     }
 }
 

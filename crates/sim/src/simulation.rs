@@ -385,6 +385,10 @@ impl SimulationBuilder {
         // The ring starts with the log's end at build, so the first steps keep their entries
         // like every later one: trimmed only once `log_retention` steps have passed them.
         let built = world.structural_log().cursor();
+        if self.kind == WorldKind::Server {
+            let lifecycle = world.service_mut::<LifecycleSlot>().expect("inserted above");
+            lifecycle.0.start_reading_residents(built);
+        }
         Ok(Simulation {
             world,
             core: Core {
@@ -577,7 +581,15 @@ impl Simulation {
             core.log_cursors.pop_front();
         }
         if let Some(&oldest) = core.log_cursors.front() {
-            world.trim_structural_log(oldest);
+            // The reader of residents is one more consumer: it keeps the entries since the
+            // last sync point whatever the retention. A cursor of an earlier epoch is stale
+            // and keeps nothing.
+            let start = world.structural_log().cursor_at_start();
+            let residents = world
+                .service::<LifecycleSlot>()
+                .and_then(|slot| slot.0.residents_cursor())
+                .filter(|&cursor| cursor >= start);
+            world.trim_structural_log(residents.map_or(oldest, |cursor| cursor.min(oldest)));
         }
         if core.kind == WorldKind::Server {
             if !core.keep_present_events {
