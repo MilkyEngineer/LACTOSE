@@ -14,7 +14,7 @@ use lactose_asset_api::{
     Readiness, VersionTable,
 };
 use lactose_bundle::{Baseline, LayoutEntry};
-use lactose_core::{AllocTag, Error, ErrorKind, Result};
+use lactose_core::{AllocTag, Error, ErrorKind, Result, Tick};
 use lactose_ecs::{RegionId, RegionMode};
 use lactose_persist::{Loader, RegionRecords, StagedRegion};
 use lactose_sim::{RegionBundle, RegionExport, RegionUrgency, ResidentAssets, TickInput};
@@ -275,6 +275,9 @@ pub(super) struct State {
     pub(super) mode: RegionMode,
     /// The waker a `Lockstep` wait races its timer with.
     waker: Option<Waker>,
+    /// Inside a server's wait, the tick its step runs: a field of the log line of a
+    /// caller's entry replaced by the saved state.
+    stepping: Option<Tick>,
     /// The kinds `simulation_loaders` names.
     pub(super) kinds: Vec<AssetKind>,
 }
@@ -305,6 +308,7 @@ impl State {
             refused_base: 0,
             mode: RegionMode::Frozen,
             waker: None,
+            stepping: None,
             kinds,
         }
     }
@@ -479,7 +483,16 @@ impl Streamer {
             let hold = store.hold(&held, priority);
             (hold, started.elapsed())
         });
+        self.spawned();
         Taking { task, set, priority, purpose, started: self.state.polls }
+    }
+
+    /// After a task the driver polls is spawned. Its end wakes no one until a poll has
+    /// polled it once with the wait's waker, so the poll's waker is woken now: the wait
+    /// polls again at once rather than at its timer (*The wait's race*). Outside a poll
+    /// the waker is a no-op, and the next poll polls the task.
+    fn spawned(&self) {
+        self.waker().wake_by_ref();
     }
 
     /// Hands `what` to a task that releases it.
@@ -495,17 +508,22 @@ impl Streamer {
         }
         let task = spawn_release(&self.executor, Arc::clone(self.store()), what);
         self.state.releases.push(Release { region, task, counts, try_id });
+        self.spawned();
     }
 
-    /// The poll, with the waker its tasks are polled with.
+    /// The poll, with the waker its tasks are polled with and, in a server's wait, the
+    /// tick of the step it is for.
     pub(crate) fn poll_with(
         &mut self,
         input: &mut TickInput,
         waker: &Waker,
+        stepping: Option<Tick>,
     ) -> Result<StreamFrame> {
         self.state.waker = Some(waker.clone());
+        self.state.stepping = stepping;
         let result = self.poll_inner(input);
         self.state.waker = None;
+        self.state.stepping = None;
         result
     }
 
@@ -620,6 +638,7 @@ impl Streamer {
         info!(
             target: LOG_TARGET,
             region = region.0,
+            tick = self.state.stepping.map(|tick| tick.0),
             "a frame's bundle for a saved region loads the saved state"
         );
         let built = (|| {
@@ -1080,6 +1099,13 @@ impl Streamer {
                     priority = priority.max(hold.priority);
                 }
                 load.staged = Some(staged);
+                // A raised baseline hold still in flight is no longer wanted: its task may
+                // return a name, so it goes to a release and is never dropped.
+                if let Some(raised) = load.taking.take() {
+                    let mut old = Releasing::default();
+                    old.taking(raised);
+                    self.release(region, old, false, None);
+                }
                 let taking = self.take_hold(set, priority, Purpose::Set);
                 self.state.loads.get_mut(&region).expect("checked above").taking = Some(taking);
                 true
@@ -1174,6 +1200,7 @@ impl Streamer {
         let load = self.state.loads.get_mut(&region).expect("a load");
         load.baseline = Some(baseline);
         load.step = Step::Stage(task);
+        self.spawned();
     }
 
     /// Step 5 of a load: the set's table checked, then its bundle on a background task.
@@ -1212,6 +1239,7 @@ impl Streamer {
         let load = self.state.loads.get_mut(&region).expect("a load");
         load.table = Some(table);
         load.step = Step::Bundle(task);
+        self.spawned();
     }
 
     /// A second hold at a risen priority, where the load waits on a hold taken lower.
@@ -1491,6 +1519,9 @@ impl Streamer {
             let load = self.state.loads.remove(&region).expect("checked above");
             let mut old = Releasing::default();
             old.names.extend(load.baseline_hold.map(|hold| hold.id));
+            if let Some(raised) = load.taking {
+                old.taking(raised);
+            }
             self.release(region, old, false, None);
             let own = load.set_hold.expect("a bundle follows its set's hold");
             let table = load.table.expect("a bundle follows its table");
@@ -1746,6 +1777,13 @@ impl Streamer {
 enum Work {
     Staged(Result<Staged>),
     Bundled(Result<RegionBundle>),
+}
+
+/// Awaits every release in flight, so none is cancelled by its handle's drop.
+pub(super) async fn finish_releases(releases: Vec<Release>) {
+    for release in releases {
+        let _ = release.task.await;
+    }
 }
 
 /// The task that releases `what`.

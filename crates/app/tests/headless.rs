@@ -14,7 +14,7 @@ use crate::protocol;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use game_sim::Counter;
@@ -720,7 +720,9 @@ const _: fn(&[u8], u32) -> Result<RunReport> = resume_main;
 /// `Anchored` world's atlas from the layout, and the ring around a joined anchor enters from
 /// the store: the regions loaded are those the layout places within the streaming radius of
 /// the joined one's cell. The layout numbers its regions against their cells' order, so a
-/// world whose atlas were not the layout's would load others.
+/// world whose atlas were not the layout's would load others. The start mounts every pack
+/// before it asks the store for anything: a request made before the mounts finds no pack,
+/// and the store logs the failure at `warn`, so the start logs no warning of the store's.
 #[test]
 fn headless_start_over_a_cooked_directory_streams_from_its_layout() {
     use lactose_asset::{PackBuilder, RegionBaseline, Storage};
@@ -758,7 +760,12 @@ fn headless_start_over_a_cooked_directory_streams_from_its_layout() {
         saves: None,
         packs: Some(dir.clone()),
     };
-    let mut app = Headless::start(&GAME, config).expect("started over the directory");
+    let warnings = StoreWarnings::default();
+    let mut app = tracing::subscriber::with_default(warnings.clone(), || {
+        Headless::start(&GAME, config).expect("started over the directory")
+    });
+    let logged = warnings.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    assert_eq!(logged, [] as [String; 0], "the store was asked before its mounts");
     let joined = region_at(0);
     let mut join = TickInput::default();
     join.sessions.insert(PlayerId(1), SessionEvent::Join { region: RegionId(joined) });
@@ -776,6 +783,44 @@ fn headless_start_over_a_cooked_directory_streams_from_its_layout() {
     assert_eq!(server.stream().entered, 3);
     app.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The store's `warn` events and worse, as text, on the thread it is the default of.
+#[derive(Clone, Default)]
+struct StoreWarnings(Arc<std::sync::Mutex<Vec<String>>>);
+
+/// An event's fields as text.
+struct Message(String);
+
+impl tracing::field::Visit for Message {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        use std::fmt::Write as _;
+        let _ = write!(self.0, "{}={value:?} ", field.name());
+    }
+}
+
+impl tracing::Subscriber for StoreWarnings {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target() == lactose_asset::LOG_TARGET && *metadata.level() <= tracing::Level::WARN
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut message = Message(String::new());
+        event.record(&mut message);
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).push(message.0);
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
 }
 
 /// An `Anchored` world with no cooked directory is refused as an empty atlas is.

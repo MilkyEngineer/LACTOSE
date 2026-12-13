@@ -27,12 +27,12 @@ fn the_drivers_store_steps_run_on_background_workers_and_the_longest_are_kept() 
     assert_eq!((stats.hold_longest, stats.release_longest), (Duration::ZERO, Duration::ZERO));
 
     // The two regions' holds wait at the gate until the eleventh poll.
-    content.gate.hold_back();
+    let back = content.gate.hold_back();
     let held = std::time::Instant::now();
     driver.request(A, near(1));
     driver.request(B, near(1));
     let mut input = TickInput::default();
-    settle_after(&mut driver, &mut input, |polls| polls <= 10, || content.gate.let_holds_in());
+    settle_after(&mut driver, &mut input, |polls| polls <= 10, || drop(back));
     let held = held.elapsed();
     accept(&mut driver, &input);
 

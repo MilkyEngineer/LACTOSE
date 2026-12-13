@@ -124,3 +124,38 @@ fn a_replaced_table_is_kept_by_its_region_until_a_poll_finds_no_entry_then_dropp
     }
     assert_eq!(world.table().get(shared()), Some(version));
 }
+
+/// *Threads*: the last reference to an unloaded region's baseline is dropped in the task
+/// that releases, never on the thread that polls. A caller's region, which the driver holds
+/// no name for, is unloaded; once its diff has ended, the one `Background` worker is kept
+/// busy and a poll runs. The baseline is still alive when the poll returns, and gone once
+/// the worker is let go.
+#[test]
+fn an_unloaded_callers_baseline_is_not_dropped_on_the_polling_thread() {
+    let content = content(&[A]);
+    let workers =
+        Workers { frame_workers: Some(2), background_workers: Some(1), ..Workers::default() };
+    let executor = start_executor(workers).unwrap();
+    let mut driver = driver(&executor, &content, StreamBudget::UNBOUNDED, None, StreamPace::Free);
+    let baseline = Arc::new(Baseline::from_rows(AssetSet::new(), [], []).unwrap());
+    let weak = Arc::downgrade(&baseline);
+    let export = export_of(B, &baseline);
+    driver.accepted(B, baseline);
+    assert_eq!(weak.strong_count(), 1, "the driver's reference alone");
+    driver.unloaded(export);
+    // The diff's task holds a reference until it ends.
+    eventually(|| weak.strong_count() == 1);
+    let (started, busy) = std::sync::mpsc::channel::<()>();
+    let (go, wait_for_go) = std::sync::mpsc::channel::<()>();
+    let task = async move {
+        started.send(()).unwrap();
+        let _ = wait_for_go.recv();
+    };
+    executor.spawn(lactose_task::WorkerClass::Background, task).detach();
+    busy.recv().unwrap();
+    driver.poll(&mut TickInput::default()).unwrap();
+    let alive = weak.strong_count();
+    go.send(()).unwrap();
+    assert_eq!(alive, 1, "the baseline was dropped on the polling thread");
+    eventually(|| weak.strong_count() == 0);
+}

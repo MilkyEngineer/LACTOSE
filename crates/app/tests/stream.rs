@@ -105,6 +105,28 @@ struct Gated {
     looks: Vec<Look>,
 }
 
+/// The `hold` calls held back at a [`Gate`]: dropping it lets them in.
+#[must_use = "the holds are let in where the guard is dropped"]
+struct HoldsBack<'a>(&'a Gate);
+
+impl Drop for HoldsBack<'_> {
+    fn drop(&mut self) {
+        self.0.state().holding = false;
+        self.0.opened.notify_all();
+    }
+}
+
+/// The `release` calls held back at a [`Gate`]: dropping it lets them in.
+#[must_use = "the releases are let in where the guard is dropped"]
+struct ReleasesBack<'a>(&'a Gate);
+
+impl Drop for ReleasesBack<'_> {
+    fn drop(&mut self) {
+        self.0.state().releasing = None;
+        self.0.opened.notify_all();
+    }
+}
+
 /// A `pinned` call, by its hold and whether it answered `Failed`, or a `newest` call.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Look {
@@ -157,14 +179,11 @@ impl Gate {
         self.state().returned.clone()
     }
 
-    /// Keeps every `hold` call waiting from now until [`Gate::let_holds_in`].
-    fn hold_back(&self) {
+    /// Keeps every `hold` call waiting from now until the guard is dropped, a failed
+    /// assertion included: a call left waiting here would keep the executor from ending.
+    fn hold_back(&self) -> HoldsBack<'_> {
         self.state().holding = true;
-    }
-
-    fn let_holds_in(&self) {
-        self.state().holding = false;
-        self.opened.notify_all();
+        HoldsBack(self)
     }
 
     /// The `hold` calls made so far, those waiting at the gate among them.
@@ -182,15 +201,11 @@ impl Gate {
         self.state().releases
     }
 
-    /// Keeps every `release` call of a hold that names `asset` waiting from now until
-    /// [`Gate::let_releases_in`].
-    fn hold_releases_back(&self, asset: AssetId) {
+    /// Keeps every `release` call of a hold that names `asset` waiting from now until the
+    /// guard is dropped, a failed assertion included.
+    fn hold_releases_back(&self, asset: AssetId) -> ReleasesBack<'_> {
         self.state().releasing = Some(asset);
-    }
-
-    fn let_releases_in(&self) {
-        self.state().releasing = None;
-        self.opened.notify_all();
+        ReleasesBack(self)
     }
 
     /// The `release` calls waiting at the gate now.
@@ -640,7 +655,11 @@ fn content_naming(regions: &[RegionId], naming: &[(RegionId, AssetId)]) -> Conte
     }
     let pack = pack.finish().unwrap();
 
-    let executor = start_executor(Workers::default()).unwrap();
+    // Three background workers, never the host's count, which is one or two on a CPU of
+    // one kind of core: a `BadLoader` or `BlobLoader` call keeps its worker while its gate
+    // is closed, two may be held at once, and the load that opens them needs a third.
+    let workers = Workers { background_workers: Some(3), ..Workers::default() };
+    let executor = start_executor(workers).unwrap();
     let platform = executor.platform().as_ref();
     let io = Io::start(platform, IoConfig::for_platform(platform)).unwrap();
     // A test is a process of its own under nextest, and two processes never replace into

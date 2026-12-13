@@ -107,6 +107,7 @@ impl AssetCatalog for Nothing {
 
 impl AssetResidency for Nothing {
     fn hold(&self, set: &AssetSet, _: LoadPriority) -> HoldId {
+        // Relaxed: a counter that makes names unique; nothing is published through it.
         let bits = self.next.fetch_add(1, Ordering::Relaxed) + 1;
         self.holds().insert(bits, set.clone());
         HoldId::from_bits(bits).expect("numbered from one")
@@ -734,7 +735,7 @@ impl Streamer {
     /// order it ended in. Fails only where an unload's diff failed: that region's saved
     /// state is lost, and the caller ends the world as `Server::step` does today.
     pub fn poll(&mut self, input: &mut TickInput) -> Result<StreamFrame> {
-        self.poll_with(input, Waker::noop())
+        self.poll_with(input, Waker::noop(), None)
     }
 
     /// After a step, for each bundle of the step's frame that the sync point loaded, the
@@ -885,7 +886,8 @@ impl Streamer {
 /// The end of a driver, on every path: a `Server` shut down, one lost to a failed step, a
 /// test that returns. One detached background task, on the executor the driver was built
 /// with, releases every hold the driver has: the names it holds, and those its tasks have
-/// yet to return, each such task moved into that one and awaited there. The same task
+/// yet to return, each such task moved into that one and awaited there, the releases in
+/// flight first, since a release dropped is cancelled at its await. The same task
 /// drops the driver's tables and baselines and its `Arc` of the store, so nothing large
 /// is dropped on the thread that drops the driver. The drop waits for nothing.
 ///
@@ -900,9 +902,8 @@ impl Drop for Streamer {
         let store = Arc::clone(&self.cooked.store);
         let releases = std::mem::take(&mut self.state.releases);
         let task = async move {
+            driver::finish_releases(releases).await;
             let longest = driver::release_all(store, what).await;
-            // The releases in flight end on their own; their tasks are dropped after ours.
-            drop(releases);
             drop(stored);
             longest
         };

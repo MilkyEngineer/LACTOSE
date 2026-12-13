@@ -802,6 +802,31 @@ fn stored_records_that_name_another_region_are_refused_and_kept() {
     executor.shutdown();
 }
 
+/// The same check on a caller's entry: the resume's first frame carries region 2's bundle,
+/// and the records stored under 2 are region 1's. The driver does not replace the caller's
+/// entry with them: the step fails with `InvalidData`, the server kept, nothing loaded and
+/// the records still stored under 2.
+#[test]
+fn a_callers_entry_over_records_that_name_another_region_is_refused_and_kept() {
+    let executor = executor(2);
+    let content = Content::new();
+    let original = server(&executor, WorldConfig::headless(), Start::Fresh, &content);
+    let (original, _) = step(&executor, original, load(&content, [1]));
+    let (original, mut saved) = save(&executor, original);
+    original.shutdown();
+    let records = saved.regions.remove(&RegionId(1)).expect("region 1 is saved");
+    saved.regions.insert(RegionId(2), records);
+
+    let resumed = server(&executor, WorldConfig::headless(), Start::Loaded(saved), &content);
+    let failed = try_step(&executor, resumed, load(&content, [2])).err().expect("refused");
+    assert_eq!(failed.error.kind(), ErrorKind::InvalidData, "{:?}", failed.error);
+    let server = failed.server.expect("a refused load keeps the server");
+    assert_eq!(loaded(&server), BTreeSet::new());
+    assert_eq!(kept(&server), BTreeSet::from([2]), "the stored state is kept");
+    server.shutdown();
+    executor.shutdown();
+}
+
 /// A save through a file whose regions never loaded. A server resumed from a file of the
 /// grid loads its pinned region alone, and its own save carries every other region's
 /// section as the file held it. A server resumed from that second file runs the frames of

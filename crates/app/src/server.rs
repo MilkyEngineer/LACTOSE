@@ -66,6 +66,9 @@ struct Core {
     resume: Option<BTreeMap<RegionId, Option<ErrorKind>>>,
     /// The longest one wait lasts: [`SETTLE_LIMIT`], shorter in this crate's unit tests.
     limit: Duration,
+    /// Between two polls of a wait: [`POLL_INTERVAL`], longer in a unit test that shows
+    /// the wait does not wait for it.
+    poll: Duration,
     solver: SolverExit,
     policy: ErrorPolicy,
 }
@@ -213,6 +216,7 @@ pub(crate) fn build_world(
         carry: Carry::default(),
         resume,
         limit: SETTLE_LIMIT,
+        poll: POLL_INTERVAL,
         solver,
         policy: if shown { ErrorPolicy::MILESTONE_2 } else { ErrorPolicy::MILESTONE_1 },
     };
@@ -539,7 +543,8 @@ impl Server {
             frame.time_scale = Some(scale);
         }
         let carried = frame.time_scale;
-        let (refusals, marks) = match core.wait(executor, &mut frame).await {
+        let stepping = Tick(tick.0.wrapping_add(1));
+        let (refusals, marks) = match core.wait(executor, &mut frame, stepping).await {
             Ok(waited) => waited,
             Err(Waited::Kept(error)) => {
                 core.policy.decide(run_source(&error, true, server_source), &error);
@@ -807,6 +812,7 @@ impl Core {
         &mut self,
         executor: &Executor,
         frame: &mut TickInput,
+        stepping: Tick,
     ) -> core::result::Result<(Vec<StreamRefusal>, Marks), Waited> {
         let carry = std::mem::take(&mut self.carry);
         let mut marks = Marks {
@@ -834,7 +840,7 @@ impl Core {
         let mut refusals = Vec::new();
         let waited = loop {
             let waker = poll_fn(|cx| Poll::Ready(cx.waker().clone())).await;
-            match self.stream.poll_with(frame, &waker) {
+            match self.stream.poll_with(frame, &waker, Some(stepping)) {
                 Ok(polled) => {
                     marks.loaded.extend(polled.entered);
                     refusals.extend(polled.refusals);
@@ -855,7 +861,7 @@ impl Core {
                     ),
                 ));
             }
-            if let Err(error) = race(executor.sleep_until(now + POLL_INTERVAL)).await {
+            if let Err(error) = race(executor.sleep_until(now + self.poll)).await {
                 return Err(Waited::Lost(error));
             }
         };
@@ -1462,6 +1468,51 @@ pub(crate) mod tests {
     /// A wait that runs out keeps what its polls put into the frame: region 1's bundle,
     /// in the failed step's frame, is in the next step's, which loads both regions once
     /// region 2's asset is published. Dropped instead, region 1 would wait in no frame.
+    /// *The wait's race*: the wait wakes when a task of the driver's own ends, not at its
+    /// timer. Every asset of the pinned region is published before its first hold, so each
+    /// step of its load (the first hold, the stage, the set's hold, the bundle) ends on a
+    /// task the driver spawned inside a poll. With five seconds between the timer's polls,
+    /// two steps still end long before the timer's first round; a wait that slept the timer
+    /// at each step would take three rounds or more.
+    #[test]
+    fn a_wait_wakes_when_the_drivers_tasks_end_not_at_its_timer() {
+        let executor = Executor::builder().frame_workers(2).background_workers(1).build().unwrap();
+        let version = AssetVersion::from_bits(1).unwrap();
+        let store = Arc::new(Answers::default());
+        let baseline = Baseline::from_rows(AssetSet::new(), [], []).unwrap();
+        let (id, cooked) = RegionBaseline::cook(&baseline);
+        let asset = RegionBaselineLoader.load(&cooked.bytes, &[]).unwrap();
+        store.publish(UntypedHandle::new(id, version, asset));
+        let entry =
+            LayoutEntry { region: 1, x: 0, y: 0, seed: 1, baseline: baseline.content_hash() };
+        let layout = RegionLayout::from_entries([entry]).unwrap();
+        let layout = UntypedHandle::new(RegionLayout::ID, version, layout)
+            .downcast::<RegionLayout>()
+            .unwrap();
+        let mut config = WorldConfig::headless();
+        config.stream.pace = StreamPace::Lockstep;
+        config.regions = RegionControl::Anchored {
+            atlas: RegionAtlas::from_layout(&layout).unwrap(),
+            pinned: BTreeSet::from([RegionId(1)]),
+        };
+        let cooked = CookedWorld { store: Arc::clone(&store) as Arc<dyn AssetResidency>, layout };
+        let mut server = build_server(&executor, &EMPTY, config, Start::Fresh, cooked).unwrap();
+        server.core.poll = Duration::from_secs(5);
+        let began = Instant::now();
+        for _ in 0..2 {
+            let (next, out) =
+                executor.block_on(server.step(&executor, TickInput::default())).unwrap();
+            assert!(out.failures.is_empty() && out.refusals.is_empty(), "{out:?}");
+            server = next;
+        }
+        let took = began.elapsed();
+        let regions: Vec<RegionId> = server.simulation().world().regions().collect();
+        assert_eq!(regions, [RegionId(1)]);
+        assert!(took < Duration::from_secs(5), "the wait slept its timer: {took:?}");
+        server.shutdown();
+        executor.shutdown();
+    }
+
     #[test]
     fn a_wait_that_runs_out_carries_its_frame_into_the_next_step() {
         let executor = Executor::builder().frame_workers(2).background_workers(1).build().unwrap();
