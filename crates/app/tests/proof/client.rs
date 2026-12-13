@@ -5,7 +5,9 @@
 use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use lactose_app::{Client, ClientOutput, Cooked, Start, TICK_PERIOD, WorldConfig, build_client};
+use lactose_app::{Client, ClientOutput, Start, TICK_PERIOD, WorldConfig, build_client};
+use lactose_asset::RegionBaseline;
+use lactose_asset_api::{AssetCatalog, LoadPriority, Readiness};
 use lactose_bundle::ComponentData;
 use lactose_core::{ErrorKind, NetId, PlayerId, Result, StableKey, Tick};
 use lactose_ecs::{Executor, RegionId, RegionMode, World};
@@ -45,7 +47,7 @@ fn paced(server: u32, lead: u32, rate: u32, snap: bool) -> ClockEstimate {
 fn built(executor: &Executor, content: &Arc<Content>, lead: u32) -> Client {
     let accepted = JoinAccepted { player: PlayerId(1), tick: Tick(0) };
     let entity = StableKey::Net(NetId::runtime(NonZeroU64::MIN).expect("a runtime id"));
-    let cooked = Arc::clone(content) as Arc<dyn Cooked>;
+    let cooked = content.cooked.clone();
     build_client(executor, &GAME, WorldConfig::headless(), accepted, entity, lead, cooked)
         .expect("the client builds")
 }
@@ -106,13 +108,25 @@ fn relevance(executor: &Executor, content: &Arc<Content>, ids: &[u64]) -> Vec<Re
     messages
 }
 
-/// A message whose baseline no cooked content holds: its fold fails.
-fn unresolvable(region: u64) -> RegionChange {
-    let content = Content::new();
+/// A message whose baseline `content`'s store does not hold: its fold fails. The store has
+/// already answered the lookup `Failed`, so the fold fails at its first frame, as a
+/// baseline missing from the content failed before the store.
+fn unresolvable(content: &Content, region: u64) -> RegionChange {
+    let baseline_hash = content.baseline.content_hash() ^ 1;
+    let store = &content.cooked.store;
+    let id = RegionBaseline::id(baseline_hash);
+    store.request_newest(id, LoadPriority(u8::MAX));
+    for _ in 0..5_000 {
+        if !matches!(store.newest(id), Readiness::Pending) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(matches!(store.newest(id), Readiness::Failed(_)), "the store has no such baseline");
     RegionChange::Relevant(RegionRelevance {
         region: RegionId(region),
         seed: region,
-        baseline_hash: content.baseline.content_hash() ^ 1,
+        baseline_hash,
         overlay: OverlayPayload::Cooked,
         resources: Vec::new(),
         transient_resources: Vec::new(),
@@ -255,7 +269,7 @@ fn a_failing_fold_resyncs_once_per_frame_tick() {
     // frames: it resyncs the world at its own tick once.
     let mut failing = StagedFrame::new(Tick(present.0 - 1));
     failing.time_scale = Some(TimeScale::PAUSED);
-    failing.regions.insert(RegionId(5), unresolvable(5));
+    failing.regions.insert(RegionId(5), unresolvable(&content, 5));
     push(&mut client, failing);
     let mut resyncs = 0;
     for periods in 3..123 {
@@ -276,7 +290,7 @@ fn a_failing_fold_resyncs_once_per_frame_tick() {
     // schedule is the one it had.
     let mut newer = StagedFrame::new(present);
     newer.time_scale = Some(TimeScale::REAL_TIME);
-    newer.regions.insert(RegionId(6), unresolvable(6));
+    newer.regions.insert(RegionId(6), unresolvable(&content, 6));
     push(&mut client, newer);
     let (client, out) = frame(&executor, client, clock, 123, &mut sampled);
     assert_eq!(out.resync, Some(present));
@@ -490,7 +504,7 @@ fn a_prediction_world_under_anchored_regions_is_refused() {
     let content = Content::new();
     let accepted = JoinAccepted { player: PlayerId(1), tick: Tick(0) };
     let entity = StableKey::Net(NetId::runtime(NonZeroU64::MIN).expect("a runtime id"));
-    let cooked = Arc::clone(&content) as Arc<dyn Cooked>;
+    let cooked = content.cooked.clone();
     let error = build_client(&executor, &GAME, anchored([100]), accepted, entity, LEAD, cooked)
         .err()
         .expect("an anchored prediction world is refused");
@@ -593,7 +607,7 @@ fn joined(body: Body, frozen: bool, frames: u32) -> Joined {
     full.spawns.insert(net, StagedSpawn { origin: None, region: REGION, slot: None, components });
 
     let accepted = JoinAccepted { player: PLAYER, tick: join };
-    let cooked = Arc::clone(&content) as Arc<dyn Cooked>;
+    let cooked = content.cooked.clone();
     let mut client =
         build_client(&executor, &GAME, WorldConfig::headless(), accepted, entity, LEAD, cooked)
             .expect("the client builds");
@@ -929,7 +943,7 @@ fn a_refusal_a_later_rollback_re_applies_is_not_reported_again() {
 
     let mut failing = StagedFrame::new(Tick(present.0 - 1));
     failing.regions.insert(RegionId(1), RegionChange::Relevant(message));
-    failing.regions.insert(RegionId(5), unresolvable(5));
+    failing.regions.insert(RegionId(5), unresolvable(&content, 5));
     push(&mut client, failing);
     let (mut client, out) = frame(&executor, client, clock, 9, &mut sampled);
     assert_eq!(out.ticks, 1);
@@ -1038,7 +1052,7 @@ fn a_refusal_after_a_backward_clock_resync_is_reported_again() {
 
     let mut failing = StagedFrame::new(Tick(present.0 - 1));
     failing.regions.insert(RegionId(1), RegionChange::Relevant(message.clone()));
-    failing.regions.insert(RegionId(5), unresolvable(5));
+    failing.regions.insert(RegionId(5), unresolvable(&content, 5));
     push(&mut client, failing);
     let (mut client, out) = frame(&executor, client, clock, 9, &mut sampled);
     assert_eq!((out.ticks, out.resync), (1, Some(present)));

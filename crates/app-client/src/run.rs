@@ -12,10 +12,12 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use lactose_app::{
-    Cooked, JOIN_MARGIN, PresentSide, RenderSide, Rendered, SHED_DEPTH, Server, Shown, ShownError,
-    ShownKept, Start, Stopped, TICK_PERIOD, Workers, WorldConfig, build_shown, start_executor,
+    CookedWorld, JOIN_MARGIN, PresentSide, RenderSide, Rendered, SHED_DEPTH, Server, Shown,
+    ShownError, ShownKept, Start, Stopped, TICK_PERIOD, Workers, WorldConfig, build_shown,
+    start_executor,
 };
 use lactose_asset::{Store, pack_set};
+use lactose_asset_api::ErasedLoader;
 use lactose_core::{Error, ErrorKind, Result, ThreadClass, Tick};
 use lactose_input_host::{LatestSample, RawSample};
 use lactose_io::{Io, IoConfig};
@@ -23,6 +25,7 @@ use lactose_platform::{
     ClientPlatform, MainThread, PixelSize, PresentThread, WindowDesc, WindowReports, event_pump,
     present_thread,
 };
+use lactose_renderer::{MaterialLoader, MeshLoader, SceneDesc, StaticBlockLoader, TextureLoader};
 use lactose_rhi_api::{
     Device, DeviceRequest, Extent, HEAP_SLOTS_DEFAULT, Message, MessageSink, SAMPLERS_DEFAULT,
     Swapchain, SwapchainDesc,
@@ -318,23 +321,30 @@ impl PresentBarrier {
 /// # Errors
 ///
 /// The render side's, the present side's, the present thread's and `build_shown`'s.
+#[expect(clippy::too_many_arguments, reason = "the run's parts, each made by its caller")]
 pub fn wire(
     executor: &Executor,
     platform: &dyn Platform,
     device: &Arc<dyn Device>,
     swapchain: Box<dyn Swapchain>,
     shaders: &CookedShaders,
+    scene: Option<&SceneDesc<'_>>,
+    cooked: CookedWorld,
     world: WorldConfig,
     readback: Option<Extent>,
 ) -> Result<Wired> {
     let input = Arc::new(LatestSample::new());
-    let render = ClientRender::new(device, shaders, Arc::clone(&input), readback)?;
+    let render = match scene {
+        Some(scene) => {
+            ClientRender::with_scene(device, shaders, scene, Arc::clone(&input), readback)?
+        }
+        None => ClientRender::new(device, shaders, Arc::clone(&input), readback)?,
+    };
     let present = ClientPresent::new(Arc::clone(device), swapchain, shaders)?;
     let (lane, thread) = present_thread(platform, Box::new(present) as Box<dyn PresentSide>)?;
     let barrier = PresentBarrier(lane.clone());
-    let cooked = Arc::new(InMemory::new()?);
-    let built = Frames::new(&cooked).and_then(|frames| {
-        let cooked = cooked as Arc<dyn Cooked>;
+    let content = Arc::new(InMemory::new()?);
+    let built = Frames::new(&content).and_then(|frames| {
         let shown =
             build_shown(executor, &GAME, world, Start::Fresh, cooked, Box::new(render), lane)?;
         Ok((shown, frames))
@@ -348,6 +358,21 @@ pub fn wire(
             Err(error)
         }
     }
+}
+
+/// The loaders of a client's store: [`lactose_app::simulation_loaders`], then the
+/// renderer's mesh, material, texture and static block loaders, so that a region's set
+/// loads whole for the simulation and for the scene.
+#[must_use]
+pub fn client_loaders() -> Vec<ErasedLoader> {
+    let mut loaders = lactose_app::simulation_loaders();
+    loaders.extend([
+        ErasedLoader::new(MeshLoader),
+        ErasedLoader::new(MaterialLoader),
+        ErasedLoader::new(TextureLoader),
+        ErasedLoader::new(StaticBlockLoader),
+    ]);
+    loaders
 }
 
 /// The driver thread: everything but the pump, in `main`'s order, then the shutdown's.
@@ -450,8 +475,17 @@ fn run_on(
     let mut outcome = Outcome::default();
     let readback = matches!(options.mode, Mode::Fixed { .. }).then_some(FIXED_EXTENT);
     let world = WorldConfig::shown();
-    let Wired { shown, present, frames, input, .. } =
-        wire(executor, &**executor.platform(), device, swapchain, shaders, world, readback)?;
+    let Wired { shown, present, frames, input, .. } = wire(
+        executor,
+        &**executor.platform(),
+        device,
+        swapchain,
+        shaders,
+        None,
+        CookedWorld::empty(),
+        world,
+        readback,
+    )?;
     // Written once the renderer's pipelines are made; a cache that cannot be written costs
     // the next run its pipelines' time and nothing else. How this run's started is logged.
     tracing::info!(target: LOG_TARGET, "{:?}", device.pipeline_stats());

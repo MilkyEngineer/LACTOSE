@@ -8,9 +8,11 @@ use lactose_sim::{RegionControl, RegionPolicy};
 use crate::runtime::LOG_RETENTION;
 use crate::save::SavedWorld;
 use crate::shown::RECORD_RESERVATION;
+use crate::stream::StreamConfig;
 
 /// What the assembly decides for one world: the storage layout, who decides which regions
-/// are loaded, the region policy, the physics configuration and the log retention. The
+/// are loaded, the region policy, the physics configuration, the log retention and the
+/// streaming driver's budgets and pace. The
 /// registration, the appliers, the hooks and the check are not here: the assembly supplies
 /// them from the world's kind (`README.md`, "Registration").
 #[derive(Clone, Debug)]
@@ -30,13 +32,17 @@ pub struct WorldConfig {
     /// `SimulationBuilder::log_retention`, at least [`CATCH_UP_CAP`](crate::CATCH_UP_CAP);
     /// a smaller value is a build error of kind `InvalidData`.
     pub log_retention: u32,
+    /// The streaming driver's budgets, its host probe and its pace (`README.md`,
+    /// "Streaming"). A world that records under SOUR, or a test that names the tick a
+    /// region loads or unloads at, sets `StreamPace::Lockstep`.
+    pub stream: StreamConfig,
 }
 
 impl WorldConfig {
     /// The headless configuration: the default layout, `Directed` regions, a policy of
     /// radii one, two and three (unread under `Directed`, valid should the control change),
-    /// `PhysicsConfig::default()` (Earth gravity, one reserved worker) and
-    /// [`LOG_RETENTION`].
+    /// `PhysicsConfig::default()` (Earth gravity, one reserved worker), [`LOG_RETENTION`]
+    /// and `StreamConfig::UNBOUNDED`, whose pace is `StreamPace::Free`.
     #[must_use]
     pub fn headless() -> Self {
         Self {
@@ -45,6 +51,7 @@ impl WorldConfig {
             policy: RegionPolicy { activation_radius: 1, streaming_radius: 2, release_radius: 3 },
             physics: PhysicsConfig::default(),
             log_retention: LOG_RETENTION,
+            stream: StreamConfig::UNBOUNDED,
         }
     }
 
@@ -66,12 +73,13 @@ pub enum Start {
     /// Tick zero and the counter's first value; every region enters through the frames.
     Fresh,
     /// From a save ([`load`](crate::load), or a [`SavedWorld`] a save point produced): the
-    /// saved tick and counter into the builder, every saved region into the server's store
-    /// (`Server::kept`), from which the first step loads every one under `Directed`, and
-    /// under `Anchored` the pinned ones, the lifecycle's `Load` requests bringing the
-    /// others back as players join, so no saved region is lost; every player joins again
-    /// through `sessions` (`README.md`, "Saves and loads"). The saved world's binds go into
-    /// the builder too (D142), read from the records of every saved region, so the world
-    /// holds them before any region loads. `build_server` lists how such a start fails.
+    /// saved tick and counter into the builder, every saved region into the streaming
+    /// driver's stored state (`Server::kept`), from which the first step loads every one
+    /// under `Directed`, and under `Anchored` the pinned ones, waiting for them, the
+    /// lifecycle's `Load` requests bringing the others back as players join, so no saved
+    /// region is lost; every player joins again through `sessions` (`README.md`,
+    /// "Streaming", *A start from a save*). The saved world's binds go into the builder
+    /// too (D142), so the world holds them before any region loads. `build_server` lists
+    /// how such a start fails, and `Server::step` how its first step does.
     Loaded(SavedWorld),
 }

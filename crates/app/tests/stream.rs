@@ -1,15 +1,6 @@
 //! Region streaming over the store (README, "Streaming"; D175): the driver's rules, each
-//! on the driver itself over a store whose answers the test gates.
-//!
-//! **Status: facade.** Every test here is written against the final signatures and
-//! `#[ignore]`d with the lane `stream-impl`, which owes the bodies; `content`, which
-//! cooks a world into a store, is `todo!()` until that lane gives this crate
-//! `lactose-asset` (the region baseline's kind and its loader), and every test begins
-//! with it. So no test that runs today reaches a `todo!()`. The tests that record under
-//! SOUR, criterion 4's with its control among them, and the tests of a hold's name are
-//! `stream-impl`'s to add beside these. The tests of the scene's turn over the renderer
-//! itself are its to add in `lactose-app-client`, whose tests name the null backend the
-//! renderer runs on there and this crate's do not (README, "Proof for D175").
+//! on the driver itself over a store whose answers the test gates. Every test begins with
+//! [`content`], which cooks a world into a `lactose-asset` store.
 //!
 //! Two things delay a load here, and they are not the same. A [`Gate`] answers `Pending`
 //! in the store's place: the store behind it has finished, and the test decides when the
@@ -18,6 +9,7 @@
 //! since the answer it is about is the one a store gives a hold taken to try again.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
@@ -26,14 +18,19 @@ use lactose_app::{
     CookedWorld, RegionScene, StoredRegion, StreamBudget, StreamConfig, StreamFrame, StreamPace,
     StreamRefusal, Streamer, Workers, simulation_loaders, start_executor,
 };
+use lactose_asset::{PackBuilder, RegionBaseline, Storage, Store};
 use lactose_asset_api::{
     Asset, AssetCatalog, AssetFailure, AssetId, AssetKind, AssetResidency, AssetSet, AssetVersion,
-    Budgets, ErasedLoader, HoldId, LoadPriority, MemoryBudget, PinnedTable, PublishedAssets,
-    Readiness, ResidencyStats, UntypedHandle, VersionTable,
+    Budgets, CookedAsset, ErasedLoader, HoldId, LoadPriority, Loader, MemoryBudget, PinnedTable,
+    PublishedAssets, Readiness, ResidencyStats, UntypedHandle, VersionTable,
 };
-use lactose_bundle::{Baseline, ComponentData};
+use lactose_bundle::{Baseline, ComponentData, LayoutEntry, RegionLayout, RegionLayoutLoader};
 use lactose_core::{AllocTag, ComponentKey, Error, ErrorKind, Result, Tick};
-use lactose_ecs::{RegionConfig, RegionId, RegionMode, WorldBuilder, WorldKind};
+use lactose_ecs::{
+    ClaimedBy, InRegion, OwnedBy, PredictedOrigin, RegionConfig, RegionId, RegionMode,
+    WorldBuilder, WorldKind,
+};
+use lactose_io::{Io, IoConfig};
 use lactose_persist::{Migrations, SchemaTable};
 use lactose_reflect::Registry;
 use lactose_sim::{RegionExport, RegionUrgency, ResidentAssets, TickInput};
@@ -189,7 +186,6 @@ impl Loads {
     }
 
     /// Returns once the loads are open: the first thing the blob kind's loader does.
-    #[expect(dead_code, reason = "facade: the loader `content` registers calls it (`stream-impl`)")]
     fn wait(&self) {
         let mut closed = self.closed();
         while *closed {
@@ -224,6 +220,32 @@ struct Content {
     migrations: Arc<Migrations>,
     /// Each region's baseline, as cooked.
     baselines: BTreeMap<RegionId, Arc<Baseline>>,
+    /// The store's own executor and pool, which outlive every driver of the test.
+    _store: (Executor, Io),
+}
+
+/// The blob kind: bytes the store charges and no reader looks into.
+struct Blob;
+
+impl Asset for Blob {
+    const KIND: AssetKind = AssetKind::from_name("stream_test/blob");
+    const FORMAT_VERSION: u32 = 1;
+}
+
+/// The blob kind's loader, which waits for [`Content::loads`] before it returns.
+struct BlobLoader(Arc<Loads>);
+
+impl Loader for BlobLoader {
+    type Asset = Blob;
+
+    fn load(&self, _: &[u8], _: &[AssetId]) -> Result<Blob> {
+        self.0.wait();
+        Ok(Blob)
+    }
+}
+
+fn blob() -> CookedAsset {
+    CookedAsset::new::<Blob>(vec![0; usize::try_from(BLOB_BYTES).unwrap()], [])
 }
 
 /// The one asset region `region`'s baseline names that no other region's does.
@@ -248,7 +270,8 @@ fn missing(region: RegionId) -> AssetId {
 }
 
 /// A kind `lactose_app::simulation_loaders` names, published from the index with no
-/// loader registered, under this ID, which region `C`'s set names when `unloadable`.
+/// loader registered, under this ID, which the set of the region [`content_naming`] is
+/// given names.
 fn unloadable() -> AssetId {
     AssetId::from_name("stream_test/unloadable")
 }
@@ -259,12 +282,78 @@ fn unloadable() -> AssetId {
 /// over the pack is behind a [`Gate`], its index fixed before anything is asked of it and
 /// its memory budget unbounded, as `Lockstep` asks. Each `asset_of`, `shared` and `stray`
 /// is a blob of the kind `stream_test/blob`, [`BLOB_BYTES`] long, whose loader waits for
-/// [`Content::loads`] before it returns. Schemas of an empty registry.
+/// [`Content::loads`] before it returns. Schemas of a registry of the components every
+/// world maintains.
 fn content(regions: &[RegionId]) -> Content {
-    todo!(
-        "stream-impl: cook {regions:?} into a `lactose-asset` store, which this crate \
-           does not name until that lane adds the dependency (D175)"
-    )
+    content_naming(regions, None)
+}
+
+/// [`content`], with the set of region `unloadable_in`, if any, naming [`unloadable`] too.
+fn content_naming(regions: &[RegionId], unloadable_in: Option<RegionId>) -> Content {
+    let schemas = Arc::new(SchemaTable::from_registry(&registry()).unwrap());
+    let migrations = Arc::new(Migrations::new());
+    let mut assets: Vec<(AssetId, CookedAsset)> = Vec::new();
+    for id in [shared(), stray()] {
+        assets.push((id, blob()));
+    }
+    // An anim clip's kind, which the test's store has no loader for: index-only.
+    let clip = CookedAsset::new::<lactose_anim::Clip>(vec![1, 2, 3, 4], []);
+    assets.push((unloadable(), clip));
+    let mut baselines = BTreeMap::new();
+    let mut entries = Vec::new();
+    for (cell, &region) in regions.iter().enumerate() {
+        assets.push((asset_of(region), blob()));
+        let mut set = AssetSet::from_iter([asset_of(region), shared()]);
+        if unloadable_in == Some(region) {
+            set.insert(unloadable());
+        }
+        let baseline = Arc::new(Baseline::from_rows(set, [], []).unwrap());
+        assets.push(RegionBaseline::cook(&baseline));
+        entries.push(LayoutEntry {
+            region: region.0,
+            x: i32::try_from(cell).unwrap(),
+            y: 0,
+            seed: 100 + region.0,
+            baseline: baseline.content_hash(),
+        });
+        baselines.insert(region, baseline);
+    }
+    let layout = RegionLayout::from_entries(entries).unwrap();
+    assets.push(layout.cook());
+    let mut pack = PackBuilder::new();
+    for (id, cooked) in &assets {
+        pack.add(*id, cooked, Storage::Raw).unwrap();
+    }
+    let pack = pack.finish().unwrap();
+
+    let executor = start_executor(Workers::default()).unwrap();
+    let platform = executor.platform().as_ref();
+    let io = Io::start(platform, IoConfig::for_platform(platform)).unwrap();
+    // A test is a process of its own under nextest, and two processes never replace into
+    // one directory (`Io::replace`).
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join("stream")
+        .join(std::process::id().to_string());
+    executor.block_on(io.create_dir_all(dir.clone())).unwrap();
+    let path = dir.join("content.pack");
+    executor.block_on(io.replace(path.clone(), pack)).unwrap();
+    let loads = Arc::new(Loads::default());
+    let loaders = vec![
+        ErasedLoader::new(BlobLoader(Arc::clone(&loads))),
+        ErasedLoader::new(RegionLayoutLoader),
+    ];
+    let store = Store::new(executor.clone(), io.clone(), loaders).unwrap();
+    // The index is fixed before anything is asked of the store.
+    executor.block_on(store.mount(path)).unwrap();
+    store.request_newest(RegionLayout::ID, LoadPriority(255));
+    executor.block_on(store.settled());
+    let Readiness::Ready(layout) = store.newest(RegionLayout::ID) else {
+        panic!("the layout is published");
+    };
+    let layout = layout.downcast::<RegionLayout>().unwrap();
+    let gate = Arc::new(Gate { inner: Arc::new(store), state: Mutex::default() });
+    let cooked = CookedWorld { store: Arc::clone(&gate) as Arc<dyn AssetResidency>, layout };
+    Content { cooked, gate, loads, schemas, migrations, baselines, _store: (executor, io) }
 }
 
 fn executor() -> Executor {
@@ -378,7 +467,6 @@ fn near(distance: u32) -> RegionUrgency {
 /// Decision 5.11 and the plan's proof for `stream-impl`: a region never enters before its
 /// set is published, shown by delaying one asset.
 #[test]
-#[ignore = "facade: `Streamer` is `todo!()` until `stream-impl` (D175)"]
 fn a_region_does_not_enter_before_its_set_is_pinned() {
     let content = content(&[A]);
     let executor = executor();
@@ -508,7 +596,6 @@ fn session_with_last(last: RegionId) -> (Vec<Step>, RegionId) {
 /// same whichever region's holds answer last. The two sessions differ in nothing else, and
 /// the gate shows that they did differ in that.
 #[test]
-#[ignore = "facade: `Streamer` is `todo!()` until `stream-impl` (D175)"]
 fn the_order_loads_end_in_does_not_reach_a_lockstep_frame() {
     let (with_a_last, first_a) = session_with_last(A);
     let (with_b_last, first_b) = session_with_last(B);
@@ -536,7 +623,6 @@ fn the_order_loads_end_in_does_not_reach_a_lockstep_frame() {
 /// Decision 5.14: the regions budget refuses with a value and a counter, the less urgent
 /// request waits whichever was made first, and it starts when a region goes.
 #[test]
-#[ignore = "facade: `Streamer` is `todo!()` until `stream-impl` (D175)"]
 fn the_regions_budget_refuses_the_least_urgent_and_tries_again() {
     let content = content(&[A, B]);
     let executor = executor();
@@ -561,10 +647,19 @@ fn the_regions_budget_refuses_the_least_urgent_and_tries_again() {
     assert_eq!(driver.stats().resident_peak, 1);
 }
 
+/// The components every world maintains, and no other.
+fn registry() -> Registry {
+    let mut registry = Registry::new();
+    registry.register::<InRegion>().unwrap();
+    registry.register::<OwnedBy>().unwrap();
+    registry.register::<ClaimedBy>().unwrap();
+    registry.register::<PredictedOrigin>().unwrap();
+    registry
+}
+
 /// An empty world's export of `region` over `baseline`.
 fn export_of(region: RegionId, baseline: &Baseline) -> RegionExport {
-    let mut world =
-        WorldBuilder::new(WorldKind::Server, Arc::new(Registry::new())).build().unwrap();
+    let mut world = WorldBuilder::new(WorldKind::Server, Arc::new(registry())).build().unwrap();
     world.create_region(RegionConfig { id: region, seed: 1, mode: RegionMode::Frozen }).unwrap();
     world.load_region(region, baseline, None).unwrap();
     RegionExport { region, rows: world.export_region(region).unwrap() }
@@ -582,7 +677,6 @@ fn probe(tag: AllocTag) -> u64 {
 /// driver sampled when it was built, in arithmetic that saturates, and read again at each
 /// poll.
 #[test]
-#[ignore = "facade: `Streamer` is `todo!()` until `stream-impl` (D175)"]
 fn the_region_budget_refuses_by_tag() {
     let content = content(&[A, B]);
     let executor = executor();
@@ -631,8 +725,6 @@ fn the_region_budget_refuses_by_tag() {
 /// the driver reads the old failure as the retry's and releases, and the store cancels
 /// the retry.
 #[test]
-#[ignore = "facade: `Streamer` is `todo!()` until `stream-impl`, and a store answers a retried \
-            hold `Pending` only once it meets D173's amendment (D175)"]
 fn a_stores_refusal_is_reported_once_and_tried_again() {
     let content = content(&[A, B]);
     let executor = executor();
@@ -689,9 +781,8 @@ fn a_stores_refusal_is_reported_once_and_tried_again() {
 /// Verification, the row on loaders: a table with an index-only handle of a simulation
 /// kind is refused, and a region outside the layout is.
 #[test]
-#[ignore = "facade: `Streamer` is `todo!()` until `stream-impl` (D175)"]
 fn a_region_with_no_loader_or_no_layout_entry_is_refused() {
-    let content = content(&[A, C]);
+    let content = content_naming(&[A, C], Some(C));
     let executor = executor();
     let mut driver =
         driver(&executor, &content, StreamBudget::UNBOUNDED, None, StreamPace::Lockstep);
@@ -716,8 +807,6 @@ fn a_region_with_no_loader_or_no_layout_entry_is_refused() {
 /// the layout's. A kind added to an engine crate with no line here is a region refused in
 /// one binary and stepped in another.
 #[test]
-#[ignore = "facade: `simulation_loaders` is `todo!()` until `stream-impl`, and its collision \
-            loader waits for `collision-impl` (D174, D175)"]
 fn the_loader_list_names_every_simulation_kind_of_the_engine() {
     let kinds: Vec<AssetKind> = simulation_loaders().iter().map(ErasedLoader::kind).collect();
     let owed = [
@@ -791,7 +880,6 @@ impl RegionScene for Scene {
 /// older table, where a pool refuses that admit; every region again after the scene is
 /// made anew; the bytes each admission queued counted.
 #[test]
-#[ignore = "facade: `Streamer` is `todo!()` until `stream-impl` (D175)"]
 fn a_scene_follows_the_loaded_regions() {
     let content = content(&[A, B]);
     let executor = executor();
@@ -874,7 +962,6 @@ fn a_scene_follows_the_loaded_regions() {
 /// released, they stay stored until the world has loaded the region again, a bundle the
 /// world refuses loses nothing, and the holds end with the driver.
 #[test]
-#[ignore = "facade: `Streamer` is `todo!()` until `stream-impl` (D175)"]
 fn an_unload_keeps_its_records_and_the_region_loads_from_them() {
     let content = content(&[A]);
     let executor = executor();

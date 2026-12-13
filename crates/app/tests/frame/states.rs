@@ -5,7 +5,8 @@
 use std::sync::Arc;
 
 use lactose_app::{
-    CATCH_UP_CAP, FrameCounts, KindCounts, Region, Rendered, Start, WorldConfig, build_server,
+    CATCH_UP_CAP, CookedWorld, FrameCounts, KindCounts, Region, Rendered, Start, WorldConfig,
+    build_server,
 };
 use lactose_core::{Error, ErrorKind, Tick};
 
@@ -309,8 +310,14 @@ fn a_shown_world_hashes_as_the_same_world_unshown() {
     let cooked = Arc::new(InMemory::new(REGION).expect("the content"));
     let mut frames = super::support::frames(&cooked);
     let mut plain = Some(
-        build_server(&rig.executor, &GAME, WorldConfig::shown(), Start::Fresh, cooked)
-            .expect("the unshown world"),
+        build_server(
+            &rig.executor,
+            &GAME,
+            WorldConfig::shown(),
+            Start::Fresh,
+            CookedWorld::empty(),
+        )
+        .expect("the unshown world"),
     );
     for step in 0..12_u64 {
         // Drawn, leaving no region; waited; hidden; torn at its draw.

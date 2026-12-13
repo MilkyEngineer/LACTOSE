@@ -2,10 +2,10 @@
 //! the input applier every world gets.
 
 use std::num::NonZeroU64;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError};
 
 use lactose_app::{
-    Cooked, CrateRegistration, Game, Start, WorldConfig, build_client, build_server,
+    CookedWorld, CrateRegistration, Game, Start, WorldConfig, build_client, build_server,
 };
 use lactose_core::{Error, ErrorKind, NetId, PlayerId, Result, StableKey, Tick};
 use lactose_ecs::{RegionId, World};
@@ -132,8 +132,8 @@ static TYPES_FAIL: Game =
 static SETUP_FAILS: Game =
     Game { name: "setup", crates: &[A, C_SETUP_FAILS], order: None, sessions: None };
 
-fn content() -> Arc<dyn Cooked> {
-    Content::new()
+fn content() -> CookedWorld {
+    CookedWorld::empty()
 }
 
 #[test]
@@ -273,6 +273,8 @@ fn the_hash_of_the_engine_registry_is_pinned() {
         "physics::body_handle",
         "ecs::in_region",
         "ecs::claimed_by",
+        // Registered since `stream-impl` (D175).
+        "sim::streaming_target",
         "predict::staged_region",
         "sim::current_tick",
         "sim::region_policy",

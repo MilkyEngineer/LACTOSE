@@ -3,10 +3,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use lactose_app::{
-    Cooked, SavedRegion, SavedWorld, Server, Start, WorldConfig, build_server, load as app_load,
+    CookedWorld, SavedWorld, Server, Start, StoredRegion, WorldConfig, build_server,
+    load as app_load,
 };
 use lactose_bundle::{ComponentData, Overlay, Record};
 use lactose_core::{
@@ -18,8 +18,8 @@ use lactose_reflect::Reflect;
 use lactose_sim::{RegionExport, RegionRequest, SessionEvent, TickInput};
 
 use crate::common::{
-    Content, Counter, GAME, anchored, capture, executor, kept, load, loaded, logged, server,
-    session, step, table_of, try_step,
+    Content, Counter, GAME, anchored, capture, diffed, executor, kept, load, loaded, logged,
+    server, session, step, table_of, try_step,
 };
 
 /// Spawns a counter at zero into loaded `region`, an unjournaled edit.
@@ -102,10 +102,12 @@ fn a_directed_unload_is_kept_and_a_fresh_load_takes_it_back() {
 
     let (server, out) = step(&executor, server, unload(1));
     assert!(out.failures.is_empty(), "{out:?}");
+    let server = diffed(&executor, server);
     assert_eq!((loaded(&server), kept(&server)), (BTreeSet::new(), BTreeSet::from([1])));
     assert!(server.baseline(RegionId(1)).is_none());
-    assert!(
-        Arc::ptr_eq(&server.kept()[&RegionId(1)].baseline, &loaded_with),
+    assert_eq!(
+        records_of(&server.kept()[&RegionId(1)]).baseline_hash,
+        loaded_with.content_hash(),
         "diffed against the bundle it was loaded with"
     );
     let (server, saved) = save(&executor, server);
@@ -113,7 +115,6 @@ fn a_directed_unload_is_kept_and_a_fresh_load_takes_it_back() {
 
     // A frame loading it fresh, `Frozen`, loads the stored state with the frame's mode and
     // table.
-    assert_eq!(logged(&log, tracing::Level::INFO, "loads the saved state"), 0);
     let (server, out) = step(&executor, server, {
         let mut fresh = TickInput::default();
         fresh.loaded.insert(RegionId(1), content.bundle(RegionId(1), RegionMode::Frozen));
@@ -128,7 +129,6 @@ fn a_directed_unload_is_kept_and_a_fresh_load_takes_it_back() {
         Some(table_of(RegionId(1)))
     );
     assert_eq!(counter(&server, key), Some(4), "the saved row, not the cooked baseline");
-    assert_eq!(logged(&log, tracing::Level::INFO, "loads the saved state"), 1);
     server.shutdown();
     executor.shutdown();
 }
@@ -188,7 +188,7 @@ fn an_anchored_resume_matches_the_original_that_was_not_reloaded() {
     let original = server(&executor, anchored([100]), Start::Fresh, &content);
     let (original, out) = step(&executor, original, TickInput::default());
     assert_eq!(loads(&out.requests), BTreeSet::from([100]));
-    let (mut original, out) = step(&executor, original, load(&content, [100]));
+    let (mut original, out) = step(&executor, original, TickInput::default());
     assert!(out.failures.is_empty(), "{out:?}");
     let key = spawn_counter(&mut original, 100);
     for _ in 0..3 {
@@ -213,22 +213,11 @@ fn an_anchored_resume_matches_the_original_that_was_not_reloaded() {
     executor.shutdown();
 }
 
-/// The error `build_server` fails with for `start` over `content`.
-fn build_error(
-    executor: &Executor,
-    config: WorldConfig,
-    start: Start,
-    content: &Arc<Content>,
-) -> lactose_core::Error {
-    let cooked = Arc::clone(content) as Arc<dyn Cooked>;
-    build_server(executor, &GAME, config, start, cooked).err().expect("the build fails")
-}
-
 /// An Anchored world saved with its pinned region 100 loaded, its counter at 1.
 fn saved_pinned(executor: &Executor, content: &Arc<Content>) -> SavedWorld {
     let original = server(executor, anchored([100]), Start::Fresh, content);
     let (original, _) = step(executor, original, TickInput::default());
-    let (mut original, _) = step(executor, original, load(content, [100]));
+    let (mut original, _) = step(executor, original, TickInput::default());
     spawn_counter(&mut original, 100);
     let original = step(executor, original, TickInput::default()).0;
     let (original, saved) = save(executor, original);
@@ -236,101 +225,64 @@ fn saved_pinned(executor: &Executor, content: &Arc<Content>) -> SavedWorld {
     saved
 }
 
-/// A resumed pinned region is never requested, so one loaded without its table would wait
-/// frozen with nothing in the output to say so: its pin failing fails the build.
+/// The kind the first step of a server resumed from `saved` over a store with no layout
+/// fails with: every region it waits for is refused (`Load`, `NotFound`, outside the
+/// layout), so none enters the step.
+fn resume_error(executor: &Executor, config: WorldConfig, saved: SavedWorld) -> ErrorKind {
+    let resumed = build_server(executor, &GAME, config, Start::Loaded(saved), CookedWorld::empty())
+        .expect("the build does not wait for the store");
+    let error = try_step(executor, resumed, TickInput::default()).err().expect("the step fails");
+    error.error.kind()
+}
+
+/// A resumed pinned region is never requested, so one that cannot load would wait frozen
+/// with nothing in the output to say so: the first step waits for it and fails with its
+/// refusal's kind. A later resume over a store that has it loads it.
 #[test]
-fn an_anchored_resume_whose_pinned_table_cannot_be_pinned_fails_the_build() {
+fn an_anchored_resume_whose_pinned_region_cannot_load_fails_its_first_step() {
     let executor = executor(2);
     let content = Content::new();
     let saved = saved_pinned(&executor, &content);
-    content.fail_pins.store(1, Ordering::Relaxed);
-    let error = build_error(&executor, anchored([100]), Start::Loaded(saved.clone()), &content);
-    assert_eq!(error.kind(), ErrorKind::NotFound, "the pin's own error: {error}");
-    assert!(error.to_string().contains("not published"), "{error}");
-    assert_eq!(content.fail_pins.load(Ordering::Relaxed), 0, "the pin was tried");
-    let resumed = server(&executor, anchored([100]), Start::Loaded(saved), &content);
+    assert_eq!(resume_error(&executor, anchored([100]), saved.clone()), ErrorKind::NotFound);
+    let resumed = server(&executor, anchored([100]), Start::Loaded(saved.clone()), &content);
+    let (resumed, out) = step(&executor, resumed, TickInput::default());
+    assert!(out.failures.is_empty() && out.refusals.is_empty(), "{out:?}");
+    assert_eq!(loaded(&resumed), BTreeSet::from([100]), "a resume over the store loads it");
+    resumed.shutdown();
+    // A region that is not pinned is not waited for: it is requested when an anchor asks.
+    let resumed =
+        build_server(&executor, &GAME, anchored([]), Start::Loaded(saved), CookedWorld::empty())
+            .expect("built");
     let (resumed, out) = step(&executor, resumed, TickInput::default());
     assert!(out.failures.is_empty(), "{out:?}");
-    assert_eq!(loaded(&resumed), BTreeSet::from([100]), "a later build that pins loads it");
+    assert!(loaded(&resumed).is_empty());
     resumed.shutdown();
     executor.shutdown();
 }
 
-/// The same with no table for the pinned region at the resume: `NotFound` from the build.
+/// Under `Directed` a resume waits for every saved region: one that cannot load fails the
+/// first step with its refusal's kind.
 #[test]
-fn an_anchored_resume_with_no_pinned_table_fails_the_build() {
-    let executor = executor(2);
-    let content = Content::new();
-    let saved = saved_pinned(&executor, &content);
-    let later = Content::without(BTreeSet::from([RegionId(100)]));
-    let error = build_error(&executor, anchored([100]), Start::Loaded(saved.clone()), &later);
-    assert_eq!(error.kind(), ErrorKind::NotFound, "{error}");
-    assert!(error.to_string().contains("pinned region 100 has no cooked table"), "{error}");
-    // A region that is not pinned may lack its table: it is requested, not queued.
-    let resumed = server(&executor, anchored([]), Start::Loaded(saved), &later);
-    resumed.shutdown();
-    executor.shutdown();
-}
-
-/// Under `Directed` every saved region is queued at the build, so a pin failure there fails
-/// the build; a region with no table loads with none.
-#[test]
-fn a_directed_resume_whose_table_cannot_be_pinned_fails_the_build() {
+fn a_directed_resume_whose_region_cannot_load_fails_its_first_step() {
     let executor = executor(2);
     let content = Content::new();
     let original = server(&executor, WorldConfig::headless(), Start::Fresh, &content);
     let (original, _) = step(&executor, original, load(&content, [1]));
     let (original, saved) = save(&executor, original);
     original.shutdown();
-    content.fail_pins.store(1, Ordering::Relaxed);
-    let error =
-        build_error(&executor, WorldConfig::headless(), Start::Loaded(saved.clone()), &content);
-    assert_eq!(error.kind(), ErrorKind::NotFound, "the pin's own error: {error}");
-    assert!(error.to_string().contains("not published"), "{error}");
-    let later = Content::without(BTreeSet::from([RegionId(1)]));
-    let resumed = server(&executor, WorldConfig::headless(), Start::Loaded(saved), &later);
-    let (resumed, out) = step(&executor, resumed, TickInput::default());
-    assert!(out.failures.is_empty(), "{out:?}");
-    assert!(resumed.simulation().world().region_assets(RegionId(1)).is_none());
-    resumed.shutdown();
-    executor.shutdown();
-}
-
-/// A table whose pin fails at a store answer (an asset not yet published, the store's
-/// ordinary transient case) is no refusal: the region loads `Frozen` with no table, and a
-/// table through `TickInput::assets` reaches it.
-#[test]
-fn a_failed_pin_at_a_store_answer_loads_the_region_with_no_table() {
-    let log = capture();
-    let executor = executor(2);
-    let content = Content::new();
-    let saved = saved_grid(&executor, &content);
-    let server = server(&executor, anchored([]), Start::Loaded(saved), &content);
-    content.fail_pins.store(1, Ordering::Relaxed);
-    let (server, out) =
-        step(&executor, server, session(1, SessionEvent::Join { region: RegionId(124) }));
-    assert!(out.failures.is_empty(), "{out:?}");
-    let near: BTreeSet<u64> = [112, 113, 114, 117, 118, 119, 122, 123, 124].into();
-    assert_eq!(loads(&out.requests), near);
-    assert_eq!(content.fail_pins.load(Ordering::Relaxed), 0, "the first answer's pin failed");
-    assert_eq!(logged(&log, tracing::Level::WARN, "cannot be pinned"), 1);
-    let (server, out) = step(&executor, server, TickInput::default());
-    assert!(out.failures.is_empty(), "{out:?}");
-    assert_eq!(loaded(&server), near, "112 loads with the others");
-    let world = server.simulation().world();
-    assert!(world.region_assets(RegionId(112)).is_none());
-    assert_eq!(world.region_mode(RegionId(112)), Some(RegionMode::Frozen));
-    assert!(world.region_assets(RegionId(113)).is_some());
-    let mut assets = TickInput::default();
-    let pinned = content.bundle(RegionId(112), RegionMode::Frozen).assets.expect("pinned");
-    assets.assets.insert(RegionId(112), pinned);
-    let (server, out) = step(&executor, server, assets);
-    assert!(out.failures.is_empty(), "{out:?}");
     assert_eq!(
-        server.simulation().world().region_assets(RegionId(112)).map(|p| p.table().clone()),
-        Some(table_of(RegionId(112)))
+        resume_error(&executor, WorldConfig::headless(), saved.clone()),
+        ErrorKind::NotFound
     );
-    server.shutdown();
+    let resumed = server(&executor, WorldConfig::headless(), Start::Loaded(saved), &content);
+    let (resumed, out) = step(&executor, resumed, TickInput::default());
+    assert!(out.failures.is_empty() && out.refusals.is_empty(), "{out:?}");
+    assert_eq!(loaded(&resumed), BTreeSet::from([1]));
+    assert!(
+        resumed.simulation().world().region_assets(RegionId(1)).is_some(),
+        "the region enters with its whole set's table"
+    );
+    resumed.shutdown();
     executor.shutdown();
 }
 
@@ -351,6 +303,7 @@ fn join_then_leave_keeps_every_region_loaded_and_unloaded_in_one_step() {
     let (server, out) = step(&executor, server, session(1, SessionEvent::Leave));
     assert!(out.failures.is_empty(), "every bundle is accepted: {out:?}");
     assert_eq!(loaded(&server), BTreeSet::new());
+    let server = diffed(&executor, server);
     assert_eq!(kept(&server), grid_ids(), "reconciled against the world, not the frame");
     for region in grid_ids() {
         assert!(server.baseline(RegionId(region)).is_none());
@@ -398,10 +351,13 @@ fn a_directed_reload_refused_keeps_the_export_and_one_accepted_loads() {
     assert_eq!(out.failures.loads.len(), 1, "{out:?}");
     assert_eq!(out.failures.loads[0].region, RegionId(1));
 
+    let server = diffed(&executor, server);
     assert_eq!(kept(&server), BTreeSet::from([1]));
-    assert_eq!(server.kept()[&RegionId(1)].records, expected, "the export's records");
-    assert!(
-        Arc::ptr_eq(&server.kept()[&RegionId(1)].baseline, &loaded_with),
+    let records = records_of(&server.kept()[&RegionId(1)]);
+    assert_eq!(records, expected, "the export's records");
+    assert_eq!(
+        records.baseline_hash,
+        loaded_with.content_hash(),
         "diffed against the baseline it was loaded with, not the refused bundle's"
     );
     assert!(server.baseline(RegionId(1)).is_none());
@@ -425,7 +381,10 @@ fn an_unload_whose_diff_fails_stops_the_run_without_the_server() {
     let error = executor.block_on(server.save_point(&executor)).err().expect("no baseline");
     assert_eq!(error.error.kind(), ErrorKind::NotFound);
     let server = error.server.expect("a save point keeps the server");
-    let error = try_step(&executor, server, unload(9)).err().expect("the diff fails");
+    // The diff fails on its task: the next poll, in the next step, returns its error.
+    let (server, out) = step(&executor, server, unload(9));
+    assert!(out.failures.is_empty(), "{out:?}");
+    let error = try_step(&executor, server, TickInput::default()).err().expect("the diff fails");
     assert_eq!(error.error.kind(), ErrorKind::NotFound);
     assert!(error.server.is_none(), "a server missing a region is never handed back");
     assert_eq!(logged(&log, tracing::Level::ERROR, "an error stops the run"), 2);
@@ -443,11 +402,6 @@ fn owner(server: &Server, row: StableKey) -> Option<StableKey> {
     world.get::<OwnedBy>(row).and_then(|owned| owned.owner.get())
 }
 
-/// A frame answering the loads `out` asked for with fresh bundles.
-fn answer(content: &Content, requests: &[RegionRequest]) -> TickInput {
-    load(content, loads(requests))
-}
-
 /// What [`kept_owner`] made.
 struct KeptOwner {
     server: Server,
@@ -463,11 +417,12 @@ struct KeptOwner {
 fn kept_owner(executor: &Executor, content: &Arc<Content>) -> KeptOwner {
     let server = server(executor, anchored([100]), Start::Fresh, content);
     let (server, out) = step(executor, server, TickInput::default());
-    let (server, _) = step(executor, server, answer(content, &out.requests));
+    assert_eq!(loads(&out.requests), BTreeSet::from([100]));
+    let (server, _) = step(executor, server, TickInput::default());
     let (server, out) =
         step(executor, server, session(1, SessionEvent::Join { region: RegionId(124) }));
     assert!(loads(&out.requests).contains(&124), "{out:?}");
-    let (mut server, out) = step(executor, server, answer(content, &out.requests));
+    let (mut server, out) = step(executor, server, TickInput::default());
     assert!(out.failures.is_empty(), "{out:?}");
     assert!(loaded(&server).contains(&124));
 
@@ -482,6 +437,7 @@ fn kept_owner(executor: &Executor, content: &Arc<Content>) -> KeptOwner {
 
     let (mut server, _) = step(executor, server, session(1, SessionEvent::Leave));
     for _ in 0..5 {
+        server = diffed(executor, server);
         if kept(&server).contains(&124) {
             break;
         }
@@ -498,7 +454,7 @@ fn kept_owner(executor: &Executor, content: &Arc<Content>) -> KeptOwner {
 fn without_origin(saved: &SavedWorld) -> SavedWorld {
     let mut saved = saved.clone();
     let entry = saved.regions.get_mut(&RegionId(124)).expect("124 is saved");
-    let mut records = entry.records.clone();
+    let mut records = records_of(entry);
     let overlay = records.overlay.as_deref().expect("124 has records");
     let stripped = overlay.records().iter().map(|record| match record {
         Record::Spawn { id, components } => {
@@ -510,15 +466,30 @@ fn without_origin(saved: &SavedWorld) -> SavedWorld {
     let rebuilt = Overlay::new(overlay.baseline_hash(), overlay.schemas().to_vec(), stripped);
     records.overlay = Some(Arc::new(rebuilt.expect("the records without the origin")));
     records.check().expect("still canonical");
-    *entry = Arc::new(SavedRegion { records, baseline: Arc::clone(&entry.baseline) });
+    *entry = StoredRegion::Records { records: Arc::new(records), assets: None };
+    let records: Vec<RegionRecords> = saved.regions.values().map(records_of).collect();
+    let migrations = Migrations::new();
+    let schemas =
+        lactose_persist::SchemaTable::from_registry(GAME.types().expect("the types").registry())
+            .expect("the schemas");
+    saved.binds = Loader::new(&schemas, &migrations).binds(records.iter()).expect("the binds");
     saved
+}
+
+/// A stored region's records, a section decoded.
+fn records_of(entry: &StoredRegion) -> RegionRecords {
+    match entry {
+        StoredRegion::Records { records, .. } => (**records).clone(),
+        StoredRegion::Section(section) => section.decode().expect("the section decodes").records,
+    }
 }
 
 /// The binds `Loader::binds` reads from `saved`.
 fn binds_of(server: &Server, saved: &SavedWorld) -> BTreeMap<PredictionKey, NetId> {
     let migrations = Migrations::new();
     let loader = Loader::new(server.schemas(), &migrations);
-    loader.binds(saved.regions.values().map(|entry| &entry.records)).expect("the binds")
+    let records: Vec<RegionRecords> = saved.regions.values().map(records_of).collect();
+    loader.binds(records.iter()).expect("the binds")
 }
 
 /// D142: a server resumed from a save whose predicted owner's region stays in the store
@@ -533,8 +504,7 @@ fn a_resume_that_keeps_a_predicted_owners_region_matches_the_world_never_saved()
     let (original, saved) = save(&executor, original);
     assert_eq!(binds_of(&original, &saved), BTreeMap::from([(origin(0), id)]));
     let bytes = executor.block_on(original.encode_save(&executor, saved.clone()));
-    let cooked = Arc::clone(&content) as Arc<dyn Cooked>;
-    let decoded = app_load(&GAME, &bytes.expect("the save encodes"), &*cooked).expect("loads");
+    let decoded = app_load(&GAME, &bytes.expect("the save encodes")).expect("loads");
     let predicted = StableKey::Predicted(origin(0));
 
     // Without the binds, the row of 100 loads owned by the owner's `Net` key.
@@ -618,6 +588,7 @@ fn the_binds_of_a_save_point_are_the_stores_and_the_worlds() {
     spawn_counter(&mut server, 2);
     let (server, out) = step(&executor, server, unload(2));
     assert!(out.failures.is_empty(), "{out:?}");
+    let server = diffed(&executor, server);
     assert_eq!((loaded(&server), kept(&server)), (BTreeSet::from([1]), BTreeSet::from([2])));
 
     let (mut server, saved) = save(&executor, server);

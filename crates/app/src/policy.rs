@@ -32,10 +32,11 @@ pub enum Source {
     },
     /// Encoding a save (`encode_section`, `assemble`) or the slot's `Io::replace`.
     Save,
-    /// Decoding a save at start, its sections' validation and migration included.
+    /// Decoding a save's front at start: its index, its binds and its sections carried.
     Load,
-    /// A cooked baseline or asset table a client's fold could not have for a region a
-    /// frame made relevant: the client-only asset failure of architecture section 14.
+    /// A store lookup that answered `Failed` in a client's fold, for the baseline or the
+    /// asset table of a region a frame made relevant: the client-only asset failure of
+    /// architecture section 14.
     Cooked,
     /// The render side of a shown world: a method of its `RenderSide`, or a present call
     /// on the present thread (`README.md`, "The shown frame"). A device loss arrives here

@@ -21,13 +21,11 @@ and what the two design reviews changed. `crates/ecs/README.md` is the storage c
 this crate builds on and never restates: what it says about the input sync point, regions,
 snapshots, exports and change tracking holds here unchanged.
 
-**Streaming (D175) is a facade.** `RegionAtlas::from_layout`, `RegionUrgency` and the
-declaration of `StreamingTarget` run; `RegionLifecycle::urgency` and
-`RegionLifecycle::take_resident_assets` are `todo!()`, and `StreamingTarget` is not yet
-registered or read, until the lane `stream-impl`. The signatures and the rules under
-"Streaming" below are final, and `tests/stream.rs` holds each rule in a test that is
-`#[ignore]`d with the lane that owes it, so no test that runs today reaches a `todo!()`.
-Nothing that ran before D175 behaves differently.
+**Streaming (D175) is implemented.** `RegionAtlas::from_layout`, `RegionUrgency`,
+`RegionLifecycle::urgency` and `RegionLifecycle::take_resident_assets` run, and
+`StreamingTarget` is registered by `register_types` and read by the lifecycle. The rules
+under "Streaming" below are held by `tests/stream.rs`, every test of which runs. Nothing
+that ran before D175 behaves differently.
 
 Amending a signature is allowed in the change that needs it. Say so in the change description
 and list what changed, because `app`, `predict`, `net`, `persist`, `physics-api`, `anim`,

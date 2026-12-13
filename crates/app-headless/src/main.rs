@@ -2,17 +2,23 @@
 //! and one server world built from the game's registrations, run for a bounded number of
 //! ticks at tick rate from a spawned timer root, the hash printed, the world optionally
 //! saved, everything shut down in order. `main` is `crates/app/tests/headless.rs`, section
-//! 3, over `game-sim`'s sketch game and the cooked content it builds in memory; the game
-//! replaces the sketch at milestone 5 and the asset store replaces the content at milestone
-//! 3. The binary declares nothing a world registers: the sketch's component, system and
-//! session applier are `game-sim`'s, and the binary holds only the registration values a
-//! game crate may not name (D152).
+//! 3, over `game-sim`'s sketch game; the game replaces the sketch at milestone 5. The
+//! binary declares nothing a world registers: the sketch's component, system and session
+//! applier are `game-sim`'s, and the binary holds only the registration values a game crate
+//! may not name (D152).
 //!
-//! Usage: `lactose-app-headless [TICKS] [SLOT]`: `TICKS` (600 by default) ticks, then a save
-//! to the file `SLOT` if one is named, its directory created at start. Exits 1 with the
-//! error when the policy stops the run, 2 after the report when the save failed. A panic
-//! writes a crash report to stderr and to a file in the directory `LACTOSE_CRASH_DIR` names,
-//! `crash` in the working directory when it is unset or empty, and aborts.
+//! Usage: `lactose-app-headless [--packs DIR --region ID] [TICKS] [SLOT]`: `TICKS` (600 by
+//! default) ticks, then a save to the file `SLOT` if one is named, its directory created at
+//! start. With no pack the world is `Directed` over no cooked world, its first frame the
+//! region's bundle built in memory and player 1's join. With `--packs`, the cooked
+//! directory, and `--region`, the region player 1 joins in, the world is `Anchored` over
+//! the directory's layout with nothing pinned, its first frame the join alone, and the
+//! anchor the join spawns streams the ring around it from the store; a second line on
+//! stdout then counts what streamed. The two flags come together, each once and before
+//! `TICKS`. Exits 1 with the error when the policy stops the run or the command line is
+//! malformed, 2 after the report when the save failed. A panic writes a crash report to
+//! stderr and to a file in the directory `LACTOSE_CRASH_DIR` names, `crash` in the working
+//! directory when it is unset or empty, and aborts.
 
 #![forbid(unsafe_code)]
 
@@ -23,8 +29,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use lactose_app::{
-    Cooked, CrateRegistration, Game, Headless, HeadlessConfig, RunReport, Start, Workers,
-    WorldConfig, install_crash_hook,
+    CrateRegistration, Game, Headless, HeadlessConfig, RunReport, Start, Workers, WorldConfig,
+    install_crash_hook,
 };
 use lactose_asset_api::{
     Asset, AssetId, AssetKind, AssetSet, AssetVersion, LoadPriority, PinnedTable, PublishedAssets,
@@ -33,7 +39,7 @@ use lactose_asset_api::{
 use lactose_bundle::Baseline;
 use lactose_core::{Error, ErrorKind, PlayerId, Result, Tick};
 use lactose_ecs::{RegionId, RegionMode};
-use lactose_sim::{RegionBundle, SessionEvent, TickInput};
+use lactose_sim::{RegionAtlas, RegionBundle, RegionControl, SessionEvent, TickInput};
 
 // ---- The game: `game-sim`'s sketch ----
 
@@ -78,7 +84,8 @@ fn table_of(region: RegionId) -> VersionTable {
         .collect()
 }
 
-/// One region's cooked content: an empty baseline and one asset.
+/// One region's content: an empty baseline and one asset, the first frame's own bundle in a
+/// run with no pack.
 struct InMemory {
     region: RegionId,
     baseline: Arc<Baseline>,
@@ -99,34 +106,19 @@ impl InMemory {
             overlay: None,
             resources: Vec::new(),
             transient_resources: Vec::new(),
-            assets: Some(self.pin(&table_of(self.region))?),
+            assets: Some(PinnedTable::pin(&Store, &table_of(self.region)).ready().ok_or_else(
+                || Error::new(ErrorKind::NotFound, "the store has not published it"),
+            )?),
         })
     }
 }
 
-impl Cooked for InMemory {
-    fn baseline(&self, content_hash: u64) -> Result<Arc<Baseline>> {
-        if self.baseline.content_hash() == content_hash {
-            Ok(Arc::clone(&self.baseline))
-        } else {
-            Err(Error::new(ErrorKind::NotFound, "no cooked baseline has that hash"))
-        }
-    }
-
-    fn table(&self, region: RegionId) -> Option<VersionTable> {
-        (region == self.region).then(|| table_of(region))
-    }
-
-    fn pin(&self, table: &VersionTable) -> Result<PinnedTable> {
-        PinnedTable::pin(&Store, table)
-            .ready()
-            .ok_or_else(|| Error::new(ErrorKind::NotFound, "the store has not published it"))
-    }
-}
+/// What a run feeds: one frame for each tick.
+type Frames = Box<dyn FnMut(Tick) -> TickInput + Send>;
 
 /// The frames the run feeds: the region's bundle and player 1's join into it in the first,
 /// nothing after.
-fn frames(cooked: Arc<InMemory>) -> Result<Box<dyn FnMut(Tick) -> TickInput + Send>> {
+fn frames(cooked: &InMemory) -> Result<Frames> {
     let mut first = Some(cooked.fresh()?);
     let region = cooked.region;
     Ok(Box::new(move |_| {
@@ -139,19 +131,57 @@ fn frames(cooked: Arc<InMemory>) -> Result<Box<dyn FnMut(Tick) -> TickInput + Se
     }))
 }
 
+/// The frames of a run over packs: player 1's join into `region` in the first, nothing
+/// after; the region loads from the store as the joined anchor asks for it.
+fn joined(region: RegionId) -> Frames {
+    let mut first = true;
+    Box::new(move |_| {
+        let mut input = TickInput::default();
+        if core::mem::take(&mut first) {
+            input.sessions.insert(PlayerId(1), SessionEvent::Join { region });
+        }
+        input
+    })
+}
+
 // ---- `main` ----
 
 /// What the command line asks for.
+#[derive(Debug, PartialEq)]
 struct Args {
+    /// The cooked directory and the region player 1 joins in.
+    packs: Option<(PathBuf, RegionId)>,
     ticks: u32,
     save_to: Option<PathBuf>,
 }
 
 impl Args {
-    fn parse() -> Result<Self> {
-        let usage =
-            || Error::new(ErrorKind::InvalidData, "usage: lactose-app-headless [TICKS] [SLOT]");
-        let mut args = std::env::args_os().skip(1);
+    fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Self> {
+        let usage = || {
+            Error::new(
+                ErrorKind::InvalidData,
+                "usage: lactose-app-headless [--packs DIR --region ID] [TICKS] [SLOT]",
+            )
+        };
+        let mut args = args.into_iter().peekable();
+        let (mut directory, mut region) = (None, None);
+        while let Some(flag) = args.next_if(|arg| arg.to_str().is_some_and(|a| a.starts_with("--")))
+        {
+            let value = args.next().ok_or_else(usage)?;
+            match flag.to_str() {
+                Some("--packs") if directory.is_none() => directory = Some(PathBuf::from(value)),
+                Some("--region") if region.is_none() => {
+                    let id = value.to_str().and_then(|id| id.parse().ok()).ok_or_else(usage)?;
+                    region = Some(RegionId(id));
+                }
+                _ => return Err(usage()),
+            }
+        }
+        let packs = match (directory, region) {
+            (Some(directory), Some(region)) => Some((directory, region)),
+            (None, None) => None,
+            _ => return Err(usage()),
+        };
         let ticks = match args.next() {
             Some(ticks) => ticks.to_str().and_then(|ticks| ticks.parse().ok()).ok_or_else(usage)?,
             None => 600,
@@ -160,7 +190,7 @@ impl Args {
         if args.next().is_some() {
             return Err(usage());
         }
-        Ok(Self { ticks, save_to })
+        Ok(Self { packs, ticks, save_to })
     }
 }
 
@@ -192,16 +222,26 @@ fn install_subscriber() {
 fn main() -> Result<ExitCode> {
     install_crash_hook("lactose-app-headless", Some(crash_dir()));
     install_subscriber();
-    let Args { ticks, save_to } = Args::parse()?;
-    let cooked = Arc::new(InMemory::new(RegionId(1))?);
+    let Args { packs, ticks, save_to } = Args::parse(std::env::args_os().skip(1))?;
+    let mut world = WorldConfig::headless();
+    let (directory, mut frames) = match packs {
+        // `Headless::start` writes the atlas from the directory's layout.
+        Some((directory, region)) => {
+            world.regions =
+                RegionControl::Anchored { atlas: RegionAtlas::new(), pinned: Default::default() };
+            (Some(directory), joined(region))
+        }
+        None => (None, frames(&InMemory::new(RegionId(1))?)?),
+    };
+    let streams = directory.is_some();
     let config = HeadlessConfig {
         workers: Workers::default(),
-        world: WorldConfig::headless(),
+        world,
         start: Start::Fresh,
         saves: save_to.as_deref().and_then(Path::parent).map(Path::to_path_buf),
+        packs: directory,
     };
-    let mut app = Headless::start(&GAME, config, Arc::clone(&cooked) as Arc<dyn Cooked>)?;
-    let mut frames = frames(cooked)?;
+    let mut app = Headless::start(&GAME, config)?;
     if let Some(panics) = test_hook::frames() {
         frames = panics;
     }
@@ -210,6 +250,13 @@ fn main() -> Result<ExitCode> {
         "{} ticks in {} frames ({} behind), hash {:#018x}",
         report.ticks, report.frames, report.behind, report.hash
     );
+    if streams && let Some(server) = app.server() {
+        let stats = server.stream();
+        println!(
+            "{} regions entered, {} unloaded, {} resident",
+            stats.entered, stats.unloaded, stats.resident
+        );
+    }
     let mut exit = ExitCode::SUCCESS;
     if let Some(slot) = save_to {
         match app.save(slot.clone()) {
@@ -223,4 +270,52 @@ fn main() -> Result<ExitCode> {
     }
     let _log = app.shutdown();
     Ok(exit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Args> {
+        Args::parse(args.iter().map(std::ffi::OsString::from))
+    }
+
+    #[test]
+    fn the_command_line_parses_as_its_usage_states() {
+        let plain = Args { packs: None, ticks: 600, save_to: None };
+        assert_eq!(parse(&[]).unwrap(), plain);
+        let slot = Some(PathBuf::from("a/slot.sav"));
+        assert_eq!(
+            parse(&["5", "a/slot.sav"]).unwrap(),
+            Args { ticks: 5, save_to: slot.clone(), ..plain }
+        );
+        let packs = Some((PathBuf::from("cooked"), RegionId(7)));
+        for args in [["--packs", "cooked", "--region", "7"], ["--region", "7", "--packs", "cooked"]]
+        {
+            let mut args = args.to_vec();
+            args.extend(["5", "a/slot.sav"]);
+            assert_eq!(
+                parse(&args).unwrap(),
+                Args { packs: packs.clone(), ticks: 5, save_to: slot.clone() }
+            );
+        }
+    }
+
+    #[test]
+    fn a_malformed_command_line_is_refused() {
+        for args in [
+            &["--packs", "cooked"][..],
+            &["--region", "7"],
+            &["--packs", "cooked", "--packs", "other", "--region", "7"],
+            &["--packs", "cooked", "--region", "seven"],
+            &["--packs"],
+            &["--other", "x"],
+            &["5", "--packs", "cooked", "--region", "7"],
+            &["five"],
+            &["5", "slot", "more"],
+        ] {
+            let error = parse(args).expect_err("refused");
+            assert_eq!(error.kind(), ErrorKind::InvalidData, "{args:?}");
+        }
+    }
 }

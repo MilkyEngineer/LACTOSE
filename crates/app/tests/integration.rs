@@ -19,6 +19,7 @@ mod protocol;
 mod cost;
 mod frame;
 mod headless;
+mod packed;
 mod schema_record;
 mod shown;
 mod spike;

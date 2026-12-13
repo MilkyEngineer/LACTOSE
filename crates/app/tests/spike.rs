@@ -27,6 +27,7 @@
 #![forbid(unsafe_code)]
 #![allow(missing_docs)]
 
+use crate::packed::packed;
 use crate::protocol;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -36,8 +37,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use lactose_app::{
-    Client, ClientError, ClientOutput, Cooked, CrateRegistration, Game, Start, TICK_PERIOD,
-    Workers, WorldConfig, build_client, build_server, start_executor,
+    Client, ClientError, ClientOutput, CrateRegistration, Game, Start, StreamConfig, StreamPace,
+    TICK_PERIOD, Workers, WorldConfig, build_client, build_server, start_executor,
 };
 use lactose_asset_api::{
     Asset, AssetId, AssetKind, AssetSet, AssetVersion, LoadPriority, PinnedTable, PublishedAssets,
@@ -549,7 +550,8 @@ fn table_of(region: RegionId) -> VersionTable {
         .collect()
 }
 
-/// The region's cooked content: an empty baseline and one asset.
+/// The region's cooked content: an empty baseline and one asset. The server's frames carry
+/// its bundle; the client's fold looks the baseline up in a store (`tests/packed.rs`).
 struct InMemory {
     baseline: Arc<Baseline>,
 }
@@ -567,28 +569,12 @@ impl InMemory {
             overlay: None,
             resources: Vec::new(),
             transient_resources: Vec::new(),
-            assets: Some(self.pin(&table_of(REGION))?),
+            assets: Some(
+                PinnedTable::pin(&Store, &table_of(REGION))
+                    .ready()
+                    .ok_or_else(|| invalid("the store has not published it"))?,
+            ),
         })
-    }
-}
-
-impl Cooked for InMemory {
-    fn baseline(&self, content_hash: u64) -> Result<Arc<Baseline>> {
-        if self.baseline.content_hash() == content_hash {
-            Ok(Arc::clone(&self.baseline))
-        } else {
-            Err(Error::new(ErrorKind::NotFound, "no cooked baseline has that hash"))
-        }
-    }
-
-    fn table(&self, region: RegionId) -> Option<VersionTable> {
-        (region == REGION).then(|| table_of(region))
-    }
-
-    fn pin(&self, table: &VersionTable) -> Result<PinnedTable> {
-        PinnedTable::pin(&Store, table)
-            .ready()
-            .ok_or_else(|| Error::new(ErrorKind::NotFound, "the store has not published it"))
     }
 }
 
@@ -2108,8 +2094,10 @@ impl ClientEnd {
     }
 }
 
+/// Every world of the spike is recorded under SOUR: its server is `Lockstep`.
 fn world_config(layout: LayoutConfig) -> WorldConfig {
-    WorldConfig { layout, ..WorldConfig::headless() }
+    let stream = StreamConfig { pace: StreamPace::Lockstep, ..StreamConfig::UNBOUNDED };
+    WorldConfig { layout, stream, ..WorldConfig::headless() }
 }
 
 /// The sign-aware yaw of a rotation about `+Y`.
@@ -2159,7 +2147,10 @@ fn run(
 ) -> Result<Outcome> {
     let cooked = Arc::new(InMemory::new()?);
     let game = plan.scene.game();
-    let shared = Arc::clone(&cooked) as Arc<dyn Cooked>;
+    let store = packed([(REGION.0, 0, 0, &*cooked.baseline)], |id, version| {
+        UntypedHandle::new(id, version, Blob)
+    });
+    let shared = store.cooked.clone();
     let mut server = build_server(executor, game, world_config(layout), Start::Fresh, shared)?;
     observe(Observed::Server(server.simulation().world()))?;
     let base = Instant::now();
@@ -2317,7 +2308,7 @@ fn run(
                             let entity =
                                 full.join.ok_or_else(|| invalid("a resync before the join"))?;
                             let accepted = JoinAccepted { player: PLAYER, tick: full.tick };
-                            let shared = Arc::clone(&cooked) as Arc<dyn Cooked>;
+                            let shared = store.cooked.clone();
                             let config = world_config(layout);
                             let mut client = build_client(
                                 executor,
@@ -2669,7 +2660,15 @@ impl RunnerSession {
     }
 
     /// Opens a recorder with what the executor and `world` report they were built with.
-    pub(crate) fn recorder(&self, test: &str, world: &World) -> Result<protocol::Recorder> {
+    /// `pace` is the `WorldConfig::stream.pace` the world was built under: a `Free`
+    /// session records no hash under SOUR (`README.md`, "Streaming").
+    pub(crate) fn recorder(
+        &self,
+        test: &str,
+        world: &World,
+        pace: StreamPace,
+    ) -> Result<protocol::Recorder> {
+        assert!(matches!(pace, StreamPace::Lockstep), "a recorded world is Lockstep");
         let config = self.session.config();
         let applied = RunConfig {
             workers: config.workers.map(|_| {
@@ -2719,16 +2718,17 @@ fn physics_hash(server: &World, client: Option<&World>) -> Result<u64> {
 fn recorded(scene: Scene, test: &str) {
     let runner = RunnerSession::from_env().unwrap();
     let physics_test = format!("{test}::physics");
+    let pace = world_config(runner.layout).stream.pace;
     let mut recorders = None;
     let mut observe = |observed: Observed<'_>| -> Result<()> {
         match observed {
             Observed::Server(world) => {
-                let records = runner.recorder(test, world)?;
-                recorders = Some((records, runner.recorder(&physics_test, world)?));
+                let records = runner.recorder(test, world, pace)?;
+                recorders = Some((records, runner.recorder(&physics_test, world, pace)?));
             }
             Observed::Client(world) => {
-                runner.recorder(test, world)?;
-                runner.recorder(&physics_test, world)?;
+                runner.recorder(test, world, pace)?;
+                runner.recorder(&physics_test, world, pace)?;
             }
             Observed::Worlds { tick, server, client } => {
                 let (_, physics) = recorders.as_mut().expect("opened with the server");

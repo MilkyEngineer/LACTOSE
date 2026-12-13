@@ -19,11 +19,12 @@ use std::time::{Duration, Instant};
 
 use game_sim::Orbit;
 use lactose_app::{
-    Cooked, CrateRegistration, Draw, Finished, FrameCounts, FrameTime, Game, PresentLane,
-    PresentReport, PresentSide, Region, RenderSide, Rendered, Shown, ShownError, ShownKept,
-    ShownOutput, ShownStats, Start, Submitted, TICK_PERIOD, TargetIndex, WorldConfig, build_shown,
+    CookedWorld, CrateRegistration, Draw, Finished, FrameCounts, FrameTime, Game, PresentLane,
+    PresentReport, PresentSide, Region, RegionScene, RenderSide, Rendered, Shown, ShownError,
+    ShownKept, ShownOutput, ShownStats, Start, Submitted, TICK_PERIOD, TargetIndex, WorldConfig,
+    build_shown,
 };
-use lactose_asset_api::{AssetId, AssetRef};
+use lactose_asset_api::{AssetId, AssetRef, UntypedHandle};
 use lactose_core::{Error, ErrorKind, Handle, PlayerId, Result, StableKey, Tick};
 use lactose_ecs::{Ctx, PresentEvents, RegionId, Res, StableKeyOf, World, system};
 use lactose_math::{Scalar, Vec3};
@@ -425,6 +426,22 @@ impl InstanceSink for LoggingSink {
     }
 }
 
+/// The scene's turn admits and releases nothing the script logs: these frames carry their
+/// own bundles, and their content is not the subject.
+impl RegionScene for ScriptedRender {
+    fn admit(&mut self, _: RegionId, _: &[UntypedHandle]) -> Result<u64> {
+        Ok(0)
+    }
+
+    fn release(&mut self, _: RegionId) -> Result<()> {
+        Ok(())
+    }
+
+    fn epoch(&self) -> u64 {
+        0
+    }
+}
+
 impl RenderSide for ScriptedRender {
     fn present_queue(&self) -> QueuePath {
         if self.shared { QueuePath::Shared } else { QueuePath::Own }
@@ -678,16 +695,9 @@ impl Rig {
             config.log_retention = retention;
         }
         let render = Box::new(ScriptedRender::new(Arc::clone(&script), setup.shared));
-        let shown = build_shown(
-            &executor,
-            &GAME,
-            config,
-            Start::Fresh,
-            cooked as Arc<dyn Cooked>,
-            render,
-            lane,
-        )
-        .expect("the shown world");
+        let shown =
+            build_shown(&executor, &GAME, config, Start::Fresh, CookedWorld::empty(), render, lane)
+                .expect("the shown world");
         Self { executor, script, shown: Some(shown), frames, present: Some(present), queued: 0 }
     }
 

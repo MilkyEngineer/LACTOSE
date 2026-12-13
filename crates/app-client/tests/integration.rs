@@ -21,6 +21,7 @@ mod null;
 mod present;
 mod recorded;
 mod stall;
+mod streaming;
 mod support;
 mod timing;
 mod upload;

@@ -22,18 +22,20 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use lactose_app::{
-    Cooked, Draw, Finished, FrameCounts, FrameTime, Game, KindCounts, PresentLane, PresentReport,
-    PresentSide, Region, RenderSide, Rendered, Server, Shown, ShownError, ShownKept, Start,
-    Stopped, Submitted, TARGETS, TICK_PERIOD, TargetIndex, WorldConfig, build_shown,
+    CookedWorld, Draw, Finished, FrameCounts, FrameTime, Game, KindCounts, PresentLane,
+    PresentReport, PresentSide, Region, RegionScene, RenderSide, Rendered, Server, Shown,
+    ShownError, ShownKept, Start, Stopped, Submitted, TARGETS, TICK_PERIOD, TargetIndex,
+    WorldConfig, build_shown,
 };
+use lactose_asset_api::UntypedHandle;
 use lactose_core::{Error, ErrorKind, Handle, Result, StableKey, Tick};
-use lactose_ecs::WorldKind;
+use lactose_ecs::{RegionId, WorldKind};
 use lactose_input_host::{LatestSample, RawSample};
 use lactose_math::render::RenderPosition;
 use lactose_present_api::{ExtractPass, InstanceRow, InstanceSink, PresentFrame};
 use lactose_render_graph::{FrameDecl, ImageImport, RecordedFrame, RenderGraph};
 use lactose_renderer::{
-    CameraLatch, FrameStats, FrameView, Opened, Projection, RemoteWriter, Renderer,
+    CameraLatch, FrameStats, FrameView, Opened, Projection, RegionArrival, RemoteWriter, Renderer,
 };
 use lactose_rhi_api::{
     Acquired, Device, Encoder, Extent, HeapSlot, ImageHandle, ImageRange, ImageState,
@@ -198,6 +200,23 @@ impl ClientRender {
         renderer.declare(&mut decl, &FrameView { target, extent, fraction })?;
         let compiled = graph.compile(decl)?;
         graph.record(compiled, ctx)
+    }
+}
+
+/// The GPU scene's entry, forwarded (`crates/app/README.md`, "Streaming", *The scene*). The
+/// sketch never makes its scene anew, so its epoch never moves; the binary's counts each
+/// renderer it builds after a lost device.
+impl RegionScene for ClientRender {
+    fn admit(&mut self, region: RegionId, assets: &[UntypedHandle]) -> Result<u64> {
+        Ok(self.renderer.admit(&RegionArrival { region, assets })?.bytes)
+    }
+
+    fn release(&mut self, region: RegionId) -> Result<()> {
+        self.renderer.release(region)
+    }
+
+    fn epoch(&self) -> u64 {
+        0
     }
 }
 
@@ -510,7 +529,7 @@ fn client_builds(
     executor: &Executor,
     game: &Game,
     start: Start,
-    cooked: Arc<dyn Cooked>,
+    cooked: CookedWorld,
     render: ClientRender,
     lane: PresentLane,
 ) -> Result<Shown> {
@@ -885,6 +904,21 @@ impl ForkingRender {
             }
         });
         met.into_inner()
+    }
+}
+
+/// Holds no scene: the frames of its tests carry no region the driver admits.
+impl RegionScene for ForkingRender {
+    fn admit(&mut self, _: RegionId, _: &[UntypedHandle]) -> Result<u64> {
+        Ok(0)
+    }
+
+    fn release(&mut self, _: RegionId) -> Result<()> {
+        Ok(())
+    }
+
+    fn epoch(&self) -> u64 {
+        0
     }
 }
 

@@ -2,36 +2,30 @@
 //! the cooked world a binary runs, the driver that answers a world's region requests from
 //! the store's residency surface (D173), its budgets and refusals, the records of the
 //! regions that are not loaded, and the entry through which a shown world's regions reach
-//! and leave a GPU scene (D172).
-//!
-//! **Status: facade.** Every signature here is final and `README.md`, "Streaming", states
-//! the rules. [`load_priority`] runs. Every other body is `todo!()` until the lane
-//! `stream-impl`, which also makes the changes to this crate's older signatures that
-//! `README.md` lists ("What `stream-impl` changes"): until then `Server` runs over
-//! `Cooked` as it did, nothing in this crate calls into this module, and no test that
-//! runs reaches a `todo!()`.
+//! and leave a GPU scene (D172). `README.md`, "Streaming", states the rules.
 
-#![allow(
-    dead_code,
-    unused_variables,
-    reason = "facade: the streaming driver is `todo!()` until `stream-impl` (D175), which \
-              removes this with the last of them"
-)]
+mod driver;
+mod scene;
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::Waker;
 use std::time::Duration;
 
+use lactose_anim::{ClipLoader, SkeletonLoader, StateMachineLoader};
 use lactose_asset_api::{
-    AssetFailure, AssetHandle, AssetId, AssetKind, AssetResidency, ErasedLoader, LoadPriority,
-    UntypedHandle, VersionTable,
+    AssetCatalog, AssetFailure, AssetHandle, AssetId, AssetKind, AssetResidency, AssetSet,
+    AssetVersion, Budgets, ErasedLoader, HoldId, LoadPriority, PinnedTable, PublishedAssets,
+    Readiness, ResidencyStats, UntypedHandle, VersionTable,
 };
-use lactose_bundle::{Baseline, RegionLayout};
-use lactose_core::{AllocTag, ErrorKind, Result};
+use lactose_bundle::{Baseline, RegionLayout, RegionLayoutLoader};
+use lactose_core::{AllocTag, Error, ErrorKind, Result};
 use lactose_ecs::RegionId;
 use lactose_persist::{EncodedSection, Migrations, RegionRecords, SchemaTable};
+use lactose_physics_api::CollisionMeshLoader;
 use lactose_sim::{RegionExport, RegionUrgency, ResidentAssets, TickInput};
-use lactose_task::Executor;
+use lactose_task::{Executor, WorkerClass};
 
 /// The cooked world a binary runs: the store its content is published in and the layout
 /// of its regions. What replaces `Cooked` in every signature of this crate (`README.md`,
@@ -57,7 +51,91 @@ impl CookedWorld {
     /// the caller made, as every test before D175 is.
     #[must_use]
     pub fn empty() -> Self {
-        todo!("stream-impl: a cooked world of no region, over a store with nothing in it (D175)")
+        let layout = RegionLayout::from_entries([]).expect("a layout of no region is valid");
+        let version = AssetVersion::from_bits(1).expect("one is a version");
+        let layout = UntypedHandle::new(RegionLayout::ID, version, layout)
+            .downcast::<RegionLayout>()
+            .expect("the handle holds a layout");
+        Self { store: Arc::new(Nothing::default()), layout }
+    }
+}
+
+/// The store of [`CookedWorld::empty`]: it publishes nothing, so every hold on an asset
+/// fails as `NotFound` and a hold on no asset is `Ready` with an empty table.
+#[derive(Default)]
+struct Nothing {
+    holds: Mutex<BTreeMap<u64, AssetSet>>,
+    next: AtomicU64,
+}
+
+impl Nothing {
+    fn holds(&self) -> std::sync::MutexGuard<'_, BTreeMap<u64, AssetSet>> {
+        self.holds.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+fn not_found(id: AssetId) -> AssetFailure {
+    AssetFailure { id, version: None, kind: ErrorKind::NotFound }
+}
+
+impl PublishedAssets for Nothing {
+    fn request(&self, _: AssetId, _: AssetVersion, _: LoadPriority) {}
+
+    fn get(&self, id: AssetId, _: AssetVersion) -> Readiness<UntypedHandle> {
+        Readiness::Failed(not_found(id))
+    }
+}
+
+impl AssetCatalog for Nothing {
+    fn request_newest(&self, _: AssetId, _: LoadPriority) {}
+
+    fn newest(&self, id: AssetId) -> Readiness<UntypedHandle> {
+        Readiness::Failed(not_found(id))
+    }
+
+    fn resolve(&self, set: &AssetSet) -> Readiness<VersionTable> {
+        match set.iter().next() {
+            Some(id) => Readiness::Failed(not_found(id)),
+            None => Readiness::Ready(VersionTable::new()),
+        }
+    }
+
+    fn generation(&self) -> u64 {
+        0
+    }
+}
+
+impl AssetResidency for Nothing {
+    fn hold(&self, set: &AssetSet, _: LoadPriority) -> HoldId {
+        let bits = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+        self.holds().insert(bits, set.clone());
+        HoldId::from_bits(bits).expect("numbered from one")
+    }
+
+    fn pinned(&self, hold: HoldId) -> Option<Readiness<PinnedTable>> {
+        let set = self.holds().get(&hold.to_bits())?.clone();
+        Some(match set.iter().next() {
+            Some(id) => Readiness::Failed(not_found(id)),
+            None => Readiness::Ready(
+                PinnedTable::from_handles(VersionTable::new(), Vec::new())
+                    .expect("an empty table and no handle agree"),
+            ),
+        })
+    }
+
+    fn release(&self, hold: HoldId) -> Result<()> {
+        match self.holds().remove(&hold.to_bits()) {
+            Some(_) => Ok(()),
+            None => Err(Error::new(ErrorKind::NotFound, "no such hold")),
+        }
+    }
+
+    fn unload(&self, _: AssetId, _: AssetVersion) {}
+
+    fn set_budgets(&self, _: Budgets) {}
+
+    fn stats(&self) -> ResidencyStats {
+        ResidencyStats { holds: self.holds().len() as u64, ..ResidencyStats::default() }
     }
 }
 
@@ -81,12 +159,17 @@ impl core::fmt::Debug for CookedWorld {
 /// A game crate's own simulation kinds are not in the list and not checked: no game crate
 /// declares one yet (`README.md`, "Not in this crate yet").
 ///
-/// The collision mesh's loader may be registered only once `collision-impl` has written
-/// its build (D174): it joins the list in whichever of that lane and `stream-impl` merges
-/// second, with its line of the list's test.
+/// The collision mesh's loader is the one `collision-impl` wrote (D174), over the backend's
+/// mesh builder.
 #[must_use]
 pub fn simulation_loaders() -> Vec<ErasedLoader> {
-    todo!("stream-impl: the engine's loader list; the collision mesh's needs `collision-impl`")
+    vec![
+        ErasedLoader::new(ClipLoader),
+        ErasedLoader::new(StateMachineLoader),
+        ErasedLoader::new(SkeletonLoader),
+        ErasedLoader::new(CollisionMeshLoader::new(lactose_physics_rapier::mesh_builder())),
+        ErasedLoader::new(RegionLayoutLoader),
+    ]
 }
 
 /// The driver's own budgets (the milestone 3 plan, decision 5.14). The store's two, bytes
@@ -375,6 +458,26 @@ pub enum StreamRefusal {
     },
 }
 
+impl StreamRefusal {
+    /// The region refused.
+    pub(crate) fn region(&self) -> RegionId {
+        driver::region_of(self)
+    }
+
+    /// The kind a step that cannot go on without the region fails with: `ResourceExhausted`
+    /// for a budget's refusal, `Unsupported` for [`Loader`](Self::Loader), and the kind the
+    /// refusal carries for the others.
+    pub(crate) fn kind(&self) -> ErrorKind {
+        match *self {
+            Self::Regions { .. } | Self::HostBytes { .. } | Self::Store { .. } => {
+                ErrorKind::ResourceExhausted
+            }
+            Self::Loader { .. } => ErrorKind::Unsupported,
+            Self::Scene { kind, .. } | Self::Load { kind, .. } => kind,
+        }
+    }
+}
+
 /// The driver's counts and gauges, for `measure-m3`, `budgets` and the tests that provoke
 /// each refusal. Counts are of the driver's life and never fall.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -501,6 +604,10 @@ pub struct Streamer {
     executor: Executor,
     cooked: CookedWorld,
     config: StreamConfig,
+    schemas: Arc<SchemaTable>,
+    migrations: Arc<Migrations>,
+    state: driver::State,
+    scene: scene::SceneState,
 }
 
 impl Streamer {
@@ -522,7 +629,26 @@ impl Streamer {
         config: StreamConfig,
         stored: BTreeMap<RegionId, StoredRegion>,
     ) -> Self {
-        todo!("stream-impl: the streaming driver (D175)")
+        let kinds = simulation_loaders().iter().map(ErasedLoader::kind).collect();
+        let mut state = driver::State::new(kinds);
+        state.stored = stored;
+        if let Some(probe) = config.probe {
+            for tag in AllocTag::ALL {
+                state.floor[tag as usize] = probe(tag);
+            }
+        }
+        if config.pace == StreamPace::Lockstep {
+            state.refused_base = cooked.store.stats().refused_resident;
+        }
+        Self {
+            executor: executor.clone(),
+            cooked,
+            config,
+            schemas,
+            migrations,
+            state,
+            scene: scene::SceneState::default(),
+        }
     }
 
     /// Answers `RegionRequest::Load { region }`: records that the region is wanted at
@@ -534,7 +660,7 @@ impl Streamer {
     /// whose unload's diff is still running is recorded like any other, and its load
     /// starts once those records are kept.
     pub fn request(&mut self, region: RegionId, urgency: RegionUrgency) {
-        todo!("stream-impl: a region's request (D175)")
+        self.request_inner(region, urgency);
     }
 
     /// Tells the driver the urgency of a region that waits or is loading: from now on the
@@ -547,7 +673,7 @@ impl Streamer {
     /// be cancelled and then accepted again behind its equals. A lower priority changes
     /// no hold. A region that is loaded, or not wanted, is left as it is.
     pub fn urgency(&mut self, region: RegionId, urgency: RegionUrgency) {
-        todo!("stream-impl: a load's priority follows its anchor (D175)")
+        self.urgency_inner(region, urgency);
     }
 
     /// Answers `RegionRequest::Cancel { region }`: the request is withdrawn. A load in
@@ -557,7 +683,7 @@ impl Streamer {
     /// put into a frame is the world's to refuse, and [`refused`](Self::refused) then
     /// ends it.
     pub fn cancel(&mut self, region: RegionId) {
-        todo!("stream-impl: a cancelled request releases its holds (D175)")
+        self.cancel_inner(region);
     }
 
     /// Before each step, on the task that drives the frame. In this order:
@@ -608,7 +734,7 @@ impl Streamer {
     /// order it ended in. Fails only where an unload's diff failed: that region's saved
     /// state is lost, and the caller ends the world as `Server::step` does today.
     pub fn poll(&mut self, input: &mut TickInput) -> Result<StreamFrame> {
-        todo!("stream-impl: the driver's poll (D175)")
+        self.poll_with(input, Waker::noop())
     }
 
     /// After a step, for each bundle of the step's frame that the sync point loaded, the
@@ -622,7 +748,7 @@ impl Streamer {
     /// as after any unload. For a caller's own bundle (a `Directed` frame's entry) the
     /// driver holds nothing of the store and no table, and offers the region to no scene.
     pub fn accepted(&mut self, region: RegionId, baseline: Arc<Baseline>) {
-        todo!("stream-impl: a bundle the world loaded (D175)")
+        self.accepted_inner(region, baseline);
     }
 
     /// After a step, for each bundle of the step's frame that the sync point refused (a
@@ -632,7 +758,7 @@ impl Streamer {
     /// request try again. The world's `LoadFailure` is the report, and the driver adds no
     /// refusal of its own.
     pub fn refused(&mut self, region: RegionId) {
-        todo!("stream-impl: a bundle the world refused (D175)")
+        self.refused_inner(region);
     }
 
     /// After a step, for each export the lifecycle made (an unload, under either
@@ -659,7 +785,7 @@ impl Streamer {
     /// drops a diff's records starts that region's release itself, on a background task
     /// it does not await.
     pub fn unloaded(&mut self, export: RegionExport) {
-        todo!("stream-impl: an unload is the save's diff (D175)")
+        self.unloaded_inner(export);
     }
 
     /// After a step, for each `RegionLifecycle::take_resident_assets` entry: the region's
@@ -673,7 +799,7 @@ impl Streamer {
     /// (`README.md`, "Streaming", *Widening*). An entry for a region that is not loaded
     /// is dropped.
     pub fn widen(&mut self, residents: ResidentAssets) {
-        todo!("stream-impl: a region's set widens for a resident (D175)")
+        self.widen_inner(residents);
     }
 
     /// The scene's turn, once in each frame of a shown world that draws, while the task
@@ -709,7 +835,7 @@ impl Streamer {
     /// Makes no call on the store and starts no task, and nothing it records is read by
     /// [`poll`](Self::poll), by [`settled`](Self::settled) or by a budget.
     pub fn sync_scene(&mut self, scene: &mut dyn RegionScene) -> Vec<StreamRefusal> {
-        todo!("stream-impl: a region's arrival and departure reach the scene (D175)")
+        self.sync_scene_inner(scene)
     }
 
     /// Whether nothing the driver waits for could change a later frame: no request waits
@@ -729,7 +855,7 @@ impl Streamer {
     /// coming (*Determinism*). Nothing the scene's turn records is read here.
     #[must_use]
     pub fn settled(&self) -> bool {
-        todo!("stream-impl: whether the driver is settled (D175)")
+        self.settled_inner()
     }
 
     /// The saved state of every region the world has not loaded: what a save point writes
@@ -740,19 +866,19 @@ impl Streamer {
     /// region.
     #[must_use]
     pub fn stored(&self) -> &BTreeMap<RegionId, StoredRegion> {
-        todo!("stream-impl: the regions not loaded (D175)")
+        &self.state.stored
     }
 
     /// The baseline `region` loaded over, while it is loaded.
     #[must_use]
     pub fn baseline(&self, region: RegionId) -> Option<&Arc<Baseline>> {
-        todo!("stream-impl: a loaded region's baseline (D175)")
+        self.state.loaded.get(&region).map(|loaded| &loaded.baseline)
     }
 
     /// The counts and gauges.
     #[must_use]
     pub fn stats(&self) -> StreamStats {
-        todo!("stream-impl: the driver's counts (D175)")
+        StreamStats { resident: self.state.resident(), ..self.state.stats }
     }
 }
 
@@ -768,7 +894,19 @@ impl Streamer {
 /// frees what they kept.
 impl Drop for Streamer {
     fn drop(&mut self) {
-        todo!("stream-impl: the driver's holds released at its end (D175)")
+        let mut what = self.everything();
+        what.tables.extend(std::mem::take(&mut self.scene.held).into_values());
+        let stored = std::mem::take(&mut self.state.stored);
+        let store = Arc::clone(&self.cooked.store);
+        let releases = std::mem::take(&mut self.state.releases);
+        let task = async move {
+            let longest = driver::release_all(store, what).await;
+            // The releases in flight end on their own; their tasks are dropped after ours.
+            drop(releases);
+            drop(stored);
+            longest
+        };
+        self.executor.spawn(WorkerClass::Background, task).detach();
     }
 }
 

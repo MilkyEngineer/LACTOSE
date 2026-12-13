@@ -19,9 +19,9 @@ use std::time::Duration;
 
 use game_sim::Counter;
 use lactose_app::{
-    CATCH_UP_CAP, Cooked, CrateRegistration, ErrorPolicy, Game, Headless, HeadlessConfig,
+    CATCH_UP_CAP, CookedWorld, CrateRegistration, ErrorPolicy, Game, Headless, HeadlessConfig,
     LOG_RETENTION, LOG_TARGET, LifecycleFailures, Response, RunReport, Server, Source, Start,
-    StepOutput, TICK_PERIOD, Workers, WorldConfig, build_server, load,
+    StepOutput, StreamConfig, StreamPace, TICK_PERIOD, Workers, WorldConfig, build_server, load,
 };
 use lactose_asset_api::{
     Asset, AssetId, AssetKind, AssetSet, AssetVersion, LoadPriority, PinnedTable, PublishedAssets,
@@ -85,8 +85,9 @@ fn table_of(region: RegionId) -> VersionTable {
         .collect()
 }
 
-/// One region's cooked content: an empty baseline and one asset, built in memory. What
-/// the asset store replaces at milestone 3.
+/// One region's content: an empty baseline and one asset, built in memory, which the
+/// frames carry as their own bundles over `CookedWorld::empty()`. A world over packs is
+/// `tests/stream.rs`'s.
 pub(crate) struct InMemory {
     region: RegionId,
     baseline: Arc<Baseline>,
@@ -107,35 +108,17 @@ impl InMemory {
             overlay: None,
             resources: Vec::new(),
             transient_resources: Vec::new(),
-            assets: Some(self.pin(&table_of(self.region))?),
+            assets: Some(PinnedTable::pin(&Store, &table_of(self.region)).ready().ok_or_else(
+                || Error::new(ErrorKind::NotFound, "the store has not published it"),
+            )?),
         })
-    }
-}
-
-impl Cooked for InMemory {
-    fn baseline(&self, content_hash: u64) -> Result<Arc<Baseline>> {
-        if self.baseline.content_hash() == content_hash {
-            Ok(Arc::clone(&self.baseline))
-        } else {
-            Err(Error::new(ErrorKind::NotFound, "no cooked baseline has that hash"))
-        }
-    }
-
-    fn table(&self, region: RegionId) -> Option<VersionTable> {
-        (region == self.region).then(|| table_of(region))
-    }
-
-    fn pin(&self, table: &VersionTable) -> Result<PinnedTable> {
-        PinnedTable::pin(&Store, table)
-            .ready()
-            .ok_or_else(|| Error::new(ErrorKind::NotFound, "the store has not published it"))
     }
 }
 
 /// The frames a headless run feeds: the region's bundle and player 1's join into it in the
 /// first, nothing after. On a `Start::Loaded` run the first frame's entry meets the saved
-/// region in the server's store: the saved state loads, and this entry lends it the mode
-/// and the pinned table (`README.md`, "Saves and loads").
+/// region in the driver's stored state: the saved state loads, and this entry lends it the
+/// mode and the pinned table (`README.md`, "Streaming", *A start from a save*).
 fn frames(cooked: Arc<InMemory>) -> Result<Frames> {
     let mut first = Some(cooked.fresh()?);
     let region = cooked.region;
@@ -144,6 +127,21 @@ fn frames(cooked: Arc<InMemory>) -> Result<Frames> {
         if let Some(bundle) = first.take() {
             input.loaded.insert(region, bundle);
             input.sessions.insert(PlayerId(1), SessionEvent::Join { region });
+        }
+        input
+    }))
+}
+
+/// The frames of a world started from a save: the region's bundle alone in the first,
+/// which lends the saved state its baseline, mode and table, as a world with no pack has
+/// no layout to load it from; nothing after.
+fn lent(cooked: &InMemory) -> Result<Frames> {
+    let mut first = Some(cooked.fresh()?);
+    let region = cooked.region;
+    Ok(Box::new(move |_| {
+        let mut input = TickInput::default();
+        if let Some(bundle) = first.take() {
+            input.loaded.insert(region, bundle);
         }
         input
     }))
@@ -163,8 +161,9 @@ fn headless_main(ticks: u32, save_to: Option<PathBuf>) -> Result<ExitCode> {
         world: WorldConfig::headless(),
         start: Start::Fresh,
         saves: save_to.as_deref().and_then(Path::parent).map(Path::to_path_buf),
+        packs: None,
     };
-    let mut app = Headless::start(&GAME, config, Arc::clone(&cooked) as Arc<dyn Cooked>)?;
+    let mut app = Headless::start(&GAME, config)?;
     let report: RunReport = app.run(ticks, frames(cooked)?)?;
     println!(
         "{} ticks in {} frames ({} behind), hash {:#018x}",
@@ -186,19 +185,20 @@ fn headless_main(ticks: u32, save_to: Option<PathBuf>) -> Result<ExitCode> {
 }
 
 /// The same binary resuming from a slot: the save decoded before any world exists, its
-/// tick and regions into the server's store through `Start::Loaded`, from which the first
-/// step loads every one under `Directed`.
+/// tick and regions into the driver's stored state through `Start::Loaded`, from which
+/// the first step loads every one under `Directed`, the first frame lending its bundle.
 fn resume_main(slot: &[u8], ticks: u32) -> Result<RunReport> {
-    let cooked = Arc::new(InMemory::new(RegionId(1))?);
-    let saved = load(&GAME, slot, &*cooked)?;
+    let cooked = InMemory::new(RegionId(1))?;
+    let saved = load(&GAME, slot)?;
     let config = HeadlessConfig {
         workers: Workers::default(),
         world: WorldConfig::headless(),
         start: Start::Loaded(saved),
         saves: None,
+        packs: None,
     };
-    let mut app = Headless::start(&GAME, config, cooked)?;
-    let report = app.run(ticks, Box::new(|_| TickInput::default()))?;
+    let mut app = Headless::start(&GAME, config)?;
+    let report = app.run(ticks, lent(&cooked)?)?;
     app.shutdown();
     Ok(report)
 }
@@ -324,11 +324,15 @@ fn recorded_run(test: &str, ticks: u32, scenario: &Scenario) -> Result<()> {
         chaos: config.chaos_seed.map(chaos),
         ..Workers::default()
     };
-    let world = WorldConfig { layout, regions: RegionControl::Directed, ..WorldConfig::headless() };
-    let config_applied = HeadlessConfig { workers, world, start: Start::Fresh, saves: None };
+    let stream = StreamConfig { pace: StreamPace::Lockstep, ..StreamConfig::UNBOUNDED };
+    let world =
+        WorldConfig { layout, regions: RegionControl::Directed, stream, ..WorldConfig::headless() };
+    // A `Free` session records no hash under SOUR (`README.md`, "Streaming").
+    assert!(matches!(world.stream.pace, StreamPace::Lockstep), "a recorded world is Lockstep");
+    let config_applied =
+        HeadlessConfig { workers, world, start: Start::Fresh, saves: None, packs: None };
     let cooked = Arc::new(InMemory::new(RegionId(1))?);
-    let cooked_dyn = Arc::clone(&cooked) as Arc<dyn Cooked>;
-    let mut app = Headless::start(scenario.game, config_applied, cooked_dyn)?;
+    let mut app = Headless::start(scenario.game, config_applied)?;
     // What the assembly built, as its world and executor report it, never the session's
     // request: a world the assembly built under another layout fails the runner's check.
     let world = app.server().expect("a started app has its server").simulation().world();
@@ -485,9 +489,9 @@ const TICKS: u32 = 30;
 /// A headless app of the sketch game with `workers` frame workers.
 fn app(workers: Workers, start: Start, saves: Option<PathBuf>) -> (Headless, Arc<InMemory>) {
     let cooked = Arc::new(InMemory::new(RegionId(1)).expect("the content"));
-    let config = HeadlessConfig { workers, world: WorldConfig::headless(), start, saves };
-    let app = Headless::start(&GAME, config, Arc::clone(&cooked) as Arc<dyn Cooked>)
-        .expect("the app starts");
+    let world = WorldConfig::headless();
+    let config = HeadlessConfig { workers, world, start, saves, packs: None };
+    let app = Headless::start(&GAME, config).expect("the app starts");
     (app, cooked)
 }
 
@@ -560,21 +564,23 @@ fn a_save_through_a_file_resumes_where_the_original_goes_on() {
     stepped(&mut original, &cooked, TICKS);
     original.save(slot.clone()).expect("the save");
     let bytes = std::fs::read(&slot).expect("the slot");
-    let saved = load(&GAME, &bytes, &*cooked).expect("the load");
+    let saved = load(&GAME, &bytes).expect("the load");
     assert_eq!(saved.tick, Tick(TICKS));
     assert_eq!(saved.regions.len(), 1);
 
-    // The resumed world's first step loads the saved region from its store.
+    // The resumed world's first step loads the saved region from the driver's stored
+    // state, its first frame lending the bundle.
     let (mut resumed, _) = app(with_workers(2), Start::Loaded(saved), None);
     assert_eq!(resumed.tick(), Tick(TICKS));
-    let later = |app: &mut Headless| {
-        for _ in 0..TICKS {
-            let out = app.step(TickInput::default()).expect("the step");
+    let later = |app: &mut Headless, mut frames: Frames| {
+        for tick in 0..TICKS {
+            let out = app.step(frames(Tick(tick))).expect("the step");
             assert!(out.failures.is_empty(), "{out:?}");
         }
         app.hash().expect("the hash")
     };
-    assert_eq!(later(&mut resumed), later(&mut original));
+    let resumed_hash = later(&mut resumed, lent(&cooked).expect("the frames"));
+    assert_eq!(resumed_hash, later(&mut original, Box::new(|_| TickInput::default())));
     resumed.shutdown();
     original.shutdown();
 
@@ -582,7 +588,7 @@ fn a_save_through_a_file_resumes_where_the_original_goes_on() {
     let mut corrupt = bytes;
     let last = corrupt.len() - 1;
     corrupt[last] ^= 0xff;
-    assert!(load(&GAME, &corrupt, &*cooked).is_err());
+    assert!(load(&GAME, &corrupt).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -592,8 +598,8 @@ fn a_saved_world_resumes_with_no_file() {
         Executor::builder().frame_workers(2).background_workers(1).build().expect("executor");
     let cooked = Arc::new(InMemory::new(RegionId(1)).expect("the content"));
     let build = |start| {
-        let cooked = Arc::clone(&cooked) as Arc<dyn Cooked>;
-        build_server(&executor, &GAME, WorldConfig::headless(), start, cooked).expect("the server")
+        let config = WorldConfig::headless();
+        build_server(&executor, &GAME, config, start, CookedWorld::empty()).expect("the server")
     };
     let step = |server: Server, frame| {
         let (server, out) = executor.block_on(server.step(&executor, frame)).expect("the step");
@@ -609,9 +615,10 @@ fn a_saved_world_resumes_with_no_file() {
     let (mut original, saved) =
         executor.block_on(original.save_point(&executor)).expect("the save point");
     let mut resumed = build(Start::Loaded(saved));
-    for _ in 0..TICKS {
+    let mut lent = lent(&cooked).expect("the frames");
+    for tick in 0..TICKS {
         original = step(original, TickInput::default());
-        resumed = step(resumed, TickInput::default());
+        resumed = step(resumed, lent(Tick(tick)));
     }
     assert_eq!(resumed.hash().expect("the hash"), original.hash().expect("the hash"));
     resumed.shutdown();
@@ -707,3 +714,85 @@ fn a_registration_is_a_plain_value() {
 // The binary's `main` and the resume sketch: type-checked here, run by the binary.
 const _: fn(u32, Option<PathBuf>) -> Result<ExitCode> = headless_main;
 const _: fn(&[u8], u32) -> Result<RunReport> = resume_main;
+
+/// Ruling 4.1 of the streaming lane: `Headless::start` over a cooked directory of two packs,
+/// one holding the layout and one the baseline, lists and mounts the set, writes an
+/// `Anchored` world's atlas from the layout, and the ring around a joined anchor enters from
+/// the store: the regions loaded are those the layout places within the streaming radius of
+/// the joined one's cell. The layout numbers its regions against their cells' order, so a
+/// world whose atlas were not the layout's would load others.
+#[test]
+fn headless_start_over_a_cooked_directory_streams_from_its_layout() {
+    use lactose_asset::{PackBuilder, RegionBaseline, Storage};
+    use lactose_bundle::{LayoutEntry, RegionLayout};
+    use lactose_sim::RegionAtlas;
+
+    let dir = scratch("packs");
+    std::fs::create_dir_all(&dir).unwrap();
+    let baseline = Baseline::from_rows(AssetSet::new(), [], []).unwrap();
+    // Six cells in a row, region `60 - 10 x` at `(x, 0)`.
+    let region_at = |x: i32| 60 - 10 * u64::try_from(x).unwrap();
+    let entries = (0..6).map(|x| LayoutEntry {
+        region: region_at(x),
+        x,
+        y: 0,
+        seed: region_at(x),
+        baseline: baseline.content_hash(),
+    });
+    let layout = RegionLayout::from_entries(entries.collect::<Vec<_>>()).unwrap();
+    let packs = [("a.pack", layout.cook()), ("b.pack", RegionBaseline::cook(&baseline))];
+    for (name, (id, cooked)) in packs {
+        let mut pack = PackBuilder::new();
+        pack.add(id, &cooked, Storage::Raw).unwrap();
+        std::fs::write(dir.join(name), pack.finish().unwrap()).unwrap();
+    }
+
+    let mut world = WorldConfig::headless();
+    world.regions =
+        RegionControl::Anchored { atlas: RegionAtlas::new(), pinned: Default::default() };
+    world.stream.pace = StreamPace::Lockstep;
+    let config = HeadlessConfig {
+        workers: with_workers(2),
+        world,
+        start: Start::Fresh,
+        saves: None,
+        packs: Some(dir.clone()),
+    };
+    let mut app = Headless::start(&GAME, config).expect("started over the directory");
+    let joined = region_at(0);
+    let mut join = TickInput::default();
+    join.sessions.insert(PlayerId(1), SessionEvent::Join { region: RegionId(joined) });
+    let out = app.step(join).expect("the join's step");
+    assert!(out.failures.is_empty() && out.refusals.is_empty(), "{out:?}");
+    for _ in 0..3 {
+        let out = app.step(TickInput::default()).expect("a step");
+        assert!(out.failures.is_empty() && out.refusals.is_empty(), "{out:?}");
+    }
+    let server = app.server().expect("a server");
+    let loaded: std::collections::BTreeSet<u64> =
+        server.simulation().world().regions().map(|region| region.0).collect();
+    let near: std::collections::BTreeSet<u64> = (0..=2).map(region_at).collect();
+    assert_eq!(loaded, near, "the ring of cells 0 to 2, as the layout numbers them");
+    assert_eq!(server.stream().entered, 3);
+    app.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An `Anchored` world with no cooked directory is refused as an empty atlas is.
+#[test]
+fn headless_start_refuses_an_anchored_world_with_no_directory() {
+    use lactose_sim::RegionAtlas;
+
+    let mut world = WorldConfig::headless();
+    world.regions =
+        RegionControl::Anchored { atlas: RegionAtlas::new(), pinned: Default::default() };
+    let config = HeadlessConfig {
+        workers: with_workers(2),
+        world,
+        start: Start::Fresh,
+        saves: None,
+        packs: None,
+    };
+    let error = Headless::start(&GAME, config).err().expect("refused");
+    assert_eq!(error.kind(), ErrorKind::InvalidData, "{error}");
+}

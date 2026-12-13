@@ -24,7 +24,7 @@ pub use present::{ClientPresent, HEAP};
 pub use render::{BOOM, ClientRender, INSTANCES, LastFrame, PROJECTION, TARGET_FORMAT};
 pub use run::{
     FIXED_EXTENT, FIXED_FRACTION, FIXED_SAMPLE, LOG_TARGET, Mode, Options, Outcome, PresentBarrier,
-    Wired, run, wire,
+    Wired, client_loaders, run, wire,
 };
 pub use shaders::{CookedShaders, PipelineCache};
 pub use stamps::install_log;

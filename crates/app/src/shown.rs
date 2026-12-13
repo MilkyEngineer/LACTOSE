@@ -12,7 +12,6 @@ use core::fmt;
 use core::future::poll_fn;
 use core::pin::Pin;
 use core::task::{Context, Poll};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lactose_core::{Error, ErrorKind, Result, Tick};
@@ -29,8 +28,8 @@ use tracing::warn;
 use crate::game::Game;
 use crate::policy::{ErrorPolicy, LOG_TARGET, Response, Source};
 use crate::runtime::{CATCH_UP_CAP, TICK_PERIOD};
-use crate::save::Cooked;
 use crate::server::{Failed, FrameOutput, Server, StepOutput, build_world, pacer_scale};
+use crate::stream::{CookedWorld, RegionScene, StreamRefusal};
 use crate::world::{Start, WorldConfig};
 
 /// How many offscreen targets a shown frame draws into: `OFFSCREEN_TARGET_IMAGES_MIN`, and
@@ -210,7 +209,11 @@ impl FrameCounts {
 /// [`draw`](Self::draw) or [`submit`](Self::submit) the frame is torn: the object has
 /// ended it as `Renderer::torn` and `RenderGraph`'s torn frame do, and every world shown
 /// needs a full pass, which `lactose-app` brings about with a new [`sink`](Self::sink).
-pub trait RenderSide: Any + Send {
+///
+/// It is also the scene's [`RegionScene`], which the streaming driver admits and releases
+/// regions through in the scene's turn of a frame that draws (`README.md`, "Streaming",
+/// *The scene*), on the task that drives the frame while it owns the object.
+pub trait RenderSide: Any + Send + RegionScene {
     /// Which queue the present role has on the device this object submits to:
     /// `Capabilities::queues.present`. A constant of the object, which [`build_shown`]
     /// asks once.
@@ -474,6 +477,9 @@ pub struct ShownOutput {
     /// `Torn` where asking for a region failed and the policy logged it. `None` for a
     /// starved frame, which runs its passes hidden whatever `open` answered.
     pub deferred: Option<Rendered>,
+    /// What the scene's turn of this frame reported (`Streamer::sync_scene`): empty in a
+    /// frame that did not draw.
+    pub refusals: Vec<StreamRefusal>,
 }
 
 /// A world that is shown: milestone 2's local world, a [`Server`] built by the one
@@ -625,7 +631,7 @@ pub fn build_shown(
     game: &Game,
     config: WorldConfig,
     start: Start,
-    cooked: Arc<dyn Cooked>,
+    cooked: CookedWorld,
     render: Box<dyn RenderSide>,
     present: PresentLane,
 ) -> Result<Shown> {
@@ -695,8 +701,9 @@ impl Shown {
     /// whole: this call derives nothing from a clock or from the world's pacer. The
     /// gathered frame is taken and dropped after the passes, as the headless binary drops
     /// it, so it does not grow across steps. It awaits with no limit wherever a paced
-    /// frame awaits up to its own, so it never reports [`Rendered::Busy`]. Resolves with
-    /// the world, the step's output and what the frame did; or with [`ShownError`] as
+    /// frame awaits up to its own, so it never reports [`Rendered::Busy`]. The refusals of
+    /// the frame's scene turn follow the step's own in `StepOutput::refusals`. Resolves
+    /// with the world, the step's output and what the frame did; or with [`ShownError`] as
     /// [`frame`](Self::frame) does.
     pub fn step(
         self,
@@ -897,14 +904,15 @@ impl Shown {
     ) -> Outcome<(Self, StepOutput, Rendered)> {
         let (shown, _) = self.run_flush().await?;
         let Self { server, flight, mut driver } = shown;
-        let (server, output, _) = match server.run_step(executor, frame).await {
+        let (server, mut output, _) = match server.run_step(executor, frame).await {
             Ok(stepped) => stepped,
             Err(failed) => return Err(world_failed(failed, flight, driver).await),
         };
         driver.unpassed = driver.unpassed.saturating_add(1);
         let Flight::Idle(side) = flight else { unreachable!("the flush took the task back") };
         let drawn = draw_frame(executor, server, side, driver, Limit::None, time, window).await?;
-        let Drawn { shown, deferred, gathered } = drawn;
+        let Drawn { shown, deferred, gathered, mut refusals } = drawn;
+        output.refusals.append(&mut refusals);
         // Taken and dropped, as the headless binary drops it.
         drop(gathered);
         if let Some(deferred) = deferred {
@@ -953,8 +961,9 @@ impl Shown {
                         driver.stats.busy += 1;
                         driver.busy_gap = true;
                         let world = ticks.output(StagingFrame::new(server.tick()));
+                        let deferred = Some(Rendered::Busy);
                         let output =
-                            ShownOutput { world, joined: None, deferred: Some(Rendered::Busy) };
+                            ShownOutput { world, joined: None, deferred, refusals: Vec::new() };
                         return Ok((
                             Self { server, flight: Flight::Running(task), driver },
                             output,
@@ -978,11 +987,11 @@ impl Shown {
 
         // Steps 3 to 5.
         let wait = if deferring { Limit::Until(&mut sleep) } else { Limit::None };
-        let Drawn { shown, deferred, gathered } =
+        let Drawn { shown, deferred, gathered, refusals } =
             draw_frame(executor, server, side, driver, wait, time, window).await?;
         let tick = shown.server.tick();
         let world = ticks.output(gathered.unwrap_or_else(|| StagingFrame::new(tick)));
-        Ok((shown, ShownOutput { world, joined, deferred }))
+        Ok((shown, ShownOutput { world, joined, deferred, refusals }))
     }
 }
 
@@ -994,6 +1003,8 @@ struct Drawn {
     deferred: Option<Rendered>,
     /// The gather of the passes, where they ran.
     gathered: Option<StagingFrame>,
+    /// What the scene's turn reported, where the frame drew.
+    refusals: Vec<StreamRefusal>,
 }
 
 /// What step 3 decided.
@@ -1046,7 +1057,7 @@ async fn draw_frame(
                         driver.stats.busy += 1;
                         let shown = Shown { server, flight: Flight::Idle(side), driver };
                         let deferred = Some(Rendered::Busy);
-                        return Ok(Drawn { shown, deferred, gathered: None });
+                        return Ok(Drawn { shown, deferred, gathered: None, refusals: Vec::new() });
                     }
                     Err(error) => return Err(ShownError { error, kept: ShownKept::Nothing }),
                 }
@@ -1093,11 +1104,13 @@ async fn draw_frame(
         }
     };
     driver.stats.shown += core::mem::take(&mut side.shown);
+    let mut refusals = Vec::new();
     let extent = match state {
         State::Defer(deferred) => {
             side.queued_none();
             let shown = Shown { server, flight: Flight::Idle(side), driver };
-            return Ok(Drawn { shown, deferred: Some(deferred), gathered: None });
+            let deferred = Some(deferred);
+            return Ok(Drawn { shown, deferred, gathered: None, refusals });
         }
         State::Hidden { starved } => {
             if !side.detached {
@@ -1118,6 +1131,9 @@ async fn draw_frame(
             }
             side.full = core::mem::take(&mut side.fresh);
             side.starved = false;
+            // The scene's turn: the render task is taken back and a region is open, so no
+            // call of the turn runs beside `draw` or a pass of extract.
+            refusals = server.sync_scene(&mut *side.render);
             Some(extent)
         }
     };
@@ -1137,7 +1153,7 @@ async fn draw_frame(
         render(executor.clone(), side, driver.policy, time, extent),
     );
     let shown = Shown { server, flight: Flight::Running(task), driver };
-    Ok(Drawn { shown, deferred: None, gathered: Some(gathered) })
+    Ok(Drawn { shown, deferred: None, gathered: Some(gathered), refusals })
 }
 
 /// A frame's render task: the frame's job, then where it drew the hold, the submit and the

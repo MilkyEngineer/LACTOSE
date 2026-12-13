@@ -29,15 +29,12 @@ and never restates: what they say about runs, the sync point, the pacer, the pre
 loop, staged frames and the fold, the container, the atomic replace, the solver pool and
 the registration functions holds here unchanged.
 
-**Status of streaming: facade (D175).** Module `stream` holds the final signatures of
-region streaming over the asset store: `CookedWorld`, `Streamer`, `RegionScene`,
-`StoredRegion`, the budgets, the refusals and the counts. `load_priority` runs; every
-other body is `todo!()` until the lane `stream-impl`. "Streaming" below is the contract,
-"What `stream-impl` changes" lists each older signature of this crate that the lane
-changes, and "Proof for D175" names the test that holds each rule. Until that lane,
-`Server`, `Client`, `Shown` and `Headless` run over `Cooked` exactly as they did, nothing
-in this crate calls into the module, and `tests/stream.rs` is `#[ignore]`d whole, so no
-test that runs reaches a `todo!()`. `crates/asset-api/README.md` (D173),
+**Status of streaming: implemented (D175).** Module `stream` streams regions over the
+asset store: `CookedWorld`, `Streamer`, `RegionScene`, `StoredRegion`, the budgets, the
+refusals and the counts. "Streaming" below is the contract, "What `stream-impl` changes"
+lists each older signature of this crate the lane changed, and "Proof for D175" names the
+test that holds each rule. `Server`, `Client`, `Shown` and `Headless` run over a
+`CookedWorld`; the trait `Cooked` is gone, and every test of `tests/stream.rs` runs. `crates/asset-api/README.md` (D173),
 `crates/renderer/README.md` (D172), `crates/bundle/README.md` and the "Streaming" blocks
 of `crates/sim/README.md` and `crates/persist/README.md` are the contracts it builds on.
 
@@ -2457,12 +2454,15 @@ Without the third no frame is shed and `frame-pace` has no age at the display.
 **Streaming** (architecture sections 9.7, 14, 15.2 and 15.4; the milestone 3 plan,
 decisions 5.9, 5.10, 5.11 and 5.14; D172, D173, D174, D175)
 
-**Status: facade.** Each sentence is one `stream-impl` must make true and a dependent
-crate may rely on from that lane's merge; "Proof for D175" names what holds it.
+**Status: implemented.** Each sentence is one a dependent crate may rely on; "Proof for
+D175" names what holds it.
 
 - **Where it runs.** A world streams when its `WorldConfig::regions` is `Anchored` over
-  `RegionAtlas::from_layout(&cooked.layout)`: the headless binary's world and the client's
-  local world (decision 5.10). The lifecycle of `lactose-sim` decides what is wanted, from
+  `RegionAtlas::from_layout(&cooked.layout)`: the headless binary's world over a cooked
+  directory, whose atlas `Headless::start` writes (*What `stream-impl` changes*), and the
+  client's local world as `lactose-app-client`'s `wire` builds it over a `CookedWorld` and a
+  scene (decision 5.10). The client binary's own run is `Directed` until lane `characters`
+  gives it a store with loaders and a scene (`crates/app-client/README.md`, "Usage"). The lifecycle of `lactose-sim` decides what is wanted, from
   the anchors, the pinned regions and the `StreamingTarget`s; the driver answers. Under
   `Directed` a world loads what its frames carry, as before D175, and the driver's part is
   the records of the regions that unload and the regions of a `Start::Loaded` (*A caller's
@@ -2485,7 +2485,12 @@ crate may rely on from that lane's merge; "Proof for D175" names what holds it.
      if the records name another, and the region's asset set, which is the baseline's
      set, its spawnable set and the assets the records' residents name.
      `StagedRegion::dropped` is counted and logged at `warn`, a count for each region.
-     The load reads the stored state and changes nothing of it (*Saves*).
+     The load reads the stored state and changes nothing of it (*Saves*). Records are staged
+     on their own region's baseline alone. Stored records whose `region` is not the region
+     being loaded are not staged: the load ends as `StreamRefusal::Load` (`InvalidData`) and
+     the stored state is kept, in a load of the driver's own and for a caller's entry alike
+     (*A caller's bundles*). `Loader::stage` cannot tell another region's baseline from the
+     records' own, so the driver holds the rule.
   4. A second hold, on that set with the baseline's ID in it, taken the same way; the
      first is released once the second's task has returned its name, so the baseline is
      resident from step 2 until the region's last hold goes, which is what an unload's
@@ -3304,7 +3309,7 @@ a change to list, and each caller is in this repository)
 | `SavedWorld` | `regions: BTreeMap<RegionId, Arc<SavedRegion>>` | `regions: BTreeMap<RegionId, StoredRegion>`, and a new field `binds: BTreeMap<PredictionKey, NetId>`, which `build_server` gives the builder in place of `Loader::binds` over records it no longer holds |
 | `WorldConfig` | Five fields | A sixth, `stream: StreamConfig`; `WorldConfig::headless()` and `shown()` set `StreamConfig::UNBOUNDED`, whose pace is `Free`. Every test of this crate that records under SOUR, or that names the tick a region loads or unloads at, sets `StreamPace::Lockstep`, and each helper that opens a SOUR recorder asserts it (*A `Free` session records no hash under SOUR*) |
 | `build_server`, `build_shown`, `build_client` | Last content argument `cooked: Arc<dyn Cooked>` | `cooked: CookedWorld`, in the same position. `build_server` gives `Streamer::new` the executor it is built with |
-| `HeadlessConfig`, `Headless::start` | `start(game, config, cooked)` | `HeadlessConfig` gains `packs: Vec<PathBuf>`; `start(game, config)` builds a `lactose_asset::Store` with `simulation_loaders()`, mounts the packs and awaits every `Mount` before it asks the store for anything, the layout's request included, and before it builds the world, leaves the store's budgets `Budgets::UNBOUNDED`, waits for the layout on the starting thread and shuts the store down after the world. With no pack the world is built over `CookedWorld::empty()` |
+| `HeadlessConfig`, `Headless::start` | `start(game, config, cooked)` | `HeadlessConfig` gains `packs: Option<PathBuf>`, a cooked directory; `start(game, config)` builds a `lactose_asset::Store` with `simulation_loaders()`, lists the directory with `lactose_asset::pack_set` on the IO pool it started, mounts every member in the set's order and awaits every `Mount` before it asks the store for anything, the layout's request included, and before it builds the world, leaves the store's budgets `Budgets::UNBOUNDED`, waits for the layout on the starting thread and shuts the store down after the world. With `None` the world is built over `CookedWorld::empty()`. Where `config.world.regions` is `Anchored`, `start` replaces its atlas with `RegionAtlas::from_layout` of the layout it waited for and keeps its pinned set, since a caller writes the config before any layout is read. An `Anchored` world with no directory is refused as an empty atlas is (`InvalidData`) |
 | `Server::kept` | `&BTreeMap<RegionId, Arc<SavedRegion>>` | `&BTreeMap<RegionId, StoredRegion>`: `Streamer::stored` |
 | `Server::baseline` | From the server's own map | Unchanged in signature: `Streamer::baseline` |
 | `Server`, new | | `Server::stream(&self) -> StreamStats` |
