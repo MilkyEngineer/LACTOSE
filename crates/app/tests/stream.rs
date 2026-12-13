@@ -38,6 +38,7 @@ use lactose_task::Executor;
 
 mod failures;
 mod holds;
+mod order;
 
 const A: RegionId = RegionId(1);
 const B: RegionId = RegionId(2);
@@ -393,9 +394,6 @@ fn missing(region: RegionId) -> AssetId {
     AssetId::from_name(&format!("stream_test/missing/{}", region.0))
 }
 
-/// A kind `lactose_app::simulation_loaders` names, published from the index with no
-/// loader registered, under this ID, which the set of the region [`content_naming`] is
-/// given names.
 /// One of two published assets whose loads fail (`InvalidData`) once [`Faults`] lets them,
 /// named by no baseline: what a resident brings that the store cannot load.
 fn bad(tag: u8) -> AssetId {
@@ -465,6 +463,9 @@ impl Loader for BadLoader {
     }
 }
 
+/// A kind `lactose_app::simulation_loaders` names, published from the index with no
+/// loader registered, under this ID, which the set of the region [`content_naming`] is
+/// given names.
 fn unloadable() -> AssetId {
     AssetId::from_name("stream_test/unloadable")
 }
