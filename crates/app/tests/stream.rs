@@ -37,6 +37,7 @@ use lactose_sim::{RegionExport, RegionUrgency, ResidentAssets, TickInput};
 use lactose_task::Executor;
 
 mod checks;
+mod drops;
 mod failures;
 mod holds;
 mod order;
@@ -342,6 +343,8 @@ impl AssetResidency for Gate {
 struct Loads {
     closed: Mutex<bool>,
     opened: Condvar,
+    /// Each blob dropped: its first byte and the name of the thread it was dropped on.
+    dropped: Mutex<Vec<(u8, Option<String>)>>,
 }
 
 impl Loads {
@@ -405,18 +408,36 @@ impl Content {
     /// Mounts a pack that holds [`shared`] at another version, as a later cook does: every
     /// hold that names it comes to answer with the new version, each at its next look.
     fn publish_shared_again(&self) {
+        self.publish_shared(1);
+    }
+
+    /// [`Self::publish_shared_again`], each byte of the blob `fill`: each `fill` is a
+    /// version of its own.
+    fn publish_shared(&self, fill: u8) {
         let mut pack = PackBuilder::new();
-        let bytes = vec![1; usize::try_from(BLOB_BYTES).unwrap()];
+        let bytes = vec![fill; usize::try_from(BLOB_BYTES).unwrap()];
         pack.add(shared(), &CookedAsset::new::<Blob>(bytes, []), Storage::Raw).unwrap();
-        let path = self.dir.join("shared.pack");
+        let path = self.dir.join(format!("shared-{fill}.pack"));
         let (executor, io) = &self._store;
         executor.block_on(io.replace(path.clone(), pack.finish().unwrap())).unwrap();
         executor.block_on(self.store.mount(path)).unwrap();
     }
 }
 
-/// The blob kind: bytes the store charges and no reader looks into.
-struct Blob;
+/// The blob kind: bytes the store charges and no reader looks into. A blob records its
+/// drop in its loader's [`Loads`].
+struct Blob {
+    fill: u8,
+    loads: Arc<Loads>,
+}
+
+impl Drop for Blob {
+    fn drop(&mut self) {
+        let thread = std::thread::current().name().map(str::to_owned);
+        let mut dropped = self.loads.dropped.lock().unwrap_or_else(PoisonError::into_inner);
+        dropped.push((self.fill, thread));
+    }
+}
 
 impl Asset for Blob {
     const KIND: AssetKind = AssetKind::from_name("stream_test/blob");
@@ -429,9 +450,9 @@ struct BlobLoader(Arc<Loads>);
 impl Loader for BlobLoader {
     type Asset = Blob;
 
-    fn load(&self, _: &[u8], _: &[AssetId]) -> Result<Blob> {
+    fn load(&self, bytes: &[u8], _: &[AssetId]) -> Result<Blob> {
         self.0.wait();
-        Ok(Blob)
+        Ok(Blob { fill: bytes.first().copied().unwrap_or(0), loads: Arc::clone(&self.0) })
     }
 }
 

@@ -20,6 +20,7 @@ mod gpu;
 mod null;
 mod present;
 mod recorded;
+mod scene_turns;
 mod stall;
 mod streaming;
 mod support;
