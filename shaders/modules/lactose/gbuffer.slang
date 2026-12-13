@@ -1,7 +1,9 @@
 // The G-buffer's five targets and the rule a surface is written to them by (`lactose-renderer`'s
 // README, "The G-buffer" and "The G-buffer's shader interface"): `GBufferTexel::pack`, which
 // every G-buffer fragment stage writes through, the renderer's and a provider's, and by no
-// line of its own. Imported as `lactose.gbuffer`.
+// line of its own; the reading, `GBufferTexel::surface`'s rule, and `ViewData::surface_point`,
+// which the lighting's fragment stage reads through. Imported as `lactose.gbuffer`.
+import lactose.renderer;
 import lactose.surface;
 
 // The five outputs, colour attachments one to five. Attachment zero, the lit target, is not
@@ -67,4 +69,48 @@ public GBufferTargets pack(SurfaceSample sample, float2 motion, float distance)
     targets.motion = clamp(rest, -HALF_MAX, HALF_MAX);
     targets.distance = distance;
     return targets;
+}
+
+// `GBufferTexel::surface`'s normal: each channel `v` the byte `round(v * 255)`, the four the
+// word, then the octahedral word decoded and normalised.
+float3 normal_of(float4 channels)
+{
+    uint4 b = uint4(round(channels * 255.0));
+    uint word = b.x | (b.y << 8) | (b.z << 16) | (b.w << 24);
+    float2 p = float2(float(word & 0xffff), float(word >> 16)) / 65535.0 * 2.0 - 1.0;
+    float3 n = float3(p, 1.0 - abs(p.x) - abs(p.y));
+    float t = max(-n.z, 0.0);
+    n.xy -= sign_of(n.xy) * t;
+    return normalize(n);
+}
+
+// `GBufferTexel::surface`: the sample of a pixel a surface wrote, from the four values the
+// lighting's entry point loaded from inputs one to four, each `SubpassInput<float4>`. The
+// device decoded the base colour from sRGB. It takes the values and not the inputs, since
+// Slang's Metal target refuses a read of an input outside the entry point (its error 56108).
+public SurfaceSample surface_of(float4 base, float4 normal, float4 emissive, float4 motion)
+{
+    SurfaceSample sample;
+    sample.base_colour = base.rgb;
+    sample.alpha = 1.0;
+    sample.normal = normal_of(normal);
+    sample.roughness = emissive.w;
+    sample.emissive = emissive.xyz;
+    sample.metallic = motion.z;
+    sample.occlusion = base.w;
+    sample.model = uint(motion.w);
+    return sample;
+}
+
+// `ViewData::surface_point`: the point on the ray through the centre of `pixel` at the
+// G-buffer's distance, in metres from the centre of the camera's cell.
+public float3 surface_point(ViewData view, uint2 extent, uint2 pixel, float distance)
+{
+    float3 r0 = view.camera.clip_from_cell[0].xyz;
+    float3 r1 = view.camera.clip_from_cell[1].xyz;
+    float3 r3 = view.camera.clip_from_cell[3].xyz;
+    float x = (float(pixel.x) + 0.5) / float(extent.x) * 2.0 - 1.0;
+    float y = 1.0 - (float(pixel.y) + 0.5) / float(extent.y) * 2.0;
+    float3 eye = float3(view.eye[0], view.eye[1], view.eye[2]);
+    return eye + distance * (r3 + x * r0 / dot(r0, r0) + y * r1 / dot(r1, r1));
 }

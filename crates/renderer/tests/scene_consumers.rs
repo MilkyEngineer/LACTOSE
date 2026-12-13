@@ -203,9 +203,11 @@ fn a_region_arrives(renderer: &mut Renderer, region: RegionId) -> Result<Option<
             Ok(block)
         }
         Err(error) if error.kind() == ErrorKind::ResourceExhausted => {
-            // Refused whole: every pool is as it was, and the refusal is counted.
+            // Refused whole: every pool is as it was, and the refusal is counted. The
+            // lights' is a frame's, which no arrival moves.
             let after = renderer.memory();
-            assert!(Pool::ALL.iter().all(|&pool| after.pool(pool).used == before.pool(pool).used));
+            let mut region = Pool::ALL.into_iter().filter(|&pool| pool != Pool::Lights);
+            assert!(region.all(|pool| after.pool(pool).used == before.pool(pool).used));
             assert!(renderer.scene_stats().refused > 0);
             Ok(None)
         }

@@ -18,6 +18,8 @@ use lactose_rhi_api::{
 
 use super::*;
 
+mod lighting;
+
 /// A logged null of six colour attachments, the least `with_g_buffer` takes.
 fn six() -> Arc<Logged> {
     Logged::of(Capabilities { colour_attachments: 6, ..Capabilities::LEAST })
@@ -181,7 +183,7 @@ fn g_buffer_pipelines(device: &Logged) -> Vec<String> {
 /// the pass's first buffer, written `CAMERA`.
 fn draws_of(pass: &[String]) -> Vec<String> {
     let camera = handles(declared(&pass[0])[3])[0].clone();
-    let drawn = ["bind_", "push_", "draw"];
+    let drawn = ["bind_", "push_", "draw", "local_read"];
     let kept = pass.iter().filter(|line| drawn.iter().any(|prefix| line.starts_with(prefix)));
     kept.map(|line| line.replace(&camera, "CAMERA")).collect()
 }

@@ -38,10 +38,10 @@ use lactose_render_graph::{
 };
 use lactose_renderer::{
     CameraLatch, ClusterRecord, CullCounts, CullReport, CullShaders, DrawEntry, FrameView,
-    GBufferDesc, HeapLayout, InstancePlace, InstanceTurn, LatchedCamera, Material, MaterialRecord,
-    Mesh, MeshCluster, MeshLevel, MeshPart, MeshRecord, Opened, Pipeline, PipelineRange, Pool,
-    Projection, RegionArrival, Renderer, RendererDesc, SceneDesc, SceneShaders, Shaders,
-    SkinVertex, StagePair, Vertex, ViewData,
+    GBufferDesc, HeapLayout, InstancePlace, InstanceTurn, LatchedCamera, LightSet, LightingShaders,
+    Material, MaterialRecord, Mesh, MeshCluster, MeshLevel, MeshPart, MeshRecord, Opened, Pipeline,
+    PipelineRange, PlacedLight, Pool, Projection, RegionArrival, Renderer, RendererDesc, SceneDesc,
+    SceneShaders, Shaders, SkinVertex, StagePair, Vertex, ViewData,
 };
 use lactose_rhi_api::{
     BufferCopy, BufferDesc, BufferHandle, BufferUsage, Device, Extent, ImageDesc, ImageHandle,
@@ -336,8 +336,10 @@ struct Rig {
     /// The frames submitted with a cull.
     culled: u64,
     tick: u32,
-    /// The pass the next frame writes.
-    next: Option<(Vec<InstanceRow>, Vec<StableKey>)>,
+    /// The pass the next frame writes: its rows, its removed keys, and whether it is full.
+    next: Option<(Vec<InstanceRow>, Vec<StableKey>, bool)>,
+    /// The lights each frame hands over, on a rig made with the lighting.
+    lights: Option<Vec<PlacedLight>>,
 }
 
 /// What a frame read back.
@@ -365,7 +367,20 @@ impl Rig {
         content: &Content,
         statics: u32,
         dynamic: u32,
+        needed: (u32, [u32; Pipeline::COUNT]),
+    ) -> Self {
+        Self::made(device, content, statics, dynamic, needed, None)
+    }
+
+    /// [`new`](Self::new), made with the lighting where `lights` is given, each frame lit
+    /// by them.
+    fn made(
+        device: &Arc<dyn Device>,
+        content: &Content,
+        statics: u32,
+        dynamic: u32,
         (entries, triangles): (u32, [u32; Pipeline::COUNT]),
+        lights: Option<Vec<PlacedLight>>,
     ) -> Self {
         let [scatter, vertex, fragment, tag, vacate, reset, cull, finish, compact, gv, gf] = [
             "renderer/scatter.cs_main",
@@ -389,10 +404,18 @@ impl Rig {
         let cull = CullShaders { reset: &reset, cull: &cull, finish: &finish, compact: &compact };
         let shaders = SceneShaders { tag: &tag, vacate: &vacate, skin: None, cull: Some(cull) };
         let scene = content.scene(shaders, statics, entries, triangles);
+        let [dv, df, fv, ff, bin, lv, lf] = super::lighting::lighting_stages();
+        let pair = |vertex, fragment| StagePair { vertex, fragment };
+        let lighting = LightingShaders {
+            depth_only: pair(&dv, &df),
+            forward: pair(&fv, &ff),
+            bin: &bin,
+            lighting: pair(&lv, &lf),
+        };
         let g_buffer = GBufferDesc {
-            g_buffer: StagePair { vertex: &gv, fragment: &gf },
-            lighting: None,
-            lights: 0,
+            g_buffer: pair(&gv, &gf),
+            lighting: lights.as_ref().map(|_| lighting),
+            lights: lights.as_ref().map_or(0, |lights| lights.len().max(1) as u32),
         };
         let renderer = Renderer::with_g_buffer(Arc::clone(device), &desc, &scene, &g_buffer)
             .expect("a renderer");
@@ -443,6 +466,7 @@ impl Rig {
             culled: 0,
             tick: 0,
             next: None,
+            lights,
         }
     }
 
@@ -476,22 +500,34 @@ impl Rig {
     /// written and `removed` removed, a full pass where nothing is removed.
     fn pass(&mut self, rows: &[InstanceRow], removed: &[StableKey]) {
         assert!(self.next.is_none(), "one pass a frame");
-        self.next = Some((rows.to_vec(), removed.to_vec()));
+        self.next = Some((rows.to_vec(), removed.to_vec(), removed.is_empty()));
     }
 
-    /// Writes the pass [`pass`](Self::pass) left, into the open region.
+    /// An incremental server pass for the next frame that writes `rows` and removes
+    /// nothing: every row it does not write stays in the scene, where a full pass would
+    /// free its slot.
+    #[cfg(target_os = "macos")]
+    fn part(&mut self, rows: &[InstanceRow]) {
+        assert!(self.next.is_none(), "one pass a frame");
+        self.next = Some((rows.to_vec(), Vec::new(), false));
+    }
+
+    /// Writes the pass [`pass`](Self::pass) or [`part`](Self::part) left, into the open
+    /// region.
     fn write(&mut self) {
-        let Some((rows, removed)) = self.next.take() else { return };
+        let Some((rows, removed, full)) = self.next.take() else { return };
         self.tick += 1;
         let tick = Tick(self.tick);
-        if removed.is_empty() {
+        if full {
             world_pass(&self.renderer, WorldKind::Server, tick, true, &rows);
             return;
         }
         let mut sink = self.renderer.sink();
         sink.begin(ExtractPass { kind: WorldKind::Server, tick, full: false });
         sink.write(&rows);
-        sink.removed(&removed);
+        if !removed.is_empty() {
+            sink.removed(&removed);
+        }
         sink.end();
     }
 
@@ -610,6 +646,10 @@ impl Rig {
     ) -> (RecordedFrame, Vec<(BufferHandle, u64)>) {
         self.open();
         self.write();
+        if let Some(lights) = &self.lights {
+            let set = LightSet { lights, ambient: [0.02; 3], exposure: 1.0 };
+            self.renderer.lights(&set).expect("the lights are handed over");
+        }
         self.renderer.prepare().expect("the frame prepares");
         self.renderer.set_range(self.range).expect("the range");
         let mut decl = FrameDecl::new(1);
@@ -1701,16 +1741,33 @@ fn range_for(content: &Content, far: &Station, weight: u64) -> f32 {
 /// triangles, median, least, ninth decile and greatest, the idle interval's median and
 /// greatest, and those of the host's preparation of a frame: its open, its rows' write,
 /// `prepare`, the declaration and the record. Where the preparation outlasts the frame, the
-/// remainder is idle however the loop is ordered, so the reading is built with the
-/// workspace's crates optimised as their dependencies are (`--config
-/// profile.dev.opt-level=3`).
+/// remainder is idle however the loop is ordered. The band's reading is `far:0:all:0` and
+/// `near:0:all:0` below, in the release profile, as D170's second addendum has it; a build
+/// with the workspace's crates optimised as their dependencies are (`--config
+/// profile.dev.opt-level=3`) is steering.
 ///
 /// A measurement, not a check: it runs where `LACTOSE_GPU_CURVE` names a count of rounds,
 /// on native Metal without a validator, and anywhere else says it skipped. Where
 /// `LACTOSE_GPU_CURVE_AT` names stations (`far,near`), it reads those alone, at the field's
 /// own range. Where `LACTOSE_GPU_CURVE_GAPS` names milliseconds (`1,2,5`), it then reads
 /// `far` at the field's own range once for each, with that wait added between a frame's
-/// completion and the next one's submit.
+/// completion and the next one's submit. Where `LACTOSE_GPU_CURVE_LIGHTS` names a count of
+/// lights, each renderer is made with the lighting and each frame lit by that many
+/// ([`lights_about`]): the whole frame, the binning and the lighting's draw among it. Where
+/// `LACTOSE_GPU_CURVE_STILL` is set, no frame after the arrival writes a row: the frame
+/// without the scatter of moved rows.
+///
+/// Where `LACTOSE_GPU_CURVE_READINGS` names readings, a comma list of
+/// `station:lights:rows:wait`, it reads those alone, in the list's order, each on a renderer
+/// of its own, and refuses the four variables above beside it. `station` is `away`, `far`
+/// or `near`, at the field's own range. `lights` is `-`, a renderer made without the
+/// lighting, or a count, a renderer made with the lighting and each frame lit by that many
+/// of [`lights_about`]: `0` is decision 5.2's frame, the lighting pass over an empty grid.
+/// `rows` is `all`, every frame a full pass of the field's 50,000 moving rows, or a count
+/// from 0 to 50,000, that many rows moved a frame, spread evenly over the moving rows in the
+/// field's order and written by an incremental pass, so that no row leaves the scene; `0`
+/// writes none. `wait` is whole milliseconds added between a frame's completion and the
+/// next one's submit.
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "needs a GPU; run by `cargo xtask gpu`"]
@@ -1727,10 +1784,25 @@ fn the_frames_gpu_time_at_each_station_and_weight() {
     };
     let rounds: usize = rounds.parse().expect("LACTOSE_GPU_CURVE is a count of rounds");
     let listed = |name: &str| std::env::var(name).ok().filter(|list| !list.is_empty());
-    let stations: Option<Vec<&'static str>> = listed("LACTOSE_GPU_CURVE_AT").map(|list| {
-        let named = |at: &str| ["away", "far", "near"].into_iter().find(|&name| name == at);
-        list.split(',').map(|at| named(at).expect("away, far or near")).collect()
-    });
+    let named = |at: &str| ["away", "far", "near"].into_iter().find(|&name| name == at);
+    let listed_readings = listed("LACTOSE_GPU_CURVE_READINGS");
+    if listed_readings.is_some() {
+        for name in [
+            "LACTOSE_GPU_CURVE_AT",
+            "LACTOSE_GPU_CURVE_GAPS",
+            "LACTOSE_GPU_CURVE_LIGHTS",
+            "LACTOSE_GPU_CURVE_STILL",
+        ] {
+            assert!(std::env::var_os(name).is_none(), "{name} beside LACTOSE_GPU_CURVE_READINGS");
+        }
+    }
+    let stations: Option<Vec<&'static str>> = listed("LACTOSE_GPU_CURVE_AT")
+        .map(|list| list.split(',').map(|at| named(at).expect("away, far or near")).collect());
+    let lit: Option<u32> = listed("LACTOSE_GPU_CURVE_LIGHTS")
+        .map(|count| count.parse().expect("LACTOSE_GPU_CURVE_LIGHTS is a count of lights"))
+        .filter(|&count| count > 0);
+    let still_frames = listed("LACTOSE_GPU_CURVE_STILL").is_some();
+    let rows_of = if still_frames { Rows::Some(0) } else { Rows::All };
     let gaps: Vec<u64> = listed("LACTOSE_GPU_CURVE_GAPS").map_or_else(Vec::new, |list| {
         list.split(',').map(|ms| ms.parse().expect("whole milliseconds")).collect()
     });
@@ -1757,19 +1829,41 @@ fn the_frames_gpu_time_at_each_station_and_weight() {
     let own = field.range;
     // The 500,000 weight is the field's own range; `away` draws nothing at it.
     let weight_of = |name: &str| if name == "away" { 0 } else { 500_000 };
-    let mut readings: Vec<(&str, u64, f32, Duration)> = Vec::new();
-    if let Some(stations) = stations {
-        readings
-            .extend(stations.into_iter().map(|name| (name, weight_of(name), own, Duration::ZERO)));
+    let reading =
+        |name, weight, range, gap| Reading { name, weight, range, gap, lit, rows: rows_of };
+    let mut readings: Vec<Reading> = Vec::new();
+    if let Some(list) = listed_readings {
+        for item in list.split(',') {
+            let fields: Vec<&str> = item.split(':').collect();
+            let [station, lights, rows, wait] = fields[..] else {
+                panic!("{item}: a reading is station:lights:rows:wait");
+            };
+            let name = named(station).expect("away, far or near");
+            let lit = (lights != "-").then(|| lights.parse().expect("- or a count of lights"));
+            let rows = if rows == "all" {
+                Rows::All
+            } else {
+                let count: usize = rows.parse().expect("all or a count of rows");
+                assert!(count <= field.moving as usize, "{item}: at most the moving rows");
+                Rows::Some(count)
+            };
+            let gap = Duration::from_millis(wait.parse().expect("whole milliseconds"));
+            readings.push(Reading { name, weight: weight_of(name), range: own, gap, lit, rows });
+        }
+    } else if let Some(stations) = stations {
+        readings.extend(
+            stations.into_iter().map(|name| reading(name, weight_of(name), own, Duration::ZERO)),
+        );
     } else {
-        readings.push(("away", 0, own, Duration::ZERO));
+        readings.push(reading("away", 0, own, Duration::ZERO));
         for weight in [500_000, 1_000_000, 1_500_000, 2_000_000] {
             let range = if weight == 500_000 { own } else { range_for(&content, &far, weight) };
-            readings.push(("far", weight, range, Duration::ZERO));
+            readings.push(reading("far", weight, range, Duration::ZERO));
         }
-        readings.push(("near", 500_000, own, Duration::ZERO));
+        readings.push(reading("near", 500_000, own, Duration::ZERO));
     }
-    readings.extend(gaps.into_iter().map(|ms| ("far", 500_000, own, Duration::from_millis(ms))));
+    readings
+        .extend(gaps.into_iter().map(|ms| reading("far", 500_000, own, Duration::from_millis(ms))));
     // Two sets of the moving rows, the second each a centimetre along x from the first: a
     // frame writes the set its tick does not share with the frame before.
     let still = moving_rows(&content);
@@ -1783,7 +1877,7 @@ fn the_frames_gpu_time_at_each_station_and_weight() {
         .collect();
     let sets = Arc::new([still, moved]);
     for round in 0..rounds {
-        for &(name, weight, range, gap) in &readings {
+        for &Reading { name, weight, range, gap, lit, rows: moving } in &readings {
             let (content, device, far) = (Arc::clone(&content), Arc::clone(&device), far.clone());
             let held = Arc::clone(&sets);
             // Each phase a job of its own, within `in_job`'s bound.
@@ -1796,9 +1890,10 @@ fn the_frames_gpu_time_at_each_station_and_weight() {
                 let needed = content.needed(&[ranged.view(at), ranged.view(&far)]);
                 let statics = field.instances - field.moving;
                 let rows = held[0].len() as u32;
-                let mut rig = Rig::new(&device, &content, statics, rows, needed);
-                rig.range = range;
                 let pose = Pose::of(at);
+                let lights = lit.map(|lit| lights_about(pose.pivot, lit));
+                let mut rig = Rig::made(&device, &content, statics, rows, needed, lights);
+                rig.range = range;
                 rig.pass(&held[0], &[]);
                 rig.arrive(ctx, &content.assets(true), pose);
                 (rig, pose)
@@ -1807,8 +1902,18 @@ fn the_frames_gpu_time_at_each_station_and_weight() {
             in_job(&executor, move |ctx| {
                 let device = Arc::clone(rig.device());
                 // The next frame opened, its moved rows written, prepared and recorded.
+                let all = held[0].len();
                 let moved = |rig: &mut Rig, ctx: &mut JobContext<'_>| {
-                    rig.pass(&held[(rig.tick % 2) as usize], &[]);
+                    let set = &held[(rig.tick % 2) as usize];
+                    match moving {
+                        Rows::All => rig.pass(set, &[]),
+                        Rows::Some(0) => {}
+                        Rows::Some(count) => {
+                            let spread: Vec<InstanceRow> =
+                                (0..count).map(|k| set[k * all / count]).collect();
+                            rig.part(&spread);
+                        }
+                    }
                     rig.record(ctx, false).0
                 };
                 let started = Instant::now();
@@ -1868,15 +1973,21 @@ fn the_frames_gpu_time_at_each_station_and_weight() {
                 let at = |values: &[f64], q: f64| {
                     values[((values.len() - 1) as f64 * q).round() as usize]
                 };
+                let lighting =
+                    lit.map_or("without the lighting".to_owned(), |n| format!("lit by {n}"));
+                let (count, written) = match moving {
+                    Rows::All => (all, "by a full pass"),
+                    Rows::Some(0) => (0, "none written"),
+                    Rows::Some(count) => (count, "by an incremental pass"),
+                };
                 eprintln!(
-                    "round {round}, {name} at {weight}, {} ms added: range {range:.1} m, \
-                     {triangles} triangles of {} instances, {} rows moved a frame; {warmed} \
-                     frames back to back in 10 s; 60 serial: median {:.3} ms, least {:.3}, \
-                     p90 {:.3}, greatest {:.3}; idle interval median {:.3} ms, greatest {:.3}; \
-                     preparation median {:.3} ms, greatest {:.3}",
+                    "round {round}, {name} at {weight}, {} ms added, {lighting}: range {range:.1} m, \
+                     {triangles} triangles of {} instances, {count} rows moved a frame, \
+                     {written}; {warmed} frames back to back in 10 s; 60 serial: median {:.3} \
+                     ms, least {:.3}, p90 {:.3}, greatest {:.3}; idle interval median {:.3} ms, \
+                     greatest {:.3}; preparation median {:.3} ms, greatest {:.3}",
                     gap.as_millis(),
                     read.counts.instances,
-                    held[0].len(),
                     at(&times, 0.5),
                     at(&times, 0.0),
                     at(&times, 0.9),
@@ -1900,4 +2011,49 @@ fn the_frames_gpu_time_at_each_station_and_weight() {
     let texts = sink.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     assert!(texts.is_empty(), "the driver spoke: {texts:?}");
     eprintln!("{TEST}: passed");
+}
+
+/// One reading of [`the_frames_gpu_time_at_each_station_and_weight`]: the station, its
+/// weight and range, the wait added before each submit, the lights where the renderer is
+/// made with the lighting, and the rows moved a frame.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy)]
+struct Reading {
+    name: &'static str,
+    weight: u64,
+    range: f32,
+    gap: std::time::Duration,
+    lit: Option<u32>,
+    rows: Rows,
+}
+
+/// The rows a reading's frames move: every moving row by a full pass, or that many by an
+/// incremental pass, none where it is zero.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy)]
+enum Rows {
+    All,
+    Some(usize),
+}
+
+/// `count` point lights of six metres on a grid of a forty-metre square about `pivot`, a
+/// metre and a half above it: the band's lit frame.
+#[cfg(target_os = "macos")]
+fn lights_about(pivot: RenderPosition, count: u32) -> Vec<PlacedLight> {
+    let size = f64::from(RenderPosition::CELL_SIZE);
+    let centre: [f64; 3] =
+        core::array::from_fn(|a| f64::from(pivot.cell[a]) * size + f64::from(pivot.offset[a]));
+    let side = (f64::from(count).sqrt().ceil() as u32).max(1);
+    let step = 40.0 / f64::from(side);
+    (0..count)
+        .map(|k| {
+            let along = |n: u32| -20.0 + (f64::from(n) + 0.5) * step;
+            let at = [centre[0] + along(k % side), centre[1] + 1.5, centre[2] + along(k / side)];
+            let rotation = [0.0, 0.0, 0.0, 1.0];
+            PlacedLight {
+                transform: RenderTransform { position: position(at), rotation },
+                light: super::lighting::point([1.0, 0.9, 0.8], 2.0, 6.0),
+            }
+        })
+        .collect()
 }
