@@ -387,12 +387,12 @@ fn steered(app: &Headless, last: Tick) -> Result<()> {
     Ok(())
 }
 
-fn protocol_error(error: protocol::ProtocolError) -> Error {
+pub(crate) fn protocol_error(error: protocol::ProtocolError) -> Error {
     Error::new(ErrorKind::InvalidData, error.to_string())
 }
 
 /// The layout a world reports, as the runner spells it; one no SOUR mode builds fails.
-fn applied_layout(layout: &LayoutConfig) -> lactose_core::Result<Layout> {
+pub(crate) fn applied_layout(layout: &LayoutConfig) -> lactose_core::Result<Layout> {
     Ok(match layout_mode_of(layout)? {
         (ChunkCapacity::Production, _) => Layout::Production,
         (ChunkCapacity::Rows(n), seed) => Layout::Perturbed { capacity: Capacity::Rows(n), seed },
@@ -400,7 +400,7 @@ fn applied_layout(layout: &LayoutConfig) -> lactose_core::Result<Layout> {
     })
 }
 
-fn chaos(seed: u64) -> ChaosConfig {
+pub(crate) fn chaos(seed: u64) -> ChaosConfig {
     ChaosConfig { seed, shuffle_steals: true, inject_yields: true, force_split: true, record: true }
 }
 

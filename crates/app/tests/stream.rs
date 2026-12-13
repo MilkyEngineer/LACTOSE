@@ -40,6 +40,7 @@ mod checks;
 mod failures;
 mod holds;
 mod order;
+mod recorded;
 mod retries;
 mod scene_order;
 
@@ -87,6 +88,8 @@ struct Gated {
     before_amendment: Option<BeforeAmendment>,
     /// What each `newest` of a [`bad`] asset answered, in call order: whether `Pending`.
     newest_of_bad: Vec<(AssetId, bool)>,
+    /// The `generation` calls made: one in each poll of a driver over the gate.
+    generations: u64,
 }
 
 /// A look answered as a store answers `pinned` by `resolve`'s rule alone (C15): the first
@@ -230,7 +233,9 @@ impl AssetCatalog for Gate {
     }
 
     fn generation(&self) -> u64 {
-        self.inner.generation() + self.state().moves
+        let mut state = self.state();
+        state.generations += 1;
+        self.inner.generation() + state.moves
     }
 }
 
