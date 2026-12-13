@@ -939,8 +939,9 @@ rule" below names the test that holds each sentence)
   to 1 m across is never above the greatest count, since the cube holds that body's reach. A
   flat sheet laid along two axes, of square cells of 2 m, 1 m or 0.5 m, two triangles a cell,
   counts 8, 18 and 32 wherever it is moved to, whether its vertices are exact in binary or
-  round: the cube's far side falls at least a quarter of a metre inside a cell of each. A sheet of 0.25 m cells counts
-  98, and one of 0.125 m cells 288, where its vertices are exact; there the cube's far side
+  round: the cube's far side falls at least a quarter of a metre inside a cell of each. A
+  sheet of 0.25 m cells counts 98, and one of 0.125 m cells 288, where its vertices are
+  exact; there the cube's far side
   touches a row of cells, and where the vertices round a row may stand off by the rounding, so
   the count is that or less. The cubes compared come from the boxes: for each box, in the
   triangles' order, the cubes that hold it and whose low corner's x is its high side, by y and
