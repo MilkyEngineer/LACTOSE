@@ -801,3 +801,63 @@ fn stored_records_that_name_another_region_are_refused_and_kept() {
     server.shutdown();
     executor.shutdown();
 }
+
+/// A save through a file whose regions never loaded. A server resumed from a file of the
+/// grid loads its pinned region alone, and its own save carries every other region's
+/// section as the file held it. A server resumed from that second file runs the frames of
+/// the session that went on, a join loading the regions near it, and equals that session,
+/// rows and hash, at every tick.
+#[test]
+fn a_save_through_a_file_whose_regions_never_loaded_carries_them_and_resumes_equal() {
+    let executor = executor(2);
+    let content = Content::new();
+    let encode = |server: &Server, saved: SavedWorld| {
+        executor.block_on(server.encode_save(&executor, saved)).expect("the save encodes")
+    };
+    let first = {
+        let saved = saved_grid(&executor, &content);
+        let server = server(&executor, WorldConfig::headless(), Start::Fresh, &content);
+        let file = encode(&server, saved);
+        server.shutdown();
+        file
+    };
+    let filed = app_load(&GAME, &first).expect("loads");
+    let mut went_on = server(&executor, anchored([100]), Start::Loaded(filed.clone()), &content);
+    for _ in 0..3 {
+        let out;
+        (went_on, out) = step(&executor, went_on, TickInput::default());
+        assert!(out.failures.is_empty(), "{out:?}");
+    }
+    assert_eq!(loaded(&went_on), BTreeSet::from([100]));
+    let (mut went_on, saved) = save(&executor, went_on);
+    assert_eq!(ids(&saved), grid_ids());
+    for region in grid_ids().into_iter().filter(|&region| region != 100) {
+        let region = RegionId(region);
+        match (&saved.regions[&region], &filed.regions[&region]) {
+            (StoredRegion::Section(carried), StoredRegion::Section(read)) => {
+                assert_eq!(carried, read, "region {} carried as the file held it", region.0);
+            }
+            other => panic!("region {}: {other:?}", region.0),
+        }
+    }
+    let second = app_load(&GAME, &encode(&went_on, saved)).expect("loads");
+    let mut resumed = server(&executor, anchored([100]), Start::Loaded(second), &content);
+
+    let frame = |k: u32| match k {
+        1 => session(1, SessionEvent::Join { region: RegionId(124) }),
+        _ => TickInput::default(),
+    };
+    for k in 1..=6 {
+        went_on = step(&executor, went_on, frame(k)).0;
+        let out;
+        (resumed, out) = step(&executor, resumed, frame(k));
+        assert!(out.failures.is_empty(), "{out:?}");
+        assert_eq!(resumed.tick(), went_on.tick());
+        assert_eq!(loaded(&resumed), loaded(&went_on), "at {:?}", resumed.tick());
+        assert_eq!(resumed.hash().expect("hash"), went_on.hash().expect("hash"));
+    }
+    assert!(loaded(&resumed).contains(&112), "a region the second file carried, loaded");
+    went_on.shutdown();
+    resumed.shutdown();
+    executor.shutdown();
+}
