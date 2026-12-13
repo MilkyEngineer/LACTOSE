@@ -34,9 +34,10 @@ asset store: `CookedWorld`, `Streamer`, `RegionScene`, `StoredRegion`, the budge
 refusals and the counts. "Streaming" below is the contract, "What `stream-impl` changes"
 lists each older signature of this crate the lane changed, and "Proof for D175" names the
 test that holds each rule. `Server`, `Client`, `Shown` and `Headless` run over a
-`CookedWorld`; the trait `Cooked` is gone, and every test of `tests/stream.rs` runs. `crates/asset-api/README.md` (D173),
-`crates/renderer/README.md` (D172), `crates/bundle/README.md` and the "Streaming" blocks
-of `crates/sim/README.md` and `crates/persist/README.md` are the contracts it builds on.
+`CookedWorld`; the trait `Cooked` is gone, and every test of `tests/stream.rs` runs.
+`crates/asset-api/README.md` (D173), `crates/renderer/README.md` (D172),
+`crates/bundle/README.md` and the "Streaming" blocks of `crates/sim/README.md` and
+`crates/persist/README.md` are the contracts it builds on.
 
 **Status of the shown frame: implemented.** Module `shown`, `WorldConfig::shown`,
 `Source::Render` and `ErrorPolicy::MILESTONE_2` are D162's, which adds to D131's surface.
@@ -2458,11 +2459,11 @@ D175" names what holds it.
   directory, whose atlas `Headless::start` writes (*What `stream-impl` changes*), and the
   client's local world as `lactose-app-client`'s `wire` builds it over a `CookedWorld` and a
   scene (decision 5.10). The client binary's own run is `Directed` until lane `characters`
-  gives it a store with loaders and a scene (`crates/app-client/README.md`, "Usage"). The lifecycle of `lactose-sim` decides what is wanted, from
-  the anchors, the pinned regions and the `StreamingTarget`s; the driver answers. Under
-  `Directed` a world loads what its frames carry, as before D175, and the driver's part is
-  the records of the regions that unload and the regions of a `Start::Loaded` (*A caller's
-  bundles*). A prediction world and a `Client` world have no driver (*The remote client*,
+  gives it a store with loaders and a scene (`crates/app-client/README.md`, "Usage"). The
+  lifecycle of `lactose-sim` decides what is wanted, from the anchors, the pinned regions
+  and the `StreamingTarget`s; the driver answers. Under `Directed` a world loads what its
+  frames carry, as before D175, and the driver's part is the records of the regions that
+  unload and the regions of a `Start::Loaded` (*A caller's bundles*). A prediction world and a `Client` world have no driver (*The remote client*,
   below).
 - **A region's load, in order.** `request(region, urgency)` records the request and does
   no more. Each step below begins from `Streamer::poll`, on the task that drives the
