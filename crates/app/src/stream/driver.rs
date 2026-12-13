@@ -1424,7 +1424,9 @@ impl Streamer {
         }
     }
 
-    /// Forgets each released try nothing can ask of any more.
+    /// Forgets each released try nothing can ask of any more. A try in flight asks of every
+    /// try it overlapped, a refused wider hold's among them, which no request keeps: once
+    /// it is refused, its request is owed a try by them.
     fn prune(&mut self) {
         let mut wanted: BTreeSet<TryId> = BTreeSet::new();
         for request in self.state.requests.values() {
@@ -1432,6 +1434,9 @@ impl Streamer {
                 wanted.insert(wait.try_id);
                 wanted.extend(wait.overlapped.iter().flatten());
             }
+        }
+        for entry in self.state.tries.values().filter(|entry| !entry.released) {
+            wanted.extend(&entry.overlaps);
         }
         self.state.tries.retain(|id, entry| !entry.released || wanted.contains(id));
     }

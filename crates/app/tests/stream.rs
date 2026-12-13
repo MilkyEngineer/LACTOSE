@@ -39,6 +39,7 @@ use lactose_task::Executor;
 mod failures;
 mod holds;
 mod order;
+mod retries;
 
 const A: RegionId = RegionId(1);
 const B: RegionId = RegionId(2);
@@ -73,6 +74,9 @@ struct Gated {
     held_back: u64,
     /// The `release` calls made.
     releases: u64,
+    /// Each `hold` call's set as it reached the store, and each `release` call's hold's
+    /// set, in call order: `true` for a hold.
+    log: Vec<(bool, AssetSet)>,
     /// Where set, `pinned` opens this asset and moves the generation just after it has
     /// answered `Pending` for it: a store that publishes between the answer and the next
     /// read of its generation.
@@ -106,6 +110,11 @@ impl Gate {
         let mut state = self.state();
         state.closed.remove(&asset);
         state.moves += 1;
+    }
+
+    /// The log of `hold` and `release` calls.
+    fn log(&self) -> Vec<(bool, AssetSet)> {
+        self.state().log.clone()
     }
 
     /// The live holds whose set names `asset`.
@@ -234,7 +243,9 @@ impl AssetResidency for Gate {
         state.held_back -= 1;
         drop(state);
         let hold = self.inner.hold(set, priority);
-        self.state().sets.insert(hold.to_bits(), (set.clone(), false));
+        let mut state = self.state();
+        state.sets.insert(hold.to_bits(), (set.clone(), false));
+        state.log.push((true, set.clone()));
         hold
     }
 
@@ -266,7 +277,9 @@ impl AssetResidency for Gate {
 
     fn release(&self, hold: HoldId) -> Result<()> {
         let mut state = self.state();
-        state.sets.remove(&hold.to_bits());
+        if let Some((set, _)) = state.sets.remove(&hold.to_bits()) {
+            state.log.push((false, set));
+        }
         state.releases += 1;
         drop(state);
         self.inner.release(hold)
@@ -479,11 +492,11 @@ fn unloadable() -> AssetId {
 /// [`Content::loads`] before it returns. Schemas of a registry of the components every
 /// world maintains.
 fn content(regions: &[RegionId]) -> Content {
-    content_naming(regions, None)
+    content_naming(regions, &[])
 }
 
-/// [`content`], with the set of region `unloadable_in`, if any, naming [`unloadable`] too.
-fn content_naming(regions: &[RegionId], unloadable_in: Option<RegionId>) -> Content {
+/// [`content`], with the set of each region of `naming` naming its asset too.
+fn content_naming(regions: &[RegionId], naming: &[(RegionId, AssetId)]) -> Content {
     let schemas = Arc::new(SchemaTable::from_registry(&registry()).unwrap());
     let migrations = Arc::new(Migrations::new());
     let mut assets: Vec<(AssetId, CookedAsset)> = Vec::new();
@@ -501,8 +514,8 @@ fn content_naming(regions: &[RegionId], unloadable_in: Option<RegionId>) -> Cont
     for (cell, &region) in regions.iter().enumerate() {
         assets.push((asset_of(region), blob()));
         let mut set = AssetSet::from_iter([asset_of(region), shared()]);
-        if unloadable_in == Some(region) {
-            set.insert(unloadable());
+        for &(_, asset) in naming.iter().filter(|&&(named, _)| named == region) {
+            set.insert(asset);
         }
         let baseline = Arc::new(Baseline::from_rows(set, [], []).unwrap());
         assets.push(RegionBaseline::cook(&baseline));
@@ -554,6 +567,11 @@ fn content_naming(regions: &[RegionId], unloadable_in: Option<RegionId>) -> Cont
         Arc::new(Gate { inner: Arc::new(store), state: Mutex::default(), opened: Condvar::new() });
     let cooked = CookedWorld { store: Arc::clone(&gate) as Arc<dyn AssetResidency>, layout };
     Content { cooked, gate, loads, faults, schemas, migrations, baselines, _store: (executor, io) }
+}
+
+/// The ID of `region`'s baseline in `content`, the one asset of its load's first hold.
+fn baseline_of(content: &Content, region: RegionId) -> AssetId {
+    RegionBaseline::id(content.baselines[&region].content_hash())
 }
 
 fn executor() -> Executor {
@@ -994,7 +1012,7 @@ fn a_stores_refusal_is_reported_once_and_tried_again() {
 /// kind is refused, and a region outside the layout is.
 #[test]
 fn a_region_with_no_loader_or_no_layout_entry_is_refused() {
-    let content = content_naming(&[A, C], Some(C));
+    let content = content_naming(&[A, C], &[(C, unloadable())]);
     let executor = executor();
     let mut driver =
         driver(&executor, &content, StreamBudget::UNBOUNDED, None, StreamPace::Lockstep);
