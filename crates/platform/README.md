@@ -630,7 +630,11 @@ destroy is caught too.
   and a rebuild right after a present, each image cleared to a colour its target is not,
   the target copied into its corner and that corner read back equal to the target, and the
   display-time report gives each id once and in order within its call's bound, where the
-  driver has a source. (`window`:
+  driver has a source. Each frame's graphics submit clears a 4096x4096 image 40 times ahead
+  of its target's clear, so that the target is written well after the present thread's
+  acquire returns: with a present's waits dropped from its submit on native Metal, the
+  present queue copies the target before the graphics queue clears it, and the first
+  readback differs, under Metal's validators, which report nothing. (`window`:
   `a_swapchain_on_the_window_is_made_resized_and_dropped_on_the_present_thread`, with
   `lactose-rhi-vulkan` as a dev-dependency and its `swapchain-copies` feature; each case
   passes, saying it skipped, where the device is `Unsupported`.)

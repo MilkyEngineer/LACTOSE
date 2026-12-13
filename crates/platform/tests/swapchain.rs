@@ -44,6 +44,14 @@ const TARGET: Extent = Extent { width: 8, height: 8 };
 /// The frames whose targets may be in flight at once, more than the swapchain's images, so
 /// that each present waits for an image and not for a target.
 const SLOTS: usize = 6;
+/// The lagging writer's image, cleared `LAG_CLEARS` times on the graphics queue ahead of each
+/// frame's target clear in the same submit: the target's clear then completes well after the
+/// present thread's acquire returns, so that a present whose submit did not wait for the
+/// frame's point would copy the target before it is written, and its readback would differ.
+/// Without it the 8x8 clear is done long before the present reads it, and the case passes
+/// with the present's waits dropped (reviewer-gpu's G1 on rhi-metal).
+const LAG: Extent = Extent { width: 4096, height: 4096 };
+const LAG_CLEARS: u64 = 40;
 /// The block of the drawable that row 182 asks the present thread to record.
 const BLOCK: Duration = Duration::from_secs(1);
 /// MoltenVK's message when no drawable came within its attempts: the minimised window's
@@ -742,6 +750,8 @@ struct Frames {
     crossing: bool,
     slots: Vec<Slot>,
     number: u64,
+    /// The lagging writer's image (`LAG`).
+    lag: ImageHandle,
 }
 
 impl Frames {
@@ -783,6 +793,16 @@ impl Frames {
                 Ok(Slot { target, encoder: None, free: None })
             })
             .collect::<Result<Vec<_>>>()?;
+        let lag = device.create_image(&ImageDesc {
+            label: "lagging writer",
+            format: made.format,
+            extent: LAG,
+            mips: 1,
+            layers: 1,
+            usage: ImageUsage::COLOUR,
+            memory: ImageMemory::Own,
+            sharing,
+        })?;
         let frames = Self {
             device: Arc::clone(device),
             present: present.clone(),
@@ -791,6 +811,7 @@ impl Frames {
             crossing,
             slots,
             number: 0,
+            lag,
         };
         Ok((frames, made))
     }
@@ -813,6 +834,15 @@ impl Frames {
         self.number += 1;
         let target = self.slots[at].target;
         let mut encoder = self.device.create_encoder(G, "frame")?;
+        // A transition from `Undefined` orders the clears after the last frame's on the queue.
+        encoder.transition_images(&[image_to(
+            self.lag,
+            on(ImageState::Undefined, G),
+            on(ImageState::ColourAttachment, G),
+        )]);
+        for at in 0..LAG_CLEARS {
+            clear(&mut *encoder, self.lag, colour(at));
+        }
         encoder.transition_images(&[image_to(
             target,
             on(ImageState::Undefined, G),
