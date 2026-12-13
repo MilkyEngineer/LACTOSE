@@ -36,6 +36,8 @@ use lactose_reflect::Registry;
 use lactose_sim::{RegionExport, RegionUrgency, ResidentAssets, TickInput};
 use lactose_task::Executor;
 
+mod holds;
+
 const A: RegionId = RegionId(1);
 const B: RegionId = RegionId(2);
 const C: RegionId = RegionId(3);
@@ -48,6 +50,8 @@ const C: RegionId = RegionId(3);
 struct Gate {
     inner: Arc<dyn AssetResidency>,
     state: Mutex<Gated>,
+    /// Signalled when `holding` opens.
+    opened: Condvar,
 }
 
 #[derive(Default)]
@@ -59,6 +63,18 @@ struct Gated {
     /// was not `Pending`.
     returned: Vec<AssetSet>,
     moves: u64,
+    /// While set, a `hold` call waits inside the gate before it reaches the store: a hold's
+    /// task in flight, as long as the test wants.
+    holding: bool,
+    /// The `hold` calls made, and those waiting at `holding` now.
+    holds: u64,
+    held_back: u64,
+    /// The `release` calls made.
+    releases: u64,
+    /// Where set, `pinned` opens this asset and moves the generation just after it has
+    /// answered `Pending` for it: a store that publishes between the answer and the next
+    /// read of its generation.
+    publish_after_pending: Option<AssetId>,
 }
 
 impl Gate {
@@ -84,6 +100,37 @@ impl Gate {
     /// The sets of the holds that have answered, in the order they first did.
     fn returned(&self) -> Vec<AssetSet> {
         self.state().returned.clone()
+    }
+
+    /// Keeps every `hold` call waiting from now until [`Gate::let_holds_in`].
+    fn hold_back(&self) {
+        self.state().holding = true;
+    }
+
+    fn let_holds_in(&self) {
+        self.state().holding = false;
+        self.opened.notify_all();
+    }
+
+    /// The `hold` calls made so far, those waiting at the gate among them.
+    fn holds(&self) -> u64 {
+        self.state().holds
+    }
+
+    /// The `hold` calls waiting at the gate now.
+    fn held_back(&self) -> u64 {
+        self.state().held_back
+    }
+
+    /// The `release` calls made so far.
+    fn releases(&self) -> u64 {
+        self.state().releases
+    }
+
+    /// Opens `asset`, closed, inside the next `pinned` that answers `Pending` for it, just
+    /// after the answer is made.
+    fn publish_after_pending(&self, asset: AssetId) {
+        self.state().publish_after_pending = Some(asset);
     }
 }
 
@@ -120,6 +167,14 @@ impl AssetCatalog for Gate {
 
 impl AssetResidency for Gate {
     fn hold(&self, set: &AssetSet, priority: LoadPriority) -> HoldId {
+        let mut state = self.state();
+        state.holds += 1;
+        state.held_back += 1;
+        while state.holding {
+            state = self.opened.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+        state.held_back -= 1;
+        drop(state);
         let hold = self.inner.hold(set, priority);
         self.state().sets.insert(hold.to_bits(), (set.clone(), false));
         hold
@@ -129,8 +184,13 @@ impl AssetResidency for Gate {
         let mut state = self.state();
         let (set, _) = state.sets.get(&hold.to_bits())?;
         let closed = set.iter().any(|asset| state.closed.contains(&asset));
+        let publish = state.publish_after_pending.filter(|&asset| set.contains(asset));
         drop(state);
         let answer = if closed { Readiness::Pending } else { self.inner.pinned(hold)? };
+        if closed && let Some(asset) = publish {
+            self.state().publish_after_pending = None;
+            self.open(asset);
+        }
         if !matches!(answer, Readiness::Pending) {
             state = self.state();
             let state = &mut *state;
@@ -145,7 +205,10 @@ impl AssetResidency for Gate {
     }
 
     fn release(&self, hold: HoldId) -> Result<()> {
-        self.state().sets.remove(&hold.to_bits());
+        let mut state = self.state();
+        state.sets.remove(&hold.to_bits());
+        state.releases += 1;
+        drop(state);
         self.inner.release(hold)
     }
 
@@ -351,7 +414,8 @@ fn content_naming(regions: &[RegionId], unloadable_in: Option<RegionId>) -> Cont
         panic!("the layout is published");
     };
     let layout = layout.downcast::<RegionLayout>().unwrap();
-    let gate = Arc::new(Gate { inner: Arc::new(store), state: Mutex::default() });
+    let gate =
+        Arc::new(Gate { inner: Arc::new(store), state: Mutex::default(), opened: Condvar::new() });
     let cooked = CookedWorld { store: Arc::clone(&gate) as Arc<dyn AssetResidency>, layout };
     Content { cooked, gate, loads, schemas, migrations, baselines, _store: (executor, io) }
 }
@@ -462,6 +526,18 @@ fn wait_until(driver: &mut Streamer, input: &mut TickInput, done: impl Fn() -> b
 
 fn near(distance: u32) -> RegionUrgency {
     RegionUrgency { priority: 0, distance }
+}
+
+/// Waits, a millisecond apart, until `done`, polling nothing: what a test does once its
+/// driver is gone.
+fn eventually(done: impl Fn() -> bool) {
+    for _ in 0..5_000 {
+        if done() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    panic!("what the test waited for did not come");
 }
 
 /// Decision 5.11 and the plan's proof for `stream-impl`: a region never enters before its
@@ -1006,11 +1082,5 @@ fn an_unload_keeps_its_records_and_the_region_loads_from_them() {
     assert!(driver.stored().is_empty(), "a loaded region is never stored");
 
     drop(driver);
-    for _ in 0..5_000 {
-        if content.cooked.store.stats().holds == 0 {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    panic!("the driver's holds outlived it");
+    eventually(|| content.cooked.store.stats().holds == 0);
 }

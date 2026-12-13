@@ -524,6 +524,37 @@ fn an_unload_whose_diff_fails_stops_the_run_without_the_server() {
     executor.shutdown();
 }
 
+/// "Streaming", *Holds*: the driver's end releases everything, on every path a driver is
+/// lost by, a step whose error gives no server back among them. The region the driver
+/// loaded holds the store until then.
+#[test]
+fn a_server_lost_to_a_failed_step_leaves_no_hold() {
+    let executor = executor(2);
+    let content = Content::new();
+    let store = Arc::clone(&content.cooked.store);
+    let before = store.stats().holds;
+    let server = server(&executor, anchored([100]), Start::Fresh, &content);
+    let (server, _) = step(&executor, server, TickInput::default());
+    let (mut server, out) = step(&executor, server, TickInput::default());
+    assert!(out.failures.is_empty(), "{out:?}");
+    assert_eq!(loaded(&server), BTreeSet::from([100]));
+    assert!(store.stats().holds > before, "the loaded region holds its set");
+    let config = RegionConfig { id: RegionId(9), seed: 9, mode: RegionMode::Simulated };
+    server.simulation_mut().world_mut().create_region(config).expect("the region");
+    let (server, _) = step(&executor, server, unload(9));
+    let error = try_step(&executor, server, TickInput::default()).err().expect("the diff fails");
+    assert!(error.server.is_none(), "the server is lost");
+    drop(error);
+    for _ in 0..5_000 {
+        if store.stats().holds == before {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert_eq!(store.stats().holds, before, "the lost driver's holds were released");
+    executor.shutdown();
+}
+
 /// The prediction key the binds tests give their entities, by `ordinal`.
 fn origin(ordinal: u32) -> PredictionKey {
     PredictionKey { player: PlayerId(3), input_tick: Tick(2), ordinal }
