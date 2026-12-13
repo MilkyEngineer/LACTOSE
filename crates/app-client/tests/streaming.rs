@@ -20,14 +20,14 @@ use lactose_app_client::{ClientPresent, ClientRender, GAME, client_loaders};
 use lactose_asset::{PackBuilder, Storage, Store};
 use lactose_asset_api::{Asset, AssetCatalog, LoadPriority, Readiness, UntypedHandle};
 use lactose_bundle::RegionLayout;
-use lactose_core::Result;
+use lactose_core::{ErrorKind, Result};
 use lactose_ecs::RegionId;
 use lactose_input_host::LatestSample;
 use lactose_io::{Io, IoConfig};
 use lactose_math::Scalar;
 use lactose_platform::present_thread;
 use lactose_present_api::{InstanceSink, PresentFrame};
-use lactose_renderer::StaticBlock;
+use lactose_renderer::{HeapLayout, Pipeline, SceneDesc, StaticBlock};
 use lactose_rhi_api::{Capabilities, Extent, QueuePath, SwapchainDesc};
 use lactose_scene_gen::{Field, Placement};
 use lactose_sim::{RegionAtlas, RegionControl, TickInput};
@@ -203,4 +203,38 @@ fn a_cooked_block_through_the_store_equals_the_builders() {
     io.shutdown();
     executor.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The present side takes the heap's first two slots (`HEAP`): a scene whose `heap.caller`
+/// leaves it fewer is refused before any renderer is made.
+#[test]
+fn a_scene_that_leaves_the_present_side_no_slots_is_refused() {
+    let (device, _control, _said) = null_device(Capabilities::LEAST);
+    let shaders = null_shaders();
+    for caller in [0, 1] {
+        let scene = SceneDesc {
+            static_instances: 64,
+            mesh_records: 16,
+            clusters: 64,
+            vertices: 1 << 12,
+            index_bytes: 1 << 12,
+            skin_vertices: 0,
+            materials: 16,
+            textures: 16,
+            texture_bytes: 1 << 20,
+            entries: 1 << 12,
+            triangles: [1 << 12; Pipeline::COUNT],
+            skinned_vertices: 0,
+            palette_bones: 0,
+            arrival_bytes: 1 << 20,
+            texture_lanes: 1,
+            heap: HeapLayout { caller, transients: 14 },
+            shaders: None,
+        };
+        let input = Arc::new(LatestSample::new());
+        let error = ClientRender::with_scene(&device, &shaders, &scene, input, None)
+            .err()
+            .expect("refused");
+        assert_eq!(error.kind(), ErrorKind::InvalidData, "caller {caller}: {error:?}");
+    }
 }

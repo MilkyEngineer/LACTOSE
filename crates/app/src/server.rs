@@ -1185,7 +1185,14 @@ impl Future for ServerSave<'_> {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::sync::PoisonError;
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use lactose_asset_api::{
+        AssetCatalog, AssetId, AssetResidency, AssetSet, Budgets, HoldId, LoadPriority,
+        PublishedAssets, Readiness, ResidencyStats, UntypedHandle, VersionTable,
+    };
+    use lactose_bundle::{LayoutEntry, RegionLayout};
+    use lactose_sim::RegionAtlas;
 
     use super::*;
     use crate::runtime::tests::SLOW_EXIT;
@@ -1210,6 +1217,111 @@ pub(crate) mod tests {
         assert_eq!(threads, 2, "three frame workers less the one reserved");
         server.shutdown();
         assert_eq!(*exited.0.lock().unwrap_or_else(PoisonError::into_inner), threads);
+        executor.shutdown();
+    }
+
+    /// A store that answers nothing: every lookup and every hold of an asset stays
+    /// `Pending`, as a gate that never opens.
+    #[derive(Default)]
+    struct Stalled {
+        holds: std::sync::Mutex<BTreeMap<u64, AssetSet>>,
+        next: AtomicU64,
+    }
+
+    impl PublishedAssets for Stalled {
+        fn request(&self, _: AssetId, _: AssetVersion, _: LoadPriority) {}
+
+        fn get(&self, _: AssetId, _: AssetVersion) -> Readiness<UntypedHandle> {
+            Readiness::Pending
+        }
+    }
+
+    impl AssetCatalog for Stalled {
+        fn request_newest(&self, _: AssetId, _: LoadPriority) {}
+
+        fn newest(&self, _: AssetId) -> Readiness<UntypedHandle> {
+            Readiness::Pending
+        }
+
+        fn resolve(&self, _: &AssetSet) -> Readiness<VersionTable> {
+            Readiness::Pending
+        }
+
+        fn generation(&self) -> u64 {
+            0
+        }
+    }
+
+    impl AssetResidency for Stalled {
+        fn hold(&self, set: &AssetSet, _: LoadPriority) -> HoldId {
+            let bits = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+            self.holds.lock().unwrap_or_else(PoisonError::into_inner).insert(bits, set.clone());
+            HoldId::from_bits(bits).expect("numbered from one")
+        }
+
+        fn pinned(&self, hold: HoldId) -> Option<Readiness<PinnedTable>> {
+            let holds = self.holds.lock().unwrap_or_else(PoisonError::into_inner);
+            holds.contains_key(&hold.to_bits()).then_some(Readiness::Pending)
+        }
+
+        fn release(&self, hold: HoldId) -> Result<()> {
+            let mut holds = self.holds.lock().unwrap_or_else(PoisonError::into_inner);
+            match holds.remove(&hold.to_bits()) {
+                Some(_) => Ok(()),
+                None => Err(Error::new(ErrorKind::NotFound, "no such hold")),
+            }
+        }
+
+        fn unload(&self, _: AssetId, _: AssetVersion) {}
+
+        fn set_budgets(&self, _: Budgets) {}
+
+        fn stats(&self) -> ResidencyStats {
+            ResidencyStats::default()
+        }
+    }
+
+    /// The wait's bound with a short limit: a `Lockstep` server whose pinned region's load
+    /// never ends fails a step with `ResourceExhausted` once the limit has passed, the
+    /// server kept, and the error names the region and what it waits on. No test waits
+    /// [`SETTLE_LIMIT`].
+    #[test]
+    fn a_wait_that_never_settles_fails_after_its_limit_and_keeps_the_server() {
+        const LIMIT: Duration = Duration::from_millis(200);
+        let entry = LayoutEntry { region: 1, x: 0, y: 0, seed: 1, baseline: 0x5eed };
+        let layout = RegionLayout::from_entries([entry]).unwrap();
+        let version = AssetVersion::from_bits(1).unwrap();
+        let layout = UntypedHandle::new(RegionLayout::ID, version, layout)
+            .downcast::<RegionLayout>()
+            .unwrap();
+        let mut config = WorldConfig::headless();
+        config.stream.pace = StreamPace::Lockstep;
+        config.regions = RegionControl::Anchored {
+            atlas: RegionAtlas::from_layout(&layout).unwrap(),
+            pinned: BTreeSet::from([RegionId(1)]),
+        };
+        let cooked = CookedWorld { store: Arc::new(Stalled::default()), layout };
+        let executor = Executor::builder().frame_workers(2).background_workers(1).build().unwrap();
+        let mut server = build_server(&executor, &EMPTY, config, Start::Fresh, cooked).unwrap();
+        server.core.limit = LIMIT;
+        let mut failed = None;
+        for _ in 0..3 {
+            let began = Instant::now();
+            match executor.block_on(server.step(&executor, TickInput::default())) {
+                Ok((next, _)) => server = next,
+                Err(error) => {
+                    failed = Some((error, began.elapsed()));
+                    break;
+                }
+            }
+        }
+        let (failed, waited) = failed.expect("a step waits for the pinned region and fails");
+        assert_eq!(failed.error.kind(), ErrorKind::ResourceExhausted, "{:?}", failed.error);
+        assert!(waited >= LIMIT, "{waited:?}");
+        let message = failed.error.to_string();
+        assert!(message.contains("region 1 waits on"), "{message}");
+        let server = failed.server.expect("a wait that ran out keeps the server");
+        server.shutdown();
         executor.shutdown();
     }
 }

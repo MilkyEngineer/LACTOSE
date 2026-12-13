@@ -81,7 +81,6 @@ fn loads(requests: &[RegionRequest]) -> BTreeSet<u64> {
 
 #[test]
 fn a_directed_unload_is_kept_and_a_fresh_load_takes_it_back() {
-    let log = capture();
     let executor = executor(2);
     let content = Content::new();
     let server = server(&executor, WorldConfig::headless(), Start::Fresh, &content);
@@ -607,6 +606,33 @@ fn the_binds_of_a_save_point_are_the_stores_and_the_worlds() {
     assert_eq!(server.simulation().world().alias(origin(1)), Some(ids[1]), "kept in the store");
     let (server, saved) = save(&executor, server);
     assert_eq!(binds_of(&server, &saved), BTreeMap::from([(origin(1), ids[1])]));
+    server.shutdown();
+    executor.shutdown();
+}
+
+/// `Loader::stage` would place one region's records over another's baseline, dropping what
+/// it cannot place: stored records whose region is not the one loading are refused
+/// (`StreamRefusal::Load`, `InvalidData`) and kept. Region 1's records under region 2's
+/// key fail the resume's first step with that kind, the server kept and the records
+/// still stored under 2.
+#[test]
+fn stored_records_that_name_another_region_are_refused_and_kept() {
+    let executor = executor(2);
+    let content = Content::new();
+    let original = server(&executor, WorldConfig::headless(), Start::Fresh, &content);
+    let (original, _) = step(&executor, original, load(&content, [1]));
+    let (original, mut saved) = save(&executor, original);
+    original.shutdown();
+    let records = saved.regions.remove(&RegionId(1)).expect("region 1 is saved");
+    assert_eq!(records_of(&records).region, RegionId(1));
+    saved.regions.insert(RegionId(2), records);
+
+    let resumed = server(&executor, WorldConfig::headless(), Start::Loaded(saved), &content);
+    let failed = try_step(&executor, resumed, TickInput::default()).err().expect("refused");
+    assert_eq!(failed.error.kind(), ErrorKind::InvalidData, "{:?}", failed.error);
+    let server = failed.server.expect("a refused load keeps the server");
+    assert_eq!(loaded(&server), BTreeSet::new());
+    assert_eq!(kept(&server), BTreeSet::from([2]), "the stored state is kept");
     server.shutdown();
     executor.shutdown();
 }

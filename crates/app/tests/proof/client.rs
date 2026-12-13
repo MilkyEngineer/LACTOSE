@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use lactose_app::{Client, ClientOutput, Start, TICK_PERIOD, WorldConfig, build_client};
 use lactose_asset::RegionBaseline;
-use lactose_asset_api::{AssetCatalog, LoadPriority, Readiness};
+use lactose_asset_api::{LoadPriority, Readiness};
 use lactose_bundle::ComponentData;
 use lactose_core::{ErrorKind, NetId, PlayerId, Result, StableKey, Tick};
 use lactose_ecs::{Executor, RegionId, RegionMode, World};
