@@ -36,6 +36,7 @@ use lactose_reflect::Registry;
 use lactose_sim::{RegionExport, RegionUrgency, ResidentAssets, TickInput};
 use lactose_task::Executor;
 
+mod failures;
 mod holds;
 
 const A: RegionId = RegionId(1);
@@ -75,6 +76,20 @@ struct Gated {
     /// answered `Pending` for it: a store that publishes between the answer and the next
     /// read of its generation.
     publish_after_pending: Option<AssetId>,
+    /// Where set, the gate answers one look as a store before D173's amendment does.
+    before_amendment: Option<BeforeAmendment>,
+    /// What each `newest` of a [`bad`] asset answered, in call order: whether `Pending`.
+    newest_of_bad: Vec<(AssetId, bool)>,
+}
+
+/// A look answered as a store answers `pinned` by `resolve`'s rule alone (C15): the first
+/// look at a hold naming both [`bad`] assets, made while the higher has failed and the lower
+/// is still loading, answers the higher's failure. Inside that call, after the answer is
+/// made, the gate lets the lower's load end and waits for its failure.
+struct BeforeAmendment {
+    faults: Arc<Faults>,
+    /// The failure that look answered.
+    answered: Option<AssetFailure>,
 }
 
 impl Gate {
@@ -127,6 +142,43 @@ impl Gate {
         self.state().releases
     }
 
+    /// Answers the next look that meets [`BeforeAmendment`]'s case as it says.
+    fn answer_before_amendment(&self, faults: &Arc<Faults>) {
+        let faults = Arc::clone(faults);
+        self.state().before_amendment = Some(BeforeAmendment { faults, answered: None });
+    }
+
+    /// The failure the look [`BeforeAmendment`] made answered, once it has.
+    fn answered_before_amendment(&self) -> Option<AssetFailure> {
+        self.state().before_amendment.as_ref().and_then(|before| before.answered)
+    }
+
+    fn as_before_amendment(
+        &self,
+        set: &AssetSet,
+        answer: Readiness<PinnedTable>,
+    ) -> Readiness<PinnedTable> {
+        let [lower, higher] = bad_tags();
+        let mut state = self.state();
+        let Some(before) = &mut state.before_amendment else { return answer };
+        if before.answered.is_some()
+            || !matches!(answer, Readiness::Pending)
+            || !(set.contains(bad(lower)) && set.contains(bad(higher)))
+        {
+            return answer;
+        }
+        let Readiness::Failed(failure) = self.inner.newest(bad(higher)) else { return answer };
+        if !matches!(self.inner.newest(bad(lower)), Readiness::Pending) {
+            return answer;
+        }
+        before.answered = Some(failure);
+        let faults = Arc::clone(&before.faults);
+        drop(state);
+        faults.open(lower);
+        eventually(|| matches!(self.inner.newest(bad(lower)), Readiness::Failed(_)));
+        Readiness::Failed(failure)
+    }
+
     /// Opens `asset`, closed, inside the next `pinned` that answers `Pending` for it, just
     /// after the answer is made.
     fn publish_after_pending(&self, asset: AssetId) {
@@ -150,10 +202,15 @@ impl AssetCatalog for Gate {
     }
 
     fn newest(&self, id: AssetId) -> Readiness<UntypedHandle> {
-        if self.state().closed.contains(&id) {
-            return Readiness::Pending;
+        let answer = if self.state().closed.contains(&id) {
+            Readiness::Pending
+        } else {
+            self.inner.newest(id)
+        };
+        if [bad(1), bad(2)].contains(&id) {
+            self.state().newest_of_bad.push((id, matches!(answer, Readiness::Pending)));
         }
-        self.inner.newest(id)
+        answer
     }
 
     fn resolve(&self, set: &AssetSet) -> Readiness<VersionTable> {
@@ -185,8 +242,10 @@ impl AssetResidency for Gate {
         let (set, _) = state.sets.get(&hold.to_bits())?;
         let closed = set.iter().any(|asset| state.closed.contains(&asset));
         let publish = state.publish_after_pending.filter(|&asset| set.contains(asset));
+        let set = set.clone();
         drop(state);
         let answer = if closed { Readiness::Pending } else { self.inner.pinned(hold)? };
+        let answer = self.as_before_amendment(&set, answer);
         if closed && let Some(asset) = publish {
             self.state().publish_after_pending = None;
             self.open(asset);
@@ -279,6 +338,8 @@ struct Content {
     gate: Arc<Gate>,
     /// Open unless a test closes it.
     loads: Arc<Loads>,
+    /// The loads of [`bad`] assets, each open unless a test closes it.
+    faults: Arc<Faults>,
     schemas: Arc<SchemaTable>,
     migrations: Arc<Migrations>,
     /// Each region's baseline, as cooked.
@@ -335,6 +396,75 @@ fn missing(region: RegionId) -> AssetId {
 /// A kind `lactose_app::simulation_loaders` names, published from the index with no
 /// loader registered, under this ID, which the set of the region [`content_naming`] is
 /// given names.
+/// One of two published assets whose loads fail (`InvalidData`) once [`Faults`] lets them,
+/// named by no baseline: what a resident brings that the store cannot load.
+fn bad(tag: u8) -> AssetId {
+    AssetId::from_name(&format!("stream_test/bad/{tag}"))
+}
+
+/// The two [`bad`] tags, the lower ID's first.
+fn bad_tags() -> [u8; 2] {
+    if bad(1) < bad(2) { [1, 2] } else { [2, 1] }
+}
+
+/// The kind of [`bad`] assets, whose loader fails.
+struct BadAsset;
+
+impl Asset for BadAsset {
+    const KIND: AssetKind = AssetKind::from_name("stream_test/bad");
+    const FORMAT_VERSION: u32 = 1;
+}
+
+/// What keeps each [`bad`] asset's load from ending, by its tag, its one byte.
+#[derive(Default)]
+struct Faults {
+    closed: Mutex<BTreeSet<u8>>,
+    opened: Condvar,
+}
+
+impl Faults {
+    fn closed(&self) -> std::sync::MutexGuard<'_, BTreeSet<u8>> {
+        self.closed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Closes both tags until the guard is dropped, a failed assertion included.
+    fn close(&self) -> FaultsClosed<'_> {
+        self.closed().extend([1, 2]);
+        FaultsClosed(self)
+    }
+
+    fn open(&self, tag: u8) {
+        self.closed().remove(&tag);
+        self.opened.notify_all();
+    }
+}
+
+/// [`Faults`] closed: dropping it opens both tags.
+#[must_use = "the faults open again where the guard is dropped"]
+struct FaultsClosed<'a>(&'a Faults);
+
+impl Drop for FaultsClosed<'_> {
+    fn drop(&mut self) {
+        self.0.open(1);
+        self.0.open(2);
+    }
+}
+
+/// The bad kind's loader: waits for its asset's tag, then fails.
+struct BadLoader(Arc<Faults>);
+
+impl Loader for BadLoader {
+    type Asset = BadAsset;
+
+    fn load(&self, bytes: &[u8], _: &[AssetId]) -> Result<BadAsset> {
+        let mut closed = self.0.closed();
+        while closed.contains(&bytes[0]) {
+            closed = self.0.opened.wait(closed).unwrap_or_else(PoisonError::into_inner);
+        }
+        Err(Error::new(ErrorKind::InvalidData, "a bad asset"))
+    }
+}
+
 fn unloadable() -> AssetId {
     AssetId::from_name("stream_test/unloadable")
 }
@@ -358,6 +488,9 @@ fn content_naming(regions: &[RegionId], unloadable_in: Option<RegionId>) -> Cont
     let mut assets: Vec<(AssetId, CookedAsset)> = Vec::new();
     for id in [shared(), stray()] {
         assets.push((id, blob()));
+    }
+    for tag in [1, 2] {
+        assets.push((bad(tag), CookedAsset::new::<BadAsset>(vec![tag], [])));
     }
     // An anim clip's kind, which the test's store has no loader for: index-only.
     let clip = CookedAsset::new::<lactose_anim::Clip>(vec![1, 2, 3, 4], []);
@@ -401,7 +534,9 @@ fn content_naming(regions: &[RegionId], unloadable_in: Option<RegionId>) -> Cont
     let path = dir.join("content.pack");
     executor.block_on(io.replace(path.clone(), pack)).unwrap();
     let loads = Arc::new(Loads::default());
+    let faults = Arc::new(Faults::default());
     let loaders = vec![
+        ErasedLoader::new(BadLoader(Arc::clone(&faults))),
         ErasedLoader::new(BlobLoader(Arc::clone(&loads))),
         ErasedLoader::new(RegionLayoutLoader),
     ];
@@ -417,7 +552,7 @@ fn content_naming(regions: &[RegionId], unloadable_in: Option<RegionId>) -> Cont
     let gate =
         Arc::new(Gate { inner: Arc::new(store), state: Mutex::default(), opened: Condvar::new() });
     let cooked = CookedWorld { store: Arc::clone(&gate) as Arc<dyn AssetResidency>, layout };
-    Content { cooked, gate, loads, schemas, migrations, baselines, _store: (executor, io) }
+    Content { cooked, gate, loads, faults, schemas, migrations, baselines, _store: (executor, io) }
 }
 
 fn executor() -> Executor {
