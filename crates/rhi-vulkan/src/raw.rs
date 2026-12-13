@@ -792,6 +792,8 @@ fn device(
     let Some((graphics_family, compute)) = families(&family_props) else {
         return Err(unsupported(format!("{adapter} has no family that draws and computes")));
     };
+    #[cfg(test)]
+    let compute = compute.filter(|_| !COMPUTE_ON_GRAPHICS.get());
     let present = match &partial.surface {
         Some(surface) => {
             let presents = (0..family_props.len() as u32)
@@ -1051,6 +1053,10 @@ thread_local! {
     /// A unit test's ask that the devices this thread makes serve the present role from the
     /// graphics queue where its family presents, as a driver of one queue does.
     pub(crate) static PRESENT_ON_GRAPHICS: core::cell::Cell<bool> =
+        const { core::cell::Cell::new(false) };
+    /// A unit test's ask that the devices this thread makes serve the compute role from the
+    /// graphics queue, as a driver of one queue does.
+    pub(crate) static COMPUTE_ON_GRAPHICS: core::cell::Cell<bool> =
         const { core::cell::Cell::new(false) };
 }
 

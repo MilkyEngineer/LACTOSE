@@ -837,6 +837,11 @@ impl VulkanSwapchain {
 
     /// Waits, with no lock held, until `deadline` for a point a present's walk left
     /// undecided; whether to walk again.
+    ///
+    /// A point reached is folded into the records, as `wait_timeline` folds one, so that the
+    /// next walk finds it decided: a point whose promise has completed is decided by its
+    /// timeline's known value alone, and without the fold the walk would find it undecided
+    /// again, and the present would turn without waiting until another reader folded it.
     fn wait_point(&self, point: TimelinePoint, deadline: Instant) -> Result<bool> {
         let Some(object) = self.shared.timelines.resolve(point.timeline) else {
             // Destroyed meanwhile: the next walk refuses it.
@@ -852,7 +857,22 @@ impl VulkanSwapchain {
         let nanos = u64::try_from(left.as_nanos()).unwrap_or(u64::MAX);
         // SAFETY: the count keeps the semaphore alive through the wait, which is bounded.
         match unsafe { self.device().wait_semaphores(&info, nanos) } {
-            Ok(()) | Err(vk::Result::TIMEOUT) => Ok(true),
+            Ok(()) => {
+                let mut records = self.shared.records();
+                // A timeline destroyed and its handle's slot reused since the resolve is
+                // another timeline, which this wait says nothing of.
+                if self
+                    .shared
+                    .timelines
+                    .resolve(point.timeline)
+                    .is_some_and(|now| Arc::ptr_eq(&now, &object))
+                {
+                    records.fold_timeline(point.timeline, point.value);
+                    records.settle();
+                }
+                Ok(true)
+            }
+            Err(vk::Result::TIMEOUT) => Ok(true),
             Err(error) => Err(self.failed(error, "vkWaitSemaphores")),
         }
     }
@@ -1375,8 +1395,9 @@ mod tests {
     //! The pure parts with no device: the empty surface, the drain of the display-time
     //! history and its ids. Then, on a driver, what no safe call can reach: an acquire
     //! semaphore reused under a pending wait, a drop that leaks, an injected failure of a
-    //! resize, the walk a frame thread's submit decides, which a counter shows, and the timed
-    //! waits against a driver that returns early.
+    //! resize, the walk a frame thread's submit decides and the walk a completed promise's
+    //! fold decides, which a counter shows, and the timed waits against a driver that returns
+    //! early.
 
     use std::panic::AssertUnwindSafe;
     use std::sync::atomic::Ordering;
@@ -1399,6 +1420,7 @@ mod tests {
         read_history, usage, widen,
     };
     use crate::encoder::VulkanEncoder;
+    use crate::records::Release;
     use crate::submit::{FAILING, SPARED};
     use crate::{VulkanDevice, lock};
 
@@ -2421,6 +2443,88 @@ mod tests {
         drop(swapchain);
         drop(device);
         assert_eq!(breaches(&kept), Vec::<String>::new());
+    }
+
+    /// A present whose submit waits, through a graphics submit H, for a point x whose promise,
+    /// a compute submit C, has completed with nothing reading x since, is decided once H's
+    /// other wait, a host point signalled 500 ms in, is reached: its walk finds x undecided
+    /// once, the wait that finds x reached folds it, and the next walk finds the host point
+    /// undecided and sleeps on it. Without the fold the walk finds x undecided at each turn
+    /// and the present thread turns for the whole wait, thousands of walks. On the queues the
+    /// device gives, with the present role on the graphics queue, and with the compute and
+    /// present roles both there, as a driver of one queue serves them.
+    #[test]
+    #[ignore = "needs a Vulkan driver: cargo xtask gpu"]
+    fn a_present_behind_a_completed_promise_sleeps_until_its_point() {
+        /// The most walks the present may leave undecided: x once and the host point once,
+        /// and a few more for a driver whose wait returns early.
+        const FEW: usize = 16;
+        let test = "a_present_behind_a_completed_promise_sleeps_until_its_point";
+        for (compute_on_graphics, present_on_graphics) in
+            [(false, false), (false, true), (true, true)]
+        {
+            let kept = Arc::new(Kept::default());
+            crate::raw::COMPUTE_ON_GRAPHICS.set(compute_on_graphics);
+            crate::raw::PRESENT_ON_GRAPHICS.set(present_on_graphics);
+            let made = device(&kept, test);
+            crate::raw::COMPUTE_ON_GRAPHICS.set(false);
+            crate::raw::PRESENT_ON_GRAPHICS.set(false);
+            let Some(device) = made else { return };
+            let shared = Arc::clone(device.shared());
+            let mut swapchain = VulkanSwapchain::new(&shared, SMALL).expect("a swapchain");
+            let on = shared.queue_of(QueueRole::Compute);
+            let case =
+                format!("C on queue {on}, H on queue 0, the present on queue {}", swapchain.queue);
+            let timeline = || device.create_timeline(0).expect("a timeline");
+            let (c, x, g, t) = (timeline(), timeline(), timeline(), timeline());
+            let compute = Submit { encoders: &mut [], waits: &[at(c, 1)], signals: &[at(x, 1)] };
+            device.submit(QueueRole::Compute, compute).expect("C");
+            let seq = shared.records().queues[on].received;
+            let graphics =
+                Submit { encoders: &mut [], waits: &[at(x, 1), at(g, 1)], signals: &[at(t, 1)] };
+            device.submit(G, graphics).expect("H");
+            device.signal_timeline(at(c, 1)).expect("c");
+            // C completes, read from its queue's own timeline: a wait for x would fold x into
+            // the records, and the walk would find it decided.
+            let completed = Instant::now() + BOUND * 2;
+            while shared.records().queues[on].known < seq {
+                assert!(Instant::now() < completed, "{case}: C not complete in {:?}", BOUND * 2);
+                std::thread::sleep(Duration::from_millis(1));
+                let read = shared.read_queues();
+                shared.records().fold(&read, &[]);
+            }
+            let walked = {
+                let _queue = lock(&shared.queues[swapchain.queue]);
+                shared.records().release(swapchain.queue, &[at(t, 1)]).expect("a walk")
+            };
+            if walked != Release::Undecided(at(x, 1)) {
+                eprintln!("{test}: {case}: skipped, the walk finds {walked:?}, not x undecided");
+                continue;
+            }
+            let image = image(&mut swapchain);
+            let mut encoders = [presentable(&device, image)];
+            let start = UNDECIDED.load(Ordering::Relaxed);
+            let presented = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(500));
+                    device.signal_timeline(at(g, 1)).expect("g");
+                });
+                let submit = Submit { encoders: &mut encoders, waits: &[at(t, 1)], signals: &[] };
+                swapchain.present(image, submit)
+            });
+            let undecided = UNDECIDED.load(Ordering::Relaxed) - start;
+            eprintln!("{test}: {case}: {undecided} walks undecided over a wait of 500 ms");
+            assert_eq!(presented.expect("a present"), Presented::Shown, "{case}");
+            assert!(
+                (1..=FEW).contains(&undecided),
+                "{case}: {undecided} walks undecided over a wait of 500 ms, not 1 to {FEW}"
+            );
+            drop(swapchain);
+            drop(encoders);
+            drop(shared);
+            drop(device);
+            assert_eq!(breaches(&kept), Vec::<String>::new(), "{case}");
+        }
     }
 
     /// A present the presentation engine refused with nothing enqueued, injected, is
