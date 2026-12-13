@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 use lactose_app::{
     CookedWorld, Draw, Finished, FrameCounts, FrameTime, Game, KindCounts, PresentLane,
     PresentReport, PresentSide, Region, RegionScene, RenderSide, Rendered, Server, Shown,
-    ShownError, ShownKept, Start, Stopped, Submitted, TARGETS, TICK_PERIOD, TargetIndex,
-    WorldConfig, build_shown,
+    ShownError, ShownKept, Start, Stopped, StreamRefusal, Submitted, TARGETS, TICK_PERIOD,
+    TargetIndex, WorldConfig, build_shown,
 };
 use lactose_asset_api::UntypedHandle;
 use lactose_core::{Error, ErrorKind, Handle, Result, StableKey, Tick};
@@ -46,7 +46,7 @@ use lactose_sim::TickInput;
 use lactose_task::{ChaosConfig, Executor, JobContext, JobRun, WorkerClass};
 
 use crate::frame::support::{
-    Answer, Call, E1, Rig, SERIAL, TICK_HOOK, WAIT_BOUND, When, bounded, lock,
+    Answer, Call, E1, REGION, Rig, SERIAL, TICK_HOOK, WAIT_BOUND, When, bounded, joined, lock,
 };
 
 const GRAPHICS: QueueRole = QueueRole::Graphics;
@@ -810,6 +810,48 @@ fn criterion_3b_a_frame_s_draw_overlaps_the_next_tick() {
     *lock(&TICK_HOOK) = None;
     assert!(rig.script.with(|plan| plan.draw_met && plan.tick_met));
     assert_eq!(rig.shown().server().tick(), next);
+    rig.stop();
+}
+
+/// The scene is presentation, not simulation: a shown world under `Lockstep` whose scene
+/// refuses every admission hashes equal at every tick to the headless world of the same
+/// game, configuration and frames. Each drawn frame's turn reports the refusal, and no
+/// call of the scene's turn runs while a call of the render side does: the flag the
+/// scripted side raises around each of its calls is down at every `admit`.
+#[test]
+fn a_lockstep_shown_world_whose_scene_refuses_every_admission_hashes_as_a_headless_one() {
+    let (mut rig, mut headless, _stores) = Rig::streamed(2);
+    rig.script.with(|plan| plan.refuse_admits = true);
+    let mut frames = joined();
+    let mut refused = 0;
+    for _ in 0..40 {
+        let (output, rendered) = rig.try_step_output(Some(E1)).expect("the shown step");
+        let frame = frames(Tick(headless.tick().0 + 1)).expect("a frame");
+        let stepped = rig.executor.block_on(headless.step(&rig.executor, frame));
+        let (stepped, _) = stepped.expect("the headless step");
+        headless = stepped;
+        let shown = rig.shown().server();
+        assert_eq!(shown.tick(), headless.tick());
+        assert_eq!(
+            shown.hash().expect("hash"),
+            headless.hash().expect("hash"),
+            "{:?}",
+            shown.tick()
+        );
+        let regions = |server: &Server| server.simulation().world().regions().collect::<Vec<_>>();
+        assert_eq!(regions(shown), regions(&headless));
+        if matches!(rendered, Rendered::Drew { .. }) {
+            let scene = StreamRefusal::Scene { region: REGION, kind: ErrorKind::ResourceExhausted };
+            refused += usize::from(output.refusals.contains(&scene));
+        }
+    }
+    assert!(rig.shown().server().simulation().world().regions().any(|region| region == REGION));
+    assert!(refused >= 1, "the turn reported its refusal");
+    let (calls, overlapped) =
+        rig.script.with(|plan| (plan.scene_calls, plan.scene_calls_while_rendering));
+    assert!(calls >= 1, "the scene was offered the region");
+    assert_eq!(overlapped, 0, "no call of the turn beside a call of the render side");
+    headless.shutdown();
     rig.stop();
 }
 
