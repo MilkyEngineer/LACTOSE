@@ -2452,8 +2452,7 @@ impl Fillers {
 /// The filler thread: for each frame `gone` names, dispatches of `rounds` submitted, each
 /// waiting for the frame's completion, [`FILL_FLIGHT`] kept in flight until `stop`, and at
 /// most [`FILL_MOST`]; then the count submitted and those still in flight sent back, unwaited.
-/// The first is submitted even where `stop` came first, so that every interval holds one
-/// however late the thread runs. It ends, handing back what it holds, when `gone` closes.
+/// It ends, handing back what it holds, when `gone` closes.
 #[cfg(target_os = "macos")]
 fn keep_filling(
     mut dispatches: Dispatches,
@@ -2469,10 +2468,7 @@ fn keep_filling(
         let mut flight = VecDeque::with_capacity(FILL_FLIGHT);
         let mut count = 0;
         loop {
-            while flight.len() < FILL_FLIGHT
-                && count < FILL_MOST
-                && (count == 0 || !stop.load(Ordering::Acquire))
-            {
+            while flight.len() < FILL_FLIGHT && count < FILL_MOST && !stop.load(Ordering::Acquire) {
                 flight.push_back(dispatches.submit(rounds, Some(frame)));
                 count += 1;
             }
