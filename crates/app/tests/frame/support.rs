@@ -21,8 +21,8 @@ use game_sim::Orbit;
 use lactose_app::{
     CookedWorld, CrateRegistration, Draw, Finished, FrameCounts, FrameTime, Game, PresentLane,
     PresentReport, PresentSide, Region, RegionScene, RenderSide, Rendered, Server, Shown,
-    ShownError, ShownKept, ShownOutput, ShownStats, Start, StepOutput, StreamPace, Submitted,
-    TICK_PERIOD, TargetIndex, WorldConfig, build_server, build_shown,
+    ShownError, ShownKept, ShownOutput, ShownStats, Start, StepOutput, Stopped, StreamPace,
+    Submitted, TICK_PERIOD, TargetIndex, WorldConfig, build_server, build_shown, show_again,
 };
 use lactose_asset_api::{Asset, AssetId, AssetKind, AssetRef, AssetSet, UntypedHandle};
 use lactose_bundle::Baseline;
@@ -286,6 +286,9 @@ pub struct Plan {
     /// The scene's calls made, and those made while a render side's call ran.
     pub scene_calls: u32,
     pub scene_calls_while_rendering: u32,
+    /// The sinks and the render sides dropped.
+    pub sinks_dropped: u32,
+    pub renders_dropped: u32,
 }
 
 /// The script both sides and the tick's system share with the test.
@@ -454,6 +457,18 @@ impl InstanceSink for LoggingSink {
 
     fn end(&mut self) {
         self.script.log(Call::End { rows: self.rows.load(Ordering::Relaxed) });
+    }
+}
+
+impl Drop for LoggingSink {
+    fn drop(&mut self) {
+        self.script.with(|plan| plan.sinks_dropped += 1);
+    }
+}
+
+impl Drop for ScriptedRender {
+    fn drop(&mut self) {
+        self.script.with(|plan| plan.renders_dropped += 1);
     }
 }
 
@@ -738,6 +753,7 @@ pub struct Rig {
     present: Option<JoinHandle<()>>,
     /// Present calls queued, as the frames reported them.
     queued: u64,
+    shared: bool,
 }
 
 impl Rig {
@@ -779,7 +795,8 @@ impl Rig {
         let render = Box::new(ScriptedRender::new(Arc::clone(&script), setup.shared));
         let shown = build_shown(&executor, &GAME, config, Start::Fresh, cooked, render, lane)
             .expect("the shown world");
-        Self { executor, script, shown: Some(shown), frames, present: Some(present), queued: 0 }
+        let (present, shared) = (Some(present), setup.shared);
+        Self { executor, script, shown: Some(shown), frames, present, queued: 0, shared }
     }
 
     /// A shown world over a store of [`REGION`], `Anchored` with the region pinned, under
@@ -981,6 +998,31 @@ impl Rig {
         let render = stopped.render;
         self.executor.clone().shutdown();
         render
+    }
+
+    /// Ends the render side as [`stop`](Self::stop) does and waits for the present thread,
+    /// and hands back what `Shown::stop` resolved with: the world, now the test's, and the
+    /// render side. The rig holds no world until [`show_again`](Self::show_again).
+    pub fn stop_kept(&mut self) -> Stopped {
+        let shown = self.shown.take().expect("the rig holds its world");
+        let stopped = bounded(&self.executor, shown.stop(), "the stop").expect("the stop");
+        self.script.until("the present side's close", |plan| plan.closed);
+        if let Some(present) = self.present.take() {
+            present.join().expect("the present thread");
+        }
+        stopped
+    }
+
+    /// Shows `server` again through a new scripted render side and present thread, which
+    /// log into the rig's script: what a recovery does after [`stop_kept`](Self::stop_kept).
+    pub fn show_again(&mut self, server: Server) -> Result<()> {
+        assert!(self.shown.is_none(), "the rig's world was stopped");
+        self.script.with(|plan| plan.closed = false);
+        let (lane, present) = present_thread(Arc::clone(&self.script));
+        let render = Box::new(ScriptedRender::new(Arc::clone(&self.script), self.shared));
+        self.present = Some(present);
+        self.shown = Some(show_again(server, render, lane)?);
+        Ok(())
     }
 
     /// The world, taken out: a test that drives a run itself.

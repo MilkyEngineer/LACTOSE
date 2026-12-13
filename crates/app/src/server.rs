@@ -71,6 +71,10 @@ struct Core {
     poll: Duration,
     solver: SolverExit,
     policy: ErrorPolicy,
+    /// A shown world's bound on deferring its passes, `WorldConfig::log_retention` less
+    /// [`CATCH_UP_CAP`] as its build computed it, which `show_again` reads again; `None` for
+    /// a world [`build_server`] built.
+    shown: Option<u32>,
 }
 
 /// The driver's part of a frame whose step failed before the simulation ran: its bundles,
@@ -219,6 +223,7 @@ pub(crate) fn build_world(
         poll: POLL_INTERVAL,
         solver,
         policy: if shown { ErrorPolicy::MILESTONE_2 } else { ErrorPolicy::MILESTONE_1 },
+        shown: shown.then(|| config.log_retention.saturating_sub(CATCH_UP_CAP)),
     };
     Ok(Server { simulation, core })
 }
@@ -523,6 +528,16 @@ impl Server {
         let Self { simulation, core } = self;
         drop(simulation);
         core.solver.wait();
+    }
+
+    /// A shown world's bound on deferring, or `None` for a world `build_server` built.
+    pub(crate) fn shown_bound(&self) -> Option<u32> {
+        self.core.shown
+    }
+
+    /// Tells the streaming driver that the scene is a new one (`Streamer::forget_epoch`).
+    pub(crate) fn new_scene(&mut self) {
+        self.core.stream.forget_epoch();
     }
 
     /// The scene's turn of a shown frame that draws (`Streamer::sync_scene`).

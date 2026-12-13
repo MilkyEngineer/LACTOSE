@@ -246,6 +246,13 @@ impl Streamer {
         refusals.push(refusal);
     }
 
+    /// Clears the record of the scene's epoch, so that the next turn's step 1 takes the
+    /// scene as one made anew whatever its `epoch` reads: `show_again`, for a world given a
+    /// new render side, whose count owes the lost one's nothing.
+    pub(crate) fn forget_epoch(&mut self) {
+        self.scene.epoch = None;
+    }
+
     fn forget_scene(&mut self, region: RegionId) {
         let records = &mut self.scene;
         records.offered.remove(&region);

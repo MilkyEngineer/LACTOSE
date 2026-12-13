@@ -14,7 +14,7 @@ use super::support::{Answer, Call, E1, GAME, REGION, Rig, Setup, bounded, drew, 
 use crate::headless::InMemory;
 
 /// The render side's calls, as short names a test lists: `begin+` is a full pass's begin.
-fn shape(calls: &[Call]) -> Vec<String> {
+pub(super) fn shape(calls: &[Call]) -> Vec<String> {
     calls
         .iter()
         .filter(|call| call.is_render() || matches!(call, Call::Begin(_) | Call::End { .. }))
@@ -34,7 +34,10 @@ fn shape(calls: &[Call]) -> Vec<String> {
 
 /// One step after the present calls queued before it have returned, so that every
 /// decision finds the call in flight returned: what it rendered and the calls it made.
-fn step(rig: &mut Rig, window: Option<lactose_rhi_api::Extent>) -> (Rendered, Vec<String>) {
+pub(super) fn step(
+    rig: &mut Rig,
+    window: Option<lactose_rhi_api::Extent>,
+) -> (Rendered, Vec<String>) {
     rig.settle();
     let rendered = rig.step(window);
     let calls = rig.script.take_calls();
@@ -48,7 +51,7 @@ fn step(rig: &mut Rig, window: Option<lactose_rhi_api::Extent>) -> (Rendered, Ve
     (rendered, shape(&calls))
 }
 
-fn calls(names: &[&str]) -> Vec<String> {
+pub(super) fn calls(names: &[&str]) -> Vec<String> {
     names.iter().map(|name| (*name).to_owned()).collect()
 }
 

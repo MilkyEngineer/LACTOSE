@@ -317,9 +317,11 @@ pub trait RegionScene {
     /// Lets `region` go. `NotFound` for a region the scene does not hold.
     fn release(&mut self, region: RegionId) -> Result<()>;
 
-    /// A count that changes whenever the object makes its scene anew, as after a lost
-    /// device, and at no other time. The driver reads it at the start of each turn and
-    /// admits every loaded region again when it has moved.
+    /// A count that changes whenever the object makes its scene anew in place, and at no
+    /// other time. The driver reads it at the start of each turn and admits every loaded
+    /// region again when it has moved. An object made new for a world shown again
+    /// (`show_again`, after a lost device) owes the count nothing: `show_again` clears the
+    /// driver's record of it, and the turn that follows admits every loaded region.
     fn epoch(&self) -> u64;
 }
 
