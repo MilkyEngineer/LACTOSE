@@ -1787,3 +1787,30 @@ fn no_baseline(region: RegionId) -> Error {
         format!("region {} has no recorded baseline: it was not loaded through a bundle", region.0),
     )
 }
+
+#[cfg(test)]
+impl Streamer {
+    /// Makes the newest diff of `region` end only once `gate` has resolved, for a test
+    /// that orders the ends of diffs against each other and against a save. The diff runs
+    /// as before; only its end, as the driver sees it, waits.
+    pub(crate) fn gate_diff(
+        &mut self,
+        region: RegionId,
+        gate: impl Future<Output = ()> + Send + 'static,
+    ) {
+        let executor = self.executor.clone();
+        let diff = self.state.diffs.get_mut(&region).and_then(|diffs| diffs.last_mut());
+        let diff = diff.expect("a diff of the region runs");
+        let placeholder = executor.spawn(WorkerClass::Background, std::future::pending());
+        let diffing = std::mem::replace(&mut diff.task, placeholder);
+        diff.task = executor.spawn(WorkerClass::Background, async move {
+            gate.await;
+            diffing.await.and_then(|records| records)
+        });
+    }
+
+    /// The diffs of `region` that have not ended.
+    pub(crate) fn diffs_of_region(&self, region: RegionId) -> usize {
+        self.state.diffs.get(&region).map_or(0, Vec::len)
+    }
+}

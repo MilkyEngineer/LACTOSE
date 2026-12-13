@@ -1222,7 +1222,7 @@ pub(crate) mod tests {
     }
 
     /// A store that answers nothing: every lookup and every hold of an asset stays
-    /// `Pending`, as a gate that never opens.
+    /// `Pending`, as a gate that never opens. Its `holds` counts the holds not released.
     #[derive(Default)]
     struct Stalled {
         holds: std::sync::Mutex<BTreeMap<u64, AssetSet>>,
@@ -1278,7 +1278,8 @@ pub(crate) mod tests {
         fn set_budgets(&self, _: Budgets) {}
 
         fn stats(&self) -> ResidencyStats {
-            ResidencyStats::default()
+            let holds = self.holds.lock().unwrap_or_else(PoisonError::into_inner).len();
+            ResidencyStats { holds: holds as u64, ..ResidencyStats::default() }
         }
     }
 
@@ -1404,7 +1405,7 @@ pub(crate) mod tests {
         fn set_budgets(&self, _: Budgets) {}
 
         fn stats(&self) -> ResidencyStats {
-            ResidencyStats::default()
+            self.stalled.stats()
         }
     }
 
@@ -1509,6 +1510,360 @@ pub(crate) mod tests {
         assert_eq!(failed.error.kind(), ErrorKind::Cancelled, "{:?}", failed.error);
         assert!(began.elapsed() < SETTLE_LIMIT, "ended by the shutdown, not the limit");
         assert!(failed.server.is_none(), "an executor that has shut down runs no server");
+        executor.shutdown();
+    }
+
+    /// A gate a test opens: [`wait`](Gate::wait) resolves once [`open`](Gate::open) has
+    /// been called.
+    #[derive(Clone, Default)]
+    struct Gate(Arc<std::sync::Mutex<(bool, Option<std::task::Waker>)>>);
+
+    impl Gate {
+        fn open(&self) {
+            let waker = {
+                let mut gate = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+                gate.0 = true;
+                gate.1.take()
+            };
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        }
+
+        fn wait(&self) -> impl Future<Output = ()> + Send + 'static {
+            let gate = self.clone();
+            poll_fn(move |cx| {
+                let mut state = gate.0.lock().unwrap_or_else(PoisonError::into_inner);
+                if state.0 {
+                    Poll::Ready(())
+                } else {
+                    state.1 = Some(cx.waker().clone());
+                    Poll::Pending
+                }
+            })
+        }
+    }
+
+    /// Polls `future` once on the test's thread, with a waker that does nothing.
+    fn poll_once<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
+        Pin::new(future).poll(&mut Context::from_waker(std::task::Waker::noop()))
+    }
+
+    /// Waits until `condition` holds, polling it every millisecond for up to five seconds.
+    fn eventually(condition: impl Fn() -> bool) {
+        for _ in 0..5_000 {
+            if condition() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("the condition never held");
+    }
+
+    const ONE: RegionId = RegionId(1);
+
+    /// An empty baseline.
+    fn empty_baseline() -> Baseline {
+        Baseline::from_rows(AssetSet::new(), [], []).unwrap()
+    }
+
+    /// A caller's bundle of region 1, `Simulated`, over `baseline`, with `seed`, the mark
+    /// by which a test tells one region state from another.
+    fn bundle(baseline: &Arc<Baseline>, seed: u64) -> RegionBundle {
+        RegionBundle {
+            seed,
+            mode: RegionMode::Simulated,
+            baseline: Arc::clone(baseline),
+            overlay: None,
+            resources: Vec::new(),
+            transient_resources: Vec::new(),
+            assets: None,
+        }
+    }
+
+    /// A frame that unloads region 1 if `unload` says so, and carries `entry` for it.
+    fn frame(unload: bool, entry: Option<RegionBundle>) -> TickInput {
+        let mut frame = TickInput::default();
+        if unload {
+            frame.unloaded.insert(ONE);
+        }
+        if let Some(entry) = entry {
+            frame.loaded.insert(ONE, entry);
+        }
+        frame
+    }
+
+    fn step(executor: &Executor, server: Server, frame: TickInput) -> Server {
+        executor.block_on(server.step(executor, frame)).unwrap().0
+    }
+
+    /// Steps empty frames until `condition` holds of the server, for up to five seconds.
+    fn step_until(
+        executor: &Executor,
+        mut server: Server,
+        condition: fn(&Server) -> bool,
+    ) -> Server {
+        for _ in 0..5_000 {
+            if condition(&server) {
+                return server;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+            server = step(executor, server, TickInput::default());
+        }
+        panic!("the condition never held");
+    }
+
+    /// A `Directed` server of [`EMPTY`] over `cooked`, at `pace`.
+    fn directed(
+        executor: &Executor,
+        pace: StreamPace,
+        start: Start,
+        cooked: CookedWorld,
+    ) -> Server {
+        let mut config = WorldConfig::headless();
+        assert!(matches!(config.regions, RegionControl::Directed));
+        config.stream.pace = pace;
+        build_server(executor, &EMPTY, config, start, cooked).unwrap()
+    }
+
+    /// The seed of region 1's state in `stored`, which must be records.
+    fn seed_of(stored: &StoredRegion) -> u64 {
+        match stored {
+            StoredRegion::Records { records, .. } => records.seed,
+            StoredRegion::Section(_) => panic!("records, not a section"),
+        }
+    }
+
+    /// The seed region 1 is loaded with.
+    fn loaded_seed(server: &Server) -> Option<u64> {
+        server.simulation().world().export_region(ONE).ok().map(|rows| rows.seed)
+    }
+
+    /// A store with region 1's empty baseline published if `publish` says so, the world
+    /// over it, its layout naming region 1, and the baseline.
+    fn region_one(publish: bool) -> (Arc<Answers>, CookedWorld, Arc<Baseline>) {
+        let version = AssetVersion::from_bits(1).unwrap();
+        let store = Arc::new(Answers::default());
+        let baseline = empty_baseline();
+        if publish {
+            let (id, cooked) = RegionBaseline::cook(&baseline);
+            let asset = RegionBaselineLoader.load(&cooked.bytes, &[]).unwrap();
+            store.publish(UntypedHandle::new(id, version, asset));
+        }
+        let entry =
+            LayoutEntry { region: 1, x: 0, y: 0, seed: 1, baseline: baseline.content_hash() };
+        let layout = RegionLayout::from_entries([entry]).unwrap();
+        let layout = UntypedHandle::new(RegionLayout::ID, version, layout)
+            .downcast::<RegionLayout>()
+            .unwrap();
+        let cooked = CookedWorld { store: Arc::clone(&store) as Arc<dyn AssetResidency>, layout };
+        (store, cooked, Arc::new(baseline))
+    }
+
+    /// The bytes of a save of region 1, loaded with seed 1 from a caller's bundle over
+    /// `baseline` by a `Directed` server over `cooked`.
+    fn saved_file(executor: &Executor, cooked: CookedWorld, baseline: &Arc<Baseline>) -> Vec<u8> {
+        let server = directed(executor, StreamPace::Free, Start::Fresh, cooked);
+        let server = step(executor, server, frame(false, Some(bundle(baseline, 1))));
+        let (server, saved) = executor.block_on(server.save_point(executor)).unwrap();
+        let file = executor.block_on(server.encode_save(executor, saved)).unwrap();
+        server.shutdown();
+        file
+    }
+
+    /// A `Directed` server at `pace` started from region 1's saved file, whose first step
+    /// loaded the region through the store: the driver's hold keeps it.
+    fn loaded_from_save(executor: &Executor, pace: StreamPace) -> (Server, Arc<Answers>) {
+        let (store, cooked, baseline) = region_one(true);
+        let file = saved_file(executor, cooked.clone(), &baseline);
+        let saved = crate::save::load(&EMPTY, &file).unwrap();
+        let server = directed(executor, pace, Start::Loaded(saved), cooked);
+        let server = step(executor, server, TickInput::default());
+        assert_eq!(loaded_seed(&server), Some(1));
+        assert!(store.stats().holds >= 1, "the driver holds region 1");
+        (server, store)
+    }
+
+    /// C17: under `Directed`, one frame unloads region 1, which the driver loaded from a
+    /// save, and carries a caller's bundle for it. After the step and the diff `stored`
+    /// does not hold the region, the holds the region had are released, and a save writes
+    /// the region once, as the caller's bundle loaded it.
+    #[test]
+    fn a_directed_frame_that_unloads_a_region_and_carries_its_bundle_keeps_no_records() {
+        let executor = Executor::builder().frame_workers(2).background_workers(1).build().unwrap();
+        let (server, store) = loaded_from_save(&executor, StreamPace::Free);
+        let baseline = Arc::new(empty_baseline());
+        let server = step(&executor, server, frame(true, Some(bundle(&baseline, 7))));
+        assert_eq!(loaded_seed(&server), Some(7));
+        let (server, saved) = executor.block_on(server.save_point(&executor)).unwrap();
+        assert!(server.kept().is_empty(), "the diff was superseded");
+        eventually(|| store.stats().holds == 0);
+        assert_eq!(saved.regions.keys().copied().collect::<Vec<_>>(), [ONE]);
+        assert_eq!(seed_of(&saved.regions[&ONE]), 7, "the loaded state, not the unload's");
+        server.shutdown();
+        executor.shutdown();
+    }
+
+    /// Region 1 loaded from a caller's bundle with seed 1 by a `Directed` server over no
+    /// store at `pace`; then a frame that unloads it, whose diff is gated.
+    fn unloaded_and_gated(executor: &Executor, pace: StreamPace) -> (Server, Gate, Arc<Baseline>) {
+        let baseline = Arc::new(empty_baseline());
+        let server = directed(executor, pace, Start::Fresh, CookedWorld::empty());
+        let server = step(executor, server, frame(false, Some(bundle(&baseline, 1))));
+        let mut server = step(executor, server, frame(true, None));
+        let gate = Gate::default();
+        server.core.stream.gate_diff(ONE, gate.wait());
+        (server, gate, baseline)
+    }
+
+    /// C18 under `Lockstep`: a caller's entry for region 1 that arrives while the
+    /// region's diff is gated waits for the records, and the step's wait puts the
+    /// replacement built from them into the entry's own frame.
+    #[test]
+    fn a_callers_entry_during_a_gated_diff_loads_the_saved_state_in_its_own_lockstep_frame() {
+        let executor = Executor::builder().frame_workers(2).background_workers(1).build().unwrap();
+        let (server, gate, baseline) = unloaded_and_gated(&executor, StreamPace::Lockstep);
+        let tick = server.tick();
+        let mut stepping = server.step(&executor, frame(false, Some(bundle(&baseline, 3))));
+        assert!(poll_once(&mut stepping).is_pending(), "the wait waits for the records");
+        gate.open();
+        let (server, out) = executor.block_on(stepping).unwrap();
+        assert!(out.failures.is_empty(), "{out:?}");
+        assert_eq!(server.tick(), Tick(tick.0 + 1));
+        assert_eq!(loaded_seed(&server), Some(1), "the saved state, in the entry's frame");
+        assert!(server.kept().is_empty());
+        server.shutdown();
+        executor.shutdown();
+    }
+
+    /// C18 under `Free`: the entry waits in no frame, and the driver is not settled until
+    /// a later step's frame carries the replacement.
+    #[test]
+    fn a_callers_entry_during_a_gated_diff_keeps_the_driver_unsettled_until_its_frame() {
+        let executor = Executor::builder().frame_workers(2).background_workers(1).build().unwrap();
+        let (server, gate, baseline) = unloaded_and_gated(&executor, StreamPace::Free);
+        let mut server = step(&executor, server, frame(false, Some(bundle(&baseline, 3))));
+        assert_eq!(loaded_seed(&server), None, "the entry waits for the records");
+        assert!(!server.core.stream.settled());
+        gate.open();
+        for _ in 0..5_000 {
+            if loaded_seed(&server).is_some() {
+                break;
+            }
+            assert!(!server.core.stream.settled(), "settled before the replacement entered");
+            std::thread::sleep(Duration::from_millis(1));
+            server = step(&executor, server, TickInput::default());
+        }
+        assert_eq!(loaded_seed(&server), Some(1), "the saved state");
+        assert!(server.kept().is_empty());
+        server.shutdown();
+        executor.shutdown();
+    }
+
+    /// C24's two diffs: region 1 loaded with seed 1, then a frame that unloads it and
+    /// carries a caller's bundle with seed 2, then a frame that unloads it again, under
+    /// `Free`. The first diff, which the bundle superseded, and the second are gated.
+    fn two_diffs(executor: &Executor) -> (Server, Gate, Gate) {
+        let baseline = Arc::new(empty_baseline());
+        let server = directed(executor, StreamPace::Free, Start::Fresh, CookedWorld::empty());
+        let server = step(executor, server, frame(false, Some(bundle(&baseline, 1))));
+        let mut server = step(executor, server, frame(true, Some(bundle(&baseline, 2))));
+        let (first, second) = (Gate::default(), Gate::default());
+        server.core.stream.gate_diff(ONE, first.wait());
+        let mut server = step(executor, server, frame(true, None));
+        server.core.stream.gate_diff(ONE, second.wait());
+        assert_eq!(server.core.stream.diffs_of_region(ONE), 2);
+        (server, first, second)
+    }
+
+    /// C24, the superseded diff ending first: its records are dropped, and a save made
+    /// before the second ends waits for it and writes the second unload's records.
+    #[test]
+    fn two_diffs_of_a_region_keep_the_later_unload_when_the_superseded_one_ends_first() {
+        let executor = Executor::builder().frame_workers(2).background_workers(1).build().unwrap();
+        let (server, first, second) = two_diffs(&executor);
+        first.open();
+        let server = step_until(&executor, server, |s| s.core.stream.diffs_of_region(ONE) == 1);
+        assert!(server.kept().is_empty(), "a superseded diff's records are dropped");
+        let mut save = server.save_point(&executor);
+        assert!(poll_once(&mut save).is_pending(), "the save waits for the second diff");
+        second.open();
+        let (server, saved) = executor.block_on(save).unwrap();
+        assert_eq!(seed_of(&saved.regions[&ONE]), 2, "the second unload's records");
+        assert_eq!(seed_of(&server.kept()[&ONE]), 2);
+        server.shutdown();
+        executor.shutdown();
+    }
+
+    /// C24, the second diff ending first: its records are kept, and the superseded one,
+    /// ending after them inside a save, replaces nothing.
+    #[test]
+    fn two_diffs_of_a_region_keep_the_later_unload_when_it_ends_first() {
+        let executor = Executor::builder().frame_workers(2).background_workers(1).build().unwrap();
+        let (server, first, second) = two_diffs(&executor);
+        second.open();
+        let server = step_until(&executor, server, |s| s.kept().contains_key(&ONE));
+        assert_eq!(seed_of(&server.kept()[&ONE]), 2);
+        assert_eq!(server.core.stream.diffs_of_region(ONE), 1, "the superseded diff runs");
+        let mut save = server.save_point(&executor);
+        assert!(poll_once(&mut save).is_pending(), "the save waits for the superseded diff");
+        first.open();
+        let (server, saved) = executor.block_on(save).unwrap();
+        assert_eq!(seed_of(&saved.regions[&ONE]), 2, "the second unload's records");
+        assert_eq!(seed_of(&server.kept()[&ONE]), 2);
+        server.shutdown();
+        executor.shutdown();
+    }
+
+    /// A save made while a load is gated returns, and the file it makes holds region 1's
+    /// stored section as the file the server started from held it: the two files are
+    /// equal, byte for byte.
+    #[test]
+    fn a_save_made_while_a_load_is_gated_writes_the_stored_section_as_it_was() {
+        let executor = Executor::builder().frame_workers(2).background_workers(1).build().unwrap();
+        let (_, cooked, baseline) = region_one(true);
+        let file = saved_file(&executor, cooked, &baseline);
+        // A store that never publishes the baseline: the load's first hold never answers.
+        let (store, cooked, _) = region_one(false);
+        let saved = crate::save::load(&EMPTY, &file).unwrap();
+        let mut server = directed(&executor, StreamPace::Free, Start::Loaded(saved), cooked);
+        server.core.limit = Duration::from_millis(100);
+        let tick = server.tick();
+        let failed = executor.block_on(server.step(&executor, TickInput::default())).err();
+        let failed = failed.expect("the first step from a save waits for region 1");
+        assert_eq!(failed.error.kind(), ErrorKind::ResourceExhausted, "{:?}", failed.error);
+        let server = failed.server.expect("kept");
+        assert_eq!(server.tick(), tick);
+        assert_eq!(store.stats().holds, 1, "the load's hold, unanswered");
+
+        let (server, saved) = executor.block_on(server.save_point(&executor)).unwrap();
+        assert!(matches!(saved.regions[&ONE], StoredRegion::Section(_)));
+        let again = executor.block_on(server.encode_save(&executor, saved)).unwrap();
+        assert!(again == file, "the save's file is the file it started from");
+        assert_eq!(store.stats().holds, 1, "the save neither waited for nor ended the load");
+        server.shutdown();
+        executor.shutdown();
+    }
+
+    /// A save made while an unload's diff is gated waits for it, holds its records, and
+    /// has started the region's release: the store's holds fall with no poll between.
+    #[test]
+    fn a_save_made_while_a_diff_is_gated_waits_for_it_and_starts_the_release() {
+        let executor = Executor::builder().frame_workers(2).background_workers(1).build().unwrap();
+        let (server, store) = loaded_from_save(&executor, StreamPace::Free);
+        let held = store.stats().holds;
+        let mut server = step(&executor, server, frame(true, None));
+        let gate = Gate::default();
+        server.core.stream.gate_diff(ONE, gate.wait());
+        let mut save = server.save_point(&executor);
+        assert!(poll_once(&mut save).is_pending(), "the save waits for the diff");
+        assert_eq!(store.stats().holds, held, "nothing is released before the records");
+        gate.open();
+        let (server, saved) = executor.block_on(save).unwrap();
+        assert_eq!(seed_of(&saved.regions[&ONE]), 1, "the unload's records");
+        assert_eq!(seed_of(&server.kept()[&ONE]), 1);
+        eventually(|| store.stats().holds == 0);
+        server.shutdown();
         executor.shutdown();
     }
 }
