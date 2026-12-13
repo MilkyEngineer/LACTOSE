@@ -184,9 +184,9 @@ cases on Metal heard no such warning.
 | Of the layer | Set | Read |
 |---|---|---|
 | Its making, as the sublayer of the window's view (`raw-window-metal`'s `Layer::from_ns_view`) | `MetalDevice::new`, on the main thread, which it checks with `pthread_main_np` before the view is read: off it the request is `Unsupported`, with no layer made | — |
-| `device`, `pixelFormat` (`BGRA8Unorm`), `maximumDrawableCount` (3), `allowsNextDrawableTimeout` (true) | Once, at the device's making: on the main thread, or for `headless` the caller's | By Core Animation, at each `nextDrawable`; the cap by a unit test, from the device's thread |
-| `framebufferOnly`, `drawableSize` | `framebufferOnly` true at the making; then both by `create_swapchain` and `resize`, on the swapchain's thread, the present thread | By Core Animation, at each `nextDrawable` |
-| `bounds`, `contentsScale` | By `raw-window-metal`'s observer of the view, on the main thread: the view's bounds, and its window's backing scale | By `create_swapchain` and `resize` on the present thread, inside the transaction that sets the size, for the empty-surface rule alone ("The swapchain"); the extent is the caller's, from `lactose-platform`'s window |
+| `device`, `pixelFormat` (`BGRA8Unorm`), `colorspace` (sRGB), `maximumDrawableCount` (3), `allowsNextDrawableTimeout` (true) | Once, at the device's making: on the main thread, or for `headless` the caller's | By Core Animation, at each `nextDrawable`; the cap and the colour space by unit tests, from the device's thread |
+| `framebufferOnly`, `drawableSize` | `framebufferOnly` true at the making; then both by `create_swapchain` and `resize`, on the thread that holds the swapchain: the main thread for its making in the client, then the present thread | By Core Animation, at each `nextDrawable` |
+| `bounds`, `contentsScale` | By `raw-window-metal`'s observer of the view, on the main thread: the view's bounds, and its window's backing scale | By `create_swapchain` and `resize`, on the thread that holds the swapchain: the main thread for its making in the client, then the present thread; inside the transaction that sets the size, for the empty-surface rule alone ("The swapchain"); the extent is the caller's, from `lactose-platform`'s window |
 | Its place in the view | Taken out by `removeFromSuperlayer`, on the main thread, as the device's last holder drops: at once where that is the main thread, and otherwise from the main queue (`dispatch`), which runs once the main thread returns to its run loop | — |
 
 A drawable retains its layer, and Metal releases a presented drawable on a thread of its own,
@@ -216,6 +216,9 @@ role's queue. A device has one swapchain at a time; a second is refused (`swapch
   covered window, and three presents in flight among them. In the window case's 131 presents
   at 60 Hz an acquire took a median 13 ms. A nil is `Acquired::None`, never `Stale`: the layer
   is as it was, and the next `acquire` asks again, with no rebuild.
+  `a_nil_drawable_is_none_and_the_next_acquire_gives_an_image` takes the layer's device away,
+  which makes `nextDrawable` return nil at once, finds `Acquired::None`, gives the device back
+  and finds an image at the next acquire; the timeout's nil is not made on the M1.
 - **No lock across it.** `acquire` calls `nextDrawable` with no lock of the device held, and
   takes the records' only after it returns, to record the image's handle.
   `lactose-platform`'s `an_acquire_held_where_it_waits_holds_no_lock_and_the_frame_goes_on`
@@ -229,17 +232,26 @@ role's queue. A device has one swapchain at a time; a second is refused (`swapch
   (`present-queue`). Its usage is a colour attachment alone, the layer `framebufferOnly`, as the
   contract names a swapchain's images; the `swapchain-copies` feature adds both copies and turns
   `framebufferOnly` off, for the window tests' readback.
-- **The format** is `Format::Bgra8Unorm`, the layer's `BGRA8Unorm`, with no `colorspace` set, so
-  Core Animation matches no colour and the bytes a present writes reach the display as they
-  are. The client's present pass copies its lit target, whose bytes the lighting stage wrote
-  through the sRGB transfer function (`lactose-renderer`'s `LightHeader::display`), so the image
-  holds sRGB-encoded bytes in a UNORM format, which an sRGB display reads as its own encoding.
+- **The format** is `Format::Bgra8Unorm`, the layer's `BGRA8Unorm`, and the layer's `colorspace`
+  is sRGB (CoreGraphics' `kCGColorSpaceSRGB`, set in `configure` of `src/surface.rs`), so that
+  Core Animation matches the bytes a present writes from sRGB to the display's colour space, as
+  MoltenVK does for the Vulkan backend's `SRGB_NONLINEAR`; with none set, the layer's default,
+  the bytes would reach a wide-gamut panel unmatched. The client's present pass copies its lit
+  target, whose bytes the lighting stage wrote through the sRGB transfer function
+  (`lactose-renderer`'s `LightHeader::display`), so the image holds sRGB-encoded bytes in a
+  UNORM format, as the contract's swapchain image does.
+  `the_layer_is_colour_matched_from_srgb` reads the colour space back from a headless layer.
 - **Present** is the present role's submit, on the present queue. It walks the records as
   `lactose-rhi-vulkan`'s present does (`Records::release`): once the submit is released it is
   stamped and chained, and under the queue's lock the drawable's presented handler and
   `presentDrawable:` are added to its last command buffer before the commit, which Metal takes
   of both before the commit alone. A submit not released within a second is refused `pending`,
-  with nothing submitted and the image still acquired. It returns `Shown` once committed;
+  with nothing submitted and the image still acquired. A point the walk finds undecided is
+  waited for on its event, and once reached is folded into the records, as `wait_timeline`
+  folds one, so that the next walk finds it decided: a point whose promise has completed is
+  decided by its timeline's known value alone.
+  `a_present_behind_a_completed_promise_sleeps_until_its_point` holds a present behind such a
+  point for 500 ms and finds its thread on the CPU for under 100 ms of it. It returns `Shown` once committed;
   Core Animation shows the drawable once that command buffer has completed.
 - **Resize** waits, within a second, for the present queue's event to pass the swapchain's last
   present, so that every command buffer that presents one of its drawables has completed: from
@@ -282,7 +294,7 @@ The six items the contract's "The display-time report" asks of each backend:
   first one to three presents of a new layer were not reported, in every run.
 - **The error against `Instant`:** the pairing's, at most half its bracket, 5 µs where the
   10 µs bound was met; a double's seconds lose under a nanosecond more at any uptime below
-  10^6 s.
+  2^23 s, about 97 days; past it the loss doubles with each doubling of the uptime.
 - **The bound:** `display_times` makes no driver call and never waits: it drains the record under
   its leaf lock, which a handler holds only to push an entry, and appends in increasing id,
   allocating only while its own buffer or the caller's grows. Its bound is 5 ms, as Vulkan's;

@@ -6,7 +6,8 @@ framework, through `objc2-metal` 0.2.2 under `objc2` 0.5.3, whose driver calls t
 pointer, an index or a count are `unsafe fn`, and two libdispatch calls the binding does not
 declare; and FFI to Core Animation and AppKit for the window's layer, through
 `objc2-quartz-core` 0.2.2 and `raw-window-metal` 1.0.0, with two calls of the C library
-(`pthread_main_np`, `clock_gettime`). No `unsafe` of this crate is anything else: it has no
+(`pthread_main_np`, `clock_gettime`), and to CoreGraphics for the layer's colour space, which
+the binding does not declare. No `unsafe` of this crate is anything else: it has no
 `unsafe` data structure, its unit tests have none but a stand-in window's (`surface.rs`: a
 handle no call dereferences, lent as a `WindowHandle` and refused before any use, and the
 `Send` and `Sync` of the type that holds it), and its integration tests forbid it. On every
@@ -224,12 +225,23 @@ is checked first (the README's "The swapchain"):
   gives the thread of each): the device a live `MTLDevice`, which the layer retains; the pixel
   format `BGRA8Unorm`, one of those the layer takes; the cap three, within the two to three it
   takes; and a drawable size the swapchain clamped to the largest texture. A read of
-  `maximumDrawableCount` reads the live layer.
+  `maximumDrawableCount` reads the live layer. A unit test sets the device to nil and back to
+  the live `MTLDevice` the layer was made for, on a layer no view shows and no other thread
+  uses.
+- **Its colour space.** `objc2-quartz-core` 0.2.2 declares no `colorspace`, so `set_srgb` sends
+  `setColorspace:` through `msg_send!`, with a pointer to `ColorSpace`, an opaque type whose
+  `RefEncode` is `^{CGColorSpace=}`, the encoding Core Animation gives `CGColorSpaceRef`; `objc2`
+  checks it against the method's under `debug_assertions`. The space is
+  `CGColorSpaceCreateWithName` of `kCGColorSpaceSRGB`, CoreGraphics' constant, which returns
+  one retained for the caller, or null, which is a panic: the space is released after the set,
+  which retains it. A unit test reads it back with `colorspace`, which returns it unretained,
+  and `CGColorSpaceCopyName`, whose name it releases after `CFEqual`.
 - **The dispatch.** `removeFromSuperlayer` is sent through `msg_send!` to the layer, a live
   `CALayer` the closure holds, on the main thread: at once where the drop runs there, or in a
-  block `dispatch::Queue::main().exec_async` runs there. The block owns the layer and is
-  `Send` because `Layer` is: `raw-window-metal` releases it on any thread, as Core Animation
-  allows. A layer no view shows, and a view's own layer, are not sent it.
+  block `dispatch::Queue::main().exec_async` runs there. The block owns the layer and the
+  window's source, which it lets go after the layer has left the view, and is `Send` because
+  both are: `raw-window-metal` releases a `Layer` on any thread, as Core Animation allows, and
+  a `SurfaceSource` is `Send` and `Sync`. A layer no view shows, and a view's own layer, are not sent it.
 
 ### The drawable (`swapchain.rs`)
 

@@ -9,6 +9,8 @@ use std::sync::Arc;
 
 use lactose_core::{Error, ErrorKind, Result};
 use lactose_rhi_api::{Extent, SurfaceSource};
+use objc2::encode::{Encoding, RefEncode};
+use objc2::runtime::AnyObject;
 use objc2_foundation::CGSize;
 use objc2_metal::MTLPixelFormat;
 use objc2_quartz_core::{CAMetalLayer, CATransaction};
@@ -17,8 +19,8 @@ use raw_window_metal::Layer;
 
 use crate::raw::{self, unsupported};
 
-/// The layer's pixel format: `Format::Bgra8Unorm`, one of the two Core Animation offers, with
-/// no colour space set, so that no colour matching moves what a present writes.
+/// The layer's pixel format: `Format::Bgra8Unorm`, one of the two Core Animation offers, whose
+/// bytes the layer matches to the display from sRGB (`set_srgb`).
 pub(crate) const PIXEL_FORMAT: MTLPixelFormat = MTLPixelFormat::BGRA8Unorm;
 
 /// The layer's drawable cap, `maximumDrawableCount`, and so `Swapchain::image_count`: three, the
@@ -28,19 +30,82 @@ pub(crate) const PIXEL_FORMAT: MTLPixelFormat = MTLPixelFormat::BGRA8Unorm;
 /// is queued behind it (the README, "The swapchain").
 pub(crate) const DRAWABLES: usize = 3;
 
+/// CoreGraphics' colour space, `CGColorSpaceRef`'s target, which `objc2-quartz-core` 0.2
+/// does not bind: the layer's `colorspace` is set and read through `msg_send!` with it.
+#[repr(C)]
+struct ColorSpace {
+    _opaque: [u8; 0],
+}
+
+// SAFETY: the encoding of a pointer to `CGColorSpace`, as Core Animation declares
+// `colorspace`'s type, `CGColorSpaceRef`.
+unsafe impl RefEncode for ColorSpace {
+    const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("CGColorSpace", &[]));
+}
+
+// CoreGraphics, which `raw` links: the sRGB colour space by its name.
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    #[link_name = "kCGColorSpaceSRGB"]
+    static SRGB: *const c_void;
+    fn CGColorSpaceCreateWithName(name: *const c_void) -> *mut ColorSpace;
+    fn CGColorSpaceRelease(space: *mut ColorSpace);
+}
+
+// The reads of a colour space's name, for a test.
+#[cfg(test)]
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGColorSpaceCopyName(space: *mut ColorSpace) -> *const c_void;
+}
+
+#[cfg(test)]
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFEqual(left: *const c_void, right: *const c_void) -> u8;
+    fn CFRelease(object: *const c_void);
+}
+
+/// The layer as the object `msg_send!` is sent to.
+fn object(layer: &CAMetalLayer) -> &AnyObject {
+    // SAFETY: a `CAMetalLayer` is an Objective-C object, live as long as the borrow.
+    unsafe { &*(layer as *const CAMetalLayer).cast::<AnyObject>() }
+}
+
+/// Sets the layer's colour space to sRGB, so that Core Animation matches the bytes a present
+/// writes, sRGB-encoded (`lactose-rhi-api`'s swapchain image), to the display's colour space,
+/// as MoltenVK does for a swapchain of `SRGB_NONLINEAR`. Without one, the layer's default,
+/// the bytes reach the display unmatched, more saturated on a wide-gamut panel. In the
+/// caller's transaction.
+fn set_srgb(layer: &CAMetalLayer) {
+    // SAFETY: `SRGB` is CoreGraphics' constant name of the sRGB space, which the call takes
+    // and returns a colour space of, retained for the caller, or null for a name it lacks.
+    let space = unsafe { CGColorSpaceCreateWithName(SRGB) };
+    assert!(!space.is_null(), "CoreGraphics has no sRGB colour space");
+    // SAFETY: `setColorspace:` is a property set of a live layer, in a transaction, which
+    // retains the live colour space it is given; the call's own retain is released after it.
+    unsafe {
+        let () = objc2::msg_send![object(layer), setColorspace: space];
+        CGColorSpaceRelease(space);
+    }
+}
+
 /// An AppKit window's view, read once on the constructor's thread.
 pub(crate) struct View {
     view: NonNull<c_void>,
     source: Arc<dyn SurfaceSource>,
 }
 
-/// Reads the view of `source`'s window: `Unsupported` for a handle that is unavailable or of
-/// another kind than AppKit's, and for a call off the main thread, where no view may be read.
+/// Reads `source`'s two handles, once each, and the view of its window: `Unsupported` for a
+/// handle that is unavailable, for a window handle of another kind than AppKit's, and for a
+/// call off the main thread, where no view may be read. The display handle names nothing a
+/// layer needs; it is read so that a source is refused here as Vulkan's backend refuses it.
 pub(crate) fn read(source: &Arc<dyn SurfaceSource>) -> Result<View> {
     let unavailable = |what: &str, error: raw_window_handle::HandleError| {
         Error::new(ErrorKind::Unsupported, format!("the window's {what} handle: {error}"))
     };
     let window = source.window_handle().map_err(|e| unavailable("window", e))?.as_raw();
+    source.display_handle().map_err(|e| unavailable("display", e))?;
     let RawWindowHandle::AppKit(handle) = window else {
         return Err(unsupported(format!("a layer for a window of {window:?}")));
     };
@@ -64,13 +129,12 @@ pub(crate) fn main_thread() -> bool {
 /// The layer a device presents to, and the window it was made for, kept until the device's
 /// last holder lets it go.
 pub(crate) struct Surface {
-    /// Taken out of the view by the drop. Declared before the source, so that it is let go
-    /// before the view is.
+    /// Taken out of the view by the drop (`detach`).
     layer: Option<Layer>,
     /// A window shows it: its drawables are displayed, and their `presentedTime` read.
     pub(crate) shown: bool,
-    /// The window, let go after the layer leaves its view.
-    _source: Option<Arc<dyn SurfaceSource>>,
+    /// The window, let go after the layer has left its view, on the main thread (`detach`).
+    source: Option<Arc<dyn SurfaceSource>>,
 }
 
 impl Surface {
@@ -81,7 +145,7 @@ impl Surface {
         // SAFETY: the view is the window's `NSView`, live while its source is, which the
         // surface keeps; the call is made on the main thread, as `read` checked.
         let layer = unsafe { Layer::from_ns_view(view.view) };
-        let surface = Self { layer: Some(layer), shown: true, _source: Some(view.source) };
+        let surface = Self { layer: Some(layer), shown: true, source: Some(view.source) };
         surface.configure(device);
         surface
     }
@@ -93,7 +157,7 @@ impl Surface {
         let made = unsafe { CAMetalLayer::new() };
         // SAFETY: the pointer is of the live `CAMetalLayer` just made, which the call retains.
         let layer = unsafe { Layer::from_ca_layer(NonNull::from(&*made).cast()) };
-        let surface = Self { layer: Some(layer), shown: false, _source: None };
+        let surface = Self { layer: Some(layer), shown: false, source: None };
         surface.configure(device);
         surface
     }
@@ -106,8 +170,9 @@ impl Surface {
     }
 
     /// Sets the properties no later call changes: the device the drawables are made on, their
-    /// pixel format, the drawable cap and `allowsNextDrawableTimeout`, which stays true, so that
-    /// `nextDrawable` returns within its second. In a transaction of its own (`commit`).
+    /// pixel format and colour space, the drawable cap and `allowsNextDrawableTimeout`, which
+    /// stays true, so that `nextDrawable` returns within its second. In a transaction of its
+    /// own (`commit`).
     fn configure(&self, device: &raw::Device) {
         let layer = self.layer();
         commit(|| {
@@ -121,6 +186,7 @@ impl Surface {
                 layer.setMaximumDrawableCount(DRAWABLES);
                 layer.setAllowsNextDrawableTimeout(true);
             }
+            set_srgb(layer);
         });
     }
 
@@ -129,6 +195,28 @@ impl Surface {
     pub(crate) fn drawables(&self) -> usize {
         // SAFETY: a property read of a live layer.
         unsafe { self.layer().maximumDrawableCount() }
+    }
+
+    /// Whether the layer's colour space, read back, is sRGB.
+    #[cfg(test)]
+    pub(crate) fn srgb(&self) -> bool {
+        // SAFETY: `colorspace` is a property of a live `CAMetalLayer`, which returns the
+        // colour space it holds, not retained for the caller, or null.
+        let space: *mut ColorSpace = unsafe { objc2::msg_send![object(self.layer()), colorspace] };
+        if space.is_null() {
+            return false;
+        }
+        // SAFETY: `space` is a live colour space the layer holds; the name the copy returns
+        // is the caller's, released below, and `SRGB` is a constant string.
+        unsafe {
+            let name = CGColorSpaceCopyName(space);
+            if name.is_null() {
+                return false;
+            }
+            let same = CFEqual(name, SRGB) != 0;
+            CFRelease(name);
+            same
+        }
     }
 
     /// Sets the drawables' size and whether they copy, from the present thread, in a
@@ -171,20 +259,21 @@ fn commit<T>(sets: impl FnOnce() -> T) -> T {
 impl Drop for Surface {
     fn drop(&mut self) {
         if let Some(layer) = self.layer.take() {
-            detach(layer);
+            detach(layer, self.source.take());
         }
     }
 }
 
 /// Takes a layer made for a view out of the view, on the main thread, where AppKit's view
 /// tree is changed: at once on it, or later from its queue, which runs once the thread
-/// returns to its run loop. The surface's retain of the layer is released there too, but it
-/// need not be the last: a drawable retains its layer, and Metal releases a presented one on
-/// a thread of its own once the display is done with it. So the layer's drop, which removes
-/// its observers of the view's layer, may run on that thread, as `raw-window-metal`'s drop
-/// allows. A view's own layer, and a layer no view shows (`pre_existing` both), stay as
-/// they are.
-fn detach(layer: Layer) {
+/// returns to its run loop. The window's source is let go there after the layer has left
+/// the view, so that the view outlives the layer in it. The surface's retain of the layer is
+/// released there too, but it need not be the last: a drawable retains its layer, and Metal
+/// releases a presented one on a thread of its own once the display is done with it. So the
+/// layer's drop, which removes its observers of the view's layer, may run on that thread, as
+/// `raw-window-metal`'s drop allows. A view's own layer, and a layer no view shows
+/// (`pre_existing` both), stay as they are.
+fn detach(layer: Layer, source: Option<Arc<dyn SurfaceSource>>) {
     if layer.pre_existing() {
         return;
     }
@@ -192,10 +281,11 @@ fn detach(layer: Layer) {
         // SAFETY: the layer is a live `CAMetalLayer`, a `CALayer`, which `layer` holds, on
         // the main thread; `removeFromSuperlayer` takes no argument and returns nothing.
         unsafe {
-            let object: &objc2::runtime::AnyObject = layer.as_ptr().cast().as_ref();
+            let object: &AnyObject = layer.as_ptr().cast().as_ref();
             let () = objc2::msg_send![object, removeFromSuperlayer];
         }
         drop(layer);
+        drop(source);
     };
     if main_thread() { remove() } else { dispatch::Queue::main().exec_async(remove) }
 }
@@ -215,9 +305,10 @@ mod tests {
 
     use super::read;
 
-    /// A window no test shows, whose window handle is the one given, or unavailable. Its
-    /// view is never read: each case is refused first.
-    struct Named(Option<RawWindowHandle>);
+    /// A window no test shows, whose window handle is the one given, or unavailable, and whose
+    /// display handle is AppKit's, or unavailable. Its view is never read: each case is
+    /// refused first.
+    struct Named(Option<RawWindowHandle>, bool);
 
     // SAFETY: the handle is a value no call dereferences.
     unsafe impl Send for Named {}
@@ -234,12 +325,12 @@ mod tests {
 
     impl HasDisplayHandle for Named {
         fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
-            Ok(DisplayHandle::appkit())
+            if self.1 { Ok(DisplayHandle::appkit()) } else { Err(HandleError::Unavailable) }
         }
     }
 
     fn refused(window: Option<RawWindowHandle>) -> ErrorKind {
-        let source: Arc<dyn SurfaceSource> = Arc::new(Named(window));
+        let source: Arc<dyn SurfaceSource> = Arc::new(Named(window, true));
         match read(&source) {
             Ok(_) => panic!("the window's view was read"),
             Err(error) => error.kind(),
@@ -261,5 +352,17 @@ mod tests {
         });
         let off = off.join().expect("no panic");
         assert_eq!(off, ErrorKind::Unsupported);
+    }
+
+    /// An AppKit window whose display handle is unavailable is refused `Unsupported` for that
+    /// handle, as Vulkan's backend refuses it, before the thread is looked at.
+    #[test]
+    fn a_window_whose_display_handle_is_unavailable_is_refused() {
+        let view = NonNull::<c_void>::dangling();
+        let window = RawWindowHandle::AppKit(AppKitWindowHandle::new(view));
+        let source: Arc<dyn SurfaceSource> = Arc::new(Named(Some(window), false));
+        let Err(error) = read(&source) else { panic!("the window's view was read") };
+        assert_eq!(error.kind(), ErrorKind::Unsupported);
+        assert!(error.to_string().contains("display handle"), "refused otherwise: {error}");
     }
 }

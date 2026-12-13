@@ -320,11 +320,29 @@ impl Swapchain for MetalSwapchain {
 
 /// Waits until `point` is reached or `deadline` passes: `false` at the deadline. A timeline
 /// destroyed meanwhile is no wait: the next walk refuses it.
+///
+/// A point reached is folded into the records, as `wait_timeline` folds one, so that the next
+/// walk finds it decided: a point whose promise has completed is decided by its timeline's
+/// known value alone, and without the fold the walk would find it undecided again, and the
+/// present would turn without waiting until another reader folded it.
 fn wait_point(shared: &Shared, point: TimelinePoint, deadline: Instant) -> Result<bool> {
     let Some(object) = shared.timelines.resolve(point.timeline) else { return Ok(true) };
     match shared.wait_event(&object.event, point.value, Some(deadline)) {
-        Some(reached) if reached => Ok(true),
-        Some(_) => Err(lost()),
+        Some(true) => {
+            let mut records = shared.records();
+            // A timeline destroyed and its handle's slot reused since the resolve is another
+            // timeline, which this wait says nothing of.
+            if shared
+                .timelines
+                .resolve(point.timeline)
+                .is_some_and(|now| Arc::ptr_eq(&now, &object))
+            {
+                records.fold_timeline(point.timeline, point.value);
+                records.settle();
+            }
+            Ok(true)
+        }
+        Some(false) => Err(lost()),
         None => Ok(false),
     }
 }
@@ -433,5 +451,98 @@ mod tests {
         let records = device.shared().records();
         assert_eq!(records.queues[2].received, 3, "each present on the present queue");
         assert_eq!(records.queues[0].received, 0, "none on the graphics queue");
+    }
+
+    /// A nil `nextDrawable` is `Acquired::None`, never `Stale`, and the next acquire asks
+    /// again with no rebuild. The layer returns nil at once with its device taken away; the
+    /// timeout's nil, after a second with no drawable free, is not made on the M1, whose
+    /// layer vends past its cap (the README, "The swapchain").
+    #[test]
+    #[ignore = "needs a Metal device: cargo xtask gpu"]
+    fn a_nil_drawable_is_none_and_the_next_acquire_gives_an_image() {
+        let device = headless();
+        let mut swapchain = device.create_swapchain(&DESC).expect("a swapchain");
+        let image = acquire(&mut *swapchain);
+        let none = Submit { encoders: &mut [], waits: &[], signals: &[] };
+        assert_eq!(swapchain.present(image, none).expect("a present"), Presented::Shown);
+        let layer = device.shared().surface.as_ref().expect("a headless device's layer").layer();
+        // SAFETY: a property set of a live layer, which no other thread uses: with no device
+        // the layer makes no drawable, and `nextDrawable` returns nil.
+        unsafe { layer.setDevice(None) };
+        let got = swapchain.acquire().expect("an acquire");
+        assert!(matches!(got, Acquired::None), "with the layer's device taken away: {got:?}");
+        // SAFETY: as the set above; the device is the live `MTLDevice` the layer was made for,
+        // which the layer retains.
+        unsafe { layer.setDevice(Some(&*device.shared().device)) };
+        let again = swapchain.acquire().expect("an acquire");
+        assert!(matches!(again, Acquired::Image(_)), "with the device given back: {again:?}");
+    }
+
+    /// The layer's colour space is sRGB, so that Core Animation matches the images' sRGB
+    /// encoding to the display's, as MoltenVK does for `SRGB_NONLINEAR`.
+    #[test]
+    #[ignore = "needs a Metal device: cargo xtask gpu"]
+    fn the_layer_is_colour_matched_from_srgb() {
+        let device = headless();
+        let surface = device.shared().surface.as_ref().expect("a headless device's layer");
+        assert!(surface.srgb(), "the layer's colour space, read back, is not sRGB");
+    }
+
+    /// A present whose submit waits, through a graphics submit H, for a point x whose promise,
+    /// a compute submit C, has completed with nothing reading x since, sleeps until H's other
+    /// wait, a host point signalled 500 ms in, is reached: its walk finds x undecided once,
+    /// and the wait that finds x reached folds it. Without the fold the walk finds x undecided
+    /// at each turn and the present thread turns on the CPU for the whole wait.
+    #[test]
+    #[ignore = "needs a Metal device: cargo xtask gpu"]
+    fn a_present_behind_a_completed_promise_sleeps_until_its_point() {
+        use std::time::Duration;
+
+        use lactose_rhi_api::{QueueRole, TimelinePoint};
+
+        /// The calling thread's CPU time.
+        fn cpu() -> Duration {
+            let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            // SAFETY: a read of the calling thread's clock into a local.
+            let read = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
+            assert_eq!(read, 0, "the thread's clock is read");
+            Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+        }
+
+        let device = headless();
+        let mut swapchain = device.create_swapchain(&DESC).expect("a swapchain");
+        let timeline = || device.create_timeline(0).expect("a timeline");
+        let (c, x, g, t) = (timeline(), timeline(), timeline(), timeline());
+        let at = |timeline, value| TimelinePoint { timeline, value };
+        let compute = Submit { encoders: &mut [], waits: &[at(c, 1)], signals: &[at(x, 1)] };
+        device.submit(QueueRole::Compute, compute).expect("C");
+        let graphics =
+            Submit { encoders: &mut [], waits: &[at(x, 1), at(g, 1)], signals: &[at(t, 1)] };
+        device.submit(QueueRole::Graphics, graphics).expect("H");
+        device.signal_timeline(at(c, 1)).expect("c");
+        // C completes on the compute queue, read from the queue's own event: a wait for x would
+        // fold x into the records, and the walk would find it decided.
+        let completed = std::time::Instant::now() + Duration::from_secs(2);
+        while device.shared().read_queues()[1].is_none_or(|value| value < 1) {
+            assert!(std::time::Instant::now() < completed, "C did not complete within 2 s");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let image = acquire(&mut *swapchain);
+        let (presented, cpu) = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(500));
+                device.signal_timeline(at(g, 1)).expect("g");
+            });
+            let before = cpu();
+            let waits = [at(t, 1)];
+            let presented =
+                swapchain.present(image, Submit { encoders: &mut [], waits: &waits, signals: &[] });
+            (presented, cpu() - before)
+        });
+        assert_eq!(presented.expect("a present"), Presented::Shown);
+        assert!(
+            cpu < Duration::from_millis(100),
+            "the present thread was on the CPU for {cpu:?} of a wait of 500 ms"
+        );
     }
 }
