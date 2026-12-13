@@ -1771,8 +1771,9 @@ fn range_for(content: &Content, far: &Station, weight: u64) -> f32 {
 /// the GPU kept at work between frames by [`Fillers`], in the ten seconds and in the sixty
 /// frames alike, each frame submitted when the one before it has completed and read before
 /// the next submit. Its line says the ten seconds' frames were submitted one at a time, and
-/// gives the rounds of the filler's dispatch, that dispatch's time at its sizing, and the
-/// fillers each interval held, as their median and their least. Without it a reading is the
+/// gives the rounds of the filler's dispatch, that dispatch's time at its sizing, the
+/// fillers each interval held, as their median, least and greatest, and how many intervals
+/// held [`FILL_MOST`], past which the GPU idled. Without it a reading is the
 /// committed loop's. The band's reading is `far:0:all:0:fill` and `near:0:all:0:fill` (D170's
 /// third addendum).
 #[cfg(target_os = "macos")]
@@ -1979,13 +1980,16 @@ fn the_frames_gpu_time_at_each_station_and_weight() {
                 let (submitted, fillers) = match fillers {
                     Some(fillers) => {
                         held.sort_unstable();
+                        let bounded = held.iter().filter(|&&count| count == FILL_MOST).count();
                         let clause = format!(
                             "; fillers of {} rounds, {:.3} ms a dispatch at their sizing, each \
-                             interval held median {}, least {}",
+                             interval held median {}, least {}, greatest {}, {bounded} at the \
+                             bound of {FILL_MOST}",
                             fillers.rounds,
                             fillers.sized,
                             held[(held.len() - 1).div_ceil(2)],
                             held[0],
+                            held[held.len() - 1],
                         );
                         fillers.end();
                         ("one at a time", clause)
@@ -2048,12 +2052,17 @@ fn the_frames_gpu_time_at_each_station_and_weight() {
 
 /// No filler overlaps a frame of the band's loop on native Metal (decision 5.17 of the
 /// milestone 3 plan, verification row 266): over 36 frames of [`filled`] at `far`, the band's
-/// frame with the field's 50,000 moving rows moved every frame, fillers ran and every frame
-/// read a time before the next submit. `MetalDevice::gpu_time` gives none for a frame whose
-/// interval another submit's overlaps, and refuses a read while any submit is pending, so no
-/// filler is in flight at the next submit. `cargo xtask gpu` runs it again under API
-/// validation alone (`METAL_API_ALONE`): shader validation runs the GPU's work one submit at a
-/// time, under which no filler could overlap a frame. Anywhere but native Metal it says it
+/// frame with the field's 50,000 moving rows moved every frame, every interval held a filler
+/// and every frame read a time before the next submit. `MetalDevice::gpu_time` gives none for
+/// a frame whose interval another submit's overlaps, and refuses a read while any submit is
+/// pending, so no filler is in flight at the next submit. `cargo xtask gpu` runs it again
+/// under API validation alone (`METAL_API_ALONE`): shader validation runs the GPU's work one
+/// submit at a time, under which no filler could overlap a frame. It holds that the fillers
+/// keep clear of the frames, not that they keep the GPU at work: no filler is timed inside the
+/// loop, and only the sizing's figure is held to a floor. Nor can it fail where a filler's
+/// wait for the frame is dropped: on the M1 the graphics queue's order ran such a filler after
+/// the frame, an order Metal does not promise, and the wait's own proof is a filler on the
+/// compute queue without it, which fails this test. Anywhere but native Metal it says it
 /// skipped.
 #[cfg(target_os = "macos")]
 #[test]
@@ -2110,7 +2119,7 @@ fn no_filler_overlaps_a_frame_of_the_filled_loop() {
         let read = filled(&mut rig, ctx, pose, &mut fillers, pace, &moved);
         eprintln!(
             "{} frames read, from {:.3} to {:.3} ms; fillers of {} rounds, {:.3} ms a dispatch at \
-             their sizing, {} in all, from {} to {} an interval",
+             their sizing, {} in all, from {} to {} an interval, {} intervals at the bound of {}",
             read.times.len(),
             read.times.iter().copied().fold(f64::INFINITY, f64::min),
             read.times.iter().copied().fold(0.0, f64::max),
@@ -2119,9 +2128,11 @@ fn no_filler_overlaps_a_frame_of_the_filled_loop() {
             read.held.iter().sum::<u32>(),
             read.held.iter().min().expect("an interval"),
             read.held.iter().max().expect("an interval"),
+            read.held.iter().filter(|&&count| count == FILL_MOST).count(),
+            FILL_MOST,
         );
         assert_eq!(read.times.len(), 36, "every frame read a time");
-        assert!(read.held.iter().any(|&count| count > 0), "fillers ran");
+        assert!(read.held.iter().all(|&count| count > 0), "fillers ran in every interval");
         fillers.end();
         rig.finish();
     });
@@ -2187,11 +2198,25 @@ fn lights_about(pivot: RenderPosition, count: u32) -> Vec<PlacedLight> {
 #[cfg(target_os = "macos")]
 const FILL_SIZING_ROUNDS: u32 = 4096;
 
-/// The time the sizing scales its median to. A dispatch's time is not proportional to its
-/// rounds, and the dispatch sized to this reads about 0.2 ms on the M1: the stage reading's
-/// filler, whose figure the owner judged the band by (D170's third addendum).
+/// The time the sizing scales its median to: the stage reading's filler, whose figure the
+/// owner judged the band by (D170's third addendum). The dispatch sized to it read 0.148 to
+/// 0.253 ms in the band's fourth reading on the M1, about 0.2 ms, with the GPU's clock at
+/// the sizing, which follows the arrival. A sized dispatch that reads under a fifth of it
+/// fails the test: its rounds do no work.
 #[cfg(target_os = "macos")]
 const FILL_AIM_MS: f64 = 0.25;
+
+/// The most fillers the thread submits in one interval. The device keeps each queue's latest
+/// 256 submits timed (`TIMED_MAX` in `lactose-rhi-metal`), and a frame is read after its
+/// interval's fillers, each a submit on the frame's own graphics queue: past 256 less the
+/// frame's own submits, one on each queue it uses, the frame's submit is let go and its read
+/// fails. A host held up for about 50 ms reaches that at about 0.2 ms a filler. At 128 the
+/// frame's submits stay far inside the window, and the bound is far above what an interval of
+/// a quiet reading held: a median of 8 to 12 in the band's fourth reading. Once an interval
+/// reaches it the thread waits for the host and the GPU idles, so a reading's line counts the
+/// intervals that reached it.
+#[cfg(target_os = "macos")]
+const FILL_MOST: u32 = 128;
 
 /// A filler's groups of 64 threads.
 #[cfg(target_os = "macos")]
@@ -2337,11 +2362,12 @@ fn filler_pipeline(device: &dyn Device) -> lactose_rhi_api::ComputePipelineHandl
 
 /// The fillers of the band's loop on Metal (decision 5.17 of the milestone 3 plan): a thread
 /// that, from a frame's submit until the host stops it, keeps [`FILL_FLIGHT`] dispatches of
-/// the filler in flight on the graphics queue, each waiting for that frame's completion.
-/// Each dispatch is [`FILL_GROUPS`] groups running `rounds` rounds, sized once, when the
-/// fillers start, by `MetalDevice::gpu_time`: five dispatches of [`FILL_SIZING_ROUNDS`], each
-/// submitted alone, their median scaled to [`FILL_AIM_MS`]. A sizing that reads no time
-/// fails the test.
+/// the filler in flight on the graphics queue, each waiting for that frame's completion, and
+/// at most [`FILL_MOST`] for one frame. Each dispatch is [`FILL_GROUPS`] groups running
+/// `rounds` rounds, sized once, when the fillers start, by `MetalDevice::gpu_time`: five
+/// dispatches of [`FILL_SIZING_ROUNDS`], each submitted alone, their median scaled to
+/// [`FILL_AIM_MS`]. A sizing that reads no time, or a sized dispatch under a fifth of
+/// [`FILL_AIM_MS`], fails the test. No filler is timed once the loop runs.
 #[cfg(target_os = "macos")]
 struct Fillers {
     metal: Arc<lactose_rhi_metal::MetalDevice>,
@@ -2375,6 +2401,11 @@ impl Fillers {
         let rounds = (f64::from(FILL_SIZING_ROUNDS) * FILL_AIM_MS / seen[2]).round() as u32;
         assert!(rounds > 0, "{FILL_SIZING_ROUNDS} rounds read {} ms", seen[2]);
         let sized = dispatches.read(rounds);
+        assert!(
+            sized > FILL_AIM_MS / 5.0,
+            "{rounds} rounds read {sized} ms, under a fifth of {FILL_AIM_MS} ms: the filler's \
+             rounds do no work"
+        );
         let (go, gone) = mpsc::channel();
         let (came, done) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
@@ -2419,9 +2450,10 @@ impl Fillers {
 }
 
 /// The filler thread: for each frame `gone` names, dispatches of `rounds` submitted, each
-/// waiting for the frame's completion, [`FILL_FLIGHT`] kept in flight until `stop`; then the
-/// count submitted and those still in flight sent back, unwaited. It ends, handing back what
-/// it holds, when `gone` closes.
+/// waiting for the frame's completion, [`FILL_FLIGHT`] kept in flight until `stop`, and at
+/// most [`FILL_MOST`]; then the count submitted and those still in flight sent back, unwaited.
+/// The first is submitted even where `stop` came first, so that every interval holds one
+/// however late the thread runs. It ends, handing back what it holds, when `gone` closes.
 #[cfg(target_os = "macos")]
 fn keep_filling(
     mut dispatches: Dispatches,
@@ -2437,9 +2469,17 @@ fn keep_filling(
         let mut flight = VecDeque::with_capacity(FILL_FLIGHT);
         let mut count = 0;
         loop {
-            while flight.len() < FILL_FLIGHT && !stop.load(Ordering::Acquire) {
+            while flight.len() < FILL_FLIGHT
+                && count < FILL_MOST
+                && (count == 0 || !stop.load(Ordering::Acquire))
+            {
                 flight.push_back(dispatches.submit(rounds, Some(frame)));
                 count += 1;
+            }
+            if count == FILL_MOST {
+                while !stop.load(Ordering::Acquire) {
+                    std::thread::sleep(std::time::Duration::from_micros(100));
+                }
             }
             if stop.load(Ordering::Acquire) {
                 break;
