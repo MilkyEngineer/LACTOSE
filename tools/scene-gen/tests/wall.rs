@@ -51,7 +51,7 @@ fn each_region_of_the_wall_cooks_to_one_collision() {
         let mesh = MeshSource::decode(&cooked.bytes).unwrap();
         let walled = [entry.x, entry.y] == [0, 0];
         assert_eq!(mesh.triangles.len(), if walled { 14 } else { 2 }, "{name}");
-        let count = density_count(&mesh, DENSITY_EDGE);
+        let count = density_count(&mesh, DENSITY_EDGE, DENSITY_LIMIT);
         assert!(count.boxes <= DENSITY_LIMIT, "{name}: {count:?}");
         // The floor is the first piece: its corners are the region's cell's.
         let low =

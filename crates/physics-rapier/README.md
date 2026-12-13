@@ -353,11 +353,18 @@ leaves to this backend:
   `DENSITY_EDGE`, `DENSITY_LIMIT`), and the test that ties that count to the solver's is
   a unit test here, `a_body_holds_no_more_manifolds_than_the_density_rule_admits` in
   `src/density.rs`: balls of radius 0.5 m, stepped by the backend alone on meshes the count
-  puts at exactly the limit, a 0.5 m sheet on the lattice and off it and 32 equal
-  triangles, hold no more manifolds in one pair than the limit, and on the equal triangles
-  exactly the limit; the sheets reach it too, under a ball centred on a vertex. With the
-  prediction distance raised from 0.02 to 0.2 a ball in a cell's middle reaches five cells
-  a side and holds 50, and the test fails; at 0.1 its reach still meets four, and it passes. The two figures are provisional, and `budgets` sets them.
+  puts at exactly the limit, a 0.5 m sheet on the lattice, off it, and moved by an offset
+  its vertices round, and 32 equal triangles, hold no more manifolds in one pair than the
+  limit, and on the equal triangles exactly the limit; the sheets reach it too, under a ball
+  centred on a vertex. The count is the cube's own, so the cube's edge over the reach,
+  0.01 m, is all that keeps the solver's count at or below it, and a second mesh holds that:
+  a sheet whose cells are half the cube's edge and 1/64 m, 0.640625 m, so that two of them
+  are just over the edge, counts 18, and no ball on it holds more than 18. With the
+  prediction distance raised from 0.02 to 0.05 a ball centred on a vertex of that sheet
+  reaches four cells a side and holds 32, and the test fails; with `DENSITY_EDGE` shortened
+  to 0.875 m, below the reach, the sheet's cells follow it, the sheet still counts 18 and a
+  ball holds 32, and the test fails. The test makes the cook's call, with `DENSITY_LIMIT`.
+  The two figures are provisional, and `budgets` sets them.
 - **`structure_hash`** is `xxh64`, seed zero, of the `TriMesh`'s postcard encoding at the
   pin (`parry3d-f64` 0.31.1 with its `serde-serialize` feature), taken once at the build:
   the `Bvh` first, its nodes in storage order (each wide node's two halves, a node's

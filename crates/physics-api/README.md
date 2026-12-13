@@ -920,33 +920,63 @@ rule" below names the test that holds each sentence)
   world's: a slot's cost over a mesh is its bodies near the mesh times that share, and
   the bound of 64 on rows in a prediction world bounds how many bodies meet a mesh
   there, not how many triangles each meets.
-- **The density count.** `density_count(mesh: &MeshSource, edge: Scalar) -> DensityCount`
-  gives the greatest number of `mesh`'s triangles' bounding boxes that one window meets,
-  `boxes`, and the low corner of a window that reaches it, `corner`, the least such corner
-  by x, then y, then z. The rule's figures are `DENSITY_EDGE`, 1.25 m, and
+- **The density count.** `density_count(mesh: &MeshSource, edge: Scalar, limit: u32) ->
+  DensityCount` counts `mesh`'s triangles' bounding boxes as the cook's density rule does:
+  whether a cube of edge `edge`, placed anywhere, meets more than `limit` of them, and where.
+  Where no cube does, `boxes` is the greatest number a cube meets, and `corner` the low corner
+  of a cube that meets it: of the cubes the count compares that do, the least by x, then y,
+  then z. Where one does, the count stops at the first such cube it compares, and `boxes` and
+  `corner` are that cube's: more than `limit`, and not the greatest. So `boxes` is above
+  `limit` exactly when a cube meets more than `limit`, and a `limit` of `u32::MAX` gives the
+  greatest count of any mesh. The rule's figures are `DENSITY_EDGE`, 1.25 m, and
   `DENSITY_LIMIT`, 32, each a figure of the cook's rule, provisional and `budgets`' to set.
-  A triangle's box is closed. The window is a cube of edge `edge` and a fifth of it, 1.5 m
-  for `DENSITY_EDGE`, open on its far side: a box is in the window when, on every axis, its
-  high side is at or above the window's low corner and its low side is below the far side,
-  strictly, compared exactly and not as the sum rounds. Every closed cube of edge `edge`
-  lies in a window, so the count is never below the cube's greatest count, which the
-  solver's is never above; every window lies in a closed cube of edge 1.5 m, so the count is
-  never above that cube's. That is its margin, and the cook may refuse a region within it. A
-  flat sheet of square cells of 2 m, 1 m, 0.5 m or 0.25 m, two triangles a cell, whose
-  vertices are exact in binary, counts as the cube does, 8, 18, 32 and 98, wherever it is
-  laid; at 0.125 m it counts 338 against the cube's 288. A sheet whose vertices round may
-  count more, since the far side is compared exactly: moved by (0.1, 0, 0.3), the 0.5 m
-  sheet counts 50, where a cube of edge 1.25 m meets no more than 32 of its boxes, and the
-  0.25 m sheet 128. Its time and memory grow with the triangles and with how many boxes lie
-  near each, and not with a triangle's size: the boxes near each are found through a grid of
-  cells in levels of doubling edge, each box at the level of its size. In release on an Apple M1 at a load of
-  about 24, a 0.5 m sheet of 4,608 triangles took 33 ms, and of 131,072 triangles, a region
-  of 128 m, 0.65 s. Its arithmetic is IEEE addition, subtraction,
-  division, floor and comparison, so its answer is the same on every host, and it is a
-  function of the boxes and not of the triangles' order. It is stated for a mesh
-  `MeshSource::validate` accepts. It counts and refuses nothing, and nothing in this crate
-  calls it: its readers are the cook, which compares it with the limit, and
-  `lactose-physics-rapier`'s test of the rule in the solver (`src/density.rs`).
+  The count reads neither: its caller gives it both. A triangle's box is closed, and so is the
+  cube: a box is in the cube when, on every axis, its high side is at or above the cube's low
+  corner and its low side is at or below the cube's far side, compared exactly and not as the
+  sum rounds. Touching counts, as parry's `intersects` counts it. So the count is the rule's
+  own, of the mesh as its vertices are written, and has no margin: the cook refuses what the
+  rule's sentence refuses and nothing else, and the solver's count for a body whose box is up
+  to 1 m across is never above the greatest count, since the cube holds that body's reach. A
+  flat sheet of square cells of 2 m, 1 m or 0.5 m, two triangles a cell, counts 8, 18 and 32
+  wherever it is laid, whether its vertices are exact in binary or round: the cube's far side
+  falls at least a quarter of a metre inside a cell of each. A sheet of 0.25 m cells counts
+  98, and one of 0.125 m cells 288, where its vertices are exact; there the cube's far side
+  touches a row of cells, and where the vertices round a row may stand off by the rounding, so
+  the count is that or less. The cubes compared come from the boxes: for each box, in the
+  triangles' order, the cubes that hold it and whose low corner's x is its high side, by y and
+  then by z ascending. So at or under `limit` the answer is a function of the boxes and not of
+  the triangles' order, and over it the cube found depends on that order. `corner`'s
+  coordinates are high sides of boxes, and its y may be of a box the cube does not meet. Two
+  earlier forms of the count are ruled out. A window wider than the cube and open on its far
+  side: at 1.5 m a 0.5 m sheet whose vertices round let a fifth row in and counted 50, where
+  the cube meets 32 (lane `cook-collision`'s finding and the planner's ruling on it). And a
+  count of the greatest alone: it held every box's near boxes at once and counted a mesh far
+  over the limit whole, so that 4,000 triangles of about 0.1 m scattered through a 2 m cube
+  took 39 s to refuse, and a sphere of 8,100 triangles 5.5 s and 515 MB (the first review's
+  finding and the planner's ruling on it). Its time grows with the boxes counted and, for
+  each, with the boxes in the grid's cells about it and with the boxes in its slab on x once
+  for each distinct height among them: a flat sheet has one height, and a surface whose
+  heights differ has up to as many as the slab holds. A box's near boxes are found when it is
+  counted, through a grid of cells in levels of doubling edge, each box at the level of its
+  size, so one large triangle among small ones costs what a small one does. Triangles much
+  longer than the cube's edge share the cells of their level whether they are near or not, and
+  each is compared with every other there. Its memory is the grid and one box's near boxes.
+  The count runs until the first cube over `limit`: a mesh that is dense throughout stops at
+  one of its first boxes, and a mesh at or under `limit` is counted whole. In release on an
+  Apple M1 at a load of about 5, at `DENSITY_LIMIT`: a flat 0.5 m sheet of 4,608 triangles
+  took 18 ms, and of 131,072 triangles, a region of 128 m, 0.62 s; a 1 m sheet of 32,768
+  triangles whose every vertex has its own height, as a terrain's has, took 0.26 s; 8,000
+  slivers 0.5 m apart took 10 ms at 4 m long and 0.36 s at 4 km; the scattered 4,000 triangles
+  were refused in 1.2 ms, 64,000 of them in 40 ms, and the sphere of 8,100 in 3.9 ms, at a
+  peak resident size of 3.5 MB, the mesh's own included. At a `limit` of `u32::MAX` every mesh
+  is counted whole, and the greatest count of a dense one costs by nearly the cube of the
+  triangles within a few metres: 1,000 of the scattered triangles took 0.88 s. No reader in
+  the tree asks that of such a mesh. Its arithmetic is IEEE addition, subtraction, division,
+  floor and comparison, so its answer is the same on every host. It is stated for a mesh
+  `MeshSource::validate` accepts. It refuses nothing, and nothing in this crate calls it: its
+  readers are the cook, which gives it `DENSITY_LIMIT` and refuses by the answer, and
+  `lactose-physics-rapier`'s test of the rule in the solver (`src/density.rs`), which makes
+  the cook's call.
 - **Its key.** In a solver, in a query's hit and in an event's `other`, a region's
   collision is `collision_key(region)`: the cooked `Net` key of `xxh64`, seed zero, over
   the bytes `physics::region_collision` and the region's ID as eight little-endian bytes.
@@ -1157,7 +1187,7 @@ and neither collision method: the backend that binds no mesh.
 | Three readers at once. Four threads each run `conformance::mesh_queries` of one mesh in a loop, each from a `first` of its own so each asks in its own order, while a world that has the mesh bound steps, which steps once every reader has begun. Each reader also asks one ray between two readings of an epoch the stepping thread makes odd for the whole of each tick, and the test asserts that some ray was asked wholly inside a tick, which shows the queries ran while ticks did, though not that they ran beside the tick's own work, since a ray that wins a lock the tick takes while the tick waits for it counts: every value every thread returns equals the value one thread returned before any other started; the stepping world's hashes equal, tick for tick, those of the same run with no reader; and `structure_hash` and `holders` are afterwards what they were before. A cache that changes no answer, or any lock the tick takes, passes this test, and review holds that the query path takes none (`lactose-physics-rapier`'s `src/mesh.rs` holds no lock, cell or atomic): the backend's README states its structure's fields and what its pinned crates hold, and review holds the rest | `a_mesh_is_queried_from_four_threads_while_a_world_steps_on_it` | `lactose-physics-rapier`, `tests/collision.rs` |
 | No engine code reads a structure's count to decide anything, takes `&mut` through a shared structure, or asks a bound collider's shape for its mass | Bans in the boundary `clippy.toml`, which is one text copied into every boundary crate and pinned by `tools/xtask`: `Arc::strong_count`, `Arc::get_mut`, `Arc::make_mut`, `SharedShape::make_mut`, `Collider::shape_mut`, `Collider::volume` and `Collider::density`, in the reference file, every crate's copy and the pinned list together; `conformance::holders` carries the one `#[expect]` for the count, and a test that needs another states why | `crates/core/clippy.toml` and its copies; `tools/xtask/src/boundary.rs` |
 | A recorded session over a cooked mesh hashes equal on three platforms, in every SOUR mode: the world hashes, the physics hashes, `structure_hash` and `mesh_queries`' hash | `lactose_physics_rapier::sour::a_region_collision_is_recorded` and its `::physics` stream, listed in `tools/xtask/ci-policy.toml` in the same commit (D145) | `lactose-physics-rapier`, `tests/sour.rs` |
-| The cook writes the kind in the stated bytes: a source's export encodes and loads; a region's one mesh is written under its name, its parts in an order that is a function of the sources, and parts whose surfaces differ are refused; a region's collision over the cook's density rule (`tools/cook/README.md`, "Its density") is refused at the cook | `a_source_exports_its_collision_in_the_stated_bytes`, `the_export_reads_the_finest_level_alone`, `the_export_offsets_each_clusters_triangles_to_its_own_vertices` and `the_export_leaves_out_a_triangle_of_two_equal_positions`, `collision-impl`'s. Lane `cook-collision`'s: `the_collision_kind_writes_a_region_mesh_under_its_name`, and the density rule's two tests: the cook's refusal of a region over the rule, by a mesh of equal triangles, `a_region_collision_over_the_density_rule_is_refused`, and the manifolds a ball of radius 0.5 m holds on a mesh at the rule's limit, counted in the solver and never above the figure, `a_body_holds_no_more_manifolds_than_the_density_rule_admits`; the count's own, in `src/density.rs` here | `tools/cook`, `tests/region.rs`; the count in the solver, `lactose-physics-rapier`, a unit test under its `src/`, `src/density.rs`, since no test outside that crate's `src/` can count a pair's manifolds in the backend's world |
+| The cook writes the kind in the stated bytes: a source's export encodes and loads; a region's one mesh is written under its name, its parts in an order that is a function of the sources, and parts whose surfaces differ are refused; a region's collision over the cook's density rule (`tools/cook/README.md`, "Its density") is refused at the cook | `a_source_exports_its_collision_in_the_stated_bytes`, `the_export_reads_the_finest_level_alone`, `the_export_offsets_each_clusters_triangles_to_its_own_vertices` and `the_export_leaves_out_a_triangle_of_two_equal_positions`, `collision-impl`'s. Lane `cook-collision`'s: `the_collision_kind_writes_a_region_mesh_under_its_name`, and the density rule's three tests: the cook's refusal of a region over the rule, by a mesh of equal triangles, `a_region_collision_over_the_density_rule_is_refused`; a sheet at the limit that cooks wherever it is placed, `a_sheet_at_the_limit_cooks_wherever_it_is_placed`; and the manifolds a ball of radius 0.5 m holds on a mesh at the rule's limit, counted in the solver and never above the figure, `a_body_holds_no_more_manifolds_than_the_density_rule_admits`; the count's own, in `src/density.rs` here | `tools/cook`, `tests/region.rs`; the count in the solver, `lactose-physics-rapier`, a unit test under its `src/`, `src/density.rs`, since no test outside that crate's `src/` can count a pair's manifolds in the backend's world |
 
 **The scalar** (architecture section 16)
 
@@ -1208,8 +1238,9 @@ and neither collision method: the backend that binds no mesh.
   surface (architecture section 20). They are here so that the cook and the solver's test in
   `lactose-physics-rapier` read one count and one pair of figures, and a figure `budgets`
   moves moves both. Nothing a world runs calls the count or reads a figure: no loader, no
-  bind, no `validate` and no `encode`. The count refuses nothing, and the comparison with the
-  limit is the cook's.
+  bind, no `validate` and no `encode`. The count reads no figure and refuses nothing: its
+  caller gives it the limit, so that it can stop at the first cube over it, and the refusal
+  is the cook's.
 - Several colliders on one body: child rows carrying `Collider` and a reference to the
   body, when a shape needs it. One collider per entity today.
 - Continuous collision detection for fast projectiles: a `RigidBody` field with a schema

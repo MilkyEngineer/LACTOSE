@@ -1,7 +1,7 @@
 //! The cook's density rule held against the solver (`README.md`, "A region's collision"): a
-//! ball of radius 0.5 m, stepped by the backend alone on a mesh the facade's count puts at
-//! exactly `DENSITY_LIMIT`, holds no more manifolds in its pair with the mesh than the rule
-//! admits. The narrow phase is read here, since no public reading counts a pair's manifolds.
+//! ball of radius 0.5 m, stepped by the backend alone on a mesh, holds no more manifolds in
+//! its pair with the mesh than the facade's count, at the cook's call, gives the mesh. The
+//! narrow phase is read here, since no public reading counts a pair's manifolds.
 
 use std::sync::Arc;
 
@@ -38,11 +38,11 @@ fn backend() -> Rapier {
     Rapier::new(Arc::new(pool))
 }
 
-/// A flat sheet of 0.5 m cells, two triangles a cell, 16 cells a side, in the plane y = 0
+/// A flat sheet of `cell` m cells, two triangles a cell, 16 cells a side, in the plane y = 0
 /// with its first vertex at `origin` in x and z.
-fn sheet(origin: [f64; 2]) -> MeshSource {
+fn sheet(cell: Scalar, origin: [f64; 2]) -> MeshSource {
     const SIDE: u32 = 16;
-    let at = |c: u32, o: f64| s(0.5) * Scalar::from_u32(c) + s(o);
+    let at = |c: u32, o: f64| cell * Scalar::from_u32(c) + s(o);
     let corner = |i: u32, j: u32| Vec3::new(at(i, origin[0]), Scalar::ZERO, at(j, origin[1]));
     let index = |i: u32, j: u32| j * (SIDE + 1) + i;
     let vertices = (0..=SIDE).flat_map(|j| (0..=SIDE).map(move |i| corner(i, j))).collect();
@@ -117,17 +117,39 @@ fn stepped(mesh: MeshSource, at: &[[f64; 2]]) -> usize {
     highest
 }
 
-/// On the 0.5 m sheet, on the lattice and off it by a dyadic offset, with balls centred on a
-/// vertex, a cell's middle and between, and on 32 equal triangles, each of which the count
-/// puts at exactly the limit, no pair holds more manifolds than the limit, and the ball on
-/// the equal triangles holds exactly the limit.
+/// The count the cook gives `mesh`.
+fn count(mesh: &MeshSource) -> u32 {
+    density_count(mesh, DENSITY_EDGE, DENSITY_LIMIT).boxes
+}
+
+/// The cube's edge over the reach is all that keeps the solver's count at or below the
+/// cook's, so a sheet whose cells are half the edge and 1/64 m, two of them just over the
+/// edge, is held first: balls centred on a vertex and in a cell's middle hold no more than
+/// its count. Then on the 0.5 m sheet, on the lattice, off it by a dyadic offset and moved
+/// by an offset its vertices round, with balls centred on a vertex, a cell's middle and
+/// between, and on 32 equal triangles, each of which the count puts at exactly the limit,
+/// no pair holds more manifolds than the limit, and the ball on the equal triangles holds
+/// exactly the limit.
 #[test]
 fn a_body_holds_no_more_manifolds_than_the_density_rule_admits() {
+    let cell = DENSITY_EDGE / Scalar::from_u32(2) + s(1.0 / 64.0);
+    let mesh = sheet(cell, [0.0, 0.0]);
+    let own = count(&mesh);
+    assert_eq!(own, 18, "a cube meets three cells a side");
+    // Two on a vertex and two in a cell's middle, each 2 m or more from the others.
+    let c = cell.to_f64();
+    let at = [[3.0, 3.0], [6.5, 3.5], [3.0, 7.0], [7.5, 7.5]].map(|p| p.map(|k| k * c));
+    let reach = stepped(mesh, &at);
+    assert!(
+        reach <= usize::try_from(own).unwrap(),
+        "the sheet of {c} m cells, which counts {own}: {reach} manifolds in one pair"
+    );
+
     let limit = usize::try_from(DENSITY_LIMIT).unwrap();
     let mut held = Vec::new();
-    for origin in [[0.0, 0.0], [0.125, 0.375]] {
-        let mesh = sheet(origin);
-        assert_eq!(density_count(&mesh, DENSITY_EDGE).boxes, DENSITY_LIMIT, "{origin:?}");
+    for origin in [[0.0, 0.0], [0.125, 0.375], [0.1, 0.3]] {
+        let mesh = sheet(s(0.5), origin);
+        assert_eq!(count(&mesh), DENSITY_LIMIT, "{origin:?}");
         // Each ball 2 m from the last, so no two meet; the first on a vertex, the second in
         // a cell's middle, the third off both.
         let [x, z] = origin.map(|o| o + 2.0);
@@ -137,13 +159,14 @@ fn a_body_holds_no_more_manifolds_than_the_density_rule_admits() {
         held.push(most);
     }
     let mesh = stacked(limit);
-    assert_eq!(density_count(&mesh, DENSITY_EDGE).boxes, DENSITY_LIMIT);
+    assert_eq!(count(&mesh), DENSITY_LIMIT);
     let most = stepped(mesh, &[[0.0, 0.0]]);
     assert_eq!(most, limit, "the equal triangles: one manifold each");
     held.push(most);
     println!(
-        "the most manifolds in one pair: sheets {:?}, equal triangles {}",
-        &held[..2],
-        held[2]
+        "the most manifolds in one pair: the sheet of {c} m cells {reach}, which counts \
+         {own}; 0.5 m sheets {:?}; equal triangles {}",
+        &held[..3],
+        held[3]
     );
 }

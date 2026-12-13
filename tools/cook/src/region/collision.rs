@@ -40,16 +40,16 @@ pub(super) fn cook(region: &Region<'_>) -> Result<Option<(String, CookedAsset)>>
     }
     let mesh = assembled(pieces)?;
     mesh.validate().map_err(|error| invalid(format!("its collision: {}", error.message())))?;
-    // The comparison with the limit is this crate's and no other's (D174).
-    let count = density_count(&mesh, DENSITY_EDGE);
-    if count.boxes > DENSITY_LIMIT {
-        let [x, y, z] = count.corner.to_array().map(Scalar::to_f64);
+    // The count is given the rule's figures so that it can stop at the first cube over the
+    // limit; the refusal is this crate's and no other's (D174).
+    let found = density_count(&mesh, DENSITY_EDGE, DENSITY_LIMIT);
+    if found.boxes > DENSITY_LIMIT {
+        let [x, y, z] = found.corner.to_array().map(Scalar::to_f64);
         return Err(invalid(format!(
-            "its collision: {} triangles' bounding boxes meet the window whose low corner is \
-             ({x}, {y}, {z}), where the density rule admits {DENSITY_LIMIT} for a cube of edge \
-             {} m",
-            count.boxes,
-            DENSITY_EDGE.to_f64()
+            "its collision: the cube of edge {} m whose low corner is ({x}, {y}, {z}) meets {} \
+             triangles' bounding boxes, where the density rule admits {DENSITY_LIMIT}",
+            DENSITY_EDGE.to_f64(),
+            found.boxes
         )));
     }
     let mut bytes = Vec::new();

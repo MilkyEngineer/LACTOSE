@@ -488,7 +488,8 @@ fn refused_on_disk(name: &str, files: &BTreeMap<String, Vec<u8>>) -> lactose_cor
 /// A region's collision that the density rule refuses: 33 equal triangles, once as one
 /// source of 33 placed once and once as 33 placements of one triangle stacked, so that the
 /// pieces are counted together. The refusal names the scene source, the region by its ID and
-/// cell, the count and the window, and nothing is written; 32 cook.
+/// cell, and the first cube the count finds over the limit, its corner and the boxes it
+/// meets, all 33 here; nothing is written. 32 cook.
 #[test]
 fn a_region_collision_over_the_density_rule_is_refused() {
     let home = region(HOME);
@@ -507,11 +508,11 @@ fn a_region_collision_over_the_density_rule_is_refused() {
         assert_eq!(error.kind(), ErrorKind::InvalidData, "{case}: {error}");
         // The triangle's corners, (0, 0, 0), (1, 0, 0) and (0, 0, 1), are at (0, 0, 0),
         // (-1, 0, 0) and (0, 0, -1) in the engine's frame, and moved by (5, 0, 5) their box's
-        // high corner is (5, 0, 5).
+        // high corner is (5, 0, 5), the first cube's corner.
         let says = format!(
-            "world.scene: region {home:#018x} at (0, 0): its collision: 33 triangles' bounding \
-             boxes meet the window whose low corner is (5, 0, 5), where the density rule \
-             admits 32 for a cube of edge 1.25 m"
+            "world.scene: region {home:#018x} at (0, 0): its collision: the cube of edge 1.25 m \
+             whose low corner is (5, 0, 5) meets 33 triangles' bounding boxes, where the \
+             density rule admits 32"
         );
         assert_eq!(error.message(), says, "{case}");
     }
@@ -519,8 +520,50 @@ fn a_region_collision_over_the_density_rule_is_refused() {
         let assets = cooked_from(&source(copies, placements));
         let mesh = collision_of(&assets, HOME).expect("32 cook");
         assert_eq!(mesh.triangles.len(), 32);
-        assert_eq!(density_count(&mesh, DENSITY_EDGE).boxes, DENSITY_LIMIT);
+        assert_eq!(density_count(&mesh, DENSITY_EDGE, DENSITY_LIMIT).boxes, DENSITY_LIMIT);
     }
+}
+
+/// A source of one mesh node drawing a sheet of 16 cells a side, each cut in two triangles,
+/// a metre across in the plane y = 0, with no material: `sheet.gltf`. Placed at a scale of
+/// eight, its cells are 0.5 m, and it is at the density rule's limit.
+fn sheet() -> Vec<(String, Vec<u8>)> {
+    let mut gltf = Gltf::default();
+    let primitive = grid_primitive(&mut gltf, 16, None);
+    gltf.json["meshes"] = json!([{ "primitives": [primitive] }]);
+    gltf.json["nodes"] = json!([{ "mesh": 0 }]);
+    gltf.files("sheet")
+}
+
+/// A sheet at the limit cooks wherever it is placed: one listed source of 0.5 m cells, 16 a
+/// side, placed three times apart in `HOME`, each by a translation its placed vertices round:
+/// unturned, turned a quarter about +y and turned a quarter about -y. The turns round the
+/// sheet's rows too, each off its place by an ulp or so. The region cooks, and its collision
+/// counts the limit. With the count's earlier window, 1.5 m and open on its far side, the
+/// turned placements counted 34 and the cook refused them; the unturned one counted 32.
+#[test]
+fn a_sheet_at_the_limit_cooks_wherever_it_is_placed() {
+    let half = core::f64::consts::FRAC_1_SQRT_2;
+    let mut scene = scene();
+    scene["meshes"].as_array_mut().unwrap().push(json!("sheet.gltf"));
+    scene["collision"] = json!([2]);
+    let placements = scene["placements"].as_array_mut().unwrap();
+    for (translation, rotation) in [
+        ([16.1, 0.0, 16.3], [0.0, 0.0, 0.0, 1.0]),
+        ([24.0, 0.0, 24.0], [0.0, half, 0.0, half]),
+        ([30.1, 0.0, 30.7], [0.0, -half, 0.0, half]),
+    ] {
+        placements.push(json!({
+            "mesh": 2, "translation": translation, "rotation": rotation, "scale": 8,
+        }));
+    }
+    let mut files = files(&scene);
+    files.extend(sheet());
+    let assets = cooked_from(&files);
+    let mesh = collision_of(&assets, HOME).expect("the sheets cook");
+    assert_eq!(mesh.triangles.len(), 3 * 2 * 16 * 16);
+    let found = density_count(&mesh, DENSITY_EDGE, DENSITY_LIMIT);
+    assert_eq!(found.boxes, DENSITY_LIMIT, "{found:?}");
 }
 
 /// The scene source's `collision` key refused: `null`, a number, an index past `meshes`, and

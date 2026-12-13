@@ -573,8 +573,8 @@ What both are held to:
   part has anything for, which for the scenery is a region that holds no static placement of
   a mesh `collision` lists. A region that holds such a placement and whose parts give no
   triangle, every one of them left out, is not such a region: its mesh is assembled, and
-  `encode` refuses it by the mesh rules' "at least one triangle", so the cook fails naming
-  the region and nothing is written.
+  `MeshSource::validate` refuses it by the mesh rules' "at least one triangle", so the cook
+  fails naming the region and nothing is written.
 - **What goes in it.** All of the region's static collision as one mesh in simulation
   space: its terrain's export, a `MeshSource` from `lactose-terrain`, and the exports of
   its static scenery's sources, each moved to where it is placed. The scenery that enters is
@@ -607,20 +607,26 @@ What both are held to:
   up to 1 m, and the solver keeps a manifold for each triangle whose box meets a body's
   reach, so such a body holds at most 32 against one region (`lactose-physics-rapier`'s
   README, "What grows with a mesh", has the reach); the cook's count is never below the
-  solver's. The cook refuses by its count, `lactose-physics-api`'s `density_count`, which is
-  the cube's greatest count or more, by the margin that crate's README states: the cook
-  refuses every region the sentence above refuses, and may refuse one within that margin of
-  it. The count is taken of a mesh the mesh rules accept, so the cook checks those first, and
-  a mesh both refuse fails by the mesh rules. The comparison with the limit is written in
-  this crate and in no other. The two figures are `lactose-physics-api`'s `DENSITY_EDGE` and
+  solver's. The cook counts by `lactose-physics-api`'s `density_count`, given the rule's two
+  figures. It answers whether a cube meets more than the limit, exactly, of the mesh as its
+  vertices are placed and with no margin: the cook refuses what the sentence above refuses
+  and nothing else. So a sheet of 0.5 m cells, which counts 32, cooks wherever it is placed,
+  whether its placed vertices are exact or round. The count stops at the first cube over the
+  limit, so a mesh far over it, as a drawn mesh of thousands of triangles listed under
+  `collision` is, is refused at that cube and not counted whole (that crate's README has the
+  times). The count is taken of a mesh the mesh rules accept, so the cook checks those
+  first, and a mesh both refuse fails by the mesh rules. The count reads no figure and
+  refuses nothing: the refusal is written in this crate and in no other. The two figures are
+  `lactose-physics-api`'s `DENSITY_EDGE` and
   `DENSITY_LIMIT`, which the solver's test there reads too, so a figure `budgets` moves
   moves both; they are provisional, and `budgets` sets them. No loader and no bind reads
   them, so the rule is no input to a simulation, and it is not one of the mesh rules of
   `MeshSource::validate`. The order is `MeshSource::validate`, then the count, then
   `MeshSource::encode`. A region over the rule fails the cook (`InvalidData`) naming the
-  scene source's path, the region by its ID and cell, the count, and the place: the low
-  corner of a window in which the count is reached. Nothing is written. Every refusal of
-  the part names the scene source and the region so, as the step's refusals do.
+  scene source's path, the region by its ID and cell, and the first cube the count finds
+  over the limit: its low corner and the boxes it meets. That is not the region's greatest
+  count, and the region may hold other such cubes. Nothing is written. Every refusal of the
+  part names the scene source and the region so, as the step's refusals do.
 
 ## The checks
 
@@ -968,7 +974,8 @@ the SPIR-V and MSL of two hosts, and loads the macOS host's metallibs.
 | A source's collision export is the triangles its mesh kind draws, where it draws them, a quarter-turned, scaled and moved node's included; it is no asset of the source; it encodes to the cooked form as stated, field by field, and loads through `CollisionMeshLoader` over `lactose_physics_rapier::mesh_builder()` to the structure the builder makes of it, which a ray meets where the source puts it | `tests/collision.rs`, `a_source_exports_its_collision_in_the_stated_bytes` |
 | Of a source of two levels, the export reads level 0's triangles alone, in the mesh's order, and none of level 1's | `tests/collision.rs`, `the_export_reads_the_finest_level_alone` |
 | A region's collision is the kind's asset under `collision_name`, its ID `collision_asset`, in the region's asset set, golden, and loads through `CollisionMeshLoader` over Rapier's builder. It holds the region's static placements of a listed mesh in the scene source's order, each its mesh's export placed, the second's indices offset by the first's vertices: one turned a quarter, scaled and moved, one moved alone. A region with no static placement of a listed mesh has none | `tests/region.rs`, `the_collision_kind_writes_a_region_mesh_under_its_name` |
-| A region over the density rule is refused at the cook, by 33 equal triangles, once as one source and once as 33 placements of one triangle stacked, naming the scene source, the region by its ID and cell, the count and the place, and nothing is written; 32 cook | `tests/region.rs`, `a_region_collision_over_the_density_rule_is_refused` |
+| A region over the density rule is refused at the cook, by 33 equal triangles, once as one source and once as 33 placements of one triangle stacked, naming the scene source, the region by its ID and cell, and the first cube the count finds over the limit, its low corner and the boxes it meets, and nothing is written; 32 cook | `tests/region.rs`, `a_region_collision_over_the_density_rule_is_refused` |
+| A sheet at the rule's limit, 16 cells a side of 0.5 m, cooks wherever it is placed: three times in one region, each moved by a translation its placed vertices round, once unturned and once turned a quarter about each of +y and -y; its collision counts 32. With the count's earlier window, 1.5 m and open on its far side, the turned placements counted 34 and the cook refused them | `tests/region.rs`, `a_sheet_at_the_limit_cooks_wherever_it_is_placed` |
 | The `collision` key's refusals: `null`, a number, an index past `meshes`, and one listed twice, each of the last two naming `collision` and the index | `tests/region.rs`, `each_refusal_of_the_collision_key` |
 | A placement that makes a triangle's three positions one point leaves the triangle out and writes its vertices; a region whose entering placements give no triangle is refused by the mesh rules, naming the region, and is not cooked to no asset | `tests/region.rs`, `a_placement_that_merges_positions_leaves_its_triangles_out` |
 | A static placement whose rotation is off unit length by just under the block's thousandth is placed by its rotation made unit | `tests/region.rs`, `a_rotation_off_unit_length_places_by_the_unit_rotation` |
