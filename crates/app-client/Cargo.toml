@@ -1,6 +1,6 @@
 [package]
 name = "lactose-app-client"
-description = "The client binary: a local world shown through the render graph, the renderer and the presentation schedule on a Vulkan device, presented by the platform's present thread; and decision 5.1's fixed-frame mode, whose last frame is held to a CPU reference."
+description = "The client binary: a local world shown through the render graph, the renderer and the presentation schedule on a native Metal device on macOS or a Vulkan device, presented by the platform's present thread; and decision 5.1's fixed-frame mode, whose last frame is held to a CPU reference."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -51,6 +51,10 @@ tracing-subscriber.workspace = true
 # (`src/shaders.rs`).
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+
+# The device on the window on macOS by default, or where `--backend metal` asks for it.
+[target.'cfg(target_os = "macos")'.dependencies]
+lactose-rhi-metal.workspace = true
 
 [dev-dependencies]
 # The streaming tests cook `field-500k` and `streaming` in memory from their scene sources

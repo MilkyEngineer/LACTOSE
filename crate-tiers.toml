@@ -82,6 +82,9 @@ crates = ["lactose-rhi-null", "lactose-rhi-vulkan", "lactose-rhi-metal", "lactos
 "lactose-rhi-api" = ["conformance"]
 # rhi-vulkan's swapchain-copies adds copies to a swapchain image's usage, for a window test's readback.
 "lactose-rhi-vulkan" = ["swapchain-copies"]
+# rhi-metal's swapchain-copies makes a swapchain's drawables copy too, for a window test's
+# readback, and holds an acquire or a present on a hidden hook, for the window tests of each.
+"lactose-rhi-metal" = ["swapchain-copies"]
 
 [boundary]
 # Crates inside the determinism boundary. clippy.toml and the allowlists below apply here.

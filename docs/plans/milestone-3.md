@@ -114,7 +114,7 @@ the ones this plan already knows a lane for, so that pass can cite it.
 | 202 | The device tests of milestone 2 are Vulkan's alone | `metal-core`, `metal-suite` | `lactose-rhi-metal` in `[test_support]` with the first, and the graph's and the renderer's device tests run on it with the second |
 | 237 | A present that fails other than by `VK_ERROR_OUT_OF_DATE_KHR` | `recovery` | The failure injected, on Vulkan and on Metal's layer |
 | 248 | Where macOS starts a frame-critical worker's paced job | Milestone 2's measurement, then the pass | This plan fixes no CPU frame budget on the M1 (decision 5.20). A placement proposal, if the rounds call for one, is owed before `measure-m3` reads a CPU figure as more than steering |
-| 254 | The client's fault probe on x86 and on lavapipe | `metal-layer`, the laptop's session | `metal-layer` is the first change after milestone 2's exit that edits the client's present path. Its brief names the probe |
+| 254 | The client's fault probe on x86 and on lavapipe | `metal-layer`, the laptop's session | `metal-layer` is the first change after milestone 2's exit that edits the client's present path. It checked the probe in, `tools/xtask/fault-probe.py`, and ran it on the M1 on native Metal, under MoltenVK and under KosmicKrisp; the runs on x86 and on lavapipe stay owed |
 | 257 | `lactose-rhi-vulkan`'s device test `a_drop_while_unwinding` | `metal-suite` or `scene-impl`, whichever first edits `tests/device.rs` | The brief of that lane names it |
 | 258 | `lactose-asset`'s test `locking::no_queued_read_runs_after_the_drop` | Done | |
 | 261 | A FIFO's end of file on macOS | Done | |

@@ -4,16 +4,22 @@ Every `unsafe` block carries a `// SAFETY:` comment. This file states the invari
 comments rely on. Architecture section 21 lists the reason for unsafe here: FFI to the Metal
 framework, through `objc2-metal` 0.2.2 under `objc2` 0.5.3, whose driver calls that take a
 pointer, an index or a count are `unsafe fn`, and two libdispatch calls the binding does not
-declare. No `unsafe` of this crate is anything else: it has no `unsafe` data structure, its
-unit tests have no `unsafe`, and its integration tests forbid it. On every target but macOS
-the crate is empty and forbids `unsafe`.
+declare; and FFI to Core Animation and AppKit for the window's layer, through
+`objc2-quartz-core` 0.2.2 and `raw-window-metal` 1.0.0, with two calls of the C library
+(`pthread_main_np`, `clock_gettime`), and to CoreGraphics for the layer's colour space, which
+the binding does not declare. No `unsafe` of this crate is anything else: it has no
+`unsafe` data structure, its unit tests have none but a stand-in window's (`surface.rs`: a
+handle no call dereferences, lent as a `WindowHandle` and refused before any use, and the
+`Send` and `Sync` of the type that holds it), and its integration tests forbid it. On every
+target but macOS the crate is empty and forbids `unsafe`.
 
 The methods of `MetalDevice` and its encoders are safe, and their callers forbid `unsafe`, so
 no call they make may reach undefined behaviour through this crate's code. Each driver call is
 reached only after the checks of the contract's "Every backend" column that guard it
 (`crates/rhi-api/README.md`, "The rules"), made against the records (`src/records.rs`) as
 rhi-null makes them. Three residuals are accepted (D158, D167) and are not this crate's to
-close:
+close; the layer and the swapchain add none, since every call they make on a caller's behalf
+is checked first (the README's "The swapchain"):
 
 1. **The "Null alone" column.** A breach of a clause that column lists reaches the driver
    unchecked, but one: a draw that reads an input with no attachment of its index marked
@@ -202,6 +208,73 @@ close:
 - A copy's regions are inside both resources, and two regions of one copy do not write one
   byte or texel twice.
 
+### The layer (`surface.rs`)
+
+- **The main-thread check.** `pthread_main_np` asks of the calling thread alone, and answers 1
+  on the main thread only. `MetalDevice::new` makes it before the view is read and before any
+  layer is made, and refuses a call off the main thread (`Unsupported`):
+  `Layer::from_ns_view` panics off it, and AppKit's views are the main thread's.
+- **Its making.** `Layer::from_ns_view` is given the `NSView` of the window's AppKit handle, on
+  the main thread: the view lives as long as the window, whose `Arc` the surface holds until
+  the layer has left the view, and the handle was read inside the caller's main-lane call,
+  where `lactose-platform` lends it. `CAMetalLayer::new` takes no argument; `Layer::from_ca_layer`
+  is given that new layer, which it retains.
+- **Its properties.** `Surface::layer` casts the pointer `Layer` retains to a `CAMetalLayer`,
+  which it is, borrowed no longer than the surface. Every property set is a plain set of the
+  live layer inside an explicit `CATransaction` (the README's "The layer's threads", which
+  gives the thread of each): the device a live `MTLDevice`, which the layer retains; the pixel
+  format `BGRA8Unorm`, one of those the layer takes; the cap three, within the two to three it
+  takes; and a drawable size the swapchain clamped to the largest texture. A read of
+  `maximumDrawableCount` reads the live layer. A unit test sets the device to nil and back to
+  the live `MTLDevice` the layer was made for, on a layer no view shows and no other thread
+  uses.
+- **Its colour space.** `objc2-quartz-core` 0.2.2 declares no `colorspace`, so `set_srgb` sends
+  `setColorspace:` through `msg_send!`, with a pointer to `ColorSpace`, an opaque type whose
+  `RefEncode` is `^{CGColorSpace=}`, the encoding Core Animation gives `CGColorSpaceRef`; `objc2`
+  checks it against the method's under `debug_assertions`. The space is
+  `CGColorSpaceCreateWithName` of `kCGColorSpaceSRGB`, CoreGraphics' constant, which returns
+  one retained for the caller, or null, which is a panic: the space is released after the set,
+  which retains it. A unit test reads it back with `colorspace`, which returns it unretained,
+  and `CGColorSpaceCopyName`, whose name it releases after `CFEqual`.
+- **The dispatch.** `removeFromSuperlayer` is sent through `msg_send!` to the layer, a live
+  `CALayer` the closure holds, on the main thread: at once where the drop runs there, or in a
+  block `dispatch::Queue::main().exec_async` runs there. The block owns the layer and the
+  window's source, which it lets go after the layer has left the view, and is `Send` because
+  both are: `raw-window-metal` releases a `Layer` on any thread, as Core Animation allows, and
+  a `SurfaceSource` is `Send` and `Sync`. A layer no view shows, and a view's own layer, are not sent it.
+
+### The drawable (`swapchain.rs`)
+
+- `nextDrawable` is called on the live layer whose device, pixel format and drawable size are
+  set, with no lock of the device held; it returns an owned drawable or nil. `texture` reads a
+  property of that live drawable, and the texture is retained (`Mtl`) as an image's object:
+  `MTLTexture` is argued as every texture is ("Shared objects"), and a drawable's is used only
+  by the encoders of the present role, at the present queue's submits. The texture's count
+  keeps the object alive for an encoder that recorded it; Core Animation reuses the memory only
+  after the command buffer that presents the drawable has completed, and the handle is
+  forgotten at the present, so a later submit that names it is refused (`destroyed`).
+- `Drawable` is `Send`, not `Sync`: it is reached through `&mut` of the swapchain, which is
+  `Send` and not `Sync`, by one thread at a time. Its count is atomic, and Metal releases a
+  presented drawable on threads of its own.
+- `presentDrawable:` is added to the present's last command buffer before its commit, under the
+  present queue's lock, on a drawable acquired from this layer and not yet presented: the
+  acquisition is taken out of the swapchain as it is presented, so a drawable is presented
+  once.
+
+### The handler (`swapchain.rs`, `display.rs`)
+
+- `addPresentedHandler:` is given a block made by `block2::RcBlock` on a live drawable not yet
+  presented. Metal copies the block, which owns by its counts what it captures, an `Arc` of the
+  swapchain's record and the present's id, and calls it once on a thread of its own, passing
+  the live drawable for the call; `presentedTime` reads a property of it. The handler holds the
+  record and never the drawable, and the record outlives the swapchain as long as a handler
+  holds it.
+- The record is shared memory between Metal's thread and the swapchain's: a `Mutex` of a
+  bounded queue, a leaf lock that neither side holds across another lock or a driver call, and
+  under which neither allocates once the record is made. Its rules have no driver in them, so
+  its unit tests run under Miri ("What Miri covers").
+- `clock_gettime(CLOCK_UPTIME_RAW)` writes a `timespec` local to the call.
+
 ## Autorelease pools
 
 Metal returns many objects autoreleased, the command buffers of `commandBuffer` among them, and
@@ -221,21 +294,25 @@ Every lock is a `std::sync::Mutex`, taken through `lock`, which passes a poisoni
 
 | Lock | Holds | Taken by |
 |---|---|---|
-| `Shared::queues[q]` | nothing: the order of a queue's commits | `submit`, from its timelines' reads to the last commit |
+| `Shared::queues[q]` | nothing: the order of a queue's commits | `submit`, from its timelines' reads to the last commit; a present, likewise on the present queue, with `addPresentedHandler:` and `presentDrawable:` on the last command buffer before its commit, and a present's walk of the records (`Records::release`), which gives the lock up with the point it could not decide; under the `swapchain-copies` feature, the present hook |
 | `Shared::heap_state` | the samplers' objects and the retired ones | `write_heap_slot`, `clear_heap_slot`, `create_sampler`, `destroy_sampler`, and the device's making |
 | `Shared::records` (`Held`) | every record, each queue's kept submits (`in_flight`), and each queue's latest 256 submits seen to end with their GPU intervals (`timed`) | every `Device` method that checks or updates a record; `read_queue`, twice, around its reads of status, the second adding the ended submits' intervals; `submit`'s checks and stamp, and the hold that keeps its command buffers; `MetalDevice::gpu_time`'s reading, once or twice, each after a read of the queues |
 | a table entry's (`table.rs`) | one handle's object | an insert or a removal, after the records' hold that allocated or freed the handle; each resolve, by a `Device` method or an encoder |
 | a heap slot's (`Shared::slots`) | one slot's image | a heap write, after its first records' hold; a pass that declares the slot, as it begins |
+| the display-time record's (`Reports`) | each present's id and `presentedTime` since the last drain | a presented handler, on Metal's thread, to push one entry; `display_times`, to drain them. A leaf |
+| the switches' (`Switches`, under `swapchain-copies`) | the acquire hook and the present hook | `set_acquire_hook` and `set_present_hook`, and an acquire and a present to clone the hook before any other lock, never across its call. A leaf |
 
-The order is: a queue's lock or the heap's, never both and never two queues'; then the
-records'; then one entry's, a table's or a slot's, never two. An encoder takes one entry's
+The order is: a queue's lock or the heap's, never both and never two queues', the present
+queue's among them; then the records'; then one entry's, a table's or a slot's, never two. The
+record's and the switches' locks are leaves, taken under no other. An encoder takes one entry's
 lock alone, never the records'. A queue's lock is held across the submit's encoding, its
 reads of its timelines' values (`read_timeline`), its encoders' ending (`close`) and the
 event waits and signals it encodes, and across its commits, which return at once. The heap's
 lock is held across a read of the queues (`read_queues`, or `settled`), which reads each kept
 command buffer's status and each queue's event and drops the submits found ended, and across
 a slot's or a sampler's write into the argument buffer and a sampler's making. No lock is
-held across a wait or the caller's closure, and neither the records' lock nor an entry's or a
+held across a wait, `nextDrawable` or the caller's closure, but the present hook a window test
+sets to run under the present queue's lock, and neither the records' lock nor an entry's or a
 slot's across a driver call, a status read of a command buffer or the release of an object a
 drop may make last: what a hold takes out is dropped after it. The count of a queue's live
 command buffers is an atomic (`Shared::live`), so that an encoder's first command counts its
@@ -247,10 +324,11 @@ The nightly job runs the crate's unit tests under Miri on Linux (`rhi-metal-lib`
 `.github/workflows/nightly.yml`), where the modules with no driver in them are compiled for
 tests: the records' fixed interleavings and their checks, the handle table's drops outside
 its entry lock and a race of its generations on threads, the holders' count on threads,
-through its weak memory, the waits' slices, and the GPU-time reading's decision over the
-records and each queue's kept intervals (`timing.rs`). Miri cannot load Metal, so nothing that
-reaches `objc2` runs under it: `Mtl`, `Owned`, `Committed`, the heap's writes, the host
-copies, the encoders, and the helpers of `pipeline.rs` and `encoder.rs`, which are compiled on
-macOS alone. Those run on the M1 in `cargo xtask gpu`, under Metal API validation and shader
-validation, where a data race between two of this crate's threads is seen only if a validator
-or a test's assertion meets it.
+through its weak memory, the waits' slices, the GPU-time reading's decision over the records
+and each queue's kept intervals (`timing.rs`), and the display-time record and its drain
+(`display.rs`). Miri cannot load Metal, so nothing that reaches `objc2` runs under it: `Mtl`,
+`Owned`, `Committed`, the heap's writes, the host copies, the encoders, the layer, the
+drawables and their handlers, and the helpers of `pipeline.rs` and `encoder.rs`, which are compiled
+on macOS alone. Those run on the M1 in `cargo xtask gpu`, under Metal API validation and shader
+validation, where a data race between two of this crate's threads is seen only if a validator or a
+test's assertion meets it.

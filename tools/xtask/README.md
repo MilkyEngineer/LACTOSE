@@ -27,7 +27,7 @@ of a manifest it writes under the target directory.
 | `measure` | nothing: it runs the milestone measurements and writes their result files (below) |
 | `slang` | nothing: it installs the pinned Slang release under the target directory and prints its `slangc` (below) |
 | `scene <name> <dir>` | nothing: it writes the sources of the test scene `<name>` under `<dir>` by running `lactose-scene-gen`'s binary, `scene-gen`, through `cargo run`, so the driver links none of the generator (D178; `tools/scene-gen/README.md`) |
-| `gpu [--driver <name>] [--adapter <name>] [--only <metal\|vulkan>] [--gpu-assisted] [--cooked <dir>] [--client]` | the GPU run's rule of decision 5.10 of the milestone 2 plan: the Metal step on macOS and the Vulkan step (below); with no `--driver`, the M1's gate, under MoltenVK and KosmicKrisp; with `--client`, the release client on a window under each driver, plain, lagged and given an adapter no device has |
+| `gpu [--driver <name>] [--adapter <name>] [--only <metal\|vulkan>] [--gpu-assisted] [--cooked <dir>] [--client]` | the GPU run's rule of decision 5.10 of the milestone 2 plan: the Metal step on macOS and the Vulkan step (below); with no `--driver`, the M1's gate, under MoltenVK and KosmicKrisp; with `--client`, the release client on a window in each step, on the Metal backend in the Metal step and on the Vulkan backend under each driver, plain, lagged and given an adapter no device has |
 
 Findings are printed to standard output as `path: message`, one per line, and nothing else
 is printed there. The exit status is 0 for none, 1 for findings and 2 when a check could not
@@ -615,15 +615,16 @@ standard error as it comes.
   KosmicKrisp, on macOS), each file named for its driver; before it the engine's shaders are cooked
   with the pinned Slang into `target/measure/shaders`, once a run, and under each driver a source
   salted for that run (`salted_source`) is cooked before the test's window opens.
-- `triangle` is criterion 1's file, not a test: under each of the host's drivers it runs
-  each canary of `gpu`'s plain validators (`Validators::Plain`), and under MoltenVK Metal
-  API validation's through the Metal script, each in a process of its own, then the client
-  binary, built in release, `--fixed 600`, under the environment `gpu` gives its tests, with
-  the pinned layer. Each is judged by `vulkan::judge`; the run also fails without an
-  `Outcome` line, without the comparison, with a slot of no pixel surely its colour, or with
-  a line logged at warn or above. The file records each canary's word, the `Outcome`'s
-  figures and the criterion, and the measurement fails after writing it where the criterion
-  is not met. It presents: the screen must be unlocked and the display awake. On Windows it
+- `triangle` is criterion 1's file, not a test: under each of the host's drivers it runs each canary
+  of `gpu`'s plain validators (`Validators::Plain`), and under MoltenVK Metal API validation's
+  through the Metal script, each in a process of its own, then the client binary, built in release,
+  `--fixed 600 --backend vulkan`, under the environment `gpu` gives its tests, with the pinned
+  layer: the binary's default backend on macOS is Metal, which this file does not run. Each is
+  judged by `vulkan::judge`; the run also fails without an `Outcome` line, without the comparison,
+  with a slot of no pixel surely its colour, or with a line logged at warn or above. The file
+  records each canary's word, the `Outcome`'s figures and the criterion, and the measurement fails
+  after writing it where the criterion is not met. It presents: the screen must be unlocked and the
+  display awake. On Windows it
   runs under `--driver system`, with the SDK the pin names installed. With `--adapter <name>`
   the binary is given `--adapter <name>`, which the canaries' tests take as
   `LACTOSE_GPU_ADAPTER`; the canaries log no device, so nothing holds them to it, and they
@@ -712,10 +713,10 @@ numbers as steering only. The numbers that prove a criterion come from a quiet m
 
 ### frame-pace
 
-`frame-pace` is the milestone 2 plan's row of that name (D162): the client binary, built in
-release, paced by its timer root with `--stamps` (`crates/app-client/README.md`, "Stamps"),
-under the environment of the measurements on a device, no validator on, once under each of
-the host's drivers, each driver's files named for it. It presents: the screen must be
+`frame-pace` is the milestone 2 plan's row of that name (D162): the client binary, built in release,
+paced by its timer root with `--stamps` (`crates/app-client/README.md`, "Stamps"), under the
+environment of the measurements on a device, no validator on, once under each of the host's drivers,
+each driver's files named for it, each run given `--backend vulkan`. It presents: the screen must be
 unlocked and the display awake (`caffeinate -d` on macOS).
 
 - **The display's rate.** On macOS `tools/xtask/display/rate.swift` prints a line for each
@@ -1146,10 +1147,16 @@ so each writes its report.
    says how. It prints the same to standard error, the job's log, followed by the test's whole
    standard output and standard error, each under a heading of its own: the log keeps all of
    a failed test's output, the file its tail. A failed test fails the run, under every driver.
-7. With `--client`, which is opt-in and needs a window, the Vulkan step then runs the release
-   `lactose-app-client`, built first with `cargo build --locked --release`, on a window, under the
-   device tests' environment: the layer, the driver and its validators, Metal's API and shader
-   validation under MoltenVK among them. No device test reaches the client's present side
+7. With `--client`, which is opt-in and needs a window, each step then runs the release
+   `lactose-app-client`, built first with `cargo build --locked --release`, on a window, under
+   its device tests' environment, each run naming its backend (`--backend`, since the binary's
+   default on macOS is Metal): the Vulkan step `--backend vulkan`, under the layer, the driver
+   and its validators, Metal's API and shader validation under MoltenVK among them; the Metal
+   step `--backend metal`, under Metal's API and shader validation, after its device tests, and
+   only where they ran (a device of the required set and shaders this host cooked, so `--client`
+   is refused beside `--cooked`). `--only metal --client` runs the Metal step's alone. Its
+   caches are `metal-<passes>.cache` and `metal-unnamed.cache` in `target/gpu/client/`, and its
+   entries are in the Metal step's report. No device test reaches the client's present side
    (`crates/app-client/README.md`, "What proves it"): these runs do. Each runs in a process of its
    own for `CLIENT_SECONDS` (5) from its first frame, in `target/gpu/client/`, with the deadline of
    a device test past them, and is judged as one is, the client exiting 1 on any validator's
@@ -1159,18 +1166,18 @@ so each writes its report.
    status alone, and records no figure of it; one that ended with a failure before it
    logged its device, whose entry keeps its exit status and last lines; and one that ended well
    and logged none, whose entry keeps its exit status. Each driver's third run gives the client
-   an adapter no device has, `--adapter 'no device is named this'`: it passes only where the
-   binary exits 1 on the backend's `NotFound: no adapter named like` that name, before its
-   first frame, with no message from a validator or the driver, which shows on every gate that
-   the binary's device is the one its `--adapter` names. The other two run under each driver:
-   plain, as shipped, and lagged, with
-   `--extra-present-passes` from `client_lag` in `src/main.rs`, which draws each present's image
-   that many times more, so that the GPU runs behind the present thread. The present side logs at
-   its close how many calls it took, how many of them found their oldest read unreached at their
-   head, so that the call kept an encoder whose submit was pending, and how many resets of an
-   encoder whose read it had read as reached the device refused; each run prints those figures and
-   the file records them. A run that logs none fails; a run with a refused reset fails, since its
-   side then reset an encoder before the device had seen its submit complete; and the lagged one
+   an adapter no device has, `--adapter 'no device is named this'`: it passes only where the binary
+   exits 1 on the backend's `NotFound`, `no adapter named like` that name on Vulkan and `no Metal
+   device's name contains` it on Metal, before its first frame, with no message from a validator or
+   the driver, which shows on every gate that the binary's device is the one its `--adapter` names.
+   The other two run under each driver: plain, as shipped, and lagged, with `--extra-present-passes`
+   from `client_lag` in `src/main.rs` (`METAL_CLIENT_LAG` in the Metal step), which draws each
+   present's image that many times more, so that the GPU runs behind the present thread. The present
+   side logs at its close how many calls it took, how many of them found their oldest read unreached
+   at their head, so that the call kept an encoder whose submit was pending, and how many resets of
+   an encoder whose read it had read as reached the device refused; each run prints those figures
+   and the file records them. A run that logs none fails; a run with a refused reset fails, since
+   its side then reset an encoder before the device had seen its submit complete; and the lagged one
    fails where the pending figure is zero, since its lag then reached nothing it is for. The lag
    was set on the M1 under each driver's validators (26 November 2026, load averages near 9): 100
    passes under MoltenVK, where 31 of 136 calls found their oldest read unreached, and 200 under
@@ -1183,8 +1190,12 @@ so each writes its report.
    do not raise it: at 300, in three runs at load averages from 6.81 to 13.61, 2 of 165 to 170
    calls, and at 400, in three at 3.85 to 4.97, 2 of 110 to 121, the frame finding the GPU busy for
    129 to 188 of 301 frames. So it stays at 200, and a lagged run whose figure is zero fails as too
-   light rather than passing. The other drivers take KosmicKrisp's. Against a present side that
-   resets an encoder one read early, the lagged run fails under both drivers: with
+   light rather than passing. The other drivers take KosmicKrisp's. On the Metal backend, under
+   both of Metal's validators, the lag is 100 (`METAL_CLIENT_LAG`), set on the M1 on 14 December
+   2026 at load averages from 3 to 6: 31 to 35 of 135 or 136 calls found their oldest read
+   unreached at 100 passes in four runs, 2 to 7 of 70 at 200 in three, and 11 of 47 at 300 in
+   one; plain, 0 of 300 and 0 of 301. Against a present side that resets an encoder one read
+   early, the lagged run fails under both Vulkan drivers: with
    `lactose-rhi-vulkan`'s refusal of a pending reset removed, by
    `VUID-vkResetCommandPool-commandPool-00040`, a reset of a pool whose command buffer is pending,
    and the begin and submit of that buffer; with it kept, by the resets the device refused. The
@@ -1267,3 +1278,52 @@ sources' times, so the checkout's next build would run the last mutant unrebuilt
 under the checkout's `target`, `.scratchpad` or `.claude`. Both refusals ask the file system
 whether two paths are one, so neither a link nor a spelling in another case passes them. Under
 `--gpu-assisted` on macOS the driver must be named. Its files are read and written as UTF-8.
+
+### Fault probe
+
+`python3 -B tools/xtask/fault-probe.py <out dir> --backend <metal|vulkan> --shaders <dir> [--seconds
+<n>] [--label <name>] [--no-run]` (`py -3 -B` on Windows) runs the client's fault probe
+(`docs/verification.md`, the row of the client's fault probe) its docstring describes: it copies the
+checkout into `<out dir>/tree-fault-probe`, made afresh, patches the client there, builds the
+release `lactose-app-client` into `<out dir>/target`, and runs it paced on a window for 20 seconds
+unless `--seconds` says otherwise, on the backend named. With `--no-run` it builds and stops, so
+that the GPU lock is taken for the run alone: the copy keeps its path and its files' times, so the
+run's own build is the patched client's alone. The patches: each present call
+(`crates/app-client/src/present.rs`, `fn present`) first sleeps 40 ms, and every 13th returns before
+its acquire, making no submit; every 97th draw (`src/render.rs`, before the target's index is read)
+is torn through `Renderer::torn`. So the frame is driven through what the shipped binary does not do
+on its own: frames held behind a present call on a shared queue, or dropped beside a present queue
+of its own, present calls that make no submit, and torn frames. A patch whose text is not in the
+copy exactly once removes the copy and exits 2, so a change to either function's first line says so
+rather than probing nothing.
+
+The run's validators are the script's: on the Vulkan backend the layer's core, synchronisation and
+thread-safety validation (`Validators::Plain`), and Metal's API and shader validation on the Metal
+backend and under MoltenVK, whose banners it must print; under another driver Metal's are cleared.
+The driver and the layer are the caller's, set as for a hand run of the device tests:
+`VK_DRIVER_FILES` names one driver's manifest and `VK_IMPLICIT_LAYER_PATH` a directory holding the
+pinned layer's, with `VK_LAYER_PATH` empty and `VK_INSTANCE_LAYERS` unset, as `cargo xtask gpu`
+loads it. That the layer was loaded is the gate's canaries' to show, run beside it. Each run writes
+`<out>/fault-probe-<label>.log` and a line of tab-separated values, to standard output and appended
+to `<out>/fault-probe.tsv`: the frames, those queued, held, dropped and busy, the present calls that
+made no submit, the torn draws, the validators' messages, and the lines of `gpu`'s rule (the
+driver's and Metal's) and the client's own log at warn or above, but the warning each torn draw of
+the probe's is logged with. It exits 1 where the run failed, a validator sent a message or such a
+line was written, or the probe reached none of a case: no frame held or dropped, no call without a
+submit, or no torn draw. Its `<out dir>` is refused inside the checkout but under its `target`,
+`.scratchpad` or `.claude`, and where its `target` is the checkout's own target directory, by
+`barrier-mutations.py`'s rules, whose helpers it loads.
+
+On the M1 (macOS 27.2.1) on 14 December 2026, under the GPU lock, its build made beforehand
+with `--no-run`, each run passed, of 1,201 frames:
+
+| Backend, driver | Queued | Held | Dropped | Busy | No submit | Torn | Messages, lines |
+|---|---|---|---|---|---|---|---|
+| Metal | 396 | 0 | 792 | 0 | 30 | 12 | 0, 0 |
+| Vulkan, MoltenVK | 396 | 0 | 792 | 0 | 30 | 12 | 0, 0 |
+| Vulkan, KosmicKrisp | 438 | 408 | 0 | 346 | 33 | 8 | 0, 0 |
+
+Native Metal and MoltenVK give the present role a queue of its own, so a frame that finds the
+present call out is dropped; KosmicKrisp serves it from the graphics queue, so the frame is held
+behind the call. It has not run on the x86 desktop or on lavapipe (`docs/verification.md`, the
+row of the client's fault probe).

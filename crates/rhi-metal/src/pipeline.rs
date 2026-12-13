@@ -477,4 +477,15 @@ mod tests {
         assert_eq!(Cache::open("Apple M2", &sealed).1, CacheStart::Rejected);
         assert_eq!(Cache::open("Apple M1", &sealed[..sealed.len() - 1]).1, CacheStart::Rejected);
     }
+
+    /// A cache another backend sealed, as the client's file of one backend would be if given
+    /// to the other, starts this device's empty, with no error: `lactose-rhi-vulkan`'s identity
+    /// is the vendor's and device's ids and the driver's cache UUID, 24 bytes, and its payload
+    /// the driver's.
+    #[test]
+    fn a_cache_another_backend_sealed_is_rejected() {
+        let vulkan = [0x6b_u8; 24];
+        let sealed = seal_cache(CacheIdentity(&vulkan), &[1, 2, 3, 4]).expect("sealed");
+        assert_eq!(Cache::open("Apple M1", &sealed).1, CacheStart::Rejected);
+    }
 }

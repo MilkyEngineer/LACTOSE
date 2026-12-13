@@ -391,6 +391,11 @@ fn client_lag(driver: vulkan::Driver) -> u32 {
     }
 }
 
+/// The passes each present adds in `gpu --client`'s lagged run in the Metal step, on the
+/// Metal backend under both of Metal's validators, set on the M1 as [`client_lag`]'s are: more
+/// passes make fewer calls and do not raise the count of those that find a read pending.
+const METAL_CLIENT_LAG: u32 = 100;
+
 /// The status `gpu --client` exits with where the screen is locked: before it builds anything,
 /// having run nothing, or before a client run, having run nothing more, where the client runs
 /// the lock kept from running are the run's only failures ([`locked_alone`]). No window
@@ -427,7 +432,8 @@ struct GpuArgs<'a> {
     metal: bool,
     vulkan: bool,
     validators: vulkan::Validators,
-    /// Whether the Vulkan step runs the release client on a window after the device tests.
+    /// Whether each step runs the release client on a window after its device tests: the
+    /// Metal step on the Metal backend, the Vulkan step on the Vulkan backend under its driver.
     client: bool,
 }
 
@@ -515,8 +521,11 @@ impl<'a> GpuArgs<'a> {
         if !parsed.metal && !parsed.vulkan {
             return Err("no step to run".to_owned());
         }
-        if parsed.client && !parsed.vulkan {
-            return Err("`--client` runs in the Vulkan step: drop `--only metal`".to_owned());
+        if parsed.client && parsed.cooked.is_some() {
+            // The client reads the whole cooked shaders this host's cook writes.
+            return Err(
+                "`--client` runs on the shaders this host cooks: drop `--cooked`".to_owned()
+            );
         }
         Ok(parsed)
     }
@@ -525,8 +534,8 @@ impl<'a> GpuArgs<'a> {
 /// `gpu [--driver <name>] [--adapter <name>] [--only <metal|vulkan>] [--gpu-assisted]
 /// [--cooked <dir>] [--client]`: cooks the engine's shaders with the pinned Slang, or takes
 /// the code another runner cooked to `<dir>`, then runs the Metal step on macOS and the
-/// Vulkan step under the named driver, or under each of the M1's gate with none, the client
-/// step in it for `--client` (`README.md`, "GPU runs"). Each step writes its report to
+/// Vulkan step under the named driver, or under each of the M1's gate with none, the client's
+/// runs in each step for `--client` (`README.md`, "GPU runs"). Each step writes its report to
 /// `target/gpu/` and to standard error, and every step runs before a failure of any fails
 /// the run; where the client runs a locked screen kept from running are its only failures, it
 /// exits [`SCREEN_LOCKED`].
@@ -555,13 +564,12 @@ fn run_gpu(args: &[&str]) -> Checked {
             run_metal(
                 &context,
                 args.drivers[0].name(),
-                &code,
+                [&code, &out],
                 &cooked_by,
                 args.cooked.is_none(),
-                &out,
+                client.as_deref(),
             )
-            .err()
-            .map(Failed::from),
+            .err(),
         );
     }
     if args.vulkan {
@@ -631,16 +639,20 @@ fn driver_choice<'c>(
 /// the Swift script run by the command line tools' `swift`, its canaries first; then runs the
 /// device tests of `lactose-rhi-metal` ([`run_metal_tests`]) where the step cooked the
 /// shaders itself (`cooked_here`) and the script's device is of the backend's required set
-/// ([`metal_tests_skipped`]). The driver selects nothing here; it is recorded. Its report is
-/// `<out>/<driver>-metal.txt`, and a failure of the script fails the step before its tests run.
+/// ([`metal_tests_skipped`]); then, given the release `client`, where the tests ran, its runs
+/// on a window on the Metal backend ([`run_client_arms`]): plain, lagged, and given an adapter
+/// no device has. The driver selects nothing here; it is recorded. Its report is
+/// `<out>/<driver>-metal.txt`, and a failure of the script fails the step before its tests
+/// run; failed client runs that a locked screen kept from running alone make the step's
+/// failure [`Failed::locked`].
 fn run_metal(
     context: &Context,
     driver: &str,
-    code: &Path,
+    [code, out]: [&Path; 2],
     cooked_by: &str,
     cooked_here: bool,
-    out: &Path,
-) -> Result<(), String> {
+    client: Option<&Path>,
+) -> Result<(), Failed> {
     let root = &context.root;
     eprintln!("gpu: the Metal step, under driver {driver}, with Metal's validation on");
     // The canaries first, each in a process of its own: a layer that did not load reports
@@ -660,7 +672,8 @@ fn run_metal(
                     phrasings.join("`, `"),
                     run.status,
                     run.stderr
-                ));
+                )
+                .into());
             }
         }
     }
@@ -690,7 +703,8 @@ fn run_metal(
             step.status,
             counted.len(),
             counted.join("\n")
-        ));
+        )
+        .into());
     }
     let skipped = if cooked_here {
         metal_tests_skipped(&step.stdout)?
@@ -702,12 +716,25 @@ fn run_metal(
     };
     if let Some(why) = skipped {
         written.push_str(&format!("tests: {}, not run: {why}\n", metal_packages()));
+        if client.is_some() {
+            written.push_str(&format!("{CLIENT}: not run: {why}\n"));
+        }
         write(&written)?;
         eprintln!("gpu: the Metal step's device tests are not run: {why}");
         eprintln!("gpu: the report is {}", file.display());
         return Ok(());
     }
-    let (lines, failed) = run_metal_tests(context, &root.join(out).join("shaders"))?;
+    let shaders = root.join(out).join("shaders");
+    let (mut lines, mut failed) = run_metal_tests(context, &shaders)?;
+    let mut locked = 0;
+    if let Some(binary) = client {
+        let dir = root.join(out).join("client");
+        fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let arms = [ClientArm::Paced(0), ClientArm::Paced(METAL_CLIENT_LAG), ClientArm::Unnamed];
+        let dirs = [shaders.as_path(), dir.as_path()];
+        locked =
+            run_client_arms(binary, ClientUnder::Metal, dirs, None, arms, &mut lines, &mut failed)?;
+    }
     written.push_str(&format!(
         "tests: {}\nfailed: {}\n{}",
         metal_packages(),
@@ -719,7 +746,14 @@ fn run_metal(
     if failed.is_empty() {
         return Ok(());
     }
-    Err(format!("{} device test(s) of the Metal step failed: {}", failed.len(), failed.join(", ")))
+    Err(Failed {
+        text: format!(
+            "{} device test(s) or client run(s) of the Metal step failed: {}",
+            failed.len(),
+            failed.join(", ")
+        ),
+        locked: locked == failed.len(),
+    })
 }
 
 /// Why the Metal step runs no device test, read from the `device:` line of the script's
@@ -1040,38 +1074,17 @@ fn run_vulkan(
         let dir = context.root.join(out).join("client");
         fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         run.refuse_overrides(&dir)?;
-        for client_arm in
-            [ClientArm::Paced(0), ClientArm::Paced(client_lag(driver)), ClientArm::Unnamed]
-        {
-            let arm = client_arm.name();
-            if screen_locked()? {
-                eprintln!(
-                    "gpu: {CLIENT} under {}, {arm}: the screen is locked, so no window \
-                     presents: not run",
-                    driver.name()
-                );
-                lines.push(format!("{CLIENT} {arm}: FAILED, not run: the screen is locked\n"));
-                failed.push(format!("client, {arm} (not run: the screen is locked)"));
-                locked += 1;
-                continue;
-            }
-            let (mut entry, failure) =
-                run_client(binary, &run, [&shaders, &dir], driver, chosen, client_arm)?;
-            // A lock during the run's seconds stops its presents: it is named beside the
-            // run's verdict, which stands.
-            let locked_after = screen_locked()?;
-            if locked_after {
-                entry.push_str("  the screen was locked at its end\n");
-            }
-            if let Some(failure) = failure {
-                failed.push(if locked_after {
-                    format!("{failure} (the screen was locked at its end)")
-                } else {
-                    failure
-                });
-            }
-            lines.push(entry);
-        }
+        let arms = [ClientArm::Paced(0), ClientArm::Paced(client_lag(driver)), ClientArm::Unnamed];
+        let under = ClientUnder::Vulkan(&run, driver);
+        locked += run_client_arms(
+            binary,
+            under,
+            [&shaders, &dir],
+            chosen,
+            arms,
+            &mut lines,
+            &mut failed,
+        )?;
     }
     let file = out.join(format!("{}-vulkan{form}.txt", driver.name()));
     let settings: String =
@@ -1299,15 +1312,21 @@ impl ClientArm {
         }
     }
 
-    /// The run's arguments on the device `chosen`, where `--adapter` chose one, with the
-    /// shaders in `shaders` and the pipeline cache at `cache`: the adapter given is the name
-    /// the run is held to ([`judge`](Self::judge)), so that neither is without the other.
-    fn args(self, chosen: Option<&measure::Chosen>, shaders: &Path, cache: &Path) -> Vec<String> {
+    /// The run's arguments on `backend`'s device `chosen`, where `--adapter` chose one, with
+    /// the shaders in `shaders` and the pipeline cache at `cache`: the adapter given is the
+    /// name the run is held to ([`judge`](Self::judge)), so that neither is without the other.
+    fn args(
+        self,
+        backend: measure::ClientBackend,
+        chosen: Option<&measure::Chosen>,
+        shaders: &Path,
+        cache: &Path,
+    ) -> Vec<String> {
         let adapter = match self {
             Self::Paced(_) => chosen.map(|chosen| chosen.asked.as_str()),
             Self::Unnamed => Some(NO_ADAPTER),
         };
-        let mut list = measure::client_args(shaders, cache, adapter);
+        let mut list = measure::client_args(shaders, cache, backend, adapter);
         list.extend(["--seconds".to_owned(), CLIENT_SECONDS.to_string()]);
         if let Self::Paced(passes) = self {
             list.extend(["--extra-present-passes".to_owned(), passes.to_string()]);
@@ -1315,9 +1334,9 @@ impl ClientArm {
         list
     }
 
-    /// Judges the run that `ended`, on the device `chosen` where `--adapter` chose one,
-    /// `metal` where Metal's validation was on: its verdict, the figure the report shows, and
-    /// the run as the report records it.
+    /// Judges the run that `ended` on `backend`, on the device `chosen` where `--adapter` chose
+    /// one, `metal` where Metal's validation was on: its verdict, the figure the report shows,
+    /// and the run as the report records it.
     ///
     /// A paced run passes by decision 5.10's rule as a device test does, the binary exiting 1
     /// on any validator's message, with its device the adapter named where one is
@@ -1325,16 +1344,17 @@ impl ClientArm {
     /// reached encoder refused; a lagged run only where a call began with its oldest read
     /// pending, which shows the lag reached the case it is for. A run on another adapter is
     /// recorded with its refusal's lines alone, and no figure of it. The unnamed run passes
-    /// where the binary ended with 1 on the backend's `NotFound` for [`NO_ADAPTER`], and no
-    /// validator or driver said anything.
+    /// where the binary ended with 1 on the backend's `NotFound` for [`NO_ADAPTER`]
+    /// ([`unnamed_refusal`]), and no validator or driver said anything.
     fn judge(
         self,
+        backend: measure::ClientBackend,
         chosen: Option<&measure::Chosen>,
         ended: &vulkan::Ended,
         metal: bool,
     ) -> (vulkan::Verdict, String, vulkan::Ended) {
         let passes = match self {
-            Self::Unnamed => return unnamed_judged(ended, metal),
+            Self::Unnamed => return unnamed_judged(backend, ended, metal),
             Self::Paced(passes) => passes,
         };
         if let Some(refusal) = chosen.and_then(|chosen| measure::adapter_refusal(ended, chosen)) {
@@ -1376,9 +1396,23 @@ impl ClientArm {
     }
 }
 
-/// [`ClientArm::judge`] of the unnamed run.
-fn unnamed_judged(ended: &vulkan::Ended, metal: bool) -> (vulkan::Verdict, String, vulkan::Ended) {
-    let refused = format!("NotFound: no adapter named like `{NO_ADAPTER}`");
+/// The refusal of [`NO_ADAPTER`] the client prints on `backend`: the backend's `NotFound`.
+fn unnamed_refusal(backend: measure::ClientBackend) -> String {
+    match backend {
+        measure::ClientBackend::Metal => {
+            format!("NotFound: no Metal device's name contains `{NO_ADAPTER}`")
+        }
+        measure::ClientBackend::Vulkan => format!("NotFound: no adapter named like `{NO_ADAPTER}`"),
+    }
+}
+
+/// [`ClientArm::judge`] of the unnamed run on `backend`.
+fn unnamed_judged(
+    backend: measure::ClientBackend,
+    ended: &vulkan::Ended,
+    metal: bool,
+) -> (vulkan::Verdict, String, vulkan::Ended) {
+    let refused = unnamed_refusal(backend);
     // Its exit of 1 is the case's; what the validators and the driver said is judged as of a
     // run that ended well.
     let mut verdict = vulkan::judge(CLIENT, true, &ended.text(), None, metal);
@@ -1400,15 +1434,108 @@ fn unnamed_judged(ended: &vulkan::Ended, metal: bool) -> (vulkan::Verdict, Strin
     (verdict, shown, ended.clone())
 }
 
+/// Where `gpu --client` runs the client: in the Vulkan step under its run's environment and
+/// driver, on the Vulkan backend, or in the Metal step on the Metal backend.
+#[derive(Clone, Copy)]
+enum ClientUnder<'a> {
+    /// The Vulkan step's run under its driver.
+    Vulkan(&'a vulkan::Run, vulkan::Driver),
+    /// The Metal step's: both of Metal's validators, as its device tests run.
+    Metal,
+}
+
+impl ClientUnder<'_> {
+    /// The name the report and the pipeline caches give it: the driver's, or `metal`.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Vulkan(_, driver) => driver.name(),
+            Self::Metal => "metal",
+        }
+    }
+
+    /// The backend the client is asked for.
+    fn backend(self) -> measure::ClientBackend {
+        match self {
+            Self::Vulkan(..) => measure::ClientBackend::Vulkan,
+            Self::Metal => measure::ClientBackend::Metal,
+        }
+    }
+
+    /// Whether Metal's validation is on: always on the Metal backend.
+    fn metal(self) -> bool {
+        match self {
+            Self::Vulkan(run, _) => run.metal,
+            Self::Metal => true,
+        }
+    }
+
+    /// The process's environment: the run's, or both of Metal's validators set, as the Metal
+    /// step's device tests have them ([`metal_test_command`]), and an inherited adapter's name
+    /// cleared.
+    fn apply(self, command: &mut Command) -> &mut Command {
+        match self {
+            Self::Vulkan(run, _) => run.apply(command),
+            Self::Metal => command
+                .env_remove("LACTOSE_GPU_ADAPTER")
+                .envs(vulkan::MetalValidators::Both.settings().iter().copied()),
+        }
+    }
+}
+
+/// `gpu --client`'s `arms` under `under`, each in turn ([`run_client`]), their entries pushed
+/// to `lines` and the failed ones' names to `failed`. A run is not made where the screen is
+/// locked, and fails for that; one locked at its end is named so beside its verdict, which
+/// stands. Returns how many the lock kept from running.
+fn run_client_arms(
+    binary: &Path,
+    under: ClientUnder<'_>,
+    dirs: [&Path; 2],
+    chosen: Option<&measure::Chosen>,
+    arms: [ClientArm; 3],
+    lines: &mut Vec<String>,
+    failed: &mut Vec<String>,
+) -> Result<usize, String> {
+    let mut locked = 0;
+    for client_arm in arms {
+        let arm = client_arm.name();
+        if screen_locked()? {
+            eprintln!(
+                "gpu: {CLIENT} under {}, {arm}: the screen is locked, so no window presents: not \
+                 run",
+                under.name()
+            );
+            lines.push(format!("{CLIENT} {arm}: FAILED, not run: the screen is locked\n"));
+            failed.push(format!("client, {arm} (not run: the screen is locked)"));
+            locked += 1;
+            continue;
+        }
+        let (mut entry, failure) = run_client(binary, under, dirs, chosen, client_arm)?;
+        // A lock during the run's seconds stops its presents: it is named beside the run's
+        // verdict, which stands.
+        let locked_after = screen_locked()?;
+        if locked_after {
+            entry.push_str("  the screen was locked at its end\n");
+        }
+        if let Some(failure) = failure {
+            failed.push(if locked_after {
+                format!("{failure} (the screen was locked at its end)")
+            } else {
+                failure
+            });
+        }
+        lines.push(entry);
+    }
+    Ok(locked)
+}
+
 /// One run of the release client `binary` on a window, in a process of its own, under
-/// `run`'s environment, for [`CLIENT_SECONDS`], as `arm` asks, given and judged by
-/// [`ClientArm::judge`] against the device `chosen` where `--adapter` chose one. Returns its
-/// entry in the report, and its name where it failed.
+/// `under`'s environment and on its backend, for [`CLIENT_SECONDS`], as `arm` asks, given and
+/// judged by [`ClientArm::judge`] against the device `chosen` where `--adapter` chose one.
+/// Returns its entry in the report, and its name where it failed.
 fn run_client(
     binary: &Path,
-    run: &vulkan::Run,
+    under: ClientUnder<'_>,
     dirs: [&Path; 2],
-    driver: vulkan::Driver,
     chosen: Option<&measure::Chosen>,
     arm: ClientArm,
 ) -> Result<(String, Option<String>), String> {
@@ -1416,20 +1543,22 @@ fn run_client(
     let arm_name = arm.name();
     let name = format!("client, {arm_name}");
     let cache = match arm {
-        ClientArm::Paced(passes) => dir.join(format!("{}-{passes}.cache", driver.name())),
-        ClientArm::Unnamed => dir.join(format!("{}-unnamed.cache", driver.name())),
+        ClientArm::Paced(passes) => dir.join(format!("{}-{passes}.cache", under.name())),
+        ClientArm::Unnamed => dir.join(format!("{}-unnamed.cache", under.name())),
     };
+    let backend = under.backend();
     let mut command = Command::new(binary);
-    run.apply(&mut command)
-        .args(arm.args(chosen, shaders, &cache))
+    under
+        .apply(&mut command)
+        .args(arm.args(backend, chosen, shaders, &cache))
         .current_dir(dir)
         .stdin(Stdio::null());
-    eprintln!("gpu: {CLIENT} under {}, {arm_name}, {CLIENT_SECONDS} s", driver.name());
+    eprintln!("gpu: {CLIENT} under {}, {arm_name}, {CLIENT_SECONDS} s", under.name());
     let deadline = std::time::Duration::from_secs(CLIENT_SECONDS.into()) + vulkan::DEADLINE;
     let ended = vulkan::run_bounded(&mut command, deadline)
         .map_err(|e| format!("cannot run {}: {e}", binary.display()))?;
-    let (verdict, shown, recorded) = arm.judge(chosen, &ended, run.metal);
-    eprintln!("gpu: {CLIENT} under {}, {arm_name}: {shown}", driver.name());
+    let (verdict, shown, recorded) = arm.judge(backend, chosen, &ended, under.metal());
+    eprintln!("gpu: {CLIENT} under {}, {arm_name}: {shown}", under.name());
     let mut entry = vulkan::entry(CLIENT, &arm_name, &[], &verdict, &recorded);
     entry.push_str(&format!("  {shown}\n"));
     let failed = verdict.failure.is_some().then(|| {
@@ -1734,10 +1863,11 @@ fn heavy(args: &[&str]) -> Result<i32, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ClientArm, DEVICE_INFO_TEST, DEVICE_TESTS, Failed, GpuArgs, METAL_API_ALONE, METAL_BACKEND,
-        METAL_TESTS, NO_ADAPTER, PresentFigure, kept_device, locked_alone, locked_in, measure,
-        metal_order, metal_test_command, metal_tests_skipped, present_figure, taken, test_command,
-        test_entry, unheld_alone, vulkan, vulkan_verdict,
+        ClientArm, ClientUnder, DEVICE_INFO_TEST, DEVICE_TESTS, Failed, GpuArgs, METAL_API_ALONE,
+        METAL_BACKEND, METAL_CLIENT_LAG, METAL_TESTS, NO_ADAPTER, PresentFigure, kept_device,
+        locked_alone, locked_in, measure, metal_order, metal_test_command, metal_tests_skipped,
+        present_figure, taken, test_command, test_entry, unheld_alone, unnamed_refusal, vulkan,
+        vulkan_verdict,
     };
     use lactose_xtask::vulkan::{METAL_CANARIES, said};
     use std::path::Path;
@@ -2006,8 +2136,13 @@ mod tests {
         assert!(client(&[&driver[..], &["--only", "vulkan", "--client"]].concat()).unwrap());
         assert!(client(&[&driver[..], &["--client", "--client"]].concat()).is_err());
         if cfg!(target_os = "macos") {
+            // The Metal step runs the client too, on the Metal backend.
             let metal = client(&[&driver[..], &["--only", "metal", "--client"]].concat());
-            assert!(metal.unwrap_err().contains("Vulkan step"));
+            assert!(metal.unwrap());
+            // It reads the shaders this host cooks, which code cooked elsewhere is not.
+            let cooked = ["--only", "metal", "--cooked", "code", "--client"];
+            let cooked = client(&[&driver[..], &cooked[..]].concat());
+            assert!(cooked.unwrap_err().contains("drop `--cooked`"));
         }
     }
 
@@ -2045,12 +2180,14 @@ mod tests {
             let at = args.iter().position(|arg| arg == "--adapter")?;
             args.get(at + 1).cloned()
         };
+        let on = measure::ClientBackend::Vulkan;
         for arm in [ClientArm::Paced(0), ClientArm::Paced(200)] {
-            assert_eq!(adapter(&arm.args(named, shaders, cache)).as_deref(), Some("(TM)"));
-            assert_eq!(adapter(&arm.args(None, shaders, cache)), None);
+            let args = arm.args(on, named, shaders, cache);
+            assert_eq!(adapter(&args).as_deref(), Some("(TM)"));
+            assert_eq!(adapter(&arm.args(on, None, shaders, cache)), None);
         }
         for chosen in [named, None] {
-            let unnamed = ClientArm::Unnamed.args(chosen, shaders, cache);
+            let unnamed = ClientArm::Unnamed.args(on, chosen, shaders, cache);
             assert_eq!(adapter(&unnamed).as_deref(), Some(NO_ADAPTER));
         }
         let close = "2026-12-01T08:50:00.000000Z  INFO lactose_app_client: the present side's \
@@ -2064,23 +2201,23 @@ mod tests {
         };
         // On the adapter named: its figure.
         let own = client_ended(0, &format!("{}\n{close}\n", line("AMD Radeon(TM) Graphics")));
-        let (verdict, shown, recorded) = ClientArm::Paced(200).judge(named, &own, false);
+        let (verdict, shown, recorded) = ClientArm::Paced(200).judge(on, named, &own, false);
         assert_eq!(verdict.failure, None);
         assert!(shown.starts_with("7 of 312 calls"), "{shown}");
         assert_eq!(recorded, own);
         // On another: refused, and neither the report's figure nor its close line recorded.
         let discrete = line("AMD Radeon RX 9060 XT");
         let other = client_ended(0, &format!("{discrete}\n{close}\n"));
-        let (verdict, shown, recorded) = ClientArm::Paced(0).judge(named, &other, false);
+        let (verdict, shown, recorded) = ClientArm::Paced(0).judge(on, named, &other, false);
         assert!(verdict.failure.unwrap().contains("`AMD Radeon RX 9060 XT`"));
         assert_eq!(shown, "no figure recorded: the run is not the adapter's");
         assert_eq!(recorded.text(), format!("{discrete}\n"));
         // With none named, the same run is the loader's first's, and its figure stands.
-        let (verdict, ..) = ClientArm::Paced(0).judge(None, &other, false);
+        let (verdict, ..) = ClientArm::Paced(0).judge(on, None, &other, false);
         assert_eq!(verdict.failure, None);
         // A whole name is held whole: a device whose name contains it is another.
         let whole = measure::Chosen { asked: "AMD Radeon RX 9060".to_owned(), whole: true };
-        let (verdict, ..) = ClientArm::Paced(0).judge(Some(&whole), &other, false);
+        let (verdict, ..) = ClientArm::Paced(0).judge(on, Some(&whole), &other, false);
         assert!(verdict.failure.unwrap().contains("whose name is not `AMD Radeon RX 9060`"));
     }
 
@@ -2167,9 +2304,71 @@ mod tests {
         assert_eq!(kept_device("device::another", &info(&twin), Some(&whole)), None);
     }
 
+    /// Each step's runs name their backend: the binary's default is Metal on macOS, which a
+    /// run under a Vulkan driver must not take. The Metal step's run under both of Metal's
+    /// validators, an inherited adapter's name cleared, and judged as under them.
+    #[test]
+    fn each_client_run_names_its_step_s_backend() {
+        let (shaders, cache) = (Path::new("shaders"), Path::new("cache"));
+        let backend = |args: &[String]| {
+            let at = args.iter().position(|arg| arg == "--backend")?;
+            assert_eq!(args.iter().filter(|arg| *arg == "--backend").count(), 1, "{args:?}");
+            args.get(at + 1).cloned()
+        };
+        for arm in [ClientArm::Paced(0), ClientArm::Paced(METAL_CLIENT_LAG), ClientArm::Unnamed] {
+            for (asked, named) in [
+                (measure::ClientBackend::Vulkan, "vulkan"),
+                (measure::ClientBackend::Metal, "metal"),
+            ] {
+                let args = arm.args(asked, None, shaders, cache);
+                assert_eq!(backend(&args).as_deref(), Some(named), "{arm:?}");
+            }
+        }
+        let run =
+            vulkan::Run { set: Vec::new(), cleared: Vec::new(), metal: true, canaries: vec![] };
+        for driver in [vulkan::Driver::MoltenVk, vulkan::Driver::KosmicKrisp] {
+            assert_eq!(ClientUnder::Vulkan(&run, driver).backend(), measure::ClientBackend::Vulkan);
+        }
+        let metal = ClientUnder::Metal;
+        assert_eq!(metal.backend(), measure::ClientBackend::Metal);
+        assert!(metal.metal());
+        let mut command = Command::new("client");
+        metal.apply(&mut command);
+        let envs: Vec<(String, Option<String>)> = command
+            .get_envs()
+            .map(|(name, value)| {
+                let text = |s: &std::ffi::OsStr| s.to_string_lossy().into_owned();
+                (text(name), value.map(text))
+            })
+            .collect();
+        for (name, value) in vulkan::METAL_VALIDATION {
+            assert!(envs.contains(&(name.to_owned(), Some(value.to_owned()))), "{envs:?}");
+        }
+        assert!(envs.contains(&("LACTOSE_GPU_ADAPTER".to_owned(), None)), "{envs:?}");
+    }
+
+    /// On the Metal backend the unnamed run passes on Metal's own `NotFound`, and not on
+    /// Vulkan's.
+    #[test]
+    fn the_unnamed_run_on_metal_passes_on_metal_s_not_found() {
+        let metal = measure::ClientBackend::Metal;
+        let refused = format!(
+            "lactose-app-client: NotFound: no Metal device's name contains `{NO_ADAPTER}`: Apple \
+             M1\n"
+        );
+        let judged = |ended: &vulkan::Ended| ClientArm::Unnamed.judge(metal, None, ended, false);
+        let (verdict, shown, _) = judged(&client_ended(1, &refused));
+        assert_eq!(verdict.failure, None, "{shown}");
+        let other = unnamed_refusal(measure::ClientBackend::Vulkan);
+        let other = format!("lactose-app-client: {other}\n");
+        let failure = judged(&client_ended(1, &other)).0.failure.unwrap_or_default();
+        assert!(failure.contains("did not end on the backend's"), "{failure}");
+    }
+
     #[test]
     fn the_unnamed_run_passes_on_the_backend_s_not_found_and_exit_1_alone() {
-        let judged = |ended: &vulkan::Ended| ClientArm::Unnamed.judge(None, ended, false);
+        let on = measure::ClientBackend::Vulkan;
+        let judged = |ended: &vulkan::Ended| ClientArm::Unnamed.judge(on, None, ended, false);
         let refused = format!(
             "lactose-app-client: NotFound: no adapter named like `{NO_ADAPTER}`; the loader offers \
              [\"Apple M1\"]\n"

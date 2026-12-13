@@ -1,11 +1,14 @@
 //! The swapchain on a window, beside the pump (`README.md`, "Proof"): a device made in a
 //! main-lane call, its swapchain made, resized and dropped on the present thread, frames
 //! presented across a resize with the swapchain image read back, the display-time report,
-//! and the drawable of a minimised window. Each case makes a `lactose-rhi-vulkan` device on
-//! the driver the loader finds, and skips, naming why, where that driver makes no swapchain
-//! on the window.
+//! the drawable of a minimised or occluded window, and on native Metal an acquire held where
+//! it waits, a present that holds its queue, and the layer removed on the main thread. Each case makes a `lactose-rhi-metal` device where `LACTOSE_GPU_BACKEND` is
+//! `metal`, as the Metal step of `cargo xtask gpu` sets it, and otherwise a
+//! `lactose-rhi-vulkan` device on the driver the loader finds; it skips, naming why, where
+//! that driver makes no swapchain on the window.
 
 use core::future::Future;
+use core::ops::Deref;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -22,10 +25,12 @@ use lactose_rhi_api::{
     Presented, QueuePath, QueueRole, Rect, RenderPass, Rule, SAMPLERS_DEFAULT, Sharing, StateOn,
     Store, Submit, SurfaceSource, Swapchain, SwapchainDesc, Target, TimelineHandle, TimelinePoint,
 };
+#[cfg(target_os = "macos")]
+use lactose_rhi_metal::MetalDevice;
 use lactose_rhi_vulkan::VulkanDevice;
 use lactose_task::{Executor, Lane, WorkerClass};
 
-use crate::{ANSWER, desc, failed, poll_until, pump_with, wait, wait_within};
+use crate::{ANSWER, desc, failed, os, poll_until, pump_with, wait, wait_within};
 
 /// How long a case waits for what a driver under the validation layer may be slow over: a
 /// device made, a point its submit signals, a present whose drawable blocks, which MoltenVK
@@ -39,6 +44,14 @@ const TARGET: Extent = Extent { width: 8, height: 8 };
 /// The frames whose targets may be in flight at once, more than the swapchain's images, so
 /// that each present waits for an image and not for a target.
 const SLOTS: usize = 6;
+/// The lagging writer's image, cleared `LAG_CLEARS` times on the graphics queue ahead of each
+/// frame's target clear in the same submit: the target's clear then completes well after the
+/// present thread's acquire returns, so that a present whose submit did not wait for the
+/// frame's point would copy the target before it is written, and its readback would differ.
+/// Without it the 8x8 clear is done long before the present reads it, and the case passes
+/// with the present's waits dropped (reviewer-gpu's G1 on rhi-metal).
+const LAG: Extent = Extent { width: 4096, height: 4096 };
+const LAG_CLEARS: u64 = 40;
 /// The block of the drawable that row 182 asks the present thread to record.
 const BLOCK: Duration = Duration::from_secs(1);
 /// MoltenVK's message when no drawable came within its attempts: the minimised window's
@@ -48,7 +61,9 @@ const NO_DRAWABLE: &str = "could not be acquired";
 /// The driver lines (MoltenVK's `[mvk-error]` and `[mvk-warn]`, Mesa's log, Metal's
 /// validation) a case expects on its standard error: the parent fails a case on any other.
 pub(crate) fn expected_driver_lines(case: &str) -> &'static [&'static str] {
-    if case == "a_minimised_window_is_presented_to_and_the_frame_goes_on" {
+    if case == "a_minimised_window_is_presented_to_and_the_frame_goes_on"
+        || case == "an_occluded_window_is_presented_to_and_the_frame_goes_on"
+    {
         &[NO_DRAWABLE]
     } else {
         &[]
@@ -56,6 +71,62 @@ pub(crate) fn expected_driver_lines(case: &str) -> &'static [&'static str] {
 }
 
 // ---- What every case shares ----
+
+/// Whether the run asks for native Metal: `LACTOSE_GPU_BACKEND` is `metal`, as the Metal step
+/// of `cargo xtask gpu` sets it. Otherwise the device is Vulkan's.
+pub(crate) fn on_metal() -> bool {
+    std::env::var("LACTOSE_GPU_BACKEND").is_ok_and(|backend| backend == "metal")
+}
+
+/// The device a case runs on, of the backend [`on_metal`] names: a device of the contract,
+/// and the hidden switches of its backend's `swapchain-copies` feature.
+enum Gpu {
+    Vulkan(VulkanDevice),
+    #[cfg(target_os = "macos")]
+    Metal(MetalDevice),
+}
+
+impl Gpu {
+    fn new(request: DeviceRequest) -> Result<Self> {
+        if on_metal() {
+            #[cfg(target_os = "macos")]
+            return MetalDevice::new(request).map(Self::Metal);
+            #[cfg(not(target_os = "macos"))]
+            panic!("native Metal is asked for off macOS");
+        }
+        VulkanDevice::new(request).map(Self::Vulkan)
+    }
+
+    /// Whether a swapchain made, or on Metal sized, after this call takes copies.
+    fn set_swapchain_copies(&self, on: bool) {
+        match self {
+            Self::Vulkan(device) => device.set_swapchain_copies(on),
+            #[cfg(target_os = "macos")]
+            Self::Metal(device) => device.set_swapchain_copies(on),
+        }
+    }
+
+    /// The native Metal device, for the switches only it has.
+    #[cfg(target_os = "macos")]
+    fn metal(&self) -> Option<&MetalDevice> {
+        match self {
+            Self::Metal(device) => Some(device),
+            Self::Vulkan(_) => None,
+        }
+    }
+}
+
+impl Deref for Gpu {
+    type Target = dyn Device;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Vulkan(device) => device,
+            #[cfg(target_os = "macos")]
+            Self::Metal(device) => device,
+        }
+    }
+}
 
 /// A sink that prints every message, as `cargo xtask gpu`'s judge reads them, and keeps
 /// those that are not the case's expected one.
@@ -111,9 +182,9 @@ fn device_on_the_window(
     main: &Lane<MainThread>,
     sink: &Arc<Sink>,
     case: &str,
-) -> Result<Option<Arc<VulkanDevice>>> {
+) -> Result<Option<Arc<Gpu>>> {
     let window = wait(main.run(|main| main.window()))?;
-    let off_main = VulkanDevice::new(request(sink, window.clone()));
+    let off_main = Gpu::new(request(sink, window.clone()));
     let refused = off_main.err().ok_or_else(|| failed("a device was made off the main thread"))?;
     println!("stage: off the main thread the device is refused: {:?}, {refused}", refused.kind());
     drop(window);
@@ -123,7 +194,7 @@ fn device_on_the_window(
             let sink = Arc::clone(sink);
             move |main| {
                 let on = std::thread::current().name().map(str::to_owned);
-                (VulkanDevice::new(request(&sink, main.window())), on)
+                (Gpu::new(request(&sink, main.window())), on)
             }
         }),
     )?;
@@ -147,14 +218,14 @@ fn device_on_the_window(
 }
 
 /// Whether the device's driver is MoltenVK, whose drawable row 182 is about.
-fn moltenvk(device: &VulkanDevice) -> bool {
+fn moltenvk(device: &Gpu) -> bool {
     device.info().driver.contains("MoltenVK")
 }
 
 /// Drops the last of the device in a main-lane call, the shutdown's step 5 (`README.md`,
 /// "Shutdown"), where its surface, and on macOS the layer, are dropped: a call made when the
 /// swapchain and every encoder are gone, so that this drop is the last holder's.
-fn drop_on_the_main_thread(main: &Lane<MainThread>, device: Arc<VulkanDevice>) -> Result<()> {
+fn drop_on_the_main_thread(main: &Lane<MainThread>, device: Arc<Gpu>) -> Result<()> {
     let device = Arc::into_inner(device).ok_or_else(|| failed("the device is still shared"))?;
     let on = wait_within(
         PATIENCE,
@@ -222,7 +293,7 @@ fn extent_of(size: PixelSize) -> Extent {
     Extent { width: size.width, height: size.height }
 }
 
-fn readback(device: &VulkanDevice, label: &str) -> Result<BufferHandle> {
+fn readback(device: &Gpu, label: &str) -> Result<BufferHandle> {
     device.create_buffer(&BufferDesc {
         label,
         size: u64::from(TARGET.width * TARGET.height * 4),
@@ -232,7 +303,7 @@ fn readback(device: &VulkanDevice, label: &str) -> Result<BufferHandle> {
     })
 }
 
-fn read(device: &VulkanDevice, buffer: BufferHandle) -> Result<Vec<u8>> {
+fn read(device: &Gpu, buffer: BufferHandle) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let size = u64::from(TARGET.width * TARGET.height * 4);
     device.read_buffer(buffer, 0, size, &mut |got| bytes.extend_from_slice(got))?;
@@ -356,7 +427,7 @@ struct Readback {
 
 /// What the present thread holds.
 struct Presenter {
-    device: Arc<VulkanDevice>,
+    device: Arc<Gpu>,
     window: WindowReports,
     swapchain: Box<dyn Swapchain>,
     format: Format,
@@ -384,7 +455,7 @@ struct Made {
 impl Presenter {
     /// Makes the swapchain at the window's size, on the present thread.
     fn make(
-        device: Arc<VulkanDevice>,
+        device: Arc<Gpu>,
         window: WindowReports,
         shown: TimelineHandle,
     ) -> Result<(Self, Made)> {
@@ -672,19 +743,21 @@ struct Slot {
 /// The frames, drawn on the graphics queue by the thread that stands where the frame's
 /// workers do, and handed to the present thread.
 struct Frames {
-    device: Arc<VulkanDevice>,
+    device: Arc<Gpu>,
     present: Lane<Option<Presenter>>,
     drawn: TimelineHandle,
     shown: TimelineHandle,
     crossing: bool,
     slots: Vec<Slot>,
     number: u64,
+    /// The lagging writer's image (`LAG`).
+    lag: ImageHandle,
 }
 
 impl Frames {
     /// The frames' objects, the swapchain made on the present thread, and what it says.
     fn new(
-        device: &Arc<VulkanDevice>,
+        device: &Arc<Gpu>,
         present: &Lane<Option<Presenter>>,
         window: WindowReports,
     ) -> Result<(Self, Made)> {
@@ -720,6 +793,16 @@ impl Frames {
                 Ok(Slot { target, encoder: None, free: None })
             })
             .collect::<Result<Vec<_>>>()?;
+        let lag = device.create_image(&ImageDesc {
+            label: "lagging writer",
+            format: made.format,
+            extent: LAG,
+            mips: 1,
+            layers: 1,
+            usage: ImageUsage::COLOUR,
+            memory: ImageMemory::Own,
+            sharing,
+        })?;
         let frames = Self {
             device: Arc::clone(device),
             present: present.clone(),
@@ -728,6 +811,7 @@ impl Frames {
             crossing,
             slots,
             number: 0,
+            lag,
         };
         Ok((frames, made))
     }
@@ -750,6 +834,15 @@ impl Frames {
         self.number += 1;
         let target = self.slots[at].target;
         let mut encoder = self.device.create_encoder(G, "frame")?;
+        // A transition from `Undefined` orders the clears after the last frame's on the queue.
+        encoder.transition_images(&[image_to(
+            self.lag,
+            on(ImageState::Undefined, G),
+            on(ImageState::ColourAttachment, G),
+        )]);
+        for at in 0..LAG_CLEARS {
+            clear(&mut *encoder, self.lag, colour(at));
+        }
         encoder.transition_images(&[image_to(
             target,
             on(ImageState::Undefined, G),
@@ -839,7 +932,7 @@ impl Frames {
 }
 
 /// Stops the present thread, its state already let go.
-fn stop(thread: PresentThread<Option<Presenter>>) -> Result<()> {
+fn stop<S: Send + 'static>(thread: PresentThread<Option<S>>) -> Result<()> {
     let state = wait(thread.stop())?;
     if state.is_some() {
         return Err(failed("the present thread still held a swapchain"));
@@ -1108,49 +1201,82 @@ pub(crate) fn a_swapchain_without_copies_presents_on_the_window() -> Result<()> 
 /// it into `copied` and does nothing else. What that present answered, the frames' presents,
 /// and the stale ones among them.
 fn cleared_frames(
-    device: &VulkanDevice,
+    device: &Arc<Gpu>,
     extent: Extent,
     shown: TimelineHandle,
     copied: BufferHandle,
     frames: u64,
 ) -> Result<(Result<()>, u64, u64)> {
-    let mut swapchain = device.create_swapchain(&SwapchainDesc { extent })?;
-    // Each present's encoder, kept until its point is reached.
-    let mut kept = Vec::new();
-    let mut copy = None;
-    let (mut presents, mut stale) = (0, 0);
-    let until = Instant::now() + PATIENCE;
-    while presents < frames {
-        let image = match swapchain.acquire()? {
-            Acquired::Image(image) => image,
-            Acquired::None if Instant::now() < until => continue,
-            Acquired::None => return Err(failed(format!("no image within {PATIENCE:?}"))),
-            Acquired::Stale => {
-                swapchain.resize(extent)?;
-                continue;
-            }
+    let mut cleared = Cleared::make(device, extent, shown)?;
+    let first = cleared.image()?;
+    let mut encoder = device.create_encoder(P, "copy")?;
+    let rect = Rect { x: 0, y: 0, extent: TARGET };
+    let region = [BufferImageCopy { buffer_offset: 0, mip: 0, layer: 0, rect }];
+    encoder.copy_image_to_buffer(first, copied, &region);
+    let mut encoders = [encoder];
+    let copy = cleared
+        .swapchain
+        .present(first, Submit { encoders: &mut encoders, waits: &[], signals: &[] })
+        .map(drop);
+    // Submitted only where the image takes copies; then the frames' last point, later on the
+    // same queue, is reached after it.
+    let [encoder] = encoders;
+    cleared.kept.push(encoder);
+    // A refused present leaves the image acquired; a present taken does not.
+    let mut image = copy.is_err().then_some(first);
+    let mut stale = 0;
+    while cleared.presents < frames {
+        let next = match image.take() {
+            Some(image) => image,
+            None => cleared.image()?,
         };
-        if copy.is_none() {
-            let mut encoder = device.create_encoder(P, "copy")?;
-            let rect = Rect { x: 0, y: 0, extent: TARGET };
-            let region = [BufferImageCopy { buffer_offset: 0, mip: 0, layer: 0, rect }];
-            encoder.copy_image_to_buffer(image, copied, &region);
-            let mut encoders = [encoder];
-            let answer = swapchain
-                .present(image, Submit { encoders: &mut encoders, waits: &[], signals: &[] });
-            // Submitted only where the image takes copies; then the frames' last point,
-            // later on the same queue, is reached after it.
-            let [encoder] = encoders;
-            kept.push(encoder);
-            let presented = answer.is_ok();
-            copy = Some(answer.map(drop));
-            // A refused present leaves the image acquired; a present taken does not.
-            if presented {
-                continue;
+        if cleared.present(next)? == Presented::Stale {
+            stale += 1;
+            cleared.swapchain.resize(extent)?;
+        }
+    }
+    let presents = cleared.presents;
+    cleared.finish()?;
+    Ok((copy, presents, stale))
+}
+
+/// A swapchain on the present thread whose frames are each an image cleared on the present
+/// queue alone, and the encoders of its presents, kept until the last present's point.
+struct Cleared {
+    device: Arc<Gpu>,
+    swapchain: Box<dyn Swapchain>,
+    extent: Extent,
+    /// The timeline whose point `n` the `n`th present signals.
+    shown: TimelineHandle,
+    presents: u64,
+    kept: Vec<Box<dyn Encoder>>,
+}
+
+impl Cleared {
+    fn make(device: &Arc<Gpu>, extent: Extent, shown: TimelineHandle) -> Result<Self> {
+        let swapchain = device.create_swapchain(&SwapchainDesc { extent })?;
+        let device = Arc::clone(device);
+        Ok(Self { device, swapchain, extent, shown, presents: 0, kept: Vec::new() })
+    }
+
+    /// The next image, within [`PATIENCE`]: the swapchain is made again where it is stale.
+    fn image(&mut self) -> Result<ImageHandle> {
+        let until = Instant::now() + PATIENCE;
+        loop {
+            match self.swapchain.acquire()? {
+                Acquired::Image(image) => return Ok(image),
+                Acquired::None if Instant::now() < until => {}
+                Acquired::None => return Err(failed(format!("no image within {PATIENCE:?}"))),
+                Acquired::Stale => self.swapchain.resize(self.extent)?,
             }
         }
-        let frame = presents + 1;
-        let mut encoder = device.create_encoder(P, "present")?;
+    }
+
+    /// Presents `image` cleared to the next frame's colour, its submit signalling the next
+    /// point of `shown`.
+    fn present(&mut self, image: ImageHandle) -> Result<Presented> {
+        let frame = self.presents + 1;
+        let mut encoder = self.device.create_encoder(P, "present")?;
         encoder.transition_images(&[image_to(
             image,
             on(ImageState::Undefined, P),
@@ -1162,26 +1288,27 @@ fn cleared_frames(
             on(ImageState::ColourAttachment, P),
             on(ImageState::Present, P),
         )]);
-        let point = TimelinePoint { timeline: shown, value: frame };
+        let point = TimelinePoint { timeline: self.shown, value: frame };
         let mut encoders = [encoder];
-        let presented = swapchain
+        let presented = self
+            .swapchain
             .present(image, Submit { encoders: &mut encoders, waits: &[], signals: &[point] })?;
         let [encoder] = encoders;
-        kept.push(encoder);
-        presents += 1;
-        if presented == Presented::Stale {
-            stale += 1;
-            swapchain.resize(extent)?;
+        self.kept.push(encoder);
+        self.presents = frame;
+        Ok(presented)
+    }
+
+    /// Waits for the last present's point, then lets the encoders and the swapchain go.
+    fn finish(self) -> Result<()> {
+        let last = TimelinePoint { timeline: self.shown, value: self.presents };
+        if self.presents > 0 && !self.device.wait_timeline(last, PATIENCE)? {
+            return Err(failed("the last present did not complete"));
         }
+        drop(self.kept);
+        drop(self.swapchain);
+        Ok(())
     }
-    let last = TimelinePoint { timeline: shown, value: presents };
-    if !device.wait_timeline(last, PATIENCE)? {
-        return Err(failed("the last present did not complete"));
-    }
-    drop(kept);
-    drop(swapchain);
-    let copy = copy.ok_or_else(|| failed("no image was acquired"))?;
-    Ok((copy, presents, stale))
 }
 
 /// Row 182: frames are presented to a minimised window, through the platform's own call,
@@ -1321,6 +1448,365 @@ pub(crate) fn a_minimised_window_is_presented_to_and_the_frame_goes_on() -> Resu
     })
 }
 
+/// A way the occluded window's case occludes the window, as `os` drives it.
+#[derive(Clone, Copy, Debug)]
+enum Occlusion {
+    Minimised,
+    OrderedOut,
+    Covered,
+}
+
+impl Occlusion {
+    /// Occludes the window this way, or ends it; false where `os` does not drive this way on
+    /// this system. On the main thread.
+    fn set(self, main: &mut MainThread, on: bool) -> bool {
+        match self {
+            Self::Minimised => {
+                main.set_minimised(on);
+                true
+            }
+            Self::OrderedOut => os::order_out(&main.window(), on),
+            Self::Covered => os::cover(&main.window(), on),
+        }
+    }
+}
+
+/// Whether `holds` holds within `bound`, polled every 10 ms: for what the operating system
+/// reports when it will, which a case prints and does not require.
+fn within(bound: Duration, mut holds: impl FnMut() -> bool) -> bool {
+    let until = Instant::now() + bound;
+    while !holds() {
+        if Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
+/// Row 234: frames are presented to a window occluded each way `os` drives, for two seconds
+/// a way, while the frame's workers draw on the graphics queue, each worker frame
+/// completing; where a present call blocked a second or more, a worker frame completed
+/// during the block. For each way the case prints whether the window was reported occluded,
+/// its longest block and its worker frames, and once the window is shown again a present is
+/// shown. A way `os` does not drive on this system is printed as such.
+pub(crate) fn an_occluded_window_is_presented_to_and_the_frame_goes_on() -> Result<()> {
+    const CASE: &str = "an_occluded_window_is_presented_to_and_the_frame_goes_on";
+    /// How long frames are presented while the window is occluded, each way.
+    const OCCLUDED: Duration = Duration::from_secs(2);
+    /// The present calls after the window is shown again within which one is shown.
+    const AFTER: usize = 10;
+    let (main, pump) = event_pump(desc())?;
+    let (present, thread) = present_thread(&ClientPlatform::new(), None::<Presenter>)?;
+    pump_with(&main, pump, move |main| {
+        let sink = Sink::new(Some(NO_DRAWABLE));
+        let Some(device) = device_on_the_window(&main, &sink, CASE)? else {
+            return stop(thread);
+        };
+        let reports = wait(main.run(|main| main.window().reports()))?;
+        let (mut frames, made) = Frames::new(&device, &present, reports.clone())?;
+        println!("stage: the swapchain was made on the present thread: {made:?}");
+        let mut frame = frames.run(1, 6)?;
+        let executor = Executor::builder().platform(Arc::new(ClientPlatform::new())).build()?;
+        let workers = Workers::new(&device, made.format)?;
+        let (mut blocked, mut not_blocked) = (Vec::new(), Vec::new());
+        for way in [Occlusion::Minimised, Occlusion::OrderedOut, Occlusion::Covered] {
+            if !wait(main.run(move |main| way.set(main, true)))? {
+                println!("stage: {way:?}: not driven on this system");
+                continue;
+            }
+            let occluded = |main: &Lane<MainThread>| {
+                wait(main.run(|main| os::is_occluded(&main.window()))).ok().flatten()
+            };
+            let reported = within(ANSWER, || occluded(&main) == Some(true));
+            let since = Instant::now();
+            let (mut calls, mut worker_frames, mut longest) = (0, 0, Duration::ZERO);
+            let mut during_blocks = None;
+            while since.elapsed() < OCCLUDED {
+                calls += 1;
+                let job = frames.draw(frame)?;
+                let pending = frames.present.run(move |state: &mut Option<Presenter>| {
+                    state.as_mut().expect("the swapchain is made").frame(job)
+                });
+                let (call, drawn) = workers.draw_while(&executor, pending)?;
+                worker_frames += drawn.len();
+                frames.settle(job, &call);
+                if call.present.is_some() {
+                    frame += 1;
+                }
+                longest = longest.max(call.block());
+                if call.block() >= BLOCK {
+                    let during = drawn.iter().filter(|at| **at > call.started && **at < call.ended);
+                    let during = during.count();
+                    assert!(during >= 1, "{way:?}: no worker frame completed during a block");
+                    *during_blocks.get_or_insert(0) += during;
+                }
+            }
+            wait(main.run(move |main| way.set(main, false)))?;
+            poll_until(ANSWER, "the window's size back", || !reports.size().is_empty());
+            let shown_again = within(ANSWER, || occluded(&main) == Some(false));
+            let mut shown = None;
+            for _ in 0..AFTER {
+                let job = frames.draw(frame)?;
+                let call = frames.present(job)?;
+                if let Some((_, presented, id)) = call.present {
+                    frame += 1;
+                    if presented == Presented::Shown {
+                        shown = Some(id);
+                        break;
+                    }
+                }
+            }
+            println!(
+                "stage: {way:?}: reported occluded {reported}, then visible {shown_again}; \
+                 {calls} present calls in {OCCLUDED:?}, the longest block {longest:?}, \
+                 {worker_frames} worker frames ({during_blocks:?} during blocks of a second or \
+                 more); after it, {shown:?} shown"
+            );
+            assert!(worker_frames >= 1, "{way:?}: no worker frame completed while occluded");
+            assert!(shown.is_some(), "{way:?}: no present shown within {AFTER} calls after it");
+            if longest >= BLOCK { &mut blocked } else { &mut not_blocked }.push(way);
+        }
+        println!(
+            "stage: ways that blocked a present call a second or more: {blocked:?}; ways that \
+             did not: {not_blocked:?}; MoltenVK's message heard {}",
+            sink.heard()
+        );
+        frames.finish()?;
+        workers.finish()?;
+        executor.shutdown();
+        stop(thread)?;
+        drop_on_the_main_thread(&main, device)?;
+        let others = sink.others();
+        assert!(others.is_empty(), "messages: {others:?}");
+        Ok(())
+    })
+}
+
+/// Row 182 on native Metal: an acquire held where it waits. The `swapchain-copies` feature's
+/// hook holds the present thread inside `acquire` just before `nextDrawable`, where the layer
+/// makes it wait for a drawable, while a main-lane call answers and the frame's workers submit
+/// frames on the graphics queue, each completing within the window tests' bound; then the
+/// acquire is let go, gives an image, and its present is shown. The layer cannot be made to
+/// wait out `nextDrawable`'s bound on demand: on the M1 it vends drawables past its cap, held
+/// or not (the README's "The swapchain"), so the hook stands where the wait would.
+#[cfg(target_os = "macos")]
+pub(crate) fn an_acquire_held_where_it_waits_holds_no_lock_and_the_frame_goes_on() -> Result<()> {
+    const CASE: &str = "an_acquire_held_where_it_waits_holds_no_lock_and_the_frame_goes_on";
+    /// The worker frames that complete while the acquire is held.
+    const FRAMES: usize = 3;
+    let (main, pump) = event_pump(desc())?;
+    let (present, thread) = present_thread(&ClientPlatform::new(), None::<Cleared>)?;
+    pump_with(&main, pump, move |main| {
+        if !on_metal() {
+            println!("{CASE}: skipped, the hook inside an acquire is native Metal's");
+            return stop(thread);
+        }
+        let sink = Sink::new(None);
+        let Some(device) = device_on_the_window(&main, &sink, CASE)? else {
+            return stop(thread);
+        };
+        let metal = device.metal().expect("a native Metal device");
+        let extent = extent_of(wait(main.run(|main| main.window().size()))?);
+        let shown = device.create_timeline(0)?;
+        let format = wait_within(
+            PATIENCE,
+            present.run({
+                let device = Arc::clone(&device);
+                move |state: &mut Option<Cleared>| {
+                    let mut cleared = Cleared::make(&device, extent, shown)?;
+                    let image = cleared.image()?;
+                    cleared.present(image)?;
+                    let format = cleared.swapchain.format();
+                    *state = Some(cleared);
+                    Ok::<_, lactose_core::Error>(format)
+                }
+            }),
+        )??;
+        let executor = Executor::builder().platform(Arc::new(ClientPlatform::new())).build()?;
+        let workers = Workers::new(&device, format)?;
+        let (entered, entering) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        metal.set_acquire_hook(Some(Arc::new(move || {
+            let _ = entered.send(());
+            let released = released.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = released.recv_timeout(PATIENCE);
+        })));
+        let presenting = present.run(|state: &mut Option<Cleared>| {
+            let cleared = state.as_mut().expect("the swapchain is made");
+            let image = cleared.image();
+            let acquired = Instant::now();
+            (image.and_then(|image| cleared.present(image)), acquired)
+        });
+        entering
+            .recv_timeout(PATIENCE)
+            .map_err(|_| failed("the acquire never reached its hook"))?;
+        metal.set_acquire_hook(None);
+        let held = Instant::now();
+        let size = wait(main.run(|main| main.window().size()))?;
+        let answered = Instant::now();
+        let drawn = (0..FRAMES).map(|_| workers.draw(&executor)).collect::<Result<Vec<_>>>()?;
+        let last = *drawn.last().expect("a frame");
+        release.send(()).map_err(|_| failed("the hook ended unreleased"))?;
+        let (presented, acquired) = wait_within(PATIENCE, presenting)?;
+        println!(
+            "stage: while an acquire was held where it waits, a main-lane call ({size:?}) \
+             answered in {:?} and {FRAMES} worker frames completed on the graphics queue in \
+             {:?}; the acquire, let go, gave an image whose present was {presented:?}",
+            answered - held,
+            last - held
+        );
+        assert!(last < acquired, "the acquire returned before the worker frames completed");
+        assert_eq!(presented?, Presented::Shown);
+        wait_within(
+            PATIENCE,
+            present.run(|state: &mut Option<Cleared>| {
+                state.take().expect("the swapchain is made").finish()
+            }),
+        )??;
+        workers.finish()?;
+        executor.shutdown();
+        stop(thread)?;
+        drop_on_the_main_thread(&main, device)?;
+        let others = sink.others();
+        assert!(others.is_empty(), "messages: {others:?}");
+        Ok(())
+    })
+}
+
+/// The present role's own queue on native Metal (decision 5.17's present queue): a present
+/// held inside `present`, by the `swapchain-copies` feature's hook, with its queue's lock
+/// taken and before its commits, while the frame's workers submit frames on the graphics
+/// queue, each completing within the window tests' bound; then the present is let go and is
+/// shown.
+#[cfg(target_os = "macos")]
+pub(crate) fn a_present_that_holds_its_queue_lets_frame_submits_complete() -> Result<()> {
+    const CASE: &str = "a_present_that_holds_its_queue_lets_frame_submits_complete";
+    /// The worker frames that complete while the present is held.
+    const FRAMES: usize = 3;
+    let (main, pump) = event_pump(desc())?;
+    let (present, thread) = present_thread(&ClientPlatform::new(), None::<Cleared>)?;
+    pump_with(&main, pump, move |main| {
+        if !on_metal() {
+            println!("{CASE}: skipped, the hook inside a present is native Metal's");
+            return stop(thread);
+        }
+        let sink = Sink::new(None);
+        let Some(device) = device_on_the_window(&main, &sink, CASE)? else {
+            return stop(thread);
+        };
+        let metal = device.metal().expect("a native Metal device");
+        let extent = extent_of(wait(main.run(|main| main.window().size()))?);
+        let shown = device.create_timeline(0)?;
+        let format = wait_within(
+            PATIENCE,
+            present.run({
+                let device = Arc::clone(&device);
+                move |state: &mut Option<Cleared>| {
+                    let cleared = Cleared::make(&device, extent, shown)?;
+                    let format = cleared.swapchain.format();
+                    *state = Some(cleared);
+                    Ok::<_, lactose_core::Error>(format)
+                }
+            }),
+        )??;
+        let executor = Executor::builder().platform(Arc::new(ClientPlatform::new())).build()?;
+        let workers = Workers::new(&device, format)?;
+        let (entered, entering) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        metal.set_present_hook(Some(Arc::new(move || {
+            let _ = entered.send(());
+            let released = released.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = released.recv_timeout(PATIENCE);
+        })));
+        let presenting = present.run(|state: &mut Option<Cleared>| {
+            let cleared = state.as_mut().expect("the swapchain is made");
+            let presented = cleared.image().and_then(|image| cleared.present(image));
+            (presented, Instant::now())
+        });
+        entering
+            .recv_timeout(PATIENCE)
+            .map_err(|_| failed("the present never reached its hook"))?;
+        metal.set_present_hook(None);
+        let held = Instant::now();
+        let drawn = (0..FRAMES).map(|_| workers.draw(&executor)).collect::<Result<Vec<_>>>()?;
+        let last = *drawn.last().expect("a frame");
+        release.send(()).map_err(|_| failed("the hook ended unreleased"))?;
+        let (presented, returned) = wait_within(PATIENCE, presenting)?;
+        println!(
+            "stage: while a present held its queue, {FRAMES} worker frames completed on the \
+             graphics queue in {:?}; the present, let go, returned {presented:?}",
+            last - held
+        );
+        assert!(last < returned, "the present returned before the worker frames completed");
+        assert_eq!(presented?, Presented::Shown);
+        wait_within(
+            PATIENCE,
+            present.run(|state: &mut Option<Cleared>| {
+                state.take().expect("the swapchain is made").finish()
+            }),
+        )??;
+        workers.finish()?;
+        executor.shutdown();
+        stop(thread)?;
+        drop_on_the_main_thread(&main, device)?;
+        let others = sink.others();
+        assert!(others.is_empty(), "messages: {others:?}");
+        Ok(())
+    })
+}
+
+/// Row 210 on native Metal: the last of the device dropped off the main thread while a
+/// main-lane call holds the main thread leaves its layer in the window's view until that call
+/// returns; then the layer leaves the view, on the main thread, where `detach` sends it.
+#[cfg(target_os = "macos")]
+pub(crate) fn a_device_dropped_off_the_main_thread_detaches_its_layer_there() -> Result<()> {
+    const CASE: &str = "a_device_dropped_off_the_main_thread_detaches_its_layer_there";
+    let (main, pump) = event_pump(desc())?;
+    pump_with(&main, pump, move |main| {
+        if !on_metal() {
+            println!("{CASE}: skipped, the layer is native Metal's");
+            return Ok(());
+        }
+        let sink = Sink::new(None);
+        let Some(device) = device_on_the_window(&main, &sink, CASE)? else {
+            return Ok(());
+        };
+        let layers = wait(main.run(|main| os::metal_layers(&main.window())))?;
+        assert_eq!(layers, 1, "the view holds {layers} Metal layers, not the device's one");
+        let device = Arc::into_inner(device).ok_or_else(|| failed("the device is still shared"))?;
+        let (entered, entering) = std::sync::mpsc::channel();
+        let (dropped, drop_done) = std::sync::mpsc::channel::<()>();
+        let holding = main.run(move |main| {
+            let _ = entered.send(());
+            let _ = drop_done.recv_timeout(crate::BOUND);
+            let on = std::thread::current().name().map(str::to_owned);
+            (os::metal_layers(&main.window()), on)
+        });
+        entering
+            .recv_timeout(crate::BOUND)
+            .map_err(|_| failed("the main-lane call never began"))?;
+        let off = std::thread::current().name().map(str::to_owned);
+        drop(device);
+        dropped.send(()).map_err(|_| failed("the main-lane call ended unreleased"))?;
+        let (held, on) = wait(holding)?;
+        println!(
+            "stage: the device was dropped on {off:?} while a main-lane call held {on:?}, \
+             whose view then held {held} Metal layers"
+        );
+        assert_eq!(held, 1, "the layer left the view off the main thread");
+        poll_until(ANSWER, "the layer removed on the main thread", || {
+            wait(main.run(|main| os::metal_layers(&main.window()))).ok() == Some(0)
+        });
+        println!("stage: the layer left the view once the main thread ran its queue");
+        let others = sink.others();
+        assert!(others.is_empty(), "messages: {others:?}");
+        Ok(())
+    })
+}
+
 /// How many rebuilds the present thread has recorded so far.
 fn frames_rebuilds(frames: &Frames) -> Result<usize> {
     wait(frames.present.run(|state: &mut Option<Presenter>| {
@@ -1331,14 +1817,14 @@ fn frames_rebuilds(frames: &Frames) -> Result<usize> {
 /// The frame's workers' targets, which the present thread never holds: each is cleared on
 /// the graphics queue by a worker's job and its point waited for by the driver.
 struct Workers {
-    device: Arc<VulkanDevice>,
+    device: Arc<Gpu>,
     targets: Vec<ImageHandle>,
     timeline: TimelineHandle,
     number: Arc<AtomicUsize>,
 }
 
 impl Workers {
-    fn new(device: &Arc<VulkanDevice>, format: Format) -> Result<Self> {
+    fn new(device: &Arc<Gpu>, format: Format) -> Result<Self> {
         let targets = (0..2)
             .map(|_| {
                 device.create_image(&ImageDesc {
@@ -1378,33 +1864,41 @@ impl Workers {
             if Instant::now() >= until {
                 return Err(failed(format!("a present call passed {:?}", PATIENCE * 2)));
             }
-            let number = self.number.fetch_add(1, Ordering::Relaxed) as u64 + 1;
-            let target = self.targets[number as usize % self.targets.len()];
-            let device = Arc::clone(&self.device);
-            let point = TimelinePoint { timeline: self.timeline, value: number };
-            let job = executor.spawn(WorkerClass::FrameCritical, async move {
-                let mut encoder = device.create_encoder(G, "worker frame")?;
-                encoder.transition_images(&[image_to(
-                    target,
-                    on(ImageState::Undefined, G),
-                    on(ImageState::ColourAttachment, G),
-                )]);
-                clear(&mut *encoder, target, colour(number));
-                let mut encoders = [encoder];
-                device
-                    .submit(G, Submit { encoders: &mut encoders, waits: &[], signals: &[point] })?;
-                let [encoder] = encoders;
-                Ok::<_, lactose_core::Error>(encoder)
-            });
-            // The job ends at its submit: a worker never waits for the GPU or the present.
-            let encoder = wait(job)??;
-            if !self.device.wait_timeline(point, PATIENCE)? {
-                return Err(failed(format!("a worker frame's submit, {point:?}, never ended")));
-            }
-            drawn.push(Instant::now());
-            drop(encoder);
+            drawn.push(self.draw(executor)?);
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    /// One worker frame: a target cleared by a worker's job, which ends at its submit, and
+    /// the submit's point waited for here; returns the instant it was reached. The job is
+    /// waited for within the window tests' bound, so a submit held behind the present thread
+    /// fails the case.
+    fn draw(&self, executor: &Executor) -> Result<Instant> {
+        let number = self.number.fetch_add(1, Ordering::Relaxed) as u64 + 1;
+        let target = self.targets[number as usize % self.targets.len()];
+        let device = Arc::clone(&self.device);
+        let point = TimelinePoint { timeline: self.timeline, value: number };
+        let job = executor.spawn(WorkerClass::FrameCritical, async move {
+            let mut encoder = device.create_encoder(G, "worker frame")?;
+            encoder.transition_images(&[image_to(
+                target,
+                on(ImageState::Undefined, G),
+                on(ImageState::ColourAttachment, G),
+            )]);
+            clear(&mut *encoder, target, colour(number));
+            let mut encoders = [encoder];
+            device.submit(G, Submit { encoders: &mut encoders, waits: &[], signals: &[point] })?;
+            let [encoder] = encoders;
+            Ok::<_, lactose_core::Error>(encoder)
+        });
+        // The job ends at its submit: a worker never waits for the GPU or the present.
+        let encoder = wait(job)??;
+        if !self.device.wait_timeline(point, PATIENCE)? {
+            return Err(failed(format!("a worker frame's submit, {point:?}, never ended")));
+        }
+        let at = Instant::now();
+        drop(encoder);
+        Ok(at)
     }
 
     fn finish(self) -> Result<()> {

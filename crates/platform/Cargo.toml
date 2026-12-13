@@ -56,6 +56,10 @@ objc2-app-kit = { workspace = true, features = [
     "NSWindow",
 ] }
 objc2-foundation = { workspace = true, features = ["NSGeometry", "NSThread"] }
+# The window tests on native Metal where `LACTOSE_GPU_BACKEND` is `metal`: the device on the
+# window, its swapchain's readback (`swapchain-copies`), and the hooks that hold an acquire
+# where it waits and a present inside its queue.
+lactose-rhi-metal = { workspace = true, features = ["swapchain-copies"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { workspace = true, features = [

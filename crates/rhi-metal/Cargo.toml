@@ -9,6 +9,14 @@ license.workspace = true
 # D150: the integration tests are one binary, whose root declares the others as modules.
 autotests = false
 
+[features]
+# A swapchain's images also copy, from and to (`framebufferOnly` false): for window tests that
+# read a swapchain image back and copy a target into one, which the contract's swapchain images,
+# colour attachments alone, do not allow; and the hidden hooks that hold an acquire where it
+# waits and a present inside its queue, for the window tests of each. For `[dev-dependencies]`
+# only: nothing that ships turns it on, as `[dev_only_features]` in crate-tiers.toml holds.
+swapchain-copies = []
+
 [dependencies]
 # `Error`, `ErrorKind`, `Result` and `Handle`.
 lactose-core.workspace = true
@@ -16,6 +24,13 @@ lactose-core.workspace = true
 lactose-rhi-api.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# The handler each presented drawable reports its display time through.
+block2.workspace = true
+# The main thread's queue, on which the layer made for an AppKit view leaves the view.
+dispatch.workspace = true
+# `pthread_main_np` before a layer is made for an AppKit view, and the host clock a drawable's
+# `presentedTime` is on (`CLOCK_UPTIME_RAW`).
+libc.workspace = true
 # `Retained`, `ProtocolObject`, `autoreleasepool` and `msg_send_id!`, for the calls the binding
 # leaves out or types too narrowly (`newLibraryWithData:error:`, and the pipeline states made
 # with their reflection).
@@ -34,6 +49,7 @@ objc2-metal = { workspace = true, features = [
     "MTLComputePipeline",
     "MTLDepthStencil",
     "MTLDevice",
+    "MTLDrawable",
     "MTLEvent",
     "MTLFence",
     "MTLFunctionConstantValues",
@@ -49,7 +65,20 @@ objc2-metal = { workspace = true, features = [
     "MTLStageInputOutputDescriptor",
     "MTLTexture",
     "MTLTypes",
+    "block2",
 ] }
+# The layer's typed calls: `nextDrawable`, the drawable cap, `drawableSize`, and the explicit
+# transaction that commits a property set on the present thread, which runs no run loop.
+objc2-quartz-core = { workspace = true, features = [
+    "CALayer",
+    "CAMetalLayer",
+    "CATransaction",
+    "objc2-metal",
+] }
+# The window's handles a surface is made from.
+raw-window-handle.workspace = true
+# The `CAMetalLayer` made for an AppKit view, kept the view's size and scale on the main thread.
+raw-window-metal.workspace = true
 
 [dev-dependencies]
 # The suite's cases, run against the device by `tests/conformance.rs` when `cargo xtask gpu`

@@ -630,10 +630,22 @@ destroy is caught too.
   and a rebuild right after a present, each image cleared to a colour its target is not,
   the target copied into its corner and that corner read back equal to the target, and the
   display-time report gives each id once and in order within its call's bound, where the
-  driver has a source. (`window`:
+  driver has a source. Each frame's graphics submit clears a 4096x4096 image 40 times ahead
+  of its target's clear, so that the target is written well after the present thread's
+  acquire returns: with a present's waits dropped from its submit on native Metal, the
+  present queue copies the target before the graphics queue clears it, and the first
+  readback differs, under Metal's validators, which report nothing. (`window`:
   `a_swapchain_on_the_window_is_made_resized_and_dropped_on_the_present_thread`, with
   `lactose-rhi-vulkan` as a dev-dependency and its `swapchain-copies` feature; each case
   passes, saying it skipped, where the device is `Unsupported`.)
+- Every swapchain case runs on native Metal where `LACTOSE_GPU_BACKEND` is `metal`, as the
+  Metal step of `cargo xtask gpu` sets it, with `lactose-rhi-metal` as a macOS
+  dev-dependency and its `swapchain-copies` feature, and otherwise on the Vulkan driver the
+  loader finds; the case prints the device it made. On Metal the device is refused off the
+  main thread before any layer is made, its swapchain is BGRA8Unorm with three images, and
+  the image the swapchain without copies is refused is `Usage` too. On the M1 the first
+  presents of a Metal layer go unreported: 125 to 129 of 131 reported, the gaps among
+  frames 1 to 6, where MoltenVK reports all 131.
 - The swapchain a shipped build makes: with the device's copies turned off, its images are
   colour attachments alone, which MoltenVK makes framebuffer-only. A present of the first
   image acquired whose encoder copies it is refused with `Rule::Usage`, with nothing
@@ -644,9 +656,35 @@ destroy is caught too.
   targets the present thread does not hold and each of their submits completes; after the
   restore a present is shown. Where a call blocks for a second or more (verification row
   182), MoltenVK's "could not be acquired" is the case's one expected driver line, and the
-  stale swapchain is rebuilt; on the M1 under macOS 27.2.1 no call blocked, under MoltenVK or
-  KosmicKrisp, which the case prints. (`window`:
+  stale swapchain is rebuilt; on the M1 under macOS 27.2.1 no call blocked, under native
+  Metal, MoltenVK or KosmicKrisp, which the case prints. (`window`:
   `a_minimised_window_is_presented_to_and_the_frame_goes_on`.)
+- Frames are presented to a window occluded each way the case can drive, two seconds a way
+  (minimised, ordered out, covered by another window), while workers draw and each of their
+  submits completes; each way the case prints whether the window was reported occluded and
+  then visible, its longest block and its worker frames, and after each a present is shown.
+  Where a call blocks for a second or more (verification row 234), a worker frame completes
+  during the block. On the M1 every way was reported occluded and visible again and none
+  blocked, the longest call about 1.5 ms, under native Metal, MoltenVK and KosmicKrisp.
+  (`window`: `an_occluded_window_is_presented_to_and_the_frame_goes_on`.)
+- On native Metal alone, three cases use `lactose-rhi-metal`'s hidden hooks:
+  - An acquire held where it waits: the acquire hook holds the present thread inside
+    `acquire`, just before `nextDrawable` and with no lock taken, while a main-lane call
+    answers and three worker frames complete on the graphics queue; then the acquire, let go,
+    gives an image, its present is shown, and the worker frames completed before it
+    returned. The layer cannot be made to wait out `nextDrawable`'s bound on demand: on the
+    M1 under macOS 27.2.1 it vends drawables past `maximumDrawableCount`, about 8 ms apart,
+    whether they are presented and kept, held unpresented, on the window or on a layer no
+    view shows, so the hook stands where the wait would (verification row 182). (`window`:
+    `an_acquire_held_where_it_waits_holds_no_lock_and_the_frame_goes_on`.)
+  - A present that holds its queue: the present hook holds a present inside `present`, its
+    queue's lock taken and before its commits, while three worker frames complete on the
+    graphics queue; then it is shown (decision 5.17's present queue, D153). (`window`:
+    `a_present_that_holds_its_queue_lets_frame_submits_complete`.)
+  - The last of a device dropped off the main thread, while a main-lane call holds the main
+    thread, leaves its layer in the window's view until that call returns, and then the layer
+    leaves the view, on the main thread (verification row 210). (`window`:
+    `a_device_dropped_off_the_main_thread_detaches_its_layer_there`.)
 - `ClientPlatform` reports `StdPlatform`'s topology and hardware threads, and enters the
   class of each thread it makes. (`integration`: `threads::`; the present class read back,
   in `opens_pumps_and_closes`.)

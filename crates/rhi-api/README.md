@@ -1084,7 +1084,7 @@ asks of other crates")
 |---|---|---|
 | Null | None: nothing shows its images | `None` |
 | Vulkan | `VK_GOOGLE_display_timing`'s `actualPresentTime` under MoltenVK, with `VkPresentTimesInfoGOOGLE` chained to every present and `desiredPresentTime` zero; `VK_EXT_present_timing` where a device offers it, not built while no device here offers it; `VK_KHR_present_id` with `VK_KHR_present_wait` only where a run shows its completion follows the display, which MoltenVK's does not | `None` on every other device, lavapipe and a headless surface among them (`crates/rhi-vulkan/README.md`, "The display-time report") |
-| Metal | `CAMetalDrawable.presentedTime`, zero for a present the display never took, which the backend leaves out | Nothing yet: `rhi-metal` makes no swapchain until lane `metal-layer` builds it (`crates/rhi-metal/README.md`) |
+| Metal | `CAMetalDrawable.presentedTime`, read by a presented handler added to each drawable before its present, zero for a present the display never took, which the backend leaves out | Each present the display took, on a device made with a window; none on one made by `MetalDevice::headless`, whose drawables no display shows (`crates/rhi-metal/README.md`) |
 
 **Device loss** (architecture section 19; `docs/verification.md`, the row "Device-lost recovery")
 
@@ -1246,7 +1246,7 @@ honours by a call the Metal spike made. The Vulkan column is the RHI spike's.
 | `copy_buffer`, `copy_buffer_to_image`, `copy_image_to_buffer` | Buffer to buffer moves bytes in its stores; the image forms are checked and move nothing | Blit encoder copies | The copy commands | RHI item 10, point 13; Metal item 12, point 13 |
 | `create_timeline`, `timeline_value`, `signal_timeline`, `wait_timeline` | A counter and a condition variable | `MTLSharedEvent`: `signaledValue`, a listener, a wait with a timeout | A timeline semaphore | RHI item 8, point 11; Metal item 9, point 11 |
 | `submit` with waits and signals | Checks every command in order, applies the states, completes when its waits are reached; pending until the caller sees its point | Command buffers enqueued in slice order, `encodeWaitForEvent` and `encodeSignalEvent`, the queue's own shared event before the caller's; the handles each names stamped with its point under the queue's lock | `vkQueueSubmit2` with timeline semaphores, the queue's own among the signals; the handles stamped likewise | RHI items 6 and 8; Metal items 8 and 9 |
-| `create_swapchain`, `acquire`, `present`, `resize` | Images with no window; an acquire that can be made to return `None` | A `CAMetalLayer`, its bounds and `contentsScale` the view's; `nextDrawable`, which has its own one-second limit; `present(drawable)` before the commit | A swapchain, with the swapchain maintenance extension's present fence for each present, waited for by `resize` within `acquire`'s bound; an acquire with a finite timeout; `vkQueuePresentKHR` after the submit | Metal item 11, point 17; decision 5.6 |
+| `create_swapchain`, `acquire`, `present`, `resize` | Images with no window; an acquire that can be made to return `None` | A `CAMetalLayer` made on the main thread, its bounds and `contentsScale` the view's, `BGRA8Unorm` colour-matched from sRGB, a drawable cap of three (`maximumDrawableCount`); `nextDrawable` in `acquire` with no lock held, which has its own one-second limit, a nil being `None`; `presentDrawable:` on the present role's own queue before the commit; `resize` waits, within the swapchain's bound, for its presents' command buffers to complete, then gives up an acquired drawable and sets `drawableSize` | A swapchain, with the swapchain maintenance extension's present fence for each present, waited for by `resize` within `acquire`'s bound; an acquire with a finite timeout; `vkQueuePresentKHR` after the submit | Metal item 11, point 17; decision 5.6 |
 | `is_lost`, `DeviceLost` | A flag its own call sets | A command buffer's error status | `VK_ERROR_DEVICE_LOST` | Architecture 19; `docs/verification.md`, the row "Device-lost recovery" |
 | `MessageSink` | Never called | The driver's log where it has one; validators write to standard error | The debug messenger | RHI "Validation runs", point 14; Metal "Validation runs", point 14 |
 
@@ -1638,8 +1638,10 @@ Some output cases count as evidence only in the shape, or on the device, named h
 
 The swapchain's cases run on null's swapchain, which needs no window. What needs a window or
 the present thread is `lactose-platform`'s to test (`swapchain`'s row), and is no case here:
-`Acquired::None` on native Metal is shown by `lactose-platform`'s window test with the
-drawable made to block, and MoltenVK cannot show it, as it takes the drawable inside the
+`Acquired::None` on native Metal is shown by `lactose-rhi-metal`'s unit test
+`a_nil_drawable_is_none_and_the_next_acquire_gives_an_image`, with the layer's device taken
+away, which makes `nextDrawable` return nil at once; the timeout's nil is not shown on the
+M1. MoltenVK cannot show it, as it takes the drawable inside the
 submit (plan decision 5.6). `tests/tables.rs` holds the table to itself: names distinct, a
 rule only on a contract case, every rule with a case that provokes it, the device-run
 refusals exactly the 64 named above, and every case named in this file. Every clause of the
