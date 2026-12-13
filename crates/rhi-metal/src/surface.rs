@@ -276,6 +276,9 @@ impl Drop for Surface {
 /// (`pre_existing` both), stay as they are.
 fn detach(layer: Layer, source: Option<Arc<dyn SurfaceSource>>) {
     if layer.pre_existing() {
+        // Dropped in this order, not the parameters' reverse one: the window outlives the layer.
+        drop(layer);
+        drop(source);
         return;
     }
     let remove = move || {

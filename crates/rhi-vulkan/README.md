@@ -162,12 +162,14 @@ images are colour attachments and nothing else, and nothing that ships turns it 
   `wait_timeline` from the call's start; an acquire's `vkAcquireNextImageKHR`, `None` only
   once its second has passed; and a present's and a `resize`'s wait for present fences and
   for the present queue's own timeline, against their bound, and the drop's against its three
-  seconds. A present's wait for an undecided point walks again after any return and is held
-  to its bound by that walk. A wait of no time (the device's reads of a timeline) and one of
-  `u64::MAX` (an encoder's drop behind its submit, the heap's wait for its placeholder
-  image's transition) need neither. A driver call that returned `VK_TIMEOUT` in less than a
-  tenth of the time it was given, as one may for a time below its accuracy, is followed by a
-  sleep of what is left, at most a millisecond, before the next, so it is not spun.
+  seconds. A present's wait for an undecided point is held to the present's bound so too,
+  and the present walks again after it returns. A point the wait finds reached is folded
+  into the records, as `wait_timeline` folds one, so that the next walk finds it decided. A
+  wait of no time (the device's reads of a timeline) and one of `u64::MAX` (an encoder's
+  drop behind its submit, the heap's wait for its placeholder image's transition) need
+  neither. A driver call that returned `VK_TIMEOUT` in less than a tenth of the time it was
+  given, as one may for a time below its accuracy, is followed by a sleep of what is left, at
+  most a millisecond, before the next, so it is not spun.
 
 ## The swapchain
 
