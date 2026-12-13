@@ -357,7 +357,9 @@ const METAL_BACKEND: (&str, &str) = ("LACTOSE_GPU_BACKEND", "metal");
 /// row 184), the GPU time of work of a known length, and that of a frame another queue's work
 /// overlapped, which shader validation runs after it. Of the renderer's: the cull at each
 /// station, whose workgroup memory a compiler that moves a read past a barrier races, a race
-/// shader validation hides (`crates/renderer/README.md`, "The scene's shader interface").
+/// shader validation hides (`crates/renderer/README.md`, "The scene's shader interface"), and
+/// the band's loop on Metal, in which no filler may overlap a frame, an overlap shader
+/// validation's serialising cannot show (decision 5.17 of the milestone 3 plan).
 const METAL_API_ALONE: &[(usize, &str)] = &[
     (0, "conformance::declared_reader_follows_a_lagging_writer"),
     (0, "conformance::indirect_draw_reads_indices_and_arguments_a_lagging_dispatch_wrote"),
@@ -368,6 +370,7 @@ const METAL_API_ALONE: &[(usize, &str)] = &[
     (0, "device::gpu_time_reads_work_of_a_known_length"),
     (0, "device::gpu_time_reads_none_for_a_frame_the_other_queue_overlapped"),
     (3, "device::cull::each_station_draws_the_references_triangles"),
+    (3, "device::cull::no_filler_overlaps_a_frame_of_the_filled_loop"),
 ];
 
 /// The client binary `gpu --client` runs.
@@ -1769,12 +1772,20 @@ mod tests {
         assert_eq!(alone(0).count(), 8, "the rhi-metal binary's");
         let library = ["device::tests::a_test".to_owned()];
         assert_eq!(metal_order(1, &library), [(both, "device::tests::a_test")]);
-        // The renderer's binary: no canary, its tests, then its station test alone again.
+        // The renderer's binary: no canary, its tests, then its station test and the filled
+        // loop's check alone again.
         let station = "device::cull::each_station_draws_the_references_triangles";
-        let renderer = ["device::a_test".to_owned(), station.to_owned()];
+        let filled = "device::cull::no_filler_overlaps_a_frame_of_the_filled_loop";
+        let renderer = ["device::a_test", station, filled].map(str::to_owned);
         assert_eq!(
             metal_order(3, &renderer),
-            [(both, "device::a_test"), (both, station), (api_alone, station)]
+            [
+                (both, "device::a_test"),
+                (both, station),
+                (both, filled),
+                (api_alone, station),
+                (api_alone, filled)
+            ]
         );
         assert_eq!(METAL_TESTS[3], ("lactose-renderer", Some("integration"), "device::"));
         assert!(METAL_API_ALONE.iter().all(|(at, _)| *at < METAL_TESTS.len()));

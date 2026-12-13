@@ -3481,6 +3481,29 @@ second addendum the band is read in the release profile on the frame lit by none
 listed by `LACTOSE_GPU_CURVE_READINGS`, and the figures are `docs/verification.md`'s row on
 the band.
 
+Since D170's third addendum the band is read on Metal in the loop that keeps the GPU at work
+between frames (decision 5.17), which a reading's fifth field names:
+`station:lights:rows:wait:fill`, the band's being `far:0:all:0:fill` and `near:0:all:0:fill`.
+A reading without it runs the committed loop above, as Vulkan's does. From each frame's submit
+a thread of the test keeps four dispatches of `shaders/measure/filler.slang` in flight on the
+graphics queue, each of 1,024 groups of 64 threads and each waiting for that frame's
+completion. Once the next frame is recorded and the frame before it has completed, the host
+stops the thread, waits for the dispatches it left in flight, reads that frame's GPU time and
+submits the next. The ten seconds run the same loop, so their frames are submitted one at a
+time, as the line says. The filler is sized once a reading, before the ten seconds: five
+dispatches of 4,096 rounds, each submitted alone and read by `MetalDevice::gpu_time`, their
+median scaled to 0.25 ms, which reads about 0.2 ms on the M1, as the stage reading's filler
+did. A sizing with no time fails the test. Each frame is read before the next submit and not
+at the loop's end, since sixty frames' fillers pass the 256 submits the device keeps timed,
+and a frame with no time fails it. The line gains the filler's rounds, a dispatch's time at
+the sizing, and the fillers each interval held, as their median and their least.
+`device::cull::no_filler_overlaps_a_frame_of_the_filled_loop` holds that no filler overlaps a
+frame: 36 frames of the loop at `far` with the rows moved, in which fillers run and every
+frame reads a time before the next submit, run under both validators and again under API
+validation alone, where the GPU's work is not run one submit at a time. A filler submitted on
+the compute queue without its wait for the frame fails it, the frame reading no time, and so
+does the host's wait for the dispatches in flight removed, the read refused as pending.
+
 The stages are Metal counter samples at each pass's boundaries, from a build instrumented
 for it and not committed, one round's medians in the same hold. The instrumented frame is
 slower than the committed one, and it too waited on the host: at `far` and `near` its

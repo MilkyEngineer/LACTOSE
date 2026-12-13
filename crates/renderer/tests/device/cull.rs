@@ -1758,16 +1758,23 @@ fn range_for(content: &Content, far: &Station, weight: u64) -> f32 {
 /// without the scatter of moved rows.
 ///
 /// Where `LACTOSE_GPU_CURVE_READINGS` names readings, a comma list of
-/// `station:lights:rows:wait`, it reads those alone, in the list's order, each on a renderer
-/// of its own, and refuses the four variables above beside it. `station` is `away`, `far`
-/// or `near`, at the field's own range. `lights` is `-`, a renderer made without the
+/// `station:lights:rows:wait[:fill]`, it reads those alone, in the list's order, each on a
+/// renderer of its own, and refuses the four variables above beside it. `station` is `away`,
+/// `far` or `near`, at the field's own range. `lights` is `-`, a renderer made without the
 /// lighting, or a count, a renderer made with the lighting and each frame lit by that many
 /// of [`lights_about`]: `0` is decision 5.2's frame, the lighting pass over an empty grid.
 /// `rows` is `all`, every frame a full pass of the field's 50,000 moving rows, or a count
 /// from 0 to 50,000, that many rows moved a frame, spread evenly over the moving rows in the
 /// field's order and written by an incremental pass, so that no row leaves the scene; `0`
 /// writes none. `wait` is whole milliseconds added between a frame's completion and the
-/// next one's submit.
+/// next one's submit. `fill`, where given, reads the frame in the band's loop ([`filled`]):
+/// the GPU kept at work between frames by [`Fillers`], in the ten seconds and in the sixty
+/// frames alike, each frame submitted when the one before it has completed and read before
+/// the next submit. Its line says the ten seconds' frames were submitted one at a time, and
+/// gives the rounds of the filler's dispatch, that dispatch's time at its sizing, and the
+/// fillers each interval held, as their median and their least. Without it a reading is the
+/// committed loop's. The band's reading is `far:0:all:0:fill` and `near:0:all:0:fill` (D170's
+/// third addendum).
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "needs a GPU; run by `cargo xtask gpu`"]
@@ -1829,14 +1836,23 @@ fn the_frames_gpu_time_at_each_station_and_weight() {
     let own = field.range;
     // The 500,000 weight is the field's own range; `away` draws nothing at it.
     let weight_of = |name: &str| if name == "away" { 0 } else { 500_000 };
-    let reading =
-        |name, weight, range, gap| Reading { name, weight, range, gap, lit, rows: rows_of };
+    let reading = |name, weight, range, gap| Reading {
+        name,
+        weight,
+        range,
+        gap,
+        lit,
+        rows: rows_of,
+        fill: false,
+    };
     let mut readings: Vec<Reading> = Vec::new();
     if let Some(list) = listed_readings {
         for item in list.split(',') {
             let fields: Vec<&str> = item.split(':').collect();
-            let [station, lights, rows, wait] = fields[..] else {
-                panic!("{item}: a reading is station:lights:rows:wait");
+            let (station, lights, rows, wait, fill) = match fields[..] {
+                [station, lights, rows, wait] => (station, lights, rows, wait, false),
+                [station, lights, rows, wait, "fill"] => (station, lights, rows, wait, true),
+                _ => panic!("{item}: a reading is station:lights:rows:wait[:fill]"),
             };
             let name = named(station).expect("away, far or near");
             let lit = (lights != "-").then(|| lights.parse().expect("- or a count of lights"));
@@ -1848,7 +1864,8 @@ fn the_frames_gpu_time_at_each_station_and_weight() {
                 Rows::Some(count)
             };
             let gap = Duration::from_millis(wait.parse().expect("whole milliseconds"));
-            readings.push(Reading { name, weight: weight_of(name), range: own, gap, lit, rows });
+            let weight = weight_of(name);
+            readings.push(Reading { name, weight, range: own, gap, lit, rows, fill });
         }
     } else if let Some(stations) = stations {
         readings.extend(
@@ -1864,20 +1881,10 @@ fn the_frames_gpu_time_at_each_station_and_weight() {
     }
     readings
         .extend(gaps.into_iter().map(|ms| reading("far", 500_000, own, Duration::from_millis(ms))));
-    // Two sets of the moving rows, the second each a centimetre along x from the first: a
-    // frame writes the set its tick does not share with the frame before.
-    let still = moving_rows(&content);
-    let moved: Vec<InstanceRow> = still
-        .iter()
-        .map(|row| {
-            let mut row = *row;
-            row.transform.position.offset[0] += 0.01;
-            row
-        })
-        .collect();
-    let sets = Arc::new([still, moved]);
+    let sets = Arc::new(moving_sets(&content));
+    let filler = readings.iter().any(|reading| reading.fill).then(|| filler_pipeline(&*device));
     for round in 0..rounds {
-        for &Reading { name, weight, range, gap, lit, rows: moving } in &readings {
+        for &Reading { name, weight, range, gap, lit, rows: moving, fill } in &readings {
             let (content, device, far) = (Arc::clone(&content), Arc::clone(&device), far.clone());
             let held = Arc::clone(&sets);
             // Each phase a job of its own, within `in_job`'s bound.
@@ -1916,52 +1923,75 @@ fn the_frames_gpu_time_at_each_station_and_weight() {
                     }
                     rig.record(ctx, false).0
                 };
-                let started = Instant::now();
-                let mut warmed = 0;
-                let mut last = None;
-                while started.elapsed() < Duration::from_secs(10) {
-                    let recorded = moved(&mut rig, ctx);
-                    last = Some(rig.send(recorded, pose).0);
-                    warmed += 1;
-                }
-                let mut waited = last.expect("a frame");
-                let mut recorded = moved(&mut rig, ctx);
-                let mut frames = Vec::new();
-                let mut submits = Vec::new();
-                let mut prepared = Vec::new();
-                // Sixty frames and a sixty-first, whose submit closes the sixtieth's interval.
-                for sent in 0..=60 {
+                let mut fillers =
+                    filler.filter(|_| fill).map(|pipeline| Fillers::start(&metal, pipeline));
+                let serial = if let Some(fillers) = &mut fillers {
+                    let pace = Pace { warm: Duration::from_secs(10), frames: 60, gap };
+                    filled(&mut rig, ctx, pose, fillers, pace, &moved)
+                } else {
+                    let started = Instant::now();
+                    let mut warmed = 0;
+                    let mut last = None;
+                    while started.elapsed() < Duration::from_secs(10) {
+                        let recorded = moved(&mut rig, ctx);
+                        last = Some(rig.send(recorded, pose).0);
+                        warmed += 1;
+                    }
+                    let mut waited = last.expect("a frame");
+                    let mut recorded = moved(&mut rig, ctx);
+                    let mut frames = Vec::new();
+                    let mut submits = Vec::new();
+                    let mut prepared = Vec::new();
+                    // Sixty frames and a sixty-first, whose submit closes the sixtieth's
+                    // interval.
+                    for sent in 0..=60 {
+                        assert!(device.wait_timeline(waited, PATIENCE).expect("a wait"), "a frame");
+                        let completed = Instant::now();
+                        while completed.elapsed() < gap {
+                            core::hint::spin_loop();
+                        }
+                        let (point, _) = rig.send(recorded, pose);
+                        submits.push(Instant::now());
+                        frames.push(rig.graph.last_frame_points().to_vec());
+                        waited = point;
+                        if sent == 60 {
+                            break;
+                        }
+                        let began = Instant::now();
+                        recorded = moved(&mut rig, ctx);
+                        prepared.push(began.elapsed().as_secs_f64() * 1e3);
+                    }
                     assert!(device.wait_timeline(waited, PATIENCE).expect("a wait"), "a frame");
-                    let completed = Instant::now();
-                    while completed.elapsed() < gap {
-                        core::hint::spin_loop();
+                    frames.pop();
+                    // Read once every frame has ended, so that none is refused as pending.
+                    let times: Vec<f64> = frames
+                        .iter()
+                        .map(|points| {
+                            let time = metal.gpu_time(points).expect("a reading");
+                            time.expect("no frame overlaps another").as_secs_f64() * 1e3
+                        })
+                        .collect();
+                    let idle = idle_intervals(&times, &submits);
+                    Serial { warmed, times, idle, prepared, held: Vec::new() }
+                };
+                let Serial { warmed, mut times, mut idle, mut prepared, mut held } = serial;
+                // The filled loop's clause of the line, and its thread ended.
+                let (submitted, fillers) = match fillers {
+                    Some(fillers) => {
+                        held.sort_unstable();
+                        let clause = format!(
+                            "; fillers of {} rounds, {:.3} ms a dispatch at their sizing, each \
+                             interval held median {}, least {}",
+                            fillers.rounds,
+                            fillers.sized,
+                            held[(held.len() - 1).div_ceil(2)],
+                            held[0],
+                        );
+                        fillers.end();
+                        ("one at a time", clause)
                     }
-                    let (point, _) = rig.send(recorded, pose);
-                    submits.push(Instant::now());
-                    frames.push(rig.graph.last_frame_points().to_vec());
-                    waited = point;
-                    if sent == 60 {
-                        break;
-                    }
-                    let began = Instant::now();
-                    recorded = moved(&mut rig, ctx);
-                    prepared.push(began.elapsed().as_secs_f64() * 1e3);
-                }
-                assert!(device.wait_timeline(waited, PATIENCE).expect("a wait"), "a frame");
-                frames.pop();
-                // Read once every frame has ended, so that none is refused as pending.
-                let mut times: Vec<f64> = frames
-                    .iter()
-                    .map(|points| {
-                        let time = metal.gpu_time(points).expect("a reading");
-                        time.expect("no frame overlaps another").as_secs_f64() * 1e3
-                    })
-                    .collect();
-                let mut idle: Vec<f64> = times
-                    .iter()
-                    .zip(submits.windows(2))
-                    .map(|(time, pair)| (pair[1] - pair[0]).as_secs_f64() * 1e3 - time)
-                    .collect();
+                    None => ("back to back", String::new()),
+                };
                 let read = rig.frame(ctx, pose, true).expect("a read");
                 rig.open();
                 let overflowed = rig.renderer.scene_stats().overflow_frames;
@@ -1983,9 +2013,9 @@ fn the_frames_gpu_time_at_each_station_and_weight() {
                 eprintln!(
                     "round {round}, {name} at {weight}, {} ms added, {lighting}: range {range:.1} m, \
                      {triangles} triangles of {} instances, {count} rows moved a frame, \
-                     {written}; {warmed} frames back to back in 10 s; 60 serial: median {:.3} \
+                     {written}; {warmed} frames {submitted} in 10 s; 60 serial: median {:.3} \
                      ms, least {:.3}, p90 {:.3}, greatest {:.3}; idle interval median {:.3} ms, \
-                     greatest {:.3}; preparation median {:.3} ms, greatest {:.3}",
+                     greatest {:.3}; preparation median {:.3} ms, greatest {:.3}{fillers}",
                     gap.as_millis(),
                     read.counts.instances,
                     at(&times, 0.5),
@@ -2003,6 +2033,9 @@ fn the_frames_gpu_time_at_each_station_and_weight() {
             });
         }
     }
+    if let Some(pipeline) = filler {
+        device.destroy_compute_pipeline(pipeline).expect("a destroy");
+    }
     executor.shutdown();
     drop(content);
     drop(device);
@@ -2013,9 +2046,98 @@ fn the_frames_gpu_time_at_each_station_and_weight() {
     eprintln!("{TEST}: passed");
 }
 
+/// No filler overlaps a frame of the band's loop on native Metal (decision 5.17 of the
+/// milestone 3 plan, verification row 266): over 36 frames of [`filled`] at `far`, the band's
+/// frame with the field's 50,000 moving rows moved every frame, fillers ran and every frame
+/// read a time before the next submit. `MetalDevice::gpu_time` gives none for a frame whose
+/// interval another submit's overlaps, and refuses a read while any submit is pending, so no
+/// filler is in flight at the next submit. `cargo xtask gpu` runs it again under API
+/// validation alone (`METAL_API_ALONE`): shader validation runs the GPU's work one submit at a
+/// time, under which no filler could overlap a frame. Anywhere but native Metal it says it
+/// skipped.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "needs a GPU; run by `cargo xtask gpu`"]
+fn no_filler_overlaps_a_frame_of_the_filled_loop() {
+    use std::time::Duration;
+
+    use lactose_rhi_api::{DeviceRequest, HEAP_SLOTS_DEFAULT, SAMPLERS_DEFAULT};
+    use lactose_rhi_metal::MetalDevice;
+
+    const TEST: &str = "no_filler_overlaps_a_frame_of_the_filled_loop";
+    if !super::on_metal() {
+        eprintln!("{TEST}: skipped, the filled loop is native Metal's");
+        return;
+    }
+    let sink = Arc::new(Kept::default());
+    let request = DeviceRequest {
+        adapter: std::env::var("LACTOSE_GPU_ADAPTER").ok(),
+        surface: None,
+        heap_slots: HEAP_SLOTS_DEFAULT,
+        samplers: SAMPLERS_DEFAULT,
+        pipeline_cache: Vec::new(),
+        messages: Arc::clone(&sink) as _,
+    };
+    let metal = Arc::new(MetalDevice::new(request).expect("a Metal device"));
+    let device: Arc<dyn Device> = Arc::clone(&metal) as _;
+    let executor = executor(2);
+    let content = Arc::new(Content::new(the_field(&*device)));
+    let sets = Arc::new(moving_sets(&content));
+    let pipeline = filler_pipeline(&*device);
+    let (made, held) = (Arc::clone(&device), Arc::clone(&sets));
+    // The arrival and the loop each a job of its own, within `in_job`'s bound.
+    let (mut rig, pose) = in_job(&executor, move |ctx| {
+        let field = &content.field;
+        let far = field.stations.iter().find(|s| s.name == "far").expect("far");
+        let pose = Pose::of(far);
+        let needed = content.needed(&[field.view(far)]);
+        let statics = field.instances - field.moving;
+        let lights = Some(lights_about(pose.pivot, 0));
+        let rows = held[0].len() as u32;
+        let mut rig = Rig::made(&made, &content, statics, rows, needed, lights);
+        rig.pass(&held[0], &[]);
+        rig.arrive(ctx, &content.assets(true), pose);
+        (rig, pose)
+    });
+    let held = Arc::clone(&metal);
+    in_job(&executor, move |ctx| {
+        let mut fillers = Fillers::start(&held, pipeline);
+        let moved = |rig: &mut Rig, ctx: &mut JobContext<'_>| {
+            rig.pass(&sets[(rig.tick % 2) as usize], &[]);
+            rig.record(ctx, false).0
+        };
+        let pace = Pace { warm: Duration::ZERO, frames: 36, gap: Duration::ZERO };
+        let read = filled(&mut rig, ctx, pose, &mut fillers, pace, &moved);
+        eprintln!(
+            "{} frames read, from {:.3} to {:.3} ms; fillers of {} rounds, {:.3} ms a dispatch at \
+             their sizing, {} in all, from {} to {} an interval",
+            read.times.len(),
+            read.times.iter().copied().fold(f64::INFINITY, f64::min),
+            read.times.iter().copied().fold(0.0, f64::max),
+            fillers.rounds,
+            fillers.sized,
+            read.held.iter().sum::<u32>(),
+            read.held.iter().min().expect("an interval"),
+            read.held.iter().max().expect("an interval"),
+        );
+        assert_eq!(read.times.len(), 36, "every frame read a time");
+        assert!(read.held.iter().any(|&count| count > 0), "fillers ran");
+        fillers.end();
+        rig.finish();
+    });
+    device.destroy_compute_pipeline(pipeline).expect("a destroy");
+    executor.shutdown();
+    drop(device);
+    assert_eq!(Arc::strong_count(&metal), 1, "the test holds the device's last reference");
+    drop(metal);
+    let texts = sink.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    assert!(texts.is_empty(), "the layer or the driver spoke: {texts:?}");
+    eprintln!("{TEST}: passed");
+}
+
 /// One reading of [`the_frames_gpu_time_at_each_station_and_weight`]: the station, its
 /// weight and range, the wait added before each submit, the lights where the renderer is
-/// made with the lighting, and the rows moved a frame.
+/// made with the lighting, the rows moved a frame, and whether the loop is [`filled`].
 #[cfg(target_os = "macos")]
 #[derive(Clone, Copy)]
 struct Reading {
@@ -2025,6 +2147,7 @@ struct Reading {
     gap: std::time::Duration,
     lit: Option<u32>,
     rows: Rows,
+    fill: bool,
 }
 
 /// The rows a reading's frames move: every moving row by a full pass, or that many by an
@@ -2056,4 +2179,367 @@ fn lights_about(pivot: RenderPosition, count: u32) -> Vec<PlacedLight> {
             }
         })
         .collect()
+}
+
+// ---- The band's loop on Metal ----
+
+/// The rounds of each of the five dispatches the filler is sized by.
+#[cfg(target_os = "macos")]
+const FILL_SIZING_ROUNDS: u32 = 4096;
+
+/// The time the sizing scales its median to. A dispatch's time is not proportional to its
+/// rounds, and the dispatch sized to this reads about 0.2 ms on the M1: the stage reading's
+/// filler, whose figure the owner judged the band by (D170's third addendum).
+#[cfg(target_os = "macos")]
+const FILL_AIM_MS: f64 = 0.25;
+
+/// A filler's groups of 64 threads.
+#[cfg(target_os = "macos")]
+const FILL_GROUPS: u32 = 1024;
+
+/// The fillers kept in flight.
+#[cfg(target_os = "macos")]
+const FILL_FLIGHT: usize = 4;
+
+/// The field's moving rows twice, the second set each a centimetre along x from the first: a
+/// frame writes the set its tick does not share with the frame before.
+#[cfg(target_os = "macos")]
+fn moving_sets(content: &Content) -> [Vec<InstanceRow>; 2] {
+    let still = moving_rows(content);
+    let moved: Vec<InstanceRow> = still
+        .iter()
+        .map(|row| {
+            let mut row = *row;
+            row.transform.position.offset[0] += 0.01;
+            row
+        })
+        .collect();
+    [still, moved]
+}
+
+/// What a reading's frames read, in ms.
+#[cfg(target_os = "macos")]
+struct Serial {
+    /// The frames the warm-up submitted.
+    warmed: usize,
+    /// Each frame's GPU time.
+    times: Vec<f64>,
+    /// Each frame's idle interval: from its submit to the next frame's, less its GPU time.
+    idle: Vec<f64>,
+    /// The host's preparation of each frame after the first.
+    prepared: Vec<f64>,
+    /// The fillers each frame's interval held, in the filled loop.
+    held: Vec<u32>,
+}
+
+/// Each frame's idle interval, from its time and the submits of it and of the frame after it.
+#[cfg(target_os = "macos")]
+fn idle_intervals(times: &[f64], submits: &[std::time::Instant]) -> Vec<f64> {
+    times
+        .iter()
+        .zip(submits.windows(2))
+        .map(|(time, pair)| (pair[1] - pair[0]).as_secs_f64() * 1e3 - time)
+        .collect()
+}
+
+/// How long a filled loop warms up, the frames it then reads, and the wait added between each
+/// one's completion and the next one's submit.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy)]
+struct Pace {
+    warm: std::time::Duration,
+    frames: usize,
+    gap: std::time::Duration,
+}
+
+/// The band's loop on Metal (decision 5.17 of the milestone 3 plan): `pace.warm` of frames,
+/// then `pace.frames` and one more, whose submit closes the last one's interval, each
+/// prepared and recorded by `moved` while the one before it is on the GPU. From each frame's
+/// submit `fillers` keep the GPU at work; once the next frame is recorded and that frame has
+/// completed, the wait is added, the filler thread is stopped, the dispatches it left in
+/// flight are waited for, the frame's GPU time is read, and the next frame is submitted. The
+/// warm-up runs the same loop with no wait added. A frame that reads no time, or whose read
+/// is refused, fails the test.
+#[cfg(target_os = "macos")]
+fn filled(
+    rig: &mut Rig,
+    ctx: &mut JobContext<'_>,
+    pose: Pose,
+    fillers: &mut Fillers,
+    pace: Pace,
+    moved: &dyn Fn(&mut Rig, &mut JobContext<'_>) -> RecordedFrame,
+) -> Serial {
+    use std::time::{Duration, Instant};
+
+    let metal = Arc::clone(&fillers.metal);
+    // The frame on the GPU: its point and the points of its submits.
+    let mut before: Option<(TimelinePoint, Vec<TimelinePoint>)> = None;
+    // The frame before read, if any, with the fillers it held, and `recorded` submitted.
+    let mut step = |rig: &mut Rig, recorded: RecordedFrame, gap: Duration| {
+        let read = before.take().map(|(point, points)| {
+            assert!(metal.wait_timeline(point, PATIENCE).expect("a wait"), "a frame");
+            let completed = Instant::now();
+            while completed.elapsed() < gap {
+                core::hint::spin_loop();
+            }
+            let held = fillers.halt();
+            let time = metal.gpu_time(&points).expect("a reading");
+            (time.expect("no frame overlaps another").as_secs_f64() * 1e3, held)
+        });
+        let (point, _) = rig.send(recorded, pose);
+        let submitted = Instant::now();
+        before = Some((point, rig.graph.last_frame_points().to_vec()));
+        fillers.fill(point);
+        (read, submitted)
+    };
+    let started = Instant::now();
+    let mut warmed = 0;
+    while started.elapsed() < pace.warm {
+        let recorded = moved(rig, ctx);
+        step(rig, recorded, Duration::ZERO);
+        warmed += 1;
+    }
+    let mut recorded = moved(rig, ctx);
+    let (mut times, mut held, mut submits, mut prepared) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for sent in 0..=pace.frames {
+        let (read, submitted) = step(rig, recorded, pace.gap);
+        submits.push(submitted);
+        if sent > 0 {
+            let (time, count) = read.expect("the frame before");
+            times.push(time);
+            held.push(count);
+        }
+        if sent == pace.frames {
+            break;
+        }
+        let began = Instant::now();
+        recorded = moved(rig, ctx);
+        prepared.push(began.elapsed().as_secs_f64() * 1e3);
+    }
+    fillers.halt();
+    let (point, _) = before.expect("a frame");
+    assert!(metal.wait_timeline(point, PATIENCE).expect("a wait"), "a frame");
+    let idle = idle_intervals(&times, &submits);
+    Serial { warmed, times, idle, prepared, held }
+}
+
+/// The filler's pipeline: `shaders/measure/filler.slang`'s compute stage.
+#[cfg(target_os = "macos")]
+fn filler_pipeline(device: &dyn Device) -> lactose_rhi_api::ComputePipelineHandle {
+    use lactose_rhi_api::{ComputePipelineDesc, StageDesc};
+
+    let shader = cooked("measure/filler.cs_main");
+    let stage = StageDesc { shader: &shader, constants: &[] };
+    let desc = ComputePipelineDesc { label: "filler", stage };
+    device.create_compute_pipeline(&desc).expect("the filler's pipeline")
+}
+
+/// The fillers of the band's loop on Metal (decision 5.17 of the milestone 3 plan): a thread
+/// that, from a frame's submit until the host stops it, keeps [`FILL_FLIGHT`] dispatches of
+/// the filler in flight on the graphics queue, each waiting for that frame's completion.
+/// Each dispatch is [`FILL_GROUPS`] groups running `rounds` rounds, sized once, when the
+/// fillers start, by `MetalDevice::gpu_time`: five dispatches of [`FILL_SIZING_ROUNDS`], each
+/// submitted alone, their median scaled to [`FILL_AIM_MS`]. A sizing that reads no time
+/// fails the test.
+#[cfg(target_os = "macos")]
+struct Fillers {
+    metal: Arc<lactose_rhi_metal::MetalDevice>,
+    thread: std::thread::JoinHandle<Dispatches>,
+    /// The frame the thread fills next; dropped, the thread ends.
+    go: std::sync::mpsc::Sender<TimelinePoint>,
+    /// The fillers the thread submitted for a frame, and those it left in flight.
+    done: std::sync::mpsc::Receiver<(u32, Vec<TimelinePoint>)>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    /// Whether the thread is filling a frame.
+    filling: bool,
+    /// The rounds of each dispatch.
+    rounds: u32,
+    /// The time of a dispatch of `rounds`, read at the sizing, in ms.
+    sized: f64,
+}
+
+#[cfg(target_os = "macos")]
+impl Fillers {
+    /// The filler sized and its thread started, waiting for a frame.
+    fn start(
+        metal: &Arc<lactose_rhi_metal::MetalDevice>,
+        pipeline: lactose_rhi_api::ComputePipelineHandle,
+    ) -> Self {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc;
+
+        let mut dispatches = Dispatches::new(metal, pipeline);
+        let mut seen: Vec<f64> = (0..5).map(|_| dispatches.read(FILL_SIZING_ROUNDS)).collect();
+        seen.sort_by(f64::total_cmp);
+        let rounds = (f64::from(FILL_SIZING_ROUNDS) * FILL_AIM_MS / seen[2]).round() as u32;
+        assert!(rounds > 0, "{FILL_SIZING_ROUNDS} rounds read {} ms", seen[2]);
+        let sized = dispatches.read(rounds);
+        let (go, gone) = mpsc::channel();
+        let (came, done) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let halted = Arc::clone(&stop);
+        let thread =
+            std::thread::spawn(move || keep_filling(dispatches, rounds, &halted, &gone, &came));
+        Self { metal: Arc::clone(metal), thread, go, done, stop, filling: false, rounds, sized }
+    }
+
+    /// The thread set to fill from the submit that signals `frame` until it is stopped.
+    fn fill(&mut self, frame: TimelinePoint) {
+        assert!(!self.filling, "one frame filled at a time");
+        self.go.send(frame).expect("the filler thread");
+        self.filling = true;
+    }
+
+    /// The thread stopped and the dispatches it left in flight waited for: how many it
+    /// submitted for the frame.
+    fn halt(&mut self) -> u32 {
+        use std::sync::atomic::Ordering;
+
+        assert!(self.filling, "a frame being filled");
+        self.stop.store(true, Ordering::Release);
+        let (count, flight) = self.done.recv().expect("the filler thread");
+        self.stop.store(false, Ordering::Release);
+        self.filling = false;
+        for point in flight {
+            assert!(self.metal.wait_timeline(point, PATIENCE).expect("a wait"), "a filler");
+        }
+        count
+    }
+
+    /// The thread ended and what it made destroyed.
+    fn end(mut self) {
+        if self.filling {
+            self.halt();
+        }
+        let Self { thread, go, .. } = self;
+        drop(go);
+        thread.join().expect("the filler thread").destroy();
+    }
+}
+
+/// The filler thread: for each frame `gone` names, dispatches of `rounds` submitted, each
+/// waiting for the frame's completion, [`FILL_FLIGHT`] kept in flight until `stop`; then the
+/// count submitted and those still in flight sent back, unwaited. It ends, handing back what
+/// it holds, when `gone` closes.
+#[cfg(target_os = "macos")]
+fn keep_filling(
+    mut dispatches: Dispatches,
+    rounds: u32,
+    stop: &std::sync::atomic::AtomicBool,
+    gone: &std::sync::mpsc::Receiver<TimelinePoint>,
+    came: &std::sync::mpsc::Sender<(u32, Vec<TimelinePoint>)>,
+) -> Dispatches {
+    use std::collections::VecDeque;
+    use std::sync::atomic::Ordering;
+
+    while let Ok(frame) = gone.recv() {
+        let mut flight = VecDeque::with_capacity(FILL_FLIGHT);
+        let mut count = 0;
+        loop {
+            while flight.len() < FILL_FLIGHT && !stop.load(Ordering::Acquire) {
+                flight.push_back(dispatches.submit(rounds, Some(frame)));
+                count += 1;
+            }
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            let oldest = flight.pop_front().expect("a filler in flight");
+            assert!(dispatches.metal.wait_timeline(oldest, PATIENCE).expect("a wait"), "a filler");
+        }
+        came.send((count, flight.into())).expect("the host");
+    }
+    dispatches
+}
+
+/// The filler's dispatches on the graphics queue: their timeline, and [`FILL_FLIGHT`]
+/// encoders, each with a buffer of its own that its dispatch reaches and never writes,
+/// recorded in turn. A slot is recorded again only once its last dispatch has completed,
+/// which the thread's [`FILL_FLIGHT`] in flight and the host's wait for them keep.
+#[cfg(target_os = "macos")]
+struct Dispatches {
+    metal: Arc<lactose_rhi_metal::MetalDevice>,
+    pipeline: lactose_rhi_api::ComputePipelineHandle,
+    timeline: lactose_rhi_api::TimelineHandle,
+    value: u64,
+    slots: Vec<(Box<dyn lactose_rhi_api::Encoder>, BufferHandle)>,
+    next: usize,
+}
+
+#[cfg(target_os = "macos")]
+impl Dispatches {
+    fn new(
+        metal: &Arc<lactose_rhi_metal::MetalDevice>,
+        pipeline: lactose_rhi_api::ComputePipelineHandle,
+    ) -> Self {
+        let slots = (0..FILL_FLIGHT)
+            .map(|_| {
+                let encoder =
+                    metal.create_encoder(QueueRole::Graphics, "filler").expect("an encoder");
+                let desc = BufferDesc {
+                    label: "filler",
+                    size: 256,
+                    usage: BufferUsage::DEVICE_ADDRESS,
+                    memory: MemoryClass::Device,
+                    sharing: Sharing::Exclusive,
+                };
+                (encoder, metal.create_buffer(&desc).expect("a buffer"))
+            })
+            .collect();
+        let timeline = metal.create_timeline(0).expect("a timeline");
+        Self { metal: Arc::clone(metal), pipeline, timeline, value: 0, slots, next: 0 }
+    }
+
+    /// A dispatch of `rounds` submitted on the graphics queue, waiting for `after` where
+    /// given: the point its submit signals.
+    fn submit(&mut self, rounds: u32, after: Option<TimelinePoint>) -> TimelinePoint {
+        use lactose_rhi_api::{
+            BufferReach, BufferState, BufferTransition, ComputePass, PassReach, Submit,
+        };
+
+        let (encoder, buffer) = &mut self.slots[self.next];
+        let buffer = *buffer;
+        self.next = (self.next + 1) % FILL_FLIGHT;
+        encoder.reset().expect("a reset");
+        let (from, to) = (on(BufferState::Undefined), on(BufferState::ShaderWrite));
+        encoder.transition_buffers(&[BufferTransition { buffer, from, to }]);
+        let reach = [BufferReach { buffer, state: BufferState::ShaderWrite }];
+        let reach = PassReach { slots: &[], buffers: &reach };
+        encoder.begin_compute_pass(&ComputePass { label: "filler", reach });
+        encoder.bind_compute_pipeline(self.pipeline);
+        encoder.push_address(0, buffer, 0);
+        // `rounds`, then the stage's `zero`.
+        let mut push = [0_u8; 8];
+        push[..4].copy_from_slice(&rounds.to_le_bytes());
+        encoder.push_bytes(8, &push);
+        encoder.dispatch([FILL_GROUPS, 1, 1]);
+        encoder.end_pass();
+        self.value += 1;
+        let point = TimelinePoint { timeline: self.timeline, value: self.value };
+        let encoders = std::slice::from_mut(encoder);
+        let submit = Submit { encoders, waits: after.as_slice(), signals: &[point] };
+        self.metal.submit(QueueRole::Graphics, submit).expect("the filler's submit");
+        point
+    }
+
+    /// The time of a dispatch of `rounds` submitted alone, in ms.
+    fn read(&mut self, rounds: u32) -> f64 {
+        let point = self.submit(rounds, None);
+        assert!(self.metal.wait_timeline(point, PATIENCE).expect("a wait"), "a filler");
+        let time = self.metal.gpu_time(&[point]).expect("the filler's reading");
+        let time = time.expect("the filler's sizing reads a time").as_secs_f64() * 1e3;
+        assert!(time > 0.0, "the filler's sizing reads a time");
+        time
+    }
+
+    /// The encoders dropped, and the buffers and the timeline destroyed: every dispatch has
+    /// completed.
+    fn destroy(self) {
+        let Self { metal, timeline, slots, .. } = self;
+        for (encoder, buffer) in slots {
+            drop(encoder);
+            metal.destroy_buffer(buffer).expect("a destroy");
+        }
+        metal.destroy_timeline(timeline).expect("a destroy");
+    }
 }

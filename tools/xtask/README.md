@@ -938,7 +938,9 @@ so each writes its report.
    work of a known length, and the GPU time of a frame another queue's lagging submit overlaps, all
    of `lactose-rhi-metal`'s `integration` binary; and of the renderer's, the cull at each station,
    whose workgroup memory a compiler that moves a read past a barrier races, which shader
-   validation hides (`crates/renderer/README.md`, "The scene's shader interface"). Each is named
+   validation hides (`crates/renderer/README.md`, "The scene's shader interface"), and the band's
+   loop on Metal, in which no filler may overlap a frame, an overlap shader validation's
+   serialising cannot show (`crates/renderer/README.md`, "The frame's cost by stage"). Each is named
    with the index in `METAL_TESTS` of its binary, runs after that binary's pass, and fails the step
    where that binary does not hold it.
 

@@ -729,9 +729,9 @@ fn the_engine_shader_cooks_to_what_its_code_declares_and_loads_from_the_pack() {
     let targets: &[&str] =
         if cfg!(target_os = "macos") { &["metallib", "msl", "spirv"] } else { &["msl", "spirv"] };
     // `shaders/client/`'s entries, which `lactose-app-client` runs, `shaders/conformance/`'s,
-    // which the RHI suites run, `shaders/measure/`'s, which `cargo xtask measure` runs, and
-    // `shaders/renderer/`'s, which `lactose-renderer` runs, cook into the pack beside the
-    // surface's, in name order.
+    // which the RHI suites run, `shaders/measure/`'s, which `cargo xtask measure` runs but for
+    // the filler, which `lactose-renderer`'s device test runs, and `shaders/renderer/`'s,
+    // which `lactose-renderer` runs, cook into the pack beside the surface's, in name order.
     let entries = [
         "client/present.fs_main",
         "client/present.vs_main",
@@ -768,6 +768,7 @@ fn the_engine_shader_cooks_to_what_its_code_declares_and_loads_from_the_pack() {
         "conformance/workgroup.cs_main",
         "measure/cost.fs_main",
         "measure/cost.vs_main",
+        "measure/filler.cs_main",
         "renderer/bin.cs_main",
         "renderer/compact.cs_main",
         "renderer/cull.cs_main",
