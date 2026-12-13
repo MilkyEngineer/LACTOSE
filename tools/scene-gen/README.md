@@ -312,8 +312,13 @@ contract.
 
 - **The characters**, `pose`'s; the heights, `terrain-impl`'s. Each joins as a module and a
   line of `SCENES` or of a scene's sources.
-- **The migrant's motion**: the scene source places it; the test that moves it across, and
-  what the streaming does with its asset, are `stream-impl`'s.
+- **The migrant's motion**: the scene source places it. The test that moves it across is
+  `lactose-app-client`'s
+  `scene_turns::the_streaming_migrant_widens_its_destination_which_is_readmitted_in_one_turn`
+  (lane `stream-impl`), over the cooked scene on `lactose-rhi-null`: the destination's set
+  widens by mesh 63, and the scene releases that region and admits it again in one turn.
+  The frames until nothing of the destination is pending are first read by `memory-m3`, on a
+  device, which also runs the crossing there.
 
 ## Proof for milestone 3
 

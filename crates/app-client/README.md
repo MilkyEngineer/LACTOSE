@@ -43,10 +43,11 @@ lactose-app-client --shaders DIR [--packs DIR] [--cache FILE] [--adapter NAME]
 the binary's own run reads nothing in them yet: its world is `Directed` over
 `CookedWorld::empty()`, its scene enters by `game-sim`'s session applier, and its renderer
 is made with no scene. A local world that streams is the library's: `wire`, given a
-`CookedWorld` and a `SceneDesc`; its cases over the renderer's scene on `lactose-rhi-null`
-are owed (`crates/app/README.md`, "Proof for D175"). Lane `characters` gives the binary's
-own run a store with `client_loaders()`, an `Anchored` world and a scene (the milestone 3
-plan, the row `characters`). No test or run here passes `--packs`:
+`CookedWorld` and a `SceneDesc`. The cases over the renderer's scene run on
+`lactose-rhi-null` through `ClientRender::with_scene` and `build_shown`, in this crate's
+`scene_turns` tests (`crates/app/README.md`, "Proof for D175"). Lane `characters` gives the
+binary's own run a store with `client_loaders()`, an `Anchored` world and a scene (the
+milestone 3 plan, the row `characters`). No test or run here passes `--packs`:
 the mount is `lactose-asset`'s `pack_set` and `Store::mount`, proven in that crate. A flag
 given twice, a paced mode's flag with `--fixed`, or a time scale of zero is refused as
 malformed. The cache file is `pipeline-cache.bin` in the working directory unless named. Its

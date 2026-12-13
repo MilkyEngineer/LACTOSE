@@ -1,14 +1,16 @@
 //! The scene's turn over `lactose_renderer::Renderer` on `lactose-rhi-null`, through the
 //! client's render side made with a scene (`ClientRender::with_scene`), in a shown world
 //! that steps (`lactose-app`'s README, "Proof for D175", the row on the scene's turn over
-//! the real renderer, cases (a) and (c)).
+//! the real renderer, cases (a), (b) and (c)).
 //!
-//! Each region's set is a texture, a material that samples it, a mesh and a block, made
-//! in memory, encoded as the cooker writes them, packed and mounted in a store with
-//! [`client_loaders`]. The regions are pinned, so they load without a player. The render
-//! side forwards the scene's calls to the client's and records each with the turn it was
-//! made in: a turn reads `RegionScene::epoch` first.
+//! In cases (a) and (c) each region's set is a texture, a material that samples it, a mesh
+//! and a block, made in memory, encoded as the cooker writes them, packed and mounted in a
+//! store with [`client_loaders`]. Case (b) is the `streaming` scene, cooked in memory from
+//! its sources. The regions are pinned, so they load without a player. The render side
+//! forwards the scene's calls to the client's and records each with the turn it was made
+//! in: a turn reads `RegionScene::epoch` first.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -26,13 +28,13 @@ use lactose_asset_api::{
     UntypedHandle, VersionTable,
 };
 use lactose_bundle::{Baseline, LayoutEntry, RegionLayout};
-use lactose_core::{ErrorKind, Result};
+use lactose_core::{ErrorKind, Result, StableKey};
 use lactose_ecs::RegionId;
 use lactose_input_host::LatestSample;
 use lactose_io::{Io, IoConfig};
 use lactose_math::render::RenderPosition;
 use lactose_platform::{PresentThread, present_thread};
-use lactose_present_api::{InstanceSink, PresentFrame, RenderTransform};
+use lactose_present_api::{InstanceSink, MeshInstance, PresentFrame, RenderTransform};
 use lactose_renderer::{
     HeapLayout, Material, MaterialTexture, Mesh, MeshCluster, MeshLevel, MeshPart, Pipeline,
     SceneDesc, SceneShaders, StaticBlock, StaticInstance, Texture, TextureFormat, TextureUse,
@@ -41,6 +43,7 @@ use lactose_renderer::{
 use lactose_rhi_api::{
     AddressMode, Capabilities, Extent, Filter, QueuePath, SamplerDesc, SwapchainDesc,
 };
+use lactose_scene_gen::{Field, MESHES};
 use lactose_sim::{RegionAtlas, RegionControl, TickInput};
 use lactose_task::{Executor, JobContext};
 
@@ -202,6 +205,36 @@ fn content(executor: &Executor, cells: &[Cell], dir: &Path) -> (Arc<Store>, Cook
     (store, cooked, io)
 }
 
+/// The regions of `cells`, each pinned.
+fn pinned(cells: &[Cell]) -> BTreeSet<RegionId> {
+    cells.iter().map(|cell| cell.region).collect()
+}
+
+/// A store over the pack `field`'s sources cook to in memory, mounted and its layout
+/// published; the IO pool.
+fn cooked_field(executor: &Executor, field: &Field, dir: &Path) -> (CookedWorld, Io) {
+    let sources = field.sources().unwrap().into_iter().map(|s| (s.path, s.bytes)).collect();
+    let cooked = lactose_cook::cook_in_memory(&sources).expect("the scene's sources cook");
+    let mut pack = PackBuilder::new();
+    for (published, asset) in &cooked {
+        pack.add(published.id, asset, Storage::Raw).unwrap();
+    }
+    drop(cooked);
+    let platform = Arc::clone(executor.platform());
+    let io = Io::start(&*platform, IoConfig::for_platform(&*platform)).unwrap();
+    let path = dir.join("field.pack");
+    executor.block_on(io.replace(path.clone(), pack.finish().unwrap())).unwrap();
+    let store = Store::new(executor.clone(), io.clone(), client_loaders()).unwrap();
+    executor.block_on(store.mount(path)).unwrap();
+    store.request_newest(RegionLayout::ID, LoadPriority(u8::MAX));
+    executor.block_on(store.settled());
+    let Readiness::Ready(layout) = store.newest(RegionLayout::ID) else {
+        panic!("the pack publishes the layout");
+    };
+    let layout = layout.downcast::<RegionLayout>().unwrap();
+    (CookedWorld { store: Arc::new(store), layout }, io)
+}
+
 /// Mounts a pack that holds `texture` at `fill`, as a later cook does.
 fn publish(executor: &Executor, store: &Store, io: &Io, dir: &Path, texture_name: &str, fill: u8) {
     let mut pack = PackBuilder::new();
@@ -289,7 +322,7 @@ impl RenderSide for Recorded {
 
 /// The scene's capacities: room for everything the tests' regions name, the textures'
 /// bytes `texture_bytes`, and no more than `texture_bytes` allows.
-fn capacities<'a>(texture_bytes: u64, shaders: SceneShaders<'a>) -> SceneDesc<'a> {
+fn capacities(texture_bytes: u64) -> SceneDesc<'static> {
     SceneDesc {
         static_instances: 16,
         mesh_records: 16,
@@ -307,12 +340,42 @@ fn capacities<'a>(texture_bytes: u64, shaders: SceneShaders<'a>) -> SceneDesc<'a
         arrival_bytes: 4096,
         texture_lanes: 1,
         heap: HeapLayout { caller: 2, transients: 2 },
-        shaders: Some(shaders),
+        shaders: None,
     }
 }
 
-/// A shown world over `cooked`, `Anchored` with every region of `cells` pinned, its render
-/// side the client's with a scene of `texture_bytes`, stepped by [`Session::step`].
+/// The bytes of arrivals a frame of case (b) carries.
+const MIGRANT_ARRIVAL_BYTES: u32 = 1 << 16;
+
+/// Case (b)'s capacities: room for two regions of `streaming` and the migrant's mesh,
+/// many times over in every pool, so that the headroom rule of *Budgets* refuses nothing.
+fn migrant_capacities() -> SceneDesc<'static> {
+    let mut triangles = [0; Pipeline::COUNT];
+    triangles[0] = 1 << 20;
+    SceneDesc {
+        static_instances: 1 << 14,
+        mesh_records: 1024,
+        clusters: 1 << 14,
+        vertices: 1 << 20,
+        index_bytes: 1 << 22,
+        skin_vertices: 0,
+        materials: 256,
+        textures: 6,
+        texture_bytes: 1 << 12,
+        entries: 1 << 16,
+        triangles,
+        skinned_vertices: 0,
+        palette_bones: 0,
+        arrival_bytes: MIGRANT_ARRIVAL_BYTES,
+        texture_lanes: 1,
+        heap: HeapLayout { caller: 2, transients: 2 },
+        shaders: None,
+    }
+}
+
+/// A shown world over `cooked`, `Anchored` with the regions of `pinned` pinned, its render
+/// side the client's with a scene of the capacities `scene` and the null stages, stepped
+/// by [`Session::step`].
 struct Session {
     executor: Executor,
     shown: Option<Shown>,
@@ -325,11 +388,16 @@ struct Session {
 }
 
 impl Session {
-    fn new(executor: &Executor, cooked: CookedWorld, cells: &[Cell], texture_bytes: u64) -> Self {
+    fn new(
+        executor: &Executor,
+        cooked: CookedWorld,
+        pinned: BTreeSet<RegionId>,
+        scene: SceneDesc<'static>,
+    ) -> Self {
         let mut world = WorldConfig::shown();
         world.regions = RegionControl::Anchored {
             atlas: RegionAtlas::from_layout(&cooked.layout).unwrap(),
-            pinned: cells.iter().map(|cell| cell.region).collect(),
+            pinned,
         };
         let (device, _control, _said) = null_device(Capabilities::LEAST);
         let swapchain = device.create_swapchain(&SwapchainDesc { extent: EXTENT }).unwrap();
@@ -337,7 +405,7 @@ impl Session {
         let (tag, vacate) =
             (null_compute(shader::TAG_PUSH_BYTES), null_compute(shader::VACATE_PUSH_BYTES));
         let stages = SceneShaders { tag: &tag, vacate: &vacate, skin: None, cull: None };
-        let scene = capacities(texture_bytes, stages);
+        let scene = SceneDesc { shaders: Some(stages), ..scene };
         let input = Arc::new(LatestSample::new());
         let inner =
             ClientRender::with_scene(&device, &shaders, &scene, Arc::clone(&input), None).unwrap();
@@ -397,6 +465,10 @@ impl Session {
         self.shown.as_ref().expect("a world")
     }
 
+    fn shown_mut(&mut self) -> &mut Shown {
+        self.shown.as_mut().expect("a world")
+    }
+
     fn stop(mut self) {
         let shown = self.shown.take().expect("a world");
         let stopped = bounded(&self.executor, shown.stop(), "the stop").expect("stopped");
@@ -439,7 +511,8 @@ fn a_readmission_refused_for_a_late_freed_texture_is_admitted_in_a_later_turn() 
     let one = RegionId(1);
     let cells = [Cell { region: one, x: 0, texture: "1-tex" }];
     let (store, cooked, io) = content(&executor, &cells, &dir);
-    let mut session = Session::new(&executor, cooked, &cells, DEFAULT_TEXEL_BYTES + TEXTURE_BYTES);
+    let scene = capacities(DEFAULT_TEXEL_BYTES + TEXTURE_BYTES);
+    let mut session = Session::new(&executor, cooked, pinned(&cells), scene);
 
     session.until("the region admitted", |calls| admitted(calls, one) == 1);
     // Frames that list the texture's slot.
@@ -607,7 +680,7 @@ fn two_regions_whose_shared_texture_moves_a_poll_apart_move_in_one_turn_with_no_
     let (store, cooked, io) = content(&executor, &cells, &dir);
     let late = Arc::new(Late { inner: Arc::clone(&store), state: Mutex::default() });
     let cooked = CookedWorld { store: Arc::clone(&late) as Arc<dyn AssetResidency>, ..cooked };
-    let mut session = Session::new(&executor, cooked, &cells, 1 << 12);
+    let mut session = Session::new(&executor, cooked, pinned(&cells), capacities(1 << 12));
 
     session.until("both regions admitted", |calls| {
         admitted(calls, one) == 1 && admitted(calls, two) == 1
@@ -664,6 +737,86 @@ fn two_regions_whose_shared_texture_moves_a_poll_apart_move_in_one_turn_with_no_
         "region 1 held back once, with no call"
     );
     assert_eq!(session.shown().server().stream().refused_scene, 1);
+
+    session.stop();
+    io.shutdown();
+    executor.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- Case (b) ----
+
+/// Case (b), the migrant: `streaming`'s placement 9 crosses from its home `(-3, -4)` into
+/// `(-2, -4)`, whose sets do not name its mesh. The destination's set widens by that mesh,
+/// and the scene releases the destination and admits it again in one turn, with no refusal
+/// and no failure.
+///
+/// Both regions are pinned, and the migrant is moved between two steps with
+/// `World::move_to_region`, as a system's command would at the step's apply. The move
+/// raises no `AssetFailure` (each step asserts none), `StreamStats::widened` rises by one,
+/// and `readmitted_bytes` by that admission's bytes, at a stated `arrival_bytes`. The
+/// frames until nothing of the destination is pending are `memory-m3`'s to read: no reading
+/// of `RegionStatus::pending` reaches a test through `ClientRender`.
+#[test]
+fn the_streaming_migrant_widens_its_destination_which_is_readmitted_in_one_turn() {
+    let dir = directory("scene_turns_migrant");
+    let executor = start_executor(Workers { frame_workers: Some(2), ..Workers::default() })
+        .expect("an executor");
+    let (cooked, io) = cooked_field(&executor, &Field::streaming(), &dir);
+    let at = |x: i32, y: i32| {
+        let entries = cooked.layout.entries();
+        let entry = entries.iter().find(|entry| (entry.x, entry.y) == (x, y));
+        RegionId(entry.expect("a region at the cell").region)
+    };
+    let (home, destination) = (at(-3, -4), at(-2, -4));
+    let pinned = BTreeSet::from([home, destination]);
+    let mut session = Session::new(&executor, cooked, pinned, migrant_capacities());
+    session.until("both regions admitted", |calls| {
+        admitted(calls, home) == 1 && admitted(calls, destination) == 1
+    });
+
+    let mesh = AssetId::from_name(&format!("field/mesh-{:02}.mesh", MESHES - 1));
+    let world = session.shown_mut().server_mut().simulation_mut().world_mut();
+    let named = |key: StableKey| world.get::<MeshInstance>(key).map(|instance| instance.mesh.id());
+    let migrants: Vec<StableKey> =
+        world.entities_in(home).filter(|&key| named(key) == Some(mesh)).collect();
+    let [migrant] = migrants[..] else { panic!("one row of the migrant's mesh: {migrants:?}") };
+    let table = |world: &lactose_ecs::World, region| {
+        world.region_assets(region).expect("a table").table().get(mesh)
+    };
+    assert!(table(world, destination).is_none(), "the destination's table lacks the mesh");
+    let (before, stats) = (session.calls().len(), session.shown().server().stream());
+    let world = session.shown_mut().server_mut().simulation_mut().world_mut();
+    world.move_to_region(migrant, destination).unwrap();
+    let moved = session.steps;
+    session.until("the destination admitted again", |calls| admitted(calls, destination) == 2);
+
+    let calls = session.calls()[before..].to_vec();
+    let [
+        Call::Release { turn: released, region: r1 },
+        Call::Admit { turn: admitted_in, region: r2, answer: Ok(bytes) },
+    ] = calls[..]
+    else {
+        panic!("one release and one admit: {calls:?}");
+    };
+    assert_eq!((r1, r2), (destination, destination));
+    assert_eq!(released, admitted_in, "released and admitted in one turn");
+    let world = session.shown().server().simulation().world();
+    assert!(table(world, destination).is_some(), "the destination's table names the mesh");
+    assert_eq!(world.region_of(migrant), Some(destination));
+    let after = session.shown().server().stream();
+    assert_eq!(after.widened, stats.widened + 1);
+    assert_eq!(after.readmitted, stats.readmitted + 1);
+    assert_eq!(after.readmitted_bytes - stats.readmitted_bytes, bytes);
+    assert_eq!(after.refused_scene, 0);
+    assert!(session.refusals.is_empty(), "{:?}", session.refusals);
+    println!(
+        "regions {} and {}; readmitted {bytes} bytes; frames from the move to the admission {}; \
+         arrival_bytes {MIGRANT_ARRIVAL_BYTES}",
+        home.0,
+        destination.0,
+        session.steps - moved
+    );
 
     session.stop();
     io.shutdown();
