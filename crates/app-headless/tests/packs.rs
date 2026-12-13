@@ -2,8 +2,6 @@
 //! binary): run with `--packs` and `--region` over a directory written with `PackBuilder`,
 //! it exits 0 and its second line on stdout counts at least one region entered.
 
-#![forbid(unsafe_code)]
-
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;

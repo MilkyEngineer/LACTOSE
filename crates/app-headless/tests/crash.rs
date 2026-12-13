@@ -5,8 +5,6 @@
 //! `eprintln!`, does not hold the report back, even with the descriptor table full. No test
 //! installs the hook (D16).
 
-#![forbid(unsafe_code)]
-
 use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
