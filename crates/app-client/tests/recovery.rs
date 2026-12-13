@@ -1,0 +1,529 @@
+//! The recovery of a run after a lost device (`README.md`, "Recovery"), on
+//! `lactose-rhi-null`: the wiring of `null.rs` driven to a loss, then [`recover`] over a
+//! [`DeviceMaker`] whose closure makes null devices that send to one sink. The world goes on
+//! drawing on the new device, every clone of the lost one gone, and nothing said; with a
+//! scene, the loaded regions are admitted to the new renderer with no look at the store; the
+//! fixed-frame readback is the control's from the second frame after the recovery; and the
+//! bound and a failing maker leave a shutdown that completes.
+//!
+//! Null moves bytes for buffer copies alone and none for an image copy, so a readback's
+//! pixels prove nothing here: the records and placements read back through buffers are the
+//! evidence. The device runs are the sub-modules `metal` and `vulkan`.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
+
+use lactose_app::{
+    CookedWorld, FrameTime, PresentSide, RegionScene, Rendered, Shown, ShownError, ShownKept,
+    Stopped, TICK_PERIOD, WorldConfig, start_executor,
+};
+use lactose_app_client::{
+    ClientRender, CookedShaders, DeviceMaker, FIXED_SAMPLE, Frames, LastFrame, Lost,
+    PresentBarrier, RECOVERIES, Unrecovered, Wired, recover, wire,
+};
+use lactose_asset_api::AssetResidency;
+use lactose_core::{Error, ErrorKind, Tick};
+use lactose_input_host::LatestSample;
+use lactose_platform::PresentThread;
+use lactose_renderer::{InstancePlace, SceneDesc, SceneInstance, SceneShaders, shader};
+use lactose_rhi_api::{Capabilities, CookedShader, Device, Extent, Swapchain, SwapchainDesc};
+use lactose_rhi_null::Control;
+use lactose_sim::{RegionAtlas, RegionControl, TickInput};
+use lactose_task::Executor;
+
+use crate::null::{E1, layouts, name, workers};
+use crate::scene_turns::{Cell, capacities, content, directory, pinned};
+use crate::support::{
+    Said, Watch, Watched, WatchedDevice, bounded, lock, null_compute, null_device_to, null_shaders,
+    warnings,
+};
+
+/// What the maker's closure made and found, shared with the test.
+#[derive(Default)]
+struct Made {
+    /// Each device's control and watch, in the order made.
+    controls: Vec<Control>,
+    watches: Vec<Arc<Watch>>,
+    /// Each device, as the run holds it and as null made it.
+    weak: Vec<(Weak<dyn Device>, Weak<dyn Device>)>,
+    /// For each lost device the closure was given: whether, once it dropped that reference,
+    /// no other clone of the device was left, of either.
+    gone: Vec<bool>,
+    /// The device whose making fails, by its index, where any.
+    fail_at: Option<usize>,
+}
+
+/// A closure that makes null devices of `capabilities`, each sending to `said`, each a
+/// [`WatchedDevice`] with a [`Watched`] swapchain at E1, as the binary's makes each device
+/// with its swapchain.
+fn null_maker(
+    capabilities: Capabilities,
+    said: &Arc<Said>,
+    made: &Rc<RefCell<Made>>,
+) -> DeviceMaker<'static> {
+    let (said, made) = (Arc::clone(said), Rc::clone(made));
+    DeviceMaker::new(move |lost: Option<Arc<dyn Device>>| {
+        let mut made = made.borrow_mut();
+        if let Some(lost) = lost {
+            drop(lost);
+            let (run, null) = made.weak.last().expect("a device made before");
+            let gone = run.upgrade().is_none() && null.upgrade().is_none();
+            made.gone.push(gone);
+        }
+        if made.fail_at == Some(made.weak.len()) {
+            return Err(Error::new(ErrorKind::Unsupported, "the test's maker fails"));
+        }
+        let (inner, control) = null_device_to(capabilities, Arc::clone(&said))?;
+        let watch = Arc::new(Watch::default());
+        let swapchain = inner.create_swapchain(&SwapchainDesc { extent: E1 })?;
+        let swapchain =
+            Box::new(Watched { inner: swapchain, watch: Arc::clone(&watch), skip: false });
+        let null = Arc::downgrade(&inner);
+        let device: Arc<dyn Device> = Arc::new(WatchedDevice { inner, watch: Arc::clone(&watch) });
+        made.weak.push((Arc::downgrade(&device), null));
+        made.controls.push(control);
+        made.watches.push(watch);
+        Ok((device, swapchain as Box<dyn Swapchain>))
+    })
+}
+
+/// A scene's capacities and the null stages its descriptions name.
+struct Scene {
+    capacities: SceneDesc<'static>,
+    tag: CookedShader,
+    vacate: CookedShader,
+}
+
+impl Scene {
+    fn new(capacities: SceneDesc<'static>) -> Self {
+        let tag = null_compute(shader::TAG_PUSH_BYTES);
+        let vacate = null_compute(shader::VACATE_PUSH_BYTES);
+        Self { capacities, tag, vacate }
+    }
+
+    fn desc(&self) -> SceneDesc<'_> {
+        let stages = SceneShaders { tag: &self.tag, vacate: &self.vacate, skin: None, cull: None };
+        SceneDesc { shaders: Some(stages), ..self.capacities }
+    }
+}
+
+/// A shown world on null, wired as `null.rs`'s `Run` is over the maker's first device and
+/// stepped one joined frame at a time, which recovers from a loss through [`recover`].
+struct Recovering {
+    executor: Executor,
+    made: Rc<RefCell<Made>>,
+    said: Arc<Said>,
+    devices: DeviceMaker<'static>,
+    shaders: CookedShaders,
+    scene: Option<Scene>,
+    readback: Option<Extent>,
+    /// The run's reference to its device, which [`Lost`] carries.
+    device: Option<Arc<dyn Device>>,
+    shown: Option<Shown>,
+    present: Option<PresentThread<Box<dyn PresentSide>>>,
+    frames: Option<Frames>,
+    input: Arc<LatestSample>,
+    barrier: PresentBarrier,
+    start: Instant,
+    steps: u32,
+}
+
+impl Recovering {
+    fn new(capabilities: Capabilities, readback: Option<Extent>, fail_at: Option<usize>) -> Self {
+        Self::over(
+            capabilities,
+            readback,
+            fail_at,
+            None,
+            WorldConfig::shown(),
+            CookedWorld::empty(),
+        )
+    }
+
+    fn over(
+        capabilities: Capabilities,
+        readback: Option<Extent>,
+        fail_at: Option<usize>,
+        scene: Option<Scene>,
+        world: WorldConfig,
+        cooked: CookedWorld,
+    ) -> Self {
+        let executor = start_executor(workers()).expect("an executor");
+        let said = Arc::new(Said::default());
+        let made = Rc::new(RefCell::new(Made { fail_at, ..Made::default() }));
+        let mut devices = null_maker(capabilities, &said, &made);
+        let (device, swapchain) = devices.first().expect("the first device");
+        let shaders = null_shaders();
+        let platform = Arc::clone(executor.platform());
+        let desc = scene.as_ref().map(Scene::desc);
+        let wired = wire(
+            &executor,
+            &*platform,
+            &device,
+            swapchain,
+            &shaders,
+            desc.as_ref(),
+            cooked,
+            world,
+            readback,
+        );
+        let Wired { shown, present, frames, input, barrier } = wired.expect("wired");
+        Self {
+            executor,
+            made,
+            said,
+            devices,
+            shaders,
+            scene,
+            readback,
+            device: Some(device),
+            shown: Some(shown),
+            present: Some(present),
+            frames: Some(frames),
+            input,
+            barrier,
+            start: Instant::now(),
+            steps: 0,
+        }
+    }
+
+    fn shown(&self) -> &Shown {
+        self.shown.as_ref().expect("a shown world")
+    }
+
+    fn tick(&self) -> Tick {
+        self.shown().server().tick()
+    }
+
+    /// One step at `extent`, joined, one tick after the last, as `null.rs`'s `Run` steps.
+    fn try_step(&mut self, extent: Option<Extent>) -> core::result::Result<Rendered, ShownError> {
+        self.input.publish(FIXED_SAMPLE);
+        let shown = self.shown.take().expect("a shown world");
+        // A run with a scene loads its regions from the store alone, as `scene_turns.rs`'s
+        // session does: the game's frames would load its own region 1 over the content's.
+        let frames = self.frames.as_mut().expect("the frames");
+        let input = match self.scene {
+            Some(_) => TickInput::default(),
+            None => frames.next(shown.server().tick()),
+        };
+        let time = FrameTime { now: self.start + TICK_PERIOD * self.steps, fraction: 0.5 };
+        self.steps += 1;
+        let stepped =
+            bounded(&self.executor, shown.step(&self.executor, input, time, extent), "a step");
+        let (shown, output, rendered) = stepped?;
+        assert!(output.failures.is_empty(), "step {}: {:?}", self.steps, output.failures);
+        self.shown = Some(shown);
+        Ok(rendered)
+    }
+
+    /// One step, then the wait of `null.rs`'s `Run::settle` on the device in use.
+    fn settled(&mut self, extent: Option<Extent>) -> &'static str {
+        let steps = self.steps;
+        let rendered = self
+            .try_step(extent)
+            .unwrap_or_else(|failure| panic!("step {steps}: {:?}", failure.error));
+        let queued = usize::try_from(self.shown().stats().queued).expect("a count");
+        let watch = Arc::clone(self.made.borrow().watches.last().expect("a device"));
+        watch.settle(queued);
+        let barrier = self.barrier.passed();
+        bounded(&self.executor, barrier, "the present lane's barrier").expect("the barrier");
+        name(&rendered)
+    }
+
+    /// Loses the device in use, and steps: the step fails with `DeviceLost`, the world kept.
+    fn lose(&mut self) -> ShownError {
+        assert!(self.made.borrow().controls.last().expect("a device").lose(), "the device is gone");
+        let failure = self.try_step(Some(E1)).expect_err("a step on a lost device");
+        assert_eq!(failure.error.kind(), ErrorKind::DeviceLost, "{:?}", failure.error);
+        assert!(matches!(failure.kept, ShownKept::Shown(_)), "the world is kept");
+        failure
+    }
+
+    /// [`recover`] after `failure`, as the binary's root does; the run goes on over what it
+    /// gives.
+    fn recover(&mut self, failure: ShownError) -> core::result::Result<(), Box<Unrecovered>> {
+        let ShownKept::Shown(shown) = failure.kept else { panic!("the world is kept") };
+        let lost = Lost {
+            error: failure.error,
+            shown,
+            present: self.present.take().expect("the present thread"),
+            frames: self.frames.take().expect("the frames"),
+            input: Arc::clone(&self.input),
+            device: self.device.take().expect("the device"),
+        };
+        let platform = Arc::clone(self.executor.platform());
+        let desc = self.scene.as_ref().map(Scene::desc);
+        let recovered = recover(
+            &self.executor,
+            &*platform,
+            lost,
+            &mut self.devices,
+            &self.shaders,
+            desc.as_ref(),
+            self.readback,
+        );
+        let (Wired { shown, present, frames, input, barrier }, device) =
+            recovered.map_err(Box::new)?;
+        assert!(Arc::ptr_eq(&input, &self.input), "the sample is kept");
+        self.shown = Some(shown);
+        self.present = Some(present);
+        self.frames = Some(frames);
+        self.barrier = barrier;
+        self.device = Some(device);
+        Ok(())
+    }
+
+    /// The shutdown's order, reading the fixed-frame mode's last frame between
+    /// `Shown::stop` and the render side's drop, as the binary does.
+    fn stop_reading(mut self) -> (Option<LastFrame>, u64) {
+        let shown = self.shown.take().expect("a shown world");
+        let stopped = bounded(&self.executor, shown.stop(), "the stop").expect("stopped");
+        let render: &dyn std::any::Any = &*stopped.render;
+        let render = render.downcast_ref::<ClientRender>().expect("the client's render side");
+        let last = render.last_frame().expect("the last frame");
+        let epoch = render.epoch();
+        self.finish(Some(stopped));
+        (last, epoch)
+    }
+
+    fn stop(mut self) {
+        let shown = self.shown.take().expect("a shown world");
+        let stopped = bounded(&self.executor, shown.stop(), "the stop").expect("stopped");
+        self.finish(Some(stopped));
+    }
+
+    fn finish(mut self, stopped: Option<Stopped>) {
+        if let Some(present) = self.present.take() {
+            drop(bounded(&self.executor, present.stop(), "the present thread's stop"));
+        }
+        if let Some(Stopped { server, render }) = stopped {
+            drop(render);
+            server.shutdown();
+        }
+        drop(self.device.take());
+        self.executor.shutdown();
+    }
+
+    /// The shutdown a recovery that did not happen leaves: the world's, the device's drop
+    /// on this thread, then the executor's.
+    fn finish_unrecovered(self, unrecovered: Box<Unrecovered>) {
+        assert!(!unrecovered.stuck, "the render side's drop ended within its bound");
+        if let Some(server) = unrecovered.server {
+            server.shutdown();
+        }
+        drop(unrecovered.device);
+        self.finish(None);
+    }
+}
+
+/// On each layout: frames drawn; the device lost; the step fails with `DeviceLost` and the
+/// world kept; [`recover`] over a maker of null devices gives a run that draws again on the
+/// new device. Inside the closure, after it dropped the reference it was given, no clone of
+/// the lost device is left. The recovery is counted and logged at `warn`; no device said
+/// anything; and the shutdown after it logs no warning on any thread.
+#[test]
+fn a_lost_device_is_made_again_and_the_run_draws_on_it() {
+    for (layout, capabilities) in layouts() {
+        let mut run = Recovering::new(capabilities, None, None);
+        for _ in 0..3 {
+            assert_eq!(run.settled(Some(E1)), "drawn", "{layout}");
+        }
+        let tick = run.tick();
+        let failure = run.lose();
+        let (recovered, logged) = warnings(|| run.recover(failure).is_ok());
+        assert!(recovered, "{layout}: recovered");
+        assert!(logged.contains("the device was lost and made again"), "{layout}: {logged}");
+        assert_eq!(run.devices.recoveries(), 1, "{layout}");
+        assert!(run.tick() > tick, "{layout}: the world is kept, the failed step's tick in it");
+        for _ in 0..3 {
+            assert_eq!(run.settled(Some(E1)), "drawn", "{layout}: on the new device");
+        }
+        assert_eq!(run.made.borrow().gone, [true], "{layout}: every clone of the lost device");
+        assert_eq!(run.made.borrow().weak.len(), 2, "{layout}");
+        let said = run.said.count.load(Ordering::Relaxed);
+        assert_eq!(said, 0, "{layout}: {:?}", lock(&run.said.texts));
+        let ((), logged) = warnings(|| run.stop());
+        assert!(logged.is_empty(), "{layout}: {logged}");
+    }
+}
+
+/// With a scene (`ClientRender::with_scene`, over `scene_turns.rs`'s content, two regions
+/// pinned): once both are admitted, a loss and a recovery; the first turn after it that
+/// draws admits both to the new renderer, each once and with no refusal, because
+/// `show_again` cleared the driver's record of the scene's epoch, which the client's render
+/// side keeps at 0 on each renderer. The store is not looked at: the driver's looks and the
+/// store's residency counters are unchanged across the recovery and that turn.
+///
+/// `ClientRender` lists no regions of its renderer (it gains no method for this), so the
+/// new renderer's regions are read as the driver's count of admissions it answered.
+#[test]
+fn a_recovered_scene_admits_every_pinned_region_again_with_no_look_at_the_store() {
+    let dir = directory("recovery_scene");
+    let executor = start_executor(workers()).expect("the content's executor");
+    let cells = [
+        Cell { region: lactose_ecs::RegionId(1), x: 0, texture: "1-tex" },
+        Cell { region: lactose_ecs::RegionId(2), x: 1, texture: "2-tex" },
+    ];
+    let (store, cooked, io) = content(&executor, &cells, &dir);
+    let mut world = WorldConfig::shown();
+    world.regions = RegionControl::Anchored {
+        atlas: RegionAtlas::from_layout(&cooked.layout).unwrap(),
+        pinned: pinned(&cells),
+    };
+    let scene = Scene::new(capacities(1 << 12));
+    let capabilities = Capabilities::LEAST;
+    let mut run = Recovering::over(capabilities, None, None, Some(scene), world, cooked);
+    let admitted = |run: &Recovering| run.shown().server().stream().admitted;
+    for _ in 0..20_000 {
+        if admitted(&run) >= 2 {
+            break;
+        }
+        run.settled(Some(E1));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(admitted(&run), 2, "both regions admitted once");
+    for _ in 0..3 {
+        assert_eq!(run.settled(Some(E1)), "drawn");
+    }
+    let (stream, residency) = (run.shown().server().stream(), store.stats());
+    assert_eq!(stream.admitted, 2, "a held region is not admitted again");
+
+    let failure = run.lose();
+    assert!(run.recover(failure).is_ok(), "recovered");
+    assert_eq!(run.settled(Some(E1)), "drawn", "the first turn after the recovery draws");
+    let after = run.shown().server().stream();
+    assert_eq!(after.admitted, stream.admitted + 2, "both regions admitted to the new scene");
+    assert_eq!(after.looks, stream.looks, "no look at the store");
+    assert_eq!(after.readmitted, stream.readmitted, "no driver's release was readmitted");
+    assert_eq!(store.stats(), residency, "the store's residency is untouched");
+    for _ in 0..3 {
+        assert_eq!(run.settled(Some(E1)), "drawn");
+    }
+    assert_eq!(run.shown().server().stream().admitted, after.admitted, "admitted once");
+    assert_eq!(run.said.count.load(Ordering::Relaxed), 0, "{:?}", lock(&run.said.texts));
+    let (_, epoch) = run.stop_reading();
+    assert_eq!(epoch, 0, "the new renderer's epoch reads what the lost one's did");
+    drop((store, io));
+    executor.shutdown();
+}
+
+/// The fixed-frame readback of a run that lost its device after three frames and recovered,
+/// `steps` frames after the recovery, and of a control run that lost nothing, read at the
+/// same tick; and that tick.
+fn read_after_recovery(capabilities: Capabilities, steps: u32) -> (LastFrame, LastFrame, Tick) {
+    let mut run = Recovering::new(capabilities, Some(E1), None);
+    for _ in 0..3 {
+        assert_eq!(run.settled(Some(E1)), "drawn");
+    }
+    let failure = run.lose();
+    assert!(run.recover(failure).is_ok(), "recovered");
+    for _ in 0..steps {
+        assert_eq!(run.settled(Some(E1)), "drawn");
+    }
+    let tick = run.tick();
+    let (recovered, _) = run.stop_reading();
+    let mut control = Recovering::new(capabilities, Some(E1), None);
+    while control.tick() < tick {
+        assert_eq!(control.settled(Some(E1)), "drawn");
+    }
+    assert_eq!(control.tick(), tick);
+    let (unlost, _) = control.stop_reading();
+    (recovered.expect("a last frame"), unlost.expect("a last frame"), tick)
+}
+
+/// The live records of `frame`, by slot.
+fn live(frame: &LastFrame) -> Vec<(usize, SceneInstance)> {
+    let live = |record: &SceneInstance| record.place.flags & InstancePlace::LIVE != 0;
+    frame.expected.iter().copied().enumerate().filter(|(_, record)| live(record)).collect()
+}
+
+/// On each layout, the frames after a recovery against a control run that lost nothing, at
+/// the same ticks (each step of this harness runs a tick, so a frame after the loss is of a
+/// later tick than the loss). From the second frame after the recovery the fixed-frame
+/// readback's placements and records are the control's. The first is a first frame, as a
+/// run's first is: a new presentation schedule has no earlier tick, and its pair is the
+/// tick's snapshot twice, so each live instance's previous placement is its current one,
+/// and that is the control's current at the tick; the control, which pairs the tick with
+/// the one before, moves at least one instance between them.
+#[test]
+fn the_frames_from_the_second_after_a_recovery_are_a_control_runs() {
+    for (layout, capabilities) in layouts() {
+        let (first, control, tick) = read_after_recovery(capabilities, 1);
+        let (recovered, unlost) = (live(&first), live(&control));
+        assert_eq!(recovered.len(), 7, "{layout}: the scene's seven instances");
+        assert_eq!(unlost.len(), 7, "{layout}");
+        for ((slot, record), (at, other)) in recovered.iter().zip(&unlost) {
+            assert_eq!(slot, at, "{layout}, tick {tick:?}: the slots");
+            assert_eq!(record.place.previous, record.place.current, "{layout}: slot {slot}");
+            assert_eq!(record.turn.previous, record.turn.current, "{layout}: slot {slot}");
+            assert_eq!(record.place.current, other.place.current, "{layout}: slot {slot}");
+            assert_eq!(record.turn.current, other.turn.current, "{layout}: slot {slot}");
+        }
+        let moved = unlost.iter().filter(|(_, record)| {
+            record.place.previous != record.place.current
+                || record.turn.previous != record.turn.current
+        });
+        assert!(moved.count() > 0, "{layout}: the control moves an instance at {tick:?}");
+
+        for steps in 2..=4 {
+            let (recovered, control, tick) = read_after_recovery(capabilities, steps);
+            let at = format!("{layout}, frame {steps} after the recovery, tick {tick:?}");
+            assert_eq!(recovered.extent, control.extent, "{at}");
+            assert_eq!(recovered.expected, control.expected, "{at}: the placements");
+            assert_eq!(recovered.records, control.records, "{at}: the records");
+            assert_eq!(recovered.camera, control.camera, "{at}: the camera");
+            assert_eq!(recovered.fraction.to_bits(), control.fraction.to_bits(), "{at}");
+        }
+    }
+}
+
+/// A maker whose every device is lost at the first frame drawn on it: three recoveries
+/// succeed, each lost device let go in the closure, and the fourth gives [`Unrecovered`]
+/// with the loss's `DeviceLost`, the world and the lost device, whose last reference it is,
+/// without calling the maker. The shutdown then completes.
+#[test]
+fn the_fourth_loss_is_not_recovered_and_the_shutdown_completes() {
+    let mut run = Recovering::new(Capabilities::LEAST, None, None);
+    assert_eq!(run.settled(Some(E1)), "drawn");
+    for recovery in 1..=RECOVERIES {
+        let failure = run.lose();
+        assert!(run.recover(failure).is_ok(), "recovery {recovery}");
+        assert_eq!(run.settled(Some(E1)), "drawn", "recovery {recovery}");
+        assert_eq!(run.devices.recoveries(), recovery);
+    }
+    let failure = run.lose();
+    let Err(unrecovered) = run.recover(failure) else { panic!("a fourth loss ends the run") };
+    assert_eq!(unrecovered.error.kind(), ErrorKind::DeviceLost, "{}", unrecovered.error);
+    assert!(unrecovered.server.is_some(), "the world, for its shutdown");
+    let device = unrecovered.device.as_ref().expect("the lost device");
+    let (lost, _) = run.made.borrow().weak.last().cloned().expect("the last device made");
+    let lost = lost.upgrade().expect("the lost device, alive in `Unrecovered`");
+    assert!(Arc::ptr_eq(device, &lost), "the device lost last");
+    drop(lost);
+    assert_eq!(Arc::strong_count(device), 1, "its last reference");
+    assert_eq!(run.devices.recoveries(), RECOVERIES);
+    assert_eq!(run.made.borrow().weak.len(), 4, "the maker was not called a fifth time");
+    assert_eq!(run.made.borrow().gone, [true; 3]);
+    run.finish_unrecovered(unrecovered);
+}
+
+/// A maker that fails at the recovery: [`Unrecovered`] with its error, the world, and no
+/// device, the lost one let go in the closure. The shutdown then completes.
+#[test]
+fn a_maker_that_fails_leaves_the_world_and_no_device() {
+    let mut run = Recovering::new(Capabilities::LEAST, None, Some(1));
+    for _ in 0..2 {
+        assert_eq!(run.settled(Some(E1)), "drawn");
+    }
+    let failure = run.lose();
+    let Err(unrecovered) = run.recover(failure) else { panic!("the maker fails") };
+    assert_eq!(unrecovered.error.kind(), ErrorKind::Unsupported, "{}", unrecovered.error);
+    assert!(unrecovered.server.is_some(), "the world, for its shutdown");
+    assert!(unrecovered.device.is_none(), "no device");
+    assert_eq!(run.devices.recoveries(), 0);
+    assert_eq!(run.made.borrow().gone, [true], "the lost device was let go");
+    run.finish_unrecovered(unrecovered);
+}

@@ -52,17 +52,26 @@ impl MessageSink for Said {
 /// table the cooked shaders are compiled for, as the binary asks for them.
 pub fn null_device(capabilities: Capabilities) -> (Arc<dyn Device>, Control, Arc<Said>) {
     let said = Arc::new(Said::default());
+    let (device, control) = null_device_to(capabilities, Arc::clone(&said)).expect("a null device");
+    (device, control, said)
+}
+
+/// [`null_device`], sending to `said`: what a run that makes its device again gives each.
+pub fn null_device_to(
+    capabilities: Capabilities,
+    said: Arc<Said>,
+) -> Result<(Arc<dyn Device>, Control)> {
     let request = DeviceRequest {
         adapter: None,
         surface: Some(Arc::new(NullSurface)),
         heap_slots: HEAP_SLOTS_DEFAULT,
         samplers: SAMPLERS_DEFAULT,
         pipeline_cache: Vec::new(),
-        messages: Arc::clone(&said) as Arc<dyn MessageSink>,
+        messages: said as Arc<dyn MessageSink>,
     };
-    let device = NullDevice::new(request, capabilities).expect("a null device");
+    let device = NullDevice::new(request, capabilities)?;
     let control = device.control();
-    (Arc::new(device), control, said)
+    Ok((Arc::new(device), control))
 }
 
 /// The smallest SPIR-V module null reads, with the reflection `stage` asks: the renderer's
