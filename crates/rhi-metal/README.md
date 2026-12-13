@@ -1,11 +1,11 @@
 # lactose-rhi-metal
 
-The native Metal backend of `lactose-rhi-api`, with no window yet: a device made against the
-contract's required set on an Apple GPU of the Metal 3 family with tier 2 argument buffers,
-reporting what it offers of the optional set, that checks every rule of the contract's "Every
-backend" column before the driver call the rule guards. It runs on macOS alone; on every other
-target the crate is empty. Test support: the render crates may run their tests on a device
-through it (decision 5.12 of the milestone 2 plan).
+The native Metal backend of `lactose-rhi-api`: a device made against the contract's required
+set on an Apple GPU of the Metal 3 family with tier 2 argument buffers, reporting what it offers
+of the optional set, that checks every rule of the contract's "Every backend" column before the
+driver call the rule guards, and presents to a `CAMetalLayer` in an AppKit window's view. It
+runs on macOS alone; on every other target the crate is empty. Test support: the render crates
+may run their tests on a device through it (decision 5.12 of the milestone 2 plan).
 
 | | |
 |---|---|
@@ -13,29 +13,22 @@ through it (decision 5.12 of the milestone 2 plan).
 | Determinism boundary | outside; a boundary crate's test may not name it (`cargo xtask boundary`) |
 | Unsafe | yes, FFI to the Metal framework (architecture section 21); see `SAFETY.md` |
 
-**Status: implemented without a surface.** Nothing presents: a request with a surface is
-refused, and the swapchain is lane `metal-layer`'s. `crates/rhi-api/README.md` is the
-contract, and this file states only what the contract leaves to the backend.
+**Status: implemented.** `crates/rhi-api/README.md` is the contract, and this file states only
+what the contract leaves to the backend.
 
 ## The public items
 
 | Item | What it is |
 |---|---|
-| `MetalDevice::new(DeviceRequest)` | A device on the Metal device whose name contains the request's `adapter`, or on the system's default, with a heap and sampler table of the sizes the request asks for. `Unsupported` for a request with a surface; where there is no Metal device; for a device without tier 2 argument buffers, the Metal 3 family or an Apple GPU family, each one it lacks named; for a heap or a sampler table of no entries, a heap past 500,000 entries (Apple's limit of textures one tier 2 argument buffer reaches), or a sampler table that with its placeholder passes the device's `maxArgumentBufferSamplerCount`. `NotFound` for an adapter no device's name contains. `ResourceExhausted` where Metal makes no queue, event or argument buffer. A pipeline cache that fails a check starts empty and is no error |
+| `MetalDevice::new(DeviceRequest)` | A device on the Metal device whose name contains the request's `adapter`, or on the system's default, with a heap and sampler table of the sizes the request asks for. With a surface, made on the main thread, a `CAMetalLayer` made the sublayer of the window's view, which the swapchain presents to, and the present role served by a queue of its own ("The layer's threads", "Queues by role"). `Unsupported` for a surface whose window handle is unavailable or not AppKit's, or given off the main thread, each before any layer is made; where there is no Metal device; for a device without tier 2 argument buffers, the Metal 3 family or an Apple GPU family, each one it lacks named; for a heap or a sampler table of no entries, a heap past 500,000 entries (Apple's limit of textures one tier 2 argument buffer reaches), or a sampler table that with its placeholder passes the device's `maxArgumentBufferSamplerCount`. `NotFound` for an adapter no device's name contains. `ResourceExhausted` where Metal makes no queue, event or argument buffer. A pipeline cache that fails a check starts empty and is no error |
+| `MetalDevice::headless(DeviceRequest)` | A device as `new` makes it that presents to a `CAMetalLayer` no view shows, made on any thread: its drawables reach no display, so its swapchain reports no display times, is never empty and never `Stale`. For tests that need a swapchain and no window: the suite's swapchain cases (`tests/conformance.rs`) and this crate's own. `InvalidData` for a request that names a window, which is the caller's error; otherwise `new`'s errors. Shaped as `VulkanDevice::headless` is, so that a harness builds one `DeviceRequest` for either backend; a window in it is refused rather than ignored, so that no test believes it presents to a window it does not |
+| `MetalDevice::set_swapchain_copies(&self, bool)`, `MetalDevice::set_acquire_hook(&self, Option<Arc<dyn Fn() + Send + Sync>>)`, `MetalDevice::set_present_hook(..)` | Hidden, under the `swapchain-copies` feature, which `crate-tiers.toml`'s `[dev_only_features]` keeps out of everything that ships: the window tests' switches. The feature adds both copies to a swapchain's image usage, for a readback, and `set_swapchain_copies(false)` takes them out of a swapchain sized after it, as `VulkanDevice::set_swapchain_copies` does. The hooks are a call each acquire makes just before `nextDrawable`, with no lock held, and one each present makes under the present queue's lock before its commits, so that a test holds either where it would wait |
 | `MetalDevice::gpu_time(&self, &[TimelinePoint]) -> Result<Option<Duration>>` | The GPU time of a frame (decision 5.17 of the milestone 3 plan): from the earliest GPU start to the latest GPU end (`GPUStartTime`, `GPUEndTime`) over the command buffers of the encoders of the submits that signal the frame's points, or `None` where that interval overlaps the interval of another submit on either queue. Each point names the one submit that signals it, so a frame of several submits is named by a point of each, as the render graph's `last_frame_points` gives them; a frame named by its last submit's point alone reads that submit's time, or `None` where the frame's other submits overlap it. Each submit's head, the command buffer that waits for its waits, is left out. A frame whose encoders recorded no command has no command buffer to read and reads zero. It is read once the frame has ended and before another submit is made, as a criterion's frames are submitted one at a time: a frame read while a submit of it, or another on either queue, is pending or being made is refused (`pending`), since the other's interval is not known; a submit whose queue's event has passed it but which no read has yet seen end is waited for. The device keeps each queue's latest 256 submits seen to end, as their signals and intervals, not their command buffers; a point none of them signals, a host's signal among them, is `NotFound`, as is a frame that began before the end of a submit either queue let go past the 256, since whether that one overlaps it is no longer known. `InvalidData` for a frame of no points; `DeviceLost` after a loss. Metal's interval leaves out a wait for an event at a command buffer's start and the time queued behind another, and counts a wait in its middle; another process's work in the interval is not seen. Each command buffer of the chain adds a floor to the reading ("Records", the floor per encoder) |
 
 `MetalDevice` is a `Device`; its encoders are `Box<dyn Encoder>`. Its sink is sent nothing:
 Metal API validation and shader validation write to standard error, where `cargo xtask gpu`
 counts every line.
 
-What lane `metal-layer` adds for a surface, named here and not built: `MetalDevice::new`
-taking a request whose `surface` names a window, whose view's `CAMetalLayer` the device
-presents to on the present role, which shares the graphics queue; the swapchain of the
-contract's "The swapchain" over that layer's drawables, with `acquire`, `present` and
-`resize`; the display-time report, each present's `CAMetalDrawable.presentedTime`, a zero
-one left out (the contract's display-time table); and the present thread's rules for the
-layer, which AppKit changes on the main thread alone. Until then `Harness::device` with
-`presents` and every swapchain case get `Unsupported`.
 
 ## What the device makes
 
@@ -52,9 +45,18 @@ layer, which AppKit changes on the main thread alone. Until then `Harness::devic
   on the M1, with no report and no loss; `dispatch_at_the_group_limit_runs_its_last_group_in_each_dimension`
   runs each limit to its last group. `DeviceInfo` names the backend `metal`, the device and
   `Metal 3, Apple family <n>`, its highest.
-- **Queues by role.** Two `MTLCommandQueue`s: the graphics role's, and the compute role's own
-  (`QueuePath::Own`); the present role shares the graphics queue. Command buffers of one
-  queue may run at once, as far as Apple documents, so a submit chains its command buffers
+- **Queues by role.** Three `MTLCommandQueue`s: the graphics role's, the compute role's own
+  (`QueuePath::Own`), and the present role's own, which no other role's submit reaches. A
+  device with a surface reports the present role `Own` (D153): every Metal command queue can
+  draw and present, so the third queue is architecture section 5.1's present queue no other
+  thread submits to, and a frame's submits on the graphics queue never wait behind a present
+  or its queue's lock, as `lactose-platform`'s
+  `a_present_that_holds_its_queue_lets_frame_submits_complete` shows. A device with no
+  surface reports it `Shared`, and its third queue takes no submit, since the present role is
+  reached through the swapchain alone. A finished target crosses to the present role by the
+  timeline wait the contract names, with no ownership transfer, which Metal has none of; each
+  block has a fence for each of the three queues. Command buffers of one queue may run at
+  once, as far as Apple documents, so a submit chains its command buffers
   with events (`submit.rs`): each encoder's waits for a gate the submit's head signals once
   its timeline waits are met, and for the one before it to end; the last waits for the
   queue's own `MTLSharedEvent` to reach the stamp before its own, then signals it to its
@@ -169,19 +171,139 @@ layer, which AppKit changes on the main thread alone. Until then `Harness::devic
   device's live resources again; and a wait for the unended buffers instead would hold the
   drop for the watchdog's five seconds or more after each loss.
 
+## The layer's threads
+
+AppKit changes a view on the main thread alone. Core Animation takes a layer's property set on
+any thread inside a transaction, but a set on a thread that runs no run loop, as the present
+thread does not, opens an implicit transaction that nothing commits, which Core Animation warns
+of on standard error as the thread ends: a driver line, which fails a window case (decision
+5.10). So every set is made in an explicit `CATransaction` of its own, with actions disabled
+(`commit` in `src/surface.rs`); on the main thread it nests in the run loop's. The window
+cases on Metal heard no such warning.
+
+| Of the layer | Set | Read |
+|---|---|---|
+| Its making, as the sublayer of the window's view (`raw-window-metal`'s `Layer::from_ns_view`) | `MetalDevice::new`, on the main thread, which it checks with `pthread_main_np` before the view is read: off it the request is `Unsupported`, with no layer made | — |
+| `device`, `pixelFormat` (`BGRA8Unorm`), `maximumDrawableCount` (3), `allowsNextDrawableTimeout` (true) | Once, at the device's making: on the main thread, or for `headless` the caller's | By Core Animation, at each `nextDrawable`; the cap by a unit test, from the device's thread |
+| `framebufferOnly`, `drawableSize` | `framebufferOnly` true at the making; then both by `create_swapchain` and `resize`, on the swapchain's thread, the present thread | By Core Animation, at each `nextDrawable` |
+| `bounds`, `contentsScale` | By `raw-window-metal`'s observer of the view, on the main thread: the view's bounds, and its window's backing scale | By `create_swapchain` and `resize` on the present thread, inside the transaction that sets the size, for the empty-surface rule alone ("The swapchain"); the extent is the caller's, from `lactose-platform`'s window |
+| Its place in the view | Taken out by `removeFromSuperlayer`, on the main thread, as the device's last holder drops: at once where that is the main thread, and otherwise from the main queue (`dispatch`), which runs once the main thread returns to its run loop | — |
+
+A drawable retains its layer, and Metal releases a presented drawable on a thread of its own,
+so the layer's last release, which removes `raw-window-metal`'s observers, may run there, as its
+drop allows. The surface keeps the window's `Arc` until the layer has left the view.
+`lactose-platform`'s `a_device_dropped_off_the_main_thread_detaches_its_layer_there` drops the
+device on another thread while a main-lane call holds the main thread, and finds the layer in
+the view until that call returns and gone after.
+
+## The swapchain
+
+The contract's "The swapchain" over the layer's drawables (`src/swapchain.rs`), on the present
+role's queue. A device has one swapchain at a time; a second is refused (`swapchain`).
+
+- **The drawable cap** is three, `maximumDrawableCount`, read back from the layer by
+  `the_layer_holds_the_drawable_cap_the_swapchain_reports`, and `image_count` reports it once
+  the drawables are sized, zero before. Three is the layer's default and the most it takes: the
+  present thread draws into one drawable while one is on the glass and one waits for the next
+  refresh. With two, each `nextDrawable` behind a queued present waits for the shown one to be
+  replaced, a refresh. On the M1 (macOS 27.2.1) the cap does not bound what the layer vends:
+  with drawables taken through `nextDrawable` alone, each presented and kept, or held
+  unpresented, on a window and on a layer no view shows, under Metal's validators and with
+  none, the layer gave a fourth drawable and more, about 7.7 ms apart, and none was nil.
+- **`nextDrawable`** waits for a drawable, and returns nil after about a second with none free,
+  since `allowsNextDrawableTimeout` stays true; that is the bound `acquire` states. It was not
+  measured: no run here made it wait past 31 ms, held drawables, a minimised, ordered out or
+  covered window, and three presents in flight among them. In the window case's 131 presents
+  at 60 Hz an acquire took a median 13 ms. A nil is `Acquired::None`, never `Stale`: the layer
+  is as it was, and the next `acquire` asks again, with no rebuild.
+- **No lock across it.** `acquire` calls `nextDrawable` with no lock of the device held, and
+  takes the records' only after it returns, to record the image's handle.
+  `lactose-platform`'s `an_acquire_held_where_it_waits_holds_no_lock_and_the_frame_goes_on`
+  holds the present thread at that call with the acquire hook while a main-lane call answers
+  and the frame's submits complete on the graphics queue; since the layer cannot be made to
+  wait on demand, the hook stands where the wait would.
+- **The image** is the drawable's texture under a handle of the device's, the caller's from its
+  acquire to its present and at no other time: the present, a `resize` and the swapchain's drop
+  forget it, after which a submit that names it is refused (`destroyed`); a destroy of it is
+  refused (`swapchain`), and an encoder of another role that names it is refused at its submit
+  (`present-queue`). Its usage is a colour attachment alone, the layer `framebufferOnly`, as the
+  contract names a swapchain's images; the `swapchain-copies` feature adds both copies and turns
+  `framebufferOnly` off, for the window tests' readback.
+- **The format** is `Format::Bgra8Unorm`, the layer's `BGRA8Unorm`, with no `colorspace` set, so
+  Core Animation matches no colour and the bytes a present writes reach the display as they
+  are. The client's present pass copies its lit target, whose bytes the lighting stage wrote
+  through the sRGB transfer function (`lactose-renderer`'s `LightHeader::display`), so the image
+  holds sRGB-encoded bytes in a UNORM format, which an sRGB display reads as its own encoding.
+- **Present** is the present role's submit, on the present queue. It walks the records as
+  `lactose-rhi-vulkan`'s present does (`Records::release`): once the submit is released it is
+  stamped and chained, and under the queue's lock the drawable's presented handler and
+  `presentDrawable:` are added to its last command buffer before the commit, which Metal takes
+  of both before the commit alone. A submit not released within a second is refused `pending`,
+  with nothing submitted and the image still acquired. It returns `Shown` once committed;
+  Core Animation shows the drawable once that command buffer has completed.
+- **Resize** waits, within a second, for the present queue's event to pass the swapchain's last
+  present, so that every command buffer that presents one of its drawables has completed: from
+  then the driver no longer reads its images, which are Core Animation's to show and take back,
+  and this device's no more. That is enough, because a drawable keeps the size it was vended
+  at: a `drawableSize` set later sizes the next drawable alone, never one Core Animation holds.
+  Then it gives up the acquired drawable unpresented, and sets `drawableSize` and
+  `framebufferOnly`. Past the second it is refused `pending`, changing nothing.
+- **An empty surface** is a layer a window shows whose bounds, times its `contentsScale`, are
+  under a pixel either way, read inside the transaction that would set the size. A swapchain
+  made or resized at one sets nothing, has no images, and is `Stale` from `acquire` until a
+  `resize` finds the surface not empty, with no driver call. That is the only `Stale`: a layer
+  whose bounds differ from its `drawableSize`, of a window resized, minimised or occluded,
+  presents `Shown`, the layer scaling its contents, and a resize follows the platform's report
+  of the size.
+
+## The display-time report
+
+The six items the contract's "The display-time report" asks of each backend:
+
+- **The source:** each presented drawable's `presentedTime`, read by a presented handler
+  (`addPresentedHandler:`), added to the drawable before its present, which Metal calls on a
+  thread of its own once the display has taken the drawable or passed it over. The handler holds
+  the swapchain's record and never the drawable, so that no drawable is held past its present: a
+  queue of the latest 64 ids and times behind a leaf lock (`src/display.rs`), which
+  `display_times` drains. A device made by `headless` answers `false`: nothing displays its
+  drawables.
+- **The instant:** `presentedTime`, the host time at which the drawable was shown on the glass,
+  in seconds of `CLOCK_UPTIME_RAW`, the clock of `mach_absolute_time` and `CACurrentMediaTime`
+  and `Instant`'s on macOS. The swapchain pairs the two clocks at its making as
+  `lactose-rhi-vulkan` does: the host clock is read between two `Instant`s, again until the two
+  are within 10 µs or for 100 reads, and the narrowest read is paired with its bracket's
+  midpoint.
+- **How late a report may arrive:** in the window runs on the M1 at 60 Hz, a present was shown a
+  median 46.5 ms after its call returned, about three refreshes, and reported a median 3.4 to
+  3.6 ms after it was shown, at most 78 ms. Past 64 reports undrained the oldest are let go.
+- **A present the display never took:** its `presentedTime` is zero, which the backend leaves
+  out, so it is never reported; nor is a report that arrives after a greater id was handed out.
+  A caller takes a present as displayed once its id or a later one is reported. On the M1 the
+  first one to three presents of a new layer were not reported, in every run.
+- **The error against `Instant`:** the pairing's, at most half its bracket, 5 µs where the
+  10 µs bound was met; a double's seconds lose under a nanosecond more at any uptime below
+  10^6 s.
+- **The bound:** `display_times` makes no driver call and never waits: it drains the record under
+  its leaf lock, which a handler holds only to push an entry, and appends in increasing id,
+  allocating only while its own buffer or the caller's grows. Its bound is 5 ms, as Vulkan's;
+  the longest of the window run's 140 calls took 0.003 ms.
+
 ## Locks
 
-`Shared::records` holds every record (`src/records.rs`) and each queue's submits in flight.
-The order is: a queue's lock or the heap's, never both and never two queues'; then the
-records'; then one entry's, a handle's in a table or a heap slot's. Recording takes one entry's
-lock alone, once for each handle between resets, and never the records'; the count of a
-queue's command buffers is an atomic. A queue's lock is held across a submit's encoding and
-its commits, and the heap's across a read of the queues, which reads command buffers' status
-and drops the submits found ended, and across a sampler's making. No lock is held across a
-wait or the caller's closure, and neither the records' lock nor an entry's across a driver
-call or a read of a command buffer's status: a host write and read lend their range under
-the records' lock, copy with none held, and clear the range in a second hold. `SAFETY.md`,
-"Locks", lists each lock and the calls that take it.
+`Shared::records` holds every record (`src/records.rs`) and each queue's submits in flight. The
+order is: a queue's lock or the heap's, never both and never two queues', the present queue's
+among them; then the records'; then one entry's, a handle's in a table or a heap slot's. The
+display-time record's lock and the test switches' are leaves, taken under no other and holding
+none. Recording takes one entry's lock alone, once for each handle between resets, and never
+the records'; the count of a queue's command buffers is an atomic. A queue's lock is held
+across a submit's encoding and its commits, a present's `presentDrawable:` among them, and the
+heap's across a read of the queues, which reads command buffers' status and drops the submits
+found ended, and across a sampler's making. No lock is held across a wait, `nextDrawable` or
+the caller's closure, but the present hook of the `swapchain-copies` feature, which a window
+test sets to run under the present queue's lock, and neither the records' lock nor an entry's
+across a driver call or a read of a command buffer's status: a host write and read lend their
+range under the records' lock, copy with none held, and clear the range in a second hold.
+`SAFETY.md`, "Locks", lists each lock and the calls that take it.
 
 The drop that waits is the device's last holder's (the device or an encoder): it waits for
 each queue's event to pass its last submit, then for each command buffer it keeps to complete,
@@ -234,8 +356,10 @@ interface").
 - `tests/conformance.rs`: every case of `lactose-rhi-api`'s suite, one test each, under the
   capabilities the device reports. The contract cases make their pipelines of the suite's
   MSL stand-ins (`Harness::shader_target`), the output cases theirs of the suite's cooked
-  stages. A case of a check null alone makes, a case that needs a window or a SPIR-V module,
-  and the case of compute sharing the graphics queue are skipped and say why, as is the case
+  stages. The swapchain's cases present to a layer no window shows (`MetalDevice::headless`),
+  which has no display-time source. A case of a check null alone makes, a case that needs a
+  SPIR-V module, and the case of compute sharing the graphics queue are skipped and say why,
+  as is the case
   of the validators' canaries, whose canaries are Vulkan's. The loss cases lose the device by
   the GPU's watchdog: a submit waits for a point nothing signals, and the harness waits for
   its signal until the device is lost. The case of a draw that reads an input with no
@@ -285,22 +409,31 @@ interface").
   pool, completed command buffers still held taking no place in a queue's bound (`SAFETY.md`,
   "Committed command buffers"), the GPU time of the encoders' command buffers alone, the head
   left out, a frame beside a submit stamped and not kept refused, and a lost device's
-  reading refused (`device.rs`). The nightly job runs those of `records.rs`, `table.rs`,
-  `holders.rs`, `wait.rs` and `timing.rs` under Miri on Linux ("What Miri covers" in
-  `SAFETY.md`).
+  reading refused (`device.rs`); the display-time record's drain, a present the display never
+  took left out, each report once in increasing id, and the latest 64 kept (`display.rs`); a
+  window that is not AppKit's, or a request off the main thread, refused before any layer is
+  made (`surface.rs`); and on a device, the drawable cap read back from the layer, and each
+  present submitted on the present queue and none on the graphics queue (`swapchain.rs`). The
+  nightly job runs those of `records.rs`, `table.rs`, `holders.rs`, `wait.rs`, `timing.rs` and
+  `display.rs` under Miri on Linux ("What Miri covers" in `SAFETY.md`).
+- The window: `lactose-platform`'s `tests/window.rs` runs its swapchain cases on this
+  backend's window device too, under Metal's validators, three of them its own: an acquire
+  held where `nextDrawable` would wait, which holds no lock; a present that holds its queue,
+  beside which the frame's submits complete; and the device dropped off the main thread,
+  whose layer leaves the view on it (`crates/platform/README.md`, "Proof").
 
 ## Records
 
-The M1 (macOS 27.2.1, Xcode 27.2), by the gate, `cargo xtask gpu`, at lane `cull` on
-12 December 2026: Metal API validation and shader validation together, every line on
-standard error counted.
+The M1 (macOS 27.2.1, Xcode 27.2), by the gate, `cargo xtask gpu --only metal`, at lane
+`metal-layer` on 14 December 2026: Metal API validation and shader validation together, every
+line on standard error counted.
 
 | Tests | Passed | Skipped | Failed |
 |---|---|---|---|
-| The suite's 191 cases | 145: 116 contract cases, the 4 loss cases among them, and 29 output cases | 46: 31 null alone, 9 no window, 2 SPIR-V, 2 a capability not reported (indirect count, creation feedback), compute sharing the graphics queue, the validators' canaries | 0 |
+| The suite's 191 cases | 154: 125 contract cases, the 4 loss cases and the 9 swapchain cases on a layer no window shows among them, and 29 output cases | 37: 31 null alone, 2 SPIR-V, 2 a capability not reported (indirect count, creation feedback), compute sharing the graphics queue, the validators' canaries | 0 |
 | The device's own 17 | 17 | 0 | 0 |
 | The threads' 5 | 5 | 0 | 0 |
-| The library's 6 on a device | 6 | 0 | 0 |
+| The library's 8 on a device | 8 | 0 | 0 |
 | This crate's 8 of `METAL_API_ALONE` again, under API validation alone | 8 | 0 | 0 |
 | The render graph's 12 device tests | 12 | 0 | 0 |
 | The renderer's 22 device tests | 21 | 1: the frame's GPU time at each station and weight, a measurement run by name | 0 |

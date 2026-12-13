@@ -8,11 +8,10 @@
 //! (`Harness::shader_target`), and the output cases of the suite's shaders cooked as MSL.
 //! The swapchain's cases present to a layer no window shows (`MetalDevice::headless`), and
 //! those the suite runs on null alone it skips here. The case of the validators' canaries is
-//! Vulkan's, and its test
-//! says it skipped, and why: the Metal step of `cargo xtask gpu` runs Metal's canaries
-//! itself. One case the suite gives a backend that renders nothing alone, the refusal of an
-//! input read of another attachment, runs here too, through a harness that says the device
-//! renders nothing: it holds for this backend, which refuses that read as null does.
+//! Vulkan's, and its test says it skipped, and why: the Metal step of `cargo xtask gpu` runs
+//! Metal's canaries itself. One case the suite gives a backend that renders nothing alone, the
+//! refusal of an input read of another attachment, runs here too, through a harness that says
+//! the device renders nothing: it holds for this backend, which refuses that read as null does.
 
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;

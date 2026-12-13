@@ -155,6 +155,29 @@ const CASES: &[Case] = &[
         child: swapchain::a_minimised_window_is_presented_to_and_the_frame_goes_on,
         expect: Expect::Done,
     },
+    Case {
+        name: "an_occluded_window_is_presented_to_and_the_frame_goes_on",
+        child: swapchain::an_occluded_window_is_presented_to_and_the_frame_goes_on,
+        expect: Expect::Done,
+    },
+    #[cfg(target_os = "macos")]
+    Case {
+        name: "an_acquire_held_where_it_waits_holds_no_lock_and_the_frame_goes_on",
+        child: swapchain::an_acquire_held_where_it_waits_holds_no_lock_and_the_frame_goes_on,
+        expect: Expect::Done,
+    },
+    #[cfg(target_os = "macos")]
+    Case {
+        name: "a_present_that_holds_its_queue_lets_frame_submits_complete",
+        child: swapchain::a_present_that_holds_its_queue_lets_frame_submits_complete,
+        expect: Expect::Done,
+    },
+    #[cfg(target_os = "macos")]
+    Case {
+        name: "a_device_dropped_off_the_main_thread_detaches_its_layer_there",
+        child: swapchain::a_device_dropped_off_the_main_thread_detaches_its_layer_there,
+        expect: Expect::Done,
+    },
 ];
 
 fn main() -> ExitCode {
@@ -967,22 +990,108 @@ mod os {
 
     #[cfg(target_os = "macos")]
     mod macos {
+        use std::cell::RefCell;
+
         use lactose_platform::Window;
         use objc2::rc::Retained;
+        use objc2::runtime::AnyObject;
+        use objc2::{class, msg_send, msg_send_id};
         use objc2_app_kit::{
             NSApplication, NSEvent, NSEventModifierFlags, NSEventSubtype, NSEventType, NSView,
-            NSWindow,
+            NSWindow, NSWindowOcclusionState, NSWindowStyleMask,
         };
         use objc2_foundation::{MainThreadMarker, NSPoint};
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-        fn ns_window(window: &Window) -> Retained<NSWindow> {
+        /// winit's content view of the window, which lives while the window does.
+        fn ns_view(window: &Window) -> &NSView {
             let handle = window.window_handle().expect("on the main thread").as_raw();
             let RawWindowHandle::AppKit(handle) = handle else { panic!("not AppKit: {handle:?}") };
             // SAFETY: winit's handle is its content view, which lives while the window
-            // does, and the window is borrowed for this call; a view is an `NSView`.
-            let view: &NSView = unsafe { handle.ns_view.cast().as_ref() };
-            view.window().expect("the view is in its window")
+            // does, and the window is borrowed for as long as the view; a view is an `NSView`.
+            unsafe { handle.ns_view.cast().as_ref() }
+        }
+
+        fn ns_window(window: &Window) -> Retained<NSWindow> {
+            ns_view(window).window().expect("the view is in its window")
+        }
+
+        /// Orders the window out of the screen's list, or back to its front. On the main
+        /// thread.
+        pub fn order_out(window: &Window, out: bool) -> bool {
+            let window = ns_window(window);
+            if out {
+                window.orderOut(None)
+            } else {
+                window.orderFront(None)
+            }
+            true
+        }
+
+        std::thread_local! {
+            /// The window that covers the case's while it does, the main thread's alone.
+            static COVER: RefCell<Option<Retained<NSWindow>>> = const { RefCell::new(None) };
+        }
+
+        /// Covers the window with a borderless window of its frame ordered in front of it,
+        /// or closes the cover. On the main thread.
+        pub fn cover(window: &Window, on: bool) -> bool {
+            let cover = on.then(|| {
+                let main = MainThreadMarker::new().expect("on the main thread");
+                let frame = ns_window(window).frame();
+                // SAFETY: `initWithContentRect:styleMask:backing:defer:` takes a rectangle, a
+                // style, a backing store type, 2 being `NSBackingStoreBuffered`, and a flag,
+                // on the main thread, and returns the window it initialised.
+                let cover: Retained<NSWindow> = unsafe {
+                    msg_send_id![
+                        main.alloc::<NSWindow>(),
+                        initWithContentRect: frame,
+                        styleMask: NSWindowStyleMask::Borderless,
+                        backing: 2_usize,
+                        defer: false
+                    ]
+                };
+                // SAFETY: the cover is held in `COVER` until it is closed, so its close must
+                // not release it too; it is ordered in on the main thread.
+                unsafe {
+                    cover.setReleasedWhenClosed(false);
+                    cover.orderFrontRegardless();
+                }
+                cover
+            });
+            if let Some(before) = COVER.replace(cover) {
+                before.close();
+            }
+            true
+        }
+
+        /// Whether the window server reports the window occluded: no part of it visible.
+        pub fn is_occluded(window: &Window) -> Option<bool> {
+            let state = ns_window(window).occlusionState();
+            Some(!state.contains(NSWindowOcclusionState::Visible))
+        }
+
+        /// How many `CAMetalLayer`s the window's view's layer holds as its sublayers.
+        pub fn metal_layers(window: &Window) -> usize {
+            let view = ns_view(window);
+            // SAFETY: `layer`, `sublayers`, `count` and `objectAtIndex:` are getters of a
+            // live view, its layer and the layer's array, with an index below its count;
+            // `isKindOfClass:` takes a class, which `class!` looks up and the process
+            // links (QuartzCore, through the Metal backend). On the main thread.
+            unsafe {
+                let layer: Option<Retained<AnyObject>> = msg_send_id![view, layer];
+                let Some(layer) = layer else { return 0 };
+                let sublayers: Option<Retained<AnyObject>> = msg_send_id![&layer, sublayers];
+                let Some(sublayers) = sublayers else { return 0 };
+                let count: usize = msg_send![&sublayers, count];
+                (0..count)
+                    .filter(|&at| {
+                        let sublayer: *mut AnyObject = msg_send![&sublayers, objectAtIndex: at];
+                        let metal: bool = msg_send![sublayer, isKindOfClass: class!(CAMetalLayer)];
+                        metal
+                    })
+                    .count()
+            }
         }
 
         /// What the close button sends: `performClose:`, which asks the delegate, and so
@@ -1069,6 +1178,21 @@ mod os {
             unsafe { IsWindowVisible(hwnd(window)) != 0 }
         }
 
+        /// Not driven here: the occluded window's case occludes it by minimising alone.
+        pub fn order_out(_: &Window, _: bool) -> bool {
+            false
+        }
+
+        /// Not driven here, as `order_out`.
+        pub fn cover(_: &Window, _: bool) -> bool {
+            false
+        }
+
+        /// Not read here: the case prints the occlusion as unreported.
+        pub fn is_occluded(_: &Window) -> Option<bool> {
+            None
+        }
+
         /// Whether the calling thread has the priority `ThreadClass::Present` asks for.
         pub fn in_the_present_class() -> Option<bool> {
             // SAFETY: the pseudo-handle of the calling thread, which is always valid.
@@ -1087,6 +1211,18 @@ mod os {
 
         pub fn is_shown(_: &Window) -> bool {
             unimplemented!("no window test runs on this operating system")
+        }
+
+        pub fn order_out(_: &Window, _: bool) -> bool {
+            unimplemented!("no window test runs on this operating system")
+        }
+
+        pub fn cover(_: &Window, _: bool) -> bool {
+            unimplemented!("no window test runs on this operating system")
+        }
+
+        pub fn is_occluded(_: &Window) -> Option<bool> {
+            None
         }
 
         pub fn in_the_present_class() -> Option<bool> {
