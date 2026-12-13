@@ -163,8 +163,8 @@ impl LightRecord {
     /// - `None` where the range or the intensity is not finite or is not above zero,
     ///   where a colour channel is not finite or none is above zero, where the rotation
     ///   has a component that is not finite or a squared length of zero, for a spot
-    ///   whose outer angle is not finite or is not above zero, and where the range, or
-    ///   every channel of the colour, is zero as the nearest `f32`.
+    ///   whose outer angle is not finite or is not above zero, and where the range's
+    ///   square, or every channel of the colour, is zero as an `f32`.
     /// - `position` is the transform's. `range` is the light's, as the nearest `f32`; a
     ///   range above the largest `f32` as that.
     /// - `colour` is each channel of `color`, a channel below zero as zero, times
@@ -200,7 +200,7 @@ impl LightRecord {
         // The rule again after the casts: a record that lights nothing would still take a
         // slot of the capacity and of each bin it reaches.
         let range = range.min(largest) as f32;
-        if range <= 0.0 || !colour.iter().any(|&c| c > 0.0) {
+        if range * range <= 0.0 || !colour.iter().any(|&c| c > 0.0) {
             return None;
         }
         let (cone_scale, cone_offset, direction) = match light.kind {

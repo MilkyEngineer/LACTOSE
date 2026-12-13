@@ -508,6 +508,7 @@ fn a_light_that_rounds_to_nothing_has_no_record() {
     let position = at([0, 0, 0], [0.0, 0.0, 0.0]);
     let cases = [
         ("a range of 1e-50", point_light([1.0; 3], 1.0, 1.0e-50)),
+        ("a range whose square is zero", point_light([1.0; 3], 1.0, 1.0e-30)),
         ("a colour of 1e-46", point_light([1.0e-46; 3], 1.0, 5.0)),
         ("an intensity of 1e-300", point_light([1.0; 3], 1.0e-300, 5.0)),
     ];
@@ -515,7 +516,7 @@ fn a_light_that_rounds_to_nothing_has_no_record() {
         assert_eq!(LightRecord::of(&placed(light, position, UNTURNED)), None, "{what}");
     }
     // One channel above zero as an `f32` is a record.
-    let dim = point_light([1.0e-46, 0.0, 1.0], 1.0, 1.0e-40);
+    let dim = point_light([1.0e-46, 0.0, 1.0], 1.0, 1.0);
     let record = LightRecord::of(&placed(dim, position, UNTURNED)).expect("a dim light");
     assert!(record.range > 0.0 && record.colour == [0.0, 0.0, 1.0], "{record:?}");
 }

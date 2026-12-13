@@ -1192,11 +1192,11 @@ fn the_first_frames_compile_one_plan_and_vacate_every_line_before_the_scatter() 
     });
 }
 
-/// A full pass and an incremental pass that write the same rows, and leave no row unwritten,
-/// record the same frame: the same scatter over the same bytes of the ring, and every other
-/// command alike but for the handles' generations, each rig's own. `SceneStats` counts no row the scatter wrote, so the two are compared where
-/// every command is recorded. `device::cull`'s reading of the frame's time moves every
-/// moving row by a full pass and some of them by an incremental one.
+/// A full pass and an incremental pass that write the same rows, and leave no row unwritten, record
+/// the same frame: the same scatter over the same bytes of the ring, and every other command alike
+/// but for the handles' generations, each rig's own. `SceneStats` counts no row the scatter wrote,
+/// so the two are compared where every command is recorded. `device::cull`'s reading of the frame's
+/// time moves every moving row by a full pass and some of them by an incremental one.
 #[test]
 fn a_full_and_an_incremental_pass_of_the_same_rows_record_the_same_frame() {
     use lactose_present_api::{ExtractPass, InstanceSink};
