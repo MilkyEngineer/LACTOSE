@@ -1465,9 +1465,6 @@ pub(crate) mod tests {
         (server, store)
     }
 
-    /// A wait that runs out keeps what its polls put into the frame: region 1's bundle,
-    /// in the failed step's frame, is in the next step's, which loads both regions once
-    /// region 2's asset is published. Dropped instead, region 1 would wait in no frame.
     /// *The wait's race*: the wait wakes when a task of the driver's own ends, not at its
     /// timer. Every asset of the pinned region is published before its first hold, so each
     /// step of its load (the first hold, the stage, the set's hold, the bundle) ends on a
@@ -1513,6 +1510,37 @@ pub(crate) mod tests {
         executor.shutdown();
     }
 
+    /// *The wait's race*, the bundle's spawn alone in its poll: region 2's set waits on
+    /// `LATE`, published 200 ms into the step, which wakes no one. The timer's poll at two
+    /// seconds finds it and spawns the bundle and nothing else, so only the bundle's wake
+    /// ends the step before the timer's second round, at four.
+    #[test]
+    fn a_bundle_spawned_alone_in_its_poll_wakes_the_wait() {
+        let executor = Executor::builder().frame_workers(2).background_workers(1).build().unwrap();
+        let (mut server, store) = two_pinned(&executor);
+        server.core.poll = Duration::from_secs(2);
+        let publisher = {
+            let store = Arc::clone(&store);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                store.publish(UntypedHandle::new(LATE, AssetVersion::from_bits(1).unwrap(), Late));
+            })
+        };
+        let began = Instant::now();
+        let (next, out) = executor.block_on(server.step(&executor, TickInput::default())).unwrap();
+        let took = began.elapsed();
+        publisher.join().unwrap();
+        assert!(out.failures.is_empty(), "{out:?}");
+        let regions: Vec<RegionId> = next.simulation().world().regions().collect();
+        assert_eq!(regions, [RegionId(1), RegionId(2)]);
+        assert!(took < Duration::from_millis(3500), "the bundle waited a timer round: {took:?}");
+        next.shutdown();
+        executor.shutdown();
+    }
+
+    /// A wait that runs out keeps what its polls put into the frame: region 1's bundle,
+    /// in the failed step's frame, is in the next step's, which loads both regions once
+    /// region 2's asset is published. Dropped instead, region 1 would wait in no frame.
     #[test]
     fn a_wait_that_runs_out_carries_its_frame_into_the_next_step() {
         let executor = Executor::builder().frame_workers(2).background_workers(1).build().unwrap();
@@ -1733,6 +1761,26 @@ pub(crate) mod tests {
         assert_eq!(loaded_seed(&server), Some(1));
         assert!(store.stats().holds >= 1, "the driver holds region 1");
         (server, store)
+    }
+
+    /// *The wait's race*, a release alone in its poll: a `Lockstep` step unloads region 1,
+    /// which the driver holds. The next step's wait polls the diff, whose end spawns the
+    /// release of the region's holds and nothing else, and the wait settles only when the
+    /// release ends: at once with the release's wake, at the timer's first round without it.
+    #[test]
+    fn a_release_spawned_alone_in_its_poll_wakes_the_wait() {
+        let executor = Executor::builder().frame_workers(2).background_workers(1).build().unwrap();
+        let (server, store) = loaded_from_save(&executor, StreamPace::Lockstep);
+        let mut server = step(&executor, server, frame(true, None));
+        assert_eq!(loaded_seed(&server), None);
+        server.core.poll = Duration::from_secs(5);
+        let began = Instant::now();
+        let server = step(&executor, server, TickInput::default());
+        let took = began.elapsed();
+        assert_eq!(store.stats().holds, 0, "the release ended inside the wait");
+        assert!(took < Duration::from_millis(2500), "the release waited a timer round: {took:?}");
+        server.shutdown();
+        executor.shutdown();
     }
 
     /// C17: under `Directed`, one frame unloads region 1, which the driver loaded from a

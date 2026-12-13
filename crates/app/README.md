@@ -2463,8 +2463,8 @@ D175" names what holds it.
   lifecycle of `lactose-sim` decides what is wanted, from the anchors, the pinned regions
   and the `StreamingTarget`s; the driver answers. Under `Directed` a world loads what its
   frames carry, as before D175, and the driver's part is the records of the regions that
-  unload and the regions of a `Start::Loaded` (*A caller's bundles*). A prediction world and a `Client` world have no driver (*The remote client*,
-  below).
+  unload and the regions of a `Start::Loaded` (*A caller's bundles*). A prediction world
+  and a `Client` world have no driver (*The remote client*, below).
 - **A region's load, in order.** `request(region, urgency)` records the request and does
   no more. Each step below begins from `Streamer::poll`, on the task that drives the
   frame; what runs elsewhere says so.
@@ -2498,9 +2498,10 @@ D175" names what holds it.
      (`StreamStats::tables_moved`) and logged at `info`; the region loads with the
      store's. A resume from an in-memory `SavedWorld`, whose regions are records and not
      sections, is neither compared nor counted: it loads with the store's table too, and
-     nothing says whether that table moved. On a background task: `Loader::bundle(&staged.records, baseline, mode,
-     Some(pinned))`, `mode` being `Frozen` under `Anchored`, where the policy decides
-     from then on, and `Simulated` for a `Start::Loaded` region under `Directed`.
+     nothing says whether that table moved. On a background task:
+     `Loader::bundle(&staged.records, baseline, mode, Some(pinned))`, `mode` being `Frozen`
+     under `Anchored`, where the policy decides from then on, and `Simulated` for a
+     `Start::Loaded` region under `Directed`.
   6. The next `poll` puts the bundle into `TickInput::loaded`. So a region the driver
      loads never enters a tick without the table of its whole set, and never before every
      asset of the set is published and resident (decision 5.11; the plan's proof for
@@ -3861,7 +3862,7 @@ row is still owed. The third is what its brief holds it to beside the tests.
 | Only lookups on the frame's task, and of pure work only the inline replacement of a caller's entry under `Directed`; the store's steps on `WorkerClass::Background` tasks alone; a handle polled with a no-op waker or the wait's own, never `block_on` on a worker | *Threads* |
 | A hold task's body is the one `hold` call and a release task's one `release` for each name, a replaced hold's among them, with nothing awaited but the hold tasks moved into a release; no task that may return a name is dropped; one hold task for a region; a new hold's name arrives before the release of the hold it replaces; a loaded region's own hold is released by its unload alone; `Drop` moves every name, every hold task and every release in flight into one detached background task, which awaits those releases before its own | *Holds* |
 | The generation read once in a poll, before any look; a `Failed` acted on only from the second `pinned`, read after `newest` of every asset of the set answered something other than `Pending`; failures sorted after the wait, each distinct failure once for a region | *A poll*, *Failures*, *What the wait makes of its polls* |
-| The wait races the driver's own handles against the timer, and a poll that spawns a task wakes the wait's waker, so that only the store's publications wait a timer round: a crate-private choice, measured at about a millisecond a stage otherwise. `server::tests::a_wait_wakes_when_the_drivers_tasks_end_not_at_its_timer` holds it, with five seconds between the timer's polls | *Determinism* |
+| The wait races the driver's own handles against the timer, and a poll that spawns a task wakes the wait's waker, so that only the store's publications wait a timer round: a crate-private choice, measured at about a millisecond a stage otherwise. `server::tests::a_wait_wakes_when_the_drivers_tasks_end_not_at_its_timer` holds it, with five seconds between the timer's polls; `a_bundle_spawned_alone_in_its_poll_wakes_the_wait` and `a_release_spawned_alone_in_its_poll_wakes_the_wait` hold the bundle's wake and the release's, each the only spawn of its poll | *Determinism* |
 | The last reference to an unloaded region's baseline and, at the driver's end, its tables, baselines and its `Arc` of the store, dropped in the task that releases and not on the frame's task. A replaced table kept until the first poll that finds in its `input`, at the poll's start and before it adds an entry, no `assets` entry the driver made for the table's region, a failed step leaving the entry in `input`, and then moved into a background task. D1 of the fourth diff review: a step that fails before its sync point and a poll that then replaces the entry with a third table, after which the first table is still kept, the second is moved in that poll, and the first is moved only by the poll after the step that carried the third; the driver drops no table on the frame's task. At the driver's end, the tables and baselines dropped after the last release and the store's `Arc` last, in that one task | *Threads* |
 | The stream tests under an executor from `ExecutorBuilder::chaos` (`shuffle_steals`, `inject_yields`) with `--stress-count`, at one worker and at four, `uptime` recorded before and after; Miri and stress for any atomic or `unsafe` the lane adds, which the contract says is none | *Threads* |
 | `Headless::start` awaits every `Mount` before it asks the store for anything, the layout's request included, and before the world is built; SOUR's sessions run the store with `MemoryBudget::UNBOUNDED`, and with the IO window set before the first hold and never changed; the wait's two checks, each an `error` log, a counter and a `debug_assert!`; every helper that opens a SOUR recorder for a world of this crate's asserts `StreamPace::Lockstep` first | *What `Lockstep` asks of the store*, *What the wait checks* |
