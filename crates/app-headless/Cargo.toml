@@ -25,5 +25,9 @@ game-sim.workspace = true
 # section 3, "traced from day one").
 tracing-subscriber.workspace = true
 
+[dev-dependencies]
+# The subprocess test's cooked directory, written with `PackBuilder`.
+lactose-asset.workspace = true
+
 [lints]
 workspace = true

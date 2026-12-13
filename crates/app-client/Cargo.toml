@@ -53,6 +53,9 @@ tracing-subscriber.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+# The streaming tests cook `field-500k` and `streaming` in memory from their scene sources
+# (D178, D181). A leaf, which only a leaf names: this crate is one.
+lactose-cook.workspace = true
 # `remote-upload-5k`'s slots, and the interpolation buffer it samples.
 lactose-net-api.workspace = true
 lactose-net-host.workspace = true
@@ -64,6 +67,9 @@ lactose-physics-rapier.workspace = true
 rayon.workspace = true
 # The components and resources of the measurements' scenes, declared in tests alone.
 lactose-reflect.workspace = true
+# The scene sources of `field-500k` and `streaming`, and the builder whose block a region's
+# cooked block equals byte for byte (D178).
+lactose-scene-gen.workspace = true
 # The device criterion 3(c) and the null run step the render side on.
 lactose-rhi-null.workspace = true
 

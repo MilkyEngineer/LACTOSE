@@ -764,6 +764,7 @@ version = "0.0.0"
 dependencies = [
  "game-sim",
  "lactose-anim",
+ "lactose-asset",
  "lactose-asset-api",
  "lactose-bundle",
  "lactose-core",
@@ -798,6 +799,7 @@ dependencies = [
  "lactose-asset",
  "lactose-asset-api",
  "lactose-bundle",
+ "lactose-cook",
  "lactose-core",
  "lactose-ecs",
  "lactose-input-host",
@@ -816,6 +818,7 @@ dependencies = [
  "lactose-rhi-api",
  "lactose-rhi-null",
  "lactose-rhi-vulkan",
+ "lactose-scene-gen",
  "lactose-sim",
  "lactose-task",
  "libc",
@@ -830,6 +833,7 @@ version = "0.0.0"
 dependencies = [
  "game-sim",
  "lactose-app",
+ "lactose-asset",
  "lactose-asset-api",
  "lactose-bundle",
  "lactose-core",
