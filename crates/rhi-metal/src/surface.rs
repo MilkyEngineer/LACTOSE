@@ -74,9 +74,10 @@ fn object(layer: &CAMetalLayer) -> &AnyObject {
 
 /// Sets the layer's colour space to sRGB, so that Core Animation matches the bytes a present
 /// writes, sRGB-encoded (`lactose-rhi-api`'s swapchain image), to the display's colour space,
-/// as MoltenVK does for a swapchain of `SRGB_NONLINEAR`. Without one, the layer's default,
-/// the bytes reach the display unmatched, more saturated on a wide-gamut panel. In the
-/// caller's transaction.
+/// as MoltenVK does for a swapchain of `SRGB_NONLINEAR`. A new layer's colour space is nil,
+/// under which the bytes would reach a wide-gamut panel unmatched; on macOS 27.2.1 the set of
+/// `BGRA8Unorm` already makes it sRGB, and this set holds it so on any release whose default
+/// differs. In the caller's transaction.
 fn set_srgb(layer: &CAMetalLayer) {
     // SAFETY: `SRGB` is CoreGraphics' constant name of the sRGB space, which the call takes
     // and returns a colour space of, retained for the caller, or null for a name it lacks.

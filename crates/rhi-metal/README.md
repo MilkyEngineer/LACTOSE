@@ -232,14 +232,16 @@ role's queue. A device has one swapchain at a time; a second is refused (`swapch
   (`present-queue`). Its usage is a colour attachment alone, the layer `framebufferOnly`, as the
   contract names a swapchain's images; the `swapchain-copies` feature adds both copies and turns
   `framebufferOnly` off, for the window tests' readback.
-- **The format** is `Format::Bgra8Unorm`, the layer's `BGRA8Unorm`, and the layer's `colorspace`
-  is sRGB (CoreGraphics' `kCGColorSpaceSRGB`, set in `configure` of `src/surface.rs`), so that
-  Core Animation matches the bytes a present writes from sRGB to the display's colour space, as
-  MoltenVK does for the Vulkan backend's `SRGB_NONLINEAR`; with none set, the layer's default,
-  the bytes would reach a wide-gamut panel unmatched. The client's present pass copies its lit
-  target, whose bytes the lighting stage wrote through the sRGB transfer function
-  (`lactose-renderer`'s `LightHeader::display`), so the image holds sRGB-encoded bytes in a
-  UNORM format, as the contract's swapchain image does.
+- **The format** is `Format::Bgra8Unorm`, the layer's `BGRA8Unorm`, and the layer's `colorspace` is
+  sRGB (CoreGraphics' `kCGColorSpaceSRGB`, set in `configure` of `src/surface.rs`), so that Core
+  Animation matches the bytes a present writes from sRGB to the display's colour space, as MoltenVK
+  does for the Vulkan backend's `SRGB_NONLINEAR`. A new layer's colour space is nil, under which the
+  bytes would reach a wide-gamut panel unmatched; on the M1 (macOS 27.2.1) the set of `BGRA8Unorm`
+  already makes it sRGB, read back before any colour space is set, so the explicit set changes
+  nothing there and holds the layer so where a release's default differs. The client's present pass
+  copies its lit target, whose bytes the lighting stage wrote through the sRGB transfer function
+  (`lactose-renderer`'s `LightHeader::display`), so the image holds sRGB-encoded bytes in a UNORM
+  format, as the contract's swapchain image does.
   `the_layer_is_colour_matched_from_srgb` reads the colour space back from a headless layer.
 - **Present** is the present role's submit, on the present queue. It walks the records as
   `lactose-rhi-vulkan`'s present does (`Records::release`): once the submit is released it is
