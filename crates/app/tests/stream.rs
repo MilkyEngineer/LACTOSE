@@ -80,6 +80,10 @@ struct Gated {
     held_back: u64,
     /// The `release` calls made.
     releases: u64,
+    /// While set, a `release` call waits inside the gate before it reaches the store, as
+    /// `holding` keeps a `hold` call; the calls waiting now.
+    releasing: bool,
+    releases_held_back: u64,
     /// Each `hold` call's set as it reached the store, and each `release` call's hold's
     /// set, in call order: `true` for a hold.
     log: Vec<(bool, AssetSet)>,
@@ -175,6 +179,21 @@ impl Gate {
     /// The `release` calls made so far.
     fn releases(&self) -> u64 {
         self.state().releases
+    }
+
+    /// Keeps every `release` call waiting from now until [`Gate::let_releases_in`].
+    fn hold_releases_back(&self) {
+        self.state().releasing = true;
+    }
+
+    fn let_releases_in(&self) {
+        self.state().releasing = false;
+        self.opened.notify_all();
+    }
+
+    /// The `release` calls waiting at the gate now.
+    fn releases_held_back(&self) -> u64 {
+        self.state().releases_held_back
     }
 
     /// Answers the next look that meets [`BeforeAmendment`]'s case as it says.
@@ -315,6 +334,11 @@ impl AssetResidency for Gate {
             state.log.push((false, set));
         }
         state.releases += 1;
+        state.releases_held_back += 1;
+        while state.releasing {
+            state = self.opened.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+        state.releases_held_back -= 1;
         drop(state);
         self.inner.release(hold)
     }

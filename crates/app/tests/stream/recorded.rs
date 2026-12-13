@@ -32,10 +32,10 @@ static RECORDED: Game = Game { name: "recorded", crates: &[], order: None, sessi
 const TICKS: u32 = 8;
 
 /// A step, polled after `between` has run, its polls counted.
-struct Driven<'a, F> {
-    step: F,
-    between: &'a mut dyn FnMut(),
-    polls: u32,
+pub(super) struct Driven<'a, F> {
+    pub(super) step: F,
+    pub(super) between: &'a mut dyn FnMut(),
+    pub(super) polls: u32,
 }
 
 impl<F: Future + Unpin> Future for Driven<'_, F> {

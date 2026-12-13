@@ -123,6 +123,10 @@ fn two_regions_refused_in_overlapping_tries_are_each_tried_once_more_in_order() 
         panic!("A's first refusal alone: {:?}", frame.refusals);
     };
     assert_eq!(refused_store(&driver), 2, "A's second refusal is not reported again");
+    let failures = &input.failures;
+    assert!(!failures.is_empty(), "A's refusal enters");
+    let once = failures.iter().enumerate().all(|(at, failure)| !failures[..at].contains(failure));
+    assert!(once, "a failure of a region's try enters once, not at each try: {failures:?}");
     let (a, b) = (tries_at(&content, A), tries_at(&content, B));
     assert_eq!((a.len(), b.len()), (2, 2), "each tried once more");
     assert!(a[1] < b[1], "in Order: A's owed try first");

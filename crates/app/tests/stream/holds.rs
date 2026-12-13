@@ -27,6 +27,50 @@ fn a_cancel_while_the_first_hold_is_gated_leaves_no_hold() {
     assert_eq!(content.cooked.store.stats().holds, 0);
 }
 
+/// *A hold task's body is the one `hold` call*: while the release of an unloaded region's
+/// holds waits inside the store's `release`, a region requested after it is held, its own
+/// holds taken and its set pinned, and it enters; nothing the hold's task awaits is a
+/// release.
+#[test]
+fn a_region_requested_while_a_release_waits_in_the_store_is_held_and_enters() {
+    let content = content(&[A, B]);
+    let executor = executor();
+    let mut driver = driver(&executor, &content, StreamBudget::UNBOUNDED, None, StreamPace::Free);
+    driver.request(B, near(1));
+    let mut input = TickInput::default();
+    assert_eq!(settle(&mut driver, &mut input).entered, [B]);
+    accept(&mut driver, &input);
+
+    content.gate.hold_releases_back();
+    driver.unloaded(export_of(B, &content.baselines[&B]));
+    let mut input = TickInput::default();
+    wait_until(&mut driver, &mut input, || content.gate.releases_held_back() > 0);
+    let holds = content.gate.holds();
+    driver.request(A, near(1));
+    let mut input = TickInput::default();
+    for _ in 0..5_000 {
+        if input.loaded.contains_key(&A) {
+            break;
+        }
+        driver.poll(&mut input).unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let (entered, held, waiting) = (
+        input.loaded.contains_key(&A),
+        content.gate.holds() - holds,
+        content.gate.releases_held_back(),
+    );
+    // Let go before any assertion, so a failure ends the test rather than its drop waiting.
+    content.gate.let_releases_in();
+    assert!(entered, "A entered while B's release waited");
+    assert!(held >= 2, "A's baseline and its set held: {held}");
+    assert!(waiting > 0, "B's release still waited in the store");
+    accept(&mut driver, &input);
+    settle(&mut driver, &mut TickInput::default());
+    drop(driver);
+    eventually(|| content.cooked.store.stats().holds == 0);
+}
+
 /// *A new hold before the release of the one it replaces*: an urgency that rises while the
 /// region's set is loading takes the new hold first, so the store cancels nothing the older
 /// hold alone wanted, and the region enters when its load ends.
