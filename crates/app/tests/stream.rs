@@ -36,6 +36,7 @@ use lactose_reflect::Registry;
 use lactose_sim::{RegionExport, RegionUrgency, ResidentAssets, TickInput};
 use lactose_task::Executor;
 
+mod checks;
 mod failures;
 mod holds;
 mod order;
