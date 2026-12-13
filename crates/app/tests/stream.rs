@@ -41,6 +41,7 @@ mod failures;
 mod holds;
 mod order;
 mod recorded;
+mod reload;
 mod retries;
 mod scene_order;
 

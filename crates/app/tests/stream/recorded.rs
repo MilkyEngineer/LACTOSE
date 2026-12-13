@@ -16,7 +16,8 @@ use std::num::NonZeroU32;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use lactose_app::{Game, Start, WorldConfig, build_server};
+use lactose_app::{Game, Server, Start, WorldConfig, build_server};
+use lactose_ecs::LayoutConfig;
 use lactose_sim::harness::{ChunkCapacity, layout_mode};
 use lactose_sim::{RegionAtlas, RegionControl};
 
@@ -68,9 +69,8 @@ struct Recorded {
     loaded: Vec<RegionId>,
 }
 
-/// One session of [`TICKS`] steps under the runner's configuration, recorded as `name`, with
-/// `last`'s answers held back in the first wait until the other region's set has answered.
-fn session(runner: &Session, name: &str, last: RegionId) -> Recorded {
+/// The executor and the chunk layout of a session under the runner's configuration.
+pub(super) fn configured(runner: &Session) -> (Executor, LayoutConfig) {
     let config = *runner.config();
     let layout = match config.layout {
         Layout::Production => layout_mode(ChunkCapacity::Production, 0),
@@ -86,21 +86,33 @@ fn session(runner: &Session, name: &str, last: RegionId) -> Recorded {
         chaos: config.chaos_seed.map(chaos),
         ..Workers::default()
     };
-    let executor = start_executor(workers).unwrap();
-    let content = content_naming(&[A, B], &[(B, bad(1)), (B, bad(2))]);
-    let atlas = RegionAtlas::from_layout(&content.cooked.layout).unwrap();
-    let regions = RegionControl::Anchored { atlas, pinned: BTreeSet::from([A, B]) };
-    let mut world = WorldConfig { layout: layout.unwrap(), regions, ..WorldConfig::headless() };
-    world.stream.pace = StreamPace::Lockstep;
-    let mut server =
-        build_server(&executor, &RECORDED, world, Start::Fresh, content.cooked.clone()).unwrap();
-    let applied = RunConfig {
-        workers: config
+    (start_executor(workers).unwrap(), layout.unwrap())
+}
+
+/// The configuration a session under `runner` applied, for its recorder.
+pub(super) fn applied(runner: &Session, executor: &Executor, server: &Server) -> RunConfig {
+    RunConfig {
+        workers: runner
+            .config()
             .workers
             .map(|_| NonZeroU32::new(executor.frame_worker_count()).expect("at least one worker")),
         layout: applied_layout(server.simulation().world().layout()).unwrap(),
         chaos_seed: executor.chaos_config().map(|chaos| chaos.seed),
-    };
+    }
+}
+
+/// One session of [`TICKS`] steps under the runner's configuration, recorded as `name`, with
+/// `last`'s answers held back in the first wait until the other region's set has answered.
+fn session(runner: &Session, name: &str, last: RegionId) -> Recorded {
+    let (executor, layout) = configured(runner);
+    let content = content_naming(&[A, B], &[(B, bad(1)), (B, bad(2))]);
+    let atlas = RegionAtlas::from_layout(&content.cooked.layout).unwrap();
+    let regions = RegionControl::Anchored { atlas, pinned: BTreeSet::from([A, B]) };
+    let mut world = WorldConfig { layout, regions, ..WorldConfig::headless() };
+    world.stream.pace = StreamPace::Lockstep;
+    let mut server =
+        build_server(&executor, &RECORDED, world, Start::Fresh, content.cooked.clone()).unwrap();
+    let applied = applied(runner, &executor, &server);
     let mut recorder = runner.recorder(name, &applied).map_err(protocol_error).unwrap();
 
     let closed = content.faults.close();
