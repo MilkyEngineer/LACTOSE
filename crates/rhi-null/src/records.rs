@@ -565,7 +565,8 @@ impl Records {
     /// progress, every pending promise and the submit's own waits and earlier signals on
     /// it; every pending promise of it is ordered before the signal, a promise pending
     /// until the caller has seen its submit, not until it runs; and while a host signal of
-    /// it is in progress, the submit waits for that signal's value.
+    /// it is in progress and its value is not reached, the submit waits for that signal's
+    /// value.
     pub(crate) fn check_points(
         &self,
         queue: usize,
@@ -597,7 +598,10 @@ impl Records {
             if earlier.any(|other| other.value >= signal.value) {
                 return Err(refuse("not above the submit's own earlier signal"));
             }
-            if let Some(mark) = timeline.mark {
+            // A mark the timeline's value has reached holds back no submit. On null the value
+            // reaches it only in the second hold, which clears it; a device backend's read can
+            // fold it in before then, and its records keep this rule too.
+            if let Some(mark) = timeline.mark.filter(|&mark| mark > timeline.value) {
                 if signal.value <= mark {
                     return Err(refuse("not above a host signal in progress"));
                 }

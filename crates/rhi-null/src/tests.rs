@@ -139,6 +139,34 @@ fn a_wait_only_submit_2_31_below_a_marked_host_signal_is_refused() {
     assert_eq!(device.timeline_value(timeline).expect("a read"), marked);
 }
 
+/// A host signal's value known reached before its second hold holds back no submit: one that
+/// waits for that value and one that does not are both accepted. That is the rule
+/// `lactose-rhi-api`'s README states ("Timelines"), and what the conformance suite expects of
+/// every backend; the suite cannot make the case, since only a hook inside `signal_timeline`
+/// stops a call between its driver call and its second hold. On null the value lands only in
+/// the second hold, so no call reaches this state, and the hook sets it by hand where a device
+/// backend's read would fold it in; `lactose-rhi-vulkan`'s and `lactose-rhi-metal`'s records
+/// tests of the same name reach it through a read.
+#[test]
+fn a_host_signal_known_reached_before_its_second_hold_holds_back_no_submit() {
+    let device = device(QueueLayout::ONE, false);
+    let timeline = device.create_timeline(0).expect("a timeline");
+    let out = between(&device, Between::HostSignal, move |twin| {
+        let mut records = twin.shared().records();
+        records.timelines.get_mut(timeline).expect("the timeline").value = 1;
+        drop(records);
+        (
+            submit(twin, G, &[at(timeline, 1)], &[at(timeline, 2)]),
+            submit(twin, G, &[], &[at(timeline, 3)]),
+        )
+    });
+    device.signal_timeline(at(timeline, 1)).expect("the host signal");
+    let (waited, unwaited) = taken(&device, &out);
+    waited.expect("a signal that waits for the host signal's value");
+    unwaited.expect("a signal once the host signal's value is known reached");
+    assert_eq!(device.timeline_value(timeline).expect("a read"), 3);
+}
+
 fn sampled(device: &NullDevice) -> ImageHandle {
     let desc = ImageDesc {
         label: "unit",

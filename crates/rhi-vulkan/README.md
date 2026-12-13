@@ -567,7 +567,9 @@ drivers: MoltenVK under Metal API and shader validation as well, and KosmicKrisp
   write, a destroy at once after a wait with the queue behind, a failed submit's point
   signalled from the host after another queue's submit was ordered through its promise or
   its wait, which no device test can provoke since no driver's submit fails on demand, a
-  wait-only submit 2^31 below a marked host signal, a stale read folded at a late hold, a
+  wait-only submit 2^31 below a marked host signal, a host signal's value folded in between
+  its driver call and its second hold, by the submit's own read or another call's, after
+  which its mark holds back no submit, a stale read folded at a late hold, a
   wait that reaches two submits of one queue), and host signals racing on threads over one
   timeline, which stays behind the driver. In `src/table.rs`: a replaced or removed value
   dropped after its entry's lock, and a handle resolving to its own value or none across
