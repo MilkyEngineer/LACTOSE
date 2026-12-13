@@ -356,15 +356,16 @@ leaves to this backend:
   puts at exactly the limit, a 0.5 m sheet on the lattice, off it, and moved by an offset
   its vertices round, and 32 equal triangles, hold no more manifolds in one pair than the
   limit, and on the equal triangles exactly the limit; the sheets reach it too, under a ball
-  centred on a vertex. The count is the cube's own, so the cube's edge over the reach,
-  0.01 m, is all that keeps the solver's count at or below it, and a second mesh holds that:
-  a sheet whose cells are half the cube's edge and 1/64 m, 0.640625 m, so that two of them
-  are just over the edge, counts 18, and no ball on it holds more than 18. With the
-  prediction distance raised from 0.02 to 0.05 a ball centred on a vertex of that sheet
-  reaches four cells a side and holds 32, and the test fails; with `DENSITY_EDGE` shortened
-  to 0.875 m, below the reach, the sheet's cells follow it, the sheet still counts 18 and a
-  ball holds 32, and the test fails. The test makes the cook's call, with `DENSITY_LIMIT`.
-  The two figures are provisional, and `budgets` sets them.
+  centred on a vertex. The count is the cube's own, so the cube's edge over the reach is all
+  that keeps the solver's count at or below it, and a second mesh holds that: a sheet whose
+  cells are half the cube's edge and 1/1024 m, 0.6259765625 m, so that two of them are 1/512 m
+  over the edge, counts 18, and no ball on it holds more than 18. A ball centred on a
+  vertex meets a fourth cell a side once its reach is two cells, so the test fails for any
+  reach more than 1/512 m over the cube's edge. With the prediction distance raised from
+  0.02 to 0.035 or to 0.05, or with `DENSITY_EDGE` set to 1.22 m or to 0.875 m, the sheet's
+  cells following it, the sheet still counts 18, a ball on one of its vertices holds 32, and
+  the test fails. The test makes the cook's call, with `DENSITY_LIMIT`. The two figures are
+  provisional, and `budgets` sets them.
 - **`structure_hash`** is `xxh64`, seed zero, of the `TriMesh`'s postcard encoding at the
   pin (`parry3d-f64` 0.31.1 with its `serde-serialize` feature), taken once at the build:
   the `Bvh` first, its nodes in storage order (each wide node's two halves, a node's

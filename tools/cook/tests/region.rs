@@ -535,14 +535,18 @@ fn sheet() -> Vec<(String, Vec<u8>)> {
     gltf.files("sheet")
 }
 
-/// A sheet at the limit cooks wherever it is placed: one listed source of 0.5 m cells, 16 a
-/// side, placed three times apart in `HOME`, each by a translation its placed vertices round:
-/// unturned, turned a quarter about +y and turned a quarter about -y. The turns round the
-/// sheet's rows too, each off its place by an ulp or so. The region cooks, and its collision
-/// counts the limit. With the count's earlier window, 1.5 m and open on its far side, the
-/// turned placements counted 34 and the cook refused them; the unturned one counted 32.
+/// A level sheet at the limit cooks wherever it is moved or turned about the vertical: one
+/// listed source of 0.5 m cells, 16 a side, placed three times apart in `HOME`, each by a
+/// translation its placed vertices round: unturned, turned a quarter about +y and turned a
+/// quarter about -y. The turns round the sheet's rows too, each off its place by an ulp or so.
+/// The region cooks, and its collision counts the limit. A sheet placed tilted is not held
+/// here: turned 45 degrees about x it counts 40, and the cook refuses it. The translations were
+/// chosen by a probe so that the count's earlier window, 1.5 m and open on its far side, also
+/// fails here: under it the three placements count 32, 34 and 36 at their greatest, and the
+/// cook refuses the region at the first cube over the limit it finds, which meets 34. The
+/// count's own tests and the solver's test in `lactose-physics-rapier` catch the window first.
 #[test]
-fn a_sheet_at_the_limit_cooks_wherever_it_is_placed() {
+fn a_level_sheet_at_the_limit_cooks_wherever_it_is_moved_or_turned() {
     let half = core::f64::consts::FRAC_1_SQRT_2;
     let mut scene = scene();
     scene["meshes"].as_array_mut().unwrap().push(json!("sheet.gltf"));

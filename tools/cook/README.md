@@ -610,8 +610,10 @@ What both are held to:
   solver's. The cook counts by `lactose-physics-api`'s `density_count`, given the rule's two
   figures. It answers whether a cube meets more than the limit, exactly, of the mesh as its
   vertices are placed and with no margin: the cook refuses what the sentence above refuses
-  and nothing else. So a sheet of 0.5 m cells, which counts 32, cooks wherever it is placed,
-  whether its placed vertices are exact or round. The count stops at the first cube over the
+  and nothing else. So a sheet of 0.5 m cells, which counts 32, cooks placed level, moved
+  anywhere and turned about the vertical, whether its placed vertices are exact or round.
+  Placed tilted it may not: turned 45 degrees about x, the sheet's boxes grow on y and a cube
+  meets 40 of them, and the cook refuses it. The count stops at the first cube over the
   limit, so a mesh far over it, as a drawn mesh of thousands of triangles listed under
   `collision` is, is refused at that cube and not counted whole (that crate's README has the
   times). The count is taken of a mesh the mesh rules accept, so the cook checks those
@@ -975,7 +977,7 @@ the SPIR-V and MSL of two hosts, and loads the macOS host's metallibs.
 | Of a source of two levels, the export reads level 0's triangles alone, in the mesh's order, and none of level 1's | `tests/collision.rs`, `the_export_reads_the_finest_level_alone` |
 | A region's collision is the kind's asset under `collision_name`, its ID `collision_asset`, in the region's asset set, golden, and loads through `CollisionMeshLoader` over Rapier's builder. It holds the region's static placements of a listed mesh in the scene source's order, each its mesh's export placed, the second's indices offset by the first's vertices: one turned a quarter, scaled and moved, one moved alone. A region with no static placement of a listed mesh has none | `tests/region.rs`, `the_collision_kind_writes_a_region_mesh_under_its_name` |
 | A region over the density rule is refused at the cook, by 33 equal triangles, once as one source and once as 33 placements of one triangle stacked, naming the scene source, the region by its ID and cell, and the first cube the count finds over the limit, its low corner and the boxes it meets, and nothing is written; 32 cook | `tests/region.rs`, `a_region_collision_over_the_density_rule_is_refused` |
-| A sheet at the rule's limit, 16 cells a side of 0.5 m, cooks wherever it is placed: three times in one region, each moved by a translation its placed vertices round, once unturned and once turned a quarter about each of +y and -y; its collision counts 32. With the count's earlier window, 1.5 m and open on its far side, the turned placements counted 34 and the cook refused them | `tests/region.rs`, `a_sheet_at_the_limit_cooks_wherever_it_is_placed` |
+| A level sheet at the rule's limit, 16 cells a side of 0.5 m, cooks wherever it is moved or turned about the vertical: three times in one region, each moved by a translation its placed vertices round, once unturned and once turned a quarter about each of +y and -y; its collision counts 32. A tilted sheet is not held: turned 45 degrees about x it counts 40. The translations were chosen by a probe so that the count's earlier window, 1.5 m and open on its far side, also fails here: under it the three placements count 32, 34 and 36 at their greatest, and the cook refuses at a cube that meets 34. The count's own tests and the solver's test catch the window first | `tests/region.rs`, `a_level_sheet_at_the_limit_cooks_wherever_it_is_moved_or_turned` |
 | The `collision` key's refusals: `null`, a number, an index past `meshes`, and one listed twice, each of the last two naming `collision` and the index | `tests/region.rs`, `each_refusal_of_the_collision_key` |
 | A placement that makes a triangle's three positions one point leaves the triangle out and writes its vertices; a region whose entering placements give no triangle is refused by the mesh rules, naming the region, and is not cooked to no asset | `tests/region.rs`, `a_placement_that_merges_positions_leaves_its_triangles_out` |
 | A static placement whose rotation is off unit length by just under the block's thousandth is placed by its rotation made unit | `tests/region.rs`, `a_rotation_off_unit_length_places_by_the_unit_rotation` |

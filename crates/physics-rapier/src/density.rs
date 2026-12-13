@@ -123,16 +123,17 @@ fn count(mesh: &MeshSource) -> u32 {
 }
 
 /// The cube's edge over the reach is all that keeps the solver's count at or below the
-/// cook's, so a sheet whose cells are half the edge and 1/64 m, two of them just over the
-/// edge, is held first: balls centred on a vertex and in a cell's middle hold no more than
-/// its count. Then on the 0.5 m sheet, on the lattice, off it by a dyadic offset and moved
+/// cook's, so a sheet whose cells are half the edge and 1/1024 m, two of them 1/512 m over
+/// the edge, is held first: balls centred on a vertex and in a cell's middle hold no more
+/// than its count. A ball on a vertex meets a fourth cell a side once its reach is two
+/// cells, so this fails for a reach more than 1/512 m over the cube's edge. Then on the 0.5 m sheet, on the lattice, off it by a dyadic offset and moved
 /// by an offset its vertices round, with balls centred on a vertex, a cell's middle and
 /// between, and on 32 equal triangles, each of which the count puts at exactly the limit,
 /// no pair holds more manifolds than the limit, and the ball on the equal triangles holds
 /// exactly the limit.
 #[test]
 fn a_body_holds_no_more_manifolds_than_the_density_rule_admits() {
-    let cell = DENSITY_EDGE / Scalar::from_u32(2) + s(1.0 / 64.0);
+    let cell = DENSITY_EDGE / Scalar::from_u32(2) + s(1.0 / 1024.0);
     let mesh = sheet(cell, [0.0, 0.0]);
     let own = count(&mesh);
     assert_eq!(own, 18, "a cube meets three cells a side");
