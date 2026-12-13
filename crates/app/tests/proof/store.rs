@@ -8,6 +8,7 @@ use lactose_app::{
     CookedWorld, SavedWorld, Server, Start, StoredRegion, WorldConfig, build_server,
     load as app_load,
 };
+use lactose_asset::RegionBaseline;
 use lactose_bundle::{ComponentData, Overlay, Record};
 use lactose_core::{
     ComponentKey, EntityRef, ErrorKind, NetId, PlayerId, PredictionKey, StableKey, Tick,
@@ -207,8 +208,57 @@ fn an_anchored_resume_matches_the_original_that_was_not_reloaded() {
         assert_eq!(counter(&resumed, key), counter(&original, key), "at {:?}", resumed.tick());
         assert_eq!(resumed.hash().expect("hash"), original.hash().expect("hash"));
     }
+    assert_eq!(resumed.stream().tables_moved, 0, "saved with the store's own table");
     original.shutdown();
     resumed.shutdown();
+    executor.shutdown();
+}
+
+/// The same world with its pinned region loaded from a caller's bundle, whose table is not
+/// the store's. The region's table is hashed, so a resume differs from the world that saved
+/// in its table and hash while its rows stay equal: the resumed region loads with the
+/// store's table, as D175 rules for a section's table, which cannot make the store serve
+/// the versions it names. Through a file the section's table is compared and counted; a
+/// `SavedWorld` with no file holds records, whose table the README does not compare.
+#[test]
+fn an_anchored_resume_saved_with_a_callers_table_loads_with_the_stores() {
+    let log = capture();
+    let executor = executor(2);
+    let content = Content::new();
+    let original = server(&executor, anchored([100]), Start::Fresh, &content);
+    let (original, _) = step(&executor, original, TickInput::default());
+    let (mut original, out) = step(&executor, original, load(&content, [100]));
+    assert!(out.failures.is_empty(), "{out:?}");
+    let table = |server: &Server| {
+        let world = server.simulation().world();
+        world.region_assets(RegionId(100)).map(|pinned| pinned.table().clone())
+    };
+    assert_eq!(table(&original), Some(table_of(RegionId(100))), "the caller's table");
+    let key = spawn_counter(&mut original, 100);
+    original = step(&executor, original, TickInput::default()).0;
+    let (mut original, saved) = save(&executor, original);
+    let bytes = executor.block_on(original.encode_save(&executor, saved.clone()));
+    let filed = app_load(&GAME, &bytes.expect("the save encodes")).expect("loads");
+    original = step(&executor, original, TickInput::default()).0;
+    let baseline = RegionBaseline::id(content.baseline.content_hash());
+
+    for (saved, counted) in [(filed, true), (saved, false)] {
+        let before = logged(&log, tracing::Level::INFO, "saved table is not the store's");
+        let resumed = server(&executor, anchored([100]), Start::Loaded(saved), &content);
+        let (resumed, out) = step(&executor, resumed, TickInput::default());
+        assert!(out.failures.is_empty(), "{out:?}");
+        assert_eq!(resumed.tick(), original.tick());
+        assert_eq!(resumed.stream().tables_moved, u64::from(counted));
+        let after = logged(&log, tracing::Level::INFO, "saved table is not the store's");
+        assert_eq!(after - before, usize::from(counted));
+        let stores = table(&resumed).expect("loaded with a table");
+        assert_ne!(Some(stores.clone()), table(&original));
+        assert!(stores.iter().any(|(id, _)| id == baseline), "the baseline's ID: {stores:?}");
+        assert_eq!(counter(&resumed, key), counter(&original, key), "the saved rows");
+        assert_ne!(resumed.hash().expect("hash"), original.hash().expect("hash"));
+        resumed.shutdown();
+    }
+    original.shutdown();
     executor.shutdown();
 }
 
