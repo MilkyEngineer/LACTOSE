@@ -8,13 +8,16 @@
 //! decision 5.1's fixed-frame mode for `FRAMES` steps, writes the last frame's dump into the
 //! directory `DUMP`, and holds the last frame to the CPU reference. `DIR` for `--shaders` is
 //! the cooked shaders' directory, which `cargo xtask gpu` writes under `target/gpu/shaders`.
-//! The cache file is `pipeline-cache.bin` in the working directory unless named. In either
-//! mode `--adapter NAME` makes the device on the adapter whose name contains `NAME`, the
-//! loader's first where it is not given, and `--extra-present-passes N`, a test and
-//! measurement knob, makes each present draw its image `N` more times
+//! In either mode `--backend metal` or `--backend vulkan` makes the device on that backend,
+//! Metal where it is not given on macOS and Vulkan elsewhere (`Backend::DEFAULT`); Metal off
+//! macOS fails the run `Unsupported` before the window is made. The cache file is
+//! `pipeline-cache-metal.bin` or `pipeline-cache-vulkan.bin`, the backend's, in the working
+//! directory unless named. `--adapter NAME` makes the device on the adapter whose name
+//! contains `NAME`, the backend's first where it is not given, and `--extra-present-passes N`,
+//! a test and measurement knob, makes each present draw its image `N` more times
 //! (`Options::extra_present_passes`). A flag given twice, a paced mode's flag with `--fixed`,
-//! an empty adapter name or a time scale of zero is refused with the usage, as is an unknown
-//! flag.
+//! an empty adapter name, a backend that is empty or neither `metal` nor `vulkan`, or a time
+//! scale of zero is refused with the usage, as is an unknown flag.
 //!
 //! Prints the outcome and exits 0; exits 1 with the error, the backend's `NotFound` for an
 //! adapter no device's name contains among them, or 1 where a validator sent any message. A
@@ -28,20 +31,22 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use lactose_app::install_crash_hook;
-use lactose_app_client::{Mode, Options, install_log, run};
+use lactose_app_client::{Backend, Mode, Options, install_log, run};
 use lactose_sim::TimeScale;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: lactose-app-client --shaders DIR [--packs DIR] [--cache FILE] [--adapter NAME] \
-         [--extra-present-passes N] [[--seconds N] [--time-scale THOUSANDTHS] [--minimised] \
-         [--stamps FILE] | --fixed FRAMES DUMP]"
+        "usage: lactose-app-client --shaders DIR [--packs DIR] [--cache FILE] \
+         [--backend metal|vulkan] [--adapter NAME] [--extra-present-passes N] \
+         [[--seconds N] [--time-scale THOUSANDTHS] [--minimised] [--stamps FILE] \
+         | --fixed FRAMES DUMP]"
     );
     ExitCode::from(2)
 }
 
 /// The options, or `None` for an unknown flag, a flag without its values, a flag given
-/// twice, a paced mode's flag with `--fixed`, an empty adapter name, or a time scale of zero.
+/// twice, a paced mode's flag with `--fixed`, an empty adapter name, a backend other than
+/// `metal` or `vulkan`, or a time scale of zero.
 fn parse(mut args: impl Iterator<Item = String>) -> Option<Options> {
     let mut shaders = None;
     let mut packs = None;
@@ -53,6 +58,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Option<Options> {
     let mut fixed = None;
     let mut extra = None;
     let mut adapter = None;
+    let mut backend = None;
     // Each flag is set once: a second sets nothing and fails the parse.
     fn once<T>(slot: &mut Option<T>, value: T) -> Option<()> {
         slot.replace(value).is_none().then_some(())
@@ -64,6 +70,14 @@ fn parse(mut args: impl Iterator<Item = String>) -> Option<Options> {
             "--cache" => once(&mut cache, PathBuf::from(args.next()?))?,
             // An empty name is a part of every adapter's, so it would choose none.
             "--adapter" => once(&mut adapter, args.next().filter(|name| !name.is_empty())?)?,
+            "--backend" => {
+                let named = match args.next()?.as_str() {
+                    "metal" => Backend::Metal,
+                    "vulkan" => Backend::Vulkan,
+                    _ => return None,
+                };
+                once(&mut backend, named)?;
+            }
             "--seconds" => once(&mut seconds, args.next()?.parse().ok()?)?,
             "--time-scale" => {
                 let thousandths = args.next()?.parse().ok().filter(|&n: &u32| n > 0)?;
@@ -85,10 +99,12 @@ fn parse(mut args: impl Iterator<Item = String>) -> Option<Options> {
         Some(fixed) => fixed,
         None => Mode::Paced { seconds, scale, minimised: minimised.is_some(), stamps },
     };
+    let backend = backend.unwrap_or(Backend::DEFAULT);
     Some(Options {
+        backend,
         shaders: shaders?,
         packs,
-        cache: cache.unwrap_or_else(|| PathBuf::from("pipeline-cache.bin")),
+        cache: cache.unwrap_or_else(|| PathBuf::from(backend.default_cache())),
         adapter,
         mode,
         extra_present_passes: extra.unwrap_or(0),
@@ -132,6 +148,8 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use lactose_sim::TimeScale;
+
+    use lactose_app_client::Backend;
 
     use super::{Mode, Options, parse};
 
@@ -177,6 +195,29 @@ mod tests {
         assert!(parsed(&["--shaders", "s", "--adapter", "a", "--adapter", "b"]).is_none());
         assert!(parsed(&["--shaders", "s", "--adapter", ""]).is_none(), "an empty name");
         assert!(parsed(&["--shaders", "s", "--adapter"]).is_none(), "no name");
+    }
+
+    #[test]
+    fn the_backend_is_taken_in_both_modes_and_the_default_unless_given() {
+        let plain = parsed(&["--shaders", "s"]).expect("the defaults");
+        assert_eq!(plain.backend, Backend::DEFAULT);
+        assert_eq!(plain.cache, std::path::Path::new(Backend::DEFAULT.default_cache()));
+        let paced = parsed(&["--shaders", "s", "--backend", "vulkan", "--seconds", "3"]);
+        let paced = paced.expect("vulkan, paced");
+        assert_eq!(paced.backend, Backend::Vulkan);
+        assert_eq!(paced.cache, std::path::Path::new("pipeline-cache-vulkan.bin"));
+        let fixed = parsed(&["--fixed", "6", "d", "--backend", "metal", "--shaders", "s"]);
+        let fixed = fixed.expect("metal, fixed");
+        assert_eq!(fixed.backend, Backend::Metal);
+        assert_eq!(fixed.cache, std::path::Path::new("pipeline-cache-metal.bin"));
+        let named = parsed(&["--shaders", "s", "--backend", "metal", "--cache", "c"]);
+        assert_eq!(named.map(|named| named.cache), Some("c".into()), "a cache named is kept");
+        let twice = ["--shaders", "s", "--backend", "metal", "--backend", "metal"];
+        assert!(parsed(&twice).is_none(), "given twice");
+        assert!(parsed(&["--shaders", "s", "--backend", ""]).is_none(), "empty");
+        assert!(parsed(&["--shaders", "s", "--backend", "Metal"]).is_none(), "unknown");
+        assert!(parsed(&["--shaders", "s", "--backend", "dx12"]).is_none(), "unknown");
+        assert!(parsed(&["--shaders", "s", "--backend"]).is_none(), "no name");
     }
 
     #[test]

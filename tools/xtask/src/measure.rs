@@ -2810,15 +2810,43 @@ pub fn adapter_refusal(ended: &vulkan::Ended, chosen: &Chosen) -> Option<Refusal
     })
 }
 
+/// The backend a run of the client binary asks for (`--backend`), always named: the binary's
+/// default is Metal on macOS, and a run under a Vulkan driver must not take it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClientBackend {
+    /// `--backend metal`.
+    Metal,
+    /// `--backend vulkan`.
+    Vulkan,
+}
+
+impl ClientBackend {
+    /// The value of `--backend`.
+    #[must_use]
+    pub fn arg(self) -> &'static str {
+        match self {
+            Self::Metal => "metal",
+            Self::Vulkan => "vulkan",
+        }
+    }
+}
+
 /// The client binary's arguments a run of the tool gives it ahead of its mode's: the
-/// shaders' directory, the pipeline cache and, where one is named, the adapter.
+/// shaders' directory, the pipeline cache, the backend and, where one is named, the adapter.
 #[must_use]
-pub fn client_args(shaders: &Path, cache: &Path, adapter: Option<&str>) -> Vec<String> {
+pub fn client_args(
+    shaders: &Path,
+    cache: &Path,
+    backend: ClientBackend,
+    adapter: Option<&str>,
+) -> Vec<String> {
     let mut args = vec![
         "--shaders".to_owned(),
         shaders.to_string_lossy().into_owned(),
         "--cache".to_owned(),
         cache.to_string_lossy().into_owned(),
+        "--backend".to_owned(),
+        backend.arg().to_owned(),
     ];
     if let Some(adapter) = adapter {
         args.extend(["--adapter".to_owned(), adapter.to_owned()]);
@@ -2826,12 +2854,12 @@ pub fn client_args(shaders: &Path, cache: &Path, adapter: Option<&str>) -> Vec<S
     args
 }
 
-/// The arguments of `triangle`'s fixed-frame run on the device `chosen`, where `--adapter`
-/// chose one, in `run_dir`, its pipeline cache and its dump there.
+/// The arguments of `triangle`'s fixed-frame run on the Vulkan device `chosen`, where
+/// `--adapter` chose one, in `run_dir`, its pipeline cache and its dump there.
 fn triangle_args(chosen: Option<&Chosen>, shaders: &Path, run_dir: &Path) -> Vec<String> {
     let cache = run_dir.join("pipeline-cache.bin");
     let asked = chosen.map(|chosen| chosen.asked.as_str());
-    let mut args = client_args(shaders, &cache, asked);
+    let mut args = client_args(shaders, &cache, ClientBackend::Vulkan, asked);
     args.extend([
         "--fixed".to_owned(),
         TRIANGLE_FRAMES.to_owned(),
@@ -3265,12 +3293,13 @@ struct PaceClient<'a> {
 }
 
 impl PaceClient<'_> {
-    /// The arguments of the run `label`, paced for `seconds` at `scale`, minimised or not: the
-    /// adapter `--adapter` names where it names one, and the stamps to `<label>.stamps`.
+    /// The arguments of the run `label`, paced for `seconds` at `scale`, minimised or not, on
+    /// the Vulkan backend: the adapter `--adapter` names where it names one, and the stamps to
+    /// `<label>.stamps`.
     fn args(&self, label: &str, seconds: u32, scale: Option<u32>, minimised: bool) -> Vec<String> {
         let cache = self.dir.join("pipeline-cache.bin");
         let asked = self.chosen.map(|chosen| chosen.asked.as_str());
-        let mut args = client_args(self.shaders, &cache, asked);
+        let mut args = client_args(self.shaders, &cache, ClientBackend::Vulkan, asked);
         args.extend(["--seconds".to_owned(), seconds.to_string()]);
         if let Some(scale) = scale {
             args.extend(["--time-scale".to_owned(), scale.to_string()]);
@@ -4838,6 +4867,14 @@ mod tests {
         assert!(at > args.iter().position(|arg| arg == "--cache").unwrap());
         assert!(at < args.iter().position(|arg| arg == "--fixed").unwrap());
         assert!(!triangle_args(None, shaders, dir).iter().any(|arg| arg == "--adapter"));
+        // The binary's default is Metal on macOS: the run names Vulkan, with or without an
+        // adapter.
+        for chosen in [Some(part("RX 9060")), None] {
+            let args = triangle_args(chosen.as_ref(), shaders, dir);
+            let at = args.iter().position(|arg| arg == "--backend").expect("a backend");
+            assert_eq!(args[at + 1], "vulkan");
+            assert_eq!(args.iter().filter(|arg| *arg == "--backend").count(), 1);
+        }
         // The adapter's own run: its figures.
         let ran = client_ended(0, &format!("{DISCRETE}\n{OUTCOME}\n"));
         let own = triangle_run(Some(&part("RX 9060")), ran.clone(), false);
@@ -4908,6 +4945,9 @@ mod tests {
             assert_eq!(args[at + 1], "RX 9060", "{label}: {args:?}");
             assert_eq!(args.iter().any(|arg| arg == "--time-scale"), scale.is_some());
             assert!(args.last().unwrap().ends_with(&format!("{label}.stamps")), "{args:?}");
+            // The binary's default is Metal on macOS: each run names Vulkan.
+            let at = args.iter().position(|arg| arg == "--backend").expect("a backend");
+            assert_eq!(args[at + 1], "vulkan", "{label}: {args:?}");
         }
         let own = client_ended(0, &format!("{DISCRETE}\n"));
         let stamps = client.stamps("real", &own, "log").expect("its stamps");
@@ -4921,7 +4961,10 @@ mod tests {
         assert!(refused.starts_with("the floor run is refused, and no file is written"));
         assert!(refused.contains("`AMD Radeon RX 9060 XT`"), "{refused}");
         let client = PaceClient { chosen: None, shaders, dir: &dir };
-        assert!(!client.args("real", 12, None, false).iter().any(|arg| arg == "--adapter"));
+        let unnamed = client.args("real", 12, None, false);
+        assert!(!unnamed.iter().any(|arg| arg == "--adapter"));
+        let at = unnamed.iter().position(|arg| arg == "--backend").expect("a backend");
+        assert_eq!(unnamed[at + 1], "vulkan");
         assert!(client.stamps("real", &own, "log").is_ok());
         assert!(client.stamps("missing", &own, "log").is_err(), "no stamps, no run");
         fs::remove_dir_all(&dir).unwrap();

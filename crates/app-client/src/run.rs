@@ -88,10 +88,48 @@ pub enum Mode {
     },
 }
 
+/// The graphics backend the binary's device is made on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend {
+    /// `lactose-rhi-metal`, on macOS alone.
+    Metal,
+    /// `lactose-rhi-vulkan`.
+    Vulkan,
+}
+
+impl Backend {
+    /// The backend a run takes where none is named: Metal on macOS, Vulkan elsewhere.
+    pub const DEFAULT: Self = if cfg!(target_os = "macos") { Self::Metal } else { Self::Vulkan };
+
+    /// The extension of the cooked shaders the backend's pipelines are made from: `msl`,
+    /// Metal compiling it at run time, or `spirv`.
+    #[must_use]
+    pub const fn shader_extension(self) -> &'static str {
+        match self {
+            Self::Metal => "msl",
+            Self::Vulkan => "spirv",
+        }
+    }
+
+    /// The pipeline cache file in the working directory where none is named, one for each
+    /// backend: a cache sealed by one backend's device starts the other's empty.
+    #[must_use]
+    pub const fn default_cache(self) -> &'static str {
+        match self {
+            Self::Metal => "pipeline-cache-metal.bin",
+            Self::Vulkan => "pipeline-cache-vulkan.bin",
+        }
+    }
+}
+
 /// What the binary is given.
 #[derive(Clone, Debug)]
 pub struct Options {
-    /// The cooked shaders' directory.
+    /// The backend the device is made on. Metal off macOS is refused `Unsupported` before
+    /// the window is made.
+    pub backend: Backend,
+    /// The cooked shaders' directory, read for the backend's extension
+    /// ([`Backend::shader_extension`]).
     pub shaders: PathBuf,
     /// The pack set's directory, mounted at start, or `None`.
     pub packs: Option<PathBuf>,
@@ -209,12 +247,31 @@ fn extent_of(size: PixelSize) -> Option<Extent> {
 }
 
 /// Refuses what no run of `options` could mean: an empty adapter's name, which is a part of
-/// every adapter's and so would choose the loader's first.
+/// every adapter's and so would choose the loader's first; and Metal off macOS.
 fn checked(options: &Options) -> Result<()> {
     if options.adapter.as_deref() == Some("") {
         return Err(Error::new(ErrorKind::InvalidData, "`Options::adapter` names no adapter"));
     }
+    if options.backend == Backend::Metal && !cfg!(target_os = "macos") {
+        return Err(Error::new(ErrorKind::Unsupported, "the Metal backend runs on macOS alone"));
+    }
     Ok(())
+}
+
+/// The device of `backend` that `request` asks for, made in the main-lane call that lends
+/// the window's handles.
+fn make_device(backend: Backend, request: DeviceRequest) -> Result<Arc<dyn Device>> {
+    match backend {
+        #[cfg(target_os = "macos")]
+        Backend::Metal => Ok(Arc::new(lactose_rhi_metal::MetalDevice::new(request)?)),
+        // `checked` refused it before the window was made.
+        #[cfg(not(target_os = "macos"))]
+        Backend::Metal => {
+            drop(request);
+            Err(Error::new(ErrorKind::Unsupported, "the Metal backend runs on macOS alone"))
+        }
+        Backend::Vulkan => Ok(Arc::new(VulkanDevice::new(request)?)),
+    }
 }
 
 /// Runs the binary on the main thread, which `main` calls it on: winit needs the main thread
@@ -224,7 +281,8 @@ fn checked(options: &Options) -> Result<()> {
 ///
 /// The window's, the device's, the frame's and the comparison's; `Cancelled` where the
 /// driver thread did not end within its bound after the pump stopped with an error;
-/// `InvalidData` for an empty [`Options::adapter`].
+/// `InvalidData` for an empty [`Options::adapter`]; `Unsupported` for [`Backend::Metal`] off
+/// macOS, before the window is made.
 pub fn run(options: Options) -> Result<Outcome> {
     checked(&options)?;
     crate::present::set_extra_passes(options.extra_present_passes);
@@ -384,7 +442,7 @@ fn drive(
 ) -> Result<Outcome> {
     let exit_on_drop = ExitOnDrop(main.clone());
     let mut outcome = Outcome::default();
-    let shaders = CookedShaders::read(&options.shaders)?;
+    let shaders = CookedShaders::read(&options.shaders, options.backend)?;
     // The cooked pack set (D136). Nothing in it is read at milestone 2: the scene enters by
     // `game-sim`'s session applier, and its mesh reference names no asset a pack holds.
     let io = Io::start(&**platform, IoConfig::for_platform(&**platform))?;
@@ -416,12 +474,12 @@ fn drive(
             pipeline_cache: cache.load(),
             messages: Arc::clone(&messages) as Arc<dyn MessageSink>,
         };
+        let backend = options.backend;
         let made = executor.block_on(main.run(move |main: &mut MainThread| {
             let window = main.window();
             let reports = window.reports();
             let extent = extent_of(window.size()).unwrap_or(fallback);
-            let device = VulkanDevice::new(DeviceRequest { surface: Some(window), ..request })?;
-            let device = Arc::new(device) as Arc<dyn Device>;
+            let device = make_device(backend, DeviceRequest { surface: Some(window), ..request })?;
             let swapchain = device.create_swapchain(&SwapchainDesc { extent });
             Ok::<_, Error>((device, swapchain, reports))
         }))??;
@@ -775,24 +833,48 @@ mod tests {
     use lactose_core::ErrorKind;
     use lactose_task::StdPlatform;
 
-    use super::{Mode, Options, checked, drop_within};
+    use super::{Backend, Mode, Options, checked, drop_within};
 
-    /// An empty adapter's name is refused before anything is made; any other is the device's
-    /// to choose by.
-    #[test]
-    fn an_empty_adapter_is_refused_at_the_library_s_boundary() {
-        let options = |adapter: Option<&str>| Options {
+    fn options(backend: Backend, adapter: Option<&str>) -> Options {
+        Options {
+            backend,
             shaders: "shaders".into(),
             packs: None,
             cache: "cache".into(),
             adapter: adapter.map(str::to_owned),
             mode: Mode::Paced { seconds: None, scale: None, minimised: false, stamps: None },
             extra_present_passes: 0,
-        };
+        }
+    }
+
+    /// An empty adapter's name is refused before anything is made; any other is the device's
+    /// to choose by.
+    #[test]
+    fn an_empty_adapter_is_refused_at_the_library_s_boundary() {
+        let options = |adapter: Option<&str>| options(Backend::Vulkan, adapter);
         let empty = checked(&options(Some(""))).unwrap_err();
         assert_eq!(empty.kind(), ErrorKind::InvalidData);
         assert!(checked(&options(Some("M1"))).is_ok());
         assert!(checked(&options(None)).is_ok());
+    }
+
+    /// Metal is the default on macOS and taken there; off macOS it is refused `Unsupported`
+    /// before anything is made, and Vulkan is the default. Each backend reads its own cooked
+    /// shaders and keeps its own cache file.
+    #[test]
+    fn metal_is_the_default_on_macos_alone_and_refused_off_it() {
+        let metal = checked(&options(Backend::Metal, None));
+        if cfg!(target_os = "macos") {
+            assert_eq!(Backend::DEFAULT, Backend::Metal);
+            assert!(metal.is_ok());
+        } else {
+            assert_eq!(Backend::DEFAULT, Backend::Vulkan);
+            assert_eq!(metal.unwrap_err().kind(), ErrorKind::Unsupported);
+        }
+        assert!(checked(&options(Backend::Vulkan, None)).is_ok());
+        assert_eq!(Backend::Metal.shader_extension(), "msl");
+        assert_eq!(Backend::Vulkan.shader_extension(), "spirv");
+        assert_ne!(Backend::Metal.default_cache(), Backend::Vulkan.default_cache());
     }
 
     /// A value whose drop waits for a word on a channel, then says it ended.

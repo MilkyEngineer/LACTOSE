@@ -1,7 +1,8 @@
 //! The cooked shaders and the pipeline cache file (`crates/app/README.md`, "What
 //! `lactose-app-client` wires", step 3). The shaders are `tools/cook`'s output for
-//! `shaders/`, one file `<source>.<entry>.spirv` each, in the directory the binary is given:
-//! `cargo xtask gpu` writes it under `target/gpu/shaders`.
+//! `shaders/`, one file `<source>.<entry>.<extension>` each for the backend's extension
+//! (`msl` or `spirv`), in the directory the binary is given: `cargo xtask gpu` writes it
+//! under `target/gpu/shaders`.
 
 use std::collections::hash_map::RandomState;
 use std::fs::{File, OpenOptions};
@@ -12,6 +13,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use lactose_core::{Error, ErrorKind, Result};
 use lactose_rhi_api::CookedShader;
+
+use crate::run::Backend;
 
 /// The stages the client's pipelines are made from.
 pub struct CookedShaders {
@@ -28,14 +31,16 @@ pub struct CookedShaders {
 }
 
 impl CookedShaders {
-    /// The shaders in `directory`.
+    /// The shaders in `directory` that `backend` makes its pipelines from: each stage's
+    /// file of the backend's extension ([`Backend::shader_extension`]).
     ///
     /// # Errors
     ///
     /// A file that cannot be read, or that does not decode as a cooked shader, named.
-    pub fn read(directory: &Path) -> Result<Self> {
+    pub fn read(directory: &Path, backend: Backend) -> Result<Self> {
+        let extension = backend.shader_extension();
         let read = |name: &str| -> Result<CookedShader> {
-            let path = directory.join(format!("{name}.spirv"));
+            let path = directory.join(format!("{name}.{extension}"));
             let bytes = std::fs::read(&path).map_err(|error| {
                 Error::new(ErrorKind::NotFound, format!("{}: {error}", path.display()))
             })?;
