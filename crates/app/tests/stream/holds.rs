@@ -168,11 +168,14 @@ fn a_driver_dropped_while_a_cancelled_loads_release_waits_leaves_no_hold() {
 /// *A task that may return a name is never dropped*: a baseline hold raised while the
 /// first waits on the baseline's load is still inside the store's `hold` when the stage
 /// ends. Step 4's set hold does not drop it: it moves into a release, which takes its name
-/// back, and after the region's unload the store holds nothing.
+/// back, and after the region's unload the store holds nothing. A held-back hold keeps the
+/// `Background` worker it runs on and two are held back at once, so the executor has two.
 #[test]
 fn a_raised_baseline_hold_in_flight_when_the_stage_ends_is_released() {
     let content = content(&[A]);
-    let executor = executor();
+    let workers =
+        Workers { frame_workers: Some(2), background_workers: Some(2), ..Workers::default() };
+    let executor = start_executor(workers).unwrap();
     let mut driver = driver(&executor, &content, StreamBudget::UNBOUNDED, None, StreamPace::Free);
     let baseline = baseline_of(&content, A);
     content.gate.close(baseline);
@@ -201,11 +204,15 @@ fn a_raised_baseline_hold_in_flight_when_the_stage_ends_is_released() {
 /// *A task that may return a name is never dropped*: a set hold raised while the first
 /// waits on the region's blob is still inside the store's `hold` when the world accepts
 /// the region. The accept does not drop it: it moves into a release with the replaced
-/// holds, and after the region's unload the store holds nothing.
+/// holds, and after the region's unload the store holds nothing. The held-back hold keeps
+/// the `Background` worker it runs on and the bundle's task needs another, so the executor
+/// has two.
 #[test]
 fn a_raised_set_hold_in_flight_at_the_accept_is_released() {
     let content = content(&[A]);
-    let executor = executor();
+    let workers =
+        Workers { frame_workers: Some(2), background_workers: Some(2), ..Workers::default() };
+    let executor = start_executor(workers).unwrap();
     let mut driver = driver(&executor, &content, StreamBudget::UNBOUNDED, None, StreamPace::Free);
     content.gate.close(asset_of(A));
     driver.request(A, near(5));
