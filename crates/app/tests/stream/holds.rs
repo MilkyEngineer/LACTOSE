@@ -30,18 +30,22 @@ fn a_cancel_while_the_first_hold_is_gated_leaves_no_hold() {
 /// *A hold task's body is the one `hold` call*: while the release of an unloaded region's
 /// holds waits inside the store's `release`, a region requested after it is held, its own
 /// holds taken and its set pinned, and it enters; nothing the hold's task awaits is a
-/// release.
+/// release. Only the releases of holds that name B's asset wait. A waiting release keeps
+/// the `Background` worker it runs on, so the executor has two: on one, the hold could not
+/// run whatever the driver did.
 #[test]
 fn a_region_requested_while_a_release_waits_in_the_store_is_held_and_enters() {
     let content = content(&[A, B]);
-    let executor = executor();
+    let workers =
+        Workers { frame_workers: Some(2), background_workers: Some(2), ..Workers::default() };
+    let executor = start_executor(workers).unwrap();
     let mut driver = driver(&executor, &content, StreamBudget::UNBOUNDED, None, StreamPace::Free);
     driver.request(B, near(1));
     let mut input = TickInput::default();
     assert_eq!(settle(&mut driver, &mut input).entered, [B]);
     accept(&mut driver, &input);
 
-    content.gate.hold_releases_back();
+    content.gate.hold_releases_back(asset_of(B));
     driver.unloaded(export_of(B, &content.baselines[&B]));
     let mut input = TickInput::default();
     wait_until(&mut driver, &mut input, || content.gate.releases_held_back() > 0);

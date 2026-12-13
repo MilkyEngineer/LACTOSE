@@ -80,9 +80,10 @@ struct Gated {
     held_back: u64,
     /// The `release` calls made.
     releases: u64,
-    /// While set, a `release` call waits inside the gate before it reaches the store, as
-    /// `holding` keeps a `hold` call; the calls waiting now.
-    releasing: bool,
+    /// Where set, a `release` call of a hold whose set names this asset waits inside the
+    /// gate before it reaches the store, as `holding` keeps a `hold` call; the calls
+    /// waiting now.
+    releasing: Option<AssetId>,
     releases_held_back: u64,
     /// Each `hold` call's set as it reached the store, and each `release` call's hold's
     /// set, in call order: `true` for a hold.
@@ -181,13 +182,14 @@ impl Gate {
         self.state().releases
     }
 
-    /// Keeps every `release` call waiting from now until [`Gate::let_releases_in`].
-    fn hold_releases_back(&self) {
-        self.state().releasing = true;
+    /// Keeps every `release` call of a hold that names `asset` waiting from now until
+    /// [`Gate::let_releases_in`].
+    fn hold_releases_back(&self, asset: AssetId) {
+        self.state().releasing = Some(asset);
     }
 
     fn let_releases_in(&self) {
-        self.state().releasing = false;
+        self.state().releasing = None;
         self.opened.notify_all();
     }
 
@@ -330,12 +332,16 @@ impl AssetResidency for Gate {
     fn release(&self, hold: HoldId) -> Result<()> {
         let mut state = self.state();
         step_on_thread(&mut state, "release");
-        if let Some((set, _)) = state.sets.remove(&hold.to_bits()) {
-            state.log.push((false, set));
+        let set = state.sets.remove(&hold.to_bits()).map(|(set, _)| set);
+        let gated = |state: &Gated| {
+            state.releasing.is_some_and(|asset| set.as_ref().is_some_and(|set| set.contains(asset)))
+        };
+        if let Some(set) = &set {
+            state.log.push((false, set.clone()));
         }
         state.releases += 1;
         state.releases_held_back += 1;
-        while state.releasing {
+        while gated(&state) {
             state = self.opened.wait(state).unwrap_or_else(PoisonError::into_inner);
         }
         state.releases_held_back -= 1;
