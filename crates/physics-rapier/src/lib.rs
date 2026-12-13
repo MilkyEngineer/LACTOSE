@@ -26,6 +26,8 @@ mod collision;
 mod convert;
 #[cfg(test)]
 mod cost;
+#[cfg(test)]
+mod density;
 mod mesh;
 #[cfg(test)]
 mod parallel;

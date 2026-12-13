@@ -349,10 +349,23 @@ leaves to this backend:
   for each triangle listed. So a body whose box is 1 m across reaches 1.24 m, which the
   cube holds, and has at most 32 manifolds against one region; the box of a body that is
   no ball widens as the body turns, and its reach with it. No bind here reads the rule.
-  Lane `cook-collision` holds it and its count, and owes the test in this crate that
-  ties the cook's count to the solver's: a ball of radius 0.5 m on a mesh at the rule's
-  limit holds no more manifolds than the figure. The two figures are provisional, and
-  `budgets` sets them.
+  The cook holds it, by `lactose-physics-api`'s count and figures (`density_count`,
+  `DENSITY_EDGE`, `DENSITY_LIMIT`), and the test that ties that count to the solver's is
+  a unit test here, `a_body_holds_no_more_manifolds_than_the_density_rule_admits` in
+  `src/density.rs`: balls of radius 0.5 m, stepped by the backend alone on meshes the count
+  puts at exactly the limit, a 0.5 m sheet on the lattice, off it, and moved by an offset
+  its vertices round, and 32 equal triangles, hold no more manifolds in one pair than the
+  limit, and on the equal triangles exactly the limit; the sheets reach it too, under a ball
+  centred on a vertex. The count is the cube's own, so the cube's edge over the reach is all
+  that keeps the solver's count at or below it, and a second mesh holds that: a sheet whose
+  cells are half the cube's edge and 1/1024 m, 0.6259765625 m, so that two of them are 1/512 m
+  over the edge, counts 18, and no ball on it holds more than 18. A ball centred on a
+  vertex meets a fourth cell a side once its reach is two cells, so the test fails for any
+  reach more than 1/512 m over the cube's edge. With the prediction distance raised from
+  0.02 to 0.035 or to 0.05, or with `DENSITY_EDGE` set to 1.22 m or to 0.875 m, the sheet's
+  cells following it, the sheet still counts 18, a ball on one of its vertices holds 32, and
+  the test fails. The test makes the cook's call, with `DENSITY_LIMIT`. The two figures are
+  provisional, and `budgets` sets them.
 - **`structure_hash`** is `xxh64`, seed zero, of the `TriMesh`'s postcard encoding at the
   pin (`parry3d-f64` 0.31.1 with its `serde-serialize` feature), taken once at the build:
   the `Bvh` first, its nodes in storage order (each wide node's two halves, a node's
@@ -377,8 +390,7 @@ leaves to this backend:
   1.25 m: fifty balls of radius 0.5 m at rest on a flat sheet at 0.5 m, which is at that
   limit, beside the same balls on a primitive (the milestone 3 plan's row
   `collision-impl`). `budgets` sets the rule's two figures from that reading; the rule
-  and its count are lane `cook-collision`'s, and the reading needs no count from the
-  cook.
+  is the cook's and its count `lactose-physics-api`'s, and the reading needs no count.
 
   On an Apple M1, in release (`--release`), at load
   averages of 13.09, 17.94 and 18.10 before and 12.92, 17.82 and 18.06 after, one flat

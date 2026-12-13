@@ -16,6 +16,7 @@ use lactose_io::{EntryKind, Io};
 use lactose_renderer::{MaterialLoader, Mesh, MeshLoader, TextureLoader};
 use lactose_rhi_api::COOKED_SHADER_VERSION;
 
+use crate::collision::collision_export;
 use crate::geometry::{self, Geometry};
 use crate::gltf::{Document, invalid};
 use crate::material::TextureRequest;
@@ -300,7 +301,11 @@ async fn scene_assets(
         }
         let mesh = Mesh::decode(&cooked.bytes).map_err(at(name))?;
         let stem = name.strip_suffix(MESH).expect("a mesh's name ends in its kind's ending");
-        let cooked = CookedMesh { id: AssetId::from_name(name), skinned: mesh.bones != 0 };
+        let cooked = CookedMesh {
+            id: AssetId::from_name(name),
+            skinned: mesh.bones != 0,
+            export: collision_export(&mesh),
+        };
         meshes.insert(format!("{stem}{SOURCE}"), cooked);
     }
     region::cook(&scene, &meshes).map_err(at(path))

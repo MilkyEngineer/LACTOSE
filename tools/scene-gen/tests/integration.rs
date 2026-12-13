@@ -9,3 +9,4 @@ mod digests;
 mod parameters;
 mod region;
 mod station;
+mod wall;

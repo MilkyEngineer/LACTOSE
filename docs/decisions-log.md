@@ -12859,6 +12859,45 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
   stands as written outside the boundary, `stream-design`'s and `budgets`' as D173 left it.
   And its sentence that a snapshot's and a rollback's cost does not grow with the mesh,
   which holds for the mesh and not for the contact state against it.
+- Addendum (the planner's ruling before lane `cook-collision`; 13 December 2026): *the scenery
+  that enters a region's collision is the static placements of the meshes the scene source's
+  `collision` key lists, and a source without the key enters none.* "The exports of its static
+  scenery's sources, each moved to where it is placed" does not say which placements that
+  scenery is. Read as every static placement, it cooks no region of `lactose-scene-gen`'s three
+  scenes: each of their 64 meshes is an ellipsoid of 1,024 triangles with semi-axes under 1.4 m,
+  and a cube of edge 1.25 m at a pole meets the boxes of at least 96 of them, against the
+  density rule's 32. It would also add an asset to every region's set, and so move every
+  baseline and the layout, which `cook-region`'s golden versions hold. So the scene source
+  gains one top-level key, `collision`: an array of mesh indices, each once, in any order. The
+  static placements of a mesh it lists enter their region's collision, each wherever it is
+  placed. A static placement of a mesh it does not list is drawn and collides with nothing. A
+  moving placement never enters, whatever its mesh: a row's collider is the row's. A region no
+  part has anything for, which for the scenery is one that holds no static placement of a
+  listed mesh, has no collision asset. The key is optional, and a source without it, or with
+  it empty, lists none: every source written before it reads as it did and cooks to the bytes
+  it cooked to. Its refusals are `spawnable`'s, an index past `meshes` or one listed twice
+  (`InvalidData`). It is an amendment of the format `tools/cook/README.md` states ("The scene
+  source"; D178, D181), which the lane's merge calls out. D181's step is not changed for the
+  part: it adds the part's asset and the asset's ID as it does the block's, and the region it
+  hands a part carries what the scene source states that the part reads, here the scene's
+  list. A region's terrain is no placement, and enters whole by the part `terrain-impl`
+  registers. An entering placement moves its source's export so: each vertex times the
+  placement's scale, turned by the placement's rotation made unit, moved by its translation.
+  The renderer draws an instance by its rotation made unit (`InstanceTurn::drawn`), and a
+  static placement's may be off unit length by the block's thousandth (D181), which as written
+  would put a vertex up to two thousandths of its distance from the placement's origin away
+  from where it is drawn. The plan's proof, "the generated regions cook, each to one mesh under
+  its name", is read of the scene the lane adds, a floor and a wall in two regions, whose
+  source carries the key; the three scenes before it list nothing and cook no collision. Rules
+  out every static placement entering; a required key, which rewrites every scene source and
+  moves its digest to state an empty list; a flag on each placement, which says of 450,000
+  placements what is true of 64 meshes, and lets one mesh collide in one place and not in
+  another, which no content of the plan asks; a list for each region, as `spawnable` is, since
+  a mesh collides wherever it stands; a mark in the glTF source, since the export is no asset
+  of a source and nothing beside a source says what it cooks to (D176); and a mesh that
+  collides and is not drawn, which stays a plan question. What would change it: content in
+  which one mesh collides in some placements and not in others, which adds a placement's key
+  the same way; and a collision shape that is not the drawn mesh.
 
 **D175. Region streaming is a driver outside the boundary over the store's residency: the cooked region layout as one asset, a region's asset set as its baseline's two sets and its residents', a region the driver loads entering a tick only with the pinned table of its whole set, an unload that is the save's diff against the held baseline, the binds beside the container's index, `Cooked` replaced by `CookedWorld`, budgets whose refusals are values, `StreamingTarget` for a region wanted ahead of any anchor, a lockstep pace that is a function of the requests and the content over a store that is left alone, and a scene given each loaded region in the frame's own turn** (§3, §4, §8.1, §8.2, §9.3, §9.7, §14, §15.2, §15.3, §15.4, §15.5, `lactose-bundle`, `lactose-sim`, `lactose-persist`, `lactose-app`, `lactose-asset-api`, `docs/verification.md`)
 - Why: the milestone 3 plan's row `stream-design` and its decisions 5.9, 5.10, 5.11 and 5.14
