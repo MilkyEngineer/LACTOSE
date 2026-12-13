@@ -847,16 +847,19 @@ impl VulkanSwapchain {
             // Destroyed meanwhile: the next walk refuses it.
             return Ok(true);
         };
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
+        if Instant::now() >= deadline {
             return Ok(false);
         }
         let semaphores = [object.semaphore];
         let values = [point.value];
         let info = vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values);
-        let nanos = u64::try_from(left.as_nanos()).unwrap_or(u64::MAX);
-        // SAFETY: the count keeps the semaphore alive through the wait, which is bounded.
-        match unsafe { self.device().wait_semaphores(&info, nanos) } {
+        // Through `wait::until`: a driver that returns `VK_TIMEOUT` early would otherwise
+        // have the present walk again at once, and one that returns at once, spin.
+        let waited = wait::until(Some(deadline), |nanos| {
+            // SAFETY: the count keeps the semaphore alive through the wait, which is bounded.
+            unsafe { self.device().wait_semaphores(&info, nanos) }
+        });
+        match waited {
             Ok(()) => {
                 let mut records = self.shared.records();
                 // A timeline destroyed and its handle's slot reused since the resolve is
@@ -872,6 +875,7 @@ impl VulkanSwapchain {
                 }
                 Ok(true)
             }
+            // Past the deadline: the next walk decides the present, or refuses it.
             Err(vk::Result::TIMEOUT) => Ok(true),
             Err(error) => Err(self.failed(error, "vkWaitSemaphores")),
         }
@@ -1783,8 +1787,9 @@ mod tests {
     }
 
     /// The swapchain's wait for its present queue's own timeline, on a stamp no submit
-    /// has taken, and its wait for a present's fence, on one no present signals, are each
-    /// held to their time against a driver that returns early.
+    /// has taken, its wait for a present's fence, on one no present signals, and a present's
+    /// wait for a point, on one no one signals, are each held to their time against a driver
+    /// that returns early.
     #[test]
     #[ignore = "needs a Vulkan driver: cargo xtask gpu"]
     fn the_swapchains_waits_returned_early_wait_out_their_time() {
@@ -1809,6 +1814,20 @@ mod tests {
         swapchain.pending.retain(|&pending| pending != fence);
         // SAFETY: the fence was never submitted, and the swapchain no longer names it.
         unsafe { shared.raw.device.destroy_fence(fence, None) };
+        // A present's wait for a point no one signals answers that the present walks again,
+        // to be refused at its deadline, once that has passed.
+        let timeline = device.create_timeline(0).expect("a timeline");
+        crate::wait::return_early(1);
+        let start = Instant::now();
+        let again = swapchain.wait_point(at(timeline, 1), start + EARLY_WAIT).expect("the wait");
+        let took = start.elapsed();
+        assert!(again, "wait_point: no walk after a wait that timed out");
+        assert_eq!(
+            crate::wait::early_left(),
+            0,
+            "wait_point: its driver wait is not `wait::until`'s"
+        );
+        assert!(took >= EARLY_WAIT, "wait_point: returned after {took:?} of {EARLY_WAIT:?}");
         drop(swapchain);
         drop(shared);
         drop(device);
