@@ -21,13 +21,11 @@ and what the two design reviews changed. `crates/ecs/README.md` is the storage c
 this crate builds on and never restates: what it says about the input sync point, regions,
 snapshots, exports and change tracking holds here unchanged.
 
-**Streaming (D175) is a facade.** `RegionAtlas::from_layout`, `RegionUrgency` and the
-declaration of `StreamingTarget` run; `RegionLifecycle::urgency` and
-`RegionLifecycle::take_resident_assets` are `todo!()`, and `StreamingTarget` is not yet
-registered or read, until the lane `stream-impl`. The signatures and the rules under
-"Streaming" below are final, and `tests/stream.rs` holds each rule in a test that is
-`#[ignore]`d with the lane that owes it, so no test that runs today reaches a `todo!()`.
-Nothing that ran before D175 behaves differently.
+**Streaming (D175) is implemented.** `RegionAtlas::from_layout`, `RegionUrgency`,
+`RegionLifecycle::urgency` and `RegionLifecycle::take_resident_assets` run, and
+`StreamingTarget` is registered by `register_types` and read by the lifecycle. The rules
+under "Streaming" below are held by `tests/stream.rs`, every test of which runs. Nothing
+that ran before D175 behaves differently.
 
 Amending a signature is allowed in the change that needs it. Say so in the change description
 and list what changed, because `app`, `predict`, `net`, `persist`, `physics-api`, `anim`,
@@ -850,18 +848,17 @@ another build.
 
 ## Proof for D175
 
-Each row is a test, by its name, and the sentence it holds. All but the first are
-`#[ignore]`d until the lane in the last column takes the ignore off with the body the test
-calls; none records under SOUR, since what they hold is session state the hash never sees.
+Each row is a test, by its name, and the sentence it holds. Each runs, with no `#[ignore]`;
+none records under SOUR, since what they hold is session state the hash never sees.
 The recorded proof of streaming is `lactose-app`'s (`crates/app/README.md`, "Streaming").
 
 | Test | What it holds | File | Runs from |
 |---|---|---|---|
 | `a_higher_priority_outranks_any_distance_and_the_nearer_wins_a_tie` | `RegionUrgency`'s order, and `PINNED` at or above every other value | `src/stream.rs` | today |
 | `an_atlas_reads_a_cooked_layout` | `from_layout` gives the atlas `insert` would, for entries given out of order and for no entry | `tests/stream.rs` | `cook-region` |
-| `a_streaming_target_loads_its_region_frozen_ahead_of_any_anchor` | Row 84: a target on a marker row of a pinned region requests its region's streaming ring once, the ring loads `Frozen` and stays loaded with no anchor, unloads once the target is removed, and a target the atlas lacks wants nothing | `tests/stream.rs` | `stream-impl` |
-| `a_requested_region_reports_its_best_source` | `urgency` for a pinned region, a held join, a region at distance one and one not requested; a target's higher priority beats a nearer anchor; two runs that differ only in priority have equal hashes and equal modes at every tick | `tests/stream.rs` | `stream-impl` |
-| `a_resident_that_names_an_asset_beyond_the_table_is_reported` | Row 66's live half: a spawn naming an asset its region's table lacks is one `ResidentAssets` entry and one failure stamped with the sync point's tick; a resident that moved in is in the entry and is no failure; `NONE`, an asset the table names and an asset only a transient component names are left out; nothing is reported twice, and nothing once a table names it | `tests/stream.rs` | `stream-impl` |
+| `a_streaming_target_loads_its_region_frozen_ahead_of_any_anchor` | Row 84: a target on a marker row of a pinned region requests its region's streaming ring once, the ring loads `Frozen` and stays loaded with no anchor, unloads once the target is removed, and a target the atlas lacks wants nothing | `tests/stream.rs` | today |
+| `a_requested_region_reports_its_best_source` | `urgency` for a pinned region, a held join, a region at distance one and one not requested; a target's higher priority beats a nearer anchor; two runs that differ only in priority have equal hashes and equal modes at every tick | `tests/stream.rs` | today |
+| `a_resident_that_names_an_asset_beyond_the_table_is_reported` | Row 66's live half: a spawn naming an asset its region's table lacks is one `ResidentAssets` entry and one failure stamped with the sync point's tick; a resident that moved in is in the entry and is no failure; `NONE`, an asset the table names and an asset only a transient component names are left out; nothing is reported twice, and nothing once a table names it | `tests/stream.rs` | today |
 
 ## Proof for D142
 

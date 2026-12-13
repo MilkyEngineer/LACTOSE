@@ -3,7 +3,8 @@
 The headless binary (architecture section 2): the executor, the IO pool and one server world
 built from the game's registrations, run for a bounded number of ticks at tick rate, the
 world hash reported, the world optionally saved, everything shut down in order. No network,
-store, renderer or presentation.
+renderer or presentation. Given a cooked directory, the world streams its regions from a
+store over it (`crates/app/README.md`, "Streaming").
 
 | | |
 |---|---|
@@ -15,18 +16,24 @@ store, renderer or presentation.
 
 | Item | Contents |
 |---|---|
-| `main` | `crates/app/tests/headless.rs`, section 3: `Headless::start` with the executor's defaults and `WorldConfig::headless`, `Headless::run` for `TICKS` ticks, the report on stdout, `Headless::save` to `SLOT` if named, `Headless::shutdown` |
+| `main` | `crates/app/tests/headless.rs`, section 3: `Headless::start` with the executor's defaults and `WorldConfig::headless`, or with `--packs` that world `Anchored` with nothing pinned and `HeadlessConfig::packs` the directory, `Headless::run` for `TICKS` ticks, the report on stdout, `Headless::save` to `SLOT` if named, `Headless::shutdown` |
 | The game | `game-sim`'s sketch game, registered as one crate, `game-sim`: a `Counter` component and a system that counts ticks, and a session applier that spawns player 1's claimed, anchored counter on the join the first frame carries. The binary holds the `CrateRegistration` and `Game` values, since a game crate may name neither `lactose-app` nor `lactose-persist`, with no setup and no migration function. The game replaces the sketch at milestone 5 |
-| The cooked content | One region with an empty baseline and one asset, pinned against a store that has published everything, built in memory. The asset store replaces it at milestone 3 |
+| The cooked content | With `--packs`, the directory's pack set, which `Headless::start` mounts in a store with `lactose-app`'s `simulation_loaders()`: the first frame carries player 1's join in `--region` and no bundle, and the regions come from the store. Without, one region with an empty baseline and one asset, its table pinned against a published set of the binary's own, built in memory and carried by the first frame beside the join, in a `Directed` world over `CookedWorld::empty()` |
 | The crash hook | `lactose-app`'s `install_crash_hook`, installed first in `main` (`crates/app/README.md`, "The crash hook"): a panic writes a text crash report (the thread, the panic, a forced backtrace) to stderr, then to a file in the crash directory (below), and calls `std::process::abort` |
 
 ## Usage
 
 ```text
-lactose-app-headless [TICKS] [SLOT]
+lactose-app-headless [--packs DIR --region ID] [TICKS] [SLOT]
 ```
 
-`TICKS` defaults to 600 (ten seconds at tick rate). With `SLOT`, the world is saved to that
+`TICKS` defaults to 600 (ten seconds at tick rate). `--packs DIR` names a cooked directory
+and `--region ID` the region player 1 joins in, a `RegionId` in decimal. The two come
+together or not at all, each once and before `TICKS`; anything else is refused with the usage
+line and exit status 1. With them the world is `Anchored` over the directory's layout, and
+after the report the run prints a second line,
+`<entered> regions entered, <unloaded> unloaded, <resident> resident`, from `Server::stream`.
+With `SLOT`, the world is saved to that
 file after the run, and its directory is created at start. Prints one line,
 `<ticks> ticks in <frames> frames (<behind> behind), hash <hash>`, then `saved to <SLOT>`
 when a save was asked for. Exits 1 with the error when the policy's response is `Stop` (a

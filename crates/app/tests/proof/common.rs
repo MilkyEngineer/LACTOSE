@@ -9,21 +9,23 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
 use lactose_app::{
-    Cooked, CrateRegistration, FrameOutput, Game, Server, ServerError, Start, StepOutput,
-    TICK_PERIOD, WorldConfig, build_server,
+    CookedWorld, CrateRegistration, FrameOutput, Game, Server, ServerError, Start, StepOutput,
+    StreamPace, TICK_PERIOD, WorldConfig, build_server,
 };
 use lactose_asset_api::{
     Asset, AssetId, AssetKind, AssetSet, AssetVersion, LoadPriority, PinnedTable, PublishedAssets,
     Readiness, UntypedHandle, VersionTable,
 };
 use lactose_bundle::Baseline;
-use lactose_core::{Error, ErrorKind, PlayerId, Result, StableKey, Tick};
+use lactose_core::{PlayerId, Result, StableKey, Tick};
 use lactose_ecs::{ClaimedBy, Executor, Mut, RegionId, RegionMode, Res, World, system};
 use lactose_reflect::component;
 use lactose_sim::{
     Pass, RegionAtlas, RegionBundle, RegionCell, RegionControl, Registration, SessionApplier,
     SessionEvent, Stage, StreamingAnchor, TickInput, TimeScale, TypeTable,
 };
+
+use crate::packed::{Packed, packed};
 
 // ---- The game ----
 
@@ -111,8 +113,8 @@ impl SessionApplier for Sessions {
 
 // ---- The cooked content ----
 
-/// A store that has published every asset.
-struct Store;
+/// A store that has published every asset, each at version 1.
+pub struct Store;
 
 struct Blob;
 
@@ -136,29 +138,43 @@ pub fn table_of(region: RegionId) -> VersionTable {
         .collect()
 }
 
-/// Cooked content for every region: one empty baseline, a table per region but those in
-/// `unresolved`, a count of the pins, and a count of pins still to fail.
+/// Cooked content for every region of [`grid`] and regions 1 to 20: one empty baseline and
+/// the layout in a store (`tests/packed.rs`), and a bundle per region, its table pinned from
+/// [`Store`], for the frames that carry their own.
 pub struct Content {
     pub baseline: Arc<Baseline>,
-    pub unresolved: BTreeSet<RegionId>,
-    pub pins: AtomicU32,
-    /// The next pins to fail, each `NotFound` as an asset not yet published.
-    pub fail_pins: AtomicU32,
+    pub cooked: CookedWorld,
+    _packed: Packed,
 }
 
 impl Content {
     pub fn new() -> Arc<Self> {
-        Self::without(BTreeSet::new())
+        Self::naming(None)
     }
 
-    pub fn without(unresolved: BTreeSet<RegionId>) -> Arc<Self> {
+    /// The same content, but `region`'s baseline names `asset`, which no pack holds: every
+    /// hold of the region's set fails by the store's own answer.
+    pub fn unpublished(region: RegionId, asset: AssetId) -> Arc<Self> {
+        Self::naming(Some((region, asset)))
+    }
+
+    fn naming(unpublished: Option<(RegionId, AssetId)>) -> Arc<Self> {
         let baseline = Arc::new(Baseline::from_rows(AssetSet::new(), [], []).expect("empty"));
-        Arc::new(Self {
-            baseline,
-            unresolved,
-            pins: AtomicU32::new(0),
-            fail_pins: AtomicU32::new(0),
-        })
+        let naming = unpublished.map(|(region, asset)| {
+            let mut set = AssetSet::new();
+            set.insert(asset);
+            (region, Baseline::from_rows(set, [], []).expect("empty"))
+        });
+        let of = |region: u64| match &naming {
+            Some((named, other)) if named.0 == region => other,
+            _ => &*baseline,
+        };
+        let cells = (100..125i32)
+            .map(|region| (region as u64, (region - 100) % 5, (region - 100) / 5))
+            .chain((1..=20i32).map(|region| (region as u64, 10 + region, 10)))
+            .map(|(region, x, y)| (region, x, y, of(region)));
+        let packed = packed(cells, ready);
+        Arc::new(Self { baseline, cooked: packed.cooked.clone(), _packed: packed })
     }
 
     /// `region`'s cooked bundle in `mode` over a fresh copy of the baseline (so a test can
@@ -171,35 +187,19 @@ impl Content {
             overlay: None,
             resources: Vec::new(),
             transient_resources: Vec::new(),
-            assets: Some(self.pin(&table_of(region)).expect("published")),
+            assets: Some(pin(&table_of(region))),
         }
     }
 }
 
-impl Cooked for Content {
-    fn baseline(&self, content_hash: u64) -> Result<Arc<Baseline>> {
-        if self.baseline.content_hash() == content_hash {
-            Ok(Arc::clone(&self.baseline))
-        } else {
-            Err(Error::new(ErrorKind::NotFound, "no cooked baseline has that hash"))
-        }
-    }
+/// [`Store`]'s answer, for a store of [`packed`].
+pub fn ready(id: AssetId, version: AssetVersion) -> UntypedHandle {
+    UntypedHandle::new(id, version, Blob)
+}
 
-    fn table(&self, region: RegionId) -> Option<VersionTable> {
-        (!self.unresolved.contains(&region)).then(|| table_of(region))
-    }
-
-    fn pin(&self, table: &VersionTable) -> Result<PinnedTable> {
-        self.pins.fetch_add(1, Ordering::Relaxed);
-        let fail =
-            self.fail_pins.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1));
-        if fail.is_ok() {
-            return Err(Error::new(ErrorKind::NotFound, "the store has not published it yet"));
-        }
-        PinnedTable::pin(&Store, table)
-            .ready()
-            .ok_or_else(|| Error::new(ErrorKind::NotFound, "the store has not published it"))
-    }
+/// `table` pinned from [`Store`].
+pub fn pin(table: &VersionTable) -> PinnedTable {
+    PinnedTable::pin(&Store, table).ready().expect("published")
 }
 
 // ---- Worlds and runs ----
@@ -216,8 +216,7 @@ pub fn server(
     start: Start,
     content: &Arc<Content>,
 ) -> Server {
-    build_server(executor, &GAME, config, start, Arc::clone(content) as Arc<dyn Cooked>)
-        .expect("the server builds")
+    build_server(executor, &GAME, config, start, content.cooked.clone()).expect("the server builds")
 }
 
 /// One step, which must succeed, with the store's invariant checked after it.
@@ -289,15 +288,29 @@ pub fn grid() -> RegionAtlas {
     atlas
 }
 
-/// The headless configuration under `Anchored` over [`grid`] with `pinned`.
+/// The headless configuration under `Anchored` over [`grid`] with `pinned`, `Lockstep`: the
+/// tests name the tick a region loads at (`README.md`, "What `stream-impl` changes").
 pub fn anchored(pinned: impl IntoIterator<Item = u64>) -> WorldConfig {
     WorldConfig {
         regions: RegionControl::Anchored {
             atlas: grid(),
             pinned: pinned.into_iter().map(RegionId).collect(),
         },
-        ..WorldConfig::headless()
+        ..lockstep()
     }
+}
+
+/// The headless configuration under `Lockstep`.
+pub fn lockstep() -> WorldConfig {
+    let mut config = WorldConfig::headless();
+    config.stream.pace = StreamPace::Lockstep;
+    config
+}
+
+/// `server` once the diffs of its unloads have ended and their records are kept: a save
+/// point waits for them (`README.md`, "Streaming", *Saves*).
+pub fn diffed(executor: &Executor, server: Server) -> Server {
+    executor.block_on(server.save_point(executor)).expect("the save point").0
 }
 
 /// The instants a test drives a pacer by: `base` and whole periods after it.

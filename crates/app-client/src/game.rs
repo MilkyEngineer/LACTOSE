@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use lactose_app::{Cooked, CrateRegistration, Game};
+use lactose_app::{CrateRegistration, Game};
 use lactose_asset_api::{
     Asset, AssetId, AssetKind, AssetSet, AssetVersion, LoadPriority, PinnedTable, PublishedAssets,
     Readiness, UntypedHandle, VersionTable,
@@ -57,7 +57,8 @@ fn table_of(region: RegionId) -> VersionTable {
         .collect()
 }
 
-/// The cooked content of [`REGION`]: an empty baseline and one asset.
+/// The content of [`REGION`]: an empty baseline and one asset, which the frames carry as
+/// their own bundle for a `Directed` run over `CookedWorld::empty()` (D175).
 pub struct InMemory {
     baseline: Arc<Baseline>,
 }
@@ -80,28 +81,10 @@ impl InMemory {
             overlay: None,
             resources: Vec::new(),
             transient_resources: Vec::new(),
-            assets: Some(self.pin(&table_of(REGION))?),
+            assets: Some(PinnedTable::pin(&Store, &table_of(REGION)).ready().ok_or_else(|| {
+                Error::new(ErrorKind::NotFound, "the store has not published it")
+            })?),
         })
-    }
-}
-
-impl Cooked for InMemory {
-    fn baseline(&self, content_hash: u64) -> Result<Arc<Baseline>> {
-        if self.baseline.content_hash() == content_hash {
-            Ok(Arc::clone(&self.baseline))
-        } else {
-            Err(Error::new(ErrorKind::NotFound, "no cooked baseline has that hash"))
-        }
-    }
-
-    fn table(&self, region: RegionId) -> Option<VersionTable> {
-        (region == REGION).then(|| table_of(region))
-    }
-
-    fn pin(&self, table: &VersionTable) -> Result<PinnedTable> {
-        PinnedTable::pin(&Store, table)
-            .ready()
-            .ok_or_else(|| Error::new(ErrorKind::NotFound, "the store has not published it"))
     }
 }
 

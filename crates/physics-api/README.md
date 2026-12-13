@@ -36,7 +36,7 @@ binds one by reference; a backend that implements neither method binds none
 tables name no collision binds none, and its hashes are what they were before the
 collision pass existed. The cook writes a region's from its static scenery's source exports
 (`tools/cook/README.md`, "The collision kind"; lane `cook-collision`), and `lactose-app`'s
-loader list does not yet name the kind's loader (lane `stream-impl`).
+`simulation_loaders()` names the kind's loader.
 
 Amending a signature is allowed in the change that needs it. Say so in the change
 description and list what changed, because `physics-rapier`, `predict`, `anim`,

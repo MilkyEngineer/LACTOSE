@@ -237,6 +237,7 @@ fn the_hash_of_the_engine_registry_is_pinned() {
             "physics::body_handle",
             "ecs::in_region",
             "ecs::claimed_by",
+            "sim::streaming_target",
             "sim::current_tick",
             "sim::region_policy",
         ]

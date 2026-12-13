@@ -8,7 +8,9 @@
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use lactose_app::{Cooked, Start, Workers, WorldConfig, build_server};
+use lactose_app::{
+    CookedWorld, Start, StreamConfig, StreamPace, Workers, WorldConfig, build_server,
+};
 use lactose_app_client::{Frames, GAME, InMemory};
 use lactose_core::{Error, ErrorKind, Result};
 use lactose_physics_api::snapshot;
@@ -70,12 +72,15 @@ fn a_shown_world_on_null_hashes_as_the_world_unshown() -> Result<()> {
         chaos: config.chaos_seed.map(chaos),
         ..Workers::default()
     };
-    let world = WorldConfig { layout, ..WorldConfig::shown() };
+    let stream = StreamConfig { pace: StreamPace::Lockstep, ..StreamConfig::UNBOUNDED };
+    let world = WorldConfig { layout, stream, ..WorldConfig::shown() };
+    // A `Free` session records no hash under SOUR (`lactose-app`'s README, "Streaming").
+    assert!(matches!(world.stream.pace, StreamPace::Lockstep), "a recorded world is Lockstep");
     let capabilities = Capabilities { queues: QueueLayout::ONE, ..Capabilities::LEAST };
     let mut run = Run::new(capabilities, workers, world.clone());
     let cooked = Arc::new(InMemory::new()?);
     let mut frames = Frames::new(&cooked)?;
-    let cooked = cooked as Arc<dyn Cooked>;
+    let cooked = CookedWorld::empty();
     let mut plain = Some(build_server(&run.executor, &GAME, world, Start::Fresh, cooked)?);
     let built = run.shown().server().simulation().world();
     let applied = RunConfig {

@@ -22,18 +22,20 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use lactose_app::{
-    Cooked, Draw, Finished, FrameCounts, FrameTime, Game, KindCounts, PresentLane, PresentReport,
-    PresentSide, Region, RenderSide, Rendered, Server, Shown, ShownError, ShownKept, Start,
-    Stopped, Submitted, TARGETS, TICK_PERIOD, TargetIndex, WorldConfig, build_shown,
+    CookedWorld, Draw, Finished, FrameCounts, FrameTime, Game, KindCounts, PresentLane,
+    PresentReport, PresentSide, Region, RegionScene, RenderSide, Rendered, Server, Shown,
+    ShownError, ShownKept, Start, Stopped, StreamRefusal, Submitted, TARGETS, TICK_PERIOD,
+    TargetIndex, WorldConfig, build_shown,
 };
+use lactose_asset_api::UntypedHandle;
 use lactose_core::{Error, ErrorKind, Handle, Result, StableKey, Tick};
-use lactose_ecs::WorldKind;
+use lactose_ecs::{RegionId, WorldKind};
 use lactose_input_host::{LatestSample, RawSample};
 use lactose_math::render::RenderPosition;
 use lactose_present_api::{ExtractPass, InstanceRow, InstanceSink, PresentFrame};
 use lactose_render_graph::{FrameDecl, ImageImport, RecordedFrame, RenderGraph};
 use lactose_renderer::{
-    CameraLatch, FrameStats, FrameView, Opened, Projection, RemoteWriter, Renderer,
+    CameraLatch, FrameStats, FrameView, Opened, Projection, RegionArrival, RemoteWriter, Renderer,
 };
 use lactose_rhi_api::{
     Acquired, Device, Encoder, Extent, HeapSlot, ImageHandle, ImageRange, ImageState,
@@ -44,7 +46,7 @@ use lactose_sim::TickInput;
 use lactose_task::{ChaosConfig, Executor, JobContext, JobRun, WorkerClass};
 
 use crate::frame::support::{
-    Answer, Call, E1, Rig, SERIAL, TICK_HOOK, WAIT_BOUND, When, bounded, lock,
+    Answer, Call, E1, REGION, Rig, SERIAL, TICK_HOOK, WAIT_BOUND, When, bounded, joined, lock,
 };
 
 const GRAPHICS: QueueRole = QueueRole::Graphics;
@@ -198,6 +200,23 @@ impl ClientRender {
         renderer.declare(&mut decl, &FrameView { target, extent, fraction })?;
         let compiled = graph.compile(decl)?;
         graph.record(compiled, ctx)
+    }
+}
+
+/// The GPU scene's entry, forwarded (`crates/app/README.md`, "Streaming", *The scene*). The
+/// sketch never makes its scene anew, so its epoch never moves; the binary's counts each
+/// renderer it builds after a lost device.
+impl RegionScene for ClientRender {
+    fn admit(&mut self, region: RegionId, assets: &[UntypedHandle]) -> Result<u64> {
+        Ok(self.renderer.admit(&RegionArrival { region, assets })?.bytes)
+    }
+
+    fn release(&mut self, region: RegionId) -> Result<()> {
+        self.renderer.release(region)
+    }
+
+    fn epoch(&self) -> u64 {
+        0
     }
 }
 
@@ -510,7 +529,7 @@ fn client_builds(
     executor: &Executor,
     game: &Game,
     start: Start,
-    cooked: Arc<dyn Cooked>,
+    cooked: CookedWorld,
     render: ClientRender,
     lane: PresentLane,
 ) -> Result<Shown> {
@@ -794,6 +813,48 @@ fn criterion_3b_a_frame_s_draw_overlaps_the_next_tick() {
     rig.stop();
 }
 
+/// The scene is presentation, not simulation: a shown world under `Lockstep` whose scene
+/// refuses every admission hashes equal at every tick to the headless world of the same
+/// game, configuration and frames. Each drawn frame's turn reports the refusal, and no
+/// call of the scene's turn runs while a call of the render side does: the flag the
+/// scripted side raises around each of its calls is down at every `admit`.
+#[test]
+fn a_lockstep_shown_world_whose_scene_refuses_every_admission_hashes_as_a_headless_one() {
+    let (mut rig, mut headless, _stores) = Rig::streamed(2);
+    rig.script.with(|plan| plan.refuse_admits = true);
+    let mut frames = joined();
+    let mut refused = 0;
+    for _ in 0..40 {
+        let (output, rendered) = rig.try_step_output(Some(E1)).expect("the shown step");
+        let frame = frames(Tick(headless.tick().0 + 1)).expect("a frame");
+        let stepped = rig.executor.block_on(headless.step(&rig.executor, frame));
+        let (stepped, _) = stepped.expect("the headless step");
+        headless = stepped;
+        let shown = rig.shown().server();
+        assert_eq!(shown.tick(), headless.tick());
+        assert_eq!(
+            shown.hash().expect("hash"),
+            headless.hash().expect("hash"),
+            "{:?}",
+            shown.tick()
+        );
+        let regions = |server: &Server| server.simulation().world().regions().collect::<Vec<_>>();
+        assert_eq!(regions(shown), regions(&headless));
+        if matches!(rendered, Rendered::Drew { .. }) {
+            let scene = StreamRefusal::Scene { region: REGION, kind: ErrorKind::ResourceExhausted };
+            refused += usize::from(output.refusals.contains(&scene));
+        }
+    }
+    assert!(rig.shown().server().simulation().world().regions().any(|region| region == REGION));
+    assert!(refused >= 1, "the turn reported its refusal");
+    let (calls, overlapped) =
+        rig.script.with(|plan| (plan.scene_calls, plan.scene_calls_while_rendering));
+    assert!(calls >= 1, "the scene was offered the region");
+    assert_eq!(overlapped, 0, "no call of the turn beside a call of the render side");
+    headless.shutdown();
+    rig.stop();
+}
+
 // ---- 6. The frame's job: a closure run as one job, with its `JobContext` (runs) ----
 
 /// How many units the render side below forks over.
@@ -885,6 +946,21 @@ impl ForkingRender {
             }
         });
         met.into_inner()
+    }
+}
+
+/// Holds no scene: the frames of its tests carry no region the driver admits.
+impl RegionScene for ForkingRender {
+    fn admit(&mut self, _: RegionId, _: &[UntypedHandle]) -> Result<u64> {
+        Ok(0)
+    }
+
+    fn release(&mut self, _: RegionId) -> Result<()> {
+        Ok(())
+    }
+
+    fn epoch(&self) -> u64 {
+        0
     }
 }
 

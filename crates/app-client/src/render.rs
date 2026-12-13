@@ -7,8 +7,9 @@ use std::time::Instant;
 
 use lactose_app::TargetIndex;
 use lactose_app::{
-    Draw, FrameCounts, FrameTime, KindCounts, Region, RenderSide, Submitted, TARGETS,
+    Draw, FrameCounts, FrameTime, KindCounts, Region, RegionScene, RenderSide, Submitted, TARGETS,
 };
+use lactose_asset_api::UntypedHandle;
 use lactose_core::{Error, ErrorKind, Result};
 use lactose_ecs::{PresentEmission, PresentEventKey, WorldKind};
 use lactose_input_host::LatestSample;
@@ -21,7 +22,7 @@ use lactose_render_graph::{
 };
 use lactose_renderer::{
     CameraData, CameraLatch, FrameStats, FrameView, InstancePlace, InstanceTurn, Opened,
-    Projection, Renderer, RendererDesc, SceneInstance, Shaders,
+    Projection, RegionArrival, Renderer, RendererDesc, SceneDesc, SceneInstance, Shaders,
 };
 use lactose_rhi_api::{
     BufferCopy, BufferDesc, BufferHandle, BufferImageCopy, BufferState, BufferUsage, Device,
@@ -31,6 +32,7 @@ use lactose_rhi_api::{
 use lactose_task::JobContext;
 
 use crate::extracted::Extracted;
+use crate::present::HEAP;
 use crate::shaders::CookedShaders;
 use crate::stamps::{self, Stamp};
 
@@ -218,6 +220,47 @@ impl ClientRender {
         input: Arc<LatestSample>,
         readback: Option<Extent>,
     ) -> Result<Self> {
+        Self::make(device, shaders, None, input, readback)
+    }
+
+    /// [`Self::new`], its renderer made with the GPU scene `scene`
+    /// (`Renderer::with_scene`), so that the render side admits and releases regions as
+    /// the streaming driver's scene. The scene's stages are `scene.shaders`.
+    ///
+    /// # Errors
+    ///
+    /// [`Self::new`]'s, and `Renderer::with_scene`'s. `ErrorKind::InvalidData` for a
+    /// `scene.heap.caller` below the present side's slots ([`HEAP`](crate::HEAP)), before
+    /// anything is made.
+    pub fn with_scene(
+        device: &Arc<dyn Device>,
+        shaders: &CookedShaders,
+        scene: &SceneDesc<'_>,
+        input: Arc<LatestSample>,
+        readback: Option<Extent>,
+    ) -> Result<Self> {
+        Self::make(device, shaders, Some(scene), input, readback)
+    }
+
+    fn make(
+        device: &Arc<dyn Device>,
+        shaders: &CookedShaders,
+        scene: Option<&SceneDesc<'_>>,
+        input: Arc<LatestSample>,
+        readback: Option<Extent>,
+    ) -> Result<Self> {
+        if let Some(scene) = scene
+            && scene.heap.caller < u32::try_from(HEAP.len()).unwrap_or(u32::MAX)
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "a scene's heap.caller of {} is below the present side's {} slots",
+                    scene.heap.caller,
+                    HEAP.len()
+                ),
+            ));
+        }
         let desc = RendererDesc {
             instances: INSTANCES,
             rows: INSTANCES,
@@ -229,7 +272,10 @@ impl ClientRender {
                 target: TARGET_FORMAT,
             }),
         };
-        let renderer = Renderer::new(Arc::clone(device), &desc)?;
+        let renderer = match scene {
+            Some(scene) => Renderer::with_scene(Arc::clone(device), &desc, scene)?,
+            None => Renderer::new(Arc::clone(device), &desc)?,
+        };
         let graph = RenderGraph::new(Arc::clone(device), &GraphDesc { jobs: 2, plans: 2 })?;
         let readback = match readback {
             Some(extent) => Some(Readback::new(&**device, extent)?),
@@ -541,6 +587,25 @@ fn counts_of(stats: &FrameStats) -> FrameCounts {
         server: of(WorldKind::Server),
         client: of(WorldKind::Client),
         prediction: of(WorldKind::Prediction),
+    }
+}
+
+/// The GPU scene's entry for the streaming driver's scene turn (`lactose-app`'s README,
+/// "Streaming", *The scene*), forwarded to the renderer: `admit` answers the admission's
+/// bytes. A render side made with [`ClientRender::new`] has no scene and refuses every
+/// admission as `Renderer::admit` does. The render side makes one renderer and never makes
+/// another, so the scene's epoch never moves.
+impl RegionScene for ClientRender {
+    fn admit(&mut self, region: lactose_ecs::RegionId, assets: &[UntypedHandle]) -> Result<u64> {
+        Ok(self.renderer.admit(&RegionArrival { region, assets })?.bytes)
+    }
+
+    fn release(&mut self, region: lactose_ecs::RegionId) -> Result<()> {
+        self.renderer.release(region)
+    }
+
+    fn epoch(&self) -> u64 {
+        0
     }
 }
 

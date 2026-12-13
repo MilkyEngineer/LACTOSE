@@ -9,6 +9,8 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use lactose_asset::RegionBaseline;
+use lactose_asset_api::{AssetFailure, LoadPriority, PinnedTable, Readiness, VersionTable};
 use lactose_core::{Error, ErrorKind, Result, StableKey, Tick};
 use lactose_ecs::{PresentEventBatch, RegionId, RegionMode, WorldKind};
 use lactose_input::{PlayerInput, SampleHistory};
@@ -20,15 +22,15 @@ use lactose_predict::{
     check_prediction_reads,
 };
 use lactose_sim::{RegionBundle, RegionControl, TickInput, TimeScale};
-use lactose_task::{Executor, TickPacer};
+use lactose_task::{Executor, TickPacer, WorkerClass};
 use tracing::debug;
 
 use crate::assemble;
 use crate::game::Game;
 use crate::policy::{ErrorPolicy, LOG_TARGET, Source, run_source};
 use crate::runtime::{CATCH_UP_CAP, SolverExit, TICK_PERIOD};
-use crate::save::Cooked;
 use crate::server::{LifecycleFailures, log_failures};
+use crate::stream::CookedWorld;
 use crate::world::WorldConfig;
 
 /// A client's prediction world between runs: the predictor, its pacer, the lead it runs
@@ -54,17 +56,28 @@ struct Core {
     lead: u32,
     estimate: Option<Estimate>,
     pending_resync: bool,
-    /// The newest staged frame tick whose fold `Cooked` failed: no content resync is made
-    /// again for a frame at or before it.
+    /// The newest staged frame tick whose fold a store lookup failed: no content resync is
+    /// made again for a frame at or before it.
     content_failed: Option<Tick>,
     /// The refusals reported since the last `Predictor::resync`, by tick and region: only
     /// these can a rollback's re-simulation repeat, since the ring holds no tick from
     /// before it. Bounded by one frame's refusals, as a frame that reports one resyncs.
     reported: BTreeSet<(u32, RegionId)>,
     history: SampleHistory,
-    cooked: Arc<dyn Cooked>,
+    cooked: CookedWorld,
+    /// The executor the fold's requests to the store run on, from a background task.
+    executor: Executor,
     solver: SolverExit,
     policy: ErrorPolicy,
+}
+
+/// The store's priority for what a fold asks of it: a region a frame made relevant is
+/// wanted now.
+const FOLD_PRIORITY: LoadPriority = LoadPriority(u8::MAX);
+
+/// A fold's lookup that answered `Failed`, as the error the policy decides on.
+fn lookup_failed(failure: &AssetFailure) -> Error {
+    Error::new(failure.kind, format!("a store lookup of the fold failed: {failure:?}"))
 }
 
 /// The last clock estimate and the ticks the client's pacer granted since it was taken:
@@ -95,7 +108,7 @@ pub fn build_client(
     accepted: JoinAccepted,
     entity: StableKey,
     lead: u32,
-    cooked: Arc<dyn Cooked>,
+    cooked: CookedWorld,
 ) -> Result<Client> {
     // `Builder::build` refuses an `Anchored` world that is not a `Server`; refused here, it
     // fails before the solver pool starts and says why a prediction world is `Directed`.
@@ -123,6 +136,7 @@ pub fn build_client(
         reported: BTreeSet::new(),
         history: SampleHistory::new(),
         cooked,
+        executor: executor.clone(),
         solver,
         policy: ErrorPolicy::MILESTONE_1,
     };
@@ -230,14 +244,17 @@ impl Client {
     ///    changes as `crates/net-api/README.md` states (`Irrelevant` removes any pending
     ///    `loaded`, `assets` and `modes` entry and inserts `unloaded`; `Relevant` inserts
     ///    `loaded` through `RegionRelevance::to_bundle(baseline, None, table)` with
-    ///    `baseline` from `Cooked::baseline` and `table` the message's table through
-    ///    `Cooked::pin`, or `None`, its `mode` set to `Simulated` with a table and `Frozen`
-    ///    without one, since the prediction world runs its kernels and steps its bodies
-    ///    only in a `Simulated` region and a region enters it only once its table is
-    ///    published; `Assets` inserts the table pinned and the mode `Simulated`; a `full`
-    ///    frame first clears what earlier due frames folded and puts every region of
-    ///    `World::regions` in `unloaded`). A region whose baseline or pin
-    ///    `Cooked` cannot give is left out of the fold. The client remembers the newest
+    ///    `baseline` from `RegionBaseline::lookup` over the store and `table` the message's
+    ///    table through `PinnedTable::pin`, or `None`, its `mode` set to `Simulated` with a
+    ///    table and `Frozen` without one, since the prediction world runs its kernels and
+    ///    steps its bodies only in a `Simulated` region and a region enters it only once
+    ///    its table is published; `Assets` inserts the table pinned and the mode
+    ///    `Simulated`; a `full` frame first clears what earlier due frames folded and puts
+    ///    every region of `World::regions` in `unloaded`). Each lookup follows the request
+    ///    that starts its load (`request_newest` of the baseline, `request` of each entry
+    ///    of a table), made from a background task. A lookup that answers `Pending` leaves
+    ///    the region out of the fold and is no error; one that answers `Failed` leaves it
+    ///    out as a failure (`README.md`, "Streaming", *The remote client*). The client remembers the newest
     ///    frame tick whose fold failed, and resyncs once per failing frame tick: when the
     ///    newest failing due frame is newer than the remembered tick, the failure is logged
     ///    (`Source::Cooked`, `Resync`), its tick remembered, and unless step 1 resynced,
@@ -497,16 +514,18 @@ impl Core {
                         frame.unloaded.insert(region);
                     }
                     RegionChange::Relevant(relevance) => match self.relevant(relevance) {
-                        Ok(bundle) => {
+                        Ok(Some(bundle)) => {
                             frame.loaded.insert(region, bundle);
                         }
+                        Ok(None) => {}
                         Err(error) => failed = Some((staged.tick, error)),
                     },
-                    RegionChange::Assets(table) => match self.cooked.pin(table) {
-                        Ok(pinned) => {
+                    RegionChange::Assets(table) => match self.pin(table) {
+                        Ok(Some(pinned)) => {
                             frame.assets.insert(region, pinned);
                             frame.modes.insert(region, RegionMode::Simulated);
                         }
+                        Ok(None) => {}
                         Err(error) => failed = Some((staged.tick, error)),
                     },
                 }
@@ -524,13 +543,48 @@ impl Core {
     /// `Simulated` only once its set is published). `to_bundle` gives the replicated
     /// world's mode; the prediction world runs its kernels and steps its bodies only in a
     /// `Simulated` region.
-    fn relevant(&self, relevance: &RegionRelevance) -> Result<RegionBundle> {
-        let baseline = self.cooked.baseline(relevance.baseline_hash)?;
-        let table = relevance.assets.as_ref().map(|table| self.cooked.pin(table)).transpose()?;
+    /// `None` while the store has yet to publish the baseline or the table.
+    fn relevant(&self, relevance: &RegionRelevance) -> Result<Option<RegionBundle>> {
+        let hash = relevance.baseline_hash;
+        let store = Arc::clone(&self.cooked.store);
+        self.executor
+            .spawn(WorkerClass::Background, async move {
+                store.request_newest(RegionBaseline::id(hash), FOLD_PRIORITY);
+            })
+            .detach();
+        let baseline = match RegionBaseline::lookup(&*self.cooked.store, hash) {
+            Readiness::Ready(baseline) => baseline,
+            Readiness::Pending => return Ok(None),
+            Readiness::Failed(failure) => return Err(lookup_failed(&failure)),
+        };
+        let table = match relevance.assets.as_ref().map(|table| self.pin(table)).transpose()? {
+            Some(None) => return Ok(None),
+            Some(Some(table)) => Some(table),
+            None => None,
+        };
         let mut bundle = relevance.to_bundle(baseline, None, table)?;
         bundle.mode =
             if bundle.assets.is_some() { RegionMode::Simulated } else { RegionMode::Frozen };
-        Ok(bundle)
+        Ok(Some(bundle))
+    }
+
+    /// `table` pinned from the store, after a request of each of its entries made from a
+    /// background task; `None` while the store has yet to publish one.
+    fn pin(&self, table: &VersionTable) -> Result<Option<PinnedTable>> {
+        let store = Arc::clone(&self.cooked.store);
+        let entries: Vec<_> = table.iter().collect();
+        self.executor
+            .spawn(WorkerClass::Background, async move {
+                for (id, version) in entries {
+                    store.request(id, version, FOLD_PRIORITY);
+                }
+            })
+            .detach();
+        match PinnedTable::pin(&*self.cooked.store, table) {
+            Readiness::Ready(pinned) => Ok(Some(pinned)),
+            Readiness::Pending => Ok(None),
+            Readiness::Failed(failure) => Err(lookup_failed(&failure)),
+        }
     }
 
     /// Takes the prediction world's lifecycle failures and logs them at `warn` as the
@@ -666,7 +720,7 @@ mod tests {
     use lactose_core::{NetId, PlayerId};
 
     use super::*;
-    use crate::server::tests::{EMPTY, Nothing};
+    use crate::server::tests::EMPTY;
 
     /// Architecture section 14: an asset failure that enters the prediction world makes the
     /// client request a resync. The fold sets no `TickInput::failures` today, so the
@@ -678,7 +732,7 @@ mod tests {
         let entity = StableKey::Net(NetId::runtime(core::num::NonZeroU64::MIN).unwrap());
         let config = WorldConfig::headless();
         let client =
-            build_client(&executor, &EMPTY, config, accepted, entity, 2, Arc::new(Nothing))
+            build_client(&executor, &EMPTY, config, accepted, entity, 2, CookedWorld::empty())
                 .unwrap();
         let Client { predictor, core } = client;
         let mut input = TickInput::default();

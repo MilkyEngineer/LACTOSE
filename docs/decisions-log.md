@@ -14387,3 +14387,51 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
     survive its GUID being re-authored.
 - Driven by: the milestone 3 plan's row `cook-region`; D174, D175 and D178; verification rows
   66 and 144.
+
+**D182. `stream-impl` streams in the headless binary over a cooked directory and in `lactose-app-client`'s wiring on the null backend; the client binary's own run streams from `characters`; the pixels of a region released and admitted again are `recovery`'s; `region-cycle`'s readings are `measure-m3`'s alone.**
+- Why: D175 removed `Cooked` and left both binaries, which implemented it, out of "What
+  `stream-impl` changes". Its proof table put one row on a device that the plan's row does not
+  ask for. Three verification rows named `stream-impl` as a recorder in a run that `measure-m3`
+  builds. The lane's brief was ruled on these before the lane began.
+  - *The headless binary.* `lactose-app-headless [--packs DIR --region ID] [TICKS] [SLOT]`.
+    With no pack the run is `Directed` over `CookedWorld::empty()`, its one bundle built in
+    memory, as before D175. With packs the world is `Anchored`, the first frame carries the
+    join alone, and a second line on stdout gives `StreamStats`' `entered`, `unloaded` and
+    `resident`. `HeadlessConfig::packs` is `Option<PathBuf>`, the cooked directory, which
+    `Headless::start` lists with `pack_set` on the IO pool it started: D147's pack set is the
+    directory, and a list of files would let a caller run on part of one. `start` writes an
+    `Anchored` world's atlas from the layout it waited for, since a caller writes the config
+    before any layout is read.
+  - *The client.* `ClientRender` is the `RegionScene`. `ClientRender::with_scene` takes
+    a `SceneDesc` from its caller, and the README's cases run through it, under `build_shown`
+    over a `CookedWorld`, on `lactose-rhi-null`. The binary's own run stays `Directed` with
+    a renderer that has no scene: a scene's capacities are `budgets`' (decision 5.14), and
+    the first frame of a client with a scene on a device is reviewed by `reviewer-gpu`,
+    which this lane's row does not carry. `characters`, which draws cooked terrain in the
+    client on a device, gives the binary's run its store, its `Anchored` world and its scene.
+  - *The pixels.* That a region admitted, released and admitted again draws the same pixels
+    is `recovery`'s, on the fixture that reads a frame back after a lost device. The plan's
+    row for `stream-impl` asks for the block equality, which needs no device.
+  - *Tests over cooked generated content are `lactose-app-client`'s.* A block's bytes arrive
+    through a store only where the renderer's loader is in its list (decision 5.11), and a
+    scene source is cooked by `lactose-cook`, which only leaf crates may name. So the
+    block equality and the migrant's crossing run there, on the null backend, and
+    `lactose-app` gains no edge. The crossing's frames until nothing of its destination is
+    pending are read first by `memory-m3`, on a device: no reading of `RegionStatus`
+    reaches a test through `ClientRender`, and none is added.
+  - *The wait's checks.* Their test drives `Server::step` under `Executor::block_on` on its
+    own thread, over a store it holds. D175 named `Headless::step`, whose store no caller
+    reaches, so neither precondition could be broken through it.
+  - *Stored records of another region.* Records whose `region` is not the region being loaded
+    are `StreamRefusal::Load` (`InvalidData`) and are not staged, in a load of the driver's
+    own and for a caller's entry alike, by test
+    (`stored_records_that_name_another_region_are_refused_and_kept` and
+    `a_callers_entry_over_records_that_name_another_region_is_refused_and_kept`,
+    `crates/app/tests/proof/store.rs`): `Loader::stage` cannot tell another region's
+    baseline from the records' own.
+  - *`region-cycle`.* `stream-impl` fills `StreamStats::{hold_longest, release_longest, looks}`
+    and records nothing; the run and its three readings are `measure-m3`'s.
+- Driven by: the milestone 3 plan's rows `stream-impl`, `recovery`, `characters` and
+  `measure-m3`, and its decisions 5.10, 5.11 and 5.14; D147, D172, D173, D175 and D178;
+  verification rows 144 and 145, and the rows on a store's step, on `pinned`'s cost and on a
+  held region whose set widens.

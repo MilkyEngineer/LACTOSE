@@ -92,6 +92,12 @@ fn null_shader(
     }
 }
 
+/// A compute stage of a push block of `push_bytes`, as null takes it: a scene's tag or
+/// vacate stage (`lactose_renderer::SceneShaders`).
+pub fn null_compute(push_bytes: u32) -> CookedShader {
+    null_shader(ShaderStage::Compute, push_bytes, Vec::new(), 0, None)
+}
+
 /// The client's five stages as null takes them. The present pass's fragment stage reads
 /// the heap at the default capacities, as `shaders/client/present.slang` is compiled.
 pub fn null_shaders() -> CookedShaders {

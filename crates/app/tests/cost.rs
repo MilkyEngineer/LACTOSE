@@ -39,14 +39,13 @@ mod physics_support;
 mod timing;
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lactose_anim::{AnimRig, BoneLink, Condition};
-use lactose_app::{Cooked, Game, Start, Workers, WorldConfig, build_server, start_executor};
-use lactose_asset_api::{PinnedTable, VersionTable};
-use lactose_bundle::Baseline;
-use lactose_core::{Error, ErrorKind, NetId, Result, StableKey};
+use lactose_app::{
+    CookedWorld, Game, Start, StreamPace, Workers, WorldConfig, build_server, start_executor,
+};
+use lactose_core::{NetId, StableKey};
 use lactose_ecs::{LayoutConfig, RegionConfig, RegionId, RegionMode, World, WorldKind};
 use lactose_math::{Scalar, Vec3};
 use lactose_physics_api::{
@@ -226,23 +225,6 @@ fn physics_rows(world: &mut World, region: RegionId, first: u64) {
 
 // ---- The physics phase ----
 
-/// Content with nothing cooked: the physics phase's region is created in the world.
-struct Nothing;
-
-impl Cooked for Nothing {
-    fn baseline(&self, _: u64) -> Result<Arc<Baseline>> {
-        Err(Error::new(ErrorKind::NotFound, "nothing is cooked"))
-    }
-
-    fn table(&self, _: RegionId) -> Option<VersionTable> {
-        None
-    }
-
-    fn pin(&self, _: &VersionTable) -> Result<PinnedTable> {
-        Err(Error::new(ErrorKind::NotFound, "nothing is published"))
-    }
-}
-
 static EMPTY: Game = Game { name: "cost", crates: &[], order: None, sessions: None };
 
 /// Criterion 4 (architecture section 22, plan decision 5.1): the physics phase of a server
@@ -261,7 +243,7 @@ fn cost_of_the_physics_phase_at_100k_rows() {
     let config = WorldConfig::headless();
     let solver = executor.frame_worker_count().saturating_sub(config.physics.reserved_workers);
     let mut server =
-        build_server(&executor, &EMPTY, config, Start::Fresh, Arc::new(Nothing)).unwrap();
+        build_server(&executor, &EMPTY, config, Start::Fresh, CookedWorld::empty()).unwrap();
     let world = server.simulation_mut().world_mut();
     let region = RegionId(1);
     world.create_region(RegionConfig { id: region, seed: 1, mode: RegionMode::Simulated }).unwrap();
@@ -572,8 +554,10 @@ fn bone_bodies_on_rapier_are_recorded() {
         script.actions.push((20, key(n), RagdollAction::Limp(true)));
         script.actions.push((50, key(n), RagdollAction::Limp(false)));
     }
-    let mut records = runner.recorder(TEST, fixture.world()).unwrap();
-    let mut physics = runner.recorder(&physics_test, fixture.world()).unwrap();
+    // A world built by hand has no streaming driver: it steps as a `Lockstep` session does.
+    let pace = StreamPace::Lockstep;
+    let mut records = runner.recorder(TEST, fixture.world(), pace).unwrap();
+    let mut physics = runner.recorder(&physics_test, fixture.world(), pace).unwrap();
     for _ in 0..TICKS {
         fixture.step();
         records.record(fixture.tick(), fixture.hash()).map_err(protocol_error).unwrap();

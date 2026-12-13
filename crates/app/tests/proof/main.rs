@@ -10,6 +10,8 @@
 mod client;
 mod common;
 mod cross_section;
+#[path = "../packed.rs"]
+mod packed;
 mod registration;
 mod server;
 mod store;

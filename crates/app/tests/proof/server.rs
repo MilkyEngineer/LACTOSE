@@ -4,16 +4,14 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
-use lactose_app::{
-    Cooked, CrateRegistration, FrameOutput, Game, Server, Start, WorldConfig, build_server,
-};
+use lactose_app::{CrateRegistration, FrameOutput, Game, Server, Start, WorldConfig, build_server};
 use lactose_asset_api::{AssetFailure, AssetId, PinnedTable};
 use lactose_core::{Error, ErrorKind, PlayerId, Result, Tick};
 use lactose_ecs::{Executor, RegionId, RegionMode, World};
 use lactose_sim::{Registration, SessionApplier, SessionEvent, TickInput, TimeScale, TypeTable};
 
 use crate::common::{
-    Clock, Content, Counter, anchored, executor, frame, load, mirror, passes, scales, server,
+    Clock, Content, Counter, anchored, executor, frame, load, mirror, passes, pin, scales, server,
     session, step, table_of,
 };
 
@@ -449,7 +447,7 @@ impl SessionApplier for Refuse {
 fn an_applier_refusal_is_a_session_failure() {
     let executor = executor(2);
     let content = Content::new();
-    let cooked = Arc::clone(&content) as Arc<dyn Cooked>;
+    let cooked = content.cooked.clone();
     let server =
         build_server(&executor, &REFUSING_GAME, WorldConfig::headless(), Start::Fresh, cooked)
             .expect("the server builds");
@@ -481,7 +479,7 @@ fn relevance_carries_the_worlds_table_once_one_entered() {
     assert_eq!(relevance.region, RegionId(1));
     assert_eq!(relevance.assets, None);
     let mut table = TickInput::default();
-    table.assets.insert(RegionId(1), pinned(&content));
+    table.assets.insert(RegionId(1), pinned());
     let (server, _) = step(&executor, server, table);
     let relevance = server.relevance(&executor, RegionId(1)).expect("relevance");
     assert_eq!(relevance.assets, Some(table_of(RegionId(1))));
@@ -495,6 +493,6 @@ fn relevance_carries_the_worlds_table_once_one_entered() {
 }
 
 /// Region 1's table, pinned.
-fn pinned(content: &Content) -> PinnedTable {
-    content.pin(&table_of(RegionId(1))).expect("published")
+fn pinned() -> PinnedTable {
+    pin(&table_of(RegionId(1)))
 }

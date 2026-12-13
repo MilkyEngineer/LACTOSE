@@ -42,7 +42,7 @@ pub use game::{CrateRegistration, Game};
 pub use headless::{Headless, HeadlessConfig, RunReport};
 pub use policy::{ErrorPolicy, LOG_TARGET, Response, Source};
 pub use runtime::{CATCH_UP_CAP, LOG_RETENTION, TICK_PERIOD, Workers, start_executor};
-pub use save::{Cooked, SaveEncode, SavedRegion, SavedWorld, load};
+pub use save::{SaveEncode, SavedWorld, load};
 pub use server::{
     FrameOutput, LifecycleFailures, Server, ServerError, ServerFrame, ServerSave, ServerStep,
     StepOutput, build_server,
@@ -84,7 +84,6 @@ const _: () = {
     send::<Workers>();
     send_sync::<WorldConfig>();
     send_sync::<Start>();
-    send_sync::<SavedRegion>();
     send_sync::<SavedWorld>();
     send::<Server>();
     send::<Client>();
@@ -98,7 +97,6 @@ const _: () = {
     send::<LifecycleFailures>();
     send::<FrameOutput>();
     send::<ClientOutput>();
-    send_sync::<dyn Cooked>();
     copy::<ErrorPolicy>();
 
     const fn moved<T: Send + 'static>() {}

@@ -12,6 +12,9 @@ autotests = false
 # The sim skeleton's registration (`register_types`, `register_systems`), wired beside
 # physics into every world.
 lactose-anim.workspace = true
+# The store the streaming driver holds and steps (`Store`, `RegionBaseline`, the loaders it
+# is built with), D175. A `[backend]` crate off `[server_denylist]`.
+lactose-asset.workspace = true
 # `PinnedTable` and `VersionTable`: what a region's asset table is before and after the
 # store pins it, which the fold into `TickInput::assets` and the save-load path carry.
 lactose-asset-api.workspace = true

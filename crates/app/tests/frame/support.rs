@@ -8,7 +8,7 @@
 //! timers are fired by a frame-critical worker that looks for work, and the failures the
 //! bounds are for leave none to fire one.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -19,11 +19,13 @@ use std::time::{Duration, Instant};
 
 use game_sim::Orbit;
 use lactose_app::{
-    Cooked, CrateRegistration, Draw, Finished, FrameCounts, FrameTime, Game, PresentLane,
-    PresentReport, PresentSide, Region, RenderSide, Rendered, Shown, ShownError, ShownKept,
-    ShownOutput, ShownStats, Start, Submitted, TICK_PERIOD, TargetIndex, WorldConfig, build_shown,
+    CookedWorld, CrateRegistration, Draw, Finished, FrameCounts, FrameTime, Game, PresentLane,
+    PresentReport, PresentSide, Region, RegionScene, RenderSide, Rendered, Server, Shown,
+    ShownError, ShownKept, ShownOutput, ShownStats, Start, StepOutput, StreamPace, Submitted,
+    TICK_PERIOD, TargetIndex, WorldConfig, build_server, build_shown,
 };
-use lactose_asset_api::{AssetId, AssetRef};
+use lactose_asset_api::{Asset, AssetId, AssetKind, AssetRef, AssetSet, UntypedHandle};
+use lactose_bundle::Baseline;
 use lactose_core::{Error, ErrorKind, Handle, PlayerId, Result, StableKey, Tick};
 use lactose_ecs::{Ctx, PresentEvents, RegionId, Res, StableKeyOf, World, system};
 use lactose_math::{Scalar, Vec3};
@@ -33,11 +35,13 @@ use lactose_present_api::{
 };
 use lactose_rhi_api::{Extent, ImageHandle, QueuePath, TimelineHandle, TimelinePoint};
 use lactose_sim::{
-    Registration, SessionApplier, SessionEvent, Stage, TickInput, TimeScale, TypeTable,
+    RegionAtlas, RegionControl, Registration, SessionApplier, SessionEvent, Stage, TickInput,
+    TimeScale, TypeTable,
 };
 use lactose_task::{ChaosConfig, Executor, JobContext, parking_lane};
 
 use crate::headless::{GAME_SIM, InMemory};
+use crate::packed::{Packed, packed};
 
 /// How long any wait of a test may take before the test fails with a message naming what
 /// never arrived. The bound of a failure: no assertion reads a duration.
@@ -152,6 +156,27 @@ impl SessionApplier for Rows {
     }
 }
 
+/// A stand-in asset, which a store of [`Rig::streamed`] answers for version 1 of any ID.
+struct Stand;
+
+impl Asset for Stand {
+    const KIND: AssetKind = AssetKind::from_name("frame_test/stand");
+    const FORMAT_VERSION: u32 = 1;
+}
+
+/// The frames of a world the driver loads the region for: player 1's join in the first,
+/// nothing after.
+pub fn joined() -> Box<dyn FnMut(Tick) -> Option<TickInput> + Send> {
+    let mut first = true;
+    Box::new(move |_| {
+        let mut input = TickInput::default();
+        if std::mem::take(&mut first) {
+            input.sessions.insert(PlayerId(1), SessionEvent::Join { region: REGION });
+        }
+        Some(input)
+    })
+}
+
 /// The frames a run feeds: the region and player 1's join in the first, nothing after.
 pub fn frames(cooked: &InMemory) -> Box<dyn FnMut(Tick) -> Option<TickInput> + Send> {
     let mut first = Some(cooked.fresh().expect("the region's bundle"));
@@ -254,6 +279,13 @@ pub struct Plan {
     pub points: u64,
     pub reads: u64,
     pub closed: bool,
+    /// Whether the scene refuses every admission, for the pool's bytes.
+    pub refuse_admits: bool,
+    /// The render side's calls running now: the flag of the scene's ownership rule.
+    pub rendering: u32,
+    /// The scene's calls made, and those made while a render side's call ran.
+    pub scene_calls: u32,
+    pub scene_calls_while_rendering: u32,
 }
 
 /// The script both sides and the tick's system share with the test.
@@ -425,12 +457,64 @@ impl InstanceSink for LoggingSink {
     }
 }
 
+/// The render side's flag: raised while one of its calls runs, on whatever thread.
+struct Rendering(Arc<Script>);
+
+impl Rendering {
+    fn raise(script: &Arc<Script>) -> Self {
+        script.with(|plan| plan.rendering += 1);
+        Self(Arc::clone(script))
+    }
+}
+
+impl Drop for Rendering {
+    fn drop(&mut self) {
+        self.0.with(|plan| plan.rendering -= 1);
+    }
+}
+
+impl ScriptedRender {
+    /// A call of the scene's turn, counted, and counted again if a call of the render side
+    /// runs meanwhile.
+    fn scene_call(&self) {
+        self.script.with(|plan| {
+            plan.scene_calls += 1;
+            if plan.rendering > 0 {
+                plan.scene_calls_while_rendering += 1;
+            }
+        });
+    }
+}
+
+/// The scene's turn logs nothing: the frames of most tests carry their own bundles, which
+/// the driver offers to no scene. Under [`Rig::streamed`] the driver offers the region it
+/// loads, and the scene refuses it where the script says.
+impl RegionScene for ScriptedRender {
+    fn admit(&mut self, _: RegionId, _: &[UntypedHandle]) -> Result<u64> {
+        self.scene_call();
+        if self.script.with(|plan| plan.refuse_admits) {
+            return Err(Error::new(ErrorKind::ResourceExhausted, "the scripted pool is full"));
+        }
+        Ok(0)
+    }
+
+    fn release(&mut self, _: RegionId) -> Result<()> {
+        self.scene_call();
+        Ok(())
+    }
+
+    fn epoch(&self) -> u64 {
+        0
+    }
+}
+
 impl RenderSide for ScriptedRender {
     fn present_queue(&self) -> QueuePath {
         if self.shared { QueuePath::Shared } else { QueuePath::Own }
     }
 
     fn open(&mut self, _: &mut JobContext<'_>) -> Result<Region> {
+        let _rendering = Rendering::raise(&self.script);
         self.script.log(Call::Open);
         self.script.with(|plan| match plan.opens.pop_front().unwrap_or(Answer::Ready) {
             Answer::Ready => Ok(Region::Ready),
@@ -443,6 +527,7 @@ impl RenderSide for ScriptedRender {
     }
 
     fn sink(&mut self) -> Box<dyn InstanceSink> {
+        let _rendering = Rendering::raise(&self.script);
         self.script.log(Call::Sink);
         Box::new(LoggingSink { script: Arc::clone(&self.script), rows: AtomicU32::new(0) })
     }
@@ -453,12 +538,14 @@ impl RenderSide for ScriptedRender {
         frame: &PresentFrame<'_>,
         time: FrameTime,
     ) -> Result<()> {
+        let _rendering = Rendering::raise(&self.script);
         let events = frame.events().emitted.len();
         self.script.log(Call::Present { newer: frame.newer().tick(), time, events });
         Ok(())
     }
 
     fn draw(&mut self, _: &mut JobContext<'_>, draw: Draw) -> Result<FrameCounts> {
+        let _rendering = Rendering::raise(&self.script);
         self.script.log(Call::Draw(draw));
         self.script.draw_started();
         self.script.pass(|plan| &mut plan.draw_gate, "a held draw");
@@ -470,6 +557,7 @@ impl RenderSide for ScriptedRender {
     }
 
     fn submit(&mut self) -> Result<Submitted> {
+        let _rendering = Rendering::raise(&self.script);
         self.script.pass(|plan| &mut plan.submit_gate, "a held submit");
         let draw = self.drawn.take().expect("`submit` follows a `draw`");
         let (point, region) = self.script.with(|plan| {
@@ -670,25 +758,64 @@ impl Rig {
 
     /// A rig over `executor`, logging into `script`.
     pub fn over(executor: Executor, script: Arc<Script>, setup: Setup) -> Self {
-        let (lane, present) = present_thread(Arc::clone(&script));
         let cooked = Arc::new(InMemory::new(REGION).expect("the content"));
         let frames = frames(&cooked);
         let mut config = WorldConfig::shown();
         if let Some(retention) = setup.log_retention {
             config.log_retention = retention;
         }
+        Self::build(executor, script, &setup, config, CookedWorld::empty(), frames)
+    }
+
+    fn build(
+        executor: Executor,
+        script: Arc<Script>,
+        setup: &Setup,
+        config: WorldConfig,
+        cooked: CookedWorld,
+        frames: Box<dyn FnMut(Tick) -> Option<TickInput> + Send>,
+    ) -> Self {
+        let (lane, present) = present_thread(Arc::clone(&script));
         let render = Box::new(ScriptedRender::new(Arc::clone(&script), setup.shared));
-        let shown = build_shown(
-            &executor,
-            &GAME,
-            config,
-            Start::Fresh,
-            cooked as Arc<dyn Cooked>,
-            render,
-            lane,
-        )
-        .expect("the shown world");
+        let shown = build_shown(&executor, &GAME, config, Start::Fresh, cooked, render, lane)
+            .expect("the shown world");
         Self { executor, script, shown: Some(shown), frames, present: Some(present), queued: 0 }
+    }
+
+    /// A shown world over a store of [`REGION`], `Anchored` with the region pinned, under
+    /// `Lockstep`: the driver loads the region and offers it to the scene. Beside it, a
+    /// headless world of the same game, region control and pace over a store of its own
+    /// cooked alike, for [`joined`]'s frames, to compare tick by tick; and the stores'
+    /// owners, which outlive both worlds.
+    pub fn streamed(frame_workers: u32) -> (Self, Server, [Packed; 2]) {
+        let executor = Executor::builder()
+            .frame_workers(frame_workers)
+            .background_workers(1)
+            .build()
+            .expect("the executor");
+        let baseline = Baseline::from_rows(AssetSet::new(), [], []).expect("empty");
+        let store = || {
+            packed([(REGION.0, 0, 0, &baseline)], |id, version| {
+                UntypedHandle::new(id, version, Stand)
+            })
+        };
+        let (shown_store, headless_store) = (store(), store());
+        let streamed = |mut config: WorldConfig, cooked: &CookedWorld| {
+            config.stream.pace = StreamPace::Lockstep;
+            let atlas = RegionAtlas::from_layout(&cooked.layout).expect("the atlas");
+            config.regions = RegionControl::Anchored { atlas, pinned: BTreeSet::from([REGION]) };
+            config
+        };
+        let config = streamed(WorldConfig::headless(), &headless_store.cooked);
+        let headless =
+            build_server(&executor, &GAME, config, Start::Fresh, headless_store.cooked.clone())
+                .expect("the headless world");
+        let config = streamed(WorldConfig::shown(), &shown_store.cooked);
+        let script = Arc::new(Script::default());
+        let setup = Setup::new(frame_workers, false);
+        let rig =
+            Self::build(executor, script, &setup, config, shown_store.cooked.clone(), joined());
+        (rig, headless, [shown_store, headless_store])
     }
 
     pub fn shown(&mut self) -> &mut Shown {
@@ -720,16 +847,24 @@ impl Rig {
         &mut self,
         window: Option<Extent>,
     ) -> core::result::Result<Rendered, ShownError> {
+        self.try_step_output(window).map(|(_, rendered)| rendered)
+    }
+
+    /// One step and its frame, joined, with the step's output.
+    pub fn try_step_output(
+        &mut self,
+        window: Option<Extent>,
+    ) -> core::result::Result<(StepOutput, Rendered), ShownError> {
         let shown = self.shown.take().expect("the rig holds its world");
         let tick = Tick(shown.server().tick().0 + 1);
         let frame = (self.frames)(tick).expect("a frame for every tick");
         let time = FrameTime { now: Instant::now(), fraction: 1.0 };
         let run = shown.step(&self.executor, frame, time, window);
         match bounded(&self.executor, run, "a step") {
-            Ok((shown, _, rendered)) => {
+            Ok((shown, output, rendered)) => {
                 self.shown = Some(shown);
                 self.count(Some(rendered));
-                Ok(rendered)
+                Ok((output, rendered))
             }
             Err(error) => Err(self.keep(error)),
         }

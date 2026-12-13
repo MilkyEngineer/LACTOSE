@@ -1,15 +1,6 @@
 //! Region streaming over the store (README, "Streaming"; D175): the driver's rules, each
-//! on the driver itself over a store whose answers the test gates.
-//!
-//! **Status: facade.** Every test here is written against the final signatures and
-//! `#[ignore]`d with the lane `stream-impl`, which owes the bodies; `content`, which
-//! cooks a world into a store, is `todo!()` until that lane gives this crate
-//! `lactose-asset` (the region baseline's kind and its loader), and every test begins
-//! with it. So no test that runs today reaches a `todo!()`. The tests that record under
-//! SOUR, criterion 4's with its control among them, and the tests of a hold's name are
-//! `stream-impl`'s to add beside these. The tests of the scene's turn over the renderer
-//! itself are its to add in `lactose-app-client`, whose tests name the null backend the
-//! renderer runs on there and this crate's do not (README, "Proof for D175").
+//! on the driver itself over a store whose answers the test gates. Every test begins with
+//! [`content`], which cooks a world into a `lactose-asset` store.
 //!
 //! Two things delay a load here, and they are not the same. A [`Gate`] answers `Pending`
 //! in the store's place: the store behind it has finished, and the test decides when the
@@ -18,6 +9,7 @@
 //! since the answer it is about is the one a store gives a hold taken to try again.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
@@ -26,18 +18,34 @@ use lactose_app::{
     CookedWorld, RegionScene, StoredRegion, StreamBudget, StreamConfig, StreamFrame, StreamPace,
     StreamRefusal, Streamer, Workers, simulation_loaders, start_executor,
 };
+use lactose_asset::{PackBuilder, RegionBaseline, Storage, Store};
 use lactose_asset_api::{
     Asset, AssetCatalog, AssetFailure, AssetId, AssetKind, AssetResidency, AssetSet, AssetVersion,
-    Budgets, ErasedLoader, HoldId, LoadPriority, MemoryBudget, PinnedTable, PublishedAssets,
-    Readiness, ResidencyStats, UntypedHandle, VersionTable,
+    Budgets, CookedAsset, ErasedLoader, HoldId, LoadPriority, Loader, MemoryBudget, PinnedTable,
+    PublishedAssets, Readiness, ResidencyStats, UntypedHandle, VersionTable,
 };
-use lactose_bundle::{Baseline, ComponentData};
+use lactose_bundle::{Baseline, ComponentData, LayoutEntry, RegionLayout, RegionLayoutLoader};
 use lactose_core::{AllocTag, ComponentKey, Error, ErrorKind, Result, Tick};
-use lactose_ecs::{RegionConfig, RegionId, RegionMode, WorldBuilder, WorldKind};
+use lactose_ecs::{
+    ClaimedBy, InRegion, OwnedBy, PredictedOrigin, RegionConfig, RegionId, RegionMode,
+    WorldBuilder, WorldKind,
+};
+use lactose_io::{Io, IoConfig};
 use lactose_persist::{Migrations, SchemaTable};
 use lactose_reflect::Registry;
 use lactose_sim::{RegionExport, RegionUrgency, ResidentAssets, TickInput};
 use lactose_task::Executor;
+
+mod checks;
+mod drops;
+mod failures;
+mod holds;
+mod order;
+mod recorded;
+mod reload;
+mod retries;
+mod scene_order;
+mod steps;
 
 const A: RegionId = RegionId(1);
 const B: RegionId = RegionId(2);
@@ -51,6 +59,8 @@ const C: RegionId = RegionId(3);
 struct Gate {
     inner: Arc<dyn AssetResidency>,
     state: Mutex<Gated>,
+    /// Signalled when `holding` opens.
+    opened: Condvar,
 }
 
 #[derive(Default)]
@@ -62,6 +72,81 @@ struct Gated {
     /// was not `Pending`.
     returned: Vec<AssetSet>,
     moves: u64,
+    /// While set, a `hold` call waits inside the gate before it reaches the store: a hold's
+    /// task in flight, as long as the test wants.
+    holding: bool,
+    /// The `hold` calls made, and those waiting at `holding` now.
+    holds: u64,
+    held_back: u64,
+    /// The `release` calls made.
+    releases: u64,
+    /// Where set, a `release` call of a hold whose set names this asset waits inside the
+    /// gate before it reaches the store, as `holding` keeps a `hold` call; the calls
+    /// waiting now.
+    releasing: Option<AssetId>,
+    releases_held_back: u64,
+    /// Each `hold` call's set as it reached the store, and each `release` call's hold's
+    /// set, in call order: `true` for a hold.
+    log: Vec<(bool, AssetSet)>,
+    /// Where set, `pinned` opens this asset and moves the generation just after it has
+    /// answered `Pending` for it: a store that publishes between the answer and the next
+    /// read of its generation.
+    publish_after_pending: Option<AssetId>,
+    /// Where set, the gate answers one look as a store before D173's amendment does.
+    before_amendment: Option<BeforeAmendment>,
+    /// What each `newest` of a [`bad`] asset answered, in call order: whether `Pending`.
+    newest_of_bad: Vec<(AssetId, bool)>,
+    /// The `generation` calls made: one in each poll of a driver over the gate.
+    generations: u64,
+    /// Each step of the store (`request`, `request_newest`, `hold`, `release`, `unload`,
+    /// `set_budgets`), with the name of the thread it was called on, in call order.
+    steps: Vec<(&'static str, Option<String>)>,
+    /// The `pinned` and `newest` calls, in call order.
+    looks: Vec<Look>,
+}
+
+/// The `hold` calls held back at a [`Gate`]: dropping it lets them in.
+#[must_use = "the holds are let in where the guard is dropped"]
+struct HoldsBack<'a>(&'a Gate);
+
+impl Drop for HoldsBack<'_> {
+    fn drop(&mut self) {
+        self.0.state().holding = false;
+        self.0.opened.notify_all();
+    }
+}
+
+/// The `release` calls held back at a [`Gate`]: dropping it lets them in.
+#[must_use = "the releases are let in where the guard is dropped"]
+struct ReleasesBack<'a>(&'a Gate);
+
+impl Drop for ReleasesBack<'_> {
+    fn drop(&mut self) {
+        self.0.state().releasing = None;
+        self.0.opened.notify_all();
+    }
+}
+
+/// A `pinned` call, by its hold and whether it answered `Failed`, or a `newest` call.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Look {
+    Pinned { hold: u64, failed: bool },
+    Newest(AssetId),
+}
+
+/// Records a step of the store on the calling thread.
+fn step_on_thread(state: &mut Gated, step: &'static str) {
+    state.steps.push((step, std::thread::current().name().map(str::to_owned)));
+}
+
+/// A look answered as a store answers `pinned` by `resolve`'s rule alone (C15): the first
+/// look at a hold naming both [`bad`] assets, made while the higher has failed and the lower
+/// is still loading, answers the higher's failure. Inside that call, after the answer is
+/// made, the gate lets the lower's load end and waits for its failure.
+struct BeforeAmendment {
+    faults: Arc<Faults>,
+    /// The failure that look answered.
+    answered: Option<AssetFailure>,
 }
 
 impl Gate {
@@ -79,6 +164,11 @@ impl Gate {
         state.moves += 1;
     }
 
+    /// The log of `hold` and `release` calls.
+    fn log(&self) -> Vec<(bool, AssetSet)> {
+        self.state().log.clone()
+    }
+
     /// The live holds whose set names `asset`.
     fn naming(&self, asset: AssetId) -> usize {
         self.state().sets.values().filter(|(set, _)| set.contains(asset)).count()
@@ -88,10 +178,88 @@ impl Gate {
     fn returned(&self) -> Vec<AssetSet> {
         self.state().returned.clone()
     }
+
+    /// Keeps every `hold` call waiting from now until the guard is dropped, a failed
+    /// assertion included: a call left waiting here would keep the executor from ending.
+    fn hold_back(&self) -> HoldsBack<'_> {
+        self.state().holding = true;
+        HoldsBack(self)
+    }
+
+    /// The `hold` calls made so far, those waiting at the gate among them.
+    fn holds(&self) -> u64 {
+        self.state().holds
+    }
+
+    /// The `hold` calls waiting at the gate now.
+    fn held_back(&self) -> u64 {
+        self.state().held_back
+    }
+
+    /// The `release` calls made so far.
+    fn releases(&self) -> u64 {
+        self.state().releases
+    }
+
+    /// Keeps every `release` call of a hold that names `asset` waiting from now until the
+    /// guard is dropped, a failed assertion included.
+    fn hold_releases_back(&self, asset: AssetId) -> ReleasesBack<'_> {
+        self.state().releasing = Some(asset);
+        ReleasesBack(self)
+    }
+
+    /// The `release` calls waiting at the gate now.
+    fn releases_held_back(&self) -> u64 {
+        self.state().releases_held_back
+    }
+
+    /// Answers the next look that meets [`BeforeAmendment`]'s case as it says.
+    fn answer_before_amendment(&self, faults: &Arc<Faults>) {
+        let faults = Arc::clone(faults);
+        self.state().before_amendment = Some(BeforeAmendment { faults, answered: None });
+    }
+
+    /// The failure the look [`BeforeAmendment`] made answered, once it has.
+    fn answered_before_amendment(&self) -> Option<AssetFailure> {
+        self.state().before_amendment.as_ref().and_then(|before| before.answered)
+    }
+
+    fn as_before_amendment(
+        &self,
+        set: &AssetSet,
+        answer: Readiness<PinnedTable>,
+    ) -> Readiness<PinnedTable> {
+        let [lower, higher] = bad_tags();
+        let mut state = self.state();
+        let Some(before) = &mut state.before_amendment else { return answer };
+        if before.answered.is_some()
+            || !matches!(answer, Readiness::Pending)
+            || !(set.contains(bad(lower)) && set.contains(bad(higher)))
+        {
+            return answer;
+        }
+        let Readiness::Failed(failure) = self.inner.newest(bad(higher)) else { return answer };
+        if !matches!(self.inner.newest(bad(lower)), Readiness::Pending) {
+            return answer;
+        }
+        before.answered = Some(failure);
+        let faults = Arc::clone(&before.faults);
+        drop(state);
+        faults.open(lower);
+        eventually(|| matches!(self.inner.newest(bad(lower)), Readiness::Failed(_)));
+        Readiness::Failed(failure)
+    }
+
+    /// Opens `asset`, closed, inside the next `pinned` that answers `Pending` for it, just
+    /// after the answer is made.
+    fn publish_after_pending(&self, asset: AssetId) {
+        self.state().publish_after_pending = Some(asset);
+    }
 }
 
 impl PublishedAssets for Gate {
     fn request(&self, id: AssetId, version: AssetVersion, priority: LoadPriority) {
+        step_on_thread(&mut self.state(), "request");
         self.inner.request(id, version, priority);
     }
 
@@ -102,14 +270,21 @@ impl PublishedAssets for Gate {
 
 impl AssetCatalog for Gate {
     fn request_newest(&self, id: AssetId, priority: LoadPriority) {
+        step_on_thread(&mut self.state(), "request_newest");
         self.inner.request_newest(id, priority);
     }
 
     fn newest(&self, id: AssetId) -> Readiness<UntypedHandle> {
-        if self.state().closed.contains(&id) {
-            return Readiness::Pending;
+        self.state().looks.push(Look::Newest(id));
+        let answer = if self.state().closed.contains(&id) {
+            Readiness::Pending
+        } else {
+            self.inner.newest(id)
+        };
+        if [bad(1), bad(2)].contains(&id) {
+            self.state().newest_of_bad.push((id, matches!(answer, Readiness::Pending)));
         }
-        self.inner.newest(id)
+        answer
     }
 
     fn resolve(&self, set: &AssetSet) -> Readiness<VersionTable> {
@@ -117,14 +292,27 @@ impl AssetCatalog for Gate {
     }
 
     fn generation(&self) -> u64 {
-        self.inner.generation() + self.state().moves
+        let mut state = self.state();
+        state.generations += 1;
+        self.inner.generation() + state.moves
     }
 }
 
 impl AssetResidency for Gate {
     fn hold(&self, set: &AssetSet, priority: LoadPriority) -> HoldId {
+        let mut state = self.state();
+        step_on_thread(&mut state, "hold");
+        state.holds += 1;
+        state.held_back += 1;
+        while state.holding {
+            state = self.opened.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+        state.held_back -= 1;
+        drop(state);
         let hold = self.inner.hold(set, priority);
-        self.state().sets.insert(hold.to_bits(), (set.clone(), false));
+        let mut state = self.state();
+        state.sets.insert(hold.to_bits(), (set.clone(), false));
+        state.log.push((true, set.clone()));
         hold
     }
 
@@ -132,8 +320,17 @@ impl AssetResidency for Gate {
         let mut state = self.state();
         let (set, _) = state.sets.get(&hold.to_bits())?;
         let closed = set.iter().any(|asset| state.closed.contains(&asset));
+        let publish = state.publish_after_pending.filter(|&asset| set.contains(asset));
+        let set = set.clone();
         drop(state);
         let answer = if closed { Readiness::Pending } else { self.inner.pinned(hold)? };
+        let answer = self.as_before_amendment(&set, answer);
+        if closed && let Some(asset) = publish {
+            self.state().publish_after_pending = None;
+            self.open(asset);
+        }
+        let failed = matches!(answer, Readiness::Failed(_));
+        self.state().looks.push(Look::Pinned { hold: hold.to_bits(), failed });
         if !matches!(answer, Readiness::Pending) {
             state = self.state();
             let state = &mut *state;
@@ -148,15 +345,32 @@ impl AssetResidency for Gate {
     }
 
     fn release(&self, hold: HoldId) -> Result<()> {
-        self.state().sets.remove(&hold.to_bits());
+        let mut state = self.state();
+        step_on_thread(&mut state, "release");
+        let set = state.sets.remove(&hold.to_bits()).map(|(set, _)| set);
+        let gated = |state: &Gated| {
+            state.releasing.is_some_and(|asset| set.as_ref().is_some_and(|set| set.contains(asset)))
+        };
+        if let Some(set) = &set {
+            state.log.push((false, set.clone()));
+        }
+        state.releases += 1;
+        state.releases_held_back += 1;
+        while gated(&state) {
+            state = self.opened.wait(state).unwrap_or_else(PoisonError::into_inner);
+        }
+        state.releases_held_back -= 1;
+        drop(state);
         self.inner.release(hold)
     }
 
     fn unload(&self, id: AssetId, version: AssetVersion) {
+        step_on_thread(&mut self.state(), "unload");
         self.inner.unload(id, version);
     }
 
     fn set_budgets(&self, budgets: Budgets) {
+        step_on_thread(&mut self.state(), "set_budgets");
         self.inner.set_budgets(budgets);
     }
 
@@ -174,6 +388,8 @@ impl AssetResidency for Gate {
 struct Loads {
     closed: Mutex<bool>,
     opened: Condvar,
+    /// Each blob dropped: its first byte and the name of the thread it was dropped on.
+    dropped: Mutex<Vec<(u8, Option<String>)>>,
 }
 
 impl Loads {
@@ -189,7 +405,6 @@ impl Loads {
     }
 
     /// Returns once the loads are open: the first thing the blob kind's loader does.
-    #[expect(dead_code, reason = "facade: the loader `content` registers calls it (`stream-impl`)")]
     fn wait(&self) {
         let mut closed = self.closed();
         while *closed {
@@ -220,10 +435,74 @@ struct Content {
     gate: Arc<Gate>,
     /// Open unless a test closes it.
     loads: Arc<Loads>,
+    /// The loads of [`bad`] assets, each open unless a test closes it.
+    faults: Arc<Faults>,
     schemas: Arc<SchemaTable>,
     migrations: Arc<Migrations>,
     /// Each region's baseline, as cooked.
     baselines: BTreeMap<RegionId, Arc<Baseline>>,
+    /// The store behind the gate, for a test that mounts another pack, and the directory
+    /// its packs are in.
+    store: Arc<Store>,
+    dir: PathBuf,
+    /// The store's own executor and pool, which outlive every driver of the test.
+    _store: (Executor, Io),
+}
+
+impl Content {
+    /// Mounts a pack that holds [`shared`] at another version, as a later cook does: every
+    /// hold that names it comes to answer with the new version, each at its next look.
+    fn publish_shared_again(&self) {
+        self.publish_shared(1);
+    }
+
+    /// [`Self::publish_shared_again`], each byte of the blob `fill`: each `fill` is a
+    /// version of its own.
+    fn publish_shared(&self, fill: u8) {
+        let mut pack = PackBuilder::new();
+        let bytes = vec![fill; usize::try_from(BLOB_BYTES).unwrap()];
+        pack.add(shared(), &CookedAsset::new::<Blob>(bytes, []), Storage::Raw).unwrap();
+        let path = self.dir.join(format!("shared-{fill}.pack"));
+        let (executor, io) = &self._store;
+        executor.block_on(io.replace(path.clone(), pack.finish().unwrap())).unwrap();
+        executor.block_on(self.store.mount(path)).unwrap();
+    }
+}
+
+/// The blob kind: bytes the store charges and no reader looks into. A blob records its
+/// drop in its loader's [`Loads`].
+struct Blob {
+    fill: u8,
+    loads: Arc<Loads>,
+}
+
+impl Drop for Blob {
+    fn drop(&mut self) {
+        let thread = std::thread::current().name().map(str::to_owned);
+        let mut dropped = self.loads.dropped.lock().unwrap_or_else(PoisonError::into_inner);
+        dropped.push((self.fill, thread));
+    }
+}
+
+impl Asset for Blob {
+    const KIND: AssetKind = AssetKind::from_name("stream_test/blob");
+    const FORMAT_VERSION: u32 = 1;
+}
+
+/// The blob kind's loader, which waits for [`Content::loads`] before it returns.
+struct BlobLoader(Arc<Loads>);
+
+impl Loader for BlobLoader {
+    type Asset = Blob;
+
+    fn load(&self, bytes: &[u8], _: &[AssetId]) -> Result<Blob> {
+        self.0.wait();
+        Ok(Blob { fill: bytes.first().copied().unwrap_or(0), loads: Arc::clone(&self.0) })
+    }
+}
+
+fn blob() -> CookedAsset {
+    CookedAsset::new::<Blob>(vec![0; usize::try_from(BLOB_BYTES).unwrap()], [])
 }
 
 /// The one asset region `region`'s baseline names that no other region's does.
@@ -247,8 +526,78 @@ fn missing(region: RegionId) -> AssetId {
     AssetId::from_name(&format!("stream_test/missing/{}", region.0))
 }
 
+/// One of two published assets whose loads fail (`InvalidData`) once [`Faults`] lets them,
+/// named by no baseline: what a resident brings that the store cannot load.
+fn bad(tag: u8) -> AssetId {
+    AssetId::from_name(&format!("stream_test/bad/{tag}"))
+}
+
+/// The two [`bad`] tags, the lower ID's first.
+fn bad_tags() -> [u8; 2] {
+    if bad(1) < bad(2) { [1, 2] } else { [2, 1] }
+}
+
+/// The kind of [`bad`] assets, whose loader fails.
+struct BadAsset;
+
+impl Asset for BadAsset {
+    const KIND: AssetKind = AssetKind::from_name("stream_test/bad");
+    const FORMAT_VERSION: u32 = 1;
+}
+
+/// What keeps each [`bad`] asset's load from ending, by its tag, its one byte.
+#[derive(Default)]
+struct Faults {
+    closed: Mutex<BTreeSet<u8>>,
+    opened: Condvar,
+}
+
+impl Faults {
+    fn closed(&self) -> std::sync::MutexGuard<'_, BTreeSet<u8>> {
+        self.closed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Closes both tags until the guard is dropped, a failed assertion included.
+    fn close(&self) -> FaultsClosed<'_> {
+        self.closed().extend([1, 2]);
+        FaultsClosed(self)
+    }
+
+    fn open(&self, tag: u8) {
+        self.closed().remove(&tag);
+        self.opened.notify_all();
+    }
+}
+
+/// [`Faults`] closed: dropping it opens both tags.
+#[must_use = "the faults open again where the guard is dropped"]
+struct FaultsClosed<'a>(&'a Faults);
+
+impl Drop for FaultsClosed<'_> {
+    fn drop(&mut self) {
+        self.0.open(1);
+        self.0.open(2);
+    }
+}
+
+/// The bad kind's loader: waits for its asset's tag, then fails.
+struct BadLoader(Arc<Faults>);
+
+impl Loader for BadLoader {
+    type Asset = BadAsset;
+
+    fn load(&self, bytes: &[u8], _: &[AssetId]) -> Result<BadAsset> {
+        let mut closed = self.0.closed();
+        while closed.contains(&bytes[0]) {
+            closed = self.0.opened.wait(closed).unwrap_or_else(PoisonError::into_inner);
+        }
+        Err(Error::new(ErrorKind::InvalidData, "a bad asset"))
+    }
+}
+
 /// A kind `lactose_app::simulation_loaders` names, published from the index with no
-/// loader registered, under this ID, which region `C`'s set names when `unloadable`.
+/// loader registered, under this ID, which the set of the region [`content_naming`] is
+/// given names.
 fn unloadable() -> AssetId {
     AssetId::from_name("stream_test/unloadable")
 }
@@ -259,12 +608,94 @@ fn unloadable() -> AssetId {
 /// over the pack is behind a [`Gate`], its index fixed before anything is asked of it and
 /// its memory budget unbounded, as `Lockstep` asks. Each `asset_of`, `shared` and `stray`
 /// is a blob of the kind `stream_test/blob`, [`BLOB_BYTES`] long, whose loader waits for
-/// [`Content::loads`] before it returns. Schemas of an empty registry.
+/// [`Content::loads`] before it returns. Schemas of a registry of the components every
+/// world maintains.
 fn content(regions: &[RegionId]) -> Content {
-    todo!(
-        "stream-impl: cook {regions:?} into a `lactose-asset` store, which this crate \
-           does not name until that lane adds the dependency (D175)"
-    )
+    content_naming(regions, &[])
+}
+
+/// [`content`], with the set of each region of `naming` naming its asset too.
+fn content_naming(regions: &[RegionId], naming: &[(RegionId, AssetId)]) -> Content {
+    let schemas = Arc::new(SchemaTable::from_registry(&registry()).unwrap());
+    let migrations = Arc::new(Migrations::new());
+    let mut assets: Vec<(AssetId, CookedAsset)> = Vec::new();
+    for id in [shared(), stray()] {
+        assets.push((id, blob()));
+    }
+    for tag in [1, 2] {
+        assets.push((bad(tag), CookedAsset::new::<BadAsset>(vec![tag], [])));
+    }
+    // An anim clip's kind, which the test's store has no loader for: index-only.
+    let clip = CookedAsset::new::<lactose_anim::Clip>(vec![1, 2, 3, 4], []);
+    assets.push((unloadable(), clip));
+    let mut baselines = BTreeMap::new();
+    let mut entries = Vec::new();
+    for (cell, &region) in regions.iter().enumerate() {
+        assets.push((asset_of(region), blob()));
+        let mut set = AssetSet::from_iter([asset_of(region), shared()]);
+        for &(_, asset) in naming.iter().filter(|&&(named, _)| named == region) {
+            set.insert(asset);
+        }
+        let baseline = Arc::new(Baseline::from_rows(set, [], []).unwrap());
+        assets.push(RegionBaseline::cook(&baseline));
+        entries.push(LayoutEntry {
+            region: region.0,
+            x: i32::try_from(cell).unwrap(),
+            y: 0,
+            seed: 100 + region.0,
+            baseline: baseline.content_hash(),
+        });
+        baselines.insert(region, baseline);
+    }
+    let layout = RegionLayout::from_entries(entries).unwrap();
+    assets.push(layout.cook());
+    let mut pack = PackBuilder::new();
+    for (id, cooked) in &assets {
+        pack.add(*id, cooked, Storage::Raw).unwrap();
+    }
+    let pack = pack.finish().unwrap();
+
+    // Three background workers, never the host's count, which is one or two on a CPU of
+    // one kind of core: a `BadLoader` or `BlobLoader` call keeps its worker while its gate
+    // is closed, two may be held at once, and the load that opens them needs a third.
+    let workers = Workers { background_workers: Some(3), ..Workers::default() };
+    let executor = start_executor(workers).unwrap();
+    let platform = executor.platform().as_ref();
+    let io = Io::start(platform, IoConfig::for_platform(platform)).unwrap();
+    // A test is a process of its own under nextest, and two processes never replace into
+    // one directory (`Io::replace`).
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join("stream")
+        .join(std::process::id().to_string());
+    executor.block_on(io.create_dir_all(dir.clone())).unwrap();
+    let path = dir.join("content.pack");
+    executor.block_on(io.replace(path.clone(), pack)).unwrap();
+    let loads = Arc::new(Loads::default());
+    let faults = Arc::new(Faults::default());
+    let loaders = vec![
+        ErasedLoader::new(BadLoader(Arc::clone(&faults))),
+        ErasedLoader::new(BlobLoader(Arc::clone(&loads))),
+        ErasedLoader::new(RegionLayoutLoader),
+    ];
+    let store = Arc::new(Store::new(executor.clone(), io.clone(), loaders).unwrap());
+    // The index is fixed before anything is asked of the store.
+    executor.block_on(store.mount(path)).unwrap();
+    store.request_newest(RegionLayout::ID, LoadPriority(255));
+    executor.block_on(store.settled());
+    let Readiness::Ready(layout) = store.newest(RegionLayout::ID) else {
+        panic!("the layout is published");
+    };
+    let layout = layout.downcast::<RegionLayout>().unwrap();
+    let gate =
+        Arc::new(Gate { inner: store.clone(), state: Mutex::default(), opened: Condvar::new() });
+    let cooked = CookedWorld { store: Arc::clone(&gate) as Arc<dyn AssetResidency>, layout };
+    let _store = (executor, io);
+    Content { cooked, gate, loads, faults, schemas, migrations, baselines, store, dir, _store }
+}
+
+/// The ID of `region`'s baseline in `content`, the one asset of its load's first hold.
+fn baseline_of(content: &Content, region: RegionId) -> AssetId {
+    RegionBaseline::id(content.baselines[&region].content_hash())
 }
 
 fn executor() -> Executor {
@@ -375,10 +806,21 @@ fn near(distance: u32) -> RegionUrgency {
     RegionUrgency { priority: 0, distance }
 }
 
+/// Waits, a millisecond apart, until `done`, polling nothing: what a test does once its
+/// driver is gone.
+fn eventually(done: impl Fn() -> bool) {
+    for _ in 0..5_000 {
+        if done() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    panic!("what the test waited for did not come");
+}
+
 /// Decision 5.11 and the plan's proof for `stream-impl`: a region never enters before its
 /// set is published, shown by delaying one asset.
 #[test]
-#[ignore = "facade: `Streamer` is `todo!()` until `stream-impl` (D175)"]
 fn a_region_does_not_enter_before_its_set_is_pinned() {
     let content = content(&[A]);
     let executor = executor();
@@ -508,7 +950,6 @@ fn session_with_last(last: RegionId) -> (Vec<Step>, RegionId) {
 /// same whichever region's holds answer last. The two sessions differ in nothing else, and
 /// the gate shows that they did differ in that.
 #[test]
-#[ignore = "facade: `Streamer` is `todo!()` until `stream-impl` (D175)"]
 fn the_order_loads_end_in_does_not_reach_a_lockstep_frame() {
     let (with_a_last, first_a) = session_with_last(A);
     let (with_b_last, first_b) = session_with_last(B);
@@ -536,7 +977,6 @@ fn the_order_loads_end_in_does_not_reach_a_lockstep_frame() {
 /// Decision 5.14: the regions budget refuses with a value and a counter, the less urgent
 /// request waits whichever was made first, and it starts when a region goes.
 #[test]
-#[ignore = "facade: `Streamer` is `todo!()` until `stream-impl` (D175)"]
 fn the_regions_budget_refuses_the_least_urgent_and_tries_again() {
     let content = content(&[A, B]);
     let executor = executor();
@@ -561,10 +1001,19 @@ fn the_regions_budget_refuses_the_least_urgent_and_tries_again() {
     assert_eq!(driver.stats().resident_peak, 1);
 }
 
+/// The components every world maintains, and no other.
+fn registry() -> Registry {
+    let mut registry = Registry::new();
+    registry.register::<InRegion>().unwrap();
+    registry.register::<OwnedBy>().unwrap();
+    registry.register::<ClaimedBy>().unwrap();
+    registry.register::<PredictedOrigin>().unwrap();
+    registry
+}
+
 /// An empty world's export of `region` over `baseline`.
 fn export_of(region: RegionId, baseline: &Baseline) -> RegionExport {
-    let mut world =
-        WorldBuilder::new(WorldKind::Server, Arc::new(Registry::new())).build().unwrap();
+    let mut world = WorldBuilder::new(WorldKind::Server, Arc::new(registry())).build().unwrap();
     world.create_region(RegionConfig { id: region, seed: 1, mode: RegionMode::Frozen }).unwrap();
     world.load_region(region, baseline, None).unwrap();
     RegionExport { region, rows: world.export_region(region).unwrap() }
@@ -582,7 +1031,6 @@ fn probe(tag: AllocTag) -> u64 {
 /// driver sampled when it was built, in arithmetic that saturates, and read again at each
 /// poll.
 #[test]
-#[ignore = "facade: `Streamer` is `todo!()` until `stream-impl` (D175)"]
 fn the_region_budget_refuses_by_tag() {
     let content = content(&[A, B]);
     let executor = executor();
@@ -631,8 +1079,6 @@ fn the_region_budget_refuses_by_tag() {
 /// the driver reads the old failure as the retry's and releases, and the store cancels
 /// the retry.
 #[test]
-#[ignore = "facade: `Streamer` is `todo!()` until `stream-impl`, and a store answers a retried \
-            hold `Pending` only once it meets D173's amendment (D175)"]
 fn a_stores_refusal_is_reported_once_and_tried_again() {
     let content = content(&[A, B]);
     let executor = executor();
@@ -689,9 +1135,8 @@ fn a_stores_refusal_is_reported_once_and_tried_again() {
 /// Verification, the row on loaders: a table with an index-only handle of a simulation
 /// kind is refused, and a region outside the layout is.
 #[test]
-#[ignore = "facade: `Streamer` is `todo!()` until `stream-impl` (D175)"]
 fn a_region_with_no_loader_or_no_layout_entry_is_refused() {
-    let content = content(&[A, C]);
+    let content = content_naming(&[A, C], &[(C, unloadable())]);
     let executor = executor();
     let mut driver =
         driver(&executor, &content, StreamBudget::UNBOUNDED, None, StreamPace::Lockstep);
@@ -716,8 +1161,6 @@ fn a_region_with_no_loader_or_no_layout_entry_is_refused() {
 /// the layout's. A kind added to an engine crate with no line here is a region refused in
 /// one binary and stepped in another.
 #[test]
-#[ignore = "facade: `simulation_loaders` is `todo!()` until `stream-impl`, and its collision \
-            loader waits for `collision-impl` (D174, D175)"]
 fn the_loader_list_names_every_simulation_kind_of_the_engine() {
     let kinds: Vec<AssetKind> = simulation_loaders().iter().map(ErasedLoader::kind).collect();
     let owed = [
@@ -742,6 +1185,8 @@ fn the_loader_list_names_every_simulation_kind_of_the_engine() {
 struct Scene {
     held: BTreeMap<RegionId, Vec<(AssetId, AssetVersion)>>,
     refuse: BTreeSet<RegionId>,
+    /// Where set, the regions the pool has room for: an admit beyond them is refused.
+    pool: Option<usize>,
     epoch: u64,
     calls: Vec<(char, RegionId)>,
 }
@@ -758,7 +1203,7 @@ impl Scene {
 impl RegionScene for Scene {
     fn admit(&mut self, region: RegionId, assets: &[UntypedHandle]) -> Result<u64> {
         self.calls.push(('a', region));
-        if self.refuse.contains(&region) {
+        if self.refuse.contains(&region) || self.pool.is_some_and(|room| self.held.len() >= room) {
             return Err(Error::new(ErrorKind::ResourceExhausted, "the scene's pool is full"));
         }
         if self.held.contains_key(&region) {
@@ -791,7 +1236,6 @@ impl RegionScene for Scene {
 /// older table, where a pool refuses that admit; every region again after the scene is
 /// made anew; the bytes each admission queued counted.
 #[test]
-#[ignore = "facade: `Streamer` is `todo!()` until `stream-impl` (D175)"]
 fn a_scene_follows_the_loaded_regions() {
     let content = content(&[A, B]);
     let executor = executor();
@@ -874,7 +1318,6 @@ fn a_scene_follows_the_loaded_regions() {
 /// released, they stay stored until the world has loaded the region again, a bundle the
 /// world refuses loses nothing, and the holds end with the driver.
 #[test]
-#[ignore = "facade: `Streamer` is `todo!()` until `stream-impl` (D175)"]
 fn an_unload_keeps_its_records_and_the_region_loads_from_them() {
     let content = content(&[A]);
     let executor = executor();
@@ -919,11 +1362,5 @@ fn an_unload_keeps_its_records_and_the_region_loads_from_them() {
     assert!(driver.stored().is_empty(), "a loaded region is never stored");
 
     drop(driver);
-    for _ in 0..5_000 {
-        if content.cooked.store.stats().holds == 0 {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    panic!("the driver's holds outlived it");
+    eventually(|| content.cooked.store.stats().holds == 0);
 }
