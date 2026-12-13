@@ -57,6 +57,9 @@ ash = { version = "=0.38.0", default-features = false, features = ["loaded", "de
 # stack (`objc2-app-kit` and `objc2-quartz-core` on macOS, `rustix` on Linux) turns `std` on in
 # any binary that links a window (`cargo xtask features`).
 bitflags = { version = "=2.13.2", default-features = false, features = ["std"] }
+# Pinned exactly: the version `objc2-metal` 0.2.2 builds its blocks with under `objc2` 0.5, for
+# the handler `lactose-rhi-metal` adds to each drawable it presents (`addPresentedHandler`).
+block2 = "=0.5.1"
 bytemuck = { version = "1.25", features = ["derive"] }
 crossbeam-deque = "0.8"
 # Pinned exactly: the main thread's queue, on which `lactose-rhi-vulkan` takes the layer it made
@@ -78,6 +81,9 @@ objc2-foundation = "0.2"
 # Pinned exactly: the version `objc2-quartz-core` already brings in under `objc2` 0.5. A move to
 # 0.3 means `objc2` 0.6 across the workspace, a change of its own (milestone 3, decision 5.16).
 objc2-metal = { version = "=0.2.2", default-features = false, features = ["std"] }
+# Pinned exactly: the version `raw-window-metal` 1.0.0 brings in, for the typed `CAMetalLayer`
+# calls of `lactose-rhi-metal`'s swapchain.
+objc2-quartz-core = { version = "=0.2.2", default-features = false, features = ["std"] }
 # Pinned exactly: the PNG decoder of `tools/cook`, whose decoded texels a texture's golden bytes
 # hold on every host (D176). No default feature, so nothing but the decoder is built.
 png = { version = "=0.18.1", default-features = false }

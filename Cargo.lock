@@ -816,6 +816,7 @@ dependencies = [
  "lactose-render-graph",
  "lactose-renderer",
  "lactose-rhi-api",
+ "lactose-rhi-metal",
  "lactose-rhi-null",
  "lactose-rhi-vulkan",
  "lactose-scene-gen",
@@ -1074,6 +1075,7 @@ version = "0.0.0"
 dependencies = [
  "lactose-core",
  "lactose-rhi-api",
+ "lactose-rhi-metal",
  "lactose-rhi-vulkan",
  "lactose-task",
  "libc",
@@ -1207,11 +1209,17 @@ dependencies = [
 name = "lactose-rhi-metal"
 version = "0.0.0"
 dependencies = [
+ "block2",
+ "dispatch",
  "lactose-core",
  "lactose-rhi-api",
+ "libc",
  "objc2",
  "objc2-foundation",
  "objc2-metal",
+ "objc2-quartz-core",
+ "raw-window-handle",
+ "raw-window-metal",
 ]
 
 [[package]]
