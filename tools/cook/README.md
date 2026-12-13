@@ -9,8 +9,9 @@ and `Texture`, the textures from PNG images, by one rule from a source to its ki
 one for each entry point of a Slang source and each target, compiled by the pinned Slang
 release and on macOS by Apple's `metal`, and checked on what they emitted ("The shader
 kind"). From milestone 3 it also cooks a scene source to its regions: each region's static
-block and baseline, and the world's region layout ("The scene source", "The step from a
-scene source to its regions"). All go into one pack through `lactose-asset`'s `PackBuilder`.
+block, its collision where it has one, and its baseline, and the world's region layout ("The
+scene source", "The step from a scene source to its regions", "The collision kind"). All go
+into one pack through `lactose-asset`'s `PackBuilder`.
 
 | | |
 |---|---|
@@ -18,13 +19,13 @@ scene source to its regions"). All go into one pack through `lactose-asset`'s `P
 | Determinism boundary | outside |
 | Unsafe | none, `#![forbid(unsafe_code)]` in the library and the binary; architecture section 21 lists `tools/cook` for the FFI to Slang and compression libraries, and Slang runs as a subprocess instead: `SAFETY.md` |
 
-**Status: five kinds and a scene's regions, one pack per run.** The skeleton of milestone 1,
-the shader kind of milestone 2's `slang` row, the mesh, material and texture kinds of
-milestone 3's `cook-mesh` row, and a scene source's regions, milestone 3's `cook-region` row.
-This file is the contract of the command line, the source schema, the rule from a source to
-its kinds, the scene source and the rule from it to its regions, and the shader checks; the
-cooked pack set, the rule by which a process mounts what the cooker writes, is
-`lactose-asset`'s ("The cooked pack set" below).
+**Status: five kinds and a scene's regions, one pack per run.** The skeleton of milestone 1, the
+shader kind of milestone 2's `slang` row, the mesh, material and texture kinds of milestone 3's
+`cook-mesh` row, and a scene source's regions, milestone 3's `cook-region` row, with each
+region's collision, its `cook-collision` row. This file is the contract of the command line, the
+source schema, the rule from a source to its kinds, the scene source and the rule from it to its
+regions, and the shader checks; the cooked pack set, the rule by which a process mounts what the
+cooker writes, is `lactose-asset`'s ("The cooked pack set" below).
 
 ## Surface
 
@@ -394,8 +395,8 @@ below.
 
 It is one JSON object in UTF-8, with whitespace between tokens free. Every object of it has
 exactly the keys stated here, each once and in any order: an unknown key, a key written twice,
-a key missing (but a placement's `guid`), a `null` for any value (a placement's `guid` among
-them), an object written as an array and anything after the object are refused
+a key missing (but a placement's `guid` and the top level's `collision`), a `null` for any value
+(those two among them), an object written as an array and anything after the object are refused
 (`InvalidData`). The top-level object:
 
 | Key | Value |
@@ -403,6 +404,7 @@ them), an object written as an array and anything after the object are refused
 | `scene` | The scene's authored GUID: 32 lowercase hexadecimal digits, the first byte first. It is the first part of each moving placement's cooked ID |
 | `side` | The edge of a region's square cell in metres: a number above zero |
 | `meshes` | An array of strings, each the path below `SOURCES` of a `.gltf` source that cooks to a mesh, each once. A placement names a mesh by its index here |
+| `collision` | Optional. An array of mesh indices, each once and in any order: the meshes whose static placements enter their region's collision ("The collision kind", "What goes in it"). A source without the key, or with an empty array, lists none and cooks no collision |
 | `regions` | An array of region objects |
 | `placements` | An array of placement objects, in the order the cook keeps |
 
@@ -433,13 +435,23 @@ A placement object:
   among them. A value rounded on its way, through an `f32`'s decimal for one, is another
   value, and the cook holds that one. A number that is not finite in the build's scalar, or
   past an `f64`, is refused.
-- **Refusals.** Each names the region by its index and cell, or the placement by its index
-  (`InvalidData`): a GUID that is not 32 lowercase hexadecimal digits; a side not above zero;
-  a mesh path not ending in `.gltf` or listed twice; a mesh index past `meshes`, or one a
-  region's `spawnable` lists twice; two regions at one cell or of one ID; a moving placement's
-  transform that `Transform::validate` refuses, or a static one's rotation off unit length by
-  more than the block's thousandth; a scale not above zero, or a moving placement's not one.
-  A mesh path that no `.gltf` source of the cook cooks to a mesh is refused (`NotFound`).
+- **Refusals.** Each names the region by its index and cell, the placement by its index, or
+  `collision` and the mesh's index (`InvalidData`): a GUID that is not 32 lowercase hexadecimal
+  digits; a side not above zero; a mesh path not ending in `.gltf` or listed twice; a mesh
+  index past `meshes`, or one a region's `spawnable` or the scene's `collision` lists twice;
+  two regions at one cell or of one ID; a moving placement's transform that
+  `Transform::validate` refuses, or a static one's rotation off unit length by more than the
+  block's thousandth; a scale not above zero, or a moving placement's not one. A mesh path
+  that no `.gltf` source of the cook cooks to a mesh is refused (`NotFound`).
+- **`collision` says which scenery collides** (D174's addendum). It lists meshes and not
+  placements, as `spawnable` does, and it is the scene's and not a region's, since a mesh
+  collides wherever it stands. A static placement of a mesh it lists is drawn and enters its
+  region's collision; one of a mesh it does not list is drawn and collides with nothing. A
+  moving placement never enters, whatever its mesh. Listing a mesh that no static placement
+  names changes no byte, and neither does the list's order. The format carries no version, so
+  the key is optional and its absence means what the format meant before it: a source written
+  without it cooks to the same bytes, and a cook that predates it refuses a source that
+  carries it, as an unknown key.
 
 ## The step from a scene source to its regions
 
@@ -486,8 +498,9 @@ region by its ID and cell, the placement by its index or the mesh by its index a
 
 **Adding a part.** Each part of a region is a module under `src/region/` and one entry of
 `PARTS` there: a function of the region (its ID, its cell and the scene's side, which bound
-it, its placements with their indices in the scene source, and what the cook made of each mesh
-the scene lists, `CookedMesh`) to the asset
+it, its placements with their indices in the scene source, what the cook made of each mesh
+the scene lists, `CookedMesh`, and what else of the scene source a part reads, as the scene's
+`collision` list) to the asset
 it cooks to and the asset's name, or to none where the region has none of it. The step adds
 the asset to the pack and its ID to the region's asset set, and is not changed for a part.
 The static block is the first part. Lane `cook-collision` adds a region's collision so
@@ -497,14 +510,18 @@ entry after the block's. A part that needs the region's bounds, as a collision's
 or a terrain's export may, reads the cell and the side, and the step is not changed for it.
 What a part needs of a mesh's source beyond what `CookedMesh` holds, as the collision needs a
 source's export, it adds to `CookedMesh` where the `.gltf` sources are cooked.
+What a part needs of the scene source beyond the region's placements, as the collision needs
+the scene's `collision` list and a terrain will need what the source states of its region, it
+adds to the region the step hands a part, where the step makes it. How the step adds a part's
+asset and the asset's ID is not changed for that.
 
 ## The collision kind
 
-**A source's export is built; a region's asset is not cooked yet** (D174).
-`lactose-physics-api` holds the kind, its loader and its encoding
-(`crates/physics-api/README.md`, "A region's collision"). This crate holds a source's
-export, and no part of a region writes the kind yet. Two lanes write it, by the milestone 3
-plan's rows of their names:
+**A source's export and a region's asset are built** (D174). `lactose-physics-api` holds
+the kind, its loader and its encoding (`crates/physics-api/README.md`, "A region's
+collision"). This crate holds a source's export, and the region's part that writes the kind,
+`src/region/collision.rs`, the second entry of the step's parts, after the block. Two lanes
+wrote it, by the milestone 3 plan's rows of their names:
 
 - **What lane `collision-impl` wrote**: the kind and its encoding, in
   `lactose-physics-api`, and a source's export, `collision_export` in `src/collision.rs`.
@@ -525,14 +542,17 @@ plan's rows of their names:
   vertex can be, covers nothing, and is left out, as the mesh kind leaves out a triangle
   that names one vertex twice; its vertices are still written. The export is no asset; it
   is checked by the mesh rules where it is written, by `MeshSource::encode`.
-- **What lane `cook-collision` writes**: the assembly of a region's one mesh (the two
-  bullets "One asset a region" and "What goes in it" below), and the density rule with
-  its count ("Its density" below). The assembly is a module under the step from a scene
-  source to its regions, which lane `cook-region` owns ("Adding a part" above), and it
-  takes its parts from the
-  cook modules that register one: the scenery's, from `collision-impl`'s export, and
-  later the terrain's. It follows both lanes, since it needs the region's placements,
-  which are the region step's output, and the encoding and a source's export.
+- **What lane `cook-collision` wrote**: the assembly of a region's one mesh (the two
+  bullets "One asset a region" and "What goes in it" below), and the density rule's check
+  ("Its density" below), whose count is `lactose-physics-api`'s. The assembly is a part of
+  the step from a scene source to its regions, which lane `cook-region` owns ("Adding a
+  part" above), and it takes its pieces from the collision's own list of parts, one entry a
+  part, in the order their pieces are concatenated: the scenery's, from `collision-impl`'s
+  export, is the only entry, and a region's terrain joins as an entry after it (lane
+  `terrain-impl`). A part is a function of the region the step hands it, and gives the
+  pieces it adds, each a `MeshSource` in simulation space, or nothing where it has nothing
+  for the region. The export reaches the part through `CookedMesh`, made once a mesh where
+  the `.gltf` sources are cooked, and the scene's `collision` list through the region.
 
 What both are held to:
 
@@ -549,14 +569,32 @@ What both are held to:
   `collision_name(region)`: `regions/`, the region's ID as sixteen lowercase hexadecimal
   digits, `.collision`. It is named for the region and not for a source's path, since
   every reader finds it by `collision_asset(region)` in the region's table, and the
-  region's asset set lists it. A region with no static collision has no such asset.
+  region's asset set lists it. A region with no static collision has no such asset: one no
+  part has anything for, which for the scenery is a region that holds no static placement of
+  a mesh `collision` lists. A region that holds such a placement and whose parts give no
+  triangle, every one of them left out, is not such a region: its mesh is assembled, and
+  `MeshSource::validate` refuses it by the mesh rules' "at least one triangle", so the cook
+  fails naming the region and nothing is written.
 - **What goes in it.** All of the region's static collision as one mesh in simulation
   space: its terrain's export, a `MeshSource` from `lactose-terrain`, and the exports of
-  its static scenery's sources, each moved to where it is placed. The parts are
+  its static scenery's sources, each moved to where it is placed. The scenery that enters is
+  the region's static placements of the meshes the scene source's `collision` key lists ("The
+  scene source"), in the scene source's order: each is in the region of its translation's
+  cell, as the block takes it, wherever its triangles reach. A placed vertex is the export's
+  vertex times the placement's scale, turned by the placement's rotation made unit
+  (`Quat::normalize`) and moved by its translation, in the build's `Scalar`. The renderer
+  draws an instance by its rotation made unit (`crates/renderer/README.md`,
+  `InstanceTurn::drawn`), so the collision lies where the drawn mesh lies, to the rounding of
+  the drawn mesh's `f32`s. A static placement's rotation may be off unit length by the block's
+  thousandth, and as written it would put a vertex up to two thousandths of its distance from
+  the placement's origin away from where it is drawn. A triangle whose three placed positions
+  are not three distinct points, as a small one placed far from the origin can be, is left
+  out as the export leaves one out, and its vertices are still written. The parts are
   concatenated in an order that is a function of the sources and the placements alone,
   their indices offset, with no weld and no reorder within a part: the built structure
-  is a function of the order written. A mesh has one surface, so parts whose
-  `MeshSurface`s differ are refused (`InvalidData`).
+  is a function of the order written: the list of parts' order, then each part's pieces in
+  its order, the scenery's in the scene source's order of its placements. A mesh has one
+  surface, so parts whose `MeshSurface`s differ are refused (`InvalidData`).
 - **Its size.** The length of the bytes written is the figure the region collision budget
   reads at run time (`PhysicsConfig::region_collision_bytes`), and the pack's index holds
   it. That figure bounds how much mesh a region has, not how finely it is cut.
@@ -569,10 +607,28 @@ What both are held to:
   up to 1 m, and the solver keeps a manifold for each triangle whose box meets a body's
   reach, so such a body holds at most 32 against one region (`lactose-physics-rapier`'s
   README, "What grows with a mesh", has the reach); the cook's count is never below the
-  solver's. The rule and its count are lane `cook-collision`'s. The two figures are
-  provisional, and `budgets` sets them. No loader and no bind reads them, so the rule is
-  no input to a simulation, and it is not one of the mesh rules of
-  `MeshSource::validate`.
+  solver's. The cook counts by `lactose-physics-api`'s `density_count`, given the rule's two
+  figures. It answers whether a cube meets more than the limit, exactly, of the mesh as its
+  vertices are placed and with no margin: the cook refuses what the sentence above refuses
+  and nothing else. So a sheet of 0.5 m cells, which counts 32, cooks placed level, moved
+  anywhere and turned about the vertical, whether its placed vertices are exact or round.
+  Placed tilted it may not: turned 45 degrees about x, the sheet's boxes grow on y and a cube
+  meets 40 of them, and the cook refuses it. The count stops at the first cube over the
+  limit, so a mesh far over it, as a drawn mesh of thousands of triangles listed under
+  `collision` is, is refused at that cube and not counted whole (that crate's README has the
+  times). The count is taken of a mesh the mesh rules accept, so the cook checks those
+  first, and a mesh both refuse fails by the mesh rules. The count reads no figure and
+  refuses nothing: the refusal is written in this crate and in no other. The two figures are
+  `lactose-physics-api`'s `DENSITY_EDGE` and
+  `DENSITY_LIMIT`, which the solver's test there reads too, so a figure `budgets` moves
+  moves both; they are provisional, and `budgets` sets them. No loader and no bind reads
+  them, so the rule is no input to a simulation, and it is not one of the mesh rules of
+  `MeshSource::validate`. The order is `MeshSource::validate`, then the count, then
+  `MeshSource::encode`. A region over the rule fails the cook (`InvalidData`) naming the
+  scene source's path, the region by its ID and cell, and the first cube the count finds
+  over the limit: its low corner and the boxes it meets. That is not the region's greatest
+  count, and the region may hold other such cubes. Nothing is written. Every refusal of the
+  part names the scene source and the region so, as the step's refusals do.
 
 ## The checks
 
@@ -870,11 +926,12 @@ the SPIR-V and MSL of two hosts, and loads the macOS host's metallibs.
 ## Not in this crate yet
 
 - The other kinds: the render skeleton, clips and state machines from glTF skins,
-  animations and the machine's source (lane `pose`), a region's collision (lane
-  `cook-collision`, from the export above) and terrain (architecture section 2's list), and `.glb`.
+  animations and the machine's source (lane `pose`), terrain (architecture section 2's
+  list), and `.glb`.
 - Of a scene: a placement of a skinned mesh as a static instance, which the block cannot
   draw; a component on a row beyond its transform and its mesh; a moving placement's scale;
-  a region's terrain; and more than one scene source a cook.
+  a region's terrain; a collision stated for a placement and not for its mesh, and a mesh
+  that collides and is not drawn (D174's addendum); and more than one scene source a cook.
 - Of meshes and textures: generated levels of detail and a mesh simplifier, and
   block-compressed textures (decision 5.8, D170); JPEG and other image formats (D176);
   morph targets, sparse accessors, more than four influences, a second texture
@@ -918,6 +975,15 @@ the SPIR-V and MSL of two hosts, and loads the macOS host's metallibs.
 | `field-500k`'s and the streaming scene's sources cook; each region's cooked block equals `StaticBlock::encode` of the builder's block of the region's placements, byte for byte; the sets cover every mover but the streaming scene's migrant | `tools/scene-gen/README.md`, "Proof for milestone 3" |
 | A source's collision export is the triangles its mesh kind draws, where it draws them, a quarter-turned, scaled and moved node's included; it is no asset of the source; it encodes to the cooked form as stated, field by field, and loads through `CollisionMeshLoader` over `lactose_physics_rapier::mesh_builder()` to the structure the builder makes of it, which a ray meets where the source puts it | `tests/collision.rs`, `a_source_exports_its_collision_in_the_stated_bytes` |
 | Of a source of two levels, the export reads level 0's triangles alone, in the mesh's order, and none of level 1's | `tests/collision.rs`, `the_export_reads_the_finest_level_alone` |
+| A region's collision is the kind's asset under `collision_name`, its ID `collision_asset`, in the region's asset set, golden, and loads through `CollisionMeshLoader` over Rapier's builder. It holds the region's static placements of a listed mesh in the scene source's order, each its mesh's export placed, the second's indices offset by the first's vertices: one turned a quarter, scaled and moved, one moved alone. A region with no static placement of a listed mesh has none | `tests/region.rs`, `the_collision_kind_writes_a_region_mesh_under_its_name` |
+| A region over the density rule is refused at the cook, by 33 equal triangles, once as one source and once as 33 placements of one triangle stacked, naming the scene source, the region by its ID and cell, and the first cube the count finds over the limit, its low corner and the boxes it meets, and nothing is written; 32 cook | `tests/region.rs`, `a_region_collision_over_the_density_rule_is_refused` |
+| A level sheet at the rule's limit, 16 cells a side of 0.5 m, cooks wherever it is moved or turned about the vertical: three times in one region, each moved by a translation its placed vertices round, once unturned and once turned a quarter about each of +y and -y; its collision counts 32. A tilted sheet is not held: turned 45 degrees about x it counts 40. The translations were chosen by a probe so that the count's earlier window, 1.5 m and open on its far side, also fails here: under it the three placements count 32, 34 and 36 at their greatest, and the cook refuses at a cube that meets 34. The count's own tests and the solver's test catch the window first | `tests/region.rs`, `a_level_sheet_at_the_limit_cooks_wherever_it_is_moved_or_turned` |
+| The `collision` key's refusals: `null`, a number, an index past `meshes`, and one listed twice, each of the last two naming `collision` and the index | `tests/region.rs`, `each_refusal_of_the_collision_key` |
+| A placement that makes a triangle's three positions one point leaves the triangle out and writes its vertices; a region whose entering placements give no triangle is refused by the mesh rules, naming the region, and is not cooked to no asset | `tests/region.rs`, `a_placement_that_merges_positions_leaves_its_triangles_out` |
+| A static placement whose rotation is off unit length by just under the block's thousandth is placed by its rotation made unit | `tests/region.rs`, `a_rotation_off_unit_length_places_by_the_unit_rotation` |
+| Two cooks of a scene with the key, and one with every object's keys reversed, are equal; an empty `collision`, or one that lists only a mesh no static placement names, gives the bytes of no key, and the list's order changes no byte | `tests/region.rs`, `the_collision_key_changes_no_byte_it_does_not_place` |
+| Pieces whose surfaces differ are refused; pieces of one surface are concatenated in order with their indices offset | `src/region/collision.rs`, `pieces_whose_surfaces_differ_are_refused` |
+| `lactose-scene-gen`'s `wall` cooks each of its two regions to one collision, golden | `tools/scene-gen/README.md`, "Proof for milestone 3" |
 | Row 136: one call of `MeshLoader` on a mesh of three levels of 1,024, 128 and 16 triangles and on a stated mesh of 65,536 vertices, and of `TextureLoader` on sRGB textures of 512, 1,024, 2,048 and `Texture::SIDE_MAX`, 4,096, texels a side with their mips: the kind's loader's `load` alone, the store's synchronous call, against the 0.5 ms slice | `tests/mesh.rs`, `the_mesh_kind_loads_against_the_slice`; `tests/texture.rs`, `the_texture_kind_loads_against_the_slice`; with `--run-ignored only --release --no-capture` |
 
 ## Proof for milestone 2

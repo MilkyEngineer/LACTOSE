@@ -69,6 +69,7 @@ mod collision;
 mod command;
 mod components;
 pub mod conformance;
+mod density;
 mod event;
 mod query;
 mod service;
@@ -87,6 +88,7 @@ pub use components::{
     BodyHandle, BodyType, Collider, CollisionGroups, Joint, JointHandle, JointKind, RigidBody,
     Shape, ShapeKind, Teleported, Transform, Velocity, locked_axes,
 };
+pub use density::{DENSITY_EDGE, DENSITY_LIMIT, DensityCount, density_count};
 pub use event::{ContactEvent, ContactPhase, TriggerEvent};
 pub use query::{QueryFilter, Ray, RayHit, ShapeHit};
 pub use service::{

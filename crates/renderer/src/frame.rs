@@ -22,8 +22,10 @@ use crate::camera::{CameraData, CameraLatch, LatchedCamera};
 use crate::cull::{self, CullInputs, CullWork, ViewData};
 use crate::feature::{FeatureView, RenderFeature};
 use crate::gbuffer::{
-    self, GBufferDesc, GBufferFrame, GBufferObjects, GeometryDraws, GeometryInputs, MotionView,
+    self, GBufferDesc, GBufferFrame, GBufferObjects, GeometryDraws, GeometryInputs, LightingDraw,
+    LightingFrame, MotionView,
 };
+use crate::light::{LightBin, LightHeader, LightRecord, LightingObjects};
 use crate::pipeline::{self, DEPTH, Pipelines};
 use crate::records::{InstancePlace, InstanceTurn, SceneInstance, TagEntry};
 use crate::resident::{LANE_MIPS, Pack, Scene, Table};
@@ -281,6 +283,8 @@ pub struct Renderer {
     pub(crate) scene: Option<Box<Scene>>,
     /// The G-buffer, where `Renderer::with_g_buffer` made one.
     g_buffer: Option<GBufferObjects>,
+    /// The lighting, where `Renderer::with_g_buffer` was given its stages.
+    pub(crate) lighting: Option<LightingObjects>,
     /// The bytes of every buffer the renderer made, by `MemoryClass`: `Device`, `Upload`
     /// and `Readback`.
     pub(crate) class_bytes: [u64; 3],
@@ -343,6 +347,24 @@ struct Prepared {
 /// `state` on the graphics queue, the one queue every buffer of the renderer is used on.
 const fn on_graphics<S>(state: S) -> StateOn<S> {
     StateOn { state, queue: QueueRole::Graphics }
+}
+
+/// Imports `buffer` into `frame` on the graphics queue, from `initial` to `last`.
+fn import_buffer(
+    frame: &mut FrameDecl<'_>,
+    label: &'static str,
+    buffer: BufferHandle,
+    initial: BufferState,
+    last: BufferState,
+) -> BufferId {
+    frame.import_buffer(&BufferImport {
+        label,
+        buffer,
+        sharing: Sharing::Exclusive,
+        initial: on_graphics(initial),
+        last: on_graphics(last),
+        ready: None,
+    })
 }
 
 fn invalid(message: &'static str) -> Error {
@@ -487,6 +509,36 @@ impl Renderer {
         let per_dispatch = groups.min(u32::MAX / SCATTER_GROUP) * SCATTER_GROUP;
         // Before the scene's objects, which write the heap's slots: an error after those
         // would leave a slot naming an image that could not then be destroyed.
+        let lighting = match (g_buffer, &desc.shaders) {
+            (Some(GBufferDesc { lighting: Some(stages), lights, .. }), Some(shaders)) => {
+                let pipelines = pipeline::make_lighting(&*device, stages, shaders.target)?;
+                made.graphics.extend(pipelines.depth_only);
+                made.graphics.extend(pipelines.forward);
+                made.graphics.push(pipelines.lighting);
+                made.compute.push(pipelines.bin);
+                let size = u64::from(LightHeader::BYTES)
+                    + u64::from(*lights) * u64::from(LightRecord::BYTES);
+                let mut buffers = Vec::with_capacity(regions.len());
+                for _ in &regions {
+                    buffers.push(made.buffer("cheddar::lights", size, address, upload)?);
+                }
+                let size = LightBin::TABLE_BYTES;
+                let usage = address.union(BufferUsage::COPY_SOURCE);
+                let bins = made.buffer("cheddar::bins", size, usage, MemoryClass::Device)?;
+                Some(LightingObjects {
+                    depth_only: pipelines.depth_only,
+                    forward: pipelines.forward,
+                    lighting: pipelines.lighting,
+                    bin: pipelines.bin,
+                    buffers,
+                    bins,
+                    capacity: *lights,
+                    given: None,
+                    pool: PoolUse { capacity: u64::from(*lights), ..PoolUse::default() },
+                })
+            }
+            _ => None,
+        };
         let g_buffer = match (g_buffer, &desc.shaders) {
             (Some(g_buffer), Some(shaders)) => {
                 let pipelines =
@@ -534,6 +586,7 @@ impl Renderer {
             per_dispatch,
             scene,
             g_buffer,
+            lighting,
             class_bytes,
             dynamic: PoolUse { capacity: u64::from(desc.instances), ..PoolUse::default() },
         })
@@ -543,6 +596,12 @@ impl Renderer {
     #[must_use]
     pub fn device(&self) -> &Arc<dyn Device> {
         &self.device
+    }
+
+    /// The open region, where one is.
+    pub(crate) fn open_region(&self) -> Option<u32> {
+        // Below `REGIONS_MAX`, which `new` holds the ring to.
+        self.regions.iter().position(|region| region.state == RegionState::Open).map(|at| at as u32)
     }
 
     /// A sink for one world's extract: `ExtractState::set_sink` takes it in a box. Each
@@ -655,6 +714,9 @@ impl Renderer {
         self.frame = Some(Prepared { region: at, uploaded: false, latched: false });
         self.prepared += 1;
         self.regions[at as usize].frame = self.prepared;
+        if let Some(lighting) = &mut self.lighting {
+            lighting.seal(&*self.device, at)?;
+        }
         let built = self.builder.build(
             &mut self.slots,
             self.staging.entries(&sealed),
@@ -811,16 +873,8 @@ impl Renderer {
         self.fraction.store(view.fraction.to_bits(), Ordering::Relaxed);
 
         let region = &self.regions[prepared.region as usize];
-        let mut import = |label, buffer, initial, last| {
-            frame.import_buffer(&BufferImport {
-                label,
-                buffer,
-                sharing: Sharing::Exclusive,
-                initial: on_graphics(initial),
-                last: on_graphics(last),
-                ready: None,
-            })
-        };
+        let mut import =
+            |label, buffer, initial, last| import_buffer(frame, label, buffer, initial, last);
         use BufferState::{CopySource, Index, Indirect, ShaderRead, Undefined};
         // With a scene, every buffer is imported in every frame, from `Undefined`, which
         // keeps its bytes: one plan from the first frame on (`README.md`, "A frame with a
@@ -1014,9 +1068,24 @@ impl Renderer {
                 fraction: view.fraction,
             };
             let slots = scene.listed_slots(region.frame);
+            let lighting = self.lighting.as_ref().map(|objects| {
+                let at = prepared.region as usize;
+                let buffer = objects.buffers[at];
+                let lights = import_buffer(frame, "cheddar::lights", buffer, Undefined, ShaderRead);
+                let bins =
+                    import_buffer(frame, "cheddar::bins", objects.bins, Undefined, ShaderRead);
+                let bin = gbuffer::declare_bin(frame, objects.bin, camera, lights, bins);
+                (LightingDraw { pipeline: objects.lighting, lights, bins }, bin)
+            });
+            let draw = lighting.map(|(draw, _)| draw);
             let geometry =
-                gbuffer::declare_geometry(frame, inputs, objects.pipelines, slots, draws);
-            g_buffer_frame = Some(GBufferFrame { targets, geometry, lighting: None });
+                gbuffer::declare_geometry(frame, inputs, objects.pipelines, slots, draws, draw);
+            let lighting = lighting.map(|(LightingDraw { lights, bins, .. }, bin)| LightingFrame {
+                lights,
+                bins,
+                bin,
+            });
+            g_buffer_frame = Some(GBufferFrame { targets, geometry, lighting });
             geometry
         } else {
             let mut buffers = Vec::new();
@@ -1259,6 +1328,10 @@ impl Drop for Renderer {
             let rows = self.staging.buffer(index);
             buffers.extend([rows, region.entries, region.args, region.camera]);
         }
+        if let Some(lighting) = &self.lighting {
+            buffers.extend(&lighting.buffers);
+            buffers.push(lighting.bins);
+        }
         let mut images = Vec::new();
         let mut computes = Vec::new();
         let mut samplers = Vec::new();
@@ -1303,7 +1376,15 @@ impl Drop for Renderer {
                 log("the triangle pipeline's destroy", &error);
             }
         }
-        for pipeline in self.g_buffer.iter().flat_map(|objects| objects.pipelines) {
+        let mut graphics: Vec<_> =
+            self.g_buffer.iter().flat_map(|objects| objects.pipelines).collect();
+        if let Some(lighting) = &self.lighting {
+            graphics.extend(lighting.depth_only);
+            graphics.extend(lighting.forward);
+            graphics.push(lighting.lighting);
+            computes.push(lighting.bin);
+        }
+        for pipeline in graphics {
             if let Err(error) = device.destroy_graphics_pipeline(pipeline) {
                 log("a G-buffer pipeline's destroy", &error);
             }

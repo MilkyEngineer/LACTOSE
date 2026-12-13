@@ -12,15 +12,15 @@ are written against.
 | Determinism boundary | outside; it runs no world and registers nothing in one |
 | Unsafe | none, `#![forbid(unsafe_code)]` in the library and the binary |
 
-**Status: `field-500k`, its reduced form and the streaming scene.** The mesh sources, the
-placements, the stations, the scene source with its regions, the builder's meshes and static
-block. A station's count calls `ViewData::cull`, which is `cull`'s.
+**Status: `field-500k`, its reduced form, the streaming scene and `wall`.** The mesh sources,
+the placements, the stations, the scene source with its regions, the builder's meshes and
+static block, and `wall`'s floor and wall. A station's count calls `ViewData::cull`, `cull`'s.
 
 ## Surface
 
 | Item | What it is |
 |---|---|
-| `SCENES` | The scenes by name, in byte order: `field-500k`, `field-5k`, `streaming` |
+| `SCENES` | The scenes by name, in byte order: `field-500k`, `field-5k`, `streaming`, `wall` |
 | `sources(scene)` | A scene's files, each a `Source`, in byte order of the paths: what the command writes. `NotFound` for a name not in `SCENES` |
 | `digests(scene)` | Each source's digest, files and values, in byte order of the names ("Digests") |
 | `Source` | One file: its path below the sources directory, `/`-separated, and its bytes |
@@ -43,10 +43,10 @@ the workspace's root, with `<dir>` taken against the caller's working directory
 (`tools/xtask/README.md`). The binary is a tool that ships in no build and installs no panic
 hook, as `lactose-xtask` installs none.
 
-Every scene writes the same files, the 64 mesh sources and its scene source, `field.scene`
-("The scene source"). The mesh sources depend on the seed and the levels alone, which no scene
-of `SCENES` changes, so they are the same bytes in each; the scene source is each scene's own.
-A later source joins the list of the scene that holds it.
+Every field scene writes the same files, the 64 mesh sources and its scene source, `field.scene`
+("The scene source"). The mesh sources depend on the seed and the levels alone, which no field
+scene changes, so they are the same bytes in each; the scene source is each scene's own. `wall`
+writes its own ("The wall"). A later source joins the list of the scene that holds it.
 
 ## The field
 
@@ -261,6 +261,43 @@ it ("The step from a scene source to its regions").
   region's asset set or spawnable set. A migrant whose destination holds no placement, and so
   no region, is refused (`InvalidData`). `field-500k` and `field-5k` have no migrant.
 
+## The wall
+
+`wall` is no field. Its module, `src/wall.rs`, writes every byte from constants of its own, and
+nothing `Field` holds reaches it, so a field's parameters move none of its bytes. It is the
+scenery whose collision the cook assembles (`tools/cook/README.md`, "The collision kind"), and
+the content lane `boom` is written against: every dimension and position below is the
+contract.
+
+- **The sources.** `wall.scene`, `wall/floor.gltf` with `wall/floor.bin`, and `wall/wall.gltf`
+  with `wall/wall.bin`, under the rules of "Determinism". Each mesh source is one level, with
+  no level mark, one opaque, one-sided grey material, positions and normals as `f32` and
+  indices as `u16`, and each cooks to a mesh that is drawn. The GUIDs are written as
+  constants, so no draw is made.
+- **The floor**, mesh 0: a square of 32 m by 32 m in the plane y = 0, centred on its origin,
+  two triangles facing +y.
+- **The wall**, mesh 1: a closed box 8 m long along x, 4 m tall along y and 0.25 m thick
+  along z, centred on its origin in x and z and standing on y = 0: six faces of four vertices
+  and two triangles each, wound counter-clockwise seen from outside, 24 vertices and 12
+  triangles. Each mesh is symmetric about its origin in x and z, so the cook's half turn,
+  which negates both, leaves it where it is written.
+- **The scene source.** `scene` is `77616c6c000000000000000000000001`; `side` 32 m;
+  `meshes` the floor, then the wall; `collision` lists both, `[0, 1]`. Two regions: the cell
+  (0, 0), GUID `77616c6c000000000000000000000002` and seed 1, and the cell (1, 0), GUID
+  `77616c6c000000000000000000000003` and seed 2, each with an empty `spawnable`. Three
+  placements, each static, unturned and of scale one: the floor at (16, 0, 16), in the
+  region (0, 0); the floor at (48, 0, 16), in the region (1, 0); the wall at (16, 0, 16), in
+  the region (0, 0).
+- **What that places.** In the region (0, 0), the floor covers the cell, x and z from 0 to
+  32 m, and the wall stands on it from x = 12 m to 20 m, its long faces at z = 15.875 m and
+  16.125 m, so the floor reaches 15.875 m from each long face inside the region. In the
+  region (1, 0), the floor covers x from 32 m to 64 m and z from 0 to 32 m. Each region
+  cooks to one collision under `collision_name`: in (0, 0) the floor's two triangles and the
+  wall's twelve after them, and in (1, 0) the floor's two, each within the cook's density
+  rule.
+- **Digests.** `digests.txt` holds a line for each of the five files, after every line of the
+  field scenes. The scene has no values.
+
 ## Limits of a test-support leaf
 
 - **A crate the generator reaches names it for its integration tests alone.** It depends on
@@ -300,3 +337,6 @@ it ("The step from a scene source to its regions").
 | `field-500k` builds whole: 450,000 static instances of 64 meshes | `block::the_full_field_builds` |
 | A float is written as its widened `f64`'s shortest decimal | `json::tests::a_float_is_written_widened` |
 | A draw and a placement depend on their key alone | `draw::tests::a_draw_depends_on_its_key_alone`, `field::tests::a_placement_does_not_depend_on_the_draws_before_it` |
+| `wall`'s two regions each cook to one collision under its name, in the region's asset set and golden: the floor's triangles, then in the first region the wall's, within the density rule; both meshes are drawn too | `wall::each_region_of_the_wall_cooks_to_one_collision` |
+| The command writes each source of `wall` and nothing else | `wall::the_command_writes_each_source_of_the_wall` |
+| The wall is a closed box wound outwards | `wall::tests::the_wall_is_a_closed_box_wound_outwards` |

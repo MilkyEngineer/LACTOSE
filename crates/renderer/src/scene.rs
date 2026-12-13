@@ -591,7 +591,11 @@ impl Renderer {
     /// scene.
     #[must_use]
     pub fn scene_stats(&self) -> SceneStats {
-        self.scene.as_deref().map(Scene::stats).unwrap_or_default()
+        let mut stats = self.scene.as_deref().map(Scene::stats).unwrap_or_default();
+        if let Some(lighting) = &self.lighting {
+            stats.lights_dropped = lighting.pool.refused;
+        }
+        stats
     }
 
     /// The renderer's memory by pool and by class. Reads counts the renderer keeps and
@@ -611,6 +615,9 @@ impl Renderer {
         report.pools[Pool::DynamicSlots as usize] = PoolUse { used, ..self.dynamic };
         if let Some(scene) = self.scene.as_deref() {
             scene.report(&mut report);
+        }
+        if let Some(lighting) = &self.lighting {
+            report.pools[Pool::Lights as usize] = lighting.pool;
         }
         report
     }

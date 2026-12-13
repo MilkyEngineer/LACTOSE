@@ -50,6 +50,8 @@ struct State {
     images: Vec<(String, Format, ImageHandle)>,
     /// Each graphics pipeline made, as [`Logged::graphics`] gives it, in the order made.
     graphics: Vec<String>,
+    /// Each compute pipeline made, as [`Logged::computes`] gives it, in the order made.
+    computes: Vec<String>,
 }
 
 /// A null device of the least capabilities, with the default heap and sampler table,
@@ -138,6 +140,12 @@ impl Logged {
     /// colour targets, its depth and each stage's constants.
     pub fn graphics(&self) -> Vec<String> {
         lock(&self.state).graphics.clone()
+    }
+
+    /// Each compute pipeline made so far, as a line: its handle, its label and its
+    /// constants.
+    pub fn computes(&self) -> Vec<String> {
+        lock(&self.state).computes.clone()
     }
 
     /// The heap's writes and clears so far, and forgets them.
@@ -330,6 +338,7 @@ impl Encoder for LoggedEncoder {
     }
 
     fn local_read(&mut self) {
+        self.log("local_read".to_owned());
         self.inner().local_read();
     }
 
@@ -536,7 +545,10 @@ impl Device for Logged {
         &self,
         desc: &ComputePipelineDesc<'_>,
     ) -> Result<ComputePipelineHandle> {
-        self.create(2, || self.inner.create_compute_pipeline(desc))
+        let pipeline = self.create(2, || self.inner.create_compute_pipeline(desc))?;
+        let line = format!("{pipeline:?} {} {:?}", desc.label, desc.stage.constants);
+        lock(&self.state).computes.push(line);
+        Ok(pipeline)
     }
 
     fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineHandle) -> Result<()> {

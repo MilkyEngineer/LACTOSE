@@ -4,12 +4,7 @@
 //! states, what a renderer with a G-buffer is made with and what its frame declares, and how
 //! a provider draws into the same targets.
 //!
-//! **Status: built without the lighting.** `README.md`, "The geometry pass", "The G-buffer"
-//! and "Motion", is the full statement. The targets, their formats, the pipeline states, the
-//! geometry pass, its sixteen pipelines, the motion record and the host functions the two
-//! stages transcribe (`MaterialRecord::sample`, `GBufferTexel`'s three and `MotionView`'s
-//! three) are built. `ViewData::surface_point` and a renderer made with
-//! `GBufferDesc::lighting` reach `todo!()`: they are `lighting`'s.
+//! `README.md`, "The geometry pass", "The G-buffer" and "Motion", is the full statement.
 
 use std::array;
 use std::ops::Range;
@@ -17,23 +12,24 @@ use std::sync::Arc;
 
 use lactose_core::{Error, ErrorKind, Result};
 use lactose_render_graph::{
-    BufferAccess, BufferId, BufferUse, ColourUse, DepthUse, FrameDecl, ImageId, PassId,
-    RenderPassDecl, RenderRecorder, TransientImage,
+    BufferAccess, BufferId, BufferUse, ColourUse, ComputePassDecl, DepthUse, FrameDecl, ImageId,
+    PassId, RenderPassDecl, RenderRecorder, TransientImage,
 };
 use lactose_rhi_api::{
-    ColourTargetDesc, Compare, CookedShader, Cull, DepthDesc, Device, Extent, Format,
-    GraphicsPipelineHandle, HeapSlot, IndexedIndirectArgs, Load, Rect, Viewport, WriteMask,
+    ColourTargetDesc, Compare, ComputePipelineHandle, CookedShader, Cull, DepthDesc, Device,
+    Extent, Format, GraphicsPipelineHandle, HeapSlot, IndexedIndirectArgs, Load, Rect, Viewport,
+    WriteMask,
 };
 
 use crate::camera::CameraData;
 use crate::cull::{CullCounts, ViewData};
 use crate::feature::FeatureView;
 use crate::frame::{Renderer, RendererDesc};
-use crate::light::LightRecord;
+use crate::light::{LightBin, LightRecord};
 use crate::pipeline::{self, DEPTH};
 use crate::records::{MaterialRecord, Pipeline};
 use crate::scene::SceneDesc;
-use crate::shader::CLEAR;
+use crate::shader::{BIN_GROUP, CLEAR};
 
 /// One of the three pass types of architecture section 12.5. With the sixteen material
 /// axes of [`Pipeline`] they give the 48 graphics pipelines, all made at load; milestone 3
@@ -636,9 +632,17 @@ impl ViewData {
     /// matrix and no other. A jittered projection brings its offset to `x` and `y` here
     /// and in the stage, which is a change of this function and of no record.
     #[must_use]
-    #[allow(unused_variables, reason = "facade: the body is `todo!()`, `lighting`'s")]
     pub fn surface_point(&self, extent: Extent, pixel: [u32; 2], distance: f32) -> [f32; 3] {
-        todo!()
+        let m = &self.camera.clip_from_cell;
+        let row = |r: usize| [m[r], m[4 + r], m[8 + r]];
+        let (r0, r1, r3) = (row(0), row(1), row(3));
+        let dot = |a: [f32; 3]| a[0] * a[0] + a[1] * a[1] + a[2] * a[2];
+        let x = (pixel[0] as f32 + 0.5) / extent.width as f32 * 2.0 - 1.0;
+        let y = 1.0 - (pixel[1] as f32 + 0.5) / extent.height as f32 * 2.0;
+        let (d0, d1) = (dot(r0), dot(r1));
+        array::from_fn(|axis| {
+            self.eye[axis] + distance * (r3[axis] + x * r0[axis] / d0 + y * r1[axis] / d1)
+        })
     }
 }
 
@@ -992,8 +996,8 @@ pub(crate) fn check(
         return Err(unsupported("`Shaders::target` is not a lit target's format"));
     }
     pipeline::check_g_buffer(&g_buffer.g_buffer)?;
-    if g_buffer.lighting.is_some() {
-        todo!("the lighting's stages, pipelines and buffers: `lighting`'s")
+    if let Some(lighting) = &g_buffer.lighting {
+        pipeline::check_lighting(lighting)?;
     }
     Ok(())
 }
@@ -1070,20 +1074,61 @@ pub(crate) struct GeometryInputs {
     pub(crate) fraction: f32,
 }
 
-/// Declares a renderer's geometry pass without the lighting (`README.md`, "The geometry
-/// pass"): the scene's draws, one for each pipeline of `inputs.drawn`, then `draws`'.
-/// `slots` are the scene's listed slots.
+/// What the lighting's draw in a renderer's geometry pass reads, by the frame's ids.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LightingDraw {
+    /// The lighting's pipeline.
+    pub(crate) pipeline: GraphicsPipelineHandle,
+    /// The region's light buffer.
+    pub(crate) lights: BufferId,
+    /// The bin table.
+    pub(crate) bins: BufferId,
+}
+
+/// Declares the binning's pass (`README.md`, "The bins"): one dispatch of
+/// [`BIN_DISPATCH`] groups over the latched view at `camera` and the records of `lights`,
+/// which writes every bin of `bins`.
+pub(crate) fn declare_bin<'f>(
+    frame: &mut FrameDecl<'f>,
+    pipeline: ComputePipelineHandle,
+    camera: BufferId,
+    lights: BufferId,
+    bins: BufferId,
+) -> PassId {
+    let buffers = [
+        BufferUse { buffer: camera, access: BufferAccess::Read },
+        BufferUse { buffer: lights, access: BufferAccess::Read },
+        BufferUse { buffer: bins, access: BufferAccess::Write },
+    ];
+    let pass =
+        ComputePassDecl { label: "cheddar::bin", sampled: &[], buffers: &buffers, slots: &[] };
+    frame.compute_pass(&pass, move |recorder| {
+        recorder.bind_pipeline(pipeline);
+        recorder.push_address(0, camera, 0);
+        recorder.push_address(8, lights, 0);
+        recorder.push_address(16, bins, 0);
+        recorder.dispatch([BIN_DISPATCH, 1, 1]);
+    })
+}
+
+/// The binning's groups: one invocation a bin.
+pub(crate) const BIN_DISPATCH: u32 = LightBin::COUNT / BIN_GROUP;
+
+/// Declares a renderer's geometry pass (`README.md`, "The geometry pass"): the scene's
+/// draws, one for each pipeline of `inputs.drawn`, then `draws`', then with `lighting` the
+/// local read and the lighting's one draw. `slots` are the scene's listed slots.
 pub(crate) fn declare_geometry<'f>(
     frame: &mut FrameDecl<'f>,
     inputs: GeometryInputs,
     pipelines: [GraphicsPipelineHandle; Pipeline::COUNT],
     mut slots: Vec<HeapSlot>,
     draws: GeometryDraws<'f>,
+    lighting: Option<LightingDraw>,
 ) -> PassId {
     let GeometryInputs { view, entries, places, turns, vertices, skinned, clusters, .. } = inputs;
     let (materials, compacted, arguments) = (inputs.materials, inputs.compacted, inputs.arguments);
     let targets = view.g_buffer.expect("the renderer's view has its G-buffer");
-    let colour = colour_uses(view.target, targets, false);
+    let colour = colour_uses(view.target, targets, lighting.is_some());
     let read = |buffer| BufferUse { buffer, access: BufferAccess::Read };
     let mut buffers = vec![
         read(view.camera),
@@ -1094,9 +1139,14 @@ pub(crate) fn declare_geometry<'f>(
         read(skinned),
         read(clusters),
         read(materials),
+    ];
+    if let Some(LightingDraw { lights, bins, .. }) = lighting {
+        buffers.extend([read(lights), read(bins)]);
+    }
+    buffers.extend([
         BufferUse { buffer: compacted, access: BufferAccess::Index },
         BufferUse { buffer: arguments, access: BufferAccess::Indirect },
-    ];
+    ]);
     buffers.extend_from_slice(&draws.buffers);
     slots.extend_from_slice(&draws.slots);
     let pass = RenderPassDecl {
@@ -1141,5 +1191,16 @@ pub(crate) fn declare_geometry<'f>(
             recorder.draw_indexed_indirect(arguments, offset, 1, IndexedIndirectArgs::BYTES);
         }
         record_draws(recorder, recorders);
+        let Some(LightingDraw { pipeline, lights, bins }) = lighting else { return };
+        recorder.local_read();
+        recorder.bind_pipeline(pipeline);
+        recorder.push_address(0, view.camera, 0);
+        recorder.push_address(8, lights, 0);
+        recorder.push_address(16, bins, 0);
+        let mut extent_bytes = [0; 8];
+        extent_bytes[..4].copy_from_slice(&extent.width.to_le_bytes());
+        extent_bytes[4..].copy_from_slice(&extent.height.to_le_bytes());
+        recorder.push_bytes(24, &extent_bytes);
+        recorder.draw(0..3, 0..1);
     })
 }

@@ -4,10 +4,11 @@
 //!
 //! A part is what a region cooks to beside its baseline, one asset of the region's
 //! placements whose ID joins the region's asset set. Each part is a module here with an
-//! entry in [`PARTS`]: the static block is the first, and a region's collision joins as
-//! another (lane `cook-collision`, D174).
+//! entry in [`PARTS`]: the static block is the first, and a region's collision the second
+//! (D174).
 
 mod block;
+mod collision;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -19,7 +20,7 @@ use lactose_bundle::{
 use lactose_core::{ComponentKey, Error, ErrorKind, FieldId, Result};
 use lactose_ecs::{RegionId, document_schema};
 use lactose_math::Scalar;
-use lactose_physics_api::Transform;
+use lactose_physics_api::{MeshSource, Transform};
 use lactose_present_api::MeshInstance;
 use lactose_reflect::{AssetReference, FieldVisitor, Reflect, ScalarField};
 
@@ -27,13 +28,16 @@ use crate::gltf::invalid;
 use crate::scene::{Placement, Scene};
 
 /// One mesh a scene source lists, as its glTF source cooked.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct CookedMesh {
     /// The mesh's ID: `AssetId::from_name` of its source's path with `.gltf` replaced by
     /// `.mesh`.
     pub(crate) id: AssetId,
     /// Whether the mesh has bones, which a static instance's mesh may not.
     pub(crate) skinned: bool,
+    /// The source's collision export, `collision_export` of the cooked mesh, made once for
+    /// every placement of it.
+    pub(crate) export: MeshSource,
 }
 
 /// What a part reads of one region.
@@ -43,16 +47,19 @@ pub(crate) struct Region<'a> {
     /// The region's cell in the atlas, its x along the world's x and its y along the
     /// world's z: the region holds each placement whose `floor(x / side)` and
     /// `floor(z / side)`, in 64-bit floats, are these.
-    #[expect(dead_code, reason = "the block needs no bounds; a region's collision may (D174)")]
+    #[expect(dead_code, reason = "neither the block nor the scenery needs bounds; a terrain may")]
     pub(crate) cell: [i32; 2],
     /// The edge of the region's square cell, in metres, the scene's.
-    #[expect(dead_code, reason = "the block needs no bounds; a region's collision may (D174)")]
+    #[expect(dead_code, reason = "neither the block nor the scenery needs bounds; a terrain may")]
     pub(crate) side: Scalar,
     /// The region's placements, each with its index in the scene source, in the source's
     /// order.
     pub(crate) placements: Vec<(usize, &'a Placement)>,
     /// Each mesh of the scene source, by its index there.
-    pub(crate) meshes: &'a [CookedMesh],
+    pub(crate) meshes: &'a [&'a CookedMesh],
+    /// The meshes, by index, whose static placements enter a region's collision: the scene
+    /// source's `collision` list.
+    pub(crate) collision: &'a BTreeSet<u32>,
 }
 
 /// A part: the named asset a region cooks to of its placements, or `None` where the region
@@ -60,7 +67,7 @@ pub(crate) struct Region<'a> {
 type Part = fn(&Region<'_>) -> Result<Option<(String, CookedAsset)>>;
 
 /// The parts of every region, in the order they are cooked.
-const PARTS: [Part; 1] = [block::cook];
+const PARTS: [Part; 2] = [block::cook, collision::cook];
 
 /// The assets a scene source cooks to (`README.md`, "The step from a scene source to its
 /// regions"): each region's parts and baseline, in ascending order of the regions' IDs, and
@@ -75,7 +82,7 @@ pub(crate) fn cook(
         .iter()
         .enumerate()
         .map(|(index, path)| {
-            meshes.get(path).copied().ok_or_else(|| {
+            meshes.get(path).ok_or_else(|| {
                 Error::new(
                     ErrorKind::NotFound,
                     format!("mesh {index}, `{path}`: no source of that path cooks to a mesh"),
@@ -119,6 +126,7 @@ pub(crate) fn cook(
             side: scene.side,
             placements: core::mem::take(&mut held[index]),
             meshes: &meshes,
+            collision: &scene.collision,
         };
         let mut set = AssetSet::new();
         for part in PARTS {

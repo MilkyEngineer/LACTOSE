@@ -53,16 +53,16 @@ sentence of those is one `scene-impl`, `cull` and `skin` meet and a dependent la
 on. `tests/scene_consumers.rs` is the compile-only sketch of what each consumer writes, and
 `tests/scene_values.rs` and `tests/scene_frames.rs` run the bodies that are real.
 
-**The G-buffer and the lights. Status: partly built.** Milestone 3's surface for the
+**The G-buffer and the lights. Status: built.** Milestone 3's surface for the
 geometry pass, the G-buffer, `SurfaceSample`, the lights, their bins and the lighting is
 declared beside the scene's (the milestone 3 plan's row `lighting-design`, decisions 5.2, 5.8
 and 5.21; D177; architecture section 12.5). Every signature of it is final. The targets, their
 formats, the pipeline states of the three pass types and a distance's slice are built, since a
 pipeline and a shader are written against them. `cull` built the geometry pass without the
 lighting, the G-buffer's sixteen pipelines, their two stages and the host functions those
-transcribe; every body of the lights and the lighting is `todo!()`, `lighting`'s ("What each
-consumer of the G-buffer needs", "The G-buffer's proof"), which `with_g_buffer` given the
-lighting and `lights` reach. A renderer made by `Renderer::new` or `Renderer::with_scene`
+transcribe; `lighting` built the lights' hand-over and pool, the binning, the local read and
+the lighting's one draw, the other 32 of the 48 pipelines and the five stages they and the
+binning are made from. A renderer made by `Renderer::new` or `Renderer::with_scene`
 behaves as it did, but that its memory report has a sixteenth pool, `Pool::Lights`, with every
 count zero.
 It is stated in "The G-buffer and the lights (facade)" under "Surface", "What each consumer of
@@ -70,7 +70,7 @@ the G-buffer needs", "A frame with a G-buffer", the sections from "The geometry 
 G-buffer's errors", "The G-buffer's shader interface", "The G-buffer's calls", "Of the
 G-buffer" and "The G-buffer's proof". Every sentence of those is one `cull` and `lighting`
 meet and a dependent lane may rely on. `tests/lit_consumers.rs` is the compile-only sketch of
-what each consumer writes, and `tests/lit_values.rs` runs the bodies that are real.
+what each consumer writes, and `tests/lit_values.rs` runs the bodies.
 
 The interface is unstable (D43) until `renderer-impl`, `presentation` and `frame-impl` have
 been written against it. Amending a signature is allowed in the change that needs it. Say so
@@ -129,9 +129,8 @@ The scene adds no trait and no `#[doc(hidden)]` item, and nothing shared between
 
 ### The G-buffer and the lights (facade)
 
-**Status: facade.** Every item is declared, with its contract in its doc comment and in the
-sections named beside it. The bodies are `cull`'s and `lighting`'s, as each module's first
-lines say.
+**Status: built.** Every item is declared, with its contract in its doc comment and in the
+sections named beside it. The bodies are `cull`'s and `lighting`'s.
 
 | Item | Purpose |
 |---|---|
@@ -410,8 +409,7 @@ where the others are pushed the vertex pool.
 
 ### A frame with a G-buffer
 
-**Status: built without the lighting (`cull`)**; `lights` and the lighting are
-`lighting`'s. The six steps stand, with a scene's additions. A renderer made by
+**Status: built (`cull`, `lighting`).** The six steps stand, with a scene's additions. A renderer made by
 `Renderer::with_g_buffer` adds to them:
 
 - **After the writers, before `prepare`.** `Renderer::lights`, with the frame's lights, where
@@ -1868,8 +1866,7 @@ given again by the frames that follow, as a palette is. The first frame after it
 
 ### The geometry pass
 
-**Status: built without the lighting (`cull`)**; the local read and the lighting's draw are
-`lighting`'s. The one render pass a renderer with a G-buffer draws its scene in and,
+**Status: built (`cull`, `lighting`).** The one render pass a renderer with a G-buffer draws its scene in and,
 with the lighting, lights it in. It is one pass so that on a tile-based GPU the G-buffer is
 written and read in tile memory and never stored (architecture section 12.5; the plan's
 section 1, "Deferred tile-local lighting").
@@ -1971,8 +1968,7 @@ section 1, "Deferred tile-local lighting").
 
 ### The G-buffer
 
-**Status: built (`cull`)**, but for what the lighting's local read gives the targets, which is
-`lighting`'s. Five colour targets, 28 bytes a pixel (`Target::G_BUFFER_BYTES`), beside
+**Status: built (`cull`, `lighting`).** Five colour targets, 28 bytes a pixel (`Target::G_BUFFER_BYTES`), beside
 the lit target's four and the depth's four: 32 bytes of colour for a pixel, which is the
 pass's imageblock on a tile-based GPU, plus the depth.
 
@@ -2230,7 +2226,7 @@ G-buffer's bytes and the frame's cost are the ones a reader will find.
 
 ### Lights
 
-**Status: facade.**
+**Status: built (`lighting`).**
 
 - **A frame is handed its lights.** `Renderer::lights(&LightSet)` is called between `open`
   and `prepare`, on the job that calls `palette`, after the writers are dropped. It
@@ -2255,7 +2251,10 @@ G-buffer's bytes and the frame's cost are the ones a reader will find.
   the rotation; and the cone's two angles become `cone_scale` and `cone_offset`, so no
   shader evaluates a cosine of an angle. A light that lights nothing (a range, an
   intensity or an outer angle that is not above zero or not finite, no colour, a
-  rotation of no length) has no record and is counted in `LightStats::unlit`.
+  rotation of no length) has no record and is counted in `LightStats::unlit`. The rule is
+  the record's own: it holds again after the casts, so a range whose square rounds to zero
+  as an `f32`, or a colour that rounds to zero, lights nothing, and a range above the
+  largest `f32` is the largest.
 - **The capacity** is `GBufferDesc::lights`, at most `LightRecord::MAX`, 1024. Lights
   beyond it are left out, the last of the set first, and counted in
   `LightStats::dropped`; with no region open every light is. `given` is `lit + unlit +
@@ -2292,7 +2291,7 @@ G-buffer's bytes and the frame's cost are the ones a reader will find.
 
 ### The bins
 
-**Status: facade.** Lights are binned on the GPU, in camera-cell-relative space, after the
+**Status: built (`lighting`).** Lights are binned on the GPU, in camera-cell-relative space, after the
 latch (architecture section 12.5): the binning is a compute pass that reads the latched
 `ViewData` from the camera buffer and each record's cell and offset.
 
@@ -2350,7 +2349,7 @@ latch (architecture section 12.5): the binning is a compute pass that reads the 
 
 ### The standard model
 
-**Status: facade.** `SurfaceSample::lit` is the host's statement and the lighting stage's
+**Status: built (`lighting`).** `SurfaceSample::lit` is the host's statement and the lighting stage's
 loop its transcription, in 32-bit floats, sums in the records' order. `point` is the
 surface's position and `eye` the view's, each relative to the camera's cell.
 
@@ -2391,7 +2390,7 @@ radiance = emissive + ambient * base_colour * occlusion + sum
 
 ### The lit image's reference
 
-**Status: facade.** What `lighting` compares a device's lit image with: the plan's "lit
+**Status: built (`lighting`).** What `lighting` compares a device's lit image with: the plan's "lit
 image of 16 lights over a reduced scene ... compared with a reference shaded on the host at
 pixel centres".
 
@@ -2460,8 +2459,9 @@ pixel centres".
   rasterised on the host. It stays an exact comparison where that scene's materials are
   emissive alone, each channel zero or one, with no light, no ambient and an exposure of
   one: every value on the path is then exact in its format and the texel is 0 or 255.
-  The plan's reduced scene is `lighting`'s and `scene-frame`'s to give those materials;
-  a lit reduced scene is held to `LIT_TOLERANCE` instead.
+  The plan's reduced scene of 64 instances is given those materials by `lighting`'s
+  device test, which builds it, and by `characters`, which draws it in the client's
+  fixed-frame mode; a lit reduced scene is held to `LIT_TOLERANCE` instead.
 
 ### The pipelines made at load
 
@@ -2508,7 +2508,7 @@ pixel centres".
 
 ### Providers in the geometry pass
 
-**Status: built without the lighting (`cull`).** How a `RenderFeature` provider draws a
+**Status: built (`cull`, `lighting`).** How a `RenderFeature` provider draws a
 surface that is lit with the scene: terrain first.
 
 - **A provider's lit draws are inside the geometry pass.** A pass of the provider's own
@@ -2579,8 +2579,20 @@ surface that is lit with the scene: terrain first.
   of "The cull chain's hazards", and as there native Metal holds it by its hazard
   tracking of a tracked buffer that each encoder declares. A region's light buffer is
   imported the same way, to `ShaderRead`, and no pass writes it.
-- **`declare` stays `&self`.** It reads the lights' count and the camera kept for the
-  motion, which `lights`, `latch`, `submitted` and `torn` write under `&mut`.
+- **The lighting's barriers dropped** (`tools/xtask/barrier-mutations.py`, each with its
+  declaration kept). One run can fail: `lighting-local-read`, the Vulkan encoder's local
+  read returned before its barrier. Three are recorded only, as G5 of `renderer-impl`
+  rules. `lighting-bins`, the table's transition from `ShaderWrite` to `ShaderRead` dropped
+  with the binning made to lag: the transients' and the depth's imports from `Undefined`
+  ride in the same call and leave the binning a full execution dependency before the
+  fragment stage, so the dropped entry loses only the write's visibility to that stage's
+  read, and the declaration it comes from is held on null
+  (`scene_frames::geometry::lighting::the_lit_pass_reads_the_five_locally_and_names_the_lights_once`,
+  which lists `cheddar::bins` among the geometry pass's buffers, each read). And
+  `lighting-bins-across-frames` and `lighting-lights`, of hazard 10's class. A recorded
+  run still runs on every driver, and a catch on a desktop is recorded as a catch.
+- **`declare` stays `&self`.** It reads the region's light buffer and the camera kept
+  for the motion, which `lights`, `latch`, `submitted` and `torn` write under `&mut`.
 - **`GeometryDraws` is `Send`** and each recorder it holds is `Send`, since the graph
   records a pass on a job of its choosing (graph, "Recording"); `src/lib.rs` asserts it.
   A provider's recorder borrows the provider for the declaration's life and nothing
@@ -2812,8 +2824,7 @@ capacity and writes at `range.first_index + 3 * (first_triangle + t)`, the index
 
 ### The G-buffer's shader interface
 
-**Status: partly built.** The G-buffer's two stages exist (`cull`); the lighting's do not
-yet. The stages are `GBufferDesc`'s and
+**Status: built (`cull`, `lighting`).** The stages are `GBufferDesc`'s and
 `LightingShaders`', cooked for each target as the triangle's are, and `with_g_buffer` holds
 each to its row below: its kind, its push block's size, its constants, its `inputs` and
 `outputs`, and for the binning its workgroup. `cull` writes the G-buffer's two and
@@ -3065,7 +3076,7 @@ does not take ("The cull's outputs").
 
 ### The G-buffer's calls
 
-**Status: facade.** What each call of the G-buffer and the lights will reach, in the columns
+**Status: built (`cull`, `lighting`).** What each call of the G-buffer and the lights will reach, in the columns
 of the tables above. Nothing here asks rhi-api or graph for a call, a format, a state or a
 capability it does not have: **this facade amends neither crate.** `cull`'s first commit
 adds one case to rhi-api's suite and changes what `lactose-rhi-vulkan` reports for one
@@ -3464,7 +3475,11 @@ The preparation outlasts the frame at every station, so each frame waits on the 
 the remainder is idle however the loop is ordered. The reading's binary is built with the
 workspace's crates optimised as their dependencies are (`--config
 profile.dev.opt-level=3`); at the dev profile's level 1, at `far` in an earlier hold, the
-preparation read 15.9 ms, the idle interval 6.7 ms and the frame 9.06 ms.
+preparation read 15.9 ms, the idle interval 6.7 ms and the frame 9.06 ms. The table is the
+first reading's, at opt-level 3 and at the plan's first weight, and is steering. Since D170's
+second addendum the band is read in the release profile on the frame lit by none, each reading
+listed by `LACTOSE_GPU_CURVE_READINGS`, and the figures are `docs/verification.md`'s row on
+the band.
 
 The stages are Metal counter samples at each pass's boundaries, from a build instrumented
 for it and not committed, one round's medians in the same hold. The instrumented frame is
@@ -3485,7 +3500,7 @@ the frame's 2.26 ms without one.
 
 ### The G-buffer's proof
 
-**Status: `cull`'s rows held.** `lighting-design`'s proof is the crate's gates, the static
+**Status: held.** `lighting-design`'s proof is the crate's gates, the static
 assertions of `src/lib.rs` (each record's size, the G-buffer's bytes against `Target::format`
 and the pass's 32 bytes of colour, the push blocks against `PUSH_BYTES_MAX`, the bin table's
 size and the binning's groups, the masks, `LightBin::slice` at its ends, `Pool::Lights`' place,
@@ -3494,9 +3509,10 @@ what is `Send` and `Sync`), `tests/lit_values.rs`, which runs the bodies that ar
 `slice`, the constants, `Pool::Lights`, `FeatureView::with_g_buffer`, `GeometryDraws::new`), and
 `tests/lit_consumers.rs`, which compiles what each consumer writes and runs none of it. `cull`'s
 rows are held by the device module `device::gbuffer`, the null tests of
-`tests/scene_frames/geometry.rs`, and the host tests of `tests/lit_values.rs`; the lighting's
-are `lighting`'s, and `with_g_buffer` given the lighting, `lights` and `ViewData::surface_point`
-still reach a `todo!()`, which no test that runs reaches.
+`tests/scene_frames/geometry.rs`, and the host tests of `tests/lit_values.rs`; `lighting`'s by
+the device module `device::lighting`, the null tests of `tests/scene_frames/geometry/lighting.rs`
+and the host tests of `tests/lit_values.rs`. Each **Done** below names the test and the mutant
+that fails it; a device row's mutants ran on native Metal.
 
 Each rule above is held by a test of the lane that builds it, written so that removing the
 rule fails the test, as "The scene's proof" has it. A row marked device runs under `cargo
@@ -3509,35 +3525,35 @@ nothing of the G-buffer is stored, which reads no target back.
 
 | The rule | Held by | The build that fails it |
 |---|---|---|
-| The pass's declaration: six attachments, their loads, `local_read`, the buffers once, the slots, no `sampled` | `cull`, null, without the lighting; `lighting`, null, with it: the plan's passes and uses read back from `CompiledPlan` | A target declared `local_read` without the lighting; a buffer named twice; a transient declared only in a lit frame |
-| What the pass records, and criterion 1(a) | `cull`, null: the encoder wrapper of "One draw for a pipeline", in the frame without the lighting. `lighting`, null: the same test in a lit frame finds the same draws, then one `local_read` and one `draw` of three vertices and one instance, after every provider's recorder; and null's refusal of that draw with the local read left out | A draw for a pipeline with no resident part; a local read before a provider's draws; a second lighting draw; the local read left out, which on the M1's devices only MoltenVK's readback of the lit image sees ("The G-buffer's calls") |
+| The pass's declaration: six attachments, their loads, `local_read`, the buffers once, the slots, no `sampled` | `cull`, null, without the lighting; `lighting`, null, with it: the plan's passes and uses read back from `CompiledPlan`. **Done** for `lighting`'s part: `scene_frames::geometry::lighting::the_lit_pass_reads_the_five_locally_and_names_the_lights_once` | A target declared `local_read` without the lighting; a buffer named twice; a transient declared only in a lit frame |
+| What the pass records, and criterion 1(a) | `cull`, null: the encoder wrapper of "One draw for a pipeline", in the frame without the lighting. `lighting`, null: the same test in a lit frame finds the same draws, then one `local_read` and one `draw` of three vertices and one instance, after every provider's recorder; and null's refusal of that draw with the local read left out. **Done** for `lighting`'s part: `scene_frames::geometry::lighting::a_lit_frame_draws_each_pipeline_once_then_reads_locally_and_lights_once` and `scene_frames::geometry::lighting::a_lit_frame_records_the_providers_before_the_local_read`; the local read left out fails the first and the declaration's test by null's refusal, a second lighting draw the first, and a provider's recorder run after the local read the second | A draw for a pipeline with no resident part; a local read before a provider's draws; a second lighting draw; the local read left out, which on the M1's devices only MoltenVK's readback of the lit image sees ("The G-buffer's calls") |
 | The head is pushed whole and the vertices' address where `SKINNED` changes | `cull`, null: the pushes counted and their bytes read from the wrapper, over a scene with skinned and unskinned pipelines interleaved | The address pushed once; the head pushed for every pipeline |
-| The G-buffer is never stored where it is memoryless | `lighting`, null: `CompiledPlan::transient` gives `Memoryless` for the five and the depth under a set that survives the local read, and other memory under one that does not; `lighting`, device, on native Metal: the lit frame under the gate's two validation passes (decision 5.18), which refuse a memoryless attachment that is stored, in a test that also reads that frame's plan for the five and the depth and reads no target back, since a readback is a kept use | A second pass of the renderer's that names a target; a store action of `Store` |
-| A kept use stores the target | `lighting`, null: a frame with a caller's copy pass over one target, the plan's memory and store for it | A target left memoryless under a later use |
+| The G-buffer is never stored where it is memoryless | `lighting`, null: `CompiledPlan::transient` gives `Memoryless` for the five and the depth under a set that survives the local read, and other memory under one that does not; `lighting`, device, on native Metal: the lit frame under the gate's two validation passes (decision 5.18), which refuse a memoryless attachment that is stored, in a test that also reads that frame's plan for the five and the depth and reads no target back, since a readback is a kept use. **Done**: `scene_frames::geometry::lighting::the_g_buffer_is_memoryless_where_it_survives_the_local_read` and `device::lighting::the_lit_frame_s_g_buffer_is_memoryless_where_the_device_allows`, `Memoryless` for all six on native Metal under both validators; under MoltenVK and KosmicKrisp the test asserts the memory is not memoryless | A second pass of the renderer's that names a target; a store action of `Store` |
+| A kept use stores the target | `lighting`, null: a frame with a caller's copy pass over one target, the plan's memory and store for it **Done**: `scene_frames::geometry::lighting::the_g_buffer_is_memoryless_where_it_survives_the_local_read`, whose caller's copy pass over the normal target gives that target memory and leaves the rest memoryless | A target left memoryless under a later use |
 | Without the lighting the lit target is the clear | `cull`, device: the lit target read back. **Done**: `device::gbuffer::each_target_holds_the_stage_s_sample_packed`, which a clear of another colour fails | A lighting draw in an unlit renderer |
 | Each target's bytes: `GBufferTexel::pack` | `cull`, host: `pack` and `surface` against values worked by hand, each channel's ends and a tie, the normal's four bytes in their order, a motion past a half float's range; `cull`, device, in the frame without the lighting: each of the five targets read back by a copy pass over a surface of one sample, against `pack` of that sample worked by hand, within the bounds below. **Done**: `tests/lit_values.rs` and `device::gbuffer::each_target_holds_the_stage_s_sample_packed`. The largest differences, the same on native Metal, MoltenVK and KosmicKrisp: `Base` 0; a half float, one unit; the normal's word, one unit of a coordinate, and the decoded normal within 1.97e-5 of the host's; `Distance` 0 units. The roughness and the metallic factor swapped fail the host's tests and the device's; the normal's halves swapped fail the device's, "lean u"; a distance of the depth fails it, "factors" | A channel in another target; the normal's two halves swapped, or its bytes in another order; a distance of the fragment's depth |
-| The cleared pixel is no surface | `lighting`, device: a frame of an empty scene, the lit target the clear at every pixel | A lighting stage that shades a distance of zero |
-| The position from the distance | `lighting`, host: `surface_point` of a pixel and its `w` against the point the reference's rasteriser interpolated, within the rounding of 32-bit floats; device, by the lit image | A position from the depth; a pixel's corner in place of its centre |
-| The lit target's formats and the display's bytes | `lighting`: `with_g_buffer` with each `Format` as the target, null; `display` against the sRGB function in 64-bit floats, host | An `Srgb` target accepted; an exposure applied after the encoding |
-| The standard surface: each factor, the clamps, the occlusion, the normal's decoding and its green | `cull`, host: `MaterialRecord::sample` against values worked by hand, the flat texel giving `n`, a sum of no length giving `n`; `cull`, device: the normal target read back over a quad whose normal texture leans along `u` and over one whose texture leans along `v`, against the normal worked by hand; `lighting`, device: the same quads lit from each side. **Done** for `cull`'s part: green along `v` fails `lit_values::the_standard_surface_by_hand` and the device's "lean v"; the scale on `m.z` fails both, "lean u" on the device | Green along `v`; the scale on `m.z`; no clamp |
-| The derivative frame, on both backends and both faces | `cull`, device: the normal target of the leaning quads read back, drawn facing the eye, mirrored in `u`, and as the back face of a `TWO_SIDED` pipeline, each against a normal worked by hand from "The standard surface" and from no reference; `lighting`, device: the lit side compared with the reference. **Done** for `cull`'s part, on native Metal, MoltenVK and KosmicKrisp: no determinant's sign fails "lean u"; a back face not reversed, and `n` negated before the frame, fail "lean u, the back face" | A frame without the determinant's sign; a back face whose normal is not reversed; a back face whose `n` is negated before the frame is built, which mirrors the lean |
+| The cleared pixel is no surface | `lighting`, device: a frame of an empty scene, the lit target the clear at every pixel. **Done**: `device::lighting::an_empty_scene_s_lit_target_is_the_clear` | A lighting stage that shades a distance of zero |
+| The position from the distance | `lighting`, host: `surface_point` of a pixel and its `w` against the point the reference's rasteriser interpolated, within the rounding of 32-bit floats; device, by the lit image. **Done**: `lit_values::the_surface_point_is_the_pixel_s_centre_at_its_distance`; the position a pixel off in the lighting's stage fails the lit image | A position from the depth; a pixel's corner in place of its centre |
+| The lit target's formats and the display's bytes | `lighting`: `with_g_buffer` with each `Format` as the target, null; `display` against the sRGB function in 64-bit floats, host **Done**: `lit_values::the_lit_target_is_an_eight_bit_format`, which an `Rgba8Srgb` accepted fails, beside `cull`'s `scene_frames::geometry::with_g_buffer_refuses_each_row_and_leaves_nothing_made`; `lit_values::the_display_is_the_srgb_function`, which an exposure applied after the encoding fails | An `Srgb` target accepted; an exposure applied after the encoding |
+| The standard surface: each factor, the clamps, the occlusion, the normal's decoding and its green | `cull`, host: `MaterialRecord::sample` against values worked by hand, the flat texel giving `n`, a sum of no length giving `n`; `cull`, device: the normal target read back over a quad whose normal texture leans along `u` and over one whose texture leans along `v`, against the normal worked by hand; `lighting`, device: the same quads lit from each side. **Done** for `cull`'s part: green along `v` fails `lit_values::the_standard_surface_by_hand` and the device's "lean v"; the scale on `m.z` fails both, "lean u" on the device; for `lighting`'s, `device::lighting::the_leaning_quads_are_lit_on_either_face` on native Metal, MoltenVK and KosmicKrisp, the quads leaning along `u` and along `v` | Green along `v`; the scale on `m.z`; no clamp |
+| The derivative frame, on both backends and both faces | `cull`, device: the normal target of the leaning quads read back, drawn facing the eye, mirrored in `u`, and as the back face of a `TWO_SIDED` pipeline, each against a normal worked by hand from "The standard surface" and from no reference; `lighting`, device: the lit side compared with the reference. **Done** for `cull`'s part, on native Metal, MoltenVK and KosmicKrisp: no determinant's sign fails "lean u"; a back face not reversed, and `n` negated before the frame, fail "lean u, the back face"; for `lighting`'s, the same three, the lit sides of both quads facing the eye and as back faces against the reference (`device::lighting::the_leaning_quads_are_lit_on_either_face`) | A frame without the determinant's sign; a back face whose normal is not reversed; a back face whose `n` is negated before the frame is built, which mirrors the lean |
 | The surface switch is one call | `cull`: a review of the module and of its stage's one call; `lighting`: the same of each stage it adds; `surface-dispatch` replaces the body alone and the frame's bytes stay | A stage that reads `MaterialRecord::surface` beside the call |
 | Alpha: the stage discards, the surface does not | `cull`, device: an `ALPHA_TESTED` material at, above and below its cut-off, and the same material in a pipeline without the axis: the distance target read back, zero where the stage discarded and the quad's `w` where it did not. **Done**: `device::gbuffer::each_target_holds_the_stage_s_sample_packed`; a discard without `ALPHA_TESTED` fails "alpha below its cut-off, not alpha-tested", and one at the cut-off "alpha at its cut-off" | A discard in a pipeline without `ALPHA_TESTED`; a discard at the cut-off |
 | Motion: the value, the step, the first frame, a torn frame | `cull`, host: `MotionView::step` and `motion` by hand; `cull`, device: the motion target read back for an instance moved in the image plane under a still camera, a still instance under a camera moved in its image plane, the first frame and the frame after `torn`, against the host's `motion` within a half float's rounding. **Done**: `lit_values::the_motion_and_its_step_by_hand`, `scene_frames::geometry::the_latch_writes_the_motion_record_after_the_view` and `device::gbuffer::the_motion_target_holds_the_host_s_motion`, each within one unit of a half float on the three; `before` kept across `torn` fails the latch's test and the device's "the first frame after torn", the earlier position at this fraction "an instance moved", and a `step` of the difference where it is negative the latch's test and the host's | `before` kept across `torn`; the earlier position at this frame's fraction; a `step` of the difference where it is negative |
 | A skinned vertex's motion is its instance's | `skin`, device: a posed character whose instance does not move under a still camera, the motion target read back and zero, in a frame of a renderer made without the lighting. It is `skin`'s since `lighting` may merge before any pre-pass exists | A previous pose read from the output |
-| Lights: the record, the unlit, the dropped, the order, a failed call, the pool | `lighting`, host: `LightRecord::of` for each kind and each refusal; null: the light buffer read back after `lights` in two orders, after a set past the capacity, after a refused set, and with no call, and after each `Pool::Lights`' four counts and `SceneStats::lights_dropped`, which is asserted equal to the pool's `refused` at every step; then a set handed over with no region open, whose `LightStats::dropped` is every light and which moves neither count | A record for a light of no range; the first of a full set dropped; a set kept after a later one; a refused set's lights counted; `used` that counts the lights given; a `lights_dropped` that is not the pool's `refused`; a set handed over with no region open counted as refused |
-| A light's position is its cell and offset | `lighting`, device: one light and one surface `2^25` cells from the origin against the same pair at it, the lit bytes equal | A light placed in absolute floats |
-| The binning: the rule, ascending indices, the count, one writer a word | `lighting`, device: the table read back by a copy pass and each bin compared with `LightRecord::bins` over the frame's records, masked at the count; host: `bins` against a 64-bit sphere test, never false where that is true by more than the rounding | A bin that tests a light's centre alone; indices in another order; a count clipped at 31 |
-| The pixel's bin | This branch: `LightBin::slice` at 0.1 m, just below 0.125 m and each slice's two ends (`tests/lit_values.rs`, and `src/lib.rs` at compile time). `lighting`, host: `LightBin::of` and `depths` at each slice's ends and at each column's and row's; device, by the lit image at pixels beside a bin's edge, and by a lit surface between the near plane and 0.125 m | A slice from a logarithm; rows from the bottom; a stage that subtracts 248 first in unsigned arithmetic, which leaves the nearest surface unlit |
-| Overflow lights by the first 31 and counts the rest | `lighting`, device: 40 lights over one bin, the count 40, the image the reference's over the first 31 records | A bin that keeps the last 31 |
-| The standard model | `lighting`, host: `SurfaceSample::lit` against the terms in 64-bit floats for a dielectric, a metal, a grazing view, a light at its range and a spot at each cone angle; device, by the lit image | A window without the square; a cone term without the clamp; an ambient scaled by the normal |
-| The lit image of 16 lights | `lighting`, device: "The lit image's reference", every compared pixel within `LIT_TOLERANCE`, with the reference's own assertions (each base-colour factor a texel's centre, a light outside the camera's cell, a compared pixel more than `2 * LIT_TOLERANCE + 1` from its neighbour along each axis); the five mutations beside | A light left out of a bin it reaches; a record's cell ignored; the roughness read from another channel; the position rebuilt a pixel off; the local read left out, under MoltenVK |
-| The frame with no light | `lighting`, device: the reference scene with `LightSet::NONE`, the lit image the emissive and ambient terms; `measure-m3` times it | A lighting stage that reads a record at a count of zero |
-| Criterion 1(c) stays exact | `lighting` and `scene-frame`: the reduced scene's emissive materials, the client's frame against the host's reference with no tolerance | A lit reduced scene compared exactly |
-| The 48 pipelines, made at load and none after | This branch: a forward pipeline's targets are the lighting's six (`tests/lit_values.rs`). `cull`, null: the sixteen, without the lighting. `lighting`, null and device: `Device::pipeline_stats` before and after `with_g_buffer`, with and without the lighting, and after 100 frames | A pipeline made at a first draw; a depth-only pipeline without `ALPHA_TESTED` given a fragment stage; a forward pipeline of one colour target |
-| A stage is held to its row | `cull`, null, for the G-buffer's two stages, and `lighting`, null, for the rest: a cooked stage mutated once for each column of "The G-buffer's shader interface" (kind, push bytes, a constant, `inputs`, `outputs`, the workgroup), each refused with `InvalidData` and nothing left made | A check left out |
-| `with_g_buffer`'s and `lights`' refusals | `cull` and `lighting`, null: one description for each row of "The G-buffer's errors", null's leak check after | A buffer made before a later check fails |
-| A provider's draws: collected before the pass, recorded once, in order, before the local read; its buffers and slots in the declaration, and the camera the pass's | `cull`, null: a provider that pushes the camera's address and names no camera, recorded alone through `GeometryDraws::declare` and in a renderer's frame with no resident mesh; one that names the camera, refused in both as a buffer named twice; two providers in a renderer's frame, the encoder wrapper's order. `lighting`, null: the two before the local read. `terrain-impl`, null: its own draws through `GeometryDraws::declare` | A recorder run after the local read; a provider's slot not listed (`heap-layout`); a `declare` that does not name the camera, under which a provider that pushes the camera, alone and in a renderer's frame, is refused in one of the two |
+| Lights: the record, the unlit, the dropped, the order, a failed call, the pool | `lighting`, host: `LightRecord::of` for each kind and each refusal, a range or a colour that rounds to zero as `f32` refused after the casts, and a range past the largest `f32` as that; null: the light buffer read back after `lights` in two orders, after a set past the capacity, after a refused set, and with no call, and after each `Pool::Lights`' four counts and `SceneStats::lights_dropped`, which is asserted equal to the pool's `refused` at every step; then a set handed over with no region open, whose `LightStats::dropped` is every light and which moves neither count; a frame in the second region lit from that region's buffer, and a lit frame on memory that is not coherent flushing its lights. **Done**: `lit_values::a_record_is_its_light_by_hand`, `lit_values::a_light_that_rounds_to_nothing_has_no_record`, `lit_values::a_range_past_f32_is_the_largest`, `lit_values::the_bins_and_the_model_at_the_largest_range`, `scene_frames::geometry::lighting::the_light_buffer_holds_the_frame_s_last_set_and_the_pool_counts_it`, `scene_frames::geometry::lighting::lights_refuses_each_row`, `scene_frames::geometry::lighting::a_frame_in_the_second_region_is_lit_from_its_own_buffer` and `scene_frames::geometry::lighting::a_lit_frame_flushes_its_lights_on_memory_that_is_not_coherent`; a record for a light of no range, the first of a full set dropped, `used` counting the lights given, and a set with no region open counted as refused each fail the fifth of these; the test after the casts left out fails the second, the range's clamp left out the third and fourth, the first region's buffer declared, or written, for every region the seventh, and the light buffer not flushed the eighth | A record for a light of no range; the first of a full set dropped; a set kept after a later one; a refused set's lights counted; `used` that counts the lights given; a `lights_dropped` that is not the pool's `refused`; a set handed over with no region open counted as refused; the test after the casts left out; the range's clamp left out; the first region's buffer declared, or written, for every region; the light buffer not flushed |
+| A light's position is its cell and offset | `lighting`, device: one light and one surface `2^25` cells from the origin against the same pair at it, the lit bytes equal. **Done**: `device::lighting::a_light_far_from_the_origin_lights_as_at_it`; a record's cell ignored in the stages fails the lit image's bins | A light placed in absolute floats |
+| The binning: the rule, ascending indices, the count, one writer a word | `lighting`, device: the table read back by a copy pass and each bin compared with `LightRecord::bins` over the frame's records, masked at the count; host: `bins` against a 64-bit sphere test, never false where that is true by more than the rounding. **Done**: `lit_values::the_binning_s_rule_is_the_sphere_s` and the table of each lit device test; a bin that tests the centre alone fails the host's, and the binning leaving out the first light the device's | A bin that tests a light's centre alone; indices in another order; a count clipped at 31 |
+| The pixel's bin | This branch: `LightBin::slice` at 0.1 m, just below 0.125 m and each slice's two ends (`tests/lit_values.rs`, and `src/lib.rs` at compile time). `lighting`, host: `LightBin::of` and `depths` at each slice's ends and at each column's and row's; device, by the lit image at pixels beside a bin's edge, and by a lit surface between the near plane and 0.125 m. **Done**: `lit_values::a_pixel_s_bin_holds_its_centre` and `device::lighting::a_surface_nearer_than_the_first_slice_s_end_is_lit`; rows from the bottom fail the host's | A slice from a logarithm; rows from the bottom; a stage that subtracts 248 first in unsigned arithmetic, which leaves the nearest surface unlit |
+| Overflow lights by the first 31 and counts the rest | `lighting`, device: 40 lights over one bin, the count 40, the image the reference's over the first 31 records. **Done**: `device::lighting::a_bin_of_40_lights_lights_by_the_first_31`, which a binning that keeps the last 31 fails | A bin that keeps the last 31 |
+| The standard model | `lighting`, host: `SurfaceSample::lit` against the terms in 64-bit floats for a dielectric, a metal, a grazing view, a light at its range and a spot at each cone angle, and each of its three floors reached: a roughness of zero, a normal facing away from the eye and a light half a centimetre from the surface; device, by the lit image. **Done**: `lit_values::the_standard_model_against_64_bit_floats`, which each of the first three mutations fails, and `lit_values::the_model_s_three_floors_against_64_bit_floats`, which each of the other three fails | A window without the square; a cone term without the clamp; an ambient scaled by the normal; `n·v`, the roughness or the distance's square left unclamped |
+| The lit image of 16 lights | `lighting`, device: "The lit image's reference", every compared pixel within `LIT_TOLERANCE`, with the reference's own assertions (each base-colour factor a texel's centre, a light outside the camera's cell, a compared pixel more than `2 * LIT_TOLERANCE + 1` from its neighbour along each axis); the five mutations beside. **Done**: `device::lighting::the_lit_image_of_16_lights_is_the_reference_s`. On native Metal the roughness read from the motion target's channel and the position a pixel off fail its image, and a light left out of a bin and a record's cell ignored its table Under MoltenVK 1.4.2 the local read dropped from the Vulkan encoder (`tools/xtask/barrier-mutations.py`, `--run lighting-local-read`) fails it at its first compared pixel, read black, as it fails six other tests of `device::lighting` and three of the suite's cases of the local read; under KosmicKrisp it passes, as "A local read left out" says | A light left out of a bin it reaches; a record's cell ignored; the roughness read from another channel; the position rebuilt a pixel off; the local read left out, under MoltenVK |
+| The frame with no light | `lighting`, device: the reference scene with `LightSet::NONE`, the lit image the emissive and ambient terms; `measure-m3` times it. **Done**: `device::lighting::the_frame_with_no_light_is_the_emissive_term` | A lighting stage that reads a record at a count of zero |
+| Criterion 1(c) stays exact | `lighting`, device: the reduced scene of 64 instances, its materials emissive alone, against the host's reference with no tolerance, with the reference's own assertions (every wanted channel 0 or 255; each of the 64 changes a compared pixel when it is left out; one instance partly hidden by a nearer one). **Done**: `device::lighting::the_emissive_scene_is_exact`, exact at 5,047 compared pixels on native Metal, MoltenVK 1.4.2 and KosmicKrisp. `characters`: the client's fixed-frame mode over a reduced scene of 64 such instances, on Metal and under MoltenVK, which `measure-m3` records as `scene-frame`. Not done here: the client draws through `Renderer::new` | A lit reduced scene compared exactly; an instance left out of its draw; two neighbours' places exchanged |
+| The 48 pipelines, made at load and none after | This branch: a forward pipeline's targets are the lighting's six (`tests/lit_values.rs`). `cull`, null: the sixteen, without the lighting. `lighting`, null and device: `Device::pipeline_stats` before and after `with_g_buffer`, with and without the lighting, and after 100 frames. **Done**: `scene_frames::geometry::lighting::the_fifty_pipelines_are_made_at_load_and_none_after` and `device::lighting::the_pipelines_are_made_at_load_cold_and_warm`; a fragment stage for each depth-only pipeline fails the first | A pipeline made at a first draw; a depth-only pipeline without `ALPHA_TESTED` given a fragment stage; a forward pipeline of one colour target |
+| A stage is held to its row | `cull`, null, for the G-buffer's two stages, and `lighting`, null, for the rest: a cooked stage mutated once for each column of "The G-buffer's shader interface" (kind, push bytes, a constant, `inputs`, `outputs`, the workgroup), each refused with `InvalidData` and nothing left made. **Done** for `lighting`'s: `scene_frames::geometry::lighting::a_lighting_stage_that_misses_its_row_is_refused_and_nothing_is_made`, forty mutations | A check left out |
+| `with_g_buffer`'s and `lights`' refusals | `cull` and `lighting`, null: one description for each row of "The G-buffer's errors", null's leak check after. **Done** for `lighting`'s: `scene_frames::geometry::lighting::with_g_buffer_refuses_the_lighting_s_rows_and_leaves_nothing_made` and `scene_frames::geometry::lighting::lights_refuses_each_row` | A buffer made before a later check fails |
+| A provider's draws: collected before the pass, recorded once, in order, before the local read; its buffers and slots in the declaration, and the camera the pass's | `cull`, null: a provider that pushes the camera's address and names no camera, recorded alone through `GeometryDraws::declare` and in a renderer's frame with no resident mesh; one that names the camera, refused in both as a buffer named twice; two providers in a renderer's frame, the encoder wrapper's order. `lighting`, null: the two before the local read. `terrain-impl`, null: its own draws through `GeometryDraws::declare` **Done** for `lighting`'s part: `scene_frames::geometry::lighting::a_lit_frame_records_the_providers_before_the_local_read`, which a recorder run after the local read fails | A recorder run after the local read; a provider's slot not listed (`heap-layout`); a `declare` that does not name the camera, under which a provider that pushes the camera, alone and in a renderer's frame, is refused in one of the two |
 | A provider's surface is lit as the scene's | `terrain-impl`, device: its surface in a lit frame against the reference | A provider's stage that packs by its own rule |
 | Six attachments and five inputs of these formats, on each backend | `cull`, its first commit: the suite's case "The G-buffer's calls" names, on null, on native Metal and under both Vulkan drivers on the M1, each input compared exactly; `colour_attachments` as the least of the four limits, by a test of the function that reads them, over limits that differ | A backend that reads an sRGB input or a byte of the normal as another value; an input declared with one channel; `colour_attachments` from `maxColorAttachments` alone |
 | The frame's bytes and formats are recorded | `measure-m3`: `Target::format`, `G_BUFFER_BYTES` and `DEPTH_BYTES` in the record, with the frame's time lit by none, 16 and 256 lights | A record that names the sketch's bytes |
@@ -3581,3 +3597,26 @@ readbacks finds on each device; `lighting`, the binning's time at 16, 256 and 10
 and the time `with_g_buffer` takes with and without the pipeline cache; `measure-m3`, the
 largest count a bin of the proof scene holds under 256 lights and how many hold more than
 31.
+
+**`lighting`'s steering figures**, read on the M1 on 13 December 2026. The binning's time
+(`device::lighting::the_binning_s_time_at_16_256_and_1024_lights`, native Metal without a
+validator, the release build, load average 2.19): the empty scene's lit frame at 2560 by
+1440, each frame waited for, read a median of 0.645 ms with no light, 0.948 ms with 16,
+1.046 ms with 256 and 1.597 ms with 1024, so the binning, with the lighting at a cleared
+pixel, about 0.30, 0.40 and 0.95 ms. Each frame waits on the host, and the M1's GPU lowers
+its clocks while it idles, so these are upper figures. The time `with_g_buffer` takes
+(`device::lighting::the_pipelines_are_made_at_load_cold_and_warm`), unlit with its 24
+pipelines and lit with 58, from an empty cache, and lit again from the cache that load
+saved, with the cache's stage hits and misses where the device counts them, in ms:
+
+| Driver | Load average | Unlit, empty | Lit, empty | Lit, from the cache |
+|---|---|---|---|---|
+| Native Metal, no validator | 3.5 | 25.0 | 17.6 | 16.3 |
+| MoltenVK 1.4.2, no layer | 32.5 | 28.8, 30 hits and 11 misses | 65.6, 83 and 17 | 37.4, 100 and 0 |
+| KosmicKrisp, no layer | 28 | 286.3, 0 and 41 | 851.4, 0 and 100 | 26.5, 100 and 0 |
+
+Native Metal keeps no pipeline cache before `metal-archive`: the cache is its 54-byte
+header and it counts no hits, so its "empty" is the process's alone, with the system's
+shader cache warm from earlier runs. MoltenVK reports hits from an empty cache, which this
+test does not explain; its first process of the day read 488.4 ms for the unlit 24, with the
+same counts.

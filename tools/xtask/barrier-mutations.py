@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """The renderer's barrier mutations (docs/verification.md, the rows of the barrier between
 dispatches, the scatter-to-vertex barrier and the barrier across frames), and the thirteen of
-the cull chain's sixteen hazards (crates/renderer/README.md, "The cull chain's hazards").
+the cull chain's sixteen hazards (crates/renderer/README.md, "The cull chain's hazards"), and
+the lighting's (the same README, "The G-buffer's concurrency" and "The G-buffer's calls").
 
 Every dependency between the scatter and the draw passes through device addresses, which the
 Khronos layer's synchronisation validation does not track, and lavapipe runs each dispatch to
@@ -272,6 +273,31 @@ LAG_VACATE = (VACATE, """    InstancePlace* place = push.places + (push.first + 
     place.flags = spin == 0x9e3779b9u ? LIVE : 0u;
 """)
 
+# The lighting's hazards. The binning's writes land late: a dropped transition of the bin
+# table from `ShaderWrite` to `ShaderRead` lets the lighting read the table before them. One
+# invocation in 64 spins, as the scatter's lag does; its result reaches the count only where it
+# meets a value it is not expected to meet.
+BIN = "shaders/renderer/bin.slang"
+LAG_BIN = (BIN, """    uint bin = id.x;
+    if (bin >= BIN_COUNT)
+        return;
+""", f"""    uint bin = id.x;
+    if (bin >= BIN_COUNT)
+        return;
+    {SPIN}""")
+LAG_BIN_END = (BIN, """    push.bins[bin].count = listed;
+""", """    push.bins[bin].count = listed + (spin == 0x9e3779b9u ? 1u : 0u);
+""")
+# The local read's barrier: the lighting's draw then reads the five without it.
+DROP_LOCAL_READ = (ENCODER, """        let barrier = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+""", """        """ + MARK + f"""        if std::env::var_os("{MARKS}").is_some() {{
+            return;
+        }}
+        let barrier = [vk::MemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+""")
+
 STREAMS = ["cheddar::places", "cheddar::turns"]
 OUTPUTS = ["cheddar::counters", "cheddar::entry-table", "cheddar::arguments", "cheddar::compacted"]
 
@@ -281,6 +307,7 @@ TARGETS = "device::gbuffer::each_target_holds_the_stage_s_sample_packed"
 WORLD = "device::a_world_stepped_and_extracted_renders_as_the_reference"
 GIVEN = "device::slots_freed_by_one_run_and_given_by_the_next_hold_the_new_instances"
 MOVED = "device::a_held_frame_draws_its_own_records_though_the_next_frame_moves_them"
+LIT = "device::lighting::the_lit_image_of_16_lights_is_the_reference_s"
 # A renderer with scene stages, whose first frame vacates every line: `GIVEN`'s has none.
 VACATED = "device::scene::a_scenes_first_frame_places_after_vacating_every_line"
 
@@ -330,6 +357,23 @@ RUNS = [
      TARGETS, "control-unpatched", True),
     ("hazard-14", [DROP_TEXTURE_CLOSE], TARGETS, "control-unpatched", True),
     ("hazard-15", drop_buffer("ShaderWrite", "CopySource", ["cheddar::counters"]), STATION,
+     "control-unpatched", True),
+    # The lighting's. One can fail: the local read's barrier, which on the M1 only MoltenVK's
+    # readback can show ("The G-buffer's calls"). Three are recorded only, as G5 rules. The
+    # bin table between the binning and the lighting, lagged: the transients' and the depth's
+    # imports from `Undefined` ride in the same call and leave the binning a full execution
+    # dependency before the fragment stage, so the dropped entry loses only the write's
+    # visibility to that stage's read, which no driver on the M1 nor lavapipe carries out
+    # apart; its declaration is held on null. And the bin table's and the light buffer's
+    # imports from `Undefined`, which are hazard 10's class and the host's write before the
+    # submit.
+    ("control-lag-bin", [LAG_BIN, LAG_BIN_END], None, None, False),
+    ("lighting-bins", [*drop_buffer("ShaderWrite", "ShaderRead", ["cheddar::bins"]), LAG_BIN,
+                       LAG_BIN_END], LIT, "control-lag-bin", True),
+    ("lighting-local-read", [DROP_LOCAL_READ], LIT, "control-unpatched", False),
+    ("lighting-bins-across-frames", drop_buffer("Undefined", "ShaderWrite", ["cheddar::bins"]),
+     LIT, "control-unpatched", True),
+    ("lighting-lights", drop_buffer("Undefined", "ShaderRead", ["cheddar::lights"]), LIT,
      "control-unpatched", True),
 ]
 
