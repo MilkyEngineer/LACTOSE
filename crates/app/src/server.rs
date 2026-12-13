@@ -1187,8 +1187,9 @@ pub(crate) mod tests {
     use std::sync::PoisonError;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    use lactose_asset::{RegionBaseline, RegionBaselineLoader};
     use lactose_asset_api::{
-        AssetCatalog, AssetId, AssetResidency, AssetSet, Budgets, HoldId, LoadPriority,
+        AssetCatalog, AssetId, AssetResidency, AssetSet, Budgets, HoldId, LoadPriority, Loader,
         PublishedAssets, Readiness, ResidencyStats, UntypedHandle, VersionTable,
     };
     use lactose_bundle::{LayoutEntry, RegionLayout};
@@ -1322,6 +1323,192 @@ pub(crate) mod tests {
         assert!(message.contains("region 1 waits on"), "{message}");
         let server = failed.server.expect("a wait that ran out keeps the server");
         server.shutdown();
+        executor.shutdown();
+    }
+
+    /// A store whose holds answer `Ready` once every asset of their set is published here,
+    /// and `Pending` until then. Publishing moves the generation.
+    #[derive(Default)]
+    struct Answers {
+        published: std::sync::Mutex<BTreeMap<AssetId, UntypedHandle>>,
+        stalled: Stalled,
+        generation: AtomicU64,
+    }
+
+    impl Answers {
+        fn publish(&self, handle: UntypedHandle) {
+            let mut published = self.published.lock().unwrap_or_else(PoisonError::into_inner);
+            published.insert(handle.id(), handle);
+            self.generation.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn newest_of(&self, id: AssetId) -> Readiness<UntypedHandle> {
+            let published = self.published.lock().unwrap_or_else(PoisonError::into_inner);
+            published.get(&id).map_or(Readiness::Pending, |handle| Readiness::Ready(handle.clone()))
+        }
+    }
+
+    impl PublishedAssets for Answers {
+        fn request(&self, _: AssetId, _: AssetVersion, _: LoadPriority) {}
+
+        fn get(&self, id: AssetId, version: AssetVersion) -> Readiness<UntypedHandle> {
+            match self.newest_of(id) {
+                Readiness::Ready(handle) if handle.version() == version => Readiness::Ready(handle),
+                _ => Readiness::Pending,
+            }
+        }
+    }
+
+    impl AssetCatalog for Answers {
+        fn request_newest(&self, _: AssetId, _: LoadPriority) {}
+
+        fn newest(&self, id: AssetId) -> Readiness<UntypedHandle> {
+            self.newest_of(id)
+        }
+
+        fn resolve(&self, _: &AssetSet) -> Readiness<VersionTable> {
+            Readiness::Pending
+        }
+
+        fn generation(&self) -> u64 {
+            self.generation.load(Ordering::Relaxed)
+        }
+    }
+
+    impl AssetResidency for Answers {
+        fn hold(&self, set: &AssetSet, priority: LoadPriority) -> HoldId {
+            self.stalled.hold(set, priority)
+        }
+
+        fn pinned(&self, hold: HoldId) -> Option<Readiness<PinnedTable>> {
+            let holds = self.stalled.holds.lock().unwrap_or_else(PoisonError::into_inner);
+            let set = holds.get(&hold.to_bits())?.clone();
+            drop(holds);
+            let mut handles = Vec::new();
+            for id in set.iter() {
+                let Readiness::Ready(handle) = self.newest_of(id) else {
+                    return Some(Readiness::Pending);
+                };
+                handles.push(handle);
+            }
+            let table = handles.iter().map(|handle| (handle.id(), handle.version())).collect();
+            Some(Readiness::Ready(PinnedTable::from_handles(table, handles).expect("in order")))
+        }
+
+        fn release(&self, hold: HoldId) -> Result<()> {
+            self.stalled.release(hold)
+        }
+
+        fn unload(&self, _: AssetId, _: AssetVersion) {}
+
+        fn set_budgets(&self, _: Budgets) {}
+
+        fn stats(&self) -> ResidencyStats {
+            ResidencyStats::default()
+        }
+    }
+
+    /// An asset of the region 2's baseline in [`two_pinned`], which the store publishes
+    /// only when a test says.
+    const LATE: AssetId = AssetId::from_name("server_test/late");
+
+    /// [`LATE`]'s kind.
+    struct Late;
+
+    impl lactose_asset_api::Asset for Late {
+        const KIND: lactose_asset_api::AssetKind =
+            lactose_asset_api::AssetKind::from_name("server_test/late");
+        const FORMAT_VERSION: u32 = 1;
+    }
+
+    /// A `Lockstep` server whose pinned regions 1 and 2 have baselines published in its
+    /// store, region 2's naming [`LATE`], which is not. Its first step, which requests the
+    /// pinned regions from the lifecycle, has run.
+    fn two_pinned(executor: &Executor) -> (Server, Arc<Answers>) {
+        let version = AssetVersion::from_bits(1).unwrap();
+        let store = Arc::new(Answers::default());
+        let mut entries = Vec::new();
+        for (region, names) in [(1, AssetSet::new()), (2, AssetSet::from_iter([LATE]))] {
+            let baseline = Baseline::from_rows(names, [], []).unwrap();
+            let (id, cooked) = RegionBaseline::cook(&baseline);
+            let asset = RegionBaselineLoader.load(&cooked.bytes, &[]).unwrap();
+            store.publish(UntypedHandle::new(id, version, asset));
+            let baseline = baseline.content_hash();
+            entries.push(LayoutEntry {
+                region,
+                x: i32::try_from(region).unwrap(),
+                y: 0,
+                seed: region,
+                baseline,
+            });
+        }
+        let layout = RegionLayout::from_entries(entries).unwrap();
+        let layout = UntypedHandle::new(RegionLayout::ID, version, layout)
+            .downcast::<RegionLayout>()
+            .unwrap();
+        let mut config = WorldConfig::headless();
+        config.stream.pace = StreamPace::Lockstep;
+        config.regions = RegionControl::Anchored {
+            atlas: RegionAtlas::from_layout(&layout).unwrap(),
+            pinned: BTreeSet::from([RegionId(1), RegionId(2)]),
+        };
+        let cooked = CookedWorld { store: Arc::clone(&store) as Arc<dyn AssetResidency>, layout };
+        let server = build_server(executor, &EMPTY, config, Start::Fresh, cooked).unwrap();
+        let (server, _) = executor.block_on(server.step(executor, TickInput::default())).unwrap();
+        (server, store)
+    }
+
+    /// A wait that runs out keeps what its polls put into the frame: region 1's bundle,
+    /// in the failed step's frame, is in the next step's, which loads both regions once
+    /// region 2's asset is published. Dropped instead, region 1 would wait in no frame.
+    #[test]
+    fn a_wait_that_runs_out_carries_its_frame_into_the_next_step() {
+        let executor = Executor::builder().frame_workers(2).background_workers(1).build().unwrap();
+        let (mut server, store) = two_pinned(&executor);
+        server.core.limit = Duration::from_millis(200);
+        let tick = server.tick();
+        let failed = executor
+            .block_on(server.step(&executor, TickInput::default()))
+            .err()
+            .expect("region 2 waits on an asset that is not published");
+        assert_eq!(failed.error.kind(), ErrorKind::ResourceExhausted, "{:?}", failed.error);
+        let mut server = failed.server.expect("kept");
+        assert_eq!(server.tick(), tick, "nothing stepped");
+        assert!(server.core.carry.loaded.contains_key(&RegionId(1)), "region 1's bundle");
+        assert_eq!(server.stream().entered, 1);
+
+        store.publish(UntypedHandle::new(LATE, AssetVersion::from_bits(1).unwrap(), Late));
+        let (next, out) = executor.block_on(server.step(&executor, TickInput::default())).unwrap();
+        server = next;
+        assert!(out.failures.is_empty(), "{out:?}");
+        let regions: Vec<RegionId> = server.simulation().world().regions().collect();
+        assert_eq!(regions, [RegionId(1), RegionId(2)]);
+        assert_eq!(server.stream().entered, 2, "region 1 was not loaded twice");
+        server.shutdown();
+        executor.shutdown();
+    }
+
+    /// An executor shut down inside the wait ends it with `Cancelled`: the timer the wait
+    /// races is cut off. The server's pinned region never settles, so only the shutdown
+    /// ends the step, long before the limit.
+    #[test]
+    fn an_executor_shut_down_inside_the_wait_ends_it_with_cancelled() {
+        let executor = Executor::builder().frame_workers(2).background_workers(1).build().unwrap();
+        let (server, _store) = two_pinned(&executor);
+        let stopper = executor.clone();
+        let stop = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            stopper.shutdown();
+        });
+        let began = Instant::now();
+        let failed = executor
+            .block_on(server.step(&executor, TickInput::default()))
+            .err()
+            .expect("the shutdown ends the step");
+        stop.join().unwrap();
+        assert_eq!(failed.error.kind(), ErrorKind::Cancelled, "{:?}", failed.error);
+        assert!(began.elapsed() < SETTLE_LIMIT, "ended by the shutdown, not the limit");
+        assert!(failed.server.is_none(), "an executor that has shut down runs no server");
         executor.shutdown();
     }
 }
