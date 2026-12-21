@@ -11,10 +11,11 @@ The client binary registers the provider and hands it each region's arrival.
 | Determinism boundary | outside |
 | Unsafe | none, `#![forbid(unsafe_code)]` |
 
-**Status: implemented on the host and on null.** Every body is written: the tile, the cut, the
-export, the clipmap and the provider, with the cook's two parts and the heights of `cargo xtask
-scene`. Owed: the two stages, and the rows of "Proof" that drive a frame through the render
-graph on null or a device, which this crate's tests cannot reach yet ("Not in this crate yet").
+**Status: implemented.** Every body is written: the tile, the cut, the export, the clipmap,
+the provider and its two stages, with the cook's two parts and the heights of `cargo xtask
+scene`. The rows of "Proof" run on the host, on null and on the M1's device, under native
+Metal, MoltenVK and KosmicKrisp. Owed elsewhere: the client's registration ("Not in this crate
+yet").
 This file is the contract that lane and the consumers below meet, and every sentence under
 "Behaviour the signatures cannot express" is one a dependent crate may rely on. Architecture
 sections 2, 3, 5.3, 12.4, 12.5 and 22.1 are the design; where this file and the architecture
@@ -841,9 +842,10 @@ What one region's terrain costs, for `memory-m3` and `budgets`. The bytes are th
 the compressed bytes, the counts and the times were measured by this lane on value noise of
 the stated shape ("The scene"), whose corners were a hash of their cell and not the draws of
 stream `terrain.height` under the scene's seed, in a scratch program that is not checked in,
-on an Apple M1 at a load of about 9, the best of three runs.
-`terrain-impl` owes the count's time from its own cook (`docs/verification.md`, the density
-count's row).
+on an Apple M1 at a load of about 9, the best of three runs. On the sixteen regions of the
+scene `terrain`, the count of each region timed alone took a median of 157.3 ms and a worst of
+170.8 ms in release, and 218.5 ms and 241.3 ms at the dev profile (`docs/verification.md`, the
+density count's row).
 
 | A region of | 128 m | 256 m |
 |---|---|---|
@@ -870,12 +872,15 @@ count's row).
   under `field-500k` with every region held, 144 tiles of 256 m with a table of 16 and 4
   staging slots, is 38,048,320 and 1,060,944 bytes.
 - **The draw** is 589,824 vertex invocations a frame, each reading one entry and three
-  samples, and at most 155,648 triangles rasterised. Its time in the frame is not measured:
-  no stage exists. `terrain-impl` reports it, and `measure-m3` records it, as the geometry
-  pass's GPU time, or the frame's, with the terrain against the same frame without it, by
-  timestamps across passes or `MetalDevice::gpu_time`, warm, with the machine, the load and
-  the display stated: under MoltenVK a timestamp inside the geometry pass reads the
-  encoder's end, and native Metal times a whole encoder or submit.
+  samples, and at most 155,648 triangles rasterised. Its time is the frame's GPU time with
+  the terrain against the same frame without it, by `MetalDevice::gpu_time` of the frame's
+  points or `Timestamps` in submits of their own around the frame, never inside the geometry
+  pass, where under MoltenVK a timestamp reads the encoder's end. Measured on the M1 by
+  `device::the_draw_s_time_in_the_frame` with no validation, a lit frame of 1920 by 1080
+  from level 0's eye with the sixteen regions resident, the medians of 60 warm frames: 0.81
+  ms on native Metal (1.48 against 0.67), 4.76 ms under MoltenVK (5.82 against 1.06) and
+  1.99 ms under KosmicKrisp (2.85 against 0.86) (`docs/verification.md`, the terrain's
+  draw's row). `measure-m3` records it beside the frame's.
 
 ### Determinism
 
@@ -899,14 +904,6 @@ rules:
 
 ## Not in this crate yet
 
-- **The two stages** under `shaders/terrain/`, and **the rows of "Proof" that drive a frame**:
-  `geometry`'s shapes and the first frame through the graph's `record` and a submit, the
-  staging wrapper's `no_frame_in_flight_reads_a_write`, the condition of "What the torn
-  frame's rule rests on" under each `QueueLayout`, and the `device` rows. A test of this
-  crate reaches no `RenderGraph` and no `JobContext`: `lactose_renderer::graph` exports
-  neither, `crate-tiers.toml` gives the terrain the renderer alone, and `lactose-task` is not
-  among its dev-dependencies. Until one of those changes no frame of the terrain's is
-  recorded in a test, and the client registers no terrain.
 - **The client's registration**: lane `characters`, which gives `lactose-app-client` its
   streamed world and its scene ("What the client calls").
 - **A morph or a filter between levels.** Decided against for milestone 3 ("Coarser levels
@@ -959,13 +956,14 @@ hand-back.
 | A stage is held to its row | `terrain-impl`, null | `provider::a_stage_that_misses_its_row_is_refused` |
 | The terrain drawn equals the reference from the cooked heights at pixel centres; the upper face is the front; the motion is the host's | `terrain-impl`, device: the M1 on Metal and under both Vulkan drivers | `device::the_terrain_drawn_is_the_reference`, which is also `crates/renderer/README.md`'s row "A provider's surface is lit as the scene's", as "The reference" states it: three views of 96 by 64, one for each of levels 0, 1 and 2; at least 1,500 compared terrain pixels a view, 300 of them from each of two regions; a hole compared with the clear; the neighbours' assertion along each axis; a frame from below equal to the frame with no terrain; the motion target against `MotionView::motion`. It must fail a vertex a pixel off, a level dropped, the region's entry ignored, the winding reversed, and motion's `before` set to the current camera |
 | A tile that arrives is drawn from the frame that carries it, and a released one from none; a tile admitted before the provider's first frame is drawn from the second | `terrain-impl`, device | `device::a_tile_is_drawn_from_the_frame_that_carries_it` |
+| A frame held in flight draws the tile its staging slot held when it was declared: the next tile's write into that slot waits for the frame's point | `terrain-impl`, device, and on Metal again under API validation alone, whose shader validation would serialise what it shows | `device::a_pending_frame_copies_its_staging_slot_as_staged`: one staging slot, frame N's submit held behind its target's `ready` point, a tile admitted and frame N + 1 declared, then the point signalled and N read back against its own tile's reference. It must fail the slot freed at `submitted` |
 | The generated heights cook: each region's tile and collision, the tile in its asset set, the terrain after the scenery | `terrain-impl`, in `lactose-cook` and `lactose-scene-gen` | `terrain::the_generated_heights_cook`; the digests of the two files |
 | The cook's refusals: a covered cell with no region, a side or a rectangle off the rule, a name off the ending | `terrain-impl`, in `lactose-cook` | `terrain::each_refusal_names_its_rule` |
-| The density count's time on the generated regions, release and the dev profile (`docs/verification.md`) | `terrain-impl`, its hand-back | Printed, never asserted |
+| The density count's time on the generated regions, release and the dev profile (`docs/verification.md`) | `terrain-impl`, its hand-back | `tools/scene-gen`'s `terrain::the_density_count_times_each_region`, printed, never asserted |
 | A region's terrain is in its collision (`crates/physics-api/README.md`, "Not in this crate yet") | `terrain-impl`, in `lactose-cook` | `terrain::the_generated_heights_cook`, and that README's bullet struck |
 | 256 characters walk the terrain's collision, each root within the collision's tolerance of `HeightTile::height` | `characters`, `lactose-app`'s `integration` binary under SOUR | Criterion 5(a)'s session |
 | The client registers the terrain and forwards arrivals, releases and frame ends | `characters`, `lactose-app-client` | Its scene's turns on null, and criterion 5(b) |
 | The comparison over the characters and the terrain | `scene-frame` | Criterion 5(b)'s file |
 | The terrain's pools, its device and upload bytes, a region's cooked bytes | `memory-m3` | Result file `memory-m3` |
-| The draw's time in the frame, on the M1 on Metal and under both Vulkan drivers | `terrain-impl`'s hand-back; `measure-m3` | Recorded, meets no criterion: the geometry pass's GPU time, or the frame's, with the terrain against the same frame without it, by timestamps across passes or `MetalDevice::gpu_time`, warm, with the machine, the load and the display stated |
+| The draw's time in the frame, on the M1 on Metal and under both Vulkan drivers | `terrain-impl`'s hand-back; `measure-m3` | `device::the_draw_s_time_in_the_frame`, printed, never asserted: the frame's GPU time with the terrain against the same frame without it, by `MetalDevice::gpu_time` of the frame's points or `Timestamps` around the frame, warm, with the machine, the load and the display stated. `cargo xtask gpu` runs it short under the validators; `LACTOSE_GPU_TERRAIN_TIME` set runs it whole, by hand, with no validation. Recorded, meets no criterion |
 | A new device rebuilds the terrain | `characters`, with `recovery`'s path | The client's recovery test, with a terrain registered |
