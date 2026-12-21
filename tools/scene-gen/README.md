@@ -32,7 +32,7 @@ its skeleton and its clips. A station's count calls `ViewData::cull`, `cull`'s.
 | `MESHES` | 64, the meshes of a field |
 | `CookedField` | The field's mesh sources cooked by the cook's own code: `assets()`, `handles()`, `block(placements)` and `count(placements, view)` ("The builder") |
 | `StationCount` | What a view draws of the placements by the cull's rule: the survivors and their triangles |
-| `Character`, `Character::{walker, joints, marked, clips, sources, cook}` | The walker of `characters` ("The characters"): its joints, its marked joints in the sim skeleton's bone order and its clips as values, its sources, and its sources cooked by `cook_in_memory` |
+| `Character`, `Character::{walker, joints, marked, clips, sources, cook, sim_assets}` | The walker of `characters` ("The characters"): its joints, its marked joints in the sim skeleton's bone order and its clips as values, its sources, its sources cooked by `cook_in_memory`, and its sim clips and state machine built from the values and encoded by the cook ("The sim assets") |
 | `CharacterJoint`, `MarkedJoint`, `CharacterClip`, `ClipChannel` | A joint's name, parent and rest; a marked joint's index and role; a clip's name, looping mark, length in ticks, keys and rotation channels, as `Scalar`s |
 
 ## The command line
@@ -237,6 +237,12 @@ amendment of this section by the lane that makes it.
 - **Bytes.** A buffer is little-endian by `to_le_bytes`. Text is UTF-8 with no byte-order mark,
   the JSON on one line ending in `\n`. A path is `/`-separated, and the sources are listed in
   byte order of their paths. No clock, host name or path of the machine reaches a byte.
+- **The sim assets.** The walker's values are `Scalar`s, by the rules above. The cook's
+  `clip_samples` widens them exactly to `f64`, composes with IEEE addition, subtraction,
+  multiplication, division and square root, each correctly rounded and none fused, and
+  rounds to the build's `Scalar` once; at eight-byte scalars that last step rounds nothing.
+  The encoders write each field's bits. `character::the_walkers_sim_assets_pin_as_one_table`
+  holds each sim asset by its version on each host of the `check` job.
 
 A host whose digest differs is a finding: this section then names the operation at fault and
 gains a line. A digest for each host is never the answer.
@@ -448,11 +454,83 @@ contract. It holds the skinned mesh, its skeleton and its clips, and no terrain.
 - **Values.** `Character::walker()` gives each joint's name, parent and rest, the marked
   joints, and each clip's name, looping mark, length in ticks, keys and each channel's
   rotations, as `Scalar`s: the bytes are written from them. `Character::cook()` cooks the
-  sources by `cook_in_memory` and decodes nothing. A lane that builds the simulation's clips
-  writes them from these values and reads no cooked byte.
+  sources by `cook_in_memory` and decodes nothing. `Character::sim_assets()` builds the
+  simulation's clips and state machine from these values and reads no cooked byte ("The sim
+  assets").
 - **Digests.** `digests.txt` holds a line for each of the two files, before every line of the
   field scenes, since `characters` is first in `SCENES`. No other digest moved. The scene has
   no values.
+
+## The sim assets
+
+The walker's simulation side, which no source holds and no processor reads (`tools/cook/README.md`,
+"Clips and state machines built in code"): a sim clip for each clip and the state machine over
+them, built from `Character::walker()`'s values by `Character::sim_assets()` and encoded by the
+cook's `clip_asset` and `state_machine_asset`. Each is named as a cook names an asset, its ID
+`AssetId::from_name` of its name and its version its cooked version; none is in `cook`'s
+listing, so `cook`'s claim of a name never sees them, and a test holds them distinct from the
+cooked assets' names and IDs. They add no line to `digests.txt`. `sim_assets()` gives them in
+byte order of the names:
+
+| Name | Kind | Dependencies |
+|---|---|---|
+| `characters/walker.idle.clip` | `Clip` | `characters/walker.skeleton` |
+| `characters/walker.state-machine` | `StateMachine` | the three clips |
+| `characters/walker.walk.clip` | `Clip` | `characters/walker.skeleton` |
+| `characters/walker.wave.clip` | `Clip` | `characters/walker.skeleton` |
+
+- **A sim clip.** One for each clip, of its name. Its `skeleton` is
+  `AssetId::from_name("characters/walker.skeleton")`, the sim skeleton `Character::cook()`
+  publishes, taken from the name rule and not from a cook, and its `bones` is 7. Its `looping`
+  is the clip's mark. Its `frames` is the render clip's: the keys, less the closing key of a
+  looping clip, frame `k` key `k`. Its `duration_ticks` is the clip's ticks, two a key
+  interval. It has no root track, since no channel moves a translation and `characters` moves
+  the characters itself, and no event.
+
+  | Clip | Looping | `frames` | `duration_ticks` |
+  |---|---|---|---|
+  | `idle` | yes | 60 | 120 |
+  | `walk` | yes | 30 | 60 |
+  | `wave` | no | 46 | 90 |
+
+- **The samples.** A joint's pose at a frame is its rest translation, with the channel's
+  rotation at that key where a channel of the clip turns the joint (the joint's whole local
+  rotation, rest turn included) and its rest rotation where none does. The cook's
+  `clip_samples` composes each frame's poses onto the seven marked joints by the rule the sim
+  skeleton's rests are composed by, the root's half turn included. Each bone's chain, parent
+  first:
+
+  | Bone | Joint | Parent bone | Joints composed |
+  |---|---|---|---|
+  | 0 `hips` | 0 | none | 0 |
+  | 1 `spine` | 1 | 0 | 1 |
+  | 2 `head` | 5 | 1 | 2, 3, 4, 5 |
+  | 3 `hand_left` | 12 | 1 | 2, 3, 9, 10, 11, 12 |
+  | 4 `hand_right` | 31 | 1 | 2, 3, 28, 29, 30, 31 |
+  | 5 `foot_left` | 49 | 0 | 47, 48, 49 |
+  | 6 `foot_right` | 53 | 0 | 51, 52, 53 |
+
+  A bone whose chain no channel of a clip turns has in every frame of it the sim skeleton's
+  rest, bit for bit: `hips`, `foot_left` and `foot_right` in `idle`; `spine` in `walk`; and
+  `hips`, `spine`, `foot_left` and `foot_right` in `wave`. The samples are the values', not the
+  `f32` keys the source writes.
+- **The machine**, the contract `characters`' sketch is written against: `game-sim` names its
+  states by `StateKey::from_name` and its parameters by number. Its states, in the clips'
+  order, so that `StateIndex` `i` is render clip `i`: 0 `idle`, 1 `walk` and 2 `wave`, each
+  keyed by `StateKey::from_name` of its name, of the sim clip of that name, at speed one with
+  no speed parameter. `initial` is 0, `idle`. Its transitions, in priority order, each of
+  `blend_ticks` 8, `keep_phase` false and `entry_phase` `Phase::ZERO`:
+
+  | | From | To | Condition |
+  |---|---|---|---|
+  | 0 | `idle` | `walk` | `Flag { bit: 0, set: true }` |
+  | 1 | `walk` | `idle` | `Flag { bit: 0, set: false }` |
+  | 2 | `idle` | `wave` | `Trigger(0)` |
+  | 3 | `wave` | `idle` | `Finished` |
+
+  So flag 0 is "walking" and trigger 0 is "wave", and a wave plays out before a walk. Writing
+  the assets into a pack, naming them in a region's set and filling `RenderRigs` from them is
+  `characters`'.
 
 ## Limits of a test-support leaf
 
@@ -462,8 +540,8 @@ contract. It holds the skinned mesh, its skeleton and its clips, and no terrain.
   the generator's types are of, where a unit test would see a second build.
   `lactose-presentation`'s dev-dependency on it is the same cycle, through `lactose-cook`,
   which names `lactose-presentation` for the render kinds. The generator's own tests name
-  `lactose-presentation` and `lactose-anim` as dev-dependencies, to load what the walker cooks
-  to.
+  `lactose-presentation` as a dev-dependency, to load what the walker cooks to;
+  `lactose-anim` is a dependency, whose `Clip` and `StateMachine` the sim assets are built as.
 - **No boundary crate's test links it** (`cargo xtask boundary`), so a recorded session over
   generated content is a test of `lactose-app`.
 - **It registers nothing in a world**: no system, component or resource.
@@ -513,4 +591,9 @@ contract. It holds the skinned mesh, its skeleton and its clips, and no terrain.
 | The command writes each source of `characters` and nothing else | `character::the_command_writes_the_characters` |
 | The generated characters cook: from the directory the command wrote and by `Character::cook()`, to the same names, IDs and versions; the kinds are the mesh, its material, the render skeleton, three render clips and the sim skeleton, each loaded through its loader; the mesh's 64 bones are the render skeleton's joints with the values' parents; each clip has 64 joints, its frames and its mark, and depends on the render skeleton; the sim skeleton loads through `SkeletonLoader` with seven bones, one of each role and none with a body, in the values' order, and no socket | `character::the_walker_cooks_to_its_kinds` |
 | Each inverse bind matrix inverts its joint's rest within the mesh kind's check with margin; the worst entry is printed | `character::tests::each_inverse_bind_matrix_inverts_its_rest_with_margin` |
+| The walker's machine, its three sim clips and its sim skeleton pin as one table, each version golden on each host: each state's clip is the skeleton's by ID and by bone count, 7, and of its render clip's frames and looping, decoded through `RenderClipLoader`; each loads through its loader with its header's dependencies; one store over one pack of the walker's assets, cooked and built, resolves the machine to the three clips and the skeleton and nothing else | `character::the_walkers_sim_assets_pin_as_one_table` |
+| The chains are the walker's, against the cooked sim skeleton's parents and the marked joints; a bone no channel of a clip turns is at the sim skeleton's rest in each frame of it, bit for bit | `character::a_bone_no_channel_turns_is_at_its_rest_bit_for_bit` |
+| Each sample of each sim clip is within 2^-40 of a reference composed in the test with its own quaternion product, turn of a vector and half turn; the worst, `4.4e-16`, is printed. The same reference from the `f32` keys the source writes is `6.8e-8` off, outside the bound | `character::each_sim_sample_matches_a_reference_composed_here` |
+| The walker's names and IDs, cooked and built, are eleven, distinct, and none `AssetId::NONE` | `character::the_walkers_names_and_ids_are_distinct` |
+| The machine is "The sim assets"' contract, field by field | `character::the_walkers_machine_is_its_contract` |
 | A pose of the walker equals a reference evaluated from its values, and every skinned vertex stays within the mesh's radius | `crates/presentation/README.md`, "Proof for milestone 3" |

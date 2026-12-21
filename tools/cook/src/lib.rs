@@ -14,6 +14,7 @@
 
 #![forbid(unsafe_code)]
 
+mod anim;
 mod codec;
 mod collision;
 mod cook;
@@ -34,6 +35,7 @@ mod space;
 mod spirv;
 mod texture;
 
+pub use anim::{clip_asset, clip_samples, state_machine_asset};
 pub use collision::collision_export;
 pub use cook::{Published, SHADER_KIND, Shaders, cook, cook_in_memory};
 pub use shader::Slang;
