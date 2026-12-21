@@ -1777,9 +1777,23 @@ pool's format and then culled, compacted and drawn as any others.
   (`crates/presentation/README.md`, "Proof for milestone 3"): 256 walkers of 64 bones, a quarter
   of them blending, posed in a median of 565 µs (647 µs at the 99th percentile) on one frame
   worker of the M1 and in 206 µs (248 µs) on four, load averages 2.23 3.30 7.20 at the run's
-  start, and their palettes, 786,432 bytes a frame, handed to a closure in under 2 µs more. The
-  device's side is `skin`'s to measure: 256 dispatches of 76 groups of `shader::SKIN_GROUP` for
-  the walker's 4,864 vertices, and 39,845,888 bytes of output a frame.
+  start, and their palettes, 786,432 bytes a frame, handed to a closure in under 2 µs more.
+  `skin` measured the device's side, also as steering: 256 dispatches of 76 groups of
+  `shader::SKIN_GROUP` for the walker's 4,864 vertices, 39,845,888 bytes of output a frame.
+  `device::skin::the_pre_pass_s_gpu_time_for_256_walkers`, run by name in release with
+  `LACTOSE_GPU_SKIN` set to its rounds, draws 256 walkers 16 by 16 in view at 2560 by 1440,
+  with the G-buffer and no lighting, by the method of "The frame's cost by stage": 10 s back
+  to back, then 60 frames each submitted when the one before completes, with the filler loop.
+  Reading A gives every walker a palette each frame, their phases spread and a quarter
+  blending; reading B gives none, so the walkers draw the vertices their last palettes left
+  and the pass records no dispatch. On the M1, on native Metal without a validator, on
+  21 December 2026 (macOS 27.2.1, warm, load averages 8.79 15.45 13.77 at the start and
+  5.92 13.86 13.27 at the end), over two rounds of each, the frame's GPU time
+  (`MetalDevice::gpu_time`) had a median of 3.441 ms with the palettes (least 3.357, ninth
+  decile 3.516, greatest 5.206 ms) and 2.447 ms without them (2.404, 2.482, 4.002 ms): the
+  pre-pass costs 0.993 ms a frame, A's median less B's. On the host the 256
+  `palette` calls and `prepare` took a median of 0.348 ms (0.546 ms at the 99th percentile),
+  against 0.005 ms with no palette.
 
 ### The heap
 
@@ -3529,7 +3543,8 @@ native Metal. The names are the lane's to choose; the mutation is what the lane 
 It also owes, as steering and not as bounds: `scene-impl`, the cost of `admit` for
 `field-500k`'s set and of `prepare`'s arrival copy at each `arrival_bytes`, the walk a
 retag makes over 100,000 held slots, and how a cycle of regions fragments each pool;
-`skin`, the dispatches of 256 characters, whose host side `pose` measured ("Skinning").
+`skin`, the dispatches of 256 characters, whose host side `pose` measured: 0.993 ms of GPU
+time a frame on the M1 ("Skinning").
 
 **The frame's cost by stage** (`cull`, decision 5.1's band) was read on the M1 on native
 Metal without a validator, at 2560 by 1440 with no lighting, by the milestone 3 plan's
