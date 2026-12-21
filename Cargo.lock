@@ -1307,6 +1307,7 @@ dependencies = [
  "lactose-asset-api",
  "lactose-core",
  "lactose-ecs",
+ "lactose-input-host",
  "lactose-math",
  "lactose-physics-api",
  "lactose-renderer",
