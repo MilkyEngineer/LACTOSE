@@ -972,7 +972,7 @@ with `AssetId::NONE` left out: the set each loader asks for. Each validates the 
 so a value `Clip::validate` or `StateMachine::validate` refuses is `InvalidData` and nothing
 is encoded, and an index equal to the byte form's "none" (`0xFF`, `0xFFFF`) never reaches an
 encoder. A machine whose `Above` or `Below` threshold is not a number, which `validate` takes, is
-`InvalidData` too: it would be read back as a NaN, which equals no value. It then loads its
+`InvalidData` too: it would be read back as a NaN, which equals no value. Each then loads its
 bytes through `ClipLoader` or `StateMachineLoader` with those dependencies and checks that
 they decode to the value. Each encoder is held to the golden bytes of
 `crates/anim/tests/format.rs` (D147).
