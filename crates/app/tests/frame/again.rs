@@ -8,8 +8,8 @@
 use std::sync::Arc;
 
 use lactose_app::{
-    CookedWorld, PresentSide, Rendered, ShownStats, Start, Stopped, WorldConfig, build_server,
-    show_again,
+    CookedWorld, FrameCounts, KindCounts, PresentSide, Rendered, ShownStats, Start, Stopped,
+    WorldConfig, build_server, show_again,
 };
 use lactose_core::{Error, ErrorKind};
 use lactose_task::{Executor, parking_lane};
@@ -28,8 +28,9 @@ fn lose(rig: &mut Rig) {
 /// A world stopped on a lost device: `stop` resolves with the world's one sink dropped and
 /// the render side it came from alive, and the `Server` alive at the tick it stood at. Shown
 /// again through a new render side, the world asks for its sink, draws, and its first pass
-/// that writes the sink is full, the next not; its counters start at zero. On each queue
-/// layout.
+/// that writes the sink is full, the next not; its counters start at zero. That first pass
+/// leaves rows out, and owes no second sink: `show_again` takes the new sink's first pass as
+/// full, as `build_shown` does ("Counts, torn frames and resets"). On each queue layout.
 #[test]
 fn a_world_stopped_on_a_lost_device_and_shown_again_draws_with_a_full_pass() {
     for shared in [false, true] {
@@ -52,13 +53,16 @@ fn a_world_stopped_on_a_lost_device_and_shown_again_draws_with_a_full_pass() {
         rig.show_again(server).expect("the world is shown again");
         assert_eq!(rig.stats(), ShownStats::default(), "the counters start again");
         assert_eq!(shape(&rig.script.take_calls()), calls(&["sink"]), "a new sink, and no more");
+        let dropped = KindCounts { lost: false, dropped: 1, unplaced: 0 };
+        rig.script.draw_answers([Ok(FrameCounts { server: dropped, ..FrameCounts::default() })]);
         let (rendered, made) = step(&mut rig, Some(E1));
         drew(Some(rendered));
         assert_eq!(made, calls(&["open", "begin+", "end", "present", "draw0", "submit0"]));
         let (rendered, made) = step(&mut rig, Some(E1));
         drew(Some(rendered));
-        assert_eq!(made, calls(&["begin", "end", "present", "draw1", "submit1"]));
+        assert_eq!(made, calls(&["begin", "end", "present", "draw1", "submit1"]), "no reset");
         assert_eq!(rig.stats().drawn, 2, "two frames drawn since `show_again`");
+        assert_eq!(rig.stats().resets, 0, "a full pass that left rows out owes no reset");
         rig.stop();
         assert_eq!(script.with(|plan| plan.sinks_dropped), 2, "both sinks were dropped");
     }

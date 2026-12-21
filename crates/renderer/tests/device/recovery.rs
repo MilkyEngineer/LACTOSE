@@ -177,9 +177,9 @@ fn a_renderer_made_again_after_the_watchdog_s_loss_draws_what_it_drew() {
 }
 
 /// Row 300 (D182): frame A read back; the region released, and a frame read back in which
-/// the block's instance no longer shows where it drew, nor anything of the region; the region admitted again and
-/// carried until nothing is pending; frame B read back. A and B are equal byte for byte, and
-/// each is the reference's. The region holds a static block, undrawn until frames carry it
+/// the block's instance no longer shows where it drew, nor anything of the region; the
+/// region admitted again and carried until nothing is pending; frame B read back. A and B
+/// are equal byte for byte, and each is the reference's. The region holds a static block, undrawn until frames carry it
 /// again, and two textures of its own, held twice until a later `open`.
 #[test]
 #[ignore = "needs a GPU; run by `cargo xtask gpu`"]
