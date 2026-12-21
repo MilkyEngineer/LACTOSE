@@ -1925,10 +1925,14 @@ mod tests {
             METAL_TESTS[..2],
             [("lactose-rhi-metal", Some("integration"), ""), ("lactose-rhi-metal", None, "")]
         );
-        // The render crates' device tests run on both steps.
-        for (package, target, prefix) in &METAL_TESTS[2..] {
+        // The render crates' device tests run on both steps; the client's recovery runs its
+        // module of each backend's, `recovery::metal::` here and `recovery::vulkan::` there.
+        for (package, target, prefix) in &METAL_TESTS[2..4] {
             assert!(DEVICE_TESTS.contains(&(package, *target, prefix)), "{package}");
         }
+        let client = ("lactose-app-client", Some("integration"), "recovery::");
+        assert_eq!(METAL_TESTS[4], (client.0, client.1, "recovery::metal::"));
+        assert!(DEVICE_TESTS.contains(&(client.0, client.1, "recovery::vulkan::")));
     }
 
     /// An entry of either step's device tests takes the binary's tests its prefix names, and
@@ -2483,7 +2487,7 @@ mod tests {
     }
 
     #[test]
-    fn the_device_tests_are_rhi_vulkans_canary_and_swapchain_modules_and_six_test_targets() {
+    fn the_device_tests_are_rhi_vulkans_canary_and_swapchain_modules_and_seven_test_targets() {
         let library: Vec<&str> = DEVICE_TESTS
             .iter()
             .filter(|(_, target, _)| target.is_none())
@@ -2504,6 +2508,7 @@ mod tests {
                 ("lactose-app-client", "integration", "extract::"),
                 ("lactose-app-client", "integration", "upload::"),
                 ("lactose-app-client", "integration", "gpu::"),
+                ("lactose-app-client", "integration", "recovery::vulkan::"),
             ]
         );
     }
