@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 mod block;
+mod character;
 mod cook;
 mod digests;
 mod parameters;

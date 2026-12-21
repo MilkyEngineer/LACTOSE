@@ -12,15 +12,16 @@ are written against.
 | Determinism boundary | outside; it runs no world and registers nothing in one |
 | Unsafe | none, `#![forbid(unsafe_code)]` in the library and the binary |
 
-**Status: `field-500k`, its reduced form, the streaming scene and `wall`.** The mesh sources,
-the placements, the stations, the scene source with its regions, the builder's meshes and
-static block, and `wall`'s floor and wall. A station's count calls `ViewData::cull`, `cull`'s.
+**Status: `characters`, `field-500k`, its reduced form, the streaming scene and `wall`.** The
+mesh sources, the placements, the stations, the scene source with its regions, the builder's
+meshes and static block, `wall`'s floor and wall, and `characters`' walker, a skinned mesh with
+its skeleton and its clips. A station's count calls `ViewData::cull`, `cull`'s.
 
 ## Surface
 
 | Item | What it is |
 |---|---|
-| `SCENES` | The scenes by name, in byte order: `field-500k`, `field-5k`, `streaming`, `wall` |
+| `SCENES` | The scenes by name, in byte order: `characters`, `field-500k`, `field-5k`, `streaming`, `wall` |
 | `sources(scene)` | A scene's files, each a `Source`, in byte order of the paths: what the command writes. `NotFound` for a name not in `SCENES` |
 | `digests(scene)` | Each source's digest, files and values, in byte order of the names ("Digests") |
 | `Source` | One file: its path below the sources directory, `/`-separated, and its bytes |
@@ -31,6 +32,8 @@ static block, and `wall`'s floor and wall. A station's count calls `ViewData::cu
 | `MESHES` | 64, the meshes of a field |
 | `CookedField` | The field's mesh sources cooked by the cook's own code: `assets()`, `handles()`, `block(placements)` and `count(placements, view)` ("The builder") |
 | `StationCount` | What a view draws of the placements by the cull's rule: the survivors and their triangles |
+| `Character`, `Character::{walker, joints, marked, clips, sources, cook}` | The walker of `characters` ("The characters"): its joints, its marked joints in the sim skeleton's bone order and its clips as values, its sources, and its sources cooked by `cook_in_memory` |
+| `CharacterJoint`, `MarkedJoint`, `CharacterClip`, `ClipChannel` | A joint's name, parent and rest; a marked joint's index and role; a clip's name, looping mark, length in ticks, keys and rotation channels, as `Scalar`s |
 
 ## The command line
 
@@ -46,7 +49,8 @@ hook, as `lactose-xtask` installs none.
 Every field scene writes the same files, the 64 mesh sources and its scene source, `field.scene`
 ("The scene source"). The mesh sources depend on the seed and the levels alone, which no field
 scene changes, so they are the same bytes in each; the scene source is each scene's own. `wall`
-writes its own ("The wall"). A later source joins the list of the scene that holds it.
+writes its own ("The wall"), and `characters` the walker's two files ("The characters"). A
+later source joins the list of the scene that holds it.
 
 ## The field
 
@@ -298,20 +302,177 @@ contract.
 - **Digests.** `digests.txt` holds a line for each of the five files, after every line of the
   field scenes. The scene has no values.
 
+## The characters
+
+`characters` is no field. Its module, `src/character.rs`, writes every byte from constants of
+its own, with no seed and no draw, and nothing `Field` holds reaches it, so no field parameter
+moves a byte of it. It is the content `lactose-presentation`'s pose is proven on, and the
+character `skin` and `characters` are written against: every joint, rule and count below is the
+contract. It holds the skinned mesh, its skeleton and its clips, and no terrain.
+
+- **The sources.** `characters/walker.gltf` and `characters/walker.bin`, under the rules of
+  "Determinism": the walker, under `characters/` as the knight is. They cook to
+  `characters/walker.mesh`; its material `characters/walker.0.material`;
+  `characters/walker.render-skeleton`; `characters/walker.idle.render-clip`,
+  `characters/walker.walk.render-clip` and `characters/walker.wave.render-clip`; and
+  `characters/walker.skeleton`, the sim skeleton of its seven marked joints, by the skeleton's
+  reading as it stands (`tools/cook/README.md`).
+- **The nodes.** The 64 joints, nodes 0 to 63, then the mesh node `walker`, node 64, which names
+  the mesh and skin 0; the scene's roots are nodes 0 and 64. The skin's `joints` are nodes 0 to
+  63 in order, so joint `i` is node `i`, palette entry `i` and the skin vertices' joint index
+  `i`. Each joint node writes its `name`, its `children` where it has any, its `translation`
+  and its `rotation`.
+- **The skeleton.** 64 joints, listed parents first: each subtree after its parent and before
+  the next sibling's, so the index order is the cook's preorder. The tree's depth is 11 joints
+  (`hips` to a finger's last), and each hand has five children. The walker stands on y = 0,
+  facing +z as glTF does, its left along +x, so the cook's half turn faces it -z. Each joint's
+  rest is its translation in its parent's space, in metres, and a turn about its own x axis,
+  in radians; the top joint's is in the root space. The longest chain of rest links from the
+  origin is 2.2721 m.
+
+| Joint | Name | Parent | Translation | Turn about x | Role |
+|---|---|---|---|---|---|
+| 0 | `hips` | none | (0, 1, 0) | 0 | `hips` |
+| 1 | `spine_0` | 0 | (0, 0.125, 0) | 0 | `spine` |
+| 2 | `spine_1` | 1 | (0, 0.125, 0) | 0.0625 |  |
+| 3 | `chest` | 2 | (0, 0.125, 0) | -0.0625 |  |
+| 4 | `neck` | 3 | (0, 0.1875, 0) | 0.125 |  |
+| 5 | `head` | 4 | (0, 0.125, 0) | -0.125 | `head` |
+| 6 | `jaw` | 5 | (0, -0.03125, 0.0625) | 0 |  |
+| 7 | `eye_left` | 5 | (0.03125, 0.0625, 0.0625) | 0 |  |
+| 8 | `eye_right` | 5 | (-0.03125, 0.0625, 0.0625) | 0 |  |
+| 9 | `clavicle_left` | 3 | (0.0625, 0.125, 0) | 0 |  |
+| 10 | `upper_arm_left` | 9 | (0.125, 0, 0) | 0 |  |
+| 11 | `forearm_left` | 10 | (0.25, 0, 0) | 0 |  |
+| 12 | `hand_left` | 11 | (0.25, 0, 0) | 0 | `hand_left` |
+| 13 | `finger_0_0_left` | 12 | (0.0625, 0, 0.03125) | 0 |  |
+| 14 | `finger_0_1_left` | 13 | (0.03125, 0, 0) | 0 |  |
+| 15 | `finger_0_2_left` | 14 | (0.03125, 0, 0) | 0 |  |
+| 16 | `finger_1_0_left` | 12 | (0.0625, 0, 0.015625) | 0 |  |
+| 17 | `finger_1_1_left` | 16 | (0.03125, 0, 0) | 0 |  |
+| 18 | `finger_1_2_left` | 17 | (0.03125, 0, 0) | 0 |  |
+| 19 | `finger_2_0_left` | 12 | (0.0625, 0, 0) | 0 |  |
+| 20 | `finger_2_1_left` | 19 | (0.03125, 0, 0) | 0 |  |
+| 21 | `finger_2_2_left` | 20 | (0.03125, 0, 0) | 0 |  |
+| 22 | `finger_3_0_left` | 12 | (0.0625, 0, -0.015625) | 0 |  |
+| 23 | `finger_3_1_left` | 22 | (0.03125, 0, 0) | 0 |  |
+| 24 | `finger_3_2_left` | 23 | (0.03125, 0, 0) | 0 |  |
+| 25 | `finger_4_0_left` | 12 | (0.0625, 0, -0.03125) | 0 |  |
+| 26 | `finger_4_1_left` | 25 | (0.03125, 0, 0) | 0 |  |
+| 27 | `finger_4_2_left` | 26 | (0.03125, 0, 0) | 0 |  |
+| 28 | `clavicle_right` | 3 | (-0.0625, 0.125, 0) | 0 |  |
+| 29 | `upper_arm_right` | 28 | (-0.125, 0, 0) | 0 |  |
+| 30 | `forearm_right` | 29 | (-0.25, 0, 0) | 0 |  |
+| 31 | `hand_right` | 30 | (-0.25, 0, 0) | 0 | `hand_right` |
+| 32 | `finger_0_0_right` | 31 | (-0.0625, 0, 0.03125) | 0 |  |
+| 33 | `finger_0_1_right` | 32 | (-0.03125, 0, 0) | 0 |  |
+| 34 | `finger_0_2_right` | 33 | (-0.03125, 0, 0) | 0 |  |
+| 35 | `finger_1_0_right` | 31 | (-0.0625, 0, 0.015625) | 0 |  |
+| 36 | `finger_1_1_right` | 35 | (-0.03125, 0, 0) | 0 |  |
+| 37 | `finger_1_2_right` | 36 | (-0.03125, 0, 0) | 0 |  |
+| 38 | `finger_2_0_right` | 31 | (-0.0625, 0, 0) | 0 |  |
+| 39 | `finger_2_1_right` | 38 | (-0.03125, 0, 0) | 0 |  |
+| 40 | `finger_2_2_right` | 39 | (-0.03125, 0, 0) | 0 |  |
+| 41 | `finger_3_0_right` | 31 | (-0.0625, 0, -0.015625) | 0 |  |
+| 42 | `finger_3_1_right` | 41 | (-0.03125, 0, 0) | 0 |  |
+| 43 | `finger_3_2_right` | 42 | (-0.03125, 0, 0) | 0 |  |
+| 44 | `finger_4_0_right` | 31 | (-0.0625, 0, -0.03125) | 0 |  |
+| 45 | `finger_4_1_right` | 44 | (-0.03125, 0, 0) | 0 |  |
+| 46 | `finger_4_2_right` | 45 | (-0.03125, 0, 0) | 0 |  |
+| 47 | `thigh_left` | 0 | (0.09375, -0.0625, 0) | 0 |  |
+| 48 | `shin_left` | 47 | (0, -0.4375, 0) | 0 |  |
+| 49 | `foot_left` | 48 | (0, -0.4375, 0) | 0 | `foot_left` |
+| 50 | `toe_left` | 49 | (0, -0.03125, 0.125) | 0 |  |
+| 51 | `thigh_right` | 0 | (-0.09375, -0.0625, 0) | 0 |  |
+| 52 | `shin_right` | 51 | (0, -0.4375, 0) | 0 |  |
+| 53 | `foot_right` | 52 | (0, -0.4375, 0) | 0 | `foot_right` |
+| 54 | `toe_right` | 53 | (0, -0.03125, 0.125) | 0 |  |
+| 55 | `tail_0` | 0 | (0, 0, -0.125) | 0.25 |  |
+| 56 | `tail_1` | 55 | (0, 0, -0.0625) | 0.125 |  |
+| 57 | `tail_2` | 56 | (0, 0, -0.0625) | 0.125 |  |
+| 58 | `tail_3` | 57 | (0, 0, -0.0625) | 0.125 |  |
+| 59 | `tail_4` | 58 | (0, 0, -0.0625) | 0.125 |  |
+| 60 | `tail_5` | 59 | (0, 0, -0.0625) | 0.125 |  |
+| 61 | `tail_6` | 60 | (0, 0, -0.0625) | 0.125 |  |
+| 62 | `tail_7` | 61 | (0, 0, -0.0625) | 0.125 |  |
+| 63 | `tail_8` | 62 | (0, 0, -0.0625) | 0.125 |  |
+
+- **The marks.** Seven joints carry the cook's mark under `extras.lactose`,
+  `{"bone": {"role": ...}}`, one of each role: `hips` (joint 0), `spine` (1), `head` (5),
+  `hand_left` (12), `hand_right` (31), `foot_left` (49) and `foot_right` (53). None has a body,
+  and there is no socket. `hips` is above the other six, and each has a name of its own, so the
+  sim skeleton's bones are these seven in this order, each evaluated only.
+  `Character::marked` gives them so, each with its joint index and its role's name.
+- **The mesh.** One level, no level mark, one opaque, one-sided material `skin` (base colour
+  0.75, 0.5, 0.375, 1, metallic 0, roughness 0.75), `POSITION` and `NORMAL` as `f32`,
+  `JOINTS_0` as unsigned bytes, `WEIGHTS_0` as normalised unsigned bytes and indices as `u16`.
+  It is a tube about each joint's link: eight rings of eight vertices, evenly from the parent's
+  pivot at rest to the joint's (the top joint's from 0.125 m below its pivot to it), each ring a
+  circle about the link of radius 0.0625 m, or a quarter of the link's length where that is
+  less, the normals pointing out from the ring's centre, the rings joined by two triangles a
+  quad. Ring `r`, from 0 at the parent's pivot to 7 at the joint's, weights its vertices to the
+  joint by `255 r / 14` rounded down, about half at the joint's pivot, and to the parent by the
+  rest of 255; the top joint's tube is weighted to it alone. 4,096 vertices and 7,168 triangles
+  in the source; the cooked mesh has 4,864 vertices, since the cook writes a vertex two
+  clusters use once in each, and a radius of 2.3678463 m.
+- **Bind equals rest.** Each inverse bind matrix is the inverse of its joint's rest in the root
+  space, computed in `Scalar` from the values the JSON writes and narrowed once. The mesh
+  kind's check, `1e-4`, passes with its worst entry at `3.9e-8`, joint 61
+  (`character::tests::each_inverse_bind_matrix_inverts_its_rest_with_margin` prints it).
+- **The clips.** Rotations alone, every channel `LINEAR` on one shared input accessor of keys
+  at 30 a second from time zero; no translation channel, so every link keeps its rest length.
+  At 60 Hz a key interval is two ticks, so each clip is a whole number of ticks long, the sim
+  clip's `duration_ticks`:
+
+  | Clip | Looping | Keys | Frames cooked | Length |
+  |---|---|---|---|---|
+  | `idle` | yes | 61 | 60 | 2 s, 120 ticks |
+  | `walk` | yes | 31 | 30 | 1 s, 60 ticks |
+  | `wave` | no | 46 | 46 | 1.5 s, 90 ticks |
+
+  Each channel turns a joint, after its rest turn, about one axis of its own space by an angle
+  that is a sum of terms `a sin(2 pi c u + p)`, in radians, `u` the key's time over the clip's
+  length, 0 at the first key and 1 at the last, by `Scalar::sin`, and the turn about the axis
+  by `Scalar::sin_cos`. A looping clip's last key is its first key's values written again, so
+  its closure is exact, and it carries `{"lactose": {"clip": {"looping": true}}}`. The
+  channels, each as joint, axis and terms `(a, c, p)`:
+  - `idle`: 1, x, (0.03125, 1, 0); 3, x, (0.03125, 1, 0.5); 5, y, (0.125, 1, 0) and (0.0625,
+    2, 0); 10, z, (0.0625, 1, 0); 29, z, (-0.0625, 1, 0); and the tail, 55 to 63, each about y,
+    (0.25, 1, -0.25 k) for the `k`th of them from 0.
+  - `walk`: 0, y, (0.0625, 1, 0); 2, y, (-0.0625, 1, 0); 10, x, (-0.375, 1, 0); 29, x,
+    (0.375, 1, 0); 47, x, (0.5, 1, 0); 48, x, (0.25, 1, 1.5) and (0.125, 2, 0); 51, x,
+    (-0.5, 1, 0); 52, x, (-0.25, 1, 1.5) and (0.125, 2, 0); and 55, 57, 59, 61 and 63, each
+    about y, (0.125, 2, -0.5 k) for the `k`th of them from 0.
+  - `wave`: 2, y, (0.0625, 0.5, 0); 29, z, (-1.25, 0.5, 0); 30, y, (0.5, 3, 0); 31, z,
+    (0.25, 3, 0.5).
+- **Values.** `Character::walker()` gives each joint's name, parent and rest, the marked
+  joints, and each clip's name, looping mark, length in ticks, keys and each channel's
+  rotations, as `Scalar`s: the bytes are written from them. `Character::cook()` cooks the
+  sources by `cook_in_memory` and decodes nothing. A lane that builds the simulation's clips
+  writes them from these values and reads no cooked byte.
+- **Digests.** `digests.txt` holds a line for each of the two files, before every line of the
+  field scenes, since `characters` is first in `SCENES`. No other digest moved. The scene has
+  no values.
+
 ## Limits of a test-support leaf
 
 - **A crate the generator reaches names it for its integration tests alone.** It depends on
   `lactose-cook` and `lactose-renderer`, so `lactose-renderer`'s dev-dependency on it is a cycle,
   which cargo permits: the renderer's integration tests link one build of the renderer, which
   the generator's types are of, where a unit test would see a second build.
+  `lactose-presentation`'s dev-dependency on it is the same cycle, through `lactose-cook`,
+  which names `lactose-presentation` for the render kinds. The generator's own tests name
+  `lactose-presentation` and `lactose-anim` as dev-dependencies, to load what the walker cooks
+  to.
 - **No boundary crate's test links it** (`cargo xtask boundary`), so a recorded session over
   generated content is a test of `lactose-app`.
 - **It registers nothing in a world**: no system, component or resource.
 
 ## Not in this crate yet
 
-- **The characters**, `pose`'s; the heights, `terrain-impl`'s. Each joins as a module and a
-  line of `SCENES` or of a scene's sources.
+- **The heights**, `terrain-impl`'s. They join as a module and a line of `SCENES` or of a
+  scene's sources. `characters` holds the walker alone: `characters`, the lane, composes it
+  with the terrain.
 - **The migrant's motion**: the scene source places it. The test that moves it across is
   `lactose-app-client`'s
   `scene_turns::the_streaming_migrant_widens_its_destination_which_is_readmitted_in_one_turn`
@@ -345,3 +506,8 @@ contract.
 | `wall`'s two regions each cook to one collision under its name, in the region's asset set and golden: the floor's triangles, then in the first region the wall's, within the density rule; both meshes are drawn too | `wall::each_region_of_the_wall_cooks_to_one_collision` |
 | The command writes each source of `wall` and nothing else | `wall::the_command_writes_each_source_of_the_wall` |
 | The wall is a closed box wound outwards | `wall::tests::the_wall_is_a_closed_box_wound_outwards` |
+| The walker has 64 joints listed parents first, a tree of depth 8 or more with a joint of five children or more, the seven marked joints one of each role in the sim skeleton's order with `hips` above the other six, and `idle`, `walk` and `wave` of 120, 60 and 90 ticks, a looping clip's last key its first | `character::the_walkers_tree_is_parents_first` |
+| The command writes each source of `characters` and nothing else | `character::the_command_writes_the_characters` |
+| The generated characters cook: from the directory the command wrote and by `Character::cook()`, to the same names, IDs and versions; the kinds are the mesh, its material, the render skeleton, three render clips and the sim skeleton, each loaded through its loader; the mesh's 64 bones are the render skeleton's joints with the values' parents; each clip has 64 joints, its frames and its mark, and depends on the render skeleton; the sim skeleton loads through `SkeletonLoader` with seven bones, one of each role and none with a body, in the values' order, and no socket | `character::the_walker_cooks_to_its_kinds` |
+| Each inverse bind matrix inverts its joint's rest within the mesh kind's check with margin; the worst entry is printed | `character::tests::each_inverse_bind_matrix_inverts_its_rest_with_margin` |
+| A pose of the walker equals a reference evaluated from its values, and every skinned vertex stays within the mesh's radius | `crates/presentation/README.md`, "Proof for milestone 3" |

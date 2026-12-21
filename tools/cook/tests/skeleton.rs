@@ -134,7 +134,8 @@ fn the_knight_cooks_mounts_loads_pins_and_is_the_skeleton_its_nodes_describe() {
     let pack = env.dir.join("out").join("knight.pack");
     let printed = run_binary(&sources(), &pack);
     let id = AssetId::from_name("characters/knight.skeleton");
-    assert_eq!(printed.lines().count(), 3, "the skeleton, the mesh and its material: {printed}");
+    let what = "the skeleton, the mesh, its material and its render skeleton";
+    assert_eq!(printed.lines().count(), 4, "{what}: {printed}");
     let line = printed.lines().find(|line| line.starts_with("characters/knight.skeleton "));
     let fields: Vec<&str> = line.expect("the skeleton is printed").split_whitespace().collect();
     assert_eq!(fields[..2], ["characters/knight.skeleton", &format!("{:#018x}", id.to_bits())]);
@@ -199,6 +200,6 @@ fn sources_written_in_another_order_cook_to_the_same_bytes() {
     let skeletons: Vec<&str> =
         names.iter().copied().filter(|name| name.ends_with(".skeleton")).collect();
     assert_eq!(skeletons, ["a.b.skeleton", "a/knight.skeleton", "z/y/knight.skeleton"]);
-    assert_eq!(names.len(), 9, "a skeleton, a mesh and a material each");
+    assert_eq!(names.len(), 12, "a skeleton, a mesh, a material and a render skeleton each");
     assert_eq!(env.read(&env.dir.join("f.pack")), env.read(&env.dir.join("b.pack")));
 }

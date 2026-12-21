@@ -69,7 +69,7 @@ pub(crate) fn digests() -> Vec<(String, u64)> {
 
 /// A digest (`README.md`, "Digests"): the xxh64, seed zero, of the name's length as a
 /// little-endian `u64`, the name, the bytes' length as a little-endian `u64` and the bytes.
-fn digest(name: &str, bytes: &[u8]) -> u64 {
+pub(crate) fn digest(name: &str, bytes: &[u8]) -> u64 {
     let mut whole = Vec::with_capacity(16 + name.len() + bytes.len());
     whole.extend_from_slice(&(name.len() as u64).to_le_bytes());
     whole.extend_from_slice(name.as_bytes());
@@ -239,7 +239,7 @@ fn document(
 }
 
 /// The least and the greatest of each coordinate of `positions`, by compare and select.
-fn bounds(positions: &[[f32; 3]]) -> ([f32; 3], [f32; 3]) {
+pub(crate) fn bounds(positions: &[[f32; 3]]) -> ([f32; 3], [f32; 3]) {
     let mut low = [f32::INFINITY; 3];
     let mut high = [f32::NEG_INFINITY; 3];
     for position in positions {

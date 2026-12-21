@@ -9,10 +9,11 @@ use std::task::{Context, Poll, Waker};
 
 use lactose_asset::{PackBuilder, Storage};
 use lactose_asset_api::{
-    Asset, AssetId, AssetKind, AssetVersion, CookedAsset, CookedHeader, Loader, Processor,
+    Asset, AssetId, AssetKind, AssetRef, AssetVersion, CookedAsset, CookedHeader, Loader, Processor,
 };
 use lactose_core::{Error, ErrorKind, Result};
 use lactose_io::{EntryKind, Io};
+use lactose_presentation::{RenderClipLoader, RenderSkeletonLoader};
 use lactose_renderer::{MaterialLoader, Mesh, MeshLoader, TextureLoader};
 use lactose_rhi_api::COOKED_SHADER_VERSION;
 
@@ -22,6 +23,8 @@ use crate::gltf::{Document, invalid};
 use crate::material::TextureRequest;
 use crate::mesh::{self, MESH};
 use crate::region::{self, CookedMesh};
+use crate::render_clip::{self, RENDER_CLIP};
+use crate::render_skeleton::{self, RENDER_SKELETON};
 use crate::scene::Scene;
 use crate::shader::{self, LINK, MODULES, Slang, Source};
 use crate::skeleton::SkeletonProcessor;
@@ -365,6 +368,23 @@ async fn mesh_source(
         buffers.push(read.await.map_err(at)?);
     }
     let read = mesh::read(&document, &geometry, &buffers, path, stem)?;
+    match read.skin {
+        None => render_clip::refuse_unskinned(bytes)?,
+        Some(index) => {
+            let hierarchy = document.hierarchy()?;
+            let skin = &geometry.skins[index];
+            let (skeleton, joints) = render_skeleton::read(&document, &hierarchy, skin, index)?;
+            let name = format!("{stem}{RENDER_SKELETON}");
+            let reference = AssetRef::new(AssetId::from_name(&name));
+            assets.push((name, checked(RenderSkeletonLoader, &skeleton, skeleton.encode(), [])?));
+            let clips =
+                render_clip::read(bytes, &document, &geometry, &buffers, &joints, reference)?;
+            for (clip_name, clip) in clips {
+                let cooked = checked(RenderClipLoader, &clip, clip.encode(), [reference.id()])?;
+                assets.push((format!("{stem}.{clip_name}{RENDER_CLIP}"), cooked));
+            }
+        }
+    }
     let mut textures = Vec::new();
     for (name, material) in read.materials {
         let value = material.material;

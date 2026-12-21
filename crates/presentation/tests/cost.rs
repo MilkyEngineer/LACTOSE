@@ -18,6 +18,9 @@
 //! is a plain thread. `measure-m2` makes the recorded measurement: it runs the writer under
 //! `ThreadClass::Network`, times the batch call inside the frame, and reports the reader's
 //! retry rate.
+//!
+//! What the pose costs for 256 walkers, also steering, is the case `pose_of_256_walkers`,
+//! described on it.
 
 #![forbid(unsafe_code)]
 
@@ -28,6 +31,7 @@ use std::time::{Duration, Instant};
 use crate::common;
 
 use common::{Ignored, Scene, in_job, key, mesh};
+use lactose_anim::{Condition, Phase, Transition};
 use lactose_core::Tick;
 use lactose_ecs::WorldKind;
 use lactose_math::{Quat, Scalar, Vec3};
@@ -36,6 +40,10 @@ use lactose_net_host::InterpolationBuffer;
 use lactose_net_host::interpolation::{PresentationTime, ReceivedState, RemoteSample};
 use lactose_present_api::snapshot_channel;
 use lactose_presentation::{PresentView, RemoteView, upload};
+use lactose_renderer::BoneTransform;
+use lactose_renderer::shader::SKIN_GROUP;
+
+use crate::pose::world::{Characters, IDLE, Library, MESH, WALK, Walker, machine, machine_ref};
 
 const REMOTE: u32 = 5_000;
 const FRAME: Duration = Duration::from_nanos(1_000_000_000 / 144);
@@ -163,5 +171,120 @@ fn remote_upload_of_5k_rows() {
     report(
         "batch call alone, a second call after the frame",
         timings.iter().map(|t| t.batch).collect(),
+    );
+}
+
+// ---- The pose ----
+
+/// The walkers the pose's case poses, a quarter of them blending.
+const WALKERS: u64 = 256;
+
+/// The flag that starts a blending walker's transition, and the trigger that enters each
+/// walker's state again at its spread phase.
+const BLEND: u8 = 0;
+const SPREAD: u8 = 0;
+
+/// What the pose costs for 256 walkers of 64 joints, as steering with no budget: a quarter
+/// of them blending between the two looping clips over a blend longer than the run, their
+/// phases spread over the clips; 1,440 frames paced at 144 Hz, ten seconds of a 60 Hz world,
+/// on one frame worker and on four. The median and the 99th percentile of the pose, and of
+/// the pose with the hand-over to a closure that counts the bones, are printed, never
+/// asserted, with the palette bytes a frame and `skin`'s arithmetic for the frame's palettes:
+/// the device's cost is `skin`'s.
+///
+/// `cargo nextest run -p lactose-presentation --run-ignored only --cargo-profile release
+/// --no-capture -E 'test(/cost::pose/)'`
+#[test]
+#[ignore = "a measurement, run by hand in release: timings are reported"]
+fn pose_of_256_walkers() {
+    let walker = Walker::cooked();
+    for workers in [1, 4] {
+        let mut world = Characters::new(workers, Library::walker(&walker.character));
+        for n in 0..WALKERS {
+            let (state, target) = if n % 2 == 0 { (WALK, IDLE) } else { (IDLE, WALK) };
+            let phase = u32::try_from(n).expect("few").wrapping_mul(0x9E37_79B9);
+            let transition = |to, condition, blend_ticks, phase| Transition {
+                from: Some(state),
+                to,
+                conditions: vec![condition],
+                blend_ticks,
+                keep_phase: false,
+                entry_phase: Phase(phase),
+            };
+            let mut transitions = Vec::new();
+            if n % 4 == 0 {
+                let flag = Condition::Flag { bit: BLEND, set: true };
+                transitions.push(transition(target + 3, flag, u16::MAX, phase ^ 0x5555_5555));
+            }
+            transitions.push(transition(state, Condition::Trigger(SPREAD), 0, phase));
+            let reference = machine_ref(&format!("cost/walker-{n}.machine"));
+            world.machine(&walker, reference, machine(1.0, state, transitions));
+            world.spawn(key(n + 1), reference, Some(MESH));
+            world.params(key(n + 1), |params| params.trigger(SPREAD));
+        }
+        // The first tick enters each walker's state, the second enters it again at its phase,
+        // the third starts the blends.
+        world.advance(2);
+        for n in (0..WALKERS).step_by(4) {
+            world.params(key(n + 1), |params| params.set_flag(BLEND, true));
+        }
+        world.advance(1);
+        let blending = (1..=WALKERS).filter(|&n| world.state(key(n)).blend().is_some()).count();
+        assert_eq!(blending as u64, WALKERS / 4);
+
+        let mut pose = Vec::with_capacity(FRAMES);
+        let mut handed = Vec::with_capacity(FRAMES);
+        let mut ticks = 0u32;
+        let start = Instant::now();
+        for frame in 0..FRAMES {
+            let due = start + FRAME * u32::try_from(frame).expect("few");
+            while Instant::now() < due {
+                std::thread::yield_now();
+            }
+            let time = frame as f64 * 60.0 / 144.0;
+            let fraction = time.fract() as f32;
+            while ticks < time.floor() as u32 {
+                world.advance(1);
+                ticks += 1;
+            }
+            let (counts, posed, total, bones) = world.in_frame(move |ctx, frame, poses, rigs| {
+                let started = Instant::now();
+                let counts = poses.pose(ctx, frame, fraction, rigs);
+                let posed = started.elapsed();
+                let mut bones = 0usize;
+                let counted = poses.hand_over(|_, _, palette| {
+                    bones += palette.len();
+                    Ok(())
+                });
+                counted.expect("a counting closure");
+                (counts, posed, started.elapsed(), bones)
+            });
+            assert_eq!(u64::from(counts.posed), WALKERS);
+            assert_eq!(bones * size_of::<BoneTransform>(), 786_432, "the palette bytes a frame");
+            pose.push(posed);
+            handed.push(total);
+        }
+        println!("pose-256: {FRAMES} frames at 144 Hz, {WALKERS} walkers, {workers} frame workers");
+        times("pose-256 pose", pose);
+        times("pose-256 pose and hand-over", handed);
+    }
+    let vertices = walker.mesh.vertices.len() as u64;
+    let groups = vertices.div_ceil(u64::from(SKIN_GROUP));
+    println!(
+        "pose-256: palette bytes a frame {}; skin: {WALKERS} dispatches of {groups} groups of \
+         {SKIN_GROUP} ({vertices} vertices), {} output bytes",
+        WALKERS * 64 * size_of::<BoneTransform>() as u64,
+        WALKERS * vertices * 32
+    );
+}
+
+fn times(label: &str, mut times: Vec<Duration>) {
+    times.sort_unstable();
+    let (median, p99) = (percentile(&times, 0.5), percentile(&times, 0.99));
+    println!(
+        "{label}: median {:.1} us, p99 {:.1} us, max {:.1} us",
+        median.as_secs_f64() * 1e6,
+        p99.as_secs_f64() * 1e6,
+        times[times.len() - 1].as_secs_f64() * 1e6,
     );
 }

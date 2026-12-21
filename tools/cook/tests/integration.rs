@@ -10,6 +10,7 @@ mod memory;
 mod mesh;
 mod refusals;
 mod region;
+mod render;
 mod shader;
 mod skeleton;
 mod texture;
