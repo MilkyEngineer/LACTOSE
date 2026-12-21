@@ -1310,6 +1310,7 @@ dependencies = [
  "lactose-input-host",
  "lactose-math",
  "lactose-physics-api",
+ "lactose-present-api",
  "lactose-renderer",
  "lactose-rhi-api",
  "lactose-rhi-metal",

@@ -35,6 +35,8 @@ lactose-rhi-api.workspace = true
 # The latched camera's sample, which the null and the device proofs drive a renderer frame
 # through.
 lactose-input-host.workspace = true
+# The light and its transform the `device` test's lit frame is lit by (`PlacedLight`).
+lactose-present-api.workspace = true
 # The device the null proofs run the provider on: its leak check, its refusal of a use
 # outside a buffer's usages and of a copy of a range written and not flushed.
 lactose-rhi-null.workspace = true
