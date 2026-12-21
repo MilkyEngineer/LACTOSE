@@ -52,17 +52,26 @@ impl MessageSink for Said {
 /// table the cooked shaders are compiled for, as the binary asks for them.
 pub fn null_device(capabilities: Capabilities) -> (Arc<dyn Device>, Control, Arc<Said>) {
     let said = Arc::new(Said::default());
+    let (device, control) = null_device_to(capabilities, Arc::clone(&said)).expect("a null device");
+    (device, control, said)
+}
+
+/// [`null_device`], sending to `said`: what a run that makes its device again gives each.
+pub fn null_device_to(
+    capabilities: Capabilities,
+    said: Arc<Said>,
+) -> Result<(Arc<dyn Device>, Control)> {
     let request = DeviceRequest {
         adapter: None,
         surface: Some(Arc::new(NullSurface)),
         heap_slots: HEAP_SLOTS_DEFAULT,
         samplers: SAMPLERS_DEFAULT,
         pipeline_cache: Vec::new(),
-        messages: Arc::clone(&said) as Arc<dyn MessageSink>,
+        messages: said as Arc<dyn MessageSink>,
     };
-    let device = NullDevice::new(request, capabilities).expect("a null device");
+    let device = NullDevice::new(request, capabilities)?;
     let control = device.control();
-    (Arc::new(device), control, said)
+    Ok((Arc::new(device), control))
 }
 
 /// The smallest SPIR-V module null reads, with the reflection `stage` asks: the renderer's
@@ -134,8 +143,13 @@ pub struct Watch {
     pub skipped: AtomicUsize,
     /// The images presents were taken for, in order.
     pub presented: Mutex<Vec<ImageHandle>>,
-    /// The rule the next present is refused by, without reaching null.
+    /// The rule the next present is refused by, without reaching the inner swapchain.
     pub refuse_present: Mutex<Option<Rule>>,
+    /// Where set, each present is passed on and its answer made `Stale`, until a resize: a
+    /// surface that no longer matches the swapchain, which only a resize ends.
+    pub stale: AtomicBool,
+    /// What each present taken answered, in order.
+    pub answers: Mutex<Vec<Presented>>,
     /// The present calls begun: each begins with `display_times`.
     pub begun: AtomicUsize,
     /// Those whose last swapchain call returned: an acquire that gave no image, a present,
@@ -213,8 +227,8 @@ impl Watch {
     }
 }
 
-/// Null's swapchain, watched: each resize, acquire and present written down, every refusal
-/// noted, a present refused on request and a call held on request; with `skip`, every
+/// A swapchain, null's or a device's, watched: each resize, acquire and present written down,
+/// every refusal noted, a present refused or answered `Stale` on request; with `skip`, every
 /// second acquire answered `Acquired::None`, so that every second present call makes no
 /// submit and its target's release toward the present role meets no acquire.
 pub struct Watched {
@@ -254,8 +268,12 @@ impl Swapchain for Watched {
         }
         lock(&self.watch.reads).extend(submit.signals.iter().map(|point| point.timeline));
         let presented = self.watch.noted("a present", self.inner.present(image, submit));
-        if presented.is_ok() {
+        let presented = presented.map(|answer| {
+            if self.watch.stale.load(Ordering::Acquire) { Presented::Stale } else { answer }
+        });
+        if let Ok(answer) = presented {
             lock(&self.watch.presented).push(image);
+            lock(&self.watch.answers).push(answer);
         }
         self.watch.end(presented)
     }
@@ -263,7 +281,12 @@ impl Swapchain for Watched {
     fn resize(&mut self, extent: Extent) -> Result<()> {
         lock(&self.watch.resizes).push(extent);
         let resized = self.watch.noted("a resize", self.inner.resize(extent));
-        if resized.is_ok() { resized } else { self.watch.end(resized) }
+        if resized.is_ok() {
+            self.watch.stale.store(false, Ordering::Release);
+            resized
+        } else {
+            self.watch.end(resized)
+        }
     }
 
     fn last_present(&self) -> Option<PresentId> {

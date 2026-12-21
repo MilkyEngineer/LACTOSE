@@ -1285,3 +1285,50 @@ fn a_point_is_reached_only_after_the_lagging_work_before_it() {
     drop(device);
     assert_eq!(sink.count(), 0, "{:?}", sink.texts());
 }
+
+/// The bound, in either direction, a loss by the watchdog is held to: it fails a command
+/// buffer stalled past "about five seconds" ("Loss").
+const WATCHDOG: [Duration; 2] = [Duration::from_secs(4), Duration::from_secs(10)];
+
+/// A graphics submit of no encoders that waits for `gate` and signals `done`.
+fn gated(device: &MetalDevice, gate: TimelinePoint, done: TimelinePoint) {
+    let none: &mut [Box<dyn Encoder>] = &mut [];
+    device
+        .submit(QueueRole::Graphics, Submit { encoders: none, waits: &[gate], signals: &[done] })
+        .expect("the gated submit");
+}
+
+/// The GPU's watchdog, re-checked on the device the run has (verification row 201): a
+/// submit gated 2 s by a host signal completes, and the device is not lost; one gated by
+/// nothing is lost, its time from the submit to the loss printed and within [`WATCHDOG`].
+/// The loss's command buffer is the device's only one unended, and the watchdog ends it, so
+/// the lost device's drop leaks nothing.
+#[test]
+#[ignore = "needs a Metal device: cargo xtask gpu"]
+fn the_watchdog_lets_a_submit_held_2_s_complete_and_loses_one_held_for_ever() {
+    let sink = Arc::new(Counting::default());
+    let device = device(&sink);
+    let point = || {
+        let timeline = device.create_timeline(0).expect("a timeline");
+        TimelinePoint { timeline, value: 1 }
+    };
+    let (gate, done) = (point(), point());
+    gated(&device, gate, done);
+    std::thread::sleep(Duration::from_secs(2));
+    device.signal_timeline(gate).expect("the host's signal");
+    assert!(device.wait_timeline(done, PATIENCE).expect("the wait"), "the held submit");
+    assert!(!device.is_lost(), "a submit held 2 s survives the watchdog");
+
+    let (gate, done) = (point(), point());
+    let start = Instant::now();
+    gated(&device, gate, done);
+    let waited = device.wait_timeline(done, PATIENCE);
+    let lost = start.elapsed();
+    assert!(device.is_lost(), "the watchdog loses the device: the wait returned {waited:?}");
+    assert_eq!(waited.map_err(|e| e.kind()), Err(ErrorKind::DeviceLost));
+    let adapter = &device.info().adapter;
+    eprintln!("measured: the watchdog's loss {lost:?} after the submit, on {adapter}");
+    assert!((WATCHDOG[0]..=WATCHDOG[1]).contains(&lost), "{lost:?} outside {WATCHDOG:?}");
+    drop(device);
+    assert_eq!(sink.count(), 0, "{:?}", sink.texts());
+}

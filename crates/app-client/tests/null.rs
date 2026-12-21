@@ -36,7 +36,7 @@ use crate::support::{
     Said, Watch, Watched, WatchedDevice, bounded, lock, null_device, null_shaders, warnings,
 };
 
-const E1: Extent = Extent { width: 64, height: 48 };
+pub const E1: Extent = Extent { width: 64, height: 48 };
 const E2: Extent = Extent { width: 80, height: 40 };
 
 /// A shown world on null, stepped one joined frame at a time, as the fixed-frame mode
@@ -237,14 +237,14 @@ pub fn name(rendered: &Rendered) -> &'static str {
     }
 }
 
-fn layouts() -> [(&'static str, Capabilities); 2] {
+pub fn layouts() -> [(&'static str, Capabilities); 2] {
     [
         ("one queue", Capabilities { queues: QueueLayout::ONE, ..Capabilities::LEAST }),
         ("several", Capabilities { queues: QueueLayout::SEVERAL, ..Capabilities::LEAST }),
     ]
 }
 
-fn workers() -> Workers {
+pub fn workers() -> Workers {
     Workers { frame_workers: Some(2), ..Workers::default() }
 }
 

@@ -5,6 +5,7 @@
 //! frames from a root task on a frame-critical worker; the fixed-frame mode of decision 5.1
 //! steps them from the driver thread, each joined and its point waited for.
 
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -12,9 +13,9 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use lactose_app::{
-    CookedWorld, JOIN_MARGIN, PresentSide, RenderSide, Rendered, SHED_DEPTH, Server, Shown,
-    ShownError, ShownKept, Start, Stopped, TICK_PERIOD, Workers, WorldConfig, build_shown,
-    start_executor,
+    CookedWorld, JOIN_MARGIN, PresentLane, PresentSide, RenderSide, Rendered, SHED_DEPTH, Server,
+    Shown, ShownError, ShownKept, Start, Stopped, TICK_PERIOD, Workers, WorldConfig, build_shown,
+    show_again, start_executor,
 };
 use lactose_asset::{Store, pack_set};
 use lactose_asset_api::ErasedLoader;
@@ -172,8 +173,10 @@ pub struct Outcome {
     pub counts: Option<Counts>,
     /// The fixed-frame mode's pixels surely drawn in each slot's colour.
     pub surely: Option<[usize; 7]>,
-    /// Messages the device's validators sent.
+    /// Messages the device's validators sent, every device's of the run.
     pub messages: usize,
+    /// The recoveries the run made after a lost device ([`DeviceMaker::recoveries`]).
+    pub recoveries: u32,
 }
 
 /// Counts and logs every message a validator sends. Criterion 1 is met only where none is
@@ -392,19 +395,11 @@ pub fn wire(
     readback: Option<Extent>,
 ) -> Result<Wired> {
     let input = Arc::new(LatestSample::new());
-    let render = match scene {
-        Some(scene) => {
-            ClientRender::with_scene(device, shaders, scene, Arc::clone(&input), readback)?
-        }
-        None => ClientRender::new(device, shaders, Arc::clone(&input), readback)?,
-    };
-    let present = ClientPresent::new(Arc::clone(device), swapchain, shaders)?;
-    let (lane, thread) = present_thread(platform, Box::new(present) as Box<dyn PresentSide>)?;
-    let barrier = PresentBarrier(lane.clone());
+    let Sides { render, lane, thread, barrier } =
+        sides(platform, device, swapchain, shaders, scene, &input, readback)?;
     let content = Arc::new(InMemory::new()?);
     let built = Frames::new(&content).and_then(|frames| {
-        let shown =
-            build_shown(executor, &GAME, world, Start::Fresh, cooked, Box::new(render), lane)?;
+        let shown = build_shown(executor, &GAME, world, Start::Fresh, cooked, render, lane)?;
         Ok((shown, frames))
     });
     match built {
@@ -418,7 +413,193 @@ pub fn wire(
     }
 }
 
-/// The loaders of a client's store: [`lactose_app::simulation_loaders`], then the
+/// The render side and the present side on a device, the present side on its present
+/// thread: steps 4 and 5 of "What `lactose-app-client` wires", which [`wire`] and [`recover`]
+/// share.
+struct Sides {
+    render: Box<dyn RenderSide>,
+    lane: PresentLane,
+    thread: PresentThread<Box<dyn PresentSide>>,
+    barrier: PresentBarrier,
+}
+
+/// [`Sides`] on `device`, the present side over `swapchain` on a present thread `platform`
+/// makes, and the render side's latch reading `input`.
+fn sides(
+    platform: &dyn Platform,
+    device: &Arc<dyn Device>,
+    swapchain: Box<dyn Swapchain>,
+    shaders: &CookedShaders,
+    scene: Option<&SceneDesc<'_>>,
+    input: &Arc<LatestSample>,
+    readback: Option<Extent>,
+) -> Result<Sides> {
+    let render = match scene {
+        Some(scene) => {
+            ClientRender::with_scene(device, shaders, scene, Arc::clone(input), readback)?
+        }
+        None => ClientRender::new(device, shaders, Arc::clone(input), readback)?,
+    };
+    let present = ClientPresent::new(Arc::clone(device), swapchain, shaders)?;
+    let (lane, thread) = present_thread(platform, Box::new(present) as Box<dyn PresentSide>)?;
+    let barrier = PresentBarrier(lane.clone());
+    Ok(Sides { render: Box::new(render), lane, thread, barrier })
+}
+
+/// The most recoveries a run makes after a lost device: a count for the run, with no clock
+/// (D183). A device lost again after the last ends the run with that loss's error.
+pub const RECOVERIES: u32 = 3;
+
+/// A device and its swapchain, as a [`DeviceMaker`]'s closure makes them.
+type Made = (Arc<dyn Device>, Box<dyn Swapchain>);
+
+/// What makes a device and its swapchain, given the lost device's last reference or `None`.
+type Make<'a> = dyn FnMut(Option<Arc<dyn Device>>) -> Result<Made> + 'a;
+
+/// The run's device maker: one closure, called for the first device and at each recovery,
+/// and the count of recoveries it has served (`README.md`, "Recovery"). A closure and no
+/// trait, while the one caller that makes a device names its backend (D158, D183).
+pub struct DeviceMaker<'a> {
+    make: Box<Make<'a>>,
+    recoveries: u32,
+}
+
+impl<'a> DeviceMaker<'a> {
+    /// A maker over `make`. Given `Some`, `make` drops that reference, the lost device's
+    /// last, before it makes the next device; where it fails it returns holding no device.
+    pub fn new(make: impl FnMut(Option<Arc<dyn Device>>) -> Result<Made> + 'a) -> Self {
+        Self { make: Box::new(make), recoveries: 0 }
+    }
+
+    /// The run's first device and its swapchain: the closure called with `None`.
+    ///
+    /// # Errors
+    ///
+    /// The closure's.
+    pub fn first(&mut self) -> Result<Made> {
+        (self.make)(None)
+    }
+
+    /// The recoveries [`recover`] has made through this maker.
+    #[must_use]
+    pub fn recoveries(&self) -> u32 {
+        self.recoveries
+    }
+}
+
+/// What a paced frame that lost its device leaves for [`recover`]: the loss, the shown
+/// world unstopped, and the rest of the [`Wired`] it ran over, with the device.
+pub struct Lost {
+    /// The frame's error, of `ErrorKind::DeviceLost`.
+    pub error: Error,
+    /// The shown world `ShownKept::Shown` kept, not stopped.
+    pub shown: Box<Shown>,
+    /// The present thread the world's present lane runs on.
+    pub present: PresentThread<Box<dyn PresentSide>>,
+    /// The game's input, tick by tick, which the recovered run goes on with.
+    pub frames: Frames,
+    /// What the frame's latch reads, which the new render side reads.
+    pub input: Arc<LatestSample>,
+    /// The lost device: by the maker's call, its last reference.
+    pub device: Arc<dyn Device>,
+}
+
+/// A recovery that did not happen, and what the shutdown still owes for it
+/// (`crates/platform/README.md`, "Shutdown"). [`recover`] leaves no thread it was given
+/// running, but where `stuck` says so.
+pub struct Unrecovered {
+    /// What ended the recovery: the loss's error where the bound or the render side's drop
+    /// did, else the error of the call that failed.
+    pub error: Error,
+    /// The world, for `Server::shutdown`: `None` where `Shown::stop` or `show_again` failed,
+    /// which dropped it.
+    pub server: Option<Server>,
+    /// A device whose last reference this is, for a main-lane drop: the lost device where
+    /// the maker was not called, the new one where a later step failed, and none where the
+    /// maker failed.
+    pub device: Option<Arc<dyn Device>>,
+    /// Whether the render side's drop outlived its bound: its thread holds the device and
+    /// the window, and the caller ends the process.
+    pub stuck: bool,
+}
+
+/// Recovers a run whose paced frame lost its device, in `README.md`'s order ("Recovery"):
+/// `lost.shown` stopped, which takes the world's outputs out; `lost.present` stopped and
+/// the present side it hands back dropped; the render side dropped on a thread `platform`
+/// makes, within the shutdown's bound; then, below [`RECOVERIES`], `devices`' closure given
+/// the lost device's last reference; the render side, with `scene` if any, and the present
+/// side made on the new device, with the kept `LatestSample`, on a new present thread; and
+/// `show_again` over the kept `Server`. Called off the workers; queues no `exit`. Resolves
+/// with the [`Wired`] over the new device, which holds the kept `Frames`, and the device,
+/// whose pipeline cache the caller writes. `scene` and `readback` are those [`wire`] was
+/// given. Each recovery is counted, and logged at `warn` on [`LOG_TARGET`] with its error,
+/// the world's tick and its time.
+///
+/// # Errors
+///
+/// [`Unrecovered`], with what the shutdown still owes.
+#[expect(
+    clippy::result_large_err,
+    reason = "`Unrecovered` holds the world by value, as block C2 gives it, once a recovery"
+)]
+pub fn recover(
+    executor: &Executor,
+    platform: &dyn Platform,
+    lost: Lost,
+    devices: &mut DeviceMaker<'_>,
+    shaders: &CookedShaders,
+    scene: Option<&SceneDesc<'_>>,
+    readback: Option<Extent>,
+) -> core::result::Result<(Wired, Arc<dyn Device>), Unrecovered> {
+    let started = Instant::now();
+    let Lost { error, shown, present, frames, input, device } = lost;
+    let tick = shown.server().tick();
+    let unrecovered = |error, server, device, stuck| Unrecovered { error, server, device, stuck };
+    // Steps 2 and 3 of "Shutdown": the present thread is stopped on every path.
+    let stopped = executor.block_on(shown.stop());
+    drop(executor.block_on(present.stop()));
+    let Stopped { server, render } = match stopped {
+        Ok(stopped) => stopped,
+        Err(failed) => return Err(unrecovered(failed, None, Some(device), false)),
+    };
+    // Step 4: on a lost device every wait of the drop ends at once.
+    if !drop_within(platform, render, BOUND) {
+        return Err(unrecovered(error, Some(server), Some(device), true));
+    }
+    if devices.recoveries >= RECOVERIES {
+        return Err(unrecovered(error, Some(server), Some(device), false));
+    }
+    // Step 5: the lost device's last reference goes to the closure, which drops it first.
+    let (made, swapchain) = match (devices.make)(Some(device)) {
+        Ok(made) => made,
+        Err(failed) => return Err(unrecovered(failed, Some(server), None, false)),
+    };
+    let Sides { render, lane, thread, barrier } =
+        match sides(platform, &made, swapchain, shaders, scene, &input, readback) {
+            Ok(sides) => sides,
+            Err(failed) => return Err(unrecovered(failed, Some(server), Some(made), false)),
+        };
+    let shown = match show_again(server, render, lane) {
+        Ok(shown) => shown,
+        Err(failed) => {
+            // As `wire`'s failed build: the present side comes back and drops here.
+            drop(executor.block_on(thread.stop()));
+            return Err(unrecovered(failed, None, Some(made), false));
+        }
+    };
+    devices.recoveries += 1;
+    tracing::warn!(
+        target: LOG_TARGET,
+        %error,
+        tick = tick.0,
+        took = ?started.elapsed(),
+        recovery = devices.recoveries,
+        "the device was lost and made again"
+    );
+    Ok((Wired { shown, present: thread, frames, input, barrier }, made))
+}
+
+/// The loaders of a client's store:[`lactose_app::simulation_loaders`], then the
 /// renderer's mesh, material, texture and static block loaders, so that a region's set
 /// loads whole for the simulation and for the scene.
 #[must_use]
@@ -456,47 +637,69 @@ fn drive(
         Ok(store)
     });
     let ran = store.and_then(|store| {
-        // The device on the window and its swapchain, made in a main-lane call: the window
-        // lends its handles on the main thread alone.
         let messages = Arc::new(Messages::default());
         let cache = PipelineCache::at(&options.cache);
         // A window reported empty at its making is swapchained at the size it was asked
         // for, and the first frame's extent resizes it.
         let asked = window_size(&options.mode);
         let fallback = Extent { width: asked.width, height: asked.height };
-        let request = DeviceRequest {
-            adapter: options.adapter.clone(),
-            surface: None,
-            // The capacities the cooked shaders' heap arrays are compiled for
-            // (`lactose.heap`).
-            heap_slots: HEAP_SLOTS_DEFAULT,
-            samplers: SAMPLERS_DEFAULT,
-            pipeline_cache: cache.load(),
-            messages: Arc::clone(&messages) as Arc<dyn MessageSink>,
-        };
         let backend = options.backend;
-        let made = executor.block_on(main.run(move |main: &mut MainThread| {
-            let window = main.window();
-            let reports = window.reports();
-            let extent = extent_of(window.size()).unwrap_or(fallback);
-            let device = make_device(backend, DeviceRequest { surface: Some(window), ..request })?;
-            let swapchain = device.create_swapchain(&SwapchainDesc { extent });
-            Ok::<_, Error>((device, swapchain, reports))
-        }))??;
-        let (device, swapchain, reports) = made;
-        // Which driver ran, and whether the roles share a queue: what a run's record needs.
-        tracing::info!(target: LOG_TARGET, "{:?}", device.info());
-        tracing::info!(target: LOG_TARGET, "{:?}", device.capabilities().queues);
-        let swapchain = match swapchain {
-            Ok(swapchain) => swapchain,
-            Err(error) => {
-                // Steps 1 and 5 of "Shutdown" on this path too.
-                exit(&main);
-                drop(executor.block_on(main.run(move |_: &mut MainThread| drop(device))));
-                return Err(error);
+        let first_reports = Cell::new(None);
+        // The run's devices, each made with its swapchain in one main-lane call: the window
+        // lends its handles on the main thread alone, and there the lost device's last
+        // reference is dropped, its surface with it, before the next is made on the same
+        // window ("Shutdown", step 5). The request is built anew each time: the lost
+        // device's cache is not read, and every device sends to the run's one sink.
+        let mut devices = DeviceMaker::new(|lost: Option<Arc<dyn Device>>| {
+            let request = DeviceRequest {
+                adapter: options.adapter.clone(),
+                surface: None,
+                // The capacities the cooked shaders' heap arrays are compiled for
+                // (`lactose.heap`).
+                heap_slots: HEAP_SLOTS_DEFAULT,
+                samplers: SAMPLERS_DEFAULT,
+                pipeline_cache: cache.load(),
+                messages: Arc::clone(&messages) as Arc<dyn MessageSink>,
+            };
+            let first = lost.is_none();
+            let (device, swapchain, reports) =
+                executor.block_on(main.run(move |main: &mut MainThread| {
+                    drop(lost);
+                    let window = main.window();
+                    let reports = window.reports();
+                    let extent = extent_of(window.size()).unwrap_or(fallback);
+                    let request = DeviceRequest { surface: Some(window), ..request };
+                    let device = make_device(backend, request)?;
+                    // A device whose swapchain failed is dropped here, on the main thread
+                    // where its surface was made, and the call returns holding nothing.
+                    let swapchain = device.create_swapchain(&SwapchainDesc { extent })?;
+                    Ok::<_, Error>((device, swapchain, reports))
+                }))??;
+            if first {
+                first_reports.set(Some(reports));
             }
-        };
-        let ran = run_on(executor, &main, &device, swapchain, &shaders, &cache, reports, options);
+            // Which driver ran, and whether the roles share a queue: what a run's record
+            // needs.
+            tracing::info!(target: LOG_TARGET, "{:?}", device.info());
+            tracing::info!(target: LOG_TARGET, "{:?}", device.capabilities().queues);
+            Ok((device, swapchain))
+        });
+        let (device, swapchain) = devices.first()?;
+        let reports = first_reports.take().expect("the first call keeps the window's reports");
+        let mut device = Some(device);
+        let ran = run_on(
+            executor,
+            &main,
+            &mut device,
+            &mut devices,
+            swapchain,
+            &shaders,
+            &cache,
+            reports,
+            options,
+        );
+        let recoveries = devices.recoveries();
+        drop(devices);
         // Step 1, which `run_on` queued already on every path that ran frames, and step 5 of
         // "Shutdown": the last device, in a main-lane call, where its surface is dropped.
         exit(&main);
@@ -507,6 +710,7 @@ fn drive(
         outcome = Outcome {
             packs: outcome.packs,
             messages: messages.count.load(Ordering::Relaxed),
+            recoveries,
             ..counted
         };
         Ok(())
@@ -516,14 +720,18 @@ fn drive(
     ran.map(|()| outcome)
 }
 
-/// Steps 4 to 7 of "What `lactose-app-client` wires" on `device`, then steps 1 to 4 of
-/// "Shutdown": every device clone but the caller's is gone when it returns. A render side
-/// whose drop outlives step 4's bound ends the process instead, in either mode.
+/// Steps 4 to 7 of "What `lactose-app-client` wires" on the device in `device`, then steps 1
+/// to 4 of "Shutdown": every device clone but the one left in `device` is gone when it
+/// returns. A paced frame that loses its device and keeps its world is recovered through
+/// `devices`, at most [`RECOVERIES`] times, and `device` then holds the device made, or the
+/// one `Unrecovered` hands back. A render side whose drop outlives step 4's bound ends the
+/// process instead, in either mode and in a recovery.
 #[expect(clippy::too_many_arguments, reason = "the run's parts, each made by `drive`")]
 fn run_on(
     executor: &Executor,
     main: &Lane<MainThread>,
-    device: &Arc<dyn Device>,
+    device: &mut Option<Arc<dyn Device>>,
+    devices: &mut DeviceMaker<'_>,
     swapchain: Box<dyn Swapchain>,
     shaders: &CookedShaders,
     cache: &PipelineCache,
@@ -533,10 +741,11 @@ fn run_on(
     let mut outcome = Outcome::default();
     let readback = matches!(options.mode, Mode::Fixed { .. }).then_some(FIXED_EXTENT);
     let world = WorldConfig::shown();
+    let made = Arc::clone(device.as_ref().expect("`drive` made the device"));
     let Wired { shown, present, frames, input, .. } = wire(
         executor,
         &**executor.platform(),
-        device,
+        &made,
         swapchain,
         shaders,
         None,
@@ -544,16 +753,12 @@ fn run_on(
         world,
         readback,
     )?;
-    // Written once the renderer's pipelines are made; a cache that cannot be written costs
-    // the next run its pipelines' time and nothing else. How this run's started is logged.
-    tracing::info!(target: LOG_TARGET, "{:?}", device.pipeline_stats());
-    if let Err(error) = device.pipeline_cache().and_then(|bytes| cache.store(&bytes)) {
-        tracing::warn!(target: LOG_TARGET, "the pipeline cache was not written: {error}");
-    }
+    store_cache(&*made, cache);
+    let mut present = Some(present);
     let mut written = Ok(());
     let ran = match &options.mode {
         Mode::Fixed { frames: steps, .. } => {
-            fixed_frames(executor, main, &**device, shown, &input, frames, *steps, &mut outcome)
+            fixed_frames(executor, main, &*made, shown, &input, frames, *steps, &mut outcome)
         }
         Mode::Paced { seconds, scale, minimised, stamps: path } => {
             let mut shown = shown;
@@ -570,7 +775,7 @@ fn run_on(
                 let info = |name, value: String| stamps::stamp(Stamp::Info(name, value));
                 info("frame_worker_count", executor.frame_worker_count().to_string());
                 info("run_job_width", executor.run_job_width().to_string());
-                info("queues", format!("{:?}", device.capabilities().queues));
+                info("queues", format!("{:?}", made.capabilities().queues));
                 info("scale", scale.map_or(1000, |scale| scale.thousandths).to_string());
                 info("tick_period_ns", TICK_PERIOD.as_nanos().to_string());
                 info("join_margin_ns", JOIN_MARGIN.as_nanos().to_string());
@@ -586,14 +791,57 @@ fn run_on(
                 }
                 epoch
             });
-            let root = paced(executor.clone(), main.clone(), shown, reports, frames, *seconds);
-            let ran = executor.block_on(executor.spawn(WorkerClass::FrameCritical, root)).and_then(
-                |result| {
-                    let (ended, counted) = result?;
-                    outcome = counted;
-                    Ok(ended)
-                },
-            );
+            drop(made);
+            let until =
+                seconds.map(|seconds| Instant::now() + Duration::from_secs(u64::from(seconds)));
+            let (mut frames, mut input) = (frames, input);
+            // A root for each device: a recovery ends a root and spawns the next over the
+            // world it kept ("Recovery").
+            let ran = loop {
+                let root = paced(
+                    executor.clone(),
+                    main.clone(),
+                    shown,
+                    reports.clone(),
+                    frames,
+                    until,
+                    core::mem::take(&mut outcome),
+                );
+                let joined = executor.block_on(executor.spawn(WorkerClass::FrameCritical, root));
+                let (paced, counted) = match joined.and_then(|result| result) {
+                    Ok(paced) => paced,
+                    Err(error) => break Err(error),
+                };
+                outcome = counted;
+                let (error, lost, kept) = match paced {
+                    Paced::Ended(ended) => break Ok(*ended),
+                    Paced::Lost { error, shown, frames } => (error, shown, frames),
+                };
+                let lost = Lost {
+                    error,
+                    shown: lost,
+                    present: present.take().expect("a root runs over a present thread"),
+                    frames: kept,
+                    input: Arc::clone(&input),
+                    device: device.take().expect("a root runs over a device"),
+                };
+                let platform = &**executor.platform();
+                match recover(executor, platform, lost, devices, shaders, None, readback) {
+                    Ok((wired, made)) => {
+                        store_cache(&*made, cache);
+                        *device = Some(made);
+                        present = Some(wired.present);
+                        (shown, frames, input) = (wired.shown, wired.frames, wired.input);
+                    }
+                    Err(Unrecovered { error, server, device: kept, stuck }) => {
+                        if stuck {
+                            unanswered(Some(&error));
+                        }
+                        *device = kept;
+                        break Ok(Ended { server, render: None, error: Some(error) });
+                    }
+                }
+            };
             // Written once the frames have ended and before the shutdown's steps, which
             // take no stamps; an error here is the run's once those steps are done.
             if let (Some(path), Some(epoch)) = (path, epoch) {
@@ -604,9 +852,12 @@ fn run_on(
     };
     // "Shutdown": step 1, `exit`, was queued as the frames ended, and step 2 was
     // `Shown::stop`, whose last present-thread call was `PresentSide::close`. Step 3: the
-    // present thread. A root that failed to join queues `exit` here.
+    // present thread, which a recovery that failed has stopped already. A root that failed
+    // to join queues `exit` here.
     exit(main);
-    drop(executor.block_on(present.stop()));
+    if let Some(present) = present {
+        drop(executor.block_on(present.stop()));
+    }
     let Ended { server, render, error } = ran?;
     let compared = match (&options.mode, &render) {
         (Mode::Fixed { dump, .. }, Some(render)) if error.is_none() => {
@@ -619,17 +870,7 @@ fn run_on(
     if let Some(render) = render
         && !drop_within(&**executor.platform(), render, BOUND)
     {
-        let error = error.as_ref().map_or_else(String::new, |error| format!(" after {error}"));
-        tracing::error!(
-            target: LOG_TARGET,
-            "the render side's drop did not end within {BOUND:?}{error}: the device is not \
-             answering"
-        );
-        // What the drop holds keeps the window, so the pump never returns
-        // (`crates/platform/README.md`, "Shutdown"): in either mode the process ends here,
-        // its teardown not run, rather than wait under the pump's warning to be killed.
-        eprintln!("lactose-app-client: the device did not answer within {BOUND:?}{error}");
-        std::process::exit(1);
+        unanswered(error.as_ref());
     }
     if let Some(server) = server {
         server.shutdown();
@@ -639,6 +880,30 @@ fn run_on(
     }
     written?;
     compared.map(|()| outcome)
+}
+
+/// Writes `device`'s pipeline cache once the renderer's pipelines are made: a cache that
+/// cannot be written costs the next run its pipelines' time and nothing else. How the
+/// device's pipelines started is logged.
+fn store_cache(device: &dyn Device, cache: &PipelineCache) {
+    tracing::info!(target: LOG_TARGET, "{:?}", device.pipeline_stats());
+    if let Err(error) = device.pipeline_cache().and_then(|bytes| cache.store(&bytes)) {
+        tracing::warn!(target: LOG_TARGET, "the pipeline cache was not written: {error}");
+    }
+}
+
+/// Ends the process where the render side's drop did not end within `BOUND`, after `error`
+/// if any: what the drop holds keeps the window, so the pump never returns
+/// (`crates/platform/README.md`, "Shutdown"). In either mode and in a recovery the process
+/// ends here, its teardown not run, rather than wait under the pump's warning to be killed.
+fn unanswered(error: Option<&Error>) -> ! {
+    let error = error.map_or_else(String::new, |error| format!(" after {error}"));
+    tracing::error!(
+        target: LOG_TARGET,
+        "the render side's drop did not end within {BOUND:?}{error}: the device is not answering"
+    );
+    eprintln!("lactose-app-client: the device did not answer within {BOUND:?}{error}");
+    std::process::exit(1);
 }
 
 /// What a run of frames leaves where it ends early with `error` and the world is still
@@ -755,26 +1020,35 @@ fn compare_last(
     Ok(())
 }
 
+/// How a paced root ends: with the frames over, or with its device lost and the world kept
+/// for [`recover`].
+enum Paced {
+    Ended(Box<Ended>),
+    Lost { error: Error, shown: Box<Shown>, frames: Frames },
+}
+
 /// The paced mode's root, on a frame-critical worker: one sleep to the next tick's deadline,
-/// one frame, until the window is closed or the run's seconds have passed. On every path
-/// `exit` is queued as the frames end and the world stopped.
+/// one frame, until the window is closed or `until` has passed, adding to `outcome`. On
+/// every path but one `exit` is queued as the frames end and the world stopped. A frame that
+/// fails with `ErrorKind::DeviceLost` and keeps `ShownKept::Shown` queues no `exit` and
+/// stops nothing: the root ends with the world unstopped, which the driver recovers.
 async fn paced(
     executor: Executor,
     main: Lane<MainThread>,
     mut shown: Shown,
     reports: WindowReports,
     mut frames: Frames,
-    seconds: Option<u32>,
-) -> Result<(Ended, Outcome)> {
-    let mut outcome = Outcome::default();
-    let until = seconds.map(|seconds| Instant::now() + Duration::from_secs(u64::from(seconds)));
+    until: Option<Instant>,
+    outcome: Outcome,
+) -> Result<(Paced, Outcome)> {
+    let mut outcome = outcome;
     let mut deadline = Instant::now();
     loop {
         if let Err(error) = executor.sleep_until(deadline).await {
             exit(&main);
             let Stopped { server, render } = shown.stop().await?;
             let ended = Ended { server: Some(server), render: Some(render), error: Some(error) };
-            return Ok((ended, outcome));
+            return Ok((Paced::Ended(Box::new(ended)), outcome));
         }
         if reports.close_requested() || until.is_some_and(|until| Instant::now() >= until) {
             break;
@@ -811,18 +1085,25 @@ async fn paced(
                 }
                 outcome.busy += u64::from(matches!(output.deferred, Some(Rendered::Busy)));
             }
+            Err(ShownError { error, kept: ShownKept::Shown(shown) })
+                if error.kind() == ErrorKind::DeviceLost =>
+            {
+                return Ok((Paced::Lost { error, shown, frames }, outcome));
+            }
             Err(failure) => {
                 exit(&main);
-                return Ok((ended(failure).await?, outcome));
+                return Ok((Paced::Ended(Box::new(ended(failure).await?)), outcome));
             }
         }
     }
     exit(&main);
     if stamps::on() {
+        // The counters since the last recovery: `show_again` starts them at zero.
         stamps::stamp(Stamp::Stats(shown.stats()));
     }
     let Stopped { server, render } = shown.stop().await?;
-    Ok((Ended { server: Some(server), render: Some(render), error: None }, outcome))
+    let ended = Ended { server: Some(server), render: Some(render), error: None };
+    Ok((Paced::Ended(Box::new(ended)), outcome))
 }
 
 #[cfg(test)]

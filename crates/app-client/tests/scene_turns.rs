@@ -142,10 +142,10 @@ fn block(mesh: &str) -> CookedAsset {
 
 /// A region of the content: its ID, its atlas cell's x, and the texture its material
 /// samples.
-struct Cell {
-    region: RegionId,
-    x: i32,
-    texture: &'static str,
+pub struct Cell {
+    pub region: RegionId,
+    pub x: i32,
+    pub texture: &'static str,
 }
 
 impl Cell {
@@ -161,7 +161,7 @@ impl Cell {
 
 /// A store over the pack of `cells`, each texture at fill 1, mounted and its layout
 /// published; the directory its packs are in; the IO pool.
-fn content(executor: &Executor, cells: &[Cell], dir: &Path) -> (Arc<Store>, CookedWorld, Io) {
+pub fn content(executor: &Executor, cells: &[Cell], dir: &Path) -> (Arc<Store>, CookedWorld, Io) {
     let mut assets: Vec<(AssetId, CookedAsset)> = Vec::new();
     let mut entries = Vec::new();
     for cell in cells {
@@ -206,7 +206,7 @@ fn content(executor: &Executor, cells: &[Cell], dir: &Path) -> (Arc<Store>, Cook
 }
 
 /// The regions of `cells`, each pinned.
-fn pinned(cells: &[Cell]) -> BTreeSet<RegionId> {
+pub fn pinned(cells: &[Cell]) -> BTreeSet<RegionId> {
     cells.iter().map(|cell| cell.region).collect()
 }
 
@@ -322,7 +322,7 @@ impl RenderSide for Recorded {
 
 /// The scene's capacities: room for everything the tests' regions name, the textures'
 /// bytes `texture_bytes`, and no more than `texture_bytes` allows.
-fn capacities(texture_bytes: u64) -> SceneDesc<'static> {
+pub fn capacities(texture_bytes: u64) -> SceneDesc<'static> {
     SceneDesc {
         static_instances: 16,
         mesh_records: 16,
@@ -479,7 +479,7 @@ impl Session {
 }
 
 /// A directory of the test's own: a test is a process of its own under nextest.
-fn directory(name: &str) -> PathBuf {
+pub fn directory(name: &str) -> PathBuf {
     let dir =
         PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name).join(std::process::id().to_string());
     std::fs::create_dir_all(&dir).unwrap();

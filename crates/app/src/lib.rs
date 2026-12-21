@@ -51,7 +51,7 @@ pub use shown::{
     Draw, Finished, FrameCounts, FrameTime, JOIN_MARGIN, KindCounts, PresentLane, PresentReport,
     PresentSide, RECORD_RESERVATION, Region, RenderSide, Rendered, SHED_DEPTH, Shown, ShownError,
     ShownFlush, ShownFrame, ShownKept, ShownOutput, ShownStats, ShownStep, ShownStop, Stopped,
-    Submitted, TARGETS, TargetIndex, build_shown,
+    Submitted, TARGETS, TargetIndex, build_shown, show_again,
 };
 pub use stream::{
     CookedWorld, HostProbe, RegionScene, SETTLE_LIMIT, StoredRegion, StreamBudget, StreamConfig,

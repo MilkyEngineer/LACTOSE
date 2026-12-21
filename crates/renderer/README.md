@@ -42,7 +42,8 @@ overflow rule; the skinning pre-pass; the heap's layout; the memory report; and 
 recovery rebuilds through. Every signature of it is final. `scene-impl` built the pools and
 tables, arrival and departure, the tag and the vacate, the heap's slots, the memory report,
 the swap of the instance record and the kinds' `validate`; `cull` built the cull, its
-compaction and indirect draws, `cull_report` and `cull_buffers`; the skinning pre-pass,
+compaction and indirect draws, `cull_report` and `cull_buffers`; `recovery` tested the
+rebuild through `Renderer::regions` (D183); the skinning pre-pass,
 `palette`, and the kinds' `encode`, `decode` and loaders are `todo!()`, each its lane's ("The
 scene's proof"). No call milestone 2's code makes reaches
 one, and a renderer made by `Renderer::new` behaves as it did.
@@ -593,9 +594,10 @@ every frame of another.
   What it writes after the renderer's drop is lost: a pass finds no region open, or the
   one the renderer left open, whose buffers the renderer destroyed and the device refuses
   writes to, and no `prepare` reads the counts. The device lives until the last sink is
-  dropped (`writers::a_sink_outlives_its_renderer`). `lactose-app` drops the render side,
-  the graph before the renderer, before `Server::shutdown` drops the world and its sink,
-  and the device's last holder after both (`crates/app/README.md`, "Shutdown").
+  dropped (`writers::a_sink_outlives_its_renderer`). `lactose-app`'s `Shown::stop` takes
+  the world's sink out and drops it while the render side still lives; the binary then
+  drops the render side, the graph before the renderer, and the device's last holder after
+  both (`crates/app/README.md`, "Shutdown" and "Recovery").
 - **The remote batch takes no count** of the open word: the writer borrows the renderer
   mutably, which keeps `prepare` out already. So a `RemoteWriter` passed to `mem::forget`
   cannot keep the renderer from preparing: its batch has no end note, and a remote batch
@@ -1081,9 +1083,8 @@ table, which already holds each instance's mesh; it adds no field to the row.
 ### The scene
 
 **Status: built** where `scene-impl` holds the rule, as is every section from here to "The
-scene's errors", and so is each rule `cull` holds; a rule `skin` or `recovery` holds is still
-theirs to build. Each
-rule names the lane whose test holds it; "The scene's proof" lists them.
+scene's errors", and so is each rule `cull` and `recovery` hold; a rule `skin` holds is still
+`skin`'s to build. Each rule names the lane whose test holds it; "The scene's proof" lists them.
 
 - A renderer has a GPU scene where `Renderer::with_scene` made it. One made by
   `Renderer::new` has none: `admit`, `palette` and `set_range` return `Unsupported`,
@@ -1808,21 +1809,33 @@ numbers the caller allocates. `HeapLayout` divides it, lowest first:
 ### Recovery
 
 Device loss leaves a renderer whose device calls return `DeviceLost` and whose counts
-still read. The recovery of architecture section 12.2 rebuilds through the entries a
+still read. The recovery of architecture section 19 rebuilds through the entries a
 first start uses, and no other:
 
 1. `Renderer::regions` on the lost renderer gives the regions it held. It calls no device.
 2. `Renderer::with_scene` on the new device, with the descriptions the first was made
    with, makes every pool empty.
-3. `Renderer::admit` for each region, with its asset set from the store again: the
-   renderer kept no handle of a carried asset, so the bytes come from where they came
-   the first time.
+3. `Renderer::admit` for each region, with its asset set given again by whoever drives the
+   renderer: the renderer kept no handle of a carried asset, so the bytes come from where
+   they came the first time.
 4. `Renderer::sink` and `ExtractState::set_sink`, and a full extract: the dynamic
    instances take slots again.
 
 Nothing of the lost renderer is carried over: slots, runs, record indices and heap slots
 are the new renderer's, as functions of the calls made on it. A palette, the range and
 the camera are given again by the frames that follow.
+
+Who makes these calls depends on who drives the renderer. A caller with no streaming
+driver follows the four steps as written: it reads `regions` from the lost renderer and
+gives each region's set again from the handles it still pins. `lactose-app-client` does
+not read `regions`. `lactose-app`'s streaming driver kept each loaded region's pinned
+table; `show_again` tells it the scene is a new one; and its next turn admits every loaded
+region at its current table, in its own order, with no look at the store (D175, D183;
+`crates/app/README.md`, "Recovery"). So the client's new scene is the one a first start
+with those regions loaded would hold. It differs from the lost scene where a pool had
+refused a region, which is offered again, and where a region was held back at an older
+table, which is offered at its current one and passed over while that table disagrees
+with one the scene holds.
 
 A renderer with a G-buffer is made again by `Renderer::with_g_buffer` at step 2, with the
 descriptions the first was made with: its pipelines, its light buffers and its bin table
@@ -3195,9 +3208,9 @@ amendment of the kind section 20 allows.
   (facade)"; "Of the scene" below). `SlotHolder::mesh` is kept and not drawn until
   `scene-impl`.
 - **The cascade pads and the boom's recheck at the latch.** Decision 5.4.
-- **Device-lost recovery.** Tested with the GPU scene it rebuilds, at milestone 3, by
-  `recovery`, through the entries "Recovery" names. `torn` is what milestone 2 has: every
-  instance is written again by its world.
+- **Device-lost recovery.** Built and tested by `recovery` (D183), through the entries
+  "Recovery" names: on null, and on native Metal after the GPU's watchdog loses the device.
+  A device of a Vulkan driver is not lost by its suite, so its recovery is not shown on one.
 - **The shadowing of the replicated copy by the prediction world's.** Milestone 4
   (decision 5.5).
 - **A forked `prepare`.** `prepare` takes no `JobContext` and resolves a frame's rows on one
@@ -3412,16 +3425,18 @@ It also owes:
 
 ### The scene's proof
 
-**Status: `scene-impl`'s and `cull`'s rows held.** `scene-design`'s proof was compile-only: the
-crate's gates, the static assertions of `src/lib.rs`, `tests/scene_values.rs`, which runs the
-bodies that are real (the index form, `Pipeline`, `HeapLayout`, `CullCounts::draw_offset`,
-`MaterialRecord::texture_word`, the sizes and the dispatch bounds), and
-`tests/scene_consumers.rs`, which compiles what each consumer writes and runs none of it.
-`scene-impl`'s rows are held by `tests/scene_frames.rs`, `tests/scene_kinds.rs`,
+**Status: `scene-impl`'s, `cull`'s and `recovery`'s rows held.** `scene-design`'s proof was
+compile-only: the crate's gates, the static assertions of `src/lib.rs`,
+`tests/scene_values.rs`, which runs the bodies that are real (the index form, `Pipeline`,
+`HeapLayout`, `CullCounts::draw_offset`, `MaterialRecord::texture_word`, the sizes and the dispatch
+bounds), and `tests/scene_consumers.rs`, which compiles what each consumer writes and runs none of
+it. `scene-impl`'s rows are held by `tests/scene_frames.rs`, `tests/scene_kinds.rs`,
 `tests/scene_records.rs`, `tests/camera.rs`, the device module `device::scene` and the crate's
 unit tests. `cull`'s rows are held by the device module `device::cull`, the null tests of
 `tests/scene_frames.rs` under "The cull", and `lactose-scene-gen`'s
-`station::each_station_counts_by_the_cull`. No test that runs reaches a `todo!()`.
+`station::each_station_counts_by_the_cull`. `recovery`'s are held by the null module
+`scene_frames::recovery` and the device module `device::recovery`. No test that runs
+reaches a `todo!()`.
 
 Each rule above is held by a test of the lane that builds it, and is written so that
 removing it fails that test. The tests are modules of the `integration` binary (D150); a
@@ -3462,7 +3477,7 @@ native Metal. The names are the lane's to choose; the mutation is what the lane 
 | The sixteen hazards | `cull`: each row of "The cull chain's hazards" where its last column says, a lagged run on the desktop or the laptop or a null test; a row marked review is held by review and not by a test, and under MoltenVK and native Metal the M1 fails none of the lagged mutants. **Done on the M1, owed on the desktop and the laptop** (`cull`): the null rows by `scene_frames`' tests; the thirteen builds in `tools/xtask/barrier-mutations.py`, whose runs under KosmicKrisp the paragraph after the hazards' table gives | Each dropped barrier, thirteen builds: rows 1, 2 and 16 one build, run with each producer lagging, and rows 6 and 8 one; a closing state left out (14); a report outside `HostRead` or read before its point (15) |
 | Skinning: the pre-pass's rule, the palettes dropped, the range's life | `skin`, device against `SkinVertex::apply` within its bound; null for the counts | A palette skinned for another bone count; a range kept after its slot is freed; a mesh change that keeps the skin |
 | The reach | `skin`, device: a character posed at its reach at the frustum's edge is drawn while a vertex is in view | The rest pose's radius as the bound |
-| Recovery's entries | `recovery`: `regions` on a lost renderer, then `with_scene`, `admit` and a full extract on a new device | A `regions` that calls the device |
+| Recovery's entries | `recovery`: `regions` on a lost renderer, then `with_scene`, `admit` and a full extract on a new device. On null, `scene_frames::recovery::a_renderer_made_again_from_its_regions_holds_the_same_tables_and_streams`: `regions` makes no device call, and the new renderer's tables and streams equal the lost one's byte for byte. On native Metal, `device::recovery::a_renderer_made_again_after_the_watchdog_s_loss_draws_what_it_drew`: the frame read back after the watchdog's loss and the rebuild equals the frame before it, byte for byte, and each is the reference's, its static block drawn again. A region admitted, released and admitted again draws what it drew (D182): `device::recovery::a_region_released_and_admitted_again_draws_what_it_drew`, on native Metal and under MoltenVK and KosmicKrisp | A `regions` that calls the device |
 | What is `Send` and `Sync` | This branch: the assertions of `src/lib.rs` | A field that is neither |
 
 It also owes, as steering and not as bounds: `scene-impl`, the cost of `admit` for
@@ -3618,7 +3633,7 @@ nothing of the G-buffer is stored, which reads no target back.
 | A provider's surface is lit as the scene's | `terrain-impl`, device: its surface in a lit frame against the reference of `crates/terrain/README.md`, "The reference": `lactose-terrain`'s `device::the_terrain_drawn_is_the_reference` | A provider's stage that packs by its own rule |
 | Six attachments and five inputs of these formats, on each backend | `cull`, its first commit: the suite's case "The G-buffer's calls" names, on null, on native Metal and under both Vulkan drivers on the M1, each input compared exactly; `colour_attachments` as the least of the four limits, by a test of the function that reads them, over limits that differ | A backend that reads an sRGB input or a byte of the normal as another value; an input declared with one channel; `colour_attachments` from `maxColorAttachments` alone |
 | The frame's bytes and formats are recorded | `measure-m3`: `Target::format`, `G_BUFFER_BYTES` and `DEPTH_BYTES` in the record, with the frame's time lit by none, 16 and 256 lights | A record that names the sketch's bytes |
-| Recovery | `recovery`: `with_g_buffer` on a new device after `with_scene`'s entries, a frame's lights given again, the first frame's motion zero | A light buffer kept from the lost device |
+| Recovery | `recovery`: `with_g_buffer` on a new device after `with_scene`'s entries, a frame's lights given again, the first frame's motion zero. On null, `scene_frames::recovery::a_lit_renderer_made_again_gives_its_lights_again_and_starts_with_no_motion`: the first frame lit by no light and its motion record its own camera's with a step of zero, the next given the same set holding the same records in the new device's light buffer. On native Metal, `device::recovery::a_renderer_made_again_after_the_watchdog_s_loss_draws_what_it_drew`: the bin table read back after the rebuild, the new device's, holds the light given again | A light buffer kept from the lost device; a first frame's motion from the lost renderer's camera |
 | What is `Send` and `Sync` | This branch: the assertions of `src/lib.rs` | A recorder that is not `Send` |
 | `SurfaceSample` is frozen | This branch: `tests/lit_consumers.rs` destructures all eight fields with each one's type and holds the 56 bytes and, the type being `repr(C)`, each field's offset | A field added, removed, renamed, retyped or moved, which fails that file's build |
 | The pass's colour is 32 bytes | This branch: the static assertions of `src/lib.rs`, that the five formats with each format `Target::lit_format` takes are 32 bytes and that it refuses `Rgba16Float` | A `Target::format` that takes the six past 32 bytes, or a `Target::lit_format` that takes a 16-bit float target, each of which is the planner's to rule on ("The G-buffer") |

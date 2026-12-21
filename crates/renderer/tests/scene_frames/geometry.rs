@@ -18,10 +18,10 @@ use lactose_rhi_api::{
 
 use super::*;
 
-mod lighting;
+pub(super) mod lighting;
 
 /// A logged null of six colour attachments, the least `with_g_buffer` takes.
-fn six() -> Arc<Logged> {
+pub(super) fn six() -> Arc<Logged> {
     Logged::of(Capabilities { colour_attachments: 6, ..Capabilities::LEAST })
 }
 

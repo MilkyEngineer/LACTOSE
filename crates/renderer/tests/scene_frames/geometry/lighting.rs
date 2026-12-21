@@ -66,7 +66,7 @@ fn lit<'a>(
 }
 
 /// A rig of a renderer `with_g_buffer` made with the lighting, of `lights` a frame.
-fn lit_rig(device: Arc<Logged>, lights: u32) -> Rig {
+pub(in crate::scene_frames) fn lit_rig(device: Arc<Logged>, lights: u32) -> Rig {
     let stages = g_buffer_stages(&*device);
     let lighting = lighting_stages(&*device);
     Rig::made(device, every_pipeline, Some(&lit(&stages, &lighting, lights)))
@@ -81,7 +81,7 @@ fn pipeline(lines: &[String], label: &str) -> String {
 }
 
 /// The light buffer the frame's lighting draw pushes, the region's.
-fn lights_of(frame: &Frame) -> String {
+pub(in crate::scene_frames) fn lights_of(frame: &Frame) -> String {
     let pass = frame.pass("cheddar::geometry");
     let pushed = pass.iter().rev().find_map(|line| line.strip_prefix("push_address 8 "));
     let pushed = pushed.expect("the lighting's push of the lights");
@@ -509,7 +509,7 @@ fn with_g_buffer_refuses_the_lighting_s_rows_and_leaves_nothing_made() {
 }
 
 /// A point light of `range` at `x` metres along the camera's cell's `x` axis.
-fn light(x: f32, range: f64) -> PlacedLight {
+pub(in crate::scene_frames) fn light(x: f32, range: f64) -> PlacedLight {
     let one = Scalar::from_f64(1.0);
     let position = RenderPosition { cell: [0; 3], offset: [x, 0.0, 0.0] };
     PlacedLight {
@@ -520,7 +520,10 @@ fn light(x: f32, range: f64) -> PlacedLight {
 
 /// The header and the records the frame's light buffer holds, read from the bytes the
 /// host wrote to the buffer its lighting draw pushes.
-fn held(device: &Logged, frame: &Frame) -> (LightHeader, Vec<[u8; 64]>) {
+pub(in crate::scene_frames) fn held(
+    device: &Logged,
+    frame: &Frame,
+) -> (LightHeader, Vec<[u8; 64]>) {
     let bytes = device.written_to(&lights_of(frame));
     let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("a word"));
     let float = |at: usize| f32::from_bits(word(at));
@@ -537,7 +540,7 @@ fn held(device: &Logged, frame: &Frame) -> (LightHeader, Vec<[u8; 64]>) {
 }
 
 /// The bytes of the records of `lights`, as `LightRecord::of` makes them.
-fn records(lights: &[PlacedLight]) -> Vec<[u8; 64]> {
+pub(in crate::scene_frames) fn records(lights: &[PlacedLight]) -> Vec<[u8; 64]> {
     lights.iter().map(|light| LightRecord::of(light).expect("a light").to_bytes()).collect()
 }
 
@@ -551,7 +554,7 @@ fn counts(renderer: &Renderer) -> (u64, u64, u64, u64) {
 
 /// The next frame of `rig` calls `lights` with each of `sets` in turn, `ambient` and
 /// `exposure` theirs, and checks each call's result against `results`.
-fn hand_over(
+pub(in crate::scene_frames) fn hand_over(
     rig: &mut Rig,
     sets: Vec<(Vec<PlacedLight>, f32)>,
     results: Vec<std::result::Result<LightStats, ErrorKind>>,
@@ -566,7 +569,7 @@ fn hand_over(
     }));
 }
 
-fn stats(given: u32, lit: u32, unlit: u32, dropped: u32) -> LightStats {
+pub(in crate::scene_frames) fn stats(given: u32, lit: u32, unlit: u32, dropped: u32) -> LightStats {
     LightStats { given, lit, unlit, dropped }
 }
 

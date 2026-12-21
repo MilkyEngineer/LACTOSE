@@ -23,8 +23,9 @@ wires").
 | `GAME`, `InMemory`, `Frames`, `REGION` | The game: `game-sim`'s registration with `game_sim::scene` as its sessions, so a join spawns the scene's seven orbiting rows. The bundle of one region, an empty baseline and one asset, built in memory with its table pinned against a published set of the binary's own; the input of each tick, that bundle and player 1's join in the first. The binary's own run is `Directed` over `CookedWorld::empty()` and streams nothing ("Usage") |
 | `CookedShaders`, `PipelineCache` | The five stages read from the cooked shaders' directory, each of the backend's extension (`<source>.<entry>.msl` or `<source>.<entry>.spirv`, `Backend::shader_extension`); the pipeline cache file, read into the device's request where it is a regular file of at most 64 MiB, and written back through a file created new beside it, by a rename over the old file, once the renderer's pipelines are made ("Usage") |
 | `wire`, `Wired`, `PresentBarrier` | Steps 4 to 6 of "What `lactose-app-client` wires" on any device and swapchain: what the binary and the null tests both run. Its caller gives the world's content, a `CookedWorld` and a `SceneDesc` or none: the binary and the null tests give `CookedWorld::empty()` and no scene. `Wired::barrier`, which the shutdown does not need, holds the present lane to one use: `PresentBarrier::passed` queues a no-op there, which runs once every earlier call has been replied to and which the null tests await before they name a step |
+| `DeviceMaker`, `recover`, `Lost`, `Unrecovered`, `RECOVERIES` | The run's device maker: one closure, called for the first device and at each recovery, with the count of recoveries. The recovery of a run after a lost device, on any device the maker makes: what the binary and the tests both run. What the lost frame left; what a recovery that did not happen leaves the shutdown; the most recoveries a run makes ("Recovery") |
 | `install_log` | The binary's log as the process's `tracing` subscriber, every event at `INFO` or above to stderr, with the recorders' layer of "Stamps" where the run takes them; whether it installed it, which it does only as the process's first subscriber |
-| `run`, `Options`, `Backend`, `Mode`, `Outcome` | `main`'s run: the window and its pump on the main thread; on a driver thread of its own the executor, the pack set mounted (D136), the device and the swapchain in a main-lane call, `wire`, the frames, and the shutdown in the order of `crates/platform/README.md`, "Shutdown", on every path that made a device |
+| `run`, `Options`, `Backend`, `Mode`, `Outcome` | `main`'s run: the window and its pump on the main thread; on a driver thread of its own the executor, the pack set mounted (D136), the device and the swapchain in a main-lane call, `wire`, the frames, and the shutdown in the order of `crates/platform/README.md`, "Shutdown", on every path that made a device; a paced run recovers after a lost device ("Recovery"); `Outcome` holds what the run counted, `recoveries` among it |
 | `reference` | Decision 5.1's CPU reference (`MARGIN`, `reference`, `compare`, `Counts`, `surely_drawn`, `dump`) |
 
 ## Usage
@@ -96,6 +97,96 @@ the layers.
 | Variable | Effect |
 |---|---|
 | `LACTOSE_CRASH_DIR` | The crash directory, as `lactose-app-headless`'s |
+
+## Recovery (architecture section 19; D183)
+
+A paced run whose frame fails with `ErrorKind::DeviceLost` and keeps `ShownKept::Shown`
+makes its device again and goes on, with the world kept. Nothing else is recovered: any
+other error, a failure that kept less, and a loss in the fixed-frame mode end the run as
+they did.
+
+```rust
+pub const RECOVERIES: u32 = 3;
+
+pub struct DeviceMaker<'a> { /* the closure, and the recoveries it has served */ }
+
+impl<'a> DeviceMaker<'a> {
+    pub fn new(
+        make: impl FnMut(Option<Arc<dyn Device>>) -> Result<(Arc<dyn Device>, Box<dyn Swapchain>)>
+            + 'a,
+    ) -> Self;
+    pub fn first(&mut self) -> Result<(Arc<dyn Device>, Box<dyn Swapchain>)>;
+    pub fn recoveries(&self) -> u32;
+}
+
+pub struct Lost {
+    pub error: Error,
+    pub shown: Box<Shown>,
+    pub present: PresentThread<Box<dyn PresentSide>>,
+    pub frames: Frames,
+    pub input: Arc<LatestSample>,
+    pub device: Arc<dyn Device>,
+}
+
+pub struct Unrecovered {
+    pub error: Error,
+    pub server: Option<Server>,
+    pub device: Option<Arc<dyn Device>>,
+    pub stuck: bool,
+}
+
+pub fn recover(
+    executor: &Executor,
+    platform: &dyn Platform,
+    lost: Lost,
+    devices: &mut DeviceMaker<'_>,
+    shaders: &CookedShaders,
+    scene: Option<&SceneDesc<'_>>,
+    readback: Option<Extent>,
+) -> core::result::Result<(Wired, Arc<dyn Device>), Unrecovered>;
+```
+
+- **The maker** is one closure for the run: a closure and no trait, while the one caller
+  that makes a device names its backend (D158, D183). `first` calls it with `None`.
+  `recover` calls it with the last reference to the lost device. The closure drops that
+  reference, then makes the next device and its swapchain, and where it fails it returns
+  holding no device. The binary's closure does all of it in one main-lane call, builds its
+  `DeviceRequest` anew each time, with the pipeline cache read again and the run's one
+  message sink, and keeps the window's reports from its first call.
+- **The order** `recover` keeps. It is called off the workers and queues no `exit`:
+  1. `Shown::stop` on `lost.shown`, which ends in order on a lost device and takes the
+     world's outputs out: step 2 of `crates/platform/README.md`, "Shutdown".
+  2. `PresentThread::stop`, and the present side it hands back dropped: step 3.
+  3. The render side dropped on a thread of its own, within the bound the shutdown gives
+     that drop (`BOUND`, `src/run.rs`): step 4.
+  4. Where the run has made `RECOVERIES` recoveries, `Unrecovered` with `lost.error`, the
+     `Server` and the lost device.
+  5. The maker, given `lost.device`, by then the lost device's last reference: step 5, and
+     step 2 of `crates/app/README.md`, "What `lactose-app-client` wires".
+  6. The render side and the present side made on the new device, with the `LatestSample`
+     that was kept, and a new present thread: that list's steps 4 and 5. `scene` and
+     `readback` are those `wire` was given.
+  7. `lactose_app::show_again` over the kept `Server`. The `Wired` it gives holds the
+     `Frames` that were kept, so the game's input goes on tick by tick.
+- **What `Unrecovered` leaves** is what "Shutdown" still owes: the `Server` for
+  `Server::shutdown`, and a device whose last reference it is, for a main-lane drop. That
+  is the lost device where the maker was not called, the new one where step 6 or 7 failed,
+  and none where the maker failed. There is no `Server` where `Shown::stop` or `show_again`
+  failed and dropped it. `stuck` says the render side's drop outlived its bound: its thread
+  holds the device and the window, and the binary ends the process as it does at a shutdown
+  that meets the same.
+- **The first frame after a recovery** is a first frame, as a run's first is: its pass is
+  full and it has no earlier tick to pair with. From the second on, a frame's pair is the
+  last two ticks, as in a run that lost nothing.
+- **What is kept, and what is not.** Kept: the world, the streaming driver's tables, the
+  `Frames`, the `LatestSample`, the message sink and its count. Not kept: `ShownStats`,
+  which start again; every pipeline, which the new device makes again from the cache file;
+  and on Metal the lost device's memory, where its drop leaked
+  (`crates/rhi-metal/README.md`, "Loss").
+- **The bound** is a count for the run, with no clock. A device lost a fourth time ends
+  the run with that loss's error, and the shutdown completes.
+- `Outcome::recoveries` counts them. Each is logged at `warn` on `LOG_TARGET` with its
+  error, its frame and its time.
 
 ## The fixed-frame mode (decision 5.1)
 
@@ -219,6 +310,10 @@ Threads are numbered as each first stamps. A record is a frame's job from its st
 |---|---|
 | Criterion 3(c) | `tests/recorded.rs`, `a_shown_world_on_null_hashes_as_the_world_unshown`, listed in `[harness]` with its `::physics` stream: 48 steps of the scene on `lactose-rhi-null` with one queue, through drawn, hidden and held frames and the extent going E1, hidden, E2, E1, each step beside the same world built by `build_server` and stepped by `Server::step`; the hashes are equal at every tick, and the shown world's, with its physics snapshot's, are recorded under the runner's session |
 | The run on null | `tests/null.rs`, on one queue and on several, through a device and a swapchain that note every refusal: the extent E1, hidden, E2 and E1 again, every frame drawn and queued; presents stalled over E1, E2 and E1 again, which holds frames on one queue and drops them with a present queue of its own, and sheds none, since null reports no display time; the stall let go and frames queued again; nothing refused but the presents and resizes null holds as pending past the stall, and no message. A step whose name is asserted waits until every present call so far has made its last swapchain call and then for a no-op queued on the present lane behind them, which runs once each has been replied to (`Run::settled`), so no name rests on a pace. With every second present call's acquire answered with no image, so that the call makes no submit and, on several queues, its target's release meets no acquire, the frames that draw that target again take it back from `Undefined` and null refuses nothing (verification row 230), each step settled so every frame but the hidden one is queued. Every target the render side made, at E1, E2 and E1 again, is destroyed (`retired-never-destroyed`); with the make of the new target at the change to E2 refused, that frame is torn, every later one drawn, and every target made destroyed, nothing refused (`r3-m3-slot-kept`, the retired image left in its slot). With every present's read kept pending until a wait sees it, on each layout, each frame that takes a target back waits for its last read, and null refuses nothing (`render-no-ready`). With the fixed-frame mode's readback at E1, the last frame's placements, those extract handed the renderer, hold the scene's seven instances (`scene-six-rows`, a join suppressed), and a last frame at E2 reads none (`readback-any-extent`); null runs no shader, so the device run holds the records to them. A clean shutdown logs no warning on any thread, its capture the process's subscriber (the renderer's drop's wait restored fails it, and a present side's `close` that destroys its timeline twice, which warns on the present thread). A lost device ends the next step with `DeviceLost`, and what the failure kept shuts down. A frame that waits for a region and one torn by a refused submit are not reached on null, whose control offers a loss and a stall of presents alone: `lactose-app`'s `tests/frame/states.rs` drives both over a scripted render side |
+| The recovery on null | `tests/recovery.rs`, on `lactose-rhi-null`, where a readback's pixels prove nothing (null moves no bytes for an image copy) and the records and placements read back through buffers are the evidence. On each layout: frames drawn, the device lost, the step failed with `DeviceLost` and the world kept, `recover` over a `DeviceMaker` of null devices that send to one sink, and frames drawn on the new device; inside the closure, once it dropped the reference it was given, no clone of the lost device is left, the run's nor null's own; the recovery counted and logged at `warn`, nothing said, and the shutdown after it logs no warning. With a scene over `tests/scene_turns.rs`'s content, two regions pinned: the first turn after the recovery admits both to the new renderer, with no look at the store (the driver's `looks` and the store's `ResidencyStats` unchanged) and no readmission counted. On each layout against a control run that lost nothing, at the same ticks: the fixed-frame readback's placements, records, camera and fraction equal from the second frame after the recovery to the fourth; the first pairs its tick's snapshot with itself, each live instance's previous placement its current and that the control's current, where the control moves an instance. Three recoveries of devices each lost at its first frame, and the fourth `recover` gives `Unrecovered` with `DeviceLost`, the world and the lost device's last reference, the maker not called; a maker that fails gives its error, the world and no device; each shutdown completes |
+| The recovery on the paced path | `tests/recovery/paced.rs`, on `lactose-rhi-null`, frames through `Shown::frame` on a frame-critical root as `paced` drives them, `ShownKept::Shown` handed back across the root's join and `recover` called off the workers. On each layout: with one frame worker and with two, a loss between two paced frames fails the next with `DeviceLost` and the world kept, the recovery lets every clone of the lost device go and keeps the `LatestSample`, and paced frames on the new device draw; with one, two and four frame workers at eight seeds, four losses each from another thread at a moment of a paced frame between 0.2 and 50.2 ms into its root, three recovered and the fourth giving `Unrecovered`, not stuck, with the world and the lost device's last reference, no device left after; a loss while hidden failing a shown frame after the hidden ones, a recovery whose first frames are hidden drawing once shown; and a recovery whose render side or present side cannot be made, here with shaders other than `wire`'s, giving `Unrecovered` with `InvalidData`, the world and the new device's last reference, the lost device let go and nothing counted. The binary's maker closure's order and `run_on`'s loop over devices are held by review alone; `lactose-platform`'s window case `a_device_lost_on_the_window_is_made_again_on_it_and_presents` holds that order on a window, on native Metal, in its own code. No test of this crate reaches either |
+| The recovery on native Metal | `tests/recovery/metal.rs`, on `MetalDevice::headless` devices a `DeviceMaker`'s closure makes, run by the Metal step of `cargo xtask gpu` (`recovery::metal::`). Each loss is one gated graphics submit the GPU's watchdog fails, the run's frames waited for before it, so the lost device's drop leaks nothing. A run lost after three frames, through a clone of its device the test holds and drops before the step, against a control run that lost nothing, at the same ticks: the step fails with `DeviceLost` and the world kept, the recovery is counted, and no clone of the lost device is left in the closure; the first frame after it is a first frame, as on null; the second and third frames' fixed-frame readbacks equal the control's, pixels byte for byte with the placements, records, camera and fraction, and the control's frame is not one colour; no device said anything. Row 237's Metal layer: a present whose submit waits on a point a gated graphics submit promises, passed on once the watchdog has failed that submit, returns `DeviceLost` and takes no present id; the next step fails with `DeviceLost`, the run recovers, and the three frames after it are drawn and each presented `Shown`, nothing said |
+| A present stale or refused, on each backend | `a_stale_present_resizes_and_a_refused_one_is_skipped`, run on null in `tests/recovery.rs`, on `MetalDevice::headless` in `tests/recovery/metal.rs`, and on `VulkanDevice::headless` in `tests/recovery/vulkan.rs` (the Vulkan step, `recovery::vulkan::`, under each driver that offers a headless surface; one that offers none skips it, said so), through `tests/support.rs`'s wrapper of the backend's swapchain: a present answered `Stale` until a resize, after which the next present call resizes before its acquire and its present is `Shown`; and a present refused by `Rule::State`, an error other than a loss, which skips the present while the frame is drawn and the step goes on, the next call presenting, `Shown`; no device said anything. Row 237's backend half is `lactose-rhi-vulkan`'s `a_present_refused_with_nothing_enqueued_is_stale_until_a_resize` |
 | The present side | `tests/present.rs`, `ClientPresent` alone on null with targets the test draws, at E1, E1, E2, E2, E1, E1 in turn: the swapchain resized at the first call and at each change of extent and at no other, and each image a slot held destroyed, which null refuses while a slot holds it, once its successor's read is reached. Through a device that notes every refusal and every wait for a read, and can hold the GPU behind a given read: on several queues, each target released toward the present role by a frame nothing has observed, the present's submit waits for it (`present-no-wait`); with every present's read kept pending, targets 0, 1 and 0, each a new image at one extent, the third call's slot written behind the first read (`slot-no-wait`, `uuwp-used`); a present refused as pending made by the next call with the image it acquired (`pending-present-forgotten`), and one refused by another rule, or a present encoder that cannot be made, failing its call and made by the next call the same way (`refused-present-forgotten`, `encoder-fail`); targets 0 and 1 drawn again behind their reads, the second's present refused as pending, then a new image in slot 0, whose write waits for the read of the last present that declared that slot, the third call's, not the first's (`slot-wait-stale`); with the GPU held one present behind the last, targets 0 and 1 in turn, each a new image, every call presenting and each write waiting for the read of the call before last, where a side whose write waits for the last read presents nothing past the second call (`slot-wait-last`); a resize into a full image table failing with `ResourceExhausted`, after which the next call acquires anew (a side that kept the given-up image is refused, `Rule::Swapchain`, as is one that keeps a refused present's encoder free without its reset, `unsubmitted-spare-unreset`); `close` destroys the sampler it made, with no refusal; and the encoders, counted as the device makes them: with every read reached as a call begins, one for 40 calls, where a side that drops each call's encoder makes 40 (`drop-each-call`); with every read kept pending, four for 40 calls, each call past the bound waiting for the oldest one's read, where a reset before its read is reached is refused as pending and fails the call (`reset-before-reached`) and a side that makes one past its bound makes 39 (`bound-ignored`); the bound's wait for the oldest read alone, read 1 at the fifth call and read 2 at the sixth, where a side that waits for its newest waits for 4 and 5 (`bound-waits-for-newest`); the bound's wait timed out, the call presenting and acquiring nothing and the next presenting, where a side that goes on resets a pending encoder (`bound-ignores-timeout`) and one that acquires before its wait acquires twice (`bound-after-acquire`); the reach a call's own waits learn carried to its take, two encoders where a new image's slot wait reaches the first read and one where the resize's does, where a side that drops either reach makes one more (`slot-wait-no-reach`, `resize-wait-no-reach`, `no-reach-after-last-waits`); a present refused, by a rule and as pending, giving its encoder back reset to the next call, three made, where a side that drops it or keeps it as submitted makes four (`unsubmitted-dropped`, `unsubmitted-kept`); a device lost with four held, the next call failing with `DeviceLost` and making none, and `close` returning; and a closed side holding nothing of the device, which goes once every other holder does, where a `close` that leaves its encoders keeps it (`close-keeps-encoders`). The encoder that cannot be made is the first call's, since every later call reuses one. `src/present.rs`'s unit tests take the encoders alone on null: every one whose read is reached reset and kept free at once, not the oldest alone (`settle-front-only`), and none before null has seen its read, each settle's refusal counted once (`settle-keeps-refused-free`); at the bound none made, the oldest's refused reset keeping it (`take-drops-on-failed-reset`); and a bound that waits below it fails seven of these tests (`behind-ignores-spare`, recast, since the spare it guarded is gone). Null cannot show five mutants: what a kept encoder holds of a swapchain, since null's destroy and resize see no encoder (`no-head-settle`, reset only at a take); the order of `close`, since null's drops never wait (`close-clears-before-drop`); and the reset of a lost device's encoders before their drop, which neither backend's drop waits for on a lost device, so that no backend shows it either (`no-forget-if-lost`, `lost-without-reset`, and `forget-only-unstamped`, which with stamps on is `no-forget-if-lost`). `cargo xtask gpu --client` runs the side on each M1 driver (`tools/xtask/README.md`, "GPU runs"), and fails a run whose side counts a refused reset |
 | The count | `src/present.rs`'s unit tests of the count, over scripted display-time reports and timeline values: no source; a present still behind the GPU; a report that covers every earlier present; the count rising one a frame; a report of an id never made here |
 | The reference and the command line | `src/reference.rs`'s unit tests: the clear colour refused at a pixel inside one triangle near another's edge, and accepted near an edge inside none; the records held to the placements slot for slot and bit for bit, a moved placement, an offset's zero written negative, two slots swapped, a live slot unwritten, one live that extract left free and a record short each refused. `src/run.rs`'s: step 4's drop waited for within its bound and left past it (`drop-unbounded`). `src/main.rs`'s: a flag given twice, and both modes, refused; the paced flags taken, each refused beside `--fixed`, and a time scale of zero refused; `--extra-present-passes` zero unless given, taken in both modes, and refused given twice or not a number; `--adapter` none unless given, taken in both modes, and refused given twice, empty or without its name; `--backend` the default unless given, with the default's cache, taken in both modes with its own cache unless one is named, and refused given twice, empty, unknown or without its name; `src/run.rs`'s: an empty `Options::adapter` refused with `InvalidData`, and `Backend::Metal` refused `Unsupported` off macOS and taken on it, each backend's shader extension and cache file its own. That a cache the other backend sealed starts the device's empty, with no error, is the backends': the suite's `cache_corrupt_truncated_or_foreign_starts_empty` on each, which opens a seal of another identity, and `lactose-rhi-metal`'s `a_cache_another_backend_sealed_is_rejected`, a seal of Vulkan's shape. That a name no adapter's contains ends the binary with `NotFound` and exit 1 is shown on the device by every `cargo xtask gpu --client`, whose run given an adapter no device has passes on that alone, and the device choice itself is `lactose-rhi-vulkan`'s. `src/stamps.rs`'s: each kind of stamp written as its line, a frame that drew named by what its present did, a subscriber set before `install_log` leaving the recorders absent, and, in the one test that sets the flag, nothing kept while it is unset or after the stamps are taken, and another thread's stamp kept while it is set. That a site costs nothing more than the flag's load while it is unset is by reading. `frame-pace` itself reads the file (`tools/xtask/src/pace.rs`'s unit tests) |

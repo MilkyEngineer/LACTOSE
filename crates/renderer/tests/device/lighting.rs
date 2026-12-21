@@ -49,19 +49,19 @@ use crate::common::{PATIENCE, REGION, TARGET, executor, in_job, key, world_pass}
 
 /// Wider than high, so that the bins' columns and rows and `surface_point`'s two axes are
 /// each held at a pixel size of their own.
-const EXTENT: Extent = Extent { width: 96, height: 64 };
+pub(super) const EXTENT: Extent = Extent { width: 96, height: 64 };
 
-const PROJECTION: Projection = Projection { fov_y: 1.0, near: 0.1, far: 100.0 };
+pub(super) const PROJECTION: Projection = Projection { fov_y: 1.0, near: 0.1, far: 100.0 };
 
 /// At yaw and pitch zero the eye is this far from the pivot along `+Z`, and looks along
 /// `-Z` at the wall through the pivot.
-const BOOM: f32 = 6.0;
+pub(super) const BOOM: f32 = 6.0;
 
 /// The view's range: past every surface and light of the scenes.
-const RANGE: f32 = 1000.0;
+pub(super) const RANGE: f32 = 1000.0;
 
 /// The lit target's clear, `shader::CLEAR`, in `TARGET`'s bytes.
-const LIT_CLEAR: [u8; 4] = [0, 0, 0, 255];
+pub(super) const LIT_CLEAR: [u8; 4] = [0, 0, 0, 255];
 
 /// The scene's origin: on the boundary between cells 0 and 1 along `x`, so that the camera
 /// is in cell 1 and every light left of the pivot is in cell 0, another cell than the
@@ -268,7 +268,7 @@ fn kind(mesh: &str) -> &'static Kind {
     KINDS.iter().find(|kind| kind.mesh == mesh).expect("a mesh of the test's")
 }
 
-fn assets() -> Vec<UntypedHandle> {
+pub(super) fn assets() -> Vec<UntypedHandle> {
     let mut assets = vec![
         handle("lit/lean-u.texture", texture(LEAN_U)),
         handle("lit/lean-v.texture", texture(LEAN_V)),
@@ -294,10 +294,10 @@ const UNTURNED: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
 
 /// An instance of the test's: its mesh, its place in metres from [`ORIGIN`] and its turn.
 #[derive(Clone, Copy)]
-struct Placed {
-    mesh: &'static str,
-    at: [f64; 3],
-    rotation: [f32; 4],
+pub(super) struct Placed {
+    pub(super) mesh: &'static str,
+    pub(super) at: [f64; 3],
+    pub(super) rotation: [f32; 4],
 }
 
 /// The reference scene: the wall, the tilted metal quad and the two-sided quad seen from
@@ -325,7 +325,7 @@ const HIDDEN: usize = 28;
 /// along a row, a column or a diagonal, share a mesh and a material; the instance at row
 /// 3, column 3 brought a metre nearer and 0.8 m along `x`, where it hides part of its
 /// neighbour to the right and nothing of the rest.
-fn emissive_scene() -> Vec<Placed> {
+pub(super) fn emissive_scene() -> Vec<Placed> {
     const MESHES: [&str; 4] = ["lit/red.mesh", "lit/cyan.mesh", "lit/yellow.mesh", "lit/blue.mesh"];
     let mut scene: Vec<Placed> = (0..64)
         .map(|n| {
@@ -340,13 +340,13 @@ fn emissive_scene() -> Vec<Placed> {
 }
 
 /// The position `at` metres from `origin`, `cells` cells further along `x`.
-fn placed_at(origin: [f64; 3], at: [f64; 3], cells: i32) -> RenderPosition {
+pub(super) fn placed_at(origin: [f64; 3], at: [f64; 3], cells: i32) -> RenderPosition {
     let mut position = position(core::array::from_fn(|a| origin[a] + at[a]));
     position.cell[0] += cells;
     position
 }
 
-fn rows(scene: &[Placed], cells: i32) -> Vec<InstanceRow> {
+pub(super) fn rows(scene: &[Placed], cells: i32) -> Vec<InstanceRow> {
     scene
         .iter()
         .enumerate()
@@ -372,7 +372,7 @@ fn colour([r, g, b]: [f64; 3]) -> Vec3 {
 
 /// A light at `at` metres from [`ORIGIN`], `cells` cells further along `x`, unturned: a spot
 /// points along `-Z`, at the wall.
-fn light_at(at: [f64; 3], cells: i32, light: Light) -> PlacedLight {
+pub(super) fn light_at(at: [f64; 3], cells: i32, light: Light) -> PlacedLight {
     let position = placed_at(ORIGIN, at, cells);
     PlacedLight { transform: RenderTransform { position, rotation: UNTURNED }, light }
 }
@@ -409,7 +409,7 @@ fn sixteen(cells: i32) -> Vec<PlacedLight> {
     lights.into_iter().map(|(at, light)| light_at(at, cells, light)).collect()
 }
 
-fn records(lights: &[PlacedLight]) -> Vec<LightRecord> {
+pub(super) fn records(lights: &[PlacedLight]) -> Vec<LightRecord> {
     lights.iter().filter_map(LightRecord::of).collect()
 }
 
@@ -417,17 +417,17 @@ fn records(lights: &[PlacedLight]) -> Vec<LightRecord> {
 
 /// A frame's set of lights: the lights, the ambient and the exposure.
 #[derive(Clone)]
-struct Set {
-    lights: Vec<PlacedLight>,
-    ambient: [f32; 3],
-    exposure: f32,
+pub(super) struct Set {
+    pub(super) lights: Vec<PlacedLight>,
+    pub(super) ambient: [f32; 3],
+    pub(super) exposure: f32,
 }
 
-struct Rig {
-    renderer: Renderer,
-    graph: RenderGraph,
+pub(super) struct Rig {
+    pub(super) renderer: Renderer,
+    pub(super) graph: RenderGraph,
     input: LatestSample,
-    target: ImageHandle,
+    pub(super) target: ImageHandle,
     extent: Extent,
     tick: u32,
     next: Option<Vec<InstanceRow>>,
@@ -437,10 +437,10 @@ struct Rig {
 
 /// What a frame read back: the latched view, the lit target's pixels and the bin table
 /// where they were read, and the plan's memory for the five targets and the depth.
-struct Read {
-    view: ViewData,
-    pixels: Vec<[u8; 4]>,
-    bins: Vec<LightBin>,
+pub(super) struct Read {
+    pub(super) view: ViewData,
+    pub(super) pixels: Vec<[u8; 4]>,
+    pub(super) bins: Vec<LightBin>,
     memory: [Option<TransientMemory>; 6],
 }
 
@@ -535,7 +535,7 @@ fn made(
 impl Rig {
     /// A lit rig of a capacity of `lights` lights, its target `extent`, the `rig`th of the
     /// rigs that live at once on `device`.
-    fn new(device: &Arc<dyn Device>, extent: Extent, lights: u32, rig: u32) -> Self {
+    pub(super) fn new(device: &Arc<dyn Device>, extent: Extent, lights: u32, rig: u32) -> Self {
         let (renderer, ..) = made(device, Some(lights), rig);
         let graph = RenderGraph::new(Arc::clone(device), &GraphDesc { jobs: 2, plans: 4 })
             .expect("a graph");
@@ -555,7 +555,7 @@ impl Rig {
         Self { renderer, graph, input, target, extent, tick: 0, next: None, set: None }
     }
 
-    fn device(&self) -> &Arc<dyn Device> {
+    pub(super) fn device(&self) -> &Arc<dyn Device> {
         self.renderer.device()
     }
 
@@ -577,11 +577,16 @@ impl Rig {
         self.next = Some(rows);
     }
 
-    /// Admits the test's region and carries frames until nothing is pending.
-    fn arrive(&mut self, ctx: &mut JobContext<'_>, pivot: RenderPosition) {
-        let assets = assets();
+    /// Admits the test's region, its set `assets`, and carries frames until nothing is
+    /// pending.
+    pub(super) fn arrive(
+        &mut self,
+        ctx: &mut JobContext<'_>,
+        pivot: RenderPosition,
+        assets: &[UntypedHandle],
+    ) {
         self.renderer
-            .admit(&RegionArrival { region: REGION, assets: &assets })
+            .admit(&RegionArrival { region: REGION, assets })
             .expect("the region is admitted");
         for frame in 0.. {
             if self.renderer.scene_stats().pending == 0 && frame > 0 {
@@ -699,7 +704,12 @@ impl Rig {
     }
 
     /// A frame from `pivot`, its lit target and bin table read back where `read` is set.
-    fn frame(&mut self, ctx: &mut JobContext<'_>, pivot: RenderPosition, read: bool) -> Read {
+    pub(super) fn frame(
+        &mut self,
+        ctx: &mut JobContext<'_>,
+        pivot: RenderPosition,
+        read: bool,
+    ) -> Read {
         let (recorded, backs, memory) = self.record(ctx, read);
         let (point, view) = self.send(recorded, pivot);
         let device = Arc::clone(self.device());
@@ -739,7 +749,7 @@ impl Rig {
         Read { view, pixels, bins, memory }
     }
 
-    fn finish(self) {
+    pub(super) fn finish(self) {
         let device = Arc::clone(self.device());
         let Self { renderer, graph, target, .. } = self;
         drop(graph);
@@ -753,7 +763,7 @@ impl Rig {
 /// still catches a wait inside a frame: each rig makes 58 pipelines, which GPU-assisted
 /// validation instruments one by one, and the first compile of the lighting's stages in a
 /// process has run past the bound under Metal's shader validation on a loaded machine.
-fn run<const N: usize>(
+pub(super) fn run<const N: usize>(
     test: &str,
     body: impl FnOnce(&mut JobContext<'_>, &Arc<dyn Device>, [Rig; N]) + Send + 'static,
 ) {
@@ -772,7 +782,7 @@ fn run<const N: usize>(
 }
 
 /// The pivot `cells` cells along `x` from the scene's origin.
-fn pivot(cells: i32) -> RenderPosition {
+pub(super) fn pivot(cells: i32) -> RenderPosition {
     placed_at(ORIGIN, [0.0; 3], cells)
 }
 
@@ -782,13 +792,25 @@ fn pivot(cells: i32) -> RenderPosition {
 /// read left from it would not read as the compared frame's.
 fn lit_rig(
     ctx: &mut JobContext<'_>,
-    mut rig: Rig,
+    rig: Rig,
     scene: &[Placed],
     cells: i32,
     set: Option<Set>,
 ) -> Rig {
-    rig.arrive(ctx, pivot(cells));
-    rig.pass(rows(scene, cells));
+    placed_rig(ctx, rig, &assets(), rows(scene, cells), cells, set)
+}
+
+/// [`lit_rig`] with the region's set `assets` and the full pass `rows`.
+pub(super) fn placed_rig(
+    ctx: &mut JobContext<'_>,
+    mut rig: Rig,
+    assets: &[UntypedHandle],
+    rows: Vec<InstanceRow>,
+    cells: i32,
+    set: Option<Set>,
+) -> Rig {
+    rig.arrive(ctx, pivot(cells), assets);
+    rig.pass(rows);
     let mut off = pivot(cells);
     off.offset[0] += 0.25;
     off.offset[1] += 0.1;
@@ -801,7 +823,7 @@ fn lit_rig(
 
 /// What the reference holds a pixel to.
 #[derive(Clone, Copy, Debug)]
-enum Pixel {
+pub(super) enum Pixel {
     /// Within the margin of an edge: not compared.
     Skip,
     /// Covered by no triangle: the clear.
@@ -824,7 +846,12 @@ fn rotate(rotation: [f32; 4], v: [f32; 3]) -> [f32; 3] {
 
 /// Each pixel of `scene` drawn from `view` over `extent`: the surface the lighting reads at
 /// its centre, as "The lit image's reference" builds it.
-fn reference(scene: &[Placed], cells: i32, view: &ViewData, extent: Extent) -> Vec<Pixel> {
+pub(super) fn reference(
+    scene: &[Placed],
+    cells: i32,
+    view: &ViewData,
+    extent: Extent,
+) -> Vec<Pixel> {
     let (width, height) = (f64::from(extent.width), f64::from(extent.height));
     let cell = view.camera.cell;
     let eye = view.eye.map(f64::from);
@@ -928,7 +955,7 @@ fn reference(scene: &[Placed], cells: i32, view: &ViewData, extent: Extent) -> V
 }
 
 /// The reference's bytes at each pixel, `None` where it is not compared.
-fn shaded(
+pub(super) fn shaded(
     pixels: &[Pixel],
     view: &ViewData,
     header: &LightHeader,
@@ -965,7 +992,7 @@ fn brightest(
 
 /// The device's image against the reference's at every compared pixel, within `tolerance`
 /// in each channel; the largest difference and the pixels compared.
-fn compare(
+pub(super) fn compare(
     what: &str,
     device: &[[u8; 4]],
     reference: &[Option<[u8; 4]>],
@@ -985,13 +1012,13 @@ fn compare(
 }
 
 /// The header of a set.
-fn header(set: &Set, count: usize) -> LightHeader {
+pub(super) fn header(set: &Set, count: usize) -> LightHeader {
     LightHeader { count: count as u32, ambient: set.ambient, exposure: set.exposure }
 }
 
 /// The table read back against `LightRecord::bins` over the frame's records: each bin's
 /// count the rule's, and its first `LightBin::LIGHTS` the rule's indices ascending.
-fn check_bins(what: &str, bins: &[LightBin], view: &ViewData, records: &[LightRecord]) {
+pub(super) fn check_bins(what: &str, bins: &[LightBin], view: &ViewData, records: &[LightRecord]) {
     assert_eq!(bins.len(), LightBin::COUNT as usize);
     for (bin, got) in bins.iter().enumerate() {
         let want: Vec<u32> = (0..records.len() as u32)
@@ -1433,7 +1460,7 @@ fn the_binning_s_time_at_16_256_and_1024_lights() {
                     })
                     .collect();
                 let mut rig = Rig::new(&device, wide, 1024, 0);
-                rig.arrive(ctx, pivot(0));
+                rig.arrive(ctx, pivot(0), &assets());
                 rig.set = Some(Set { lights, ambient: [0.0; 3], exposure: 1.0 });
                 for _ in 0..10 {
                     rig.frame(ctx, pivot(0), false);

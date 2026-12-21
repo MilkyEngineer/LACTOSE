@@ -318,8 +318,9 @@ const SHADERS: &str = "shaders";
 /// present's walk left undecided, a driver swapchain kept for a submit an encoder dropped
 /// while unwinding left pending). The render graph's and the renderer's are their `device`
 /// modules'. The client's are the measurements on a device that `cargo xtask measure` runs
-/// with no layer, here run short under the validators, their figures discarded.
-const DEVICE_TESTS: [(&str, Option<&str>, &str); 8] = [
+/// with no layer, here run short under the validators, their figures discarded, and its
+/// `recovery::vulkan::` module, the recovery's cases on a Vulkan device.
+const DEVICE_TESTS: [(&str, Option<&str>, &str); 9] = [
     ("lactose-rhi-vulkan", None, "canary::"),
     ("lactose-rhi-vulkan", None, "swapchain::"),
     ("lactose-rhi-vulkan", Some("integration"), ""),
@@ -328,19 +329,22 @@ const DEVICE_TESTS: [(&str, Option<&str>, &str); 8] = [
     ("lactose-app-client", Some("integration"), "extract::"),
     ("lactose-app-client", Some("integration"), "upload::"),
     ("lactose-app-client", Some("integration"), "gpu::"),
+    ("lactose-app-client", Some("integration"), "recovery::vulkan::"),
 ];
 
 /// The device tests the Metal step runs, each package with its test target and the prefix of
 /// the names taken, as [`DEVICE_TESTS`]: every ignored test of `lactose-rhi-metal`'s one
 /// integration binary (D150), which holds the canaries, then of its library, whose tests read
 /// the device's own objects; then the render graph's and the renderer's `device` modules,
-/// which run on native Metal where [`METAL_BACKEND`] says so. Each needs a Metal device of the
-/// required set.
-const METAL_TESTS: [(&str, Option<&str>, &str); 4] = [
+/// which run on native Metal where [`METAL_BACKEND`] says so; then the client's
+/// `recovery::metal::` module, whose losses are the GPU watchdog's. Each needs a Metal device of
+/// the required set.
+const METAL_TESTS: [(&str, Option<&str>, &str); 5] = [
     ("lactose-rhi-metal", Some("integration"), ""),
     ("lactose-rhi-metal", None, ""),
     ("lactose-render-graph", Some("integration"), "device::"),
     ("lactose-renderer", Some("integration"), "device::"),
+    ("lactose-app-client", Some("integration"), "recovery::metal::"),
 ];
 
 /// The variable and value by which the Metal step's processes ask the device tests of a crate
@@ -1923,10 +1927,14 @@ mod tests {
             METAL_TESTS[..2],
             [("lactose-rhi-metal", Some("integration"), ""), ("lactose-rhi-metal", None, "")]
         );
-        // The render crates' device tests run on both steps.
-        for (package, target, prefix) in &METAL_TESTS[2..] {
+        // The render crates' device tests run on both steps; the client's recovery runs its
+        // module of each backend's, `recovery::metal::` here and `recovery::vulkan::` there.
+        for (package, target, prefix) in &METAL_TESTS[2..4] {
             assert!(DEVICE_TESTS.contains(&(package, *target, prefix)), "{package}");
         }
+        let client = ("lactose-app-client", Some("integration"), "recovery::");
+        assert_eq!(METAL_TESTS[4], (client.0, client.1, "recovery::metal::"));
+        assert!(DEVICE_TESTS.contains(&(client.0, client.1, "recovery::vulkan::")));
     }
 
     /// An entry of either step's device tests takes the binary's tests its prefix names, and
@@ -2481,7 +2489,7 @@ mod tests {
     }
 
     #[test]
-    fn the_device_tests_are_rhi_vulkans_canary_and_swapchain_modules_and_six_test_targets() {
+    fn the_device_tests_are_rhi_vulkans_canary_and_swapchain_modules_and_seven_test_targets() {
         let library: Vec<&str> = DEVICE_TESTS
             .iter()
             .filter(|(_, target, _)| target.is_none())
@@ -2502,6 +2510,7 @@ mod tests {
                 ("lactose-app-client", "integration", "extract::"),
                 ("lactose-app-client", "integration", "upload::"),
                 ("lactose-app-client", "integration", "gpu::"),
+                ("lactose-app-client", "integration", "recovery::vulkan::"),
             ]
         );
     }

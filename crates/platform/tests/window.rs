@@ -178,6 +178,12 @@ const CASES: &[Case] = &[
         child: swapchain::a_device_dropped_off_the_main_thread_detaches_its_layer_there,
         expect: Expect::Done,
     },
+    #[cfg(target_os = "macos")]
+    Case {
+        name: "a_device_lost_on_the_window_is_made_again_on_it_and_presents",
+        child: swapchain::a_device_lost_on_the_window_is_made_again_on_it_and_presents,
+        expect: Expect::Done,
+    },
 ];
 
 fn main() -> ExitCode {

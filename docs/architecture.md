@@ -1491,8 +1491,9 @@ The policy is in section 3.
   has stable `u8` codes, so a failure can be journaled as a tick-stamped event.
 - `tracing` is also the logging facade. Log targets are the codenames from section 23; a crate
   without one logs at its role name (`io`, `physics`, `app`; D119, D130, D131).
-- Tested device-lost recovery: re-upload assets, rebuild the GPU scene from region data, full
-  extract.
+- Tested device-lost recovery: a new device from the closure that made the first, the kept
+  world shown again, re-upload assets, rebuild the GPU scene from region data, full extract
+  (D183).
 - Network drop, reconnect, disk full and corrupt save each have a defined path by milestone 4.
 
 ## 20. Agent workflow

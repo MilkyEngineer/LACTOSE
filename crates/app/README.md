@@ -85,7 +85,7 @@ signature change to list.
 | `HeadlessConfig`, `Headless`, `RunReport` | The headless app: the executor, the IO pool and one server world, stepped from a test or run at tick rate by a tool, saved to a slot, shut down in order |
 | `WorldConfig::shown`, `RECORD_RESERVATION` | The configuration of a world that is shown, and the physics reservation a frame's record is left with while the step blocks: one, until `record-stall` reports |
 | `JOIN_MARGIN`, `SHED_DEPTH` | How long before the next tick's deadline a paced frame stops waiting for the frame before it, 2 ms; and the count of finished pictures still on their way to the display, taken as a present call begins, at which the frame after that call is shed: three, as `reviewer-gpu` measured it on the M1. `frame-pace` reads both |
-| `build_shown`, `Shown` | A shown world between runs: a `Server` built by `build_server`'s path with extract's outputs installed, and the render side driven beside it; `step` for one tick and its frame, joined; `frame` for one paced frame; `flush` to join the frame in flight; `stop` to end the render side and hand both back; `server` and `server_mut` for what a `Server` offers by reference; `stats` |
+| `build_shown`, `show_again`, `Shown` | A shown world between runs: a `Server` built by `build_server`'s path with extract's outputs installed, and the render side driven beside it; `step` for one tick and its frame, joined; `frame` for one paced frame; `flush` to join the frame in flight; `stop` to end the render side, take the world's extract outputs out and hand both back; `show_again` to show the world `stop` handed back through a new render side, with no world assembled again; `server` and `server_mut` for what a `Server` offers by reference; `stats` |
 | `RenderSide`, `PresentSide`, `PresentLane` | The two traits the assembly drives the render side through, which name no backend (decision 5.11): the object the binary builds over the device, the graph, the renderer and the presentation schedule; the state of the present thread, over the swapchain; and the lane to it |
 | `TARGETS`, `TargetIndex`, `Region`, `FrameTime`, `Draw`, `KindCounts`, `FrameCounts`, `Submitted`, `Finished`, `PresentReport` | What crosses those traits, all plain data: the two offscreen targets by index; whether a region is open, or the point that frees one; the frame's time and fraction; what a frame draws into; a drawn frame's counts by world kind; what a submit left; what one present call reads, and what it did |
 | `ShownStep`, `ShownFrame`, `ShownFlush`, `ShownStop`, `Rendered`, `ShownOutput`, `ShownStats`, `Stopped`, `ShownError`, `ShownKept` | The shown world's runs in flight; what a frame did on the render side (drew, hid, waited for a region, was busy, was torn); what a paced frame produced; the counters since the build; what `stop` hands back; and how a run fails, with what survived it |
@@ -526,8 +526,9 @@ theirs too. Each sentence is one a dependent crate may rely on.
   `Server` offers by reference: the time scale, `resync`, the hash, the store, `relevance`,
   `encode_save`. The world's runs take a `Server` by value and are not among them: `step`
   and `frame` are `Shown`'s own, and a save point of a world while it is shown is not here
-  yet ("Not in this crate yet"). The world's extract outputs are the frame's: a caller that
-  installs a sink or a writer itself breaks the frame's count of full passes.
+  yet ("Not in this crate yet"). The world's extract outputs are the frame's: `build_shown`
+  and `show_again` install them, `Shown::stop` takes them out, and a caller that installs a
+  sink or a writer itself breaks the frame's count of full passes.
 - `Shown::frame(executor, now, frames, window)` is one paced frame. It does the following,
   in this order, and nothing else:
   1. **The ticks.** `Server::frame`'s first half, unchanged: the poll with its resync
@@ -1856,6 +1857,14 @@ sections 1 to 4, is its code against this surface. In `main`'s order:
    `?`, which the type does not allow ("Errors").
 8. The shutdown ("Shutdown" below), on every path.
 
+A paced run whose frame fails with `DeviceLost` and keeps `ShownKept::Shown` is not shut
+down. The binary recovers ("Recovery" below): steps 2 to 5 of the platform's shutdown for
+the lost device with no `exit` queued, the device made again by the closure that made it
+at step 2 here, steps 4 and 5 again on the new device, and `show_again` in place of step
+6. The root of step 7 is spawned again over the `Shown` that gives. A run does so at most
+`lactose_app_client::RECOVERIES` times. The fixed-frame mode does not recover: a step
+whose device is lost did not draw, which fails the mode.
+
 The fixed-frame mode of decision 5.1 replaces step 7 with a driver thread of the binary's
 own, never a worker: `Executor::block_on(shown.step(..))` with a `TickInput` and a
 `FrameTime` of the mode's own, a fixed extent and a fixed sample; then
@@ -2417,8 +2426,9 @@ Without the third no frame is shed and `frame-pace` has no age at the display.
   resets") and the next frame runs. `Stop` on a lost device ends the run with `ShownError
   { kept: ShownKept::Shown(..) }`: the world is whole, and the binary calls `Shown::stop`,
   which ends in order on a lost device because every wait there returns at once and every
-  drop succeeds (`crates/rhi-api/README.md`, "Device loss"). Recovery is not here ("Not in
-  this crate yet"). Under `MILESTONE_1`, `Source::Render` is `Stop` whatever the kind. A
+  drop succeeds (`crates/rhi-api/README.md`, "Device loss"). A binary that recovers gives
+  the `Server` that `stop` hands back to `show_again`, with a render side made on a new
+  device ("Recovery"). Under `MILESTONE_1`, `Source::Render` is `Stop` whatever the kind. A
   render task decides its own errors with a copy of the policy. A `Stop` it met reaches
   the caller where its frame is taken back: as the error of the `step` that started the
   task, of the first `frame` that takes the task back, or of `flush`. `stop`
@@ -2976,8 +2986,9 @@ D175" names what holds it.
     asset once and refuses, with `VersionMismatch`, an arrival whose table disagrees with
     a region it holds (D172), so the driver never makes such a call.
   - *A turn, in order.*
-    1. `RegionScene::epoch` is read. When it has moved the scene was made anew (a lost
-       device, `crates/renderer/README.md`, "Recovery") and holds nothing: the driver
+    1. `RegionScene::epoch` is read. When it has moved, or when the driver holds no epoch
+       of this scene, which is so before a world's first turn and after `show_again` gave
+       the world a new render side ("Recovery"), the scene holds nothing: the driver
        forgets what it gave. Nothing is loaded twice and the store is not asked.
     2. Every region the scene holds that is no longer loaded is released.
     3. Each held region whose current table is not the table the scene was given either
@@ -3502,7 +3513,9 @@ facade changes no manifest.
 - A shown world ends in the order `crates/platform/README.md`, "Shutdown", gives
   a client. `Shown::stop` is that order's step 2. It joins the frame in flight; awaits the
   present call in flight; queues `PresentSide::close` as the last call on the present
-  thread and awaits it, so the swapchain is dropped there; drops the lane; and hands back
+  thread and awaits it, so the swapchain is dropped there; drops the lane; takes the
+  world's sink and snapshot writer out and drops them where it is polled, so that the
+  `Server` it hands back holds nothing of the render side or of its device; and hands back
   the `Server` and the render side. Once it is called no present is queued and no frame is
   submitted, and this crate owes no host signal ("The targets and the present thread").
   The binary then awaits `PresentThread::stop`; waits within a bound for the last frame's
@@ -3554,6 +3567,49 @@ facade changes no manifest.
   may be the root's worker, since a binary may build inside its root task. A render side
   through which nothing was submitted waits for nothing when it drops; a caller whose
   render side has submits pending builds where a drop may wait.
+
+**Recovery** (architecture section 19; D183)
+
+- `show_again(server, render, present)` shows again a world that `Shown::stop` handed
+  back, through a render side and a present lane made on a new device. It is
+  `build_shown`'s tail over a `Server` that exists: it asks `render.present_queue()`, makes
+  a new `snapshot_channel`, installs the writing half and `render.sink()`, and gives a
+  `Shown` whose next pass that writes the sink is full. It calls no other method of
+  `render` and makes no call on `present`: the first frame asks for a region.
+  `build_shown` is `build_server`'s path and then this tail, one private function that
+  both call, so there is still one assembly path, and no world is assembled again.
+- The `Shown` it gives is decided by `ErrorPolicy::MILESTONE_2` and defers its passes
+  within the bound `build_shown` computed, which the `Server` keeps. Its `ShownStats` and
+  its count of ticks unpassed start at zero, as a built one's do: the counters are since
+  the build or the last `show_again`. A first pass is full whatever ticks ran unpassed
+  before the stop, so a count that starts again defers nothing it may not.
+- It tells the streaming driver that the scene is a new one. The driver's record of the
+  scene's epoch is cleared, so the next turn's step 1 forgets what it gave and the turn
+  admits every loaded region to the new object, each with the table the driver kept, with
+  no look at the store (*A turn, in order*). The new object's `epoch` may read what the
+  lost one's read: the driver compares the count within one object's life, and a binary
+  carries no count from the object it dropped to the one it made.
+- A region the lost scene held at an older table, held back, is offered at its current
+  table like any other, and is passed over while that table disagrees with one the new
+  scene holds. So the new scene is the one a first start with these regions loaded would
+  hold, and not a copy of the lost one.
+- It touches no hashed state. A world stopped and shown again steps to the hashes of one
+  that was never stopped ("Determinism of a shown world").
+- It refuses, with `InvalidData`, a `Server` that `build_shown` did not build: a world
+  from `build_server` does not leave its presentation events for a frame. A refusal drops
+  the three objects on the calling thread, as `build_shown`'s failure drops its two.
+- `Shown::stop` takes the two outputs out before it resolves, on the path that hands a
+  `Server` back. A sink holds its renderer's device (`crates/renderer/README.md`, "A sink
+  outlives its renderer"). Left installed, the kept world would hold the lost device until
+  `show_again` replaced the sink, and the device's last drop, which the platform's
+  "Shutdown" gives a main-lane call, would land there, after the next device was made on
+  the same window. `stop` drops the sink where it is polled while the render side it came
+  from is still alive, so that drop frees nothing of the device and waits for nothing.
+- The order of a recovery is the binary's (`crates/app-client/README.md`, "Recovery"):
+  `Shown::stop`; `PresentThread::stop`; the render side dropped on a thread of its own;
+  the lost device's last reference dropped and the next device made, in one main-lane
+  call; the two objects made again; `show_again`. No `exit` is queued. This crate makes no
+  device, counts no recovery and reads no error's kind beyond the policy's.
 
 **Logging** (architecture sections 19 and 23)
 
@@ -3777,8 +3833,9 @@ game's crates, so the first step an engine type needs adds that registration poi
   through one render side, each with a sink and a snapshot channel of its own, in the frame
   `crates/present-api/README.md` writes for them. `Shown` is one `Server` world;
   `FrameCounts` is by kind already.
-- Recovery from a lost device (architecture section 19): a new device, both objects made
-  again by the binary, and a full pass. `Stop` with the world kept is where it starts.
+- Recovery where less than `ShownKept::Shown` was kept: `show_again` takes the `Server`
+  that `Shown::stop` handed back, and a failure that kept the render side alone, or
+  nothing, ends the run ("Recovery").
 - A second look at the present call, where the present role has a queue of its own: what
   `frame-pace` asks for if it shows frames dropped on a quiet machine, on a display at
   least as fast as the frame ("The targets and the present thread"). The smaller form is
@@ -3852,7 +3909,7 @@ row is still owed. The third is what its brief holds it to beside the tests.
 | A `Server` step's failures, two in one wait ending in either order, are in the same order in `TickInput::failures` and in the journal's bytes | *What the wait makes of its polls* | `the_failures_a_wait_met_enter_sorted_not_in_the_order_it_met_them` (`tests/stream/failures.rs`): two failures in one wait, met in either order, enter the frame sorted. The journal's bytes are owed: no journal is written yet, so there are none to compare |
 | A `Directed` world's frames and hashes are what they were before D175: SOUR's sorted unique hash lines are `cmp`-equal to the merge's before it, or each difference is explained | *A caller's bundles* | `cargo xtask sour run --pr` at the merge |
 | A save through a file whose regions never loaded are carried, resumed, and equal to the session that went on | *Saves*, *A start from a save* | `a_save_through_a_file_whose_regions_never_loaded_carries_them_and_resumes_equal` (`tests/proof/store.rs`) |
-| In `lactose-app-client`'s tests, with no device: the cooked block of a region of `field-500k`, as the driver offers it to the scene from a store with the client's loaders, equals, byte for byte, `StaticBlock::encode` of the block `lactose-scene-gen`'s builder makes of that region's placements (D178): `tests/streaming.rs`, `a_cooked_block_through_the_store_equals_the_builders`, over three regions, the layout's first, middle and last. The cook's half, every region against the builder, is `lactose-scene-gen`'s `region::each_region_of_field_500k_cooks_to_the_builders_block`. That a region admitted, released and admitted again draws the same pixels is lane `recovery`'s, on a device (`docs/verification.md`, the row on a held region whose set widens) | *The scene* | `a_cooked_block_through_the_store_equals_the_builders` (`lactose-app-client`, `tests/streaming.rs`) |
+| In `lactose-app-client`'s tests, with no device: the cooked block of a region of `field-500k`, as the driver offers it to the scene from a store with the client's loaders, equals, byte for byte, `StaticBlock::encode` of the block `lactose-scene-gen`'s builder makes of that region's placements (D178): `tests/streaming.rs`, `a_cooked_block_through_the_store_equals_the_builders`, over three regions, the layout's first, middle and last. The cook's half, every region against the builder, is `lactose-scene-gen`'s `region::each_region_of_field_500k_cooks_to_the_builders_block`. That a region admitted, released and admitted again draws the same pixels, the frame read back, is `lactose-renderer`'s `device::recovery::a_region_released_and_admitted_again_draws_what_it_drew` (`tests/device/recovery.rs`), on Metal and on the Vulkan step (`docs/verification.md`, the row on a held region whose set widens) | *The scene* | `a_cooked_block_through_the_store_equals_the_builders` (`lactose-app-client`, `tests/streaming.rs`) |
 | Every test of `tests/` that implements `Cooked` today, over a store | "What `stream-impl` changes" | `tests/packed.rs` cooks the proof's content into a pack; `tests/proof`, `tests/headless.rs`, `tests/spike.rs`, `tests/shown.rs`, `tests/frame` and `tests/cost.rs` run over it or over `CookedWorld::empty()` |
 | Stored records whose `region` is not the region loading are not staged: the load ends as `StreamRefusal::Load` (`InvalidData`) and the stored state is kept, in a load of the driver's own and for a caller's entry alike | *A region's load*, step 3 | `stored_records_that_name_another_region_are_refused_and_kept`, `a_callers_entry_over_records_that_name_another_region_is_refused_and_kept` (`tests/proof/store.rs`) |
 | `Headless::start` over a cooked directory of two packs, `Anchored`, its atlas the layout's, every pack mounted before the store is asked for anything (the start logs no warning of the store's); an `Anchored` world with no directory refused; the headless binary's argument parse, and one subprocess run with `--packs` | "What `stream-impl` changes", the row `HeadlessConfig` | `headless_start_over_a_cooked_directory_streams_from_its_layout`, `headless_start_refuses_an_anchored_world_with_no_directory` (`tests/headless.rs`); `the_command_line_parses_as_its_usage_states`, `a_malformed_command_line_is_refused` and `a_run_over_packs_streams_the_joined_region` (`lactose-app-headless`) |
@@ -3886,6 +3943,7 @@ The shown frame is implemented, over `Executor::run_job`. What holds it, and by 
 | The waits of a paced frame | `tests/frame/pacing.rs`, on two frame workers with a `draw` held and the pacer resynchronised so that the frame's limit is an hour ahead, a second past, or 150 ms ahead: a task that resolves before the limit is joined in that frame, which runs its passes and reports it in `joined`; one in flight at the limit leaves the frame busy, its ticks run, no pass, no publication and no method of the render side called, and a later frame reports it; a limit that arrives while the frame waits, at step 2 for a held `draw` and at step 3 for a present call held on a shared queue, ends the wait by the executor's timer and leaves the frame busy, no sooner than the limit; a frame behind, or with its limit passed, looks once and is busy at once; on one frame worker every frame looks so; past the bound on deferring a frame awaits the frame before with no limit; the fraction at a deadline, half a period on, behind, and while paused, unchanged by a wait in step 2 |
 | The protocol | `tests/frame/protocol.rs`, with a present side whose calls the test holds and a check over each run's log: no target drawn while a call names it, from its frame's submit to its return; on a shared queue no `open` and no `submit` in that span; every `ready` the last `read` of its target, a call that reported no read keeping nothing. On a queue of its own `queued: false` while a call is in flight. On a shared queue a frame that must ask `open` busy at a passed limit with no `open` called, and asking when the call returns before its limit; a frame `held` where its job returned with the call out, submitted once it returns and not queued, its target drawn again by the next frame (the release is retried with a doubling delay until one frame is held, since the race between the job's return and the hold cannot be observed from outside); `stop` with a render task held; and a render task suspended at its hold beside the ticks of three busy frames and a job of `run_job` whose units wait for those ticks |
 | The shedding rule | `tests/frame/shedding.rs`, on each layout, with a present side that reports the counts it is told: no shed while `waiting` is `None` or below `SHED_DEPTH`; a rise sheds one frame, not queued, counted in `shed` and not in `held`; the `SHED_DEPTH` reports after a shed passed over, a report with no count and a failed call not among them, and a later rise shedding again; no shed on the first report after a failed call; the reports after a dropped frame (own queue) and a held one (shared) passed over; the same after a waited, a hidden and a torn frame, with no call out and with one; a frame torn at its draw with a call out; a run of hidden frames passing over the reports after its last and no more; a frame busy at step 2, where the passes over begin with the report of the call the late task queued, or follow the report of the call that task's own frame was dropped for; on a shared queue one busy at step 3; a rise taken at step 3 before a frame that waited, shedding nothing. Each gap is tested with the README's pattern (the depth before it, `SHED_DEPTH` reports below after it, then two at it), which an order one report early or one late fails |
+| A world shown again | `tests/frame/again.rs` (D183): `stop` after a lost device resolves with the world's sink dropped and the render side it came from alive, the `Server` at the tick it stood at; `show_again` over it with a new render side asks for a sink and no more, its counters at zero, and on each queue layout its first pass that writes the sink is full and the next is not; a world stopped and shown again twice steps to the hashes of one that lost nothing, at every tick; a world `build_server` built is refused with `InvalidData`, nothing asked of the render side and the side dropped; under the streaming driver the first turn after `show_again` admits the loaded region to the new scene, whose `epoch` reads what the lost one's read, with no look at the store and no readmission counted, and the turn after admits nothing. A moved epoch is `tests/shown.rs`'s `a_scene_follows_the_loaded_regions`. The recovery over a device is `lactose-app-client`'s `tests/recovery.rs` |
 | The ends of a run | `tests/frame/ends.rs`: the policy's two rows; a lost device from `open`, from `draw` and from a present report, which keeps the world, and `stop` after it, `close` last; `stop` with a frame and a call in flight on each layout, every call awaited and `close` last; `stop` after a shutdown with no frame in flight, which closes, and with one, which is `Cancelled`; a paced frame driven through `block_on` and met in its wait by a shutdown, `Cancelled` with nothing kept, once with the render task suspended at its hold and once inside a poll; a root task met in its wait by a shutdown, dropped unpolled on the thread that shut the executor down, having resolved nothing |
 
 Every wait of these tests is bounded, at ten seconds, with a message that names what never

@@ -27,7 +27,7 @@ use tracing::warn;
 
 use crate::game::Game;
 use crate::policy::{ErrorPolicy, LOG_TARGET, Response, Source};
-use crate::runtime::{CATCH_UP_CAP, TICK_PERIOD};
+use crate::runtime::TICK_PERIOD;
 use crate::server::{Failed, FrameOutput, Server, StepOutput, build_world, pacer_scale};
 use crate::stream::{CookedWorld, RegionScene, StreamRefusal};
 use crate::world::{Start, WorldConfig};
@@ -513,8 +513,9 @@ struct Driver {
     /// Ticks the world has run since its last passes. It is here and not in `Side`, since
     /// a busy frame runs its ticks while the render task owns `Side`.
     unpassed: u32,
-    /// `WorldConfig::log_retention` less [`CATCH_UP_CAP`]: a frame defers its passes only
-    /// while `unpassed` is at most this (`README.md`, "The frame's three states").
+    /// `WorldConfig::log_retention` less [`CATCH_UP_CAP`](crate::CATCH_UP_CAP): a frame
+    /// defers its passes only while `unpassed` is at most this (`README.md`, "The frame's
+    /// three states").
     bound: u32,
 }
 
@@ -635,8 +636,47 @@ pub fn build_shown(
     render: Box<dyn RenderSide>,
     present: PresentLane,
 ) -> Result<Shown> {
-    let bound = config.log_retention.saturating_sub(CATCH_UP_CAP);
-    let mut server = build_world(executor, game, config, start, cooked, true)?;
+    let server = build_world(executor, game, config, start, cooked, true)?;
+    shown(server, render, present)
+}
+
+/// Shows again a world that [`Shown::stop`] handed back, through `render` and `present`
+/// made on a new device: [`build_shown`]'s tail over a `Server` that exists, so no world is
+/// assembled again (`README.md`, "Recovery"). It asks `render.present_queue()`, makes a new
+/// `snapshot_channel`, installs the writing half and `render.sink()`, and gives a `Shown`
+/// whose next pass that writes the sink is full. It calls no other method of `render` and
+/// makes no call on `present`. The `Shown` is decided by
+/// [`ErrorPolicy::MILESTONE_2`](crate::ErrorPolicy) and defers within the bound
+/// `build_shown` computed, which the `Server` keeps; its [`ShownStats`] and its count of
+/// ticks unpassed start at zero. The streaming driver is told the scene is a new one: its
+/// next turn admits every loaded region to `render` from the tables it kept, with no look
+/// at the store. Touches no hashed state.
+///
+/// # Errors
+///
+/// `ErrorKind::InvalidData` for a `Server` that `build_shown` did not build, with the three
+/// objects dropped on the calling thread.
+pub fn show_again(
+    server: Server,
+    render: Box<dyn RenderSide>,
+    present: PresentLane,
+) -> Result<Shown> {
+    let mut server = server;
+    server.new_scene();
+    shown(server, render, present)
+}
+
+/// The tail [`build_shown`] and [`show_again`] share: the outputs installed and the `Shown`
+/// made, over a world `build_shown`'s path built.
+fn shown(server: Server, render: Box<dyn RenderSide>, present: PresentLane) -> Result<Shown> {
+    let Some(bound) = server.shown_bound() else {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "the world was not built by `build_shown`: it keeps no presentation events for a \
+             frame",
+        ));
+    };
+    let mut server = server;
     let mut render = render;
     let queue = render.present_queue();
     let (writer, reader) = snapshot_channel();
@@ -760,16 +800,23 @@ impl Shown {
 
     /// Ends the render side: [`flush`](Self::flush); then the present call in flight
     /// awaited; then [`PresentSide::close`] as the last call on the present thread,
-    /// awaited; then the lane dropped. An error of the render side met on the way is
-    /// logged and ends nothing. Resolves with the world and the render side, which the
-    /// binary drops off the frame-critical workers after the present thread has stopped
-    /// (`README.md`, "Shutdown").
+    /// awaited; then the lane dropped; then the world's sink and snapshot writer taken out
+    /// and dropped where this is polled, so that the `Server` it hands back holds nothing
+    /// of the render side or of its device. The render side is alive there, so the sink's
+    /// drop frees nothing of the device and waits for nothing. An error of the render side
+    /// met on the way is logged and ends nothing. Resolves with the world and the render
+    /// side, which the binary drops off the frame-critical workers after the present
+    /// thread has stopped (`README.md`, "Shutdown"), or gives to [`show_again`] with a
+    /// render side made on a new device (`README.md`, "Recovery").
     pub fn stop(self) -> ShownStop {
         ShownStop {
             run: Box::pin(async move {
-                let Self { server, flight, .. } = self;
+                let Self { mut server, flight, .. } = self;
                 // With a frame in flight after a shutdown, the server is dropped here.
                 let render = end(flight).await?;
+                let extract = extract_of(&mut server);
+                drop(extract.set_sink(None));
+                drop(extract.set_snapshot(None));
                 Ok(Stopped { server, render })
             }),
         }

@@ -1103,8 +1103,11 @@ asks of other crates")
   otherwise; `acquire` and `present` return `DeviceLost`; every `destroy_*`, every
   `Encoder::reset` and every drop succeeds, so a caller tears down as it would otherwise;
   `info`, `capabilities`, `is_lost` and `pipeline_stats` never fail.
-- Recovery is a new device from the backend's constructor. Nothing of the lost device means
-  anything to it: every handle, encoder and swapchain is made again.
+- Recovery is a new device from the backend's constructor, called again by the closure that
+  called it first (D183; `crates/app-client/README.md`, "Recovery"). Nothing of the lost
+  device means anything to it: every handle, encoder and swapchain is made again, and the
+  last reference to the lost device is dropped before the next device is made on its
+  window.
 - The facade has no call that causes a loss. Null has one of its own, which the suite
   reaches through `Harness::lose`.
 
@@ -1679,9 +1682,10 @@ Each is absent because no lane of milestone 2 needs it. Adding one is an amendme
 kind section 20 allows, a new field, variant or call, and changes what no call above means.
 
 - A backend-neutral constructor trait. Each backend exports its own constructor over
-  `DeviceRequest`; null's also takes the `Capabilities` it reports. Who makes the device
-  again after a loss is milestone 3's, with the recovery test (`docs/verification.md`,
-  the row "Device-lost recovery").
+  `DeviceRequest`; null's also takes the `Capabilities` it reports. A device is made again
+  after a loss by the closure that made it first, which names its backend as the first
+  call did, so recovery needs no trait (D183). A caller that must make a device without
+  naming a backend is what would add one.
 - Blend factors, stencil, multisampling, depth bias, a read-only depth attachment, lines
   and points, three-dimensional and cube images, block-compressed formats.
 - Views of part of an image in a heap slot, storage images, and buffers placed in a memory

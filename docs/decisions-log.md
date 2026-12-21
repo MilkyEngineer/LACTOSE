@@ -14471,6 +14471,106 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
   verification rows 144 and 145, and the rows on a store's step, on `pinned`'s cost and on a
   held region whose set widens.
 
+**D183. A lost device is made again by the closure that made it, called again, with no constructor trait; `lactose-app` shows the kept world again through a new render side and tells the streaming driver itself; `Shown::stop` takes the world's extract outputs out; a run recovers at most three times, and the fixed-frame mode not at all** (§3, §12.1, §19, `lactose-app`, `lactose-app-client`, `lactose-renderer`, `lactose-rhi-api`, `lactose-rhi-metal`, `lactose-platform`)
+- Why: section 19 gives the recovery one line. D162 stops a run on a lost device with the
+  world kept and builds nothing after it. D158 left open who makes the device again. D172
+  and D175 each describe a rebuild of the scene, by two routes, and no text said which holds
+  where. The lane's brief was ruled on these before the lane began.
+  - *The closure, called again.* `lactose-app-client` makes its devices through one
+    `DeviceMaker`, which owns the closure and the count of recoveries: `first` for the run's
+    device and `recover` for each later one. The closure is given the last reference to the
+    lost device, drops it, and makes the next device and its swapchain: in the binary one
+    main-lane call, with the request built anew, the pipeline cache read again and the run's
+    one message sink. There is no trait: the one caller that makes a device names its backend,
+    as it did the first time. Rules out: a constructor trait in `lactose-rhi-api` before a
+    caller must make a device without naming a backend; a device made while the lost one
+    still holds the window.
+  - *The order.* `recover` runs off the workers and queues no `exit`: `Shown::stop`;
+    `PresentThread::stop`; the render side dropped on a thread of its own within the
+    shutdown's bound; the maker; the two objects made again on a new present thread;
+    `show_again`. Those are steps 2 to 5 of the platform's shutdown for the lost device, then
+    the wiring's steps for the new one. The game's input and the latch's sample are kept. A
+    recovery that cannot finish hands back what the shutdown still owes: the world, and a
+    device whose last reference it holds. Rules out: a recovery on a frame-critical worker; a
+    second shutdown order.
+  - *`show_again`.* `lactose_app::show_again(server, render, present)` is `build_shown`'s tail
+    over the `Server` that `Shown::stop` handed back: the outputs installed, the next pass
+    full, `ErrorPolicy::MILESTONE_2`, and the bound on deferring that the `Server` keeps from
+    its build. `build_shown` is `build_server`'s path and then that tail, so there is still
+    one assembly path. It touches no hashed state, and it refuses a `Server` that
+    `build_shown` did not build (`lactose-app`'s
+    `frame::again::a_world_shown_again_steps_to_the_hashes_of_one_that_lost_nothing` and
+    `frame::again::show_again_refuses_a_world_build_server_built`). Rules out: a binary that
+    installs a sink itself, which breaks the frame's count of full passes; a world built again
+    from a save point, which costs a load and is not the world that was running.
+  - *`Shown::stop` takes the outputs out.* A sink holds its renderer's device. Left in the
+    kept world it would make the world the lost device's last holder, and the device's last
+    drop would land where the sink was replaced: after the next device was made on the same
+    window, and not in a main-lane call. `stop` drops the sink where it is polled, with the
+    render side still alive, so the drop frees nothing
+    (`frame::again::a_world_stopped_on_a_lost_device_and_shown_again_draws_with_a_full_pass`).
+    Every shutdown now drops the sink before the render side, which the renderer's contract
+    allows. Rules out: a recovery that reaches into the world's extract state from the binary.
+  - *The driver is told by `lactose-app`.* `show_again` clears the streaming driver's record
+    of the scene's epoch, and the next turn runs D175's path for a scene made anew: it forgets
+    what it gave and admits every loaded region from the tables it kept, with no look at the
+    store
+    (`frame::again::a_world_shown_again_admits_every_loaded_region_with_no_look_at_the_store`,
+    and `lactose-app-client`'s
+    `recovery::a_recovered_scene_admits_every_pinned_region_again_with_no_look_at_the_store`).
+    `RegionScene::epoch` stays the count of an object that makes its scene anew in place, and
+    `ClientRender`'s stays zero. Rules out: the lost side's epoch plus one, read by the binary
+    before the drop, which rests a failure that is silent, a scene never filled and no error,
+    on arithmetic outside the crate that owns the driver; a count for the process, which is
+    shared state to the same end.
+  - *Two routes, each in its place.* A renderer with no driver is rebuilt by D172's route:
+    `Renderer::regions` on the lost renderer, a renderer on the new device, and `admit` for
+    each region with its set given again. The client is rebuilt by D175's, and does not read
+    `regions`. Its new scene is the one a first start with the loaded regions would hold: a
+    region a pool had refused is offered again, and one held back at an older table is
+    offered at its current one.
+  - *Three recoveries a run.* `RECOVERIES` is 3, a count for the run with no clock; the next
+    loss ends the run with its error, and the shutdown completes (`lactose-app-client`'s
+    `recovery::the_fourth_loss_is_not_recovered_and_the_shutdown_completes`). A device lost
+    again and again is a fault a new device does not mend, and on Metal each loss may leak a
+    device whole (D179), so a run with no bound stalls five seconds at a time while it fills
+    memory. One recovery would end a long session at a second, unrelated loss. Three leaves at
+    most four devices' sets resident, and `budgets` restates the constant from `memory-m3`'s
+    figure for a set. Rules out: no bound; a rate over a window of time, which needs a clock
+    and bounds nothing of a leak that lasts the life of the process.
+  - *The fixed-frame mode does not recover.* Its frames are evidence, and a step that did not
+    draw fails the mode (the milestone 2 plan's decision 5.1). A run that lost a device would
+    compare a frame of another device after a step undrawn. The paced mode recovers, and the
+    library's function is what the binary and the tests both call.
+  - *What the proof reads.* At the renderer the criterion is read to the letter: the same
+    rows from the same pivot, read back before the loss and after the rebuild, equal byte for
+    byte, on the M1 from the watchdog's loss, over a region that holds a static block and a
+    texture of its own. At the client's wiring a step always runs a tick, so a frame after
+    the loss is compared with the same tick's frame of a run that lost nothing, from the
+    second frame after the recovery, whose pair is again the last two ticks. On
+    `lactose-rhi-null` an image copy moves no bytes, and buffer bytes are the evidence. The
+    client draws no scene on a device before `characters`, which owes that case.
+  - *A leaking Metal loss keeps its surface, and that is not mended here.* Since `metal-layer`
+    a `MetalDevice` holds its surface, so the drop D179 leaks whole keeps the layer in the
+    view and the window held, and the pump does not return, with a recovery or without. The
+    window case here loses its device with nothing unended behind the failed submit, where the
+    drop leaks nothing. A hand run with a command buffer left unended behind the failed submit
+    leaked the device and kept the window, as the verification row records. The backend's
+    change is the later backend lane's, gating milestone 3 by the owner's ruling, and is the
+    verification row's.
+- Driven by: the milestone 3 plan's row `recovery` and its criterion on device-lost recovery;
+  verification rows 201 and 237 and the row on a held region whose set widens; D153, D158,
+  D162, D172, D175, D179 and D182; `crates/platform/README.md`, "Shutdown".
+- Replaced: D162's sentence that recovery is not built. D158's that recovery may need a
+  factory trait at milestone 3: it did not. D175's sentence that a moved `epoch` means the
+  scene was made anew after a lost device: the client's recovery makes another object, and
+  `show_again` clears the driver's record. Section 19's line, amended with this entry.
+  `crates/app/README.md`'s "Recovery is not here" and its bullet under "Not in this crate
+  yet"; `crates/rhi-api/README.md`'s recovery bullet under "Device loss" and its first bullet
+  under "Not in this crate yet"; `crates/renderer/README.md`'s step 3 of "Recovery" and its
+  sentence on where `lactose-app` drops a sink; the plan's rows 201 and 237 and the lane's
+  row.
+
 **D184. A region's terrain is one cooked tile of `f32` heights on the world's one-metre lattice, cut by the cook from a heights file the scene source names; the tile exports its part of the region's collision at that spacing, 18 boxes of the density rule's 32; the clipmap is six levels of 128 cells in one draw of one pipeline inside the geometry pass, centred on the GPU from the latched camera, over tiles the stages read by address from one buffer; and the client reaches the provider it registered through `Renderer::feature_mut`** (§2, §3, §5.3, §12.4, §12.5, §22.1, `lactose-terrain`, `lactose-renderer`, `lactose-physics-api`, `tools/cook`, `tools/scene-gen`, `docs/verification.md`)
 - Why: the milestone 3 plan's row `terrain-design` asks for the facade of `lactose-terrain`: cooked
   height tiles, the clipmap's passes as a `RenderFeature` provider, the collision a tile exports as
