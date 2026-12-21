@@ -16,6 +16,9 @@ path = "src/main.rs"
 # `Published`, and `cook_in_memory`: the builder's meshes are the generated sources cooked by
 # the cook's own code (D178).
 lactose-cook.workspace = true
+# `Clip` and `StateMachine`, the values the walker's sim clips and machine are built as, and
+# `SkeletonLoader`, `ClipLoader` and `StateMachineLoader`, which the tests load them through.
+lactose-anim.workspace = true
 # `AssetRef`, `CookedAsset`, `Loader` and `UntypedHandle`: what the builder hands a test.
 lactose-asset-api.workspace = true
 # `xxh64`, the keyed draws' hash and the digests', and the error taxonomy.
@@ -33,8 +36,6 @@ lactose-renderer.workspace = true
 lactose-rhi-api.workspace = true
 
 [dev-dependencies]
-# `SkeletonLoader`, which the walker's sim skeleton is loaded through.
-lactose-anim.workspace = true
 # A row's component bytes, held to the placement's transform's by the scene source's tests.
 bytemuck.workspace = true
 # `RegionBaseline::name`, the name a region's baseline is published under.

@@ -13,8 +13,9 @@ name = "ricotta"
 path = "src/main.rs"
 
 [dependencies]
-# The kind cooked at milestone 1, `Skeleton` and its parts, and the loader every cooked
-# skeleton is decoded through before it is written (architecture section 17, D128).
+# The kind cooked at milestone 1, `Skeleton` and its parts, and `Clip` and `StateMachine`,
+# which the public encoders write from values built in code; and the loaders each is decoded
+# through before it is written (architecture section 17, D128).
 lactose-anim.workspace = true
 # The pack writer: the cooker states no frame rule and no index layout (D136); and
 # `RegionBaseline`, the name and kind a region's baseline is published under.
