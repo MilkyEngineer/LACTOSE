@@ -215,11 +215,17 @@ impl HeightTile {
     /// and `j = min(floor(v), side - 1)`, and its place in the cell `fx = u - i` and
     /// `fz = v - j`. With `h00`, `h10`, `h01` and `h11` the cell's four samples widened,
     /// named as [`collision`](Self::collision) names their vertices, the answer is
-    /// `h00 + fx * (h10 - h00) + fz * (h11 - h10)` where `fx >= fz`, the triangle
-    /// `[v00, v11, v10]`, and `h00 + fz * (h01 - h00) + fx * (h11 - h01)` otherwise, the
+    /// `(1 - fx) * h00 + (fx - fz) * h10 + fz * h11` where `fx >= fz`, the triangle
+    /// `[v00, v11, v10]`, and `(1 - fz) * h00 + (fz - fx) * h01 + fx * h11` otherwise, the
     /// triangle `[v00, v01, v11]`. Each operation is one `Scalar` addition, subtraction
     /// or multiplication, in the order written, left to right, and no fused
     /// multiply-add: the answer is the same bits on every host.
+    ///
+    /// At every lattice point of the tile, its far edges included, the answer is the
+    /// sample exactly, and along an edge two tiles share it is the same bits from either
+    /// tile: the weight of each sample off the point, or off the edge, is zero. A form that
+    /// adds a difference of samples to a sample is the same plane and is neither, since
+    /// the difference rounds.
     #[must_use]
     pub fn height(&self, x: Scalar, z: Scalar) -> Option<Scalar> {
         todo!()

@@ -56,7 +56,7 @@ no system, component or resource.
 | `memory-m3`, `budgets` | The tile's bytes, the buffers by pool, the collision's triangles and cooked bytes a region | `HeightTile::cooked_len`, `TerrainDesc::{tile_bytes, device_bytes, upload_bytes}`, `Terrain::{memory, stats}` through `Renderer::feature`; "Costs" |
 | `recovery` (D183) and every later device loss | What a new device rebuilds | "A lost device": a new `Terrain` on the new device, and every loaded region admitted again |
 | `boom` | Nothing new | The terrain is in its region's `CollisionMesh` |
-| `lactose-physics-api` (its consumer row `terrain`) | The export's surface convention, and the spacing chosen under the density rule | "The collision export": `MeshSurface::default()`; "The spacing": one metre, which counts 18 boxes of the rule's 32 |
+| `lactose-physics-api` (its consumer row `terrain`) | The export's surface convention, and the spacing chosen under the density rule | "The collision export": `MeshSurface::default()`; "The spacing": one metre, which counts at most 18 boxes of the rule's 32, and 18 where it is near flat |
 
 ## Behaviour the signatures cannot express
 
@@ -227,12 +227,14 @@ no system, component or resource.
   origin in metres. Another spacing is another `FORMAT_VERSION`, and moves every rule here.
 - **Against the cook's density rule** (decision 5.12; D174): a cube of edge `DENSITY_EDGE`,
   1.25 m, placed anywhere, may meet at most `DENSITY_LIMIT`, 32, triangles' bounding boxes.
-  A sheet of 1 m cells cut in two triangles each counts 18, whatever its heights, since the
-  count is of boxes as x and z place them: it leaves 14 for the scenery that stands on it. At
-  0.5 m the sheet counts 32 and leaves none, so a 0.5 m terrain would be refused under the
-  first triangle of scenery; at 2 m it counts 8, and the collision would be four times
-  coarser than the drawn surface's finest level needs to be. `density_count` gave 18 for a
-  region of the generated heights at each of 32 m, 128 m and 256 m ("Costs").
+  A sheet of 1 m cells cut in two triangles each counts at most 18, whatever its heights, and
+  18 where it is near flat, as the generated heights are: two boxes are near on every axis, y
+  included, so a steep sheet's columns meet fewer of a cube's. It leaves 14 or more for the
+  scenery that stands on it. At 0.5 m a flat sheet counts 32 and leaves none, so a 0.5 m
+  terrain would be refused under the first triangle of scenery; at 2 m it counts 8, and the
+  collision would be four times coarser than the drawn surface's finest level needs to be.
+  `density_count` gave 18 for a region of value noise of the generated heights' shape at
+  each of 32 m, 128 m and 256 m ("Costs").
 - **The lattice starts at the region's origin and is exact in binary**, so no vertex's box
   straddles a cell of the count by rounding, and two regions' sheets end on the same line.
 
@@ -275,12 +277,23 @@ no system, component or resource.
   it is between a region's scenery and its neighbour's.
 - **The height at a point.** `HeightTile::height(x, z)` is the y of that mesh above `(x, z)`:
   the plane of the triangle of the point's cell that holds it, `[v00, v11, v10]` where
-  `fx >= fz` and `[v00, v01, v11]` otherwise. A point on the tile's edge is inside the tile,
-  and a point on the far edge belongs to the last cell. It is computed in the simulation
-  scalar by additions, subtractions and multiplications alone, in the order its doc comment
-  writes, with no fused multiply-add, so it is the same bits on every host. At a lattice
-  point it is the sample. Nothing a world runs calls it: it is what a test holds a body's
-  height against.
+  `fx >= fz` and `[v00, v01, v11]` otherwise, in barycentric form:
+
+  ```text
+  fx >= fz:   (1 - fx) * h00 + (fx - fz) * h10 + fz * h11
+  otherwise:  (1 - fz) * h00 + (fz - fx) * h01 + fx * h11
+  ```
+
+  A point on the tile's edge is inside the tile, and a point on the far edge belongs to the
+  last cell. It is computed in the simulation scalar by additions, subtractions and
+  multiplications alone, in the order its doc comment writes, with no fused multiply-add,
+  so it is the same bits on every host. At every lattice point, the far edges included, it
+  is the sample exactly: two of the three weights are zero and the third one. Along an edge
+  two tiles share it is the same bits from either tile, since the weight of the sample off
+  the edge is zero and the other two terms are the same products. A form that adds a
+  difference of samples to a sample, `h00 + fx * (h10 - h00)`, is the same plane and is
+  neither: the difference rounds. Nothing a world runs calls it: it is what a test holds a
+  body's height against.
 
 ### The clipmap
 
@@ -421,8 +434,10 @@ each size and each offset.
 - **The tiles buffer**: the table, `table * table` entries from byte 0, then `capacity` tile
   slots of `4 * (side + 1)^2` bytes each. An entry's `first` is a tile slot's first word,
   counted in 4-byte words from the buffer's start: slot `s` begins at word
-  `4 * table^2 + s * (side + 1)^2`. `Terrain::new` refuses a description whose last word
-  index is not a `u32` below `TileEntry::EMPTY`.
+  `4 * table^2 + s * (side + 1)^2`. `Terrain::new` refuses a description whose tiles buffer
+  is 4 GiB or more, a `device_bytes` of 2^32 or more: so every word index is below 2^30, and
+  four times it, the byte's offset a stage forms, is a `u32`, and no stage's 32-bit
+  arithmetic on a word or a byte wraps. `TileEntry::EMPTY` is far outside every buffer.
 - **The table is a torus over the regions' cells.** The entry of the region at `cell` is at
   `(cell[0] & (table - 1)) + (cell[1] & (table - 1)) * table`, the cells in two's complement
   and `table` a power of two. Two regions whose cells differ by a whole number of table
@@ -430,7 +445,7 @@ each size and each offset.
   compares, so a region is never drawn with another's heights; and the provider refuses the
   second of two such regions while it holds the first ("The provider").
 - **The staging buffer**: a table of `table * table` entries, each `TileEntry::NONE`, written
-  when the provider is made and never again; then `staging` slots, each an entry and a
+  and flushed when the provider is made and never again; then `staging` slots, each an entry and a
   tile's samples, `16 + 4 * (side + 1)^2` bytes. A staging slot is the cooked tile's length:
   `HeightTile::HEAD_BYTES` is an entry's size.
 - **The push block.** The recorder writes the two addresses with `push_address`, from the
@@ -442,14 +457,19 @@ each size and each offset.
 `Terrain` is made once for a device, with every capacity fixed for its life (decision 5.14:
 nothing grows).
 
-- **What it owns on the device**: the tiles buffer, `MemoryClass::Device`, which no host
-  call ever writes or reads; the staging buffer, `MemoryClass::Upload`, which the host
-  writes and frames copy from; and one graphics pipeline. No image, no heap slot, no
-  transient.
+- **What it owns on the device**: the tiles buffer, `MemoryClass::Device` with the usages
+  `DEVICE_ADDRESS | COPY_DESTINATION`, which no host call ever writes or reads; the staging
+  buffer, `MemoryClass::Upload` with the usage `COPY_SOURCE`, which the host writes and
+  frames copy from; and one graphics pipeline. No image, no heap slot, no transient.
+- **Every write of the staging buffer is flushed.** Each `write_buffer` of it, in `new`, in
+  `admit` and in `submitted`, is followed in the same call by a `flush_buffer` of the range
+  it wrote, before any frame that reads the range is declared. On a device that reports
+  `coherent_host_memory` the flush does nothing; on one that does not, a write left
+  unflushed is a copy of stale bytes, which no comparison of a coherent device shows.
 - **`new` refuses** (`InvalidData`, naming the field) a `side` `region_side` would refuse of
   the same number; a `capacity` of zero; a `table` that is zero, not a power of two or over
   `TABLE_MAX`, 256; a `staging` of zero or over `capacity`; a description whose tiles buffer
-  a 32-bit word index cannot reach; a surface with a channel or a roughness outside zero to
+  is 4 GiB or more ("Records"); a surface with a channel or a roughness outside zero to
   one; and a stage that misses its row, naming the stage and the column. Then it returns
   what the device returns. After any error nothing it made is left on the device.
 - **A tile reaches the provider in `admit`**, from the region's arrival: the
@@ -460,9 +480,10 @@ nothing grows).
 - **An accepted tile** takes a tile slot and its table entry at once, so the pools say what
   is held whatever the device has been told. Its samples are copied into a staging slot in
   the call where one is free, and otherwise in the first `submitted` at which one is, in
-  admission order (`TerrainStats::waited` counts those). The provider keeps the asset's
-  handle until its samples are in staging, and no longer. The call answers the bytes a frame
-  has yet to carry for it: the samples and the entry, `tile_bytes + 16`.
+  admission order (`TerrainStats::waited` counts those), each write flushed. The provider
+  keeps the asset's handle until its samples are in staging, and no longer. The call
+  answers the bytes a frame has yet to carry for it: the samples and the entry,
+  `tile_bytes + 16`.
 - **`admit`'s refusals are whole**: after one the terrain holds what it held, but for the
   counts.
 
@@ -513,16 +534,24 @@ is the caller, and `tests/consumers.rs`, `client`, is each call below, compiled.
    `RegionArrival` and hands it to `renderer.feature_mut::<Terrain>()`'s `admit`, then to
    `Renderer::admit`. If the renderer refuses, the client calls the terrain's `release` for
    the region, so a region is held by both or by neither. The bytes it answers are the sum.
+   A missed `admit` costs the region's terrain: no frame draws it, and the terrain has a hole
+   there until the region's next arrival, while its collision is the world's as ever.
 3. **A region's release** (`RegionScene::release`): `Renderer::release`, then the terrain's
-   `release`.
+   `release`. A missed `release` is not benign: the terrain keeps the region, its tile slot
+   and its entry, and draws the released region's tile, and the region's next arrival is
+   refused whole, `InvalidData` for a region already held, through the client's `?`.
 4. **A frame's end**: beside `Renderer::submitted(point)`, the terrain's `submitted(point)`
-   with the same point; beside `Renderer::torn`, the terrain's `torn`. Either order.
+   with the same point; beside `Renderer::torn`, the terrain's `torn`. Either order. A missed
+   one costs a frame's copy and staging slots, and draws nothing wrong: the next `geometry`
+   ends the frame ("A frame ended by neither call"), its copy carries again what the missed
+   frame's was to, and the staging slots both named are held until the later frame's point.
 5. **A read**, anywhere it holds `&Renderer`: `renderer.feature::<Terrain>()` for `region`,
    `memory` and `stats`.
 
-A client that never calls `submitted` or `torn` draws no tile that was not staged in its
-`admit`, and frees no staging slot: `TerrainPool::Staging`'s `used` and `TileStatus::pending`
-show it.
+The renderer forwards none of these calls (`crates/renderer/README.md`, "Features"), so each is
+the client's duty. A client that never calls `submitted` or `torn` draws no tile that was not
+staged in its `admit`, and frees no staging slot: `TerrainPool::Staging`'s `used` and
+`TileStatus::pending` show it.
 
 ### What `geometry` adds
 
@@ -531,20 +560,29 @@ device, takes no lock and waits for nothing. It adds, in this order:
 
 - **Where a copy is owed**: an import of the staging buffer, an import of the tiles buffer,
   and one copy pass, `terrain copy`, with the staging buffer its one source and the tiles
-  buffer its one destination. Its recorder makes at most two `copy_buffer` calls. Where the
-  device does not hold the empty table yet, which is the provider's first frame, the first
-  call copies the whole empty table from the staging buffer's. The other call's regions are
-  disjoint in the destination: for each tile the frame carries, its samples to its tile slot
-  and its entry to its place in the table; and for each entry a release emptied since a
-  frame last carried it, that no carried tile has taken, sixteen bytes of the staging
-  buffer's empty table. The pass is declared in `geometry`, so it is before the geometry
-  pass in graph order, and it is kept because it writes an import.
+  buffer its one destination. Its recorder makes one `copy_buffer` call, so at most one call
+  a frame writes the tiles buffer: the render graph refuses a pass whose second call writes
+  a destination an earlier call of the pass wrote, and with it the whole frame. Where the
+  device does not hold the empty table yet, which is the provider's first frame and the
+  frame after a `torn` whose copy was to carry it, the call copies the whole empty table from
+  the staging buffer's, alone: that frame carries no tile, and every tile owed waits for the
+  next frame. Otherwise the call's regions are disjoint in the destination: for each tile
+  the frame carries, its samples to its tile slot and its entry to its place in the table;
+  and for each entry a release emptied since a frame last carried it, that no carried tile
+  has taken, sixteen bytes of the staging buffer's empty table. The pass is declared in
+  `geometry`, so it is before the geometry pass in graph order, and it is kept because it
+  writes an import.
 - **Where a tile is on the device once that copy has run**: the import of the tiles buffer,
   if the copy did not make it; `GeometryDraws::buffer` of it; and a recorder that binds the
   pipeline, pushes the block and makes the one draw.
 - **Otherwise nothing.** A terrain that holds no tile and owes no copy adds nothing to the
   frame. So the terrain's part of a frame is one of four shapes: nothing, the draw alone,
-  the copy and the draw, or the copy alone.
+  the copy and the draw, or the copy alone. The provider's first frame is the copy alone.
+- **One frame's delay at start.** A tile admitted before the provider's first frame, as
+  every loaded region is at start and after a lost device ("A lost device"), is carried by
+  the second frame and drawn from it: the first copies the empty table alone and draws
+  nothing. A tile admitted later is carried by the first frame declared once its samples are
+  staged, as before.
 - **The imports.** The tiles buffer is `Exclusive`, on the graphics queue, with `last`
   `ShaderRead` and no `ready`: from `Undefined` in the first frame that names it and in the
   first after `torn`, which keeps its bytes on the one queue it is used on, and from
@@ -568,11 +606,18 @@ device, takes no lock and waits for nothing. It adds, in this order:
   carried is on the device for every later frame; each staging slot it named is free once
   `point` is reached. Then, as in every `submitted`, the provider reads which points have
   been reached and stages waiting tiles into the slots that came free, in admission order.
-  The point is the one the client hands `Renderer::submitted`: one whose reaching means that
-  every submit made before it that read the buffer has completed.
+  With no `geometry` since the last frame ended it does that alone. The point is the one the
+  client hands `Renderer::submitted`: one whose reaching means that every submit made before
+  it that read the buffer has completed.
 - **`torn`** ends that frame as one that was not submitted, or whose submit returned an
-  error. Everything its copy was to carry is owed again, the empty table with it, and the
-  next frame's copy carries it. Each staging slot it named is held until the point of the
+  error. With no `geometry` since the last frame ended it does nothing, as `Renderer::torn`
+  does with no frame prepared: a frame given up after `prepare` and before its declaration
+  reached no `geometry`, and the frame the last `geometry` declared is ended already, its
+  staging slots perhaps refilled. Otherwise everything its copy was to carry is owed again,
+  the empty table with it, where the torn frame's copy was to carry it, and the next frame's
+  copy carries it: every range the torn frame's copy named is written again by the next
+  frame's copy; an entry whose tile was released since is written as empty, or as the entry
+  of a tile that has taken it. Each staging slot it named is held until the point of the
   next `submitted` is reached, because a submit of the torn frame may still read it. The
   graph's rule after a failed submit is to rely on no buffer's bytes
   (`crates/render-graph/README.md`, "Submission"), and the terrain meets it as the
@@ -581,6 +626,16 @@ device, takes no lock and waits for nothing. It adds, in this order:
   each of which the next frame's copy writes again before any draw; the staging buffer is
   written by the host and read by a submit, so a torn frame cannot have changed it. So a
   tile carried before the torn frame stays drawn, and nothing is staged twice.
+- **What the torn frame's rule rests on**: the next frame's copy is ordered after whatever
+  ran of the torn frame's. The next frame imports the tiles buffer from `Undefined`, which
+  orders nothing before it. The order holds where the torn frame's copy and its geometry
+  pass are in one submit, as they are while both are the graphics role's and no pass on
+  another queue falls between them: the copy's closing transition to `ShaderRead` then
+  orders it before every later use of the buffer on that queue. It holds too where an
+  execution dependency orders the torn frame's work before the next frame's first import
+  of the buffer. A pass of a later provider on its own queue, declared between the copy and
+  the geometry pass, would split the submit, and then neither holds; that dependency is the
+  render graph's rule to give, and this crate does not change it.
 - **A frame ended by neither call** is ended by the next `geometry`: the later frame's copy
   carries everything the earlier one's was to, and the staging slots both named are held
   for the later frame's point. A client makes one of the two calls for every frame it
@@ -641,10 +696,11 @@ Nothing of a terrain outlives its device. After a loss the client makes its rend
 on the new device (D183), and with it: a new `Terrain` on that device, from the same
 description with the stages cooked for its backend, registered with the new renderer; and
 every loaded region admitted again, in the turn that admits it to the new renderer, from the
-handles the store still holds. The tiles are assets on the host and are not lost. The new
-terrain's counts begin at zero, its first frame carries the empty table, and each region's
-terrain is drawn again from the frame that carries its tile. The lost terrain is dropped
-with the lost renderer.
+tables it kept, with no look at the store (D183). The tiles are assets on the host and are
+not lost. The new terrain's counts begin at zero, and its first frame carries the empty
+table alone and draws nothing: each region admitted before it is carried by the second
+frame and drawn from it ("One frame's delay at start"). The
+lost terrain is dropped with the lost renderer.
 
 ### The reference
 
@@ -656,7 +712,8 @@ compared with, for `terrain-impl`'s device test and for `scene-frame`.
   the three `clipmap::vertex(centre, 3k + n)`, each with the height `HeightTile::at` of its
   point in the tile of `cell_of(quad, side)`, placed by `clipmap::relative` and
   `CameraData::clip`; a triangle with a `None` vertex, or whose region has no tile in the
-  scene, is not in it (`tests/consumers.rs`, `reference`). From there it is the renderer's
+  scene, is not in it (`tests/consumers.rs`, `reference`), and nor is one wound away from
+  the eye as projected, since the pipeline culls back faces. From there it is the renderer's
   lit image's reference (`crates/renderer/README.md`, "The lit image's reference"), with the
   terrain's triangles among the scene's: a rasteriser in 64-bit floats finds the nearest
   triangle that covers each pixel centre and its clip `w`, and the pixel's bytes are
@@ -685,6 +742,51 @@ compared with, for `terrain-impl`'s device test and for `scene-frame`.
 - **The heights are compared with none.** That the collision's heights equal the drawn
   heights at the finest level is a statement about integers and bits ("The clipmap", "The
   finest level is the collision"), shown on the host with no device and no tolerance.
+
+`terrain-impl`'s device test, `device::the_terrain_drawn_is_the_reference`, is held to what
+follows, so that a wrong draw fails it. The quarter-pixel margin drops most pixels of a level
+seen at a grazing angle, so each level is given a view of its own.
+
+- **The ground.** Sixteen regions of 128 m, at the cells from `(-2, -2)` to `(1, 1)`, their
+  tiles cut from one `HeightSource` the test states:
+  `h(x, z) = 0.25 * |((x + z) mod 8) - 4| + z / 16` metres, the modulo's answer from zero to
+  seven. Every sample is a multiple of 1/16, exact in an `f32`. No slope along an axis is
+  over 0.3125, so every face is in front of each view from above. No two regions' tiles are
+  equal: the term `z / 16` moves 8 m from a region to its neighbour on z, so a quad drawn
+  from another region's tile is metres off. The surface is held as "What keeps it at two"
+  says; the frame is lit by one point light above the frame's ground and an ambient, the
+  test's constants, under which no compared channel is clamped.
+- **The views.** An extent of 96 by 64 pixels and `CameraData::orbit` with a vertical field
+  of view of 6.4 degrees, a near plane of 1 m and a far plane of 1,024 m: for each level `l`
+  of 0, 1 and 2, a pitch of -45 degrees, a yaw that faces +x, the pivot at
+  `(0.5 + 48 * 2^l, 0, 0.5)` and a boom of `48 * 2^l * sqrt(2)` m, so the eye is at
+  `(0.5, 48 * 2^l, 0.5)` and the centre at `(0, 0)`. The image is then ground of level `l`
+  alone, from about `43 * 2^l` to `54 * 2^l` m along x, across the line `z = 0` between two
+  regions, a cell of the level about eight pixels by six. A frame is read once every
+  region's `TileStatus::pending` is zero, the second frame at the earliest ("One frame's
+  delay at start").
+- **The counts.** In each of the three frames, at least 1,500 compared pixels whose nearest
+  triangle is the terrain's, each one of level `l`, and at least 300 of them from each of
+  the two regions the frame crosses.
+- **A hole.** The frame of level 0 again with region `(0, -1)` released: every pixel at which
+  the reference finds no triangle is the clear, at least 1,000 of them compared, and the
+  pixels of region `(0, 0)` are what they were.
+- **Neighbours.** From the reference alone, in each of the three frames, some compared
+  terrain pixel differs in some channel from the compared terrain pixel beside it by more
+  than `2 * LIT_TOLERANCE + 1`, along each axis.
+- **From below.** A frame with the eye at `(0.5, -48, 0.5)`, its pivot 48 m ahead on x and a
+  pitch of +45 degrees, equal byte for byte to the same frame of a renderer with no terrain
+  registered: every face is wound away from it, and culled.
+- **Motion.** A second frame at each level with the pivot and the eye moved `0.1 * 2^l` m
+  along z, which keeps the centre: the motion target read back at every compared terrain
+  pixel equals `MotionView::motion` of the host's two clip positions of the pixel's point on
+  its triangle, within one unit of a half float, as the renderer's
+  `device::gbuffer::the_motion_target_holds_the_host_s_motion` reads it.
+- **The mutations it fails**: a vertex a pixel off (the comparison, and the neighbours'
+  assertion); a level dropped (that level's counts); the region's entry ignored, every quad
+  reading one tile (the regions' pixels); the winding reversed (the frames from above draw
+  nothing, and the frame from below draws the terrain); motion's `before` set to the
+  current camera (the motion read back is zero where the host's is not).
 
 ### The scene
 
@@ -724,8 +826,10 @@ no terrain, and `characters` composes the two.
 ### Costs
 
 What one region's terrain costs, for `memory-m3` and `budgets`. The bytes are the formats';
-the counts and the times were measured by this lane on the generated heights, in a scratch
-program that is not checked in, on an Apple M1 at a load of about 9, the best of three runs.
+the compressed bytes, the counts and the times were measured by this lane on value noise of
+the stated shape ("The scene"), whose corners were a hash of their cell and not the draws of
+stream `terrain.height` under the scene's seed, in a scratch program that is not checked in,
+on an Apple M1 at a load of about 9, the best of three runs.
 `terrain-impl` owes the count's time from its own cook (`docs/verification.md`, the density
 count's row).
 
@@ -744,9 +848,9 @@ count's row).
 
 - **The cook's time is the count's.** The export, its validation and its encoding took under
   seven milliseconds each for a region of 256 m, at either profile; the count is the rest.
-  Sixteen regions of 128 m count in 2.4 s in release and 4.7 s at the dev profile; 144
-  regions of 256 m, a terrain under `field-500k`, in 93 s and 178 s, one region after
-  another.
+  Sixteen regions of 128 m would count in about 2.4 s in release and 4.7 s at the dev
+  profile, and 144 regions of 256 m, a terrain under `field-500k`, in about 93 s and 178 s,
+  one region after another: one region's time multiplied, not a run of them.
 - **The device's bytes are fixed by the description**, whatever is held:
   `16 * table^2 + capacity * 4 * (side + 1)^2` in the tiles buffer, and
   `16 * table^2 + staging * (16 + 4 * (side + 1)^2)` in the staging buffer. Sixteen tiles of
@@ -755,7 +859,11 @@ count's row).
   staging slots, is 38,048,320 and 1,060,944 bytes.
 - **The draw** is 589,824 vertex invocations a frame, each reading one entry and three
   samples, and at most 155,648 triangles rasterised. Its time in the frame is not measured:
-  no stage exists. `terrain-impl` reports it, and `measure-m3` records it.
+  no stage exists. `terrain-impl` reports it, and `measure-m3` records it, as the geometry
+  pass's GPU time, or the frame's, with the terrain against the same frame without it, by
+  timestamps across passes or `MetalDevice::gpu_time`, warm, with the machine, the load and
+  the display stated: under MoltenVK a timestamp inside the geometry pass reads the
+  encoder's end, and native Metal times a whole encoder or submit.
 
 ### Determinism
 
@@ -801,6 +909,11 @@ rules:
   milestone 3 looks that far.
 - **Culling a level or a quad on the CPU.** The draw is one, of a fixed count, and the clip
   volume drops what is outside. What would change it: the draw's time in `measure-m3`.
+- **An indexed draw.** The draw is not indexed: six vertices a quad, so that each vertex
+  computes its own face's normal, exactly and constant over the face, from its triangle's
+  three points. D42 measured a draw that is not indexed losing post-transform vertex reuse
+  at about five times the vertex work. What would change it: the draw's time in
+  `measure-m3`, which an indexed draw with the normal computed another way would cut.
 - **Editing heights at run time.** The tiles buffer is written from cooked tiles alone.
 
 ## Proof
@@ -818,18 +931,18 @@ hand-back.
 | A region names its tile | `terrain-impl`, host | `tile::a_region_names_its_tile`, against `collision_name`'s form |
 | The heights file's bytes and refusals; `region_side`'s | `terrain-impl`, host | `source::the_heights_file_is_these_bytes`, `source::each_rule_is_refused_by_name` |
 | The cut copies, covers whole cells, gives `None` outside, and neighbours agree on their edge | `terrain-impl`, host | `source::the_cut_copies_and_neighbours_agree` |
-| The export is the stated mesh, passes the mesh rules, and counts 18 | `terrain-impl`, host | `export::the_export_is_the_stated_mesh`, golden bytes through `MeshSource::encode`; `export::a_sheet_counts_eighteen` |
-| `height` is the export's surface: each triangle's plane, the sample at a lattice point, `None` outside | `terrain-impl`, host | `export::the_height_is_the_triangles` |
+| The export is the stated mesh, passes the mesh rules, and counts at most 18, and 18 where it is near flat | `terrain-impl`, host | `export::the_export_is_the_stated_mesh`, golden bytes through `MeshSource::encode`; `export::a_sheet_counts_eighteen`, over a flat sheet, a region of the generated heights and a sheet steeper than the cube |
+| `height` is the export's surface: each triangle's plane in the barycentric form; the sample, exactly, at every lattice point, far edges included; bit-equal along a shared edge of two tiles; `None` outside | `terrain-impl`, host | `export::the_height_is_the_triangles`, over tiles whose neighbouring samples differ in magnitude by a factor of more than 2^29, a tiny or subnormal sample beside a large one among them, which the form that adds a difference fails |
 | The clipmap's levels nest, drop what a finer level covers, and stitch with no crack: every edge of a drawn triangle that is not on the mesh's outer edge or a hole's is shared by exactly two | `terrain-impl`, host, over centres that cross each level's snap | `clipmap::the_mesh_has_no_crack` |
 | The centre converts through `RenderPosition`, and a camera out of bounds draws nothing | `terrain-impl`, host | `clipmap::the_centre_is_the_render_position_s` |
 | The collision's heights equal the drawn heights at the finest level | `terrain-impl`, host | `clipmap::the_finest_level_is_the_collision`: level 0's triangles inside its outer ring against `HeightTile::collision`'s, with no tolerance |
-| `Terrain::new`'s refusals, nothing left made | `terrain-impl`, null | `provider::new_refuses_each_row`, null's leak check after |
-| `admit`'s refusals are whole; the pools and counters | `terrain-impl`, null | `provider::each_refusal_is_whole_and_counted` |
-| `geometry`'s four shapes; the copy before the draw; the tiles buffer on one queue | `terrain-impl`, null, alone through `GeometryDraws::declare` and in a renderer's frame | `provider::geometry_declares_one_of_four_shapes` |
-| No staging slot is written before its point; a released slot is reused at once; a torn frame's copy is carried again | `terrain-impl`, null, with frames held in flight | `provider::no_frame_in_flight_reads_a_write` |
+| `Terrain::new`'s refusals, a tiles buffer of 4 GiB or more among them, nothing left made; the buffers' usages and classes | `terrain-impl`, null | `provider::new_refuses_each_row`, null's leak check after; null refuses a use outside a buffer's usages |
+| `admit`'s refusals are whole; the pools and counters | `terrain-impl`, null, on a set that reports `coherent_host_memory` and on one with it `false` | `provider::each_refusal_is_whole_and_counted` |
+| `geometry`'s four shapes, each one the graph accepts and records; at most one `copy_buffer` call into the tiles buffer a frame; the copy before the draw; the tiles buffer on one queue; the provider's first frame, with tiles admitted before it, records and submits as the copy of the empty table alone, and the second carries the tiles | `terrain-impl`, null, alone through `GeometryDraws::declare` and in a renderer's frame, under `QueueLayout` with compute and present shared and with each on a queue of its own | `provider::geometry_declares_one_of_four_shapes`, every shape through the graph's `record` and a submit; `provider::the_first_frame_copies_the_empty_table_alone` |
+| No staging slot is written before its point; each write is flushed; a released slot is reused at once; a torn frame's copy is carried again, every range it named written again; a `torn` after a `submitted` with no `geometry` between changes nothing the next copy carries | `terrain-impl`, null, with frames held in flight, on a set that reports `coherent_host_memory` and on one with it `false`, where null refuses a copy of a range written and not flushed | `provider::no_frame_in_flight_reads_a_write`. Null does not check a host write against a pending submit's read, so the test wraps the device, as `lactose-render-graph`'s tests' `Logged` does: the wrapper records each `write_buffer` range of the staging buffer, and each submitted `copy_buffer`'s source regions with the point of their frame, and fails any write that overlaps a source region whose point is not reached. The mutations it must fail: a staging slot freed at `submitted` and not at its point; freed at `release` while a frame that named it is pending; freed at `torn`; an unended frame's slots freed at the next `geometry`; and a `torn` with no `geometry` since the last frame ended taken as the end of that frame |
 | A stage is held to its row | `terrain-impl`, null | `provider::a_stage_that_misses_its_row_is_refused` |
-| The terrain drawn equals the reference from the cooked heights at pixel centres; the upper face is the front | `terrain-impl`, device: the M1 on Metal and under both Vulkan drivers | `device::the_terrain_drawn_is_the_reference`, which is also `crates/renderer/README.md`'s row "A provider's surface is lit as the scene's" |
-| A tile that arrives is drawn from the frame that carries it, and a released one from none | `terrain-impl`, device | `device::a_tile_is_drawn_from_the_frame_that_carries_it` |
+| The terrain drawn equals the reference from the cooked heights at pixel centres; the upper face is the front; the motion is the host's | `terrain-impl`, device: the M1 on Metal and under both Vulkan drivers | `device::the_terrain_drawn_is_the_reference`, which is also `crates/renderer/README.md`'s row "A provider's surface is lit as the scene's", as "The reference" states it: three views of 96 by 64, one for each of levels 0, 1 and 2; at least 1,500 compared terrain pixels a view, 300 of them from each of two regions; a hole compared with the clear; the neighbours' assertion along each axis; a frame from below equal to the frame with no terrain; the motion target against `MotionView::motion`. It must fail a vertex a pixel off, a level dropped, the region's entry ignored, the winding reversed, and motion's `before` set to the current camera |
+| A tile that arrives is drawn from the frame that carries it, and a released one from none; a tile admitted before the provider's first frame is drawn from the second | `terrain-impl`, device | `device::a_tile_is_drawn_from_the_frame_that_carries_it` |
 | The generated heights cook: each region's tile and collision, the tile in its asset set, the terrain after the scenery | `terrain-impl`, in `lactose-cook` and `lactose-scene-gen` | `terrain::the_generated_heights_cook`; the digests of the two files |
 | The cook's refusals: a covered cell with no region, a side or a rectangle off the rule, a name off the ending | `terrain-impl`, in `lactose-cook` | `terrain::each_refusal_names_its_rule` |
 | The density count's time on the generated regions, release and the dev profile (`docs/verification.md`) | `terrain-impl`, its hand-back | Printed, never asserted |
@@ -838,5 +951,5 @@ hand-back.
 | The client registers the terrain and forwards arrivals, releases and frame ends | `characters`, `lactose-app-client` | Its scene's turns on null, and criterion 5(b) |
 | The comparison over the characters and the terrain | `scene-frame` | Criterion 5(b)'s file |
 | The terrain's pools, its device and upload bytes, a region's cooked bytes | `memory-m3` | Result file `memory-m3` |
-| The draw's time in the frame, on the M1 on Metal and under both Vulkan drivers | `terrain-impl`'s hand-back; `measure-m3` | Recorded, meets no criterion |
+| The draw's time in the frame, on the M1 on Metal and under both Vulkan drivers | `terrain-impl`'s hand-back; `measure-m3` | Recorded, meets no criterion: the geometry pass's GPU time, or the frame's, with the terrain against the same frame without it, by timestamps across passes or `MetalDevice::gpu_time`, warm, with the machine, the load and the display stated |
 | A new device rebuilds the terrain | `characters`, with `recovery`'s path | The client's recovery test, with a terrain registered |

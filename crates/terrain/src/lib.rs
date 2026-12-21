@@ -125,9 +125,11 @@ const _: () = {
     // `f32` holds exactly.
     assert!(clipmap::EYE_MAX as i64 + reach < 1 << 24);
 
-    // A sample's word index is a `u32` for the largest description `Terrain::new` takes
-    // of one tile: the table, then one tile of the longest side.
+    // `Terrain::new` refuses a tiles buffer of 4 GiB or more, so that every word index is
+    // below 2^30 and its byte offset a `u32`; the widest table and one tile of the longest
+    // side are far inside that, and `TileEntry::EMPTY` far outside it.
     let table = 4 * Terrain::TABLE_MAX as u64 * Terrain::TABLE_MAX as u64;
     let tile = (SIDE_MAX as u64 + 1) * (SIDE_MAX as u64 + 1);
-    assert!(table + tile < TileEntry::EMPTY as u64);
+    assert!(table + tile < 1 << 30);
+    assert!(TileEntry::EMPTY as u64 >= 1 << 30);
 };

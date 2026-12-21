@@ -63,17 +63,19 @@ impl TerrainDesc<'_> {
         todo!()
     }
 
-    /// The bytes of the tiles buffer, `MemoryClass::Device`: the table's
-    /// `16 * table * table`, then [`tile_bytes`](Self::tile_bytes) for each of
-    /// `capacity` tiles. What a budget counts for a description, with no device.
+    /// The bytes of the tiles buffer, `MemoryClass::Device` with the usages
+    /// `DEVICE_ADDRESS | COPY_DESTINATION`: the table's `16 * table * table`, then
+    /// [`tile_bytes`](Self::tile_bytes) for each of `capacity` tiles. What a budget counts
+    /// for a description, with no device. [`Terrain::new`] refuses a description where it
+    /// is 2^32 or more.
     #[must_use]
     pub const fn device_bytes(&self) -> u64 {
         todo!()
     }
 
-    /// The bytes of the staging buffer, `MemoryClass::Upload`: a table of empty
-    /// entries, `16 * table * table`, which stays as it was written, then for each of
-    /// `staging` slots an entry and a tile's samples.
+    /// The bytes of the staging buffer, `MemoryClass::Upload` with the usage
+    /// `COPY_SOURCE`: a table of empty entries, `16 * table * table`, which stays as it
+    /// was written, then for each of `staging` slots an entry and a tile's samples.
     #[must_use]
     pub const fn upload_bytes(&self) -> u64 {
         todo!()
@@ -179,13 +181,15 @@ impl Terrain {
     /// a buffer, a pass or a pipeline.
     pub const LABEL: &'static str = "terrain";
 
-    /// A terrain on `device`: the tiles buffer, every entry of its table empty, the
-    /// staging buffer and the pipeline. It holds no region.
+    /// A terrain on `device`: the tiles buffer, `MemoryClass::Device` with the usages
+    /// `DEVICE_ADDRESS | COPY_DESTINATION`; the staging buffer, `MemoryClass::Upload` with
+    /// the usage `COPY_SOURCE`, its table of empty entries written and then flushed with
+    /// `flush_buffer`; and the pipeline. It holds no region.
     ///
     /// The tiles buffer is never written by the host. Its empty table is owed from the
-    /// start, as a tile is after its arrival: the first frame `geometry` is called in
-    /// carries it, from the staging buffer's empty table, and no frame draws a quad
-    /// before it is on the device.
+    /// start: the first frame `geometry` is called in copies it, from the staging
+    /// buffer's empty table, alone, and draws nothing; a tile admitted before that frame
+    /// is carried by the next one (`README.md`, "One frame's delay at start").
     ///
     /// # Errors
     ///
@@ -193,9 +197,10 @@ impl Terrain {
     /// `ErrorKind::InvalidData`, naming the field: a `side`
     /// [`region_side`](crate::region_side) would refuse; a `capacity` of zero; a `table`
     /// that is zero, not a power of two or over [`TABLE_MAX`](Self::TABLE_MAX); a
-    /// `staging` of zero or over `capacity`; a tiles buffer whose samples a 32-bit word
-    /// index cannot reach; a surface with a channel or a roughness that is not from
-    /// zero to one; a stage that misses its row, naming the stage and the field. Then
+    /// `staging` of zero or over `capacity`; a tiles buffer of 4 GiB or more,
+    /// [`TerrainDesc::device_bytes`] of 2^32 or more, so that every word index is below
+    /// 2^30 and four times it is a `u32`; a surface with a channel or a roughness that is
+    /// not from zero to one; a stage that misses its row, naming the stage and the field. Then
     /// what the device returns for a buffer or the pipeline.
     pub fn new(device: Arc<dyn Device>, desc: &TerrainDesc<'_>) -> Result<Self> {
         todo!()
@@ -207,10 +212,12 @@ impl Terrain {
     /// terrain, and the call then holds nothing and answers zero.
     ///
     /// The tile takes a tile slot and its table entry at once. Its samples are written
-    /// to a staging slot in this call where one is free, and otherwise in the first
-    /// [`submitted`](Self::submitted) at which one is, in admission order; the provider
-    /// keeps the handle until then and no longer. The first frame declared after that
-    /// carries the tile, and draws it.
+    /// to a staging slot, and the range flushed with `flush_buffer`, in this call where
+    /// one is free, and otherwise in the first [`submitted`](Self::submitted) at which one
+    /// is, in admission order; the provider keeps the handle until then and no longer.
+    /// The first frame declared after that carries the tile, and draws it, but for the
+    /// provider's first frame, which copies the empty table alone: a tile admitted before
+    /// it is carried by the second.
     ///
     /// Returns the bytes the arrival queued for a frame to carry: the tile's samples
     /// and its entry.
@@ -250,18 +257,30 @@ impl Terrain {
     /// slot it read is free once `point` is reached.
     ///
     /// The call then reads which points have been reached (`Device::timeline_value`) and
-    /// writes waiting tiles to the staging slots that came free, in admission order.
-    /// With no `geometry` since the last frame ended it does that alone.
+    /// writes waiting tiles to the staging slots that came free, in admission order, each
+    /// write followed by a `flush_buffer` of its range. With no `geometry` since the last
+    /// frame ended it does that alone.
     pub fn submitted(&mut self, point: TimelinePoint) {
         todo!()
     }
 
     /// Ends the frame whose `geometry` was last called as torn: it was not submitted,
     /// or its submit returned an error, as the client tells its renderer with
-    /// `Renderer::torn`. Everything that frame's copy was to carry is owed again and
-    /// the next frame's copy carries it, and each staging slot it named is held until
-    /// the point of the next [`submitted`](Self::submitted) is reached, because a submit
-    /// of the torn frame may still read it.
+    /// `Renderer::torn`. With no `geometry` since the last frame ended it does nothing,
+    /// as `Renderer::torn` does with no frame prepared: that frame is ended already, and
+    /// the staging slots it named may hold other tiles' samples since.
+    ///
+    /// Otherwise everything that frame's copy was to carry is owed again, the empty
+    /// table with it where the torn frame's copy was to carry it, and the next frame's
+    /// copy carries it: every range the torn frame's copy named is written again by the
+    /// next frame's copy, and an entry whose tile was released since is written as
+    /// empty, or as the entry of a tile that has taken it. Each staging slot it named is
+    /// held until the point of the next [`submitted`](Self::submitted) is reached,
+    /// because a submit of the torn frame may still read it. That the next frame's copy
+    /// writes after whatever ran of the torn frame's rests on the torn frame's copy and
+    /// its geometry pass being in one submit, or on an execution dependency of the next
+    /// frame's first import on the torn frame's work (`README.md`, "What the torn
+    /// frame's rule rests on").
     pub fn torn(&mut self) {
         todo!()
     }
@@ -295,11 +314,12 @@ impl RenderFeature for Terrain {
     /// It reaches no device, takes no lock and waits for nothing.
     ///
     /// - Where a copy is owed, it imports the staging buffer and declares one copy pass,
-    ///   whose recorder copies from the staging buffer to the tiles buffer: the whole
-    ///   empty table in a call of its own, where the device does not hold it yet, and
-    ///   then one `copy_buffer` call of every entry and every tile's samples that the
-    ///   device does not hold yet, in disjoint ranges. The pass is before the geometry
-    ///   pass in graph order.
+    ///   whose recorder makes one `copy_buffer` call from the staging buffer to the tiles
+    ///   buffer, since the graph refuses a second call of a pass into a destination it
+    ///   wrote. Where the device does not hold the empty table yet, the call copies the
+    ///   whole empty table alone, and the tiles owed wait for the next frame; otherwise it
+    ///   copies every entry and every tile's samples that the device does not hold yet,
+    ///   in disjoint ranges. The pass is before the geometry pass in graph order.
     /// - Where a tile is on the device once that copy has run, it imports the tiles
     ///   buffer, names it with `BufferAccess::Read`, and gives a recorder that binds the
     ///   pipeline, pushes the block and makes one draw,
