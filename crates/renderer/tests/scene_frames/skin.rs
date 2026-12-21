@@ -265,8 +265,18 @@ fn each_palette_dropped_counts_once_by_its_cause() {
         bare.dynamic(1, &[(1, "boned0")]);
         give(&mut bare, &[(1, 1)]);
         let frame = ok(bare.frame(ctx));
-        let pushed = |line: &String| line.starts_with("push_bytes 32 ");
-        assert!(!frame.lines.iter().any(pushed), "no pre-pass dispatch");
+        // The pre-pass's push tail is at 32 in a compute pass; the triangle pass pushes there
+        // too.
+        let mut compute = false;
+        let pushed = frame.lines.iter().any(|line| {
+            match line.as_str() {
+                "begin_compute_pass" => compute = true,
+                "end_pass" => compute = false,
+                _ => {}
+            }
+            compute && line.starts_with("push_bytes 32 ")
+        });
+        assert!(!pushed, "no pre-pass dispatch");
         assert_eq!(counts(&bare), (0, 1, 1), "no stage");
         assert_eq!(output(&bare), (0, 0, 0));
     });
@@ -320,27 +330,35 @@ fn a_range_is_taken_at_the_first_palette_and_given_back_with_the_slot_or_the_mes
         assert_eq!(skins_of(&frame.skin_tags(&rig.device)), [(0, 5)]);
         assert_eq!((counts(&rig), output(&rig)), ((4, 0, 0), (10, 10, 0)));
 
-        // Instance 2's mesh changes in the frame it is given a palette: the one entry names
-        // the new mesh and a new range, of the new mesh's size.
+        // Instance 2's mesh changes to another of the same vertex count, with no palette: the
+        // one entry names the new mesh and `NO_SKIN`, and the range is given back, so no
+        // line names a mesh beside the vertices another mesh's palette left.
         rig.dynamic(3, &[(3, "boned0"), (2, "boned0")]);
+        let frame = ok(rig.frame(ctx));
+        assert_eq!(frame.skin_tags(&rig.device), [(1, meshes[0], NO_SKIN)]);
+        assert_eq!((counts(&rig), output(&rig)), ((4, 0, 1), (5, 10, 0)));
+
+        // Its mesh changes in the frame it is given a palette: the one entry names the new
+        // mesh and a new range, of the new mesh's size.
+        rig.dynamic(4, &[(3, "boned0"), (2, "boned1")]);
         give(&mut rig, &[(2, 1)]);
         let frame = ok(rig.frame(ctx));
-        assert_eq!(frame.skin_tags(&rig.device), [(1, meshes[0], 0)]);
+        assert_eq!(frame.skin_tags(&rig.device), [(1, meshes[1], 0)]);
         assert_eq!(output(&rig), (10, 10, 0));
 
         // To a mesh with no bones, then to one with bones and no palette: `NO_SKIN`, and the
         // range given back.
-        rig.dynamic(4, &[(3, "boned0"), (2, "flat0")]);
+        rig.dynamic(5, &[(3, "boned0"), (2, "flat0")]);
         let frame = ok(rig.frame(ctx));
         assert_eq!(skins_of(&frame.skin_tags(&rig.device)), [(1, NO_SKIN)]);
         assert_eq!((counts(&rig), output(&rig)), ((5, 0, 0), (5, 10, 0)));
-        rig.dynamic(5, &[(3, "boned0"), (2, "boned1")]);
+        rig.dynamic(6, &[(3, "boned0"), (2, "boned1")]);
         let frame = ok(rig.frame(ctx));
         assert_eq!(frame.skin_tags(&rig.device), [(1, meshes[1], NO_SKIN)]);
         assert_eq!(counts(&rig), (5, 0, 1), "unskinned until its first palette");
 
         // Freed: every range given back.
-        rig.dynamic(6, &[]);
+        rig.dynamic(7, &[]);
         ok(rig.frame(ctx));
         assert_eq!((counts(&rig), output(&rig)), ((5, 0, 0), (0, 10, 0)));
     });

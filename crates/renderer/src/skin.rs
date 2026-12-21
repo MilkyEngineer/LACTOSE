@@ -55,11 +55,11 @@ impl SkinVertex {
     /// it with fast math), so the pre-pass's output equals this within a bound, not bit for
     /// bit. Of each position component, `32 · 2^-24 · S`, where `S` is the sum over the
     /// influences of `w[i]` times the absolute values of that component's three products
-    /// and translation. Of each normal component, `40 · 2^-24 · |N| / |n|`, where `n` is the
+    /// and translation. Of each normal component, `48 · 2^-24 · |N| / |n|`, where `n` is the
     /// summed normal before it is divided and `N` the vector whose components are the
-    /// same sums of absolute values; a vertex whose `|n|` is above zero and below
-    /// `2^-12 · |N|` is left out, since its fallback may go either way. `README.md`,
-    /// "Skinning", derives both.
+    /// same sums of absolute values. Where `|N|` is zero the normal is the vertex's own on
+    /// both; a vertex whose `|n|` is below `2^-12 · |N|`, zero among them, is left out, since
+    /// its fallback may go either way. `README.md`, "Skinning", derives both.
     ///
     /// # Panics
     ///

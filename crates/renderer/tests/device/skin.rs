@@ -368,7 +368,7 @@ struct Worst {
 
 /// `SkinVertex::apply`'s bound's coefficients, in units of `2^-24`.
 const POSITION_UNITS: f64 = 32.0;
-const NORMAL_UNITS: f64 = 40.0;
+const NORMAL_UNITS: f64 = 48.0;
 
 /// The floor below which a summed normal's length, against `|N|`, is left out.
 const NORMAL_FLOOR: f64 = 1.0 / 4096.0;
@@ -1679,23 +1679,24 @@ fn the_pre_pass_s_gpu_time_for_256_walkers() {
             hosts[at].extend(host);
         }
     }
-    let median = |values: &[f64]| {
+    let centile = |values: &[f64], q: f64| {
         let mut sorted = values.to_vec();
         sorted.sort_by(f64::total_cmp);
-        quantile(&sorted, 0.5)
+        quantile(&sorted, q)
     };
     let fillers = fillers.expect("the fillers");
     eprintln!(
         "{TEST}: on {}, fillers of {} rounds, {:.3} ms a dispatch at their sizing. GPU, A: {}; \
          B: {}. The pre-pass: {:.3} ms, A's median less B's. The host's palettes and prepare, \
-         A: {}; B: {}",
+         A: {}, ninety-ninth centile {:.3} ms; B: {}",
         device.info().adapter,
         fillers.rounds,
         fillers.sized,
         spread(&times[0]),
         spread(&times[1]),
-        median(&times[0]) - median(&times[1]),
+        centile(&times[0], 0.5) - centile(&times[1], 0.5),
         spread(&hosts[0]),
+        centile(&hosts[0], 0.99),
         spread(&hosts[1]),
     );
     fillers.end();
