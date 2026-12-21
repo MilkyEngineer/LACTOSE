@@ -952,9 +952,13 @@ is a supertrait of `Encoder` so a backend recovers its own type in a submit.
   timeline to, and while another host signal of the timeline is in progress: either could
   reach the timeline first and leave the host's value below it. A submit that signals a
   timeline is refused while a host signal of it is in progress, unless it waits for that
-  signal's value. A backend marks a host signal in progress, with its value, under the
-  record's lock before its driver call, and in a second hold after it clears the mark and,
-  where the call succeeded, folds the value into the known value.
+  signal's value or the known value has reached it. A backend marks a host signal in
+  progress, with its value, under the record's lock before its driver call, and in a second
+  hold after it clears the mark and, where the call succeeded, folds the value into the
+  known value. A read made between the driver call and the second hold may fold the value in
+  first; the signal has then landed, and its mark holds back no submit but in the 2^31
+  checks, which still take its value until the second hold clears it, and it still refuses
+  another host signal until then.
 - Each of these is a rule of Vulkan's for a timeline semaphore whose breach is undefined
   behaviour and may hang its waiters. A host signal below a pending promise that waits for
   it is the way the host releases a submit made before its wait is met. On an Apple GPU a
@@ -1409,8 +1413,11 @@ column, one or more for each of its clauses, 69 in all: `unreported_capability_i
   through its promise, or through its wait, between the failed submit's two holds, which is
   refused until its stamp and its waits are known reached, a destroy of what an earlier
   submit of its queue uses refused meanwhile, the reads that make them known standing for a
-  call that reads every queue and a `timeline_value` of the wait; and a submit that only
-  waits, made between a host signal's two holds, 2^31 below its value, which is refused.
+  call that reads every queue and a `timeline_value` of the wait; a submit that only
+  waits, made between a host signal's two holds, 2^31 below its value, which is refused;
+  and submits made between a host signal's driver call and its second hold, after the
+  submit's own read or another call's has folded the host's value in, one that waits for
+  that value and one that does not, both accepted.
   Each asserts after every hold that the value known of each caller's timeline is at most
   the driver's; a queue's own value may be known ahead of its semaphore, from a caller's
   point its submit signals.

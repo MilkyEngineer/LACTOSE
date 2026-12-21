@@ -117,7 +117,9 @@ walk refuse it `destroyed`, with nothing submitted.
   each completing while the present thread is held inside `present` with the present
   queue's lock taken, where the present role has a queue of its own (where it shares the
   graphics queue a frame submit waits for that lock, by design),
-  and host signals landed inside each other's holds in both orders; a hook cleared while it
+  and host signals landed inside each other's holds in both orders; submits made inside a
+  host signal's holds once its value is known reached, set by hand there since on null the
+  value lands only in the second hold, which are accepted; a hook cleared while it
   runs, which stays cleared, so a hook run on another thread cannot outlive its test's clear
   and keep the device alive through its twin; the present's walk
   against queues held from running; the drops that wait, of the swapchain with a present
