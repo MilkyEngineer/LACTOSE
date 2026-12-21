@@ -143,8 +143,13 @@ pub struct Watch {
     pub skipped: AtomicUsize,
     /// The images presents were taken for, in order.
     pub presented: Mutex<Vec<ImageHandle>>,
-    /// The rule the next present is refused by, without reaching null.
+    /// The rule the next present is refused by, without reaching the inner swapchain.
     pub refuse_present: Mutex<Option<Rule>>,
+    /// Where set, each present is passed on and its answer made `Stale`, until a resize: a
+    /// surface that no longer matches the swapchain, which only a resize ends.
+    pub stale: AtomicBool,
+    /// What each present taken answered, in order.
+    pub answers: Mutex<Vec<Presented>>,
     /// The present calls begun: each begins with `display_times`.
     pub begun: AtomicUsize,
     /// Those whose last swapchain call returned: an acquire that gave no image, a present,
@@ -222,8 +227,8 @@ impl Watch {
     }
 }
 
-/// Null's swapchain, watched: each resize, acquire and present written down, every refusal
-/// noted, a present refused on request and a call held on request; with `skip`, every
+/// A swapchain, null's or a device's, watched: each resize, acquire and present written down,
+/// every refusal noted, a present refused or answered `Stale` on request; with `skip`, every
 /// second acquire answered `Acquired::None`, so that every second present call makes no
 /// submit and its target's release toward the present role meets no acquire.
 pub struct Watched {
@@ -263,8 +268,12 @@ impl Swapchain for Watched {
         }
         lock(&self.watch.reads).extend(submit.signals.iter().map(|point| point.timeline));
         let presented = self.watch.noted("a present", self.inner.present(image, submit));
-        if presented.is_ok() {
+        let presented = presented.map(|answer| {
+            if self.watch.stale.load(Ordering::Acquire) { Presented::Stale } else { answer }
+        });
+        if let Ok(answer) = presented {
             lock(&self.watch.presented).push(image);
+            lock(&self.watch.answers).push(answer);
         }
         self.watch.end(presented)
     }
@@ -272,7 +281,12 @@ impl Swapchain for Watched {
     fn resize(&mut self, extent: Extent) -> Result<()> {
         lock(&self.watch.resizes).push(extent);
         let resized = self.watch.noted("a resize", self.inner.resize(extent));
-        if resized.is_ok() { resized } else { self.watch.end(resized) }
+        if resized.is_ok() {
+            self.watch.stale.store(false, Ordering::Release);
+            resized
+        } else {
+            self.watch.end(resized)
+        }
     }
 
     fn last_present(&self) -> Option<PresentId> {

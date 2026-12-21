@@ -8,9 +8,15 @@
 //!
 //! Null moves bytes for buffer copies alone and none for an image copy, so a readback's
 //! pixels prove nothing here: the records and placements read back through buffers are the
-//! evidence. The device runs are the sub-modules `metal` and `vulkan`.
+//! evidence. The device runs are the sub-modules `metal` and `vulkan`, over the same harness
+//! and a maker of headless devices of each backend.
+
+#[cfg(target_os = "macos")]
+mod metal;
+mod vulkan;
 
 use std::cell::RefCell;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
@@ -21,7 +27,7 @@ use lactose_app::{
     Stopped, TICK_PERIOD, WorldConfig, start_executor,
 };
 use lactose_app_client::{
-    ClientRender, CookedShaders, DeviceMaker, FIXED_SAMPLE, Frames, LastFrame, Lost,
+    Backend, ClientRender, CookedShaders, DeviceMaker, FIXED_SAMPLE, Frames, LastFrame, Lost,
     PresentBarrier, RECOVERIES, Unrecovered, Wired, recover, wire,
 };
 use lactose_asset_api::AssetResidency;
@@ -29,7 +35,10 @@ use lactose_core::{Error, ErrorKind, Tick};
 use lactose_input_host::LatestSample;
 use lactose_platform::PresentThread;
 use lactose_renderer::{InstancePlace, SceneDesc, SceneInstance, SceneShaders, shader};
-use lactose_rhi_api::{Capabilities, CookedShader, Device, Extent, Swapchain, SwapchainDesc};
+use lactose_rhi_api::{
+    Capabilities, CookedShader, Device, DeviceRequest, Extent, HEAP_SLOTS_DEFAULT, MessageSink,
+    Presented, Rule, SAMPLERS_DEFAULT, Swapchain, SwapchainDesc,
+};
 use lactose_rhi_null::Control;
 use lactose_sim::{RegionAtlas, RegionControl, TickInput};
 use lactose_task::Executor;
@@ -85,6 +94,43 @@ fn null_maker(
         let device: Arc<dyn Device> = Arc::new(WatchedDevice { inner, watch: Arc::clone(&watch) });
         made.weak.push((Arc::downgrade(&device), null));
         made.controls.push(control);
+        made.watches.push(watch);
+        Ok((device, swapchain as Box<dyn Swapchain>))
+    })
+}
+
+/// A closure that makes devices by `open`, each sending to `said`, with a [`Watched`]
+/// swapchain at E1 over `wrap`'s of the device's own: the device runs' maker, as the binary's
+/// makes each device with its swapchain.
+fn headless_maker(
+    said: &Arc<Said>,
+    made: &Rc<RefCell<Made>>,
+    open: impl Fn(DeviceRequest) -> lactose_core::Result<Arc<dyn Device>> + 'static,
+    wrap: impl Fn(&Arc<dyn Device>, Box<dyn Swapchain>) -> Box<dyn Swapchain> + 'static,
+) -> DeviceMaker<'static> {
+    let (said, made) = (Arc::clone(said), Rc::clone(made));
+    DeviceMaker::new(move |lost: Option<Arc<dyn Device>>| {
+        let mut made = made.borrow_mut();
+        if let Some(lost) = lost {
+            drop(lost);
+            let (run, _) = made.weak.last().expect("a device made before");
+            let gone = run.upgrade().is_none();
+            made.gone.push(gone);
+        }
+        let request = DeviceRequest {
+            adapter: std::env::var("LACTOSE_GPU_ADAPTER").ok(),
+            surface: None,
+            heap_slots: HEAP_SLOTS_DEFAULT,
+            samplers: SAMPLERS_DEFAULT,
+            pipeline_cache: Vec::new(),
+            messages: Arc::clone(&said) as Arc<dyn MessageSink>,
+        };
+        let device = open(request)?;
+        let watch = Arc::new(Watch::default());
+        let swapchain = wrap(&device, device.create_swapchain(&SwapchainDesc { extent: E1 })?);
+        let swapchain =
+            Box::new(Watched { inner: swapchain, watch: Arc::clone(&watch), skip: false });
+        made.weak.push((Arc::downgrade(&device), Arc::downgrade(&device)));
         made.watches.push(watch);
         Ok((device, swapchain as Box<dyn Swapchain>))
     })
@@ -151,12 +197,27 @@ impl Recovering {
         world: WorldConfig,
         cooked: CookedWorld,
     ) -> Self {
-        let executor = start_executor(workers()).expect("an executor");
         let said = Arc::new(Said::default());
         let made = Rc::new(RefCell::new(Made { fail_at, ..Made::default() }));
-        let mut devices = null_maker(capabilities, &said, &made);
+        let devices = null_maker(capabilities, &said, &made);
+        Self::with(devices, made, said, null_shaders(), scene, world, cooked, readback)
+    }
+
+    /// A run over `devices`, whose closure records what it makes in `made` and whose devices
+    /// send to `said`, with `shaders` for its pipelines.
+    #[expect(clippy::too_many_arguments, reason = "the wiring's values, each passed on once")]
+    fn with(
+        mut devices: DeviceMaker<'static>,
+        made: Rc<RefCell<Made>>,
+        said: Arc<Said>,
+        shaders: CookedShaders,
+        scene: Option<Scene>,
+        world: WorldConfig,
+        cooked: CookedWorld,
+        readback: Option<Extent>,
+    ) -> Self {
+        let executor = start_executor(workers()).expect("an executor");
         let (device, swapchain) = devices.first().expect("the first device");
-        let shaders = null_shaders();
         let platform = Arc::clone(executor.platform());
         let desc = scene.as_ref().map(Scene::desc);
         let wired = wire(
@@ -236,6 +297,11 @@ impl Recovering {
     /// Loses the device in use, and steps: the step fails with `DeviceLost`, the world kept.
     fn lose(&mut self) -> ShownError {
         assert!(self.made.borrow().controls.last().expect("a device").lose(), "the device is gone");
+        self.lost_step()
+    }
+
+    /// The step after a loss: it fails with `DeviceLost`, the world kept.
+    fn lost_step(&mut self) -> ShownError {
         let failure = self.try_step(Some(E1)).expect_err("a step on a lost device");
         assert_eq!(failure.error.kind(), ErrorKind::DeviceLost, "{:?}", failure.error);
         assert!(matches!(failure.kept, ShownKept::Shown(_)), "the world is kept");
@@ -412,26 +478,70 @@ fn a_recovered_scene_admits_every_pinned_region_again_with_no_look_at_the_store(
 
 /// The fixed-frame readback of a run that lost its device after three frames and recovered,
 /// `steps` frames after the recovery, and of a control run that lost nothing, read at the
-/// same tick; and that tick.
-fn read_after_recovery(capabilities: Capabilities, steps: u32) -> (LastFrame, LastFrame, Tick) {
-    let mut run = Recovering::new(capabilities, Some(E1), None);
+/// same tick; and that tick. `run` makes each run, and `lose` loses the recovered one's
+/// device and returns the failed step. Neither run's devices said anything.
+fn read_after_recovery(
+    run: impl Fn() -> Recovering,
+    lose: impl FnOnce(&mut Recovering) -> ShownError,
+    steps: u32,
+) -> (LastFrame, LastFrame, Tick) {
+    let mut lost = run();
     for _ in 0..3 {
-        assert_eq!(run.settled(Some(E1)), "drawn");
+        assert_eq!(lost.settled(Some(E1)), "drawn");
     }
-    let failure = run.lose();
-    assert!(run.recover(failure).is_ok(), "recovered");
+    let failure = lose(&mut lost);
+    assert!(lost.recover(failure).is_ok(), "recovered");
+    assert_eq!(lost.devices.recoveries(), 1, "the recovery is counted");
     for _ in 0..steps {
-        assert_eq!(run.settled(Some(E1)), "drawn");
+        assert_eq!(lost.settled(Some(E1)), "drawn");
     }
-    let tick = run.tick();
-    let (recovered, _) = run.stop_reading();
-    let mut control = Recovering::new(capabilities, Some(E1), None);
+    assert_eq!(lost.made.borrow().gone, [true], "every clone of the lost device");
+    let tick = lost.tick();
+    let said = Arc::clone(&lost.said);
+    let (recovered, _) = lost.stop_reading();
+    let mut control = run();
     while control.tick() < tick {
         assert_eq!(control.settled(Some(E1)), "drawn");
     }
     assert_eq!(control.tick(), tick);
+    let unsaid = Arc::clone(&control.said);
     let (unlost, _) = control.stop_reading();
+    for said in [said, unsaid] {
+        assert_eq!(said.count.load(Ordering::Relaxed), 0, "{:?}", lock(&said.texts));
+    }
     (recovered.expect("a last frame"), unlost.expect("a last frame"), tick)
+}
+
+/// The first frame after a recovery against the control's at its tick: a first frame, as a
+/// run's first is. A new presentation schedule has no earlier tick, and its pair is the
+/// tick's snapshot twice, so each live instance's previous placement is its current one, and
+/// that is the control's current at the tick; the control, which pairs the tick with the one
+/// before, moves at least one instance between them.
+fn first_after_recovery(at: &str, first: &LastFrame, control: &LastFrame, tick: Tick) {
+    let (recovered, unlost) = (live(first), live(control));
+    assert_eq!(recovered.len(), 7, "{at}: the scene's seven instances");
+    assert_eq!(unlost.len(), 7, "{at}");
+    for ((slot, record), (other_slot, other)) in recovered.iter().zip(&unlost) {
+        assert_eq!(slot, other_slot, "{at}, tick {tick:?}: the slots");
+        assert_eq!(record.place.previous, record.place.current, "{at}: slot {slot}");
+        assert_eq!(record.turn.previous, record.turn.current, "{at}: slot {slot}");
+        assert_eq!(record.place.current, other.place.current, "{at}: slot {slot}");
+        assert_eq!(record.turn.current, other.turn.current, "{at}: slot {slot}");
+    }
+    let moved = unlost.iter().filter(|(_, record)| {
+        record.place.previous != record.place.current || record.turn.previous != record.turn.current
+    });
+    assert!(moved.count() > 0, "{at}: the control moves an instance at {tick:?}");
+}
+
+/// A later frame after a recovery against the control's at the same tick: the placements, the
+/// records, the camera and the fraction are the control's.
+fn later_after_recovery(at: &str, recovered: &LastFrame, control: &LastFrame) {
+    assert_eq!(recovered.extent, control.extent, "{at}");
+    assert_eq!(recovered.expected, control.expected, "{at}: the placements");
+    assert_eq!(recovered.records, control.records, "{at}: the records");
+    assert_eq!(recovered.camera, control.camera, "{at}: the camera");
+    assert_eq!(recovered.fraction.to_bits(), control.fraction.to_bits(), "{at}");
 }
 
 /// The live records of `frame`, by slot.
@@ -443,39 +553,18 @@ fn live(frame: &LastFrame) -> Vec<(usize, SceneInstance)> {
 /// On each layout, the frames after a recovery against a control run that lost nothing, at
 /// the same ticks (each step of this harness runs a tick, so a frame after the loss is of a
 /// later tick than the loss). From the second frame after the recovery the fixed-frame
-/// readback's placements and records are the control's. The first is a first frame, as a
-/// run's first is: a new presentation schedule has no earlier tick, and its pair is the
-/// tick's snapshot twice, so each live instance's previous placement is its current one,
-/// and that is the control's current at the tick; the control, which pairs the tick with
-/// the one before, moves at least one instance between them.
+/// readback's placements and records are the control's; the first is a first frame
+/// ([`first_after_recovery`]).
 #[test]
 fn the_frames_from_the_second_after_a_recovery_are_a_control_runs() {
     for (layout, capabilities) in layouts() {
-        let (first, control, tick) = read_after_recovery(capabilities, 1);
-        let (recovered, unlost) = (live(&first), live(&control));
-        assert_eq!(recovered.len(), 7, "{layout}: the scene's seven instances");
-        assert_eq!(unlost.len(), 7, "{layout}");
-        for ((slot, record), (at, other)) in recovered.iter().zip(&unlost) {
-            assert_eq!(slot, at, "{layout}, tick {tick:?}: the slots");
-            assert_eq!(record.place.previous, record.place.current, "{layout}: slot {slot}");
-            assert_eq!(record.turn.previous, record.turn.current, "{layout}: slot {slot}");
-            assert_eq!(record.place.current, other.place.current, "{layout}: slot {slot}");
-            assert_eq!(record.turn.current, other.turn.current, "{layout}: slot {slot}");
-        }
-        let moved = unlost.iter().filter(|(_, record)| {
-            record.place.previous != record.place.current
-                || record.turn.previous != record.turn.current
-        });
-        assert!(moved.count() > 0, "{layout}: the control moves an instance at {tick:?}");
-
+        let run = || Recovering::new(capabilities, Some(E1), None);
+        let (first, control, tick) = read_after_recovery(run, Recovering::lose, 1);
+        first_after_recovery(layout, &first, &control, tick);
         for steps in 2..=4 {
-            let (recovered, control, tick) = read_after_recovery(capabilities, steps);
+            let (recovered, control, tick) = read_after_recovery(run, Recovering::lose, steps);
             let at = format!("{layout}, frame {steps} after the recovery, tick {tick:?}");
-            assert_eq!(recovered.extent, control.extent, "{at}");
-            assert_eq!(recovered.expected, control.expected, "{at}: the placements");
-            assert_eq!(recovered.records, control.records, "{at}: the records");
-            assert_eq!(recovered.camera, control.camera, "{at}: the camera");
-            assert_eq!(recovered.fraction.to_bits(), control.fraction.to_bits(), "{at}");
+            later_after_recovery(&at, &recovered, &control);
         }
     }
 }
@@ -526,4 +615,64 @@ fn a_maker_that_fails_leaves_the_world_and_no_device() {
     assert_eq!(run.devices.recoveries(), 0);
     assert_eq!(run.made.borrow().gone, [true], "the lost device was let go");
     run.finish_unrecovered(unrecovered);
+}
+
+/// A run on headless devices that `open` makes, each swapchain wrapped by `wrap` within its
+/// [`Watched`], over the shaders the device step cooked for `backend` into the directory
+/// `LACTOSE_GPU_SHADERS` names, its fixed-frame readback at E1.
+fn on_device(
+    backend: Backend,
+    open: impl Fn(DeviceRequest) -> lactose_core::Result<Arc<dyn Device>> + 'static,
+    wrap: impl Fn(&Arc<dyn Device>, Box<dyn Swapchain>) -> Box<dyn Swapchain> + 'static,
+) -> Recovering {
+    let said = Arc::new(Said::default());
+    let made = Rc::new(RefCell::new(Made::default()));
+    let devices = headless_maker(&said, &made, open, wrap);
+    let dir = std::env::var_os("LACTOSE_GPU_SHADERS").expect("LACTOSE_GPU_SHADERS is set");
+    let shaders = CookedShaders::read(Path::new(&dir), backend).expect("the cooked shaders");
+    let (world, cooked) = (WorldConfig::shown(), CookedWorld::empty());
+    Recovering::with(devices, made, said, shaders, None, world, cooked, Some(E1))
+}
+
+/// Row 237's client half on a device (`docs/verification.md`): frames drawn; then a present
+/// answered `Stale` until a resize, as a surface that no longer matches its swapchain is,
+/// after which the next present call resizes before its acquire and its present is `Shown`;
+/// then a present refused by a rule, an error other than a loss, which skips the present: the
+/// step draws, nothing is presented, and the next call presents the image it kept, `Shown`.
+/// No device said anything.
+fn a_stale_present_resizes_and_a_refused_one_is_skipped(mut run: Recovering, on: &str) {
+    for _ in 0..3 {
+        assert_eq!(run.settled(Some(E1)), "drawn", "{on}");
+    }
+    let watch = Arc::clone(run.made.borrow().watches.last().expect("a device"));
+    let answers = |watch: &Watch| lock(&watch.answers).clone();
+    assert!(answers(&watch).iter().all(|answer| *answer == Presented::Shown), "{on}");
+    let resizes = lock(&watch.resizes).len();
+    watch.stale.store(true, Ordering::Release);
+    assert_eq!(run.settled(Some(E1)), "drawn", "{on}");
+    assert_eq!(answers(&watch).last(), Some(&Presented::Stale), "{on}: the present answered");
+    assert_eq!(lock(&watch.resizes).len(), resizes, "{on}: no resize before the stale answer");
+    assert_eq!(run.settled(Some(E1)), "drawn", "{on}");
+    assert_eq!(lock(&watch.resizes)[resizes..], [E1], "{on}: one resize after the stale answer");
+    assert_eq!(answers(&watch).last(), Some(&Presented::Shown), "{on}: after the resize");
+
+    let presented = answers(&watch).len();
+    *lock(&watch.refuse_present) = Some(Rule::State);
+    assert_eq!(run.settled(Some(E1)), "drawn", "{on}: the frame goes on");
+    assert_eq!(answers(&watch).len(), presented, "{on}: the refused present is skipped");
+    for _ in 0..2 {
+        assert_eq!(run.settled(Some(E1)), "drawn", "{on}");
+    }
+    assert_eq!(answers(&watch)[presented..], [Presented::Shown; 2], "{on}: the next presents");
+    assert!(lock(&watch.refuse_present).is_none(), "{on}: the refusal was met");
+    assert_eq!(run.said.count.load(Ordering::Relaxed), 0, "{on}: {:?}", lock(&run.said.texts));
+    run.stop();
+}
+
+/// Row 237's client half on null, which answers each present `Shown`: the wrapper's answers
+/// alone ([`a_stale_present_resizes_and_a_refused_one_is_skipped`]).
+#[test]
+fn a_stale_present_resizes_and_a_refused_one_is_skipped_on_null() {
+    let run = Recovering::new(Capabilities::LEAST, None, None);
+    a_stale_present_resizes_and_a_refused_one_is_skipped(run, "null");
 }
