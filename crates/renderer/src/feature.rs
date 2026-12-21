@@ -3,6 +3,8 @@
 //! Milestone 2 has no provider; the trait is here so that the frame's shape does not
 //! change when the first arrives (`README.md`, "Features").
 
+use std::any::Any;
+
 use lactose_render_graph::{BufferId, FrameDecl, ImageId};
 use lactose_rhi_api::Extent;
 
@@ -69,8 +71,14 @@ impl FeatureView {
 /// [`Renderer::add_feature`](crate::Renderer::add_feature) by the client binary.
 ///
 /// `Send + Sync`, because the recorders of the passes it declares borrow it and run on
-/// the recording jobs, several at once.
-pub trait RenderFeature: Send + Sync {
+/// the recording jobs, several at once. `Any`, so that the binary that registered a
+/// provider reaches it again by its type through
+/// [`Renderer::feature`](crate::Renderer::feature) and
+/// [`Renderer::feature_mut`](crate::Renderer::feature_mut), the second on the render
+/// side's job and through the renderer's own `&mut`: a provider that holds what arrives
+/// and leaves with a region is then owned by the renderer alone and shares nothing with
+/// its caller (`README.md`, "Features").
+pub trait RenderFeature: Any + Send + Sync {
     /// The provider's name, for an error or a log line that names it.
     fn label(&self) -> &str;
 
