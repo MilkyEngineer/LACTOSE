@@ -598,9 +598,10 @@ impl Records {
             if earlier.any(|other| other.value >= signal.value) {
                 return Err(refuse("not above the submit's own earlier signal"));
             }
-            // A mark the timeline's value has reached holds back no submit. On null the value
-            // reaches it only in the second hold, which clears it; a device backend's read can
-            // fold it in before then, and its records keep this rule too.
+            // No signal need wait for a mark the timeline's value has reached; the 2^31 checks
+            // still take it. On null the value reaches it only in the second hold, which clears
+            // it; a device backend's read can fold it in before then, and its records keep this
+            // rule too.
             if let Some(mark) = timeline.mark.filter(|&mark| mark > timeline.value) {
                 if signal.value <= mark {
                     return Err(refuse("not above a host signal in progress"));

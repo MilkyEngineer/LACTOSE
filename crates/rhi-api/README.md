@@ -956,8 +956,9 @@ is a supertrait of `Encoder` so a backend recovers its own type in a submit.
   progress, with its value, under the record's lock before its driver call, and in a second
   hold after it clears the mark and, where the call succeeded, folds the value into the
   known value. A read made between the driver call and the second hold may fold the value in
-  first; the signal has then landed, and its mark holds back no submit, though it still
-  refuses another host signal until the second hold clears it.
+  first; the signal has then landed, and its mark holds back no submit but in the 2^31
+  checks, which still take its value until the second hold clears it, and it still refuses
+  another host signal until then.
 - Each of these is a rule of Vulkan's for a timeline semaphore whose breach is undefined
   behaviour and may hang its waiters. A host signal below a pending promise that waits for
   it is the way the host releases a submit made before its wait is met. On an Apple GPU a

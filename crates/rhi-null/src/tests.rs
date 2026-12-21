@@ -139,8 +139,8 @@ fn a_wait_only_submit_2_31_below_a_marked_host_signal_is_refused() {
     assert_eq!(device.timeline_value(timeline).expect("a read"), marked);
 }
 
-/// A host signal's value known reached before its second hold holds back no submit: one that
-/// waits for that value and one that does not are both accepted. That is the rule
+/// A host signal's value known reached before its second hold: a submit that waits for that
+/// value and one that does not are both accepted. That is the rule
 /// `lactose-rhi-api`'s README states ("Timelines"), and what the conformance suite expects of
 /// every backend; the suite cannot make the case, since only a hook inside `signal_timeline`
 /// stops a call between its driver call and its second hold. On null the value lands only in

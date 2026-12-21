@@ -464,8 +464,8 @@ impl Records {
                 return Err(refuse("not above the submit's own earlier signal"));
             }
             // A mark the timeline's value has reached is a host signal whose driver call
-            // has landed, a read having folded its value in before the second hold: it
-            // holds back no submit.
+            // has landed, a read having folded its value in before the second hold: no
+            // signal need wait for it. The 2^31 checks still take its value.
             if let Some(mark) = timeline.mark.filter(|&mark| mark > timeline.known) {
                 if signal.value <= mark {
                     return Err(refuse("not above a host signal in progress"));
@@ -1284,12 +1284,13 @@ mod tests {
     }
 
     /// A read that finds a host signal's value reached between its driver call and its
-    /// second hold folds it in: the submitter's own read, or another call's fold
-    /// (`wait_timeline`'s). Before the fold, a submit's signal of the timeline
-    /// needs a wait for the host's value; after it, the mark the known value has reached
-    /// holds back no submit, one that waits for that value or one that does not
-    /// (`lactose-rhi-api`'s README, "Timelines"). The driver model's signals grow in the
-    /// order they land.
+    /// second hold folds it in: the submitter's own read, or any other read that folds it
+    /// (`wait_timeline`, a present's wait, `timeline_value`, another host signal's
+    /// first hold). Before the fold, a submit's signal of the timeline needs a wait for the
+    /// host's value; after it, a submit that waits for that value and one that does not are
+    /// both accepted, while a second host signal is still refused until the second hold
+    /// clears the mark (`lactose-rhi-api`'s README, "Timelines"). The driver model's signals
+    /// grow in the order they land.
     #[test]
     fn a_host_signal_known_reached_before_its_second_hold_holds_back_no_submit() {
         for own in [true, false] {
@@ -1310,6 +1311,13 @@ mod tests {
                 behind(&records, &driver);
                 before
             };
+            records.fold(&now.queues, &now.points);
+            let second = records.begin_host_signal(at(t, 3)).unwrap_err();
+            assert_eq!(
+                rule(&second),
+                Some(Rule::Timeline),
+                "{own}: a host signal on a reached mark"
+            );
             let waited = submit(&mut records, &driver, &now, 0, &[at(t, 1)], &[at(t, 2)], false)
                 .unwrap_or_else(|e| panic!("{own}: a signal that waits for the host's: {e:?}"));
             assert_eq!(records.timeline(t).unwrap().known, 1, "{own}: the host's value known");
