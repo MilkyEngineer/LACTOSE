@@ -165,10 +165,10 @@ counts every line.
   `the_watchdog_lets_a_submit_held_2_s_complete_and_loses_one_held_for_ever` re-checks both
   at every gate, on each Apple GPU and macOS the Metal step runs on, and holds the loss to
   between 4 and 10 s from the submit: five losses on the M1 under macOS 27.2.1, by hand at
-  load averages 58 to 34, took 5.046 to 5.054 s (verification row 201). The device's drop after a loss
-  leaks the whole device where a kept command buffer has not ended ("Locks", the drop that
-  waits): every live resource in its tables, once for each device lost, so a process that
-  recovers by making new devices leaks a full set each time. The leak is not narrowed: what
+  load averages 58 to 34, took 5.046 to 5.054 s (verification row 201). The device's drop
+  after a loss leaks the whole device where a kept command buffer has not ended ("Locks",
+  the drop that waits): every live resource in its tables, once for each device lost, so a process
+  that recovers by making new devices leaks a full set each time. The leak is not narrowed: what
   an unended command buffer may reach is any image a heap slot names, through the argument
   buffer's resource IDs, and any buffer through an address in push bytes or in another
   buffer, none of which Metal keeps for the command buffer, so the narrower set is the

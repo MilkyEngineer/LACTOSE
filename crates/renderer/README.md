@@ -3400,12 +3400,12 @@ It also owes:
 
 ### The scene's proof
 
-**Status: `scene-impl`'s, `cull`'s and `recovery`'s rows held.** `scene-design`'s proof was compile-only: the
-crate's gates, the static assertions of `src/lib.rs`, `tests/scene_values.rs`, which runs the
-bodies that are real (the index form, `Pipeline`, `HeapLayout`, `CullCounts::draw_offset`,
-`MaterialRecord::texture_word`, the sizes and the dispatch bounds), and
-`tests/scene_consumers.rs`, which compiles what each consumer writes and runs none of it.
-`scene-impl`'s rows are held by `tests/scene_frames.rs`, `tests/scene_kinds.rs`,
+**Status: `scene-impl`'s, `cull`'s and `recovery`'s rows held.** `scene-design`'s proof was
+compile-only: the crate's gates, the static assertions of `src/lib.rs`,
+`tests/scene_values.rs`, which runs the bodies that are real (the index form, `Pipeline`,
+`HeapLayout`, `CullCounts::draw_offset`, `MaterialRecord::texture_word`, the sizes and the dispatch
+bounds), and `tests/scene_consumers.rs`, which compiles what each consumer writes and runs none of
+it. `scene-impl`'s rows are held by `tests/scene_frames.rs`, `tests/scene_kinds.rs`,
 `tests/scene_records.rs`, `tests/camera.rs`, the device module `device::scene` and the crate's
 unit tests. `cull`'s rows are held by the device module `device::cull`, the null tests of
 `tests/scene_frames.rs` under "The cull", and `lactose-scene-gen`'s
