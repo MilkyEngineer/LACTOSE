@@ -7,13 +7,15 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use lactose_core::Result;
+use lactose_input_host::LatestSample;
+use lactose_math::render::RenderPosition;
 use lactose_renderer::graph::{
     BufferImport, FrameDecl, GraphDesc, ImageImport, RenderGraph, TransientImage,
 };
 use lactose_renderer::{
-    CullShaders, FeatureView, FrameView, GBufferDesc, GeometryDraws, HeapLayout, Opened, Pipeline,
-    RenderFeature, Renderer, RendererDesc, SceneDesc, SceneShaders, Shaders, StagePair, Target,
-    shader,
+    CameraLatch, CullShaders, FeatureView, FrameView, GBufferDesc, GeometryDraws, HeapLayout,
+    Opened, Pipeline, Projection, RenderFeature, Renderer, RendererDesc, SceneDesc, SceneShaders,
+    Shaders, StagePair, Target, shader,
 };
 use lactose_rhi_api::{
     BufferDesc, BufferHandle, BufferState, BufferUsage, ConstantSlot, ConstantType, CookedShader,
@@ -283,7 +285,13 @@ pub(super) struct InRenderer {
     pub renderer: Renderer,
     graph: RenderGraph,
     target: ImageHandle,
+    input: LatestSample,
 }
+
+/// The camera each renderer frame here is latched with: at the origin, at yaw and pitch
+/// zero. No assertion of these tests reads what it draws.
+const PROJECTION: Projection = Projection { fov_y: 1.0, near: 0.1, far: 1000.0 };
+const BOOM: f32 = 4.0;
 
 impl InRenderer {
     pub fn new(
@@ -332,20 +340,6 @@ impl InRenderer {
         };
         let made = Renderer::with_g_buffer(device.clone(), &desc, &scene, &g_buffer);
         let mut renderer = made.expect("a renderer");
-        // `latch` writes a region's camera, and its input is `lactose-input-host`'s, which
-        // this crate does not name: the frames here skip it, as the renderer allows, and
-        // each camera is written once here instead, so that null's frames read contents
-        // something wrote. No assertion reads what a camera holds.
-        let cameras: Vec<(BufferHandle, u64)> = {
-            let seen = device.seen();
-            let cameras = seen.buffers.iter().filter(|buffer| buffer.0 == "cheddar::camera");
-            cameras.map(|buffer| (buffer.1, buffer.2)).collect()
-        };
-        assert!(!cameras.is_empty(), "the renderer's cameras are its own buffers");
-        for (camera, size) in cameras {
-            device.write_buffer(camera, 0, size, &mut |out| out.fill(0)).expect("a write");
-            device.flush_buffer(camera, 0, size).expect("a flush");
-        }
         renderer.add_feature(Box::new(terrain));
         if let Some(after) = after {
             renderer.add_feature(after);
@@ -366,6 +360,7 @@ impl InRenderer {
             renderer,
             graph: graph.expect("a graph"),
             target: target.expect("a target"),
+            input: LatestSample::new(),
         }
     }
 
@@ -373,9 +368,9 @@ impl InRenderer {
         self.renderer.feature_mut::<Terrain>().expect("the terrain is registered")
     }
 
-    /// Opens, prepares, declares, compiles and records a frame of the renderer, submits it
-    /// but where `end` is `Torn`, and ends it as `end` says: its point where it was
-    /// submitted, waited for.
+    /// Opens, prepares, declares, compiles and records a frame of the renderer, latches its
+    /// camera and submits it but where `end` is `Torn`, and ends it as `end` says: its point
+    /// where it was submitted, waited for.
     pub fn frame(&mut self, end: End, ctx: &mut JobContext<'_>) -> Result<Option<TimelinePoint>> {
         loop {
             match self.renderer.open()? {
@@ -418,6 +413,13 @@ impl InRenderer {
                 return Err(error);
             }
         };
+        let pivot = RenderPosition { cell: [0; 3], offset: [0.0; 3] };
+        let latch = CameraLatch { pivot, input: &self.input, boom: BOOM, projection: PROJECTION };
+        if let Err(error) = self.renderer.latch(&latch) {
+            self.renderer.torn();
+            self.terrain().torn();
+            return Err(error);
+        }
         let point = self.graph.submit(recorded)?;
         assert!(self.device.wait_timeline(point, PATIENCE)?, "the frame completes");
         self.renderer.submitted(point);
