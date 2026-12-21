@@ -319,7 +319,7 @@ const SHADERS: &str = "shaders";
 /// while unwinding left pending). The render graph's and the renderer's are their `device`
 /// modules'. The client's are the measurements on a device that `cargo xtask measure` runs
 /// with no layer, here run short under the validators, their figures discarded.
-const DEVICE_TESTS: [(&str, Option<&str>, &str); 8] = [
+const DEVICE_TESTS: [(&str, Option<&str>, &str); 9] = [
     ("lactose-rhi-vulkan", None, "canary::"),
     ("lactose-rhi-vulkan", None, "swapchain::"),
     ("lactose-rhi-vulkan", Some("integration"), ""),
@@ -328,6 +328,7 @@ const DEVICE_TESTS: [(&str, Option<&str>, &str); 8] = [
     ("lactose-app-client", Some("integration"), "extract::"),
     ("lactose-app-client", Some("integration"), "upload::"),
     ("lactose-app-client", Some("integration"), "gpu::"),
+    ("lactose-app-client", Some("integration"), "recovery::vulkan::"),
 ];
 
 /// The device tests the Metal step runs, each package with its test target and the prefix of
@@ -336,11 +337,12 @@ const DEVICE_TESTS: [(&str, Option<&str>, &str); 8] = [
 /// the device's own objects; then the render graph's and the renderer's `device` modules,
 /// which run on native Metal where [`METAL_BACKEND`] says so. Each needs a Metal device of the
 /// required set.
-const METAL_TESTS: [(&str, Option<&str>, &str); 4] = [
+const METAL_TESTS: [(&str, Option<&str>, &str); 5] = [
     ("lactose-rhi-metal", Some("integration"), ""),
     ("lactose-rhi-metal", None, ""),
     ("lactose-render-graph", Some("integration"), "device::"),
     ("lactose-renderer", Some("integration"), "device::"),
+    ("lactose-app-client", Some("integration"), "recovery::metal::"),
 ];
 
 /// The variable and value by which the Metal step's processes ask the device tests of a crate
