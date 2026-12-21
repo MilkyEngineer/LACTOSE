@@ -92,7 +92,7 @@ sketch of what each consumer writes: a change that breaks one is a signature cha
 | `CameraData`, `CameraLatch`, `LatchedCamera`, `Projection` | The camera buffer's contents and `CameraData::orbit`, the one statement of how they are computed; what a latch is given and what it wrote |
 | `RenderFeature`, `FeatureView` | The pass-provider trait, and what a provider's passes may use of the frame, with `FeatureView::new` for a provider's own tests |
 | `Shaders`, and module `shader`: `SCATTER_GROUP`, `SCATTER_PUSH_BYTES`, `TRIANGLE_PUSH_BYTES`, `CELL_SIZE_CONSTANT`, `TRIANGLE`, `PALETTE`, `CLEAR` | The cooked shaders a renderer is made from, and the numbers the shaders and the host agree on |
-| module `graph` | What a provider names from `lactose-render-graph`, re-exported and under that crate's contract: `FrameDecl`; `ImageId`, `BufferId`, `PassId`; `RenderPassDecl`, `ComputePassDecl`, `CopyPassDecl`; `ColourUse`, `DepthUse`, `BufferUse`, `BufferAccess`; `ImageImport`, `BufferImport`, `TransientImage`; `RenderRecorder`, `ComputeRecorder`, `CopyRecorder` |
+| module `graph` | What a provider names from `lactose-render-graph`, re-exported and under that crate's contract: `FrameDecl`; `ImageId`, `BufferId`, `PassId`; `RenderPassDecl`, `ComputePassDecl`, `CopyPassDecl`; `ColourUse`, `DepthUse`, `BufferUse`, `BufferAccess`; `ImageImport`, `BufferImport`, `TransientImage`; `RenderRecorder`, `ComputeRecorder`, `CopyRecorder`; and the graph itself, `RenderGraph` and `GraphDesc`, through which a provider's tests record and submit a frame (lane `terrain-impl`) |
 | `LOG_TARGET` | `cheddar`, the target of the renderer's events |
 
 The crate exports one trait, `RenderFeature`, which is not sealed: other crates implement it,
