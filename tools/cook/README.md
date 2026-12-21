@@ -971,9 +971,11 @@ width. A clip declares its skeleton; a machine declares its states' clips, sorte
 with `AssetId::NONE` left out: the set each loader asks for. Each validates the value first,
 so a value `Clip::validate` or `StateMachine::validate` refuses is `InvalidData` and nothing
 is encoded, and an index equal to the byte form's "none" (`0xFF`, `0xFFFF`) never reaches an
-encoder. It then loads its bytes through `ClipLoader` or `StateMachineLoader` with those
-dependencies and checks that they decode to the value. Each encoder is held to the golden
-bytes of `crates/anim/tests/format.rs` (D147).
+encoder. A machine whose `Above` or `Below` threshold is not a number, which `validate` takes, is
+`InvalidData` too: it would be read back as a NaN, which equals no value. It then loads its
+bytes through `ClipLoader` or `StateMachineLoader` with those dependencies and checks that
+they decode to the value. Each encoder is held to the golden bytes of
+`crates/anim/tests/format.rs` (D147).
 
 ## Clips and state machines built in code
 
@@ -999,13 +1001,19 @@ skeleton's rests are. `clip_samples(parents, bones, poses)` is that rule:
   turned half a turn by `space::to_engine_frame` ("The engine's frame"); every other sample is
   in its parent bone's space. Each sample is rounded to the build's `Scalar` once, its rotation
   normalised. So a frame of the joints' rest poses gives, bit for bit, the rests
-  `SkeletonProcessor` cooks from a source of that tree and those marks.
+  `SkeletonProcessor` cooks from a source of that tree and those marks, where three things
+  hold: `bones` is the marked nodes in the order the skeleton's reading takes them, the
+  source's preorder; the tree holds every node of the source above the root bone's joint; and
+  each pose is the node's at the source's `f64` values, not values narrowed on the way.
 - The result is frame-major, `bones.len()` samples a frame, as `Clip::samples` holds them.
 - Refused, `InvalidData` naming the first failure: a joint whose parent is not before it; no
   bone; more than `MAX_SIM_BONES` bones; a bone's joint past the tree, or one joint two bones;
   a bone other than the first with no bone above it, a second root; a bone listed before the
-  bone above it; and poses that are not a whole number of frames. What it returns is checked
-  by the clip's `validate`, which `clip_asset` runs.
+  bone above it; poses that are not a whole number of frames; and, naming the frame and the
+  joint, a pose that is not finite or whose rotation's squared length is not one within
+  `UNIT_TOLERANCE`, the test the skeleton's reading holds a node's rotation to. A rotation that
+  is no unit quaternion would scale every translation below it, and the normalised sample
+  would hide it. What it returns is checked by the clip's `validate`, which `clip_asset` runs.
 
 ## The cooked pack set
 
@@ -1152,8 +1160,8 @@ the SPIR-V and MSL of two hosts, and loads the macOS host's metallibs.
 | `lactose-scene-gen`'s walker cooks to its mesh, material, render skeleton, three render clips and sim skeleton, each loaded through its loader | `tools/scene-gen/README.md`, "Proof for milestone 3" |
 | Each encoder writes anim's golden clip and state machine bytes, copied from `crates/anim/tests/format.rs`, which anim's loaders read as the golden values; `clip_asset` and `state_machine_asset` return those bytes with the golden dependencies | `src/codec.rs`, `the_encoder_writes_anims_golden_clip_bytes`, `the_encoder_writes_anims_golden_state_machine_bytes` |
 | Every condition, a transition from any state and from one, a speed parameter and none, and looping and one-shot clips with and without a root track and events read back as themselves through the public functions and anim's loaders | `src/codec.rs`, `every_clip_and_machine_variant_reads_back_as_itself` |
-| Each function declares what its loader asks for: a clip its skeleton; a machine whose two states name one clip that clip once, sorted, and none for a state of `AssetId::NONE`. A clip of zero ticks, two states of one key, a transition from state `0xFFFF` and a speed parameter `0xFF` are `InvalidData` | `src/anim.rs`, `each_asset_declares_what_its_loader_asks_for` |
-| `clip_samples` on a tree of five joints, a chain of three with an unmarked joint between two bones, a branch and a joint in no chain: two frames of samples worked out by hand, the root's alone turned, and the same samples from rotations twice the unit; and each refusal by its message | `src/anim.rs`, `the_samples_compose_each_chain_and_turn_the_root_alone`, `a_tree_or_bones_the_skeletons_reading_refuses_is_refused` |
+| Each function declares what its loader asks for: a clip its skeleton; a machine whose two states name one clip that clip once, sorted, and none for a state of `AssetId::NONE`. A clip of zero ticks, two states of one key, a transition from state `0xFFFF`, a speed parameter `0xFF` and an `Above` or `Below` threshold that is not a number are `InvalidData` | `src/anim.rs`, `each_asset_declares_what_its_loader_asks_for` |
+| `clip_samples` on a tree of five joints, a chain of three with an unmarked joint between two bones, a branch and a joint in no chain: two frames of samples worked out by hand, the root's alone turned, and the same samples from rotations of length 1 + 2^-21; a root bone below an unmarked top joint, composed from the top; and each refusal by its message, a rotation twice the unit and a translation that is not a number among them | `src/anim.rs`, `the_samples_compose_each_chain_and_turn_the_root_alone`, `a_tree_bones_or_poses_the_skeletons_reading_refuses_are_refused` |
 | `lactose-scene-gen`'s walker's sim clips and state machine pin with its sim skeleton as one table, golden; a bone no channel turns is at the skeleton's rest bit for bit; each sample is within a stated bound of a reference | `tools/scene-gen/README.md`, "Proof for milestone 3" |
 | Row 136: one call of `MeshLoader` on a mesh of three levels of 1,024, 128 and 16 triangles and on a stated mesh of 65,536 vertices, and of `TextureLoader` on sRGB textures of 512, 1,024, 2,048 and `Texture::SIDE_MAX`, 4,096, texels a side with their mips: the kind's loader's `load` alone, the store's synchronous call, against the 0.5 ms slice | `tests/mesh.rs`, `the_mesh_kind_loads_against_the_slice`; `tests/texture.rs`, `the_texture_kind_loads_against_the_slice`; with `--run-ignored only --release --no-capture` |
 

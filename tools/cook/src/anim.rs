@@ -3,13 +3,15 @@
 //! in code"). And a sim clip's samples, composed from the poses of a joint tree by the rule a
 //! sim skeleton's rests are composed by.
 
-use lactose_anim::{BonePose, Clip, ClipLoader, MAX_SIM_BONES, StateMachine, StateMachineLoader};
+use lactose_anim::{
+    BonePose, Clip, ClipLoader, Condition, MAX_SIM_BONES, StateMachine, StateMachineLoader,
+};
 use lactose_asset_api::CookedAsset;
 use lactose_core::Result;
 
 use crate::codec;
 use crate::cook::checked;
-use crate::gltf::invalid;
+use crate::gltf::{invalid, is_unit};
 use crate::space::{Pose, to_engine_frame};
 
 /// `clip` as a cooked asset of `crates/anim/README.md`'s clip byte form, at the build's
@@ -31,9 +33,23 @@ pub fn clip_asset(clip: &Clip) -> Result<CookedAsset> {
 /// they are returned. A machine [`StateMachine::validate`] refuses is `InvalidData`, the
 /// loader's error, and nothing is encoded: so no index reaches the encoder equal to the byte
 /// form's "none" (`0xFF` for a parameter, `0xFFFF` for a state), which would be read back as
-/// another value.
+/// another value. A machine `validate` takes is `InvalidData` too if an `Above` or `Below`
+/// condition's threshold is not a number: it would be read back as a NaN, which equals no value.
 pub fn state_machine_asset(machine: &StateMachine) -> Result<CookedAsset> {
     machine.validate()?;
+    let not_a_number = |condition: &Condition| match *condition {
+        Condition::Above { value, .. } | Condition::Below { value, .. } => value.is_nan(),
+        _ => false,
+    };
+    if let Some(index) = machine
+        .transitions
+        .iter()
+        .position(|transition| transition.conditions.iter().any(not_a_number))
+    {
+        return Err(invalid(format!(
+            "transition {index}: a condition's threshold is not a number"
+        )));
+    }
     let clips = machine.states.iter().map(|state| state.clip.id());
     checked(StateMachineLoader, machine, codec::encode_state_machine(machine), clips)
 }
@@ -54,13 +70,18 @@ pub fn state_machine_asset(machine: &StateMachine) -> Result<CookedAsset> {
 /// about `+Y` into the engine's frame, as its rest is; every other sample is in its parent
 /// bone's space. Each sample is then rounded to the build's `Scalar` once, its rotation
 /// normalised. So a frame of the joints' rest poses gives, bit for bit, the rests
-/// `SkeletonProcessor` cooks from a source of that tree and those marks.
+/// `SkeletonProcessor` cooks from a source of that tree and those marks, where `bones` is the
+/// marked nodes in the source's order, the tree holds every node above the root bone's, and
+/// each pose is the node's at its `f64` value.
 ///
 /// `InvalidData`, naming the first failure, if a joint's parent is not before it; if `bones`
 /// is empty, holds more than [`MAX_SIM_BONES`], names a joint past the tree or one joint
 /// twice, has a bone other than the first with no bone above it, or a bone before the bone
-/// above it; or if `poses` is not a whole number of frames. What it returns is not checked
-/// further: [`clip_asset`] validates the clip that holds it.
+/// above it; if `poses` is not a whole number of frames; or, naming the frame and the joint,
+/// if a pose is not finite or its rotation is not a unit quaternion within the tolerance the
+/// skeleton's reading holds a node's to, since any other would scale the translations below
+/// it. What it returns is not checked further: [`clip_asset`] validates the clip that holds
+/// it.
 pub fn clip_samples(
     parents: &[Option<usize>],
     bones: &[usize],
@@ -74,6 +95,18 @@ pub fn clip_samples(
             "{} poses are not a whole number of frames of {joints} joints",
             poses.len()
         )));
+    }
+    for (index, &pose) in poses.iter().enumerate() {
+        let (frame, joint) = (index / joints, index % joints);
+        let Pose { translation, rotation } = widened(pose);
+        if !translation.iter().chain(&rotation).all(|c| c.is_finite()) {
+            return Err(invalid(format!("frame {frame}, joint {joint}: the pose is not finite")));
+        }
+        if !is_unit(rotation.iter().map(|c| c * c).sum()) {
+            return Err(invalid(format!(
+                "frame {frame}, joint {joint}: the rotation {rotation:?} is not a unit quaternion"
+            )));
+        }
     }
     let mut samples = Vec::with_capacity(poses.len() / joints * bones.len());
     for frame in poses.chunks_exact(joints) {
@@ -236,6 +269,18 @@ mod tests {
         let mut param_none = machine(vec![state(1, a)]);
         param_none.states[0].speed_param = Some(u8::MAX);
         assert_eq!(state_machine_asset(&param_none).unwrap_err().kind(), ErrorKind::InvalidData);
+        // A threshold that is not a number, which `validate` takes: refused, never written to
+        // fail the load-back's comparison.
+        for condition in [
+            Condition::Above { param: 0, value: Scalar::NAN },
+            Condition::Below { param: 0, value: Scalar::NAN },
+        ] {
+            let mut nan = machine(vec![state(1, a)]);
+            nan.transitions[0].conditions.push(condition);
+            let refused = state_machine_asset(&nan).unwrap_err();
+            assert_eq!(refused.kind(), ErrorKind::InvalidData, "{condition:?}: {refused}");
+            assert!(refused.to_string().contains("transition 0: a condition's threshold"));
+        }
     }
 
     /// The tree: joint 0 at the top, joint 1 under it and joint 2 under joint 1, joint 3
@@ -289,17 +334,33 @@ mod tests {
         let mut moved = poses;
         moved[4] = pose([-7.0, 0.5, 0.25], HALF_Z);
         assert_eq!(clip_samples(&PARENTS, &BONES, &moved).unwrap(), expected);
-        // A sample's rotation is normalised: twice the unit, so every step is exact.
+        // A sample's rotation is normalised: of length 1 + 2^-21, within the unit tolerance,
+        // whose square (43 bits) and its root are exact, so every step is exact.
+        const NEAR: f64 = 1.0 + 1.0 / 2_097_152.0;
         let mut scaled = poses;
-        scaled[0] = pose([1.0, 2.0, 3.0], HALF_X.map(|c| 2.0 * c));
-        scaled[3] = pose([0.0, 0.0, 5.0], IDENTITY.map(|c| 2.0 * c));
+        scaled[0] = pose([1.0, 2.0, 3.0], HALF_X.map(|c| NEAR * c));
+        scaled[3] = pose([0.0, 0.0, 5.0], IDENTITY.map(|c| NEAR * c));
         assert_eq!(clip_samples(&PARENTS, &BONES, &scaled).unwrap(), expected);
+
+        // The root bone below an unmarked top joint: its chain is joints 0 and 1, from the top
+        // of the tree, then turned. `HALF_Y` turns joint 1's `(1, 0, 0)` to `(-1, 0, 0)`, added
+        // to `(0, 0, 1)`; the half turn takes `(-1, 0, 1)` to `(1, 0, -1)` and `HALF_Y` to
+        // `HALF_Y * HALF_Y`, the identity negated. Bone 1, joint 2 alone, is not turned.
+        let below = [
+            pose([0.0, 0.0, 1.0], HALF_Y),
+            pose([1.0, 0.0, 0.0], IDENTITY),
+            pose([0.0, 1.0, 0.0], IDENTITY),
+        ];
+        assert_eq!(
+            clip_samples(&[None, Some(0), Some(1)], &[1, 2], &below).unwrap(),
+            [pose([1.0, 0.0, -1.0], [0.0, 0.0, 0.0, -1.0]), pose([0.0, 1.0, 0.0], IDENTITY)]
+        );
         // No frames, no samples.
         assert_eq!(clip_samples(&PARENTS, &BONES, &[]).unwrap(), []);
     }
 
     #[test]
-    fn a_tree_or_bones_the_skeletons_reading_refuses_is_refused() {
+    fn a_tree_bones_or_poses_the_skeletons_reading_refuses_are_refused() {
         let frame = [BonePose::IDENTITY; 5];
         let refused = |parents: &[Option<usize>], bones: &[usize], poses: &[BonePose]| {
             let error = clip_samples(parents, bones, poses).unwrap_err();
@@ -328,5 +389,18 @@ mod tests {
         assert!(message.contains("bone 2: joint 2 is bone 1 already"), "{message}");
         let message = refused(&PARENTS, &BONES, &frame[..4]);
         assert!(message.contains("not a whole number of frames"), "{message}");
+
+        // A pose the skeleton's reading would refuse of a node, in the second frame: a
+        // rotation twice the unit, which would scale the translations below it, and a
+        // translation that is not a number.
+        let mut twice = [frame, frame].concat();
+        twice[6] = pose([0.0; 3], HALF_Z.map(|c| 2.0 * c));
+        let message = refused(&PARENTS, &BONES, &twice);
+        assert!(message.contains("frame 1, joint 1: the rotation"), "{message}");
+        assert!(message.contains("is not a unit quaternion"), "{message}");
+        let mut nan = [frame, frame].concat();
+        nan[9].translation = Vec3::new(Scalar::NAN, s(0.0), s(0.0));
+        let message = refused(&PARENTS, &BONES, &nan);
+        assert!(message.contains("frame 1, joint 4: the pose is not finite"), "{message}");
     }
 }

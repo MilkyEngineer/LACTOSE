@@ -528,9 +528,13 @@ byte order of the names:
   | 2 | `idle` | `wave` | `Trigger(0)` |
   | 3 | `wave` | `idle` | `Finished` |
 
-  So flag 0 is "walking" and trigger 0 is "wave", and a wave plays out before a walk. Writing
-  the assets into a pack, naming them in a region's set and filling `RenderRigs` from them is
-  `characters`'.
+  So flag 0 is "walking" and trigger 0 is "wave", and a wave plays out before a walk. A
+  trigger is consumed by the first advance that tries the transitions, whether one takes it or
+  not (`crates/anim/README.md`, the trigger rule), and `idle` to `walk` is tried before
+  `idle` to `wave`: so set trigger 0 only on an idle character whose flag 0 is clear. A
+  trigger set while walking, while waving, or on a tick when flag 0 is set in `idle` is
+  consumed and lost. Writing the assets into a pack, naming them in a region's set and
+  filling `RenderRigs` from them is `characters`'.
 
 ## Limits of a test-support leaf
 
