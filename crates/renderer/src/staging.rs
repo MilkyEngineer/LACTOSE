@@ -485,9 +485,10 @@ struct OpenPass {
 ///
 /// A sink holds the device and the ring's shared state, so it outlives its renderer: what
 /// it writes after the renderer's drop is refused and dropped, and the device lives until
-/// the last sink is dropped. `lactose-app` drops the render side before
-/// `Server::shutdown` drops the world and its sink, and the device's last holder after
-/// both (`crates/app/README.md`, "Shutdown"). A sink passed to `mem::forget` with a pass
+/// the last sink is dropped. `lactose-app`'s `Shown::stop` takes the world's sink out and
+/// drops it while the render side still lives; the binary then drops the render side, the
+/// graph before the renderer, and the device's last holder after both
+/// (`crates/app/README.md`, "Shutdown" and "Recovery"). A sink passed to `mem::forget` with a pass
 /// open keeps that pass's count, and every later `prepare` refuses.
 pub struct ExtractSink {
     /// What the sink shares with the renderer.

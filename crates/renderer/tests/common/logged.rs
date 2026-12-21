@@ -20,7 +20,7 @@ use lactose_rhi_api::{
 };
 
 use lactose_rhi_api::{DeviceRequest, HEAP_SLOTS_DEFAULT, SAMPLERS_DEFAULT};
-use lactose_rhi_null::NullDevice;
+use lactose_rhi_null::{Control, NullDevice};
 
 use super::{Silent, lock};
 
@@ -52,6 +52,8 @@ struct State {
     graphics: Vec<String>,
     /// Each compute pipeline made, as [`Logged::computes`] gives it, in the order made.
     computes: Vec<String>,
+    /// The calls of the device's methods so far, of every method.
+    calls: u64,
 }
 
 /// A null device of the least capabilities, with the default heap and sampler table,
@@ -92,6 +94,20 @@ impl Logged {
         let heap_slots = heap_slots.unwrap_or(inner.capabilities().heap_slots);
         let reported = Capabilities { heap_slots, ..*inner.capabilities() };
         Arc::new(Self { inner, reported, state: Mutex::new(State::default()) })
+    }
+
+    /// The calls made of the device's methods so far, of every method.
+    pub fn calls(&self) -> u64 {
+        lock(&self.state).calls
+    }
+
+    /// Null's control of the device: its loss.
+    pub fn control(&self) -> Control {
+        self.inner.control()
+    }
+
+    fn called(&self) {
+        lock(&self.state).calls += 1;
     }
 
     /// The objects alive of each of [`KINDS`].
@@ -402,18 +418,22 @@ fn logged(encoder: &mut Box<dyn Encoder>) -> &mut LoggedEncoder {
 
 impl Device for Logged {
     fn info(&self) -> &DeviceInfo {
+        self.called();
         self.inner.info()
     }
 
     fn capabilities(&self) -> &Capabilities {
+        self.called();
         &self.reported
     }
 
     fn is_lost(&self) -> bool {
+        self.called();
         self.inner.is_lost()
     }
 
     fn create_buffer(&self, desc: &BufferDesc<'_>) -> Result<BufferHandle> {
+        self.called();
         let buffer = self.create(0, || self.inner.create_buffer(desc))?;
         let mut state = lock(&self.state);
         state.buffers.insert(format!("{buffer:?}"), (desc.memory, desc.size));
@@ -422,6 +442,7 @@ impl Device for Logged {
     }
 
     fn destroy_buffer(&self, buffer: BufferHandle) -> Result<()> {
+        self.called();
         let destroyed = self.destroy(0, self.inner.destroy_buffer(buffer));
         if destroyed.is_ok() {
             lock(&self.state).buffers.remove(&format!("{buffer:?}"));
@@ -430,6 +451,7 @@ impl Device for Logged {
     }
 
     fn buffer_address(&self, buffer: BufferHandle) -> Result<u64> {
+        self.called();
         self.inner.buffer_address(buffer)
     }
 
@@ -440,6 +462,7 @@ impl Device for Logged {
         len: u64,
         fill: &mut dyn FnMut(&mut [u8]),
     ) -> Result<()> {
+        self.called();
         let mut bytes = Vec::new();
         self.inner.write_buffer(buffer, offset, len, &mut |out| {
             fill(out);
@@ -462,44 +485,54 @@ impl Device for Logged {
         len: u64,
         read: &mut dyn FnMut(&[u8]),
     ) -> Result<()> {
+        self.called();
         self.inner.read_buffer(buffer, offset, len, read)
     }
 
     fn flush_buffer(&self, buffer: BufferHandle, offset: u64, len: u64) -> Result<()> {
+        self.called();
         self.inner.flush_buffer(buffer, offset, len)
     }
 
     fn invalidate_buffer(&self, buffer: BufferHandle, offset: u64, len: u64) -> Result<()> {
+        self.called();
         self.inner.invalidate_buffer(buffer, offset, len)
     }
 
     fn create_image(&self, desc: &ImageDesc<'_>) -> Result<ImageHandle> {
+        self.called();
         let image = self.create(1, || self.inner.create_image(desc))?;
         lock(&self.state).images.push((desc.label.to_owned(), desc.format, image));
         Ok(image)
     }
 
     fn destroy_image(&self, image: ImageHandle) -> Result<()> {
+        self.called();
         self.destroy(1, self.inner.destroy_image(image))
     }
 
     fn image_memoryless(&self, image: ImageHandle) -> Result<bool> {
+        self.called();
         self.inner.image_memoryless(image)
     }
 
     fn image_placement(&self, desc: &ImageDesc<'_>) -> Result<Placement> {
+        self.called();
         self.inner.image_placement(desc)
     }
 
     fn create_memory_block(&self, desc: &MemoryBlockDesc<'_>) -> Result<MemoryBlockHandle> {
+        self.called();
         self.inner.create_memory_block(desc)
     }
 
     fn destroy_memory_block(&self, block: MemoryBlockHandle) -> Result<()> {
+        self.called();
         self.inner.destroy_memory_block(block)
     }
 
     fn write_heap_slot(&self, slot: HeapSlot, image: ImageHandle) -> Result<()> {
+        self.called();
         let written = self.inner.write_heap_slot(slot, image);
         if written.is_ok() {
             lock(&self.state).heap.push(format!("write {} {image:?}", slot.0));
@@ -508,6 +541,7 @@ impl Device for Logged {
     }
 
     fn clear_heap_slot(&self, slot: HeapSlot) -> Result<()> {
+        self.called();
         let cleared = self.inner.clear_heap_slot(slot);
         if cleared.is_ok() {
             lock(&self.state).heap.push(format!("clear {}", slot.0));
@@ -516,12 +550,14 @@ impl Device for Logged {
     }
 
     fn create_sampler(&self, desc: &SamplerDesc) -> Result<SamplerIndex> {
+        self.called();
         let index = self.create(4, || self.inner.create_sampler(desc))?;
         lock(&self.state).samplers.push((*desc, index));
         Ok(index)
     }
 
     fn destroy_sampler(&self, sampler: SamplerIndex) -> Result<()> {
+        self.called();
         self.destroy(4, self.inner.destroy_sampler(sampler))
     }
 
@@ -529,6 +565,7 @@ impl Device for Logged {
         &self,
         desc: &GraphicsPipelineDesc<'_>,
     ) -> Result<GraphicsPipelineHandle> {
+        self.called();
         let pipeline = self.create(3, || self.inner.create_graphics_pipeline(desc))?;
         let colour: Vec<_> =
             desc.colour.iter().map(|target| (target.format, target.write_mask)).collect();
@@ -545,6 +582,7 @@ impl Device for Logged {
         &self,
         desc: &ComputePipelineDesc<'_>,
     ) -> Result<ComputePipelineHandle> {
+        self.called();
         let pipeline = self.create(2, || self.inner.create_compute_pipeline(desc))?;
         let line = format!("{pipeline:?} {} {:?}", desc.label, desc.stage.constants);
         lock(&self.state).computes.push(line);
@@ -552,47 +590,58 @@ impl Device for Logged {
     }
 
     fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineHandle) -> Result<()> {
+        self.called();
         self.destroy(3, self.inner.destroy_graphics_pipeline(pipeline))
     }
 
     fn destroy_compute_pipeline(&self, pipeline: ComputePipelineHandle) -> Result<()> {
+        self.called();
         self.destroy(2, self.inner.destroy_compute_pipeline(pipeline))
     }
 
     fn pipeline_cache(&self) -> Result<Vec<u8>> {
+        self.called();
         self.inner.pipeline_cache()
     }
 
     fn pipeline_stats(&self) -> PipelineStats {
+        self.called();
         self.inner.pipeline_stats()
     }
 
     fn create_timeline(&self, initial: u64) -> Result<TimelineHandle> {
+        self.called();
         self.inner.create_timeline(initial)
     }
 
     fn destroy_timeline(&self, timeline: TimelineHandle) -> Result<()> {
+        self.called();
         self.inner.destroy_timeline(timeline)
     }
 
     fn timeline_value(&self, timeline: TimelineHandle) -> Result<u64> {
+        self.called();
         self.inner.timeline_value(timeline)
     }
 
     fn signal_timeline(&self, point: TimelinePoint) -> Result<()> {
+        self.called();
         self.inner.signal_timeline(point)
     }
 
     fn wait_timeline(&self, point: TimelinePoint, timeout: Duration) -> Result<bool> {
+        self.called();
         self.inner.wait_timeline(point, timeout)
     }
 
     fn create_encoder(&self, queue: QueueRole, label: &str) -> Result<Box<dyn Encoder>> {
+        self.called();
         let inner = self.inner.create_encoder(queue, label)?;
         Ok(Box::new(LoggedEncoder { inner: Some(inner), queue, commands: Vec::new() }))
     }
 
     fn submit(&self, queue: QueueRole, submit: Submit<'_>) -> Result<()> {
+        self.called();
         let Submit { encoders, waits, signals } = submit;
         let mut inner = Vec::with_capacity(encoders.len());
         let mut lines = Vec::new();
@@ -612,6 +661,7 @@ impl Device for Logged {
     }
 
     fn create_swapchain(&self, desc: &SwapchainDesc) -> Result<Box<dyn Swapchain>> {
+        self.called();
         self.inner.create_swapchain(desc)
     }
 }
