@@ -289,6 +289,11 @@ mod tests {
         let mut moved = poses;
         moved[4] = pose([-7.0, 0.5, 0.25], HALF_Z);
         assert_eq!(clip_samples(&PARENTS, &BONES, &moved).unwrap(), expected);
+        // A sample's rotation is normalised: twice the unit, so every step is exact.
+        let mut scaled = poses;
+        scaled[0] = pose([1.0, 2.0, 3.0], HALF_X.map(|c| 2.0 * c));
+        scaled[3] = pose([0.0, 0.0, 5.0], IDENTITY.map(|c| 2.0 * c));
+        assert_eq!(clip_samples(&PARENTS, &BONES, &scaled).unwrap(), expected);
         // No frames, no samples.
         assert_eq!(clip_samples(&PARENTS, &BONES, &[]).unwrap(), []);
     }
