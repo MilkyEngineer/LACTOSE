@@ -1807,6 +1807,109 @@ pub(crate) fn a_device_dropped_off_the_main_thread_detaches_its_layer_there() ->
     })
 }
 
+/// The recovery's main-lane order on a real window, on native Metal (D179, D183): a device on
+/// the window, which has presented and whose every present has completed, is lost by the GPU's
+/// watchdog through one gated submit with nothing behind it; one main-lane call drops its
+/// swapchain and its last reference, after which the window's strong count is what it was
+/// before the first device was made and the view holds no Metal layer, and then makes a new
+/// device on the same window and its swapchain, one layer in the view; and a present on the
+/// new swapchain is `Shown`. The lost device's one unended command buffer is the gated one,
+/// which the watchdog ends, so its drop leaks nothing and lets the window go.
+#[cfg(target_os = "macos")]
+pub(crate) fn a_device_lost_on_the_window_is_made_again_on_it_and_presents() -> Result<()> {
+    const CASE: &str = "a_device_lost_on_the_window_is_made_again_on_it_and_presents";
+    let (main, pump) = event_pump(desc())?;
+    pump_with(&main, pump, move |main| {
+        if !on_metal() {
+            println!(
+                "{CASE}: skipped, the watchdog's loss is native Metal's here, and Vulkan's suite \
+                 loses no device"
+            );
+            return Ok(());
+        }
+        let held = || wait(main.run(|main| Arc::strong_count(&main.window())));
+        let before = held()?;
+        let sink = Sink::new(None);
+        let Some(device) = device_on_the_window(&main, &sink, CASE)? else {
+            return Ok(());
+        };
+        let holding = held()?;
+        assert!(holding > before, "the device holds the window: {before}, then {holding}");
+        let extent = extent_of(wait(main.run(|main| main.window().size()))?);
+        let mut cleared = Cleared::make(&device, extent, device.create_timeline(0)?)?;
+        let image = cleared.image()?;
+        assert_eq!(cleared.present(image)?, Presented::Shown, "the first device presents");
+        let shown = TimelinePoint { timeline: cleared.shown, value: cleared.presents };
+        if !device.wait_timeline(shown, PATIENCE)? {
+            return Err(failed("the first device's present did not complete"));
+        }
+        let Cleared { swapchain, kept, device: clone, .. } = cleared;
+        drop((kept, clone));
+
+        let (gate, done) = (device.create_timeline(0)?, device.create_timeline(0)?);
+        let (gate, done) = (
+            TimelinePoint { timeline: gate, value: 1 },
+            TimelinePoint { timeline: done, value: 1 },
+        );
+        let start = Instant::now();
+        let none: &mut [Box<dyn Encoder>] = &mut [];
+        device.submit(G, Submit { encoders: none, waits: &[gate], signals: &[done] })?;
+        let waited = device.wait_timeline(done, PATIENCE);
+        let lost = start.elapsed();
+        assert!(device.is_lost(), "the watchdog loses the device: the wait returned {waited:?}");
+        println!("stage: the watchdog lost the device {lost:?} after the gated submit");
+
+        let device = Arc::into_inner(device).ok_or_else(|| failed("the device is still shared"))?;
+        let made = wait_within(
+            PATIENCE,
+            main.run({
+                let sink = Arc::clone(&sink);
+                move |main| {
+                    drop(swapchain);
+                    drop(device);
+                    let window = main.window();
+                    let let_go = (Arc::strong_count(&window), os::metal_layers(&window));
+                    drop(window);
+                    let made = Gpu::new(request(&sink, main.window())).and_then(|device| {
+                        let swapchain = device.create_swapchain(&SwapchainDesc { extent })?;
+                        Ok((device, swapchain))
+                    });
+                    (let_go, made, os::metal_layers(&main.window()))
+                }
+            }),
+        )?;
+        let ((count, layers), made, layered) = made;
+        println!(
+            "stage: in one main-lane call the lost device let the window go ({count} strong \
+             references, {before} before the first device, {layers} Metal layers), and a new \
+             device and its swapchain were made ({layered} Metal layers)"
+        );
+        assert_eq!(count, before, "the lost device's drop let the window go");
+        assert_eq!(layers, 0, "the lost device's layer left the view on the main thread");
+        assert_eq!(layered, 1, "the new device's layer is in the view");
+        let (device, swapchain) = made?;
+        let device = Arc::new(device);
+        let shown = device.create_timeline(0)?;
+        let mut cleared = Cleared {
+            device: Arc::clone(&device),
+            swapchain,
+            extent,
+            shown,
+            presents: 0,
+            kept: Vec::new(),
+        };
+        let image = cleared.image()?;
+        let presented = cleared.present(image)?;
+        println!("stage: a present on the new device's swapchain was {presented:?}");
+        assert_eq!(presented, Presented::Shown);
+        cleared.finish()?;
+        drop_on_the_main_thread(&main, device)?;
+        let others = sink.others();
+        assert!(others.is_empty(), "messages: {others:?}");
+        Ok(())
+    })
+}
+
 /// How many rebuilds the present thread has recorded so far.
 fn frames_rebuilds(frames: &Frames) -> Result<usize> {
     wait(frames.present.run(|state: &mut Option<Presenter>| {

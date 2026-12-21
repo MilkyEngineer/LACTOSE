@@ -438,6 +438,16 @@ The crate's documentation carries this as a doctest, and `tests/consumers.rs` in
 - A main-lane call that drops what was made from the window drops only what has nothing
   pending (`lactose-rhi-api`, "Handles and lifetimes"). Whatever waits is done on the
   present thread or on a thread of its own before it, while the pump runs.
+- A client that makes its device again after a loss keeps steps 2 to 5 for the lost device
+  and queues no `exit`, so the pump goes on. The main-lane call of step 5 that drops the
+  last reference to the lost device makes the next device and its swapchain before it
+  returns: what is made from the window is made and dropped on the main thread, the old
+  before the new. Where step 4's bound expires no device is made again
+  (`crates/app-client/README.md`, "Recovery"). A lost Metal device whose drop leaks (D179)
+  keeps its layer in the view and its hold on the window: in a hand run on the M1 with a
+  command buffer left unended behind the failed submit, the new device was made beside the
+  lost one's layer and presented, and `run` did not return after `exit` (`docs/verification.md`,
+  the row on a lost Metal device whose drop leaks).
 - `run` returns once `exit` has been called and the window is let go: every `Arc<Window>`
   that `MainThread::window` returned, and every clone, has been dropped. Until both hold
   it pumps events and drains calls as before, and a later `MainThread::window` gives the
@@ -685,6 +695,16 @@ destroy is caught too.
     thread, leaves its layer in the window's view until that call returns, and then the layer
     leaves the view, on the main thread (verification row 210). (`window`:
     `a_device_dropped_off_the_main_thread_detaches_its_layer_there`.)
+- On native Metal, a device on the window, whose every present has completed, is lost by the
+  GPU's watchdog through one gated submit with nothing behind it, and is made again on the
+  same window in one main-lane call (D179, D183): the call drops the lost device's swapchain
+  and last reference, after which the window's strong count is what it was before the first
+  device was made and the view holds no Metal layer, then makes the new device and its
+  swapchain, one layer in the view; a present on them is shown, and no driver line is
+  written. The lost device's one unended command buffer is the gated one, which the watchdog
+  ends, so its drop leaks nothing. On the M1 the loss came about 5 s after the gated submit.
+  Under a Vulkan driver the case prints its reason and returns: Vulkan's suite loses no
+  device. (`window`: `a_device_lost_on_the_window_is_made_again_on_it_and_presents`.)
 - `ClientPlatform` reports `StdPlatform`'s topology and hardware threads, and enters the
   class of each thread it makes. (`integration`: `threads::`; the present class read back,
   in `opens_pumps_and_closes`.)
