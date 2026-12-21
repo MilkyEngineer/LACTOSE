@@ -153,13 +153,16 @@ mod sync;
 
 /// What a pass provider names from `lactose-render-graph`, re-exported so that a crate
 /// `crate-tiers.toml` allows this crate and not that one (`lactose-terrain`,
-/// `lactose-debug-ui`) can implement [`RenderFeature`](crate::RenderFeature). Each item
-/// is the render graph's own, under its own contract (`crates/render-graph/README.md`).
+/// `lactose-debug-ui`) can implement [`RenderFeature`](crate::RenderFeature), and the
+/// graph itself ([`RenderGraph`](graph::RenderGraph), [`GraphDesc`](graph::GraphDesc)),
+/// so that a provider's tests record and submit a frame through this module alone. Each
+/// item is the render graph's own, under its own contract
+/// (`crates/render-graph/README.md`).
 pub mod graph {
     pub use lactose_render_graph::{
         BufferAccess, BufferId, BufferImport, BufferUse, ColourUse, ComputePassDecl,
-        ComputeRecorder, CopyPassDecl, CopyRecorder, DepthUse, FrameDecl, ImageId, ImageImport,
-        PassId, RenderPassDecl, RenderRecorder, TransientImage,
+        ComputeRecorder, CopyPassDecl, CopyRecorder, DepthUse, FrameDecl, GraphDesc, ImageId,
+        ImageImport, PassId, RenderGraph, RenderPassDecl, RenderRecorder, TransientImage,
     };
 }
 
