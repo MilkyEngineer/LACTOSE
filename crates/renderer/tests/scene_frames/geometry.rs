@@ -28,7 +28,7 @@ pub(super) fn six() -> Arc<Logged> {
 /// The G-buffer's two stages as null takes them, each meeting its row of "The G-buffer's
 /// shader interface"; the fragment stage reaches the heap of `device`, as the cooked one
 /// does.
-fn g_buffer_stages(device: &dyn Device) -> [CookedShader; 2] {
+pub(super) fn g_buffer_stages(device: &dyn Device) -> [CookedShader; 2] {
     let cell = ConstantSlot { id: shader::CELL_SIZE_CONSTANT, ty: ConstantType::Float };
     let axes = ConstantSlot { id: shader::AXES_CONSTANT, ty: ConstantType::Uint };
     let vertex = CookedShader {
@@ -57,13 +57,13 @@ fn g_buffer_stages(device: &dyn Device) -> [CookedShader; 2] {
 }
 
 /// The description of a G-buffer without the lighting over `stages`.
-fn g_buffer(stages: &[CookedShader; 2]) -> GBufferDesc<'_> {
+pub(super) fn g_buffer(stages: &[CookedShader; 2]) -> GBufferDesc<'_> {
     let g_buffer = StagePair { vertex: &stages[0], fragment: &stages[1] };
     GBufferDesc { g_buffer, lighting: None, lights: 0 }
 }
 
 /// The capacities of these tests: `culled`'s, and room for triangles of every pipeline.
-fn every_pipeline(scene: &mut SceneDesc<'_>) {
+pub(super) fn every_pipeline(scene: &mut SceneDesc<'_>) {
     culled(scene);
     scene.triangles = [256; Pipeline::COUNT];
 }

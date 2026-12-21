@@ -1,7 +1,7 @@
 //! A null device that keeps what the scene's proofs read of it: a line for each command its
 //! encoders record, by submit; each heap slot's write and clear; how many objects of each
-//! kind are alive; and a create made to fail on request, so that a test sees what a
-//! refusal leaves made.
+//! kind are alive; and a create, or every flush, made to fail on request, so that a test
+//! sees what a refusal or a device's error leaves made.
 
 use std::any::Any;
 use std::collections::BTreeMap;
@@ -36,6 +36,8 @@ struct State {
     kinds: Vec<usize>,
     /// The number of the create that fails, counted from one.
     fail_at: Option<u64>,
+    /// Whether every flush fails.
+    fail_flushes: bool,
     heap: Vec<String>,
     submitted: Vec<Vec<String>>,
     /// The bytes the host has written to each buffer, by the handle's `Debug`.
@@ -140,6 +142,11 @@ impl Logged {
         state.creates = 0;
         state.kinds.clear();
         state.fail_at = at;
+    }
+
+    /// Makes every flush fail while `on`, as a device's error at a flush does.
+    pub fn fail_flushes(&self, on: bool) {
+        lock(&self.state).fail_flushes = on;
     }
 
     /// The label of the buffer whose handle's `Debug` is `buffer`, as a logged line names it.
@@ -258,6 +265,10 @@ impl Encoder for LoggedEncoder {
     }
 
     fn transition_buffers(&mut self, transitions: &[BufferTransition]) {
+        for transition in transitions {
+            let BufferTransition { buffer, from, to } = transition;
+            self.log(format!("transition_buffer {buffer:?} {from:?} {to:?}"));
+        }
         self.inner().transition_buffers(transitions);
     }
 
@@ -499,6 +510,9 @@ impl Device for Logged {
 
     fn flush_buffer(&self, buffer: BufferHandle, offset: u64, len: u64) -> Result<()> {
         self.called();
+        if lock(&self.state).fail_flushes {
+            return Err(Error::new(ErrorKind::Platform, "the test's failed flush"));
+        }
         self.inner.flush_buffer(buffer, offset, len)
     }
 

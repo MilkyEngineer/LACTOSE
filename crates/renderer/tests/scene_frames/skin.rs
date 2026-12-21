@@ -1,9 +1,11 @@
 //! The skinning pre-pass on null (`README.md`, "Skinning"): `palette`'s refusals; each cause
 //! of a palette dropped, counted; the output's ranges taken at an instance's first palette,
-//! given back with the slot or the mesh, and tagged by the frame's one entry for the slot;
-//! `unskinned`; one dispatch a palette skinned, split at `Capabilities::compute_groups`, and
-//! none where nothing is skinned or the renderer has no stage; the palettes flushed on memory
-//! that is not coherent; one plan; and the pre-pass after a recovery and a torn frame.
+//! given back with the slot or the mesh, a mesh record taken again among them, and tagged by
+//! the frame's one entry for the slot; `unskinned`; one dispatch a palette skinned, split at
+//! `Capabilities::compute_groups`, and none where nothing is skinned or the renderer has no
+//! stage; the palettes flushed on memory that is not coherent; one plan; the pre-pass after a
+//! recovery and a torn frame; a device error at any create; and the pre-pass's place between
+//! the arrivals and the geometry pass.
 //!
 //! Null runs no shader: the dispatches and their push blocks are read from the log, the
 //! tags from the bytes the host wrote to the tag batch, and the palettes from the bytes it
@@ -62,6 +64,23 @@ fn held(device: Arc<Logged>, ctx: &mut JobContext<'_>, edit: Edit) -> Rig {
     ok(rig.renderer.admit(&arrival(1, &boned())));
     rig.carry(ctx, 16);
     rig
+}
+
+/// Every pipeline's capacities and the pre-pass's stage.
+fn every_skinned(scene: &mut SceneDesc<'_>) {
+    geometry::every_pipeline(scene);
+    scene.skin_vertices = 256;
+    scene.skinned_vertices = 256;
+    if let Some(shaders) = &mut scene.shaders {
+        shaders.skin = Some(skin_stage());
+    }
+}
+
+/// A rig of [`every_skinned`] with a G-buffer, and so its geometry pass, nothing admitted.
+fn drawn() -> Rig {
+    let device = geometry::six();
+    let stages = geometry::g_buffer_stages(&*device);
+    Rig::made(device, every_skinned, Some(&geometry::g_buffer(&stages)))
 }
 
 /// A palette of `bones` bones, each translating by `x` along x.
@@ -251,7 +270,9 @@ fn each_palette_dropped_counts_once_by_its_cause() {
 
         give(&mut rig, &[(1, 1), (1, 1)]);
         let frame = ok(rig.frame(ctx));
-        assert_eq!(frame.skin_dispatches(&stage).len(), 1, "the second skinned");
+        let [dispatch] = frame.skin_dispatches(&stage).try_into().expect("one dispatch");
+        // The second palette's bone is the frame's second.
+        assert_eq!(dispatch.words[3], 1, "the second skinned");
         assert_eq!(counts(&rig), (1, 6, 1), "the first given again");
 
         // Eight vertices of output: instance 1 holds five.
@@ -366,7 +387,8 @@ fn a_range_is_taken_at_the_first_palette_and_given_back_with_the_slot_or_the_mes
 
 /// A palette skinned is one dispatch of `ceil(count / SKIN_GROUP)` groups; on a device that
 /// reports one group a dispatch it is split at 64 vertices, every first moved by the
-/// vertices before it.
+/// vertices before it. Each dispatch pushes its mesh's own firsts in the vertex pool and
+/// in the skin pool, which holds the meshes with bones alone.
 #[test]
 fn a_palette_is_one_dispatch_split_at_the_device_s_groups() {
     let one = Logged::reporting_groups([1, 1, 1]);
@@ -374,7 +396,11 @@ fn a_palette_is_one_dispatch_split_at_the_device_s_groups() {
         [(Logged::new(), vec![(0, 100, 2)]), (one, vec![(0, 64, 1), (64, 36, 1)])]
     {
         run(move |ctx| {
-            let mut rig = held(device, ctx, skinning);
+            let mut rig = Rig::on(device, skinning);
+            // Meshes of three vertices and no bones, which take vertices ahead of `big0`.
+            let set: Vec<_> = boned().into_iter().chain(wide("lead", 4, 3, false)).collect();
+            ok(rig.renderer.admit(&arrival(1, &set)));
+            rig.carry(ctx, 16);
             let stage = stage_of(&rig.device);
             rig.dynamic(1, &[(1, "boned0"), (2, "big0")]);
             give(&mut rig, &[(1, 1), (2, 1)]);
@@ -395,7 +421,10 @@ fn a_palette_is_one_dispatch_split_at_the_device_s_groups() {
                 })
                 .collect();
             assert_eq!(split, groups);
-            assert_eq!(base[2], 5);
+            // `boned0` first in both pools; `big0` at vertex 24, behind three meshes with
+            // bones and three without, and at skin vertex 15, behind the three with.
+            assert_eq!(first.words[..2], [0, 0]);
+            assert_eq!(base[..3], [24, 15, 5]);
         });
     }
 }
@@ -538,5 +567,217 @@ fn a_torn_frame_gives_back_every_range_and_skins_nothing() {
         assert_eq!(tags, [(0, NO_SKIN), (1, NO_SKIN)]);
         assert_eq!(frame.skin_dispatches(&stage), []);
         assert_eq!((counts(&rig), output(&rig)), ((1, 2, 2), (0, 10, 0)));
+    });
+}
+
+/// `wide`'s mesh with a bone, of `vertices` vertices, named `name` at `version`.
+fn boned_at(name: &str, version: u64, vertices: u32) -> UntypedHandle {
+    let mut mesh = many("r1-mat", 1);
+    mesh.clusters[0].vertices = vertices;
+    mesh.vertices = vec![mesh.vertices[0]; vertices as usize];
+    mesh.bones = 1;
+    mesh.skin = skin(vertices as usize);
+    mesh.parts[0].pipeline = Pipeline::new(Pipeline::SKINNED).expect("an axis");
+    handle(name, version, mesh)
+}
+
+/// A mesh leaves and a mesh with bones takes its mesh record, lowest fit, in the same
+/// frame: another mesh, which the instance changes to, or the same at another version. The
+/// range sized for the mesh that left is given back and the one entry writes `NO_SKIN`,
+/// whether the two vertex counts differ or are equal.
+#[test]
+fn a_record_taken_again_by_another_mesh_keeps_no_range() {
+    for (name, version, vertices) in
+        [("beta0", 1, 6), ("beta0", 1, 5), ("alpha0", 2, 6), ("alpha0", 2, 5)]
+    {
+        run(move |ctx| {
+            let what = format!("{name} at version {version}, of {vertices} vertices");
+            let mut rig = Rig::on(Logged::new(), skinning);
+            // Region 3 holds r1's texture, material and mesh while region 1 leaves.
+            ok(rig.renderer.admit(&arrival(3, &r1([]))));
+            ok(rig.renderer.admit(&arrival(1, &r1([boned_at("alpha0", 1, 5)]))));
+            rig.carry(ctx, 16);
+            rig.dynamic(1, &[(1, "alpha0")]);
+            give(&mut rig, &[(1, 1)]);
+            let frame = ok(rig.frame(ctx));
+            let [(0, record, 0)] = frame.skin_tags(&rig.device)[..] else {
+                panic!("alpha0 skinned at the output's start")
+            };
+            assert_eq!((counts(&rig), output(&rig).0), ((1, 0, 0), 5));
+
+            ok(rig.renderer.release(RegionId(1)));
+            ok(rig.renderer.admit(&arrival(2, &r1([boned_at(name, version, vertices)]))));
+            rig.dynamic(2, &[(1, name)]);
+            let frame = ok(rig.frame(ctx));
+            assert_eq!(rig.renderer.scene_stats().pending, 0, "{what}: resident in the frame");
+            let tags = frame.skin_tags(&rig.device);
+            assert_eq!(tags, [(0, record, NO_SKIN)], "{what}: alpha0's record");
+            assert_eq!((counts(&rig), output(&rig).0), ((1, 0, 1), 0), "{what}");
+        });
+    }
+}
+
+/// One key in two worlds is two instances: each given its palette in one frame, each is
+/// skinned by its own.
+#[test]
+fn one_key_in_two_worlds_is_two_instances() {
+    run(|ctx| {
+        let mut rig = held(Logged::new(), ctx, skinning);
+        let stage = stage_of(&rig.device);
+        rig.dynamic(1, &[(1, "boned0")]);
+        rig.before_prepare = Some(Box::new(|renderer: &mut Renderer| {
+            let rows = [InstanceRow {
+                key: key(1),
+                mesh: AssetRef::new(id("boned1")),
+                transform: RenderTransform {
+                    position: RenderPosition { cell: [0; 3], offset: [2.0, 0.0, 0.0] },
+                    rotation: [0.0, 0.0, 0.0, 1.0],
+                },
+                no_interpolate: false,
+            }];
+            crate::common::world_pass(renderer, WorldKind::Client, Tick(1), true, &rows);
+            ok(renderer.palette(WorldKind::Server, key(1), &palette(1, 0.0)));
+            ok(renderer.palette(WorldKind::Client, key(1), &palette(1, 1.0)));
+        }));
+        let frame = ok(rig.frame(ctx));
+        let mut bones: Vec<u32> =
+            frame.skin_dispatches(&stage).iter().map(|dispatch| dispatch.words[3]).collect();
+        bones.sort_unstable();
+        assert_eq!(bones, [0, 1], "one dispatch an instance, each of its own palette");
+        assert_eq!(counts(&rig), (2, 0, 0));
+    });
+}
+
+/// A frame's palettes that fill the region's palette buffer exactly are each written.
+#[test]
+fn palettes_that_fill_the_region_exactly_are_accepted() {
+    run(|ctx| {
+        let mut rig = held(Logged::new(), ctx, skinning);
+        rig.dynamic(1, &[(1, "boned0")]);
+        rig.before_prepare = Some(Box::new(|renderer: &mut Renderer| {
+            ok(renderer.palette(WorldKind::Server, key(2), &palette(63, 0.0)));
+            ok(renderer.palette(WorldKind::Server, key(1), &palette(1, 0.0)));
+        }));
+        ok(rig.frame(ctx));
+        let bones = rig.renderer.memory().pool(Pool::PaletteBones);
+        assert_eq!((bones.capacity, bones.used, bones.refused), (64, 64, 0));
+        // Instance 2 holds no slot.
+        assert_eq!(counts(&rig), (1, 1, 0));
+    });
+}
+
+/// `with_scene` with the pre-pass's stage: a device error at any create leaves nothing
+/// made, and the drop destroys everything, the stage's pipeline among it.
+#[test]
+fn a_device_error_at_any_create_with_the_stage_leaves_nothing_made() {
+    let device = Logged::new();
+    let renderer = ok(make(device.clone(), skinning));
+    let creates = device.creates();
+    assert!(device.computes().iter().any(|line| line.contains(" cheddar::skin ")));
+    drop(renderer);
+    assert_eq!(device.live(), [0; 5], "the drop destroys everything");
+    for at in 1..=creates {
+        let device = Logged::new();
+        device.fail_at(Some(at));
+        let refused = make(device.clone(), skinning).err().expect("the create fails");
+        assert_eq!(refused.kind(), ErrorKind::ResourceExhausted, "create {at}");
+        assert_eq!(device.live(), [0; 5], "create {at} of {creates}");
+    }
+}
+
+/// The pre-pass stands between the arrivals, which write its inputs, and the geometry pass,
+/// which reads its output (hazard rows 12 and 9). In the frame whose arrivals make a mesh
+/// with bones resident, which skins it: the arrivals' copies to the vertex and skin pools,
+/// their transitions to `ShaderRead`, the pre-pass's dispatch, the output's transition from
+/// `ShaderWrite` to `ShaderRead`, and the geometry pass, which reaches the output, and its
+/// draws, in that order.
+#[test]
+fn the_pre_pass_stands_between_the_arrivals_and_the_geometry_pass() {
+    run(|ctx| {
+        let mut rig = drawn();
+        let stage = stage_of(&rig.device);
+        ok(rig.renderer.admit(&arrival(1, &boned())));
+        rig.dynamic(1, &[(1, "boned0")]);
+        let mut frames = 0;
+        let frame = loop {
+            give(&mut rig, &[(1, 1)]);
+            let frame = ok(rig.frame(ctx));
+            frames += 1;
+            if !frame.skin_dispatches(&stage).is_empty() {
+                break frame;
+            }
+            assert!(frames < 16, "a frame skins boned0");
+        };
+        assert_eq!(counts(&rig).0, 1, "skinned in the frame it is made resident");
+        let named = |label: &str| -> String {
+            let [one] = rig.device.labelled(label).try_into().expect("one buffer");
+            one
+        };
+        let [pool, skins, skinned] =
+            ["cheddar::vertex-pool", "cheddar::skins", "cheddar::skinned"].map(named);
+        // The one line of the frame that `test` holds for.
+        let one = |what: &str, test: &dyn Fn(&str) -> bool| {
+            let mut found = (0..frame.lines.len()).filter(|&at| test(&frame.lines[at]));
+            let at = found.next().unwrap_or_else(|| panic!("no {what}"));
+            assert!(found.next().is_none(), "one {what}");
+            at
+        };
+        let moved = |buffer: &str, from: &str, to: &str| {
+            let state = |state: &str| format!("StateOn {{ state: {state}, queue: Graphics }}");
+            format!("transition_buffer {buffer} {} {}", state(from), state(to))
+        };
+        let copied = |buffer: &str| {
+            let into = format!(" {buffer} [");
+            one(buffer, &|line| line.starts_with("copy_buffer ") && line.contains(&into))
+        };
+        let read = |buffer: &str| {
+            let line = moved(buffer, "CopyDestination", "ShaderRead");
+            one(&line, &|text| text == line)
+        };
+        let bound = format!("bind_compute_pipeline {stage}");
+        let written = moved(&skinned, "ShaderWrite", "ShaderRead");
+        let reach = format!("({skinned}, ShaderRead)");
+        let geometry = one("geometry pass", &|line| {
+            line.starts_with("begin_render_pass cheddar::geometry ") && line.contains(&reach)
+        });
+        let drawn = frame.lines[geometry..].iter().position(|line| line.starts_with("draw"));
+        let order = [
+            copied(&pool).max(copied(&skins)),
+            read(&pool).min(read(&skins)),
+            one("bind of the stage", &|line| line == bound),
+            one("output's transition to ShaderRead", &|line| line == written),
+            geometry,
+            geometry + drawn.expect("a draw of the geometry pass"),
+        ];
+        assert!(order.is_sorted(), "{order:?}");
+    });
+}
+
+/// A frame whose `prepare` fails before the scene prepares it, at the flush of the lighting's
+/// header for a region given no light set, and which is torn: the palettes it was given are
+/// dropped, skinned neither in it nor in the next frame.
+#[test]
+fn a_frame_torn_before_the_scene_prepares_it_skins_its_palettes_nowhere() {
+    run(|ctx| {
+        let mut rig = geometry::lighting::lit_rig_with(geometry::six(), 4, every_skinned);
+        let stage = stage_of(&rig.device);
+        ok(rig.renderer.admit(&arrival(1, &boned())));
+        rig.dynamic(1, &[(1, "boned0")]);
+        rig.carry(ctx, 16);
+        assert_eq!(counts(&rig), (0, 0, 1));
+
+        rig.open();
+        ok(rig.renderer.palette(WorldKind::Server, key(1), &palette(1, 0.0)));
+        rig.device.fail_flushes(true);
+        let failed = rig.renderer.prepare().expect_err("the lighting's flush fails");
+        rig.device.fail_flushes(false);
+        assert_eq!(failed.kind(), ErrorKind::Platform);
+        rig.renderer.torn();
+        assert_eq!(counts(&rig), (0, 1, 0), "dropped; the torn frame's slots freed");
+
+        rig.dynamic(2, &[(1, "boned0")]);
+        let frame = ok(rig.frame(ctx));
+        assert_eq!(frame.skin_dispatches(&stage), []);
+        assert_eq!(counts(&rig), (0, 1, 1));
     });
 }

@@ -339,6 +339,10 @@ struct Line {
     /// The instance that held the slot: a slot freed and given again within one batch has
     /// no free entry, and its new holder never keeps the range the old one was skinned in.
     holder: (WorldKind, KeyBits),
+    /// The mesh the holder names, and its version where it is resident. A record index
+    /// alone is not its identity: a record freed by `release` is taken again by the next
+    /// mesh that fits, in the same frame, another or the same at another version.
+    asset: (AssetId, Option<AssetVersion>),
     /// A [`MeshRecord`]'s index, or [`InstancePlace::NO_MESH`].
     mesh: u32,
     /// Whether that mesh is resident and has bones.
@@ -1221,23 +1225,26 @@ impl Scene {
 
     /// Tags `slot`'s line with the resident mesh `holder` names, where it was last tagged
     /// otherwise. The line keeps its range of the pre-pass's output only for the same
-    /// holder and beside the mesh it was sized for; else the range is given back and the
-    /// entry writes `NO_SKIN`.
+    /// holder and beside the same mesh, at the same version and record, that it was sized
+    /// for; else the range is given back and the entry writes `NO_SKIN`.
     fn tag(&mut self, tags: &mut Vec<TagEntry>, slot: Slot, holder: &SlotHolder) {
-        let (resolved, boned, vertices) = match self.meshes.get(&holder.mesh.id()) {
+        let (resolved, boned, vertices, version) = match self.meshes.get(&holder.mesh.id()) {
             Some(entry) if entry.resident => {
-                (entry.records.0 as u32, entry.bones != 0, entry.vertices.1)
+                (entry.records.0 as u32, entry.bones != 0, entry.vertices.1, Some(entry.version))
             }
-            _ => (InstancePlace::NO_MESH, false, 0),
+            _ => (InstancePlace::NO_MESH, false, 0, None),
         };
         let index = slot.index() as usize;
         let was = self.lines[index];
         let held = (holder.kind, KeyBits::of(holder.key));
+        let asset = (holder.mesh.id(), version);
+        // The length is a defence: the same mesh at its version has the same count.
         let skin = was
-            .filter(|was| was.holder == held && was.mesh == resolved && boned)
+            .filter(|was| was.holder == held && was.asset == asset)
+            .filter(|was| was.mesh == resolved && boned)
             .and_then(|was| was.skin)
             .filter(|&(_, len)| u64::from(len) == vertices);
-        let line = Line { holder: held, mesh: resolved, boned, skin };
+        let line = Line { holder: held, asset, mesh: resolved, boned, skin };
         if was.is_some_and(|was| (was.mesh, was.boned, was.skin) == (resolved, boned, skin)) {
             // The same bytes for the line: a new holder of a line with no range needs none.
             self.lines[index] = Some(line);
@@ -1542,8 +1549,14 @@ impl Scene {
     }
 
     /// The prepared frame carried nothing: its vacates, its tags' meshes and its arrivals
-    /// are the next frame's again.
+    /// are the next frame's again. Its palettes are skinned nowhere, the next frame's
+    /// neither.
     pub(crate) fn torn(&mut self) {
+        // A frame torn at an error of `Renderer::prepare` before the scene prepared it
+        // still holds the palettes it was given.
+        self.stats.palettes_dropped += self.given.len() as u64;
+        self.given.clear();
+        self.given_bytes.clear();
         let Some(mut pack) = self.pack.take() else { return };
         // The frame's palettes are skinned nowhere; `forget` gives back their ranges.
         let skinned = pack.skins.len() as u64;

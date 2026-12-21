@@ -327,6 +327,20 @@ fn the_normal_is_divided_by_its_length() {
 }
 
 #[test]
+fn each_step_is_the_one_the_rule_names_to_the_bit() {
+    // Weights of 3 and 252 over 255, where 3/255 and 3 · (1/255) round apart; a row whose
+    // translation, added first, would round otherwise; and +z taken to (1, 6, 0), whose
+    // components divided by the length round apart from their products with its reciprocal.
+    let bone =
+        BoneTransform { rows: [[0.1, 0.1, 1.0, 0.1], [0.1, 0.1, 6.0, 0.1], [0.0, 0.0, 0.0, 0.0]] };
+    let skin = SkinVertex { joints: [0, 1, 0, 0], weights: [3, 252, 0, 0] };
+    let vertex = Vertex { position: [0.1, 0.7, 0.3], normal: [0.0, 0.0, 1.0], uv: [0.0; 2] };
+    let skinned = skin.apply(&vertex, &[bone; 2]);
+    assert_eq!(skinned.position.map(f32::to_bits), [0x3ef5_c28f, 0x3ffd_70a5, 0]);
+    assert_eq!(skinned.normal.map(f32::to_bits), [0x3e28_5835, 0x3f7c_844f, 0]);
+}
+
+#[test]
 fn a_zero_bone_keeps_the_vertexs_own_normal() {
     let zero = BoneTransform { rows: [[0.0; 4]; 3] };
     let vertex = Vertex { position: [1.0, 2.0, 3.0], normal: [0.0, 1.0, 0.0], uv: [0.0; 2] };

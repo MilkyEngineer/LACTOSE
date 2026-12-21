@@ -230,8 +230,9 @@ pub struct SceneStats {
     /// The held dynamic slots whose mesh is not resident, now: instances that are not
     /// drawn until a region brings their mesh.
     pub unresolved: u32,
-    /// The held dynamic slots of a mesh with bones that no palette has been skinned for,
-    /// now.
+    /// The held dynamic slots of a mesh with bones that hold no range of the pre-pass's
+    /// output, now: no palette has been skinned for the instance since it took the mesh.
+    /// They are not drawn.
     pub unskinned: u32,
     /// The walks of the held dynamic slots a mesh's arrival or departure caused.
     pub retags: u64,
