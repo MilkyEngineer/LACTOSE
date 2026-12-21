@@ -42,13 +42,19 @@ impl TileEntry {
     /// complement. `table` is a power of two, which `Terrain::new` holds.
     #[must_use]
     pub const fn index(cell: [i32; 2], table: u32) -> u32 {
-        todo!()
+        let mask = table.wrapping_sub(1);
+        (cell[0] as u32 & mask) + (cell[1] as u32 & mask) * table
     }
 
     /// The entry's bytes, as the tiles buffer holds them.
     #[must_use]
     pub fn to_bytes(self) -> [u8; Self::BYTES as usize] {
-        todo!()
+        let mut bytes = [0; Self::BYTES as usize];
+        bytes[0..4].copy_from_slice(&self.cell[0].to_le_bytes());
+        bytes[4..8].copy_from_slice(&self.cell[1].to_le_bytes());
+        bytes[8..12].copy_from_slice(&self.first.to_le_bytes());
+        bytes[12..16].copy_from_slice(&self.reserved.to_le_bytes());
+        bytes
     }
 }
 
@@ -86,6 +92,18 @@ impl TerrainPush {
     /// the side and the table's width.
     #[must_use]
     pub fn tail(&self) -> [u8; (Self::BYTES - Self::TAIL) as usize] {
-        todo!()
+        let words = [
+            self.base_colour[0].to_bits(),
+            self.base_colour[1].to_bits(),
+            self.base_colour[2].to_bits(),
+            self.roughness.to_bits(),
+            self.side,
+            self.table,
+        ];
+        let mut bytes = [0; (Self::BYTES - Self::TAIL) as usize];
+        for (chunk, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+            *chunk = word.to_le_bytes();
+        }
+        bytes
     }
 }

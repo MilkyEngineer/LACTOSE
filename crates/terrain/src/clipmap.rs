@@ -63,7 +63,22 @@ pub const EYE_MAX: f32 = 1_048_576.0;
 /// moves nothing after it is chosen (`README.md`, "The centre").
 #[must_use]
 pub fn centre(eye: RenderPosition) -> Option<[i32; 2]> {
-    todo!()
+    let mut centre = [0; 2];
+    for (at, axis) in [0, 2].into_iter().enumerate() {
+        let cell = eye.cell[axis];
+        let offset = eye.offset[axis];
+        if !(-CELL_MAX..=CELL_MAX).contains(&cell) {
+            return None;
+        }
+        // A NaN fails the comparison.
+        if !offset.is_finite() || !(-EYE_MAX..=EYE_MAX).contains(&offset) {
+            return None;
+        }
+        // At most 2^30 + 2^20 in magnitude (`src/lib.rs`), so an `i32`; the floor of an
+        // `f32` of at most 2^20 is exact and converts exactly.
+        centre[at] = cell * CELL + offset.floor() as i32;
+    }
+    Some(centre)
 }
 
 /// The lattice point of a level's corner of least x and z, for a clipmap centred on
@@ -77,7 +92,12 @@ pub fn centre(eye: RenderPosition) -> Option<[i32; 2]> {
 /// Where `level` is not below [`LEVELS`].
 #[must_use]
 pub fn origin(centre: [i32; 2], level: u32) -> [i32; 2] {
-    todo!()
+    assert!(level < LEVELS, "level {level} is not below `LEVELS`");
+    let snap = !((2 << level) - 1);
+    let back = (RING as i32 / 2) << level;
+    // Wrapping, as the vertex stage's 32-bit arithmetic does; a centre `centre` gives
+    // never wraps.
+    centre.map(|axis| (axis & snap).wrapping_sub(back))
 }
 
 /// The cell of a region grid of `side` metres that holds a lattice point: on each axis
@@ -90,7 +110,9 @@ pub fn origin(centre: [i32; 2], level: u32) -> [i32; 2] {
 /// Where `side` is zero.
 #[must_use]
 pub fn cell_of(point: [i32; 2], side: u32) -> [i32; 2] {
-    todo!()
+    assert!(side != 0, "a region side of zero");
+    // `|point| / side` is at most `|point|`, so an `i32`.
+    point.map(|axis| i64::from(axis).div_euclid(i64::from(side)) as i32)
 }
 
 /// One vertex of the terrain's draw.
@@ -143,7 +165,41 @@ pub struct ClipVertex {
 /// Where `vertex` is not below [`VERTICES`].
 #[must_use]
 pub fn vertex(centre: [i32; 2], vertex: u32) -> Option<ClipVertex> {
-    todo!()
+    assert!(vertex < VERTICES, "vertex {vertex} is not below `VERTICES`");
+    // The six corners of a quad, as `(di, dj)`: `[v00, v11, v10, v00, v01, v11]`.
+    const CORNERS: [[u32; 2]; 6] = [[0, 0], [1, 1], [1, 0], [0, 0], [0, 1], [1, 1]];
+    let quad = vertex / 6;
+    let [di, dj] = CORNERS[(vertex % 6) as usize];
+    let level = quad / (RING * RING);
+    let row = (quad % (RING * RING)) / RING;
+    let column = quad % RING;
+    let base = origin(centre, level);
+    if level > 0 {
+        // The finer level's square, in this level's cells from this level's origin: it
+        // lies on this lattice, so the division is exact.
+        let finer = origin(centre, level - 1);
+        let first = [0, 1].map(|axis| finer[axis].wrapping_sub(base[axis]) >> level);
+        let covers = |index: u32, axis: usize| {
+            let index = index as i32;
+            index >= first[axis] && index < first[axis] + RING as i32 / 2
+        };
+        if covers(column, 0) && covers(row, 1) {
+            return None;
+        }
+    }
+    let mut i = column + di;
+    let mut j = row + dj;
+    if level < LEVELS - 1 {
+        if (i == 0 || i == RING) && j % 2 == 1 {
+            j -= 1;
+        }
+        if (j == 0 || j == RING) && i % 2 == 1 {
+            i -= 1;
+        }
+    }
+    let at =
+        |index: [u32; 2]| [0, 1].map(|axis| base[axis].wrapping_add((index[axis] as i32) << level));
+    Some(ClipVertex { level, quad: at([column, row]), point: at([i, j]) })
 }
 
 /// A vertex's position in metres from the centre of the camera's cell `cell`, as the
@@ -153,5 +209,6 @@ pub fn vertex(centre: [i32; 2], vertex: u32) -> Option<ClipVertex> {
 /// `f32`.
 #[must_use]
 pub fn relative(point: [i32; 2], height: f32, cell: [i32; 3]) -> [f32; 3] {
-    todo!()
+    let across = |axis: i32, cell: i32| axis.wrapping_sub(cell.wrapping_mul(CELL)) as f32;
+    [across(point[0], cell[0]), height - cell[1] as f32 * CELL as f32, across(point[1], cell[2])]
 }
