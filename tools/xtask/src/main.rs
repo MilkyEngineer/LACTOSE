@@ -318,7 +318,8 @@ const SHADERS: &str = "shaders";
 /// present's walk left undecided, a driver swapchain kept for a submit an encoder dropped
 /// while unwinding left pending). The render graph's and the renderer's are their `device`
 /// modules'. The client's are the measurements on a device that `cargo xtask measure` runs
-/// with no layer, here run short under the validators, their figures discarded.
+/// with no layer, here run short under the validators, their figures discarded, and its
+/// `recovery::vulkan::` module, the recovery's cases on a Vulkan device.
 const DEVICE_TESTS: [(&str, Option<&str>, &str); 9] = [
     ("lactose-rhi-vulkan", None, "canary::"),
     ("lactose-rhi-vulkan", None, "swapchain::"),
@@ -335,8 +336,9 @@ const DEVICE_TESTS: [(&str, Option<&str>, &str); 9] = [
 /// the names taken, as [`DEVICE_TESTS`]: every ignored test of `lactose-rhi-metal`'s one
 /// integration binary (D150), which holds the canaries, then of its library, whose tests read
 /// the device's own objects; then the render graph's and the renderer's `device` modules,
-/// which run on native Metal where [`METAL_BACKEND`] says so. Each needs a Metal device of the
-/// required set.
+/// which run on native Metal where [`METAL_BACKEND`] says so; then the client's
+/// `recovery::metal::` module, whose losses are the GPU watchdog's. Each needs a Metal device of
+/// the required set.
 const METAL_TESTS: [(&str, Option<&str>, &str); 5] = [
     ("lactose-rhi-metal", Some("integration"), ""),
     ("lactose-rhi-metal", None, ""),
