@@ -1,7 +1,8 @@
 //! The skinning pre-pass on a device (`README.md`, "Skinning" and its proof rows): the
 //! output against `SkinVertex::apply` within the bound its doc states, an instance whose
 //! posed vertex is past its rest radius kept by the cull, a skinned vertex's motion its
-//! instance's, and a held frame's palettes its own region's.
+//! instance's and its pixels its frame's pose, a mesh skinned in the frame it arrives, and a
+//! held frame's palettes its own region's.
 //!
 //! **The palettes** are composed here from `Character::walker()`'s values, in 64-bit floats
 //! and narrowed to 32 once a bone: the rests in parent order with the top joint turned by
@@ -1340,10 +1341,40 @@ fn ordered(bits: u16) -> i32 {
     if bits & 0x8000 != 0 { -magnitude } else { magnitude }
 }
 
+/// Each pixel of an [`EXTENT`] target, in the order the targets are read back: whether its
+/// centre lies inside the convex quad whose corners `corners` gives in order by more than
+/// `margin` pixels (`Some(true)`), outside it by more (`Some(false)`), or neither.
+fn held_by(camera: &LatchedCamera, corners: [[f64; 3]; 4], margin: f64) -> Vec<Option<bool>> {
+    let (width, height) = (f64::from(EXTENT.width), f64::from(EXTENT.height));
+    // Clip space's y is up and the target's first row its top (`lactose-rhi-api`).
+    let at = corners.map(|corner| {
+        let [x, y, _, w] = camera.data.clip(corner.map(|c| c as f32)).map(f64::from);
+        [(x / w + 1.0) / 2.0 * width, (1.0 - y / w) / 2.0 * height]
+    });
+    let cross = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| {
+        (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    };
+    let turn = cross(at[0], at[1], at[2]).signum();
+    let pixels = (0..EXTENT.height).flat_map(|y| (0..EXTENT.width).map(move |x| (x, y)));
+    pixels
+        .map(|(x, y)| {
+            let centre = [f64::from(x) + 0.5, f64::from(y) + 0.5];
+            let inside = (0..4).map(|i| {
+                let (a, b) = (at[i], at[(i + 1) % 4]);
+                turn * cross(a, b, centre) / norm(&[b[0] - a[0], b[1] - a[1]])
+            });
+            let least = inside.fold(f64::INFINITY, f64::min);
+            (least.abs() > margin).then_some(least > 0.0)
+        })
+        .collect()
+}
+
 /// A skinned vertex's motion is its instance's: with the row and the camera still and a
 /// palette that moves every vertex, the `Motion` target over the walker's pixels and the
 /// small mesh's holds zero, either sign, exactly; and with the small mesh moved in the image
-/// plane it holds the host's motion within `device::gbuffer`'s comparison.
+/// plane it holds the host's motion within `device::gbuffer`'s comparison. The moved frame's
+/// palette moves the quad from where the frame before's left it, so the pixels it covers are
+/// those the host's projection of this frame's pose holds (hazard row 9).
 #[test]
 #[ignore = "needs a GPU; run by `cargo xtask gpu`"]
 fn a_skinned_vertex_s_motion_is_its_instance_s() {
@@ -1416,7 +1447,27 @@ fn a_skinned_vertex_s_motion_is_its_instance_s() {
             lactose_renderer::MotionView::motion(camera.data.clip(now), camera.data.clip(earlier));
         assert!(want[0] > 0.01 && want[1] == 0.0, "the instance moved right: {want:?}");
         let packed = GBufferTexel::pack(&sample(), want, 2.0).motion;
-        let pixels: Vec<[u16; 2]> = read.motion().into_iter().flatten().collect();
+        let drawn = read.motion();
+        // The quad's corners under this frame's palette and under the frame before's: each
+        // pixel whose centre the first holds is drawn and each it leaves out is not, and some
+        // of each lie the other way of the second.
+        let quad_at = |[x, y]: [f64; 2]| {
+            [[0.0, 0.0], [0.5, 0.0], [0.5, 0.5], [0.0, 0.5]]
+                .map(|[a, b]| [moved_to[0] + a + x, moved_to[1] + b + y, moved_to[2]])
+        };
+        let posed = held_by(&camera, quad_at([0.05, -0.03]), 0.05);
+        let before = held_by(&camera, quad_at([0.0, 0.0]), 0.05);
+        let mut changed = [0; 2];
+        for (pixel, (posed, before)) in posed.iter().zip(&before).enumerate() {
+            let Some(posed) = *posed else { continue };
+            assert_eq!(drawn[pixel].is_some(), posed, "pixel {pixel}: this frame's pose");
+            if *before == Some(!posed) {
+                changed[usize::from(posed)] += 1;
+            }
+        }
+        assert!(changed.iter().all(|&n| n > 0), "the pose changes pixels {changed:?}");
+        eprintln!("{changed:?} pixels left and drawn by this frame's pose, as the host's");
+        let pixels: Vec<[u16; 2]> = drawn.into_iter().flatten().collect();
         assert!(pixels.len() > 50, "the quad covers {} pixels", pixels.len());
         let mut worst = 0;
         for motion in &pixels {
@@ -1427,6 +1478,67 @@ fn a_skinned_vertex_s_motion_is_its_instance_s() {
             }
         }
         eprintln!("{} pixels of a moved instance, within {worst} of the host's", pixels.len());
+        rig.finish();
+    });
+}
+
+/// A mesh is skinned in the frame whose arrivals make it resident (hazard row 12): with a
+/// palette given every frame from the region's admission, each instance's first frame with a
+/// range reads back that frame's palette's skinning of the mesh within the bound, and every
+/// frame before it dropped the palette.
+#[test]
+#[ignore = "needs a GPU; run by `cargo xtask gpu`"]
+fn a_mesh_is_skinned_in_the_frame_it_arrives() {
+    run("a_mesh_is_skinned_in_the_frame_it_arrives", |ctx, device| {
+        let walker = Walker::cooked();
+        let small = skinned();
+        let mut rig = Rig::new(device, &[&walker.mesh, &small], 4, 8192, 4 * 64, EXTENT);
+        let pivot = rule_pivot();
+        rig.renderer
+            .admit(&RegionArrival { region: REGION, assets: &walker.assets() })
+            .expect("the region is admitted");
+        rig.pass(vec![
+            row(1, WALKER, [-0.6, 0.0, 0.0], UNTURNED, true),
+            row(2, SMALL, [0.6, 0.0, 0.0], UNTURNED, true),
+        ]);
+        let mut random = Random(0x5eed_a771);
+        let mut first: [Option<u32>; 2] = [None; 2];
+        let mut worst = Worst::default();
+        for frame in 0_u32.. {
+            assert!(frame < 64, "the region arrives within 64 frames");
+            // A palette of its own each frame, so that the first frame's skinning is its own.
+            let walker_palette = walker.skeleton.palette(&walker.skeleton.random(&mut random));
+            let mut nudge = BoneTransform::IDENTITY;
+            nudge.rows[0][3] = 0.01 * f32::from(u16::try_from(frame).expect("few frames"));
+            let given = [(1, walker_palette.as_slice()), (2, &[nudge][..])];
+            let dropped = rig.renderer.scene_stats().palettes_dropped;
+            let ask = Ask { palettes: &given, read: true, ..Ask::default() };
+            let (_, read) = rig.frame(ctx, pivot, &ask);
+            let read = read.expect("a read");
+            for (at, (n, palette)) in given.iter().enumerate() {
+                let place = read.place(&rig.renderer, *n);
+                if first[at].is_some() || place.skin == InstancePlace::NO_SKIN {
+                    continue;
+                }
+                first[at] = Some(frame);
+                let mesh = if *n == 1 { &walker.mesh } else { &small };
+                let got = read.vertices(place.skin, mesh.vertices.len());
+                let vertices = got.iter().zip(&mesh.vertices).zip(&mesh.skin).enumerate();
+                for (j, ((got, vertex), skin)) in vertices {
+                    let what = format!("frame {frame}: instance {n}'s vertex {j}");
+                    worst.check(&what, got, vertex, skin, palette);
+                }
+            }
+            // The palettes of instances not yet skinned, and only those, were dropped.
+            let unskinned = first.iter().filter(|first| first.is_none()).count() as u64;
+            let now = rig.renderer.scene_stats().palettes_dropped;
+            assert_eq!(now - dropped, unskinned, "frame {frame}: the palettes dropped");
+            if first.iter().all(Option::is_some) {
+                assert_eq!(rig.renderer.scene_stats().pending, 0, "both resident");
+                break;
+            }
+        }
+        eprintln!("first skinned at frames {first:?}; worst {worst:?}");
         rig.finish();
     });
 }
