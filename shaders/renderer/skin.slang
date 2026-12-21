@@ -2,7 +2,8 @@
 // of the output, as `SkinVertex::apply` states the rule; this is a transcription of it, in its
 // order. A dispatch writes its palette's range alone and no two of a frame's ranges overlap, so
 // the invocations write disjoint vertices in any order and the frame's dispatches need no
-// barrier between them. No workgroup memory, no atomic and no barrier.
+// barrier between them, though the RHI orders them all the same (its README, "States"). No
+// workgroup memory, no atomic and no barrier.
 import lactose.renderer;
 
 // `SKIN_PUSH_BYTES`, 56 bytes. An entry-point parameter, never a global, so that Metal takes it

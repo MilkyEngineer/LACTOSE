@@ -1060,7 +1060,8 @@ impl Renderer {
             });
 
         // The pre-pass, between the arrivals, which write its inputs, and every pass that
-        // reads its output. Its dispatches write disjoint ranges, so none waits for another.
+        // reads its output. Its dispatches write disjoint ranges, so none needs to wait for
+        // another; the RHI orders them all the same (`lactose-rhi-api`'s README, "States").
         let skin =
             imported.zip(palettes).and_then(|((scene, pack, _, _, tables, skinned), palettes)| {
                 let stage = scene.objects.skin?;
