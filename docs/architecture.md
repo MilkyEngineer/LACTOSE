@@ -195,7 +195,7 @@ crates/
   render-graph/   B            [GOUDA] pass declaration, compile, barriers, aliasing, parallel record
   renderer/       B            GPU scene [CHEDDAR], bindless heap [BRIE], culling [CREAM], late-latch [LATTE], skinning, GPU VFX simulation [FROTH], deferred lighting, render slot table, RenderFeature pass-provider trait
   presentation/   B            per-frame presentation schedule: camera rig, pose evaluation, interpolation sampling, remote transform upload, UI animation, audio listener, markers
-  terrain/        B            clipmap rendering; collision export is a cook output consumed through asset-api
+  terrain/        B            cooked height tiles, one a region; clipmap rendering through the renderer's RenderFeature trait; a tile's collision export is a cook output, part of its region's collision, consumed through asset-api
   audio/          B            mixer thread, event bridge
   ui/             B            game UI and text rendering
   nav/            B            navmesh generation

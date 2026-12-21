@@ -1,5 +1,6 @@
 //! The renderer: what it is made with, and the steps a frame takes through it.
 
+use std::any::Any;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -626,6 +627,33 @@ impl Renderer {
     /// providers registered before it. Milestone 2 registers none.
     pub fn add_feature(&mut self, feature: Box<dyn RenderFeature>) {
         self.features.push(feature);
+    }
+
+    /// The first provider registered whose type is `T`, or `None` where none is: what a
+    /// report reads of a provider, its memory by pool among it. Providers are looked at
+    /// in registration order; a second of one type is declared as any provider is and is
+    /// never returned here.
+    #[must_use]
+    pub fn feature<T: RenderFeature>(&self) -> Option<&T> {
+        self.features.iter().find_map(|feature| {
+            let any: &dyn Any = &**feature;
+            any.downcast_ref()
+        })
+    }
+
+    /// [`feature`](Self::feature), to change it: how the binary that registered a
+    /// provider calls what the provider adds to the trait, a region's arrival at it and
+    /// the end of a frame among them, with nothing shared between the two.
+    ///
+    /// The borrow is the renderer's own, so the call is the render side's job's, as
+    /// [`add_feature`](Self::add_feature) is, and none is made while a declared frame's
+    /// recorders still borrow the renderer (`README.md`, "Features").
+    #[must_use]
+    pub fn feature_mut<T: RenderFeature>(&mut self) -> Option<&mut T> {
+        self.features.iter_mut().find_map(|feature| {
+            let any: &mut dyn Any = &mut **feature;
+            any.downcast_mut()
+        })
     }
 
     /// Opens a free region to the writers, or says which point frees one.

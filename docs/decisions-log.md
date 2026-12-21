@@ -14471,6 +14471,346 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
   verification rows 144 and 145, and the rows on a store's step, on `pinned`'s cost and on a
   held region whose set widens.
 
+**D184. A region's terrain is one cooked tile of `f32` heights on the world's one-metre lattice, cut by the cook from a heights file the scene source names; the tile exports its part of the region's collision at that spacing, 18 boxes of the density rule's 32; the clipmap is six levels of 128 cells in one draw of one pipeline inside the geometry pass, centred on the GPU from the latched camera, over tiles the stages read by address from one buffer; and the client reaches the provider it registered through `Renderer::feature_mut`** (§2, §3, §5.3, §12.4, §12.5, §22.1, `lactose-terrain`, `lactose-renderer`, `lactose-physics-api`, `tools/cook`, `tools/scene-gen`, `docs/verification.md`)
+- Why: the milestone 3 plan's row `terrain-design` asks for the facade of `lactose-terrain`: cooked
+  height tiles, the clipmap's passes as a `RenderFeature` provider, the collision a tile exports as
+  a part of its region's `CollisionMesh` (D174) at a spacing the cook's density rule admits
+  (decision 5.12), and the clipmap's centre through the render-space type (section 12.4). The
+  architecture gives the crate one line of section 2, a clause of section 12.4 and one sentence of
+  section 12.5, and leaves the rest open. `crates/terrain/README.md` is the contract. Each choice it
+  makes is here with its reason and what it rules out, and every body is `terrain-impl`'s.
+  - *One tile a region, on the world's lattice.* A lattice point is a whole metre on x and z in
+    simulation space, and a height is the world's y there. A region holds at most one tile, on the
+    region's cell and of the region's side: `(side + 1)^2` samples, both edges included, row by row.
+    Neighbours each hold the samples of the edge they share, equal bit for bit because both are cut
+    from one file, so a tile is whole without its neighbours: a region's collision, its height at a
+    point and its drawn mesh read that region's tile alone. D181's region rule stands: a world's
+    regions are one square grid, and a tile has no size of its own. This rules out several tiles a
+    region, a tile of another size than its region, and a tile that reads its neighbour for its last
+    row. What would change it: a region whose one tile is over a budget that `budgets` sets, which
+    is another `FORMAT_VERSION` and a second rule for the region's step.
+  - *The kind.* `HeightTile`, kind `terrain::height_tile`, `FORMAT_VERSION` 1. It is named by its
+    region, `regions/`, the region's ID as sixteen hexadecimal digits, `.heights` (`tile_name`), as
+    `collision_name` names a region's collision, and its ID is `AssetId::from_name` of the name
+    (`tile_asset`): a tile is cut for a region from a scene's file, so no source's path is its own.
+    The bytes are a head of sixteen, the version, `side` and the cell's two words, then the samples,
+    each an `f32`'s bits, all little-endian: `16 + 4 * (side + 1)^2` of them. `new` and `decode`
+    refuse a side of zero or over `SIDE_MAX`, 1024; a cell whose tile would hold a sample beyond
+    `COORDINATE_MAX`, 2^30 m; a count or a length that is not the side's; and a sample that is not
+    finite, is `-0.0`, or is over `HEIGHT_MAX`, 16,384 m, in magnitude. Before those, `decode`
+    refuses bytes that end inside the head and then another version. The spacing is no field: one
+    metre is the format's. The asset has no dependency and is not a `SimulationAsset`: a world meets
+    a terrain through its region's `CollisionMesh` alone. The golden test is `terrain-impl`'s
+    `tile::the_cooked_tile_is_these_bytes`.
+  - *A sample is an `f32` in metres.* It is not quantised. Neighbouring `f32` values are at most
+    2^-10 m apart at `HEIGHT_MAX`, far under the collision's tolerance, and the one `f32` is what
+    the export widens to the 64-bit scalar (D146) and what the vertex stage reads: the drawn height
+    and the collision's are the same bits because neither is computed. A region of 128 m cooks to
+    66,580 bytes and one of 256 m to 264,212. This rules out sixteen-bit heights under a scale and a
+    bias, which halve the bytes and put a decoder in the cook, in the export and in a shader, all
+    three to round alike. What would change it: the tiles' bytes over a budget.
+  - *On the device a tile is a range of one buffer, read by address.* The provider owns one tiles
+    buffer, `MemoryClass::Device` with the usages `DEVICE_ADDRESS | COPY_DESTINATION`: a table of
+    16-byte `TileEntry` records, a torus over the regions' cells of a power-of-two width, then
+    `capacity` tile slots, under 4 GiB in all, which `Terrain::new` holds, so that every word index
+    is below 2^30 and four times it, a byte's offset, is a `u32` for the stages' 32-bit arithmetic.
+    The vertex stage finds a region's entry from its cell, compares the cell the entry names, and
+    reads a sample by its word's index. So the terrain takes none of `HeapLayout::caller`'s slots
+    (`Terrain::HEAP_SLOTS` is zero), asks `lactose-rhi-api` for no format, and reads the `f32` the
+    cook wrote through no filter. Two regions whose cells differ by whole table widths share an
+    entry, and the provider refuses the second while it holds the first. This rules out an image for
+    each tile through the heap: a slot for each region held, a format no lane has asked a backend
+    for, and a read whose bits are a sampler's. What would change it: a filter between samples that
+    arithmetic on words cannot state.
+  - *A tile holds heights and nothing else.* No normal, no material, no hole and no second layer.
+    The drawn normal is the face's and the surface is the provider's one `TerrainSurface`, a base
+    colour and a roughness. This rules out normals cooked beside the heights, a second array to keep
+    equal across an edge and across the levels. A surface that varies is a key of the scene source's
+    `terrain` object and a field of `TerrainSurface` first, and another `FORMAT_VERSION` where it is
+    cooked for each sample.
+  - *The scene source names one heights file.* A scene with a terrain states it by one optional
+    top-level key, `terrain`: an object with exactly one key, `heights`, the path below `SOURCES` of
+    a file whose name ends in `.heightfield`. The file is a `HeightSource`: the magic `heights\0`, a
+    version, an origin and an extent in whole metres, 28 bytes in all, then the samples as `f32`
+    bits. The key is the scene's and not a region's: one file is cut for every region, so two
+    regions' tiles cannot disagree on their edge. A height crosses from its writer to the cook as
+    bits and never as a decimal, so no number of the terrain is in the JSON and "Numbers in JSON" of
+    `tools/scene-gen/README.md` has none to hold. The file is read because the scene source names
+    it, as a `.gltf` source's buffer is, and is no source of its own: the heights join no point of
+    "Several kinds from one source" (D176) and cook as a module under the region's step. The cook
+    refuses what `HeightSource::decode` refuses, and a name off the ending. The reader of the key
+    and its row in `tools/cook/README.md`, "The scene source", are `terrain-impl`'s, on its branch,
+    as `cook-collision` added `collision`: no test of the facade reads a scene source, so nothing
+    needs the key on main sooner, and a cook without the reader refuses a source that carries it, as
+    an unknown key. This rules out heights as a glTF mesh node, which the rule cooks to a render
+    mesh; heights as JSON numbers; and a file for each region.
+  - *The cut.* `region_side` holds a scene's `side` to a whole number of metres, at most `SIDE_MAX`
+    and a multiple of 32 m, the coarsest level's spacing, so that no quad of any level crosses a
+    region's edge; a scene with no terrain is held to none of it. The heights cover whole cells.
+    Every cell they cover is a region the scene source lists, or the cook refuses the source and
+    names the cell: a terrain under no region would be drawn by no arrival and bound by no solver,
+    so it is a mistake in the source and is said. A region may hold no placement, and then cooks to
+    an empty block, an empty baseline, its tile and its collision. A region the heights do not cover
+    has no terrain. The cut copies each sample's bits, a `-0.0` written `0.0`, and resamples
+    nothing. This rules out a cook that makes regions of its own for covered cells, whose IDs no
+    source states, and a terrain dropped in silence where the source lists no region.
+  - *The spacing is one metre.* It is the cooked lattice's, the export's and the clipmap's finest
+    level's, and no parameter. Against the cook's density rule (decision 5.12, D174), a cube of edge
+    1.25 m that may meet at most 32 triangles' boxes: a sheet of 1 m cells cut in two triangles each
+    counts at most 18, whatever its heights, and 18 where it is near flat, as the generated heights
+    are, since two boxes are near on every axis, y included; it leaves 14 or more for the scenery
+    that stands on it. At 0.5 m a flat sheet counts 32 and leaves none; at 2 m it counts 8, and the
+    collision is four times coarser than the finest level drawn. `density_count` gave 18 for a
+    region of value noise of the generated heights' shape at 32 m, 128 m and 256 m. A region of 128
+    m is 32,768 triangles and 792,640 cooked bytes of collision, 204,990 as one Zstd frame; one of
+    256 m is 131,072 triangles and 3,158,080 bytes, 841,823. The count took 0.15 s and 0.64 s in
+    release and 0.30 s and 1.24 s at the dev profile, on a loaded Apple M1, on value noise of the
+    stated shape whose corners were a hash of their cell and not the scene's draws, in a scratch
+    program; `terrain-impl` owes the time from its own cook. The finest level draws at the cooked
+    spacing: inside level 0's square but for its outer ring of quads, each drawn triangle is a
+    triangle of the export, the same three lattice points and the same three `f32`s in the same
+    order. What would change it: `budgets` moving the rule's two figures so that 18 leaves the
+    scenery too little, which is another `FORMAT_VERSION`.
+  - *The export.* `HeightTile::collision(&self) -> MeshSource`. The tile holds its cell and its
+    side, so nothing else goes in and the two cannot disagree with it. One vertex for each sample,
+    in the samples' order, `(cell[0] * side + i, h, cell[1] * side + j)`: two integers converted to
+    the scalar and an `f32` widened to it, each exact in 64 bits on every host. Two triangles for
+    each cell, `j` outer and `i` inner, `[v00, v11, v10]` then `[v00, v01, v11]`: the diagonal from
+    `v00` to `v11`, each normal's y positive, the split and the winding of `lactose-physics-api`'s
+    conformance terrain, and the two triangles the clipmap draws. It always passes
+    `MeshSource::validate`. This rules out a diagonal that alternates by cell, and a scalar of 32
+    bits, which holds a lattice point exactly only within 2^24 m.
+  - *The export's surface.* `MeshSurface::default()`. The heights file names no friction,
+    restitution or collision groups, and no convention for stating another exists: one would be a
+    key of the `terrain` object. A region's mesh has one surface, so the scenery that stands on a
+    terrain carries the default too, as every source's export does today, or the cook's assembly
+    refuses the region.
+  - *Where the terrain enters the cook.* Two parts, each a function of the region the step hands a
+    part, which gains the scene's decoded heights. Each reads the region's cell, the scene's side
+    and the heights, and no placement or mesh. The collision's part is an entry of
+    `src/region/collision.rs`'s `PARTS` after the scenery's and answers one piece,
+    `tile.collision()`, or none: D174's "a region's terrain is no placement, and enters whole". The
+    scene source's `collision` list does not name it, and a region with a terrain has a collision
+    whether or not that list names a mesh. The tile's part is an entry of `src/region/mod.rs`'s
+    `PARTS` after the collision's and answers the tile under `tile_name(region)`; the step adds its
+    ID to the region's asset set, so a region's arrival brings its tile. Both enter with
+    `terrain-impl`, and so do the cook's and the generator's dependencies on `lactose-terrain`, each
+    with its first use. Both crates name `lactose-renderer` and `lactose-rhi-api` already, so
+    neither gains a heavier edge.
+  - *The border of two regions.* Each region's sheet ends on the shared line with equal heights at
+    equal points: no gap, no overlap, and neither mesh holds a triangle of the other. A body on the
+    border meets both meshes where both are bound, and what a solver does at the seam between two
+    meshes is `lactose-physics-api`'s, as it is between a region's scenery and its neighbour's. This
+    rules out a skirt and a row of triangles that two regions' exports share.
+  - *The clipmap.* Six levels, level `l` at a spacing of `2^l` metres and 128 cells a side: 128 m
+    across at level 0 and 4,096 m at level 5. A level's origin on each axis is the centre snapped
+    down to the lattice of the level above, less half the level's side, so its corners lie on the
+    next level's lattice and it reaches more than `62 * 2^l` metres from the eye. A level above zero
+    drops the 64 by 64 quads that the level below covers, so a frame draws at most 77,824 quads,
+    155,648 triangles. Levels meet by a stitch alone: a corner on a level's outer edge whose index
+    along the edge is odd is drawn at the corner one below it, so that edge is the coarser level's,
+    vertex for vertex. A drawn vertex is a function of its lattice point and of one sample, and
+    tiles agree on the samples they share, so there is no crack inside a level, across the stitch or
+    across a region's edge. There is no skirt, no trim strip and no morph: a coarser level reads
+    every `2^l`-th sample and filters nothing, and the surface changes at once where a level's edge
+    passes. Milestone 3 accepts that: the proof scene's relief is a few metres over tens of metres,
+    and the nearest edge is 62 m away. What would change it: a pop that `characters`' picture shows,
+    which changes the vertex stage and `clipmap::vertex`'s statement and no record or cooked byte.
+  - *The centre.* It is chosen on the GPU, from the latched camera: the vertex stage reads the
+    camera's cell and the eye's offset from the frame's camera buffer, and the centre on each of x
+    and z is `cell * 64 + floor(eye)`. `clipmap::centre(RenderPosition)` is the host's statement of
+    it and takes the render-space type alone (section 12.4). The offset is the eye's, a boom away
+    from the pivot whose cell the camera's is, so it is held to `EYE_MAX`, 2^20 m, and not to half a
+    cell. The late latch moves nothing after the centre is chosen, because the centre is chosen
+    after the latch, from what the latch wrote. The terrain does no view-dependent work on the CPU,
+    so section 5.3's pads have nothing of its to cover, and which tiles are on the device is a
+    function of the regions the client holds and never of the view. This rules out a centre chosen
+    on the host with a ring refilled as the camera moves, which is the work section 5.3 pads, and a
+    compute pass that fills one. Its cost is a vertex stage that runs for every vertex of a fixed
+    mesh in every frame, 589,824 of them, whose time no stage exists yet to measure
+    (`docs/verification.md`).
+  - *What a frame gains.* `declare` adds nothing. `geometry` adds, where a copy is owed, the imports
+    of the staging buffer and the tiles buffer and one copy pass, `terrain copy`, of one
+    `copy_buffer` call: the render graph refuses a pass whose second call writes a destination an
+    earlier call of the pass wrote, and the whole frame with it. Any frame whose copy owes the empty
+    table, the provider's first and any frame after one torn or ended by neither call whose copy was
+    to carry it, copies the table alone, and every tile owed waits for the next frame: a tile
+    admitted before the provider's first frame, as every loaded region is at start and after a lost
+    device, is drawn from its second, one frame late. Where a tile is on the device once the copy
+    has run, `geometry` adds the tiles buffer through `GeometryDraws::buffer` and a recorder that
+    binds the pipeline, pushes the 40 bytes of `TerrainPush`, which are the view's address, the
+    tiles buffer's, the surface, the side and the table's width, and makes one draw of 589,824
+    vertices with no vertex buffer and no index buffer. So a frame's part is one of four shapes:
+    nothing, the draw, the copy and the draw, or the copy. A vertex is told from its index alone.
+    Criterion 1(a) counts no draw of it. This rules out two calls into the tiles buffer in one
+    frame, and a second copy pass, which would be a fifth shape for one frame's delay. It rules out
+    an indexed draw for now: six vertices a quad let each vertex compute its face's normal exactly
+    from its triangle's three points, and D42 measured a draw that is not indexed losing vertex
+    reuse at about five times the vertex work. What would change it: the draw's time, which
+    `terrain-impl` measures, and which an indexed draw with the normal computed another way would
+    cut.
+  - *One pipeline.* `Terrain::PIPELINES` is one, made in `Terrain::new` and none after: 60 of
+    section 12.5's 96 with the renderer's 59. Its two stages are cooked by RICOTTA for each target
+    as the renderer's are and handed over by the client in `TerrainDesc::stages`. Their sources are
+    `terrain-impl`'s, under `shaders/terrain/`, and import `lactose.renderer`, `lactose.surface` and
+    `lactose.gbuffer`. They take no specialisation constant, and `new` holds each to its row. The
+    pipeline culls back faces, and the upper face is the front.
+  - *The surface it writes.* The frozen `SurfaceSample` (D177), through `GBufferTexel::pack`: the
+    base colour and the roughness of `TerrainSurface`, the face's normal, an alpha of one, no
+    emission, no metal, an occlusion of one and the standard model. The normal is the unit vector
+    along `(b - a) x (c - a)` of the triangle's three vertices as drawn, after the stitch and at the
+    level drawn, computed alike by each of the three, so it is constant over a face. This rules out
+    a normal from finer samples than the level draws: more reads for each vertex, and an
+    interpolated normal for the reference to match.
+  - *The reference.* It is built on the host from the cooked tiles and the latched view, and from no
+    device output: the draw's triangles, by `clipmap::vertex`, `HeightTile::at`, `clipmap::relative`
+    and `CameraData::clip`, among the scene's in the renderer's lit image's reference, compared
+    where that reference compares, a quarter of a pixel or more from every projected edge. The
+    tolerance is `LIT_TOLERANCE`, two of 255 in each channel, the lit image's own. The terrain adds
+    nothing to what it covers: a vertex's position before the camera's matrix is the host's bit for
+    bit, the normal is constant over a face, and no texture is sampled. A triangle wound away from
+    the eye is culled, and is not in the reference. `terrain-impl`'s device test gives each of
+    levels 0, 1 and 2 a view of its own, 96 by 64 pixels at 0.1 degrees a pixel looking down at 45
+    degrees, since the margin drops most pixels of a level seen at a grazing angle; and it asserts
+    at least 1,500 compared terrain pixels a view and 300 from each of two regions whose tiles
+    differ, a hole compared with the clear, a compared pixel more than `2 * LIT_TOLERANCE + 1` from
+    its neighbour along each axis, a frame from below equal to the frame with no terrain, and the
+    motion target against `MotionView::motion`. It must fail a vertex a pixel off, a level dropped,
+    the region's entry ignored, the winding reversed and motion's `before` set to the current
+    camera. That the collision's heights equal the drawn heights at the finest level is shown on the
+    host, with no device and no tolerance.
+  - *A tile reaches the provider in `admit`, through the renderer.* On the render side's job, in the
+    scene's turn, the client hands the `RegionArrival` it hands `Renderer::admit` to
+    `Terrain::admit`, and the tile is the handle whose ID is `tile_asset(region)`'s. It tells the
+    terrain of a release after the renderer's, and of each frame's `submitted(point)` or `torn`
+    beside the renderer's. It reaches the provider it registered through the renderer, which is this
+    entry's one amendment of `lactose-renderer`: `RenderFeature`'s supertraits are `Any + Send +
+    Sync`, and `Renderer::feature::<T>()` and `Renderer::feature_mut::<T>()` give the first
+    registered provider of type `T`. `Renderer::add_feature` took a `Box<dyn RenderFeature>`, which
+    is `'static` already, so nothing that could be registered is ruled out; a type that borrows can
+    no longer implement the trait, even for a test of its own. The implementors at this entry are
+    `Overlay` of `tests/consumers.rs` and of `tests/lit_values.rs`, the sketch of
+    `tests/lit_consumers.rs` and `Provider` of `tests/scene_frames/geometry.rs`, all
+    `lactose-renderer`'s tests, and each compiles unchanged.
+    `features::a_registered_provider_is_reached_by_its_type_the_first_of_two` holds the lookup. This
+    rules out hooks on the trait through which the renderer forwards an arrival, a release and a
+    frame's end to every provider, which `lactose-debug-ui` and `lactose-ui` would carry for one
+    provider's need; and a provider that the client and the renderer share under an `Arc` or a lock.
+    The four calls are the client's duties: a missed `submitted` or `torn` costs a copy and staging
+    slots until the next `geometry` ends the frame, and a missed `release` is not benign, since the
+    terrain keeps the region and refuses its next arrival whole. What would change it: a renderer
+    that calls its providers' `admit`, `release`, `submitted` and `torn` at its own points, which a
+    later renderer lane may take when a second provider exists.
+  - *Writes, and frames in flight.* There are two kinds of write, each with its rule. The tiles
+    buffer is written by a frame's copy alone, after the transition the graph records on the one
+    queue every earlier draw ran on, so a released tile slot and its entry are the next arrival's at
+    once and nothing waits on the host. The staging buffer, `MemoryClass::Upload` with the usage
+    `COPY_SOURCE`, is written by the host alone, each write followed in its call by a `flush_buffer`
+    of its range: the empty table in `new`; a tile's samples in `admit` where a staging slot is free
+    and otherwise in the first `submitted` at which one is; and a slot that a frame's copy named
+    only once the point given to `submitted` for that frame or a later one is reached, which the
+    provider reads from `Device::timeline_value` and never waits for. No backend checks a host write
+    against a pending submit's read of the range, so that rule is the provider's own bookkeeping,
+    and `terrain-impl`'s `provider::no_frame_in_flight_reads_a_write` holds it with a device wrapper
+    that records each write of the staging buffer and each submitted copy's source regions with
+    their frame's point, and fails a write over a region whose point is not reached, on a null set
+    with coherent host memory and on one without. A release frees the tile slot and the entry at
+    once, and the staging slot once no frame can read it. After `torn`, everything that frame's copy
+    was to carry is owed again, the empty table with it where the torn frame's copy was to carry it,
+    and the next frame's copy is computed as any frame's is, from what the provider holds then, with
+    every range the earlier frame's copy named owed again: a held tile's samples and entry again; a
+    released tile's samples not at all; its entry as empty unless a tile the frame carries has taken
+    it, which writes its own; so the call's regions stay disjoint. A frame ended by neither call is
+    ended by the next `geometry`, and owed again in the same terms. A copy that does not owe the
+    empty table writes, for each tile the frame carries, its samples and its entry, and as empty
+    each entry a release emptied since a frame last carried it, unless a tile the frame carries has
+    taken it, and nothing else. What earlier frames carried is relied on: a submit writes the tiles
+    buffer only in the ranges its copy named, each of which the next copy writes again before any
+    draw reads it, save a released tile's samples, which no draw reads, as the renderer's scene
+    keeps what its arrivals copied (`crates/renderer/README.md`, "Errors and drops"). That rests on
+    the next copy being ordered after whatever ran of the torn one, which holds where the torn
+    frame's copy and its geometry pass are in one submit, or where an execution dependency orders
+    the torn frame's work before the next frame's first import; that import is from `Undefined`,
+    which orders nothing by itself, and the graph's rule for it is not changed here. A `torn` with
+    no `geometry` since the last frame ended does nothing, as `Renderer::torn` does with no frame
+    prepared: the frame `geometry` last declared is ended already, by `submitted` or `torn`, and its
+    staging slots may hold other tiles' samples since.
+  - *Fixed capacities.* `TerrainDesc` fixes `capacity` tiles, a `table` of entries a side and
+    `staging` slots for the provider's life (decision 5.14). The refusals are values, and each is
+    whole: `ResourceExhausted` naming `TerrainPool::Tiles` or `TerrainPool::Table`, and
+    `InvalidData` for a region already held, a handle that is no loaded `HeightTile`, and a tile of
+    another side or of a held region's cell; and `Terrain::new` refuses a description whose tiles
+    buffer is 4 GiB or more. `TerrainPool::Staging` refuses nothing: a tile that finds no slot free
+    waits for one, and is drawn from the frame that carries it. `TerrainStats` counts `admitted`,
+    `refused`, `released`, `waited` and `carried`, and `TerrainMemory` gives each pool as a
+    `PoolUse` with the device's and the upload's bytes, which the description fixes whatever is
+    held: 1,065,280 and 266,576 bytes for sixteen tiles of 128 m.
+  - *Ownership and threads.* The renderer owns the boxed provider, and the client holds no reference
+    to it and no `Arc` of it. `admit`, `release`, `submitted` and `torn` take `&mut Terrain` through
+    the renderer's own `&mut`, on the render side's job, which excludes a declared frame's borrows.
+    `geometry` and its recorders take `&Terrain`, reach no device and take no lock. The one thing
+    written through `&self` is the declared word, an `AtomicU64` that `geometry` stores and that
+    `submitted` and `torn` read through `&mut`: section 3 permits an atomic on the per-frame path
+    and forbids a lock there, and the crate takes none. A tile is immutable and shared by handle:
+    the provider keeps a tile's handle until its samples are in staging and lets it go on the render
+    side's job, and the store frees the tile where it frees any asset. What frames in flight share
+    is on the device, and is ordered there.
+  - *A lost device.* Nothing of a terrain outlives its device. The client makes its renderer again
+    on the new device (D183), and with it a new `Terrain` from the same description, with the stages
+    cooked for that backend, registered with the new renderer. Every loaded region is admitted
+    again, in the turn that admits it to the new renderer, from the tables it kept, with no look at
+    the store. The new terrain's first frame copies the empty table alone, so each region's terrain
+    is drawn again from its second frame.
+  - *The scene.* `cargo xtask scene` gains a scene of its own, `terrain`, a module and a line of
+    `SCENES`, both `terrain-impl`'s: `terrain.scene` and `terrain/heights.heightfield`. Its side is
+    128 m and it lists sixteen regions of no placement, at the cells from `(-2, -2)` to `(1, 1)`, so
+    that a region's edge, the stitch across it and the table are in the picture. The heights are 513
+    by 513 samples from `(-256, -256)`: four octaves of value noise at periods of 128, 64, 32 and 16
+    m and amplitudes of 8, 4, 1 and 0.25 m, each corner drawn from stream `terrain.height` under the
+    scene's seed, computed in the generator's `Scalar` in a stated order and narrowed once, under
+    that crate's "Determinism". They are within 13.25 m of zero, and no slope along an axis is over
+    0.52. `digests.txt` gains a line for each of the two files. `pose` adds no terrain and
+    `characters` composes the two; decision 5.13's walk needs one region's tile, 128 m a side for
+    256 characters, and `characters` says where they walk.
+  - *Under `field-500k`.* A terrain under `field-500k` fits the design and is `memory-m3`'s to rule:
+    its regions are 256 m, a multiple of 32 m under `SIDE_MAX`, and its scene source would name one
+    heights file over whole cells and list a region at each. Over its 144 regions the density count
+    would take about 93 s in release and 178 s at the dev profile, one region after another, one
+    region's time on value noise of the stated shape multiplied and not a run of them; the export,
+    its validation and its encoding took under seven milliseconds each for a region. A tile is
+    264,212 bytes and a region's terrain collision 3,158,080, and a provider that holds all 144 owns
+    38,048,320 bytes of device memory and 1,060,944 of upload.
+  - *The crate's edges.* `lactose-terrain` depends on `lactose-renderer`, its one exception edge in
+    `crate-tiers.toml`, and on `lactose-asset-api`, `lactose-core`, `lactose-ecs` for `RegionId`,
+    `lactose-math`, `lactose-physics-api` for `MeshSource`, and `lactose-rhi-api`. It never names
+    `lactose-render-graph`, which it reaches through the renderer's module `graph`. It is in check
+    group `physics` of `tools/xtask/ci-policy.toml`. The host's lookup that criterion 5(a) asserts
+    against is `HeightTile::height`, the y of the export's own triangle above a point, in `Scalar`
+    arithmetic of a stated order, in barycentric form: `(1 - fx) * h00 + (fx - fz) * h10 + fz * h11`
+    where `fx >= fz`, and `(1 - fz) * h00 + (fz - fx) * h01 + fx * h11` otherwise. That is the
+    triangle's plane, the sample exactly at every lattice point, far edges included, and the same
+    bits from either tile along an edge two tiles share, which a form that adds a difference of
+    samples to a sample is not. `lactose-app`'s `integration` binary reaches it by a dev-dependency,
+    which `[server_denylist]` does not bind.
+  - *Determinism.* A region's tile and its collision are the same bytes on every host, which
+    criterion 5(a)'s hash on three platforms needs over a terrain each host cooks for itself. The
+    cut, the tile's bytes and the export compute no float: they copy bits, compare, convert an
+    integer and widen an `f32`. The crate carries a `clippy.toml` with the entries of
+    `tools/scene-gen/clippy.toml`, which binds its implementation, and golden bytes for the tile,
+    the heights file and the export run on each CI host. The provider is held to none of it: what a
+    device draws is compared under a tolerance and reaches no world. Every key that reaches a table
+    is a `StableKey`, and the terrain adds none: its collision is under `collision_key(region)`, its
+    region's.
+- Driven by: the milestone 3 plan's rows `terrain-design` and `terrain-impl`, its criteria
+  `terrain`, 5(a) and 5(b), and its decisions 5.12, 5.13 and 5.14; D146, D174, D176, D177, D181 and
+  D183; verification's row on the density count's time, and the row on the terrain's draw that this
+  entry adds; `crates/renderer/README.md`, "Providers in the geometry pass".
+- Replaced: `lactose-renderer`'s `RenderFeature: Send + Sync`, now `Any + Send + Sync`.
+  `crates/physics-api/README.md`'s clause that the export's surface is the default "unless the
+  terrain's source format comes to name another, by a convention `terrain-design` writes in its
+  README": none is written. `tools/cook/README.md`'s "or `terrain-impl`'s heights" at the head of
+  "Several kinds from one source". Section 2's line for `terrain/`, amended with this entry.
+
 **D186. `lactose-presentation` owns the render skeleton and render clip kinds, which `tools/cook` reads from a skinned glTF source with its keys as the frames and each link bounded at its rest length; it poses each character of a frame from a table the caller fills, at the phase the frame shows, and hands the palettes over through a closure; the generated walker carries the sim skeleton's marks, and its sim clips and machine are lane `anim-bytes`'s** (§5.3, §12.4, §13, §14, §17, `lactose-presentation`, `tools/cook`, `tools/scene-gen`, `lactose-renderer`, `lactose-present-api`, `lactose-anim`)
 - Why: the milestone 3 plan's row `pose` gives the render pose its kinds, their cook and the
   walker, under D176's rule from a source to its kinds and its reach, and the three texts the

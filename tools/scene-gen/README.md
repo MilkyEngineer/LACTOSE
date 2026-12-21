@@ -473,6 +473,9 @@ contract. It holds the skinned mesh, its skeleton and its clips, and no terrain.
 - **The heights**, `terrain-impl`'s. They join as a module and a line of `SCENES` or of a
   scene's sources. `characters` holds the walker alone: `characters`, the lane, composes it
   with the terrain.
+- **The scene `terrain`**, `terrain-impl`'s (D184; `crates/terrain/README.md`, "The scene"): its
+  sources are `terrain.scene` and `terrain/heights.heightfield`, the second written through
+  `lactose-terrain`'s `HeightSource`, so the generator names that crate from then.
 - **The migrant's motion**: the scene source places it. The test that moves it across is
   `lactose-app-client`'s
   `scene_turns::the_streaming_migrant_widens_its_destination_which_is_readmitted_in_one_turn`

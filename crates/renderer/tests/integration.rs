@@ -9,6 +9,7 @@ mod consumers;
 mod cooked;
 mod cost;
 mod device;
+mod features;
 mod frames;
 mod graph;
 mod lit_consumers;

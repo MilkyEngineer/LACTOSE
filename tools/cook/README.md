@@ -109,8 +109,8 @@ without a directory, a pool or a store, and its tests hold the two ways to one r
 ## Several kinds from one source
 
 A `.gltf` source cooks to every kind it holds, by one rule. A later kind, `pose`'s render
-skeleton and clips or `terrain-impl`'s heights, joins it as one more reader under the same
-four points, and changes none of them.
+skeleton and clips, joins it as one more reader under the same four points, and changes none of
+them.
 
 - **What a source holds is read from the source alone.** No option, file beside it or
   listing says which kinds a source cooks to. A source none of whose nodes names a `mesh`
