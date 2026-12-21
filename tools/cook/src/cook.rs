@@ -100,8 +100,8 @@ pub struct Published {
 /// dependencies form a cycle; `Unsupported` for a `.glb` file, an entry that is neither a
 /// file nor a directory (a symbolic link among them), and a source a mesh's reading refuses
 /// so, a JPEG image among them; `NotFound` if `sources` holds no `.gltf` and no shader
-/// source, a shader source and `shaders` is `None`, or a source's URI names no file below
-/// `sources` in exactly its case; and whatever `io` reports.
+/// source, a shader source and `shaders` is `None`, or a source's URI, or a scene source's
+/// heights file, names no file below `sources` in exactly its case; and whatever `io` reports.
 pub async fn cook(
     io: &Io,
     sources: &Path,
@@ -288,7 +288,9 @@ async fn gltf_assets(read: Sources<'_>, listed: &Listed) -> Result<Vec<(String, 
 
 /// The assets of the scene source of `listed`, if it holds one: its regions' parts and
 /// baselines and the region layout (`README.md`, "The step from a scene source to its
-/// regions"), the meshes it names found among `assets`, the assets of the glTF sources.
+/// regions"), the meshes it names found among `assets`, the assets of the glTF sources. The
+/// heights file its `terrain` key names is read through [`read_listed`] and checked once for
+/// the scene (`region::heights`) before any region cooks.
 async fn scene_assets(
     read: Sources<'_>,
     listed: &Listed,
@@ -311,7 +313,15 @@ async fn scene_assets(
         };
         meshes.insert(format!("{stem}{SOURCE}"), cooked);
     }
-    region::cook(&scene, &meshes).map_err(at(path))
+    let heights = match &scene.heights {
+        Some(file) => {
+            let bytes = read_listed(read, &listed.files, file).await.map_err(region::terrain);
+            let heights = bytes.and_then(|bytes| region::heights(&scene, file, &bytes));
+            Some(heights.map_err(at(path))?)
+        }
+        None => None,
+    };
+    region::cook(&scene, &meshes, heights.as_ref()).map_err(at(path))
 }
 
 /// The assets of a source that names a mesh, and the textures its materials use.

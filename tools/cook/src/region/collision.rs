@@ -18,9 +18,9 @@ use crate::gltf::invalid;
 /// the region. A piece may hold no triangle.
 type Part = fn(&Region<'_>) -> Result<Option<Vec<MeshSource>>>;
 
-/// The parts of every region's collision, in the order their pieces are concatenated. A
-/// region's terrain joins as an entry after the scenery's (lane `terrain-impl`).
-const PARTS: [Part; 1] = [scenery];
+/// The parts of every region's collision, in the order their pieces are concatenated: the
+/// scenery's, then the terrain's.
+const PARTS: [Part; 2] = [scenery, terrain];
 
 /// The region's collision, named `collision_name(region)`, or `None` where no part has
 /// anything for the region. The pieces are assembled ([`assembled`]), and the mesh is held
@@ -70,6 +70,13 @@ fn scenery(region: &Region<'_>) -> Result<Option<Vec<MeshSource>>> {
         .map(|&(_, p)| placed(&region.meshes[p.mesh as usize].export, p.scale, &p.transform))
         .collect();
     Ok((!pieces.is_empty()).then_some(pieces))
+}
+
+/// The terrain's part: one piece, the export of the region's height tile
+/// (`HeightTile::collision`), already in simulation space; `None` where the region has no
+/// tile. It reads the region's cell, the scene's side and the scene's heights alone.
+fn terrain(region: &Region<'_>) -> Result<Option<Vec<MeshSource>>> {
+    Ok(super::tile::cut(region)?.map(|tile| vec![tile.collision()]))
 }
 
 /// `export` placed: each vertex times `scale`, turned by the transform's rotation made unit
