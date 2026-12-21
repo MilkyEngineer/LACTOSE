@@ -326,6 +326,11 @@ fn a_loss_while_hidden_fails_a_later_frame_and_a_recovery_while_hidden_draws_onc
         let lose = Lose::Before(13, fixture.control());
         let (seen, result, rest) = paced(&fixture.executor, run, &plan, lose);
         let Err(failure) = result else { panic!("{layout}: the loss failed no frame: {seen:?}") };
+        // Holds only while frame 9's render task is past `submit` when the device is lost
+        // before frame 13. A task starved that long keeps frame 9 in flight: frames 10 to 12
+        // report `Busy` (`lactose-app`'s `shown.rs`), frame 13 joins it and a hidden frame
+        // meets the loss, which is right, but fails this. The review held it in 218 runs,
+        // under load and beside a workspace nextest.
         assert!(seen.len() >= 20, "{layout}: a hidden frame met the loss: {seen:?}");
         let run = fixture.recover(failure, rest, &null_shaders());
         let Ok(run) = run else { panic!("{layout}: not recovered") };
