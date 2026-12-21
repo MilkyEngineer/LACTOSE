@@ -11,8 +11,10 @@ The client binary registers the provider and hands it each region's arrival.
 | Determinism boundary | outside |
 | Unsafe | none, `#![forbid(unsafe_code)]` |
 
-**Status: facade.** Every signature is final and every body is `todo!()`. Lane `terrain-impl`
-writes the bodies, the two stages, the cook's two parts and the heights of `cargo xtask scene`.
+**Status: implemented on the host and on null.** Every body is written: the tile, the cut, the
+export, the clipmap and the provider, with the cook's two parts and the heights of `cargo xtask
+scene`. Owed: the two stages, and the rows of "Proof" that drive a frame through the render
+graph on null or a device, which this crate's tests cannot reach yet ("Not in this crate yet").
 This file is the contract that lane and the consumers below meet, and every sentence under
 "Behaviour the signatures cannot express" is one a dependent crate may rely on. Architecture
 sections 2, 3, 5.3, 12.4, 12.5 and 22.1 are the design; where this file and the architecture
@@ -897,10 +899,14 @@ rules:
 
 ## Not in this crate yet
 
-- **Every body**, the two stages under `shaders/terrain/`, the cook's two parts with the
-  scene source's `terrain` key and its row in `tools/cook/README.md`, and the scene `terrain`
-  in `tools/scene-gen`: lane `terrain-impl`. Until then no test reaches a body, the cook
-  writes no tile and the client registers no terrain.
+- **The two stages** under `shaders/terrain/`, and **the rows of "Proof" that drive a frame**:
+  `geometry`'s shapes and the first frame through the graph's `record` and a submit, the
+  staging wrapper's `no_frame_in_flight_reads_a_write`, the condition of "What the torn
+  frame's rule rests on" under each `QueueLayout`, and the `device` rows. A test of this
+  crate reaches no `RenderGraph` and no `JobContext`: `lactose_renderer::graph` exports
+  neither, `crate-tiers.toml` gives the terrain the renderer alone, and `lactose-task` is not
+  among its dev-dependencies. Until one of those changes no frame of the terrain's is
+  recorded in a test, and the client registers no terrain.
 - **The client's registration**: lane `characters`, which gives `lactose-app-client` its
   streamed world and its scene ("What the client calls").
 - **A morph or a filter between levels.** Decided against for milestone 3 ("Coarser levels

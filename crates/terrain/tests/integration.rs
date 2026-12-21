@@ -9,5 +9,6 @@
 mod clipmap;
 mod consumers;
 mod export;
+mod provider;
 mod source;
 mod tile;
