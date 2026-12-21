@@ -1,285 +1,39 @@
 //! The provider on null (`README.md`, "Proof"): what `Terrain::new` refuses and that it
 //! leaves nothing made, the buffers' usages and classes, `admit`'s whole refusals with the
-//! pools and the counters, and a stage held to its row. Every write of the staging buffer is
-//! followed by a flush of its range, read from a device that wraps null.
+//! pools and the counters, and a stage held to its row; `geometry`'s four shapes and the
+//! provider's first frame, alone through `GeometryDraws::declare` and in a renderer's frame,
+//! recorded and submitted through the graph under one queue and several; no staging range
+//! written while a frame in flight reads it, with frames held; and the copy and the
+//! geometry pass in one submit under each queue layout, which a compute pass between them
+//! splits. Every write of the staging buffer is followed by a flush of its range, read from
+//! a device that wraps null.
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::sync::Arc;
 
 use lactose_asset_api::{Asset, AssetVersion, UntypedHandle};
 use lactose_core::{Error, ErrorKind, Result};
 use lactose_ecs::RegionId;
-use lactose_renderer::{PoolUse, RegionArrival, StagePair, Target};
-use lactose_rhi_api::{
-    BufferDesc, BufferHandle, BufferUsage, Capabilities, ComputePipelineDesc,
-    ComputePipelineHandle, ConstantSlot, ConstantType, CookedShader, Device, DeviceInfo,
-    DeviceRequest, Encoder, Format, GraphicsPipelineDesc, GraphicsPipelineHandle, HeapArray,
-    HeapArrayKind, HeapForm, HeapSlot, HeapUse, ImageDesc, ImageHandle, MemoryBlockDesc,
-    MemoryBlockHandle, MemoryClass, Message, MessageSink, PipelineStats, Placement, QueueRole,
-    SamplerDesc, SamplerIndex, ShaderStage, ShaderTarget, Submit, Swapchain, SwapchainDesc,
-    TimelineHandle, TimelinePoint,
+use lactose_renderer::graph::{BufferAccess, BufferImport, BufferUse, ComputePassDecl, FrameDecl};
+use lactose_renderer::{
+    FeatureView, GeometryDraws, PoolUse, RegionArrival, RenderFeature, StagePair, Target,
 };
-use lactose_rhi_null::NullDevice;
+use lactose_rhi_api::{
+    BufferCopy, BufferDesc, BufferHandle, BufferState, BufferUsage, ConstantSlot, ConstantType,
+    CookedShader, Device, HeapArray, HeapArrayKind, HeapForm, HeapUse, MemoryClass, QueueLayout,
+    QueuePath, QueueRole, ShaderStage, ShaderTarget, Sharing, StateOn, TimelineHandle,
+    TimelinePoint,
+};
+use lactose_task::JobContext;
 use lactose_terrain::{
     HeightTile, Terrain, TerrainDesc, TerrainMemory, TerrainPool, TerrainPush, TerrainStats,
-    TerrainSurface, TileEntry, TileStatus, tile_asset,
+    TerrainSurface, TileEntry, TileStatus, clipmap, tile_asset,
 };
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
+use frames::{Alone, End, InRenderer, LIT, PATIENCE, run};
+use watched::{Command, Submitted, Watched};
 
-struct Silent;
-
-impl MessageSink for Silent {
-    fn message(&self, _: &Message<'_>) {}
-}
-
-/// What [`Watched`] saw.
-#[derive(Default)]
-struct Seen {
-    /// The creates of any kind so far.
-    creates: u64,
-    /// The create, counted from one, that fails.
-    fail_at: Option<u64>,
-    /// Whether every `write_buffer` fails.
-    fail_writes: bool,
-    /// The objects made and not destroyed.
-    live: i64,
-    /// Each buffer made: its label, size, usage and class.
-    buffers: Vec<(String, BufferHandle, u64, BufferUsage, MemoryClass)>,
-    /// The graphics pipelines made, by label.
-    pipelines: Vec<String>,
-    /// Each host write and flush, in order: whether it was a flush, the buffer and range.
-    host: Vec<(bool, BufferHandle, u64, u64)>,
-    /// The bytes of each host write, in order.
-    bytes: Vec<Vec<u8>>,
-}
-
-/// A null device that counts what is made and destroyed, can fail a create or every write,
-/// and records each buffer made and each host write and flush.
-struct Watched {
-    inner: NullDevice,
-    seen: Mutex<Seen>,
-}
-
-impl Watched {
-    fn new(coherent: bool) -> Arc<Self> {
-        let capabilities = Capabilities {
-            colour_attachments: 6,
-            coherent_host_memory: coherent,
-            ..Capabilities::LEAST
-        };
-        let request = DeviceRequest {
-            adapter: None,
-            surface: None,
-            heap_slots: 0,
-            samplers: 0,
-            pipeline_cache: Vec::new(),
-            messages: Arc::new(Silent),
-        };
-        let inner = NullDevice::new(request, capabilities).expect("a null device");
-        Arc::new(Self { inner, seen: Mutex::default() })
-    }
-
-    fn seen(&self) -> MutexGuard<'_, Seen> {
-        lock(&self.seen)
-    }
-
-    fn create<T>(&self, create: impl FnOnce() -> Result<T>) -> Result<T> {
-        {
-            let mut seen = self.seen();
-            seen.creates += 1;
-            if seen.fail_at == Some(seen.creates) {
-                return Err(Error::new(ErrorKind::ResourceExhausted, "the test's failed create"));
-            }
-        }
-        let made = create()?;
-        self.seen().live += 1;
-        Ok(made)
-    }
-
-    fn destroy(&self, result: Result<()>) -> Result<()> {
-        if result.is_ok() {
-            self.seen().live -= 1;
-        }
-        result
-    }
-}
-
-impl Device for Watched {
-    fn info(&self) -> &DeviceInfo {
-        self.inner.info()
-    }
-
-    fn capabilities(&self) -> &Capabilities {
-        self.inner.capabilities()
-    }
-
-    fn is_lost(&self) -> bool {
-        self.inner.is_lost()
-    }
-
-    fn create_buffer(&self, desc: &BufferDesc<'_>) -> Result<BufferHandle> {
-        let buffer = self.create(|| self.inner.create_buffer(desc))?;
-        let made = (desc.label.to_owned(), buffer, desc.size, desc.usage, desc.memory);
-        self.seen().buffers.push(made);
-        Ok(buffer)
-    }
-
-    fn destroy_buffer(&self, buffer: BufferHandle) -> Result<()> {
-        self.destroy(self.inner.destroy_buffer(buffer))
-    }
-
-    fn buffer_address(&self, buffer: BufferHandle) -> Result<u64> {
-        self.inner.buffer_address(buffer)
-    }
-
-    fn write_buffer(
-        &self,
-        buffer: BufferHandle,
-        offset: u64,
-        len: u64,
-        fill: &mut dyn FnMut(&mut [u8]),
-    ) -> Result<()> {
-        if self.seen().fail_writes {
-            return Err(Error::new(ErrorKind::ResourceExhausted, "the test's failed write"));
-        }
-        let mut written = Vec::new();
-        self.inner.write_buffer(buffer, offset, len, &mut |out| {
-            fill(out);
-            written.extend_from_slice(out);
-        })?;
-        let mut seen = self.seen();
-        seen.host.push((false, buffer, offset, len));
-        seen.bytes.push(written);
-        Ok(())
-    }
-
-    fn read_buffer(
-        &self,
-        buffer: BufferHandle,
-        offset: u64,
-        len: u64,
-        read: &mut dyn FnMut(&[u8]),
-    ) -> Result<()> {
-        self.inner.read_buffer(buffer, offset, len, read)
-    }
-
-    fn flush_buffer(&self, buffer: BufferHandle, offset: u64, len: u64) -> Result<()> {
-        self.inner.flush_buffer(buffer, offset, len)?;
-        self.seen().host.push((true, buffer, offset, len));
-        Ok(())
-    }
-
-    fn invalidate_buffer(&self, buffer: BufferHandle, offset: u64, len: u64) -> Result<()> {
-        self.inner.invalidate_buffer(buffer, offset, len)
-    }
-
-    fn create_image(&self, desc: &ImageDesc<'_>) -> Result<ImageHandle> {
-        self.create(|| self.inner.create_image(desc))
-    }
-
-    fn destroy_image(&self, image: ImageHandle) -> Result<()> {
-        self.destroy(self.inner.destroy_image(image))
-    }
-
-    fn image_memoryless(&self, image: ImageHandle) -> Result<bool> {
-        self.inner.image_memoryless(image)
-    }
-
-    fn image_placement(&self, desc: &ImageDesc<'_>) -> Result<Placement> {
-        self.inner.image_placement(desc)
-    }
-
-    fn create_memory_block(&self, desc: &MemoryBlockDesc<'_>) -> Result<MemoryBlockHandle> {
-        self.create(|| self.inner.create_memory_block(desc))
-    }
-
-    fn destroy_memory_block(&self, block: MemoryBlockHandle) -> Result<()> {
-        self.destroy(self.inner.destroy_memory_block(block))
-    }
-
-    fn write_heap_slot(&self, slot: HeapSlot, image: ImageHandle) -> Result<()> {
-        self.inner.write_heap_slot(slot, image)
-    }
-
-    fn clear_heap_slot(&self, slot: HeapSlot) -> Result<()> {
-        self.inner.clear_heap_slot(slot)
-    }
-
-    fn create_sampler(&self, desc: &SamplerDesc) -> Result<SamplerIndex> {
-        self.create(|| self.inner.create_sampler(desc))
-    }
-
-    fn destroy_sampler(&self, sampler: SamplerIndex) -> Result<()> {
-        self.destroy(self.inner.destroy_sampler(sampler))
-    }
-
-    fn create_graphics_pipeline(
-        &self,
-        desc: &GraphicsPipelineDesc<'_>,
-    ) -> Result<GraphicsPipelineHandle> {
-        let pipeline = self.create(|| self.inner.create_graphics_pipeline(desc))?;
-        self.seen().pipelines.push(desc.label.to_owned());
-        Ok(pipeline)
-    }
-
-    fn create_compute_pipeline(
-        &self,
-        desc: &ComputePipelineDesc<'_>,
-    ) -> Result<ComputePipelineHandle> {
-        self.create(|| self.inner.create_compute_pipeline(desc))
-    }
-
-    fn destroy_graphics_pipeline(&self, pipeline: GraphicsPipelineHandle) -> Result<()> {
-        self.destroy(self.inner.destroy_graphics_pipeline(pipeline))
-    }
-
-    fn destroy_compute_pipeline(&self, pipeline: ComputePipelineHandle) -> Result<()> {
-        self.destroy(self.inner.destroy_compute_pipeline(pipeline))
-    }
-
-    fn pipeline_cache(&self) -> Result<Vec<u8>> {
-        self.inner.pipeline_cache()
-    }
-
-    fn pipeline_stats(&self) -> PipelineStats {
-        self.inner.pipeline_stats()
-    }
-
-    fn create_timeline(&self, initial: u64) -> Result<TimelineHandle> {
-        self.create(|| self.inner.create_timeline(initial))
-    }
-
-    fn destroy_timeline(&self, timeline: TimelineHandle) -> Result<()> {
-        self.destroy(self.inner.destroy_timeline(timeline))
-    }
-
-    fn timeline_value(&self, timeline: TimelineHandle) -> Result<u64> {
-        self.inner.timeline_value(timeline)
-    }
-
-    fn signal_timeline(&self, point: TimelinePoint) -> Result<()> {
-        self.inner.signal_timeline(point)
-    }
-
-    fn wait_timeline(&self, point: TimelinePoint, timeout: Duration) -> Result<bool> {
-        self.inner.wait_timeline(point, timeout)
-    }
-
-    fn create_encoder(&self, queue: QueueRole, label: &str) -> Result<Box<dyn Encoder>> {
-        self.inner.create_encoder(queue, label)
-    }
-
-    fn submit(&self, queue: QueueRole, submit: Submit<'_>) -> Result<()> {
-        self.inner.submit(queue, submit)
-    }
-
-    fn create_swapchain(&self, desc: &SwapchainDesc) -> Result<Box<dyn Swapchain>> {
-        self.inner.create_swapchain(desc)
-    }
-}
+mod frames;
+mod watched;
 
 /// A stage null takes: the smallest SPIR-V module it reads, with the terrain's row of
 /// `stage`.
@@ -319,7 +73,7 @@ fn desc(stages: &[CookedShader; 2]) -> TerrainDesc<'_> {
         table: 2,
         staging: 1,
         stages: StagePair { vertex: &stages[0], fragment: &stages[1] },
-        lit: Format::Rgba16Float,
+        lit: LIT,
         surface: SURFACE,
     }
 }
@@ -396,7 +150,8 @@ fn new_refuses_each_row() {
         assert_eq!(buffers, want);
         let staging = seen.buffers[1].1;
         assert_eq!(seen.host, [(false, staging, 0, table), (true, staging, 0, table)]);
-        assert_eq!(seen.pipelines, ["terrain"]);
+        let pipelines: Vec<&str> = seen.pipelines.iter().map(|(label, _)| label.as_str()).collect();
+        assert_eq!(pipelines, ["terrain"]);
         assert_eq!(seen.live, 3);
     }
     let memory = terrain.memory();
@@ -629,4 +384,645 @@ fn a_stage_that_misses_its_row_is_refused() {
     }
     // The pools' order is the refusal's naming order.
     assert_eq!(TerrainPool::ALL.map(TerrainPool::index), [0, 1, 2]);
+}
+
+// ---- Frames ----
+
+/// The label of the renderer's geometry pass, which its frame records the terrain's draw in.
+const GEOMETRY_PASS: &str = "cheddar::geometry";
+
+/// The staging buffer's and the tiles buffer's layout for a description of side 32 and a
+/// table two wide: the copy's regions a frame is held to.
+const TABLE: u64 = 16 * 2 * 2;
+const TILE: u64 = 4 * 33 * 33;
+const STAGED: u64 = 16 + TILE;
+
+/// The whole empty table, alone.
+const EMPTY_TABLE: BufferCopy = BufferCopy { source_offset: 0, destination_offset: 0, size: TABLE };
+
+/// Entry `entry` written from staging slot `slot`.
+fn entry(entry: u64, slot: u64) -> BufferCopy {
+    let source_offset = TABLE + slot * STAGED;
+    BufferCopy { source_offset, destination_offset: 16 * entry, size: 16 }
+}
+
+/// Tile slot `tile`'s samples written from staging slot `slot`.
+fn samples(tile: u64, slot: u64) -> BufferCopy {
+    let source_offset = TABLE + slot * STAGED + 16;
+    BufferCopy { source_offset, destination_offset: TABLE + tile * TILE, size: TILE }
+}
+
+/// Entry `entry` emptied, from the staging buffer's empty table.
+fn emptied(entry: u64) -> BufferCopy {
+    BufferCopy { source_offset: 16 * entry, destination_offset: 16 * entry, size: 16 }
+}
+
+/// The terrain's part of a frame, read from the frame's submits.
+#[derive(Debug, Default)]
+struct Part {
+    /// Each `copy_buffer` call into the tiles buffer: its regions.
+    copies: Vec<Vec<BufferCopy>>,
+    /// Each draw of the terrain's pipeline: the commands from its bind to its draw.
+    draws: Vec<Vec<Command>>,
+    /// The state the frame's first transition of the tiles buffer takes it from.
+    tiles_from: Option<BufferState>,
+    /// The same of the staging buffer.
+    staging_from: Option<BufferState>,
+    /// The submits the frame made.
+    submits: usize,
+    /// The submit each copy is in.
+    copy_submits: Vec<usize>,
+}
+
+impl Part {
+    /// Reads the terrain's part of `submits`, and holds it to what every frame keeps: the
+    /// tiles buffer named on the graphics queue alone, and copied from the staging buffer
+    /// alone; at most one copy, before every draw; and the copy's regions disjoint in the
+    /// tiles buffer.
+    fn of(device: &Watched, submits: &[Submitted]) -> Self {
+        let (tiles, staging, pipeline) = {
+            let seen = device.seen();
+            (seen.buffer("terrain tiles"), seen.buffer("terrain staging"), seen.pipeline("terrain"))
+        };
+        let mut part = Self { submits: submits.len(), ..Self::default() };
+        let (mut copied, mut drawn) = (Vec::new(), Vec::new());
+        for (at, submit) in submits.iter().enumerate() {
+            let mut bound = false;
+            let mut since = Vec::new();
+            for (index, command) in submit.commands.iter().enumerate() {
+                let names = match command {
+                    Command::Transition(transition) => transition.buffer == tiles,
+                    Command::Copy { destination, .. } => *destination == tiles,
+                    Command::PushAddress(_, buffer) => *buffer == tiles,
+                    _ => false,
+                };
+                let queue = submit.queue;
+                assert!(!names || queue == QueueRole::Graphics, "{command:?} on {queue:?}");
+                match command {
+                    Command::Transition(transition) => {
+                        if transition.buffer == tiles {
+                            assert_eq!(transition.from.queue, QueueRole::Graphics);
+                            part.tiles_from.get_or_insert(transition.from.state);
+                        } else if transition.buffer == staging {
+                            part.staging_from.get_or_insert(transition.from.state);
+                        }
+                    }
+                    Command::Copy { source, destination, regions } if *destination == tiles => {
+                        assert_eq!(*source, staging, "the tiles buffer is copied from staging");
+                        part.copies.push(regions.clone());
+                        part.copy_submits.push(at);
+                        copied.push((at, index));
+                    }
+                    Command::RenderPass(_) | Command::ComputePass => bound = false,
+                    Command::Bind(bind) => {
+                        bound = *bind == pipeline;
+                        since = vec![command.clone()];
+                    }
+                    Command::Draw(..) if bound => {
+                        since.push(command.clone());
+                        part.draws.push(core::mem::take(&mut since));
+                        drawn.push((at, index));
+                        bound = false;
+                    }
+                    _ if bound => since.push(command.clone()),
+                    _ => {}
+                }
+            }
+        }
+        assert!(part.copies.len() <= 1, "at most one copy a frame: {:?}", part.copies);
+        let first = copied.iter().all(|copy| drawn.iter().all(|draw| copy < draw));
+        assert!(first, "the copy before the draw: {copied:?}, {drawn:?}");
+        for regions in &part.copies {
+            for (n, one) in regions.iter().enumerate() {
+                for other in &regions[n + 1..] {
+                    let disjoint = one.destination_offset + one.size <= other.destination_offset
+                        || other.destination_offset + other.size <= one.destination_offset;
+                    assert!(disjoint, "{one:?} and {other:?} overlap: {regions:?}");
+                }
+            }
+        }
+        part
+    }
+
+    /// Whether the frame drew the terrain, its one draw held to its commands: the
+    /// pipeline, the camera's address, the tiles buffer's, the tail and the draw.
+    fn drew(&self, device: &Watched) -> bool {
+        let Some(draw) = self.draws.first() else { return false };
+        assert_eq!(self.draws.len(), 1, "one draw: {:?}", self.draws);
+        let (tiles, pipeline) = {
+            let seen = device.seen();
+            (seen.buffer("terrain tiles"), seen.pipeline("terrain"))
+        };
+        let push = TerrainPush {
+            view: 0,
+            tiles: 0,
+            base_colour: SURFACE.base_colour,
+            roughness: SURFACE.roughness,
+            side: 32,
+            table: 2,
+        };
+        assert_eq!(draw.len(), 5, "{draw:?}");
+        assert_eq!(draw[0], Command::Bind(pipeline));
+        assert!(matches!(draw[1], Command::PushAddress(0, _)), "{draw:?}");
+        assert_eq!(draw[2], Command::PushAddress(8, tiles));
+        assert_eq!(draw[3], Command::PushBytes(TerrainPush::TAIL, push.tail().to_vec()));
+        assert_eq!(draw[4], Command::Draw(0..clipmap::VERTICES, 0..1));
+        true
+    }
+
+    /// The copy's regions, or none.
+    fn copied(&self) -> Option<&[BufferCopy]> {
+        self.copies.first().map(Vec::as_slice)
+    }
+}
+
+/// Where the terrain's frames are declared.
+#[derive(Clone, Copy, Debug)]
+enum Mode {
+    /// Alone, through `GeometryDraws::declare`.
+    Alone,
+    /// In a renderer's frame, the terrain registered with it.
+    InRenderer,
+}
+
+/// A terrain on a watched null, and where its frames are declared.
+struct Rig {
+    device: Arc<Watched>,
+    on: On,
+}
+
+enum On {
+    Alone(Box<Alone>, Box<Terrain>),
+    InRenderer(Box<InRenderer>),
+}
+
+impl Rig {
+    /// `desc`'s terrain with `staging` staging slots, on a watched null of `queues`.
+    fn new(mode: Mode, queues: QueueLayout, staging: u32) -> Self {
+        let device = Watched::with(true, queues);
+        let stages = stages();
+        let mut desc = desc(&stages);
+        desc.staging = staging;
+        let terrain = ok(Terrain::new(device.clone(), &desc));
+        let on = match mode {
+            Mode::Alone => On::Alone(Box::new(Alone::new(&device)), Box::new(terrain)),
+            Mode::InRenderer => On::InRenderer(Box::new(InRenderer::new(&device, terrain, None))),
+        };
+        Self { device, on }
+    }
+
+    fn terrain(&mut self) -> &mut Terrain {
+        match &mut self.on {
+            On::Alone(_, terrain) => terrain,
+            On::InRenderer(rig) => rig.terrain(),
+        }
+    }
+
+    /// Admits region `n`'s tile on `cell`; the bytes it answers.
+    fn admit(&mut self, n: u64, cell: [i32; 2]) -> u64 {
+        let assets = [handle(n, tile(cell, 32, n as f32))];
+        ok(self.terrain().admit(&RegionArrival { region: RegionId(n), assets: &assets }))
+    }
+
+    /// How many bytes region `n`'s tile owes, where the terrain holds one.
+    fn pending(&mut self, n: u64) -> Option<u64> {
+        self.terrain().region(RegionId(n)).map(|status| status.pending)
+    }
+
+    /// A frame declared, recorded and ended as `end` says, submitted and waited for but
+    /// where it is torn: the terrain's part of it.
+    fn frame(&mut self, end: End, ctx: &mut JobContext<'_>) -> Part {
+        self.device.take_submits();
+        match &mut self.on {
+            On::Alone(alone, terrain) => {
+                let point = ok(alone.frame(terrain, None, end != End::Torn, ctx));
+                match (end, point) {
+                    (End::Torn, _) => terrain.torn(),
+                    (_, Some(point)) => {
+                        assert!(ok(self.device.wait_timeline(point, PATIENCE)));
+                        if end == End::Submitted {
+                            terrain.submitted(point);
+                        }
+                    }
+                    (_, None) => panic!("a submitted frame has a point"),
+                }
+            }
+            On::InRenderer(rig) => {
+                ok(rig.frame(end, ctx));
+            }
+        }
+        Part::of(&self.device, &self.device.take_submits())
+    }
+}
+
+/// `geometry`'s four shapes, each recorded and submitted through the graph, alone and in a
+/// renderer's frame, under one queue and under a queue for each role: the copy alone, which
+/// is the provider's first frame; nothing; the copy and the draw; the draw alone; a released
+/// tile's entry emptied, the copy alone; after a torn frame whose tile was released and
+/// whose tile slot and entry are taken by a tile carried next, a copy computed from what
+/// the provider holds then; and after a first frame ended by neither call, the empty table
+/// copied again. Each frame holds to `Part::of`'s rules, and imports a buffer from
+/// `Undefined` exactly where the README says.
+#[test]
+fn geometry_declares_one_of_four_shapes() {
+    for queues in [QueueLayout::ONE, QueueLayout::SEVERAL] {
+        for mode in [Mode::Alone, Mode::InRenderer] {
+            run(move |ctx| shapes(mode, queues, ctx));
+        }
+    }
+}
+
+fn shapes(mode: Mode, queues: QueueLayout, ctx: &mut JobContext<'_>) {
+    let case = format!("{mode:?} under {queues:?}");
+    let mut rig = Rig::new(mode, queues, 3);
+    let device = rig.device.clone();
+    let undefined = Some(BufferState::Undefined);
+
+    // The first frame: the copy alone, of the empty table, both buffers from `Undefined`.
+    let part = rig.frame(End::Submitted, ctx);
+    assert_eq!((part.copied(), part.drew(&device)), (Some(&[EMPTY_TABLE][..]), false), "{case}");
+    assert_eq!((part.tiles_from, part.staging_from), (undefined, undefined), "{case}");
+
+    // Nothing held and nothing owed: nothing.
+    let part = rig.frame(End::Submitted, ctx);
+    assert_eq!((part.copied(), part.drew(&device)), (None, false), "{case}");
+    assert_eq!((part.tiles_from, part.staging_from), (None, None), "{case}");
+
+    // A tile: the copy and the draw, the tiles buffer from `ShaderRead`.
+    assert_eq!(rig.admit(1, [0, 0]), QUEUED);
+    let part = rig.frame(End::Submitted, ctx);
+    let want = [entry(0, 0), samples(0, 0)];
+    assert_eq!((part.copied(), part.drew(&device)), (Some(&want[..]), true), "{case}");
+    assert_eq!(part.tiles_from, Some(BufferState::ShaderRead), "{case}");
+    assert_eq!(rig.pending(1), Some(0), "{case}");
+
+    // The draw alone.
+    let part = rig.frame(End::Submitted, ctx);
+    assert_eq!((part.copied(), part.drew(&device)), (None, true), "{case}");
+    assert_ne!(part.tiles_from, undefined, "{case}");
+
+    // The tile released: its entry emptied, the copy alone.
+    assert!(rig.terrain().release(RegionId(1)));
+    let part = rig.frame(End::Submitted, ctx);
+    let want = [emptied(0)];
+    assert_eq!((part.copied(), part.drew(&device)), (Some(&want[..]), false), "{case}");
+
+    // A torn frame: tiles 2 and 3 staged and named, the frame torn, tile 2 released and its
+    // tile slot and entry taken at once by tile 4, carried next with tile 3. The frame after
+    // imports both buffers from `Undefined`.
+    assert_eq!(rig.admit(2, [1, 0]), QUEUED);
+    assert_eq!(rig.admit(3, [0, 1]), QUEUED);
+    let part = rig.frame(End::Torn, ctx);
+    assert_eq!(part.submits, 0, "{case}: a torn frame submits nothing");
+    assert!(rig.terrain().release(RegionId(2)));
+    // Entry 1, two table widths west of tile 2's cell.
+    assert_eq!(rig.admit(4, [-1, 0]), QUEUED);
+    let part = rig.frame(End::Submitted, ctx);
+    let want = [entry(1, 2), samples(0, 2), entry(2, 1), samples(1, 1)];
+    assert_eq!((part.copied(), part.drew(&device)), (Some(&want[..]), true), "{case}");
+    assert_eq!((part.tiles_from, part.staging_from), (undefined, undefined), "{case}");
+    let part = rig.frame(End::Submitted, ctx);
+    assert_eq!((part.copied(), part.drew(&device)), (None, true), "{case}");
+    let stats = rig.terrain().stats();
+    let want = TerrainStats { admitted: 4, refused: 0, released: 2, waited: 0, carried: 3 };
+    assert_eq!(stats, want, "{case}");
+
+    // A first frame ended by neither call: the next copies the empty table again, alone,
+    // from `Undefined`; the one after carries the tiles admitted before the first.
+    let mut rig = Rig::new(mode, queues, 3);
+    let device = rig.device.clone();
+    assert_eq!(rig.admit(1, [0, 0]), QUEUED);
+    assert_eq!(rig.admit(2, [1, 1]), QUEUED);
+    let part = rig.frame(End::Neither, ctx);
+    assert_eq!((part.copied(), part.drew(&device)), (Some(&[EMPTY_TABLE][..]), false), "{case}");
+    let part = rig.frame(End::Submitted, ctx);
+    assert_eq!((part.copied(), part.drew(&device)), (Some(&[EMPTY_TABLE][..]), false), "{case}");
+    assert_eq!((part.tiles_from, part.staging_from), (undefined, undefined), "{case}");
+    let part = rig.frame(End::Submitted, ctx);
+    let want = [entry(0, 0), samples(0, 0), entry(3, 1), samples(1, 1)];
+    assert_eq!((part.copied(), part.drew(&device)), (Some(&want[..]), true), "{case}");
+    assert_eq!(part.tiles_from, Some(BufferState::ShaderRead), "{case}");
+}
+
+/// The provider's first frame, with tiles admitted before it, records and submits as the
+/// copy of the empty table alone and draws nothing; the second carries the tiles and draws
+/// them. Alone and in a renderer's frame, under one queue and under a queue for each role.
+#[test]
+fn the_first_frame_copies_the_empty_table_alone() {
+    for queues in [QueueLayout::ONE, QueueLayout::SEVERAL] {
+        for mode in [Mode::Alone, Mode::InRenderer] {
+            run(move |ctx| {
+                let case = format!("{mode:?} under {queues:?}");
+                let mut rig = Rig::new(mode, queues, 2);
+                let device = rig.device.clone();
+                assert_eq!(rig.admit(1, [0, 0]), QUEUED);
+                assert_eq!(rig.admit(2, [-1, -1]), QUEUED);
+                let first = rig.frame(End::Submitted, ctx);
+                let shape = (first.copied(), first.drew(&device));
+                assert_eq!(shape, (Some(&[EMPTY_TABLE][..]), false), "{case}");
+                let pending = [rig.pending(1), rig.pending(2)];
+                assert_eq!(pending, [Some(QUEUED); 2], "{case}: owed after the first frame");
+                let second = rig.frame(End::Submitted, ctx);
+                let want = [entry(0, 0), samples(0, 0), entry(3, 1), samples(1, 1)];
+                assert_eq!((second.copied(), second.drew(&device)), (Some(&want[..]), true));
+                let pending = [rig.pending(1), rig.pending(2)];
+                assert_eq!(pending, [Some(0); 2], "{case}: carried by the second frame");
+                assert_eq!(rig.terrain().stats().carried, 2, "{case}");
+            });
+        }
+    }
+}
+
+/// Frames of a terrain alone on a watched null, a frame's submit held where the test asks
+/// behind a point of a timeline of the test's own, so that it is pending until the test
+/// signals the point.
+struct Flight {
+    device: Arc<Watched>,
+    alone: Alone,
+    hold: TimelineHandle,
+    held: u64,
+}
+
+impl Flight {
+    fn new(device: &Arc<Watched>) -> Self {
+        let hold = ok(device.create_timeline(0));
+        Self { device: device.clone(), alone: Alone::new(device), hold, held: 0 }
+    }
+
+    /// A frame submitted behind a point not yet signalled: its point, that point and its
+    /// part.
+    fn held(
+        &mut self,
+        terrain: &Terrain,
+        ctx: &mut JobContext<'_>,
+    ) -> (TimelinePoint, TimelinePoint, Part) {
+        self.held += 1;
+        let hold = TimelinePoint { timeline: self.hold, value: self.held };
+        let point = ok(self.alone.frame(terrain, Some(hold), true, ctx)).expect("submitted");
+        (point, hold, Part::of(&self.device, &self.device.take_submits()))
+    }
+
+    /// A frame submitted with no hold of its own, pending until every frame before it on
+    /// the queue has run: its point and its part.
+    fn free(&mut self, terrain: &Terrain, ctx: &mut JobContext<'_>) -> (TimelinePoint, Part) {
+        let point = ok(self.alone.frame(terrain, None, true, ctx)).expect("submitted");
+        (point, Part::of(&self.device, &self.device.take_submits()))
+    }
+
+    /// A frame recorded and dropped, as a torn frame is: no submit.
+    fn recorded(&mut self, terrain: &Terrain, ctx: &mut JobContext<'_>) {
+        assert!(ok(self.alone.frame(terrain, None, false, ctx)).is_none());
+        assert!(self.device.take_submits().is_empty());
+    }
+
+    /// Signals `hold`, and waits for `point`.
+    fn release(&self, hold: TimelinePoint, point: TimelinePoint) {
+        ok(self.device.signal_timeline(hold));
+        assert!(ok(self.device.wait_timeline(point, PATIENCE)));
+    }
+
+    /// No host write so far overlapped a range a submit not complete reads.
+    fn clean(&self, step: &str) {
+        let overlaps = core::mem::take(&mut self.device.seen().overlaps);
+        assert!(overlaps.is_empty(), "{step}: {overlaps:?}");
+    }
+}
+
+/// No staging range is written while a submit that reads it is pending, with frames held
+/// in flight, on a device that reports `coherent_host_memory` and on one that does not,
+/// where null refuses a copy of a range written and not flushed. Over one staging slot: a
+/// slot a frame named is free once its point is reached, not at `submitted`; nor at
+/// `release` while that frame is pending; nor at `torn`; an unended frame's slot is held
+/// past the next `geometry`, and its released tile's past a later frame's `torn`; and a
+/// `torn` with no `geometry` since the last frame ended changes nothing the next frame
+/// carries. A released tile slot is reused at once; the frame after a torn one carries
+/// what the provider holds then; and every write is flushed.
+#[test]
+fn no_frame_in_flight_reads_a_write() {
+    for coherent in [true, false] {
+        run(move |ctx| in_flight(coherent, ctx));
+    }
+}
+
+/// Region `n`'s tile on `cell` admitted; the bytes it answers.
+fn admit(terrain: &mut Terrain, n: u64, cell: [i32; 2]) -> u64 {
+    let assets = [handle(n, tile(cell, 32, n as f32))];
+    ok(terrain.admit(&RegionArrival { region: RegionId(n), assets: &assets }))
+}
+
+/// What region `n`'s tile owes, and the staging slots in use.
+fn waits(terrain: &Terrain, n: u64) -> (Option<u64>, u64) {
+    let staging = terrain.memory().pools[TerrainPool::Staging.index()].used;
+    (terrain.region(RegionId(n)).map(|status| status.pending), staging)
+}
+
+fn in_flight(coherent: bool, ctx: &mut JobContext<'_>) {
+    let stages = stages();
+    let device = Watched::new(coherent);
+    let mut terrain = ok(Terrain::new(device.clone(), &desc(&stages)));
+    let mut flight = Flight::new(&device);
+    let undefined = Some(BufferState::Undefined);
+    let wait = |point| assert!(ok(device.wait_timeline(point, PATIENCE)));
+
+    // The first frame, the empty table's.
+    let (point, part) = flight.free(&terrain, ctx);
+    assert_eq!(part.copied(), Some(&[EMPTY_TABLE][..]));
+    wait(point);
+    terrain.submitted(point);
+
+    // A slot a frame named is free once its point is reached, not at `submitted`.
+    assert_eq!(admit(&mut terrain, 1, [0, 0]), QUEUED);
+    assert_eq!(admit(&mut terrain, 2, [1, 0]), QUEUED);
+    let (point, hold, part) = flight.held(&terrain, ctx);
+    assert_eq!(part.copied(), Some(&[entry(0, 0), samples(0, 0)][..]));
+    terrain.submitted(point);
+    assert_eq!(waits(&terrain, 2), (Some(QUEUED), 1));
+    flight.clean("at `submitted`");
+    flight.release(hold, point);
+    let (point, part) = flight.free(&terrain, ctx);
+    assert_eq!(part.copied(), None, "tile 2 waits for the next `submitted`");
+    wait(point);
+    terrain.submitted(point);
+    flight.clean("tile 2 staged");
+
+    // Nor at `release` while the frame that named it is pending. Tile 3 takes tile 2's
+    // tile slot at once, and waits for the staging slot.
+    let (point, hold, part) = flight.held(&terrain, ctx);
+    assert_eq!(part.copied(), Some(&[entry(1, 0), samples(1, 0)][..]));
+    assert!(terrain.release(RegionId(2)));
+    assert_eq!(admit(&mut terrain, 3, [0, 1]), QUEUED);
+    assert_eq!(waits(&terrain, 3), (Some(QUEUED), 1));
+    terrain.submitted(point);
+    flight.clean("at `release`");
+    flight.release(hold, point);
+    let (point, part) = flight.free(&terrain, ctx);
+    assert_eq!(part.copied(), Some(&[emptied(1)][..]));
+    wait(point);
+    terrain.submitted(point);
+    flight.clean("tile 3 staged");
+
+    // Nor at `torn`. The frame after the torn one imports both buffers from `Undefined`,
+    // and carries what the provider holds then: tile 3's entry emptied, its samples not at
+    // all.
+    let (_, hold, part) = flight.held(&terrain, ctx);
+    assert_eq!(part.copied(), Some(&[entry(2, 0), samples(1, 0)][..]), "a slot reused at once");
+    terrain.torn();
+    assert!(terrain.release(RegionId(3)));
+    assert_eq!(admit(&mut terrain, 4, [1, 1]), QUEUED);
+    assert_eq!(waits(&terrain, 4), (Some(QUEUED), 1));
+    flight.clean("at `torn`");
+    let (point, part) = flight.free(&terrain, ctx);
+    assert_eq!(part.copied(), Some(&[emptied(2)][..]));
+    assert_eq!((part.tiles_from, part.staging_from), (undefined, undefined));
+    terrain.submitted(point);
+    assert_eq!(waits(&terrain, 4), (Some(QUEUED), 1), "behind the torn frame's submit");
+    flight.clean("after `torn`");
+    flight.release(hold, point);
+    let (point, _) = flight.free(&terrain, ctx);
+    wait(point);
+    terrain.submitted(point);
+    flight.clean("tile 4 staged");
+
+    // An unended frame's slot is held past the next `geometry`.
+    let (_, hold, part) = flight.held(&terrain, ctx);
+    assert_eq!(part.copied(), Some(&[entry(3, 0), samples(1, 0)][..]));
+    assert!(terrain.release(RegionId(4)));
+    let (point, part) = flight.free(&terrain, ctx);
+    assert_eq!(part.copied(), Some(&[emptied(3)][..]));
+    assert_eq!((part.tiles_from, part.staging_from), (undefined, undefined));
+    assert_eq!(admit(&mut terrain, 5, [1, 0]), QUEUED);
+    assert_eq!(waits(&terrain, 5), (Some(QUEUED), 1));
+    terrain.submitted(point);
+    flight.clean("at the next `geometry`");
+    flight.release(hold, point);
+    let (point, _) = flight.free(&terrain, ctx);
+    wait(point);
+    terrain.submitted(point);
+    flight.clean("tile 5 staged");
+
+    // An unended frame's released tile's slot is held past a later frame's `torn`.
+    let (_, hold, part) = flight.held(&terrain, ctx);
+    assert_eq!(part.copied(), Some(&[entry(1, 0), samples(1, 0)][..]));
+    assert!(terrain.release(RegionId(5)));
+    flight.recorded(&terrain, ctx);
+    terrain.torn();
+    assert_eq!(admit(&mut terrain, 6, [0, 1]), QUEUED);
+    assert_eq!(waits(&terrain, 6), (Some(QUEUED), 1));
+    flight.clean("at a later `torn`");
+    let (point, part) = flight.free(&terrain, ctx);
+    assert_eq!(part.copied(), Some(&[emptied(1)][..]));
+    terrain.submitted(point);
+    flight.clean("after a later `torn`");
+    flight.release(hold, point);
+    let (point, _) = flight.free(&terrain, ctx);
+    wait(point);
+    terrain.submitted(point);
+    flight.clean("tile 6 staged");
+
+    // A `torn` after `submitted` with no `geometry` between changes nothing the next frame
+    // carries: its imports are from the states the frame before left.
+    let (point, hold, part) = flight.held(&terrain, ctx);
+    assert_eq!(part.copied(), Some(&[entry(2, 0), samples(1, 0)][..]));
+    terrain.submitted(point);
+    terrain.torn();
+    flight.release(hold, point);
+    assert!(terrain.release(RegionId(6)));
+    let (point, part) = flight.free(&terrain, ctx);
+    assert_eq!(part.copied(), Some(&[emptied(2)][..]));
+    assert_eq!(part.tiles_from, Some(BufferState::ShaderRead));
+    wait(point);
+    terrain.submitted(point);
+    flight.clean("the last frame");
+
+    let stats = terrain.stats();
+    let want = TerrainStats { admitted: 6, refused: 0, released: 5, waited: 5, carried: 2 };
+    assert_eq!(stats, want);
+    each_write_flushed(&device);
+}
+
+/// A provider registered after the terrain whose `geometry` declares a compute pass on a
+/// buffer of its own, which the graph puts on the compute queue where it has one: between
+/// the terrain's copy and the geometry pass in graph order.
+struct Between {
+    own: BufferHandle,
+}
+
+impl RenderFeature for Between {
+    fn label(&self) -> &str {
+        "between"
+    }
+
+    fn declare<'f>(&'f self, _: &mut FrameDecl<'f>, _: &FeatureView) {}
+
+    fn geometry<'f>(
+        &'f self,
+        frame: &mut FrameDecl<'f>,
+        _: &FeatureView,
+        _: &mut GeometryDraws<'f>,
+    ) {
+        let own = frame.import_buffer(&BufferImport {
+            label: "between",
+            buffer: self.own,
+            sharing: Sharing::Exclusive,
+            initial: StateOn { state: BufferState::Undefined, queue: QueueRole::Graphics },
+            last: StateOn { state: BufferState::ShaderWrite, queue: QueueRole::Graphics },
+            ready: None,
+        });
+        let buffers = [BufferUse { buffer: own, access: BufferAccess::Write }];
+        let pass =
+            ComputePassDecl { label: "between", sampled: &[], buffers: &buffers, slots: &[] };
+        frame.compute_pass(&pass, |_| {});
+    }
+}
+
+/// What the torn frame's rule rests on (`README.md`): in a renderer's frame, under each
+/// queue layout, the terrain's copy and the geometry pass are in one submit, so the copy's
+/// closing transition orders it before every later use of the tiles buffer on that queue.
+/// A provider registered after the terrain whose compute pass falls between them splits
+/// the submit where compute has a queue of its own, as the README says it does.
+#[test]
+fn the_copy_and_the_geometry_pass_are_one_submit() {
+    let paths = [QueuePath::Shared, QueuePath::Own];
+    for compute in paths {
+        for present in paths {
+            for between in [false, true] {
+                run(move |ctx| condition(QueueLayout { compute, present }, between, ctx));
+            }
+        }
+    }
+}
+
+fn condition(queues: QueueLayout, between: bool, ctx: &mut JobContext<'_>) {
+    let case = format!("{queues:?}, a compute pass between: {between}");
+    let device = Watched::with(true, queues);
+    let stages = stages();
+    let terrain = ok(Terrain::new(device.clone(), &desc(&stages)));
+    let after = between.then(|| {
+        let own = device.create_buffer(&BufferDesc {
+            label: "between",
+            size: 64,
+            usage: BufferUsage::DEVICE_ADDRESS,
+            memory: MemoryClass::Device,
+            sharing: Sharing::Exclusive,
+        });
+        Box::new(Between { own: ok(own) }) as Box<dyn RenderFeature>
+    });
+    let mut rig = InRenderer::new(&device, terrain, after);
+    let assets = [handle(1, tile([0, 0], 32, 1.0))];
+    ok(rig.terrain().admit(&RegionArrival { region: RegionId(1), assets: &assets }));
+    let split = between && queues.compute == QueuePath::Own;
+    // The empty table's frame, then the tile's: each with a copy.
+    for frame in 0..2 {
+        device.take_submits();
+        ok(rig.frame(End::Submitted, ctx));
+        let submits = device.take_submits();
+        let part = Part::of(&device, &submits);
+        assert_eq!(part.copy_submits.len(), 1, "{case}, frame {frame}");
+        let pass = Command::RenderPass(GEOMETRY_PASS.to_owned());
+        let geometry: Vec<usize> =
+            (0..submits.len()).filter(|&at| submits[at].commands.contains(&pass)).collect();
+        assert_eq!(geometry.len(), 1, "{case}, frame {frame}");
+        let one = part.copy_submits[0] == geometry[0];
+        assert_eq!(one, !split, "{case}, frame {frame}: {submits:?}");
+    }
 }
