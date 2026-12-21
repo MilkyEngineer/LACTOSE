@@ -272,11 +272,13 @@ impl Terrain {
     ///
     /// Otherwise everything that frame's copy was to carry is owed again, the empty
     /// table with it where the torn frame's copy was to carry it, and the next frame's
-    /// copy carries it: every range the torn frame's copy named is written again by the
-    /// next frame's copy, and an entry whose tile was released since is written as
-    /// empty, or as the entry of a tile that has taken it. Each staging slot it named is
-    /// held until the point of the next [`submitted`](Self::submitted) is reached,
-    /// because a submit of the torn frame may still read it. That the next frame's copy
+    /// copy is computed as any frame's is, from what the provider holds then, with every
+    /// range the earlier frame's copy named owed again: a held tile's samples and entry
+    /// again; a released tile's samples not at all; its entry as empty unless a tile the
+    /// frame carries has taken it, which writes its own; so the call's regions stay
+    /// disjoint. Each staging slot it named is held until the point of the next
+    /// [`submitted`](Self::submitted) is reached, because a submit of the torn frame may
+    /// still read it. That the next frame's copy
     /// writes after whatever ran of the torn frame's rests on the torn frame's copy and
     /// its geometry pass being in one submit, or on an execution dependency of the next
     /// frame's first import on the torn frame's work (`README.md`, "What the torn
@@ -316,10 +318,13 @@ impl RenderFeature for Terrain {
     /// - Where a copy is owed, it imports the staging buffer and declares one copy pass,
     ///   whose recorder makes one `copy_buffer` call from the staging buffer to the tiles
     ///   buffer, since the graph refuses a second call of a pass into a destination it
-    ///   wrote. Where the device does not hold the empty table yet, the call copies the
-    ///   whole empty table alone, and the tiles owed wait for the next frame; otherwise it
-    ///   copies every entry and every tile's samples that the device does not hold yet,
-    ///   in disjoint ranges. The pass is before the geometry pass in graph order.
+    ///   wrote. In any frame whose copy owes the empty table, which is the provider's
+    ///   first and any frame after one torn or ended by neither call whose copy was to
+    ///   carry it, the call copies the whole empty table alone, and the tiles owed wait
+    ///   for the next frame. Otherwise it copies, in disjoint ranges, each tile's samples
+    ///   and entry that the frame carries, and as empty each entry a release emptied
+    ///   since a frame last carried it, unless a tile the frame carries has taken it,
+    ///   which writes its own. The pass is before the geometry pass in graph order.
     /// - Where a tile is on the device once that copy has run, it imports the tiles
     ///   buffer, names it with `BufferAccess::Read`, and gives a recorder that binds the
     ///   pipeline, pushes the block and makes one draw,
@@ -329,8 +334,13 @@ impl RenderFeature for Terrain {
     ///
     /// A terrain that holds no tile and owes no copy adds nothing to the frame. A call
     /// made while the frame of the call before it is ended by neither
-    /// [`Terrain::submitted`] nor [`Terrain::torn`] ends that frame: this frame's copy
-    /// carries everything that one's was to, and the staging slots both named are held
+    /// [`Terrain::submitted`] nor [`Terrain::torn`] ends that frame, and owes again
+    /// everything its copy was to carry, the empty table with it where that copy was to
+    /// carry it: the next frame's copy is computed as any frame's is, from what the
+    /// provider holds then, with every range the earlier frame's copy named owed again:
+    /// a held tile's samples and entry again; a released tile's samples not at all; its
+    /// entry as empty unless a tile the frame carries has taken it, which writes its own;
+    /// so the call's regions stay disjoint. The staging slots both frames named are held
     /// for this frame's point.
     fn geometry<'f>(
         &'f self,
