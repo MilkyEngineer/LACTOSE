@@ -238,3 +238,124 @@ fn the_reference_culls_at_the_frames_fraction_and_passes_over_a_line_without_liv
     let unlive = InstancePlace { flags: 0, current: at(-10.0), ..place };
     assert_eq!(view.cull(&unlive, 0.0, 1.0, &switches), None, "a line without LIVE");
 }
+
+// ---- Skinning's rule (`README.md`, "Skinning"), each case worked by hand ----
+
+/// A vertex at `position` with the normal +z and a texture coordinate of its own.
+fn vertex_at(position: [f32; 3]) -> Vertex {
+    Vertex { position, normal: [0.0, 0.0, 1.0], uv: [0.25, 0.75] }
+}
+
+/// A bone that moves a point by `t` alone.
+fn moved(t: [f32; 3]) -> BoneTransform {
+    let mut bone = BoneTransform::IDENTITY;
+    for (row, t) in bone.rows.iter_mut().zip(t) {
+        row[3] = t;
+    }
+    bone
+}
+
+/// One influence, of bone `joint`, at full weight.
+fn whole(joint: u8) -> SkinVertex {
+    SkinVertex { joints: [joint, 0, 0, 0], weights: [255, 0, 0, 0] }
+}
+
+#[test]
+fn a_bone_is_its_rows_each_coefficients_then_translation() {
+    let bone = BoneTransform {
+        rows: [[1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0], [9.0, 10.0, 11.0, 12.0]],
+    };
+    #[rustfmt::skip]
+    let golden: [u8; 48] = [
+        0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x40, 0x40, 0x00, 0x00, 0x80, 0x40,
+        0x00, 0x00, 0xa0, 0x40, 0x00, 0x00, 0xc0, 0x40, 0x00, 0x00, 0xe0, 0x40, 0x00, 0x00, 0x00, 0x41,
+        0x00, 0x00, 0x10, 0x41, 0x00, 0x00, 0x20, 0x41, 0x00, 0x00, 0x30, 0x41, 0x00, 0x00, 0x40, 0x41,
+    ];
+    assert_eq!(bone.to_bytes(), golden);
+    assert_eq!(golden.len(), BoneTransform::BYTES as usize);
+}
+
+#[test]
+fn the_identity_palette_gives_the_vertex_back() {
+    let vertex = Vertex { position: [1.5, -2.25, 3.0], normal: [0.0, -1.0, 0.0], uv: [0.5, 0.0] };
+    let palette = [BoneTransform::IDENTITY; 3];
+    for joint in 0..3 {
+        assert_eq!(whole(joint).apply(&vertex, &palette), vertex);
+    }
+}
+
+#[test]
+fn a_bone_of_translation_alone_moves_the_position_and_not_the_normal() {
+    let skinned = whole(0).apply(&vertex_at([1.0, 2.0, 3.0]), &[moved([0.5, -1.0, 2.0])]);
+    assert_eq!(skinned.position, [1.5, 1.0, 5.0]);
+    assert_eq!(skinned.normal, [0.0, 0.0, 1.0]);
+}
+
+#[test]
+fn the_weights_are_over_255() {
+    // 191/255 of the point at 1 and 64/255 of it moved to 2: 319/255, as the sum of two
+    // 32-bit products rounds it. Over 256 it would be 1.24609375.
+    let skin = SkinVertex { joints: [0, 1, 0, 0], weights: [191, 64, 0, 0] };
+    let palette = [BoneTransform::IDENTITY, moved([1.0; 3])];
+    let skinned = skin.apply(&vertex_at([1.0, 0.0, 0.0]), &palette);
+    assert_eq!(skinned.position[0].to_bits(), 0x3fa0_2020);
+}
+
+#[test]
+fn each_sum_runs_left_to_right() {
+    // A row's products: 2^24 + 1 rounds to 2^24, so adding -2^24 then leaves zero, where
+    // any other order leaves one.
+    let row = BoneTransform {
+        rows: [[1.0, 1.0, 1.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]],
+    };
+    let big = 2.0_f32.powi(24);
+    assert_eq!(whole(0).apply(&vertex_at([big, 1.0, -big]), &[row]).position[0], 0.0);
+    // The influences: 1/255 of one first, then 127/255 of 2^24 and of -2^24. The first
+    // large term absorbs the small one, so the sum in order is zero; reversed it is 1/255.
+    let palette = [moved([1.0, 0.0, 0.0]), moved([big, 0.0, 0.0]), moved([-big, 0.0, 0.0])];
+    let skin = SkinVertex { joints: [0, 1, 2, 0], weights: [1, 127, 127, 0] };
+    assert_eq!(skin.apply(&vertex_at([0.0; 3]), &palette).position[0], 0.0);
+}
+
+#[test]
+fn the_normal_is_divided_by_its_length() {
+    // +z goes to (3, 4, 0), of length 5: (0.6, 0.8, 0) as 32-bit quotients round them.
+    let bone = BoneTransform {
+        rows: [[0.0, 0.0, 3.0, 0.0], [0.0, 0.0, 4.0, 0.0], [0.0, 0.0, 0.0, 0.0]],
+    };
+    let skinned = whole(0).apply(&vertex_at([1.0, 2.0, 3.0]), &[bone]);
+    assert_eq!(skinned.position, [9.0, 12.0, 0.0]);
+    assert_eq!(skinned.normal.map(f32::to_bits), [0x3f19_999a, 0x3f4c_cccd, 0]);
+}
+
+#[test]
+fn a_zero_bone_keeps_the_vertexs_own_normal() {
+    let zero = BoneTransform { rows: [[0.0; 4]; 3] };
+    let vertex = Vertex { position: [1.0, 2.0, 3.0], normal: [0.0, 1.0, 0.0], uv: [0.0; 2] };
+    let skinned = whole(0).apply(&vertex, &[zero]);
+    assert_eq!(skinned.position, [0.0; 3]);
+    assert_eq!(skinned.normal, [0.0, 1.0, 0.0]);
+}
+
+#[test]
+fn the_texture_coordinate_is_kept_bit_for_bit() {
+    let uv = [f32::from_bits(0x7fc0_1234), -0.0];
+    let vertex = Vertex { uv, ..vertex_at([1.0; 3]) };
+    let bone = BoneTransform { rows: [[2.0, 1.0, 0.0, 3.0]; 3] };
+    let skinned = whole(0).apply(&vertex, &[bone]);
+    assert_eq!(skinned.uv.map(f32::to_bits), [0x7fc0_1234, 0x8000_0000]);
+}
+
+#[test]
+fn a_joint_of_weight_zero_outside_the_palette_adds_nothing() {
+    let skin = SkinVertex { joints: [0, 9, 200, 255], weights: [255, 0, 0, 0] };
+    let vertex = vertex_at([1.0, 2.0, 3.0]);
+    assert_eq!(skin.apply(&vertex, &[BoneTransform::IDENTITY]), vertex);
+}
+
+#[test]
+#[should_panic(expected = "a weighted joint is in the palette")]
+fn a_weighted_joint_outside_the_palette_panics() {
+    let skin = SkinVertex { joints: [0, 2, 0, 0], weights: [254, 1, 0, 0] };
+    let _ = skin.apply(&vertex_at([0.0; 3]), &[BoneTransform::IDENTITY; 2]);
+}
