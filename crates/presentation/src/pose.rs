@@ -48,8 +48,9 @@ impl RenderRigs {
     }
 
     /// Holds `rig` for the rows of `machine` and `mesh`, in place of the rig the pair had.
-    /// `InvalidData`, naming the state, for a clip of another render skeleton than
-    /// `rig.skeleton`, or of another joint count, so the pose meets neither; the table is
+    /// `InvalidData`, naming the skeleton or the state, for a skeleton or a clip its loader
+    /// would refuse (`validate`), and for a clip of another render skeleton than
+    /// `rig.skeleton` or of another joint count, so the pose meets none of them; the table is
     /// then as it was.
     pub fn insert(
         &mut self,
@@ -57,9 +58,21 @@ impl RenderRigs {
         mesh: AssetRef<MeshAsset>,
         rig: RenderRig,
     ) -> Result<()> {
+        if let Err(error) = rig.skeleton.validate() {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                format!("the render rig's skeleton: {}", error.message()),
+            ));
+        }
         let joints = rig.skeleton.joints.len();
         for (state, clip) in rig.clips.iter().enumerate() {
             let Some(clip) = clip else { continue };
+            if let Err(error) = clip.validate() {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    format!("the render rig's state {state}: {}", error.message()),
+                ));
+            }
             if clip.skeleton.id() != rig.skeleton.id() {
                 return Err(Error::new(
                     ErrorKind::InvalidData,
@@ -319,9 +332,9 @@ fn shown_phase(
     } else {
         return n.phase();
     };
-    // Exact in `f64`, and rounded down: at most `delta`, which a fraction of one gives.
+    // Rounded once in `f64`, then down: at most `delta`, which a fraction of one gives, since
+    // `delta` is exact in `f64`, the fraction at most one and rounding monotone.
     let step = (f64::from(delta) * f64::from(fraction)).floor() as u32;
-    let step = if step > delta { delta } else { step };
     Phase(from.wrapping_add(step))
 }
 

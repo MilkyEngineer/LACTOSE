@@ -506,6 +506,48 @@ fn the_table_refuses_another_skeletons_clip_and_replaces_a_pair() {
     assert_eq!(world.pose(1.0), PoseCounts { posed: 1, unrigged: 0, unclipped: 0 });
 }
 
+/// `insert` refuses what the loaders would: a skeleton `validate` refuses, naming the
+/// skeleton, and a clip `validate` refuses, naming the state, though a hand-built handle
+/// carries it. The pair keeps its rig, and its row is posed as before: a clip of too few
+/// samples or of no frame, had it been taken, would index past its samples while posing.
+#[test]
+fn the_table_refuses_what_the_loaders_would() {
+    let walker = Walker::cooked();
+    let mut world = Characters::new(1, Library::walker(&walker.character));
+    let walking = machine_ref("test/walker.machine");
+    world.machine(&walker, walking, machine(1.0, IDLE, Vec::new()));
+    world.spawn(key(1), walking, Some(MESH));
+    world.advance(2);
+    world.advance(1);
+    assert_eq!(world.pose(0.5), PoseCounts { posed: 1, unrigged: 0, unclipped: 0 });
+    let before = by_key(&world);
+
+    let mut bad_parent = (*walker.skeleton).clone();
+    bad_parent.joints[1].parent = Some(1);
+    let mut bad_skeleton = walker.rig();
+    bad_skeleton.skeleton = handle(walker.skeleton.id(), bad_parent);
+    let idle = &walker.clips[usize::from(IDLE)];
+    let short = RenderClip { samples: idle.samples[..64].to_vec(), ..(**idle).clone() };
+    let mut short_clip = walker.rig();
+    short_clip.clips[usize::from(IDLE)] = Some(handle(idle.id(), short));
+    let walk = &walker.clips[usize::from(WALK)];
+    let empty = RenderClip { frames: 0, samples: Vec::new(), ..(**walk).clone() };
+    let mut no_frame = walker.rig();
+    no_frame.clips[4] = Some(handle(walk.id(), empty));
+    let cases = [
+        (bad_skeleton, "the render rig's skeleton: the render skeleton's parent"),
+        (short_clip, "the render rig's state 0: the render clip's samples"),
+        (no_frame, "the render rig's state 4: the render clip's frames"),
+    ];
+    for (rig, named) in cases {
+        let refused = world.rigs.insert(walking, MESH, rig).expect_err("refused");
+        assert_eq!(refused.kind(), ErrorKind::InvalidData);
+        assert!(refused.message().starts_with(named), "{}", refused.message());
+        assert_eq!(world.pose(0.5), PoseCounts { posed: 1, unrigged: 0, unclipped: 0 });
+        assert!(by_key(&world) == before, "{named}: the pair's rig changed");
+    }
+}
+
 // ---- The hand-over ----
 
 /// A world of `count` walkers spawned in descending key order, advanced a tick and posed.

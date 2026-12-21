@@ -276,10 +276,18 @@ in `Poses`, and leave only through the caller's closure.
   when the assets are published, not each frame. A rig's `clips` holds the render clip of each
   state of the machine by `StateIndex`; `None`, or an index past the end, is a state with no
   clip.
-- `insert` replaces the rig of a pair it holds. It refuses, with `InvalidData` naming the state,
-  a clip whose skeleton ID is not `rig.skeleton.id()` and a clip whose joint count is not the
-  skeleton's, and the table is then as it was. So no such clip is met while posing. `remove`
-  drops a pair's rig; its rows are left out of the next pose.
+- `insert` replaces the rig of a pair it holds. It refuses, with `InvalidData` naming the
+  skeleton or the state, what the loaders would refuse: a skeleton or a clip that `validate`
+  refuses, so a hand-built handle is held to the loaders' rules. It refuses too, naming the
+  state, a clip whose skeleton ID is not `rig.skeleton.id()` and a clip whose joint count is
+  not the skeleton's. The table is then as it was. So no such skeleton or clip is met while
+  posing. `remove` drops a pair's rig; its rows are left out of the next pose.
+- A state's render clip must loop where its sim clip does: the phase wraps by the sim clip's
+  mark, and the pose reads the render clip's. `insert` sees no sim clip and cannot check it.
+  Where the two differ the row is still posed: a one-shot render clip over a looping sim clip
+  jumps from its last frame to its first at each wrap, the frame that wraps showing the newer
+  phase, and a looping render clip over a one-shot sim clip shows, at `Phase::END`, its last
+  frame blended almost whole into its first.
 - Left out and counted in `PoseCounts`, each reason apart: `unrigged`, a row whose pair the
   table does not hold; `unclipped`, a row whose state, or whose outgoing state while it blends,
   has no clip. `posed` counts the palettes made.
@@ -329,7 +337,8 @@ in the older and the newer snapshot.
   - `delta` is `n.phase().0.wrapping_sub(o.phase().0)` for a looping clip, and
     `n.phase().0 - o.phase().0` for a one-shot; a one-shot whose newer phase is below its
     older one shows the newer phase;
-  - `step` is `delta * f` rounded down, the product taken in `f64`, and at most `delta`;
+  - `step` is `delta * f`, the product rounded once in `f64`, then rounded down: never more
+    than `delta`, since `f` is at most one;
   - the phase shown is `o.phase().0 + step`, wrapping for a looping clip. At `f = 0` it is the
     older phase and at `f = 1` the newer, bit for bit.
 - Otherwise the phase shown is the newer snapshot's.
@@ -346,17 +355,17 @@ in the older and the newer snapshot.
   (`lactose-anim`, "Presentation"). A `Client` world's rows get this rule over its snapshots as
   they are.
 
-**The pose's bound.** A palette entry in `f32` differs from the same rule evaluated in `f64`
-by at most `(8 d + 32) 2^-24` on each of the turn's nine entries, `d` the skeleton's depth (the
+**The pose's bound.** The test holds a palette entry in `f32` within `(8 d + 32) 2^-24` of the
+same rule evaluated in `f64` on each of the turn's nine entries, `d` the skeleton's depth (the
 most joints on a path from a top joint, the top joint counted), and that times `1 + 4 r` on
 each translation entry, `r` its reach (the longest sum of rest link lengths on such a path, a
-top joint's link its distance from the origin). Each composition rounds the turn by a few
-units of `2^-24`, the sampling, the blend and the palette's product add a fixed number more,
-and a translation's error is the turn's scaled by the distances it is applied to. For the
-walker (`lactose-scene-gen`, "The characters"), `d` is 11 and `r` 2.2721 m: 7.15e-6 on the turn
-and 7.22e-5 on the translation. The worst measured, over 2,046 palettes at every phase and
-blend of the reference test, is 1.70e-6 on the turn and 1.36e-6 on the translation; at rest,
-2.38e-7. At rest, with no clip, every entry is the identity's within the bound.
+top joint's link its distance from the origin). Each composition rounds the turn by a few units
+of `2^-24`, the sampling, the blend and the palette's product add a fixed number more, and a
+translation's error is the turn's scaled by the distances it is applied to. For the walker
+(`lactose-scene-gen`, "The characters"), `d` is 11 and `r` 2.2721 m: 7.15e-6 on the turn and
+7.22e-5 on the translation. The worst measured, over 2,046 palettes at every phase and blend of
+the reference test, is 1.70e-6 on the turn and 1.36e-6 on the translation; at rest, 2.38e-7. At
+rest, with no clip, every entry is the identity's within the bound.
 
 **Threads and memory**
 
@@ -427,8 +436,8 @@ render kinds" and "The pose" fails one of them when it is removed.
 | A pose equals a reference evaluated from the clip's keys | `pose.rs`, `the_pose_is_the_reference_at_every_phase_and_blend`: the test's own `f64` code, written from "The pose", composes the walker's rests from `lactose-scene-gen`'s values, inverts the binds, turns the top joint, samples each clip's keys and blends; the palettes made from the walker as `Character::cook()` cooks it are held to it within "The pose's bound" at phase zero, each frame, each interval's midpoint, one unit below a looping clip's wrap and `Phase::END` of the one-shot, and at blends between two looping clips and between a looping clip and the one-shot, at weights 1, 3/4, 1/2 and 1/4 and after the blend ends; and on a copy of the idle clip whose every other frame is negated, so consecutive keys differ in sign. It prints the bound and the worst measured |
 | At rest | `a_palette_at_rest_is_the_identity`: the walker before its first advance, and the knight's render skeleton, every entry the identity's within the bound |
 | The reach (D176) | `every_skinned_vertex_is_within_the_meshs_radius`: at every phase of the reference test and at blend weights 0, 1/2 and 1, every vertex of the walker's mesh skinned by the reference in `f64`, its weights its bytes over 255, lies within `Mesh::radius` (the farthest at 2.1303 m of 2.3678 m) |
-| The phase a frame shows | `pose/rows.rs`: a character posed from the newer snapshot; its phase interpolated over a pair one tick apart and several, across a looping clip's wrap, and to `Phase::END` of a one-shot, fractions zero and one the older and the newer phase bit for bit; none across a cut, a state change or a re-entry, nor for a state written whole, as a replicated one is, whose ticks follow the older's; the newer shown for a row held between the two, one the older lacks, one unset in the older, and one whose older count is zero (a state entered on a tick its clip was missing); a blending row's outgoing side the newer's at every fraction |
-| Which rows are posed | `pose/rows.rs`: a row without a mesh or without a rig passed over uncounted; each reason a row is left out counted apart. `pose.rs`: `insert` refusing a clip of another skeleton and of another joint count, each naming the state, and replacing a pair; a removed pair's rows left out and counted; an empty table counting every character out |
+| The phase a frame shows | `pose/rows.rs`: a character posed from the newer snapshot; its phase interpolated over a pair one tick apart and several, across a looping clip's wrap, and to `Phase::END` of a one-shot, fractions zero and one the older and the newer phase bit for bit; none across a cut, a state change or a re-entry, nor for a state written whole, as a replicated one is, whose ticks follow the older's; the newer shown for a one-shot whose newer phase is below its older in one state with its ticks following (a slower row's state written whole, and a one-shot render clip over a looping sim clip across its wrap), for a row held between the two, one the older lacks, one unset in the older, and one whose older count is zero (a state entered on a tick its clip was missing); a blending row's outgoing side the newer's at every fraction; the fraction clamped, NaN, infinity and two shown as one and -0.5 and negative infinity as zero |
+| Which rows are posed | `pose/rows.rs`: a row without a mesh or without a rig passed over uncounted; each reason a row is left out counted apart. `pose.rs`: `insert` refusing a skeleton `validate` refuses, naming the skeleton, and a clip `validate` refuses, a clip of another skeleton and one of another joint count, each naming the state, and replacing a pair; a refused clip leaving the pair's rig as it was, posed as before; a removed pair's rows left out and counted; an empty table counting every character out |
 | The hand-over | `pose.rs`: a recording closure sees each palette once, ascending by key, under the world's kind; a closure answering `ResourceExhausted` at each palette in turn stops there, with `handed` and `exhausted` counted and no call after; another error is returned |
 | Threads | `four_workers_pose_what_one_does_bit_for_bit`: more rows than three batches, so the pose forks; on four workers the palettes are the bits one worker makes, at every snapshot |
 | Nothing of it is read by the simulation (architecture section 17) | The tiers: a backend crate, which no foundation or game crate may name, and in `[server_denylist]`: `cargo xtask tiers`. The boundary: outside `[lint_file_carriers]`, registering nothing in a world: `cargo xtask boundary`. No simulation read: neither kind is a `SimulationAsset`, and two `compile_fail` doctests of the crate root, `PinnedTable::get` of an `AssetRef<RenderSkeleton>` and of an `AssetRef<RenderClip>`, do not build (the workspace's doctests go from 35 to 37). No write back: the pose takes the pair by shared reference, writes no component and publishes nothing |

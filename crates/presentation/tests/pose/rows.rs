@@ -9,6 +9,7 @@ use lactose_core::StableKey;
 use lactose_math::Scalar;
 use lactose_presentation::{PoseCounts, RenderRig};
 use lactose_renderer::BoneTransform;
+use lactose_scene_gen::Character;
 
 use super::reference::{Bound, Reference, Shown, Worst};
 use super::world::{
@@ -50,10 +51,16 @@ impl Fixture {
 
     /// A world whose [`play`] machine is `machine`, and no character.
     fn empty(machine: StateMachine) -> Self {
+        Self::empty_over(machine, Library::walker)
+    }
+
+    /// A world whose [`play`] machine is `machine`, over the sim assets `library` makes of
+    /// the walker, and no character.
+    fn empty_over(machine: StateMachine, library: fn(&Character) -> Library) -> Self {
         let walker = Walker::cooked();
         let reference = Reference::walker(&walker.character);
         let bound = Bound::of(reference.depth, reference.reach);
-        let mut world = Characters::new(1, Library::walker(&walker.character));
+        let mut world = Characters::new(1, library(&walker.character));
         world.machine(&walker, play(), machine);
         Self { walker, reference, bound, world }
     }
@@ -259,6 +266,71 @@ fn a_state_changed_with_its_ticks_following_shows_the_newer() {
     assert_eq!(fixture.now(), (Some(WALK), Phase(3 * walk)));
     fixture.shows_the_newer();
     fixture.shows_phase(1.0, WALK, 3 * walk);
+}
+
+/// A one-shot whose newer phase is below its older one, in one state with its ticks
+/// following, shows the newer phase at every fraction. Here the watched row, waving, is
+/// given before the newer publication the state of a slower row beside it, a tick further
+/// into the wave and so at a lower phase.
+#[test]
+fn a_one_shot_whose_newer_phase_is_below_the_older_shows_the_newer() {
+    let mut fixture = Fixture::empty(machine(1.0, WAVE, Vec::new()));
+    let slow = machine_ref("test/slow-wave.machine");
+    fixture.world.machine(&fixture.walker, slow, machine(0.5, WAVE, Vec::new()));
+    let beside = key(2);
+    fixture.world.spawn(watched(), play(), Some(MESH));
+    fixture.world.spawn(beside, slow, Some(MESH));
+    fixture.world.publish();
+    fixture.world.advance(3);
+    let older = fixture.world.state(watched());
+    assert_eq!((older.state(), older.ticks_in_state()), (Some(WAVE), 3));
+    fixture.world.step();
+    let slower = fixture.world.state(beside);
+    assert_eq!((slower.state(), slower.ticks_in_state()), (Some(WAVE), 4));
+    assert!(slower.phase().0 < older.phase().0, "{:?} {:?}", slower.phase(), older.phase());
+    *fixture.world.world_mut().get_mut(watched()).expect("a character") = slower;
+    fixture.world.publish();
+    fixture.shows_the_newer();
+    fixture.shows_phase(1.0, WAVE, slower.phase().0);
+}
+
+/// A state whose sim clip loops while its render clip is a one-shot (`README.md`, "Which
+/// rows are posed"): across the sim clip's wrap the newer phase is below the older, and the
+/// frame shows the newer at every fraction.
+#[test]
+fn a_one_shot_render_clip_over_a_looping_sim_clip_shows_the_newer_across_its_wrap() {
+    let library = |character: &Character| Library::walker(character).looping(character, WAVE);
+    let mut fixture = Fixture::empty_over(machine(1.0, WAVE, Vec::new()), library);
+    fixture.world.spawn(watched(), play(), Some(MESH));
+    fixture.world.publish();
+    let rate = fixture.rate(WAVE);
+    let ticks = fixture.walker.character.clips()[usize::from(WAVE)].ticks;
+    fixture.world.advance(ticks - 1);
+    let older = rate.wrapping_mul(ticks - 1);
+    fixture.world.advance(2);
+    let newer = rate.wrapping_mul(ticks + 1);
+    assert_eq!(fixture.now(), (Some(WAVE), Phase(newer)));
+    assert!(newer < older, "the pair is across the sim clip's wrap");
+    fixture.shows_the_newer();
+    fixture.shows_phase(1.0, WAVE, newer);
+}
+
+/// The fraction is clamped as `interpolate` clamps it: NaN, infinity and two are one, and
+/// -0.5 and negative infinity zero.
+#[test]
+fn the_fraction_is_clamped_to_zero_to_one_and_nan_is_one() {
+    let mut fixture = Fixture::new(machine(1.0, IDLE, Vec::new()));
+    fixture.world.advance(2);
+    fixture.world.advance(1);
+    let one = fixture.palette(1.0);
+    let zero = fixture.palette(0.0);
+    assert!(one != zero, "the two snapshots' phases differ");
+    for fraction in [f32::NAN, f32::INFINITY, 2.0] {
+        assert!(fixture.palette(fraction) == one, "{fraction} is not shown as one");
+    }
+    for fraction in [-0.5, f32::NEG_INFINITY] {
+        assert!(fixture.palette(fraction) == zero, "{fraction} is not shown as zero");
+    }
 }
 
 /// A row held between the two (its clip missing from the region for a tick), whose ticks

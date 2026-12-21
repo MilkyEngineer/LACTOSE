@@ -157,21 +157,18 @@ impl Library {
         let mut library = Self { entries: Vec::new() };
         library.add(SKELETON, Skeleton { bones: vec![bone], sockets: Vec::new() });
         for (index, clip) in (0u16..).zip(character.clips()) {
-            let frames = if clip.looping { 1 } else { 2 };
-            let sim = Clip {
-                skeleton: SKELETON,
-                duration_ticks: clip.ticks,
-                frames,
-                looping: clip.looping,
-                bones: 1,
-                samples: vec![BonePose::new(Vec3::ZERO, Quat::IDENTITY); frames as usize],
-                root: Vec::new(),
-                events: Vec::new(),
-            };
+            let sim = sim(clip.ticks, clip.looping);
             library.add(sim_clip(index, false), sim.clone());
             library.add(sim_clip(index, true), sim);
         }
         library
+    }
+
+    /// The library with state `state`'s sim clip looping, whatever its render clip's mark.
+    pub fn looping(mut self, character: &Character, state: u16) -> Self {
+        let ticks = character.clips()[usize::from(state)].ticks;
+        self.add(sim_clip(state, false), sim(ticks, true));
+        self
     }
 
     /// Publishes `asset` under `reference`, in place of what it held.
@@ -190,6 +187,21 @@ impl Library {
             .map(|id| (id, version()))
             .collect();
         PinnedTable::pin(&Store(&self.entries), &table).ready().expect("every asset is ready")
+    }
+}
+
+/// A sim clip of the one bone at rest, `ticks` long.
+fn sim(ticks: u32, looping: bool) -> Clip {
+    let frames = if looping { 1 } else { 2 };
+    Clip {
+        skeleton: SKELETON,
+        duration_ticks: ticks,
+        frames,
+        looping,
+        bones: 1,
+        samples: vec![BonePose::new(Vec3::ZERO, Quat::IDENTITY); frames as usize],
+        root: Vec::new(),
+        events: Vec::new(),
     }
 }
 

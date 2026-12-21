@@ -124,7 +124,7 @@ fn bytes_shorter_or_longer_than_their_count_holds_are_refused() {
     let mut longer = golden.clone();
     longer.push(0);
     assert_refused(RenderSkeleton::decode(&longer), ErrorKind::InvalidData, "bytes");
-    // A count the bytes cannot hold, refused before anything of its length is allocated.
+    // A count the bytes cannot hold.
     let mut counted = golden;
     counted[4..8].copy_from_slice(&word(u32::MAX));
     assert_refused(RenderSkeleton::decode(&counted), ErrorKind::InvalidData, "bytes");
