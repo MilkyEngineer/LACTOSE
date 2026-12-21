@@ -234,6 +234,33 @@ fn no_phase_is_interpolated_across_a_re_entry() {
     fixture.shows_phase(1.0, IDLE, 2 * rate);
 }
 
+/// A row whose state differs between the two though its ticks in the state grew by the ticks
+/// between them shows the newer phase at every fraction. Anim's step makes no such pair, but
+/// a state written whole can, as a replicated one is: here the watched row is given, before
+/// the newer publication, the state of a row spawned beside it that entered the walk when
+/// it entered the idle.
+#[test]
+fn a_state_changed_with_its_ticks_following_shows_the_newer() {
+    let mut fixture = Fixture::empty(machine(1.0, IDLE, Vec::new()));
+    let walking = machine_ref("test/walking.machine");
+    fixture.world.machine(&fixture.walker, walking, machine(1.0, WALK, Vec::new()));
+    let beside = key(2);
+    fixture.world.spawn(watched(), play(), Some(MESH));
+    fixture.world.spawn(beside, walking, Some(MESH));
+    fixture.world.publish();
+    fixture.world.advance(2);
+    assert_eq!(fixture.world.state(watched()).ticks_in_state(), 2);
+    fixture.world.step();
+    let walked = fixture.world.state(beside);
+    assert_eq!((walked.state(), walked.ticks_in_state()), (Some(WALK), 3));
+    *fixture.world.world_mut().get_mut(watched()).expect("a character") = walked;
+    fixture.world.publish();
+    let walk = fixture.rate(WALK);
+    assert_eq!(fixture.now(), (Some(WALK), Phase(3 * walk)));
+    fixture.shows_the_newer();
+    fixture.shows_phase(1.0, WALK, 3 * walk);
+}
+
 /// A row held between the two (its clip missing from the region for a tick), whose ticks
 /// in its state did not advance with the ticks, shows the newer phase.
 #[test]
