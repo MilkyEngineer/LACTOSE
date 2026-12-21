@@ -1715,8 +1715,13 @@ pool's format and then culled, compacted and drawn as any others.
   reach breaks the bound and the vertex may be culled in view; that is the caller's
   breach, and nothing detects it.
 - A static block names no mesh with bones: `admit` refuses one that does.
-- `pose` measures the cost of 256 characters as steering: 256 palettes, 256 dispatches,
-  and the output's bytes.
+- `pose` measured the host's side of 256 characters as steering
+  (`crates/presentation/README.md`, "Proof for milestone 3"): 256 walkers of 64 bones, a quarter
+  of them blending, posed in a median of 565 µs (647 µs at the 99th percentile) on one frame
+  worker of the M1 and in 206 µs (248 µs) on four, load averages 2.23 3.30 7.20 at the run's
+  start, and their palettes, 786,432 bytes a frame, handed to a closure in under 2 µs more. The
+  device's side is `skin`'s to measure: 256 dispatches of 76 groups of `shader::SKIN_GROUP` for
+  the walker's 4,864 vertices, and 39,845,888 bytes of output a frame.
 
 ### The heap
 
@@ -3443,7 +3448,7 @@ native Metal. The names are the lane's to choose; the mutation is what the lane 
 It also owes, as steering and not as bounds: `scene-impl`, the cost of `admit` for
 `field-500k`'s set and of `prepare`'s arrival copy at each `arrival_bytes`, the walk a
 retag makes over 100,000 held slots, and how a cycle of regions fragments each pool;
-`pose` and `skin`, 256 characters.
+`skin`, the dispatches of 256 characters, whose host side `pose` measured ("Skinning").
 
 **The frame's cost by stage** (`cull`, decision 5.1's band) was read on the M1 on native
 Metal without a validator, at 2560 by 1440 with no lighting, by the milestone 3 plan's

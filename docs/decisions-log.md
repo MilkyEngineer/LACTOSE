@@ -14470,3 +14470,111 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
   `measure-m3`, and its decisions 5.10, 5.11 and 5.14; D147, D172, D173, D175 and D178;
   verification rows 144 and 145, and the rows on a store's step, on `pinned`'s cost and on a
   held region whose set widens.
+
+**D186. `lactose-presentation` owns the render skeleton and render clip kinds, which `tools/cook` reads from a skinned glTF source with its keys as the frames and each link bounded at its rest length; it poses each character of a frame from a table the caller fills, at the phase the frame shows, and hands the palettes over through a closure; the generated walker carries the sim skeleton's marks, and its sim clips and machine are lane `anim-bytes`'s** (§5.3, §12.4, §13, §14, §17, `lactose-presentation`, `tools/cook`, `tools/scene-gen`, `lactose-renderer`, `lactose-present-api`, `lactose-anim`)
+- Why: the milestone 3 plan's row `pose` gives the render pose its kinds, their cook and the
+  walker, under D176's rule from a source to its kinds and its reach, and the three texts the
+  planner's rulings on `cook-mesh`'s review left `pose` (TEXT 6 on the binds and the stretch,
+  TEXT 8 on the rule, TEXT 9 on the characters' source); the planner ruled on the brief's open
+  questions before the lane began, and the coordinator confirmed each ruling.
+  - *Two kinds, `lactose-presentation`'s.* `RenderSkeleton`,
+    `AssetKind::from_name("presentation::render_skeleton")`, and `RenderClip`,
+    `presentation::render_clip`, each at format version 1, little-endian with no padding, their
+    golden bytes written by hand. The crate owns their types, bytes and loaders because it is
+    their one reader, and the renderer's kinds are the renderer's: it reads a palette, never a
+    skeleton. Neither implements `SimulationAsset`, so no code inside the determinism boundary
+    reads either (architecture section 14), and two `compile_fail` doctests hold it. A render
+    skeleton holds at most `Mesh::BONES_MAX` joints, its inverse binds checked against its rests
+    at load, so a skeleton made by hand cannot break the reach `Mesh::radius` is computed from.
+    `RenderRigs::insert` holds the handles it is given to the loaders' rules, so the pose meets
+    no skeleton or clip a loader would refuse.
+  - *Names, endings and dependencies.* `<stem>.render-skeleton`, depending on nothing, and
+    `<stem>.<name>.render-clip` for each entry of the source's `animations`, `<name>` its glTF
+    `name`, 1 to 64 bytes of lowercase letters, digits, `-` and `_`; a clip depends on its
+    render skeleton, the one ID its bytes name, and is loaded back with it. The clip's ending is
+    not `.clip`, so a simulation clip's processor takes `.clip` with no clash. A clip names a
+    skeleton and a skeleton nothing, so the cycle check meets no cycle. A source whose mesh
+    nodes name a skin cooks to both, read from the source alone; an animation in a source whose
+    mesh no skin moves is refused, not ignored. The knight gains
+    `characters/knight.render-skeleton`, and no existing asset's bytes, version or ID moves
+    (TEXT 8).
+  - *Inverse binds from the rests.* A joint's inverse bind transform is the exact inverse, in
+    `f64`, of its place at rest as the mesh kind composes it (`Places::world`, the numbers
+    `Mesh::radius` reads), never the source's `inverseBindMatrices`, which the mesh kind holds
+    to the rests within its bind tolerance. So a matrix moved within that tolerance cooks to the
+    same render skeleton, and the radius bounds every palette that turns the joints about their
+    rest pivots.
+  - *The keys are the frames.* Nothing is resampled: every sampler of an animation has the same
+    key times, strictly increasing and uniformly spaced, each within a thousandth of an interval
+    of its place; interpolation is `LINEAR` and outputs `FLOAT`. Anything else is refused
+    (`Unsupported`, "bake the animation at a fixed rate"). The cook then holds no resampler of
+    its own, and the pose samples the author's keys by `lactose-anim`'s rule.
+  - *The looping mark.* An animation loops where its `extras` holds `{"lactose": {"clip":
+    {"looping": true}}}`, under the source schema's rules for a node's mark; glTF has no looping
+    flag. A looping animation's last key must equal its first within `1e-4`, a rotation up to
+    its sign, and is dropped, so the frame after its last is frame zero, as in anim's looping
+    clip.
+  - *A longer link is bounded, not refused (TEXT 6's choice).* A scale key other than one is
+    refused, and scale is not stored. A translation key may lengthen a joint's link, its pivot's
+    distance from its parent joint's or a top joint's from the origin, measured in `f64` on the
+    source's numbers, to its rest length times `1 + 1e-6`; a longer one is refused, naming the
+    animation, the joint and the frame. An exporter's `f32` rounding of a translation equal to
+    the rest moves a link by about a sixteenth of that tolerance, which refusing every change
+    would refuse. A shorter link stays inside the reach, so a vertex skinned to a cooked clip
+    lies at most a millionth of the radius past `Mesh::radius`.
+  - *`lactose-presentation` names the renderer, and hands palettes over through a closure.*
+    The pose writes each palette as `&[BoneTransform]`, the renderer's type, and holds a
+    render skeleton to `Mesh::BONES_MAX`. It calls no function of the renderer and takes no
+    `Renderer`: a hand-over calls the caller's `FnMut(WorldKind, StableKey, &[BoneTransform])
+    -> Result<()>` once for each posed row in ascending key order, and the client passes
+    `Renderer::palette`. A `ResourceExhausted` stops the hand-over and counts that palette and
+    every one after it; any other error is returned. A palette type of the crate's own would
+    be copied into the renderer's each frame, 786,432 bytes for 256 characters of 64 bones,
+    since no safe code re-types a slice to `BoneTransform`; the type in `lactose-present-api`
+    would amend `scene-design`'s surface for no consumer. `crate-tiers.toml` allowed the edge
+    before the crate had a use for it. The README's "The library names nothing of the
+    renderer" is now said of `upload` alone, and no signature that stood changes. The closure
+    keeps the count's rule in one place a test reaches with no device.
+  - *A row's render assets come from a table the caller fills.* `AnimRig` names the machine and
+    the sim skeleton, and `MeshInstance` the mesh; nothing in a world names a render skeleton or
+    a render clip, and nothing is added to one. `RenderRigs` maps a machine and a mesh to the
+    mesh's render skeleton and a render clip for each state, as handles, and refuses at `insert`
+    a skeleton or clip its loader would refuse, and a clip of another skeleton or joint count. A
+    field on `MeshInstance` or a new component would put presentation's data in hashed,
+    replicated state and move every recorded stream that holds a mesh; a list of clips is no
+    fixed-size field, and one reference to a cooked pairing is a third kind the plan's row does
+    not name. A resolver closure that lends references cannot be kept from the pose's serial
+    pass to its forked batches without an allocation a frame. The pairing is code while the
+    machine is code (decision 5.13 of the milestone 3 plan).
+  - *The phase a frame shows.* Between two snapshots that are no cut, where the row is in one
+    state in both and its ticks in state grew by the ticks between them, the phase is the
+    older's plus the frame's fraction of the difference, rounded down, wrapping for a looping
+    clip; otherwise it is the newer's. The ticks rule excludes a state entered again and a
+    held row. A transition's outgoing phase and weight are the newer's, so a blend steps at
+    the tick rate. A character's root is drawn at the fraction, and a pose at the tick rate
+    would lag it by up to a tick. A remote character's phase from the interpolation buffer
+    is `lactose-net-host`'s still.
+  - *The simulation's side.* `pose` cooks no simulation kind: `lactose-anim`'s clip and state
+    machine have no processor and no public encoder, and their bytes are the simulation's
+    scalar, a determinism review this lane does not carry. The generated walker carries the
+    cook's mark on seven joints, one for each role and none with a body, so the skeleton's
+    reading as it stood cooks its sim skeleton, which an `AnimRig` names. The owner added lane
+    `anim-bytes` on 21 December 2026, after `pose` and beside `skin`: `tools/cook` gains public
+    encoders for `lactose-anim`'s clip and state machine, and the walker's sim clips and its
+    machine are built in code, encoded and given as cooked assets that no source holds;
+    `characters` waits on it.
+  - *The pose's bound and its cost.* The test holds the pose in `f32` within `(8 d + 32) 2^-24`
+    of the same rule in `f64` on each entry of a palette's turn, `d` the skeleton's depth, and
+    within that times `1 + 4 r` on each translation entry, `r` its reach: for the walker,
+    7.15e-6 and 7.22e-5, and the worst measured over 2,046 palettes 1.70e-6 and 1.36e-6. 256
+    walkers took 565 µs median on one frame worker of the M1 and 206 µs on four, as steering;
+    the dispatches' cost is `skin`'s.
+  - *What would change it.* A machine cooked from a source, which names each state's render clip
+    and fills the table from a cooked pairing; a consumer of palettes that may not name the
+    renderer, which moves `BoneTransform` to `lactose-present-api`; a blend whose steps show in
+    `characters`' frames, which interpolates the weight and the outgoing phase by the phase's
+    rule; a correction in a prediction world that moves a looping phase backwards (milestone 4),
+    which takes the shorter way round.
+- Driven by: the milestone 3 plan's row `pose` and its decision 5.13; D172's cooked kinds,
+  D176's rule from a source to its kinds and its reach, and D178's generated content; the
+  planner's rulings on the lane's brief, Q1 to Q11.

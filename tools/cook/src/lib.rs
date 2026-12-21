@@ -24,6 +24,8 @@ mod material;
 mod mesh;
 mod msl;
 mod region;
+mod render_clip;
+mod render_skeleton;
 mod scene;
 mod semantics;
 mod shader;

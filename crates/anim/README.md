@@ -654,8 +654,11 @@ never leaves loops forever.
 - Extract copies `AnimRig`, `AnimState` and `SimPose` beside the root `Transform`, at the
   end of the tick, so a limp character's extracted `SimPose` is the fitted one in a server
   world and empty in a prediction world. Presentation evaluates the render pose from the
-  state, its phase (`Phase::fraction`) and its blend (`AnimState::blend`) against the render
-  clips, which is its full pose evaluation; it places the sim bones and sockets by the root
+  state, its phase and its blend (`AnimState::blend`) against the render clips, which is its
+  full pose evaluation. It samples a clip by `Clip::sample`'s integer rule, a frame and a
+  fraction from the phase's bits, and never calls `Phase::fraction`; the phase a frame shows
+  between two snapshots is `lactose-presentation`'s (`crates/presentation/README.md`, "The
+  pose"). It places the sim bones and sockets by the root
   it interpolates through `SimPose::world` and `SimPose::socket`, so a weapon mesh sits
   where the simulation says the grip is and the render skeleton can be fitted to the sim
   feet and hands, or to the fallen ragdoll. A root-local pose interpolates correctly between

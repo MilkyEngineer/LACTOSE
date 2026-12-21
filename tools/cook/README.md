@@ -4,8 +4,9 @@ The asset cooker, binary `ricotta` (architecture sections 2 and 14): a directory
 authored sources cooked into one pack of SILO's format. From glTF sources, read by the
 cooker's own reader over serde_json, it cooks `lactose-anim`'s sim `Skeleton`, through a
 `Processor` of `asset-api`, and from milestone 3 `lactose-renderer`'s `Mesh`, `Material`
-and `Texture`, the textures from PNG images, by one rule from a source to its kinds
-("Several kinds from one source"). From milestone 2 it cooks `rhi-api`'s `CookedShader`,
+and `Texture`, the textures from PNG images, and `lactose-presentation`'s `RenderSkeleton`
+and `RenderClip` from a skinned mesh's skin and animations, by one rule from a source to its
+kinds ("Several kinds from one source"). From milestone 2 it cooks `rhi-api`'s `CookedShader`,
 one for each entry point of a Slang source and each target, compiled by the pinned Slang
 release and on macOS by Apple's `metal`, and checked on what they emitted ("The shader
 kind"). From milestone 3 it also cooks a scene source to its regions: each region's static
@@ -19,10 +20,11 @@ into one pack through `lactose-asset`'s `PackBuilder`.
 | Determinism boundary | outside |
 | Unsafe | none, `#![forbid(unsafe_code)]` in the library and the binary; architecture section 21 lists `tools/cook` for the FFI to Slang and compression libraries, and Slang runs as a subprocess instead: `SAFETY.md` |
 
-**Status: five kinds and a scene's regions, one pack per run.** The skeleton of milestone 1, the
-shader kind of milestone 2's `slang` row, the mesh, material and texture kinds of milestone 3's
-`cook-mesh` row, and a scene source's regions, milestone 3's `cook-region` row, with each
-region's collision, its `cook-collision` row. This file is the contract of the command line, the
+**Status: seven kinds and a scene's regions, one pack per run.** The skeleton of milestone 1,
+the shader kind of milestone 2's `slang` row, the mesh, material and texture kinds of milestone
+3's `cook-mesh` row, the render skeleton and render clip kinds of its `pose` row, and a scene
+source's regions, milestone 3's `cook-region` row, with each region's collision, its
+`cook-collision` row. This file is the contract of the command line, the
 source schema, the rule from a source to its kinds, the scene source and the rule from it to its
 regions, and the shader checks; the cooked pack set, the rule by which a process mounts what the
 cooker writes, is `lactose-asset`'s ("The cooked pack set" below).
@@ -117,7 +119,11 @@ four points, and changes none of them.
   source in which a node names a `mesh` cooks to its mesh, its mesh's materials and their
   textures ("The mesh kind", "The material kind", "The texture kind"). It also cooks to
   its skeleton where a node carries the mark under `extras.lactose`, or writes a key there
-  twice, which the skeleton's reading refuses ("The source schema").
+  twice, which the skeleton's reading refuses ("The source schema"). A source whose mesh nodes
+  name a skin also cooks to its render skeleton, and to a render clip for each entry of its
+  `animations` ("The render skeleton kind", "The render clip kind"); an animation in a source
+  whose mesh no skin moves is refused. The characters' source is one `.gltf` holding the skinned
+  mesh, its skin and its `animations`; the render skeleton and the clips are read from it.
 - **Each asset's name, and so its ID.** The source's path below `SOURCES`, its `.gltf`
   replaced: `.skeleton`; `.mesh`; `.<i>.material` for the glTF material of index `i`, and
   `.default.material` for glTF's default material, which a primitive with no `material`
@@ -126,13 +132,17 @@ four points, and changes none of them.
   use reads it in ("The texture kind"). Two materials, of one source or of two, that use
   one image in one format name one texture, which the cook writes once. Every ID is
   `AssetId::from_name` of the name, and a name claimed twice is refused. A later kind
-  takes an ending of its own.
+  takes an ending of its own. The render skeleton's is `.render-skeleton`, and a render clip's
+  `.<name>.render-clip`, `<name>` its animation's `name`.
 - **Each kind's bytes are a function of what its own reading reads.** A kind's asset has
   the same bytes, version and ID whether or not the source holds another kind. The
   knight's skeleton is the same with its mesh node and without it, and its mesh the same
   with its marks and without them (`tests/mesh.rs`). The skeleton's reading reads the
   nodes, their marks and the skins' joints. The mesh's reads the mesh nodes, their
-  meshes, the skin and the buffers. Neither reads what the other writes.
+  meshes, the skin and the buffers. Neither reads what the other writes. The render skeleton's
+  reads the skin the mesh nodes name, its joints and the nodes from each joint to the top of the
+  tree, and no buffer; a render clip's reads those and the `animations`, their channels,
+  samplers, accessors and buffers, and each animation's mark. No kind reads what another writes.
 - **Dependencies, and the cycle check.** A mesh depends on its materials, and a material
   on its textures, as sets (`crates/renderer/README.md`, "Cooked kinds"). A skeleton and
   a texture depend on nothing. Each asset is loaded back through its kind's loader, with
@@ -220,8 +230,8 @@ is written twice, or is neither `null` nor an index, is refused, naming the node
   primitive's.
 - **Skin.** Every mesh node has one skin, or none does; mixed are refused. `bones` is the
   skin's joint count, 1 to `Mesh::BONES_MAX`, and a skin vertex's joints index the skin's
-  `joints` in order. The render skeleton of lane `pose` binds them, with inverse bind
-  transforms taken from the joints' rest transforms. This kind reads the source's
+  `joints` in order. The render skeleton binds them ("The render skeleton kind"), its inverse
+  bind transforms taken from the joints' rest transforms. This kind reads the source's
   `inverseBindMatrices` only to check them against those transforms, so the tolerance is
   of the source and never enters the radius. A skin with none has the identity for each,
   as glTF has it. Each joint's place at rest in the source's root space, times its inverse
@@ -251,7 +261,8 @@ is written twice, or is neither `null` nor an index, is refused, naming the node
   joint's chain. The chain is the rest distances from the joint to its parent's pivot, and
   so on to the top node, and from the top node's pivot to the origin. That is the farthest
   any turn of the joints about their pivots carries the vertex, links held at their rest
-  lengths. A clip that moves a joint away from its parent is `pose`'s to bound.
+  lengths. A render clip holds every link to its rest length within a millionth of it ("The
+  render clip kind"), so a vertex it moves lies at most that part of the radius past it.
 
 ## The material kind
 
@@ -287,6 +298,95 @@ material.
   magic, is refused (`Unsupported`), telling the author to export a PNG (D176). So is an
   image in a buffer view. An ending in another case, `.PNG`, is refused with its rename,
   as a source's is.
+
+## The render skeleton kind
+
+A source whose mesh nodes name a skin cooks to one `RenderSkeleton`, of
+`presentation::render_skeleton` at format version 1, named `<source path without
+.gltf>.render-skeleton`, with no dependency. Its type, its bytes and its refusals at load are
+`lactose-presentation`'s ("The render kinds"); this section is the reading. The committed knight
+is skinned, so it cooks to `characters/knight.render-skeleton` beside its skeleton, mesh and
+material, none of whose bytes, versions or IDs moves.
+
+- **What it reads.** The skin the mesh nodes name (the mesh kind refuses two), its `joints`,
+  and each node from a joint up to the top of the tree, under the glTF reader's rules, which
+  hold every node it composes to no scale and to a matrix's checks. It reads no buffer, no
+  `inverseBindMatrices`, no mark and no animation.
+- **The joints.** In the skin's `joints` order: joint `i` is palette entry `i` and skin-vertex
+  joint index `i`. A joint's parent is its nearest node above that is a joint, which must be
+  listed before it; a joint with none above is a top joint.
+- **The rest.** A joint's own transform, parent-local. A top joint's is composed with every
+  node above it to the top of the tree, then turned half a turn by `space::to_engine_frame`
+  ("The engine's frame"): the kind's one value in root space. A rotation is made unit in
+  `f64` and every value narrowed once to `f32`, a negative zero written as `+0`.
+- **The inverse bind transform.** The exact inverse, in `f64`, of the joint's place at rest in
+  the source's root space, the mesh kind's own (`Places::world`, the numbers its reach reads),
+  turned half a turn; then narrowed once. The source's `inverseBindMatrices` are never read for
+  it: the mesh kind holds them to the rests within its bind tolerance ("The mesh kind",
+  "Skin"), so a matrix moved within that tolerance cooks to the same render skeleton, and
+  `Mesh::radius` bounds every palette that turns the joints about their rest pivots.
+- **Refused**, each naming the node by index and name: a joint listed twice (`InvalidData`); a
+  joint listed before its parent joint (`Unsupported`, "list each joint after its parent");
+  and a node that is not a joint lying between a joint and its nearest joint above
+  (`Unsupported`, "make it a joint, or apply it to its child"). Nodes above a top joint are
+  composed into its rest.
+- **Its bytes are its own reading's.** They are unchanged by the mesh's primitives, the
+  source's `inverseBindMatrices` within the bind tolerance, its marks and its `animations`.
+
+## The render clip kind
+
+Each entry of the `animations` of a source whose mesh nodes name a skin cooks to one
+`RenderClip`, of `presentation::render_clip` at format version 1, named `<source path without
+.gltf>.<name>.render-clip` for the animation's `name`. It depends on the source's render
+skeleton, the one ID its bytes name, and is loaded back with it. Its type, its bytes and its
+refusals at load are `lactose-presentation`'s ("The render kinds"). A clip names a skeleton and
+a skeleton nothing, so the cycle check still meets no cycle. An animation in a source whose
+mesh has no skin is refused (`Unsupported`): a node's own animation is not cooked, refused
+rather than ignored. A source with no mesh node reads no `animations`.
+
+- **What it reads.** What the render skeleton's reading reads, and besides the `animations`,
+  their channels and samplers, the samplers' accessors and buffers, and each animation's mark.
+  Every other property of an animation is ignored.
+- **The name.** Required: 1 to 64 bytes of lowercase ASCII letters, digits, `-` and `_`, and
+  no two animations of a source share one (`InvalidData`).
+- **The mark.** An animation is looping where its `extras` holds `{"lactose": {"clip":
+  {"looping": true}}}`, and a one-shot otherwise. The source schema's rules hold for it as for
+  a node's mark: objects only, no unknown key, no key written twice.
+- **The keys are the frames: nothing is resampled.** Every sampler of an animation has the
+  same key times, strictly increasing and uniformly spaced, each within a thousandth of an
+  interval of its place on the grid of the first and the last; otherwise the animation is
+  refused (`Unsupported`, "bake the animation at a fixed rate"). Interpolation is `LINEAR`
+  (absent means `LINEAR`); `STEP` and `CUBICSPLINE` are refused (`Unsupported`, "bake
+  LINEAR"). Outputs are `FLOAT`: a normalised integer rotation is refused. A one-shot of `k`
+  keys has `k` frames, and one key is refused. A looping animation's last key must equal its
+  first within `1e-4` on each component, a rotation up to its sign, and is dropped: `k - 1`
+  frames, the sample after the last frame frame zero, as for anim's looping clip. A looping
+  animation of one key is refused.
+- **Channels.** A joint with no channel for a path holds its rest in every frame. A channel on
+  a node that is not a joint of the skin, a channel with no `target.node`, and the `weights`
+  path are refused (`Unsupported`); two channels of one node and path are refused
+  (`InvalidData`), as is an animation of no channel. A rotation is held to `UNIT_TOLERANCE`
+  (`InvalidData`), made unit in `f64` and narrowed once. A top joint's samples are composed
+  with the nodes above it and turned half a turn, exactly as its rest is.
+- **Scale and stretch** (D176's reach). A scale key other than one, by the reader's rule, is
+  refused (`Unsupported`); scale is not stored. A translation key is bounded, not refused: in
+  each frame a moved joint's link, its pivot's distance from its parent joint's pivot or a top
+  joint's from the origin, measured in `f64` on the source's numbers, may be at most its link
+  at rest times `1 + 1e-6`. An exporter's `f32` rounding of a translation equal to the rest
+  moves a link by about a sixteenth of that, and a millionth is no visible stretch. A link shorter
+  than at rest stays inside the reach, which assumes links held at their rest lengths ("The
+  mesh kind", "Radius"); so a vertex skinned to a cooked clip lies at most a millionth of the
+  radius past `Mesh::radius`. A longer link is refused (`Unsupported`), naming the animation,
+  the joint and the frame.
+- **Determinism.** Every value is read and composed in `f64` with the operations
+  "Determinism" allows, and narrowed once, a negative zero written as `+0`.
+- **Its bytes are its own reading's.** A clip's bytes are unchanged by the mesh's primitives
+  and the source's other animations; the mesh's, the material's and the sim skeleton's are
+  unchanged by its `animations`.
+- **Refused**, each naming the animation by index and name, and the channel by its index where
+  one is at fault, besides the above: a sampler, accessor or node past its list, an
+  interpolation or a path glTF does not name (`InvalidData`), and an output whose values are
+  not its keys times their components (`InvalidData`).
 
 ## The texture kind
 
@@ -738,12 +838,14 @@ For the skeleton it reads only each node's `name`, `children`, `translation`, `r
 `scale`, `matrix` and `extras`, and each skin's `joints`. For a mesh it reads besides
 what "The mesh kind" and "The material kind" list. Every other property is ignored, scenes
 included: every node without a parent is a root of the walk. A skeleton's rest poses are its
-nodes' transforms, so the skeleton's reading needs no buffer data: inverse bind matrices
-and animation data are not read. A source that names no mesh cooks with its `.bin`
-missing. A source that names a mesh reads its buffers. The committed knight's
+nodes' transforms, so the skeleton's reading needs no buffer data: it reads no inverse bind
+matrix and no animation. A source that names no mesh cooks with its `.bin` missing, its
+`animations` unread. A source that names a mesh reads its buffers. The committed knight's
 `knight.bin` holds its inverse bind matrices, which the mesh kind reads to hold the mesh
-bound at rest ("The mesh kind", "Skin"), and its mesh. A
-binary glTF is refused by its name and, under a `.gltf` name, by its magic.
+bound at rest ("The mesh kind", "Skin"), and its mesh. The render skeleton's reading reads
+no buffer, and the render clips' reading reads its animations' keys from the buffers ("The
+render skeleton kind", "The render clip kind"). A binary glTF is refused by its name and,
+under a `.gltf` name, by its magic.
 
 Every object the reader reads is read only when written as a JSON object: the document,
 `asset`, each node and each skin, and every object of the mark ("The source schema"). An
@@ -847,8 +949,10 @@ which the clip processor will share, applied to what is expressed in the asset's
 space and to nothing parent-local. Of a skeleton that is the root bone's rest pose alone:
 every other rest, every socket offset, every collider's offset and rotation and every
 joint's anchors and axis are in a bone's space, which turns with the root. Of a clip it will
-be the root bone's samples and the root track. The turn negates and exchanges components
-and rounds nothing.
+be the root bone's samples and the root track. The render skeleton's and the render clips'
+readings share the function now: of them it is a top joint's rest, its inverse bind
+transform and its samples, each composed with the nodes above the joint first. The turn
+negates and exchanges components and rounds nothing.
 
 ## The byte form
 
@@ -925,9 +1029,10 @@ the SPIR-V and MSL of two hosts, and loads the macOS host's metallibs.
 
 ## Not in this crate yet
 
-- The other kinds: the render skeleton, clips and state machines from glTF skins,
-  animations and the machine's source (lane `pose`), terrain (architecture section 2's
-  list), and `.glb`.
+- The other kinds: `lactose-anim`'s sim clip and state machine, from glTF animations and
+  the machine's source, which are not `pose`'s: its two kinds are the render skeleton and
+  the render clip above (`crates/anim/README.md`, "Not in this crate yet"; decision 5.13
+  of the milestone 3 plan); terrain (architecture section 2's list); and `.glb`.
 - Of a scene: a placement of a skinned mesh as a static instance, which the block cannot
   draw; a component on a row beyond its transform and its mesh; a moving placement's scale;
   a region's terrain; a collision stated for a placement and not for its mesh, and a mesh
@@ -984,6 +1089,14 @@ the SPIR-V and MSL of two hosts, and loads the macOS host's metallibs.
 | Two cooks of a scene with the key, and one with every object's keys reversed, are equal; an empty `collision`, or one that lists only a mesh no static placement names, gives the bytes of no key, and the list's order changes no byte | `tests/region.rs`, `the_collision_key_changes_no_byte_it_does_not_place` |
 | Pieces whose surfaces differ are refused; pieces of one surface are concatenated in order with their indices offset | `src/region/collision.rs`, `pieces_whose_surfaces_differ_are_refused` |
 | `lactose-scene-gen`'s `wall` cooks each of its two regions to one collision, golden | `tools/scene-gen/README.md`, "Proof for milestone 3" |
+| The knight cooks to its render skeleton, its six joints worked out by hand from `knight.gltf` (two nodes above the top joint composed into its rest, the half turn, a branch), golden by its published version, with no dependency; its mesh, material and sim skeleton keep their goldens, run unchanged, and the name lists gain `characters/knight.render-skeleton` | `tests/render.rs`, `the_knights_render_skeleton_is_its_six_joints`; `tests/mesh.rs`, `the_knight_cooks_to_its_skeleton_its_mesh_and_its_material`, `a_skeleton_and_a_mesh_have_the_bytes_each_has_alone`; `tests/skeleton.rs` |
+| A clip added to the knight in memory (two frames, `chest` turned half a turn about z, `hips` translated to its rest) cooks to its two frames, golden by its published version, depending on the render skeleton alone | `tests/render.rs`, `a_knight_clip_is_its_frames` |
+| Each render kind's bytes are its own reading's: the render skeleton's unchanged by the mesh's primitives, an inverse bind matrix moved within the bind tolerance, the marks and the animations; a clip's by the mesh's primitives and another animation; the mesh's, the material's and the sim skeleton's by the animations | `tests/render.rs`, `each_kinds_bytes_are_its_own_readings` |
+| A skinned source with an animation cooks to the same bytes twice and with every object's keys written in reverse | `tests/render.rs`, `a_render_source_cooks_to_the_same_bytes_with_its_keys_reversed` |
+| Each refusal of the render skeleton's and the render clips' readings, by its kind and its message: a joint listed twice, a joint before its parent, a node between joints; no name, a capital, 65 bytes, an empty name, a name two animations share; a mark of an unknown key, as an array, of no boolean; two input accessors, key times not uniform and decreasing; `STEP`, `CUBICSPLINE`; a normalised integer rotation; a one-shot of one key, a looping clip of one key, a looping clip not closed; a channel on a node not a joint, with no node, the path `weights`, two channels of one node and path; no channel, a sampler past the samplers, an interpolation glTF does not name, values not the keys times their components, a path glTF does not name, a node past the nodes; a rotation not unit; a scale not one; a link longer than at rest, of a joint and of a top joint. An animation of a mesh with no skin is refused | `tests/render.rs`, `each_refusal_of_a_render_source`, `an_animation_of_an_unskinned_mesh_is_refused` |
+| The bounded stretch: a joint turned and translated at its rest link length, a top joint moved about the origin at its rest distance, and a link one plus half the tolerance long each cook | `tests/render.rs`, `a_link_at_its_rest_length_cooks` |
+| A looping clip whose last rotation is its first negated, a whole turn of `chest` about z over three keys, cooks to two frames | `tests/render.rs`, `a_looping_clip_closed_on_the_negated_rotation_cooks` |
+| `lactose-scene-gen`'s walker cooks to its mesh, material, render skeleton, three render clips and sim skeleton, each loaded through its loader | `tools/scene-gen/README.md`, "Proof for milestone 3" |
 | Row 136: one call of `MeshLoader` on a mesh of three levels of 1,024, 128 and 16 triangles and on a stated mesh of 65,536 vertices, and of `TextureLoader` on sRGB textures of 512, 1,024, 2,048 and `Texture::SIDE_MAX`, 4,096, texels a side with their mips: the kind's loader's `load` alone, the store's synchronous call, against the 0.5 ms slice | `tests/mesh.rs`, `the_mesh_kind_loads_against_the_slice`; `tests/texture.rs`, `the_texture_kind_loads_against_the_slice`; with `--run-ignored only --release --no-capture` |
 
 ## Proof for milestone 2

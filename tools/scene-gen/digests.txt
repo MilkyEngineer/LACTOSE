@@ -1,6 +1,8 @@
 # The digest of each source of each scene, files and values (README.md, "Digests").
 # Written by the test `digests::each_source_hashes_to_its_checked_in_digest`, which
 # prints this file whole where a digest differs.
+characters characters/walker.bin 0x3212d05b357b5531
+characters characters/walker.gltf 0xacf88c519ac71116
 field-500k field.scene 0xe5ad16ed8dd0b162
 field-500k field/mesh-00.bin 0x3401f4a1abd0c622
 field-500k field/mesh-00.gltf 0x1181949777795104

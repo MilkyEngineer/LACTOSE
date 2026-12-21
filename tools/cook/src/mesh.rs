@@ -12,7 +12,7 @@ use lactose_renderer::{
 use serde::Deserialize;
 
 use crate::geometry::{Geometry, Primitive};
-use crate::gltf::{Document, invalid};
+use crate::gltf::{Document, Hierarchy, invalid};
 use crate::json::{self, MARK};
 use crate::material::{self, ReadMaterial};
 use crate::space::{Affine, turn_to_engine_frame};
@@ -25,6 +25,8 @@ pub(crate) const MESH: &str = ".mesh";
 pub(crate) struct ReadMesh {
     pub(crate) mesh: Mesh,
     pub(crate) materials: Vec<(String, ReadMaterial)>,
+    /// The skin every mesh node names, or `None` for a mesh no skin moves.
+    pub(crate) skin: Option<usize>,
 }
 
 /// The mesh of the source at `source` below the sources, whose name without `.gltf` is
@@ -48,9 +50,7 @@ pub(crate) fn read(
         ));
     }
     let hierarchy = document.hierarchy()?;
-    let mut places =
-        Places { document, parents: Vec::new(), world: vec![None; document.nodes.len()] };
-    places.parents = (0..document.nodes.len()).map(|node| hierarchy.parent(node)).collect();
+    let mut places = Places::new(document, &hierarchy);
     let nodes: Vec<usize> = hierarchy
         .preorder
         .iter()
@@ -159,21 +159,28 @@ pub(crate) fn read(
             (material::name(stem, key), material)
         })
         .collect();
-    Ok(ReadMesh { mesh, materials })
+    Ok(ReadMesh { mesh, materials, skin: skins[0] })
 }
 
 /// The world transforms of a source's nodes, each composed once, as a mesh node and a
-/// joint need them.
-struct Places<'a> {
+/// joint need them: the render skeleton's inverse binds are their inverses, so `Mesh::radius`
+/// and every palette read the same numbers (`README.md`, "The render skeleton kind").
+pub(crate) struct Places<'a> {
     document: &'a Document,
     parents: Vec<Option<usize>>,
     world: Vec<Option<Affine>>,
 }
 
-impl Places<'_> {
+impl<'a> Places<'a> {
+    /// The places of `document`'s nodes, whose forest is `hierarchy`, none yet composed.
+    pub(crate) fn new(document: &'a Document, hierarchy: &Hierarchy) -> Self {
+        let parents = (0..document.nodes.len()).map(|node| hierarchy.parent(node)).collect();
+        Self { document, parents, world: vec![None; document.nodes.len()] }
+    }
+
     /// `node`'s transform in the source's root space: its own and every ancestor's,
     /// composed root first.
-    fn world(&mut self, node: usize) -> Result<Affine> {
+    pub(crate) fn world(&mut self, node: usize) -> Result<Affine> {
         let mut chain = vec![node];
         while let Some(parent) = self.parents[*chain.last().expect("a node")] {
             if self.world[parent].is_some() {

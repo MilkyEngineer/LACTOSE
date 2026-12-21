@@ -91,6 +91,7 @@ fn the_knight_cooks_to_its_skeleton_its_mesh_and_its_material() {
         [
             "characters/knight.default.material",
             "characters/knight.mesh",
+            "characters/knight.render-skeleton",
             "characters/knight.skeleton"
         ]
     );
@@ -136,7 +137,7 @@ fn a_skeleton_and_a_mesh_have_the_bytes_each_has_alone() {
     ];
     let (_, mesh) = cooked(&env, "mesh", &mesh);
     let names: Vec<&str> = mesh.iter().map(|asset| asset.name.as_str()).collect();
-    assert_eq!(names, ["knight.default.material", "knight.mesh"]);
+    assert_eq!(names, ["knight.default.material", "knight.mesh", "knight.render-skeleton"]);
     assert_eq!(mesh[1], *published(&both, "knight.mesh"));
     assert_eq!(mesh[0], *published(&both, "knight.default.material"));
 }

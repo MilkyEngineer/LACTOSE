@@ -5,7 +5,9 @@
 
 mod camera;
 mod common;
+mod cooked;
 mod cost;
 mod events;
 mod interpolation;
+mod pose;
 mod remote;

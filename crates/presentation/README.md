@@ -4,7 +4,9 @@ The presentation schedule (architecture sections 5.3 and 13): what runs once a r
 a world's presentation snapshot. It interpolates between the snapshot pair, places the camera
 rig's pivot and boom, samples every remote entity of a client's replicated world from the
 interpolation buffer in one batch call and writes the placements through the renderer's
-ring, and hands the frame's presentation events to a sink, each once.
+ring, and hands the frame's presentation events to a sink, each once. It poses each character
+of the snapshot from its render clips as a palette of bone transforms and hands the palettes to
+the caller, and it owns the two kinds the pose reads: the render skeleton and the render clip.
 
 | | |
 |---|---|
@@ -13,13 +15,16 @@ ring, and hands the frame's presentation events to a sink, each once.
 | Unsafe | none, `#![forbid(unsafe_code)]` |
 
 **Status: implemented for milestone 2**, as decision 5.5 of `docs/plans/milestone-2.md` scopes
-it. Every sentence under "Behaviour the signatures cannot express" is one a dependent crate
-may rely on; "Proof for milestone 2" names the test that holds each. Architecture sections
-5.3, 12.4 and 13 are the design; where this file and the architecture disagree, the
-architecture wins and this file is wrong. `crates/present-api/README.md` (the snapshot, the
-triple buffer, the no-interpolate flag, events and publication), `crates/net-host/README.md`
-(the interpolation buffer and its sampler) and `crates/renderer/README.md` (the remote batch,
-the latch) are the contracts this crate builds on and never restates.
+it, **and the pose for milestone 3**, row `pose` of `docs/plans/milestone-3.md` (D186). Every
+sentence under "Behaviour the signatures cannot express" is one a dependent crate may rely on;
+"Proof for milestone 2" and "Proof for milestone 3" name the test that holds each.
+Architecture sections 5.3, 12.4 and 13 are the design; where this file and the architecture
+disagree, the architecture wins and this file is wrong. `crates/present-api/README.md` (the
+snapshot, the triple buffer, the no-interpolate flag, events and publication),
+`crates/net-host/README.md` (the interpolation buffer and its sampler),
+`crates/renderer/README.md` (the remote batch, the latch, the palette and its layout) and
+`crates/anim/README.md` (a character's state, its phase and its blend) are the contracts this
+crate builds on and never restates.
 
 Amending a signature is allowed in the change that needs it. Say so in the change
 description and list what changed, because `lactose-app` (the client's frame) is written
@@ -37,9 +42,14 @@ against this surface.
 | `CameraPose` | The pivot and the boom a frame's camera is latched with |
 | `Orbit`, `Orbit::{of, forward, yaw_rotation}` | The rig's yaw and pitch from the newest raw sample, and its directions |
 | `upload` | The remote rows written from the frame's job, in forked writes |
+| `Poses`, `Poses::{new, pose, hand_over}` | The frame's palettes, kept between frames: `pose` poses every character of the pair's newer snapshot in forked batches; `hand_over` gives each palette to the caller's closure |
+| `PoseCounts`, `HandOver` | What `pose` did with the characters (posed, and left out for each reason), and what `hand_over` gave (handed, and not handed for want of room) |
+| `RenderRigs`, `RenderRigs::{new, insert, remove}`, `RenderRig` | The table a character's render assets come from, by its state machine and its mesh: the mesh's render skeleton and the render clip of each state |
+| `RenderSkeleton`, `RenderJoint`, `JointPose`, `RenderSkeletonLoader` | The render skeleton kind: the joints of a skin, each with its parent, its rest and its inverse bind transform |
+| `RenderClip`, `RenderClipLoader` | The render clip kind: one animation of a skin, its keys as frames |
 
-Hidden plumbing: none. The private fields of `Presentation` are the implementation's to
-reshape.
+Hidden plumbing: none. The private fields of `Presentation`, `Poses` and `RenderRigs` are the
+implementation's to reshape.
 
 ## What each consumer needs, and where this surface gives it
 
@@ -49,6 +59,9 @@ reshape.
 | Audio, effects and the debug overlay (milestone 5) | Requests to start, cancellations to stop, each once | `EventSink::{emitted, cancelled}` |
 | Boom collision (milestone 3) | The direction the rig casts along | `Orbit::forward` |
 | `game-present`, lights and decals of a world that simulates | A presented row's placement at the frame's time | `interpolate` on the acquired pair |
+| `characters` (milestone 3), the client's frame | The characters' palettes, made in `present` on the pair the frame acquired and handed to `Renderer::palette` between `open` and `prepare`, after the remote batch's writer is dropped; the rigs filled once, when the assets are published | `RenderRigs::insert(machine, mesh, RenderRig { skeleton, clips })`, the clips by the `StateIndex` of the state names the machine is built from; `Poses::pose(ctx, &pair, fraction, &rigs)`; `Poses::hand_over(\|kind, key, bones\| renderer.palette(kind, key, bones))`; `HandOver::exhausted`, the palettes the region had no room for |
+| `skin` (milestone 3) | A palette's rule, to read the pre-pass back against | "The pose" below; `BoneTransform` is the renderer's |
+| `tools/cook` | The two kinds' bytes and their loaders | `RenderSkeleton`, `RenderClip`, `encode`, `validate`, and the two loaders |
 
 ## Behaviour the signatures cannot express
 
@@ -162,18 +175,241 @@ reshape.
 - `write` is `RemoteWriter::write` of the writer `Renderer::remote` makes, which may be called
   from several jobs at once and waits for nothing. Making that writer after the frame's
   `Client` pass has ended, and dropping it, which closes the frame's one remote batch, before
-  `prepare`, are the frame's to order (`lactose-renderer`, "Slots" and "Concurrency"). The
-  library names nothing of the renderer: the writer reaches it as the closure.
+  `prepare`, are the frame's to order (`lactose-renderer`, "Slots" and "Concurrency").
+  `upload` names nothing of the renderer: the writer reaches it as the closure. The pose
+  names two things of it and calls none: `BoneTransform`, the type of a palette's entry,
+  and `Mesh::BONES_MAX`, the most joints a render skeleton holds. A palette reaches
+  `Renderer::palette` as the caller's closure too ("The pose").
+
+## The render kinds
+
+Two cooked kinds, read by the pose alone. `tools/cook` cooks both from a glTF source whose mesh
+names a skin (`tools/cook/README.md`, "The render skeleton kind" and "The render clip kind");
+this crate owns their types, their bytes and their loaders, since it is their one reader and
+the renderer's kinds are `lactose-renderer`'s. Neither implements `SimulationAsset`, so no
+code inside the determinism boundary can read either (architecture section 14).
+
+Both keep the renderer's conventions for a cooked kind (`lactose-renderer`, "Cooked kinds"):
+little-endian, no padding, nothing stored that the order implies; the format version first,
+which `decode` answers with `VersionMismatch` when it is another; `InvalidData` for anything
+else `decode` or `validate` refuses, naming the kind and the field as "the render skeleton's
+{field}: ..." and "the render clip's {field}: ...". A value that passes `validate` has one
+encoding: `decode(encode(v))` is `v`, and `encode(decode(b))` is `b`. Any change to a byte or
+its meaning raises that kind's version alone.
+
+**The render skeleton**
+
+| | |
+|---|---|
+| Type | `RenderSkeleton`, its joints in the skin's `joints` order: joint `i` is palette entry `i` and skin-vertex joint index `i` |
+| `Asset::KIND` | `AssetKind::from_name("presentation::render_skeleton")` |
+| `FORMAT_VERSION` | 1 |
+| Dependencies | none |
+| Asset name | `<source path without .gltf>.render-skeleton` |
+
+- The bytes: `0..4` the format version, `u32`; `4..8` the joint count `n`, `u32`; then `n`
+  joints of 78 bytes each, in joint order: the parent, `u16`, a joint index below the
+  joint's own or `0xFFFF` for a top joint; the rest translation, three `f32`; the rest
+  rotation, four `f32`, `x, y, z, w`; the inverse bind transform, twelve `f32`, the three rows
+  of a 3 by 4 matrix, each its three coefficients then its translation, as
+  `BoneTransform::rows`. The length is `8 + 78 n`.
+- A joint's rest is parent-local, its pose in its parent joint's space. A top joint's rest is
+  in the asset's root space, turned to the engine's frame (`tools/cook/README.md`, "The
+  engine's frame").
+- A joint's inverse bind transform is the inverse of the joint's place at rest in the mesh's
+  space: its rest composed from the top. A palette entry is the joint's posed place times it.
+- `validate`, and so `decode`, refuses: no joint, or more than `Mesh::BONES_MAX` (256)
+  (`joints`); a parent at or past the joint's own index (`parent`); a rest value that is not
+  finite, or a rest rotation whose squared length, in `f64`, is more than `UNIT_TOLERANCE`
+  from one (`rest`); an inverse bind value that is not finite, or an inverse bind transform
+  that does not invert the joint's rest composed from the top (`inverse bind`). The last is
+  held in `f64`: each entry of the place times the inverse bind transform is the identity's
+  within `1e-4` on the turn, and within `1e-4` times one plus the place's farthest coordinate on
+  the translation, the mesh kind's bind tolerance (`tools/cook/README.md`, "Skin"). So a
+  skeleton made by hand cannot break the reach `Mesh::radius` is computed from.
+- `decode` refuses bytes shorter or longer than `8 + 78 n`; `RenderSkeletonLoader` refuses a
+  dependency list that is not empty (`dependencies`).
+
+**The render clip**
+
+| | |
+|---|---|
+| Type | `RenderClip`, cooked for one render skeleton, in its joint order and count |
+| `Asset::KIND` | `AssetKind::from_name("presentation::render_clip")` |
+| `FORMAT_VERSION` | 1 |
+| Dependencies | its render skeleton, the one ID its bytes name |
+| Asset name | `<source path without .gltf>.<name>.render-clip`, `<name>` the glTF animation's `name` |
+
+- The bytes: `0..4` the format version, `u32`; `4..12` the render skeleton's `AssetId`,
+  `u64`; `12..16` the frame count `f`, `u32`; `16..20` the joint count `n`, `u32`; `20`
+  looping, one byte, 0 or 1; then `f n` samples of 28 bytes, frame-major (frame `k`'s joint
+  `j` is sample `k n + j`), each a translation, three `f32`, then a rotation, four `f32`,
+  `x, y, z, w`. The length is `21 + 28 f n`.
+- A sample is parent-local, as a rest is; a top joint's is in root space, turned as its rest
+  is. The frames are the source's keys, unresampled. A looping clip's frame after its last is
+  frame zero; a one-shot holds its last.
+- The ending is not `.clip`, so a simulation clip's processor takes `.clip` with no clash.
+- `validate`, and so `decode`, refuses: frames below two, or below one for a looping clip
+  (`frames`, anim's rule); no joint, or more than 256 (`joints`); the skeleton
+  `AssetId::NONE` (`skeleton`); a sample count other than frames times joints, a value that is
+  not finite, or a rotation whose squared length is more than `UNIT_TOLERANCE` from one
+  (`samples`).
+- `decode` refuses a looping byte other than 0 or 1 (`looping`), counts the remaining bytes
+  cannot hold, checked before anything is allocated, and bytes left over.
+  `RenderClipLoader` refuses a dependency list other than the one skeleton (`dependencies`).
+- Which skeleton a clip is posed against is checked where a rig is made
+  (`RenderRigs::insert`): the loader sees the skeleton's ID, not its joint count.
+
+## The pose
+
+The pose is evaluated in `f32` on the host, outside the boundary, from the rows of the pair the
+frame acquired. It writes no component and publishes nothing: the palettes are its own, kept
+in `Poses`, and leave only through the caller's closure.
+
+**Which rows are posed**
+
+- `pose` takes each row of the newer snapshot with an `AnimState` (`rows::<AnimState>()`,
+  ascending by key), an `AnimRig` and a `MeshInstance`. A row without all three is no
+  character and is passed over uncounted.
+- A row is posed from the rig `RenderRigs` holds for its `AnimRig::machine` and its
+  `MeshInstance::mesh`. No component names a row's render assets: the caller fills the table
+  when the assets are published, not each frame. A rig's `clips` holds the render clip of each
+  state of the machine by `StateIndex`; `None`, or an index past the end, is a state with no
+  clip.
+- `insert` replaces the rig of a pair it holds. It refuses, with `InvalidData` naming the
+  skeleton or the state, what the loaders would refuse: a skeleton or a clip that `validate`
+  refuses, so a hand-built handle is held to the loaders' rules. It refuses too, naming the
+  state, a clip whose skeleton ID is not `rig.skeleton.id()` and a clip whose joint count is
+  not the skeleton's. The table is then as it was. So no such skeleton or clip is met while
+  posing. `remove` drops a pair's rig; its rows are left out of the next pose.
+- A state's render clip must loop where its sim clip does: the phase wraps by the sim clip's
+  mark, and the pose reads the render clip's. `insert` sees no sim clip and cannot check it.
+  Where the two differ the row is still posed. A one-shot render clip over a looping sim clip,
+  whose phase never reaches `Phase::END`, jumps at each wrap from a tick short of its end to
+  its start, the frame that wraps showing the newer phase. A looping render clip of `f` frames
+  over a one-shot sim clip shows, at `Phase::END`, frame `f - 1` blended toward frame zero by
+  the weight `(2^32 - f) 2^-32` taken in `f32`, which is one for a clip of 128 frames or
+  fewer: its first frame.
+- Left out and counted in `PoseCounts`, each reason apart: `unrigged`, a row whose pair the
+  table does not hold; `unclipped`, a row whose state, or whose outgoing state while it blends,
+  has no clip. `posed` counts the palettes made.
+- A row before its first advance (`AnimState::state()` is `None`) is posed at rest: each
+  joint's sample is its rest.
+
+**Sampling one clip** at a phase: anim's rule (`Clip::sample`), in `f32`.
+
+- `intervals` is `f` for a looping clip of `f` frames, and `f - 1` for a one-shot.
+- `position = phase * intervals`, in `u64`; frame `a = position >> 32`; and
+  `t = position mod 2^32` as an `f32`, times `2^-32`.
+- `Phase::END` on a one-shot is its last frame. A zero `t` is frame `a` alone. Frame `f` of a
+  looping clip, the frame after its last, is frame zero.
+- Between frames `a` and `a + 1`, a joint's translation is `a + (b - a) * t`, and its
+  rotation the linear interpolation along the shorter arc (`b` negated where the dot product
+  of the two is negative), divided by its length.
+
+**A transition.** `AnimState::blend` gives the outgoing state, its phase and its weight. Each
+joint's sample is blended toward the outgoing clip's sample, taken by the same rule, by the
+weight, narrowed by `to_f32` once: the same translation and rotation rule with `t` the weight,
+as `BonePose::blend` does.
+
+**Composing.** The joints are taken in order. A top joint's posed place is its sample. Any
+other joint's is its parent's composed with its sample: the rotation `p.r * s.r`, and the
+translation `p.r` applied to `s.t`, plus `p.t`.
+
+**The palette.** Entry `j` is the 3 by 4 matrix of joint `j`'s posed place times its inverse
+bind transform: a `BoneTransform` that takes a vertex of the mesh at rest to its posed place in
+the mesh's space (`lactose-renderer`, "Skinning"). A palette has the skeleton's joint count, in
+its order.
+
+**Which phase a frame shows.** The frame shows the pair at its fraction `f`, clamped as
+`interpolate` clamps it, to `[0, 1]` with NaN as one. `o` and `n` are the row's `AnimState`
+in the older and the newer snapshot.
+
+- The phase is interpolated where all of these hold:
+  - the newer snapshot is not a cut (`PresentSnapshot::cut`);
+  - the older snapshot holds the row's `AnimState`;
+  - the newer snapshot's tick is `d` ticks after the older's, `d` at least one (the wrapping
+    difference of the two ticks);
+  - `n.state()` equals `o.state()` and is not `None`;
+  - `o.ticks_in_state()` is at least one, and `n.ticks_in_state()` is
+    `o.ticks_in_state() + d`, the sum taken in `u64`. So no state was entered between the
+    two, the same state again among them, and no tick held the row. The older count is zero
+    in a state only on a row that entered it on a tick its clip was missing.
+- Then, with `looping` the state's render clip's mark:
+  - `delta` is `n.phase().0.wrapping_sub(o.phase().0)` for a looping clip, and
+    `n.phase().0 - o.phase().0` for a one-shot; a one-shot whose newer phase is below its
+    older one shows the newer phase;
+  - `step` is `delta * f`, the product rounded once in `f64`, then rounded down: never more
+    than `delta`, since `f` is at most one;
+  - the phase shown is `o.phase().0 + step`, wrapping for a looping clip. At `f = 0` it is the
+    older phase and at `f = 1` the newer, bit for bit.
+- Otherwise the phase shown is the newer snapshot's.
+- A looping clip that advanced a whole clip or more between the two snapshots shows the
+  advance less its whole clips: the phases are all the rule sees.
+- A transition's outgoing state, its phase and its weight are the newer snapshot's at every
+  fraction, so a blend steps at the tick rate ("Not in this crate yet").
+- Neither `Teleported` nor the transform's `no_interpolate` enters the rule: a teleport moves
+  the root, not the clip.
+- Why interpolate at all: a character's root is drawn at the frame's fraction (`interpolate`,
+  and the renderer's own rule for an instance), so a pose at the tick rate would lag the root
+  it is drawn on by up to a tick.
+- This is no interpolation of a remote phase, which stays `lactose-net-host`'s for milestone 4
+  (`lactose-anim`, "Presentation"). A `Client` world's rows get this rule over its snapshots as
+  they are.
+
+**The pose's bound.** The test holds a palette entry in `f32` within `(8 d + 32) 2^-24` of the
+same rule evaluated in `f64` on each of the turn's nine entries, `d` the skeleton's depth (the
+most joints on a path from a top joint, the top joint counted), and that times `1 + 4 r` on
+each translation entry, `r` its reach (the longest sum of rest link lengths on such a path, a
+top joint's link its distance from the origin). Each composition rounds the turn by a few units
+of `2^-24`, the sampling, the blend and the palette's product add a fixed number more, and a
+translation's error is the turn's scaled by the distances it is applied to. For the walker
+(`lactose-scene-gen`, "The characters"), `d` is 11 and `r` 2.2721 m: 7.15e-6 on the turn and
+7.22e-5 on the translation. The worst measured, over 2,046 palettes at every phase and blend of
+the reference test, is 1.70e-6 on the turn and 1.36e-6 on the translation; at rest, 2.38e-7. At
+rest, with no clip, every entry is the identity's within the bound.
+
+**Threads and memory**
+
+- `pose` reads the rows serially, then poses them in batches of 16 characters, forked from the
+  caller's `JobContext` as `upload` forks its writes; with 16 rows or fewer it poses them in
+  the calling job. 16 characters of 64 joints are about a thousand joints, tens of microseconds
+  of work, so a fork's cost is a small part of a batch's, and 256 characters make 16 batches
+  to spread over the workers.
+- Each batch writes a disjoint slice of one palette buffer kept between frames, split off with
+  `split_at_mut`: no lock and no atomic. What the serial pass keeps of a row for its batch is
+  its key, the index of its rig in the table, its slice and what it shows, which borrow
+  nothing, so the row list is kept between frames too.
+- A frame whose characters' joints fit the last frame's allocates nothing: the buffers grow
+  only with the bones.
+- On any number of workers the palettes are the same bits: each is a function of its row alone.
+
+**The hand-over**
+
+- `hand_over` calls the caller's closure, `FnMut(WorldKind, StableKey, &[BoneTransform]) ->
+  Result<()>`, once for each palette of the last pose, in ascending key order, with the newer
+  snapshot's world kind. The client's frame passes `|kind, key, bones| renderer.palette(kind,
+  key, bones)`; `pose` never calls `Renderer::palette` itself.
+- A `ResourceExhausted` from the closure stops the hand-over, since the region's palettes are
+  full (`Pool::PaletteBones`): that palette and every one after it are counted in
+  `HandOver::exhausted`, and `handed` counts those before it. Any other error is returned at
+  once.
 
 ## Not in this crate yet
 
-- Boom collision (milestone 3, with the static collision asset); pose evaluation (milestone 3,
-  architecture section 22); the visual blend of a correction (milestone 4); the prediction
+- Boom collision (milestone 3, with the static collision asset); the visual blend of a
+  correction (milestone 4); the prediction
   world's copy shadowing the replicated one, tested when `Client` holds both worlds (milestone
   4); UI animation, the audio listener and markers (milestone 5). Decision 5.5.
 - The presentation time of the remote rows: `RemoteView::at` is the caller's, from the clock
   estimate, about two send intervals behind the newest received tick (net-host).
 - Device sources: every proof drives the camera with scripted samples.
+- A blend between the ticks: a transition's outgoing phase and weight are the newer
+  snapshot's at every fraction, so a blend steps at the tick rate, by one tick of its weight at
+  most ("Which phase a frame shows").
+- The pose's wiring into the client's frame, and the rigs filled from the region's asset sets
+  (`characters`); fitting the render skeleton to `SimPose` (feet, hands, a ragdoll); a remote
+  character's phase from the interpolation buffer (milestone 4).
 
 ## Proof for milestone 2
 
@@ -189,3 +425,22 @@ timing.
 | Events delivered once | `events.rs`: a delivered event re-emitted by a rollback is not delivered again, and nothing is published for it; one whose re-simulated tick no longer emits it is cancelled once, in the next frame; a frame with nothing published since delivers nothing. Under four cadences of frames against publications with a two-tick rollback every eighth step: no key emitted or cancelled in two frames, and the net delivered of each key the net published |
 | Outside the boundary | `cargo xtask boundary` passes with the crate outside `[lint_file_carriers]`: it declares nothing a world registers. The tests alone declare one system, `test::chirp`, which emits a sound request and writes no component |
 | Cost (steering) | `cost.rs`, ignored, run by hand in release: 5,000 remote rows sampled and uploaded to a counting closure at 144 Hz for ten seconds, with a network thread pushing a state into every slot at 30 Hz; the median and the 99th percentile of the frame, and of the batch call made a second time after the frame, are printed. The ring's copy is not in it while `RemoteWriter::write` is the facade's. The median varies between runs, from about 0.26 to 1.8 ms, and the cause is not measured (the test's module comment) |
+
+## Proof for milestone 3
+
+The pose's tests are modules of the one binary: `cooked.rs` with `cooked/skeleton.rs` and
+`cooked/clip.rs`, `pose.rs` with `pose/rows.rs`, and a case of `cost.rs`. Every rule of "The
+render kinds" and "The pose" fails one of them when it is removed.
+
+| What | How |
+|---|---|
+| Golden bytes for both kinds, at version 1 | `cooked/skeleton.rs`: a three-joint skeleton, a top joint turned half a turn with a child and a branch, written by hand as 242 bytes; `cooked/clip.rs`: a two-frame one-shot of two joints (189 bytes) and a one-frame looping clip of three (105 bytes). Each module: the round trip both ways; another version a `VersionMismatch`; every prefix, a byte more and counts the bytes cannot hold refused; each refusal of `validate` one at a time by the field it names, with the tolerances' edges held on both sides; the loader given another dependency set |
+| A pose equals a reference evaluated from the clip's keys | `pose.rs`, `the_pose_is_the_reference_at_every_phase_and_blend`: the test's own `f64` code, written from "The pose", composes the walker's rests from `lactose-scene-gen`'s values, inverts the binds, turns the top joint, samples each clip's keys and blends; the palettes made from the walker as `Character::cook()` cooks it are held to it within "The pose's bound" at phase zero, each frame, each interval's midpoint, one unit below a looping clip's wrap and `Phase::END` of the one-shot, and at blends between two looping clips and between a looping clip and the one-shot, at weights 1, 3/4, 1/2 and 1/4 and after the blend ends; and on a copy of the idle clip whose every other frame is negated, so consecutive keys differ in sign. It prints the bound and the worst measured |
+| At rest | `a_palette_at_rest_is_the_identity`: the walker before its first advance, and the knight's render skeleton, every entry the identity's within the bound |
+| The reach (D176) | `every_skinned_vertex_is_within_the_meshs_radius`: at every phase of the reference test and at blend weights 0, 1/2 and 1, every vertex of the walker's mesh skinned by the reference in `f64`, its weights its bytes over 255, lies within `Mesh::radius` (the farthest at 2.1303 m of 2.3678 m) |
+| The phase a frame shows | `pose/rows.rs`: a character posed from the newer snapshot; its phase interpolated over a pair one tick apart and several, across a looping clip's wrap, and to `Phase::END` of a one-shot, fractions zero and one the older and the newer phase bit for bit; none across a cut, a state change or a re-entry, nor for a state written whole, as a replicated one is, whose ticks follow the older's; the newer shown for a one-shot whose newer phase is below its older in one state with its ticks following (a slower row's state written whole, and a one-shot render clip over a looping sim clip across its wrap), for a row held between the two, one the older lacks, one unset in the older, and one whose older count is zero (a state entered on a tick its clip was missing); a blending row's outgoing side the newer's at every fraction; the fraction clamped, NaN, infinity and two shown as one and -0.5 and negative infinity as zero |
+| Which rows are posed | `pose/rows.rs`: a row without a mesh or without a rig passed over uncounted; each reason a row is left out counted apart. `pose.rs`: `insert` refusing a skeleton `validate` refuses, naming the skeleton, and a clip `validate` refuses, a clip of another skeleton and one of another joint count, each naming the state, and replacing a pair; a refused clip leaving the pair's rig as it was, posed as before; a removed pair's rows left out and counted; an empty table counting every character out |
+| The hand-over | `pose.rs`: a recording closure sees each palette once, ascending by key, under the world's kind; a closure answering `ResourceExhausted` at each palette in turn stops there, with `handed` and `exhausted` counted and no call after; another error is returned |
+| Threads | `four_workers_pose_what_one_does_bit_for_bit`: more rows than three batches, so the pose forks; on four workers the palettes are the bits one worker makes, at every snapshot |
+| Nothing of it is read by the simulation (architecture section 17) | The tiers: a backend crate, which no foundation or game crate may name, and in `[server_denylist]`: `cargo xtask tiers`. The boundary: outside `[lint_file_carriers]`, registering nothing in a world: `cargo xtask boundary`. No simulation read: neither kind is a `SimulationAsset`, and two `compile_fail` doctests of the crate root, `PinnedTable::get` of an `AssetRef<RenderSkeleton>` and of an `AssetRef<RenderClip>`, do not build (the workspace's doctests go from 35 to 37). No write back: the pose takes the pair by shared reference, writes no component and publishes nothing |
+| Cost (steering) | `cost.rs`, `pose_of_256_walkers`, ignored, run by hand in release: 256 walkers, a quarter blending between the two looping clips, their phases spread, posed for 1,440 frames paced at 144 Hz over a 60 Hz world, on one frame worker and on four; the median and 99th percentile of the pose, and of the pose with the hand-over to a counting closure, are printed, with the palette bytes a frame (786,432) and `skin`'s pre-pass arithmetic. No budget: the device's cost is `skin`'s. On an M1, load averages 2.23 3.30 7.20 before the run: one worker 565 µs median and 647 µs p99, four workers 206 µs and 248 µs; the hand-over adds under 2 µs |
