@@ -38,6 +38,9 @@ lactose-rhi-null.workspace = true
 # The device the `device` tests run the terrain on, under `cargo xtask gpu`'s drivers and
 # validation; a plain run ignores them.
 lactose-rhi-vulkan.workspace = true
+# The executor whose job context records a frame through the graph, in the null and the
+# device proofs.
+lactose-task.workspace = true
 
 # The device the `device` tests run the terrain on in the Metal step of `cargo xtask gpu`,
 # which asks for native Metal by `LACTOSE_GPU_BACKEND`.

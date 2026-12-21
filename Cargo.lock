@@ -1314,6 +1314,7 @@ dependencies = [
  "lactose-rhi-metal",
  "lactose-rhi-null",
  "lactose-rhi-vulkan",
+ "lactose-task",
 ]
 
 [[package]]
