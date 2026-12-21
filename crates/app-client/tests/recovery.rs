@@ -9,10 +9,11 @@
 //! Null moves bytes for buffer copies alone and none for an image copy, so a readback's
 //! pixels prove nothing here: the records and placements read back through buffers are the
 //! evidence. The device runs are the sub-modules `metal` and `vulkan`, over the same harness
-//! and a maker of headless devices of each backend.
+//! and a maker of headless devices of each backend; `paced` runs the binary's paced frames.
 
 #[cfg(target_os = "macos")]
 mod metal;
+mod paced;
 mod vulkan;
 
 use std::cell::RefCell;

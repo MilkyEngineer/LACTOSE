@@ -450,9 +450,11 @@ fn sides(
 /// (D183). A device lost again after the last ends the run with that loss's error.
 pub const RECOVERIES: u32 = 3;
 
+/// A device and its swapchain, as a [`DeviceMaker`]'s closure makes them.
+type Made = (Arc<dyn Device>, Box<dyn Swapchain>);
+
 /// What makes a device and its swapchain, given the lost device's last reference or `None`.
-type Make<'a> =
-    dyn FnMut(Option<Arc<dyn Device>>) -> Result<(Arc<dyn Device>, Box<dyn Swapchain>)> + 'a;
+type Make<'a> = dyn FnMut(Option<Arc<dyn Device>>) -> Result<Made> + 'a;
 
 /// The run's device maker: one closure, called for the first device and at each recovery,
 /// and the count of recoveries it has served (`README.md`, "Recovery"). A closure and no
@@ -465,9 +467,7 @@ pub struct DeviceMaker<'a> {
 impl<'a> DeviceMaker<'a> {
     /// A maker over `make`. Given `Some`, `make` drops that reference, the lost device's
     /// last, before it makes the next device; where it fails it returns holding no device.
-    pub fn new(
-        make: impl FnMut(Option<Arc<dyn Device>>) -> Result<(Arc<dyn Device>, Box<dyn Swapchain>)> + 'a,
-    ) -> Self {
+    pub fn new(make: impl FnMut(Option<Arc<dyn Device>>) -> Result<Made> + 'a) -> Self {
         Self { make: Box::new(make), recoveries: 0 }
     }
 
@@ -476,7 +476,7 @@ impl<'a> DeviceMaker<'a> {
     /// # Errors
     ///
     /// The closure's.
-    pub fn first(&mut self) -> Result<(Arc<dyn Device>, Box<dyn Swapchain>)> {
+    pub fn first(&mut self) -> Result<Made> {
         (self.make)(None)
     }
 
@@ -531,8 +531,9 @@ pub struct Unrecovered {
 /// side made on the new device, with the kept `LatestSample`, on a new present thread; and
 /// `show_again` over the kept `Server`. Called off the workers; queues no `exit`. Resolves
 /// with the [`Wired`] over the new device, which holds the kept `Frames`, and the device,
-/// whose pipeline cache the caller writes. Each recovery is counted, and logged at `warn`
-/// on [`LOG_TARGET`] with its error, the world's tick and its time.
+/// whose pipeline cache the caller writes. `scene` and `readback` are those [`wire`] was
+/// given. Each recovery is counted, and logged at `warn` on [`LOG_TARGET`] with its error,
+/// the world's tick and its time.
 ///
 /// # Errors
 ///

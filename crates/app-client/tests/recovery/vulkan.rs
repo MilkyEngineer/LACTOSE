@@ -32,7 +32,9 @@ fn headless() -> bool {
     match VulkanDevice::headless(request) {
         Ok(device) => drop(device),
         Err(error) if error.kind() == ErrorKind::Unsupported => {
-            println!("skipped: the driver offers no headless surface: {error}");
+            println!(
+                "a_stale_present_resizes_and_a_refused_one_is_skipped_on_vulkan: skipped, {error}"
+            );
             return false;
         }
         Err(error) => panic!("a headless device: {error}"),

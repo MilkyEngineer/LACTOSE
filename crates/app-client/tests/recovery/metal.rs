@@ -111,7 +111,8 @@ struct AtPresent {
 }
 
 /// Metal's swapchain, whose next present once `armed` waits on a point a gated graphics submit
-/// promises. A present Metal stages is committed at once, its wait encoded (`lactose-rhi-metal`,
+/// promises. Metal commits a present only once its waits are released; one behind the gated
+/// submit would wait its one-second bound and be refused `Pending` (`lactose-rhi-metal`,
 /// `src/swapchain.rs`), so the loss is awaited before the present is passed on: the present
 /// then meets a lost device.
 struct LostAtPresent {
