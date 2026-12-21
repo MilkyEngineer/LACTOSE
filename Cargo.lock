@@ -893,6 +893,7 @@ dependencies = [
  "lactose-physics-api",
  "lactose-physics-rapier",
  "lactose-present-api",
+ "lactose-presentation",
  "lactose-reflect",
  "lactose-renderer",
  "lactose-rhi-api",
@@ -1125,6 +1126,7 @@ dependencies = [
 name = "lactose-presentation"
 version = "0.0.0"
 dependencies = [
+ "lactose-anim",
  "lactose-asset-api",
  "lactose-core",
  "lactose-ecs",
@@ -1136,6 +1138,7 @@ dependencies = [
  "lactose-physics-api",
  "lactose-present-api",
  "lactose-renderer",
+ "lactose-scene-gen",
  "lactose-sim",
  "lactose-task",
 ]
@@ -1250,6 +1253,7 @@ name = "lactose-scene-gen"
 version = "0.0.0"
 dependencies = [
  "bytemuck",
+ "lactose-anim",
  "lactose-asset",
  "lactose-asset-api",
  "lactose-bundle",
@@ -1259,6 +1263,7 @@ dependencies = [
  "lactose-math",
  "lactose-physics-api",
  "lactose-present-api",
+ "lactose-presentation",
  "lactose-reflect",
  "lactose-renderer",
  "lactose-rhi-api",

@@ -9,6 +9,12 @@ license.workspace = true
 autotests = false
 
 [dependencies]
+# `AnimState`, `AnimRig`, `Blend`, `Phase` and `StateIndex`, what a character is posed from,
+# and `StateMachine`, the type of a rig's key alone.
+lactose-anim.workspace = true
+# `Asset`, `Loader`, `AssetId`, `AssetRef` and `AssetHandle`: the render kinds are assets, and
+# a rig holds them.
+lactose-asset-api.workspace = true
 lactose-core.workspace = true
 # `PresentEmission` and `PresentEventKey`, what the event sink is handed; types only.
 lactose-ecs.workspace = true
@@ -27,17 +33,20 @@ lactose-physics-api.workspace = true
 # The snapshot channel's reader the schedule runs on, `CameraRig`, `MeshInstance`, and the
 # `InstanceRow` the remote upload writes.
 lactose-present-api.workspace = true
-# `JobContext`: the upload forks its writes from the frame's job.
+# `BoneTransform`, the type of a palette's entry, and `Mesh::BONES_MAX`, the most joints a
+# render skeleton holds: the pose names these two and calls nothing of the renderer, which a
+# palette reaches as the caller's closure, as the upload reaches it.
+lactose-renderer.workspace = true
+# `JobContext`: the upload and the pose fork their writes from the frame's job.
 lactose-task.workspace = true
 
 [dev-dependencies]
-# The tests' meshes are `AssetRef`s.
-lactose-asset-api.workspace = true
 # `PlayerInput::aim` and `Yaw::rotation`, which the camera rig's orbit is held to.
 lactose-input.workspace = true
-# The upload's documentation writes through `RemoteWriter`, so its example compiles against
-# the facade; nothing of the library names the renderer.
-lactose-renderer.workspace = true
+# The walker, the generated character the pose is held to a reference on; its cook reaches
+# this crate back through `lactose-cook`, a cycle of dev-dependencies cargo permits, as
+# `tools/scene-gen/README.md` says of the renderer's.
+lactose-scene-gen.workspace = true
 # The tests build worlds of each kind with extract placed, as `app` does.
 lactose-sim.workspace = true
 
