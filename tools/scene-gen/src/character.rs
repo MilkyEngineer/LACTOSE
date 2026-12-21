@@ -4,10 +4,11 @@
 
 use std::collections::BTreeMap;
 
-use lactose_asset_api::CookedAsset;
-use lactose_cook::{Published, cook_in_memory};
+use lactose_anim::{BonePose, Clip, Condition, Phase, State, StateKey, StateMachine, Transition};
+use lactose_asset_api::{AssetId, AssetRef, CookedAsset};
+use lactose_cook::{Published, clip_asset, clip_samples, cook_in_memory, state_machine_asset};
 use lactose_core::Result;
-use lactose_math::Scalar;
+use lactose_math::{Quat, Scalar, Vec3};
 
 use crate::Source;
 use crate::json::Json;
@@ -159,6 +160,20 @@ const CLIPS: [(&str, bool, u32, &[Wave]); 3] = [
         ],
     ),
 ];
+
+/// The state machine's transitions in priority order, each its one condition: from `idle`
+/// (state 0) to `walk` (1) while flag 0, "walking", is set and back when it is clear; from
+/// `idle` to `wave` (2) on trigger 0, "wave", and back when the wave has played out. The
+/// states are the clips, in `CLIPS`' order.
+const TRANSITIONS: [(u16, u16, Condition); 4] = [
+    (0, 1, Condition::Flag { bit: 0, set: true }),
+    (1, 0, Condition::Flag { bit: 0, set: false }),
+    (0, 2, Condition::Trigger(0)),
+    (2, 0, Condition::Finished),
+];
+
+/// The ticks each of the machine's transitions blends over.
+const BLEND_TICKS: u16 = 8;
 
 /// The rings of a joint's tube, along it, and the vertices of each ring, around it.
 const RINGS: u16 = 8;
@@ -322,6 +337,82 @@ impl Character {
         let held: BTreeMap<String, Vec<u8>> =
             self.sources().into_iter().map(|source| (source.path, source.bytes)).collect();
         cook_in_memory(&held)
+    }
+
+    /// The walker's simulation assets (`README.md`, "The sim assets"), which no source holds:
+    /// a sim clip for each clip, of its frames and its ticks, over the sim skeleton
+    /// `Character::cook()` publishes, and the state machine over them, each encoded by
+    /// `lactose_cook::clip_asset` or `lactose_cook::state_machine_asset` and named as a cook
+    /// names an asset. In byte order of the names: `characters/walker.idle.clip`,
+    /// `characters/walker.state-machine`, `characters/walker.walk.clip` and
+    /// `characters/walker.wave.clip`.
+    ///
+    /// Built from the values alone: the skeleton's ID is its name's, and no cooked byte is
+    /// read. A clip's samples are the poses of its joints at each frame, the rest translation
+    /// with the channel's rotation where a channel turns the joint and the rest rotation
+    /// where none does, composed onto the sim bones by `lactose_cook::clip_samples`.
+    ///
+    /// An error is the cook's refusal of a value, `InvalidData`, which the walker's values
+    /// never meet: `tests/character.rs` builds them.
+    pub fn sim_assets(&self) -> Result<Vec<(Published, CookedAsset)>> {
+        let skeleton = AssetRef::new(AssetId::from_name(&format!("{STEM}.skeleton")));
+        let parents: Vec<Option<usize>> =
+            self.joints.iter().map(|joint| joint.parent.map(usize::from)).collect();
+        let bones: Vec<usize> =
+            self.marked().iter().map(|marked| usize::from(marked.joint)).collect();
+        let bone_count = u8::try_from(bones.len()).expect("seven marked joints");
+        let mut assets = Vec::with_capacity(self.clips.len() + 1);
+        let mut states = Vec::with_capacity(self.clips.len());
+        for clip in &self.clips {
+            // A looping clip's closing key is its first again, which a looping sim clip's
+            // wrap gives: its frames are the keys before it.
+            let frames = clip.keys - u32::from(clip.looping);
+            let mut turned: Vec<Option<&[[Scalar; 4]]>> = vec![None; self.joints.len()];
+            for channel in &clip.channels {
+                turned[usize::from(channel.joint)] = Some(&channel.rotations);
+            }
+            let mut poses = Vec::with_capacity(frames as usize * self.joints.len());
+            for key in 0..frames as usize {
+                for (joint, rotations) in self.joints.iter().zip(&turned) {
+                    let [x, y, z, w] = rotations.map_or(joint.rotation, |rotations| rotations[key]);
+                    let [tx, ty, tz] = joint.translation;
+                    poses.push(BonePose::new(Vec3::new(tx, ty, tz), Quat::new(x, y, z, w)));
+                }
+            }
+            let value = Clip {
+                skeleton,
+                duration_ticks: clip.ticks,
+                frames,
+                looping: clip.looping,
+                bones: bone_count,
+                samples: clip_samples(&parents, &bones, &poses)?,
+                root: Vec::new(),
+                events: Vec::new(),
+            };
+            let name = format!("{STEM}.{}.clip", clip.name);
+            states.push(State {
+                key: StateKey::from_name(clip.name),
+                clip: AssetRef::new(AssetId::from_name(&name)),
+                speed: Scalar::ONE,
+                speed_param: None,
+            });
+            assets.push(published(name, clip_asset(&value)?));
+        }
+        let transitions = TRANSITIONS
+            .iter()
+            .map(|&(from, to, condition)| Transition {
+                from: Some(from),
+                to,
+                conditions: vec![condition],
+                blend_ticks: BLEND_TICKS,
+                keep_phase: false,
+                entry_phase: Phase::ZERO,
+            })
+            .collect();
+        let machine = StateMachine { states, transitions, initial: 0 };
+        assets.push(published(format!("{STEM}.state-machine"), state_machine_asset(&machine)?));
+        assets.sort_by(|(a, _), (b, _)| a.name.cmp(&b.name));
+        Ok(assets)
     }
 
     /// Each joint's rest in the source's root space: its rotation and its translation.
@@ -695,6 +786,13 @@ impl Buffer {
         accessor.extend(extra);
         Json::Object(accessor)
     }
+}
+
+/// `cooked` under `name`, as a cook publishes an asset: with the ID the name hashes to and
+/// the cooked asset's version.
+fn published(name: String, cooked: CookedAsset) -> (Published, CookedAsset) {
+    let id = AssetId::from_name(&name);
+    (Published { name, id, version: cooked.version() }, cooked)
 }
 
 /// `extras` holding the cook's mark `{"lactose": {key: value}}`.

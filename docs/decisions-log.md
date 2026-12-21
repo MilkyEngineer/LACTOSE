@@ -15018,3 +15018,94 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
 - Driven by: the milestone 3 plan's row `pose` and its decision 5.13; D172's cooked kinds,
   D176's rule from a source to its kinds and its reach, and D178's generated content; the
   planner's rulings on the lane's brief, Q1 to Q11.
+
+**D187. `tools/cook` encodes `lactose-anim`'s clip and state machine from values built in code, by one public function a kind that declares what its loader asks for and loads its bytes back, and composes a sim clip's samples from a joint tree by the sim skeleton's rule and its one half turn; `lactose-scene-gen` builds the walker's three sim clips and its machine from its values, of the render clips' frames and marks, and the machine is the contract `characters` writes against** (§5.3, §14, §17, `tools/cook`, `tools/scene-gen`, `lactose-anim`)
+- Why: the milestone 3 plan's row `anim-bytes`, added by the owner on 21 December 2026, gives
+  the simulation's side of the characters as bytes, and its decision 5.13 makes the machine and
+  its clips code that reaches a store through encoders the lane adds to the cooker. D186 left
+  those bytes, and their determinism review, to this lane. The coordinator ruled on the
+  brief's questions, Q1 to Q12, as recommended.
+  - *The encoders.* `clip_asset(&Clip)` and `state_machine_asset(&StateMachine)`, each
+    returning `Result<CookedAsset>`, re-exported from `lactose-cook`. Each validates the value,
+    encodes it with a crate-private encoder beside `encode_skeleton`, declares the dependencies
+    its loader asks for (a clip its skeleton; a machine its states' clips, each once, with
+    `AssetId::NONE` left out), and loads its bytes back through `ClipLoader` or
+    `StateMachineLoader` with them, the decode equal to the value. A value `validate` refuses
+    is `InvalidData` and nothing is encoded, so no index equal to the byte form's "none"
+    (`0xFF`, `0xFFFF`) reaches an encoder to be read back as another value. So is a machine
+    with an `Above` or `Below` threshold that is not a number, which `validate` takes and the
+    loader reads back as a NaN that equals no value; `StateMachine::validate` refusing a
+    threshold that is not finite, as it refuses such a speed, is `lactose-anim`'s. One
+    function a kind, value in and cooked asset out, leaves a caller no dependency list to get
+    wrong, which public byte encoders would. They are the cooker's, not `lactose-anim`'s:
+    anim's README gives the writing of the form to RICOTTA, an encoder in a boundary crate
+    would be boundary code no simulation runs, and a boundary crate's test cannot name a leaf.
+    No byte form changes. Each encoder writes the golden bytes of anim's `tests/format.rs`,
+    copied with the commit they were copied at, and anim's loader reads those bytes as the
+    golden value. The skeleton's encoder stays crate-private: nothing builds a skeleton in
+    code, and its processor is its one caller.
+  - *The composition.* `clip_samples(parents, bones, poses)` takes a joint tree, each joint's
+    parent with parents first, the sim bones' joints in bone order, and each frame's joint
+    poses, frame-major, and returns the samples, frame-major. A bone's sample composes, parent
+    first, the joints from the one below its parent bone's joint down to its own, the rule
+    "Choosing the sim bones" gives a rest by, in `f64` from the scalars' exact values. The root
+    bone's result alone is turned by `space::to_engine_frame`, so D147's clause that a clip's
+    half turn is the skeleton's one function is met with no clip processor. Each sample is
+    rounded to the build's `Scalar` once, its rotation normalised. A frame of rest poses is
+    then the skeleton's rest by construction, where the bones are the marked nodes in the
+    source's preorder, the tree holds every node above the root bone's and the poses are the
+    source's `f64` values; the walker's bones that no channel of a clip turns are their cooked
+    rests in it, bit for bit. It refuses what the skeleton's reading refuses of the same tree (a
+    joint before its parent, no bone, more than `MAX_SIM_BONES`, a second root, a bone before
+    the bone above it), a bone past the tree or named twice, poses that are no whole number of
+    frames, and, naming the frame and the joint, a pose that is not finite or whose rotation is
+    no unit quaternion within `UNIT_TOLERANCE`, the reading's test of a node's rotation: such a
+    rotation would scale the translations below it, and the normalised sample would hide it. It
+    does not share the skeleton's fold, so the skeleton's reading is unchanged and its goldens
+    and the walker's digests run as they stood.
+    It builds no root track: no clip built in code has one yet.
+  - *The walker's sim assets.* `Character::sim_assets()`, in `lactose-scene-gen` beside
+    `Character::cook()` and not in it, builds them from `Character::walker()`'s values and never
+    from a cooked byte: `characters/walker.idle.clip`, `characters/walker.walk.clip`,
+    `characters/walker.wave.clip` and `characters/walker.state-machine`, each ID
+    `AssetId::from_name` of its name, given with their versions in byte order of the names.
+    `.clip` is the ending `pose` kept free (D186). A clip's skeleton is
+    `characters/walker.skeleton` by the name rule, its `bones` 7, its frames and its looping
+    mark its render clip's (60, 30 and 46; looping, looping and a one-shot), frame `k` key `k`,
+    and its `duration_ticks` the value's ticks, two a key interval at 60 Hz (120, 60 and 90). The
+    samples are taken from the values unnarrowed, as the sim skeleton's rests are, not from the
+    `f32` keys the source writes: samples composed from those are up to 6.8e-8 off. A clip has
+    no root track and no event: no channel moves a translation, and `characters` moves the
+    characters.
+  - *The machine, the contract `characters` writes against.* States 0 `idle`, 1 `walk` and 2
+    `wave`, in the render clips' order so that state `i` is render clip `i`, each keyed by
+    `StateKey::from_name` of its name, of the sim clip of that name, at speed one with no speed
+    parameter; initial `idle`. Its transitions, in priority order, each blending over 8 ticks
+    with `keep_phase` false and the entry phase zero: `idle` to `walk` on flag 0 set, `walk` to
+    `idle` on flag 0 clear, `idle` to `wave` on trigger 0, and `wave` to `idle` when it has
+    finished. So flag 0 is "walking", trigger 0 is "wave", and a wave plays out before a walk.
+    A trigger is consumed by the first advance that tries the transitions, taken or not, and
+    `idle` to `walk` is tried first: a trigger set while walking, while waving, or on a tick
+    when flag 0 is set in `idle` is consumed and lost. `characters` may add to it under a
+    decision of its own.
+  - *The table, and the determinism review D186 left.* One test,
+    `character::the_walkers_sim_assets_pin_as_one_table`, holds by hand the machine's, each
+    clip's and the sim skeleton's name, ID and version, and each clip's skeleton, bones, frames,
+    ticks and mark, the last two against its render clip's; it loads each asset through its
+    loader with its header's dependencies, and resolves the machine through one store over a
+    pack built in the test to its three clips and the skeleton. The path from the values to the
+    bytes is `lactose-math`'s `Scalar` with the pinned `libm`, then IEEE addition, subtraction,
+    multiplication, division and square root in `f64`, none fused, then the build's `Scalar`
+    once, which rounds nothing at eight-byte scalars. The versions are golden on each host of
+    the `check` job, which is the review's proof. Each sample is within 2^-40 of a reference the
+    test composes with its own product and half turn; the worst is 4.4e-16.
+  - *Not decided here.* How the assets reach a pack, a region's asset set and a client's store
+    is `characters`'. The scene source's spawnable set lists mesh indices alone, and the region
+    cook refuses a region whose set omits an asset a resident's component names.
+  - *What would change it.* A clip or machine processor from a source, which takes the `.clip`
+    ending and makes the walker's built assets a source's (D186's clause); a sketch that needs
+    the walk scaled by speed, which gives `walk` a `speed_param`; a scalar width other than
+    eight bytes, which re-pins the table.
+- Driven by: the milestone 3 plan's row `anim-bytes` and its decision 5.13; D147's one half
+  turn, D186's simulation side and D178's generated content; the coordinator's rulings on the
+  lane's brief, Q1 to Q12.

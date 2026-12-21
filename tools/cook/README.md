@@ -38,6 +38,9 @@ cooker writes, is `lactose-asset`'s ("The cooked pack set" below).
 | `Published` | One asset written: its name, its `AssetId` and its `AssetVersion` |
 | `cook_in_memory(sources)` | Sources held in memory, each a path and its bytes, cooked by the code `cook` runs to each asset `cook` would write, its `Published` and its `CookedAsset`; no shader, and nothing written ("Sources held in memory") |
 | `SkeletonProcessor` | The `Processor` of `Skeleton`: a `.gltf` file's bytes in, the skeleton byte form out |
+| `clip_asset(clip)` | A sim `Clip` built in code as a cooked asset: the clip byte form, its skeleton its one dependency, loaded back through `ClipLoader` first ("Clips and state machines built in code") |
+| `state_machine_asset(machine)` | A `StateMachine` built in code as a cooked asset: the state machine byte form, its states' clips its dependencies, loaded back through `StateMachineLoader` first |
+| `clip_samples(parents, bones, poses)` | A sim clip's samples, frame-major, from each frame's poses of a joint tree, composed onto the sim bones by the rule of "Choosing the sim bones" ("Clips and state machines built in code") |
 | `Slang` | The pinned `slangc`, checked by the version it reports, and on macOS `metal` found |
 | `Shaders` | What a cook of shader sources is given: the `Slang`, and an optional directory that also receives each shader's code as a file |
 | `SHADER_KIND` | The shader's `AssetKind`, `AssetKind::from_name("rhi::shader")`; its format version is `COOKED_SHADER_VERSION` |
@@ -945,11 +948,12 @@ the build's `Scalar`.
 
 glTF's assets face `+Z`; the engine's yaw zero faces `-Z` (architecture section 5.3). The
 cooker turns a source half a turn about `+Y` in one function, `space::to_engine_frame`,
-which the clip processor will share, applied to what is expressed in the asset's root
-space and to nothing parent-local. Of a skeleton that is the root bone's rest pose alone:
-every other rest, every socket offset, every collider's offset and rotation and every
-joint's anchors and axis are in a bone's space, which turns with the root. Of a clip it will
-be the root bone's samples and the root track. The render skeleton's and the render clips'
+applied to what is expressed in the asset's root space and to nothing parent-local. Of a
+skeleton that is the root bone's rest pose alone: every other rest, every socket offset,
+every collider's offset and rotation and every joint's anchors and axis are in a bone's
+space, which turns with the root. Of a sim clip it is the root bone's samples, which
+`clip_samples` turns by the same function, and the root track, which nothing here builds
+yet. The render skeleton's and the render clips'
 readings share the function now: of them it is a top joint's rest, its inverse bind
 transform and its samples, each composed with the nodes above the joint first. The turn
 negates and exchanges components and rounds nothing.
@@ -960,6 +964,56 @@ negates and exchanges components and rounds nothing.
 with the cooker's own encoder, at the build's scalar width, and declares no dependency.
 Before it returns, it loads its bytes through `SkeletonLoader` and checks that they decode
 to the skeleton it encoded, so what it cooks is what the runtime accepts.
+
+`clip_asset` and `state_machine_asset` write the clip and state machine byte forms of the
+same section with the cooker's own encoders, beside the skeleton's and at the build's scalar
+width. A clip declares its skeleton; a machine declares its states' clips, sorted, each once,
+with `AssetId::NONE` left out: the set each loader asks for. Each validates the value first,
+so a value `Clip::validate` or `StateMachine::validate` refuses is `InvalidData` and nothing
+is encoded, and an index equal to the byte form's "none" (`0xFF`, `0xFFFF`) never reaches an
+encoder. A machine whose `Above` or `Below` threshold is not a number, which `validate` takes, is
+`InvalidData` too: it would be read back as a NaN, which equals no value. Each then loads its
+bytes through `ClipLoader` or `StateMachineLoader` with those dependencies and checks that
+they decode to the value. Each encoder is held to the golden bytes of
+`crates/anim/tests/format.rs` (D147).
+
+## Clips and state machines built in code
+
+No source holds a sim clip or a state machine, and no processor reads one: at milestone 3
+they are values built in code (decision 5.13 of the milestone 3 plan), encoded by
+`clip_asset` and `state_machine_asset`. They are not in `cook`'s listing and `cook` never
+claims their names: whoever builds them names them, as "Asset names" names an asset, and
+writes them into a pack. `lactose-scene-gen`'s walker is the first
+(`tools/scene-gen/README.md`, "The sim assets").
+
+A sim clip's samples are the poses of a joint tree composed onto the sim bones, as a sim
+skeleton's rests are. `clip_samples(parents, bones, poses)` is that rule:
+
+- `parents[j]` is joint `j`'s parent, `None` at the top, and a parent comes before its
+  children. `bones` is the sim bones' joints, in bone order; a bone's parent bone is the
+  nearest bone above its joint. `poses` is each frame's pose of every joint, in its parent
+  joint's space, frame `f`'s joint `j` at `f * parents.len() + j`.
+- Bone `b`'s sample at a frame composes, parent first, the poses of the joints from the one
+  below its parent bone's joint down to its own; the root bone's from the top of the tree.
+  The unmarked joints between are composed in, so the sample is parent-local, as "Choosing
+  the sim bones" gives a rest.
+- The composition is in `f64`, from each scalar's exact value. The root bone's result alone is
+  turned half a turn by `space::to_engine_frame` ("The engine's frame"); every other sample is
+  in its parent bone's space. Each sample is rounded to the build's `Scalar` once, its rotation
+  normalised. So a frame of the joints' rest poses gives, bit for bit, the rests
+  `SkeletonProcessor` cooks from a source of that tree and those marks, where three things
+  hold: `bones` is the marked nodes in the order the skeleton's reading takes them, the
+  source's preorder; the tree holds every node of the source above the root bone's joint; and
+  each pose is the node's at the source's `f64` values, not values narrowed on the way.
+- The result is frame-major, `bones.len()` samples a frame, as `Clip::samples` holds them.
+- Refused, `InvalidData` naming the first failure: a joint whose parent is not before it; no
+  bone; more than `MAX_SIM_BONES` bones; a bone's joint past the tree, or one joint two bones;
+  a bone other than the first with no bone above it, a second root; a bone listed before the
+  bone above it; poses that are not a whole number of frames; and, naming the frame and the
+  joint, a pose that is not finite or whose rotation's squared length is not one within
+  `UNIT_TOLERANCE`, the test the skeleton's reading holds a node's rotation to. A rotation that
+  is no unit quaternion would scale every translation below it, and the normalised sample
+  would hide it. What it returns is checked by the clip's `validate`, which `clip_asset` runs.
 
 ## The cooked pack set
 
@@ -1026,13 +1080,20 @@ the SPIR-V and MSL of two hosts, and loads the macOS host's metallibs.
   once with the keys of each of its objects reversed. `lactose-scene-gen`'s
   `two_cooks_of_a_scene_source_are_equal` cooks the streaming scene twice, and its digests
   hold each scene source's bytes on each host.
+- **Clips and state machines built in code.** An encoder writes each field's bits as the
+  value holds them, in the listed order. `clip_samples` composes with the operations of
+  "Numbers" in `f64`, reads no map, and rounds to the build's `Scalar` once: a builder's
+  values in `Scalar`, through the fold in `f64`, to the build's `Scalar`. At eight-byte
+  scalars the inputs widen exactly and that last step rounds nothing. `lactose-scene-gen`'s
+  `character::the_walkers_sim_assets_pin_as_one_table` holds the walker's sim clips and machine
+  by their versions on each host of the `check` job.
 
 ## Not in this crate yet
 
-- The other kinds: `lactose-anim`'s sim clip and state machine, from glTF animations and
-  the machine's source, which are not `pose`'s: its two kinds are the render skeleton and
-  the render clip above (`crates/anim/README.md`, "Not in this crate yet"; decision 5.13
-  of the milestone 3 plan); terrain (architecture section 2's list); and `.glb`.
+- The other kinds: `lactose-anim`'s sim clip and state machine read from a source, a glTF
+  animation or a machine's source, which no processor reads: the encoders write them from
+  values built in code ("Clips and state machines built in code"; decision 5.13 of the
+  milestone 3 plan); terrain (architecture section 2's list); and `.glb`.
 - Of a scene: a placement of a skinned mesh as a static instance, which the block cannot
   draw; a component on a row beyond its transform and its mesh; a moving placement's scale;
   a region's terrain; a collision stated for a placement and not for its mesh, and a mesh
@@ -1097,6 +1158,11 @@ the SPIR-V and MSL of two hosts, and loads the macOS host's metallibs.
 | The bounded stretch: a joint turned and translated at its rest link length, a top joint moved about the origin at its rest distance, and a link one plus half the tolerance long each cook | `tests/render.rs`, `a_link_at_its_rest_length_cooks` |
 | A looping clip whose last rotation is its first negated, a whole turn of `chest` about z over three keys, cooks to two frames | `tests/render.rs`, `a_looping_clip_closed_on_the_negated_rotation_cooks` |
 | `lactose-scene-gen`'s walker cooks to its mesh, material, render skeleton, three render clips and sim skeleton, each loaded through its loader | `tools/scene-gen/README.md`, "Proof for milestone 3" |
+| Each encoder writes anim's golden clip and state machine bytes, copied from `crates/anim/tests/format.rs`, which anim's loaders read as the golden values; `clip_asset` and `state_machine_asset` return those bytes with the golden dependencies | `src/codec.rs`, `the_encoder_writes_anims_golden_clip_bytes`, `the_encoder_writes_anims_golden_state_machine_bytes` |
+| Every condition, a transition from any state and from one, a speed parameter and none, and looping and one-shot clips with and without a root track and events read back as themselves through the public functions and anim's loaders | `src/codec.rs`, `every_clip_and_machine_variant_reads_back_as_itself` |
+| Each function declares what its loader asks for: a clip its skeleton; a machine whose two states name one clip that clip once, sorted, and none for a state of `AssetId::NONE`. A clip of zero ticks, two states of one key, a transition from state `0xFFFF`, a speed parameter `0xFF` and an `Above` or `Below` threshold that is not a number are `InvalidData` | `src/anim.rs`, `each_asset_declares_what_its_loader_asks_for` |
+| `clip_samples` on a tree of five joints, a chain of three with an unmarked joint between two bones, a branch and a joint in no chain: two frames of samples worked out by hand, the root's alone turned, and the same samples from rotations of length 1 + 2^-21; a root bone below an unmarked top joint, composed from the top; and each refusal by its message, a rotation twice the unit and a translation that is not a number among them | `src/anim.rs`, `the_samples_compose_each_chain_and_turn_the_root_alone`, `a_tree_bones_or_poses_the_skeletons_reading_refuses_are_refused` |
+| `lactose-scene-gen`'s walker's sim clips and state machine pin with its sim skeleton as one table, golden; a bone no channel turns is at the skeleton's rest bit for bit; each sample is within a stated bound of a reference | `tools/scene-gen/README.md`, "Proof for milestone 3" |
 | Row 136: one call of `MeshLoader` on a mesh of three levels of 1,024, 128 and 16 triangles and on a stated mesh of 65,536 vertices, and of `TextureLoader` on sRGB textures of 512, 1,024, 2,048 and `Texture::SIDE_MAX`, 4,096, texels a side with their mips: the kind's loader's `load` alone, the store's synchronous call, against the 0.5 ms slice | `tests/mesh.rs`, `the_mesh_kind_loads_against_the_slice`; `tests/texture.rs`, `the_texture_kind_loads_against_the_slice`; with `--run-ignored only --release --no-capture` |
 
 ## Proof for milestone 2

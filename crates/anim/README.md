@@ -558,9 +558,12 @@ never leaves loops forever.
   over after the asset, a `bool` other than 0 or 1 and an unknown tag (`InvalidData`); a
   dependency list other than the set of assets the bytes name, `AssetId::NONE` left out
   (`InvalidData`); then whatever `validate` refuses. Decoding reads integers and canonical
-  bits alone, so a decode is bit-identical on every host. RICOTTA's processors, which
-  write this form from the authored sources, come with `tools/cook`; `tests/format.rs`
-  holds an encoder written from this statement. A clip is cooked for one skeleton, in that
+  bits alone, so a decode is bit-identical on every host. `tools/cook` writes this form:
+  RICOTTA's skeleton processor from a glTF source, and `lactose-cook`'s public functions a
+  clip and a state machine from values built in code, each held to the golden bytes of
+  `tests/format.rs`; no processor reads a clip or a machine from a source.
+  `tests/format.rs` holds an encoder written from this statement. A clip is cooked for one
+  skeleton, in that
   skeleton's bone order and count, with its samples already in character space convention
   and as the simulation scalar; a change of scalar width is a cook change, as it is for
   every simulation asset.
@@ -711,9 +714,11 @@ never leaves loops forever.
   bones share groups with other colliders; the collider rule above stands until then.
 - The interpolation of a remote character's phase (`lactose-net-host`, milestone 4) and the
   visual blend of a correction (presentation, milestone 2).
-- The cooker's processors for the three kinds, which write the byte form "Assets" states
-  from the authored sources (glTF animation and skins, the machine's source): RICOTTA's,
-  with `tools/cook`.
+- The cooker's processors for a clip and a state machine, which would read them from an
+  authored source (a glTF animation, the machine's source): RICOTTA's, with `tools/cook`. The
+  skeleton's processor and the clip's and the machine's encoders exist, and the clips and the
+  machine cooked at milestone 3 are built in code; cooked machines from a source wait for
+  `game-content` (decision 5.13 of the milestone 3 plan).
 - Clip compression and streaming of clip data: milestone 3's budgets.
 
 ## Proof for milestone 1

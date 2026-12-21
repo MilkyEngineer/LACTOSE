@@ -238,7 +238,10 @@ impl Hierarchy {
     }
 }
 
-fn is_unit(length_squared: f64) -> bool {
+/// Whether a squared length is one within [`TOLERANCE`]: a node's rotation's, a scale
+/// factor's, a matrix axis's. `clip_samples` holds a pose's rotation to it, so it takes the
+/// rotations the skeleton's reading takes.
+pub(crate) fn is_unit(length_squared: f64) -> bool {
     (length_squared - 1.0).abs() < TOLERANCE
 }
 
