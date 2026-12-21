@@ -545,7 +545,7 @@ is the caller, and `tests/consumers.rs`, `client`, is each call below, compiled.
    one costs a frame's copy and staging slots, and draws nothing wrong: the next `geometry`
    ends the frame ("A frame ended by neither call"), its copy owes again what the missed
    frame's was to carry, computed from what the provider holds then, and the staging slots
-   both named are held until the later frame's point.
+   both named are held until the point given to a later `submitted` is reached.
 5. **A read**, anywhere it holds `&Renderer`: `renderer.feature::<Terrain>()` for `region`,
    `memory` and `stats`.
 
@@ -569,12 +569,12 @@ device, takes no lock and waits for nothing. It adds, in this order:
   table from the staging buffer's, alone: that frame carries no tile, and every tile owed
   waits for the next frame. Otherwise the call's regions are disjoint in the destination:
   for each tile the frame carries, its samples to its tile slot and its entry to its place
-  in the table; and for each entry a release emptied since a frame last carried it, unless
-  a tile the frame carries has taken it, which writes its own, sixteen bytes of the staging
-  buffer's empty table. Nothing else is written: not a released tile's samples, and not the
-  entry of a tile that has taken an entry and is not carried in the frame. The pass is declared in
-  `geometry`, so it is before the geometry pass in graph order, and it is kept because it
-  writes an import.
+  in the table; and for each entry a release emptied since a frame last carried it, sixteen
+  bytes of the staging buffer's empty table, unless a tile the frame carries has taken it,
+  which writes its own. Nothing else is written: not a released tile's samples, and not the
+  entry of a tile that has taken an entry and is not carried in the frame. The pass is
+  declared in `geometry`, so it is before the geometry pass in graph order, and it is kept
+  because it writes an import.
 - **Where a tile is on the device once that copy has run**: the import of the tiles buffer,
   if the copy did not make it; `GeometryDraws::buffer` of it; and a recorder that binds the
   pipeline, pushes the block and makes the one draw.
@@ -647,9 +647,9 @@ device, takes no lock and waits for nothing. It adds, in this order:
   provider holds then, with every range the earlier frame's copy named owed again: a held
   tile's samples and entry again; a released tile's samples not at all; its entry as empty
   unless a tile the frame carries has taken it, which writes its own; so the call's regions
-  stay disjoint. The staging slots both frames named are held for the later frame's point.
-  A client makes one of the two calls for every frame it declares, as it does for its
-  renderer.
+  stay disjoint. The staging slots both frames named are held until the point given to a
+  later `submitted` is reached. A client makes one of the two calls for every frame it
+  declares, as it does for its renderer.
 - **Criterion 1(a)** counts no draw of the terrain's, as it counts no provider's.
 
 ### Concurrency
@@ -949,7 +949,7 @@ hand-back.
 | `Terrain::new`'s refusals, a tiles buffer of 4 GiB or more among them, nothing left made; the buffers' usages and classes | `terrain-impl`, null | `provider::new_refuses_each_row`, null's leak check after; null refuses a use outside a buffer's usages |
 | `admit`'s refusals are whole; the pools and counters | `terrain-impl`, null, on a set that reports `coherent_host_memory` and on one with it `false` | `provider::each_refusal_is_whole_and_counted` |
 | `geometry`'s four shapes, each one the graph accepts and records; at most one `copy_buffer` call into the tiles buffer a frame; the copy before the draw; the tiles buffer on one queue; the provider's first frame, with tiles admitted before it, records and submits as the copy of the empty table alone, and the second carries the tiles; after a torn frame whose tile was released and whose tile slot is taken by a tile carried next, and after a first frame ended by neither call, the call's regions are disjoint and the graph records and submits it | `terrain-impl`, null, alone through `GeometryDraws::declare` and in a renderer's frame, under `QueueLayout` with compute and present shared and with each on a queue of its own | `provider::geometry_declares_one_of_four_shapes`, every shape through the graph's `record` and a submit; `provider::the_first_frame_copies_the_empty_table_alone` |
-| No staging slot is written before its point; each write is flushed; a released slot is reused at once; a torn frame's copy is carried again, every range it named owed again and the next copy computed from what the provider holds then; a `torn` after a `submitted` with no `geometry` between changes nothing the next copy carries | `terrain-impl`, null, with frames held in flight, on a set that reports `coherent_host_memory` and on one with it `false`, where null refuses a copy of a range written and not flushed | `provider::no_frame_in_flight_reads_a_write`. Null does not check a host write against a pending submit's read, so the test wraps the device, as `lactose-render-graph`'s tests' `Logged` does: the wrapper records each `write_buffer` range of the staging buffer, and each submitted `copy_buffer`'s source regions with the point of their frame, and fails any write that overlaps a source region whose point is not reached. The mutations it must fail: a staging slot freed at `submitted` and not at its point; freed at `release` while a frame that named it is pending; freed at `torn`; an unended frame's slots freed at the next `geometry`; and a `torn` with no `geometry` since the last frame ended taken as the end of that frame |
+| No staging slot is written before its point; each write is flushed; a released slot is reused at once; a torn frame's copy is carried again, every range it named owed again and the next copy computed from what the provider holds then; a `torn` after a `submitted` with no `geometry` between changes nothing the next copy carries | `terrain-impl`, null, with frames held in flight, on a set that reports `coherent_host_memory` and on one with it `false`, where null refuses a copy of a range written and not flushed | `provider::no_frame_in_flight_reads_a_write`. Null does not check a host write against a pending submit's read, so the test wraps the device, as `lactose-render-graph`'s tests' `Logged` does: the wrapper records each `write_buffer` range of the staging buffer, and each submitted `copy_buffer`'s source regions with the point of their frame, and fails any write that overlaps a source region whose point is not reached. The mutations it must fail: a staging slot freed at `submitted` and not at its point; freed at `release` while a frame that named it is pending; freed at `torn`; an unended frame's slots freed at the next `geometry`; an unended frame's released tile's slot freed at the later frame's `torn`; and a `torn` with no `geometry` since the last frame ended taken as the end of that frame |
 | A stage is held to its row | `terrain-impl`, null | `provider::a_stage_that_misses_its_row_is_refused` |
 | The terrain drawn equals the reference from the cooked heights at pixel centres; the upper face is the front; the motion is the host's | `terrain-impl`, device: the M1 on Metal and under both Vulkan drivers | `device::the_terrain_drawn_is_the_reference`, which is also `crates/renderer/README.md`'s row "A provider's surface is lit as the scene's", as "The reference" states it: three views of 96 by 64, one for each of levels 0, 1 and 2; at least 1,500 compared terrain pixels a view, 300 of them from each of two regions; a hole compared with the clear; the neighbours' assertion along each axis; a frame from below equal to the frame with no terrain; the motion target against `MotionView::motion`. It must fail a vertex a pixel off, a level dropped, the region's entry ignored, the winding reversed, and motion's `before` set to the current camera |
 | A tile that arrives is drawn from the frame that carries it, and a released one from none; a tile admitted before the provider's first frame is drawn from the second | `terrain-impl`, device | `device::a_tile_is_drawn_from_the_frame_that_carries_it` |

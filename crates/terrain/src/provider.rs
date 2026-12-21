@@ -278,11 +278,10 @@ impl Terrain {
     /// frame carries has taken it, which writes its own; so the call's regions stay
     /// disjoint. Each staging slot it named is held until the point of the next
     /// [`submitted`](Self::submitted) is reached, because a submit of the torn frame may
-    /// still read it. That the next frame's copy
-    /// writes after whatever ran of the torn frame's rests on the torn frame's copy and
-    /// its geometry pass being in one submit, or on an execution dependency of the next
-    /// frame's first import on the torn frame's work (`README.md`, "What the torn
-    /// frame's rule rests on").
+    /// still read it. That the next frame's copy writes after whatever ran of the torn
+    /// frame's rests on the torn frame's copy and its geometry pass being in one submit,
+    /// or on an execution dependency of the next frame's first import on the torn
+    /// frame's work (`README.md`, "What the torn frame's rule rests on").
     pub fn torn(&mut self) {
         todo!()
     }
@@ -341,7 +340,7 @@ impl RenderFeature for Terrain {
     /// a held tile's samples and entry again; a released tile's samples not at all; its
     /// entry as empty unless a tile the frame carries has taken it, which writes its own;
     /// so the call's regions stay disjoint. The staging slots both frames named are held
-    /// for this frame's point.
+    /// until the point given to a later [`Terrain::submitted`] is reached.
     fn geometry<'f>(
         &'f self,
         frame: &mut FrameDecl<'f>,
