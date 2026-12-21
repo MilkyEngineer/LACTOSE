@@ -284,10 +284,12 @@ in `Poses`, and leave only through the caller's closure.
   posing. `remove` drops a pair's rig; its rows are left out of the next pose.
 - A state's render clip must loop where its sim clip does: the phase wraps by the sim clip's
   mark, and the pose reads the render clip's. `insert` sees no sim clip and cannot check it.
-  Where the two differ the row is still posed: a one-shot render clip over a looping sim clip
-  jumps from its last frame to its first at each wrap, the frame that wraps showing the newer
-  phase, and a looping render clip over a one-shot sim clip shows, at `Phase::END`, its last
-  frame blended almost whole into its first.
+  Where the two differ the row is still posed. A one-shot render clip over a looping sim clip,
+  whose phase never reaches `Phase::END`, jumps at each wrap from a tick short of its end to
+  its start, the frame that wraps showing the newer phase. A looping render clip of `f` frames
+  over a one-shot sim clip shows, at `Phase::END`, frame `f - 1` blended toward frame zero by
+  the weight `(2^32 - f) 2^-32` taken in `f32`, which is one for a clip of 128 frames or
+  fewer: its first frame.
 - Left out and counted in `PoseCounts`, each reason apart: `unrigged`, a row whose pair the
   table does not hold; `unclipped`, a row whose state, or whose outgoing state while it blends,
   has no clip. `posed` counts the palettes made.
