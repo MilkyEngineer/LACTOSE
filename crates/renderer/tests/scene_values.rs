@@ -305,9 +305,8 @@ fn the_weights_are_over_255() {
 fn each_sum_runs_left_to_right() {
     // A row's products: 2^24 + 1 rounds to 2^24, so adding -2^24 then leaves zero, where
     // any other order leaves one.
-    let row = BoneTransform {
-        rows: [[1.0, 1.0, 1.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]],
-    };
+    let row =
+        BoneTransform { rows: [[1.0, 1.0, 1.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]] };
     let big = 2.0_f32.powi(24);
     assert_eq!(whole(0).apply(&vertex_at([big, 1.0, -big]), &[row]).position[0], 0.0);
     // The influences: 1/255 of one first, then 127/255 of 2^24 and of -2^24. The first
@@ -320,9 +319,8 @@ fn each_sum_runs_left_to_right() {
 #[test]
 fn the_normal_is_divided_by_its_length() {
     // +z goes to (3, 4, 0), of length 5: (0.6, 0.8, 0) as 32-bit quotients round them.
-    let bone = BoneTransform {
-        rows: [[0.0, 0.0, 3.0, 0.0], [0.0, 0.0, 4.0, 0.0], [0.0, 0.0, 0.0, 0.0]],
-    };
+    let bone =
+        BoneTransform { rows: [[0.0, 0.0, 3.0, 0.0], [0.0, 0.0, 4.0, 0.0], [0.0, 0.0, 0.0, 0.0]] };
     let skinned = whole(0).apply(&vertex_at([1.0, 2.0, 3.0]), &[bone]);
     assert_eq!(skinned.position, [9.0, 12.0, 0.0]);
     assert_eq!(skinned.normal.map(f32::to_bits), [0x3f19_999a, 0x3f4c_cccd, 0]);

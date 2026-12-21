@@ -81,6 +81,14 @@ impl Logged {
         Self::made(Capabilities::LEAST, Some(heap_slots))
     }
 
+    /// A device that reports `groups` for `Capabilities::compute_groups` and holds null's
+    /// least: for a split a renderer makes below the least a device offers.
+    pub fn reporting_groups(groups: [u32; 3]) -> Arc<Self> {
+        let mut logged = Self::made(Capabilities::LEAST, None);
+        Arc::get_mut(&mut logged).expect("one owner").reported.compute_groups = groups;
+        logged
+    }
+
     fn made(capabilities: Capabilities, heap_slots: Option<u32>) -> Arc<Self> {
         let request = DeviceRequest {
             adapter: None,

@@ -3,11 +3,11 @@
 //! frame packs, tags and vacates. Every device object the scene made is here, and
 //! [`crate::Renderer`]'s drop destroys them.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 use lactose_asset_api::{Asset, AssetHandle, AssetId, AssetVersion};
-use lactose_core::{Error, ErrorKind, Result};
-use lactose_ecs::RegionId;
+use lactose_core::{Error, ErrorKind, Result, StableKey};
+use lactose_ecs::{RegionId, WorldKind};
 use lactose_rhi_api::{
     AddressMode, BufferCopy, BufferHandle, BufferImageCopy, ComputePipelineHandle, Device, Extent,
     Filter, HeapSlot, ImageDesc, ImageHandle, ImageMemory, ImageUsage, Rect, SamplerDesc,
@@ -17,6 +17,7 @@ use lactose_rhi_api::{
 use crate::arena::{self, Ranges};
 use crate::cooked::{Material, Mesh, StaticBlock, Texture, TextureFormat, TextureUse};
 use crate::cull::{CullCounts, CullReport};
+use crate::key::KeyBits;
 use crate::records::{
     ClusterRecord, InstancePlace, LevelRecord, MaterialRecord, MeshRecord, PartRecord,
     PipelineRange, SceneInstance, TagEntry,
@@ -26,7 +27,8 @@ use crate::scene::{
     Admission, HeapLayout, MemoryReport, Pool, PoolUse, RegionArrival, RegionStatus, SceneDesc,
     SceneStats, SlotRun,
 };
-use crate::slots::{Slot, SlotTable};
+use crate::skin::BoneTransform;
+use crate::slots::{Slot, SlotHolder, SlotTable};
 
 /// The tables and pools an arrival's bytes are copied into, and the two streams a block's
 /// lines are: the buffer destinations of the arrivals pass, in its order.
@@ -52,7 +54,7 @@ impl Table {
 pub(crate) const LANE_MIPS: u32 = Texture::MIPS_MAX;
 
 /// The pools whose units are ranges of a buffer or of the heap, in [`Pool::ALL`]'s order.
-const RANGED: [Pool; 8] = [
+const RANGED: [Pool; 9] = [
     Pool::StaticSlots,
     Pool::MeshRecords,
     Pool::Clusters,
@@ -61,6 +63,7 @@ const RANGED: [Pool; 8] = [
     Pool::SkinVertices,
     Pool::Materials,
     Pool::Textures,
+    Pool::SkinnedVertices,
 ];
 
 const fn ranged(pool: Pool) -> usize {
@@ -73,6 +76,7 @@ const fn ranged(pool: Pool) -> usize {
         Pool::SkinVertices => 5,
         Pool::Materials => 6,
         Pool::Textures => 7,
+        Pool::SkinnedVertices => 8,
         _ => usize::MAX,
     }
 }
@@ -125,6 +129,8 @@ pub(crate) struct SceneObjects {
     pub(crate) cull: Option<CullObjects>,
     /// The tag and vacate stages, where the renderer was made with the scene's.
     pub(crate) stages: Option<[ComputePipelineHandle; 2]>,
+    /// The skinning pre-pass's stage, where the renderer was made with it.
+    pub(crate) skin: Option<ComputePipelineHandle>,
     /// The reset's, the cull's, the finish's and the compaction's pipelines, where the
     /// renderer has the cull's stages.
     pub(crate) cull_stages: Option<[ComputePipelineHandle; 4]>,
@@ -187,6 +193,8 @@ struct MeshEntry {
     vertices: (u64, u64),
     indices: (u64, u64),
     skins: (u64, u64),
+    /// `Mesh::bones`.
+    bones: u32,
     /// The pipelines its parts name, a bit for each by `Pipeline::index`.
     pipelines: u32,
     /// From the `prepare` whose frame carries the mesh's last byte.
@@ -283,6 +291,11 @@ pub(crate) struct Pack {
     textures: Vec<AssetId>,
     /// The tag batch.
     pub(crate) tags: Vec<TagEntry>,
+    /// The bytes of every palette the frame was given, in the order given: what the
+    /// region's palette buffer holds.
+    pub(crate) palettes: Vec<u8>,
+    /// The pre-pass's dispatches, one for each palette skinned, in the order given.
+    pub(crate) skins: Vec<SkinRun>,
     /// The vacates, `(first, length)` in absolute slots, the full one first in the first
     /// frame.
     pub(crate) vacates: Vec<(u32, u32)>,
@@ -292,6 +305,57 @@ pub(crate) struct Pack {
     advanced: Vec<(u64, u64)>,
     /// The meshes the frame made resident.
     resident: Vec<AssetId>,
+}
+
+/// One dispatch of the skinning pre-pass: the push block's words (`README.md`, "The
+/// scene's shader interface"), each in its buffer's units.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct SkinRun {
+    /// The mesh's first vertex in the vertex pool.
+    pub(crate) vertex_first: u32,
+    /// Its first vertex in the skin pool.
+    pub(crate) skin_first: u32,
+    /// The range's first vertex in the output.
+    pub(crate) output_first: u32,
+    /// The palette's first bone in the region's palette buffer.
+    pub(crate) palette_first: u32,
+    /// The mesh's vertices.
+    pub(crate) count: u32,
+}
+
+/// A palette given while the open region is open.
+#[derive(Clone, Copy, Debug)]
+struct Given {
+    kind: WorldKind,
+    key: StableKey,
+    /// Its first bone among the frame's.
+    first: u32,
+    bones: u32,
+}
+
+/// What a dynamic slot's place line was last tagged with.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Line {
+    /// The instance that held the slot: a slot freed and given again within one batch has
+    /// no free entry, and its new holder never keeps the range the old one was skinned in.
+    holder: (WorldKind, KeyBits),
+    /// A [`MeshRecord`]'s index, or [`InstancePlace::NO_MESH`].
+    mesh: u32,
+    /// Whether that mesh is resident and has bones.
+    boned: bool,
+    /// The slot's range of the pre-pass's output, `(first, vertices)`, which the line
+    /// names: taken in the frame whose pre-pass first writes it, sized for `mesh`.
+    skin: Option<(u32, u32)>,
+}
+
+impl Line {
+    /// What a line adds to `SceneStats::unresolved` and to `SceneStats::unskinned`.
+    fn counts(line: Option<Self>) -> (u32, u32) {
+        line.map_or((0, 0), |line| {
+            let unresolved = line.mesh == InstancePlace::NO_MESH;
+            (u32::from(unresolved), u32::from(line.boned && line.skin.is_none()))
+        })
+    }
 }
 
 /// The GPU scene's host side.
@@ -320,9 +384,13 @@ pub(crate) struct Scene {
     first: bool,
     /// Whether a mesh left since the last frame prepared, so the next walks the slots.
     retag: bool,
-    /// The mesh each dynamic slot's line was last tagged with, or `None` for a line no
-    /// tag has written since its slot was freed.
-    tagged: Vec<Option<u32>>,
+    /// What each dynamic slot's line was last tagged with, or `None` for a line no tag has
+    /// written since its slot was freed.
+    lines: Vec<Option<Line>>,
+    /// The palettes given while the open region is open, in the order given.
+    given: Vec<Given>,
+    /// Their bones' bytes, in that order.
+    given_bytes: Vec<u8>,
     /// Textures released: `(entry, the last frame that may list the slot)`.
     leaving: Vec<(TextureEntry, u64)>,
     /// The frame prepared and not yet ended.
@@ -546,7 +614,9 @@ impl Scene {
             vacates: Vec::new(),
             first: true,
             retag: false,
-            tagged: vec![None; made.dynamic as usize],
+            lines: vec![None; made.dynamic as usize],
+            given: Vec::new(),
+            given_bytes: Vec::new(),
             leaving: Vec::new(),
             pack: None,
             range: crate::ViewData::RANGE_MAX,
@@ -895,6 +965,7 @@ impl Scene {
                 vertices: at[2],
                 indices: at[3],
                 skins: at[4],
+                bones: mesh.bones,
                 pipelines: mesh
                     .parts
                     .iter()
@@ -1120,15 +1191,16 @@ impl Scene {
         if walk {
             self.stats.retags += 1;
             for (slot, holder) in slots.iter() {
-                self.tag(&mut pack.tags, slot, holder.mesh.id());
+                self.tag(&mut pack.tags, slot, &holder);
             }
         } else {
             for entry in entries.iter().filter(|entry| entry.flags & ScatterEntry::FREE == 0) {
                 if let Some(holder) = slots.holder(entry.slot) {
-                    self.tag(&mut pack.tags, entry.slot, holder.mesh.id());
+                    self.tag(&mut pack.tags, entry.slot, &holder);
                 }
             }
         }
+        self.skin(&mut pack, slots);
         let carried = self.pools.counts_mut(Pool::ArrivalBytes);
         carried.used = pack.len;
         carried.peak = carried.peak.max(pack.len);
@@ -1147,33 +1219,151 @@ impl Scene {
         Ok(())
     }
 
-    /// Tags `slot`'s line with the resident mesh `mesh` names, where it was last tagged
-    /// otherwise.
-    fn tag(&mut self, tags: &mut Vec<TagEntry>, slot: Slot, mesh: AssetId) {
-        let resolved = match self.meshes.get(&mesh) {
-            Some(entry) if entry.resident => entry.records.0 as u32,
-            _ => InstancePlace::NO_MESH,
+    /// Tags `slot`'s line with the resident mesh `holder` names, where it was last tagged
+    /// otherwise. The line keeps its range of the pre-pass's output only for the same
+    /// holder and beside the mesh it was sized for; else the range is given back and the
+    /// entry writes `NO_SKIN`.
+    fn tag(&mut self, tags: &mut Vec<TagEntry>, slot: Slot, holder: &SlotHolder) {
+        let (resolved, boned, vertices) = match self.meshes.get(&holder.mesh.id()) {
+            Some(entry) if entry.resident => {
+                (entry.records.0 as u32, entry.bones != 0, entry.vertices.1)
+            }
+            _ => (InstancePlace::NO_MESH, false, 0),
         };
-        let line = &mut self.tagged[slot.index() as usize];
-        if *line == Some(resolved) {
+        let index = slot.index() as usize;
+        let was = self.lines[index];
+        let held = (holder.kind, KeyBits::of(holder.key));
+        let skin = was
+            .filter(|was| was.holder == held && was.mesh == resolved && boned)
+            .and_then(|was| was.skin)
+            .filter(|&(_, len)| u64::from(len) == vertices);
+        let line = Line { holder: held, mesh: resolved, boned, skin };
+        if was.is_some_and(|was| (was.mesh, was.boned, was.skin) == (resolved, boned, skin)) {
+            // The same bytes for the line: a new holder of a line with no range needs none.
+            self.lines[index] = Some(line);
             return;
         }
-        let was = line.replace(resolved);
-        let unresolved = &mut self.stats.unresolved;
-        if was == Some(InstancePlace::NO_MESH) {
-            *unresolved -= 1;
-        }
-        if resolved == InstancePlace::NO_MESH {
-            *unresolved += 1;
-        }
-        tags.push(TagEntry { slot, mesh: resolved, skin: InstancePlace::NO_SKIN, scale: 1.0 });
+        self.set_line(index, Some(line));
+        let skin = skin.map_or(InstancePlace::NO_SKIN, |(first, _)| first);
+        tags.push(TagEntry { slot, mesh: resolved, skin, scale: 1.0 });
     }
 
-    /// Forgets the tag of a freed slot's line.
+    /// Forgets the tag of a freed slot's line, and gives back its range.
     fn untag(&mut self, slot: u32) {
-        if self.tagged[slot as usize].take() == Some(InstancePlace::NO_MESH) {
-            self.stats.unresolved -= 1;
+        self.set_line(slot as usize, None);
+    }
+
+    /// Sets dynamic slot `index`'s line: gives back the range the line named where the new
+    /// one does not name it, and keeps `SceneStats::{unresolved, unskinned}`.
+    fn set_line(&mut self, index: usize, line: Option<Line>) {
+        let was = core::mem::replace(&mut self.lines[index], line);
+        if let Some((first, len)) = was.and_then(|was| was.skin)
+            && line.and_then(|line| line.skin) != Some((first, len))
+        {
+            self.pools.ranges_mut(Pool::SkinnedVertices).free(u64::from(first), u64::from(len));
         }
+        let ((from_unresolved, from_unskinned), (to_unresolved, to_unskinned)) =
+            (Line::counts(was), Line::counts(line));
+        let stats = &mut self.stats;
+        stats.unresolved = stats.unresolved - from_unresolved + to_unresolved;
+        stats.unskinned = stats.unskinned - from_unskinned + to_unskinned;
+    }
+
+    /// `Renderer::palette` on a renderer with a scene, after its arguments are checked:
+    /// `open` is whether a region is open.
+    pub(crate) fn palette(
+        &mut self,
+        open: bool,
+        kind: WorldKind,
+        key: StableKey,
+        bones: &[BoneTransform],
+    ) -> Result<()> {
+        if !open {
+            self.stats.palettes_dropped += 1;
+            return Ok(());
+        }
+        let stride = BoneTransform::BYTES as usize;
+        let first = self.given_bytes.len() / stride;
+        let pool = self.pools.counts_mut(Pool::PaletteBones);
+        if (first + bones.len()) as u64 > pool.capacity {
+            pool.refused += 1;
+            return Err(Error::new(ErrorKind::ResourceExhausted, "the region's palettes are full"));
+        }
+        self.given_bytes.extend(bones.iter().flat_map(BoneTransform::to_bytes));
+        // Within `palette_bones`, a `u32`.
+        let (first, bones) = (first as u32, bones.len() as u32);
+        self.given.push(Given { kind, key, first, bones });
+        Ok(())
+    }
+
+    /// Resolves the palettes the frame was given (`README.md`, "Skinning"): the last for
+    /// each instance is skinned where it can be, a dispatch of the pack, and every other
+    /// palette is counted dropped.
+    fn skin(&mut self, pack: &mut Pack, slots: &SlotTable) {
+        let given = core::mem::take(&mut self.given);
+        pack.palettes = core::mem::take(&mut self.given_bytes);
+        let bones = self.pools.counts_mut(Pool::PaletteBones);
+        bones.used = (pack.palettes.len() / BoneTransform::BYTES as usize) as u64;
+        bones.peak = bones.peak.max(bones.used);
+        let mut seen = HashSet::new();
+        let mut last = vec![false; given.len()];
+        for (at, palette) in given.iter().enumerate().rev() {
+            last[at] = seen.insert((palette.kind, KeyBits::of(palette.key)));
+        }
+        for (palette, last) in given.iter().zip(last) {
+            match last.then(|| self.resolve(pack, slots, palette)).flatten() {
+                Some(run) => {
+                    pack.skins.push(run);
+                    self.stats.palettes += 1;
+                }
+                None => self.stats.palettes_dropped += 1,
+            }
+        }
+    }
+
+    /// The dispatch that skins `palette`, or `None` where it is dropped. At an instance's
+    /// first palette skinned it takes the range, lowest fit, and the line is tagged with
+    /// it by the frame's one entry for the slot.
+    fn resolve(&mut self, pack: &mut Pack, slots: &SlotTable, palette: &Given) -> Option<SkinRun> {
+        self.objects.skin?;
+        let slot = slots.get(palette.kind, palette.key)?;
+        let holder = slots.holder(slot)?;
+        let entry = self.meshes.get(&holder.mesh.id())?;
+        if !entry.resident || entry.bones == 0 || entry.bones != palette.bones {
+            return None;
+        }
+        // Each within its pool's capacity, a `u32`.
+        let (vertex_first, skin_first) = (entry.vertices.0 as u32, entry.skins.0 as u32);
+        let count = entry.vertices.1 as u32;
+        let index = slot.index() as usize;
+        let line =
+            self.lines[index].expect("a held slot's line is tagged by the frame that gave it");
+        let output_first = match line.skin {
+            Some((first, _)) => first,
+            None => {
+                let ranges = self.pools.ranges_mut(Pool::SkinnedVertices);
+                let Some(first) = ranges.take(u64::from(count)) else {
+                    ranges.counts_mut().refused += 1;
+                    return None;
+                };
+                let first = first as u32;
+                self.set_line(index, Some(Line { skin: Some((first, count)), ..line }));
+                match pack.tags.iter_mut().rfind(|tag| tag.slot == slot) {
+                    Some(tag) => tag.skin = first,
+                    None => {
+                        pack.tags.push(TagEntry { slot, mesh: line.mesh, skin: first, scale: 1.0 })
+                    }
+                }
+                first
+            }
+        };
+        Some(SkinRun {
+            vertex_first,
+            skin_first,
+            output_first,
+            palette_first: palette.first,
+            count,
+        })
     }
 
     /// The arrival bytes a frame packs, `SceneDesc::arrival_bytes`: where the seed's four
@@ -1182,10 +1372,12 @@ impl Scene {
         self.arrival_bytes
     }
 
-    /// Forgets every line's tag: the slots were all freed by a torn frame.
+    /// Forgets every line's tag and gives back every range of the pre-pass's output: the
+    /// slots were all freed by a torn frame.
     pub(crate) fn forget(&mut self) {
-        self.tagged.fill(None);
-        self.stats.unresolved = 0;
+        for index in 0..self.lines.len() {
+            self.set_line(index, None);
+        }
     }
 
     /// Packs up to `arrival_bytes` from the oldest item not carried, never passing over
@@ -1281,8 +1473,8 @@ impl Scene {
         }
     }
 
-    /// Writes the prepared frame's arrival bytes and tag batch into region `region`'s
-    /// buffers, and flushes them.
+    /// Writes the prepared frame's arrival bytes, tag batch and palettes into region
+    /// `region`'s buffers, and flushes them.
     pub(crate) fn upload(&self, device: &dyn Device, region: u32) -> Result<()> {
         let pack = self.pack.as_ref().expect("a frame is prepared");
         let buffers = self.regions_buffers[region as usize];
@@ -1301,6 +1493,12 @@ impl Scene {
             };
             device.write_buffer(buffers.tags, 0, len, &mut fill)?;
             device.flush_buffer(buffers.tags, 0, len)?;
+        }
+        if !pack.palettes.is_empty() {
+            let len = pack.palettes.len() as u64;
+            let mut fill = |out: &mut [u8]| out.copy_from_slice(&pack.palettes);
+            device.write_buffer(buffers.palettes, 0, len, &mut fill)?;
+            device.flush_buffer(buffers.palettes, 0, len)?;
         }
         Ok(())
     }
@@ -1347,6 +1545,10 @@ impl Scene {
     /// are the next frame's again.
     pub(crate) fn torn(&mut self) {
         let Some(mut pack) = self.pack.take() else { return };
+        // The frame's palettes are skinned nowhere; `forget` gives back their ranges.
+        let skinned = pack.skins.len() as u64;
+        self.stats.palettes -= skinned;
+        self.stats.palettes_dropped += skinned;
         let full = usize::from(pack.first);
         pack.vacates.drain(..full);
         pack.vacates.append(&mut self.vacates);

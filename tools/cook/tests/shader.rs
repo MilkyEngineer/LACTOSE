@@ -783,6 +783,7 @@ fn the_engine_shader_cooks_to_what_its_code_declares_and_loads_from_the_pack() {
         "renderer/lighting.vs_main",
         "renderer/reset.cs_main",
         "renderer/scatter.cs_main",
+        "renderer/skin.cs_main",
         "renderer/tag.cs_main",
         "renderer/triangle.fs_main",
         "renderer/triangle.vs_main",

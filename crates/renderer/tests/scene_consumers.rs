@@ -52,7 +52,8 @@ fn scene_desc<'a>(shaders: Option<SceneShaders<'a>>) -> SceneDesc<'a> {
         texture_bytes: 64 << 20,
         entries: 1 << 20,
         triangles,
-        skinned_vertices: 1 << 20,
+        // 256 characters of the walker's 4,864 cooked vertices.
+        skinned_vertices: 256 * 4864,
         palette_bones: 256 * 64,
         arrival_bytes: 8 << 20,
         texture_lanes: 1,

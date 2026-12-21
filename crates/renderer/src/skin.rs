@@ -30,9 +30,9 @@ impl BoneTransform {
     #[must_use]
     pub fn to_bytes(&self) -> [u8; 48] {
         let mut bytes = [0; 48];
-        let floats = self.rows.iter().flatten();
-        for (out, value) in bytes.chunks_exact_mut(4).zip(floats) {
-            out.copy_from_slice(&value.to_le_bytes());
+        let (words, _) = bytes.as_chunks_mut::<4>();
+        for (out, value) in words.iter_mut().zip(self.rows.iter().flatten()) {
+            *out = value.to_le_bytes();
         }
         bytes
     }

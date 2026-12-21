@@ -3,13 +3,7 @@
 //! static instance block arrive and leave through, the heap's layout, what a frame adds to
 //! the declaration, and the memory report.
 //!
-//! **Status: built**, but for [`Renderer::palette`], which is `todo!()` and `skin`'s.
-//! `README.md`, from "The scene" on, is the full statement.
-
-#![allow(
-    unused_variables,
-    reason = "facade: `palette` is `todo!()`; `skin` removes this with the module's last one"
-)]
+//! **Status: built.** `README.md`, from "The scene" on, is the full statement.
 
 use std::sync::Arc;
 
@@ -244,8 +238,9 @@ pub struct SceneStats {
     /// The palettes skinned.
     pub palettes: u64,
     /// The palettes written and not skinned: for an instance that holds no slot, whose
-    /// mesh is not resident or has another bone count, with no region open, with no room
-    /// in the pre-pass's output, or on a renderer with no pre-pass.
+    /// mesh is not resident or has another bone count, with no region open, given again in
+    /// the same frame, with no room in the pre-pass's output, on a renderer with no
+    /// pre-pass, or in a frame that was torn.
     pub palettes_dropped: u64,
     /// The frames whose cull overflowed the entry table or a pipeline's range.
     pub overflow_frames: u64,
@@ -551,9 +546,9 @@ impl Renderer {
     /// instance given none keeps the vertices its last palette left.
     ///
     /// A palette for an instance that holds no slot, whose mesh is not resident or has
-    /// another bone count, given while no region is open, or that finds no room in the
-    /// pre-pass's output or no pre-pass, is accepted here, skinned
-    /// nowhere and counted in `SceneStats::palettes_dropped`.
+    /// another bone count, given while no region is open, or given again in the same
+    /// frame, or that finds no room in the pre-pass's output or no pre-pass, is accepted
+    /// here, skinned nowhere and counted in `SceneStats::palettes_dropped`.
     ///
     /// # Errors
     ///
@@ -566,7 +561,17 @@ impl Renderer {
         key: StableKey,
         bones: &[BoneTransform],
     ) -> Result<()> {
-        todo!()
+        let open = self.open_region().is_some();
+        let Some(scene) = self.scene.as_deref_mut() else {
+            return Err(Error::new(ErrorKind::Unsupported, "the renderer has no scene"));
+        };
+        if bones.is_empty() || bones.len() > crate::Mesh::BONES_MAX as usize {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                "a palette has from one bone to `Mesh::BONES_MAX`",
+            ));
+        }
+        scene.palette(open, kind, key, bones)
     }
 
     /// Sets the distance cull's range for the frames latched from now on, in metres.
@@ -815,13 +820,14 @@ pub(crate) fn make(
         }
     }
     let sampler = made.sampler(&resident::DEFAULT_SAMPLER)?;
-    let stages = match &scene.shaders {
+    let (stages, skin) = match &scene.shaders {
         Some(shaders) => {
-            let stages = pipeline::make_scene(made.device, shaders)?;
+            let (stages, skin) = pipeline::make_scene(made.device, shaders)?;
             made.compute.extend(stages);
-            Some(stages)
+            made.compute.extend(skin);
+            (Some(stages), skin)
         }
-        None => None,
+        None => (None, None),
     };
     let cull_stages = match scene.shaders.as_ref().and_then(|shaders| shaders.cull.as_ref()) {
         Some(shaders) => {
@@ -864,6 +870,7 @@ pub(crate) fn make(
         skinned,
         cull,
         stages,
+        skin,
         cull_stages,
         defaults,
         scratch,

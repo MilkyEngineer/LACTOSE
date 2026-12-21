@@ -173,25 +173,32 @@ pub(crate) fn check_scene(shaders: &SceneShaders<'_>) -> Result<()> {
     Ok(())
 }
 
-/// The tag's pipeline, then the vacate's. The pre-pass's is `skin`'s to make, and the
-/// cull's are [`make_cull`]'s.
+/// The tag's pipeline, then the vacate's, and the pre-pass's where `shaders.skin` is
+/// given. The cull's are [`make_cull`]'s. On an error nothing is left made.
 pub(crate) fn make_scene(
     device: &dyn Device,
     shaders: &SceneShaders<'_>,
-) -> Result<[ComputePipelineHandle; 2]> {
-    let stage = StageDesc { shader: shaders.tag, constants: &[] };
-    let tag =
-        device.create_compute_pipeline(&ComputePipelineDesc { label: "cheddar::tag", stage })?;
-    let stage = StageDesc { shader: shaders.vacate, constants: &[] };
-    let desc = ComputePipelineDesc { label: "cheddar::vacate", stage };
-    match device.create_compute_pipeline(&desc) {
-        Ok(vacate) => Ok([tag, vacate]),
-        Err(error) => {
-            // A pipeline no submit has used is destroyed without refusal.
-            let _ = device.destroy_compute_pipeline(tag);
-            Err(error)
+) -> Result<([ComputePipelineHandle; 2], Option<ComputePipelineHandle>)> {
+    let stages = [
+        Some(("cheddar::tag", shaders.tag)),
+        Some(("cheddar::vacate", shaders.vacate)),
+        shaders.skin.map(|skin| ("cheddar::skin", skin)),
+    ];
+    let mut made = Vec::with_capacity(stages.len());
+    for (label, shader) in stages.into_iter().flatten() {
+        let stage = StageDesc { shader, constants: &[] };
+        match device.create_compute_pipeline(&ComputePipelineDesc { label, stage }) {
+            Ok(pipeline) => made.push(pipeline),
+            Err(error) => {
+                for pipeline in made {
+                    // A pipeline no submit has used is destroyed without refusal.
+                    let _ = device.destroy_compute_pipeline(pipeline);
+                }
+                return Err(error);
+            }
         }
     }
+    Ok(([made[0], made[1]], made.get(2).copied()))
 }
 
 /// The cull's four pipelines: the reset's, the cull's, the finish's and the compaction's.
