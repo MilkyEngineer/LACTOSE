@@ -85,11 +85,11 @@ impl ErrorPolicy {
     pub const MILESTONE_1: Self = Self { shown: false };
 
     /// Milestone 2: milestone 1's table, and for `Source::Render` the first response that
-    /// reads an error's kind. `DeviceLost` is `Stop`: recovery (architecture section 19)
-    /// is not in this crate yet, and until it is a lost device ends the run with the world
-    /// kept. Every other kind is `Log`: the frame is torn or the present skipped, every
-    /// world shown gets a full pass, and the next frame runs. What a shown world is built
-    /// with (`build_shown`).
+    /// reads an error's kind. `DeviceLost` is `Stop`: the frame ends with the world kept
+    /// (`ShownKept::Shown`), which a binary that recovers stops and shows again on a new
+    /// device (`show_again`, `README.md`, "Recovery"). Every other kind is `Log`: the frame
+    /// is torn or the present skipped, every world shown gets a full pass, and the next frame
+    /// runs. What a shown world is built with (`build_shown`).
     pub const MILESTONE_2: Self = Self { shown: true };
 
     /// The response to `error` from `source`: the table is the contract.
