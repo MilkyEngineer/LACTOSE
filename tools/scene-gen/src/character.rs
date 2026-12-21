@@ -775,7 +775,8 @@ mod tests {
                 basis[column] = Scalar::ONE;
                 rotate(rotation, basis).map(Scalar::to_f64)
             };
-            let reach = 1.0 + translation.iter().map(|c| c.to_f64().abs()).fold(0.0, f64::max);
+            let farthest = translation.iter().map(|c| c.to_f64().abs());
+            let reach = 1.0 + farthest.fold(0.0, |most, c| if c > most { c } else { most });
             for column in 0..4 {
                 for row in 0..3 {
                     // Entry (row, column) of the place times the matrix.
