@@ -1,0 +1,41 @@
+[package]
+name = "lactose-terrain"
+description = "Terrain: the cooked height tile and its loader, the clipmap drawn into the geometry pass as a RenderFeature provider, and the collision a region's tile exports as a part of its CollisionMesh."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+# D150: the integration tests are one binary, whose root declares the others as modules.
+autotests = false
+
+[dependencies]
+# `Asset`, `AssetKind`, `AssetRef` and `Loader`, which the height tile and its loader
+# implement, and `UntypedHandle`, the form a region's asset set reaches the provider in.
+lactose-asset-api.workspace = true
+# `Result` and `ErrorKind`; `xxh64`, by which a region names its tile.
+lactose-core.workspace = true
+# `RegionId`: a tile is its region's, named and held by it.
+lactose-ecs.workspace = true
+# `RenderPosition`, through which the clipmap's centre converts (architecture section
+# 12.4), and `Scalar` and `Vec3`, which the collision export and the height lookup are in.
+lactose-math.workspace = true
+# `MeshSource` and `MeshSurface`: what a tile exports as a part of its region's collision
+# (D174), at a spacing the density rule's constants admit.
+lactose-physics-api.workspace = true
+# The one edge to a backend crate that `crate-tiers.toml` allows: `RenderFeature`,
+# `GeometryDraws` and `RegionArrival`, and module `graph`, through which the provider
+# reaches the render graph without naming it.
+lactose-renderer.workspace = true
+# The device the provider makes its buffers and its pipeline on, and writes its staging
+# buffer through.
+lactose-rhi-api.workspace = true
+
+# The integration tests as one test binary, whose root declares the others as modules
+# (D150).
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
+
+[lints]
+workspace = true

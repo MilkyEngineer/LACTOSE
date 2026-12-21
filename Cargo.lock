@@ -1294,6 +1294,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "lactose-terrain"
+version = "0.0.0"
+dependencies = [
+ "lactose-asset-api",
+ "lactose-core",
+ "lactose-ecs",
+ "lactose-math",
+ "lactose-physics-api",
+ "lactose-renderer",
+ "lactose-rhi-api",
+]
+
+[[package]]
 name = "lactose-xtask"
 version = "0.0.0"
 dependencies = [
