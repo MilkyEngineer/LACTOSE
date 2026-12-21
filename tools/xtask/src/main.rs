@@ -319,8 +319,9 @@ const SHADERS: &str = "shaders";
 /// while unwinding left pending). The render graph's and the renderer's are their `device`
 /// modules'. The client's are the measurements on a device that `cargo xtask measure` runs
 /// with no layer, here run short under the validators, their figures discarded, and its
-/// `recovery::vulkan::` module, the recovery's cases on a Vulkan device.
-const DEVICE_TESTS: [(&str, Option<&str>, &str); 9] = [
+/// `recovery::vulkan::` module, the recovery's cases on a Vulkan device. The terrain's are its
+/// `device` module's, the drawn terrain against its reference and the draw's time, run short.
+const DEVICE_TESTS: [(&str, Option<&str>, &str); 10] = [
     ("lactose-rhi-vulkan", None, "canary::"),
     ("lactose-rhi-vulkan", None, "swapchain::"),
     ("lactose-rhi-vulkan", Some("integration"), ""),
@@ -330,6 +331,7 @@ const DEVICE_TESTS: [(&str, Option<&str>, &str); 9] = [
     ("lactose-app-client", Some("integration"), "upload::"),
     ("lactose-app-client", Some("integration"), "gpu::"),
     ("lactose-app-client", Some("integration"), "recovery::vulkan::"),
+    ("lactose-terrain", Some("integration"), "device::"),
 ];
 
 /// The device tests the Metal step runs, each package with its test target and the prefix of
@@ -337,14 +339,16 @@ const DEVICE_TESTS: [(&str, Option<&str>, &str); 9] = [
 /// integration binary (D150), which holds the canaries, then of its library, whose tests read
 /// the device's own objects; then the render graph's and the renderer's `device` modules,
 /// which run on native Metal where [`METAL_BACKEND`] says so; then the client's
-/// `recovery::metal::` module, whose losses are the GPU watchdog's. Each needs a Metal device of
-/// the required set.
-const METAL_TESTS: [(&str, Option<&str>, &str); 5] = [
+/// `recovery::metal::` module, whose losses are the GPU watchdog's; then the terrain's `device`
+/// module, which runs on native Metal as the renderer's does. Each needs a Metal device of the
+/// required set.
+const METAL_TESTS: [(&str, Option<&str>, &str); 6] = [
     ("lactose-rhi-metal", Some("integration"), ""),
     ("lactose-rhi-metal", None, ""),
     ("lactose-render-graph", Some("integration"), "device::"),
     ("lactose-renderer", Some("integration"), "device::"),
     ("lactose-app-client", Some("integration"), "recovery::metal::"),
+    ("lactose-terrain", Some("integration"), "device::"),
 ];
 
 /// The variable and value by which the Metal step's processes ask the device tests of a crate
@@ -363,7 +367,10 @@ const METAL_BACKEND: (&str, &str) = ("LACTOSE_GPU_BACKEND", "metal");
 /// station, whose workgroup memory a compiler that moves a read past a barrier races, a race
 /// shader validation hides (`crates/renderer/README.md`, "The scene's shader interface"), and
 /// the band's loop on Metal, in which no filler may overlap a frame, an overlap shader
-/// validation's serialising cannot show (decision 5.17 of the milestone 3 plan).
+/// validation's serialising cannot show (decision 5.17 of the milestone 3 plan). Of the
+/// terrain's: the held frame, whose copy reads a staging slot the host would write again if
+/// the slot were freed before the frame's point (`crates/terrain/README.md`, "No frame in
+/// flight reads a write").
 const METAL_API_ALONE: &[(usize, &str)] = &[
     (0, "conformance::declared_reader_follows_a_lagging_writer"),
     (0, "conformance::indirect_draw_reads_indices_and_arguments_a_lagging_dispatch_wrote"),
@@ -375,6 +382,7 @@ const METAL_API_ALONE: &[(usize, &str)] = &[
     (0, "device::gpu_time_reads_none_for_a_frame_the_other_queue_overlapped"),
     (3, "device::cull::each_station_draws_the_references_triangles"),
     (3, "device::cull::no_filler_overlaps_a_frame_of_the_filled_loop"),
+    (5, "device::a_pending_frame_copies_its_staging_slot_as_staged"),
 ];
 
 /// The client binary `gpu --client` runs.
@@ -1935,6 +1943,17 @@ mod tests {
         let client = ("lactose-app-client", Some("integration"), "recovery::");
         assert_eq!(METAL_TESTS[4], (client.0, client.1, "recovery::metal::"));
         assert!(DEVICE_TESTS.contains(&(client.0, client.1, "recovery::vulkan::")));
+        // The terrain's binary: its `device` module on both steps, and its held frame alone
+        // again after its pass under both.
+        let terrain = ("lactose-terrain", Some("integration"), "device::");
+        assert_eq!(METAL_TESTS[5], terrain);
+        assert!(DEVICE_TESTS.contains(&terrain));
+        let held = "device::a_pending_frame_copies_its_staging_slot_as_staged";
+        let tests = ["device::a_test", held].map(str::to_owned);
+        assert_eq!(
+            metal_order(5, &tests),
+            [(both, "device::a_test"), (both, held), (api_alone, held)]
+        );
     }
 
     /// An entry of either step's device tests takes the binary's tests its prefix names, and
@@ -2489,7 +2508,7 @@ mod tests {
     }
 
     #[test]
-    fn the_device_tests_are_rhi_vulkans_canary_and_swapchain_modules_and_seven_test_targets() {
+    fn the_device_tests_are_rhi_vulkans_canary_and_swapchain_modules_and_eight_test_targets() {
         let library: Vec<&str> = DEVICE_TESTS
             .iter()
             .filter(|(_, target, _)| target.is_none())
@@ -2511,6 +2530,7 @@ mod tests {
                 ("lactose-app-client", "integration", "upload::"),
                 ("lactose-app-client", "integration", "gpu::"),
                 ("lactose-app-client", "integration", "recovery::vulkan::"),
+                ("lactose-terrain", "integration", "device::"),
             ]
         );
     }

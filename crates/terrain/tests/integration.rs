@@ -8,6 +8,7 @@
 
 mod clipmap;
 mod consumers;
+mod device;
 mod export;
 mod provider;
 mod source;
