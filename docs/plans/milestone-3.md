@@ -199,8 +199,9 @@ a brief is written from: it names every lane whose merge a proof of the row requ
 | `terrain-design` | Architect: `lactose-terrain`. Cooked height tiles, the clipmap's passes as a `RenderFeature` provider, the collision it exports as a part of a region's `CollisionMesh` (D174), at a spacing the cook's density rule admits (decision 5.12). With `reviewer-gpu` | `lighting-design`, `collision-design` | The facade. The clipmap's centre converts through the render-space type (section 12.4) | 7 |
 | `terrain-impl` | The bodies and the cook's terrain processor, which registers the terrain's export as a part of its region's collision (D174). `cargo xtask scene` gains the terrain's heights. With `reviewer-gpu` | `terrain-design`, `lighting`, `collision-impl`, `cook-collision`, `scene-gen` | The terrain drawn equals a reference from the cooked heights at pixel centres. The collision's heights equal the drawn heights at the clipmap's finest level. The generated heights cook | 8 |
 | `pose` | `lactose-presentation`'s pose evaluation: the render skeleton and clip kinds, their cook from glTF, and the palette handed to the renderer's skinning input, which is `scene-design`'s. No architect designs the two kinds, so the brief names each kind's cooked format as a contract its golden bytes hold, and the first review reads them as an interface. `cargo xtask scene` gains the characters: one skinned mesh, its skeleton and its clips | `scene-design`, `cook-mesh`, `scene-gen` | Golden bytes for both kinds, with a format version each. A pose equals a reference evaluated in the test from the clip's keys. The pose's cost for 256 characters as steering. Nothing of it is read by the simulation (section 17). The generated characters cook | 7 |
+| `anim-bytes` | The simulation's side of the characters as bytes. `tools/cook` gains public encoders for `lactose-anim`'s clip and state machine kinds beside the skeleton's, each held to anim's golden bytes (D147). The walker's sim clips, one for each render clip and of its length in ticks, and the state machine over them are values built in code (decision 5.13), encoded, and given as cooked assets that no source holds. No processor reads a clip or a machine from a source. Added by the owner on 21 December 2026 | `pose` | Each encoder writes anim's golden bytes, and what it writes loads through its loader with its dependencies. The walker's machine, clips and sim skeleton pin as one table in which each state's clip is the skeleton's, by ID and bone count. No existing asset's bytes, version or ID moves, and no digest | 3 |
 | `boom` | Boom collision in the presentation schedule, against the static collision asset. Small | `collision-impl`, `cook-collision` | The boom shortens against a cooked wall and never reads a world that is stepping | 5 |
-| `characters` | The proof scene: the sketch in `game-sim` walks 256 characters over the terrain, and the client draws them, on Metal and on a Vulkan driver. The client's own run streams from this lane: with `--packs` its world is `Anchored` over the layout, its store has the simulation's loaders and the renderer's, and its render side holds a scene, through `wire` given a scene description, the scene whose cases `stream-impl` proved on null through `ClientRender::with_scene` (D182). With `reviewer-gpu` | `skin`, `pose`, `terrain-impl`, `stream-impl`, `metal-layer` | Criteria 5(a) and 5(b), and criterion 1(c) in the client, on Metal and under MoltenVK, over a reduced scene of 64 instances whose materials are emissive alone (D177) | 8 |
+| `characters` | The proof scene: the sketch in `game-sim` walks 256 characters over the terrain, and the client draws them, on Metal and on a Vulkan driver. The client's own run streams from this lane: with `--packs` its world is `Anchored` over the layout, its store has the simulation's loaders and the renderer's, and its render side holds a scene, through `wire` given a scene description, the scene whose cases `stream-impl` proved on null through `ClientRender::with_scene` (D182). With `reviewer-gpu` | `skin`, `pose`, `anim-bytes`, `terrain-impl`, `stream-impl`, `metal-layer` | Criteria 5(a) and 5(b), and criterion 1(c) in the client, on Metal and under MoltenVK, over a reduced scene of 64 instances whose materials are emissive alone (D177) | 8 |
 
 **Queue M, measurement and the exit.**
 
@@ -218,9 +219,9 @@ a brief is written from: it names every lane whose merge a proof of the row requ
 | R | `metal-core`, `metal-suite`, `metal-layer`, `metal-archive` | 36 |
 | G | `scene-design`, `scene-gen`, `cook-mesh`, `scene-impl`, `cull`, `lighting-design`, `lighting`, `skin`, `recovery`, `surface-dispatch` and its decision | 80 |
 | S | `residency-design`, `residency-impl`, `stream-design`, `cook-region`, `persist-stream`, `stream-impl`, `io-measure`, `watch` | 54 |
-| W | `collision-design`, `collision-impl`, `cook-collision`, `terrain-design`, `terrain-impl`, `pose`, `boom`, `characters` | 56 |
+| W | `collision-design`, `collision-impl`, `cook-collision`, `terrain-design`, `terrain-impl`, `pose`, `anim-bytes`, `boom`, `characters` | 59 |
 | M | `measure-m3`, `budgets`, the exit | 23 |
-| | | 249 |
+| | | 252 |
 
 The longest chain is `scene-design`, `scene-impl`, `cull`, `lighting`, `terrain-impl`,
 `characters`, `measure-m3`, `budgets`, the exit: 72 runs one after another, since the exit waits
@@ -272,7 +273,7 @@ later, and criterion 4 waits for a hash that has nothing to do with streaming. W
 it: `cook-collision` proving to be more than a small lane, which leaves the first other choice
 no later on any date but the hash's.
 
-**The floor against what milestone 2 spent.** 249 is a floor, by the conventions' model.
+**The floor against what milestone 2 spent.** 252 is a floor, by the conventions' model.
 Milestone 2's plan counted the same way: 186 runs over 24 lanes and about 23 of documents, "about
 200", and "about 240 if a third of the lanes take four or five" rounds
 (`docs/plans/milestone-2.md`, section 3). Its record stood at about 485 on 8 December 2026, with
@@ -771,8 +772,10 @@ moves the check to the bind as a term of `PhysicsConfig`.
 skeleton, walking a terrain of one region's tiles. With the camera rig and 16 lights the scene
 presents under 5,000 rows, so D164's count for the snapshot stands and is not restated. The
 simulation side is `anim`'s sim skeleton and a state machine the sketch builds in code; cooked
-state machines wait for `game-content`. This rules out a criterion met by one character. What
-would change it: the owner wanting a crowd, which restates D164's count first.
+state machines wait for `game-content`. The clips its states name are built in code with it, and
+both reach a store as bytes, through encoders `anim-bytes` adds to the cooker. This rules out a
+criterion met by one character. What would change it: the owner wanting a crowd, which restates
+D164's count first.
 
 **5.14 The budgets get their shape now and their numbers from a file.** Section 22.1 owes memory
 budgets by milestone 3. Their shape is decided here, so lanes can build the refusals. The GPU
