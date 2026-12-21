@@ -307,7 +307,11 @@ impl RenderFeature for Terrain {
     /// - It stores the declared word, by which [`Terrain::submitted`] knows what the
     ///   frame carried.
     ///
-    /// A terrain that holds no tile and owes no copy adds nothing to the frame.
+    /// A terrain that holds no tile and owes no copy adds nothing to the frame. A call
+    /// made while the frame of the call before it is ended by neither
+    /// [`Terrain::submitted`] nor [`Terrain::torn`] ends that frame: this frame's copy
+    /// carries everything that one's was to, and the staging slots both named are held
+    /// for this frame's point.
     fn geometry<'f>(
         &'f self,
         frame: &mut FrameDecl<'f>,

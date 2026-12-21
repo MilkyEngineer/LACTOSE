@@ -573,10 +573,18 @@ device, takes no lock and waits for nothing. It adds, in this order:
 - **`torn`** ends that frame as one that was not submitted, or whose submit returned an
   error. Everything its copy was to carry is owed again, the empty table with it, and the
   next frame's copy carries it. Each staging slot it named is held until the point of the
-  next `submitted` is reached, because a submit of the torn frame may still read it. A torn
-  frame's copy can have written only the ranges it named, each of which the next frame's
-  copy writes again before any draw; every other byte of the tiles buffer it only read. So
-  a tile carried before the torn frame stays drawn, and nothing is staged twice.
+  next `submitted` is reached, because a submit of the torn frame may still read it. The
+  graph's rule after a failed submit is to rely on no buffer's bytes
+  (`crates/render-graph/README.md`, "Submission"), and the terrain meets it as the
+  renderer's scene does (`crates/renderer/README.md`, "Errors and drops"): of its two
+  buffers a submit writes the tiles buffer alone, and only in the ranges its copy named,
+  each of which the next frame's copy writes again before any draw; the staging buffer is
+  written by the host and read by a submit, so a torn frame cannot have changed it. So a
+  tile carried before the torn frame stays drawn, and nothing is staged twice.
+- **A frame ended by neither call** is ended by the next `geometry`: the later frame's copy
+  carries everything the earlier one's was to, and the staging slots both named are held
+  for the later frame's point. A client makes one of the two calls for every frame it
+  declares, as it does for its renderer.
 - **Criterion 1(a)** counts no draw of the terrain's, as it counts no provider's.
 
 ### Concurrency
