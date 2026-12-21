@@ -486,6 +486,43 @@ fn each_refusal_of_a_render_source() {
             "channel 1: a second channel of node 3 `chest`'s rotation",
         ),
         (
+            "no channel",
+            set("/animations/0/channels", json!([])),
+            InvalidData,
+            "animation 0 `turn`: no channel, where a clip moves a joint at least",
+        ),
+        (
+            "a sampler past the samplers",
+            set("/animations/0/channels/0/sampler", json!(2)),
+            InvalidData,
+            "animation 0 `turn`: channel 0: sampler 2 is past the samplers",
+        ),
+        (
+            "an interpolation glTF does not name",
+            set("/animations/0/samplers/0/interpolation", json!("BEZIER")),
+            InvalidData,
+            "animation 0 `turn`: channel 0: the interpolation `BEZIER`",
+        ),
+        (
+            "values not the keys times their components",
+            // Three rotations for two key times.
+            animation("short", vec![0.0, 1.0], vec![(3, "rotation", identity(3))]),
+            InvalidData,
+            "animation 1 `short`: channel 0: 12 values for 2 keys of 4 components",
+        ),
+        (
+            "a path glTF does not name",
+            set("/animations/0/channels/0/target/path", json!("skew")),
+            InvalidData,
+            "animation 0 `turn`: channel 0: the path `skew`",
+        ),
+        (
+            "a node past the nodes",
+            set("/animations/0/channels/0/target/node", json!(99)),
+            InvalidData,
+            "animation 0 `turn`: channel 0: node 99 is past the nodes",
+        ),
+        (
             "a rotation not unit",
             animation(
                 "long",
@@ -565,6 +602,24 @@ fn a_link_at_its_rest_length_cooks() {
     assert_eq!(sway.samples[6].translation, [0.0, 0.5, -1.0]);
     assert_eq!(sway.samples[6].rotation, [0.0, 1.0, 0.0, 0.0]);
     asset(&cooked, "knight.near.render-clip");
+}
+
+/// A looping clip whose last rotation is its first negated, the same turn, is closed and
+/// cooks: `chest` turned a whole turn about z over three keys, its last key `(0, 0, 0, -1)`
+/// dropped, so two frames.
+#[test]
+fn a_looping_clip_closed_on_the_negated_rotation_cooks() {
+    let (mut json, mut bin) = knight_source();
+    let whole: &[f32] = &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, -1.0];
+    animate(&mut json, &mut bin, "spin", &[0.0, 0.5, 1.0], &[(3, "rotation", whole)]);
+    json["animations"][0]["extras"] = json!({ "lactose": { "clip": { "looping": true } } });
+    let cooked = cooked(&json, &bin);
+    let (_, spin) = asset(&cooked, "knight.spin.render-clip");
+    let spin = RenderClip::decode(&spin.bytes).unwrap();
+    assert!(spin.looping);
+    assert_eq!((spin.frames, spin.joints), (2, 6));
+    assert_eq!(spin.samples[2].rotation, [0.0, 0.0, 0.0, 1.0]);
+    assert_eq!(spin.samples[6 + 2].rotation, [0.0, 0.0, 1.0, 0.0]);
 }
 
 /// An animation in a source whose mesh no skin moves is refused: a node's own animation is
