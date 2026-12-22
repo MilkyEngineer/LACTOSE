@@ -15154,10 +15154,12 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
     hit, a resume's too, and a count of it would leave a resumed world unequal for good to the
     one it was saved from (section 15.5). On that tick a walker takes its x and z and keeps
     the y of its row, so after a resume y may differ for one tick and `Velocity` for two;
-    every discrete column is equal throughout, and the world hashes from the third tick,
-    unless a walker was saved on the tick of its cycle's last step: the solver need not report
-    a kinematic body that it is given at rest, so that row may keep the step's `Velocity`
-    until the walker walks again, 121 ticks after the save. A
+    every discrete column is equal throughout, and the world hashes from the third tick.
+    Amended on 22 December 2026 (lane `kinematic-velocity`): until then a walker saved on the
+    tick of its cycle's last step could keep that step's `Velocity` in its row after a
+    resume, until it walked again 121 ticks after the save, because the solver did not report
+    a kinematic body it was given at rest. A backend's step now does
+    (`crates/physics-api/README.md`, "Bodies"). A
     collision the solver refused is not counted either: `Physics::collision_refusal` reports
     it, and the session asserts at every counted tick that the collision is bound. A kinematic
     body and a bound collision make no contact pair, so the walk reads no contact;

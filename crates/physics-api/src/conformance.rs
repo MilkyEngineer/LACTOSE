@@ -1,8 +1,9 @@
 //! The conformance suite a backend's test crate runs (architecture sections 10 and 20):
 //! the snapshot-and-restore run that `lactose-physics-rapier` must pass before this crate
 //! is frozen, as a function so that every backend runs the same scene under every layout,
-//! and the [`validity`] run that holds a backend to the rules of `README.md`, "Validity",
-//! on the rows it lists.
+//! the [`validity`] run that holds a backend to the rules of `README.md`, "Validity", on
+//! the rows it lists, and the [`kinematic_velocity`] run that holds it to what its step
+//! reports of a kinematic body given a velocity.
 //!
 //! ```no_run
 //! use lactose_ecs::{Executor, LayoutConfig};
@@ -481,6 +482,198 @@ fn react(cmd: Commands, key: StableKeyOf, now: Res<CurrentTick>, body: &RigidBod
     cmd.spawn((at, Velocity::ZERO, *body, Collider::new(Shape::sphere(Scalar::HALF))));
     cmd.despawn(sphere(1));
     cmd.set(sphere(2), Transform::at(Vec3::new(Scalar::from_i32(-20), Scalar::TWO, Scalar::ZERO)));
+}
+
+// ---- The run of a kinematic body's velocity ----
+
+/// Steps `backend` under no gravity and answers what it reported, by key. The step is made
+/// three times, from the state as it is, from its bytes and from its copy, and must report
+/// the same: what a body was given and no step has used is state.
+fn stepped(backend: &mut dyn PhysicsBackend, tick: u32) -> Result<Vec<BodyState>> {
+    let report = |backend: &mut dyn PhysicsBackend| {
+        let mut output = StepOutput::default();
+        backend.step(&quiet(tick, &[]), &mut output);
+        output.bodies.sort_by_key(|state| state.key);
+        output.bodies
+    };
+    let (start, copy) = (bytes(backend)?, backend.copy()?);
+    let straight = report(backend);
+    backend.restore(&start)?;
+    let from_bytes = report(backend);
+    backend.restore_copy(&*copy)?;
+    let from_copy = report(backend);
+    if from_bytes != straight || from_copy != straight {
+        return Err(mismatch(format!(
+            "tick {tick}: reported {straight:?}, {from_bytes:?} from the bytes and \
+             {from_copy:?} from the copy"
+        )));
+    }
+    Ok(straight)
+}
+
+/// A body a step must report: what it is, its key, where it is and how it moves.
+type Expected<'a> = (&'a str, StableKey, Transform, Velocity);
+
+/// The most a kinematic body that stands at a turned pose may be reported to move, in units
+/// and in radians per second. A backend that takes the velocity from two equal poses leaves
+/// the rounding of their products: a few units in the last place of a component, 4.5e-13 at
+/// 4,000 units, over the fixed delta. Rapier's largest over 2,000 poses within 4,000 units
+/// was 1.4e-10.
+const POSE_ROUNDING: f64 = 1e-9;
+
+/// Holds `reported` to `expected`: each body once and not teleported, and no other. A
+/// velocity may be a millionth off the one expected; where that is zero, [`POSE_ROUNDING`]
+/// off it at a turned pose and nothing at an unturned one.
+fn reports(when: &str, reported: &[BodyState], expected: &[Expected<'_>]) -> Result<()> {
+    for &(what, key, transform, velocity) in expected {
+        let mut states = reported.iter().filter(|state| state.key == key);
+        let (Some(state), None) = (states.next(), states.next()) else {
+            return Err(mismatch(format!("{when}: {what} is not reported once: {reported:?}")));
+        };
+        let slack = match (velocity == Velocity::ZERO, transform.rotation == Quat::IDENTITY) {
+            (true, true) => Scalar::ZERO,
+            (true, false) => scalar(POSE_ROUNDING),
+            (false, _) => scalar(1e-6),
+        };
+        let holds = (state.velocity.linear - velocity.linear).length() <= slack
+            && (state.velocity.angular - velocity.angular).length() <= slack;
+        if state.transform != transform || state.teleported || !holds {
+            return Err(mismatch(format!(
+                "{when}: {what} is reported as {state:?}, not at {transform:?} with {velocity:?}"
+            )));
+        }
+    }
+    let other = |state: &&BodyState| expected.iter().all(|&(_, key, ..)| key != state.key);
+    match reported.iter().find(other) {
+        Some(state) => Err(mismatch(format!("{when}: reported for no reason: {state:?}"))),
+        None => Ok(()),
+    }
+}
+
+/// Holds `backend` to what its step reports of a body put in as a kinematic one or made one
+/// ([`PhysicsBackend::step`]). The backend is driven directly, with no world, so a
+/// backend's test crate calls it once per pool size. Under no gravity, ten units apart:
+///
+/// - Put in with a velocity, a kinematic body that stands is reported by the first step, at
+///   its pose with a velocity of exactly zero, and not by the second; one whose velocity is
+///   angular alone likewise; one put in with a zero velocity or none is not reported, nor
+///   is one written a velocity afterwards. One that stands at a turned pose far from the
+///   origin is reported with a velocity of at most a billionth, and is then removed, since
+///   a backend may report that rounding at every step.
+/// - Each put in with a velocity, a fixed body and a collider alone are not reported, nor in
+///   a frozen region a dynamic body, two kinematic ones, a fixed one and a collider alone;
+///   nor are these last two as they are made kinematic there, nor a kinematic body thawed
+///   that no velocity is given.
+/// - Thawed and given its row's velocity, as the sync does, a kinematic body that stands is
+///   reported once in the same way, the two made so in the frozen region among them; one
+///   also given a pose is reported there with the velocity of that sweep, not the one it
+///   was given; and the dynamic body moves with the velocity it was put in with.
+/// - A kinematic body frozen after its sweep, and given that sweep's velocity as it thaws,
+///   is reported once, at rest.
+/// - Made kinematic by [`set_body`](PhysicsBackend::set_body), a body that stands is
+///   reported once, at rest: a fixed one and a collider alone put in with a velocity, a
+///   fixed one put in with none, and a dynamic one at rest that is written a velocity with
+///   the change.
+///
+/// Every step is made again from the bytes and from the copy of the state it began from,
+/// and reports the same.
+///
+/// Fails with `InvalidData` naming the first body the backend reported otherwise.
+pub fn kinematic_velocity(mut backend: Box<dyn PhysicsBackend>) -> Result<()> {
+    let backend = &mut *backend;
+    let ball = Collider::new(Shape::sphere(Scalar::HALF));
+    let given = Velocity { linear: vec(3.0, 0.0, -1.0), angular: vec(0.0, 2.0, 0.0) };
+    let turning = Velocity { linear: Vec3::ZERO, ..given };
+    let place = |index: u32| Transform::at(vec(10.0 * f64::from(index), 0.0, 0.0));
+    let far = Transform::new(vec(3100.7, 12.3, -2400.9), Quat::from_rotation_y(scalar(1.1)));
+    let kinematic = Some(RigidBody::kinematic());
+    let (solid, limp) = (Some(RigidBody::fixed()), Some(RigidBody::dynamic()));
+    let [standing, spinning, still, bare, fixed, collider] = [0, 1, 2, 3, 4, 5].map(sphere);
+    let [dynamic, frozen, swept, post, wall, block, resting] = [6, 7, 8, 9, 10, 11, 12].map(sphere);
+    let [turned, unmoving] = [13, 14].map(sphere);
+    let rows = [
+        (standing, kinematic, Some(&given), false),
+        (spinning, kinematic, Some(&turning), false),
+        (still, kinematic, Some(&Velocity::ZERO), false),
+        (bare, kinematic, None, false),
+        (fixed, solid, Some(&given), false),
+        (collider, None, Some(&given), false),
+        (dynamic, limp, Some(&given), true),
+        (frozen, kinematic, Some(&given), true),
+        (swept, kinematic, Some(&given), true),
+        (post, solid, None, false),
+        (wall, solid, Some(&given), true),
+        (block, None, Some(&given), true),
+        (resting, limp, None, true),
+        (turned, kinematic, Some(&given), false),
+        (unmoving, kinematic, None, true),
+    ];
+    for (index, &(key, body, velocity, frozen)) in (0..).zip(&rows) {
+        let transform = if key == turned { far } else { place(index) };
+        let desc = BodyDesc { body, velocity, frozen, ..described(&transform, &ball) };
+        backend.create_body(key, &desc)?;
+    }
+    let first = [
+        ("a kinematic body put in with a velocity", standing, place(0), Velocity::ZERO),
+        ("a kinematic body put in turning", spinning, place(1), Velocity::ZERO),
+        ("a kinematic body put in at a turned pose", turned, far, Velocity::ZERO),
+    ];
+    reports("the first step", &stepped(backend, 1)?, &first)?;
+    backend.remove_body(turned);
+    backend.set_velocity(still, &given);
+    for key in [wall, block] {
+        backend.set_body(key, kinematic.as_ref());
+    }
+    reports("the second step", &stepped(backend, 2)?, &[])?;
+
+    for key in [dynamic, frozen, swept, wall, block] {
+        backend.set_frozen(key, false);
+        backend.set_velocity(key, &given);
+    }
+    backend.set_frozen(unmoving, false);
+    let target = Transform::at(place(8).translation + Vec3::Y);
+    backend.set_transform(swept, &target);
+    let sweep = Velocity { linear: Vec3::Y / quiet(3, &[]).dt, angular: Vec3::ZERO };
+    let reported = stepped(backend, 3)?;
+    let flown = reported.iter().find(|state| state.key == dynamic);
+    let Some(flown) = flown.filter(|state| state.transform != place(6)) else {
+        return Err(mismatch("the step after a thaw: the dynamic body did not move"));
+    };
+    let thawed = [
+        ("a dynamic body thawed", dynamic, flown.transform, given),
+        ("a kinematic body thawed", frozen, place(7), Velocity::ZERO),
+        ("a kinematic body thawed and moved", swept, target, sweep),
+        ("a fixed body made kinematic, then thawed", wall, place(10), Velocity::ZERO),
+        ("a collider made kinematic, then thawed", block, place(11), Velocity::ZERO),
+    ];
+    reports("the step after a thaw", &reported, &thawed)?;
+
+    for key in [dynamic, swept] {
+        backend.set_frozen(key, true);
+    }
+    reports("the step after a freeze", &stepped(backend, 4)?, &[])?;
+    for (key, velocity) in [(swept, sweep), (resting, Velocity::ZERO)] {
+        backend.set_frozen(key, false);
+        backend.set_velocity(key, &velocity);
+    }
+    let stopped = [
+        ("a kinematic body frozen after its sweep", swept, target, Velocity::ZERO),
+        ("a dynamic body thawed at rest", resting, place(12), Velocity::ZERO),
+    ];
+    reports("the step after a second thaw", &stepped(backend, 5)?, &stopped)?;
+
+    for key in [fixed, collider, post, resting] {
+        backend.set_body(key, kinematic.as_ref());
+    }
+    backend.set_velocity(resting, &given);
+    let made = [
+        ("a fixed body made kinematic", fixed, place(4), Velocity::ZERO),
+        ("a collider alone made kinematic", collider, place(5), Velocity::ZERO),
+        ("a fixed body with no velocity made kinematic", post, place(9), Velocity::ZERO),
+        ("a dynamic body made kinematic", resting, place(12), Velocity::ZERO),
+    ];
+    reports("the step after a change of type", &stepped(backend, 6)?, &made)?;
+    reports("the last step", &stepped(backend, 7)?, &[])
 }
 
 // ---- The validity run ----

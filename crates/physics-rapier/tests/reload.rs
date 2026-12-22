@@ -12,7 +12,9 @@
 //! whose bodies are in different regions. And a kinematic character through a portal (D126):
 //! a `Transform` written in `Stage::Post` sweeps it, a carried `Teleport` places it.
 //! And a region's collision (D174): a reload in place over two bound meshes, with bodies and
-//! with none, and few movers among many leaves spawned after a reload with no body.
+//! with none, and few movers among many leaves spawned after a reload with no body. And a
+//! kinematic body put into a solver that never swept it, or made kinematic with a velocity
+//! no solver gave it, beside the one it was saved from.
 
 #![forbid(unsafe_code)]
 
@@ -206,6 +208,78 @@ fn reloads_equal_a_fresh_process(
     let fresh_later = fresh(t0 + 1).run_with(frame([], bundles));
     assert_eq!(handles(&two, &bodies), handles(&fresh_later, &bodies), "t0 {t0}, two frames");
     assert_eq!(hashes(two, ticks), hashes(fresh_later, ticks), "t0 {t0}, two frames");
+}
+
+/// `physics-api`'s README, "Bodies": a kinematic body saved on the tick of its last sweep
+/// has that sweep's `Velocity` in its row, which no solver it is put into has. The twin that
+/// goes on reports its stop; a world reloaded in place and a fresh process report the body
+/// they were given, so all three hash equal at every tick though it never moves again.
+#[test]
+fn a_kinematic_body_saved_at_its_stop_rests_as_the_one_that_went_on() {
+    const BODY: u64 = 1;
+    const STOP: u32 = 5;
+    let original = || {
+        let mut h = harness(0);
+        let body = (at(0, 0, 0), Velocity::ZERO, RigidBody::kinematic(), sphere());
+        h.spawn(key(BODY), body);
+        let sweep = Action::WriteTransform(at(1, 0, 0));
+        h.script().at(STOP, When::Simulation, key(BODY), sweep);
+        h.run(STOP)
+    };
+    let velocity = |h: &Harness| *h.world().get::<Velocity>(key(BODY)).unwrap();
+    let twin = original();
+    assert_ne!(velocity(&twin), Velocity::ZERO, "saved with its sweep's");
+    let bundles: Vec<_> = REGIONS.map(|region| (region, bundle(twin.world(), region))).into();
+    let twin = twin.run(1);
+    assert_eq!(velocity(&twin), Velocity::ZERO);
+    let went_on = hashes(twin, 10);
+    let reloaded = original().run_with(frame(REGIONS, bundles.clone()));
+    assert_eq!(hashes(reloaded, 10), went_on, "reloaded in place");
+    assert_eq!(hashes(fresh(STOP).run_with(frame([], bundles)), 10), went_on, "a fresh process");
+}
+
+/// `physics-api`'s README, "Bodies": a row keeps the `Velocity` it had while its body was
+/// fixed or a collider alone. Made kinematic with it, in the tick's simulation or after its
+/// step, the body is reported where it stands, so the world hashes as one loaded from a save
+/// taken on that tick or later, whose solver is given a kinematic body with that velocity.
+#[test]
+fn a_body_made_kinematic_rests_as_one_loaded_from_a_save_made_since() {
+    const FIXED: u32 = 3;
+    const MADE: u32 = 5;
+    let own = key(1);
+    // Whole units each tick, so the body stands where the solver's rounding is nothing.
+    let thrown = Velocity { linear: Vec3::new(f(60.0), f(0.0), f(0.0)), angular: Vec3::ZERO };
+    let fixed_first = [(FIXED, RigidBody::fixed()), (MADE, RigidBody::kinematic())];
+    let cases = [
+        ("a thrown body, fixed first", Some(floating()), &fixed_first[..]),
+        ("a thrown body", Some(floating()), &fixed_first[1..]),
+        ("a collider alone", None, &fixed_first[1..]),
+    ];
+    let velocity = |h: &Harness| *h.world().get::<Velocity>(own).unwrap();
+    for (what, body, changes) in cases {
+        for when in [When::Simulation, When::Post] {
+            for save in [MADE, MADE + 3] {
+                let mut h = harness(0);
+                match body {
+                    Some(body) => h.spawn(own, (at(0, 0, 0), thrown, body, sphere())),
+                    None => h.spawn(own, (at(0, 0, 0), thrown, sphere())),
+                }
+                for &(tick, body) in changes {
+                    h.script().at(tick, when, own, Action::SetBody(own, body));
+                }
+                h = h.run(MADE - 1);
+                assert_eq!(velocity(&h), thrown, "{what}: the row's before the change");
+                h = h.run(save + 1 - MADE);
+                let bundles: Vec<_> =
+                    REGIONS.map(|region| (region, bundle(h.world(), region))).into();
+                h = h.run(1);
+                assert_eq!(velocity(&h), Velocity::ZERO, "{what}: it stands");
+                let resumed = fresh(save).run_with(frame([], bundles));
+                let (went_on, resumed) = (hashes(h, 5), hashes(resumed, 5));
+                assert_eq!(resumed, went_on, "{what}, saved at {save}");
+            }
+        }
+    }
 }
 
 #[test]

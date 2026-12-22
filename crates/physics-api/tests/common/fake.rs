@@ -387,7 +387,13 @@ impl PhysicsBackend for Fake {
         if let Some(held) = self.body_mut(key)
             && held.body.as_ref() != body
         {
+            let was = held.kind();
             held.body = body.copied();
+            // Made kinematic, it sweeps to where it stands, so the next step reports it
+            // whatever velocity it was given.
+            if was != BodyType::Kinematic && held.kind() == BodyType::Kinematic {
+                held.target.get_or_insert(held.transform);
+            }
             held.awake = true;
         }
     }
@@ -417,6 +423,7 @@ impl PhysicsBackend for Fake {
                 held.target = Some(*transform);
             } else {
                 held.transform = *transform;
+                held.target = None;
                 held.placed = true;
             }
             held.awake = true;
