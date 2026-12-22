@@ -20,6 +20,11 @@ pub(crate) const NAME: &str = "characters";
 /// The walker's sources' path below the sources, without the ending.
 const STEM: &str = "characters/walker";
 
+/// The walker's base colour, linear: each factor the `f32` nearest the value whose sRGB encoding
+/// is a byte, 225, 188 and 165, so that every device rounds its G-buffer texel to that byte and
+/// none stands at a half between two (`README.md`, "The characters").
+const SKIN: [f32; 3] = [0.752_942_2, 0.502_886_5, 0.376_262_13];
+
 /// A joint as the constants state it: name, parent, translation, turn about x, and role.
 type JointSource = (&'static str, Option<u16>, [f64; 3], f64, Option<&'static str>);
 
@@ -674,9 +679,9 @@ impl Character {
                     (
                         "baseColorFactor",
                         Json::Array(vec![
-                            Json::float(0.75),
-                            Json::float(0.5),
-                            Json::float(0.375),
+                            Json::float(SKIN[0]),
+                            Json::float(SKIN[1]),
+                            Json::float(SKIN[2]),
                             Json::float(1.0),
                         ]),
                     ),

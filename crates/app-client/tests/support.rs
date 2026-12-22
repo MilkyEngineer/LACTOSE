@@ -201,7 +201,7 @@ pub const SCENE_LEAST: Capabilities = Capabilities { colour_attachments: 6, ..Ca
 
 /// The client's scene ([`ClientScene::PACKS`]) with the sketch's dynamic instances and the
 /// GPU scene's `capacities` in place of its own.
-pub fn client_scene(capacities: SceneDesc<'static>) -> ClientScene {
+pub fn client_scene(capacities: SceneDesc<'static>) -> ClientScene<'static> {
     ClientScene { instances: INSTANCES, capacities, ..ClientScene::PACKS }
 }
 

@@ -798,6 +798,7 @@ name = "lactose-app-client"
 version = "0.0.0"
 dependencies = [
  "game-sim",
+ "lactose-anim",
  "lactose-app",
  "lactose-asset",
  "lactose-asset-api",

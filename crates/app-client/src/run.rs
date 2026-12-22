@@ -6,6 +6,7 @@
 //! steps them from the driver thread, each joined and its point waited for.
 
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -28,20 +29,23 @@ use lactose_platform::{
     ClientPlatform, MainThread, PixelSize, PresentThread, WindowDesc, WindowReports, event_pump,
     present_thread,
 };
+use lactose_presentation::{RenderClipLoader, RenderRigs, RenderSkeletonLoader};
 use lactose_renderer::{MaterialLoader, MeshLoader, StaticBlockLoader, TextureLoader};
 use lactose_rhi_api::{
     Device, DeviceRequest, Extent, HEAP_SLOTS_DEFAULT, Message, MessageSink, SAMPLERS_DEFAULT,
     Swapchain, SwapchainDesc,
 };
 use lactose_rhi_vulkan::VulkanDevice;
-use lactose_sim::TimeScale;
+use lactose_sim::{RegionControl, TimeScale};
 use lactose_task::{Executor, Lane, LaneCall, Platform, ThreadSpec, WorkerClass};
 use lactose_terrain::{HeightTileLoader, Terrain};
 
-use crate::game::{Frames, Play};
+use crate::game::{Frames, Play, WALK_SCHEDULE};
 use crate::present::ClientPresent;
+use crate::reference::walk::Walk;
 use crate::reference::{self, Counts};
-use crate::render::ClientRender;
+use crate::render::{ClientRender, LastFrame};
+use crate::rigs;
 use crate::scene::ClientScene;
 use crate::shaders::{CookedShaders, PipelineCache};
 use crate::stamps::{self, FrameStamp, Stamp};
@@ -51,6 +55,12 @@ pub const LOG_TARGET: &str = "lactose_app_client";
 
 /// The fixed-frame mode's extent: the window's and the target's.
 pub const FIXED_EXTENT: Extent = Extent { width: 512, height: 384 };
+
+/// The fixed-frame mode's extent over the walk. Its reference compares no pixel within a quarter
+/// of a pixel of an edge, and a walker's facets are about a pixel wide at the boom's end at
+/// this extent, and a quarter of that at [`FIXED_EXTENT`], where next to none is left
+/// (`README.md`, "The walk's picture").
+pub const WALK_EXTENT: Extent = Extent { width: 2048, height: 1536 };
 
 /// The fixed-frame mode's fraction: from the second step on, a frame's pair is the last two
 /// ticks stepped, so any fixed fraction is reproducible.
@@ -83,11 +93,13 @@ pub enum Mode {
         /// none (`README.md`, "Stamps").
         stamps: Option<PathBuf>,
     },
-    /// Decision 5.1's fixed-frame mode: `frames` steps at [`FIXED_EXTENT`], each drawn, then
-    /// the last frame dumped into `dump` and held to the CPU reference. Over packs the steps
-    /// are counted once the region joined, and every other region loaded with it, is admitted
-    /// to the scene, so that what the last frame draws does not hang on how long the store
-    /// took; the steps before those draw too.
+    /// Decision 5.1's fixed-frame mode: `frames` steps at [`FIXED_EXTENT`], or at
+    /// [`WALK_EXTENT`] over the walk, each drawn, then the last frame dumped into `dump` and
+    /// held to the CPU reference. Over packs the steps are counted once the region joined, and
+    /// every other region loaded with it, is admitted to the scene, so that what the last frame
+    /// draws does not hang on how long the store took; the steps before those draw too. Over the
+    /// walk they are counted from the join, which waits for the regions
+    /// ([`Play::walk_fixed`]).
     Fixed {
         /// How many steps.
         frames: u32,
@@ -165,6 +177,10 @@ pub struct Packs {
     /// The region the player joins. One the packs' layout does not name fails the run with
     /// `NotFound` before the device is made.
     pub region: RegionId,
+    /// Whether the run's game is the walk's ([`WALK_GAME`](crate::WALK_GAME)), its characters
+    /// posed from the rigs of [`rigs::WALKER`](crate::rigs::WALKER), in place of
+    /// [`PACKS_GAME`](crate::PACKS_GAME).
+    pub walk: bool,
 }
 
 /// What a run did. The four counts of frames that drew are the present side's, in both
@@ -186,12 +202,19 @@ pub struct Outcome {
     pub dropped: u64,
     /// Frames that ran their ticks alone, the frame before still on the render side.
     pub busy: u64,
+    /// Over the walk in the fixed-frame mode, the tick of the join the frames compared are
+    /// counted from, within the crowd's schedule, so from 1 to [`WALK_SCHEDULE`]: which of the
+    /// twenty pictures the last frame is, [`WALK_JOIN`](crate::WALK_JOIN)'s own unless the regions
+    /// took more steps than that to load.
+    pub joined: Option<u32>,
     /// The fixed-frame mode's comparison of the last frame with the reference.
     pub counts: Option<Counts>,
     /// The fixed-frame mode's pixels surely drawn of each instance: over the sketch, in each
     /// of the seven slots' colours; over packs, of each static instance of the regions on the
     /// device ([`Reference::surely`](crate::reference::scene::Reference::surely)).
     pub surely: Option<Vec<usize>>,
+    /// The fixed-frame mode's two comparisons over the walk, criterion 5(b).
+    pub walk: Option<Walk>,
     /// Messages the device's validators sent, every device's of the run.
     pub messages: usize,
     /// The recoveries the run made after a lost device ([`DeviceMaker::recoveries`]).
@@ -256,10 +279,19 @@ fn drop_within<T: Send + 'static>(platform: &dyn Platform, value: T, bound: Dura
     !matches!(ended.recv_timeout(bound), Err(mpsc::RecvTimeoutError::Timeout))
 }
 
+/// The extent a fixed-frame run of `options` draws at.
+fn fixed_extent(options: &Options) -> Extent {
+    let walk = options.packs.as_ref().is_some_and(|packs| packs.walk);
+    if walk { WALK_EXTENT } else { FIXED_EXTENT }
+}
+
 /// The window's size as it is made: the fixed-frame mode's extent, or 1280 by 720.
-fn window_size(mode: &Mode) -> PixelSize {
-    match mode {
-        Mode::Fixed { .. } => PixelSize { width: FIXED_EXTENT.width, height: FIXED_EXTENT.height },
+fn window_size(options: &Options) -> PixelSize {
+    match options.mode {
+        Mode::Fixed { .. } => {
+            let Extent { width, height } = fixed_extent(options);
+            PixelSize { width, height }
+        }
         Mode::Paced { .. } => PixelSize { width: 1280, height: 720 },
     }
 }
@@ -309,7 +341,7 @@ pub fn run(options: Options) -> Result<Outcome> {
     checked(&options)?;
     let shaders = CookedShaders::read(&options.shaders, options.backend, options.packs.is_some())?;
     crate::present::set_extra_passes(options.extra_present_passes);
-    let size = window_size(&options.mode);
+    let size = window_size(&options);
     let (main, pump) = event_pump(WindowDesc { title: "LACTOSE".to_owned(), size })?;
     let platform: Arc<dyn Platform> = Arc::new(ClientPlatform::new());
     let executor =
@@ -339,8 +371,19 @@ pub fn run(options: Options) -> Result<Outcome> {
         Err(_) => Err(Error::new(ErrorKind::Cancelled, "the driver thread outlived its bound")),
     };
     executor.shutdown();
-    pumped?;
-    outcome
+    both(pumped, outcome)
+}
+
+/// `second`, or the error of `first`; where each is an error, one that says both, of `first`'s
+/// kind, so that neither the shutdown nor the comparison hides what the other found.
+fn both<T>(first: Result<()>, second: Result<T>) -> Result<T> {
+    match (first, second) {
+        (Ok(()), second) => second,
+        (Err(first), Ok(_)) => Err(first),
+        (Err(first), Err(second)) => {
+            Err(Error::new(first.kind(), format!("{}; and then {second}", first.message())))
+        }
+    }
 }
 
 /// What a run of frames leaves for the shutdown: the render side and the world if it
@@ -410,7 +453,7 @@ pub fn wire(
     device: &Arc<dyn Device>,
     swapchain: Box<dyn Swapchain>,
     shaders: &CookedShaders,
-    scene: Option<&ClientScene>,
+    scene: Option<&ClientScene<'_>>,
     play: Play,
     readback: Option<Extent>,
 ) -> Result<Wired> {
@@ -446,7 +489,7 @@ fn sides(
     device: &Arc<dyn Device>,
     swapchain: Box<dyn Swapchain>,
     shaders: &CookedShaders,
-    scene: Option<&ClientScene>,
+    scene: Option<&ClientScene<'_>>,
     input: &Arc<LatestSample>,
     readback: Option<Extent>,
 ) -> Result<Sides> {
@@ -564,7 +607,7 @@ pub fn recover(
     lost: Lost,
     devices: &mut DeviceMaker<'_>,
     shaders: &CookedShaders,
-    scene: Option<&ClientScene>,
+    scene: Option<&ClientScene<'_>>,
     readback: Option<Extent>,
 ) -> core::result::Result<(Wired, Arc<dyn Device>), Unrecovered> {
     let started = Instant::now();
@@ -617,7 +660,8 @@ pub fn recover(
 
 /// The loaders of a client's store: [`lactose_app::simulation_loaders`], then the
 /// renderer's mesh, material, texture and static block loaders and the terrain's height
-/// tile loader, so that a region's set loads whole for the simulation and for the scene.
+/// tile loader, so that a region's set loads whole for the simulation and for the scene; and
+/// the presentation's two, of the assets [`rigs`](crate::rigs) asks for.
 #[must_use]
 pub fn client_loaders() -> Vec<ErasedLoader> {
     let mut loaders = lactose_app::simulation_loaders();
@@ -627,6 +671,8 @@ pub fn client_loaders() -> Vec<ErasedLoader> {
         ErasedLoader::new(TextureLoader),
         ErasedLoader::new(StaticBlockLoader),
         ErasedLoader::new(HeightTileLoader),
+        ErasedLoader::new(RenderSkeletonLoader),
+        ErasedLoader::new(RenderClipLoader),
     ]);
     loaders
 }
@@ -668,25 +714,34 @@ fn drive(
     let mut outcome = Outcome::default();
     let io = Io::start(&**platform, IoConfig::for_platform(&**platform))?;
     // The world and what feeds it: over the cooked pack set (D136), every pack mounted before
-    // the store is asked for anything, or the sketch, which has no store.
+    // the store is asked for anything, or the sketch, which has no store. Over the walk, its
+    // characters' rigs beside them.
     let play = match &options.packs {
-        None => Play::sketch(),
+        None => Play::sketch().map(|play| (play, None)),
         Some(packs) => {
             Store::new(executor.clone(), io.clone(), client_loaders()).and_then(|store| {
                 for pack in listed(executor, &io, &packs.directory)? {
                     executor.block_on(store.mount(pack))?;
                     outcome.packs += 1;
                 }
-                Play::over_packs(cooked_world(executor, Arc::new(store))?, packs.region)
+                let store = Arc::new(store);
+                if !packs.walk {
+                    let play = Play::over_packs(cooked_world(executor, store)?, packs.region)?;
+                    return Ok((play, None));
+                }
+                let rigs = rigs::load(executor, &store, &[rigs::WALKER])?;
+                let fixed = matches!(options.mode, Mode::Fixed { .. });
+                let play = if fixed { Play::walk_fixed } else { Play::walk };
+                Ok((play(cooked_world(executor, store)?, packs.region)?, Some(rigs)))
             })
         }
     };
-    let ran = play.and_then(|play| {
+    let ran = play.and_then(|(play, rigs)| {
         let messages = Arc::new(Messages::default());
         let cache = PipelineCache::at(&options.cache);
         // A window reported empty at its making is swapchained at the size it was asked
         // for, and the first frame's extent resizes it.
-        let asked = window_size(&options.mode);
+        let asked = window_size(options);
         let fallback = Extent { width: asked.width, height: asked.height };
         let backend = options.backend;
         let first_reports = Cell::new(None);
@@ -740,6 +795,7 @@ fn drive(
             swapchain,
             shaders,
             play,
+            rigs.as_ref(),
             &cache,
             reports,
             options,
@@ -750,15 +806,16 @@ fn drive(
         // "Shutdown": the last device, in a main-lane call, where its surface is dropped.
         exit(&main);
         let dropped = executor.block_on(main.run(move |_: &mut MainThread| drop(device)));
-        let counted = ran?;
-        dropped?;
+        let (counted, last) = ran?;
         outcome = Outcome {
             packs: outcome.packs,
             messages: messages.count.load(Ordering::Relaxed),
             recoveries,
             ..counted
         };
-        Ok(())
+        // With the device and the window let go: the walk's reference can take more than the
+        // second after which the pump warns that the window is held.
+        both(dropped, last.map_or(Ok(()), |last| compare_last(&last, options, &mut outcome)))
     });
     io.shutdown();
     drop(exit_on_drop);
@@ -770,7 +827,8 @@ fn drive(
 /// returns. A paced frame that loses its device and keeps its world is recovered through
 /// `devices`, at most [`RECOVERIES`] times, and `device` then holds the device made, or the
 /// one `Unrecovered` hands back. A render side whose drop outlives step 4's bound ends the
-/// process instead, in either mode and in a recovery.
+/// process instead, in either mode and in a recovery. The fixed-frame mode's last frame is read
+/// before that drop and returned with the outcome, not yet compared.
 #[expect(clippy::too_many_arguments, reason = "the run's parts, each made by `drive`")]
 fn run_on(
     executor: &Executor,
@@ -780,14 +838,22 @@ fn run_on(
     swapchain: Box<dyn Swapchain>,
     shaders: &CookedShaders,
     play: Play,
+    rigs: Option<&RenderRigs>,
     cache: &PipelineCache,
     reports: WindowReports,
     options: &Options,
-) -> Result<Outcome> {
+) -> Result<(Outcome, Option<LastFrame>)> {
     let mut outcome = Outcome::default();
-    let readback = matches!(options.mode, Mode::Fixed { .. }).then_some(FIXED_EXTENT);
-    let scene = options.packs.as_ref().map(|_| &ClientScene::PACKS);
+    let extent = fixed_extent(options);
+    let readback = matches!(options.mode, Mode::Fixed { .. }).then_some(extent);
+    let scene = options.packs.as_ref().map(|_| ClientScene { rigs, ..ClientScene::PACKS });
+    let scene = scene.as_ref();
     let made = Arc::clone(device.as_ref().expect("`drive` made the device"));
+    let joined = options.packs.as_ref().map(|packs| packs.region);
+    let mut awaited: BTreeSet<RegionId> = joined.into_iter().collect();
+    if let RegionControl::Anchored { pinned, .. } = &play.world.regions {
+        awaited.extend(pinned);
+    }
     let Wired { shown, present, frames, input, .. } =
         wire(executor, &**executor.platform(), &made, swapchain, shaders, scene, play, readback)?;
     store_cache(&*made, cache);
@@ -795,8 +861,8 @@ fn run_on(
     let mut written = Ok(());
     let ran = match &options.mode {
         Mode::Fixed { frames: steps, .. } => {
-            let joined = options.packs.as_ref().map(|packs| packs.region);
-            let (made, steps) = (&*made, *steps);
+            let made = &*made;
+            let (joined, steps) = (joined.map(|joined| (joined, &awaited)), (*steps, extent));
             fixed_frames(executor, main, made, shown, &input, frames, joined, steps, &mut outcome)
         }
         Mode::Paced { seconds, scale, minimised, stamps: path } => {
@@ -898,12 +964,9 @@ fn run_on(
         drop(executor.block_on(present.stop()));
     }
     let Ended { server, render, error } = ran?;
-    let compared = match (&options.mode, &render) {
-        (Mode::Fixed { dump, .. }, Some(render)) if error.is_none() => {
-            let joined = options.packs.as_ref().map(|packs| packs.region);
-            compare_last(&**render, joined, dump, &mut outcome)
-        }
-        _ => Ok(()),
+    let last = match (&options.mode, &render) {
+        (Mode::Fixed { .. }, Some(render)) if error.is_none() => read_last(&**render).map(Some),
+        _ => Ok(None),
     };
     if let (Some(_), Some(render)) = (&options.packs, &render) {
         log_scene(&**render);
@@ -913,7 +976,11 @@ fn run_on(
     if let Some(render) = render
         && !drop_within(&**executor.platform(), render, BOUND)
     {
-        unanswered(error.as_ref());
+        // The process ends here, so what its last frame came to is said first.
+        let compared = last.and_then(|last| {
+            last.map_or(Ok(()), |last| compare_last(&last, options, &mut outcome))
+        });
+        unanswered(error.as_ref().or(compared.as_ref().err()));
     }
     if let Some(server) = server {
         server.shutdown();
@@ -922,7 +989,7 @@ fn run_on(
         return Err(error);
     }
     written?;
-    compared.map(|()| outcome)
+    last.map(|last| (outcome, last))
 }
 
 /// Logs what the renderer and the terrain of a run over packs did and hold as the frames end:
@@ -936,6 +1003,9 @@ fn log_scene(render: &dyn RenderSide) {
     info(&renderer.memory());
     if let Some(lights) = render.light_stats() {
         info(&lights);
+    }
+    if let Some(characters) = render.character_stats() {
+        info(&characters);
     }
     if let Some(terrain) = renderer.feature::<Terrain>() {
         info(&terrain.stats());
@@ -974,14 +1044,15 @@ fn stop_with(executor: &Executor, shown: Shown, error: Error) -> Result<Ended> {
     Ok(Ended { server: Some(server), render: Some(render), error: Some(error) })
 }
 
-/// The fixed-frame mode's steps: one step and its frame at a time, each joined and its point
-/// waited for, so that a region is free at every step and every tick's frame is drawn. A
-/// step that did not draw fails the mode, as does a frame whose point is not reached within
-/// `BOUND`; on every path `exit` is queued as the frames end and the world stopped.
+/// The fixed-frame mode's `steps` steps at `extent`: one step and its frame at a time, each
+/// joined and its point waited for, so that a region is free at every step and every tick's
+/// frame is drawn. A step that did not draw fails the mode, as does a frame whose point is not
+/// reached within `BOUND`; on every path `exit` is queued as the frames end and the world stopped.
 ///
-/// With `joined`, a run over packs, the steps are counted once that region is loaded and the
-/// scene has admitted every region that is: a store answers when its reads end, and a frame
-/// before that has less to draw. `BOUND` holds that wait too.
+/// With `joined`, a run over packs, the steps are counted once that region and every one of the
+/// set beside it is loaded, the scene has admitted every region that is, and `frames` has given
+/// the join: a store answers when its reads end, and a frame before that has less to draw.
+/// `BOUND` holds the wait for the regions too.
 #[expect(clippy::too_many_arguments, reason = "the run's parts, each made by `run_on`")]
 fn fixed_frames(
     executor: &Executor,
@@ -990,23 +1061,24 @@ fn fixed_frames(
     mut shown: Shown,
     input: &LatestSample,
     mut frames: Frames,
-    joined: Option<RegionId>,
-    steps: u32,
+    joined: Option<(RegionId, &BTreeSet<RegionId>)>,
+    (steps, extent): (u32, Extent),
     outcome: &mut Outcome,
 ) -> Result<Ended> {
     let start = Instant::now();
     let mut waiting = joined;
     let mut left = steps;
     for step in 0.. {
-        if let Some(region) = waiting {
+        if let Some((region, awaited)) = waiting {
             let stream = shown.server().stream();
-            if shown.server().baseline(region).is_some() && stream.admitted >= stream.entered {
+            let loaded = awaited.iter().all(|&region| shown.server().baseline(region).is_some());
+            if loaded && stream.admitted >= stream.entered {
                 waiting = None;
             } else if start.elapsed() > BOUND {
                 exit(main);
                 let Stopped { server, render } = executor.block_on(shown.stop())?;
-                let loaded = server.simulation().world().regions();
-                let missing = off_the_scene(region, loaded, &on_the_scene(&*render));
+                let loaded: Vec<_> = server.simulation().world().regions().collect();
+                let missing = off_the_scene(region, &loaded, awaited, &on_the_scene(&*render));
                 let error = Error::new(
                     ErrorKind::Cancelled,
                     format!(
@@ -1021,18 +1093,19 @@ fn fixed_frames(
                 });
             }
         }
-        if waiting.is_none() {
+        let tick = shown.server().tick();
+        if waiting.is_none() && frames.settled(tick) {
             if left == 0 {
                 break;
             }
             left -= 1;
+            outcome.joined = frames.joined_at().map(within_the_schedule);
         }
         input.publish(FIXED_SAMPLE);
-        let tick = shown.server().tick();
         let time =
             lactose_app::FrameTime { now: start + TICK_PERIOD * step, fraction: FIXED_FRACTION };
         let stepped =
-            executor.block_on(shown.step(executor, frames.next(tick), time, Some(FIXED_EXTENT)));
+            executor.block_on(shown.step(executor, frames.next(tick), time, Some(extent)));
         let (next, _output, rendered) = match stepped {
             Ok(stepped) => stepped,
             Err(failure) => {
@@ -1069,6 +1142,11 @@ fn fixed_frames(
     Ok(Ended { server: Some(server), render: Some(render), error: None })
 }
 
+/// The tick of the walk's schedule, from 1 to [`WALK_SCHEDULE`], that `tick` is.
+fn within_the_schedule(tick: Tick) -> u32 {
+    (tick.0 + WALK_SCHEDULE - 1) % WALK_SCHEDULE + 1
+}
+
 /// The regions the renderer of `render` holds.
 fn on_the_scene(render: &dyn RenderSide) -> Vec<RegionId> {
     let render: &dyn std::any::Any = render;
@@ -1079,19 +1157,20 @@ fn on_the_scene(render: &dyn RenderSide) -> Vec<RegionId> {
 }
 
 /// What a run over packs waited for in vain, as its error names it: `joined`, where it is not
-/// `loaded` or not `on` the scene, and each other region loaded and not `on` it. With none of
-/// them, a bundle entered a frame and the world did not take it.
+/// `loaded` or not `on` the scene, and each other region that is loaded or `awaited` and not
+/// `on` it. With none of them, a bundle entered a frame and the world did not take it.
 fn off_the_scene(
     joined: RegionId,
-    loaded: impl IntoIterator<Item = RegionId>,
+    loaded: &[RegionId],
+    awaited: &BTreeSet<RegionId>,
     on: &[RegionId],
 ) -> String {
-    let loaded: Vec<_> = loaded.into_iter().collect();
     let mut missing = Vec::new();
     if !(loaded.contains(&joined) && on.contains(&joined)) {
         missing.push(format!("region {}, the one joined", joined.0));
     }
-    let others = loaded.iter().filter(|region| **region != joined && !on.contains(region));
+    let others: BTreeSet<_> = awaited.iter().chain(loaded).collect();
+    let others = others.into_iter().filter(|region| **region != joined && !on.contains(region));
     missing.extend(others.map(|region| format!("region {}", region.0)));
     if missing.is_empty() {
         missing.push("a region whose bundle the world did not take".to_owned());
@@ -1109,30 +1188,59 @@ impl Outcome {
     }
 }
 
+/// The last fixed frame, copied off the device.
+fn read_last(render: &dyn RenderSide) -> Result<LastFrame> {
+    let render: &dyn std::any::Any = render;
+    render
+        .downcast_ref::<ClientRender>()
+        .ok_or_else(|| Error::new(ErrorKind::InvalidData, "the render side is not the client's"))?
+        .last_frame()?
+        .ok_or_else(|| Error::new(ErrorKind::InvalidData, "no fixed frame was drawn"))
+}
+
+/// [`compared`] of the last frame of a run with `options`, its result logged as it is made: what
+/// ends the run after it, or a validator's message, does not keep it from being read.
+fn compare_last(last: &LastFrame, options: &Options, outcome: &mut Outcome) -> Result<()> {
+    let Mode::Fixed { dump, .. } = &options.mode else { return Ok(()) };
+    let joined = options.packs.as_ref().map(|packs| packs.region);
+    let result = compared(last, joined, dump, outcome);
+    match &result {
+        Ok(()) => tracing::info!(
+            target: LOG_TARGET,
+            "the last frame holds to the reference: {:?}, {:?}",
+            outcome.counts,
+            outcome.walk
+        ),
+        Err(error) => tracing::error!(
+            target: LOG_TARGET,
+            "the last frame does not hold to the reference: {error}"
+        ),
+    }
+    result
+}
+
 /// Decision 5.1's comparison: the last frame dumped; the records the device's scatter wrote
 /// held to the placements extract handed the renderer; the reference rasterised, every
 /// instance surely drawn somewhere in it; and the pixels compared. Without packs the live
 /// records are the sketch's `game_sim::SCENE_ROWS`, and the reference is rasterised from
 /// their placements. With them no record is live, since no row of such a run has a mesh, the
 /// static lines are held to the blocks of the regions on the device, `joined` among them, and
-/// the reference is rasterised from those.
-fn compare_last(
-    render: &dyn RenderSide,
+/// the reference is rasterised from those. Over the walk the live records are its crowd's, held
+/// with the skinning pre-pass and the pixels by [`reference::walk::held`].
+fn compared(
+    last: &LastFrame,
     joined: Option<RegionId>,
     dump: &std::path::Path,
     outcome: &mut Outcome,
 ) -> Result<()> {
-    let render: &dyn std::any::Any = render;
-    let render = render
-        .downcast_ref::<ClientRender>()
-        .ok_or_else(|| Error::new(ErrorKind::InvalidData, "the render side is not the client's"))?;
-    let last = render
-        .last_frame()?
-        .ok_or_else(|| Error::new(ErrorKind::InvalidData, "no fixed frame was drawn"))?;
-    reference::dump(&last, dump)?;
+    reference::dump(last, dump)?;
     let invalid = |what: String| Error::new(ErrorKind::InvalidData, what);
     let live = reference::held_to(&last.records, &last.expected)?;
-    let rows = if last.streamed.is_some() { 0 } else { game_sim::SCENE_ROWS as usize };
+    let rows = match &last.streamed {
+        None => game_sim::SCENE_ROWS,
+        Some(streamed) if streamed.crowd.is_some() => game_sim::walk::WALKERS,
+        Some(_) => 0,
+    } as usize;
     if live != rows {
         return Err(invalid(format!("{live} instances are live, not the scene's {rows}")));
     }
@@ -1148,6 +1256,12 @@ fn compare_last(
                 && !streamed.regions.iter().any(|region| region.region == joined)
             {
                 return Err(invalid(format!("region {} is not on the device", joined.0)));
+            }
+            if streamed.crowd.is_some() {
+                let walk = reference::walk::held(last)?;
+                outcome.counts = Some(walk.counts());
+                outcome.walk = Some(walk);
+                return Ok(());
             }
             if reference::scene::held_to_blocks(streamed)? == 0 {
                 return Err(invalid("no region on the device has an instance".to_owned()));
@@ -1260,16 +1374,20 @@ async fn paced(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::sync::mpsc;
     use std::time::Duration;
 
     use lactose_app::{Workers, start_executor};
-    use lactose_core::ErrorKind;
+    use lactose_core::{Error, ErrorKind, Result, Tick};
     use lactose_ecs::RegionId;
     use lactose_io::{Io, IoConfig};
     use lactose_task::StdPlatform;
 
-    use super::{Backend, Mode, Options, checked, drop_within, listed, off_the_scene};
+    use super::{
+        Backend, Mode, Options, both, checked, drop_within, listed, off_the_scene,
+        within_the_schedule,
+    };
 
     fn options(backend: Backend, adapter: Option<&str>) -> Options {
         Options {
@@ -1281,6 +1399,22 @@ mod tests {
             mode: Mode::Paced { seconds: None, scale: None, minimised: false, stamps: None },
             extra_present_passes: 0,
         }
+    }
+
+    /// Of the shutdown's error and the comparison's, either alone is the run's, and both are
+    /// said where there are both.
+    #[test]
+    fn neither_the_shutdown_nor_the_comparison_hides_the_other_s_error() {
+        let shutdown = || Err(Error::new(ErrorKind::Cancelled, "the pump stopped"));
+        let compared = || Err(Error::new(ErrorKind::InvalidData, "7 pixels differ"));
+        let said = |result: Result<()>| result.unwrap_err().to_string();
+        assert_eq!(both(Ok(()), Ok(3)).unwrap(), 3);
+        assert_eq!(said(both(shutdown(), Ok(()))), said(shutdown()));
+        assert_eq!(said(both(Ok(()), compared())), said(compared()));
+        let each: Error = both::<()>(shutdown(), compared()).unwrap_err();
+        assert_eq!(each.kind(), ErrorKind::Cancelled);
+        let each = each.to_string();
+        assert!(each.contains("the pump stopped") && each.contains("7 pixels differ"), "{each}");
     }
 
     /// An empty adapter's name is refused before anything is made; any other is the device's
@@ -1326,19 +1460,29 @@ mod tests {
         executor.shutdown();
     }
 
+    /// A join is given as its tick within the schedule, whose last is no zero.
+    #[test]
+    fn a_join_is_given_within_the_schedule() {
+        let joins = [60, 1_140, 1_200, 1_260].map(|tick| within_the_schedule(Tick(tick)));
+        assert_eq!(joins, [60, 1_140, 1_200, 60]);
+    }
+
     /// The error of a run whose regions did not all come names the one joined, whether the
-    /// world or the scene lacks it, and each other loaded and not on the scene.
+    /// world or the scene lacks it, and each other loaded or awaited and not on the scene.
     #[test]
     fn the_regions_off_the_scene_are_named_the_joined_one_or_another() {
+        let ids = |ids: &[u64]| ids.iter().copied().map(RegionId).collect::<Vec<_>>();
         let named = |loaded: &[u64], on: &[u64]| {
-            let ids = |ids: &[u64]| ids.iter().copied().map(RegionId).collect::<Vec<_>>();
-            off_the_scene(RegionId(5), ids(loaded), &ids(on))
+            off_the_scene(RegionId(5), &ids(loaded), &BTreeSet::from([RegionId(5)]), &ids(on))
         };
         assert_eq!(named(&[], &[]), "region 5, the one joined");
         assert_eq!(named(&[4, 5], &[4]), "region 5, the one joined");
         assert_eq!(named(&[4, 5, 6], &[5]), "region 4, region 6");
         assert_eq!(named(&[4, 5], &[]), "region 5, the one joined, region 4");
         assert_eq!(named(&[4, 5], &[4, 5]), "a region whose bundle the world did not take");
+        let awaited = [4, 5, 7].map(RegionId).into();
+        let named = off_the_scene(RegionId(5), &ids(&[4, 5]), &awaited, &ids(&[5]));
+        assert_eq!(named, "region 4, region 7", "one awaited and not loaded, and each once");
     }
 
     /// A value whose drop waits for a word on a channel, then says it ended.

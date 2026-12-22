@@ -1,6 +1,7 @@
 //! Test content generated from a seed (D178): the proof scenes' authored sources, byte for
 //! byte the same on every host, the scenes as values, and the builder a test places them
-//! with. The binary `scene-gen`, which `cargo xtask scene` runs, writes a scene's sources.
+//! with. The binary `scene-gen`, which `cargo xtask scene` runs, writes a scene's sources, and
+//! under `--pack` the assets of a scene that no source holds.
 //!
 //! Leaf tier, outside the determinism boundary, and a test-support crate: any crate may name
 //! it as a dev-dependency, and a crate it reaches, `lactose-renderer` or `lactose-cook`,
@@ -22,7 +23,8 @@ mod terrain;
 mod walkers;
 mod wall;
 
-use lactose_core::Result;
+use lactose_asset::{PackBuilder, Storage};
+use lactose_core::{Error, ErrorKind, Result};
 
 pub use build::{CookedField, StationCount};
 pub use character::{Character, CharacterClip, CharacterJoint, ClipChannel, MarkedJoint};
@@ -63,6 +65,31 @@ pub fn sources(scene: &str) -> Result<Vec<Source>> {
         return Ok(wall::sources());
     }
     Field::named(scene)?.sources()
+}
+
+/// The assets of the scene `scene` that no source holds, as the bytes of one pack: the walker's
+/// simulation assets ([`Character::sim_assets`]) for `characters` and `walkers`. With the pack
+/// the scene's sources cook to, a store resolves everything the scene's regions name
+/// (`README.md`, "The command line"). `NotFound` for a scene with no such asset and for a name
+/// not in [`SCENES`].
+pub fn pack(scene: &str) -> Result<Vec<u8>> {
+    let assets = match scene {
+        character::NAME => Character::walker().sim_assets()?,
+        walkers::NAME => Walkers::sim_assets()?,
+        _ => {
+            let why = if SCENES.contains(&scene) {
+                format!("every asset of the scene `{scene}` is cooked from its sources")
+            } else {
+                format!("no scene `{scene}`: one of {}", SCENES.join(", "))
+            };
+            return Err(Error::new(ErrorKind::NotFound, why));
+        }
+    };
+    let mut pack = PackBuilder::new();
+    for (published, asset) in &assets {
+        pack.add(published.id, asset, Storage::Raw)?;
+    }
+    pack.finish()
 }
 
 /// The digest of each source of the scene `scene`, files and values, in byte order of their

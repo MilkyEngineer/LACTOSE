@@ -3,12 +3,23 @@
 //! tiles and collisions, and one region whose spawnable set names what a walker's row does.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 
-use lactose_asset::RegionBaseline;
-use lactose_asset_api::{AssetId, AssetSet, CookedAsset};
+use lactose_anim::{ClipLoader, SkeletonLoader, StateMachineLoader};
+use lactose_asset::{PackBuilder, RegionBaseline, Storage, Store};
+use lactose_asset_api::{
+    AssetCatalog, AssetId, AssetSet, CookedAsset, ErasedLoader, LoadPriority, PinnedTable,
+    Readiness,
+};
 use lactose_bundle::{Baseline, LayoutEntry, RegionLayout};
 use lactose_cook::{Published, cook_in_memory};
-use lactose_scene_gen::{Character, SCENES, Walkers, sources};
+use lactose_core::ErrorKind;
+use lactose_io::{Io, IoConfig};
+use lactose_presentation::{RenderClipLoader, RenderSkeletonLoader};
+use lactose_renderer::{MaterialLoader, MeshLoader};
+use lactose_scene_gen::{Character, SCENES, Walkers, pack, sources};
+use lactose_task::Executor;
 
 /// The first thirty digits of each scene's GUID and of its regions': `README.md`.
 const TERRAIN: &str = "7465727261696e0000000000000000";
@@ -135,4 +146,124 @@ fn the_scene_cooks_to_the_walker_and_the_terrain() {
 fn the_side_is_the_scene_sources() {
     let side = format!("\"side\":{},", Walkers::SIDE);
     assert!(text("walkers", "walkers.scene").contains(&side));
+}
+
+/// An empty directory of this binary's, `name`.
+fn fresh(name: &str) -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("scene-gen-walkers").join(name);
+    match std::fs::remove_dir_all(&dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => panic!("{} not removed: {error}", dir.display()),
+    }
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Removes `dir`, a [`fresh`] directory, and the binary's own once it holds no other.
+fn cleared(dir: &Path) {
+    std::fs::remove_dir_all(dir).unwrap();
+    let _ = dir.parent().map(std::fs::remove_dir);
+}
+
+fn command(arguments: &[&str], path: &Path) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_scene-gen"));
+    command.args(arguments).arg(path).output().expect("the command runs")
+}
+
+/// `scene-gen --pack walkers` writes one pack, over an older one and with nothing beside it,
+/// that is `sim_assets()`, asset for asset and byte for byte. A store that mounts it beside the
+/// pack the scene cooks to resolves the walkers' region's set and pins it, each asset of the
+/// pack at the version built, which hashes its bytes; without it the set is `NotFound`.
+#[test]
+fn the_command_packs_what_no_source_holds() {
+    let dir = fresh("pack");
+    let written = dir.join("below").join("walkers-sim.pack");
+    for _ in 0..2 {
+        let run = command(&["--pack", "walkers"], &written);
+        assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+        assert!(run.stdout.is_empty() && run.stderr.is_empty());
+    }
+    let beside: Vec<_> = std::fs::read_dir(written.parent().unwrap()).unwrap().collect();
+    assert_eq!(beside.len(), 1, "{beside:?}");
+    let packed = |assets: &[(Published, CookedAsset)]| {
+        let mut builder = PackBuilder::new();
+        for (published, asset) in assets {
+            builder.add(published.id, asset, Storage::Raw).unwrap();
+        }
+        builder.finish().unwrap()
+    };
+    let sim = Walkers::sim_assets().unwrap();
+    assert_eq!(sim.len(), 4);
+    let bytes = std::fs::read(&written).unwrap();
+    assert!(bytes == packed(&sim), "the pack is not `sim_assets()`");
+    assert!(bytes == pack("walkers").unwrap() && bytes == pack("characters").unwrap());
+
+    let cooked = Walkers::cook().unwrap();
+    let scene = dir.join("walkers.pack");
+    std::fs::write(&scene, packed(&cooked)).unwrap();
+    let set = region(&by_name(cooked), Walkers::CELL).1.spawnable().clone();
+
+    let executor = Executor::builder().frame_workers(1).background_workers(1).build().unwrap();
+    let platform = executor.platform().as_ref();
+    let io = Io::start(platform, IoConfig::for_platform(platform)).unwrap();
+    let store = |packs: &[&Path]| {
+        let loaders = [
+            ErasedLoader::new(MeshLoader),
+            ErasedLoader::new(MaterialLoader),
+            ErasedLoader::new(SkeletonLoader),
+            ErasedLoader::new(ClipLoader),
+            ErasedLoader::new(StateMachineLoader),
+            ErasedLoader::new(RenderSkeletonLoader),
+            ErasedLoader::new(RenderClipLoader),
+        ];
+        let store = Store::new(executor.clone(), io.clone(), loaders).unwrap();
+        for pack in packs {
+            executor.block_on(store.mount(pack)).expect("the pack mounts");
+        }
+        for id in set.iter() {
+            store.request_newest(id, LoadPriority(0));
+        }
+        executor.block_on(store.settled());
+        store
+    };
+    {
+        let store = store(&[&scene, &written]);
+        let table = store.resolve(&set).ready().expect("every asset the region names");
+        PinnedTable::pin(&store, &table).ready().expect("the region's set pins");
+        for (published, _) in &sim {
+            let held = store.newest(published.id).ready();
+            let held = held.unwrap_or_else(|| panic!("{} is not reached", published.name));
+            assert_eq!(held.version(), published.version, "{}", published.name);
+        }
+    }
+    {
+        let store = store(&[&scene]);
+        let Readiness::Failed(error) = store.resolve(&set) else { panic!("no pack holds it") };
+        assert_eq!(error.kind, ErrorKind::NotFound, "{error:?}");
+    }
+    io.shutdown();
+    executor.shutdown();
+    cleared(&dir);
+}
+
+/// A scene whose assets are all cooked, and a name that is no scene's, exit 1 with a message
+/// and write nothing; a missing argument exits 2 with the usage.
+#[test]
+fn a_scene_with_nothing_to_pack_is_refused() {
+    let dir = fresh("refused");
+    for scene in ["reduced", "terrain", "nowhere"] {
+        let file = dir.join("none.pack");
+        let run = command(&["--pack", scene], &file);
+        assert_eq!(run.status.code(), Some(1), "{scene}");
+        let message = String::from_utf8(run.stderr).unwrap();
+        assert!(message.starts_with("scene-gen: ") && message.contains(scene), "{message}");
+        assert!(!file.exists(), "{scene}");
+    }
+    let run = command(&["--pack"], &dir);
+    assert_eq!(run.status.code(), Some(2));
+    assert!(String::from_utf8(run.stderr).unwrap().contains("--pack SCENE PACK"));
+    let run = command(&["--pack", "walkers", "one"], &dir);
+    assert_eq!(run.status.code(), Some(2));
+    cleared(&dir);
 }

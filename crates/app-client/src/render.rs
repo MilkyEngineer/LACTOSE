@@ -10,21 +10,21 @@ use lactose_app::TargetIndex;
 use lactose_app::{
     Draw, FrameCounts, FrameTime, KindCounts, Region, RegionScene, RenderSide, Submitted, TARGETS,
 };
-use lactose_asset_api::UntypedHandle;
-use lactose_core::{Error, ErrorKind, Result};
+use lactose_asset_api::{AssetId, UntypedHandle};
+use lactose_core::{Error, ErrorKind, Result, StableKey};
 use lactose_ecs::{PresentEmission, PresentEventKey, RegionId, WorldKind};
 use lactose_input_host::LatestSample;
 use lactose_math::Vec3;
 use lactose_math::render::RenderPosition;
-use lactose_present_api::{InstanceSink, Light, PresentFrame, RenderTransform};
+use lactose_present_api::{CameraRig, InstanceSink, Light, PresentFrame, RenderTransform};
 use lactose_presentation::{EventSink, PresentView, Presentation, interpolate};
 use lactose_render_graph::{
     BufferImport, CopyPassDecl, FrameDecl, GraphDesc, ImageImport, RecordedFrame, RenderGraph,
 };
 use lactose_renderer::{
-    CameraData, CameraLatch, FrameStats, FrameView, InstancePlace, InstanceTurn, LightSet,
-    LightStats, Opened, PlacedLight, Projection, RegionArrival, RegionStatus, Renderer,
-    RendererDesc, SceneDesc, SceneInstance, Shaders, SlotRun, ViewData,
+    BoneTransform, CameraData, CameraLatch, FrameStats, FrameView, InstancePlace, InstanceTurn,
+    LightSet, LightStats, Opened, PlacedLight, Projection, RegionArrival, RegionStatus, Renderer,
+    RendererDesc, SceneDesc, SceneInstance, SceneStats, Shaders, SlotRun, Vertex, ViewData,
 };
 use lactose_rhi_api::{
     BufferCopy, BufferDesc, BufferHandle, BufferImageCopy, BufferState, BufferUsage, Device,
@@ -34,6 +34,7 @@ use lactose_rhi_api::{
 use lactose_task::JobContext;
 use lactose_terrain::{Terrain, TerrainDesc};
 
+use crate::characters::{CharacterStats, Characters, Handed};
 use crate::extracted::Extracted;
 use crate::present::HEAP;
 use crate::scene::ClientScene;
@@ -51,7 +52,7 @@ pub const INSTANCES: u32 = 64;
 pub const PROJECTION: Projection = Projection { fov_y: 1.0, near: 0.1, far: 1000.0 };
 
 /// The camera's distance from its pivot, in metres, while the presentation schedule names
-/// none: the scene has no camera rig, so its pivot is the origin and its distance this.
+/// none: a world with no camera rig has its pivot at the origin and its distance this.
 pub const BOOM: f32 = 14.0;
 
 /// Each pixel of a readback, `TARGET_FORMAT`'s four bytes.
@@ -98,6 +99,10 @@ struct Readback {
     /// A buffer for each stream, in the order of [`Readback::STRIDES`]: a copy pass writes
     /// each destination by one call.
     records: [[BufferHandle; 3]; TARGETS],
+    /// On a render side with rigs, a buffer for the skinning pre-pass's whole output.
+    skinned: Option<[BufferHandle; TARGETS]>,
+    /// The vertices of that output.
+    skinned_vertices: u32,
     /// What each target's buffers were last copied from, `None` where the last frame that
     /// drew the target was at another extent and copied nothing.
     drawn: [Option<Copied>; TARGETS],
@@ -120,12 +125,18 @@ struct Copied {
     lines: Lines,
 }
 
-/// The lines a frame copies: the dynamic slots', then the static runs', run after run.
+/// The lines a frame copies: the dynamic slots', then the static runs', run after run; and
+/// what the frame was given to draw them by.
 #[derive(Clone)]
 struct Lines {
     /// The records the scatter should have written, or why they are not known.
     expected: core::result::Result<Vec<SceneInstance>, String>,
     runs: Runs,
+    /// The lights the frame was lit by.
+    placed: Vec<PlacedLight>,
+    /// The palettes the frame was handed and what the renderer did with them, on a render
+    /// side with rigs.
+    crowd: Option<(Vec<CharacterPose>, SkinCounts)>,
 }
 
 /// The frame recorded and not yet submitted.
@@ -136,6 +147,10 @@ struct Recorded {
 }
 
 /// What a fixed frame drew with and what it drew: decision 5.1's dump and the image read.
+///
+/// It is the host's alone: [`ClientRender::last_frame`] copies every byte out of the device's
+/// memory, and the assets it names are the store's, each held by its handle. So it is compared
+/// after the device, the render side and the window are gone.
 #[derive(Clone, Debug)]
 pub struct LastFrame {
     /// The target's extent.
@@ -159,15 +174,68 @@ pub struct LastFrame {
     pub streamed: Option<StreamedFrame>,
 }
 
-/// What a fixed frame over the GPU scene drew beside the dynamic instances.
+/// What a fixed frame over the GPU scene drew beside the dynamic instances: the host's alone,
+/// as the [`LastFrame`] that holds it is.
 #[derive(Clone, Debug)]
 pub struct StreamedFrame {
     /// The view the frame latched: its camera is [`LastFrame::camera`].
     pub view: ViewData,
     /// What the renderer did with the frame's lights.
     pub lights: Option<LightStats>,
+    /// The lights it was handed, in their keys' order.
+    pub placed: Vec<PlacedLight>,
+    /// The characters it was handed, on a render side made with rigs.
+    pub crowd: Option<CrowdFrame>,
     /// The regions the renderer held, in ascending order, each wholly on the device.
     pub regions: Vec<RegionLines>,
+}
+
+/// The characters of a [`StreamedFrame`]: what criterion 5(b) holds the skinning pre-pass to.
+#[derive(Clone, Debug)]
+pub struct CrowdFrame {
+    /// Each palette the pose handed over for the frame, in its row's key order.
+    pub poses: Vec<CharacterPose>,
+    /// The skinning pre-pass's output as the frame left it. A character's vertices start at its
+    /// line's `InstancePlace::skin`, and those no character holds are undefined.
+    pub vertices: Vec<Vertex>,
+    /// What the renderer did with the palettes.
+    pub counts: SkinCounts,
+}
+
+/// One character of a [`CrowdFrame`].
+#[derive(Clone, Debug)]
+pub struct CharacterPose {
+    /// Its row's key.
+    pub key: StableKey,
+    /// The slot of its instance, or `None` where the renderer held none.
+    pub slot: Option<u32>,
+    /// Its mesh.
+    pub mesh: AssetId,
+    /// Its palette, as the pose handed it over.
+    pub bones: Vec<BoneTransform>,
+}
+
+/// What one frame did with its palettes, of `SceneStats`' counts.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SkinCounts {
+    /// The palettes the frame skins (`SceneStats::palettes`).
+    pub palettes: u64,
+    /// Those it was handed and does not (`SceneStats::palettes_dropped`).
+    pub dropped: u64,
+    /// The instances of a mesh with bones that no palette was ever skinned for
+    /// (`SceneStats::unskinned`).
+    pub unskinned: u32,
+}
+
+impl SkinCounts {
+    /// What the renderer did between `before` and `after`.
+    fn between(before: &SceneStats, after: &SceneStats) -> Self {
+        Self {
+            palettes: after.palettes - before.palettes,
+            dropped: after.palettes_dropped - before.palettes_dropped,
+            unskinned: after.unskinned,
+        }
+    }
 }
 
 /// One region of a [`StreamedFrame`].
@@ -210,6 +278,9 @@ pub struct ClientRender {
     /// its draw hands the renderer; and what the renderer did with the last set handed over.
     lights: Option<Vec<PlacedLight>>,
     lit: Option<LightStats>,
+    /// With a scene that has rigs, the characters of the frame `present` last scheduled, whose
+    /// palettes its draw hands the renderer.
+    characters: Option<Characters>,
     /// The target the last submitted frame drew.
     last: Option<TargetIndex>,
     /// With a readback, the lines the frame recorded and not yet submitted copies.
@@ -248,7 +319,9 @@ impl Drop for Images {
             let _ = self.device.destroy_image(retired.image);
         }
         if let Some(readback) = &self.readback {
-            for buffer in readback.pixels.iter().chain(readback.records.as_flattened()) {
+            let skinned = readback.skinned.iter().flatten();
+            let streams = readback.records.as_flattened().iter().chain(skinned);
+            for buffer in readback.pixels.iter().chain(streams) {
                 let _ = self.device.destroy_buffer(*buffer);
             }
         }
@@ -275,7 +348,9 @@ impl ClientRender {
     /// [`Self::new`], its renderer made with the GPU scene `scene`, the G-buffer and the
     /// lighting (`Renderer::with_g_buffer`) and the terrain registered on it, so that the
     /// render side admits and releases regions as the streaming driver's scene and lights
-    /// each frame with the snapshot's lights. The stages are `shaders.scene`'s.
+    /// each frame with the snapshot's lights. With `scene.rigs` each frame's characters are
+    /// posed and skinned too, and a `readback` also copies the skinning pre-pass's output. The
+    /// stages are `shaders.scene`'s.
     ///
     /// # Errors
     ///
@@ -286,7 +361,7 @@ impl ClientRender {
     pub fn with_scene(
         device: &Arc<dyn Device>,
         shaders: &CookedShaders,
-        scene: &ClientScene,
+        scene: &ClientScene<'_>,
         input: Arc<LatestSample>,
         readback: Option<Extent>,
     ) -> Result<Self> {
@@ -296,7 +371,7 @@ impl ClientRender {
     fn make(
         device: &Arc<dyn Device>,
         shaders: &CookedShaders,
-        scene: Option<&ClientScene>,
+        scene: Option<&ClientScene<'_>>,
         input: Arc<LatestSample>,
         readback: Option<Extent>,
     ) -> Result<Self> {
@@ -317,10 +392,14 @@ impl ClientRender {
             None => Renderer::new(Arc::clone(device), &desc)?,
         };
         let graph = RenderGraph::new(Arc::clone(device), &GraphDesc { jobs: 2, plans: 2 })?;
+        let rigs = scene.and_then(|scene| scene.rigs);
+        let characters = rigs.map(|rigs| Characters::new(rigs.clone(), readback.is_some()));
         let readback = match readback {
             Some(extent) => {
                 let statics = scene.map_or(0, |scene| scene.capacities.static_instances);
-                Some(Readback::new(&**device, extent, instances, statics)?)
+                let skinned = scene.filter(|_| rigs.is_some());
+                let skinned = skinned.map(|scene| scene.capacities.skinned_vertices);
+                Some(Readback::new(&**device, extent, instances, statics, skinned)?)
             }
             None => None,
         };
@@ -335,6 +414,7 @@ impl ClientRender {
             fraction: 0.0,
             lights: scene.map(|_| Vec::new()),
             lit: None,
+            characters,
             last: None,
             copying: None,
             latched: None,
@@ -365,6 +445,13 @@ impl ClientRender {
     #[must_use]
     pub fn light_stats(&self) -> Option<LightStats> {
         self.lit
+    }
+
+    /// What was done with the characters of the frames so far: `None` for a render side made
+    /// without rigs.
+    #[must_use]
+    pub fn character_stats(&self) -> Option<CharacterStats> {
+        self.characters.as_ref().map(Characters::stats)
     }
 
     /// What the last submitted frame drew with and what it drew, once its point is reached:
@@ -417,19 +504,20 @@ impl ClientRender {
         let mut records = Readback::lines(&streams);
         let statics = records.split_off(expected.len());
         let streamed = match &self.lights {
-            Some(_) => Some(self.streamed(readback, copied, statics)?),
+            Some(_) => Some(self.streamed(readback, at, copied, statics)?),
             None => None,
         };
         let (extent, camera, fraction) = (readback.extent, copied.view.camera, copied.fraction);
         Ok(Some(LastFrame { extent, pixels, records, expected, camera, fraction, streamed }))
     }
 
-    /// What the frame `copied` drew of the GPU scene, `lines` its static lines, run after
-    /// run. The regions the renderer holds now are the ones the frame drew, whole, or the
+    /// What the frame `copied` of target `at` drew of the GPU scene, `lines` its static lines,
+    /// run after run. The regions the renderer holds now are the ones the frame drew, whole, or the
     /// call is refused: a frame that drew a part of a region has nothing to be held to.
     fn streamed(
         &self,
         readback: &Readback,
+        at: usize,
         copied: &Copied,
         lines: Vec<SceneInstance>,
     ) -> Result<StreamedFrame> {
@@ -453,7 +541,18 @@ impl ClientRender {
             let records = lines.by_ref().take(count).collect();
             regions.push(RegionLines { region, first, records, assets });
         }
-        Ok(StreamedFrame { view: copied.view, lights: copied.lights, regions })
+        let crowd = match (&readback.skinned, &copied.lines.crowd) {
+            (Some(skinned), Some((poses, counts))) => {
+                let mut vertices = Vec::with_capacity(readback.skinned_vertices as usize);
+                read(&**self.device(), skinned[at], readback.skinned_bytes(), |bytes| {
+                    vertices.extend(bytes.as_chunks::<32>().0.iter().map(Vertex::from_bytes));
+                })?;
+                Some(CrowdFrame { poses: poses.clone(), vertices, counts: *counts })
+            }
+            _ => None,
+        };
+        let Copied { view, lights, .. } = *copied;
+        Ok(StreamedFrame { view, lights, placed: copied.lines.placed.clone(), crowd, regions })
     }
 
     /// The image of `draw.target` at `draw.extent`, and whether it is new. A retired image is
@@ -574,7 +673,7 @@ impl ClientRender {
             // has lines in. A stream with no line to copy is not declared.
             let dynamic = (0, renderer.slots().extent());
             let statics = || runs.iter().map(|(_, run)| (run.first.index(), run.count));
-            let copies: Vec<_> =
+            let mut copies: Vec<_> =
                 [(declared.places, true), (declared.turns, true), (declared.bases, false)]
                     .into_iter()
                     .zip(records)
@@ -595,6 +694,13 @@ impl ClientRender {
                         (!copies.is_empty()).then_some((from, to, copies))
                     })
                     .collect();
+            // The pre-pass's output, as the frame's draws read it.
+            if let (Some(skinned), Some(scene)) = (&readback.skinned, &declared.scene) {
+                let to = decl.import_buffer(&host(skinned[at], "skinned"));
+                let size = readback.skinned_bytes();
+                let whole = BufferCopy { source_offset: 0, destination_offset: 0, size };
+                copies.push((scene.skinned, to, vec![whole]));
+            }
             let sources: Vec<_> = copies.iter().map(|copy| copy.0).collect();
             let mut destinations = vec![pixels];
             destinations.extend(copies.iter().map(|copy| copy.1));
@@ -630,7 +736,7 @@ fn scened(
     device: &Arc<dyn Device>,
     desc: &RendererDesc<'_>,
     shaders: &CookedShaders,
-    scene: &ClientScene,
+    scene: &ClientScene<'_>,
 ) -> Result<Renderer> {
     let caller = scene.capacities.heap.caller;
     if usize::try_from(caller).is_ok_and(|caller| caller < HEAP.len()) {
@@ -671,8 +777,14 @@ fn static_runs(renderer: &Renderer) -> Runs {
 
 impl Readback {
     /// The buffers of a readback at `extent` of a renderer with `instances` dynamic slots
-    /// and `statics` static ones.
-    fn new(device: &dyn Device, extent: Extent, instances: u32, statics: u32) -> Result<Self> {
+    /// and `statics` static ones, and of a pre-pass's output of `skinned` vertices.
+    fn new(
+        device: &dyn Device,
+        extent: Extent,
+        instances: u32,
+        statics: u32,
+        skinned: Option<u32>,
+    ) -> Result<Self> {
         let buffer = |label, size| {
             device.create_buffer(&BufferDesc {
                 label,
@@ -691,10 +803,15 @@ impl Readback {
             let (places, turns, bases) = (lines * place, lines * turn, instances * base);
             Ok([buffer("places", places)?, buffer("turns", turns)?, buffer("bases", bases)?])
         };
+        let skinned_vertices = skinned.unwrap_or(0);
+        let output = || buffer("skinned", skinned_bytes(skinned_vertices));
+        let skinned = skinned.map(|_| Ok::<_, Error>([output()?, output()?])).transpose()?;
         Ok(Self {
             extent,
             pixels: [buffer("pixels", pixel_bytes)?, buffer("pixels", pixel_bytes)?],
             records: [streams()?, streams()?],
+            skinned,
+            skinned_vertices,
             drawn: core::array::from_fn(|_| None),
             extracted: Extracted::new(),
             held: BTreeMap::new(),
@@ -703,6 +820,10 @@ impl Readback {
 
     fn pixel_bytes(&self) -> u64 {
         u64::from(self.extent.width) * u64::from(self.extent.height) * u64::from(PIXEL_BYTES)
+    }
+
+    fn skinned_bytes(&self) -> u64 {
+        skinned_bytes(self.skinned_vertices)
     }
 
     /// The strides of the place, turn and base streams.
@@ -735,6 +856,11 @@ impl Readback {
             })
             .collect()
     }
+}
+
+/// The bytes of a pre-pass's output of `vertices` vertices.
+fn skinned_bytes(vertices: u32) -> u64 {
+    u64::from(vertices) * u64::from(Vertex::BYTES)
 }
 
 fn read(
@@ -839,7 +965,7 @@ impl RenderSide for ClientRender {
 
     fn present(
         &mut self,
-        _ctx: &mut JobContext<'_>,
+        ctx: &mut JobContext<'_>,
         frame: &PresentFrame<'_>,
         time: FrameTime,
     ) -> Result<()> {
@@ -848,9 +974,11 @@ impl RenderSide for ClientRender {
         if let Some(start) = stamps::now() {
             stamps::stamp(Stamp::Job { thread: stamps::thread(), start });
         }
-        let view = PresentView { fraction: time.fraction, focus: None, remote: None };
+        // The camera follows the first rig of the newer snapshot, in key order: the walk's
+        // one. With none the schedule names no camera, and the frame keeps its own.
+        let focus = frame.newer().rows::<CameraRig>().next().map(|(key, _)| key);
+        let view = PresentView { fraction: time.fraction, focus, remote: None };
         let output = self.schedule.frame(frame, &view, &mut NoEvents);
-        // With no rig in the scene the schedule names no camera, and the frame keeps its own.
         if let Some(pose) = output.camera {
             self.pivot = pose.pivot;
             self.boom = pose.boom;
@@ -865,6 +993,11 @@ impl RenderSide for ClientRender {
                 let placed = interpolate(frame, key, time.fraction)?;
                 Some(PlacedLight { transform: RenderTransform::from_sim(&placed), light })
             }));
+        }
+        // On the pair and at the fraction the frame's instances are drawn from, and handed to
+        // the renderer where the lights are.
+        if let Some(characters) = &mut self.characters {
+            characters.pose(ctx, frame, time.fraction);
         }
         Ok(())
     }
@@ -908,6 +1041,12 @@ impl ClientRender {
         if let Some(lights) = &self.lights {
             self.lit = Some(self.renderer.lights(&LightSet { lights, ..LightSet::NONE })?);
         }
+        // The frame's palettes: the renderer resolves the last it is given for an instance, at
+        // `prepare` (renderer, "Skinning"), and a frame that does not draw hands none over.
+        let before = self.renderer.scene_stats();
+        if let Some(characters) = &mut self.characters {
+            characters.hand_over(&mut self.renderer)?;
+        }
         if let Some(readback) = &mut self.images.readback {
             readback.extracted.before_prepare();
         }
@@ -929,7 +1068,20 @@ impl ClientRender {
             let expected = extracted
                 .records(self.renderer.slots())
                 .ok_or_else(|| extracted.broken().unwrap_or_default().to_owned());
-            Lines { expected, runs: static_runs(&self.renderer) }
+            let handed = self.characters.as_ref().and_then(Characters::handed);
+            let crowd = handed.map(|handed| {
+                let slots = self.renderer.slots();
+                let pose = |handed: &Handed| CharacterPose {
+                    key: handed.key,
+                    slot: slots.get(handed.kind, handed.key).map(|slot| slot.index()),
+                    mesh: handed.mesh,
+                    bones: handed.bones.clone(),
+                };
+                let counts = SkinCounts::between(&before, &self.renderer.scene_stats());
+                (handed.iter().map(pose).collect(), counts)
+            });
+            let runs = static_runs(&self.renderer);
+            Lines { expected, runs, placed: self.lights.clone().unwrap_or_default(), crowd }
         });
         // Taken from `Undefined` in a submit that waits for the present thread's last read
         // of this image, and handed on to the present role (rhi-api, "The present thread";

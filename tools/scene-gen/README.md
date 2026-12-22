@@ -25,6 +25,7 @@ station's count calls `ViewData::cull`, `cull`'s.
 |---|---|
 | `SCENES` | The scenes by name, in byte order: `characters`, `field-500k`, `field-5k`, `reduced`, `streaming`, `terrain`, `walkers`, `wall` |
 | `sources(scene)` | A scene's files, each a `Source`, in byte order of the paths: what the command writes. `NotFound` for a name not in `SCENES` |
+| `pack(scene)` | The assets of a scene that no source holds, as one pack's bytes: what `--pack` writes ("The command line"). `NotFound` for a scene with none |
 | `digests(scene)` | Each source's digest, files and values, in byte order of the names ("Digests") |
 | `Source` | One file: its path below the sources directory, `/`-separated, and its bytes |
 | `Field` | A field's parameters, each a public field ("The field"), with `field_500k()`, `field_5k()`, `streaming()`, `named(name)`, `validate()`, `sources()`, `placements()`, `view(station)`, `digests()` and `cook()` |
@@ -48,6 +49,22 @@ usage and exit 2. It deletes nothing, so a file a scene no longer writes stays w
 the workspace's root, with `<dir>` taken against the caller's working directory
 (`tools/xtask/README.md`). The binary is a tool that ships in no build and installs no panic
 hook, as `lactose-xtask` installs none.
+
+`scene-gen --pack SCENE PACK` writes the assets of `SCENE` that no source holds as one pack at
+`PACK`, through `lactose_asset::PackBuilder`: for `characters` and `walkers` the walker's four sim
+assets ("The sim assets"), each stored raw, and nothing the cook writes. It creates `PACK`'s
+directory, writes the pack whole beside it as `PACK.<process>.part`, and renames it into place, so
+that a reader sees the pack that was there or the whole new one. It prints nothing. A scene
+whose sources hold every asset, a name not in `SCENES` and a file it cannot write are each one line on
+stderr and exit status 1, and other arguments the usage and 2, as in the first form. `cargo xtask
+scene` runs the first form alone: it writes each source and nothing else. A run over the walk
+takes both packs from one directory:
+
+```text
+cargo xtask scene walkers SRC
+ricotta SRC DIR/walkers.pack
+scene-gen --pack walkers DIR/walkers-sim.pack
+```
 
 Every field scene writes the same files, the 64 mesh sources and its scene source, `field.scene`
 ("The scene source"). The mesh sources depend on the seed and the levels alone, which no field
@@ -409,6 +426,8 @@ change of either is a change of both scenes.
   `meshes` lists the walker's mesh. The region at the cell (0, 0), the walkers' region, has that
   mesh in `spawnable` and names `characters/walker.skeleton` and
   `characters/walker.state-machine` in `assets` (`tools/cook/README.md`, "The scene source").
+  Its ID is `0xf25cceaf2d1f2e77`, which is `17464060706807557751` in the decimal `--region`
+  takes.
 - **What it leaves out.** No placement: the walk spawns the walkers. The clips are not named,
   since they are the machine's dependencies, which a region's set reaches. The machine and the
   clips are no source's ("The sim assets"), so the cook publishes the scene without them and a
@@ -522,8 +541,9 @@ contract. It holds the skinned mesh, its skeleton and its clips, and no terrain.
   sim skeleton's bones are these seven in this order, each evaluated only.
   `Character::marked` gives them so, each with its joint index and its role's name.
 - **The mesh.** One level, no level mark, one opaque, one-sided material `skin` (base colour
-  0.75, 0.5, 0.375, 1, metallic 0, roughness 0.75), `POSITION` and `NORMAL` as `f32`,
-  `JOINTS_0` as unsigned bytes, `WEIGHTS_0` as normalised unsigned bytes and indices as `u16`.
+  0.7529422, 0.50288647, 0.37626213, 1, metallic 0, roughness 0.75), `POSITION` and `NORMAL` as
+  `f32`, `JOINTS_0` as unsigned bytes, `WEIGHTS_0` as normalised unsigned bytes and indices as
+  `u16`.
   It is a tube about each joint's link: eight rings of eight vertices, evenly from the parent's
   pivot at rest to the joint's (the top joint's from 0.125 m below its pivot to it), each ring a
   circle about the link of radius 0.0625 m, or a quarter of the link's length where that is
@@ -533,6 +553,12 @@ contract. It holds the skinned mesh, its skeleton and its clips, and no terrain.
   rest of 255; the top joint's tube is weighted to it alone. 4,096 vertices and 7,168 triangles
   in the source; the cooked mesh has 4,864 vertices, since the cook writes a vertex two
   clusters use once in each, and a radius of 2.3678463 m.
+- **The colour** is three texel centres of the G-buffer's base-colour target: each channel is the
+  linear value that encodes to a whole number of 255ths, 225, 188 and 165, so the device and a
+  reference on the host store one and the same texel and the walkers can be held to the lit
+  image's reference (`crates/renderer/README.md`, "The lit image's reference"). The source writes
+  each by the rule of "What makes the sources one set of bytes", and it reads back to the same
+  `f32`.
 - **Bind equals rest.** Each inverse bind matrix is the inverse of its joint's rest in the root
   space, computed in `Scalar` from the values the JSON writes and narrowed once. The mesh
   kind's check, `1e-4`, passes with its worst entry at `3.9e-8`, joint 61
@@ -646,8 +672,9 @@ byte order of the names:
   `idle` to `wave`: so set trigger 0 only on an idle character whose flag 0 is clear. A
   trigger set while walking, while waving, or on a tick when flag 0 is set in `idle` is
   consumed and lost. `walkers` names the machine and the skeleton in a region's set ("The
-  walkers"). Writing the assets into a pack for the client and filling `RenderRigs` from them is
-  lane `characters-picture`'s.
+  walkers"). `scene-gen --pack` writes the assets into the pack the client mounts beside the
+  scene's ("The command line"), and `lactose-app-client` fills `RenderRigs` from the two
+  (`crates/app-client/README.md`, "The rigs").
 
 ## Limits of a test-support leaf
 
@@ -700,11 +727,14 @@ byte order of the names:
 | The command writes each source of `wall` and nothing else | `wall::the_command_writes_each_source_of_the_wall` |
 | `walkers`' files are `characters`' two and `terrain`'s heights byte for byte, and its scene source `terrain.scene`'s but for the GUIDs, the mesh and the walkers' region's `spawnable` and `assets` | `walkers::the_sources_are_the_walkers_and_the_terrains` |
 | `walkers` cooks to `Character::cook()`'s assets, name for name and byte for byte, and to `terrain`'s blocks, tiles and collisions at each cell under region IDs `terrain` lacks; the walkers' region alone has a spawnable set, the mesh, the skeleton and the machine; and the cook and the sim assets together hold what the regions name and every dependency of it | `walkers::the_scene_cooks_to_the_walker_and_the_terrain` |
+| `--pack walkers` writes the sim assets and nothing else, name for name and byte for byte, and prints nothing; a store that mounts it beside the scene's cooked pack resolves the walkers' region's whole set, which one over the cooked pack alone fails `NotFound` | `walkers::the_command_packs_what_no_source_holds` |
+| A scene whose sources hold every asset, and one not in `SCENES`, are refused with exit status 1, and no file is made | `walkers::a_scene_with_nothing_to_pack_is_refused` |
 | `Walkers::SIDE` is the side the scene source writes | `walkers::the_side_is_the_scene_sources` |
 | The wall is a closed box wound outwards | `wall::tests::the_wall_is_a_closed_box_wound_outwards` |
 | `reduced` cooks to one region whose block holds its 64 placements in order, of four one-sided opaque quads that face +z, each of a material black but for its emissive colour | `reduced::the_reduced_scene_cooks_to_one_block_of_64_emissive_quads` |
 | The command writes each source of `reduced` and nothing else | `reduced::the_command_writes_each_source_of_the_reduced_scene` |
 | The walker has 64 joints listed parents first, a tree of depth 8 or more with a joint of five children or more, the seven marked joints one of each role in the sim skeleton's order with `hips` above the other six, and `idle`, `walk` and `wave` of 120, 60 and 90 ticks, a looping clip's last key its first | `character::the_walkers_tree_is_parents_first` |
+| The cooked `skin`'s base colour is the texel centres 225, 188 and 165 bit for bit, its roughness 0.75 and its metallic 0 | `character::the_walkers_colour_is_at_texel_centres` |
 | The command writes each source of `characters` and nothing else | `character::the_command_writes_the_characters` |
 | The generated characters cook: from the directory the command wrote and by `Character::cook()`, to the same names, IDs and versions; the kinds are the mesh, its material, the render skeleton, three render clips and the sim skeleton, each loaded through its loader; the mesh's 64 bones are the render skeleton's joints with the values' parents; each clip has 64 joints, its frames and its mark, and depends on the render skeleton; the sim skeleton loads through `SkeletonLoader` with seven bones, one of each role and none with a body, in the values' order, and no socket | `character::the_walker_cooks_to_its_kinds` |
 | Each inverse bind matrix inverts its joint's rest within the mesh kind's check with margin; the worst entry is printed | `character::tests::each_inverse_bind_matrix_inverts_its_rest_with_margin` |

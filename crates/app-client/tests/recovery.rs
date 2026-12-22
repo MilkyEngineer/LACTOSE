@@ -28,6 +28,7 @@ use lactose_app::{
     FrameTime, Game, PresentSide, RegionScene, Rendered, Shown, ShownError, ShownKept, Stopped,
     StreamPace, TICK_PERIOD, WorldConfig, start_executor,
 };
+use lactose_app_client::rigs::{self, WALKER};
 use lactose_app_client::{
     Backend, ClientRender, ClientScene, CookedShaders, DeviceMaker, FIXED_SAMPLE, Frames,
     LastFrame, Lost, PACKS_GAME, Play, PresentBarrier, RECOVERIES, RegionLines, Unrecovered, Wired,
@@ -36,7 +37,7 @@ use lactose_app_client::{
 use lactose_asset_api::{Asset, AssetId, AssetRef, AssetResidency};
 use lactose_cook::cook_in_memory;
 use lactose_core::{Error, ErrorKind, PlayerId, Result, StableKey, Tick};
-use lactose_ecs::World;
+use lactose_ecs::{RegionId, World};
 use lactose_input_host::LatestSample;
 use lactose_math::{Scalar, Vec3};
 use lactose_physics_api::Transform;
@@ -48,7 +49,7 @@ use lactose_rhi_api::{
     SAMPLERS_DEFAULT, Swapchain, SwapchainDesc,
 };
 use lactose_rhi_null::Control;
-use lactose_scene_gen::sources;
+use lactose_scene_gen::{Walkers, sources};
 use lactose_sim::{RegionAtlas, RegionControl, SessionApplier, SessionEvent};
 use lactose_task::Executor;
 
@@ -59,6 +60,7 @@ use crate::support::{
     SCENE_LEAST, Said, Watch, Watched, WatchedDevice, bounded, client_scene, lock, null_device_to,
     null_shaders, warnings,
 };
+use crate::walk;
 
 /// What the maker's closure made and found, shared with the test.
 #[derive(Default)]
@@ -154,7 +156,7 @@ struct Recovering {
     said: Arc<Said>,
     devices: DeviceMaker<'static>,
     shaders: CookedShaders,
-    scene: Option<ClientScene>,
+    scene: Option<ClientScene<'static>>,
     readback: Option<Extent>,
     /// The run's reference to its device, which [`Lost`] carries.
     device: Option<Arc<dyn Device>>,
@@ -176,7 +178,7 @@ impl Recovering {
         capabilities: Capabilities,
         readback: Option<Extent>,
         fail_at: Option<usize>,
-        scene: Option<ClientScene>,
+        scene: Option<ClientScene<'static>>,
         play: Play,
     ) -> Self {
         let said = Arc::new(Said::default());
@@ -195,7 +197,7 @@ impl Recovering {
         made: Rc<RefCell<Made>>,
         said: Arc<Said>,
         shaders: CookedShaders,
-        scene: Option<ClientScene>,
+        scene: Option<ClientScene<'static>>,
         play: Play,
         readback: Option<Extent>,
     ) -> Self {
@@ -418,8 +420,8 @@ fn a_recovered_scene_admits_every_pinned_region_again_with_no_look_at_the_store(
     let dir = directory("recovery_scene");
     let executor = start_executor(workers()).expect("the content's executor");
     let cells = [
-        Cell { region: lactose_ecs::RegionId(1), x: 0, texture: "1-tex" },
-        Cell { region: lactose_ecs::RegionId(2), x: 1, texture: "2-tex" },
+        Cell { region: RegionId(1), x: 0, texture: "1-tex" },
+        Cell { region: RegionId(2), x: 1, texture: "2-tex" },
     ];
     let (store, cooked, io) = content(&executor, &cells, &dir);
     let mut world = WorldConfig::shown();
@@ -623,7 +625,7 @@ fn lit() -> Box<dyn SessionApplier> {
 /// [`LIT_GAME`] over `packs.rs`'s ground, cooked in memory and mounted at `name`, its two
 /// regions pinned, each with a block and a tile, and its stream in lockstep, so that a region
 /// is loaded at the same tick in every run.
-fn grounded(name: &str) -> (Executor, ClientScene, Play) {
+fn grounded(name: &str) -> (Executor, ClientScene<'static>, Play) {
     let executor = start_executor(workers()).expect("an executor");
     let (cooked, _io) = cooked_scene(&executor, ground(), &directory(name));
     let regions = [[0, 0], [1, 0]].map(|cell| region_at(&cooked, cell));
@@ -662,6 +664,61 @@ fn the_frames_after_a_recovery_over_packs_are_a_control_runs() {
         assert_eq!(lines.iter().sum::<usize>(), 65, "{at}: the two blocks, {lines:?}");
         assert_eq!(streamed.lights.map(|lights| lights.lit), Some(1), "{at}: the light");
     }
+}
+
+/// The walk (`Play::walk`) with its rigs, its stream in lockstep so that each run's crowd is
+/// spawned at the same tick, lost with the whole crowd drawn: 12, 13 and 40 frames after the
+/// recovery the new renderer has every walker posed, handed over and skinned, and each palette is
+/// the one a run that lost nothing has at that tick, bit for bit.
+#[test]
+fn the_crowd_after_a_recovery_is_a_control_run_s() {
+    let dir = directory("recovery_walk");
+    let run = || {
+        let said = Arc::new(Said::default());
+        let made = Rc::new(RefCell::new(Made::default()));
+        let devices = null_maker(SCENE_LEAST, &said, &made);
+        let executor = start_executor(workers()).expect("an executor");
+        let (store, cooked) = walk::cooked(&executor, &dir);
+        // The harness keeps its scene for as long as the process.
+        let rigs = rigs::load(&executor, &store, &[WALKER]).expect("the walker's rig");
+        let rigs: &'static _ = Box::leak(Box::new(rigs));
+        let scene = ClientScene { rigs: Some(rigs), ..ClientScene::PACKS };
+        let mut play = Play::walk(cooked, RegionId(Walkers::region())).expect("a walk");
+        play.world.stream.pace = StreamPace::Lockstep;
+        let shaders = null_shaders();
+        Recovering::with(executor, devices, made, said, shaders, Some(scene), play, Some(E1))
+    };
+    let read = |run: Recovering| {
+        let (tick, said) = (run.tick(), Arc::clone(&run.said));
+        let (last, stats) = run.stop_reading(ClientRender::character_stats);
+        assert_eq!(said.count.load(Ordering::Relaxed), 0, "{:?}", lock(&said.texts));
+        let frame = last.and_then(|last| last.streamed).expect("a frame over the scene");
+        let (stats, crowd) = (stats.expect("rigs"), frame.crowd.expect("characters"));
+        assert_eq!((stats.posed, stats.handed, crowd.counts), walk::WHOLE, "at {tick:?}");
+        let poses = crowd.poses.into_iter().map(|pose| (pose.key, pose.bones));
+        poses.collect::<Vec<_>>()
+    };
+    for steps in [12, 13, 40] {
+        let mut lost = run();
+        while walk::walkers(lost.shown()) < walk::CROWD as usize {
+            lost.drawn();
+            assert!(lost.steps < 2_000, "no crowd: {:?}", lost.shown().server().stream());
+        }
+        for _ in 0..5 {
+            lost.drawn();
+        }
+        let failure = lost.lose();
+        assert!(lost.recover(failure).is_ok(), "recovered");
+        for _ in 0..steps {
+            lost.drawn();
+        }
+        let mut control = run();
+        while control.tick() < lost.tick() {
+            control.drawn();
+        }
+        assert!(read(lost) == read(control), "{steps} frames after the recovery");
+    }
+    walk::cleared(&dir);
 }
 
 /// A maker whose every device is lost at the first frame drawn on it: three recoveries

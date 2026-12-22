@@ -68,7 +68,7 @@ pub struct Setup {
     /// The fixed-frame mode's readback, at this extent.
     pub readback: Option<Extent>,
     /// The scene the render side is made with.
-    pub scene: Option<ClientScene>,
+    pub scene: Option<ClientScene<'static>>,
     /// The work of the graphics submits noted ([`Watch::work`]).
     pub note: bool,
 }

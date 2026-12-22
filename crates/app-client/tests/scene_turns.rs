@@ -210,6 +210,18 @@ pub fn pinned(cells: &[Cell]) -> BTreeSet<RegionId> {
 /// A store over the pack `sources` cook to in memory, mounted and its layout published; the IO
 /// pool.
 pub fn cooked_scene(executor: &Executor, sources: Vec<Source>, dir: &Path) -> (CookedWorld, Io) {
+    let (_, cooked, io) = cooked_packs(executor, sources, &[], dir);
+    (cooked, io)
+}
+
+/// [`cooked_scene`], with the packs `beside` mounted after its own, each a file's name and bytes, and
+/// the store as its own type.
+pub fn cooked_packs(
+    executor: &Executor,
+    sources: Vec<Source>,
+    beside: &[(&str, Vec<u8>)],
+    dir: &Path,
+) -> (Arc<Store>, CookedWorld, Io) {
     let sources = sources.into_iter().map(|s| (s.path, s.bytes)).collect();
     let cooked = lactose_cook::cook_in_memory(&sources).expect("the scene's sources cook");
     let mut pack = PackBuilder::new();
@@ -219,17 +231,21 @@ pub fn cooked_scene(executor: &Executor, sources: Vec<Source>, dir: &Path) -> (C
     drop(cooked);
     let platform = Arc::clone(executor.platform());
     let io = Io::start(&*platform, IoConfig::for_platform(&*platform)).unwrap();
-    let path = dir.join("scene.pack");
-    executor.block_on(io.replace(path.clone(), pack.finish().unwrap())).unwrap();
     let store = Store::new(executor.clone(), io.clone(), client_loaders()).unwrap();
-    executor.block_on(store.mount(path)).unwrap();
+    let scene = [("scene.pack", pack.finish().unwrap())];
+    for (name, bytes) in scene.iter().chain(beside) {
+        let path = dir.join(name);
+        executor.block_on(io.replace(path.clone(), bytes.clone())).unwrap();
+        executor.block_on(store.mount(path)).unwrap();
+    }
     store.request_newest(RegionLayout::ID, LoadPriority(u8::MAX));
     executor.block_on(store.settled());
     let Readiness::Ready(layout) = store.newest(RegionLayout::ID) else {
         panic!("the pack publishes the layout");
     };
     let layout = layout.downcast::<RegionLayout>().unwrap();
-    (CookedWorld { store: Arc::new(store), layout }, io)
+    let store = Arc::new(store);
+    (Arc::clone(&store), CookedWorld { store, layout }, io)
 }
 
 /// Mounts a pack that holds `texture` at `fill`, as a later cook does.

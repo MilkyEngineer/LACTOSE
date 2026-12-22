@@ -59,7 +59,7 @@ implementation's to reshape.
 | Audio, effects and the debug overlay (milestone 5) | Requests to start, cancellations to stop, each once | `EventSink::{emitted, cancelled}` |
 | Boom collision (milestone 3) | The direction the rig casts along | `Orbit::forward` |
 | `game-present`, lights and decals of a world that simulates | A presented row's placement at the frame's time | `interpolate` on the acquired pair |
-| `characters` (milestone 3), the client's frame | The characters' palettes, made in `present` on the pair the frame acquired and handed to `Renderer::palette` between `open` and `prepare`, after the remote batch's writer is dropped; the rigs filled once, when the assets are published | `RenderRigs::insert(machine, mesh, RenderRig { skeleton, clips })`, the clips by the `StateIndex` of the state names the machine is built from; `Poses::pose(ctx, &pair, fraction, &rigs)`; `Poses::hand_over(\|kind, key, bones\| renderer.palette(kind, key, bones))`; `HandOver::exhausted`, the palettes the region had no room for |
+| `characters-picture` (milestone 3), the client's frame | The characters' palettes, made in `present` on the pair the frame acquired and handed to `Renderer::palette` between `open` and `prepare`, after the remote batch's writer is dropped; the rigs filled once, when the assets are published | `RenderRigs::insert(machine, mesh, RenderRig { skeleton, clips })`, the clips by the `StateIndex` of the state names the machine is built from; `Poses::pose(ctx, &pair, fraction, &rigs)`; `Poses::hand_over(\|kind, key, bones\| renderer.palette(kind, key, bones))`; `HandOver::exhausted`, the palettes the region had no room for |
 | `skin` (milestone 3) | A palette's rule, to read the pre-pass back against | "The pose" below; `BoneTransform` is the renderer's |
 | `tools/cook` | The two kinds' bytes and their loaders | `RenderSkeleton`, `RenderClip`, `encode`, `validate`, and the two loaders |
 
@@ -407,9 +407,8 @@ rest, with no clip, every entry is the identity's within the bound.
 - A blend between the ticks: a transition's outgoing phase and weight are the newer
   snapshot's at every fraction, so a blend steps at the tick rate, by one tick of its weight at
   most ("Which phase a frame shows").
-- The pose's wiring into the client's frame, and the rigs filled from the region's asset sets
-  (`characters`); fitting the render skeleton to `SimPose` (feet, hands, a ragdoll); a remote
-  character's phase from the interpolation buffer (milestone 4).
+- Fitting the render skeleton to `SimPose` (feet, hands, a ragdoll); a remote character's phase
+  from the interpolation buffer (milestone 4).
 
 ## Proof for milestone 2
 

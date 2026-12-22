@@ -2568,6 +2568,10 @@ fn run_gpu_cost(
 /// The frames of `triangle`'s fixed-frame run, criterion 1's.
 pub const TRIANGLE_FRAMES: &str = "600";
 
+/// The frames of the walk's fixed-frame run, criterion 5(b)'s. Its comparison reads the last one
+/// alone, and at the walk's extent each costs about 0.13 s under Metal's shader validation.
+pub const WALK_FRAMES: &str = "150";
+
 /// How long `triangle`'s run of the client binary may take: the run is about 20 seconds on
 /// the M1 under its validators, so this is a margin for a loaded machine.
 const TRIANGLE_DEADLINE: Duration = Duration::from_secs(600);
@@ -2652,6 +2656,26 @@ pub fn outcome_figures(line: &str) -> Option<Vec<(String, String)>> {
 /// the frames were presented is not held: a window may drop them.
 #[must_use]
 pub fn triangle_failures(output: &str) -> Vec<String> {
+    let mut failures = fixed_failures(output, TRIANGLE_FRAMES);
+    if let Some(found) = output.lines().find_map(outcome_figures) {
+        let surely = found.iter().find(|(name, _)| name == "surely").map(|(_, list)| list);
+        match surely.map(String::as_str) {
+            Some("none") | None => {
+                failures.push("the run counted no pixels surely drawn".to_owned());
+            }
+            Some(list) => {
+                if list.split(", ").any(|n| n == "0") {
+                    failures.push(format!("a slot has no pixel surely its colour: [{list}]"));
+                }
+            }
+        }
+    }
+    failures
+}
+
+/// What [`triangle_failures`] holds of every fixed-frame run of the client binary, whatever its
+/// reference counts: the `Outcome` line, the `frames` asked for, a comparison made and a quiet log.
+fn fixed_failures(output: &str, frames: &str) -> Vec<String> {
     let mut failures = Vec::new();
     let found = output.lines().find_map(outcome_figures);
     match &found {
@@ -2660,21 +2684,11 @@ pub fn triangle_failures(output: &str) -> Vec<String> {
             let get = |name: &str| found.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str());
             let count = |text: &str| text.parse::<u64>().unwrap_or(0);
             let ran = get("frames").map_or(0, count);
-            if ran < count(TRIANGLE_FRAMES) {
-                failures.push(format!("{ran} frames ran, where {TRIANGLE_FRAMES} were asked for"));
+            if ran < count(frames) {
+                failures.push(format!("{ran} frames ran, where {frames} were asked for"));
             }
             if get("counts") == Some("none") {
                 failures.push("the last frame was not compared with the reference".to_owned());
-            }
-            match get("surely") {
-                Some("none") | None => {
-                    failures.push("the run counted no pixels surely drawn".to_owned());
-                }
-                Some(list) => {
-                    if list.split(", ").any(|n| n == "0") {
-                        failures.push(format!("a slot has no pixel surely its colour: [{list}]"));
-                    }
-                }
             }
         }
     }
@@ -2709,6 +2723,47 @@ pub fn streamed_failures(output: &str, instances: usize) -> Vec<String> {
     let counted = list.filter(|list| *list != "none").map(|list| list.split(", ").count());
     if let Some(counted) = counted.filter(|counted| *counted != instances) {
         failures.push(format!("{counted} instances were drawn, where the scene has {instances}"));
+    }
+    failures
+}
+
+/// Why the client binary's fixed-frame run over the walk's two packs fails criterion 5(b)
+/// beside what [`vulkan::judge`] reads: what every fixed-frame run is held to, another count of
+/// packs mounted, no join its last frame is counted from, fewer than [`WALK_FRAMES`] frames from
+/// that join on, or a last frame that was not held, as the walk's is, to `characters` skinned on
+/// the host. The binary holds the pixels and the vertices itself, and exits 1 on a difference.
+#[must_use]
+pub fn walk_failures(output: &str, characters: usize) -> Vec<String> {
+    let mut failures = fixed_failures(output, WALK_FRAMES);
+    let Some(outcome) = output.lines().find_map(outcome_fields) else { return failures };
+    let packs = outcome_field(outcome, "packs").unwrap_or_default();
+    if packs != "2" {
+        failures.push(format!("the run mounted {packs} pack(s), where the walk has 2"));
+    }
+    let joined = outcome_field(outcome, "joined").unwrap_or_default();
+    let joined = joined.strip_prefix("Some(").and_then(|joined| joined.strip_suffix(')'));
+    match joined.and_then(|joined| joined.parse::<u64>().ok()) {
+        None => {
+            failures.push("the run held no join, so its last frame may be of any tick".to_owned());
+        }
+        // A frame runs each tick from the first, so those before the join are its tick's count.
+        Some(joined) => {
+            let ran = outcome_field(outcome, "frames").unwrap_or_default();
+            let least = joined + WALK_FRAMES.parse::<u64>().expect("a number of frames");
+            if ran.parse::<u64>().is_ok_and(|ran| ran < least) {
+                failures.push(format!(
+                    "{ran} frames ran, where {WALK_FRAMES} from the join at {joined} make {least}"
+                ));
+            }
+        }
+    }
+    let walk = outcome_field(outcome, "walk").unwrap_or_default();
+    let held = walk.split_once("Skinned { characters: ").and_then(|(_, rest)| rest.split_once(','));
+    let held = held.map_or("0", |(held, _)| held);
+    if held != characters.to_string() {
+        failures.push(format!(
+            "{held} characters were held to the host's, where the walk has {characters}"
+        ));
     }
     failures
 }
@@ -4624,6 +4679,51 @@ mod tests {
         assert_eq!(streamed_failures("", 64), ["the binary printed no `Outcome` line"]);
         let unseen = streamed.replace("[140, 151", "[0, 151");
         assert_eq!(streamed_failures(&unseen, drawn), triangle_failures(&unseen));
+    }
+
+    /// A run of the walk is held to both its packs and to its whole crowd, and counts no slot's
+    /// pixels: its reference has its own report.
+    #[test]
+    fn a_run_of_the_walk_fails_for_another_crowd_and_without_its_packs() {
+        let walk = "walk: Some(Walk { skinned: Skinned { characters: 256, vertices: 1245184, \
+                    position: 5.9, normal: 3.0 }, terrain: 900000, lit: 800000, clear: 5 })";
+        let start = OUTCOME.find("surely: ").unwrap();
+        let end = OUTCOME.find(", messages").unwrap();
+        let walked = format!("{}surely: None, {walk}{}", &OUTCOME[..start], &OUTCOME[end..]);
+        let walked = walked.replace("packs: 0", "packs: 2, joined: Some(60)");
+        let walked = walked.replace("frames: 600", "frames: 210");
+        assert_eq!(walk_failures(&walked, 256), Vec::<String>::new(), "{walked}");
+        assert_eq!(
+            walk_failures(&walked, 255),
+            ["256 characters were held to the host's, where the walk has 255"]
+        );
+        let one = walked.replace("packs: 2", "packs: 1");
+        assert_eq!(walk_failures(&one, 256), ["the run mounted 1 pack(s), where the walk has 2"]);
+        for any in ["joined: None", "given: Some(60)"] {
+            assert_eq!(
+                walk_failures(&walked.replace("joined: Some(60)", any), 256),
+                ["the run held no join, so its last frame may be of any tick"]
+            );
+        }
+        let sketch = walked.replace(walk, "walk: None");
+        assert_eq!(
+            walk_failures(&sketch, 256),
+            ["0 characters were held to the host's, where the walk has 256"]
+        );
+        // The sixty before the join are none of the 150.
+        for ran in [150, 209] {
+            let short = walked.replace("frames: 210", &format!("frames: {ran}"));
+            assert_eq!(
+                walk_failures(&short, 256),
+                [format!("{ran} frames ran, where 150 from the join at 60 make 210")]
+            );
+        }
+        let last = walked.replace("Some(60)", "Some(1200)");
+        assert_eq!(
+            walk_failures(&last, 256),
+            ["210 frames ran, where 150 from the join at 1200 make 1350"]
+        );
+        assert_eq!(walk_failures("", 256), ["the binary printed no `Outcome` line"]);
     }
 
     /// The client's `DeviceInfo` line as the work desktop's run logged it on its discrete GPU.

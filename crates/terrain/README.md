@@ -921,7 +921,7 @@ rules:
 ## Not in this crate yet
 
 - **A morph or a filter between levels.** Decided against for milestone 3 ("Coarser levels
-  subsample"). What would bring one: a pop that `characters`' picture shows at a level's
+  subsample"). What would bring one: a pop that `characters-picture`'s frame shows at a level's
   edge. It is a change of the vertex stage and of `clipmap::vertex`'s statement, and of no
   record or cooked byte.
 - **A material, a normal map, a hole or a second layer in a tile.** A tile holds heights.
