@@ -186,6 +186,26 @@ fn a_rise_to_the_depth_sheds_one_frame_and_passes_over_the_reports_after_it() {
     a_rise_sheds_one_frame(true);
 }
 
+fn a_count_held_high(shared: bool) {
+    let mut shedder = Shedder::new(shared);
+    // The display takes nothing and reports nothing: the count climbs to the present side's
+    // bound and is held there, and the frame of its rise is the only one shed.
+    shedder.run(&[At(1), At(2), At(3), At(4), At(5), At(6), At(7), At(8)]);
+    shedder.run(&[At(64); 12]);
+    // The reports resume, and the first below the depth arms the rule again.
+    shedder.run(&[At(1), At(1), At(2), At(3)]);
+    shedder.tail();
+    assert_eq!(shedder.shed_by, vec![3, 24], "shared: {shared}");
+    assert_eq!(shedder.rig.stats().shed, 2);
+    shedder.rig.stop();
+}
+
+#[test]
+fn a_count_held_high_sheds_once_and_again_at_the_next_rise_after_it_fell() {
+    a_count_held_high(false);
+    a_count_held_high(true);
+}
+
 #[test]
 fn the_first_report_after_a_failed_call_sheds_nothing() {
     for shared in [false, true] {

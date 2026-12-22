@@ -319,7 +319,9 @@ pub struct PresentReport {
     /// It is taken before the call's own waits and its acquire. `None` where the
     /// swapchain reports no display time, which is every swapchain until `rhi-api`'s
     /// gains the report (`README.md`, "What D162 asks of other crates"). The frame sheds
-    /// where it rises to [`SHED_DEPTH`] and reads it for nothing else.
+    /// where it rises to [`SHED_DEPTH`] and reads it for nothing else, so a side may hold it to
+    /// a bound of [`SHED_DEPTH`] or more, without which it grows at every call for as long as
+    /// no report comes.
     pub waiting: Option<u32>,
 }
 

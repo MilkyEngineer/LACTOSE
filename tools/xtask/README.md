@@ -800,7 +800,13 @@ unlocked and the display awake (`caffeinate -d` on macOS).
   `lateness.over_limit_by_the_wake`).
 - **What it cannot read.** Whether the window was occluded (`lactose-platform` forwards none
   of winit's `WindowEvent::Occluded`) and whether another client was drawing are not read;
-  the header says so. Where the swapchain reports no display times the file says why:
+  the header says so. `waiting` and `undisplayed` do not tell a covered run: MoltenVK reports a
+  present the display never took as displayed (`crates/rhi-vulkan/README.md`), so both stay
+  short, 3 at most while covered and 2 once in view in one run of the paced client, and
+  KosmicKrisp reports none. Native Metal, on which no run here is made, reports no covered
+  present: stamps taken there by hand (`--backend metal --stamps`) read a `waiting.max` of the
+  client's bound, 64, with `display.kept` and `undisplayed.max` 0. Where the swapchain reports
+  no display times the file says why:
   `lactose-rhi-vulkan` reads them from `VK_GOOGLE_display_timing` alone, and D162 admits
   `VK_EXT_present_timing` and `VK_KHR_present_wait`'s completions only once a run shows they
   follow the display. The record's width is counted by thread, each frame-critical worker

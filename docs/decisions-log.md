@@ -9518,7 +9518,12 @@ process state; the nightly Miri filters name modules that Miri compiles** (§20,
     device's path to the display is that long, the count does not read below the depth again and the
     rule stays off, so a backlog on that floor meets the drop alone, as the run at a depth of two
     under drift shows, one shed and then the latch 32.4 to 65.2 ms old. Where the reports stopped,
-    the count sheds once and then grows. Every other frame that queues no present leaves the same
+    the count sheds once, or not at all where the reports passed over at its start were the only
+    ones below the depth, and then grows, to the bound the present side keeps where it keeps one
+    (`lactose-app-client` keeps the newest 64 presents not known displayed, lane
+    `covered-client`, 22 December 2026): the frame reads the count against `SHED_DEPTH` alone,
+    so a bound of `SHED_DEPTH` and the most presents unfinished at once, or more, changes no
+    shed. Every other frame that queues no present leaves the same
     gap and sets the same pass-over, the count not depending on why a present is missing: a frame
     dropped for a call in flight, and a frame that drew nothing, having waited for a region or been
     busy, hidden or torn. Where it is set follows from which calls were queued before the gap. A
@@ -10247,9 +10252,10 @@ process state; the nightly Miri filters name modules that Miri compiles** (§20,
     target, with a sampler of its own, and signals a timeline of its own as each present's
     `read`. The device is asked for `HEAP_SLOTS_DEFAULT` and `SAMPLERS_DEFAULT`, the
     capacities the cooked shaders are compiled for.
-  - *`PresentReport::waiting` is the present side's count*: of the presents made before the call,
-    those whose read is reached and that no display-time report has named, neither they nor
-    a later one; `None` where the swapchain has no source of display times.
+  - *`PresentReport::waiting` is the present side's count*: of the newest 64 presents made before
+    the call (of all of them until lane `covered-client`, 22 December 2026), those whose read is
+    reached and that no display-time report has named, neither they nor a later one; `None`
+    where the swapchain has no source of display times.
   - *The fixed-frame mode waits for each step's point*, within ten seconds, so that every
     step draws, and a step that does not draw fails the run. Its scene is `game-sim`'s,
     `game_sim::scene`, the client's `sessions`: a join spawns seven rows a seventh of a
