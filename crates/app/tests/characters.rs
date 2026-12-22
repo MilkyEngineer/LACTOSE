@@ -19,15 +19,17 @@ use lactose_app::{
     WorldConfig, build_server, simulation_loaders, start_executor,
 };
 use lactose_asset::{PackBuilder, Storage, Store};
-use lactose_asset_api::{AssetCatalog, AssetId, AssetResidency, LoadPriority, Readiness};
+use lactose_asset_api::{
+    AssetCatalog, AssetId, AssetResidency, LoadPriority, PinnedTable, Readiness,
+};
 use lactose_bundle::RegionLayout;
 use lactose_core::{ErrorKind, PlayerId, Result, StableKey};
 use lactose_ecs::{LayoutConfig, RegionId, RegionMode, SystemSet, World, system};
 use lactose_io::{Io, IoConfig};
 use lactose_math::{Scalar, Vec3};
 use lactose_physics_api::{
-    BodyType, Collider, Physics, RigidBody, Transform, collision_key, sets as physics_sets,
-    snapshot,
+    BodyType, Collider, CollisionRefusal, Physics, RigidBody, Transform, Velocity, collision_asset,
+    collision_key, sets as physics_sets, snapshot,
 };
 use lactose_present_api::{CameraRig, Light, MeshInstance};
 use lactose_reflect::Component;
@@ -223,11 +225,23 @@ fn pinning(
     pinned: impl IntoIterator<Item = RegionId>,
     start: Start,
 ) -> Server {
+    let world = WorldConfig { layout, ..pinned_world(content, pinned) };
+    build_server(executor, &GAME, world, start, content.cooked.clone()).unwrap()
+}
+
+/// The world over `content` with `pinned` pinned, which waits for each load it asks for.
+fn pinned_world(content: &Content, pinned: impl IntoIterator<Item = RegionId>) -> WorldConfig {
     let atlas = RegionAtlas::from_layout(&content.cooked.layout).unwrap();
     let regions = RegionControl::Anchored { atlas, pinned: pinned.into_iter().collect() };
-    let mut world = WorldConfig { layout, regions, ..WorldConfig::headless() };
+    let mut world = WorldConfig { regions, ..WorldConfig::headless() };
     world.stream.pace = StreamPace::Lockstep;
-    build_server(executor, &GAME, world, start, content.cooked.clone()).unwrap()
+    world
+}
+
+/// The terrain's region at cell (-1, -1): no walker's place is over it.
+fn elsewhere(content: &Content) -> RegionId {
+    let entry = content.cooked.layout.entries().iter().find(|entry| [entry.x, entry.y] == [-1, -1]);
+    RegionId(entry.expect("a region of the terrain").region)
 }
 
 /// One step and what it reports.
@@ -262,6 +276,24 @@ fn walkers_in(world: &World, region: RegionId) -> Vec<(StableKey, Walker)> {
         .collect();
     walkers.sort_unstable_by_key(|&(key, _)| key);
     walkers
+}
+
+/// The walkers of `region` with their roots, by ascending key.
+fn placed_in(world: &World, region: RegionId) -> Vec<(Walker, Vec3)> {
+    let place = |(key, walker)| (walker, world.get::<Transform>(key).unwrap().translation);
+    walkers_in(world, region).into_iter().map(place).collect()
+}
+
+/// Each walker of `now`, at `tick`, against `last`, the tick before: a tick with no hit of its
+/// region's collision keeps its y and takes its x and z.
+fn check_y_kept(now: &[(Walker, Vec3)], last: &[(Walker, Vec3)], tick: u32) {
+    assert_eq!((now.len(), last.len()), (WALKERS as usize, WALKERS as usize));
+    for ((walker, root), (_, was)) in now.iter().zip(last) {
+        assert_eq!(root.y, was.y, "walker {} at {tick}: y is kept", walker.index);
+        let moved = [root.x, root.z] != [was.x, was.z];
+        let walking = walker.cycle_tick(tick) < walk::WALK_TICKS;
+        assert_eq!(moved, walking, "walker {} at {tick}: x and z are taken", walker.index);
+    }
 }
 
 /// How many rows of the walkers' region hold a `T`.
@@ -549,9 +581,10 @@ fn same<T: Component + PartialEq + std::fmt::Debug>(a: &World, b: &World, key: S
 /// and x, z and the yaw are the same bits. The tick that loads the region casts before its
 /// collision is bound, so a walker's y on it is the one it was saved with: within what its
 /// ground can rise under one step. `Velocity`, which the solver takes from two ticks' roots,
-/// is behind for one tick more, and from the third the worlds hash equal. That last holds for
-/// this save: one on the tick of a walker's last step of a cycle may leave its row that step's
-/// `Velocity` until it walks again (`game/game-sim/README.md`, "A load").
+/// is behind for one tick more, and from the third the worlds hash equal.
+///
+/// Two saves of one run. On the second's tick a walker takes the last step of its cycle, so
+/// its row is saved with that step's `Velocity` and it stands from the first tick on.
 #[test]
 fn a_resumed_walk_goes_on_as_the_one_it_was_saved_from() {
     let executor = start_executor(Workers::default()).unwrap();
@@ -564,49 +597,59 @@ fn a_resumed_walk_goes_on_as_the_one_it_was_saved_from() {
     }
     input.sessions.insert(PLAYER, SessionEvent::Leave);
     original = step(&executor, original, input);
-    let saving = executor.block_on(original.save_point(&executor));
-    let (mut original, saved) = saving.map_err(Box::new).expect("the save point");
-    let mut resumed = pinning(&executor, layout, &content, [region()], Start::Loaded(saved));
-
     let bound = Bound::of(&content.tile);
-    let world = original.simulation().world();
-    let mut roots = BTreeMap::new();
-    for (key, _) in walkers(world) {
-        roots.insert(key, world.get::<Transform>(key).unwrap().translation);
-    }
-    for after in 1..=5 {
-        original = step(&executor, original, TickInput::default());
-        resumed = step(&executor, resumed, TickInput::default());
-        assert_eq!(resumed.tick(), original.tick());
-        let (a, b) = (original.simulation().world(), resumed.simulation().world());
-        let keys = |world: &World| world.entities_in(region()).collect::<BTreeSet<StableKey>>();
-        assert_eq!(keys(b), keys(a));
-        let crowd = walkers(a);
-        assert_eq!(crowd.len(), WALKERS as usize);
-        for (key, walker) in crowd {
-            assert_eq!(walker.misses, 0);
-            same::<Walker>(a, b, key);
-            same::<AnimState>(a, b, key);
-            same::<AnimParams>(a, b, key);
-            same::<SimPose>(a, b, key);
-            same::<RootMotion>(a, b, key);
-            let [went_on, came_back] = [a, b].map(|world| *world.get::<Transform>(key).unwrap());
-            let mut expected = went_on;
-            if after == 1 {
-                expected.translation.y = came_back.translation.y;
-                let taken = went_on.translation - roots[&key];
-                let rise = bound.difference * (taken.x.abs() + taken.z.abs());
-                let slack = bound.unit * Scalar::from_i32(2 * Bound::UNITS);
-                let apart = (went_on.translation.y - came_back.translation.y).abs();
-                assert!(apart <= rise + slack, "walker {}: {apart:?}", walker.index);
-            }
-            assert_eq!(came_back, expected, "walker {}, {after} after the save", walker.index);
+    let mut stopped = 0;
+    for save in [61, 66] {
+        assert_eq!(original.tick().0, save);
+        let saving = executor.block_on(original.save_point(&executor));
+        let saved;
+        (original, saved) = saving.map_err(Box::new).expect("the save point");
+        let mut resumed = pinning(&executor, layout, &content, [region()], Start::Loaded(saved));
+        let world = original.simulation().world();
+        let mut rows = BTreeMap::new();
+        for (key, _) in walkers(world) {
+            let velocity = *world.get::<Velocity>(key).unwrap();
+            rows.insert(key, (*world.get::<Transform>(key).unwrap(), velocity));
         }
-        let equal = resumed.hash().unwrap() == original.hash().unwrap();
-        assert!(equal || after < 3, "the hashes {after} ticks after the save");
+        for after in 1..=5 {
+            original = step(&executor, original, TickInput::default());
+            resumed = step(&executor, resumed, TickInput::default());
+            assert_eq!(resumed.tick(), original.tick());
+            let (a, b) = (original.simulation().world(), resumed.simulation().world());
+            let keys = |world: &World| world.entities_in(region()).collect::<BTreeSet<StableKey>>();
+            assert_eq!(keys(b), keys(a));
+            let crowd = walkers(a);
+            assert_eq!(crowd.len(), WALKERS as usize);
+            for (key, walker) in crowd {
+                assert_eq!(walker.misses, 0);
+                same::<Walker>(a, b, key);
+                same::<AnimState>(a, b, key);
+                same::<AnimParams>(a, b, key);
+                same::<SimPose>(a, b, key);
+                same::<RootMotion>(a, b, key);
+                let [went_on, came_back] =
+                    [a, b].map(|world| *world.get::<Transform>(key).unwrap());
+                let mut expected = went_on;
+                if after == 1 {
+                    let (was, velocity) = rows[&key];
+                    stopped += u32::from(came_back == was && velocity != Velocity::ZERO);
+                    expected.translation.y = came_back.translation.y;
+                    let taken = went_on.translation - was.translation;
+                    let rise = bound.difference * (taken.x.abs() + taken.z.abs());
+                    let slack = bound.unit * Scalar::from_i32(2 * Bound::UNITS);
+                    let apart = (went_on.translation.y - came_back.translation.y).abs();
+                    assert!(apart <= rise + slack, "walker {}: {apart:?}", walker.index);
+                }
+                let index = walker.index;
+                assert_eq!(came_back, expected, "walker {index}, {after} after the save at {save}");
+            }
+            let equal = resumed.hash().unwrap() == original.hash().unwrap();
+            assert!(equal || after < 3, "the hashes {after} ticks after the save at {save}");
+        }
+        resumed.shutdown();
     }
+    assert!(stopped > 0, "no walker was saved with the velocity of a step it does not repeat");
     original.shutdown();
-    resumed.shutdown();
     executor.shutdown();
     content.executor.shutdown();
 }
@@ -620,8 +663,7 @@ fn a_resumed_walk_goes_on_as_the_one_it_was_saved_from() {
 fn a_join_elsewhere_spawns_a_crowd_that_misses() {
     let executor = start_executor(Workers::default()).unwrap();
     let content = content();
-    let entry = content.cooked.layout.entries().iter().find(|entry| [entry.x, entry.y] == [-1, -1]);
-    let elsewhere = RegionId(entry.expect("a region of the terrain").region);
+    let elsewhere = elsewhere(&content);
     let pinned = [region(), elsewhere];
     let mut server = pinning(&executor, LayoutConfig::default(), &content, pinned, Start::Fresh);
     let mut input = join(PLAYER);
@@ -642,18 +684,13 @@ fn a_join_elsewhere_spawns_a_crowd_that_misses() {
         failed.extend(output.failures.assets.iter().map(|event| event.failure));
         let world = server.simulation().world();
         let tick = server.tick().0;
-        let place = |(key, walker)| (walker, world.get::<Transform>(key).unwrap().translation);
-        let now: Vec<(Walker, Vec3)> =
-            walkers_in(world, elsewhere).into_iter().map(place).collect();
+        let now = placed_in(world, elsewhere);
         assert_eq!(now.len(), WALKERS as usize);
         for (walker, _) in &now {
             assert_eq!(walker.misses, counted, "walker {} at {tick}", walker.index);
         }
-        for ((walker, root), (_, was)) in now.iter().zip(&last) {
-            assert_eq!(root.y, was.y, "walker {} at {tick}: a miss keeps y", walker.index);
-            let moved = [root.x, root.z] != [was.x, was.z];
-            let walking = walker.cycle_tick(tick) < walk::WALK_TICKS;
-            assert_eq!(moved, walking, "walker {} at {tick}: x and z are taken", walker.index);
+        if counted > 1 {
+            check_y_kept(&now, &last, tick);
         }
         last = now;
     }
@@ -664,6 +701,75 @@ fn a_join_elsewhere_spawns_a_crowd_that_misses() {
     assert_eq!(named, unlisted.map(AssetId::from_name).into_iter().collect());
     let at_home = walkers(server.simulation().world());
     assert!(at_home.iter().all(|(_, walker)| walker.misses == 0), "the other crowd's ground");
+    server.shutdown();
+    executor.shutdown();
+    content.executor.shutdown();
+}
+
+/// A walker counts a miss only where its own region's collision is bound: with the entry
+/// gone from its region's table and another region's collision still in the solver, its rays
+/// meet nothing, its y is kept and nothing is counted.
+#[test]
+fn a_walker_whose_ground_is_unbound_counts_no_miss() {
+    let executor = start_executor(Workers::default()).unwrap();
+    let content = content();
+    let elsewhere = elsewhere(&content);
+    let pinned = [region(), elsewhere];
+    let mut server = pinning(&executor, LayoutConfig::default(), &content, pinned, Start::Fresh);
+    let mut input = join(PLAYER);
+    for _ in 0..5 {
+        server = step(&executor, server, std::mem::take(&mut input));
+    }
+    let world = server.simulation_mut().world_mut();
+    let assets = world.region_assets(region()).unwrap();
+    let (mut table, mut handles) = (assets.table().clone(), assets.handles().to_vec());
+    let id = collision_asset(region()).id();
+    assert!(table.remove(id).is_some(), "the region's table names its collision");
+    handles.retain(|handle| handle.id() != id);
+    world.set_region_assets(region(), PinnedTable::from_handles(table, handles).unwrap()).unwrap();
+    // The tick that unbinds it still casts onto the state of the one before.
+    server = step(&executor, server, TickInput::default());
+    let mut last = placed_in(server.simulation().world(), region());
+    for _ in 0..4 {
+        server = step(&executor, server, TickInput::default());
+        let world = server.simulation().world();
+        let physics = world.service::<Physics>().unwrap();
+        assert!(physics.collision(region()).is_none(), "unbound");
+        assert!(physics.collision(elsewhere).is_some(), "another region's is bound");
+        let now = placed_in(world, region());
+        check_y_kept(&now, &last, server.tick().0);
+        assert!(now.iter().all(|(walker, _)| walker.misses == 0), "a miss is counted");
+        last = now;
+    }
+    server.shutdown();
+    executor.shutdown();
+    content.executor.shutdown();
+}
+
+/// The same where the region's collision is refused, for a world whose budget is under it.
+#[test]
+fn a_walker_whose_ground_is_refused_counts_no_miss() {
+    let executor = start_executor(Workers::default()).unwrap();
+    let content = content();
+    let mut world = pinned_world(&content, [region()]);
+    world.physics.region_collision_bytes = 1;
+    let cooked = content.cooked.clone();
+    let mut server = build_server(&executor, &GAME, world, Start::Fresh, cooked).unwrap();
+    let mut input = join(PLAYER);
+    for _ in 0..2 {
+        server = step(&executor, server, std::mem::take(&mut input));
+    }
+    let mut last = placed_in(server.simulation().world(), region());
+    for _ in 0..4 {
+        server = step(&executor, server, TickInput::default());
+        let world = server.simulation().world();
+        let refusal = world.service::<Physics>().unwrap().collision_refusal(region());
+        assert!(matches!(refusal, Some(CollisionRefusal::OverBudget { .. })), "{refusal:?}");
+        let now = placed_in(world, region());
+        check_y_kept(&now, &last, server.tick().0);
+        assert!(now.iter().all(|(walker, _)| walker.misses == 0), "a miss is counted");
+        last = now;
+    }
     server.shutdown();
     executor.shutdown();
     content.executor.shutdown();
