@@ -27,7 +27,7 @@ of a manifest it writes under the target directory.
 | `measure` | nothing: it runs the milestone measurements and writes their result files (below) |
 | `slang` | nothing: it installs the pinned Slang release under the target directory and prints its `slangc` (below) |
 | `scene <name> <dir>` | nothing: it writes the sources of the test scene `<name>` under `<dir>` by running `lactose-scene-gen`'s binary, `scene-gen`, through `cargo run`, so the driver links none of the generator (D178; `tools/scene-gen/README.md`) |
-| `gpu [--driver <name>] [--adapter <name>] [--only <metal\|vulkan>] [--gpu-assisted] [--cooked <dir>] [--client]` | the GPU run's rule of decision 5.10 of the milestone 2 plan: the Metal step on macOS and the Vulkan step (below); with no `--driver`, the M1's gate, under MoltenVK and KosmicKrisp; with `--client`, the release client on a window in each step, on the Metal backend in the Metal step and on the Vulkan backend under each driver, plain, lagged and given an adapter no device has |
+| `gpu [--driver <name>] [--adapter <name>] [--only <metal\|vulkan>] [--gpu-assisted] [--cooked <dir>] [--client]` | the GPU run's rule of decision 5.10 of the milestone 2 plan: the Metal step on macOS and the Vulkan step (below); with no `--driver`, the M1's gate, under MoltenVK and KosmicKrisp; with `--client`, the release client on a window in each step, on the Metal backend in the Metal step and on the Vulkan backend under each driver, plain, lagged, given an adapter no device has, and over a cooked scene |
 
 Findings are printed to standard output as `path: message`, one per line, and nothing else
 is printed there. The exit status is 0 for none, 1 for findings and 2 when a check could not
@@ -1164,12 +1164,13 @@ so each writes its report.
    and its validators, Metal's API and shader validation under MoltenVK among them; the Metal
    step `--backend metal`, under Metal's API and shader validation, after its device tests, and
    only where they ran (a device of the required set and shaders this host cooked, so `--client`
-   is refused beside `--cooked`). `--only metal --client` runs the Metal step's alone. Its
-   caches are `metal-<passes>.cache` and `metal-unnamed.cache` in `target/gpu/client/`, and its
-   entries are in the Metal step's report. No device test reaches the client's present side
-   (`crates/app-client/README.md`, "What proves it"): these runs do. Each runs in a process of its
-   own for `CLIENT_SECONDS` (5) from its first frame, in `target/gpu/client/`, with the deadline of
-   a device test past them, and is judged as one is, the client exiting 1 on any validator's
+   is refused beside `--cooked`). `--only metal --client` runs the Metal step's alone. Its caches
+   are `metal-<passes>.cache`, `metal-unnamed.cache` and `metal-streamed.cache` in
+   `target/gpu/client/`, and its entries are in the Metal step's report. No device test reaches
+   the client's present side (`crates/app-client/README.md`, "What proves it"): these runs do.
+   Each runs in a process of its own for `CLIENT_SECONDS` (5) from its first frame, the fourth for
+   its 600 frames instead, in `target/gpu/client/`, with the deadline of a device test past them,
+   and is judged as one is, the client exiting 1 on any validator's
    message. With `--adapter <name>` the client is given `--adapter <name>`, and a run refused
    as not that adapter's (`measure::adapter_refusal`) fails: one that logged a `DeviceInfo`
    line naming another device, as `triangle`'s is held, whose entry keeps that line and its exit
@@ -1180,7 +1181,15 @@ so each writes its report.
    exits 1 on the backend's `NotFound`, `no adapter named like` that name on Vulkan and `no Metal
    device's name contains` it on Metal, before its first frame, with no message from a validator or
    the driver, which shows on every gate that the binary's device is the one its `--adapter` names.
-   The other two run under each driver: plain, as shipped, and lagged, with `--extra-present-passes`
+   Each driver's fourth run is criterion 1(c)'s of the milestone 3 plan: the client's fixed-frame
+   mode over the scene `reduced`, `--packs target/gpu/client/packs --region <its region> --fixed
+   600`, whose sources the command writes and cooks once, before it builds the client, for every
+   step it runs. The client holds its last frame to its reference and exits 1 on a pixel that
+   differs; the run passes where it ended well, a frame compared and a pixel surely of each of the
+   scene's 64 instances (`measure::streamed_failures`), and its entry keeps the `Outcome` line.
+   Its dump is `<driver>-streamed.dump` beside its cache. The present side's figure below is not
+   read of it.
+   The first two run under each driver: plain, as shipped, and lagged, with `--extra-present-passes`
    from `client_lag` in `src/main.rs` (`METAL_CLIENT_LAG` in the Metal step), which draws each
    present's image that many times more, so that the GPU runs behind the present thread. The present
    side logs at its close how many calls it took, how many of them found their oldest read unreached

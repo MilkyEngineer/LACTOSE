@@ -1,7 +1,8 @@
 //! `cargo xtask scene <name> <dir>`: writes the sources of a test scene under a directory by
 //! running `lactose-scene-gen`'s binary, `scene-gen`, through `cargo run` (D178), as `gpu`
 //! runs `ricotta`. The driver links none of the generator, which reaches the cook and the
-//! renderer, so building it stays the first step of every CI job.
+//! renderer, so building it stays the first step of every CI job. [`cook`] makes a pack of the
+//! sources, for the client's run over one (`gpu --client`).
 //!
 //! Not a check.
 
@@ -35,6 +36,30 @@ pub fn write(cargo: &str, root: &Path, scene: &str, dir: &Path) -> Result<(), St
     if status.success() { Ok(()) } else { Err(format!("scene-gen ended with {status}")) }
 }
 
+/// The command that cooks the sources under `sources` into the pack `pack`, run by `cargo`
+/// from `root`, its output on standard error. A scene has no shader, so it names no `slangc`.
+fn cook_command(cargo: &str, root: &Path, sources: &Path, pack: &Path) -> Command {
+    let mut command = Command::new(cargo);
+    command
+        .args(["run", "--locked", "--quiet", "--package", "lactose-cook", "--bin", "ricotta", "--"])
+        .args([sources, pack])
+        .current_dir(root)
+        .stdout(Stdio::from(io::stderr()));
+    command
+}
+
+/// Cooks the scene sources under `sources` into the pack `pack`, both absolute paths, by
+/// running `ricotta` with `cargo` from `root`.
+///
+/// # Errors
+/// If the cook cannot be run, or ends with a failure.
+pub fn cook(cargo: &str, root: &Path, sources: &Path, pack: &Path) -> Result<(), String> {
+    let status = cook_command(cargo, root, sources, pack)
+        .status()
+        .map_err(|e| format!("cannot run ricotta: {e}"))?;
+    if status.success() { Ok(()) } else { Err(format!("ricotta ended with {status}")) }
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::OsStr;
@@ -56,6 +81,26 @@ mod tests {
             "--",
             "field-5k",
             "/out/scene",
+        ];
+        assert_eq!(command.get_args().collect::<Vec<_>>(), expected.map(OsStr::new));
+        assert_eq!(command.get_current_dir(), Some(Path::new("/repo")));
+    }
+
+    #[test]
+    fn the_cook_runs_by_cargo_from_the_root_with_no_slangc() {
+        let (sources, pack) = (Path::new("/out/sources"), Path::new("/out/packs/s.pack"));
+        let command = cook_command("cargo", Path::new("/repo"), sources, pack);
+        let expected = [
+            "run",
+            "--locked",
+            "--quiet",
+            "--package",
+            "lactose-cook",
+            "--bin",
+            "ricotta",
+            "--",
+            "/out/sources",
+            "/out/packs/s.pack",
         ];
         assert_eq!(command.get_args().collect::<Vec<_>>(), expected.map(OsStr::new));
         assert_eq!(command.get_current_dir(), Some(Path::new("/repo")));

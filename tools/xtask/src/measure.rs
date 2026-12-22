@@ -2566,7 +2566,7 @@ fn run_gpu_cost(
 }
 
 /// The frames of `triangle`'s fixed-frame run, criterion 1's.
-const TRIANGLE_FRAMES: &str = "600";
+pub const TRIANGLE_FRAMES: &str = "600";
 
 /// How long `triangle`'s run of the client binary may take: the run is about 20 seconds on
 /// the M1 under its validators, so this is a margin for a loaded machine.
@@ -2676,6 +2676,21 @@ pub fn triangle_failures(output: &str) -> Vec<String> {
         .count();
     if loud > 0 {
         failures.push(format!("{loud} line(s) of the binary's log at warn or above"));
+    }
+    failures
+}
+
+/// Why the client binary's fixed-frame run over a cooked scene of `instances` static instances
+/// fails criterion 1(c) beside what [`vulkan::judge`] reads: [`triangle_failures`]'s, or a
+/// count of pixels surely drawn for more or fewer instances than the scene has.
+#[must_use]
+pub fn streamed_failures(output: &str, instances: usize) -> Vec<String> {
+    let mut failures = triangle_failures(output);
+    let found = output.lines().find_map(outcome_figures).unwrap_or_default();
+    let list = found.iter().find(|(name, _)| name == "surely").map(|(_, list)| list.as_str());
+    let counted = list.filter(|list| *list != "none").map(|list| list.split(", ").count());
+    if let Some(counted) = counted.filter(|counted| *counted != instances) {
+        failures.push(format!("{counted} instances were drawn, where the scene has {instances}"));
     }
     failures
 }
@@ -4556,6 +4571,22 @@ mod tests {
         }
         // A word in a message is not a level.
         assert!(triangle_failures(&format!("the WARN word\n{OUTCOME}")).is_empty());
+    }
+
+    /// A run over a cooked scene is held to the scene's count of instances too: a scene cooked
+    /// a row short is drawn as its own reference says, and only the count tells it.
+    #[test]
+    fn a_streamed_run_fails_for_another_count_of_instances() {
+        let surely = outcome_figures(OUTCOME).unwrap().pop().unwrap().1;
+        let drawn = surely.split(", ").count();
+        assert!(streamed_failures(OUTCOME, drawn).is_empty());
+        assert_eq!(
+            streamed_failures(OUTCOME, drawn + 1),
+            [format!("{drawn} instances were drawn, where the scene has {}", drawn + 1)]
+        );
+        assert_eq!(streamed_failures("", 64), ["the binary printed no `Outcome` line"]);
+        let unseen = OUTCOME.replace("[140, 151", "[0, 151");
+        assert_eq!(streamed_failures(&unseen, drawn), triangle_failures(&unseen));
     }
 
     /// The client's `DeviceInfo` line as the work desktop's run logged it on its discrete GPU.
