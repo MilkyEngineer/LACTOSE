@@ -658,7 +658,7 @@ destroy is caught too.
   loader finds; the case prints the device it made. On Metal the device is refused off the
   main thread before any layer is made, its swapchain is BGRA8Unorm with three images, and
   the image the swapchain without copies is refused is `Usage` too. On the M1 the first
-  presents of a Metal layer go unreported: 123 to 129 of 131 reported, the gaps among
+  presents of a Metal layer go unreported: 123 to 130 of 131 reported, the gaps among
   frames 1 to 6 and, in most runs, 57 to 60, the last before the resize, each with a zero
   `presentedTime`, where MoltenVK reports all 131.
 - The swapchain a shipped build makes: with the device's copies turned off, its images are

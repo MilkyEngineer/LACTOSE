@@ -309,7 +309,7 @@ images are colour attachments and nothing else, and nothing that ships turns it 
   which the display takes nothing, are reported as shown. How long after its return a present
   reads does not tell the two apart: on the M1 a covered window's read a median 0.04 to 1.25 ms
   after it in three runs of the window case and 37.5 ms in a fourth, and the paced client's
-  49.9 ms, where a visible window's read a median 36.7 to 47.5 ms in five runs, four of the
+  49.9 ms, where a visible window's read a median 31.2 to 47.5 ms in six runs, five of the
   case and one of the client. What the times follow does: in one run of the client a covered
   present's time was the driver's call of the third present after it, within 56 µs from P1 to
   P99, and lay 4.3 ms at P99 from one phase of the refresh; once the window was visible, in
