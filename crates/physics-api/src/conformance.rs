@@ -1,8 +1,9 @@
 //! The conformance suite a backend's test crate runs (architecture sections 10 and 20):
 //! the snapshot-and-restore run that `lactose-physics-rapier` must pass before this crate
 //! is frozen, as a function so that every backend runs the same scene under every layout,
-//! and the [`validity`] run that holds a backend to the rules of `README.md`, "Validity",
-//! on the rows it lists.
+//! the [`validity`] run that holds a backend to the rules of `README.md`, "Validity", on
+//! the rows it lists, and the [`kinematic_velocity`] run that holds it to what its step
+//! reports of a kinematic body given a velocity.
 //!
 //! ```no_run
 //! use lactose_ecs::{Executor, LayoutConfig};
@@ -481,6 +482,144 @@ fn react(cmd: Commands, key: StableKeyOf, now: Res<CurrentTick>, body: &RigidBod
     cmd.spawn((at, Velocity::ZERO, *body, Collider::new(Shape::sphere(Scalar::HALF))));
     cmd.despawn(sphere(1));
     cmd.set(sphere(2), Transform::at(Vec3::new(Scalar::from_i32(-20), Scalar::TWO, Scalar::ZERO)));
+}
+
+// ---- The run of a kinematic body's velocity ----
+
+/// Steps `backend` under no gravity and answers what it reported, by key. The step is made
+/// three times, from the state as it is, from its bytes and from its copy, and must report
+/// the same: what a body was given and no step has used is state.
+fn stepped(backend: &mut dyn PhysicsBackend, tick: u32) -> Result<Vec<BodyState>> {
+    let report = |backend: &mut dyn PhysicsBackend| {
+        let mut output = StepOutput::default();
+        backend.step(&quiet(tick, &[]), &mut output);
+        output.bodies.sort_by_key(|state| state.key);
+        output.bodies
+    };
+    let (start, copy) = (bytes(backend)?, backend.copy()?);
+    let straight = report(backend);
+    backend.restore(&start)?;
+    let from_bytes = report(backend);
+    backend.restore_copy(&*copy)?;
+    let from_copy = report(backend);
+    if from_bytes != straight || from_copy != straight {
+        return Err(mismatch(format!(
+            "tick {tick}: reported {straight:?}, {from_bytes:?} from the bytes and \
+             {from_copy:?} from the copy"
+        )));
+    }
+    Ok(straight)
+}
+
+/// A body a step must report: what it is, its key, where it is and how it moves.
+type Expected<'a> = (&'a str, StableKey, Transform, Velocity);
+
+/// Holds `reported` to `expected`: each body once and not teleported, and no other. A
+/// velocity may be a millionth off the one expected, and is exactly zero where that is.
+fn reports(when: &str, reported: &[BodyState], expected: &[Expected<'_>]) -> Result<()> {
+    for &(what, key, transform, velocity) in expected {
+        let mut states = reported.iter().filter(|state| state.key == key);
+        let (Some(state), None) = (states.next(), states.next()) else {
+            return Err(mismatch(format!("{when}: {what} is not reported once: {reported:?}")));
+        };
+        let slack = if velocity == Velocity::ZERO { Scalar::ZERO } else { scalar(1e-6) };
+        let holds = (state.velocity.linear - velocity.linear).length() <= slack
+            && (state.velocity.angular - velocity.angular).length() <= slack;
+        if state.transform != transform || state.teleported || !holds {
+            return Err(mismatch(format!(
+                "{when}: {what} is reported as {state:?}, not at {transform:?} with {velocity:?}"
+            )));
+        }
+    }
+    let other = |state: &&BodyState| expected.iter().all(|&(_, key, ..)| key != state.key);
+    match reported.iter().find(other) {
+        Some(state) => Err(mismatch(format!("{when}: reported for no reason: {state:?}"))),
+        None => Ok(()),
+    }
+}
+
+/// Holds `backend` to what its step reports of a kinematic body given a velocity
+/// ([`PhysicsBackend::step`]). The backend is driven directly, with no world, so a
+/// backend's test crate calls it once per pool size. Under no gravity, ten units apart:
+///
+/// - Put in with a velocity, a kinematic body that stands is reported by the first step, at
+///   its pose with a velocity of exactly zero, and not by the second; one whose velocity is
+///   angular alone likewise; one put in with a zero velocity or none is not reported, nor
+///   is one written a velocity afterwards.
+/// - A fixed body, a collider alone, and a dynamic and two kinematic bodies of a frozen
+///   region, each put in with a velocity, are not reported.
+/// - Thawed and given its row's velocity, as the sync does, a kinematic body that stands is
+///   reported once in the same way; one also given a pose is reported there with the
+///   velocity of that sweep, not the one it was given; and the dynamic body moves with the
+///   velocity it was put in with.
+/// - A kinematic body frozen after its sweep, and given that sweep's velocity as it thaws,
+///   is reported once, at rest.
+///
+/// Every step is made again from the bytes and from the copy of the state it began from,
+/// and reports the same.
+///
+/// Fails with `InvalidData` naming the first body the backend reported otherwise.
+pub fn kinematic_velocity(mut backend: Box<dyn PhysicsBackend>) -> Result<()> {
+    let backend = &mut *backend;
+    let ball = Collider::new(Shape::sphere(Scalar::HALF));
+    let given = Velocity { linear: vec(3.0, 0.0, -1.0), angular: vec(0.0, 2.0, 0.0) };
+    let turning = Velocity { linear: Vec3::ZERO, ..given };
+    let place = |index: u32| Transform::at(vec(10.0 * f64::from(index), 0.0, 0.0));
+    let kinematic = Some(RigidBody::kinematic());
+    let [standing, spinning, still, bare, fixed, collider] = [0, 1, 2, 3, 4, 5].map(sphere);
+    let [dynamic, frozen, swept] = [6, 7, 8].map(sphere);
+    let rows = [
+        (standing, kinematic, Some(&given), false),
+        (spinning, kinematic, Some(&turning), false),
+        (still, kinematic, Some(&Velocity::ZERO), false),
+        (bare, kinematic, None, false),
+        (fixed, Some(RigidBody::fixed()), Some(&given), false),
+        (collider, None, Some(&given), false),
+        (dynamic, Some(RigidBody::dynamic()), Some(&given), true),
+        (frozen, kinematic, Some(&given), true),
+        (swept, kinematic, Some(&given), true),
+    ];
+    for (index, &(key, body, velocity, frozen)) in (0..).zip(&rows) {
+        let transform = place(index);
+        let desc = BodyDesc { body, velocity, frozen, ..described(&transform, &ball) };
+        backend.create_body(key, &desc)?;
+    }
+    let first = [
+        ("a kinematic body put in with a velocity", standing, place(0), Velocity::ZERO),
+        ("a kinematic body put in turning", spinning, place(1), Velocity::ZERO),
+    ];
+    reports("the first step", &stepped(backend, 1)?, &first)?;
+    backend.set_velocity(still, &given);
+    reports("the second step", &stepped(backend, 2)?, &[])?;
+
+    for key in [dynamic, frozen, swept] {
+        backend.set_frozen(key, false);
+        backend.set_velocity(key, &given);
+    }
+    let target = Transform::at(place(8).translation + Vec3::Y);
+    backend.set_transform(swept, &target);
+    let sweep = Velocity { linear: Vec3::Y / quiet(3, &[]).dt, angular: Vec3::ZERO };
+    let reported = stepped(backend, 3)?;
+    let flown = reported.iter().find(|state| state.key == dynamic);
+    let Some(flown) = flown.filter(|state| state.transform != place(6)) else {
+        return Err(mismatch("the step after a thaw: the dynamic body did not move"));
+    };
+    let thawed = [
+        ("a dynamic body thawed", dynamic, flown.transform, given),
+        ("a kinematic body thawed", frozen, place(7), Velocity::ZERO),
+        ("a kinematic body thawed and moved", swept, target, sweep),
+    ];
+    reports("the step after a thaw", &reported, &thawed)?;
+
+    for key in [dynamic, swept] {
+        backend.set_frozen(key, true);
+    }
+    reports("the step after a freeze", &stepped(backend, 4)?, &[])?;
+    backend.set_frozen(swept, false);
+    backend.set_velocity(swept, &sweep);
+    let stopped = [("a kinematic body frozen after its sweep", swept, target, Velocity::ZERO)];
+    reports("the step after a second thaw", &stepped(backend, 5)?, &stopped)?;
+    reports("the last step", &stepped(backend, 6)?, &[])
 }
 
 // ---- The validity run ----

@@ -67,6 +67,7 @@ build run for every world kind: a change that breaks it is a signature change to
 | `Transform::validate`, `Velocity::validate`, `RigidBody::validate`, `Shape::validate`, `Collider::validate`, `Joint::validate`, `BodyDesc::validate`, `PhysicsCommand::validate` | Whether every backend accepts the value: the one implementation of the validity rules ("Validity" below), `Ok(())` or the first field that breaks a rule, applied by every backend and called by every crate that authors a body (D135) |
 | `Invalid`, `Rule`, `UNIT_TOLERANCE` | Why a value is refused, as a field and a rule, shown as `` `Type::field` is not <rule> `` and an `InvalidData` error through `From`; the tolerance of the unit-quaternion rule |
 | `conformance::validity` | The run that holds a backend to the validity rules on the rows it lists: each refused value refused with the predicate's message or ignored, its world unchanged; each accepted edge accepted; the same-body, step-input and query-parameter rules |
+| `conformance::kinematic_velocity` | The run that holds a backend to what its step reports of a kinematic body put in or thawed with a velocity ("Bodies" below) |
 | `CollisionMesh`, `CollisionMeshLoader` | A region's static collision: the simulation asset kind `physics::collision_mesh`, immutable once loaded, and the loader `app` registers with the store. `cast_ray` and `cast_sphere` are the queries of the asset alone, which the boom makes (D174) |
 | `MeshSource`, `MeshSurface` | The mesh as the cook writes it and the loader decodes it: vertices, triangles and one surface; `validate`, the mesh rules; `encode` and `decode`, the cooked byte form both ways |
 | `MeshBuilder`, `BuiltMesh`, `MeshHit` | The backend's half of the loader, and the structure it builds: what a solver binds, what a query of the asset asks, and the hash a recording test records of the build |
@@ -99,7 +100,7 @@ constructors and accessors are `#[doc(hidden)]`: the backend's, not game code's.
 | | Creation and removal of bodies as rows appear and disappear | The sync's: from the structural log, keyed by origin key, with the prediction-world rule and the region modes applied ("Bodies" below); the backend is told `create_body`, `remove_body`, `set_body`, `set_frozen` and holds no world-kind rule |
 | | How a backend is registered | `app` writes the `setup` closure and `register_systems` ("The registration" below); the backend crate exports a constructor and registers no system |
 | | The determinism obligations, and what is not yet shown | "The backend's obligations" below, and the `PhysicsBackend` docs |
-| | The conformance test | `conformance::snapshot_restore` and `conformance::empty_restore`, called from the backend's test crate with each pool size and each layout |
+| | The conformance test | `conformance::snapshot_restore` and `conformance::empty_restore`, called from the backend's test crate with each pool size and each layout; `conformance::kinematic_velocity` with each pool size |
 | | What to refuse, where, and how to say it | `BodyDesc::validate` at `create_body`, `Joint::validate` at `create_joint`, the value's `validate` at each `set_*`, `PhysicsCommand::validate` on each command, and no rule of its own on those values; the same-body, step-input and query-parameter rules; `Invalid` into `Error` for the refusal ("Validity" below); `conformance::validity` from its test crate |
 | `predict` | `snapshot` and `restore` beside `WorldSnapshot`, with the same identity rule, sized for the budget | `snapshot(world)` after `World::snapshot`, `restore(world, &snap)` after `World::restore`; `PhysicsSnapshot::size_in_bytes` ("Snapshot and restore" below) |
 | | Re-simulation identical to the first run; corrections pushed to the solver | The snapshot carries the sync's pending work; `corrected(world, &keys)` after `restore` names the rows a correction wrote (stamped, under D122) |
@@ -261,6 +262,16 @@ system there. `app` orders any other exclusive `Stage::Post` system against
   Every row write that reaches the backend and every command wakes the body. A `Velocity`
   write on a kinematic body is ignored by the solver, whose kinematic velocity is the
   sweep's. The backend never mutates a solver body for an equal value.
+- A kinematic body put into the solver with a velocity that is not zero is reported by the
+  first step after it, moved or not, with the velocity it has there: the sweep's, zero where
+  it stands. So is one thawed, whose row's velocity the sync gives back. The row's was
+  another solver's (a save's, a region's before its reload), or this one's from before the
+  freeze, and `Velocity` is persistent, replicated and hashed: a row that kept it would part
+  the world from the one it was saved from until the body moves again. The rule goes no
+  further. A fixed body, a collider alone and a body in a frozen region keep their rows'
+  velocities unreported, the frozen dynamic one's for its thaw; and a velocity a game writes
+  to a kinematic body the solver steps stays in the row until a step reports the body, or a
+  resume puts it in again, so write none there.
 
 **The tick** (architecture sections 5.2, 5.3, 6.1 and 16)
 
@@ -681,6 +692,9 @@ docs restate them per method)
   removed every body, restore to a world that steps as a newly built one does: no state
   outside the bytes, such as a handle counter or an arena's free list, survives a restore
   (`conformance::empty_restore`).
+- Its step reports a kinematic body put in or thawed with a velocity that is not zero, with
+  the velocity the solver has instead ("Bodies" above, and `PhysicsBackend::step`), from
+  the bytes and from a copy taken before that step too (`conformance::kinematic_velocity`).
 - The obligation is section 2's, identical on x86-64 and aarch64; the verification items
   name the two known gaps of the pinned Rapier (platform-libm `sin_cos` on limited joints,
   the sign of zero in SIMD min/max). The `sin_cos` route is patched (D123); the sign of
@@ -1266,7 +1280,8 @@ Rapier, and the size and time of Rapier's snapshot bytes.
 |---|---|
 | Bodies follow rows | `bodies.rs`: spawn, `cmd.set` of `RigidBody` and `Collider`, their removal, despawn, a move into a frozen region, a thaw, unload and load reach the backend as `create_body`, `set_body`, `set_collider`, `remove_body`, `set_frozen` and `set_velocity` in the stated order, handle rows present exactly meanwhile; the same calls under every `layout_mode` capacity, three seeds, one and four workers and two pool sizes; a refused body is retried when its row changes; a row without a `Transform` is skipped; a mode change freezes and thaws every body of the region once |
 | The prediction rule | `bodies.rs`: a proxy is created kinematic, a claimed row with its type, a `Collider` row fixed; a claim and a release are `set_body` with the effective body; a proxy's body change is handed kinematic; a server world hands the row's type |
-| Row writes | `rows.rs`: a `Mut<Velocity>` write and an impulse in one tick are `set_velocity`, then the step with the command; a `Transform` write sweeps a kinematic body and places a dynamic one; the write-back is never pushed back (probe F with 200 bodies here, 2,000 in `cost.rs`); a `Stage::Post` write is pushed at the next tick, a sleeping body's write to its last pose included; a body without `Velocity` gains one; a `Stage::Physics` write is overwritten for a body the step reports and pushed at the next sync for one it does not |
+| Row writes | `rows.rs`: a `Mut<Velocity>` write and an impulse in one tick are `set_velocity`, then the step with the command; a `Transform` write sweeps a kinematic body and places a dynamic one; the write-back is never pushed back (probe F with 200 bodies here, 2,000 in `cost.rs`); a `Stage::Post` write is pushed at the next tick, a sleeping body's write to its last pose included; a body without `Velocity` gains one; a `Stage::Physics` write is overwritten for a body the step reports and pushed at the next sync for one it does not; a standing kinematic row spawned or thawed with a velocity holds zero after the next step, and a fixed, a bare and a frozen row keep theirs |
+| A kinematic body's velocity | `validity.rs`: `conformance::kinematic_velocity` with the test backend under two pool sizes, and five backends that each break the rule one way (a body put in or thawed not reported, every body put in reported, the velocity it was given reported, what it was given left out of the bytes) each failing it; `lactose-physics-rapier`'s `conformance.rs`: the same run with Rapier, and its `reload.rs`: a world saved on the tick its kinematic body stops, reloaded in place or loaded by a fresh process, hashes at every tick as the one that went on |
 | Commands | `commands.rs`: command order (execution order, source key, sequence) under three capacities, two seeds and one and four workers; a `ChannelWriter<PhysicsCommands>` in `Stage::Physics` after the step or in `Stage::Post` fails the build with `ChannelAfterTaker` naming the system, the sync and the channel; a command for a non-body or a missing key is dropped, one for a fixed collider reaches the backend; a dropped spawn's command is dropped (probe B without an input tick); a bound predicted body is named by its `Net` key from the physics sync point on, in commands, `is_body` and `QueryFilter::exclude` |
 | Events | `events.rs`: the emission order per tick whatever order the backend reports in (two pool sizes); `Impact` in every touching step above the threshold to the target with `events`, never to one without; `Started` and `Stopped` to both sides; triggers to both sides; each seen once by a `Stage::Post` reader; readers in `Stage::Physics` without the edge and in `Stage::Simulation` fail to build |
 | Queries | `queries.rs`: `cast_ray` ties to the lowest key, groups, sensors and exclusion; `cast_shape`; `overlap` appended ascending, each key once, whatever the backend's order; a `Stage::Physics` reader of `Physics` needs the edge after `sets::STEP`; an unordered `Stage::Post` reader of `Transform` reads this tick's rows (probe S1); another exclusive `Stage::Post` system builds only once `Registration::order` orders it (probe S2) |

@@ -31,7 +31,8 @@ pub struct BodyDesc<'a> {
     pub collider: Option<&'a Collider>,
     /// Where it is.
     pub transform: &'a Transform,
-    /// How it moves, or `None` for at rest.
+    /// How it moves, or `None` for at rest. The row's, which a kinematic body's sweep
+    /// replaces ([`PhysicsBackend::step`]).
     pub velocity: Option<&'a Velocity>,
     /// Whether its region is not `Simulated`, which makes it a fixed collider until
     /// [`PhysicsBackend::set_frozen`] says otherwise (architecture section 9.7).
@@ -73,9 +74,10 @@ pub struct BodyState {
 #[derive(Default, Debug)]
 pub struct StepOutput {
     /// Every body whose transform or velocity the step changed or that it placed: every
-    /// awake dynamic body, every kinematic body that was moved, every body teleported, and
-    /// nothing sleeping or fixed. Any order, each key at most once; the write-back sorts by
-    /// key before it writes.
+    /// awake dynamic body, every kinematic body that was moved, that stopped or whose row
+    /// gave it a velocity ([`PhysicsBackend::step`]), every body teleported, and nothing
+    /// sleeping or fixed. Any order, each key at most once; the write-back sorts by key
+    /// before it writes.
     pub bodies: Vec<BodyState>,
     /// Every contact that started or stopped, for pairs with events enabled on either
     /// side, and every impact for a target with events enabled on its own side, once per
@@ -227,7 +229,7 @@ pub trait PhysicsBackend: Send + Sync + 'static {
     fn set_transform(&mut self, key: StableKey, transform: &Transform);
 
     /// A [`Velocity`] row write. Ignored for a kinematic body, whose velocity the sweep
-    /// gives.
+    /// gives, but for the row's velocity after a thaw ([`step`](Self::step)).
     fn set_velocity(&mut self, key: StableKey, velocity: &Velocity);
 
     /// Makes the body a fixed collider at its current pose, or makes it its declared type
@@ -300,6 +302,20 @@ pub trait PhysicsBackend: Send + Sync + 'static {
     /// for a key it does not hold, or an impulse or force on a kinematic, fixed or frozen
     /// body, is dropped and logged at target `physics`. An input whose `dt` or `gravity`
     /// the step-input rule refuses steps nothing (see "Validation" above).
+    ///
+    /// A kinematic body's velocity is the one its sweep gives, zero where it stands, and
+    /// never one it is given. So the first step after a kinematic body is put in with a
+    /// velocity that is not zero ([`BodyDesc::velocity`]) reports it, moved or not, with
+    /// the velocity it has; and so does the first step after a thaw, if the
+    /// [`set_velocity`](Self::set_velocity) that follows the
+    /// [`set_frozen`](Self::set_frozen) gives one that is not zero. Such a velocity is
+    /// another solver's, or this one's from before the freeze: a row that kept it would
+    /// differ from the row of the world it was saved from until the body moves. No other
+    /// velocity a body is given is reported for its own sake: not one put in with a fixed
+    /// body, a collider alone or a frozen body, which the solver holds at rest, nor one
+    /// written to a kinematic body the solver steps.
+    /// [`conformance::kinematic_velocity`](crate::conformance::kinematic_velocity) holds a
+    /// backend to this.
     ///
     /// Called inside the step system's `block_in_place`, the one sanctioned blocking wait
     /// (architecture section 16): the solver pool may be used freely here, and the

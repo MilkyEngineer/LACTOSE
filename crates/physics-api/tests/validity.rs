@@ -2,20 +2,22 @@
 //! this crate's rules and nothing of its own, so the run that holds
 //! `lactose-physics-rapier` to them holds the fake too, and a test written against the
 //! fake sees what a real backend does with a refused value. And the run against backends
-//! that break the rules, one way each: every one of them fails it.
+//! that break the rules, one way each: every one of them fails it. The run of a kinematic
+//! body given a velocity (`README.md`, "Bodies") likewise, against the fake and against
+//! backends that report such a body wrongly.
 
 #![forbid(unsafe_code)]
 
 use crate::common;
 
 use common::fake::{CallLog, Fake};
-use lactose_core::{Result, StableKey};
+use lactose_core::{Result, StableKey, Tick};
 use lactose_math::{Quat, Scalar, Vec3};
-use lactose_physics_api::conformance::validity;
+use lactose_physics_api::conformance::{kinematic_velocity, validity};
 use lactose_physics_api::{
-    BodyDesc, BodyHandle, Collider, Invalid, Joint, JointHandle, JointKind, PhysicsBackend,
-    PhysicsCommand, QueryFilter, Ray, RayHit, RigidBody, Rule, Shape, ShapeHit, StepInput,
-    StepOutput, Transform, Velocity,
+    BodyDesc, BodyHandle, BodyState, BodyType, Collider, Invalid, Joint, JointHandle, JointKind,
+    PhysicsBackend, PhysicsCommand, QueryFilter, Ray, RayHit, RigidBody, Rule, Shape, ShapeHit,
+    StepInput, StepOutput, Transform, Velocity,
 };
 
 #[test]
@@ -55,11 +57,30 @@ enum Deviation {
     AnyReach,
     /// Drops every command of a step that holds one the rules refuse.
     WholeStepDropped,
+    /// Drops the velocity a kinematic body of a simulated region is put in with, and so
+    /// never reports the body for it.
+    PutInUnreported,
+    /// Drops the one a kinematic body of a frozen region is put in with, likewise.
+    ThawUnreported,
+    /// Reports every body put in with a velocity in the first step.
+    EveryBodyPutIn,
+    /// Reports a kinematic body put in with a velocity as moving with it.
+    GivenVelocity,
+    /// Reports a kinematic body put in with a velocity from what its bytes leave out.
+    OutsideTheBytes,
 }
 
 struct Deviant {
     inner: Fake,
     deviation: Deviation,
+    /// The bodies put in with a velocity, as a step that believed their rows would report
+    /// them. In no snapshot.
+    given: Vec<BodyState>,
+}
+
+/// The fake but for `deviation`.
+fn deviant(deviation: Deviation) -> Box<dyn PhysicsBackend> {
+    Box::new(Deviant { inner: Fake::new(CallLog::default()), deviation, given: Vec::new() })
 }
 
 fn finite_or(value: &mut Scalar, valid: Scalar) {
@@ -121,7 +142,24 @@ impl PhysicsBackend for Deviant {
         }
         let body = desc.body.map(|body| self.body(&body));
         let collider = desc.collider.map(|collider| self.collider(collider)).transpose()?;
-        let desc = BodyDesc { body, collider: collider.as_ref(), ..*desc };
+        let mut desc = BodyDesc { body, collider: collider.as_ref(), ..*desc };
+        let kinematic = desc.body.is_some_and(|body| body.body_type == BodyType::Kinematic);
+        let (transform, teleported) = (*desc.transform, false);
+        match self.deviation {
+            Deviation::PutInUnreported if kinematic && !desc.frozen => desc.velocity = None,
+            Deviation::ThawUnreported if kinematic && desc.frozen => desc.velocity = None,
+            Deviation::EveryBodyPutIn if desc.velocity.is_some() => {
+                let velocity = Velocity::ZERO;
+                self.given.push(BodyState { key, transform, velocity, teleported });
+            }
+            Deviation::GivenVelocity | Deviation::OutsideTheBytes if kinematic && !desc.frozen => {
+                if let Some(&velocity) = desc.velocity.filter(|given| **given != Velocity::ZERO) {
+                    self.given.push(BodyState { key, transform, velocity, teleported });
+                }
+                desc.velocity = None;
+            }
+            _ => {}
+        }
         self.inner.create_body(key, &desc)
     }
     fn remove_body(&mut self, key: StableKey) {
@@ -189,6 +227,21 @@ impl PhysicsBackend for Deviant {
             _ => {}
         }
         self.inner.step(&StepInput { commands: &commands, ..input }, output);
+        match self.deviation {
+            Deviation::EveryBodyPutIn if input.tick == Tick(1) => {
+                let mut given = self.given.clone();
+                given.retain(|state| output.bodies.iter().all(|other| other.key != state.key));
+                output.bodies.extend(given);
+            }
+            Deviation::GivenVelocity if input.tick == Tick(1) => {
+                output.bodies.extend(&self.given);
+            }
+            Deviation::OutsideTheBytes => {
+                let at_rest = |state| BodyState { velocity: Velocity::ZERO, ..state };
+                output.bodies.extend(self.given.drain(..).map(at_rest));
+            }
+            _ => {}
+        }
     }
     fn snapshot(&self, out: &mut Vec<u8>) -> Result<()> {
         self.inner.snapshot(out)
@@ -228,9 +281,8 @@ impl PhysicsBackend for Deviant {
 /// validity run as it was. Each one now fails it.
 #[test]
 fn a_backend_that_breaks_the_rules_fails_the_validity_run() {
-    let control =
-        Deviant { inner: Fake::new(CallLog::default()), deviation: Deviation::Body(|_| {}) };
-    validity(Box::new(control)).expect("the wrapper alone passes the run");
+    let control = deviant(Deviation::Body(|_| {}));
+    validity(control).expect("the wrapper alone passes the run");
     let deviations: [(&str, &str, Deviation); 25] = [
         (
             "skips the finite check on linear_damping",
@@ -408,13 +460,50 @@ fn a_backend_that_breaks_the_rules_fails_the_validity_run() {
         ),
     ];
     for (what, row, deviation) in deviations {
-        let deviant = Deviant { inner: Fake::new(CallLog::default()), deviation };
-        let Err(error) = validity(Box::new(deviant)) else {
+        let Err(error) = validity(deviant(deviation)) else {
             panic!("a backend that {what} passes the run");
         };
         // The row the deviation is meant to fail at, so that a row removed or weakened is
         // seen here and not covered by another row failing for an unrelated reason.
         let error = error.to_string();
         assert!(error.contains(row), "a backend that {what} fails elsewhere: {error}");
+    }
+}
+
+#[test]
+fn the_fake_reports_a_kinematic_body_given_a_velocity_under_every_pool_size() {
+    for threads in [1, 4] {
+        let fake = Fake::new(CallLog::default()).with_threads(threads);
+        kinematic_velocity(Box::new(fake))
+            .unwrap_or_else(|error| panic!("{threads} threads: {error}"));
+    }
+}
+
+#[test]
+fn a_backend_that_reports_a_given_velocity_wrongly_fails_the_run() {
+    let control = deviant(Deviation::Body(|_| {}));
+    kinematic_velocity(control).expect("the wrapper alone passes the run");
+    let deviations = [
+        (
+            "the first step: a kinematic body put in with a velocity is not reported once:",
+            Deviation::PutInUnreported,
+        ),
+        (
+            "the step after a thaw: a kinematic body thawed is not reported once:",
+            Deviation::ThawUnreported,
+        ),
+        ("the first step: reported for no reason:", Deviation::EveryBodyPutIn),
+        (
+            "the first step: a kinematic body put in with a velocity is reported as",
+            Deviation::GivenVelocity,
+        ),
+        ("tick 1: reported", Deviation::OutsideTheBytes),
+    ];
+    for (row, deviation) in deviations {
+        let Err(error) = kinematic_velocity(deviant(deviation)) else {
+            panic!("a backend passes the run that should fail with: {row}");
+        };
+        let error = error.to_string();
+        assert!(error.contains(row), "fails elsewhere than at {row}: {error}");
     }
 }

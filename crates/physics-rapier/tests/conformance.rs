@@ -4,13 +4,14 @@
 //! the snapshot's size, and the physics bytes' hashes at the end of both runs. And the
 //! empty world's bytes: a backend emptied and restored to them steps as a new one does.
 //! And the validity run: `physics-api`'s validity rules, held on the rows that run lists.
+//! And the run of a kinematic body given a velocity: what a step reports of it.
 
 #![forbid(unsafe_code)]
 
 use lactose_ecs::{Executor, LayoutConfig};
 use lactose_physics_api::PhysicsConfig;
 use lactose_physics_api::conformance::{
-    SNAPSHOT_TICK, TICKS, empty_restore, snapshot_restore, validity,
+    SNAPSHOT_TICK, TICKS, empty_restore, kinematic_velocity, snapshot_restore, validity,
 };
 use lactose_sim::harness::{ChunkCapacity, layout_mode};
 
@@ -69,5 +70,13 @@ fn an_emptied_backend_steps_as_a_new_one_under_every_pool_size_and_layout() {
 fn the_backend_holds_to_the_validity_rules_under_every_pool_size() {
     for threads in [1, 4] {
         validity(backend(threads)).unwrap_or_else(|error| panic!("{threads} threads: {error}"));
+    }
+}
+
+#[test]
+fn a_kinematic_body_given_a_velocity_is_reported_under_every_pool_size() {
+    for threads in [1, 4] {
+        kinematic_velocity(backend(threads))
+            .unwrap_or_else(|error| panic!("{threads} threads: {error}"));
     }
 }

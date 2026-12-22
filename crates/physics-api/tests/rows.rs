@@ -3,7 +3,8 @@
 //! write sweeps a kinematic body and places a dynamic one; the step's own write-back is
 //! never pushed back (probe F); a write in `Stage::Post` after the write-back is pushed
 //! next tick; only rows whose bytes changed are stamped; `Teleported` holds the teleport's
-//! tick across further ticks (probe T); a key despawned at the post sync point is skipped.
+//! tick across further ticks (probe T); a key despawned at the post sync point is skipped;
+//! a kinematic row put in or thawed with a velocity holds the solver's after the step.
 
 #![forbid(unsafe_code)]
 
@@ -11,7 +12,7 @@ use crate::common;
 
 use common::*;
 use lactose_core::{Result, StableKey, Tick};
-use lactose_ecs::WorldKind;
+use lactose_ecs::{RegionConfig, RegionMode, WorldKind};
 use lactose_math::{Scalar, Vec3};
 use lactose_physics_api::{
     BodyDesc, BodyHandle, Collider, Joint, JointHandle, PhysicsBackend, PhysicsCommand,
@@ -156,6 +157,34 @@ fn a_body_without_velocity_gains_one_at_its_first_write_back() {
     h.take();
     h = h.run(1);
     assert_eq!(sync_calls(&h.take()), []);
+}
+
+/// `README.md`, "Bodies": the row of a kinematic body put in or thawed with a velocity
+/// holds what the solver has after the step, and the row of a fixed, a bare or a frozen body
+/// keeps what it held.
+#[test]
+fn a_kinematic_row_put_in_or_thawed_with_a_velocity_loses_it_where_it_stands() {
+    let mut h = Harness::new(WorldKind::Server);
+    let frozen = RegionConfig { id: OTHER_REGION, seed: 2, mode: RegionMode::Frozen };
+    h.world_mut().create_region(frozen).unwrap();
+    let [standing, fixed, bare, dynamic, thawed] = [1, 2, 3, 4, 5].map(key);
+    h.spawn(standing, (at(0, 0, 0), moving(1), RigidBody::kinematic(), sphere()));
+    h.spawn(fixed, (at(5, 0, 0), moving(2), RigidBody::fixed(), sphere()));
+    h.spawn(bare, (at(10, 0, 0), moving(3), sphere()));
+    let world = h.world_mut();
+    let row = (at(15, 0, 0), moving(4), floating(), sphere());
+    world.spawn(dynamic, OTHER_REGION, row).unwrap();
+    let row = (at(20, 0, 0), moving(5), RigidBody::kinematic(), sphere());
+    world.spawn(thawed, OTHER_REGION, row).unwrap();
+    let velocities = |h: &Harness| {
+        [standing, fixed, bare, dynamic, thawed].map(|key| *h.world().get::<Velocity>(key).unwrap())
+    };
+    h = h.run(2);
+    assert_eq!(velocities(&h), [0, 2, 3, 4, 5].map(moving));
+    h.world_mut().set_region_mode(OTHER_REGION, RegionMode::Simulated).unwrap();
+    h = h.run(1);
+    assert_eq!(velocities(&h), [0, 2, 3, 4, 0].map(moving));
+    assert_ne!(*h.world().get::<Transform>(dynamic).unwrap(), at(15, 0, 0), "it moves again");
 }
 
 /// Probe T: a frame that runs several ticks before its passes loses no teleport.

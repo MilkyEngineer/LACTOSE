@@ -12,7 +12,8 @@
 //! whose bodies are in different regions. And a kinematic character through a portal (D126):
 //! a `Transform` written in `Stage::Post` sweeps it, a carried `Teleport` places it.
 //! And a region's collision (D174): a reload in place over two bound meshes, with bodies and
-//! with none, and few movers among many leaves spawned after a reload with no body.
+//! with none, and few movers among many leaves spawned after a reload with no body. And a
+//! kinematic body put into a solver that never swept it, beside the one it was saved from.
 
 #![forbid(unsafe_code)]
 
@@ -206,6 +207,34 @@ fn reloads_equal_a_fresh_process(
     let fresh_later = fresh(t0 + 1).run_with(frame([], bundles));
     assert_eq!(handles(&two, &bodies), handles(&fresh_later, &bodies), "t0 {t0}, two frames");
     assert_eq!(hashes(two, ticks), hashes(fresh_later, ticks), "t0 {t0}, two frames");
+}
+
+/// `physics-api`'s README, "Bodies": a kinematic body saved on the tick of its last sweep
+/// has that sweep's `Velocity` in its row, which no solver it is put into has. The twin that
+/// goes on reports its stop; a world reloaded in place and a fresh process report the body
+/// they were given, so all three hash equal at every tick though it never moves again.
+#[test]
+fn a_kinematic_body_saved_at_its_stop_rests_as_the_one_that_went_on() {
+    const BODY: u64 = 1;
+    const STOP: u32 = 5;
+    let original = || {
+        let mut h = harness(0);
+        let body = (at(0, 0, 0), Velocity::ZERO, RigidBody::kinematic(), sphere());
+        h.spawn(key(BODY), body);
+        let sweep = Action::WriteTransform(at(1, 0, 0));
+        h.script().at(STOP, When::Simulation, key(BODY), sweep);
+        h.run(STOP)
+    };
+    let velocity = |h: &Harness| *h.world().get::<Velocity>(key(BODY)).unwrap();
+    let twin = original();
+    assert_ne!(velocity(&twin), Velocity::ZERO, "saved with its sweep's");
+    let bundles: Vec<_> = REGIONS.map(|region| (region, bundle(twin.world(), region))).into();
+    let twin = twin.run(1);
+    assert_eq!(velocity(&twin), Velocity::ZERO);
+    let went_on = hashes(twin, 10);
+    let reloaded = original().run_with(frame(REGIONS, bundles.clone()));
+    assert_eq!(hashes(reloaded, 10), went_on, "reloaded in place");
+    assert_eq!(hashes(fresh(STOP).run_with(frame([], bundles)), 10), went_on, "a fresh process");
 }
 
 #[test]
