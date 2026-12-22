@@ -29,10 +29,10 @@ use crate::gbuffer::{
 use crate::light::{LightBin, LightHeader, LightRecord, LightingObjects};
 use crate::pipeline::{self, DEPTH, Pipelines};
 use crate::records::{InstancePlace, InstanceTurn, SceneInstance, TagEntry};
-use crate::resident::{LANE_MIPS, Pack, Scene, Table};
+use crate::resident::{LANE_MIPS, Pack, Scene, SkinRun, Table};
 use crate::scatter::{BatchRange, ScatterBatch, ScatterEntry, StagingRow};
 use crate::scene::{PoolUse, SceneDesc, SceneFrame};
-use crate::shader::{CLEAR, SCATTER_GROUP, Shaders, TRIANGLE};
+use crate::shader::{CLEAR, SCATTER_GROUP, SKIN_GROUP, Shaders, TRIANGLE};
 use crate::slots::SlotTable;
 use crate::staging::{
     ExtractSink, REGIONS_MAX, RemoteWriter, Staging, Unsealed, Use, kind_index, next_generation,
@@ -742,8 +742,15 @@ impl Renderer {
         self.frame = Some(Prepared { region: at, uploaded: false, latched: false });
         self.prepared += 1;
         self.regions[at as usize].frame = self.prepared;
-        if let Some(lighting) = &mut self.lighting {
-            lighting.seal(&*self.device, at)?;
+        if let Some(lighting) = &mut self.lighting
+            && let Err(error) = lighting.seal(&*self.device, at)
+        {
+            // The scene has not taken the sealed frame's palettes, and a later `open`
+            // gives the next frame's to the same list.
+            if let Some(scene) = &mut self.scene {
+                scene.drop_given();
+            }
+            return Err(error);
         }
         let built = self.builder.build(
             &mut self.slots,
@@ -945,6 +952,12 @@ impl Renderer {
             let pack = scene.pack.as_ref().expect("a prepared frame of a scene has its pack");
             (scene, pack, tags, arrival, tables, skinned)
         });
+        // The region's palettes, in every frame of a renderer with the pre-pass's stage.
+        let palettes = imported.and_then(|(scene, ..)| {
+            scene.objects.skin?;
+            let buffer = scene.regions_buffers[prepared.region as usize].palettes;
+            Some(import("cheddar::palettes", buffer, Undefined, ShaderRead))
+        });
         let lanes = imported.map(|(scene, pack, ..)| lanes(frame, scene, pack));
         let depth = frame.transient_image(&TransientImage {
             label: "cheddar::depth",
@@ -1051,6 +1064,32 @@ impl Renderer {
                         }
                     }
                 })
+            });
+
+        // The pre-pass, between the arrivals, which write its inputs, and every pass that
+        // reads its output. Its dispatches write disjoint ranges, so none needs to wait for
+        // another; the RHI orders them all the same (`lactose-rhi-api`'s README, "States").
+        let skin =
+            imported.zip(palettes).and_then(|((scene, pack, _, _, tables, skinned), palettes)| {
+                let stage = scene.objects.skin?;
+                let [_, _, vertices, _, skins, _] = tables;
+                let write = BufferUse { buffer: skinned, access: BufferAccess::Write };
+                let buffers = [read(vertices), read(skins), read(palettes), write];
+                let pass = ComputePassDecl {
+                    label: "cheddar::skin",
+                    sampled: &[],
+                    buffers: &buffers,
+                    slots: &[],
+                };
+                let groups = (self.per_dispatch / SCATTER_GROUP).min(u32::MAX / SKIN_GROUP);
+                let per = groups * SKIN_GROUP;
+                let buffers = SkinBuffers { vertices, skins, palettes, skinned };
+                Some(frame.compute_pass(&pass, move |recorder| {
+                    if !pack.skins.is_empty() {
+                        recorder.bind_pipeline(stage);
+                        skin_runs(recorder, buffers, per, &pack.skins);
+                    }
+                }))
             });
 
         let groups = self.per_dispatch / SCATTER_GROUP;
@@ -1183,7 +1222,7 @@ impl Renderer {
                 materials,
                 skinned,
                 arrivals,
-                skin: None,
+                skin,
                 cull,
                 g_buffer: g_buffer_frame,
             }
@@ -1385,6 +1424,7 @@ impl Drop for Renderer {
             }
             images = scene.images();
             computes.extend(objects.stages.into_iter().flatten());
+            computes.extend(objects.skin);
             computes.extend(objects.cull_stages.into_iter().flatten());
             samplers.extend(objects.samplers.iter().map(|&(_, index)| index));
         }
@@ -1478,6 +1518,41 @@ fn tag_runs(
         recorder.push_bytes(16, &tail);
         recorder.dispatch([run.div_ceil(SCATTER_GROUP), 1, 1]);
         at += run;
+    }
+}
+
+/// The buffers the pre-pass's push block names.
+#[derive(Clone, Copy)]
+struct SkinBuffers {
+    vertices: BufferId,
+    skins: BufferId,
+    palettes: BufferId,
+    skinned: BufferId,
+}
+
+/// The pre-pass's dispatches: one for each palette skinned, split at `per` vertices, each
+/// part's firsts moved by the vertices before it: a push block of `SKIN_PUSH_BYTES`.
+fn skin_runs(recorder: &mut ComputeRecorder<'_>, buffers: SkinBuffers, per: u32, runs: &[SkinRun]) {
+    let SkinBuffers { vertices, skins, palettes, skinned } = buffers;
+    for run in runs {
+        let mut at = 0;
+        while at < run.count {
+            let count = (run.count - at).min(per);
+            recorder.push_address(0, vertices, 0);
+            recorder.push_address(8, skins, 0);
+            recorder.push_address(16, palettes, 0);
+            recorder.push_address(24, skinned, 0);
+            let firsts = [run.vertex_first, run.skin_first, run.output_first].map(|f| f + at);
+            let words = firsts.into_iter().chain([run.palette_first, count, 0]);
+            let mut tail = [0; 24];
+            let (chunks, _) = tail.as_chunks_mut::<4>();
+            for (out, word) in chunks.iter_mut().zip(words) {
+                *out = word.to_le_bytes();
+            }
+            recorder.push_bytes(32, &tail);
+            recorder.dispatch([count.div_ceil(SKIN_GROUP), 1, 1]);
+            at += count;
+        }
     }
 }
 

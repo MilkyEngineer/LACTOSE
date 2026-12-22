@@ -39,6 +39,7 @@ use crate::common::{PATIENCE, TARGET, executor, in_job, key, null_shader, null_s
 
 mod geometry;
 mod recovery;
+mod skin;
 
 /// The dynamic slots, `D`, and the static, `S`.
 const D: u32 = 8;

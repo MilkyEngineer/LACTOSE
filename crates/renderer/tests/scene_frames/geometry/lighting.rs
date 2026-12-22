@@ -67,9 +67,14 @@ fn lit<'a>(
 
 /// A rig of a renderer `with_g_buffer` made with the lighting, of `lights` a frame.
 pub(in crate::scene_frames) fn lit_rig(device: Arc<Logged>, lights: u32) -> Rig {
+    lit_rig_with(device, lights, every_pipeline)
+}
+
+/// `lit_rig`, of the capacities `edit` makes.
+pub(in crate::scene_frames) fn lit_rig_with(device: Arc<Logged>, lights: u32, edit: Edit) -> Rig {
     let stages = g_buffer_stages(&*device);
     let lighting = lighting_stages(&*device);
-    Rig::made(device, every_pipeline, Some(&lit(&stages, &lighting, lights)))
+    Rig::made(device, edit, Some(&lit(&stages, &lighting, lights)))
 }
 
 /// The handle of the one pipeline `device` made labelled `label`, graphics or compute.

@@ -223,7 +223,7 @@ pub(super) fn plain() -> Material {
 }
 
 /// A quad with one bone: one level, one part of `Pipeline::SKINNED`, one cluster.
-fn skinned() -> Mesh {
+pub(super) fn skinned() -> Mesh {
     let vertices = [(0.0, 0.0), (0.5, 0.0), (0.5, 0.5), (0.0, 0.5)]
         .map(|(x, y)| Vertex { position: [x, y, 0.0], normal: [0.0, 0.0, 1.0], uv: [x, y] })
         .to_vec();
@@ -1928,7 +1928,7 @@ fn the_frames_gpu_time_at_each_station_and_weight() {
                     filler.filter(|_| fill).map(|pipeline| Fillers::start(&metal, pipeline));
                 let serial = if let Some(fillers) = &mut fillers {
                     let pace = Pace { warm: Duration::from_secs(10), frames: 60, gap };
-                    filled(&mut rig, ctx, pose, fillers, pace, &moved)
+                    filled(&mut rig, ctx, fillers, pace, &moved, &sent(pose))
                 } else {
                     let started = Instant::now();
                     let mut warmed = 0;
@@ -2116,7 +2116,7 @@ fn no_filler_overlaps_a_frame_of_the_filled_loop() {
             rig.record(ctx, false).0
         };
         let pace = Pace { warm: Duration::ZERO, frames: 36, gap: Duration::ZERO };
-        let read = filled(&mut rig, ctx, pose, &mut fillers, pace, &moved);
+        let read = filled(&mut rig, ctx, &mut fillers, pace, &moved, &sent(pose));
         eprintln!(
             "{} frames read, from {:.3} to {:.3} ms; fillers of {} rounds, {:.3} ms a dispatch at \
              their sizing, {} in all, from {} to {} an interval, {} intervals at the bound of {}",
@@ -2244,17 +2244,30 @@ fn moving_sets(content: &Content) -> [Vec<InstanceRow>; 2] {
 
 /// What a reading's frames read, in ms.
 #[cfg(target_os = "macos")]
-struct Serial {
+pub(super) struct Serial {
     /// The frames the warm-up submitted.
-    warmed: usize,
+    pub(super) warmed: usize,
     /// Each frame's GPU time.
-    times: Vec<f64>,
+    pub(super) times: Vec<f64>,
     /// Each frame's idle interval: from its submit to the next frame's, less its GPU time.
-    idle: Vec<f64>,
+    pub(super) idle: Vec<f64>,
     /// The host's preparation of each frame after the first.
-    prepared: Vec<f64>,
+    pub(super) prepared: Vec<f64>,
     /// The fillers each frame's interval held, in the filled loop.
-    held: Vec<u32>,
+    pub(super) held: Vec<u32>,
+}
+
+/// A frame submitted in [`filled`]: its point, and the points of its submits.
+#[cfg(target_os = "macos")]
+pub(super) type Submitted = (TimelinePoint, Vec<TimelinePoint>);
+
+/// What [`filled`] submits a frame of the cull's rig by: latched from `pose`.
+#[cfg(target_os = "macos")]
+fn sent(pose: Pose) -> impl Fn(&mut Rig, RecordedFrame) -> Submitted {
+    move |rig, recorded| {
+        let (point, _) = rig.send(recorded, pose);
+        (point, rig.graph.last_frame_points().to_vec())
+    }
 }
 
 /// Each frame's idle interval, from its time and the submits of it and of the frame after it.
@@ -2271,28 +2284,29 @@ fn idle_intervals(times: &[f64], submits: &[std::time::Instant]) -> Vec<f64> {
 /// one's completion and the next one's submit.
 #[cfg(target_os = "macos")]
 #[derive(Clone, Copy)]
-struct Pace {
-    warm: std::time::Duration,
-    frames: usize,
-    gap: std::time::Duration,
+pub(super) struct Pace {
+    pub(super) warm: std::time::Duration,
+    pub(super) frames: usize,
+    pub(super) gap: std::time::Duration,
 }
 
 /// The band's loop on Metal (decision 5.17 of the milestone 3 plan): `pace.warm` of frames,
 /// then `pace.frames` and one more, whose submit closes the last one's interval, each
-/// prepared and recorded by `moved` while the one before it is on the GPU. From each frame's
+/// prepared and recorded by `moved` while the one before it is on the GPU, and submitted by
+/// `sent`, which returns its point and the points of its submits. From each frame's
 /// submit `fillers` keep the GPU at work; once the next frame is recorded and that frame has
 /// completed, the wait is added, the filler thread is stopped, the dispatches it left in
 /// flight are waited for, the frame's GPU time is read, and the next frame is submitted. The
 /// warm-up runs the same loop with no wait added. A frame that reads no time, or whose read
 /// is refused, fails the test.
 #[cfg(target_os = "macos")]
-fn filled(
-    rig: &mut Rig,
+pub(super) fn filled<R>(
+    rig: &mut R,
     ctx: &mut JobContext<'_>,
-    pose: Pose,
     fillers: &mut Fillers,
     pace: Pace,
-    moved: &dyn Fn(&mut Rig, &mut JobContext<'_>) -> RecordedFrame,
+    moved: &dyn Fn(&mut R, &mut JobContext<'_>) -> RecordedFrame,
+    sent: &dyn Fn(&mut R, RecordedFrame) -> Submitted,
 ) -> Serial {
     use std::time::{Duration, Instant};
 
@@ -2300,7 +2314,7 @@ fn filled(
     // The frame on the GPU: its point and the points of its submits.
     let mut before: Option<(TimelinePoint, Vec<TimelinePoint>)> = None;
     // The frame before read, if any, with the fillers it held, and `recorded` submitted.
-    let mut step = |rig: &mut Rig, recorded: RecordedFrame, gap: Duration| {
+    let mut step = |rig: &mut R, recorded: RecordedFrame, gap: Duration| {
         let read = before.take().map(|(point, points)| {
             assert!(metal.wait_timeline(point, PATIENCE).expect("a wait"), "a frame");
             let completed = Instant::now();
@@ -2311,9 +2325,9 @@ fn filled(
             let time = metal.gpu_time(&points).expect("a reading");
             (time.expect("no frame overlaps another").as_secs_f64() * 1e3, held)
         });
-        let (point, _) = rig.send(recorded, pose);
+        let (point, points) = sent(rig, recorded);
         let submitted = Instant::now();
-        before = Some((point, rig.graph.last_frame_points().to_vec()));
+        before = Some((point, points));
         fillers.fill(point);
         (read, submitted)
     };
@@ -2351,7 +2365,7 @@ fn filled(
 
 /// The filler's pipeline: `shaders/measure/filler.slang`'s compute stage.
 #[cfg(target_os = "macos")]
-fn filler_pipeline(device: &dyn Device) -> lactose_rhi_api::ComputePipelineHandle {
+pub(super) fn filler_pipeline(device: &dyn Device) -> lactose_rhi_api::ComputePipelineHandle {
     use lactose_rhi_api::{ComputePipelineDesc, StageDesc};
 
     let shader = cooked("measure/filler.cs_main");
@@ -2369,7 +2383,7 @@ fn filler_pipeline(device: &dyn Device) -> lactose_rhi_api::ComputePipelineHandl
 /// [`FILL_AIM_MS`]. A sizing that reads no time, or a sized dispatch under a fifth of
 /// [`FILL_AIM_MS`], fails the test. No filler is timed once the loop runs.
 #[cfg(target_os = "macos")]
-struct Fillers {
+pub(super) struct Fillers {
     metal: Arc<lactose_rhi_metal::MetalDevice>,
     thread: std::thread::JoinHandle<Dispatches>,
     /// The frame the thread fills next; dropped, the thread ends.
@@ -2380,15 +2394,15 @@ struct Fillers {
     /// Whether the thread is filling a frame.
     filling: bool,
     /// The rounds of each dispatch.
-    rounds: u32,
+    pub(super) rounds: u32,
     /// The time of a dispatch of `rounds`, read at the sizing, in ms.
-    sized: f64,
+    pub(super) sized: f64,
 }
 
 #[cfg(target_os = "macos")]
 impl Fillers {
     /// The filler sized and its thread started, waiting for a frame.
-    fn start(
+    pub(super) fn start(
         metal: &Arc<lactose_rhi_metal::MetalDevice>,
         pipeline: lactose_rhi_api::ComputePipelineHandle,
     ) -> Self {
@@ -2439,7 +2453,7 @@ impl Fillers {
     }
 
     /// The thread ended and what it made destroyed.
-    fn end(mut self) {
+    pub(super) fn end(mut self) {
         if self.filling {
             self.halt();
         }

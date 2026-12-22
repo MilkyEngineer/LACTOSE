@@ -198,6 +198,21 @@ public struct Vertex
     public float uv[2];
 };
 
+// 8 bytes: `SkinVertex`, of the skin pool: four joints (0) and four weights over 255 (4), a
+// byte each, influence `i` in bits `8 * i` to `8 * i + 7`.
+public struct SkinVertex
+{
+    public uint joints;
+    public uint weights;
+};
+
+// 48 bytes: `BoneTransform`, of a region's palettes: the three rows of a 3 by 4 matrix, row
+// by row, each its three coefficients then its translation.
+public struct BoneTransform
+{
+    public float rows[12];
+};
+
 // 88 bytes at byte 208 of the camera buffer of a renderer with a G-buffer: `MotionView`.
 public struct MotionView
 {

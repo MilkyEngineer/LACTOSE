@@ -941,7 +941,10 @@ so each writes its report.
    whose workgroup memory a compiler that moves a read past a barrier races, which shader
    validation hides (`crates/renderer/README.md`, "The scene's shader interface"), and the band's
    loop on Metal, in which no filler may overlap a frame, an overlap shader validation's
-   serialising cannot show (`crates/renderer/README.md`, "The frame's cost by stage"). Each is named
+   serialising cannot show (`crates/renderer/README.md`, "The frame's cost by stage"); and a
+   held frame's skinning, which reads its own region's palettes while the host writes the next
+   region's, a slot rewritten while a pending frame reads it (`crates/renderer/README.md`,
+   "Skinning"). Each is named
    with the index in `METAL_TESTS` of its binary, runs after that binary's pass, and fails the step
    where that binary does not hold it.
 

@@ -363,7 +363,9 @@ const METAL_BACKEND: (&str, &str) = ("LACTOSE_GPU_BACKEND", "metal");
 /// station, whose workgroup memory a compiler that moves a read past a barrier races, a race
 /// shader validation hides (`crates/renderer/README.md`, "The scene's shader interface"), and
 /// the band's loop on Metal, in which no filler may overlap a frame, an overlap shader
-/// validation's serialising cannot show (decision 5.17 of the milestone 3 plan).
+/// validation's serialising cannot show (decision 5.17 of the milestone 3 plan), and a held
+/// frame's skinning, which reads its own region's palettes while the host writes the next
+/// region's, a slot rewritten while a pending frame reads it.
 const METAL_API_ALONE: &[(usize, &str)] = &[
     (0, "conformance::declared_reader_follows_a_lagging_writer"),
     (0, "conformance::indirect_draw_reads_indices_and_arguments_a_lagging_dispatch_wrote"),
@@ -375,6 +377,7 @@ const METAL_API_ALONE: &[(usize, &str)] = &[
     (0, "device::gpu_time_reads_none_for_a_frame_the_other_queue_overlapped"),
     (3, "device::cull::each_station_draws_the_references_triangles"),
     (3, "device::cull::no_filler_overlaps_a_frame_of_the_filled_loop"),
+    (3, "device::skin::a_held_frame_skins_its_own_region_s_palettes"),
 ];
 
 /// The client binary `gpu --client` runs.
@@ -1906,19 +1909,22 @@ mod tests {
         assert_eq!(alone(0).count(), 8, "the rhi-metal binary's");
         let library = ["device::tests::a_test".to_owned()];
         assert_eq!(metal_order(1, &library), [(both, "device::tests::a_test")]);
-        // The renderer's binary: no canary, its tests, then its station test and the filled
-        // loop's check alone again.
+        // The renderer's binary: no canary, its tests, then its station test, the filled
+        // loop's check and the held frame's skinning alone again.
         let station = "device::cull::each_station_draws_the_references_triangles";
         let filled = "device::cull::no_filler_overlaps_a_frame_of_the_filled_loop";
-        let renderer = ["device::a_test", station, filled].map(str::to_owned);
+        let skin = "device::skin::a_held_frame_skins_its_own_region_s_palettes";
+        let renderer = ["device::a_test", station, filled, skin].map(str::to_owned);
         assert_eq!(
             metal_order(3, &renderer),
             [
                 (both, "device::a_test"),
                 (both, station),
                 (both, filled),
+                (both, skin),
                 (api_alone, station),
-                (api_alone, filled)
+                (api_alone, filled),
+                (api_alone, skin)
             ]
         );
         assert_eq!(METAL_TESTS[3], ("lactose-renderer", Some("integration"), "device::"));

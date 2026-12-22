@@ -65,6 +65,7 @@ mod gbuffer;
 mod lighting;
 mod recovery;
 mod scene;
+mod skin;
 
 /// The strides of the place, turn and base streams, each read back into a buffer of its own.
 const STRIDES: [u32; 3] = [InstancePlace::BYTES, InstanceTurn::BYTES, SceneInstance::BASE_BYTES];
