@@ -100,7 +100,8 @@ counts every line.
   constant given. Each pipeline is made with its reflection, and keeps for each stage whether
   it reads buffer index 0 or 1 (`MTLBinding`'s `isUsed`), so a draw or dispatch binds only
   what its pipeline reads: Metal API validation warns of a binding no stage uses. A compute
-  pipeline's workgroup is its module's.
+  pipeline's workgroup is its module's. Both kinds are made from a descriptor, which names the
+  binary archive to look in ("The pipeline cache").
 - **Encoders.** One command buffer an encoder, recorded on the caller's thread with no lock
   but one table entry's for each handle. A render or compute pass makes its command encoder
   at its first draw or dispatch, and applies the pass's pipeline, viewport, scissor, push
@@ -174,6 +175,101 @@ counts every line.
   buffer, none of which Metal keeps for the command buffer, so the narrower set is the
   device's live resources again; and a wait for the unended buffers instead would hold the
   drop for the watchdog's five seconds or more after each loss.
+
+## The pipeline cache
+
+A cache's payload is an `MTLBinaryArchive`: the pipelines the device made or found, compiled, as
+Metal serialised them (`src/archive.rs`). A pipeline is looked for in it first, and one it lacks
+is compiled and added.
+
+- **The identity** it is sealed under is five parts with a NUL between two: the tag
+  `lactose-rhi-metal`, the system's version string (`NSProcessInfo`), the device's name, its
+  highest Apple GPU family and its architecture's name (`MTLDevice.architecture`). An archive
+  holds code one system's compiler made for one GPU, and Metal does not promise to refuse
+  another's. `open_cache` checks the request's bytes, their length, their checksum and then
+  their identity, before any of them reach a file or Metal. The system's string follows the
+  user's language in an app bundle with localisations, so a change of language there costs one
+  cold start; a binary outside a bundle, as the client is now, always gets the English one.
+- **Under shader validation there is no archive**: none is made, opened, added to or written.
+  Metal can crash as it opens one then, and of one it wrote then the next process finds no
+  pipeline (the Metal spike's item 7). Shader validation counts as on unless
+  `MTL_SHADER_VALIDATION` is absent, empty or `0` and `METAL_DEVICE_WRAPPER_TYPE`, whose `4`
+  and `5` turn it on whatever the first says, is absent, empty, `0` or `1`, both read once as
+  the device is made; any other value of either may be on. `pipeline_cache` then gives the
+  seal of an empty payload. A caller that stores it over a warm cache loses that cache.
+- **The private directory.** Metal opens and writes an archive by a file's name alone, so
+  whoever can change the file between the seal's check and Metal's read chooses what Metal
+  parses. The files go in the per-user temporary directory, asked of the C library
+  (`confstr`, `_CS_DARWIN_USER_TEMP_DIR`) and never of `TMPDIR`, which is the environment's
+  to set. `DIRHELPER_USER_DIR_SUFFIX` can still move it to a directory inside that one, which
+  the same check covers. It must be a directory and no link, the effective user's, with no
+  permission for anyone else; the directories above it are not checked. Where it is not, the
+  device is made and keeps no archive for its life, and `pipeline_cache` is an error of kind
+  `Io`, so that a caller keeps the cache it has.
+- **The copy.** An opened payload is written to a file made new there (`O_CREAT | O_EXCL`), of
+  mode 0600, named with the process's id and 64 random bits, and read by Metal from it. The
+  copy is removed as soon as the archive is made, before the constructor returns: Metal keeps
+  the file open, and found every pipeline of a 6 MB archive with the copy removed, or
+  overwritten in place, before the first lookup (M1, macOS 27.2.1; `SAFETY.md`, "The binary
+  archive"). So a second device of the process, made while the first lives or after it was
+  lost and leaked, has a copy of its own, already gone. A process killed or aborted between
+  the two leaves its copy behind, readable by its user alone; the system clears the directory
+  in its own time, and no process here removes another's.
+- **Hits and misses.** On a device started from an archive (`Loaded`, of a payload that is not
+  empty), each pipeline is first asked for with `MTLPipelineOptionFailOnBinaryArchiveMiss`: made,
+  its stages are `stage_hits`; refused, they are `stage_misses`, and the pipeline is compiled and
+  added. Metal looks for the pipeline's functions and not for the pipeline, so one never added is
+  a hit where the archive holds the code of each: a draw of a held vertex stage and no fragment
+  stage, say. On any other device nothing is counted, since Metal says nothing.
+- **Writing.** Metal does not write an archive that gained nothing since it was last in a file:
+  it moves that file to the new name, and fails where it is gone. Nor can Metal be relied on to
+  write an archive that was in a file and gained a draw sharing a stage with one it holds.
+  Whether it does depends on the code, and on whether a process with no validator had compiled
+  that code before (M1, macOS 27.2.1); where it fails, the archive is left empty. So the archive
+  looked in is never written. A new one is made of the pipelines this device made or found, their
+  code taken from the old, and takes its place once it is written. The device keeps the bytes it
+  was given or last wrote, in memory, and gives them back until a pipeline is added, so a cold
+  device that has written its cache looks for each pipeline too, and only one not found is added.
+  The new archive goes to a second such file, which is read back without following a link (a
+  regular file of the user's under one name, of at most 64 MiB) and removed. Before a device
+  makes its first pipeline its cache is the seal of an empty payload, which starts another
+  `Loaded`, holding nothing.
+- **What a write keeps** is what this device made or found, and no more: a pipeline the cache
+  held and the device never asked for leaves it then, so a cache does not grow with each edit
+  of a shader. Two configurations that share one cache file and each miss a pipeline drop
+  each other's at each write. The device keeps the descriptor of each creation for this, a
+  destroyed pipeline's and one made twice among them: about 52 KB of memory each on the M1, 3
+  MB for the lit renderer's 58, which a device that makes and destroys pipelines without end
+  would run out of.
+- **What Metal leaves behind.** Each archive it writes leaves a directory on the disk after the
+  process has ended, in `com.apple.gpuarchiver` under the per-user cache directory. It grows
+  with the archive: 0.3 to 0.8 MB for one of a few pipelines, 2.6 MB for the lit renderer's 58
+  (M1, macOS 27.2.1). It is Metal's: no option or order of release was found that has
+  Metal remove it or put it elsewhere, and this backend does not touch it. A start that finds
+  every pipeline writes nothing and leaves none, and neither does a write that Metal fails.
+- **What fails.** Bytes that fail a check, an archive Metal refuses, one given under shader
+  validation, and one there is no private directory to open from all start the cache
+  `Rejected`, with no message and no error. A pipeline Metal will not add is made all the
+  same, and the next process compiles it again. A write that fails is an error of kind `Io`,
+  which holds Metal's domain and code and not its text, since that names files under the user's
+  directories; it leaves the archive and the kept bytes as they were, and the next call makes
+  its archive anew. Past 64 MiB the error is `ResourceExhausted`, naming the size, at every call
+  of that device, each of which writes the archive again: the caller keeps the file it has, and
+  each start compiles what that file lacks until a device makes fewer pipelines.
+- **Against Apple's advice.** `MTLBinaryArchive.h` recommends against updating an archive at run
+  time in a shipping app, for what damage, storage and errors kept in it then ask for, and for
+  archives filled in development and shipped as an asset. This backend does it all the same:
+  nothing else in Metal gives a cache whose hits are known, which the contract counts, and the
+  pipelines are the engine's own, made from cooked libraries. Where any of it fails the pipelines
+  are compiled from their libraries, through the cache the system keeps for every app, as they
+  would be with no archive.
+
+The archive's cost beside the compile, by the lane's probe on the M1: 0.5 to 0.9 ms to open one
+of 43 kB, 0.03 to 0.5 ms for a pipeline found, 0.06 ms to add one just made, and as much to add
+one again to a new archive, its code taken from the old; 8 to 18 ms to write one of 43 to 54 kB,
+0.5 s one of 3.6 MB and 0.8 s one of 6 MB. A write of the lit renderer's 58 pipelines, 3.8 MB,
+takes 0.29 to 0.31 s with the new archive's making (three runs, the release build, load average
+8).
 
 ## The layer's threads
 
@@ -311,16 +407,24 @@ The six items the contract's "The display-time report" asks of each backend:
 `Shared::records` holds every record (`src/records.rs`) and each queue's submits in flight. The
 order is: a queue's lock or the heap's, never both and never two queues', the present queue's
 among them; then the records'; then one entry's, a handle's in a table or a heap slot's. The
-display-time record's lock and the test switches' are leaves, taken under no other and holding
-none. Recording takes one entry's lock alone, once for each handle between resets, and never
-the records'; the count of a queue's command buffers is an atomic. A queue's lock is held
-across a submit's encoding and its commits, a present's `presentDrawable:` among them, and the
-heap's across a read of the queues, which reads command buffers' status and drops the submits
-found ended, and across a sampler's making. No lock is held across a wait, `nextDrawable` or
-the caller's closure, but the present hook of the `swapchain-copies` feature, which a window
-test sets to run under the present queue's lock, and neither the records' lock nor an entry's
-across a driver call or a read of a command buffer's status: a host write and read lend their
-range under the records' lock, copy with none held, and clear the range in a second hold.
+display-time record's lock, the test switches' and the binary archive's are leaves, taken under
+no other and holding none. The archive's is held across the driver calls that use it, since
+threads that share an `MTLBinaryArchive` with no lock crash inside Metal under API validation
+(`SAFETY.md`, "Objects of one thread at a time"): a pipeline's lookup, its compile and its add,
+and the making of a new archive and its serialise. So a device that keeps an archive makes its
+pipelines one at a time (48 small compute pipelines on four threads took 254 to 335 ms, and 101
+to 117 ms on a device with none, on the M1), and a thread that makes one waits while another
+writes the cache; making a pipeline is setup, and no frame records or submits under this lock. A
+stage's library is made before it is taken.
+Recording takes one entry's lock alone, once for each handle between resets, and never the
+records'; the count of a queue's command buffers is an atomic. A queue's lock is held across a
+submit's encoding and its commits, a present's `presentDrawable:` among them, and the heap's
+across a read of the queues, which reads command buffers' status and drops the submits found
+ended, and across a sampler's making. No lock is held across a wait, `nextDrawable` or the
+caller's closure, but the present hook of the `swapchain-copies` feature, which a window test
+sets to run under the present queue's lock, and neither the records' lock nor an entry's across
+a driver call or a read of a command buffer's status: a host write and read lend their range
+under the records' lock, copy with none held, and clear the range in a second hold.
 `SAFETY.md`, "Locks", lists each lock and the calls that take it.
 
 The drop that waits is the device's last holder's (the device or an encoder): it waits for
@@ -369,7 +473,11 @@ review's mutant was caught in 3, 1, 1 and 0 of 8 rounds over four runs, under AP
 validation alone in 8 of 8. The renderer's cull at each station runs a second time too,
 after the renderer's binary's pass: a workgroup-memory race the shader compiler once put in
 its MSL is hidden by shader validation (`lactose-renderer`'s README, "The scene's shader
-interface").
+interface"). And what needs a binary archive, which is not made under shader validation, runs
+again there: the suite's `sealed_cache_round_trips`,
+`cache_corrupt_truncated_or_foreign_starts_empty` and `warm_cache_hits_every_stage`, the four
+of `tests/archive.rs` and the two of `src/archive.rs` that have something to show of one, and
+the renderer's pipelines made cold and warm.
 
 - `tests/conformance.rs`: every case of `lactose-rhi-api`'s suite, one test each, under the
   capabilities the device reports. The contract cases make their pipelines of the suite's
@@ -417,25 +525,50 @@ interface").
   queue held at its bound, whose next encoder and next submit are refused, not blocked, and
   whose submits are taken again once a place comes back; and 2,000 submits from four threads
   on both queues, each waiting for a point of the other queue, none lost.
+- `tests/archive.rs`, over the suite's cooked metallibs: a second process, given the first's
+  cache, finds every one of its six pipelines (draws into one target, with depth and into two,
+  two kernels, and one given a constant) and misses the last with another constant, which a
+  third process finds in what the second wrote, each child with `TMPDIR` set to a directory
+  others can read; a loaded cache that gains a draw sharing a stage with one it holds, by its
+  vertex stage, its colour format or its write mask, and then a second, written each time and
+  every pipeline found in it, and a draw with no fragment stage counted as one; a cache with a
+  byte flipped, cut short, or sealed under an identity with
+  any one of its five parts changed starts `Rejected`, the six pipelines made from their
+  metallibs and a dispatch read back; the first 1,000 bytes of an archive, sealed again, which
+  Metal refuses, start it `Rejected` too, in a child; four threads that make pipelines while
+  another writes the cache over and over, the last cache holding every one; and under shader
+  validation, an archive another process wrote not opened, and none written.
 - In `src/`: the records' checks and fixed interleavings (`records.rs`), the handle table's
   drops outside its entry lock and a race of its generations on threads (`table.rs`), the
-  holders' count (`holders.rs`), the waits' slices (`wait.rs`), a constant's size, the write
-  mask and the cache's seal (`pipeline.rs`), and a dispatch's limit, an integer clear, a
-  copy's rows and the overlap of two regions (`encoder.rs`), and the GPU-time reading's
-  decision over the records and each queue's kept intervals (`timing.rs`): a frame's span,
-  each refusal, the pending submit on either queue, a submit stamped and not yet kept, the
-  overlap from the other queue and the window on both; and on a device, Metal's blocking
-  past a queue's bound, a completed submit's command buffers released on a thread with no
-  pool, completed command buffers still held taking no place in a queue's bound (`SAFETY.md`,
-  "Committed command buffers"), the GPU time of the encoders' command buffers alone, the head
-  left out, a frame beside a submit stamped and not kept refused, and a lost device's
-  reading refused (`device.rs`); the display-time record's drain, a present the display never
-  took left out, each report once in increasing id, and the latest 64 kept (`display.rs`); a
-  window that is not AppKit's, or a request off the main thread, refused before any layer is
-  made (`surface.rs`); and on a device, the drawable cap read back from the layer, and each
-  present submitted on the present queue and none on the graphics queue (`swapchain.rs`). The
-  nightly job runs those of `records.rs`, `table.rs`, `holders.rs`, `wait.rs`, `timing.rs` and
-  `display.rs` under Miri on Linux ("What Miri covers" in `SAFETY.md`).
+  holders' count (`holders.rs`), the waits' slices (`wait.rs`), the cache's identity, each of
+  its parts told from the others, and the values of the two variables that count as shader
+  validation on (`cache.rs`), the private directory's and file's owner, mode and kind, with a
+  taken name, a link, a directory others can reach and another user's refused, and the bound
+  of what is read back (`archive.rs`), a constant's size, the write mask and what a lookup
+  asks of Metal (`pipeline.rs`), and a dispatch's limit, an integer clear, a copy's rows and
+  the overlap of two regions (`encoder.rs`), and the GPU-time reading's decision over the
+  records and each queue's kept intervals (`timing.rs`): a frame's span, each refusal, the
+  pending submit on either queue, a submit stamped and not yet kept, the overlap from the
+  other queue and the window on both; and on a device, Metal's blocking past a queue's bound,
+  a completed submit's command buffers released on a thread with no pool, completed command
+  buffers still held taking no place in a queue's bound (`SAFETY.md`, "Committed command
+  buffers"), the GPU time of the encoders' command buffers alone, the head left out, a frame
+  beside a submit stamped and not kept refused, and a lost device's reading refused
+  (`device.rs`); the archive's files, one a load and one a write that has something to write,
+  each gone once Metal has read or written it, over two devices alive at once and a third
+  made after one was lost and leaked, and none made for bytes that fail a check, in a
+  directory others can reach or under shader validation; what a cache is sealed under, and
+  the reflection of a pipeline found; the archive's lock held at each use of a descriptor,
+  which names no archive after a creation or a write, done or failed; a write that fails, by
+  its directory or by Metal, after which the next holds every pipeline made or found; and an
+  archive's errors, which name no path (`archive.rs`); the display-time record's drain, a
+  present the display never took left out, each report once in increasing id, and the latest
+  64 kept (`display.rs`); a window that is not AppKit's, or a request off the main thread,
+  refused before any layer is made (`surface.rs`); and on a device, the drawable cap read
+  back from the layer, and each present submitted on the present queue and none on the
+  graphics queue (`swapchain.rs`). The nightly job runs those of `records.rs`, `table.rs`,
+  `holders.rs`, `wait.rs`, `timing.rs`, `cache.rs` and `display.rs` under Miri on Linux
+  ("What Miri covers" in `SAFETY.md`).
 - The window: `lactose-platform`'s `tests/window.rs` runs its swapchain cases on this
   backend's window device too, under Metal's validators, three of them its own: an acquire
   held where `nextDrawable` would wait, which holds no lock; a present that holds its queue,

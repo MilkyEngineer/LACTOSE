@@ -952,6 +952,13 @@ so each writes its report.
    Of `lactose-terrain`'s `integration` binary it names the held frame, whose copy reads a
    staging slot the host would write again were the slot freed before the frame's point
    (`crates/terrain/README.md`, "Proof").
+   And it names the tests that have something to show of a binary archive, which
+   `lactose-rhi-metal` neither opens nor writes under shader validation
+   (`crates/rhi-metal/README.md`, "The pipeline cache"): the suite's three cases of the pipeline
+   cache, that crate's five of the archive in its `integration` binary and six of it in its
+   library, and the renderer's pipelines made cold and warm. A test that says it skipped fails in
+   this pass, which is there for what it shows. Every process of the step is run with
+   `METAL_DEVICE_WRAPPER_TYPE` cleared, which turns Metal's validators on beside the settings.
 
    Every test binary of the Metal and Vulkan steps, and of `measure`'s canaries, is run from
    a hard link (a copy where the file system cannot link) in `target/gpu/bin/`
@@ -1031,7 +1038,7 @@ so each writes its report.
      `VK_INSTANCE_LAYERS`, `VK_ICD_FILENAMES`, `VK_DRIVER_FILES`, `VK_ADD_DRIVER_FILES`,
      `VK_ADD_LAYER_PATH`, `VK_IMPLICIT_LAYER_PATH`, `VK_ADD_IMPLICIT_LAYER_PATH`,
      `DYLD_LIBRARY_PATH`,
-     `METAL_DEVICE_WRAPPER_TYPE` (which turns Metal's API validation on, as `MTL_DEBUG_LAYER`
+     `METAL_DEVICE_WRAPPER_TYPE` (which turns Metal's validators on, as `MTL_DEBUG_LAYER`
      does), `LACTOSE_VALIDATION_OFF`, `LACTOSE_GPU_ADAPTER`, `LACTOSE_GPU_SHADERS` and
      `LACTOSE_LAG_FIRST_ROUNDS` (which starts every lag's timing elsewhere, for a run by
      hand) and `VK_QUEUE_THREAD_DEFAULT_TIMEOUT` (the layer's wait, below). It

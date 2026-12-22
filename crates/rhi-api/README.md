@@ -861,8 +861,9 @@ is a supertrait of `Encoder` so a backend recovers its own type in a submit.
   else. `rhi-null` has no driver and seals its stage keys, and the suite's and the tests'
   cases seal bytes that no driver is handed.
 - `rhi-metal` writes the opened payload to a private file and loads that, since Metal loads
-  an archive by URL; it neither loads nor returns a cache while shader validation is on
-  (`pipeline_cache` is then empty). The backend names the private file's directory itself,
+  an archive by URL; it makes no archive while shader validation is on, which crashes
+  Metal's load of one: `pipeline_cache` then seals an empty payload, and a payload that is
+  not empty starts the cache `Rejected`. The backend names the private file's directory itself,
   one that only the user can write, since Metal reads the path after the backend's check.
   The request carries no path for it (D167).
 - `stage_hits` and `stage_misses` are what the driver says of its cache. They are

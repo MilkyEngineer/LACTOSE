@@ -3770,8 +3770,14 @@ saved, with the cache's stage hits and misses where the device counts them, in m
 | MoltenVK 1.4.2, no layer | 32.5 | 28.8, 30 hits and 11 misses | 65.6, 83 and 17 | 37.4, 100 and 0 |
 | KosmicKrisp, no layer | 28 | 286.3, 0 and 41 | 851.4, 0 and 100 | 26.5, 100 and 0 |
 
-Native Metal keeps no pipeline cache before `metal-archive`: the cache is its 54-byte
-header and it counts no hits, so its "empty" is the process's alone, with the system's
-shader cache warm from earlier runs. MoltenVK reports hits from an empty cache, which this
-test does not explain; its first process of the day read 488.4 ms for the unlit 24, with the
-same counts.
+Native Metal kept no pipeline cache before `metal-archive`: in the table's run the cache
+was its 54-byte header and it counted no hits, so its "empty" was the process's alone,
+with the system's shader cache warm from earlier runs. With the cache a binary archive
+(lane `metal-archive`, 22 December 2026, native Metal with no validator, the release
+build, load average 7.5 to 8.0), three runs one after another read 36.8 to 44.6 ms unlit
+and empty, 21.6 to 26.4 ms lit and empty, and 13.4 to 13.6 ms lit from the cache, 100
+stage hits and no miss. The cache's bytes after the empty lit load were 3,815,748, and
+writing them, which makes a new archive of the 58, took 0.29 to 0.31 s. Each empty load
+adds its pipelines to the archive as well, so none is to be read against the table's.
+MoltenVK reports hits from an empty cache, which this test does not explain; its first
+process of the day read 488.4 ms for the unlit 24, with the same counts.

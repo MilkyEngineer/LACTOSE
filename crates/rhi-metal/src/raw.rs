@@ -11,7 +11,8 @@ use lactose_rhi_api::{
 };
 use objc2::mutability::IsRetainable;
 use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
+use objc2::runtime::{NSObjectProtocol, ProtocolObject};
+use objc2::sel;
 use objc2_foundation::{NSArray, NSError};
 use objc2_metal::{
     MTLArgumentBuffersTier, MTLBuffer, MTLCommandBuffer, MTLCommandQueue, MTLComputePipelineState,
@@ -89,7 +90,8 @@ unsafe impl<T: Shareable> Sync for Mtl<T> {}
 
 /// A counted Metal object that is not thread-safe, used by one thread at a time: a command
 /// buffer, a command encoder or a render pass's descriptor, which an encoder owns and its
-/// submit borrows.
+/// submit borrows; and, behind the pipeline cache's lock, its binary archive and the
+/// pipelines' descriptors, each given to the cache by the creation that made it.
 pub(crate) struct Owned<T: ?Sized>(Retained<T>);
 
 impl<T: ?Sized> Owned<T> {
@@ -107,8 +109,10 @@ impl<T: ?Sized> Deref for Owned<T> {
 }
 
 // SAFETY: Apple lets a command buffer or a command encoder move between threads as long as one
-// thread uses it at a time; every `Owned` is reached through `&mut` of its encoder or under a
-// lock (`SAFETY.md`, "Objects of one thread at a time"), and its count is atomic.
+// thread uses it at a time, and ties neither a binary archive nor a pipeline's descriptor to a
+// thread; every `Owned` is reached through `&mut` of its encoder, by the creation that made it
+// alone, or under a lock (`SAFETY.md`, "Objects of one thread at a time"), and its count is
+// atomic.
 unsafe impl<T: ?Sized> Send for Owned<T> {}
 
 /// A command buffer committed to a queue, its status read by the thread that reads the
@@ -315,9 +319,19 @@ fn missing(device: &Device) -> Vec<&'static str> {
 
 /// The highest Apple family the device supports, by its number: tried past the binding's
 /// last, since a family's value is 1000 and its number.
-fn apple_family(device: &Device) -> i64 {
+pub(crate) fn apple_family(device: &Device) -> i64 {
     (1..=20)
         .rev()
         .find(|number| device.supportsFamily(MTLGPUFamily(1000 + number)))
         .map_or(0, |number| number as i64)
+}
+
+/// The name of the device's GPU architecture, or nothing on a system older than macOS 14,
+/// whose devices have none.
+pub(crate) fn architecture(device: &Device) -> String {
+    if !device.respondsToSelector(sel!(architecture)) {
+        return String::new();
+    }
+    // SAFETY: a getter the device answers, asked just above, and the name of what it returned.
+    unsafe { device.architecture().name() }.to_string()
 }

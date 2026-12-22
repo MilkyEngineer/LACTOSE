@@ -28,18 +28,29 @@ lactose-rhi-api.workspace = true
 block2.workspace = true
 # The main thread's queue, on which the layer made for an AppKit view leaves the view.
 dispatch.workspace = true
-# `pthread_main_np` before a layer is made for an AppKit view, and the host clock a drawable's
-# `presentedTime` is on (`CLOCK_UPTIME_RAW`).
+# `pthread_main_np` before a layer is made for an AppKit view, the host clock a drawable's
+# `presentedTime` is on (`CLOCK_UPTIME_RAW`), and for the pipeline cache's private files the
+# per-user temporary directory (`confstr`), the effective user (`geteuid`) and the flags that
+# open a file without following a link.
 libc.workspace = true
 # `Retained`, `ProtocolObject`, `autoreleasepool` and `msg_send_id!`, for the calls the binding
 # leaves out or types too narrowly (`newLibraryWithData:error:`, and the pipeline states made
 # with their reflection).
 objc2.workspace = true
-# `NSArray`, `NSString`, `NSError` and `NSRange`, which the binding's calls take and return.
-objc2-foundation = { workspace = true, features = ["NSArray", "NSError", "NSRange", "NSString"] }
+# `NSArray`, `NSString`, `NSError`, `NSRange` and `NSURL`, which the binding's calls take and
+# return, and `NSProcessInfo` for the system's version in the pipeline cache's identity.
+objc2-foundation = { workspace = true, features = [
+    "NSArray",
+    "NSError",
+    "NSProcessInfo",
+    "NSRange",
+    "NSString",
+    "NSURL",
+] }
 # Every driver call. Each feature is a header of the framework the backend calls into.
 objc2-metal = { workspace = true, features = [
     "MTLArgument",
+    "MTLBinaryArchive",
     "MTLBlitCommandEncoder",
     "MTLBuffer",
     "MTLCommandBuffer",

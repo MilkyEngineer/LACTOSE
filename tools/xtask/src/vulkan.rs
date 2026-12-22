@@ -215,6 +215,11 @@ pub const METAL_VALIDATION: [(&str, &str); 4] = [
     ("MTL_SHADER_VALIDATION_REPORT_TO_STDERR", "1"),
 ];
 
+/// The variable Xcode sets, which turns Metal's validators on beside [`METAL_VALIDATION`]: API
+/// validation, and by `4` and `5` shader validation, whatever `MTL_SHADER_VALIDATION` says. A
+/// run clears it, so that its validators are those it names.
+pub const METAL_WRAPPER: &str = "METAL_DEVICE_WRAPPER_TYPE";
+
 /// What Metal's validators each write once on loading into a process, API validation's and
 /// shader validation's, at the end of a line of the system's log.
 pub const METAL_BANNERS: [&str; 2] =
@@ -241,14 +246,22 @@ impl MetalValidators {
         }
     }
 
-    /// The variables cleared from what the process inherits: those of a validator it runs
-    /// without.
+    /// The variables cleared from what the process inherits: [`METAL_WRAPPER`], and those of a
+    /// validator it runs without.
     pub fn cleared(self) -> impl Iterator<Item = &'static str> {
         let without: &'static [(&str, &str)] = match self {
             Self::Both => &[],
             Self::ApiAlone => &METAL_VALIDATION[2..],
         };
-        without.iter().map(|(name, _)| *name)
+        std::iter::once(METAL_WRAPPER).chain(without.iter().map(|(name, _)| *name))
+    }
+
+    /// Gives `command` these validators and no other: their settings, and what they clear.
+    pub fn apply(self, command: &mut Command) -> &mut Command {
+        for name in self.cleared() {
+            command.env_remove(name);
+        }
+        command.envs(self.settings().iter().copied())
     }
 
     /// The banners its validators print ([`METAL_BANNERS`]).
@@ -865,8 +878,8 @@ fn printed(program: &str, args: &[&str], absent: Option<i32>) -> Result<Option<S
 
 /// Variables a run removes from the environment it inherits, before it sets its own: each
 /// would change which layers or drivers load, Metal's validation, or the tests' device or
-/// lags. `METAL_DEVICE_WRAPPER_TYPE`, which Xcode sets, turns Metal's API validation on as
-/// `MTL_DEBUG_LAYER` does; `LACTOSE_GPU_BACKEND`, which the Metal step sets, puts the render
+/// lags. [`METAL_WRAPPER`] turns Metal's validators on, as `MTL_DEBUG_LAYER` does;
+/// `LACTOSE_GPU_BACKEND`, which the Metal step sets, puts the render
 /// crates' device tests on native Metal; `LACTOSE_LAG_FIRST_ROUNDS` starts every lag's timing
 /// from other rounds (rhi-api's `conformance::LagRate`), for a run by hand; the layer's wait
 /// ([`LAYER_TIMEOUT`]), which a GPU-assisted run sets and no other takes from its caller.
@@ -879,7 +892,7 @@ const CLEARED: [&str; 15] = [
     "VK_ADD_LAYER_PATH",
     "VK_IMPLICIT_LAYER_PATH",
     "VK_ADD_IMPLICIT_LAYER_PATH",
-    "METAL_DEVICE_WRAPPER_TYPE",
+    METAL_WRAPPER,
     "LACTOSE_VALIDATION_OFF",
     "LACTOSE_GPU_ADAPTER",
     "LACTOSE_GPU_BACKEND",
@@ -1249,17 +1262,15 @@ pub struct StepOutput {
 }
 
 /// Runs the Metal script, from the repository root `root`, under Metal API and shader
-/// validation ([`METAL_VALIDATION`]).
+/// validation ([`MetalValidators::Both`]).
 ///
 /// # Errors
 /// If `swift` cannot run.
 pub fn metal_step(root: &Path, args: &[&str]) -> Result<StepOutput, String> {
-    let output = Command::new("swift")
-        .current_dir(root)
-        .arg(METAL_SCRIPT)
-        .args(args)
-        .envs(METAL_VALIDATION)
-        .stdin(Stdio::null())
+    let mut command = Command::new("swift");
+    command.current_dir(root).arg(METAL_SCRIPT).args(args).stdin(Stdio::null());
+    let output = MetalValidators::Both
+        .apply(&mut command)
         .output()
         .map_err(|e| format!("cannot run swift: {e}"))?;
     Ok(StepOutput {
@@ -1573,13 +1584,20 @@ pub fn judge_ended(test: &str, ended: &Ended, expected: Option<&[&str]>, metal: 
 
 /// [`judge_ended`] of a test of the Metal step, run under `validators`, with no expected
 /// message: [`METAL_CANARY`]'s test must write its report under both, and
-/// [`METAL_API_CANARY`]'s abort on its assertion ([`judge_api_canary`]).
+/// [`METAL_API_CANARY`]'s abort on its assertion ([`judge_api_canary`]). A test that says it
+/// skipped under API validation alone fails: it is run there again for what it does not show
+/// under both.
 #[must_use]
 pub fn judge_metal(test: &str, ended: &Ended, validators: MetalValidators) -> Verdict {
     if test == METAL_API_CANARY.0 {
         return judge_api_canary(ended, validators);
     }
-    judge_ended_under(test, ended, None, validators.banners())
+    let mut verdict = judge_ended_under(test, ended, None, validators.banners());
+    let skipped = verdict.said.as_deref().is_some_and(|word| word != "passed");
+    if verdict.failure.is_none() && skipped && validators == MetalValidators::ApiAlone {
+        verdict.failure = Some("it skipped, and is run under API validation alone to run".into());
+    }
+    verdict
 }
 
 /// The verdict of [`METAL_API_CANARY`]'s test: it must end on `SIGABRT`, API validation's

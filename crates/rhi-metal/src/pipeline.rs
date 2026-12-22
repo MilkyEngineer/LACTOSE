@@ -1,5 +1,5 @@
 //! Pipelines: the checks a cooked MSL or Metal library stage passes before the driver sees
-//! it, the pipeline state the driver makes from it, and the pipeline cache's sealed bytes.
+//! it, and the pipeline state the driver makes from it or finds in the pipeline cache.
 //!
 //! A stage's library is made from MSL 3.1 source or from a Metal library's bytes, and its
 //! entry is always specialised, so every function constant the caller gives reaches the
@@ -11,24 +11,25 @@ use std::time::Instant;
 
 use lactose_core::{Error, ErrorKind, Result};
 use lactose_rhi_api::{
-    CacheIdentity, CacheStart, Capabilities, ComputePipelineDesc, ConstantValue,
-    GraphicsPipelineDesc, HeapArrayKind, PipelineStats, Rule, ShaderStage, ShaderTarget, StageDesc,
-    WriteMask, check_varyings, open_cache, seal_cache,
+    Capabilities, ComputePipelineDesc, ConstantValue, GraphicsPipelineDesc, HeapArrayKind,
+    PipelineStats, Rule, ShaderStage, ShaderTarget, StageDesc, WriteMask, check_varyings,
 };
 use objc2::msg_send_id;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2_foundation::{NSArray, NSError, NSString};
 use objc2_metal::{
-    MTLBinding, MTLBindingType, MTLColorWriteMask, MTLCompileOptions, MTLComputePipelineReflection,
-    MTLComputePipelineState, MTLDataType, MTLDepthStencilDescriptor, MTLDevice, MTLFunction,
-    MTLFunctionConstantValues, MTLFunctionType, MTLLanguageVersion, MTLLibrary, MTLPipelineOption,
+    MTLBinaryArchive, MTLBinding, MTLBindingType, MTLColorWriteMask, MTLCompileOptions,
+    MTLComputePipelineDescriptor, MTLComputePipelineReflection, MTLComputePipelineState,
+    MTLDataType, MTLDepthStencilDescriptor, MTLDevice, MTLFunction, MTLFunctionConstantValues,
+    MTLFunctionType, MTLLanguageVersion, MTLLibrary, MTLPipelineOption, MTLPixelFormat,
     MTLRenderPipelineDescriptor, MTLRenderPipelineReflection, MTLRenderPipelineState,
 };
 
+use crate::archive::{BinaryArchive, Cache, Descriptor, Made, Stages};
 use crate::convert;
 use crate::device::{ComputeObj, GraphicsObj, Shared};
-use crate::raw::{Device, Mtl, none, refused};
+use crate::raw::{Device, Mtl, Owned, none, refused};
 
 // libdispatch, in libSystem, which every process links: the one way to hand Metal a
 // library's bytes (`newLibraryWithData:error:` takes a `dispatch_data_t`).
@@ -78,39 +79,50 @@ impl Reads {
     }
 }
 
-/// The pipeline cache: its identity alone. Its payload is empty until the binary archive
-/// is built (lane `metal-archive`, decision 5.16's row 263): the sealed bytes round-trip,
-/// and a payload is never parsed.
-pub(crate) struct Cache {
-    identity: Vec<u8>,
-}
-
-impl Cache {
-    /// Opens a request's bytes against the device's identity: `Loaded` for a seal of this
-    /// device's, `Rejected` for any other bytes, `Empty` for none.
-    pub(crate) fn open(adapter: &str, bytes: &[u8]) -> (Self, CacheStart) {
-        let mut identity = b"lactose-rhi-metal\0".to_vec();
-        identity.extend_from_slice(adapter.as_bytes());
-        let start = if bytes.is_empty() {
-            CacheStart::Empty
-        } else if open_cache(bytes, CacheIdentity(&identity)).is_ok() {
-            CacheStart::Loaded
-        } else {
-            CacheStart::Rejected
-        };
-        (Self { identity }, start)
-    }
-
-    /// The cache's bytes, sealed under the device's identity.
-    pub(crate) fn seal(&self) -> Result<Vec<u8>> {
-        seal_cache(CacheIdentity(&self.identity), &[])
-    }
-}
-
-/// Adds a creation to the counts. Metal reports no stage's hit or miss.
-pub(crate) fn count(stats: &mut PipelineStats, start: Instant) {
+/// Adds a creation to the counts, with its stages found in the archive and not.
+pub(crate) fn count(stats: &mut PipelineStats, start: Instant, stages: Stages) {
     stats.pipelines += 1;
+    stats.stage_hits += stages.hits;
+    stats.stage_misses += stages.misses;
     stats.creation += start.elapsed();
+}
+
+/// The options of a creation: always the reflection's bindings, and where it is to `find` its
+/// pipeline in the archive its descriptor names, a failure where that lacks it, which Metal
+/// would otherwise compile without a word.
+fn options(find: bool) -> MTLPipelineOption {
+    if find {
+        MTLPipelineOption(
+            MTLPipelineOption::ArgumentInfo.0 | MTLPipelineOption::FailOnBinaryArchiveMiss.0,
+        )
+    } else {
+        MTLPipelineOption::ArgumentInfo
+    }
+}
+
+/// `archive` as a pipeline's descriptor names the archives it looks in.
+fn archives(archive: Option<&BinaryArchive>) -> Option<Retained<NSArray<BinaryArchive>>> {
+    archive.map(|archive| NSArray::from_slice(&[archive]))
+}
+
+impl Descriptor for Owned<MTLRenderPipelineDescriptor> {
+    fn look_in(&self, archive: Option<&BinaryArchive>) {
+        self.setBinaryArchives(archives(archive).as_deref());
+    }
+
+    fn add_to(&self, archive: &BinaryArchive) -> Made<()> {
+        archive.addRenderPipelineFunctionsWithDescriptor_error(self)
+    }
+}
+
+impl Descriptor for Owned<MTLComputePipelineDescriptor> {
+    fn look_in(&self, archive: Option<&BinaryArchive>) {
+        self.setBinaryArchives(archives(archive).as_deref());
+    }
+
+    fn add_to(&self, archive: &BinaryArchive) -> Made<()> {
+        archive.addComputePipelineFunctionsWithDescriptor_error(self)
+    }
 }
 
 fn invalid(what: impl Into<String>) -> Error {
@@ -278,8 +290,41 @@ fn write_mask(mask: WriteMask) -> MTLColorWriteMask {
     out
 }
 
-/// Checks a graphics pipeline's description and makes it.
-pub(crate) fn graphics(shared: &Shared, desc: &GraphicsPipelineDesc<'_>) -> Result<GraphicsObj> {
+/// The descriptor of a checked graphics pipeline. Only what is returned uses it after: what
+/// Metal autoreleased as it was filled is let go before this returns.
+fn render_descriptor(
+    desc: &GraphicsPipelineDesc<'_>,
+    vertex: &Function,
+    fragment: Option<&Function>,
+    depth: Option<MTLPixelFormat>,
+) -> Owned<MTLRenderPipelineDescriptor> {
+    autoreleasepool(|_| {
+        let made = MTLRenderPipelineDescriptor::new();
+        made.setLabel(Some(&NSString::from_str(desc.label)));
+        made.setVertexFunction(Some(vertex));
+        made.setFragmentFunction(fragment);
+        let attachments = made.colorAttachments();
+        for (at, target) in desc.colour.iter().enumerate() {
+            // SAFETY: `at` is below the device's colour attachments, which `graphics` checked.
+            let attachment = unsafe { attachments.objectAtIndexedSubscript(at) };
+            if let Some(format) = convert::format(target.format) {
+                attachment.setPixelFormat(format);
+            }
+            attachment.setWriteMask(write_mask(target.write_mask));
+        }
+        if let Some(format) = depth {
+            made.setDepthAttachmentPixelFormat(format);
+        }
+        Owned::new(made)
+    })
+}
+
+/// Checks a graphics pipeline's description and makes it, with what the pipeline cache said
+/// of its stages.
+pub(crate) fn graphics(
+    shared: &Shared,
+    desc: &GraphicsPipelineDesc<'_>,
+) -> Result<(GraphicsObj, Stages)> {
     let caps = &shared.caps;
     let device = &*shared.device;
     let vertex_values = stage(caps, &desc.vertex, ShaderStage::Vertex)?;
@@ -342,38 +387,26 @@ pub(crate) fn graphics(shared: &Shared, desc: &GraphicsPipelineDesc<'_>) -> Resu
         }
         _ => None,
     };
-    let made = MTLRenderPipelineDescriptor::new();
-    made.setLabel(Some(&NSString::from_str(desc.label)));
-    made.setVertexFunction(Some(&vertex));
-    made.setFragmentFunction(fragment.as_deref());
-    let attachments = made.colorAttachments();
-    for (at, target) in desc.colour.iter().enumerate() {
-        // SAFETY: `at` is below the device's colour attachments, checked above.
-        let attachment = unsafe { attachments.objectAtIndexedSubscript(at) };
-        if let Some(format) = convert::format(target.format) {
-            attachment.setPixelFormat(format);
-        }
-        attachment.setWriteMask(write_mask(target.write_mask));
-    }
-    if let Some(format) = depth_format {
-        made.setDepthAttachmentPixelFormat(format);
-    }
-    let mut reflection: Option<Retained<MTLRenderPipelineReflection>> = None;
-    let options = MTLPipelineOption::ArgumentInfo;
+    let descriptor = render_descriptor(desc, &vertex, fragment.as_deref(), depth_format);
     // The binding leaves out the calls that return a reflection. The reflection is
     // autoreleased, retained by the call's writeback before the pool ends.
-    let state: core::result::Result<
-        Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-        Retained<NSError>,
-    > = autoreleasepool(|_| {
-        // SAFETY: the selector's arguments are a descriptor, the options, a pointer to an
-        // object pointer the call writes and the error's; the state returned is +1, as `new`
-        // names it.
-        unsafe {
-            msg_send_id![device, newRenderPipelineStateWithDescriptor: &*made, options: options, reflection: &mut reflection, error: _]
-        }
-    });
-    let state = state.map_err(|e| {
+    let make = |descriptor: &Owned<MTLRenderPipelineDescriptor>, find| {
+        let mut reflection: Option<Retained<MTLRenderPipelineReflection>> = None;
+        let state: Made<Retained<ProtocolObject<dyn MTLRenderPipelineState>>> = autoreleasepool(
+            |_| {
+                // SAFETY: the selector's arguments are a descriptor, the options, a pointer to an
+                // object pointer the call writes and the error's; the state returned is +1, as
+                // `new` names it.
+                unsafe {
+                    msg_send_id![device, newRenderPipelineStateWithDescriptor: &**descriptor, options: options(find), reflection: &mut reflection, error: _]
+                }
+            },
+        );
+        state.map(|state| (state, reflection))
+    };
+    let (state, stages) =
+        shared.cache.pipeline(1 + u64::from(fragment.is_some()), descriptor, make);
+    let (state, reflection) = state.map_err(|e| {
         refused("newRenderPipelineStateWithDescriptor:options:reflection:error:", &e)
     })?;
     let reads = match &reflection {
@@ -403,7 +436,7 @@ pub(crate) fn graphics(shared: &Shared, desc: &GraphicsPipelineDesc<'_>) -> Resu
         }
         None => None,
     };
-    Ok(GraphicsObj {
+    let object = GraphicsObj {
         state: Mtl::new(state),
         depth_state,
         cull: convert::cull(desc.cull),
@@ -411,29 +444,56 @@ pub(crate) fn graphics(shared: &Shared, desc: &GraphicsPipelineDesc<'_>) -> Resu
         depth: desc.depth.map(|depth| depth.format),
         inputs,
         reads,
+    };
+    Ok((object, stages))
+}
+
+/// A compute pipeline's state, with the reflection Metal gave of it.
+type ComputeState = (
+    Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    Option<Retained<MTLComputePipelineReflection>>,
+);
+
+/// Makes the state of a kernel through `cache`, `device`'s, with what the cache said of its
+/// stage: from a descriptor, since a state made from a function alone looks in no archive.
+pub(crate) fn compute_state(
+    cache: &Cache,
+    device: &Device,
+    label: &str,
+    function: &Function,
+) -> (Made<ComputeState>, Stages) {
+    let descriptor = autoreleasepool(|_| {
+        let made = MTLComputePipelineDescriptor::new();
+        made.setLabel(Some(&NSString::from_str(label)));
+        made.setComputeFunction(Some(function));
+        Owned::new(made)
+    });
+    cache.pipeline(1, descriptor, |descriptor: &Owned<MTLComputePipelineDescriptor>, find| {
+        let mut reflection: Option<Retained<MTLComputePipelineReflection>> = None;
+        let state: Made<Retained<ProtocolObject<dyn MTLComputePipelineState>>> = autoreleasepool(
+            |_| {
+                // SAFETY: as `graphics`'s call.
+                unsafe {
+                    msg_send_id![device, newComputePipelineStateWithDescriptor: &**descriptor, options: options(find), reflection: &mut reflection, error: _]
+                }
+            },
+        );
+        state.map(|state| (state, reflection))
     })
 }
 
 /// Checks a compute pipeline's description and makes it, with the workgroup its
-/// dispatches take.
-pub(crate) fn compute(shared: &Shared, desc: &ComputePipelineDesc<'_>) -> Result<ComputeObj> {
+/// dispatches take and what the pipeline cache said of its stage.
+pub(crate) fn compute(
+    shared: &Shared,
+    desc: &ComputePipelineDesc<'_>,
+) -> Result<(ComputeObj, Stages)> {
     let values = stage(&shared.caps, &desc.stage, ShaderStage::Compute)?;
     let function = function(&shared.device, &desc.stage, &values, ShaderStage::Compute)?;
     let workgroup = desc.stage.shader.workgroup.unwrap_or([1; 3]);
-    let device = &*shared.device;
-    let mut reflection: Option<Retained<MTLComputePipelineReflection>> = None;
-    let options = MTLPipelineOption::ArgumentInfo;
-    let state: core::result::Result<
-        Retained<ProtocolObject<dyn MTLComputePipelineState>>,
-        Retained<NSError>,
-    > = autoreleasepool(|_| {
-        // SAFETY: as `graphics`'s call, of a function.
-        unsafe {
-            msg_send_id![device, newComputePipelineStateWithFunction: &*function, options: options, reflection: &mut reflection, error: _]
-        }
-    });
-    let state = state.map_err(|e| {
-        refused("newComputePipelineStateWithFunction:options:reflection:error:", &e)
+    let (state, stages) = compute_state(&shared.cache, &shared.device, desc.label, &function);
+    let (state, reflection) = state.map_err(|e| {
+        refused("newComputePipelineStateWithDescriptor:options:reflection:error:", &e)
     })?;
     // SAFETY: a getter of the reflection the call returned.
     let reads =
@@ -445,7 +505,7 @@ pub(crate) fn compute(shared: &Shared, desc: &ComputePipelineDesc<'_>) -> Result
             "a workgroup of {invocations} invocations, past the pipeline's {max}"
         )));
     }
-    Ok(ComputeObj { state: Mtl::new(state), workgroup, reads })
+    Ok((ComputeObj { state: Mtl::new(state), workgroup, reads }, stages))
 }
 
 #[cfg(test)]
@@ -468,24 +528,12 @@ mod tests {
         assert_eq!(write_mask(WriteMask::NONE), MTLColorWriteMask::None);
     }
 
+    /// Metal gives the reflection of a pipeline it finds on the M1 (macOS 27.2.1) though it is
+    /// not asked for, so no pipeline shows that a lookup asks.
     #[test]
-    fn a_seal_of_the_devices_identity_loads_and_any_other_bytes_are_rejected() {
-        let (cache, start) = Cache::open("Apple M1", &[]);
-        assert_eq!(start, CacheStart::Empty);
-        let sealed = cache.seal().expect("sealed");
-        assert_eq!(Cache::open("Apple M1", &sealed).1, CacheStart::Loaded);
-        assert_eq!(Cache::open("Apple M2", &sealed).1, CacheStart::Rejected);
-        assert_eq!(Cache::open("Apple M1", &sealed[..sealed.len() - 1]).1, CacheStart::Rejected);
-    }
-
-    /// A cache another backend sealed, as the client's file of one backend would be if given
-    /// to the other, starts this device's empty, with no error: `lactose-rhi-vulkan`'s identity
-    /// is the vendor's and device's ids and the driver's cache UUID, 24 bytes, and its payload
-    /// the driver's.
-    #[test]
-    fn a_cache_another_backend_sealed_is_rejected() {
-        let vulkan = [0x6b_u8; 24];
-        let sealed = seal_cache(CacheIdentity(&vulkan), &[1, 2, 3, 4]).expect("sealed");
-        assert_eq!(Cache::open("Apple M1", &sealed).1, CacheStart::Rejected);
+    fn a_lookup_asks_for_the_reflection_and_to_fail_on_a_miss() {
+        let reflection = MTLPipelineOption::ArgumentInfo.0;
+        assert_eq!(options(false).0, reflection);
+        assert_eq!(options(true).0, reflection | MTLPipelineOption::FailOnBinaryArchiveMiss.0);
     }
 }

@@ -37,9 +37,9 @@ use lactose_renderer::{
 };
 use lactose_rhi_api::{
     AddressMode, BufferCopy, BufferDesc, BufferHandle, BufferImageCopy, BufferState, BufferUsage,
-    Device, DeviceRequest, Extent, Filter, HEAP_SLOTS_DEFAULT, ImageDesc, ImageHandle, ImageMemory,
-    ImageState, ImageUsage, MemoryClass, PipelineStats, Rect, SAMPLERS_DEFAULT, SamplerDesc,
-    Sharing, TimelinePoint,
+    CacheStart, Device, DeviceRequest, Extent, Filter, HEAP_SLOTS_DEFAULT, ImageDesc, ImageHandle,
+    ImageMemory, ImageState, ImageUsage, MemoryClass, PipelineStats, Rect, SAMPLERS_DEFAULT,
+    SamplerDesc, Sharing, TimelinePoint,
 };
 use lactose_task::{Executor, JobContext};
 
@@ -1368,11 +1368,18 @@ fn device_from(sink: &Arc<Kept>, cache: Vec<u8>) -> Arc<dyn Device> {
 /// `with_g_buffer` given the lighting makes 34 pipelines more than without it, at load,
 /// and 100 frames after make none; read cold, on a device whose cache starts empty, and
 /// warm, on one whose cache starts from the first's. The counts, the creation times and the
-/// cache's hits and misses are printed.
+/// cache's hits and misses are printed. On native Metal, whose hits are known, the warm load
+/// finds every stage, but under shader validation, where no cache is kept.
 #[test]
 #[ignore = "needs a GPU; run by `cargo xtask gpu`"]
 fn the_pipelines_are_made_at_load_cold_and_warm() {
     const TEST: &str = "the_pipelines_are_made_at_load_cold_and_warm";
+    let off = |name: &str, off: &[&str]| {
+        std::env::var_os(name).is_none_or(|value| off.iter().any(|off| value == *off))
+    };
+    let archived = on_metal()
+        && off("MTL_SHADER_VALIDATION", &["", "0"])
+        && off("METAL_DEVICE_WRAPPER_TYPE", &["", "0", "1"]);
     let sink = Arc::new(Kept::default());
     let executor = executor(2);
     let mut cache = Vec::new();
@@ -1391,6 +1398,12 @@ fn the_pipelines_are_made_at_load_cold_and_warm() {
             after.stage_misses - before.stage_misses,
         );
         counts.push(count);
+        if what == "warm" && archived {
+            // Every stage of the 58: two of each of 42, and one of each of the other 16.
+            let hits = after.stage_hits - before.stage_hits;
+            let misses = after.stage_misses - before.stage_misses;
+            assert_eq!((after.cache, hits, misses), (CacheStart::Loaded, 100, 0));
+        }
         drop(renderer);
         if lights.is_some() {
             // Made before the job, as `run` makes its rigs.

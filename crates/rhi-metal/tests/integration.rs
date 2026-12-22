@@ -8,6 +8,7 @@
 #![cfg(target_os = "macos")]
 #![forbid(unsafe_code)]
 
+mod archive;
 mod conformance;
 mod device;
 mod threads;

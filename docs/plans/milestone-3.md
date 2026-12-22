@@ -119,7 +119,7 @@ the ones this plan already knows a lane for, so that pass can cite it.
 | 258 | `lactose-asset`'s test `locking::no_queued_read_runs_after_the_drop` | Done | |
 | 261 | A FIFO's end of file on macOS | Done | |
 | 262 | `lactose-app-client`'s `PipelineCache` trusts the directory | Lane `cache-file`, milestone 2's | Merges after the hash (D167). It is not counted in section 3 |
-| 263 | `lactose-rhi-metal`'s private copy of the pipeline cache | `metal-archive` | `SAFETY.md`, the owner-and-mode test, and when the copy is removed |
+| 263 | `lactose-rhi-metal`'s private copy of the pipeline cache | Done | |
 
 Rows gated at milestone 2 with a half that waits for `rhi-metal` or for the GPU scene. Each stays
 milestone 2's to close or re-gate; this plan names where the waiting half lands.
