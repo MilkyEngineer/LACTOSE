@@ -94,8 +94,10 @@ pub struct Walker {
     /// Ticks added to the world's tick: where in the schedule and on the circle it is.
     #[field(id = 3)]
     pub phase: u32,
-    /// The ticks on which its ray did not hit its region's collision, saturating. State, so
-    /// that a run in which a walker lost the ground hashes unlike one in which none did.
+    /// The ticks on which its region's collision was bound and its ray did not hit it,
+    /// saturating. State, so that a run in which a walker lost the ground hashes unlike one in
+    /// which none did. A tick with no collision bound is not counted: every load of the region
+    /// has one, so a count of it would tell a resumed world from the one that saved it.
     #[field(id = 4)]
     pub misses: u32,
     #[field(padding)]
@@ -127,8 +129,9 @@ impl Walker {
 
     /// Where the walker stands at `tick`, y zero, facing the way it walks. It takes one step
     /// on each walking tick, a quarter of the circle a cycle, and none on another. No state
-    /// accumulates, so a rollback, a load and a full pass place it where an unbroken run
-    /// does. At the tick's wrap it jumps, since a lap does not divide 2^32.
+    /// accumulates, so a rollback, a load and a full pass give it the x, z and yaw an
+    /// unbroken run does; its height is the mover's. At the tick's wrap it jumps, since a lap
+    /// does not divide 2^32.
     fn place(&self, tick: u32) -> Transform {
         let lap = tick.wrapping_add(self.phase) % (LAP * CYCLE);
         let walked = lap / CYCLE * WALK_TICKS + (lap % CYCLE + 1).min(WALK_TICKS);
@@ -162,8 +165,10 @@ fn drive_walkers(ctx: Ctx, walker: &Walker, params: Mut<AnimParams>) {
 
 /// Places each walker: x, z and the yaw from its row and the tick, and y from a ray straight
 /// down onto its region's collision, in the state the last step left. A hit of anything else
-/// and no hit are a miss, which leaves y and is counted. After `sketch::orbit` because both
-/// write `Transform` and a schedule orders two writers; no row has both.
+/// and no hit leave y as the row has it, and are a miss where that collision is bound. On the
+/// tick that loads the region it is not yet, so a resumed walker stands for that tick at the
+/// height it was saved at. After `sketch::orbit` because both write `Transform` and a schedule
+/// orders two writers; no row has both.
 #[system(
     name = "game_sim::move_walkers",
     worlds = [server, prediction],
@@ -176,7 +181,9 @@ fn move_walkers(ctx: Ctx, physics: Res<Physics>, walker: Mut<Walker>, transform:
         Some(point) => placed.translation = point,
         None => {
             placed.translation.y = transform.translation.y;
-            walker.misses = walker.misses.saturating_add(1);
+            if physics.collision(ctx.region()).is_some() {
+                walker.misses = walker.misses.saturating_add(1);
+            }
         }
     }
     transform.set_if_neq(placed);
@@ -213,8 +220,9 @@ pub fn register_systems(registration: &mut Registration) {
 /// spawns the player's row as [`crate::sessions`] does, at every join, and then the region's
 /// content where the join's region holds no [`Walker`] yet: [`WALKERS`] walkers in index
 /// order, sixteen lights and the camera's target, each under a key from
-/// `World::allocate_net_id`. A leave is [`crate::sessions`]' too: the content is the region's,
-/// not the player's, and stays.
+/// `World::allocate_net_id`. A region whose table lacks the walk's assets gets the crowd all the
+/// same, and the world's asset failures are what report it. A leave is [`crate::sessions`]' too:
+/// the content is the region's, not the player's, and stays.
 #[must_use]
 pub fn sessions() -> Box<dyn SessionApplier> {
     Box::new(Sessions { players: crate::sessions() })
@@ -299,6 +307,8 @@ fn light(index: u32) -> (Transform, Light) {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use lactose_ecs::{ClaimedBy, RegionConfig, RegionMode, WorldKind};
     use lactose_present_api::LightKind;
     use lactose_sim::{Simulation, SimulationBuilder, StreamingAnchor};
@@ -330,6 +340,12 @@ mod tests {
         keys
     }
 
+    /// Whether `at` is inside the walkers' square, whatever its height.
+    fn over_the_square(at: Vec3) -> bool {
+        let edges = CELL.map(|cell| corner(cell)..corner(cell + 1));
+        edges[0].contains(&at.x) && edges[1].contains(&at.z)
+    }
+
     /// Every walker, at each tick of two laps.
     fn each_tick(mut check: impl FnMut(&Walker, u32)) {
         for index in 0..WALKERS {
@@ -355,6 +371,10 @@ mod tests {
         let walkers = keys::<Walker>(world);
         let index = |&key: &StableKey| world.get::<Walker>(key).unwrap().index;
         assert!(walkers.iter().map(index).eq(0..WALKERS), "the keys' order is the indices'");
+        let phases: BTreeSet<u32> =
+            walkers.iter().map(|&key| world.get::<Walker>(key).unwrap().phase).collect();
+        assert_eq!(phases.len(), walkers.len(), "no two are at one place in the schedule");
+        assert!(phases.last() < Some(&(LAP * CYCLE)), "and each phase is a place in it");
         for &key in &walkers {
             let walker = world.get::<Walker>(key).unwrap();
             assert_eq!(*walker, Walker::new(walker.index));
@@ -375,7 +395,10 @@ mod tests {
         let spots =
             lights.iter().filter(|&&key| world.get::<Light>(key).unwrap().kind == LightKind::Spot);
         assert_eq!(spots.count(), 8);
-        assert_eq!(keys::<CameraRig>(world).len(), 1);
+        let rigs = keys::<CameraRig>(world);
+        assert_eq!(rigs.len(), 1);
+        let target = world.get::<Transform>(rigs[0]).unwrap().translation;
+        assert!(over_the_square(target), "the camera's target: {target:?}");
         assert_eq!(world.entities_in(REGION).count(), 1 + 256 + 16 + 1);
     }
 
@@ -461,17 +484,15 @@ mod tests {
         });
     }
 
-    /// The spot shines straight down, and every light is inside the square, above the ground.
+    /// The spot shines straight down, and every light is inside the square at the ray's height,
+    /// which the session's module holds above the ground.
     #[test]
     fn the_lights_are_over_the_square() {
         let forward = Vec3::new(Scalar::ZERO, Scalar::ZERO, -Scalar::ONE);
         for index in 0..LIGHTS {
             let (at, light) = light(index);
-            let edges = CELL.map(|cell| (corner(cell), corner(cell + 1)));
-            for (value, (low, high)) in [at.translation.x, at.translation.z].into_iter().zip(edges)
-            {
-                assert!(low < value && value < high);
-            }
+            assert!(over_the_square(at.translation), "light {index}: {:?}", at.translation);
+            assert_eq!(at.translation.y, RAY_HEIGHT, "light {index}");
             if light.kind == LightKind::Spot {
                 assert!((at.rotation * forward).y < Scalar::from_f64(-0.999));
             }

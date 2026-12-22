@@ -66,8 +66,8 @@ terrain (D190; "The walk"). The game arrives at milestone 5 (section 22).
 `walkers` of `tools/scene-gen`, and criterion 5(a) of the milestone 3 plan is its recorded
 session, in `crates/app/tests/characters.rs`.
 
-- **Registration.** A `Game` lists the sketch's registration and then the walk's, with
-  `walk::sessions` as its applier. The walk needs the sketch's: its applier spawns the
+- **Registration.** A `Game` lists the sketch's registration and the walk's, in either order,
+  with `walk::sessions` as its applier. The walk needs the sketch's: its applier spawns the
   player's `Counter` through `sessions`, and `game_sim::move_walkers` is ordered after
   `game_sim::orbit`, since both write `Transform` in `Stage::Simulation` and a schedule orders
   two writers. A world with the walk's registration alone fails to build. `orbit` is
@@ -81,11 +81,14 @@ session, in `crates/app/tests/characters.rs`.
   `Leave` despawns none of it.
 - **The ground is constants.** A world tells an applier no metres, so `CELL` and `SIDE` state
   the square, and the session's module holds them equal to what the scene cooks. A join in
-  another region spawns the crowd at the same places, where its rays miss.
+  another region spawns the crowd at the same places, where its rays miss. If that region's
+  table lacks the walk's assets the join is not refused: the world's asset failures, one for
+  each asset the rows name, are what report it.
 - **The schedule is a function of the row and the tick.** At `cycle_tick` a walker walks below
   180, stands from there, and is asked to wave at 200. It goes round a circle of two metres in
   four cycles, a step on each walking tick alone; its x, z and yaw follow from the steps taken,
-  so a rollback, a load and a full pass place it where an unbroken run does.
+  so a rollback, a load and a full pass give it those an unbroken run does. Its y is the
+  mover's, and differs on the tick of a load ("A load", below).
 - **The trigger is set only in idle.** A trigger is spent by the next advance that tries
   transitions, whether one takes it or not, and `walk` has no transition for the wave. So the
   wave is asked for twenty ticks after the walk's end, and its ninety end before the next
@@ -97,10 +100,18 @@ session, in `crates/app/tests/characters.rs`.
   the group `WALKER` out, so a ray that starts over a capsule passes through it. The mover's
   write stands through the solver's step: nothing else moves a kinematic body.
 - **A miss** is a ray that hits nothing or anything but its region's collision
-  (`collision_key`). The walker keeps its y, takes its x and z, and counts it in `misses`,
-  which is hashed. A query answers from the last step's state, so a crowd spawned as its region
-  loads misses on its first tick, before the step that binds the collision, and on no later
-  one.
+  (`collision_key`), on a tick on which that collision is bound (`Physics::collision`). The
+  walker keeps its y, takes its x and z, and counts it in `misses`, which is hashed. A region
+  whose collision was refused or is not in its table has none bound, so its walkers keep their
+  y and count nothing: `Physics::collision_refusal` is what reports a refusal, and the session
+  asserts at every counted tick that the collision is bound.
+- **A load** costs one tick of the ground. A query answers from the last step's state, and the
+  mover runs before the physics sync that binds the collision, so on the tick that loads its
+  region a walker takes its x and z and keeps the y of its row: the one it was spawned or
+  saved with. No miss is counted, since every load has such a tick. So after a resume, against
+  the world that was not reloaded, y may differ for that tick and `Velocity`, which the solver
+  takes from two ticks' roots, for that one and the next; every discrete column is equal
+  throughout, `misses` among them, and the world hashes are equal from the third tick.
 - **The walk reads no contact.** A kinematic body and a bound collision make no contact pair,
   and the bound below does not depend on that: it is the ray's arithmetic alone.
 
@@ -117,11 +128,24 @@ to evaluate one plane, counted from the code in units of `2^-52`.
   normal whose y is 1 in magnitude, so parry's `d` is one and `toi` is its `t`; the hit's x and
   z are the ray's; and the ray's inclusive test of a triangle agrees with the tile's choice of
   one, or on the diagonal gives the neighbour's plane, equal there to the same roundings.
-- **The cast**, `t = ap · n` and `Y0 - t`: `1.5 |Y0| + 2M + 6D`.
-- **`HeightTile::height`**: `3.5M + side · D`, the second term from `x` less the tile's origin,
-  which is zero for this square.
-- **The sum** is `1.5 |Y0| + 5.5M + (6 + side) D`, under `5.5 S`. The constant 16 is nearly
-  three times that. There is no fused multiply-add in either path.
+- **How it is counted.** Each operation adds half a unit of its own result, and the errors it
+  is given are carried on; products of errors are dropped. It assumes the triangles' vertices
+  in the order `HeightTile::collision` lists them, `v00` first, which the solver's build keeps;
+  parry's dot product summed x, y, z; `|Y0| > M`, which the session asserts; and no fused
+  multiply-add, of which neither path has one.
+- **The cast**: `ap.y = Y0 - h00` and each sum of `t = ap · n` over it are at most
+  `0.5 (|Y0| + M)`, three in all; the sample differences in `n.x` and `n.z`, their products and
+  the one sum they can enlarge are at most `4D`; and `Y0 - t` is a height, `0.5M`. Together
+  `1.5 |Y0| + 2M + 4D`.
+- **`HeightTile::height`** at this origin: the subtractions that make `fx` and `fz` are exact,
+  since `u` and `v` are x and z; a weight and its product carry one unit of the sample it
+  weights, and the weights sum to one, so `M`; and each of the two sums adds `0.5M`. Together
+  `2M`. A tile whose origin has a negative coordinate also rounds `u` or `v`, and the cast its
+  `ap`, which is under `(side + 1) · D` more: that is what the term `side · D` of `S` is for,
+  and this square does not use it.
+- **The sum** is `1.5 |Y0| + 4M + 4D`, under `2.75 S`; with the walk's heights it is 1.46
+  units. The constant 16 stays far above it, so that it need not be counted again for a change
+  in the order of an operation, and is still 1.7e-13 m.
 
 The session prints the worst of its 153,600 roots: 0.504 units, 5.3e-15 m, on the M1, where
 `S` is 47.6 m.
@@ -130,10 +154,12 @@ The session prints the worst of its 153,600 roots: 0.504 units, 5.3e-15 m, on th
 
 | What | Where |
 |---|---|
-| Criterion 5(a): 600 ticks over the cooked terrain, each root in the square, within the bound and bit for bit where its mover put it, each state at its schedule's ticks, one miss a walker before the count and none in it, no asset failure | `crates/app/tests/characters.rs`, `the_walkers_walk_the_cooked_terrain_for_600_ticks`, recorded under SOUR with its `::physics` stream |
+| Criterion 5(a): 600 ticks over the cooked terrain, each root in the square, within the bound and bit for bit where its mover put it, each walker facing the step it took, each state at its schedule's ticks, no miss, no asset failure | `crates/app/tests/characters.rs`, `the_walkers_walk_the_cooked_terrain_for_600_ticks`, recorded under SOUR with its `::physics` stream |
 | `CELL` and `SIDE` are the scene's | The same file, `the_walks_square_is_the_cooked_regions` |
+| A load: after a save and a resume every discrete column equals the world's that went on at every tick, x, z and the yaw bit for bit, y within a step's rise on the first tick and equal after it, the world hash from the third | The same file, `a_resumed_walk_goes_on_as_the_one_it_was_saved_from` |
+| A join in another region spawns a crowd there though the first region holds one, and each of its rays, which meets the first region's ground, is a miss: y kept, x and z taken, `misses` one more; the asset failures name the three assets | The same file, `a_join_elsewhere_spawns_a_crowd_that_misses` |
 | A second player's join spawns no second crowd | The same file, `a_second_join_spawns_no_second_crowd`; `walk::tests::the_content_is_spawned_once_and_a_leave_keeps_it` |
-| Walkers are spawned in index order | `walk::tests::a_join_spawns_the_player_and_then_the_walkers_in_index_order` |
+| Walkers are spawned in index order, no two at one place in the schedule, and the camera's target is in the square | `walk::tests::a_join_spawns_the_player_and_then_the_walkers_in_index_order` |
 | The capsule's lowest point is the root | `walk::tests::a_walkers_capsule_stands_on_its_root` |
 | Every path is inside the square; a walker moves on its walking ticks alone, and faces the way it walks | `walk::tests::every_path_is_inside_the_square`, `a_walker_moves_on_its_walking_ticks_alone`, `a_walker_faces_the_way_it_walks` |
-| The lights are over the square, above the ground | `walk::tests::the_lights_are_over_the_square` |
+| The lights are over the square, at the ray's height | `walk::tests::the_lights_are_over_the_square` |
