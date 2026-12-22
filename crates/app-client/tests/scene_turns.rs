@@ -37,17 +37,14 @@ use lactose_platform::{PresentThread, present_thread};
 use lactose_present_api::{InstanceSink, MeshInstance, PresentFrame, RenderTransform};
 use lactose_renderer::{
     HeapLayout, Material, MaterialTexture, Mesh, MeshCluster, MeshLevel, MeshPart, Pipeline,
-    SceneDesc, SceneShaders, StaticBlock, StaticInstance, Texture, TextureFormat, TextureUse,
-    Vertex, shader,
+    SceneDesc, StaticBlock, StaticInstance, Texture, TextureFormat, TextureUse, Vertex,
 };
-use lactose_rhi_api::{
-    AddressMode, Capabilities, Extent, Filter, QueuePath, SamplerDesc, SwapchainDesc,
-};
+use lactose_rhi_api::{AddressMode, Extent, Filter, QueuePath, SamplerDesc, SwapchainDesc};
 use lactose_scene_gen::{Field, MESHES};
 use lactose_sim::{RegionAtlas, RegionControl, TickInput};
 use lactose_task::{Executor, JobContext};
 
-use crate::support::{bounded, lock, null_compute, null_device, null_shaders};
+use crate::support::{SCENE_LEAST, bounded, client_scene, lock, null_device, null_shaders};
 
 const EXTENT: Extent = Extent { width: 64, height: 48 };
 
@@ -399,13 +396,10 @@ impl Session {
             atlas: RegionAtlas::from_layout(&cooked.layout).unwrap(),
             pinned,
         };
-        let (device, _control, _said) = null_device(Capabilities::LEAST);
+        let (device, _control, _said) = null_device(SCENE_LEAST);
         let swapchain = device.create_swapchain(&SwapchainDesc { extent: EXTENT }).unwrap();
         let shaders = null_shaders();
-        let (tag, vacate) =
-            (null_compute(shader::TAG_PUSH_BYTES), null_compute(shader::VACATE_PUSH_BYTES));
-        let stages = SceneShaders { tag: &tag, vacate: &vacate, skin: None, cull: None };
-        let scene = SceneDesc { shaders: Some(stages), ..scene };
+        let scene = client_scene(scene);
         let input = Arc::new(LatestSample::new());
         let inner =
             ClientRender::with_scene(&device, &shaders, &scene, Arc::clone(&input), None).unwrap();

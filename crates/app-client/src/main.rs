@@ -1,13 +1,20 @@
 //! The client binary (architecture section 2, "app-client").
 //!
-//! Usage: `lactose-app-client --shaders DIR [--packs DIR] [--cache FILE] [--seconds N]
-//! [--time-scale THOUSANDTHS] [--minimised] [--stamps FILE]` runs paced until the window is
-//! closed or `N` seconds have passed, at the time scale given, the window minimised, and
-//! `frame-pace`'s stamps written to `FILE`;
-//! `lactose-app-client --shaders DIR [--packs DIR] [--cache FILE] --fixed FRAMES DUMP` runs
-//! decision 5.1's fixed-frame mode for `FRAMES` steps, writes the last frame's dump into the
-//! directory `DUMP`, and holds the last frame to the CPU reference. `DIR` for `--shaders` is
-//! the cooked shaders' directory, which `cargo xtask gpu` writes under `target/gpu/shaders`.
+//! Usage: `lactose-app-client --shaders DIR [--packs DIR --region ID] [--cache FILE]
+//! [--seconds N] [--time-scale THOUSANDTHS] [--minimised] [--stamps FILE]` runs paced until
+//! the window is closed or `N` seconds have passed, at the time scale given, the window
+//! minimised, and `frame-pace`'s stamps written to `FILE`;
+//! `lactose-app-client --shaders DIR [--packs DIR --region ID] [--cache FILE] --fixed FRAMES
+//! DUMP` runs decision 5.1's fixed-frame mode for `FRAMES` steps, writes the last frame's dump
+//! into the directory `DUMP`, and holds the last frame to the CPU reference. `DIR` for
+//! `--shaders` is the cooked shaders' directory, which `cargo xtask gpu` writes under
+//! `target/gpu/shaders`; a stage the run needs that is missing from it, or does not decode,
+//! fails the run by the file's name before the window is made.
+//! `--packs DIR --region ID` streams the world from the cooked packs `DIR` holds, and player 1
+//! joins in the region `ID`, a decimal `RegionId`: the regions about the player load as in the
+//! game. An `ID` the packs' layout does not name fails the run `NotFound` before the first
+//! frame. Without the two the run shows the sketch, the seven rows of `game-sim`'s scene, and
+//! loads no asset.
 //! In either mode `--backend metal` or `--backend vulkan` makes the device on that backend,
 //! Metal where it is not given on macOS and Vulkan elsewhere (`Backend::DEFAULT`); Metal off
 //! macOS fails the run `Unsupported` before the window is made. The cache file is
@@ -16,8 +23,9 @@
 //! contains `NAME`, the backend's first where it is not given, and `--extra-present-passes N`,
 //! a test and measurement knob, makes each present draw its image `N` more times
 //! (`Options::extra_present_passes`). A flag given twice, a paced mode's flag with `--fixed`,
-//! an empty adapter name, a backend that is empty or neither `metal` nor `vulkan`, or a time
-//! scale of zero is refused with the usage, as is an unknown flag.
+//! an empty adapter name, a backend that is empty or neither `metal` nor `vulkan`, a time
+//! scale of zero, `--packs` or `--region` without the other, or a region that is not an ID is
+//! refused with the usage, as is an unknown flag.
 //!
 //! Prints the outcome and exits 0; exits 1 with the error, the backend's `NotFound` for an
 //! adapter no device's name contains among them, or 1 where a validator sent any message. A
@@ -31,12 +39,13 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use lactose_app::install_crash_hook;
-use lactose_app_client::{Backend, Mode, Options, install_log, run};
+use lactose_app_client::{Backend, Mode, Options, Packs, install_log, run};
+use lactose_ecs::RegionId;
 use lactose_sim::TimeScale;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: lactose-app-client --shaders DIR [--packs DIR] [--cache FILE] \
+        "usage: lactose-app-client --shaders DIR [--packs DIR --region ID] [--cache FILE] \
          [--backend metal|vulkan] [--adapter NAME] [--extra-present-passes N] \
          [[--seconds N] [--time-scale THOUSANDTHS] [--minimised] [--stamps FILE] \
          | --fixed FRAMES DUMP]"
@@ -46,10 +55,12 @@ fn usage() -> ExitCode {
 
 /// The options, or `None` for an unknown flag, a flag without its values, a flag given
 /// twice, a paced mode's flag with `--fixed`, an empty adapter name, a backend other than
-/// `metal` or `vulkan`, or a time scale of zero.
+/// `metal` or `vulkan`, a time scale of zero, `--packs` or `--region` without the other, or
+/// a region that is not an ID.
 fn parse(mut args: impl Iterator<Item = String>) -> Option<Options> {
     let mut shaders = None;
-    let mut packs = None;
+    let mut directory = None;
+    let mut region = None;
     let mut cache = None;
     let mut seconds = None;
     let mut scale = None;
@@ -66,7 +77,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Option<Options> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--shaders" => once(&mut shaders, PathBuf::from(args.next()?))?,
-            "--packs" => once(&mut packs, PathBuf::from(args.next()?))?,
+            "--packs" => once(&mut directory, PathBuf::from(args.next()?))?,
+            "--region" => once(&mut region, RegionId(args.next()?.parse().ok()?))?,
             "--cache" => once(&mut cache, PathBuf::from(args.next()?))?,
             // An empty name is a part of every adapter's, so it would choose none.
             "--adapter" => once(&mut adapter, args.next().filter(|name| !name.is_empty())?)?,
@@ -98,6 +110,12 @@ fn parse(mut args: impl Iterator<Item = String>) -> Option<Options> {
         Some(_) if paced => return None,
         Some(fixed) => fixed,
         None => Mode::Paced { seconds, scale, minimised: minimised.is_some(), stamps },
+    };
+    // The run joins somewhere in a world it streams, so neither says enough alone.
+    let packs = match (directory, region) {
+        (Some(directory), Some(region)) => Some(Packs { directory, region }),
+        (None, None) => None,
+        _ => return None,
     };
     let backend = backend.unwrap_or(Backend::DEFAULT);
     Some(Options {
@@ -147,11 +165,15 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use lactose_sim::TimeScale;
+    use lactose_app::CookedWorld;
+    use lactose_app_client::{Backend, Play};
+    use lactose_asset_api::{AssetVersion, UntypedHandle};
+    use lactose_bundle::{LayoutEntry, RegionLayout};
+    use lactose_core::ErrorKind;
+    use lactose_ecs::RegionId;
+    use lactose_sim::{RegionControl, TimeScale};
 
-    use lactose_app_client::Backend;
-
-    use super::{Mode, Options, parse};
+    use super::{Mode, Options, Packs, parse};
 
     fn parsed(args: &[&str]) -> Option<Options> {
         parse(args.iter().map(|arg| (*arg).to_owned()))
@@ -170,7 +192,6 @@ mod tests {
         ));
         assert!(parsed(&["--shaders", "s", "--shaders", "t"]).is_none());
         assert!(parsed(&["--shaders", "s", "--cache", "a", "--cache", "b"]).is_none());
-        assert!(parsed(&["--shaders", "s", "--packs", "a", "--packs", "b"]).is_none());
         assert!(parsed(&["--shaders", "s", "--seconds", "3", "--seconds", "4"]).is_none());
         assert!(parsed(&["--shaders", "s", "--seconds", "3", "--fixed", "6", "d"]).is_none());
         assert!(parsed(&["--seconds", "3"]).is_none(), "no shaders");
@@ -183,6 +204,53 @@ mod tests {
             ["--shaders", "s", "--extra-present-passes", "1", "--extra-present-passes", "2"];
         assert!(parsed(&twice).is_none());
         assert!(parsed(&["--shaders", "s", "--extra-present-passes", "many"]).is_none());
+    }
+
+    #[test]
+    fn packs_and_the_region_joined_are_given_together_and_once() {
+        assert_eq!(parsed(&["--shaders", "s"]).expect("the defaults").packs, None);
+        let expected = Packs { directory: "cooked".into(), region: RegionId(7) };
+        for args in [
+            &["--shaders", "s", "--packs", "cooked", "--region", "7"][..],
+            &["--region", "7", "--fixed", "6", "d", "--packs", "cooked", "--shaders", "s"],
+        ] {
+            assert_eq!(parsed(args).and_then(|given| given.packs), Some(expected.clone()));
+        }
+        for refused in [
+            &["--packs", "cooked"][..],
+            &["--region", "7"],
+            &["--packs", "cooked", "--packs", "other", "--region", "7"],
+            &["--packs", "cooked", "--region", "7", "--region", "7"],
+            &["--packs", "cooked", "--region", "seven"],
+            &["--packs", "cooked", "--region", "-1"],
+            &["--packs", "cooked", "--region", ""],
+            &["--packs", "cooked", "--region"],
+        ] {
+            let args = [&["--shaders", "s"], refused].concat();
+            assert!(parsed(&args).is_none(), "{refused:?}");
+        }
+    }
+
+    /// A region the command line names and the packs' layout does not is refused where the
+    /// run's world is made, before a device or a frame.
+    #[test]
+    fn a_region_the_layout_does_not_name_is_refused() {
+        let layout = || {
+            let entry = LayoutEntry { region: 7, x: 0, y: 0, seed: 7, baseline: 1 };
+            let layout = RegionLayout::from_entries([entry]).expect("one region");
+            let version = AssetVersion::from_bits(1).expect("non-zero");
+            UntypedHandle::new(RegionLayout::ID, version, layout).downcast().expect("a layout")
+        };
+        let named = |id| {
+            let args = ["--shaders", "s", "--packs", "cooked", "--region", id];
+            let packs = parsed(&args).and_then(|options| options.packs).expect("packs");
+            Play::over_packs(CookedWorld { layout: layout(), ..CookedWorld::empty() }, packs.region)
+        };
+        let play = named("7").expect("a region the layout names");
+        assert!(matches!(play.world.regions, RegionControl::Anchored { .. }));
+        let refused = named("8").err().expect("no region 8");
+        assert_eq!(refused.kind(), ErrorKind::NotFound);
+        assert!(refused.to_string().contains("no region 8"), "{refused}");
     }
 
     #[test]

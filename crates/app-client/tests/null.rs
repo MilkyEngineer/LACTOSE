@@ -18,11 +18,11 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use lactose_app::{
-    CookedWorld, PresentSide, RenderSide, Rendered, Shown, ShownError, ShownKept, Stopped,
-    TICK_PERIOD, Workers, WorldConfig, start_executor,
+    PresentSide, RenderSide, Rendered, Shown, ShownError, ShownKept, Stopped, TICK_PERIOD, Workers,
+    WorldConfig, start_executor,
 };
 use lactose_app_client::{
-    ClientRender, FIXED_SAMPLE, Frames, LastFrame, PresentBarrier, Wired, wire,
+    ClientRender, FIXED_SAMPLE, Frames, LastFrame, Play, PresentBarrier, Wired, wire,
 };
 use lactose_core::{ErrorKind, Result};
 use lactose_input_host::LatestSample;
@@ -92,17 +92,9 @@ impl Run {
         let inner = inner.create_swapchain(&SwapchainDesc { extent: E1 }).expect("a swapchain");
         let swapchain = Box::new(Watched { inner, watch: Arc::clone(&watch), skip: setup.skip });
         let shaders = null_shaders();
-        let wired = wire(
-            &executor,
-            &*platform,
-            &device,
-            swapchain,
-            &shaders,
-            None,
-            CookedWorld::empty(),
-            world,
-            setup.readback,
-        );
+        let play = Play { world, ..Play::sketch().expect("the sketch") };
+        let wired =
+            wire(&executor, &*platform, &device, swapchain, &shaders, None, play, setup.readback);
         let Wired { shown, present, frames, input, barrier } = wired.expect("wired");
         Self {
             executor,

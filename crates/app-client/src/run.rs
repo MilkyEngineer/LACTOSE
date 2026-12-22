@@ -14,19 +14,21 @@ use std::time::{Duration, Instant};
 
 use lactose_app::{
     CookedWorld, JOIN_MARGIN, PresentLane, PresentSide, RenderSide, Rendered, SHED_DEPTH, Server,
-    Shown, ShownError, ShownKept, Start, Stopped, TICK_PERIOD, Workers, WorldConfig, build_shown,
-    show_again, start_executor,
+    Shown, ShownError, ShownKept, Start, Stopped, TICK_PERIOD, Workers, build_shown, show_again,
+    start_executor,
 };
 use lactose_asset::{Store, pack_set};
-use lactose_asset_api::ErasedLoader;
+use lactose_asset_api::{AssetCatalog, AssetResidency, ErasedLoader, LoadPriority, Readiness};
+use lactose_bundle::RegionLayout;
 use lactose_core::{Error, ErrorKind, Result, ThreadClass, Tick};
+use lactose_ecs::RegionId;
 use lactose_input_host::{LatestSample, RawSample};
 use lactose_io::{Io, IoConfig};
 use lactose_platform::{
     ClientPlatform, MainThread, PixelSize, PresentThread, WindowDesc, WindowReports, event_pump,
     present_thread,
 };
-use lactose_renderer::{MaterialLoader, MeshLoader, SceneDesc, StaticBlockLoader, TextureLoader};
+use lactose_renderer::{MaterialLoader, MeshLoader, StaticBlockLoader, TextureLoader};
 use lactose_rhi_api::{
     Device, DeviceRequest, Extent, HEAP_SLOTS_DEFAULT, Message, MessageSink, SAMPLERS_DEFAULT,
     Swapchain, SwapchainDesc,
@@ -34,11 +36,13 @@ use lactose_rhi_api::{
 use lactose_rhi_vulkan::VulkanDevice;
 use lactose_sim::TimeScale;
 use lactose_task::{Executor, Lane, LaneCall, Platform, ThreadSpec, WorkerClass};
+use lactose_terrain::HeightTileLoader;
 
-use crate::game::{Frames, GAME, InMemory};
+use crate::game::{Frames, Play};
 use crate::present::ClientPresent;
 use crate::reference::{self, Counts};
 use crate::render::ClientRender;
+use crate::scene::ClientScene;
 use crate::shaders::{CookedShaders, PipelineCache};
 use crate::stamps::{self, FrameStamp, Stamp};
 
@@ -80,7 +84,10 @@ pub enum Mode {
         stamps: Option<PathBuf>,
     },
     /// Decision 5.1's fixed-frame mode: `frames` steps at [`FIXED_EXTENT`], each drawn, then
-    /// the last frame dumped into `dump` and held to the CPU reference.
+    /// the last frame dumped into `dump` and held to the CPU reference. Over packs the steps
+    /// are counted once the region joined, and every other region loaded with it, is admitted
+    /// to the scene, so that what the last frame draws does not hang on how long the store
+    /// took; the steps before those draw too.
     Fixed {
         /// How many steps.
         frames: u32,
@@ -132,8 +139,8 @@ pub struct Options {
     /// The cooked shaders' directory, read for the backend's extension
     /// ([`Backend::shader_extension`]).
     pub shaders: PathBuf,
-    /// The pack set's directory, mounted at start, or `None`.
-    pub packs: Option<PathBuf>,
+    /// The cooked packs the run streams its world from, or `None` for the sketch.
+    pub packs: Option<Packs>,
     /// The pipeline cache file.
     pub cache: PathBuf,
     /// The adapter the device is made on, by a part of its name (`DeviceRequest::adapter`),
@@ -148,6 +155,16 @@ pub struct Options {
     /// present's read later, so that reads are pending as later present calls begin. A test
     /// and measurement knob (`README.md`, "Usage"), zero in the binary as shipped.
     pub extra_present_passes: u32,
+}
+
+/// The cooked packs of a run, and where in their world it starts.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Packs {
+    /// The pack set's directory, mounted at start.
+    pub directory: PathBuf,
+    /// The region the player joins. One the packs' layout does not name fails the run with
+    /// `NotFound` before the device is made.
+    pub region: RegionId,
 }
 
 /// What a run did. The four counts of frames that drew are the present side's, in both
@@ -171,8 +188,10 @@ pub struct Outcome {
     pub busy: u64,
     /// The fixed-frame mode's comparison of the last frame with the reference.
     pub counts: Option<Counts>,
-    /// The fixed-frame mode's pixels surely drawn in each slot's colour.
-    pub surely: Option<[usize; 7]>,
+    /// The fixed-frame mode's pixels surely drawn of each instance: over the sketch, in each
+    /// of the seven slots' colours; over packs, of each static instance of the regions on the
+    /// device ([`Reference::surely`](crate::reference::scene::Reference::surely)).
+    pub surely: Option<Vec<usize>>,
     /// Messages the device's validators sent, every device's of the run.
     pub messages: usize,
     /// The recoveries the run made after a lost device ([`DeviceMaker::recoveries`]).
@@ -285,9 +304,10 @@ fn make_device(backend: Backend, request: DeviceRequest) -> Result<Arc<dyn Devic
 /// The window's, the device's, the frame's and the comparison's; `Cancelled` where the
 /// driver thread did not end within its bound after the pump stopped with an error;
 /// `InvalidData` for an empty [`Options::adapter`]; `Unsupported` for [`Backend::Metal`] off
-/// macOS, before the window is made.
+/// macOS; and [`CookedShaders::read`]'s: the last three before the window is made.
 pub fn run(options: Options) -> Result<Outcome> {
     checked(&options)?;
+    let shaders = CookedShaders::read(&options.shaders, options.backend, options.packs.is_some())?;
     crate::present::set_extra_passes(options.extra_present_passes);
     let size = window_size(&options.mode);
     let (main, pump) = event_pump(WindowDesc { title: "LACTOSE".to_owned(), size })?;
@@ -301,7 +321,7 @@ pub fn run(options: Options) -> Result<Outcome> {
         std::thread::Builder::new()
             .name("driver".to_owned())
             .spawn(move || {
-                let outcome = drive(&executor, main, &platform, &options);
+                let outcome = drive(&executor, main, &platform, &options, &shaders);
                 let _ = sender.send(outcome);
             })
             .map_err(|error| Error::new(ErrorKind::Io, format!("the driver thread: {error}")))?
@@ -374,8 +394,9 @@ impl PresentBarrier {
     }
 }
 
-/// Wires the game onto `device`: the render side, the present side over `swapchain` on a
-/// present thread `platform` makes, and `build_shown` with `world` and a fresh start. With `readback`, each frame at that extent is also copied for
+/// Wires `play` onto `device`: the render side, with `scene` if any, the present side over
+/// `swapchain` on a present thread `platform` makes, and `build_shown` with a fresh start.
+/// With `readback`, each frame at that extent is also copied for
 /// [`ClientRender::last_frame`]. Called off the workers: a failure stops the present
 /// thread, which blocks.
 ///
@@ -389,21 +410,16 @@ pub fn wire(
     device: &Arc<dyn Device>,
     swapchain: Box<dyn Swapchain>,
     shaders: &CookedShaders,
-    scene: Option<&SceneDesc<'_>>,
-    cooked: CookedWorld,
-    world: WorldConfig,
+    scene: Option<&ClientScene>,
+    play: Play,
     readback: Option<Extent>,
 ) -> Result<Wired> {
     let input = Arc::new(LatestSample::new());
     let Sides { render, lane, thread, barrier } =
         sides(platform, device, swapchain, shaders, scene, &input, readback)?;
-    let content = Arc::new(InMemory::new()?);
-    let built = Frames::new(&content).and_then(|frames| {
-        let shown = build_shown(executor, &GAME, world, Start::Fresh, cooked, render, lane)?;
-        Ok((shown, frames))
-    });
-    match built {
-        Ok((shown, frames)) => Ok(Wired { shown, present: thread, frames, input, barrier }),
+    let Play { game, world, cooked, frames } = play;
+    match build_shown(executor, game, world, Start::Fresh, cooked, render, lane) {
+        Ok(shown) => Ok(Wired { shown, present: thread, frames, input, barrier }),
         Err(error) => {
             // The lane's calls are gone with the failed build, and the present side's
             // `close` was never called: its state comes back and drops here.
@@ -430,7 +446,7 @@ fn sides(
     device: &Arc<dyn Device>,
     swapchain: Box<dyn Swapchain>,
     shaders: &CookedShaders,
-    scene: Option<&SceneDesc<'_>>,
+    scene: Option<&ClientScene>,
     input: &Arc<LatestSample>,
     readback: Option<Extent>,
 ) -> Result<Sides> {
@@ -548,7 +564,7 @@ pub fn recover(
     lost: Lost,
     devices: &mut DeviceMaker<'_>,
     shaders: &CookedShaders,
-    scene: Option<&SceneDesc<'_>>,
+    scene: Option<&ClientScene>,
     readback: Option<Extent>,
 ) -> core::result::Result<(Wired, Arc<dyn Device>), Unrecovered> {
     let started = Instant::now();
@@ -599,9 +615,9 @@ pub fn recover(
     Ok((Wired { shown, present: thread, frames, input, barrier }, made))
 }
 
-/// The loaders of a client's store:[`lactose_app::simulation_loaders`], then the
-/// renderer's mesh, material, texture and static block loaders, so that a region's set
-/// loads whole for the simulation and for the scene.
+/// The loaders of a client's store: [`lactose_app::simulation_loaders`], then the
+/// renderer's mesh, material, texture and static block loaders and the terrain's height
+/// tile loader, so that a region's set loads whole for the simulation and for the scene.
 #[must_use]
 pub fn client_loaders() -> Vec<ErasedLoader> {
     let mut loaders = lactose_app::simulation_loaders();
@@ -610,8 +626,27 @@ pub fn client_loaders() -> Vec<ErasedLoader> {
         ErasedLoader::new(MaterialLoader),
         ErasedLoader::new(TextureLoader),
         ErasedLoader::new(StaticBlockLoader),
+        ErasedLoader::new(HeightTileLoader),
     ]);
     loaders
+}
+
+/// The cooked world of the packs mounted in `store`: the store and the layout they publish,
+/// waited for on the calling thread, off the workers.
+fn cooked_world(executor: &Executor, store: Arc<Store>) -> Result<CookedWorld> {
+    store.request_newest(RegionLayout::ID, LoadPriority(u8::MAX));
+    executor.block_on(store.settled());
+    let layout = match store.newest(RegionLayout::ID) {
+        Readiness::Ready(handle) => handle.downcast::<RegionLayout>(),
+        Readiness::Failed(failure) => Err(failure),
+        Readiness::Pending => {
+            return Err(Error::new(ErrorKind::NotFound, "no pack publishes the region layout"));
+        }
+    }
+    .map_err(|failure| {
+        Error::new(failure.kind, format!("the region layout cannot be loaded: {failure:?}"))
+    })?;
+    Ok(CookedWorld { store: store as Arc<dyn AssetResidency>, layout })
 }
 
 /// The driver thread: everything but the pump, in `main`'s order, then the shutdown's.
@@ -620,23 +655,26 @@ fn drive(
     main: Lane<MainThread>,
     platform: &Arc<dyn Platform>,
     options: &Options,
+    shaders: &CookedShaders,
 ) -> Result<Outcome> {
     let exit_on_drop = ExitOnDrop(main.clone());
     let mut outcome = Outcome::default();
-    let shaders = CookedShaders::read(&options.shaders, options.backend)?;
-    // The cooked pack set (D136). Nothing in it is read at milestone 2: the scene enters by
-    // `game-sim`'s session applier, and its mesh reference names no asset a pack holds.
     let io = Io::start(&**platform, IoConfig::for_platform(&**platform))?;
-    let store = Store::new(executor.clone(), io.clone(), []).and_then(|store| {
-        if let Some(directory) = &options.packs {
-            for pack in executor.block_on(pack_set(&io, directory.clone()))? {
-                executor.block_on(store.mount(pack))?;
-                outcome.packs += 1;
-            }
+    // The world and what feeds it: over the cooked pack set (D136), every pack mounted before
+    // the store is asked for anything, or the sketch, which has no store.
+    let play = match &options.packs {
+        None => Play::sketch(),
+        Some(packs) => {
+            Store::new(executor.clone(), io.clone(), client_loaders()).and_then(|store| {
+                for pack in executor.block_on(pack_set(&io, packs.directory.clone()))? {
+                    executor.block_on(store.mount(pack))?;
+                    outcome.packs += 1;
+                }
+                Play::over_packs(cooked_world(executor, Arc::new(store))?, packs.region)
+            })
         }
-        Ok(store)
-    });
-    let ran = store.and_then(|store| {
+    };
+    let ran = play.and_then(|play| {
         let messages = Arc::new(Messages::default());
         let cache = PipelineCache::at(&options.cache);
         // A window reported empty at its making is swapchained at the size it was asked
@@ -693,7 +731,8 @@ fn drive(
             &mut device,
             &mut devices,
             swapchain,
-            &shaders,
+            shaders,
+            play,
             &cache,
             reports,
             options,
@@ -704,7 +743,6 @@ fn drive(
         // "Shutdown": the last device, in a main-lane call, where its surface is dropped.
         exit(&main);
         let dropped = executor.block_on(main.run(move |_: &mut MainThread| drop(device)));
-        drop(store);
         let counted = ran?;
         dropped?;
         outcome = Outcome {
@@ -734,31 +772,25 @@ fn run_on(
     devices: &mut DeviceMaker<'_>,
     swapchain: Box<dyn Swapchain>,
     shaders: &CookedShaders,
+    play: Play,
     cache: &PipelineCache,
     reports: WindowReports,
     options: &Options,
 ) -> Result<Outcome> {
     let mut outcome = Outcome::default();
     let readback = matches!(options.mode, Mode::Fixed { .. }).then_some(FIXED_EXTENT);
-    let world = WorldConfig::shown();
+    let scene = options.packs.as_ref().map(|_| &ClientScene::PACKS);
     let made = Arc::clone(device.as_ref().expect("`drive` made the device"));
-    let Wired { shown, present, frames, input, .. } = wire(
-        executor,
-        &**executor.platform(),
-        &made,
-        swapchain,
-        shaders,
-        None,
-        CookedWorld::empty(),
-        world,
-        readback,
-    )?;
+    let Wired { shown, present, frames, input, .. } =
+        wire(executor, &**executor.platform(), &made, swapchain, shaders, scene, play, readback)?;
     store_cache(&*made, cache);
     let mut present = Some(present);
     let mut written = Ok(());
     let ran = match &options.mode {
         Mode::Fixed { frames: steps, .. } => {
-            fixed_frames(executor, main, &*made, shown, &input, frames, *steps, &mut outcome)
+            let joined = options.packs.as_ref().map(|packs| packs.region);
+            let (made, steps) = (&*made, *steps);
+            fixed_frames(executor, main, made, shown, &input, frames, joined, steps, &mut outcome)
         }
         Mode::Paced { seconds, scale, minimised, stamps: path } => {
             let mut shown = shown;
@@ -826,7 +858,7 @@ fn run_on(
                     device: device.take().expect("a root runs over a device"),
                 };
                 let platform = &**executor.platform();
-                match recover(executor, platform, lost, devices, shaders, None, readback) {
+                match recover(executor, platform, lost, devices, shaders, scene, readback) {
                     Ok((wired, made)) => {
                         store_cache(&*made, cache);
                         *device = Some(made);
@@ -861,7 +893,8 @@ fn run_on(
     let Ended { server, render, error } = ran?;
     let compared = match (&options.mode, &render) {
         (Mode::Fixed { dump, .. }, Some(render)) if error.is_none() => {
-            compare_last(&**render, dump, &mut outcome)
+            let joined = options.packs.as_ref().map(|packs| packs.region);
+            compare_last(&**render, joined, dump, &mut outcome)
         }
         _ => Ok(()),
     };
@@ -917,6 +950,10 @@ fn stop_with(executor: &Executor, shown: Shown, error: Error) -> Result<Ended> {
 /// waited for, so that a region is free at every step and every tick's frame is drawn. A
 /// step that did not draw fails the mode, as does a frame whose point is not reached within
 /// `BOUND`; on every path `exit` is queued as the frames end and the world stopped.
+///
+/// With `joined`, a run over packs, the steps are counted once that region is loaded and the
+/// scene has admitted every region that is: a store answers when its reads end, and a frame
+/// before that has less to draw. `BOUND` holds that wait too.
 #[expect(clippy::too_many_arguments, reason = "the run's parts, each made by `run_on`")]
 fn fixed_frames(
     executor: &Executor,
@@ -925,11 +962,36 @@ fn fixed_frames(
     mut shown: Shown,
     input: &LatestSample,
     mut frames: Frames,
+    joined: Option<RegionId>,
     steps: u32,
     outcome: &mut Outcome,
 ) -> Result<Ended> {
     let start = Instant::now();
-    for step in 0..steps {
+    let mut waiting = joined;
+    let mut left = steps;
+    for step in 0.. {
+        if let Some(region) = waiting {
+            let stream = shown.server().stream();
+            if shown.server().baseline(region).is_some() && stream.admitted >= stream.entered {
+                waiting = None;
+            } else if start.elapsed() > BOUND {
+                exit(main);
+                let error = Error::new(
+                    ErrorKind::Cancelled,
+                    format!(
+                        "region {} was not on the scene within {BOUND:?}: {stream:?}",
+                        region.0
+                    ),
+                );
+                return stop_with(executor, shown, error);
+            }
+        }
+        if waiting.is_none() {
+            if left == 0 {
+                break;
+            }
+            left -= 1;
+        }
         input.publish(FIXED_SAMPLE);
         let tick = shown.server().tick();
         let time =
@@ -983,11 +1045,15 @@ impl Outcome {
 }
 
 /// Decision 5.1's comparison: the last frame dumped; the records the device's scatter wrote
-/// held to the placements extract handed the renderer, of which the scene's
-/// `game_sim::SCENE_ROWS` are live; the reference rasterised from those placements, every
-/// instance surely drawn somewhere in it; and the pixels compared.
+/// held to the placements extract handed the renderer; the reference rasterised, every
+/// instance surely drawn somewhere in it; and the pixels compared. Without packs the live
+/// records are the sketch's `game_sim::SCENE_ROWS`, and the reference is rasterised from
+/// their placements. With them no record is live, since no row of such a run has a mesh, the
+/// static lines are held to the blocks of the regions on the device, `joined` among them, and
+/// the reference is rasterised from those.
 fn compare_last(
     render: &dyn RenderSide,
+    joined: Option<RegionId>,
     dump: &std::path::Path,
     outcome: &mut Outcome,
 ) -> Result<()> {
@@ -999,24 +1065,45 @@ fn compare_last(
         .last_frame()?
         .ok_or_else(|| Error::new(ErrorKind::InvalidData, "no fixed frame was drawn"))?;
     reference::dump(&last, dump)?;
+    let invalid = |what: String| Error::new(ErrorKind::InvalidData, what);
     let live = reference::held_to(&last.records, &last.expected)?;
-    if live != game_sim::SCENE_ROWS as usize {
-        let rows = game_sim::SCENE_ROWS;
-        return Err(Error::new(
-            ErrorKind::InvalidData,
-            format!("{live} instances are live, not the scene's {rows}"),
-        ));
+    let rows = if last.streamed.is_some() { 0 } else { game_sim::SCENE_ROWS as usize };
+    if live != rows {
+        return Err(invalid(format!("{live} instances are live, not the scene's {rows}")));
     }
-    let expected = reference::reference(&last.expected, &last.camera, last.fraction, last.extent)?;
-    let surely = reference::surely_drawn(&expected);
+    let (expected, surely) = match &last.streamed {
+        None => {
+            let (records, camera) = (&last.expected, &last.camera);
+            let expected = reference::reference(records, camera, last.fraction, last.extent)?;
+            let surely = reference::surely_drawn(&expected).to_vec();
+            (expected, surely)
+        }
+        Some(streamed) => {
+            if let Some(joined) = joined
+                && !streamed.regions.iter().any(|region| region.region == joined)
+            {
+                return Err(invalid(format!("region {} is not on the device", joined.0)));
+            }
+            if reference::scene::held_to_blocks(streamed)? == 0 {
+                return Err(invalid("no region on the device has an instance".to_owned()));
+            }
+            let reference::scene::Reference { expected, surely } =
+                reference::scene::reference(streamed, last.fraction, last.extent)?;
+            (expected, surely)
+        }
+    };
+    let refused = surely
+        .contains(&0)
+        .then(|| invalid(format!("an instance is surely drawn at no pixel: {surely:?}")));
     outcome.surely = Some(surely);
-    if surely.contains(&0) {
-        return Err(Error::new(
-            ErrorKind::InvalidData,
-            format!("an instance is surely drawn at no pixel: {surely:?}"),
-        ));
+    if let Some(error) = refused {
+        return Err(error);
     }
-    outcome.counts = Some(reference::compare(&last.pixels, &expected, last.extent)?);
+    let counts = reference::compare(&last.pixels, &expected, last.extent)?;
+    outcome.counts = Some(counts);
+    if counts.drawn == 0 || counts.clear == 0 {
+        return Err(invalid(format!("the comparison held the device to nothing: {counts:?}")));
+    }
     Ok(())
 }
 

@@ -24,21 +24,21 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use lactose_app::{
-    CookedWorld, FrameTime, PresentSide, RegionScene, Rendered, Shown, ShownError, ShownKept,
-    Stopped, TICK_PERIOD, WorldConfig, start_executor,
+    FrameTime, PresentSide, RegionScene, Rendered, Shown, ShownError, ShownKept, Stopped,
+    TICK_PERIOD, WorldConfig, start_executor,
 };
 use lactose_app_client::{
-    Backend, ClientRender, CookedShaders, DeviceMaker, FIXED_SAMPLE, Frames, LastFrame, Lost,
-    PresentBarrier, RECOVERIES, Unrecovered, Wired, recover, wire,
+    Backend, ClientRender, ClientScene, CookedShaders, DeviceMaker, FIXED_SAMPLE, Frames, GAME,
+    LastFrame, Lost, Play, PresentBarrier, RECOVERIES, Unrecovered, Wired, recover, wire,
 };
 use lactose_asset_api::AssetResidency;
 use lactose_core::{Error, ErrorKind, Tick};
 use lactose_input_host::LatestSample;
 use lactose_platform::PresentThread;
-use lactose_renderer::{InstancePlace, SceneDesc, SceneInstance, SceneShaders, shader};
+use lactose_renderer::{InstancePlace, SceneInstance};
 use lactose_rhi_api::{
-    Capabilities, CookedShader, Device, DeviceRequest, Extent, HEAP_SLOTS_DEFAULT, MessageSink,
-    Presented, Rule, SAMPLERS_DEFAULT, Swapchain, SwapchainDesc,
+    Capabilities, Device, DeviceRequest, Extent, HEAP_SLOTS_DEFAULT, MessageSink, Presented, Rule,
+    SAMPLERS_DEFAULT, Swapchain, SwapchainDesc,
 };
 use lactose_rhi_null::Control;
 use lactose_sim::{RegionAtlas, RegionControl, TickInput};
@@ -47,8 +47,8 @@ use lactose_task::Executor;
 use crate::null::{E1, layouts, name, workers};
 use crate::scene_turns::{Cell, capacities, content, directory, pinned};
 use crate::support::{
-    Said, Watch, Watched, WatchedDevice, bounded, lock, null_compute, null_device_to, null_shaders,
-    warnings,
+    SCENE_LEAST, Said, Watch, Watched, WatchedDevice, bounded, client_scene, lock, null_device_to,
+    null_shaders, warnings,
 };
 
 /// What the maker's closure made and found, shared with the test.
@@ -137,26 +137,6 @@ fn headless_maker(
     })
 }
 
-/// A scene's capacities and the null stages its descriptions name.
-struct Scene {
-    capacities: SceneDesc<'static>,
-    tag: CookedShader,
-    vacate: CookedShader,
-}
-
-impl Scene {
-    fn new(capacities: SceneDesc<'static>) -> Self {
-        let tag = null_compute(shader::TAG_PUSH_BYTES);
-        let vacate = null_compute(shader::VACATE_PUSH_BYTES);
-        Self { capacities, tag, vacate }
-    }
-
-    fn desc(&self) -> SceneDesc<'_> {
-        let stages = SceneShaders { tag: &self.tag, vacate: &self.vacate, skin: None, cull: None };
-        SceneDesc { shaders: Some(stages), ..self.capacities }
-    }
-}
-
 /// A shown world on null, wired as `null.rs`'s `Run` is over the maker's first device and
 /// stepped one joined frame at a time, which recovers from a loss through [`recover`].
 struct Recovering {
@@ -165,7 +145,7 @@ struct Recovering {
     said: Arc<Said>,
     devices: DeviceMaker<'static>,
     shaders: CookedShaders,
-    scene: Option<Scene>,
+    scene: Option<ClientScene>,
     readback: Option<Extent>,
     /// The run's reference to its device, which [`Lost`] carries.
     device: Option<Arc<dyn Device>>,
@@ -180,56 +160,44 @@ struct Recovering {
 
 impl Recovering {
     fn new(capabilities: Capabilities, readback: Option<Extent>, fail_at: Option<usize>) -> Self {
-        Self::over(
-            capabilities,
-            readback,
-            fail_at,
-            None,
-            WorldConfig::shown(),
-            CookedWorld::empty(),
-        )
+        Self::over(capabilities, readback, fail_at, None, Play::sketch().expect("the sketch"))
     }
 
     fn over(
         capabilities: Capabilities,
         readback: Option<Extent>,
         fail_at: Option<usize>,
-        scene: Option<Scene>,
-        world: WorldConfig,
-        cooked: CookedWorld,
+        scene: Option<ClientScene>,
+        play: Play,
     ) -> Self {
         let said = Arc::new(Said::default());
         let made = Rc::new(RefCell::new(Made { fail_at, ..Made::default() }));
         let devices = null_maker(capabilities, &said, &made);
-        Self::with(devices, made, said, null_shaders(), scene, world, cooked, readback)
+        Self::with(devices, made, said, null_shaders(), scene, play, readback)
     }
 
     /// A run over `devices`, whose closure records what it makes in `made` and whose devices
     /// send to `said`, with `shaders` for its pipelines.
-    #[expect(clippy::too_many_arguments, reason = "the wiring's values, each passed on once")]
     fn with(
         mut devices: DeviceMaker<'static>,
         made: Rc<RefCell<Made>>,
         said: Arc<Said>,
         shaders: CookedShaders,
-        scene: Option<Scene>,
-        world: WorldConfig,
-        cooked: CookedWorld,
+        scene: Option<ClientScene>,
+        play: Play,
         readback: Option<Extent>,
     ) -> Self {
         let executor = start_executor(workers()).expect("an executor");
         let (device, swapchain) = devices.first().expect("the first device");
         let platform = Arc::clone(executor.platform());
-        let desc = scene.as_ref().map(Scene::desc);
         let wired = wire(
             &executor,
             &*platform,
             &device,
             swapchain,
             &shaders,
-            desc.as_ref(),
-            cooked,
-            world,
+            scene.as_ref(),
+            play,
             readback,
         );
         let Wired { shown, present, frames, input, barrier } = wired.expect("wired");
@@ -322,14 +290,13 @@ impl Recovering {
             device: self.device.take().expect("the device"),
         };
         let platform = Arc::clone(self.executor.platform());
-        let desc = self.scene.as_ref().map(Scene::desc);
         let recovered = recover(
             &self.executor,
             &*platform,
             lost,
             &mut self.devices,
             &self.shaders,
-            desc.as_ref(),
+            self.scene.as_ref(),
             self.readback,
         );
         let (Wired { shown, present, frames, input, barrier }, device) =
@@ -440,9 +407,10 @@ fn a_recovered_scene_admits_every_pinned_region_again_with_no_look_at_the_store(
         atlas: RegionAtlas::from_layout(&cooked.layout).unwrap(),
         pinned: pinned(&cells),
     };
-    let scene = Scene::new(capacities(1 << 12));
-    let capabilities = Capabilities::LEAST;
-    let mut run = Recovering::over(capabilities, None, None, Some(scene), world, cooked);
+    let scene = client_scene(capacities(1 << 12));
+    let frames = Frames::joined(cells[0].region);
+    let play = Play { game: &GAME, world, cooked, frames };
+    let mut run = Recovering::over(SCENE_LEAST, None, None, Some(scene), play);
     let admitted = |run: &Recovering| run.shown().server().stream().admitted;
     for _ in 0..20_000 {
         if admitted(&run) >= 2 {
@@ -630,9 +598,9 @@ fn on_device(
     let made = Rc::new(RefCell::new(Made::default()));
     let devices = headless_maker(&said, &made, open, wrap);
     let dir = std::env::var_os("LACTOSE_GPU_SHADERS").expect("LACTOSE_GPU_SHADERS is set");
-    let shaders = CookedShaders::read(Path::new(&dir), backend).expect("the cooked shaders");
-    let (world, cooked) = (WorldConfig::shown(), CookedWorld::empty());
-    Recovering::with(devices, made, said, shaders, None, world, cooked, Some(E1))
+    let shaders = CookedShaders::read(Path::new(&dir), backend, false).expect("the cooked shaders");
+    let play = Play::sketch().expect("the sketch");
+    Recovering::with(devices, made, said, shaders, None, play, Some(E1))
 }
 
 /// Row 237's client half on a device (`docs/verification.md`): frames drawn; then a present

@@ -16,16 +16,20 @@ mod present;
 pub mod reference;
 mod render;
 mod run;
+pub mod scene;
 mod shaders;
 mod stamps;
 
-pub use game::{Frames, GAME, InMemory, REGION};
+pub use game::{Frames, GAME, InMemory, PACKS_GAME, Play, REGION};
 pub use present::{ClientPresent, HEAP};
-pub use render::{BOOM, ClientRender, INSTANCES, LastFrame, PROJECTION, TARGET_FORMAT};
+pub use render::{
+    BOOM, ClientRender, INSTANCES, LastFrame, PROJECTION, RegionLines, StreamedFrame, TARGET_FORMAT,
+};
 pub use run::{
     Backend, DeviceMaker, FIXED_EXTENT, FIXED_FRACTION, FIXED_SAMPLE, LOG_TARGET, Lost, Mode,
-    Options, Outcome, PresentBarrier, RECOVERIES, Unrecovered, Wired, client_loaders, recover, run,
-    wire,
+    Options, Outcome, Packs, PresentBarrier, RECOVERIES, Unrecovered, Wired, client_loaders,
+    recover, run, wire,
 };
-pub use shaders::{CookedShaders, PipelineCache};
+pub use scene::{ClientScene, SceneTerrain};
+pub use shaders::{CookedPair, CookedShaders, PipelineCache, SceneStages};
 pub use stamps::install_log;

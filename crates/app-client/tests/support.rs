@@ -12,9 +12,9 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use lactose_app_client::CookedShaders;
+use lactose_app_client::{ClientScene, CookedPair, CookedShaders, INSTANCES, SceneStages};
 use lactose_core::{Error, ErrorKind, Result};
-use lactose_renderer::shader;
+use lactose_renderer::{SceneDesc, Target, shader};
 use lactose_rhi_api::{
     Acquired, BufferDesc, BufferHandle, Capabilities, ComputePipelineDesc, ComputePipelineHandle,
     ConstantSlot, ConstantType, CookedShader, Device, DeviceInfo, DeviceRequest, DisplayTime,
@@ -26,6 +26,7 @@ use lactose_rhi_api::{
 };
 use lactose_rhi_null::{Control, NullDevice, NullSurface};
 use lactose_task::Executor;
+use lactose_terrain::TerrainPush;
 
 /// The bound of every wait.
 pub const WAIT_BOUND: Duration = Duration::from_secs(10);
@@ -107,8 +108,8 @@ pub fn null_compute(push_bytes: u32) -> CookedShader {
     null_shader(ShaderStage::Compute, push_bytes, Vec::new(), 0, None)
 }
 
-/// The client's five stages as null takes them. The present pass's fragment stage reads
-/// the heap at the default capacities, as `shaders/client/present.slang` is compiled.
+/// The client's stages as null takes them, a scene's among them. A stage that reads the
+/// heap reads it at the default capacities, as the cooked ones are compiled.
 pub fn null_shaders() -> CookedShaders {
     let float = vec![ConstantSlot { id: 0, ty: ConstantType::Float }];
     let heap = HeapUse {
@@ -128,8 +129,76 @@ pub fn null_shaders() -> CookedShaders {
         vertex: null_shader(ShaderStage::Vertex, shader::TRIANGLE_PUSH_BYTES, float, 0, None),
         fragment: null_shader(ShaderStage::Fragment, 0, Vec::new(), 1, None),
         present_vertex: null_shader(ShaderStage::Vertex, 16, Vec::new(), 0, None),
-        present_fragment: null_shader(ShaderStage::Fragment, 16, Vec::new(), 1, Some(heap)),
+        present_fragment: null_shader(ShaderStage::Fragment, 16, Vec::new(), 1, Some(heap.clone())),
+        scene: Some(null_scene_stages(&heap)),
     }
+}
+
+/// A scene's stages as null takes them (`lactose-renderer`'s README, "The shaders"; the
+/// terrain's, "The stages").
+fn null_scene_stages(heap: &HeapUse) -> SceneStages {
+    let cell = ConstantSlot { id: shader::CELL_SIZE_CONSTANT, ty: ConstantType::Float };
+    let axes = ConstantSlot { id: shader::AXES_CONSTANT, ty: ConstantType::Uint };
+    let compute = |push_bytes, group| CookedShader {
+        workgroup: Some([group, 1, 1]),
+        ..null_compute(push_bytes)
+    };
+    let vertex =
+        |push_bytes, constants| null_shader(ShaderStage::Vertex, push_bytes, constants, 0, None);
+    let geometry = || vertex(shader::GEOMETRY_PUSH_BYTES, vec![cell, axes]);
+    let fragment = |push_bytes, constants, outputs| {
+        null_shader(ShaderStage::Fragment, push_bytes, constants, outputs, Some(heap.clone()))
+    };
+    let surface = |outputs| fragment(shader::GEOMETRY_PUSH_BYTES, vec![axes], outputs);
+    let lighting = null_shader(
+        ShaderStage::Fragment,
+        shader::LIGHTING_PUSH_BYTES,
+        vec![cell],
+        Target::LIT_MASK,
+        None,
+    );
+    SceneStages {
+        tag: null_compute(shader::TAG_PUSH_BYTES),
+        vacate: null_compute(shader::VACATE_PUSH_BYTES),
+        skin: compute(shader::SKIN_PUSH_BYTES, shader::SKIN_GROUP),
+        reset: compute(shader::RESET_PUSH_BYTES, 1),
+        cull: compute(shader::CULL_PUSH_BYTES, shader::CULL_GROUP),
+        finish: compute(shader::FINISH_PUSH_BYTES, 1),
+        compact: compute(shader::COMPACT_PUSH_BYTES, shader::CLUSTER_TRIANGLES),
+        g_buffer: CookedPair { vertex: geometry(), fragment: surface(Target::G_BUFFER_MASK) },
+        depth_only: CookedPair { vertex: geometry(), fragment: surface(0) },
+        forward: CookedPair {
+            vertex: geometry(),
+            fragment: fragment(shader::FORWARD_PUSH_BYTES, vec![cell, axes], Target::LIT_MASK),
+        },
+        bin: CookedShader {
+            constants: vec![cell],
+            ..compute(shader::BIN_PUSH_BYTES, shader::BIN_GROUP)
+        },
+        lighting: CookedPair {
+            vertex: vertex(0, Vec::new()),
+            fragment: CookedShader { inputs: Target::G_BUFFER_MASK, ..lighting },
+        },
+        terrain: CookedPair {
+            vertex: vertex(TerrainPush::BYTES, Vec::new()),
+            fragment: null_shader(
+                ShaderStage::Fragment,
+                TerrainPush::BYTES,
+                Vec::new(),
+                Target::G_BUFFER_MASK,
+                None,
+            ),
+        },
+    }
+}
+
+/// The least a device has for a render side with a scene: the G-buffer's attachments.
+pub const SCENE_LEAST: Capabilities = Capabilities { colour_attachments: 6, ..Capabilities::LEAST };
+
+/// The client's scene ([`ClientScene::PACKS`]) with the sketch's dynamic instances and the
+/// GPU scene's `capacities` in place of its own.
+pub fn client_scene(capacities: SceneDesc<'static>) -> ClientScene {
+    ClientScene { instances: INSTANCES, capacities, ..ClientScene::PACKS }
 }
 
 /// What a [`Watched`] swapchain and a [`WatchedDevice`] were asked, and how they answer.

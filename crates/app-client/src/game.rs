@@ -1,13 +1,13 @@
-//! The game the client shows: `game-sim`'s registration with the scene's session applier, the
-//! cooked content of its one region in memory, and the frames that load the region and join
-//! one player. As in the headless binary, the registration values are the binary's, since a
-//! game crate may name neither `lactose-app` nor `lactose-persist`, and they pass no setup
-//! and no migration function (architecture section 8.1). The asset store replaces the
-//! in-memory content at milestone 3.
+//! What the client shows: the sketch, `game-sim`'s registration with the scene's session
+//! applier over one region's content in memory; or, over cooked packs, the same registration
+//! with the game's own sessions; and the frames that join one player. As in the headless
+//! binary, the registration values are the binary's, since a game crate may name neither
+//! `lactose-app` nor `lactose-persist`, and they pass no setup and no migration function
+//! (architecture section 8.1).
 
 use std::sync::Arc;
 
-use lactose_app::{CrateRegistration, Game};
+use lactose_app::{CookedWorld, CrateRegistration, Game, WorldConfig};
 use lactose_asset_api::{
     Asset, AssetId, AssetKind, AssetSet, AssetVersion, LoadPriority, PinnedTable, PublishedAssets,
     Readiness, UntypedHandle, VersionTable,
@@ -15,7 +15,7 @@ use lactose_asset_api::{
 use lactose_bundle::Baseline;
 use lactose_core::{Error, ErrorKind, PlayerId, Result, Tick};
 use lactose_ecs::{RegionId, RegionMode};
-use lactose_sim::{RegionBundle, SessionEvent, TickInput};
+use lactose_sim::{RegionAtlas, RegionBundle, RegionControl, SessionEvent, TickInput};
 
 static GAME_SIM: CrateRegistration = CrateRegistration {
     name: "game-sim",
@@ -29,6 +29,11 @@ static GAME_SIM: CrateRegistration = CrateRegistration {
 /// spawns the seven rows that orbit.
 pub static GAME: Game =
     Game { name: "scene", crates: &[GAME_SIM], order: None, sessions: Some(game_sim::scene) };
+
+/// The game of a run over cooked packs: `game-sim` with [`game_sim::sessions`], whose join
+/// spawns the player's claimed and anchored row, so that the regions about the player load.
+pub static PACKS_GAME: Game =
+    Game { name: "packs", crates: &[GAME_SIM], order: None, sessions: Some(game_sim::sessions) };
 
 /// The region the scene runs in.
 pub const REGION: RegionId = RegionId(1);
@@ -88,29 +93,79 @@ impl InMemory {
     }
 }
 
-/// The input of each tick: the region's bundle and player 1's join in the first, nothing
-/// after.
+/// The input of each tick: player 1's join in the first, with the region's bundle where the
+/// frames carry it, and nothing after.
 pub struct Frames {
-    first: Option<RegionBundle>,
+    first: Option<Box<TickInput>>,
 }
 
 impl Frames {
-    /// The frames of a run over `cooked`.
+    /// The frames of a run over `cooked`, which the first carries.
     ///
     /// # Errors
     ///
     /// The pin of the region's table.
     pub fn new(cooked: &InMemory) -> Result<Self> {
-        Ok(Self { first: Some(cooked.fresh()?) })
+        let mut frames = Self::joined(REGION);
+        frames.first.get_or_insert_default().loaded.insert(REGION, cooked.fresh()?);
+        Ok(frames)
+    }
+
+    /// The frames of a run that streams: the join into `region`, which the world loads.
+    #[must_use]
+    pub fn joined(region: RegionId) -> Self {
+        let mut first = TickInput::default();
+        first.sessions.insert(PlayerId(1), SessionEvent::Join { region });
+        Self { first: Some(Box::new(first)) }
     }
 
     /// The next tick's input.
     pub fn next(&mut self, _tick: Tick) -> TickInput {
-        let mut input = TickInput::default();
-        if let Some(bundle) = self.first.take() {
-            input.loaded.insert(REGION, bundle);
-            input.sessions.insert(PlayerId(1), SessionEvent::Join { region: REGION });
+        self.first.take().map_or_else(TickInput::default, |first| *first)
+    }
+}
+
+/// The world a run shows and what it is fed: what [`wire`](crate::wire) builds.
+pub struct Play {
+    /// The game.
+    pub game: &'static Game,
+    /// How the world is built: which regions it loads, among it.
+    pub world: WorldConfig,
+    /// The cooked world its regions load from.
+    pub cooked: CookedWorld,
+    /// Its input, tick by tick.
+    pub frames: Frames,
+}
+
+impl Play {
+    /// The run without packs: [`GAME`] in a `Directed` world whose first frame carries
+    /// [`InMemory`]'s one region.
+    ///
+    /// # Errors
+    ///
+    /// [`InMemory`]'s and [`Frames::new`]'s.
+    pub fn sketch() -> Result<Self> {
+        let frames = Frames::new(&InMemory::new()?)?;
+        let (world, cooked) = (WorldConfig::shown(), CookedWorld::empty());
+        Ok(Self { game: &GAME, world, cooked, frames })
+    }
+
+    /// The run over cooked packs: [`PACKS_GAME`] in a world `Anchored` over the atlas of
+    /// `cooked`'s layout with nothing pinned, which player 1 joins in `region`.
+    ///
+    /// # Errors
+    ///
+    /// `NotFound` for a `region` the layout does not name.
+    pub fn over_packs(cooked: CookedWorld, region: RegionId) -> Result<Self> {
+        if !cooked.layout.entries().iter().any(|entry| entry.region == region.0) {
+            return Err(Error::new(
+                ErrorKind::NotFound,
+                format!("the packs' layout names no region {}", region.0),
+            ));
         }
-        input
+        let mut world = WorldConfig::shown();
+        let atlas = RegionAtlas::from_layout(&cooked.layout)?;
+        world.regions = RegionControl::Anchored { atlas, pinned: Default::default() };
+        Ok(Self { game: &PACKS_GAME, world, cooked, frames: Frames::joined(region) })
     }
 }

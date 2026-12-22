@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use lactose_core::{Error, ErrorKind, Result};
+use lactose_renderer::{CullShaders, GBufferDesc, LightingShaders, SceneShaders, StagePair};
 use lactose_rhi_api::CookedShader;
 
 use crate::run::Backend;
@@ -28,30 +29,151 @@ pub struct CookedShaders {
     pub present_vertex: CookedShader,
     /// The present thread's pass, its fragment stage.
     pub present_fragment: CookedShader,
+    /// The stages of a client with a scene, or `None` for a client that shows none.
+    pub scene: Option<SceneStages>,
+}
+
+/// Every stage the renderer's descriptions of a scene take, beside the triangle pass's:
+/// `SceneShaders`', the skinning's among them, `GBufferDesc`'s and `LightingShaders`'; and
+/// the terrain's two.
+pub struct SceneStages {
+    /// The scatter pass's tag dispatch.
+    pub tag: CookedShader,
+    /// The scatter pass's vacate dispatch.
+    pub vacate: CookedShader,
+    /// The skinning pre-pass.
+    pub skin: CookedShader,
+    /// The cull pass's reset.
+    pub reset: CookedShader,
+    /// The cull.
+    pub cull: CookedShader,
+    /// The cull pass's finish.
+    pub finish: CookedShader,
+    /// The compaction.
+    pub compact: CookedShader,
+    /// The G-buffer's pair.
+    pub g_buffer: CookedPair,
+    /// The depth-only pair.
+    pub depth_only: CookedPair,
+    /// The forward pair.
+    pub forward: CookedPair,
+    /// The lights' binning.
+    pub bin: CookedShader,
+    /// The lighting's pair.
+    pub lighting: CookedPair,
+    /// The terrain's pair.
+    pub terrain: CookedPair,
+}
+
+/// A vertex stage and the fragment stage it is drawn with.
+pub struct CookedPair {
+    /// The vertex stage.
+    pub vertex: CookedShader,
+    /// The fragment stage.
+    pub fragment: CookedShader,
+}
+
+impl CookedPair {
+    /// The pair as the renderer's and the terrain's descriptions take it.
+    pub(crate) fn pair(&self) -> StagePair<'_> {
+        StagePair { vertex: &self.vertex, fragment: &self.fragment }
+    }
 }
 
 impl CookedShaders {
     /// The shaders in `directory` that `backend` makes its pipelines from: each stage's
-    /// file of the backend's extension ([`Backend::shader_extension`]).
+    /// file of the backend's extension ([`Backend::shader_extension`]). With `scene`, the
+    /// stages of a client with a scene too; without it no file of theirs is opened.
     ///
     /// # Errors
     ///
     /// A file that cannot be read, or that does not decode as a cooked shader, named.
-    pub fn read(directory: &Path, backend: Backend) -> Result<Self> {
-        let extension = backend.shader_extension();
-        let read = |name: &str| -> Result<CookedShader> {
-            let path = directory.join(format!("{name}.{extension}"));
-            let bytes = std::fs::read(&path).map_err(|error| {
-                Error::new(ErrorKind::NotFound, format!("{}: {error}", path.display()))
-            })?;
-            CookedShader::decode(&bytes)
-        };
+    pub fn read(directory: &Path, backend: Backend, scene: bool) -> Result<Self> {
+        let files = Files { directory, extension: backend.shader_extension() };
         Ok(Self {
-            scatter: read("renderer/scatter.cs_main")?,
-            vertex: read("renderer/triangle.vs_main")?,
-            fragment: read("renderer/triangle.fs_main")?,
-            present_vertex: read("client/present.vs_main")?,
-            present_fragment: read("client/present.fs_main")?,
+            scatter: files.stage("renderer/scatter.cs_main")?,
+            vertex: files.stage("renderer/triangle.vs_main")?,
+            fragment: files.stage("renderer/triangle.fs_main")?,
+            present_vertex: files.stage("client/present.vs_main")?,
+            present_fragment: files.stage("client/present.fs_main")?,
+            scene: if scene { Some(SceneStages::read(&files)?) } else { None },
+        })
+    }
+}
+
+impl SceneStages {
+    fn read(files: &Files<'_>) -> Result<Self> {
+        Ok(Self {
+            tag: files.stage("renderer/tag.cs_main")?,
+            vacate: files.stage("renderer/vacate.cs_main")?,
+            skin: files.stage("renderer/skin.cs_main")?,
+            reset: files.stage("renderer/reset.cs_main")?,
+            cull: files.stage("renderer/cull.cs_main")?,
+            finish: files.stage("renderer/finish.cs_main")?,
+            compact: files.stage("renderer/compact.cs_main")?,
+            g_buffer: files.pair("renderer/gbuffer")?,
+            depth_only: files.pair("renderer/depth_only")?,
+            forward: files.pair("renderer/forward")?,
+            bin: files.stage("renderer/bin.cs_main")?,
+            lighting: files.pair("renderer/lighting")?,
+            terrain: files.pair("terrain/terrain")?,
+        })
+    }
+
+    /// The scene's stages as `SceneDesc::shaders` takes them: the tag, the vacate, the
+    /// skinning and the cull.
+    pub(crate) fn scene(&self) -> SceneShaders<'_> {
+        SceneShaders {
+            tag: &self.tag,
+            vacate: &self.vacate,
+            skin: Some(&self.skin),
+            cull: Some(CullShaders {
+                reset: &self.reset,
+                cull: &self.cull,
+                finish: &self.finish,
+                compact: &self.compact,
+            }),
+        }
+    }
+
+    /// The G-buffer with the lighting, of `lights` lights a frame.
+    pub(crate) fn g_buffer(&self, lights: u32) -> GBufferDesc<'_> {
+        GBufferDesc {
+            g_buffer: self.g_buffer.pair(),
+            lighting: Some(LightingShaders {
+                depth_only: self.depth_only.pair(),
+                forward: self.forward.pair(),
+                bin: &self.bin,
+                lighting: self.lighting.pair(),
+            }),
+            lights,
+        }
+    }
+}
+
+/// The directory the stages' files are read from, and the backend's extension.
+struct Files<'a> {
+    directory: &'a Path,
+    extension: &'static str,
+}
+
+impl Files<'_> {
+    /// The stage `name`, `<source>.<entry>`. A file that is missing or does not decode is
+    /// refused by its path.
+    fn stage(&self, name: &str) -> Result<CookedShader> {
+        let path = self.directory.join(format!("{name}.{}", self.extension));
+        let bytes = std::fs::read(&path).map_err(|error| {
+            Error::new(ErrorKind::NotFound, format!("{}: {error}", path.display()))
+        })?;
+        CookedShader::decode(&bytes)
+            .map_err(|error| Error::new(error.kind(), format!("{}: {error}", path.display())))
+    }
+
+    /// The vertex and the fragment stage of `source`.
+    fn pair(&self, source: &str) -> Result<CookedPair> {
+        Ok(CookedPair {
+            vertex: self.stage(&format!("{source}.vs_main"))?,
+            fragment: self.stage(&format!("{source}.fs_main"))?,
         })
     }
 }
@@ -226,8 +348,136 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use lactose_core::ErrorKind;
+    use lactose_rhi_api::{CookedShader, ShaderStage, ShaderTarget};
 
-    use super::{MOST_BYTES, PipelineCache};
+    use super::{CookedShaders, MOST_BYTES, PipelineCache};
+    use crate::run::Backend;
+
+    /// The stages a client with no scene reads, by name, in `CookedShaders`' order.
+    const PLAIN: [&str; 5] = [
+        "renderer/scatter.cs_main",
+        "renderer/triangle.vs_main",
+        "renderer/triangle.fs_main",
+        "client/present.vs_main",
+        "client/present.fs_main",
+    ];
+
+    /// The stages a client with a scene reads after them, in `SceneStages`' order.
+    const SCENE: [&str; 18] = [
+        "renderer/tag.cs_main",
+        "renderer/vacate.cs_main",
+        "renderer/skin.cs_main",
+        "renderer/reset.cs_main",
+        "renderer/cull.cs_main",
+        "renderer/finish.cs_main",
+        "renderer/compact.cs_main",
+        "renderer/gbuffer.vs_main",
+        "renderer/gbuffer.fs_main",
+        "renderer/depth_only.vs_main",
+        "renderer/depth_only.fs_main",
+        "renderer/forward.vs_main",
+        "renderer/forward.fs_main",
+        "renderer/bin.cs_main",
+        "renderer/lighting.vs_main",
+        "renderer/lighting.fs_main",
+        "terrain/terrain.vs_main",
+        "terrain/terrain.fs_main",
+    ];
+
+    /// A directory of a cooked file for each of `names`, its module the stage's own name, so
+    /// that a stage read from another's file shows.
+    fn cooked(test: &str, names: &[&str]) -> PathBuf {
+        let root = directory(test);
+        for name in names {
+            let shader = CookedShader {
+                stage: ShaderStage::Compute,
+                target: ShaderTarget::Msl,
+                entry: "main".to_owned(),
+                code: name.as_bytes().to_vec(),
+                heap: None,
+                constants: Vec::new(),
+                push_bytes: 0,
+                inputs: 0,
+                outputs: 0,
+                workgroup: Some([1, 1, 1]),
+                varyings: Vec::new(),
+            };
+            let path = root.join(format!("{name}.msl"));
+            std::fs::create_dir_all(path.parent().expect("a directory")).expect("a directory");
+            std::fs::write(path, shader.encode().expect("a cooked shader")).expect("the file");
+        }
+        root
+    }
+
+    /// Each stage is read from its own file. A client with no scene opens the five alone, and
+    /// one with a scene is refused where only those are, by the name of the first it lacks.
+    #[test]
+    fn each_stage_is_read_from_its_own_file_and_a_scene_s_with_a_scene_alone() {
+        let all: Vec<&str> = PLAIN.iter().chain(&SCENE).copied().collect();
+        let root = cooked("stages", &all);
+        let read = CookedShaders::read(&root, Backend::Metal, true).expect("the stages");
+        let scene = read.scene.as_ref().expect("a scene's stages");
+        let stages = [
+            &read.scatter,
+            &read.vertex,
+            &read.fragment,
+            &read.present_vertex,
+            &read.present_fragment,
+            &scene.tag,
+            &scene.vacate,
+            &scene.skin,
+            &scene.reset,
+            &scene.cull,
+            &scene.finish,
+            &scene.compact,
+            &scene.g_buffer.vertex,
+            &scene.g_buffer.fragment,
+            &scene.depth_only.vertex,
+            &scene.depth_only.fragment,
+            &scene.forward.vertex,
+            &scene.forward.fragment,
+            &scene.bin,
+            &scene.lighting.vertex,
+            &scene.lighting.fragment,
+            &scene.terrain.vertex,
+            &scene.terrain.fragment,
+        ];
+        let names = stages.map(|stage| std::str::from_utf8(&stage.code).expect("a name"));
+        assert_eq!(names[..], all[..]);
+        std::fs::remove_dir_all(&root).expect("the test's directory removed");
+
+        let root = cooked("stages-plain", &PLAIN);
+        let read = CookedShaders::read(&root, Backend::Metal, false).expect("the five");
+        assert!(read.scene.is_none());
+        let refused = CookedShaders::read(&root, Backend::Metal, true).err().expect("no scene's");
+        assert!(refused.to_string().contains("tag.cs_main.msl"), "{refused}");
+        std::fs::remove_dir_all(&root).expect("the test's directory removed");
+    }
+
+    /// Each stage's file taken away, then each cut short, is refused by its name.
+    #[test]
+    fn a_stage_whose_file_is_missing_or_does_not_decode_is_refused_by_name() {
+        let all: Vec<&str> = PLAIN.iter().chain(&SCENE).copied().collect();
+        let root = cooked("stages-refused", &all);
+        for name in all {
+            let path = root.join(format!("{name}.msl"));
+            let bytes = std::fs::read(&path).expect("the file");
+            let refused = |kind: ErrorKind| {
+                let error = CookedShaders::read(&root, Backend::Metal, true).err();
+                let error = error.unwrap_or_else(|| panic!("{name} is not missed"));
+                assert_eq!(error.kind(), kind, "{name}: {error}");
+                let file = path.file_name().expect("a name").to_string_lossy();
+                assert!(error.to_string().contains(&*file), "{name}: {error}");
+            };
+            std::fs::remove_file(&path).expect("the file removed");
+            refused(ErrorKind::NotFound);
+            std::fs::write(&path, &bytes[..bytes.len() / 2]).expect("a file cut short");
+            refused(ErrorKind::InvalidData);
+            std::fs::write(&path, &bytes).expect("the file again");
+        }
+        CookedShaders::read(&root, Backend::Metal, true).expect("every file again");
+        std::fs::remove_dir_all(&root).expect("the test's directory removed");
+    }
 
     /// A directory of the test's own, made empty.
     fn directory(test: &str) -> PathBuf {

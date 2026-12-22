@@ -2,6 +2,7 @@
 //! render graph, the renderer and the presentation schedule, with the two offscreen targets
 //! the present thread samples. `tests/shown.rs`, section 1, of `lactose-app` is its sketch.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -11,18 +12,19 @@ use lactose_app::{
 };
 use lactose_asset_api::UntypedHandle;
 use lactose_core::{Error, ErrorKind, Result};
-use lactose_ecs::{PresentEmission, PresentEventKey, WorldKind};
+use lactose_ecs::{PresentEmission, PresentEventKey, RegionId, WorldKind};
 use lactose_input_host::LatestSample;
 use lactose_math::Vec3;
 use lactose_math::render::RenderPosition;
-use lactose_present_api::{InstanceSink, PresentFrame, RenderTransform};
-use lactose_presentation::{EventSink, PresentView, Presentation};
+use lactose_present_api::{InstanceSink, Light, PresentFrame, RenderTransform};
+use lactose_presentation::{EventSink, PresentView, Presentation, interpolate};
 use lactose_render_graph::{
     BufferImport, CopyPassDecl, FrameDecl, GraphDesc, ImageImport, RecordedFrame, RenderGraph,
 };
 use lactose_renderer::{
-    CameraData, CameraLatch, FrameStats, FrameView, InstancePlace, InstanceTurn, Opened,
-    Projection, RegionArrival, Renderer, RendererDesc, SceneDesc, SceneInstance, Shaders,
+    CameraData, CameraLatch, FrameStats, FrameView, InstancePlace, InstanceTurn, LightSet,
+    LightStats, Opened, PlacedLight, Projection, RegionArrival, RegionStatus, Renderer,
+    RendererDesc, SceneDesc, SceneInstance, Shaders, SlotRun, ViewData,
 };
 use lactose_rhi_api::{
     BufferCopy, BufferDesc, BufferHandle, BufferImageCopy, BufferState, BufferUsage, Device,
@@ -30,16 +32,19 @@ use lactose_rhi_api::{
     QueuePath, QueueRole, Rect, Rule, Sharing, StateOn, TimelinePoint,
 };
 use lactose_task::JobContext;
+use lactose_terrain::{Terrain, TerrainDesc};
 
 use crate::extracted::Extracted;
 use crate::present::HEAP;
+use crate::scene::ClientScene;
 use crate::shaders::CookedShaders;
 use crate::stamps::{self, Stamp};
 
 /// The offscreen targets' format: the renderer's pipelines are made for it.
 pub const TARGET_FORMAT: Format = Format::Rgba8Unorm;
 
-/// The instance slots the renderer keeps: the scene's seven rows and room to spare.
+/// The instance slots the renderer keeps with no scene: the sketch's seven rows and room to
+/// spare.
 pub const INSTANCES: u32 = 64;
 
 /// The camera's projection.
@@ -98,15 +103,29 @@ struct Readback {
     drawn: [Option<Copied>; TARGETS],
     /// The placements extract handed the renderer.
     extracted: Extracted,
+    /// The asset set of each region the renderer holds, as its admission gave it.
+    held: BTreeMap<RegionId, Vec<UntypedHandle>>,
 }
+
+/// The static run of each region with a block, in ascending region order.
+type Runs = Vec<(RegionId, SlotRun)>;
 
 /// What a frame copied into its target's buffers was drawn with.
 #[derive(Clone)]
 struct Copied {
-    camera: CameraData,
+    view: ViewData,
     fraction: f32,
+    /// What the renderer did with the frame's lights, with a scene.
+    lights: Option<LightStats>,
+    lines: Lines,
+}
+
+/// The lines a frame copies: the dynamic slots', then the static runs', run after run.
+#[derive(Clone)]
+struct Lines {
     /// The records the scatter should have written, or why they are not known.
     expected: core::result::Result<Vec<SceneInstance>, String>,
+    runs: Runs,
 }
 
 /// The frame recorded and not yet submitted.
@@ -136,6 +155,33 @@ pub struct LastFrame {
     pub camera: CameraData,
     /// The interpolation fraction.
     pub fraction: f32,
+    /// What the frame drew of the GPU scene, on a render side made with one.
+    pub streamed: Option<StreamedFrame>,
+}
+
+/// What a fixed frame over the GPU scene drew beside the dynamic instances.
+#[derive(Clone, Debug)]
+pub struct StreamedFrame {
+    /// The view the frame latched: its camera is [`LastFrame::camera`].
+    pub view: ViewData,
+    /// What the renderer did with the frame's lights.
+    pub lights: Option<LightStats>,
+    /// The regions the renderer held, in ascending order, each wholly on the device.
+    pub regions: Vec<RegionLines>,
+}
+
+/// One region of a [`StreamedFrame`].
+#[derive(Clone, Debug)]
+pub struct RegionLines {
+    /// The region.
+    pub region: RegionId,
+    /// The slot of the block's first instance.
+    pub first: u32,
+    /// The device's line of each instance of the region's block, in the block's order. A
+    /// static line has no base: `base` here is a placement of zeros.
+    pub records: Vec<SceneInstance>,
+    /// The region's asset set, as its admission gave it.
+    pub assets: Vec<UntypedHandle>,
 }
 
 /// What the presentation schedule's events reach: nothing at milestone 2, which has no audio
@@ -160,11 +206,14 @@ pub struct ClientRender {
     pivot: RenderPosition,
     boom: f32,
     fraction: f32,
+    /// With a scene, the lights of the frame `present` last scheduled, ascending by key, which
+    /// its draw hands the renderer; and what the renderer did with the last set handed over.
+    lights: Option<Vec<PlacedLight>>,
+    lit: Option<LightStats>,
     /// The target the last submitted frame drew.
     last: Option<TargetIndex>,
-    /// With a readback, the records the frame recorded and not yet submitted should leave,
-    /// or why they are not known.
-    expected: Option<core::result::Result<Vec<SceneInstance>, String>>,
+    /// With a readback, the lines the frame recorded and not yet submitted copies.
+    copying: Option<Lines>,
     /// Where a run takes stamps, the latch of the frame `submit` is submitting.
     latched: Option<Instant>,
     /// Last, so that the graph that submitted the renderer's frames and then the renderer
@@ -223,19 +272,21 @@ impl ClientRender {
         Self::make(device, shaders, None, input, readback)
     }
 
-    /// [`Self::new`], its renderer made with the GPU scene `scene`
-    /// (`Renderer::with_scene`), so that the render side admits and releases regions as
-    /// the streaming driver's scene. The scene's stages are `scene.shaders`.
+    /// [`Self::new`], its renderer made with the GPU scene `scene`, the G-buffer and the
+    /// lighting (`Renderer::with_g_buffer`) and the terrain registered on it, so that the
+    /// render side admits and releases regions as the streaming driver's scene and lights
+    /// each frame with the snapshot's lights. The stages are `shaders.scene`'s.
     ///
     /// # Errors
     ///
-    /// [`Self::new`]'s, and `Renderer::with_scene`'s. `ErrorKind::InvalidData` for a
-    /// `scene.heap.caller` below the present side's slots ([`HEAP`](crate::HEAP)), before
-    /// anything is made.
+    /// [`Self::new`]'s, `Renderer::with_g_buffer`'s and `Terrain::new`'s.
+    /// `ErrorKind::InvalidData`, before anything is made, for a `scene.capacities.heap.caller`
+    /// below the present side's slots ([`HEAP`](crate::HEAP)) and for `shaders` read without
+    /// a scene's stages.
     pub fn with_scene(
         device: &Arc<dyn Device>,
         shaders: &CookedShaders,
-        scene: &SceneDesc<'_>,
+        scene: &ClientScene,
         input: Arc<LatestSample>,
         readback: Option<Extent>,
     ) -> Result<Self> {
@@ -245,25 +296,14 @@ impl ClientRender {
     fn make(
         device: &Arc<dyn Device>,
         shaders: &CookedShaders,
-        scene: Option<&SceneDesc<'_>>,
+        scene: Option<&ClientScene>,
         input: Arc<LatestSample>,
         readback: Option<Extent>,
     ) -> Result<Self> {
-        if let Some(scene) = scene
-            && scene.heap.caller < u32::try_from(HEAP.len()).unwrap_or(u32::MAX)
-        {
-            return Err(Error::new(
-                ErrorKind::InvalidData,
-                format!(
-                    "a scene's heap.caller of {} is below the present side's {} slots",
-                    scene.heap.caller,
-                    HEAP.len()
-                ),
-            ));
-        }
+        let instances = scene.map_or(INSTANCES, |scene| scene.instances);
         let desc = RendererDesc {
-            instances: INSTANCES,
-            rows: INSTANCES,
+            instances,
+            rows: instances,
             regions: 2,
             shaders: Some(Shaders {
                 scatter: &shaders.scatter,
@@ -273,12 +313,15 @@ impl ClientRender {
             }),
         };
         let renderer = match scene {
-            Some(scene) => Renderer::with_scene(Arc::clone(device), &desc, scene)?,
+            Some(scene) => scened(device, &desc, shaders, scene)?,
             None => Renderer::new(Arc::clone(device), &desc)?,
         };
         let graph = RenderGraph::new(Arc::clone(device), &GraphDesc { jobs: 2, plans: 2 })?;
         let readback = match readback {
-            Some(extent) => Some(Readback::new(&**device, extent)?),
+            Some(extent) => {
+                let statics = scene.map_or(0, |scene| scene.capacities.static_instances);
+                Some(Readback::new(&**device, extent, instances, statics)?)
+            }
             None => None,
         };
         Ok(Self {
@@ -290,8 +333,10 @@ impl ClientRender {
             pivot: RenderPosition::from_sim(Vec3::ZERO),
             boom: BOOM,
             fraction: 0.0,
+            lights: scene.map(|_| Vec::new()),
+            lit: None,
             last: None,
-            expected: None,
+            copying: None,
             latched: None,
             images: Images {
                 device: Arc::clone(device),
@@ -308,6 +353,20 @@ impl ClientRender {
         self.graph.device()
     }
 
+    /// The renderer, for a read of what it holds: its regions, its counters and pools, and
+    /// the terrain registered on it (`Renderer::feature`).
+    #[must_use]
+    pub fn renderer(&self) -> &Renderer {
+        &self.renderer
+    }
+
+    /// What the renderer did with the lights of the last frame drawn: `None` before one and
+    /// without a scene.
+    #[must_use]
+    pub fn light_stats(&self) -> Option<LightStats> {
+        self.lit
+    }
+
     /// What the last submitted frame drew with and what it drew, once its point is reached:
     /// `None` without a readback, before any frame was submitted, or where the last frame's
     /// extent was not the readback's. Called after `Shown::stop`, off the workers.
@@ -316,7 +375,8 @@ impl ClientRender {
     ///
     /// The device's; `Cancelled` where the frame's point is not reached within a second; and
     /// `InvalidData` where the placements extract handed the renderer are not known at the
-    /// last frame, naming why.
+    /// last frame, naming why, where a region came or went after it, and where one held has
+    /// bytes no frame has carried.
     pub fn last_frame(&self) -> Result<Option<LastFrame>> {
         let (Some(readback), Some(target)) = (&self.images.readback, self.last) else {
             return Ok(None);
@@ -327,7 +387,7 @@ impl ClientRender {
         else {
             return Ok(None);
         };
-        let expected = copied.expected.clone().map_err(|why| {
+        let expected = copied.lines.expected.clone().map_err(|why| {
             Error::new(ErrorKind::InvalidData, format!("the extracted placements: {why}"))
         })?;
         let device = self.device();
@@ -338,18 +398,62 @@ impl ClientRender {
         read(&**device, readback.pixels[at], readback.pixel_bytes(), |bytes| {
             pixels.extend(bytes.as_chunks::<4>().0.iter().copied());
         })?;
+        let statics: usize = copied.lines.runs.iter().map(|(_, run)| run.count as usize).sum();
+        let lines = expected.len() + statics;
         let mut streams: [Vec<u8>; 3] = Default::default();
-        for ((buffer, stride), bytes) in
-            readback.records[at].into_iter().zip(Readback::STRIDES).zip(&mut streams)
+        for (((buffer, stride), lines), bytes) in readback.records[at]
+            .into_iter()
+            .zip(Readback::STRIDES)
+            .zip([lines, lines, expected.len()])
+            .zip(&mut streams)
         {
-            let size = expected.len() as u64 * u64::from(stride);
+            let size = lines as u64 * u64::from(stride);
             if size > 0 {
                 read(&**device, buffer, size, |lent| bytes.extend_from_slice(lent))?;
             }
         }
-        let records = Readback::lines(&streams);
-        let (camera, fraction) = (copied.camera, copied.fraction);
-        Ok(Some(LastFrame { extent: readback.extent, pixels, records, expected, camera, fraction }))
+        // A static line has no base on the device.
+        streams[2].resize(lines * SceneInstance::BASE_BYTES as usize, 0);
+        let mut records = Readback::lines(&streams);
+        let statics = records.split_off(expected.len());
+        let streamed = match &self.lights {
+            Some(_) => Some(self.streamed(readback, copied, statics)?),
+            None => None,
+        };
+        let (extent, camera, fraction) = (readback.extent, copied.view.camera, copied.fraction);
+        Ok(Some(LastFrame { extent, pixels, records, expected, camera, fraction, streamed }))
+    }
+
+    /// What the frame `copied` drew of the GPU scene, `lines` its static lines, run after
+    /// run. The regions the renderer holds now are the ones the frame drew, whole, or the
+    /// call is refused: a frame that drew a part of a region has nothing to be held to.
+    fn streamed(
+        &self,
+        readback: &Readback,
+        copied: &Copied,
+        lines: Vec<SceneInstance>,
+    ) -> Result<StreamedFrame> {
+        let invalid = |what: String| Error::new(ErrorKind::InvalidData, what);
+        if static_runs(&self.renderer) != copied.lines.runs {
+            return Err(invalid("a region came or went after the last frame".to_owned()));
+        }
+        let terrain = self.renderer.feature::<Terrain>();
+        let mut lines = lines.into_iter();
+        let mut regions = Vec::new();
+        for (region, status) in self.renderer.regions() {
+            let tile = terrain.and_then(|terrain| terrain.region(region));
+            let pending = status.pending + tile.map_or(0, |tile| tile.pending);
+            if pending > 0 {
+                let region = region.0;
+                return Err(invalid(format!("region {region} has {pending} bytes to come")));
+            }
+            let assets = readback.held.get(&region).cloned().unwrap_or_default();
+            let (first, count) =
+                status.block.map_or((0, 0), |run| (run.first.index(), run.count as usize));
+            let records = lines.by_ref().take(count).collect();
+            regions.push(RegionLines { region, first, records, assets });
+        }
+        Ok(StreamedFrame { view: copied.view, lights: copied.lights, regions })
     }
 
     /// The image of `draw.target` at `draw.extent`, and whether it is new. A retired image is
@@ -424,7 +528,10 @@ impl ClientRender {
     /// not known from then on: the renderer forgets them, and extract writes them again.
     fn torn(&mut self) {
         self.renderer.torn();
-        self.expected = None;
+        if let Some(terrain) = self.renderer.feature_mut::<Terrain>() {
+            terrain.torn();
+        }
+        self.copying = None;
         if let Some(readback) = &mut self.images.readback {
             readback.extracted.break_for("a torn frame");
         }
@@ -438,14 +545,14 @@ impl ClientRender {
         ctx: &mut JobContext<'_>,
         target: &ImageImport<'_>,
         view: (Extent, f32),
-        readback: Option<(&Readback, usize)>,
+        readback: Option<(&Readback, usize, &Runs)>,
     ) -> Result<RecordedFrame> {
         let (extent, fraction) = view;
         let mut decl = FrameDecl::new(1);
         let image = decl.import_image(target);
         let declared =
             renderer.declare(&mut decl, &FrameView { target: image, extent, fraction })?;
-        if let Some((readback, at)) = readback.filter(|(readback, _)| readback.extent == extent) {
+        if let Some((readback, at, runs)) = readback.filter(|read| read.0.extent == extent) {
             // After the triangles and before the hand-off: the image read is the one the
             // graph rendered, never one taken back from the present role (rhi-api,
             // "States"). Each buffer's last use completed before this frame began, since
@@ -463,22 +570,41 @@ impl ClientRender {
                 readback.records[at].map(|buffer| decl.import_buffer(&host(buffer, "records")));
             // The lines below the slot table's extent, every one written by a scatter, of the
             // place, turn and base streams, each into a buffer of its own; those above it are
-            // undefined, and none is copied where the extent is zero.
-            let streams = [declared.places, declared.turns, declared.bases];
-            let lines = u64::from(renderer.slots().extent());
-            let [places, turns, bases] = records;
-            let (sources, destinations) = if lines == 0 {
-                (&[][..], &[pixels][..])
-            } else {
-                (&streams[..], &[pixels, places, turns, bases][..])
-            };
+            // undefined. After them each static run's, of the two streams a static instance
+            // has lines in. A stream with no line to copy is not declared.
+            let dynamic = (0, renderer.slots().extent());
+            let statics = || runs.iter().map(|(_, run)| (run.first.index(), run.count));
+            let copies: Vec<_> =
+                [(declared.places, true), (declared.turns, true), (declared.bases, false)]
+                    .into_iter()
+                    .zip(records)
+                    .zip(Readback::STRIDES)
+                    .filter_map(|(((from, has_statics), to), stride)| {
+                        let mut destination_offset = 0;
+                        let copies: Vec<_> = core::iter::once(dynamic)
+                            .chain(statics().filter(|_| has_statics))
+                            .filter(|&(_, count)| count > 0)
+                            .map(|(first, count)| {
+                                let source_offset = u64::from(first) * u64::from(stride);
+                                let size = u64::from(count) * u64::from(stride);
+                                let copy = BufferCopy { source_offset, destination_offset, size };
+                                destination_offset += size;
+                                copy
+                            })
+                            .collect();
+                        (!copies.is_empty()).then_some((from, to, copies))
+                    })
+                    .collect();
+            let sources: Vec<_> = copies.iter().map(|copy| copy.0).collect();
+            let mut destinations = vec![pixels];
+            destinations.extend(copies.iter().map(|copy| copy.1));
             decl.copy_pass(
                 &CopyPassDecl {
                     label: "read back",
                     image_sources: &[image],
                     image_destinations: &[],
-                    buffer_sources: sources,
-                    buffer_destinations: destinations,
+                    buffer_sources: &sources,
+                    buffer_destinations: &destinations,
                 },
                 move |pass| {
                     let rect = Rect { x: 0, y: 0, extent };
@@ -487,14 +613,8 @@ impl ClientRender {
                         pixels,
                         &[BufferImageCopy { buffer_offset: 0, mip: 0, layer: 0, rect }],
                     );
-                    if lines > 0 {
-                        for ((stream, out), stride) in
-                            streams.into_iter().zip(records).zip(Readback::STRIDES)
-                        {
-                            let size = lines * u64::from(stride);
-                            let copy = BufferCopy { source_offset: 0, destination_offset: 0, size };
-                            pass.copy_buffer(stream, out, &[copy]);
-                        }
+                    for (from, to, copies) in &copies {
+                        pass.copy_buffer(*from, *to, copies);
                     }
                 },
             );
@@ -504,8 +624,55 @@ impl ClientRender {
     }
 }
 
+/// The renderer of a render side with a scene: the G-buffer's, with the terrain registered
+/// (`crates/terrain/README.md`, "What the client calls", item 1).
+fn scened(
+    device: &Arc<dyn Device>,
+    desc: &RendererDesc<'_>,
+    shaders: &CookedShaders,
+    scene: &ClientScene,
+) -> Result<Renderer> {
+    let caller = scene.capacities.heap.caller;
+    if usize::try_from(caller).is_ok_and(|caller| caller < HEAP.len()) {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "a scene's heap.caller of {caller} is below the present side's {} slots",
+                HEAP.len()
+            ),
+        ));
+    }
+    let stages = shaders.scene.as_ref().ok_or_else(|| {
+        Error::new(ErrorKind::InvalidData, "the shaders were read without a scene's stages")
+    })?;
+    let capacities = SceneDesc { shaders: Some(stages.scene()), ..scene.capacities };
+    let g_buffer = stages.g_buffer(scene.lights);
+    let mut renderer = Renderer::with_g_buffer(Arc::clone(device), desc, &capacities, &g_buffer)?;
+    let terrain = &scene.terrain;
+    let terrain = TerrainDesc {
+        side: terrain.side,
+        capacity: terrain.capacity,
+        table: terrain.table,
+        staging: terrain.staging,
+        stages: stages.terrain.pair(),
+        lit: TARGET_FORMAT,
+        surface: terrain.surface,
+    };
+    let terrain = Terrain::new(Arc::clone(renderer.device()), &terrain)?;
+    renderer.add_feature(Box::new(terrain));
+    Ok(renderer)
+}
+
+/// The static runs `renderer` holds: the lines a frame draws from beside the dynamic slots'.
+fn static_runs(renderer: &Renderer) -> Runs {
+    let run = |(region, status): (_, RegionStatus)| Some((region, status.block?));
+    renderer.regions().filter_map(run).collect()
+}
+
 impl Readback {
-    fn new(device: &dyn Device, extent: Extent) -> Result<Self> {
+    /// The buffers of a readback at `extent` of a renderer with `instances` dynamic slots
+    /// and `statics` static ones.
+    fn new(device: &dyn Device, extent: Extent, instances: u32, statics: u32) -> Result<Self> {
         let buffer = |label, size| {
             device.create_buffer(&BufferDesc {
                 label,
@@ -518,8 +685,10 @@ impl Readback {
         let pixel_bytes =
             u64::from(extent.width) * u64::from(extent.height) * u64::from(PIXEL_BYTES);
         let streams = || -> Result<[BufferHandle; 3]> {
-            let [places, turns, bases] =
-                Self::STRIDES.map(|stride| u64::from(INSTANCES) * u64::from(stride));
+            let [place, turn, base] = Self::STRIDES.map(u64::from);
+            let instances = u64::from(instances);
+            let lines = instances + u64::from(statics);
+            let (places, turns, bases) = (lines * place, lines * turn, instances * base);
             Ok([buffer("places", places)?, buffer("turns", turns)?, buffer("bases", bases)?])
         };
         Ok(Self {
@@ -528,6 +697,7 @@ impl Readback {
             records: [streams()?, streams()?],
             drawn: core::array::from_fn(|_| None),
             extracted: Extracted::new(),
+            held: BTreeMap::new(),
         })
     }
 
@@ -591,17 +761,43 @@ fn counts_of(stats: &FrameStats) -> FrameCounts {
 }
 
 /// The GPU scene's entry for the streaming driver's scene turn (`lactose-app`'s README,
-/// "Streaming", *The scene*), forwarded to the renderer: `admit` answers the admission's
-/// bytes. A render side made with [`ClientRender::new`] has no scene and refuses every
-/// admission as `Renderer::admit` does. The render side makes one renderer and never makes
-/// another, so the scene's epoch never moves.
+/// "Streaming", *The scene*), forwarded to the terrain and the renderer: `admit` answers the
+/// bytes of both, and a region is held by both or by neither (`crates/terrain/README.md`,
+/// "What the client calls", items 2 and 3). A render side made with [`ClientRender::new`] has
+/// no scene and refuses every admission as `Renderer::admit` does. The render side makes one
+/// renderer and never makes another, so the scene's epoch never moves.
 impl RegionScene for ClientRender {
-    fn admit(&mut self, region: lactose_ecs::RegionId, assets: &[UntypedHandle]) -> Result<u64> {
-        Ok(self.renderer.admit(&RegionArrival { region, assets })?.bytes)
+    fn admit(&mut self, region: RegionId, assets: &[UntypedHandle]) -> Result<u64> {
+        let arrival = RegionArrival { region, assets };
+        let tile = match self.renderer.feature_mut::<Terrain>() {
+            Some(terrain) => terrain.admit(&arrival)?,
+            None => 0,
+        };
+        match self.renderer.admit(&arrival) {
+            Ok(admission) => {
+                if let Some(readback) = &mut self.images.readback {
+                    readback.held.insert(region, assets.to_vec());
+                }
+                Ok(admission.bytes + tile)
+            }
+            Err(error) => {
+                if let Some(terrain) = self.renderer.feature_mut::<Terrain>() {
+                    terrain.release(region);
+                }
+                Err(error)
+            }
+        }
     }
 
-    fn release(&mut self, region: lactose_ecs::RegionId) -> Result<()> {
-        self.renderer.release(region)
+    fn release(&mut self, region: RegionId) -> Result<()> {
+        self.renderer.release(region)?;
+        if let Some(terrain) = self.renderer.feature_mut::<Terrain>() {
+            terrain.release(region);
+        }
+        if let Some(readback) = &mut self.images.readback {
+            readback.held.remove(&region);
+        }
+        Ok(())
     }
 
     fn epoch(&self) -> u64 {
@@ -627,7 +823,7 @@ impl RenderSide for ClientRender {
                     let empty = self.graph.compile(FrameDecl::new(1))?;
                     let recorded = self.graph.record(empty, ctx)?;
                     let point = self.graph.submit(recorded)?;
-                    self.renderer.submitted(point);
+                    self.ended(point);
                 }
             }
         }
@@ -660,6 +856,16 @@ impl RenderSide for ClientRender {
             self.boom = pose.boom;
         }
         self.fraction = time.fraction;
+        // Handed to the renderer by the frame's draw, the one place between the renderer's
+        // `open` and its `prepare`. The rows come in ascending key order, which is the order
+        // the renderer keeps ("Lights").
+        if let Some(lights) = &mut self.lights {
+            lights.clear();
+            lights.extend(frame.newer().rows::<Light>().filter_map(|(key, light)| {
+                let placed = interpolate(frame, key, time.fraction)?;
+                Some(PlacedLight { transform: RenderTransform::from_sim(&placed), light })
+            }));
+        }
         Ok(())
     }
 
@@ -697,6 +903,11 @@ impl ClientRender {
             let write = |rows: &[_]| stamps::closure("writer", || writer.write(rows));
             lactose_presentation::upload(ctx, self.schedule.remote(), write);
         }
+        // The frame's lights, with the ambient and the exposure of a frame that has none: an
+        // empty set is `LightSet::NONE`.
+        if let Some(lights) = &self.lights {
+            self.lit = Some(self.renderer.lights(&LightSet { lights, ..LightSet::NONE })?);
+        }
         if let Some(readback) = &mut self.images.readback {
             readback.extracted.before_prepare();
         }
@@ -709,15 +920,16 @@ impl ClientRender {
                 return Err(error);
             }
         };
-        let expected = self.images.readback.as_mut().map(|readback| {
+        let copying = self.images.readback.as_mut().map(|readback| {
             let extracted = &mut readback.extracted;
             if stats.any_lost() || stats.dropped > 0 || stats.unplaced > 0 || stats.duplicates > 0 {
                 extracted
                     .break_for(format!("a frame lost, dropped or did not place rows: {stats:?}"));
             }
-            extracted
+            let expected = extracted
                 .records(self.renderer.slots())
-                .ok_or_else(|| extracted.broken().unwrap_or_default().to_owned())
+                .ok_or_else(|| extracted.broken().unwrap_or_default().to_owned());
+            Lines { expected, runs: static_runs(&self.renderer) }
         });
         // Taken from `Undefined` in a submit that waits for the present thread's last read
         // of this image, and handed on to the present role (rhi-api, "The present thread";
@@ -734,7 +946,8 @@ impl ClientRender {
             ready: if new { None } else { draw.ready },
         };
         let at = draw.target.index();
-        let readback = self.images.readback.as_ref().map(|readback| (readback, at));
+        let readback = self.images.readback.as_ref().zip(copying.as_ref());
+        let readback = readback.map(|(readback, lines)| (readback, at, &lines.runs));
         match Self::recorded_frame(
             &self.renderer,
             &mut self.graph,
@@ -745,7 +958,7 @@ impl ClientRender {
         ) {
             Ok(frame) => {
                 self.recorded = Some(Recorded { frame, target: draw.target, extent: draw.extent });
-                self.expected = expected;
+                self.copying = copying;
                 Ok(counts_of(&stats))
             }
             Err(error) => {
@@ -756,6 +969,15 @@ impl ClientRender {
         }
     }
 
+    /// Ends the frame submitted at `point`, for the renderer and the terrain: each frees what
+    /// the frame read once the point is reached.
+    fn ended(&mut self, point: TimelinePoint) {
+        self.renderer.submitted(point);
+        if let Some(terrain) = self.renderer.feature_mut::<Terrain>() {
+            terrain.submitted(point);
+        }
+    }
+
     /// [`RenderSide::submit`]'s body, which sets `latched` where a run takes stamps: the
     /// trait's method stamps the call with it.
     fn submitted(&mut self) -> Result<Submitted> {
@@ -763,7 +985,7 @@ impl ClientRender {
             .recorded
             .take()
             .ok_or_else(|| Error::new(ErrorKind::InvalidData, "no frame is recorded"))?;
-        let expected = self.expected.take();
+        let copying = self.copying.take();
         let latch = CameraLatch {
             pivot: self.pivot,
             input: &self.input,
@@ -786,16 +1008,21 @@ impl ClientRender {
                 return Err(error);
             }
         };
-        self.renderer.submitted(point);
+        self.ended(point);
         let at = target.index();
         let slot = self.images.targets[at].as_mut().expect("`draw` made the target");
         slot.drawn = Some(point);
         let image = slot.image;
         if let Some(readback) = &mut self.images.readback {
             // A frame at another extent copied nothing into the target's buffers.
-            readback.drawn[at] = expected
-                .filter(|_| extent == readback.extent)
-                .map(|expected| Copied { camera: latched.data, fraction: self.fraction, expected });
+            readback.drawn[at] = copying.filter(|_| extent == readback.extent).map(|lines| {
+                // The latch's own view: the camera bit for bit, and the eye.
+                let (yaw, pitch, boom) = (latched.yaw, latched.pitch, self.boom);
+                let range = ViewData::RANGE_MAX;
+                let view = ViewData::orbit(self.pivot, yaw, pitch, boom, PROJECTION, extent, range);
+                debug_assert_eq!(view.camera, latched.data, "the latch computes `orbit`'s");
+                Copied { view, fraction: self.fraction, lights: self.lit, lines }
+            });
         }
         self.last = Some(target);
         // The next frame's region. After a `submitted` every held region has a point, so

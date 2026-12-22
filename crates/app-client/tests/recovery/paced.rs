@@ -15,11 +15,10 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use lactose_app::{
-    CookedWorld, PresentSide, Rendered, Shown, ShownError, ShownKept, Stopped, Workers,
-    WorldConfig, start_executor,
+    PresentSide, Rendered, Shown, ShownError, ShownKept, Stopped, Workers, start_executor,
 };
 use lactose_app_client::{
-    CookedShaders, DeviceMaker, FIXED_SAMPLE, Frames, Lost, Unrecovered, Wired, recover, wire,
+    CookedShaders, DeviceMaker, FIXED_SAMPLE, Frames, Lost, Play, Unrecovered, Wired, recover, wire,
 };
 use lactose_core::{ErrorKind, Tick};
 use lactose_input_host::LatestSample;
@@ -70,8 +69,7 @@ impl Fixture {
             swapchain,
             &null_shaders(),
             None,
-            CookedWorld::empty(),
-            WorldConfig::shown(),
+            Play::sketch().expect("the sketch"),
             None,
         );
         let Wired { shown, present, frames, input, barrier } = wired.expect("wired");
