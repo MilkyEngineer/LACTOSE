@@ -742,8 +742,15 @@ impl Renderer {
         self.frame = Some(Prepared { region: at, uploaded: false, latched: false });
         self.prepared += 1;
         self.regions[at as usize].frame = self.prepared;
-        if let Some(lighting) = &mut self.lighting {
-            lighting.seal(&*self.device, at)?;
+        if let Some(lighting) = &mut self.lighting
+            && let Err(error) = lighting.seal(&*self.device, at)
+        {
+            // The scene has not taken the sealed frame's palettes, and a later `open`
+            // gives the next frame's to the same list.
+            if let Some(scene) = &mut self.scene {
+                scene.drop_given();
+            }
+            return Err(error);
         }
         let built = self.builder.build(
             &mut self.slots,

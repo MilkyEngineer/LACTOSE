@@ -1303,6 +1303,15 @@ impl Scene {
         Ok(())
     }
 
+    /// Drops the palettes the sealed frame was given, at an error of `Renderer::prepare`
+    /// before [`Scene::prepare`] took them: the frame is torn, and a palette given after
+    /// the error is the next frame's.
+    pub(crate) fn drop_given(&mut self) {
+        self.stats.palettes_dropped += self.given.len() as u64;
+        self.given.clear();
+        self.given_bytes.clear();
+    }
+
     /// Resolves the palettes the frame was given (`README.md`, "Skinning"): the last for
     /// each instance is skinned where it can be, a dispatch of the pack, and every other
     /// palette is counted dropped.
@@ -1549,14 +1558,8 @@ impl Scene {
     }
 
     /// The prepared frame carried nothing: its vacates, its tags' meshes and its arrivals
-    /// are the next frame's again. Its palettes are skinned nowhere, the next frame's
-    /// neither.
+    /// are the next frame's again.
     pub(crate) fn torn(&mut self) {
-        // A frame torn at an error of `Renderer::prepare` before the scene prepared it
-        // still holds the palettes it was given.
-        self.stats.palettes_dropped += self.given.len() as u64;
-        self.given.clear();
-        self.given_bytes.clear();
         let Some(mut pack) = self.pack.take() else { return };
         // The frame's palettes are skinned nowhere; `forget` gives back their ranges.
         let skinned = pack.skins.len() as u64;

@@ -4,8 +4,8 @@
 //! the frame's one entry for the slot; `unskinned`; one dispatch a palette skinned, split at
 //! `Capabilities::compute_groups`, and none where nothing is skinned or the renderer has no
 //! stage; the palettes flushed on memory that is not coherent; one plan; the pre-pass after a
-//! recovery and a torn frame; a device error at any create; and the pre-pass's place between
-//! the arrivals and the geometry pass.
+//! recovery and a torn frame, and the next region's palettes kept across one; a device
+//! error at any create; and the pre-pass's place between the arrivals and the geometry pass.
 //!
 //! Null runs no shader: the dispatches and their push blocks are read from the log, the
 //! tags from the bytes the host wrote to the tag batch, and the palettes from the bytes it
@@ -779,5 +779,56 @@ fn a_frame_torn_before_the_scene_prepares_it_skins_its_palettes_nowhere() {
         let frame = ok(rig.frame(ctx));
         assert_eq!(frame.skin_dispatches(&stage), []);
         assert_eq!(counts(&rig), (0, 1, 1));
+    });
+}
+
+/// A palette given to the next region, opened after a frame's `prepare` and before that
+/// frame ends, is the next frame's: tearing the frame before it drops none of it.
+#[test]
+fn a_palette_given_to_the_next_region_survives_the_torn_frame_before_it() {
+    run(|ctx| {
+        let mut rig = held(Logged::new(), ctx, skinning);
+        let stage = stage_of(&rig.device);
+        rig.dynamic(1, &[(1, "boned0")]);
+        give(&mut rig, &[(1, 1)]);
+        ok(rig.frame(ctx));
+        assert_eq!(counts(&rig), (1, 0, 0));
+
+        rig.open();
+        ok(rig.renderer.prepare());
+        rig.open();
+        ok(rig.renderer.palette(WorldKind::Server, key(1), &palette(1, 0.5)));
+        rig.renderer.torn();
+        // The next region's full pass brings the instance back.
+        rig.dynamic(3, &[(1, "boned0")]);
+        let frame = ok(rig.frame(ctx));
+        assert_eq!(frame.skin_dispatches(&stage).len(), 1);
+        assert_eq!(counts(&rig), (2, 0, 0));
+    });
+}
+
+/// A prepared frame never declared is ended by `submitted` as `torn` ends it: a palette
+/// already given to the next region is skinned in the next frame.
+#[test]
+fn a_palette_given_to_the_next_region_survives_an_undeclared_submitted_frame() {
+    run(|ctx| {
+        let mut rig = held(Logged::new(), ctx, skinning);
+        let stage = stage_of(&rig.device);
+        rig.dynamic(1, &[(1, "boned0")]);
+        give(&mut rig, &[(1, 1)]);
+        ok(rig.frame(ctx));
+
+        rig.open();
+        ok(rig.renderer.prepare());
+        rig.open();
+        ok(rig.renderer.palette(WorldKind::Server, key(1), &palette(1, 0.5)));
+        let empty = rig.graph.compile(FrameDecl::new(1)).expect("an empty plan");
+        let recorded = rig.graph.record(empty, ctx).expect("recorded");
+        let point = rig.graph.submit(recorded).expect("submitted");
+        rig.renderer.submitted(point);
+        rig.dynamic(3, &[(1, "boned0")]);
+        let frame = ok(rig.frame(ctx));
+        assert_eq!(frame.skin_dispatches(&stage).len(), 1);
+        assert_eq!(counts(&rig), (2, 0, 0));
     });
 }
