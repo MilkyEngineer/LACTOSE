@@ -46,10 +46,13 @@ const TARGET: Extent = Extent { width: 8, height: 8 };
 const SLOTS: usize = 6;
 /// The lagging writer's image, cleared `LAG_CLEARS` times on the graphics queue ahead of each
 /// frame's target clear in the same submit: the target's clear then completes well after the
-/// present thread's acquire returns, so that a present whose submit did not wait for the
-/// frame's point would copy the target before it is written, and its readback would differ.
-/// Without it the 8x8 clear is done long before the present reads it, and the case passes
-/// with the present's waits dropped (reviewer-gpu's G1 on rhi-metal).
+/// present thread's acquire returns, so that on native Metal a present whose submit did not
+/// wait for the frame's point copies the target before it is written, and its readback
+/// differs. Without it the 8x8 clear is done long before the present reads it, and the case
+/// passes there with the present's waits dropped (reviewer-gpu's G1 on rhi-metal). Under
+/// MoltenVK each readback is right with those waits dropped, and the validation layer's
+/// messages fail the case; under KosmicKrisp the present shares the graphics queue, which
+/// orders the two, and the case passes.
 const LAG: Extent = Extent { width: 4096, height: 4096 };
 const LAG_CLEARS: u64 = 40;
 /// The block of the drawable that row 182 asks the present thread to record.
@@ -972,9 +975,10 @@ fn quantile(values: &mut [Duration], at: f64) -> Duration {
 /// device has a source each id is reported once and in order, at a time between its present
 /// and its report, by a call within its bound, in a run whose presents are paced by the
 /// swapchain's images; the reports of each replaced swapchain that never came are printed.
-/// The window is first ordered in front of every other, where `os` drives that: the display
-/// takes nothing of a window that others cover, and native Metal then reports no present. At
-/// least one present is reported, unless the window was occluded at every reading.
+/// The window is first ordered in front of every other of its level, where `os` drives that:
+/// the display takes nothing of a window that others cover, and native Metal then reports no
+/// present. At least one present is reported; where none is, the case fails with three
+/// readings of whether the window was occluded.
 /// The device is dropped in a main-lane call, and nothing is sent to the sink.
 pub(crate) fn a_swapchain_on_the_window_is_made_resized_and_dropped_on_the_present_thread()
 -> Result<()> {
@@ -1159,16 +1163,12 @@ fn report(
             on.last()
         );
     }
-    if occluded.iter().all(|&reading| reading == Some(true)) {
-        println!(
-            "stage: THE REPORT IS NOT CHECKED, and this run is no pass of it: the window was \
-             occluded at every reading, {occluded:?}, and the display takes nothing of such a \
-             window; {} presents were reported",
-            record.reports.len()
-        );
-    } else {
-        assert!(!record.reports.is_empty(), "no present was reported");
-    }
+    assert!(
+        !record.reports.is_empty(),
+        "no present was reported; the window read occluded: {occluded:?}. The display takes \
+         nothing of a window that others cover, nor while the screen is locked or asleep, and \
+         native Metal then reports no present: run the case where its window is seen"
+    );
     Ok(())
 }
 
