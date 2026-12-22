@@ -305,7 +305,13 @@ images are colour attachments and nothing else, and nothing that ships turns it 
   met.
 - **A present the display never took** cannot be told apart: MoltenVK 1.4.2 reports one with
   the time its handler ran, not zero. A caller takes a present as displayed once its id or a
-  later one is reported.
+  later one is reported. So the presents to a window that other windows cover wholly, of
+  which the display takes nothing, are reported as shown. How long after its return a present
+  reads does not tell the two apart: on the M1 a covered window's read a median 0.04 to 1.25 ms
+  after it in three runs of the window case and 37.5 ms in a fourth, and the paced client's
+  49.9 ms, where a visible window's read 37 to 47 ms. The refresh does: the client's times
+  lay within 4.2 ms of one phase of it at their P99 while its window was covered, and within
+  6 µs, in the same run, once it was visible.
 - **The call** reads the driver's history into a buffer of 64 entries, more than the 60
   MoltenVK keeps, and again while the driver says more are held, at most 256 entries a call;
   MoltenVK takes off every entry it writes. The entries are sorted by id, those at or below

@@ -393,7 +393,11 @@ The six items the contract's "The display-time report" asks of each backend:
 - **A present the display never took:** its `presentedTime` is zero, which the backend leaves
   out, so it is never reported; nor is a report that arrives after a greater id was handed out.
   A caller takes a present as displayed once its id or a later one is reported. On the M1 one
-  to six of a new layer's first six presents were not reported, in every run.
+  to six of a new layer's first six presents were not reported, in every run, and in some
+  runs one to three of the last before a resize. A window that other windows cover wholly has
+  none of its presents reported, though each succeeds: 0 of 131 in each of three runs, 8.2 to
+  8.5 ms apart where a visible window's are 16.7 ms apart, and every handler that was read
+  was called with a zero.
 - **The error against `Instant`:** the pairing's, at most half its bracket, 5 µs where the
   10 µs bound was met; a double's seconds lose under a nanosecond more at any uptime below
   2^23 s, about 97 days; past it the loss doubles with each doubling of the uptime.

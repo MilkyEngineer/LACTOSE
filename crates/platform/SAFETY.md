@@ -46,8 +46,9 @@ is one of three things:
 
 - The window's handle being lent, which is on the main thread inside a main-lane call, for
   the borrow of a `Window` the call holds: on macOS, the content view of winit's handle as
-  an `NSView` and its window's `performClose:`, which a close button sends; on Windows,
-  `PostMessageW` of `WM_CLOSE` to the window's handle and `IsWindowVisible` of it.
+  an `NSView`, its window's `performClose:`, which a close button sends, and its window's
+  `orderFrontRegardless`, which takes no argument; on Windows, `PostMessageW` of `WM_CLOSE`
+  to the window's handle and `IsWindowVisible` of it.
 - The main thread, on which a main-lane call runs: on macOS, `NSApplication`'s `stop:` and
   the application-defined event that makes it take effect, as winit's own stop posts.
 - The calling thread, and locals the call writes: `pthread_get_qos_class_np` on macOS and
