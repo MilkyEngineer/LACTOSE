@@ -203,9 +203,9 @@ pub struct Outcome {
     /// Frames that ran their ticks alone, the frame before still on the render side.
     pub busy: u64,
     /// Over the walk in the fixed-frame mode, the tick of the join the frames compared are
-    /// counted from, within the crowd's schedule ([`WALK_SCHEDULE`]): which of the twenty
-    /// pictures the last frame is, [`WALK_JOIN`](crate::WALK_JOIN)'s own unless the regions took
-    /// more steps than that to load.
+    /// counted from, within the crowd's schedule, so from 1 to [`WALK_SCHEDULE`]: which of the
+    /// twenty pictures the last frame is, [`WALK_JOIN`](crate::WALK_JOIN)'s own unless the regions
+    /// took more steps than that to load.
     pub joined: Option<u32>,
     /// The fixed-frame mode's comparison of the last frame with the reference.
     pub counts: Option<Counts>,
@@ -1099,7 +1099,7 @@ fn fixed_frames(
                 break;
             }
             left -= 1;
-            outcome.joined = frames.joined_at().map(|tick| tick.0 % WALK_SCHEDULE);
+            outcome.joined = frames.joined_at().map(within_the_schedule);
         }
         input.publish(FIXED_SAMPLE);
         let time =
@@ -1140,6 +1140,11 @@ fn fixed_frames(
     exit(main);
     let Stopped { server, render } = executor.block_on(shown.stop())?;
     Ok(Ended { server: Some(server), render: Some(render), error: None })
+}
+
+/// The tick of the walk's schedule, from 1 to [`WALK_SCHEDULE`], that `tick` is.
+fn within_the_schedule(tick: Tick) -> u32 {
+    (tick.0 + WALK_SCHEDULE - 1) % WALK_SCHEDULE + 1
 }
 
 /// The regions the renderer of `render` holds.
@@ -1374,12 +1379,15 @@ mod tests {
     use std::time::Duration;
 
     use lactose_app::{Workers, start_executor};
-    use lactose_core::{Error, ErrorKind, Result};
+    use lactose_core::{Error, ErrorKind, Result, Tick};
     use lactose_ecs::RegionId;
     use lactose_io::{Io, IoConfig};
     use lactose_task::StdPlatform;
 
-    use super::{Backend, Mode, Options, both, checked, drop_within, listed, off_the_scene};
+    use super::{
+        Backend, Mode, Options, both, checked, drop_within, listed, off_the_scene,
+        within_the_schedule,
+    };
 
     fn options(backend: Backend, adapter: Option<&str>) -> Options {
         Options {
@@ -1450,6 +1458,13 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::NotFound);
         assert!(error.to_string().contains(&missing.display().to_string()), "{error}");
         executor.shutdown();
+    }
+
+    /// A join is given as its tick within the schedule, whose last is no zero.
+    #[test]
+    fn a_join_is_given_within_the_schedule() {
+        let joins = [60, 1_140, 1_200, 1_260].map(|tick| within_the_schedule(Tick(tick)));
+        assert_eq!(joins, [60, 1_140, 1_200, 60]);
     }
 
     /// The error of a run whose regions did not all come names the one joined, whether the

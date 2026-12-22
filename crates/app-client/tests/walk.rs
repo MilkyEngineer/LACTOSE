@@ -2,54 +2,82 @@
 //! `tools/scene-gen` cooked in memory, its simulation assets in a pack beside, and the client's
 //! render side made with the rigs [`rigs::load`] gives. Every walker is posed at the fraction
 //! and on the pair its frame shows, its palette reaches the renderer before the frame that
-//! draws it is prepared, and those there is no room for are counted and said once.
+//! draws it is prepared, and those there is no room for are counted and said once. The same
+//! holds once the walkers' region was released and admitted again; `recovery.rs` runs them
+//! across a lost device.
 //!
 //! Null runs no shader, so it skins and draws nothing. The two comparisons of a device's frame
 //! (`reference::skin`, `reference::walk`) are held here to frames made from the host's own
 //! answers, and must refuse each of the ways such a frame can be wrong; what a device gives
 //! them is `cargo xtask gpu --client`'s (`README.md`, "What proves it").
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use game_sim::walk;
+use game_sim::walk::{self, Walker};
 use lactose_anim::{AnimState, StateKey, StateMachine, StateMachineLoader};
 use lactose_app::{
     CookedWorld, Draw, FrameCounts, FrameTime, PresentSide, Region, RegionScene, RenderSide,
-    Rendered, Start, Submitted, TICK_PERIOD, build_shown, start_executor,
+    Rendered, Shown, Start, Submitted, TICK_PERIOD, build_shown, start_executor,
 };
 use lactose_app_client::reference::skin;
-use lactose_app_client::reference::walk::{Picture, SEEN, Shown, compare, picture};
+use lactose_app_client::reference::walk::{
+    self as crowd_picture, Picture, SEEN, Shown as Held, compare, picture,
+};
 use lactose_app_client::rigs::{self, CharacterRig, WALKER};
 use lactose_app_client::{
     CharacterPose, CharacterStats, ClientPresent, ClientRender, ClientScene, FIXED_FRACTION,
-    FIXED_SAMPLE, LastFrame, Play, SkinCounts, StreamedFrame, WALK_EXTENT, WALK_JOIN,
+    FIXED_SAMPLE, Frames, LastFrame, Play, SkinCounts, StreamedFrame, WALK_EXTENT, WALK_JOIN,
+    WALK_SCHEDULE,
 };
 use lactose_asset::Store;
 use lactose_asset_api::{
-    Asset, AssetCatalog, AssetHandle, AssetId, Loader, Readiness, UntypedHandle,
+    Asset, AssetCatalog, AssetHandle, AssetId, AssetRef, Loader, Readiness, UntypedHandle,
 };
-use lactose_core::{ErrorKind, Result, StableKey};
+use lactose_core::{ErrorKind, PlayerId, Result, StableKey};
 use lactose_ecs::{RegionId, WorldKind};
 use lactose_input_host::LatestSample;
+use lactose_math::Scalar;
 use lactose_math::render::RenderPosition;
+use lactose_platform::PresentThread;
 use lactose_present_api::{InstanceSink, PresentFrame};
-use lactose_presentation::{HandOver, PoseCounts, Poses, RenderRigs};
+use lactose_presentation::{HandOver, PoseCounts, Poses, RenderRig, RenderRigs};
 use lactose_renderer::{BoneTransform, InstancePlace, LightStats, Mesh, SceneInstance, Vertex};
-use lactose_rhi_api::{QueuePath, SwapchainDesc};
+use lactose_rhi_api::{Extent, QueuePath, SwapchainDesc};
 use lactose_scene_gen::{Walkers, pack, sources};
+use lactose_sim::{SessionEvent, TickInput};
 use lactose_task::{Executor, JobContext};
 use lactose_terrain::HeightTile;
 
 use crate::null::{E1, workers};
 use crate::scene_turns::{cooked_packs, directory};
-use crate::support::{SCENE_LEAST, bounded, lock, null_device, null_shaders, warnings};
+use crate::support::{SCENE_LEAST, Said, bounded, lock, null_device, null_shaders, warnings};
 
-const CROWD: u32 = walk::WALKERS;
+pub(crate) const CROWD: u32 = walk::WALKERS;
+
+/// Each walker posed and handed over in a frame, and each skinned.
+pub(crate) const WHOLE: (PoseCounts, HandOver, SkinCounts) = (
+    PoseCounts { posed: CROWD, unrigged: 0, unclipped: 0 },
+    HandOver { handed: CROWD, exhausted: 0 },
+    SkinCounts { palettes: CROWD as u64, dropped: 0, unskinned: 0 },
+);
+
+/// The walkers in their region of `shown`'s world: none where it is not loaded.
+pub(crate) fn walkers(shown: &Shown) -> usize {
+    let (region, world) = (RegionId(Walkers::region()), shown.server().simulation().world());
+    let rows = || world.entities_in(region).filter(|&key| world.get::<Walker>(key).is_some());
+    if shown.server().baseline(region).is_some() { rows().count() } else { 0 }
+}
+
+/// Removes `dir`, a [`directory`], and the one of its name where no other process has one there.
+pub(crate) fn cleared(dir: &Path) {
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = dir.parent().map(std::fs::remove_dir);
+}
 
 /// What `--packs DIR` mounts for the walk, from `dir`: the scene's cook, and its simulation pack.
-fn cooked(executor: &Executor, dir: &Path) -> (Arc<Store>, CookedWorld) {
+pub(crate) fn cooked(executor: &Executor, dir: &Path) -> (Arc<Store>, CookedWorld) {
     let beside = [("scene-sim.pack", pack("walkers").unwrap())];
     let sources = sources("walkers").unwrap();
     let (store, cooked, _io) = cooked_packs(executor, sources, &beside, dir);
@@ -134,20 +162,23 @@ struct Shot<'a> {
     name: &'a str,
     play: fn(CookedWorld, RegionId) -> Result<Play>,
     scene: ClientScene<'a>,
-    /// The first tick a held join may be given at.
+    /// The first tick a held join may be given at, and how many ticks after it each other is.
     from: u32,
+    every: u32,
     /// How many frames are drawn from the join on.
     frames: u32,
     fraction: f32,
 }
 
 impl Shot<'_> {
-    /// The binary's: the frame `cargo xtask gpu --client` compares.
+    /// The binary's: the frame `cargo xtask gpu --client` compares, after as many frames as its
+    /// `measure::WALK_FRAMES`.
     const GATE: Self = Self {
         name: "walk_crowd",
         play: Play::walk_fixed,
         scene: ClientScene::PACKS,
         from: 0,
+        every: 1,
         frames: 150,
         fraction: FIXED_FRACTION,
     };
@@ -173,83 +204,172 @@ struct Walked {
     mesh: AssetHandle<Mesh>,
 }
 
-/// Runs `shot` with the rigs of [`WALKER`]: its regions loaded and on the scene, then its frames,
-/// each drawn.
-fn walked(shot: Shot<'_>) -> Walked {
-    let Shot { name, play, scene, from, frames: count, fraction } = shot;
-    let executor = start_executor(workers()).expect("an executor");
-    let dir = directory(name);
-    let (store, cooked) = cooked(&executor, &dir);
-    let rigs = rigs::load(&executor, &store, &[WALKER]).expect("the walker's rig");
-    let region = RegionId(Walkers::region());
-    let regions: Vec<_> = cooked.layout.entries().iter().map(|e| RegionId(e.region)).collect();
-    assert_eq!(regions.len(), 16);
-    let Play { game, world, cooked, mut frames } = play(cooked, region).expect("a walk");
-    let (device, _control, said) = null_device(SCENE_LEAST);
-    let swapchain = device.create_swapchain(&SwapchainDesc { extent: E1 }).unwrap();
-    let shaders = null_shaders();
-    let input = Arc::new(LatestSample::new());
-    let scene = ClientScene { rigs: Some(&rigs), ..scene };
-    let inner =
-        ClientRender::with_scene(&device, &shaders, &scene, Arc::clone(&input), Some(E1)).unwrap();
-    let posed = Arc::new(Mutex::new(Posed::default()));
-    let twin = Twin { inner, rigs: rigs.clone(), poses: Poses::new(), posed: Arc::clone(&posed) };
-    let present = ClientPresent::new(Arc::clone(&device), swapchain, &shaders).unwrap();
-    let platform = Arc::clone(executor.platform());
-    let (lane, thread) =
-        lactose_platform::present_thread(&*platform, Box::new(present) as Box<dyn PresentSide>)
-            .unwrap();
-    let shown = build_shown(&executor, game, world, Start::Fresh, cooked, Box::new(twin), lane);
-    let mut shown = shown.expect("the shown world");
+/// The rig of [`WALKER`] made here and not by [`rigs::load`]: the clip at each state's index is
+/// the table's at that index, which `each_clip_of_the_rig_table_is_its_state_s` holds.
+fn own_rigs(store: &Store) -> RenderRigs {
+    let clips = WALKER.clips.iter().map(|clip| Some(newest(store, clip))).collect();
+    let rig = RenderRig { skeleton: newest(store, WALKER.skeleton), clips };
+    let mesh = AssetRef::new(AssetId::from_name(WALKER.mesh));
+    let mut rigs = RenderRigs::new();
+    rigs.insert(AssetRef::new(AssetId::from_name(WALKER.machine)), mesh, rig).unwrap();
+    rigs
+}
 
-    let (start, mut steps, mut left, mut joined) = (Instant::now(), 0, count, 0);
-    while left > 0 {
-        input.publish(FIXED_SAMPLE);
-        let time = FrameTime { now: start + TICK_PERIOD * steps, fraction };
-        let tick = shown.server().tick();
-        let (server, stream) = (shown.server(), shown.server().stream());
-        let loaded = regions.iter().all(|&region| server.baseline(region).is_some());
-        let there = loaded && stream.admitted >= stream.entered;
-        let counted = tick.0 >= from && there && frames.settled(tick);
-        if counted && left == count {
-            joined = tick.0;
-        }
-        let tick = frames.next(tick);
-        let stepped = bounded(&executor, shown.step(&executor, tick, time, Some(E1)), "a step");
-        let (next, output, rendered) = stepped.expect("the step");
-        assert!(output.failures.is_empty(), "step {steps}: {:?}", output.failures);
-        shown = next;
-        steps += 1;
-        if counted {
-            assert!(matches!(rendered, Rendered::Drew { .. }), "step {steps}");
-            left -= 1;
-        } else if !there {
-            assert!(steps < 20_000, "not on the scene: {:?}", shown.server().stream());
-            std::thread::sleep(Duration::from_millis(1));
+/// The asset `name` as `store` has published it.
+fn newest<T: Asset>(store: &Store, name: &str) -> AssetHandle<T> {
+    let newest = store.newest(AssetId::from_name(name));
+    let Readiness::Ready(asset) = newest else { panic!("{name} is not published") };
+    asset.downcast().unwrap()
+}
+
+/// A run of the walk on null with the rigs of [`WALKER`], stepped a joined frame at a time.
+struct Run {
+    executor: Executor,
+    store: Arc<Store>,
+    dir: PathBuf,
+    regions: Vec<RegionId>,
+    shown: Option<Shown>,
+    present: PresentThread<Box<dyn PresentSide>>,
+    frames: Frames,
+    input: Arc<LatestSample>,
+    said: Arc<Said>,
+    posed: Arc<Mutex<Posed>>,
+    fraction: f32,
+    start: Instant,
+    steps: u32,
+}
+
+impl Run {
+    /// `shot`'s run, before its first step.
+    fn new(shot: &Shot<'_>) -> Self {
+        let executor = start_executor(workers()).expect("an executor");
+        let dir = directory(shot.name);
+        let (store, cooked) = cooked(&executor, &dir);
+        let rigs = rigs::load(&executor, &store, &[WALKER]).expect("the walker's rig");
+        let region = RegionId(Walkers::region());
+        let regions: Vec<_> = cooked.layout.entries().iter().map(|e| RegionId(e.region)).collect();
+        assert_eq!(regions.len(), 16);
+        let Play { game, world, cooked, frames } = (shot.play)(cooked, region).expect("a walk");
+        let (device, _control, said) = null_device(SCENE_LEAST);
+        let swapchain = device.create_swapchain(&SwapchainDesc { extent: E1 }).unwrap();
+        let shaders = null_shaders();
+        let input = Arc::new(LatestSample::new());
+        let scene = ClientScene { rigs: Some(&rigs), ..shot.scene };
+        let sample = Arc::clone(&input);
+        let inner = ClientRender::with_scene(&device, &shaders, &scene, sample, Some(E1)).unwrap();
+        let posed = Arc::new(Mutex::new(Posed::default()));
+        let (rigs, poses) = (own_rigs(&store), Poses::new());
+        let twin = Twin { inner, rigs, poses, posed: Arc::clone(&posed) };
+        let present = ClientPresent::new(Arc::clone(&device), swapchain, &shaders).unwrap();
+        let platform = Arc::clone(executor.platform());
+        let present = Box::new(present) as Box<dyn PresentSide>;
+        let (lane, present) = lactose_platform::present_thread(&*platform, present).unwrap();
+        let shown = build_shown(&executor, game, world, Start::Fresh, cooked, Box::new(twin), lane);
+        let shown = Some(shown.expect("the shown world"));
+        let (fraction, start) = (shot.fraction, Instant::now());
+        Self {
+            executor,
+            store,
+            dir,
+            regions,
+            shown,
+            present,
+            frames,
+            input,
+            said,
+            posed,
+            fraction,
+            start,
+            steps: 0,
         }
     }
-    let world = shown.server().simulation().world();
-    let posed = lock(&posed).clone();
+
+    fn shown(&self) -> &Shown {
+        self.shown.as_ref().expect("a shown world")
+    }
+
+    /// Whether every region of the layout is loaded, and the scene has admitted all that are.
+    fn there(&self) -> bool {
+        let (server, stream) = (self.shown().server(), self.shown().server().stream());
+        let loaded = |region: &RegionId| server.baseline(*region).is_some();
+        self.regions.iter().all(loaded) && stream.admitted >= stream.entered
+    }
+
+    /// One step over `tick`, shown at `extent`.
+    fn step(&mut self, tick: TickInput, extent: Option<Extent>) -> Rendered {
+        self.input.publish(FIXED_SAMPLE);
+        let now = self.start + TICK_PERIOD * self.steps;
+        let time = FrameTime { now, fraction: self.fraction };
+        let shown = self.shown.take().expect("a shown world");
+        let stepped = shown.step(&self.executor, tick, time, extent);
+        let (shown, output, rendered) =
+            bounded(&self.executor, stepped, "a step").expect("the step");
+        assert!(output.failures.is_empty(), "step {}: {:?}", self.steps, output.failures);
+        self.steps += 1;
+        self.shown = Some(shown);
+        rendered
+    }
+
+    /// The step of a wait that is over once a store's reads end.
+    fn waited(&mut self, tick: TickInput) {
+        self.step(tick, Some(E1));
+        assert!(self.steps < 20_000, "waited in vain: {:?}", self.shown().server().stream());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+
+    /// Ends the run, nothing having been said, and reads its last frame.
+    fn stop(mut self) -> (LastFrame, CharacterStats, AssetHandle<Mesh>) {
+        let shown = self.shown.take().expect("a shown world");
+        let stopped = bounded(&self.executor, shown.stop(), "the stop").expect("stopped");
+        drop(bounded(&self.executor, self.present.stop(), "the present thread's stop"));
+        let twin: &dyn std::any::Any = &*stopped.render;
+        let twin: &Twin = twin.downcast_ref().expect("the render side");
+        let last = twin.inner.last_frame().expect("read").expect("a last frame");
+        let stats = twin.inner.character_stats().expect("a render side with rigs");
+        let mesh = newest(&self.store, WALKER.mesh);
+        drop((stopped, self.store));
+        self.executor.shutdown();
+        assert_eq!(*lock(&self.said.texts), Vec::<String>::new());
+        cleared(&self.dir);
+        (last, stats, mesh)
+    }
+}
+
+/// Runs `shot`: its regions loaded and on the scene, then its frames, each drawn but one three
+/// before the last, which is hidden. A frame that does not draw hands nothing over, so the next
+/// has the whole room for its palettes; and the last is no cut.
+fn walked(shot: Shot<'_>) -> Walked {
+    let mut run = Run::new(&shot);
+    let (mut left, mut joined) = (shot.frames, 0);
+    while left > 0 {
+        let tick = run.shown().server().tick();
+        let there = run.there();
+        let due = tick.0 >= shot.from && (tick.0 - shot.from).is_multiple_of(shot.every);
+        let counted = left < shot.frames || due && there && run.frames.settled(tick);
+        let input = run.frames.next(tick);
+        if counted {
+            if left == shot.frames {
+                joined = tick.0;
+            }
+            let extent = (left != 4).then_some(E1);
+            let drew = matches!(run.step(input, extent), Rendered::Drew { .. });
+            assert_eq!(drew, extent.is_some(), "step {}", run.steps);
+            left -= 1;
+        } else if there {
+            run.step(input, Some(E1));
+        } else {
+            run.waited(input);
+        }
+    }
+    let world = run.shown().server().simulation().world();
+    let posed = lock(&run.posed).clone();
     let (mut states, mut blending) = ([0; 3], 0);
     for (_, key, _) in &posed.0[1] {
         let state = world.get::<AnimState>(*key).expect("a walker's state");
         states[usize::from(state.state().expect("a state"))] += 1;
         blending += usize::from(state.blend().is_some());
     }
-
-    let stopped = bounded(&executor, shown.stop(), "the stop").expect("stopped");
-    drop(bounded(&executor, thread.stop(), "the present thread's stop"));
-    let twin: &dyn std::any::Any = &*stopped.render;
-    let twin: &Twin = twin.downcast_ref().expect("the render side");
-    let last = twin.inner.last_frame().expect("read").expect("a last frame");
-    let stats = twin.inner.character_stats().expect("a render side with rigs");
-    let mesh = store.newest(AssetId::from_name(WALKER.mesh));
-    let Readiness::Ready(mesh) = mesh else { panic!("the walker's mesh") };
-    let mesh = mesh.downcast().unwrap();
-    drop((stopped, store));
-    executor.shutdown();
-    assert_eq!(*lock(&said.texts), Vec::<String>::new());
-    let _ = std::fs::remove_dir_all(&dir);
+    let (last, stats, mesh) = run.stop();
     Walked { joined, last, posed, stats, states, blending, mesh }
 }
 
@@ -318,7 +438,7 @@ fn a_rig_that_does_not_load_or_does_not_fit_is_an_error_with_its_names() {
         assert!(logged.contains(name), "{logged}");
     }
     executor.shutdown();
-    let _ = std::fs::remove_dir_all(&dir);
+    cleared(&dir);
 }
 
 // ---- The poses and their hand-over ----
@@ -331,16 +451,14 @@ fn a_rig_that_does_not_load_or_does_not_fit_is_an_error_with_its_names() {
 #[test]
 fn every_walker_is_posed_at_the_frame_s_fraction_and_skinned_in_its_frame() {
     let Walked { joined, last, posed, stats, states, blending, .. } = crowd();
-    let poses = PoseCounts { posed: CROWD, unrigged: 0, unclipped: 0 };
-    let handed = HandOver { handed: CROWD, exhausted: 0 };
-    assert_eq!(*stats, CharacterStats { posed: poses, handed, exhausted: 0 });
+    let (each, handed, whole) = WHOLE;
+    assert_eq!(*stats, CharacterStats { posed: each, handed, exhausted: 0 });
     assert!(*joined > 0 && joined.is_multiple_of(WALK_JOIN), "joined at {joined}");
     println!("joined at {joined}: idle, walking and waving {states:?}, {blending} blending");
     assert!(states.iter().all(|&walkers| walkers > 0) && *blending > 0, "{states:?}, {blending}");
 
     let frame = streamed(last);
     let crowd = frame.crowd.as_ref().expect("a frame with characters");
-    let whole = SkinCounts { palettes: u64::from(CROWD), dropped: 0, unskinned: 0 };
     assert_eq!(crowd.counts, whole);
     let [older, now, newer] = &posed.0;
     assert!(now != older && now != newer, "the fraction moves no palette");
@@ -391,6 +509,51 @@ fn a_crowd_past_its_palettes_is_counted_and_said_once() {
     assert_eq!((crowd.poses.len(), crowd.counts), (ROOM as usize, counts));
 }
 
+/// The player leaves, so that every region is released with the walkers in it, and joins again:
+/// the regions are admitted again, and the crowd the second join spawns is posed, handed over
+/// and skinned whole, under its lights, with nothing said.
+#[test]
+fn the_walkers_region_released_and_admitted_again_is_posed_whole() {
+    let mut run = Run::new(&Shot { name: "walk_again", play: Play::walk, ..Shot::CROWD });
+    let session = |event| {
+        let mut input = TickInput::default();
+        input.sessions.insert(PlayerId(1), event);
+        input
+    };
+    let filled = |run: &mut Run, join: TickInput| {
+        run.waited(join);
+        while !(run.there() && walkers(run.shown()) == CROWD as usize) {
+            run.waited(TickInput::default());
+        }
+        let stream = run.shown().server().stream();
+        (stream.admitted, stream.unloaded)
+    };
+    let region = RegionId(Walkers::region());
+    let first = filled(&mut run, session(SessionEvent::Join { region }));
+    assert_eq!(first, (16, 0));
+
+    run.waited(session(SessionEvent::Leave));
+    let loaded = |run: &Run| {
+        run.regions.iter().any(|&region| run.shown().server().baseline(region).is_some())
+    };
+    while loaded(&run) {
+        run.waited(TickInput::default());
+    }
+    assert_eq!(walkers(run.shown()), 0);
+
+    let second = filled(&mut run, session(SessionEvent::Join { region }));
+    assert_eq!(second, (32, 16));
+    for _ in 0..4 {
+        let rendered = run.step(TickInput::default(), Some(E1));
+        assert!(matches!(rendered, Rendered::Drew { .. }));
+    }
+    let (last, stats, _) = run.stop();
+    let frame = streamed(&last);
+    let counts = frame.crowd.as_ref().expect("a frame with characters").counts;
+    assert_eq!((stats.posed, stats.handed, counts), WHOLE);
+    assert_eq!((stats.exhausted, frame.lights.map(|lights| lights.lit)), (0, Some(16)));
+}
+
 /// A render side made without rigs poses nothing and hands nothing over: `--packs`' own game.
 #[test]
 fn a_scene_without_rigs_has_no_characters() {
@@ -436,9 +599,10 @@ fn crowd_mesh() -> AssetHandle<Mesh> {
 
 /// The first comparison passes the host's own output, every vertex of the 256 walkers, and
 /// refuses a walker's range read at another's offset, a pose of the frame before, a position
-/// and a normal just past the bound, a texture coordinate's last bit, two walkers in one range,
-/// one with no range, one with no instance, and a frame that dropped a palette or left a walker
-/// without one.
+/// and a normal just past the bound, a texture coordinate's last bit, a bone that moves a vertex
+/// by more metres than the bound is a length for and one that leaves a normal nothing to be held
+/// to, two walkers in one range, one with no range, one with no instance, and a frame that
+/// dropped a palette or left a walker without one.
 #[test]
 fn the_skinned_output_is_held_to_the_host_s_vertex_by_vertex() {
     let last = skinned(crowd());
@@ -472,17 +636,40 @@ fn the_skinned_output_is_held_to_the_host_s_vertex_by_vertex() {
         record(last, differ).place.skin = record(last, differ + 1).place.skin;
     });
     refused("a position past the bound", "the position is", &|last| {
-        vertex(last, end).position[1] += 1e-4;
+        vertex(last, end).position[1] += 2e-5;
     });
     refused("a position that is no number", "the position is", &|last| {
         vertex(last, end).position[2] = f32::NAN;
     });
     refused("a normal past the bound", "a normal's component", &|last| {
-        vertex(last, end).normal[0] += 1e-4;
+        vertex(last, end).normal[0] += 1e-5;
     });
     refused("a texture coordinate's last bit", "the texture coordinate", &|last| {
         let uv = &mut vertex(last, end).uv[1];
         *uv = f32::from_bits(uv.to_bits() ^ 1);
+    });
+    // The first walker under one bone, skinned by it as a device would.
+    let posed_by = |rows: [[f32; 4]; 3]| {
+        move |last: &mut LastFrame| {
+            let crowd = last.streamed.as_mut().unwrap().crowd.as_mut().unwrap();
+            let pose = &mut crowd.poses[0];
+            pose.bones.fill(BoneTransform { rows });
+            let mesh = crowd_mesh();
+            let first = last.records[pose.slot.unwrap() as usize].place.skin as usize;
+            let vertices = mesh.vertices.iter().zip(&mesh.skin);
+            for (got, (vertex, skin)) in crowd.vertices[first..].iter_mut().zip(vertices) {
+                *got = skin.apply(vertex, &pose.bones);
+            }
+        }
+    };
+    refused("a bone eight metres off", "the position's sum", &|last| {
+        posed_by([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 8.0], [0.0, 0.0, 1.0, 0.0]])(last);
+    });
+    refused("a normal summed to nothing", "the normal's sum", &|last| {
+        let mesh = crowd_mesh();
+        let slanted = |vertex: &&Vertex| vertex.normal.iter().all(|&c| c != 0.0);
+        let [x, y, z] = mesh.vertices.iter().find(slanted).expect("a slanted normal").normal;
+        posed_by([[y, -x, 0.0, 0.0], [z, 0.0, -x, 0.0], [0.0, z, -y, 0.0]])(last);
     });
     refused("no range", "names no range", &|last| {
         record(last, 7).place.skin = InstancePlace::NO_SKIN;
@@ -504,27 +691,50 @@ fn the_skinned_output_is_held_to_the_host_s_vertex_by_vertex() {
 
 /// The image a device that agrees with `shown` leaves, and where `shown` compares nothing,
 /// `other`'s.
-fn image(shown: &[Shown], other: &[Shown]) -> Vec<[u8; 4]> {
-    let bytes = |shown: &Shown| match *shown {
-        Shown::Clear => Some([0, 0, 0, 255]),
-        Shown::Terrain(bytes) | Shown::Character(_, bytes) => Some(bytes),
-        Shown::Margin | Shown::OneDepth => None,
-    };
+fn image(shown: &[Held], other: &[Held]) -> Vec<[u8; 4]> {
     let both = shown.iter().zip(other);
     both.map(|(shown, other)| bytes(shown).or(bytes(other)).unwrap_or_default()).collect()
 }
 
+/// The bytes a compared pixel is held to.
+fn bytes(shown: &Held) -> Option<[u8; 4]> {
+    match *shown {
+        Held::Clear => Some([0, 0, 0, 255]),
+        Held::Terrain(bytes) | Held::Character(_, bytes) => Some(bytes),
+        Held::Margin | Held::OneDepth => None,
+    }
+}
+
 /// What the picture of `last` holds each pixel to.
-fn shown(last: &LastFrame) -> Vec<Shown> {
+fn shown(last: &LastFrame) -> Vec<Held> {
     let lights = &streamed(last).placed;
     picture(last, &last.records).unwrap().shown(lights).unwrap()
 }
 
+/// Holds `right`, the picture of `last`, to what a device that snaps its corners leaves, on the
+/// coarsest grid Vulkan allows and on the one the drivers here report: no channel of a compared
+/// pixel is past one of the two units that `LIT_TOLERANCE` allows for all else.
+fn held_where_snapped(last: &LastFrame, right: &[Held]) {
+    for steps in [16, 256] {
+        let lights = &streamed(last).placed;
+        let device = crowd_picture::snapped(last, &last.records, steps).unwrap();
+        let device = device.shown(lights).unwrap();
+        let past = right.iter().zip(&device).filter(|&(right, device)| {
+            bytes(right).is_some_and(|right| {
+                let near = |device: [u8; 4]| (0..4).all(|c| right[c].abs_diff(device[c]) <= 1);
+                !bytes(device).is_some_and(near)
+            })
+        });
+        let past: Vec<_> = past.collect();
+        assert!(past.is_empty(), "1/{steps}: {} pixels, {:?}", past.len(), past.first());
+    }
+}
+
 /// The walker with the most pixels compared, and how many it has.
-fn most_seen(shown: &[Shown]) -> (usize, u32) {
+fn most_seen(shown: &[Held]) -> (usize, u32) {
     let mut pixels = vec![0; CROWD as usize];
     for shown in shown {
-        if let Shown::Character(n, _) = shown {
+        if let Held::Character(n, _) = shown {
             pixels[*n as usize] += 1;
         }
     }
@@ -533,19 +743,32 @@ fn most_seen(shown: &[Shown]) -> (usize, u32) {
 }
 
 /// The second comparison passes the image of its own reference, which holds the terrain, the
-/// clear colour and [`SEEN`] of the walkers, and refuses the image of a frame without its
-/// terrain, of one with a walker left out, of one whose walkers stand at rest, and of one whose
-/// palettes are each the next walker's.
+/// clear colour and [`SEEN`] of the walkers, and holds the same pixels where a device snaps its
+/// corners. A channel two off passes, and one three off is refused; and so is the image of a
+/// frame without its terrain, of one with a walker left out, of one whose walkers stand at rest,
+/// and of one whose palettes are each the next walker's.
 #[test]
 fn the_picture_tells_a_wrong_crowd_and_a_missing_terrain() {
     let mut last = skinned(crowd());
     let right = shown(&last);
     let walk = compare(&image(&right, &right), &right, WALK_EXTENT).expect("its own image");
     println!("{walk:?}");
-    assert!(walk.terrain > 0 && walk.clear > 0 && walk.characters > 0);
+    assert!(walk.lit > 0 && walk.clear > 0 && walk.characters > 0);
     assert!(walk.seen >= SEEN, "{} walkers seen", walk.seen);
+    held_where_snapped(&last, &right);
 
-    let refused = |what: &str, wrong: &[Shown]| {
+    // The tolerance is two units, and ground is lit where the clear colour is past it.
+    let lit = |shown: &Held| matches!(shown, Held::Terrain(b) if b[..3].iter().any(|&c| c > 2));
+    assert_eq!(right.iter().filter(|shown| lit(shown)).count(), walk.lit);
+    let green = |shown: &Held| matches!(shown, Held::Terrain(b) if b[1] > 2);
+    let at = right.iter().position(green).expect("lit ground");
+    for (off, passes) in [(2, true), (3, false)] {
+        let mut one = image(&right, &right);
+        one[at][1] -= off;
+        assert_eq!(compare(&one, &right, WALK_EXTENT).is_ok(), passes, "a channel {off} off");
+    }
+
+    let refused = |what: &str, wrong: &[Held]| {
         let error = compare(&image(wrong, &right), &right, WALK_EXTENT).expect_err(what);
         println!("{what}: {error}");
         assert_eq!(error.kind(), ErrorKind::InvalidData, "{what}");
@@ -576,6 +799,70 @@ fn the_picture_tells_a_wrong_crowd_and_a_missing_terrain() {
     refused("no terrain", &shown(&last));
 }
 
+/// The binary's comparison passes the frame that a device which agrees with the host leaves. It
+/// refuses one whose output is another pose's, and each that would hold the device to too little,
+/// whose image agrees: with the ground dark, with hardly any light, with every light in the
+/// camera's cell, with lights past the display's limit, with a region without its tile, and with
+/// too few walkers.
+#[test]
+fn the_walk_s_comparison_holds_its_vertices_and_its_floors() {
+    let held = |alter: &dyn Fn(&mut LastFrame)| {
+        let mut last = skinned(crowd());
+        alter(&mut last);
+        let right = shown(&last);
+        last.pixels = image(&right, &right);
+        crowd_picture::held(&last)
+    };
+    fn frame(last: &mut LastFrame) -> &mut StreamedFrame {
+        last.streamed.as_mut().expect("a frame over a scene")
+    }
+    let walk = held(&|_| {}).expect("the host's own frame");
+    assert_eq!(walk.skinned.characters, CROWD as usize);
+    let refused = |what: &str, why: &str, alter: &dyn Fn(&mut LastFrame)| {
+        let error = held(alter).expect_err(what).to_string();
+        assert!(error.contains(why), "{what}: {error}");
+    };
+    refused("another's pose", "the position is", &|last| {
+        let poses = &mut frame(last).crowd.as_mut().unwrap().poses;
+        let first = poses[0].bones.clone();
+        poses[1].bones = first;
+    });
+    let little = "holds the device to too little";
+    let lit = |up: f32, part: i32| {
+        move |last: &mut LastFrame| {
+            for placed in &mut frame(last).placed {
+                placed.transform.position.offset[1] += up;
+                placed.light.intensity /= Scalar::from_i32(part);
+            }
+        }
+    };
+    // From under the ground the lights reach the walkers alone.
+    refused("dark ground", "lit: 0,", &lit(-36.0, 1));
+    refused("a thousandth of the light", little, &lit(0.0, 1024));
+    refused("every light in the camera's cell", little, &|last| {
+        let cell = frame(last).view.camera.cell;
+        frame(last).placed.retain(|placed| placed.transform.position.cell == cell);
+    });
+    refused("lights past the display's limit", little, &|last| {
+        for placed in &mut frame(last).placed {
+            placed.light.intensity *= Scalar::from_i32(16);
+        }
+    });
+    refused("a region without its tile", "regions with a tile 15 of 16", &|last| {
+        let region = frame(last).regions.last_mut().expect("a region");
+        region.assets.retain(|asset| asset.kind() != HeightTile::KIND);
+    });
+    refused("every other walker", little, &|last| {
+        let crowd = frame(last).crowd.as_mut().unwrap();
+        let mut at = 0;
+        crowd.poses.retain(|_| {
+            at += 1;
+            at % 2 == 0
+        });
+        crowd.counts.palettes = u64::from(CROWD / 2);
+    });
+}
+
 /// A line that scales a character, and one that is not live, are refused, not drawn wrong.
 #[test]
 fn the_picture_refuses_a_line_it_does_not_draw() {
@@ -596,20 +883,23 @@ fn the_picture_refuses_a_line_it_does_not_draw() {
 
 /// Each instant the last frame of a run may be of: the join at each tick of a schedule that
 /// [`WALK_JOIN`] divides. At every one the picture holds enough of each kind, [`SEEN`] walkers
-/// among it, and refuses the frame without the walker it holds most of. By hand, when the walk's
-/// layout, its extent or its camera changes; the figures are in `README.md`, "The walk's
-/// picture".
+/// among it, holds the same pixels where a device snaps its corners, and refuses the frame
+/// without the walker it holds most of. By hand, when the walk's layout, its extent or its camera
+/// changes; the figures are in `README.md`, "The walk's picture".
 #[test]
 #[ignore = "forty runs of the walk, minutes: by hand, with `cargo test`"]
 fn the_picture_holds_enough_at_every_instant_a_run_may_end_on() {
     for shot in [Shot::GATE, Shot::CROWD] {
         for from in (1..=20).map(|n| n * WALK_JOIN) {
-            let walked = walked(Shot { name: "walk_sweep", from, ..shot });
-            assert_eq!(walked.joined, from);
+            // Regions that take longer than `from` to load are joined at the schedule's next.
+            let every = WALK_SCHEDULE;
+            let walked = walked(Shot { name: "walk_sweep", from, every, ..shot });
+            assert_eq!(walked.joined % every, from % every);
             let mut last = skinned(&walked);
             let right = shown(&last);
             let whole = image(&right, &right);
             let walk = compare(&whole, &right, WALK_EXTENT).expect("its own image");
+            held_where_snapped(&last, &right);
             let (most, pixels) = most_seen(&right);
             last.streamed.as_mut().unwrap().crowd.as_mut().unwrap().poses.remove(most);
             let without = shown(&last);
@@ -620,7 +910,8 @@ fn the_picture_holds_enough_at_every_instant_a_run_may_end_on() {
                  the most of one {pixels}, refused without it {refused}; {walk:?}",
                 shot.fraction
             );
-            assert!(walk.seen >= SEEN && walk.terrain > 0 && walk.clear > 0 && refused);
+            assert!(walk.seen >= SEEN && walk.lit > 0 && walk.clear > 0 && refused);
+            assert!(walk.clamped <= 16, "{} pixels at the display's limit", walk.clamped);
         }
     }
 }

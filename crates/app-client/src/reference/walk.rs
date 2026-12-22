@@ -7,7 +7,7 @@
 //! The rasteriser goes triangle by triangle over the pixels each may touch, since the frame has
 //! two million of them and three million pixels, where [`super::scene`]'s goes pixel by pixel.
 
-use lactose_asset_api::{Asset, AssetHandle, AssetId};
+use lactose_asset_api::{Asset, AssetHandle, AssetId, UntypedHandle};
 use lactose_core::Result;
 use lactose_math::render::RenderPosition;
 use lactose_renderer::{
@@ -21,23 +21,32 @@ use lactose_terrain::{HeightTile, TerrainSurface, clipmap};
 use super::scene::{Assets, Triangle, display, hit, record_of, sample_of};
 use super::skin::{self, Skinned};
 use super::{CLEAR, Counts, MARGIN, NEAREST, invalid, window_area};
-use crate::render::{LastFrame, StreamedFrame};
-use crate::scene::{LIGHTS, REGION_SIDE, TERRAIN_SURFACE};
+use crate::render::{LastFrame, RegionLines, StreamedFrame};
+use crate::scene::{LIGHTS, REGION_SIDE, TERRAIN_SURFACE, TILES};
 
 /// The characters of the walk that must be seen: have a pixel of theirs compared. Most of a
 /// walker's pixels lie within the margin of an edge, and some walkers stand behind others, so
 /// the picture does not hold every one; [`skin::held`] does. The least at any instant a fixed run
-/// ends on is 74 (`README.md`, "The walk's picture").
-pub const SEEN: usize = 64;
+/// ends on is 65 (`README.md`, "The walk's picture").
+pub const SEEN: usize = 48;
+
+/// The most compared pixels of a surface at the display's limit, where a difference past it does
+/// not show: at the instants a fixed run ends on there are two at most.
+const CLAMPED: usize = 16;
 
 /// The unit in the last place of a 32-bit float, against its value: half of it is the most one
 /// operation rounds by.
 const ROUND: f64 = 1.0 / 16_777_216.0;
 
 /// The most a skinned and placed vertex is from the host's on an axis, in metres. The pre-pass
-/// is within `32 · 2^-24 · S` of `SkinVertex::apply`, and a walker's `S` is under eight metres;
-/// the placement's rotation and its sums round a few times at lengths under a hundred.
+/// is within `32 · 2^-24 · S` of `SkinVertex::apply`, and [`skin::held`] refuses an `S` of
+/// [`skin::REACH`]; the placement's rotation and its sums round a few times at lengths under
+/// [`PLACED`].
 const VERTEX_OFF: f64 = 5e-5;
+
+/// The length, in metres, that a placed vertex's place on an axis stays under, from the camera's
+/// cell.
+const PLACED: f32 = 100.0;
 
 /// The most a vertex the rasteriser is given may be from the host's in the window, in pixels:
 /// what [`VERTEX_OFF`] and the clip rows' rounding come to, which [`Picture`] computes for every
@@ -45,10 +54,15 @@ const VERTEX_OFF: f64 = 5e-5;
 const WINDOW_OFF: f64 = 0.1;
 
 /// The most a device moves a vertex as it snaps it, in pixels: half a sixteenth on each axis,
-/// the coarsest grid Vulkan allows. With [`WINDOW_OFF`] it stays within [`MARGIN`].
+/// the coarsest grid Vulkan allows. With [`WINDOW_OFF`] it stays within [`MARGIN`], which holds a
+/// pixel's coverage; [`SHADED_OFF`] holds its shading.
 const SNAPPED: f64 = 0.044_194_173_824_159_22;
 
 const _: () = assert!(WINDOW_OFF + SNAPPED < MARGIN);
+
+/// How far a device may move a facet under a pixel's centre, in pixels: [`SNAPPED`], and what the
+/// clip rows' rounding comes to, under 0.0062 on the gate's frame.
+const SHADED_OFF: f64 = 0.051;
 
 /// The most the depth test's value of a fragment is from its plane's, beside what moving the
 /// plane does: the division, the interpolation and the store of a 32-bit float below one.
@@ -93,6 +107,9 @@ pub struct Walk {
     pub skinned: Skinned,
     /// The pixels compared on the terrain.
     pub terrain: usize,
+    /// Those of them with a channel past `LIT_TOLERANCE`. Ground no light reaches is black, as
+    /// the clear is, so the others do not say that a device drew any.
+    pub lit: usize,
     /// The pixels compared on characters.
     pub characters: usize,
     /// The pixels compared with the clear colour.
@@ -128,10 +145,11 @@ impl Walk {
 ///
 /// # Errors
 ///
-/// `InvalidData` for a frame that differs, for one that would hold the device to too little (no
-/// pixel compared of the terrain, of the characters or of the clear, fewer than [`SEEN`]
-/// characters seen, no light outside the camera's cell, or no step between neighbours that a
-/// pixel's shift would show), and for one the reference cannot draw.
+/// `InvalidData` for a frame that differs, for one that would hold the device to too little (a
+/// region of the layout without its tile, no pixel compared of the lit terrain, of the characters
+/// or of the clear, fewer than [`SEEN`] characters seen, no light outside the camera's cell, more
+/// than 16 pixels at the display's limit, or no step between neighbours that a pixel's shift
+/// would show), and for one the reference cannot draw.
 pub fn held(last: &LastFrame) -> Result<Walk> {
     let streamed = last.streamed.as_ref().ok_or_else(|| invalid("no scene".to_owned()))?;
     let crowd = streamed.crowd.as_ref().ok_or_else(|| invalid("no characters".to_owned()))?;
@@ -141,15 +159,22 @@ pub fn held(last: &LastFrame) -> Result<Walk> {
     let cell = streamed.view.camera.cell;
     let elsewhere = streamed.placed.iter().any(|placed| placed.transform.position.cell != cell);
     let stepped = walk.steps.iter().all(|&step| step > 2 * LIT_TOLERANCE + 1);
-    let held = [walk.terrain, walk.characters, walk.clear].iter().all(|&count| count > 0);
-    let unclamped = 2 * walk.clamped < walk.terrain + walk.characters;
-    if !(held && elsewhere && stepped && unclamped && walk.seen >= SEEN) {
+    let held = [walk.lit, walk.characters, walk.clear].iter().all(|&count| count > 0);
+    let tiled = streamed.regions.iter().filter(|region| tiles(region).next().is_some()).count();
+    let unclamped = walk.clamped <= CLAMPED;
+    let seen = walk.seen >= SEEN;
+    if !(held && tiled == TILES as usize && elsewhere && stepped && unclamped && seen) {
         return Err(invalid(format!(
-            "the comparison holds the device to too little: {walk:?}, a light in another cell \
-             {elsewhere}, characters seen of {SEEN}"
+            "the comparison holds the device to too little: {walk:?}, regions with a tile {tiled} \
+             of {TILES}, a light in another cell {elsewhere}, characters seen of {SEEN}"
         )));
     }
     Ok(walk)
+}
+
+/// The height tiles of `region`'s set.
+fn tiles(region: &RegionLines) -> impl Iterator<Item = &UntypedHandle> {
+    region.assets.iter().filter(|handle| handle.kind() == HeightTile::KIND)
 }
 
 /// The reference of `last`: its regions' tiles, and each character the pose handed over, skinned
@@ -162,34 +187,20 @@ pub fn held(last: &LastFrame) -> Result<Walk> {
 /// one-sided one; and [`Picture`]'s.
 pub fn picture(last: &LastFrame, placements: &[SceneInstance]) -> Result<Picture> {
     let streamed = last.streamed.as_ref().ok_or_else(|| invalid("no scene".to_owned()))?;
-    let mut picture = Picture::new(streamed.view, last.extent);
-    let mut tiles = Vec::new();
-    for region in &streamed.regions {
-        if !region.records.is_empty() {
-            let region = region.region.0;
-            return Err(invalid(format!("region {region} has static instances")));
-        }
-        let of_kind = region.assets.iter().filter(|handle| handle.kind() == HeightTile::KIND);
-        for handle in of_kind {
-            tiles.push(Assets(region).get::<HeightTile>(handle.id())?);
-        }
-    }
-    picture.terrain(&tiles, TERRAIN_SURFACE)?;
-    let poses = streamed.crowd.iter().flat_map(|crowd| &crowd.poses);
-    for (at, pose) in poses.enumerate() {
-        let mesh: AssetHandle<Mesh> = asset(streamed, pose.mesh)?;
-        let materials = mesh.materials.iter().map(|named| {
-            let record = record_of(&*asset::<Material>(streamed, named.id())?);
-            record.ok_or_else(|| invalid("a character's material has a texture".to_owned()))
-        });
-        let materials: Vec<_> = materials.collect::<Result<_>>()?;
-        let vertices = mesh.vertices.iter().zip(&mesh.skin);
-        let vertices: Vec<_> =
-            vertices.map(|(vertex, skin)| skin.apply(vertex, &pose.bones)).collect();
-        let line = &placements[skin::slot_of(at, pose, placements)?];
-        picture.character(&mesh, &materials, &vertices, line, last.fraction)?;
-    }
-    Ok(picture)
+    Picture::new(streamed.view, last.extent).frame(last, placements)
+}
+
+/// What a device that agrees with the host leaves of [`picture`]'s frame where it snaps each
+/// corner to the nearest of `steps` places to a pixel. It has no margin: each pixel is that of
+/// the triangle its centre is in. A test holds the pixels [`picture`] compares to it.
+///
+/// # Errors
+///
+/// [`picture`]'s.
+pub fn snapped(last: &LastFrame, placements: &[SceneInstance], steps: u32) -> Result<Picture> {
+    let streamed = last.streamed.as_ref().ok_or_else(|| invalid("no scene".to_owned()))?;
+    let steps = Some(f64::from(steps));
+    Picture { steps, ..Picture::new(streamed.view, last.extent) }.frame(last, placements)
 }
 
 /// The asset `id` of the first region of `frame` whose set holds it.
@@ -228,7 +239,10 @@ pub fn compare(pixels: &[[u8; 4]], shown: &[Shown], extent: Extent) -> Result<Wa
                 continue;
             }
             Shown::Clear => 0,
-            Shown::Terrain(_) => 1,
+            Shown::Terrain(bytes) => {
+                walk.lit += usize::from(bytes[..3].iter().any(|&channel| channel > LIT_TOLERANCE));
+                1
+            }
             Shown::Character(n, _) => {
                 let n = n as usize;
                 seen.resize(seen.len().max(n + 1), false);
@@ -333,6 +347,8 @@ pub struct Picture {
     drawn: Vec<Drawn>,
     pixels: Vec<Nearest>,
     characters: u32,
+    /// Of a picture of [`snapped`], the places to a pixel its corners fall on.
+    steps: Option<f64>,
 }
 
 impl Picture {
@@ -340,7 +356,38 @@ impl Picture {
     #[must_use]
     pub fn new(view: ViewData, extent: Extent) -> Self {
         let pixels = vec![Nearest::NONE; extent.width as usize * extent.height as usize];
-        Self { view, extent, drawn: Vec::new(), pixels, characters: 0 }
+        Self { view, extent, drawn: Vec::new(), pixels, characters: 0, steps: None }
+    }
+
+    /// Draws the frame `last`, its characters where `placements` have them: see [`picture`].
+    fn frame(mut self, last: &LastFrame, placements: &[SceneInstance]) -> Result<Self> {
+        let streamed = last.streamed.as_ref().ok_or_else(|| invalid("no scene".to_owned()))?;
+        let mut tiles = Vec::new();
+        for region in &streamed.regions {
+            if !region.records.is_empty() {
+                let region = region.region.0;
+                return Err(invalid(format!("region {region} has static instances")));
+            }
+            for handle in self::tiles(region) {
+                tiles.push(Assets(region).get::<HeightTile>(handle.id())?);
+            }
+        }
+        self.terrain(&tiles, TERRAIN_SURFACE)?;
+        let poses = streamed.crowd.iter().flat_map(|crowd| &crowd.poses);
+        for (at, pose) in poses.enumerate() {
+            let mesh: AssetHandle<Mesh> = asset(streamed, pose.mesh)?;
+            let materials = mesh.materials.iter().map(|named| {
+                let record = record_of(&*asset::<Material>(streamed, named.id())?);
+                record.ok_or_else(|| invalid("a character's material has a texture".to_owned()))
+            });
+            let materials: Vec<_> = materials.collect::<Result<_>>()?;
+            let vertices = mesh.vertices.iter().zip(&mesh.skin);
+            let vertices: Vec<_> =
+                vertices.map(|(vertex, skin)| skin.apply(vertex, &pose.bones)).collect();
+            let line = &placements[skin::slot_of(at, pose, placements)?];
+            self.character(&mesh, &materials, &vertices, line, last.fraction)?;
+        }
+        Ok(self)
     }
 
     /// Draws the terrain of `tiles` in `surface`, face by face as the clipmap about the eye has
@@ -429,6 +476,9 @@ impl Picture {
         }
         let origin = placed.transform.apply([0.0; 3]).map(f64::from);
         let points: Vec<_> = vertices.iter().map(|vertex| placed.apply(vertex.position)).collect();
+        if !points.iter().flatten().all(|c| c.abs() < PLACED) {
+            return Err(what("a vertex is too far from the camera's cell"));
+        }
         let turned = |vertex: &Vertex| -> [f64; 3] {
             let tip = placed.transform.apply(vertex.normal).map(f64::from);
             core::array::from_fn(|axis| tip[axis] - origin[axis])
@@ -483,9 +533,12 @@ impl Picture {
             let along = off[3] + VERTEX_OFF * moved(3);
             (across + (clip[axis] / w).abs() * along) / w * half[axis]
         };
+        let window = [(x / w + 1.0) * half[0], (1.0 - y / w) * half[1]];
         let corner = Corner {
             clip,
-            window: [(x / w + 1.0) * half[0], (1.0 - y / w) * half[1]],
+            window: self
+                .steps
+                .map_or(window, |steps| window.map(|at| (at * steps).round() / steps)),
             depth: z / w,
             // A vertex's own error moves its depth along its triangle's plane but for a part
             // under `DEPTH_OFF` at `NEAREST` and beyond.
@@ -523,9 +576,10 @@ impl Picture {
             (window[to][0] - window[from][0]).hypot(window[to][1] - window[from][1])
         });
         let longest = long.into_iter().fold(0.0, f64::max);
+        let margin = if self.steps.is_some() { 0.0 } else { MARGIN };
         // A triangle too thin for the host to know which way the device sees it turned: no pixel
         // is inside it by the margin, and one near it may be its.
-        let thin = area.abs() <= 2.0 * (WINDOW_OFF + SNAPPED) * longest;
+        let thin = margin > 0.0 && area.abs() <= 2.0 * (WINDOW_OFF + SNAPPED) * longest;
         // The front has a negative area with the window's y down.
         if area >= 0.0 && !thin {
             return Ok(());
@@ -533,8 +587,8 @@ impl Picture {
         let [across, down] =
             [(0, self.extent.width), (1, self.extent.height)].map(|(axis, size)| {
                 let values = window.map(|corner| corner[axis]);
-                let low = values.into_iter().fold(f64::INFINITY, f64::min) - MARGIN - 0.5;
-                let high = values.into_iter().fold(f64::NEG_INFINITY, f64::max) + MARGIN - 0.5;
+                let low = values.into_iter().fold(f64::INFINITY, f64::min) - margin - 0.5;
+                let high = values.into_iter().fold(f64::NEG_INFINITY, f64::max) + margin - 0.5;
                 // The pixels whose centres are within the margin of the triangle's bounds.
                 let size = f64::from(size);
                 (low.ceil().clamp(0.0, size) as usize)
@@ -568,10 +622,10 @@ impl Picture {
                 // The distance from each edge, in pixels, positive inside.
                 let distance = |k: usize| weights[k] * area.abs() / long[k];
                 let pixel = &mut self.pixels[py * self.extent.width as usize + px];
-                if !thin && (0..3).any(|k| distance(k) <= -MARGIN) {
+                if !thin && (0..3).any(|k| distance(k) <= -margin) {
                     continue;
                 }
-                if thin || (0..3).any(|k| distance(k) < MARGIN) {
+                if thin || (0..3).any(|k| distance(k) < margin) {
                     pixel.edge = pixel.edge.min(edge);
                     continue;
                 }
@@ -622,15 +676,34 @@ impl Picture {
             let width = self.extent.width as usize;
             let (x, y) = (at % width, at / width);
             let Drawn { triangle, surface } = &self.drawn[nearest.drawn as usize];
-            let hit = hit(nearest.drawn as usize, triangle, [x as f64 + 0.5, y as f64 + 0.5]);
-            let sample = match surface {
-                Surface::Terrain(sample) => *sample,
-                Surface::Character(_, material, normals) => {
-                    sample_of(material, normals, hit.weights)
-                }
-            };
             let pixel = [x as u32, y as u32];
-            let bytes = display(&sample, hit.w, &self.view, self.extent, pixel, &header, &records)?;
+            let shaded = |right: f64, down: f64| {
+                let centre = [x as f64 + 0.5 + right, y as f64 + 0.5 + down];
+                let hit = hit(nearest.drawn as usize, triangle, centre);
+                let sample = match surface {
+                    Surface::Terrain(sample) => *sample,
+                    Surface::Character(_, material, normals) => {
+                        sample_of(material, normals, hit.weights)
+                    }
+                };
+                display(&sample, hit.w, &self.view, self.extent, pixel, &header, &records)
+            };
+            let bytes = shaded(0.0, 0.0)?;
+            // A walker's facet is about a pixel wide with 45 degrees of normal across it, so a
+            // device that snaps its corners shades another point of it. Where that alone moves a
+            // channel by more than one of the two units, the pixel is not compared.
+            if matches!(surface, Surface::Character(..)) && self.steps.is_none() {
+                const SLANT: f64 = SHADED_OFF * core::f64::consts::FRAC_1_SQRT_2;
+                let sides =
+                    [(SHADED_OFF, 0.0), (-SHADED_OFF, 0.0), (0.0, SHADED_OFF), (0.0, -SHADED_OFF)];
+                let slants = [(SLANT, SLANT), (SLANT, -SLANT), (-SLANT, SLANT), (-SLANT, -SLANT)];
+                for (right, down) in sides.into_iter().chain(slants) {
+                    let moved = shaded(right, down)?;
+                    if moved.iter().zip(&bytes).any(|(a, b)| a.abs_diff(*b) > 1) {
+                        return Ok(Shown::Margin);
+                    }
+                }
+            }
             Ok(match *surface {
                 Surface::Terrain(_) => Shown::Terrain(bytes),
                 Surface::Character(number, ..) => Shown::Character(number, bytes),

@@ -19,8 +19,13 @@ pub const POSITION_UNITS: f64 = 32.0;
 /// The bound of a skinned normal's component, in units of `2^-24 · |N| / |n|`.
 pub const NORMAL_UNITS: f64 = 48.0;
 
-/// The least length of a summed normal, against `|N|`, that is held to its bound.
+/// The least length of a summed normal, against `|N|`: under it no bound is stated, and the
+/// vertex is refused.
 pub const NORMAL_FLOOR: f64 = 1.0 / 4096.0;
+
+/// The length `S` stays under, in metres, so that the bound of a position is a length too:
+/// [`super::walk`] counts on it.
+pub(super) const REACH: f64 = 8.0;
 
 const UNIT: f64 = 1.0 / 16_777_216.0;
 
@@ -36,8 +41,6 @@ pub struct Skinned {
     pub position: f64,
     /// The farthest a normal's was, in units of `2^-24 · |N| / |n|`, of [`NORMAL_UNITS`].
     pub normal: f64,
-    /// The normals under [`NORMAL_FLOOR`], which are held to nothing.
-    pub left_out: usize,
 }
 
 /// Holds `crowd` to what its palettes give on the host: every palette skinned and none dropped,
@@ -135,6 +138,9 @@ impl Skinned {
             }
         }
         for (r, sum) in sums.into_iter().enumerate() {
+            if sum.is_nan() || sum >= REACH {
+                return Err(format!("the position's sum is {sum} m, not under {REACH}"));
+            }
             let off = (f64::from(got.position[r]) - f64::from(want.position[r])).abs();
             let most = POSITION_UNITS * UNIT * sum;
             if off.is_nan() || off > most {
@@ -154,7 +160,7 @@ impl Skinned {
                 return Err(format!("the normal is {got:?}, not the vertex's own, {own:?}"));
             }
         } else if length < NORMAL_FLOOR * whole {
-            self.left_out += 1;
+            return Err(format!("the normal's sum is {length:e} of its parts' {whole:e}"));
         } else {
             let scale = UNIT * whole / length;
             for (got, want) in got.normal.into_iter().zip(want.normal) {
