@@ -41,7 +41,7 @@ use lactose_rhi_api::{
     ImageState, ImageUsage, MemoryClass, PipelineStats, Rect, SAMPLERS_DEFAULT, SamplerDesc,
     Sharing, TimelinePoint,
 };
-use lactose_task::JobContext;
+use lactose_task::{Executor, JobContext};
 
 use super::cull::{handle, on, plain, position};
 use super::{Kept, cooked, make_device, on_metal};
@@ -758,21 +758,30 @@ impl Rig {
     }
 }
 
-/// `device::cull`'s `run`, with the test's `N` lit rigs made on the test thread, each on its
-/// own slots of the heap (`made`), and handed in, outside `in_job`'s bound, so that the bound
-/// still catches a wait inside a frame: each rig makes 58 pipelines, which GPU-assisted
-/// validation instruments one by one, and the first compile of the lighting's stages in a
-/// process has run past the bound under Metal's shader validation on a loaded machine.
-pub(super) fn run<const N: usize>(
+/// Runs `body` in a job with the test's device and one lit rig, as [`run_rigs`] does.
+pub(super) fn run(
     test: &str,
-    body: impl FnOnce(&mut JobContext<'_>, &Arc<dyn Device>, [Rig; N]) + Send + 'static,
+    body: impl FnOnce(&mut JobContext<'_>, &Arc<dyn Device>, Rig) + Send + 'static,
 ) {
+    run_rigs(test, |executor, device, [rig]| {
+        let held = Arc::clone(device);
+        in_job(executor, move |ctx| body(ctx, &held, rig));
+    });
+}
+
+/// `device::cull`'s `run` with `N` lit rigs, each on its own slots of the heap (`made`), and
+/// with `body` on the test thread: it gives each rig's frames to a job of their own, so that
+/// `in_job`'s bound holds one case and not their sum, and still catches a wait inside a frame.
+/// The rigs are made on the test thread too, outside every job's bound: each makes 58
+/// pipelines, which GPU-assisted validation instruments one by one, and the first compile of
+/// the lighting's stages in a process has run past the bound under Metal's shader validation
+/// on a loaded machine.
+fn run_rigs<const N: usize>(test: &str, body: impl FnOnce(&Executor, &Arc<dyn Device>, [Rig; N])) {
     let sink = Arc::new(Kept::default());
     let device = make_device(&sink);
     let rigs = core::array::from_fn(|n| Rig::new(&device, EXTENT, 64, n as u32));
     let executor = executor(2);
-    let held = Arc::clone(&device);
-    in_job(&executor, move |ctx| body(ctx, &held, rigs));
+    body(&executor, &device, rigs);
     executor.shutdown();
     assert_eq!(Arc::strong_count(&device), 1, "the test holds the device's last reference");
     drop(device);
@@ -1041,7 +1050,7 @@ pub(super) fn check_bins(what: &str, bins: &[LightBin], view: &ViewData, records
 #[test]
 #[ignore = "needs a GPU; run by `cargo xtask gpu`"]
 fn the_lit_image_of_16_lights_is_the_reference_s() {
-    run("the_lit_image_of_16_lights_is_the_reference_s", |ctx, _, [rig]| {
+    run("the_lit_image_of_16_lights_is_the_reference_s", |ctx, _, rig| {
         for placed in &SCENE {
             let material = (kind(placed.mesh).made)();
             let sample = SurfaceSample {
@@ -1116,7 +1125,7 @@ fn the_lit_image_of_16_lights_is_the_reference_s() {
 #[test]
 #[ignore = "needs a GPU; run by `cargo xtask gpu`"]
 fn the_frame_with_no_light_is_the_emissive_term() {
-    run("the_frame_with_no_light_is_the_emissive_term", |ctx, _, [rig]| {
+    run("the_frame_with_no_light_is_the_emissive_term", |ctx, _, rig| {
         let none = LightSet::NONE;
         let set = Set { lights: Vec::new(), ambient: none.ambient, exposure: none.exposure };
         let mut rig = lit_rig(ctx, rig, &SCENE, 0, Some(set.clone()));
@@ -1135,7 +1144,7 @@ fn the_frame_with_no_light_is_the_emissive_term() {
 #[test]
 #[ignore = "needs a GPU; run by `cargo xtask gpu`"]
 fn an_empty_scene_s_lit_target_is_the_clear() {
-    run("an_empty_scene_s_lit_target_is_the_clear", |ctx, _, [rig]| {
+    run("an_empty_scene_s_lit_target_is_the_clear", |ctx, _, rig| {
         let set = Set { lights: sixteen(0), ambient: [0.5; 3], exposure: 1.0 };
         let mut rig = lit_rig(ctx, rig, &[], 0, Some(set));
         let read = rig.frame(ctx, pivot(0), true);
@@ -1150,7 +1159,7 @@ fn an_empty_scene_s_lit_target_is_the_clear() {
 #[test]
 #[ignore = "needs a GPU; run by `cargo xtask gpu`"]
 fn a_bin_of_40_lights_lights_by_the_first_31() {
-    run("a_bin_of_40_lights_lights_by_the_first_31", |ctx, _, [rig]| {
+    run("a_bin_of_40_lights_lights_by_the_first_31", |ctx, _, rig| {
         let lights: Vec<PlacedLight> = (0..40)
             .map(|k| {
                 let rgb = if k < 31 { [1.0, 0.1, 0.1] } else { [0.1, 0.1, 1.0] };
@@ -1181,17 +1190,19 @@ fn a_bin_of_40_lights_lights_by_the_first_31() {
 #[test]
 #[ignore = "needs a GPU; run by `cargo xtask gpu`"]
 fn a_light_far_from_the_origin_lights_as_at_it() {
-    run("a_light_far_from_the_origin_lights_as_at_it", |ctx, _, rigs: [Rig; 2]| {
+    run_rigs("a_light_far_from_the_origin_lights_as_at_it", |executor, _, rigs: [Rig; 2]| {
         const FAR: i32 = 1 << 25;
         let mut images = Vec::new();
         for (rig, cells) in rigs.into_iter().zip([0, FAR]) {
-            let lights = vec![light_at([0.5, 0.4, 1.0], cells, point([1.0, 0.9, 0.8], 2.0, 3.0))];
-            let set = Set { lights, ambient: [0.01; 3], exposure: 1.0 };
-            let mut rig = lit_rig(ctx, rig, &SCENE[..1], cells, Some(set));
-            let read = rig.frame(ctx, pivot(cells), true);
-            assert!(read.pixels.iter().any(|p| p[0] > 64), "the light reaches the wall");
-            images.push(read.pixels);
-            rig.finish();
+            images.push(in_job(executor, move |ctx| {
+                let light = light_at([0.5, 0.4, 1.0], cells, point([1.0, 0.9, 0.8], 2.0, 3.0));
+                let set = Set { lights: vec![light], ambient: [0.01; 3], exposure: 1.0 };
+                let mut rig = lit_rig(ctx, rig, &SCENE[..1], cells, Some(set));
+                let read = rig.frame(ctx, pivot(cells), true);
+                assert!(read.pixels.iter().any(|p| p[0] > 64), "the light reaches the wall");
+                rig.finish();
+                read.pixels
+            }));
         }
         assert!(images[0] == images[1], "the lit bytes at 2^25 cells are the origin's");
     });
@@ -1202,7 +1213,7 @@ fn a_light_far_from_the_origin_lights_as_at_it() {
 #[test]
 #[ignore = "needs a GPU; run by `cargo xtask gpu`"]
 fn a_surface_nearer_than_the_first_slice_s_end_is_lit() {
-    run("a_surface_nearer_than_the_first_slice_s_end_is_lit", |ctx, _, [rig]| {
+    run("a_surface_nearer_than_the_first_slice_s_end_is_lit", |ctx, _, rig| {
         let at = f64::from(BOOM) - 0.11;
         let scene = [Placed { mesh: "lit/near.mesh", at: [0.0, 0.0, at], rotation: UNTURNED }];
         let lights = vec![light_at([0.01, 0.0, at + 0.05], 0, point([1.0, 1.0, 1.0], 0.02, 0.5))];
@@ -1228,7 +1239,7 @@ fn a_surface_nearer_than_the_first_slice_s_end_is_lit() {
 #[test]
 #[ignore = "needs a GPU; run by `cargo xtask gpu`"]
 fn the_leaning_quads_are_lit_on_either_face() {
-    run("the_leaning_quads_are_lit_on_either_face", |ctx, _, rigs: [Rig; 4]| {
+    run_rigs("the_leaning_quads_are_lit_on_either_face", |executor, _, rigs: [Rig; 4]| {
         let back = about_y(180.0);
         let cases = [
             ("lean u, facing", "lit/lean-u.mesh", UNTURNED),
@@ -1237,22 +1248,24 @@ fn the_leaning_quads_are_lit_on_either_face() {
             ("lean v, the back face", "lit/lean-v.mesh", back),
         ];
         for (rig, (what, mesh, rotation)) in rigs.into_iter().zip(cases) {
-            let scene = [Placed { mesh, at: [0.0; 3], rotation }];
-            let lights = vec![
-                light_at([-0.8, 0.3, 1.0], 0, point([1.0, 0.8, 0.6], 1.0, 3.0)),
-                light_at([0.9, -0.4, 0.6], 0, spot([0.6, 0.8, 1.0], 2.0, 3.0, 0.4, 0.6)),
-            ];
-            let records = records(&lights);
-            let view = ViewData::orbit(pivot(0), 0.0, 0.0, BOOM, PROJECTION, EXTENT, RANGE);
-            let pixels = reference(&scene, 0, &view, EXTENT);
-            let mut set = Set { lights, ambient: [0.02; 3], exposure: 1.0 };
-            set.exposure = 0.75 / brightest(&pixels, &view, &header(&set, 2), &records);
-            let want = shaded(&pixels, &view, &header(&set, 2), &records);
-            let mut rig = lit_rig(ctx, rig, &scene, 0, Some(set));
-            let read = rig.frame(ctx, pivot(0), true);
-            let (worst, compared) = compare(what, &read.pixels, &want, LIT_TOLERANCE);
-            eprintln!("{what}: the largest difference {worst} at {compared} compared pixels");
-            rig.finish();
+            in_job(executor, move |ctx| {
+                let scene = [Placed { mesh, at: [0.0; 3], rotation }];
+                let lights = vec![
+                    light_at([-0.8, 0.3, 1.0], 0, point([1.0, 0.8, 0.6], 1.0, 3.0)),
+                    light_at([0.9, -0.4, 0.6], 0, spot([0.6, 0.8, 1.0], 2.0, 3.0, 0.4, 0.6)),
+                ];
+                let records = records(&lights);
+                let view = ViewData::orbit(pivot(0), 0.0, 0.0, BOOM, PROJECTION, EXTENT, RANGE);
+                let pixels = reference(&scene, 0, &view, EXTENT);
+                let mut set = Set { lights, ambient: [0.02; 3], exposure: 1.0 };
+                set.exposure = 0.75 / brightest(&pixels, &view, &header(&set, 2), &records);
+                let want = shaded(&pixels, &view, &header(&set, 2), &records);
+                let mut rig = lit_rig(ctx, rig, &scene, 0, Some(set));
+                let read = rig.frame(ctx, pivot(0), true);
+                let (worst, compared) = compare(what, &read.pixels, &want, LIT_TOLERANCE);
+                eprintln!("{what}: the largest difference {worst} at {compared} compared pixels");
+                rig.finish();
+            });
         }
     });
 }
@@ -1293,7 +1306,7 @@ fn the_emissive_scene_is_exact() {
         (0..want.len()).any(|p| lit(&hidden[p]) && !lit(&nearer[p]) && want[p] == hidden[p]),
         "the hidden instance is seen where the nearer one is not"
     );
-    run("the_emissive_scene_is_exact", move |ctx, _, [rig]| {
+    run("the_emissive_scene_is_exact", move |ctx, _, rig| {
         let mut rig = lit_rig(ctx, rig, &scene, 0, Some(set));
         let read = rig.frame(ctx, pivot(0), true);
         assert_eq!(read.view, view);
@@ -1310,7 +1323,7 @@ fn the_emissive_scene_is_exact() {
 #[test]
 #[ignore = "needs a GPU; run by `cargo xtask gpu`"]
 fn the_lit_frame_s_g_buffer_is_memoryless_where_the_device_allows() {
-    run("the_lit_frame_s_g_buffer_is_memoryless_where_the_device_allows", |ctx, device, [rig]| {
+    run("the_lit_frame_s_g_buffer_is_memoryless_where_the_device_allows", |ctx, device, rig| {
         let set = Set { lights: sixteen(0), ambient: [0.02; 3], exposure: 0.5 };
         let mut rig = lit_rig(ctx, rig, &SCENE, 0, Some(set));
         let read = rig.frame(ctx, pivot(0), false);
