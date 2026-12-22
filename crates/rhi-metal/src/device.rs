@@ -28,11 +28,12 @@ use objc2_metal::{
     MTLSamplerDescriptor, MTLSharedEvent, MTLStorageMode, MTLTexture, MTLTextureType,
 };
 
+use crate::archive::Cache;
 use crate::convert;
 use crate::encoder::{CommandBuffer, Gate, MetalEncoder};
 use crate::heap::{self, Buffer, Heap, Sampler, Texture};
 use crate::holders::Holders;
-use crate::pipeline::{self, Cache, Reads};
+use crate::pipeline::{self, Reads};
 use crate::raw::{self, Committed, Event, Mtl, QUEUE_NAMES, Queue, RAW_QUEUES, none, unsupported};
 use crate::records::{
     BlockRec, BufferRec, ImageRec, PipelineRec, QUEUES, Records, Stamps, TimelineRec, queue_index,
@@ -249,9 +250,10 @@ pub(crate) const COMMAND_BUFFERS_MAX: usize = 256;
 ///
 /// The locks, in the one order any call takes them: a queue's (`queues`) or the heap's
 /// (`heap_state`), never both; then the records' (`records`); then one entry's, a handle's
-/// in a table or a heap slot's (`slots`). Recording takes an entry's lock alone. No lock but
-/// a queue's or the heap's is held across a driver call, and none across a wait or the
-/// caller's closure. A destroying call is one: the last count of a driver object is dropped
+/// in a table or a heap slot's (`slots`). The pipeline cache's (`cache`) is a leaf, taken with
+/// no other held. Recording takes an entry's lock alone. No lock but a queue's, the heap's or
+/// the pipeline cache's is held across a driver call, and none across a wait or the caller's
+/// closure. A destroying call is one: the last count of a driver object is dropped
 /// once the records', entry and slot locks are given up. `SAFETY.md`, "Locks", lists the
 /// calls that take each.
 pub(crate) struct Shared {
@@ -288,7 +290,7 @@ pub(crate) struct Shared {
     /// Each heap slot's image, behind the slot's entry lock, which a pass that declares the
     /// slot resolves as it begins.
     pub(crate) slots: Box<[Mutex<SlotEntry>]>,
-    cache: Cache,
+    pub(crate) cache: Cache,
     /// Whether a swapchain sized now takes copies into its drawables' usage: from the
     /// `swapchain-copies` feature, and turned off by `MetalDevice::set_swapchain_copies`.
     copies: AtomicBool,
@@ -508,7 +510,7 @@ impl Shared {
     }
 
     /// Marks the device lost.
-    fn mark_lost(&self) {
+    pub(crate) fn mark_lost(&self) {
         let mut records = self.records();
         records.lost = true;
         // Release: `is_lost` promises nothing about what else it sees; every call that acts
@@ -757,8 +759,10 @@ impl MetalDevice {
     /// Makes a device on the Metal device `request.adapter` names by a part of its name, or
     /// on the system's default, with a heap and sampler table of the sizes it asks for. Its
     /// sink is sent nothing: Metal API validation and shader validation write to standard
-    /// error. A pipeline cache in the request is checked against the device's identity and
-    /// opened, and its payload, which this backend leaves empty, is not read.
+    /// error. A pipeline cache in the request is checked against the device's identity, and its
+    /// payload, a binary archive, opened by Metal from a private file that is gone when this
+    /// returns; while `MTL_SHADER_VALIDATION` turns shader validation on, no archive is opened
+    /// and one that is given is rejected (the README, "The pipeline cache").
     ///
     /// A request with a surface makes a `CAMetalLayer` the sublayer of its AppKit window's
     /// view, which the device's swapchain presents to, and gives the present role a command
@@ -812,7 +816,8 @@ impl MetalDevice {
         });
         let caps = opened.caps;
         let heap = Heap::new(&opened.device, caps.heap_slots, caps.samplers)?;
-        let (cache, start) = Cache::open(&opened.info.adapter, &request.pipeline_cache);
+        let (cache, start) =
+            Cache::open(&opened.device, &opened.info.adapter, &request.pipeline_cache);
         let shared = Shared {
             device: opened.device,
             caps,
@@ -1497,11 +1502,11 @@ impl Device for MetalDevice {
         objc2::rc::autoreleasepool(|_| {
             alive(&self.records())?;
             let start = Instant::now();
-            let object = pipeline::graphics(&self.shared, desc)?;
+            let (object, stages) = pipeline::graphics(&self.shared, desc)?;
             let handle = {
                 let mut records = self.records();
                 alive(&records)?;
-                pipeline::count(&mut records.stats, start);
+                pipeline::count(&mut records.stats, start, stages);
                 records.graphics.insert(PipelineRec::default())?
             };
             self.shared.graphics.insert(handle, Arc::new(object));
@@ -1516,11 +1521,11 @@ impl Device for MetalDevice {
         objc2::rc::autoreleasepool(|_| {
             alive(&self.records())?;
             let start = Instant::now();
-            let object = pipeline::compute(&self.shared, desc)?;
+            let (object, stages) = pipeline::compute(&self.shared, desc)?;
             let handle = {
                 let mut records = self.records();
                 alive(&records)?;
-                pipeline::count(&mut records.stats, start);
+                pipeline::count(&mut records.stats, start, stages);
                 records.compute.insert(PipelineRec::default())?
             };
             self.shared.compute.insert(handle, Arc::new(object));
@@ -1557,8 +1562,10 @@ impl Device for MetalDevice {
     }
 
     fn pipeline_cache(&self) -> Result<Vec<u8>> {
-        alive(&self.records())?;
-        self.shared.cache.seal()
+        objc2::rc::autoreleasepool(|_| {
+            alive(&self.records())?;
+            self.shared.cache.seal()
+        })
     }
 
     fn pipeline_stats(&self) -> PipelineStats {

@@ -17,6 +17,8 @@
 #![cfg_attr(not(target_os = "macos"), forbid(unsafe_code))]
 
 #[cfg(target_os = "macos")]
+mod archive;
+#[cfg(target_os = "macos")]
 mod convert;
 #[cfg(target_os = "macos")]
 mod device;
@@ -38,6 +40,9 @@ mod swapchain;
 // The state with no driver in it, compiled for tests on every target, so that the nightly
 // Miri job, on Linux, runs their unit tests (`SAFETY.md`, "What Miri covers"). Off macOS only
 // those tests use them.
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "used by the macOS device alone"))]
+mod cache;
 #[cfg(any(target_os = "macos", test))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "used by the macOS device alone"))]
 mod display;

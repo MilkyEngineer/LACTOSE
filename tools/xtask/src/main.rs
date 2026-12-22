@@ -372,7 +372,11 @@ const METAL_BACKEND: (&str, &str) = ("LACTOSE_GPU_BACKEND", "metal");
 /// frame's skinning, which reads its own region's palettes while the host writes the next
 /// region's, a slot rewritten while a pending frame reads it. Of the terrain's: the held frame,
 /// whose copy reads a staging slot the host would write again if the slot were freed before the
-/// frame's point (`crates/terrain/README.md`, "No frame in flight reads a write").
+/// frame's point (`crates/terrain/README.md`, "No frame in flight reads a write"). And, since
+/// `lactose-rhi-metal` neither opens nor writes a binary archive under shader validation, every
+/// test that has something to show of one: the suite's cases of the pipeline cache, that
+/// crate's own of the archive and of the files it goes through, and the renderer's pipelines
+/// made cold and warm (`crates/rhi-metal/README.md`, "The pipeline cache").
 const METAL_API_ALONE: &[(usize, &str)] = &[
     (0, "conformance::declared_reader_follows_a_lagging_writer"),
     (0, "conformance::indirect_draw_reads_indices_and_arguments_a_lagging_dispatch_wrote"),
@@ -382,9 +386,22 @@ const METAL_API_ALONE: &[(usize, &str)] = &[
     (0, "device::a_point_is_reached_only_after_the_lagging_work_before_it"),
     (0, "device::gpu_time_reads_work_of_a_known_length"),
     (0, "device::gpu_time_reads_none_for_a_frame_the_other_queue_overlapped"),
+    (0, "conformance::sealed_cache_round_trips"),
+    (0, "conformance::cache_corrupt_truncated_or_foreign_starts_empty"),
+    (0, "conformance::warm_cache_hits_every_stage"),
+    (0, "archive::a_second_process_finds_every_pipeline_of_a_good_archive"),
+    (
+        0,
+        "archive::a_damaged_foreign_or_truncated_cache_leaves_the_pipelines_built_from_the_metallib",
+    ),
+    (0, "archive::an_archive_metal_refuses_starts_the_cache_empty"),
+    (0, "archive::threads_make_pipelines_while_another_serialises_the_archive"),
+    (1, "archive::tests::the_copy_is_made_new_and_removed_once_the_archive_is_made"),
+    (1, "archive::tests::bytes_that_fail_a_check_and_a_directory_others_can_reach_make_no_copy"),
     (3, "device::cull::each_station_draws_the_references_triangles"),
     (3, "device::cull::no_filler_overlaps_a_frame_of_the_filled_loop"),
     (3, "device::skin::a_held_frame_skins_its_own_region_s_palettes"),
+    (3, "device::lighting::the_pipelines_are_made_at_load_cold_and_warm"),
     (5, "device::a_pending_frame_copies_its_staging_slot_as_staged"),
 ];
 
@@ -2005,15 +2022,20 @@ mod tests {
             .chain(alone(0))
             .collect();
         assert_eq!(metal_order(0, &without), expected);
-        assert_eq!(alone(0).count(), 8, "the rhi-metal binary's");
+        assert_eq!(alone(0).count(), 15, "the rhi-metal binary's");
+        // That crate's library: no canary, its tests, then the archive's files alone again.
         let library = ["device::tests::a_test".to_owned()];
-        assert_eq!(metal_order(1, &library), [(both, "device::tests::a_test")]);
+        let expected: Vec<_> =
+            std::iter::once((both, "device::tests::a_test")).chain(alone(1)).collect();
+        assert_eq!(metal_order(1, &library), expected);
+        assert_eq!(alone(1).count(), 2, "the rhi-metal library's");
         // The renderer's binary: no canary, its tests, then its station test, the filled
-        // loop's check and the held frame's skinning alone again.
+        // loop's check, the held frame's skinning and the pipelines' cache alone again.
         let station = "device::cull::each_station_draws_the_references_triangles";
         let filled = "device::cull::no_filler_overlaps_a_frame_of_the_filled_loop";
         let skin = "device::skin::a_held_frame_skins_its_own_region_s_palettes";
-        let renderer = ["device::a_test", station, filled, skin].map(str::to_owned);
+        let warm = "device::lighting::the_pipelines_are_made_at_load_cold_and_warm";
+        let renderer = ["device::a_test", station, filled, skin, warm].map(str::to_owned);
         assert_eq!(
             metal_order(3, &renderer),
             [
@@ -2021,9 +2043,11 @@ mod tests {
                 (both, station),
                 (both, filled),
                 (both, skin),
+                (both, warm),
                 (api_alone, station),
                 (api_alone, filled),
-                (api_alone, skin)
+                (api_alone, skin),
+                (api_alone, warm)
             ]
         );
         assert_eq!(METAL_TESTS[3], ("lactose-renderer", Some("integration"), "device::"));

@@ -952,6 +952,11 @@ so each writes its report.
    Of `lactose-terrain`'s `integration` binary it names the held frame, whose copy reads a
    staging slot the host would write again were the slot freed before the frame's point
    (`crates/terrain/README.md`, "Proof").
+   And it names the tests that have something to show of a binary archive, which
+   `lactose-rhi-metal` neither opens nor writes under shader validation
+   (`crates/rhi-metal/README.md`, "The pipeline cache"): the suite's three cases of the pipeline
+   cache, that crate's four of the archive in its `integration` binary and two of the archive's
+   files in its library, and the renderer's pipelines made cold and warm.
 
    Every test binary of the Metal and Vulkan steps, and of `measure`'s canaries, is run from
    a hard link (a copy where the file system cannot link) in `target/gpu/bin/`
