@@ -550,8 +550,8 @@ whose build is done. CI never uses `heavy`: its runners are single-tenant.
 
 ## Measurements
 
-`cargo xtask measure (--all | <name>…) [--short] [--no-device] [--driver <name>] [--adapter
-<name>] [--out <dir>]` runs the measurements the
+`cargo xtask measure (--all | <name>…) [--short] [--no-device] [--backend metal | [--driver
+<name>] [--adapter <name>]] [--out <dir>]` runs the measurements the
 milestone criteria rest on and writes each one's result files to `docs/results` (or
 `<dir>`, which must be inside the repository; an absolute one is written relative to its
 root in the files), with the header of `docs/plans/milestone-1.md`, section 4. The names, what each
@@ -643,6 +643,30 @@ standard error as it comes.
   no one device (above), no other adapter's figures are filed under the machine name given for
   this one.
 - `frame-pace` is not a test either (section "frame-pace" below).
+- `scene-500k` and `scene-frame` are milestone 3's, and run on native Metal as well as under the
+  Vulkan drivers. With neither `--backend` nor `--driver` they run on each of the host's: Metal,
+  MoltenVK and KosmicKrisp in that order on macOS, `system` elsewhere. A backend that fails keeps
+  none after it from running, and the measurement then fails. `--backend metal` runs them there
+  alone; it is refused off macOS, beside `--driver` or `--adapter`, which name a Vulkan device, and
+  for a measurement with no Metal run. A run on Metal clears every variable a Vulkan run clears,
+  Metal's validators' among them.
+- `scene-500k` (`src/measure/frame.rs`) is an ignored test, `gpu::scene::the_fields_frame_at_each_station`,
+  with two readings before it, each in processes of their own. First a Vulkan driver's layout, by
+  `lactose-rhi-vulkan`'s timestamp tests: the two that write both timestamps in the work's own submit
+  print the driver's verdict, `in-submit verdict: <work>: held` or `failed`, and where both held the
+  frames are read so. Otherwise they are read in the bracket, whose two tests are then run: one that
+  fails leaves the driver with no layout, and no file is written. A test that prints no verdict fails
+  the measurement. The test is told the layout in `LACTOSE_MEASURE_LAYOUT`. Then its pipelines, by
+  `gpu::scene::the_fields_pipelines` run twice with `LACTOSE_MEASURE_PIPELINE_CACHE` naming one file
+  in `target/measure/scene-500k/`, removed first and after: cold, and from what the cold run wrote.
+- `scene-frame` is `gpu --client`'s two fixed-frame runs, started and judged by the code that command
+  uses (`src/client.rs`), after the canaries of the backend's validators.
+- A milestone 3 file's header carries the machine's facts and its state before, during and after the
+  run (`src/condition.rs`; the fields are in `docs/results/README.md`), and `scene-500k`'s is written
+  only where `condition::trusted` finds nothing against the reading: no battery, no low-power mode,
+  no sample that could not be read, no cap of power or heat the first sample did not show, no frame
+  that read no time, no layout that did not hold. A refused run prints its figures, `not recorded`,
+  and fails with every reason. On Linux the state is not read, so every file is refused there.
 - `rhi-conformance` is criterion 2's file, not a test: it runs this binary's own `gpu --driver
   <name> --only vulkan` (section "GPU runs" below) under each of the host's drivers, as
   `gpu-cost` does, and again with `--gpu-assisted` under each that takes it (not MoltenVK,
@@ -908,7 +932,9 @@ so each writes its report.
    Apple GPU family, the Metal 3 family): every ignored test of `lactose-rhi-metal`'s
    `integration` binary, then of its library, then those of the render graph's and the
    renderer's `integration` binaries in their `device` modules, of `lactose-app-client`'s
-   in its `recovery::metal::` module and of `lactose-terrain`'s in its `device` module
+   in its `recovery::metal::` module, of `lactose-terrain`'s in its `device` module and of
+   `lactose-app-client`'s in its `gpu::scene::` module, `scene-500k` run short with its figures
+   discarded (`LACTOSE_MEASURE_SHORT=1`, set for every test of the step)
    (`METAL_TESTS` in `src/main.rs`), each in a process of its own on the system's default
    Metal device, with `LACTOSE_GPU_SHADERS` naming the cooked shaders,
    `LACTOSE_GPU_BACKEND=metal`, by which the

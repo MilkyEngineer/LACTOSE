@@ -2451,8 +2451,9 @@ latch (architecture section 12.5): the binning is a compute pass that reads the 
     ("Lights").
 - **Its cost** is `LightBin::COUNT` times the frame's records in sphere tests: 3.5 million
   at 256 lights. The grid is coarser across the target than the plan's sketch, which
-  binned by 16-pixel tiles, and has depth where the sketch had none; `measure-m3` records
-  the binning's time and `lighting` reports it as steering.
+  binned by 16-pixel tiles, and has depth where the sketch had none; `lighting` reports the
+  binning's time as steering, and `scene-500k` records the whole frame with no light and
+  under 256.
 
 ### The standard model
 
@@ -3711,7 +3712,7 @@ nothing of the G-buffer is stored, which reads no target back.
 | A registered provider is reached again by its type: the first of two of one type, whatever was registered before it, and `None` for a type no provider is of | `terrain-design`, null. **Done**: `features::a_registered_provider_is_reached_by_its_type_the_first_of_two` | A lookup that answers the last registered of a type, or a provider of another type |
 | A provider's surface is lit as the scene's | `terrain-impl`, device: its surface in a lit frame against the reference of `crates/terrain/README.md`, "The reference": `lactose-terrain`'s `device::the_terrain_drawn_is_the_reference`. **Done** (lane `terrain-impl`): passed on the M1 on native Metal under API and shader validation, and under MoltenVK 1.4.2 and KosmicKrisp under the Khronos layer, within 1 in any channel of the reference at 4,700 to 4,761 compared pixels a view; a fragment stage that writes the normal by its own rule fails it on all three | A provider's stage that packs by its own rule |
 | Six attachments and five inputs of these formats, on each backend | `cull`, its first commit: the suite's case "The G-buffer's calls" names, on null, on native Metal and under both Vulkan drivers on the M1, each input compared exactly; `colour_attachments` as the least of the four limits, by a test of the function that reads them, over limits that differ | A backend that reads an sRGB input or a byte of the normal as another value; an input declared with one channel; `colour_attachments` from `maxColorAttachments` alone |
-| The frame's bytes and formats are recorded | `measure-m3`: `Target::format`, `G_BUFFER_BYTES` and `DEPTH_BYTES` in the record, with the frame's time lit by none, 16 and 256 lights | A record that names the sketch's bytes |
+| The frame's bytes and formats are recorded | `measure-m3`: `Target::format`, `G_BUFFER_BYTES` and `DEPTH_BYTES` in the record, with the frame's time lit by none and by 256 lights. **Done**: `scene-500k`, whose file also has each transient's memory from the frame's plan | A record that names the sketch's bytes |
 | Recovery | `recovery`: `with_g_buffer` on a new device after `with_scene`'s entries, a frame's lights given again, the first frame's motion zero. On null, `scene_frames::recovery::a_lit_renderer_made_again_gives_its_lights_again_and_starts_with_no_motion`: the first frame lit by no light and its motion record its own camera's with a step of zero, the next given the same set holding the same records in the new device's light buffer. On native Metal, `device::recovery::a_renderer_made_again_after_the_watchdog_s_loss_draws_what_it_drew`: the bin table read back after the rebuild, the new device's, holds the light given again | A light buffer kept from the lost device; a first frame's motion from the lost renderer's camera |
 | What is `Send` and `Sync` | This branch: the assertions of `src/lib.rs` | A recorder that is not `Send` |
 | `SurfaceSample` is frozen | This branch: `tests/lit_consumers.rs` destructures all eight fields with each one's type and holds the 56 bytes and, the type being `repr(C)`, each field's offset | A field added, removed, renamed, retyped or moved, which fails that file's build |

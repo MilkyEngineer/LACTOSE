@@ -895,8 +895,8 @@ by about 40% (306.8 ms and 335.8 ms at load averages of 3.27 4.88 4.68)
   idle of the queue besides the draw: medians of 4.76 ms under MoltenVK (5.82 against 1.06)
   and 1.99 ms under KosmicKrisp (2.85 against 0.86), and the least frames with the terrain,
   2.20 ms and 2.19 ms, about 1.1 ms and 1.3 ms over the medians without it, the tighter
-  figures to steer by (`docs/verification.md`, the terrain's draw's row). `measure-m3`
-  records it beside the frame's.
+  figures to steer by (`docs/verification.md`, the terrain's draw's row, which has
+  `measure-m3`'s reading too). `scene-500k` draws no terrain, so its file has none of it.
 
 ### Determinism
 
@@ -935,12 +935,12 @@ rules:
   tile of the whole world, loaded with the layout, would fill it; no criterion of
   milestone 3 looks that far.
 - **Culling a level or a quad on the CPU.** The draw is one, of a fixed count, and the clip
-  volume drops what is outside. What would change it: the draw's time in `measure-m3`.
+  volume drops what is outside. What would change it: the draw's time (the figures above).
 - **An indexed draw.** The draw is not indexed: six vertices a quad, so that each vertex
   computes its own face's normal, exactly and constant over the face, from its triangle's
   three points. D42 measured a draw that is not indexed losing post-transform vertex reuse
-  at about five times the vertex work. What would change it: the draw's time in
-  `measure-m3`, which an indexed draw with the normal computed another way would cut.
+  at about five times the vertex work. What would change it: the draw's time
+  (above), which an indexed draw with the normal computed another way would cut.
 - **Editing heights at run time.** The tiles buffer is written from cooked tiles alone.
 
 ## Proof
