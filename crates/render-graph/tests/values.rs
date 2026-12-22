@@ -66,8 +66,9 @@ fn the_log_target_is_the_codename() {
 #[test]
 fn the_readme_names_every_public_item() {
     const README: &str = include_str!("../README.md");
-    const ITEMS: [&str; 28] = [
+    const ITEMS: [&str; 29] = [
         "FrameDecl",
+        "FrameEdge",
         "GraphDesc",
         "GraphStats",
         "LOG_TARGET",

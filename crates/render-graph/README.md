@@ -36,7 +36,8 @@ consumer writes: a change that breaks one is a signature change to list.
 
 | Item | Purpose |
 |---|---|
-| `RenderGraph`, `GraphDesc`, `GraphStats` | The graph of one device: `new`, `device`, `compile`, `record`, `submit`, `last_frame`, `last_frame_points`, `stats`; what it is made with; its counts |
+| `RenderGraph`, `GraphDesc`, `GraphStats` | The graph of one device: `new`, `device`, `compile`, `record`, `record_lending`, `submit`, `last_frame`, `last_frame_points`, `stats`; what it is made with; its counts |
+| `FrameEdge` | Which end of a frame `record_lending` lends an encoder at ("Recording") |
 | `FrameDecl` | One frame's declaration: `new`, `views`, `import_image`, `import_buffer`, `transient_image`, `render_pass`, `compute_pass`, `copy_pass` |
 | `ImageImport`, `BufferImport`, `TransientImage` | What an image or a buffer is declared with |
 | `ImageId`, `BufferId`, `PassId` | What a declaration hands back: a number in that declaration |
@@ -486,9 +487,23 @@ Three things these consumers must know that no signature shows:
   transition between two copies into one resource ("States"), and a recorder cannot record
   one. Copies into one destination from two sources are two copy passes, and the graph
   records the transition between them.
+- `record_lending` is `record` with a function of the caller's, lent the frame's first
+  submit's first encoder at `FrameEdge::First`, after the encoders are made and before any job
+  is forked, and its last submit's last encoder at `FrameEdge::Last`, after every job has
+  finished and none breached. Both calls are on the calling worker and outside any pass, so a
+  backend's timestamps can bracket the whole frame inside its own submits (decision 5.17 of
+  the milestone 3 plan), its opening and closing transitions between them. The function leaves
+  no pass open, resets nothing and names no resource of the frame: the plan does not know what
+  it records.
+- Lending changes nothing else. The plan, its key and its cache do not depend on it, and the
+  frame's commands are those `record` records, in the same order. An error of the function's
+  is returned as it gave it, and frees the encoders as `record`'s own errors do; after one at
+  `First` no recorder has been called. A frame whose first and last submits are made to
+  different queues is `InvalidData` before the function is called: no one queue's order
+  brackets it.
 - A panic in a recorder aborts the process, as any scope child's does.
-- After an error from `record` nothing of the frame is submitted, and its encoders are
-  reset and free.
+- After an error from `record` or `record_lending` nothing of the frame is submitted, and its
+  encoders are reset and free.
 
 ### Submission
 

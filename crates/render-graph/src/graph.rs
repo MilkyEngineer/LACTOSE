@@ -55,6 +55,21 @@ pub struct GraphStats {
     pub encoders: u32,
 }
 
+/// Which end of a frame's commands an encoder is lent at
+/// ([`RenderGraph::record_lending`]).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum FrameEdge {
+    /// Before every command of the frame: the first encoder of its first submit, nothing yet
+    /// recorded into it.
+    First,
+    /// After every command of the frame: the last encoder of its last submit, the frame's
+    /// closing transitions recorded.
+    Last,
+}
+
+/// What [`RenderGraph::record_lending`] lends each end of the frame to.
+type Lend<'l> = &'l mut dyn FnMut(FrameEdge, &mut dyn Encoder) -> Result<()>;
+
 /// The render graph of one device (architecture section 12.3).
 ///
 /// A frame goes through it in three calls, each consuming what the one before returned:
@@ -450,8 +465,58 @@ impl RenderGraph {
         frame: CompiledFrame<'_>,
         ctx: &mut JobContext<'_>,
     ) -> Result<RecordedFrame> {
+        self.record_jobs(frame, ctx, None)
+    }
+
+    /// [`record`](Self::record), lending `lend` the encoder at each end of the frame, outside
+    /// any pass: at [`FrameEdge::First`] once the encoders are made and before any job records,
+    /// and at [`FrameEdge::Last`] once every job has. It is for commands that bracket the whole
+    /// frame inside its own submits, such as a backend's timestamps, which a pass's recorder
+    /// cannot reach (`README.md`, "Recording").
+    ///
+    /// Both calls are made on the calling worker. `lend` leaves no pass open, resets no
+    /// encoder and names no resource of the frame: the plan does not know what it records, and
+    /// what it breaks the device refuses at `submit`. The plan, its key and its cache do not
+    /// depend on it, and the frame's own commands are those `record` records, in their order.
+    ///
+    /// # Errors
+    ///
+    /// `ErrorKind::InvalidData`, before `lend` is called, where the frame's first and last
+    /// submits are made to different queues, whose encoders no one queue's commands bracket;
+    /// what `lend` returned, unchanged; and `record`'s own, after a breach of a recorder's
+    /// with no call at `Last`. After any of them nothing of the frame is submitted or can be,
+    /// and its encoders are free again.
+    pub fn record_lending(
+        &mut self,
+        frame: CompiledFrame<'_>,
+        ctx: &mut JobContext<'_>,
+        lend: &mut dyn FnMut(FrameEdge, &mut dyn Encoder) -> Result<()>,
+    ) -> Result<RecordedFrame> {
+        self.record_jobs(frame, ctx, Some(lend))
+    }
+
+    fn record_jobs(
+        &mut self,
+        frame: CompiledFrame<'_>,
+        ctx: &mut JobContext<'_>,
+        mut lend: Option<Lend<'_>>,
+    ) -> Result<RecordedFrame> {
         if !Arc::ptr_eq(&frame.plan.owner, &self.owner) {
             return Err(foreign("frame compiled by"));
+        }
+        if lend.is_some() {
+            let submits = &frame.plan.submits;
+            let [first, last] = [submits.first(), submits.last()]
+                .map(|submit| submit.expect("a plan makes a submit").queue);
+            if first != last {
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
+                    format!(
+                        "a frame whose first submit is {first:?}'s and whose last is {last:?}'s \
+                         lends no encoder"
+                    ),
+                ));
+            }
         }
         self.reclaim();
         let CompiledFrame { decl, plan, .. } = frame;
@@ -468,6 +533,14 @@ impl RenderGraph {
                     self.encoders.free_all(self.timelines.frame_value, encoders);
                     return Err(error);
                 }
+            }
+        }
+
+        if let Some(lend) = &mut lend {
+            let first = encoders.first_mut().expect("a plan has a job");
+            if let Err(error) = lend(FrameEdge::First, &mut **first) {
+                self.encoders.free_all(self.timelines.frame_value, encoders);
+                return Err(error);
             }
         }
 
@@ -514,6 +587,13 @@ impl RenderGraph {
         if let Some(breach) = breaches.into_iter().flatten().next() {
             self.encoders.free_all(self.timelines.frame_value, encoders);
             return Err(Error::new(ErrorKind::InvalidData, breach));
+        }
+        if let Some(lend) = &mut lend {
+            let last = encoders.last_mut().expect("a plan has a job");
+            if let Err(error) = lend(FrameEdge::Last, &mut **last) {
+                self.encoders.free_all(self.timelines.frame_value, encoders);
+                return Err(error);
+            }
         }
         let ready = plan
             .submits

@@ -111,7 +111,7 @@ mod resource;
 mod sync_view;
 
 pub use decl::FrameDecl;
-pub use graph::{GraphDesc, GraphStats, LOG_TARGET, RecordedFrame, RenderGraph};
+pub use graph::{FrameEdge, GraphDesc, GraphStats, LOG_TARGET, RecordedFrame, RenderGraph};
 pub use history::History;
 pub use id::{BufferId, ImageId, PassId};
 pub use pass::{
@@ -153,6 +153,7 @@ const _: () = {
     plain::<TransientMemory>();
     plain::<GraphDesc>();
     plain::<GraphStats>();
+    plain::<FrameEdge>();
     plain::<BufferAccess>();
     plain::<BufferUse>();
     plain::<ColourUse>();
