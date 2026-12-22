@@ -136,9 +136,12 @@ impl Skinned {
         }
         for (r, sum) in sums.into_iter().enumerate() {
             let off = (f64::from(got.position[r]) - f64::from(want.position[r])).abs();
-            if off.is_nan() || off > POSITION_UNITS * UNIT * sum {
+            let most = POSITION_UNITS * UNIT * sum;
+            if off.is_nan() || off > most {
                 let (got, want) = (got.position, want.position);
-                return Err(format!("the position is {got:?}, the host's {want:?}, past {sum:e}"));
+                return Err(format!(
+                    "the position is {got:?}, the host's {want:?}: {off:e} off, past {most:e}"
+                ));
             }
             if sum > 0.0 {
                 self.position = self.position.max(off / (UNIT * sum));
