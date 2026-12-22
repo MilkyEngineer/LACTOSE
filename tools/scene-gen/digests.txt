@@ -269,6 +269,15 @@ field-5k values/placements 0xdd2707f4dd8d08da
 field-5k values/stations/away 0x215125e4350d64e7
 field-5k values/stations/far 0xbf0adf7a86e678f7
 field-5k values/stations/near 0x9633f840d0a5721f
+reduced reduced.scene 0x92b7b76e2b2f43e1
+reduced reduced/blue.bin 0x213e4b96600c2cc6
+reduced reduced/blue.gltf 0x101c0f39fb91ec30
+reduced reduced/cyan.bin 0x4726cd8aca946722
+reduced reduced/cyan.gltf 0xc2d355e9b8f5a92a
+reduced reduced/red.bin 0xbd14514ec87ef0cb
+reduced reduced/red.gltf 0x08eaf26e8a69001c
+reduced reduced/yellow.bin 0x8c5d772742242b77
+reduced reduced/yellow.gltf 0xdb8399ce77909625
 streaming field.scene 0x2e6a0b803caa3642
 streaming field/mesh-00.bin 0x3401f4a1abd0c622
 streaming field/mesh-00.gltf 0x1181949777795104

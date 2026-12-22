@@ -16,6 +16,7 @@ mod draw;
 mod field;
 mod json;
 mod mesh;
+mod reduced;
 mod scene;
 mod terrain;
 mod walkers;
@@ -29,10 +30,10 @@ pub use field::{Field, Level, MESHES, Placement, Station};
 pub use walkers::Walkers;
 
 /// The scenes by name, in byte order: `characters`, which is no field, `field-500k`, its
-/// reduced form `field-5k`, `streaming`, and `terrain`, `walkers` and `wall`, which are no
-/// field either.
+/// reduced form `field-5k`, `reduced`, `streaming`, and `terrain`, `walkers` and `wall`. Of
+/// these only the two of `field` in their name and `streaming` are fields.
 pub const SCENES: &[&str] =
-    &["characters", "field-500k", "field-5k", "streaming", "terrain", "walkers", "wall"];
+    &["characters", "field-500k", "field-5k", "reduced", "streaming", "terrain", "walkers", "wall"];
 
 /// One file of a scene: its path below the sources directory, `/`-separated, and its bytes.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -48,6 +49,9 @@ pub struct Source {
 pub fn sources(scene: &str) -> Result<Vec<Source>> {
     if scene == character::NAME {
         return Ok(Character::walker().sources());
+    }
+    if scene == reduced::NAME {
+        return Ok(reduced::sources());
     }
     if scene == terrain::NAME {
         return Ok(terrain::sources());
@@ -66,6 +70,9 @@ pub fn sources(scene: &str) -> Result<Vec<Source>> {
 pub fn digests(scene: &str) -> Result<Vec<(String, u64)>> {
     if scene == character::NAME {
         return Ok(character::digests());
+    }
+    if scene == reduced::NAME {
+        return Ok(reduced::digests());
     }
     if scene == terrain::NAME {
         return Ok(terrain::digests());

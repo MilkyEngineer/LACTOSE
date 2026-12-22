@@ -32,6 +32,11 @@ const PRESENT_WAIT: Duration = Duration::from_millis(100);
 /// takes slots from the third on (`README.md`, "Rules a caller should know").
 pub const HEAP: [HeapSlot; TARGETS] = [HeapSlot(0), HeapSlot(1)];
 
+/// [`HEAP`]'s length, as a scene's `HeapLayout::caller` counts slots.
+pub(crate) const HEAP_SLOTS: u32 = 2;
+
+const _: () = assert!(HEAP.len() == HEAP_SLOTS as usize);
+
 /// How many present encoders the side holds, the bound at which a call waits, within
 /// `PRESENT_WAIT`, for the oldest one's read before it records. A present waits on the device
 /// for its frame's point; that frame, which drew the target the call before last named,

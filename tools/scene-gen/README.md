@@ -12,17 +12,18 @@ are written against.
 | Determinism boundary | outside; it runs no world and registers nothing in one |
 | Unsafe | none, `#![forbid(unsafe_code)]` in the library and the binary |
 
-**Status: `characters`, `field-500k`, its reduced form, the streaming scene, `terrain`,
-`walkers` and `wall`.** The mesh sources, the placements, the stations, the scene source with
-its regions, the builder's meshes and static block, `terrain`'s heights, `wall`'s floor and
-wall, `characters`' walker, a skinned mesh with its skeleton and its clips, and `walkers`, which
-composes the walker and the terrain. A station's count calls `ViewData::cull`, `cull`'s.
+**Status: `characters`, `field-500k`, its reduced form `field-5k`, `reduced`, the streaming
+scene, `terrain`, `walkers` and `wall`.** The mesh sources, the placements, the stations, the
+scene source with its regions, the builder's meshes and static block, `reduced`'s 64 emissive
+quads, `terrain`'s heights, `wall`'s floor and wall, `characters`' walker, a skinned mesh with
+its skeleton and its clips, and `walkers`, which composes the walker and the terrain. A
+station's count calls `ViewData::cull`, `cull`'s.
 
 ## Surface
 
 | Item | What it is |
 |---|---|
-| `SCENES` | The scenes by name, in byte order: `characters`, `field-500k`, `field-5k`, `streaming`, `terrain`, `walkers`, `wall` |
+| `SCENES` | The scenes by name, in byte order: `characters`, `field-500k`, `field-5k`, `reduced`, `streaming`, `terrain`, `walkers`, `wall` |
 | `sources(scene)` | A scene's files, each a `Source`, in byte order of the paths: what the command writes. `NotFound` for a name not in `SCENES` |
 | `digests(scene)` | Each source's digest, files and values, in byte order of the names ("Digests") |
 | `Source` | One file: its path below the sources directory, `/`-separated, and its bytes |
@@ -51,10 +52,10 @@ hook, as `lactose-xtask` installs none.
 Every field scene writes the same files, the 64 mesh sources and its scene source, `field.scene`
 ("The scene source"). The mesh sources depend on the seed and the levels alone, which no field
 scene changes, so they are the same bytes in each; the scene source is each scene's own.
-`terrain` writes its scene source and its heights file ("The terrain"), `wall` its own ("The
-wall"), `characters` the walker's two files ("The characters"), and `walkers` its scene source
-beside the heights file and the walker's two ("The walkers"). A later source joins the list of
-the scene that holds it.
+`terrain` writes its scene source and its heights file ("The terrain"), `reduced` and `wall`
+their own ("The reduced scene", "The wall"), `characters` the walker's two files ("The
+characters"), and `walkers` its scene source beside the heights file and the walker's two ("The
+walkers"). A later source joins the list of the scene that holds it.
 
 ## The field
 
@@ -320,6 +321,40 @@ source" and "The collision kind"), and what `walkers` composes with the walker.
   heights file's digest and nothing else.
 - **Digests.** `digests.txt` holds a line for each of the two files, after every line of
   `streaming` and before `walkers`'. The scene has no values.
+
+## The reduced scene
+
+`reduced` is no field, and no form of one: `field-5k` is `field-500k`'s. Its module,
+`src/reduced.rs`, writes every byte from constants of its own, and nothing `Field` holds reaches
+it, so a field's parameters move none of its bytes. It is criterion 1(c)'s reduced scene of 64
+instances, which the client draws in its fixed-frame mode and holds to a reference on the host
+(`crates/app-client/README.md`, "The fixed-frame mode"), laid out as the renderer's device test
+lays out the same criterion's (`crates/renderer/tests/device/lighting.rs`, `emissive_scene`).
+
+- **The sources.** `reduced.scene`, and for each of the four kinds `reduced/<kind>.gltf` with
+  `reduced/<kind>.bin`, under the rules of "Determinism". The GUIDs are written as constants, so
+  no draw is made.
+- **The kinds**, in the scene source's order: 0 `red`, 1 `cyan`, 2 `yellow` and 3 `blue`. Each is
+  a square of two triangles in the plane z = 0, centred on its origin, of half edge 0.35 m for
+  `red` and `yellow` and 0.28 m for `cyan` and `blue`, one level with no level mark. The source
+  faces -z, so the cooked mesh, which the cook's half turn has turned, faces +z.
+- **The materials**, one a mesh: opaque and one-sided, base colour (0, 0, 0, 1), metallic 0,
+  roughness 1, no texture, and the emissive factor (1, 0, 0), (0, 1, 1), (1, 1, 0) or (0, 0, 1).
+  Each channel is 0 or 1, so a frame with no light, no ambient and an exposure of one shows each
+  as bytes of 0 and 255 alone.
+- **The scene source.** `scene` is `72656475636564000000000000000001`, `reduced` in ASCII and a
+  number; `side` 128 m, `terrain`'s; `meshes` the four, with no `collision` and no `terrain`. One
+  region at the cell (0, 0), its GUID the scene's with its last byte 2, its seed 1 and an empty
+  `spawnable`. Its ID is `0xb243abf713d43a93`, which is `12845299639868734099` in the decimal
+  `--region` takes.
+- **The placements**, 64, each static, unturned and of scale one: number `n` in row `n / 8` from
+  the top and column `n % 8`, at (1.2 * column, 0.8 * (3.5 - row), 0) in metres, of the kind
+  `(column + 2 * row) % 4`, so that no two neighbours along a row, a column or a diagonal share a
+  kind. Number 27 is 0.8 m further along x and at z = 1, where it hides part of what is behind it
+  from a camera at +z above it. The first column stands at x = 0 and not a half row left of it,
+  since the one region's cell begins there.
+- **Digests.** `digests.txt` holds a line for each of the nine files, after every line of
+  `field-5k` and before `streaming`'s. The scene has no values.
 
 ## The wall
 
@@ -667,6 +702,8 @@ byte order of the names:
 | `walkers` cooks to `Character::cook()`'s assets, name for name and byte for byte, and to `terrain`'s blocks, tiles and collisions at each cell under region IDs `terrain` lacks; the walkers' region alone has a spawnable set, the mesh, the skeleton and the machine; and the cook and the sim assets together hold what the regions name and every dependency of it | `walkers::the_scene_cooks_to_the_walker_and_the_terrain` |
 | `Walkers::SIDE` is the side the scene source writes | `walkers::the_side_is_the_scene_sources` |
 | The wall is a closed box wound outwards | `wall::tests::the_wall_is_a_closed_box_wound_outwards` |
+| `reduced` cooks to one region whose block holds its 64 placements in order, of four one-sided opaque quads that face +z, each of a material black but for its emissive colour | `reduced::the_reduced_scene_cooks_to_one_block_of_64_emissive_quads` |
+| The command writes each source of `reduced` and nothing else | `reduced::the_command_writes_each_source_of_the_reduced_scene` |
 | The walker has 64 joints listed parents first, a tree of depth 8 or more with a joint of five children or more, the seven marked joints one of each role in the sim skeleton's order with `hips` above the other six, and `idle`, `walk` and `wave` of 120, 60 and 90 ticks, a looping clip's last key its first | `character::the_walkers_tree_is_parents_first` |
 | The command writes each source of `characters` and nothing else | `character::the_command_writes_the_characters` |
 | The generated characters cook: from the directory the command wrote and by `Character::cook()`, to the same names, IDs and versions; the kinds are the mesh, its material, the render skeleton, three render clips and the sim skeleton, each loaded through its loader; the mesh's 64 bones are the render skeleton's joints with the values' parents; each clip has 64 joints, its frames and its mark, and depends on the render skeleton; the sim skeleton loads through `SkeletonLoader` with seven bones, one of each role and none with a body, in the values' order, and no socket | `character::the_walker_cooks_to_its_kinds` |

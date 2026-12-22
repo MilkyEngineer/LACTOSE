@@ -23,32 +23,41 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
+use game_sim::{Orbit, SCENE_PERIOD, SCENE_ROWS};
 use lactose_app::{
-    CookedWorld, FrameTime, PresentSide, RegionScene, Rendered, Shown, ShownError, ShownKept,
-    Stopped, TICK_PERIOD, WorldConfig, start_executor,
+    FrameTime, Game, PresentSide, RegionScene, Rendered, Shown, ShownError, ShownKept, Stopped,
+    StreamPace, TICK_PERIOD, WorldConfig, start_executor,
 };
 use lactose_app_client::{
-    Backend, ClientRender, CookedShaders, DeviceMaker, FIXED_SAMPLE, Frames, LastFrame, Lost,
-    PresentBarrier, RECOVERIES, Unrecovered, Wired, recover, wire,
+    Backend, ClientRender, ClientScene, CookedShaders, DeviceMaker, FIXED_SAMPLE, Frames,
+    LastFrame, Lost, PACKS_GAME, Play, PresentBarrier, RECOVERIES, RegionLines, Unrecovered, Wired,
+    recover, wire,
 };
-use lactose_asset_api::AssetResidency;
-use lactose_core::{Error, ErrorKind, Tick};
+use lactose_asset_api::{Asset, AssetId, AssetRef, AssetResidency};
+use lactose_cook::cook_in_memory;
+use lactose_core::{Error, ErrorKind, PlayerId, Result, StableKey, Tick};
+use lactose_ecs::World;
 use lactose_input_host::LatestSample;
+use lactose_math::{Scalar, Vec3};
+use lactose_physics_api::Transform;
 use lactose_platform::PresentThread;
-use lactose_renderer::{InstancePlace, SceneDesc, SceneInstance, SceneShaders, shader};
+use lactose_present_api::{Light, MeshInstance};
+use lactose_renderer::{InstancePlace, Mesh, SceneInstance};
 use lactose_rhi_api::{
-    Capabilities, CookedShader, Device, DeviceRequest, Extent, HEAP_SLOTS_DEFAULT, MessageSink,
-    Presented, Rule, SAMPLERS_DEFAULT, Swapchain, SwapchainDesc,
+    Capabilities, Device, DeviceRequest, Extent, HEAP_SLOTS_DEFAULT, MessageSink, Presented, Rule,
+    SAMPLERS_DEFAULT, Swapchain, SwapchainDesc,
 };
 use lactose_rhi_null::Control;
-use lactose_sim::{RegionAtlas, RegionControl, TickInput};
+use lactose_scene_gen::sources;
+use lactose_sim::{RegionAtlas, RegionControl, SessionApplier, SessionEvent};
 use lactose_task::Executor;
 
 use crate::null::{E1, layouts, name, workers};
-use crate::scene_turns::{Cell, capacities, content, directory, pinned};
+use crate::packs::{ground, held, region_at};
+use crate::scene_turns::{Cell, capacities, content, cooked_scene, directory, pinned};
 use crate::support::{
-    Said, Watch, Watched, WatchedDevice, bounded, lock, null_compute, null_device_to, null_shaders,
-    warnings,
+    SCENE_LEAST, Said, Watch, Watched, WatchedDevice, bounded, client_scene, lock, null_device_to,
+    null_shaders, warnings,
 };
 
 /// What the maker's closure made and found, shared with the test.
@@ -137,26 +146,6 @@ fn headless_maker(
     })
 }
 
-/// A scene's capacities and the null stages its descriptions name.
-struct Scene {
-    capacities: SceneDesc<'static>,
-    tag: CookedShader,
-    vacate: CookedShader,
-}
-
-impl Scene {
-    fn new(capacities: SceneDesc<'static>) -> Self {
-        let tag = null_compute(shader::TAG_PUSH_BYTES);
-        let vacate = null_compute(shader::VACATE_PUSH_BYTES);
-        Self { capacities, tag, vacate }
-    }
-
-    fn desc(&self) -> SceneDesc<'_> {
-        let stages = SceneShaders { tag: &self.tag, vacate: &self.vacate, skin: None, cull: None };
-        SceneDesc { shaders: Some(stages), ..self.capacities }
-    }
-}
-
 /// A shown world on null, wired as `null.rs`'s `Run` is over the maker's first device and
 /// stepped one joined frame at a time, which recovers from a loss through [`recover`].
 struct Recovering {
@@ -165,7 +154,7 @@ struct Recovering {
     said: Arc<Said>,
     devices: DeviceMaker<'static>,
     shaders: CookedShaders,
-    scene: Option<Scene>,
+    scene: Option<ClientScene>,
     readback: Option<Extent>,
     /// The run's reference to its device, which [`Lost`] carries.
     device: Option<Arc<dyn Device>>,
@@ -180,56 +169,46 @@ struct Recovering {
 
 impl Recovering {
     fn new(capabilities: Capabilities, readback: Option<Extent>, fail_at: Option<usize>) -> Self {
-        Self::over(
-            capabilities,
-            readback,
-            fail_at,
-            None,
-            WorldConfig::shown(),
-            CookedWorld::empty(),
-        )
+        Self::over(capabilities, readback, fail_at, None, Play::sketch().expect("the sketch"))
     }
 
     fn over(
         capabilities: Capabilities,
         readback: Option<Extent>,
         fail_at: Option<usize>,
-        scene: Option<Scene>,
-        world: WorldConfig,
-        cooked: CookedWorld,
+        scene: Option<ClientScene>,
+        play: Play,
     ) -> Self {
         let said = Arc::new(Said::default());
         let made = Rc::new(RefCell::new(Made { fail_at, ..Made::default() }));
         let devices = null_maker(capabilities, &said, &made);
-        Self::with(devices, made, said, null_shaders(), scene, world, cooked, readback)
+        let executor = start_executor(workers()).expect("an executor");
+        Self::with(executor, devices, made, said, null_shaders(), scene, play, readback)
     }
 
-    /// A run over `devices`, whose closure records what it makes in `made` and whose devices
-    /// send to `said`, with `shaders` for its pipelines.
-    #[expect(clippy::too_many_arguments, reason = "the wiring's values, each passed on once")]
+    /// A run on `executor` over `devices`, whose closure records what it makes in `made` and
+    /// whose devices send to `said`, with `shaders` for its pipelines.
+    #[allow(clippy::too_many_arguments, reason = "each is a part of the wiring under test")]
     fn with(
+        executor: Executor,
         mut devices: DeviceMaker<'static>,
         made: Rc<RefCell<Made>>,
         said: Arc<Said>,
         shaders: CookedShaders,
-        scene: Option<Scene>,
-        world: WorldConfig,
-        cooked: CookedWorld,
+        scene: Option<ClientScene>,
+        play: Play,
         readback: Option<Extent>,
     ) -> Self {
-        let executor = start_executor(workers()).expect("an executor");
         let (device, swapchain) = devices.first().expect("the first device");
         let platform = Arc::clone(executor.platform());
-        let desc = scene.as_ref().map(Scene::desc);
         let wired = wire(
             &executor,
             &*platform,
             &device,
             swapchain,
             &shaders,
-            desc.as_ref(),
-            cooked,
-            world,
+            scene.as_ref(),
+            play,
             readback,
         );
         let Wired { shown, present, frames, input, barrier } = wired.expect("wired");
@@ -264,13 +243,7 @@ impl Recovering {
     fn try_step(&mut self, extent: Option<Extent>) -> core::result::Result<Rendered, ShownError> {
         self.input.publish(FIXED_SAMPLE);
         let shown = self.shown.take().expect("a shown world");
-        // A run with a scene loads its regions from the store alone, as `scene_turns.rs`'s
-        // session does: the game's frames would load its own region 1 over the content's.
-        let frames = self.frames.as_mut().expect("the frames");
-        let input = match self.scene {
-            Some(_) => TickInput::default(),
-            None => frames.next(shown.server().tick()),
-        };
+        let input = self.frames.as_mut().expect("the frames").next(shown.server().tick());
         let time = FrameTime { now: self.start + TICK_PERIOD * self.steps, fraction: 0.5 };
         self.steps += 1;
         let stepped =
@@ -283,6 +256,21 @@ impl Recovering {
 
     /// One step, then the wait of `null.rs`'s `Run::settle` on the device in use.
     fn settled(&mut self, extent: Option<Extent>) -> &'static str {
+        name(&self.settle(extent))
+    }
+
+    /// [`Self::settled`] at E1 where the step is to draw, and then the wait of the fixed-frame
+    /// mode for the frame's point, so that the renderer has a region free at the next step
+    /// however long a device takes to draw one.
+    fn drawn(&mut self) {
+        let rendered = self.settle(Some(E1));
+        let Rendered::Drew { point, .. } = rendered else { panic!("not drawn: {rendered:?}") };
+        let device = self.device.as_ref().expect("the run's device");
+        let reached = device.wait_timeline(point, Duration::from_secs(10));
+        assert!(reached.expect("the wait"), "the frame at {point:?} is drawn");
+    }
+
+    fn settle(&mut self, extent: Option<Extent>) -> Rendered {
         let steps = self.steps;
         let rendered = self
             .try_step(extent)
@@ -292,7 +280,7 @@ impl Recovering {
         watch.settle(queued);
         let barrier = self.barrier.passed();
         bounded(&self.executor, barrier, "the present lane's barrier").expect("the barrier");
-        name(&rendered)
+        rendered
     }
 
     /// Loses the device in use, and steps: the step fails with `DeviceLost`, the world kept.
@@ -322,14 +310,13 @@ impl Recovering {
             device: self.device.take().expect("the device"),
         };
         let platform = Arc::clone(self.executor.platform());
-        let desc = self.scene.as_ref().map(Scene::desc);
         let recovered = recover(
             &self.executor,
             &*platform,
             lost,
             &mut self.devices,
             &self.shaders,
-            desc.as_ref(),
+            self.scene.as_ref(),
             self.readback,
         );
         let (Wired { shown, present, frames, input, barrier }, device) =
@@ -343,17 +330,17 @@ impl Recovering {
         Ok(())
     }
 
-    /// The shutdown's order, reading the fixed-frame mode's last frame between
-    /// `Shown::stop` and the render side's drop, as the binary does.
-    fn stop_reading(mut self) -> (Option<LastFrame>, u64) {
+    /// The shutdown's order, reading the fixed-frame mode's last frame and what `read` reads
+    /// between `Shown::stop` and the render side's drop, as the binary does.
+    fn stop_reading<T>(mut self, read: impl FnOnce(&ClientRender) -> T) -> (Option<LastFrame>, T) {
         let shown = self.shown.take().expect("a shown world");
         let stopped = bounded(&self.executor, shown.stop(), "the stop").expect("stopped");
         let render: &dyn std::any::Any = &*stopped.render;
         let render = render.downcast_ref::<ClientRender>().expect("the client's render side");
         let last = render.last_frame().expect("the last frame");
-        let epoch = render.epoch();
+        let read = read(render);
         self.finish(Some(stopped));
-        (last, epoch)
+        (last, read)
     }
 
     fn stop(mut self) {
@@ -440,9 +427,10 @@ fn a_recovered_scene_admits_every_pinned_region_again_with_no_look_at_the_store(
         atlas: RegionAtlas::from_layout(&cooked.layout).unwrap(),
         pinned: pinned(&cells),
     };
-    let scene = Scene::new(capacities(1 << 12));
-    let capabilities = Capabilities::LEAST;
-    let mut run = Recovering::over(capabilities, None, None, Some(scene), world, cooked);
+    let scene = client_scene(capacities(1 << 12));
+    let frames = Frames::joined(cells[0].region);
+    let play = Play { game: &PACKS_GAME, world, cooked, frames };
+    let mut run = Recovering::over(SCENE_LEAST, None, None, Some(scene), play);
     let admitted = |run: &Recovering| run.shown().server().stream().admitted;
     for _ in 0..20_000 {
         if admitted(&run) >= 2 {
@@ -471,7 +459,7 @@ fn a_recovered_scene_admits_every_pinned_region_again_with_no_look_at_the_store(
     }
     assert_eq!(run.shown().server().stream().admitted, after.admitted, "admitted once");
     assert_eq!(run.said.count.load(Ordering::Relaxed), 0, "{:?}", lock(&run.said.texts));
-    let (_, epoch) = run.stop_reading();
+    let (_, epoch) = run.stop_reading(RegionScene::epoch);
     assert_eq!(epoch, 0, "the new renderer's epoch reads what the lost one's did");
     drop((store, io));
     executor.shutdown();
@@ -488,25 +476,41 @@ fn read_after_recovery(
 ) -> (LastFrame, LastFrame, Tick) {
     let mut lost = run();
     for _ in 0..3 {
-        assert_eq!(lost.settled(Some(E1)), "drawn");
+        lost.drawn();
     }
+    let regions = if lost.scene.is_some() { 2 } else { 0 };
+    let admitted = |run: &Recovering| run.shown().server().stream().admitted;
+    assert_eq!(admitted(&lost), regions, "the scene's regions, before the loss");
     let failure = lose(&mut lost);
     assert!(lost.recover(failure).is_ok(), "recovered");
     assert_eq!(lost.devices.recoveries(), 1, "the recovery is counted");
     for _ in 0..steps {
-        assert_eq!(lost.settled(Some(E1)), "drawn");
+        lost.drawn();
     }
     assert_eq!(lost.made.borrow().gone, [true], "every clone of the lost device");
     let tick = lost.tick();
+    assert_eq!(admitted(&lost), 2 * regions, "each region admitted to the new scene");
+    let on_the_scene = |run: &Recovering| {
+        let scene = run.scene.is_some();
+        move |render: &ClientRender| if scene { held(render) } else { Vec::new() }
+    };
     let said = Arc::clone(&lost.said);
-    let (recovered, _) = lost.stop_reading();
+    let read = on_the_scene(&lost);
+    let (recovered, scene) = lost.stop_reading(read);
     let mut control = run();
     while control.tick() < tick {
-        assert_eq!(control.settled(Some(E1)), "drawn");
+        control.drawn();
     }
     assert_eq!(control.tick(), tick);
     let unsaid = Arc::clone(&control.said);
-    let (unlost, _) = control.stop_reading();
+    let read = on_the_scene(&control);
+    let (unlost, control_scene) = control.stop_reading(read);
+    assert_eq!(scene, control_scene, "the regions and their tiles");
+    assert_eq!(scene.len() as u64, regions);
+    for (region, pending, tile) in scene {
+        assert_eq!(pending, 0, "{region:?}'s block");
+        assert_eq!(tile.map(|tile| tile.pending), Some(0), "{region:?}'s tile");
+    }
     for said in [said, unsaid] {
         assert_eq!(said.count.load(Ordering::Relaxed), 0, "{:?}", lock(&said.texts));
     }
@@ -543,6 +547,19 @@ fn later_after_recovery(at: &str, recovered: &LastFrame, control: &LastFrame) {
     assert_eq!(recovered.records, control.records, "{at}: the records");
     assert_eq!(recovered.camera, control.camera, "{at}: the camera");
     assert_eq!(recovered.fraction.to_bits(), control.fraction.to_bits(), "{at}");
+    assert_eq!(scene_of(recovered), scene_of(control), "{at}: the GPU scene");
+}
+
+/// What `frame` drew of a GPU scene, where it is over one: the view, the lights, and each
+/// region's first slot, lines and assets.
+fn scene_of(frame: &LastFrame) -> Option<impl PartialEq + std::fmt::Debug> {
+    let frame = frame.streamed.as_ref()?;
+    let assets = |region: &RegionLines| -> Vec<_> {
+        region.assets.iter().map(|asset| (asset.id(), asset.version())).collect()
+    };
+    let regions = frame.regions.iter();
+    let regions = regions.map(|r| (r.region, r.first, r.records.clone(), assets(r)));
+    Some((frame.view, frame.lights, regions.collect::<Vec<_>>()))
 }
 
 /// The live records of `frame`, by slot.
@@ -567,6 +584,83 @@ fn the_frames_from_the_second_after_a_recovery_are_a_control_runs() {
             let at = format!("{layout}, frame {steps} after the recovery, tick {tick:?}");
             later_after_recovery(&at, &recovered, &control);
         }
+    }
+}
+
+/// The game of [`grounded`]: `game-sim`, whose mover turns the rows [`Lit`] spawns.
+static LIT_GAME: Game =
+    Game { name: "lit scene", crates: PACKS_GAME.crates, order: None, sessions: Some(lit) };
+
+/// A join spawns the seven orbiting rows of [`game_sim::scene`], each of a mesh of the packs,
+/// which that scene's are not, and a light above the ground.
+struct Lit(AssetId);
+
+impl SessionApplier for Lit {
+    fn apply(&mut self, world: &mut World, _: PlayerId, event: SessionEvent) -> Result<()> {
+        let SessionEvent::Join { region } = event else { return Ok(()) };
+        let of = Scalar::from_u32;
+        for row in 0..SCENE_ROWS {
+            let key = StableKey::Net(world.allocate_net_id()?);
+            let (period, phase) = (SCENE_PERIOD, row * (SCENE_PERIOD / SCENE_ROWS));
+            let orbit = Orbit { centre: Vec3::ZERO, radius: of(4), period, phase };
+            let mesh = MeshInstance::new(AssetRef::new(self.0));
+            world.spawn(key, region, (Transform::at(Vec3::ZERO), mesh, orbit))?;
+        }
+        let key = StableKey::Net(world.allocate_net_id()?);
+        let light = Light::point(Vec3::new(of(1), of(1), of(1)), of(200), of(60));
+        world.spawn(key, region, (Transform::at(Vec3::new(of(0), of(2), of(4))), light))
+    }
+}
+
+fn lit() -> Box<dyn SessionApplier> {
+    let sources = sources("reduced").unwrap().into_iter().map(|s| (s.path, s.bytes)).collect();
+    let cooked = cook_in_memory(&sources).expect("the scene's sources cook");
+    let mesh = cooked.iter().find(|(_, asset)| asset.header.kind() == Mesh::KIND);
+    Box::new(Lit(mesh.expect("a mesh").0.id))
+}
+
+/// What a recovered run over a scene is made with: an executor, [`ClientScene::PACKS`] and
+/// [`LIT_GAME`] over `packs.rs`'s ground, cooked in memory and mounted at `name`, its two
+/// regions pinned, each with a block and a tile, and its stream in lockstep, so that a region
+/// is loaded at the same tick in every run.
+fn grounded(name: &str) -> (Executor, ClientScene, Play) {
+    let executor = start_executor(workers()).expect("an executor");
+    let (cooked, _io) = cooked_scene(&executor, ground(), &directory(name));
+    let regions = [[0, 0], [1, 0]].map(|cell| region_at(&cooked, cell));
+    let mut world = WorldConfig::shown();
+    world.stream.pace = StreamPace::Lockstep;
+    world.regions = RegionControl::Anchored {
+        atlas: RegionAtlas::from_layout(&cooked.layout).unwrap(),
+        pinned: regions.into_iter().collect(),
+    };
+    let play = Play { game: &LIT_GAME, world, cooked, frames: Frames::joined(regions[0]) };
+    (executor, ClientScene::PACKS, play)
+}
+
+/// [`the_frames_from_the_second_after_a_recovery_are_a_control_runs`] over the client's scene
+/// and two cooked regions ([`grounded`]): the regions' blocks and tiles are on the new renderer
+/// and its terrain, with nothing to come, and from the second frame the lines an arrival wrote,
+/// the view and the lights are the control's too.
+/// The first is not read: it carries the terrain's empty table alone, and the fixed-frame mode
+/// refuses a frame whose tiles are still to come.
+#[test]
+fn the_frames_after_a_recovery_over_packs_are_a_control_runs() {
+    let run = || {
+        let said = Arc::new(Said::default());
+        let made = Rc::new(RefCell::new(Made::default()));
+        let devices = null_maker(SCENE_LEAST, &said, &made);
+        let (executor, scene, play) = grounded("recovery_ground");
+        let shaders = null_shaders();
+        Recovering::with(executor, devices, made, said, shaders, Some(scene), play, Some(E1))
+    };
+    for steps in 2..=4 {
+        let (recovered, control, tick) = read_after_recovery(run, Recovering::lose, steps);
+        let at = format!("frame {steps} after the recovery, tick {tick:?}");
+        later_after_recovery(&at, &recovered, &control);
+        let streamed = recovered.streamed.expect("a frame over the scene");
+        let lines: Vec<_> = streamed.regions.iter().map(|region| region.records.len()).collect();
+        assert_eq!(lines.iter().sum::<usize>(), 65, "{at}: the two blocks, {lines:?}");
+        assert_eq!(streamed.lights.map(|lights| lights.lit), Some(1), "{at}: the light");
     }
 }
 
@@ -620,9 +714,11 @@ fn a_maker_that_fails_leaves_the_world_and_no_device() {
 
 /// A run on headless devices that `open` makes, each swapchain wrapped by `wrap` within its
 /// [`Watched`], over the shaders the device step cooked for `backend` into the directory
-/// `LACTOSE_GPU_SHADERS` names, its fixed-frame readback at E1.
+/// `LACTOSE_GPU_SHADERS` names, its fixed-frame readback at E1: the sketch, or with a `ground`
+/// what [`grounded`] cooks there.
 fn on_device(
     backend: Backend,
+    ground: Option<&str>,
     open: impl Fn(DeviceRequest) -> lactose_core::Result<Arc<dyn Device>> + 'static,
     wrap: impl Fn(&Arc<dyn Device>, Box<dyn Swapchain>) -> Box<dyn Swapchain> + 'static,
 ) -> Recovering {
@@ -630,9 +726,16 @@ fn on_device(
     let made = Rc::new(RefCell::new(Made::default()));
     let devices = headless_maker(&said, &made, open, wrap);
     let dir = std::env::var_os("LACTOSE_GPU_SHADERS").expect("LACTOSE_GPU_SHADERS is set");
-    let shaders = CookedShaders::read(Path::new(&dir), backend).expect("the cooked shaders");
-    let (world, cooked) = (WorldConfig::shown(), CookedWorld::empty());
-    Recovering::with(devices, made, said, shaders, None, world, cooked, Some(E1))
+    let shaders = CookedShaders::read(Path::new(&dir), backend, ground.is_some());
+    let shaders = shaders.expect("the cooked shaders");
+    let (executor, scene, play) = if let Some(name) = ground {
+        let (executor, scene, play) = grounded(name);
+        (executor, Some(scene), play)
+    } else {
+        let executor = start_executor(workers()).expect("an executor");
+        (executor, None, Play::sketch().expect("the sketch"))
+    };
+    Recovering::with(executor, devices, made, said, shaders, scene, play, Some(E1))
 }
 
 /// Row 237's client half on a device (`docs/verification.md`): frames drawn; then a present

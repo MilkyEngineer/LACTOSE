@@ -4,6 +4,8 @@
 //! Every wait of a test is bounded at [`WAIT_BOUND`] by a clock that is no worker's, a thread
 //! of the test's own, and fails past it with a message naming what never arrived.
 
+mod work;
+
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
@@ -12,9 +14,9 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use lactose_app_client::CookedShaders;
+use lactose_app_client::{ClientScene, CookedPair, CookedShaders, INSTANCES, SceneStages};
 use lactose_core::{Error, ErrorKind, Result};
-use lactose_renderer::shader;
+use lactose_renderer::{SceneDesc, Target, shader};
 use lactose_rhi_api::{
     Acquired, BufferDesc, BufferHandle, Capabilities, ComputePipelineDesc, ComputePipelineHandle,
     ConstantSlot, ConstantType, CookedShader, Device, DeviceInfo, DeviceRequest, DisplayTime,
@@ -26,6 +28,9 @@ use lactose_rhi_api::{
 };
 use lactose_rhi_null::{Control, NullDevice, NullSurface};
 use lactose_task::Executor;
+use lactose_terrain::TerrainPush;
+
+pub use work::Work;
 
 /// The bound of every wait.
 pub const WAIT_BOUND: Duration = Duration::from_secs(10);
@@ -107,8 +112,8 @@ pub fn null_compute(push_bytes: u32) -> CookedShader {
     null_shader(ShaderStage::Compute, push_bytes, Vec::new(), 0, None)
 }
 
-/// The client's five stages as null takes them. The present pass's fragment stage reads
-/// the heap at the default capacities, as `shaders/client/present.slang` is compiled.
+/// The client's stages as null takes them, a scene's among them. A stage that reads the
+/// heap reads it at the default capacities, as the cooked ones are compiled.
 pub fn null_shaders() -> CookedShaders {
     let float = vec![ConstantSlot { id: 0, ty: ConstantType::Float }];
     let heap = HeapUse {
@@ -128,8 +133,76 @@ pub fn null_shaders() -> CookedShaders {
         vertex: null_shader(ShaderStage::Vertex, shader::TRIANGLE_PUSH_BYTES, float, 0, None),
         fragment: null_shader(ShaderStage::Fragment, 0, Vec::new(), 1, None),
         present_vertex: null_shader(ShaderStage::Vertex, 16, Vec::new(), 0, None),
-        present_fragment: null_shader(ShaderStage::Fragment, 16, Vec::new(), 1, Some(heap)),
+        present_fragment: null_shader(ShaderStage::Fragment, 16, Vec::new(), 1, Some(heap.clone())),
+        scene: Some(null_scene_stages(&heap)),
     }
+}
+
+/// A scene's stages as null takes them (`lactose-renderer`'s README, "The shaders"; the
+/// terrain's, "The stages").
+fn null_scene_stages(heap: &HeapUse) -> SceneStages {
+    let cell = ConstantSlot { id: shader::CELL_SIZE_CONSTANT, ty: ConstantType::Float };
+    let axes = ConstantSlot { id: shader::AXES_CONSTANT, ty: ConstantType::Uint };
+    let compute = |push_bytes, group| CookedShader {
+        workgroup: Some([group, 1, 1]),
+        ..null_compute(push_bytes)
+    };
+    let vertex =
+        |push_bytes, constants| null_shader(ShaderStage::Vertex, push_bytes, constants, 0, None);
+    let geometry = || vertex(shader::GEOMETRY_PUSH_BYTES, vec![cell, axes]);
+    let fragment = |push_bytes, constants, outputs| {
+        null_shader(ShaderStage::Fragment, push_bytes, constants, outputs, Some(heap.clone()))
+    };
+    let surface = |outputs| fragment(shader::GEOMETRY_PUSH_BYTES, vec![axes], outputs);
+    let lighting = null_shader(
+        ShaderStage::Fragment,
+        shader::LIGHTING_PUSH_BYTES,
+        vec![cell],
+        Target::LIT_MASK,
+        None,
+    );
+    SceneStages {
+        tag: null_compute(shader::TAG_PUSH_BYTES),
+        vacate: null_compute(shader::VACATE_PUSH_BYTES),
+        skin: compute(shader::SKIN_PUSH_BYTES, shader::SKIN_GROUP),
+        reset: compute(shader::RESET_PUSH_BYTES, 1),
+        cull: compute(shader::CULL_PUSH_BYTES, shader::CULL_GROUP),
+        finish: compute(shader::FINISH_PUSH_BYTES, 1),
+        compact: compute(shader::COMPACT_PUSH_BYTES, shader::CLUSTER_TRIANGLES),
+        g_buffer: CookedPair { vertex: geometry(), fragment: surface(Target::G_BUFFER_MASK) },
+        depth_only: CookedPair { vertex: geometry(), fragment: surface(0) },
+        forward: CookedPair {
+            vertex: geometry(),
+            fragment: fragment(shader::FORWARD_PUSH_BYTES, vec![cell, axes], Target::LIT_MASK),
+        },
+        bin: CookedShader {
+            constants: vec![cell],
+            ..compute(shader::BIN_PUSH_BYTES, shader::BIN_GROUP)
+        },
+        lighting: CookedPair {
+            vertex: vertex(0, Vec::new()),
+            fragment: CookedShader { inputs: Target::G_BUFFER_MASK, ..lighting },
+        },
+        terrain: CookedPair {
+            vertex: vertex(TerrainPush::BYTES, Vec::new()),
+            fragment: null_shader(
+                ShaderStage::Fragment,
+                TerrainPush::BYTES,
+                Vec::new(),
+                Target::G_BUFFER_MASK,
+                None,
+            ),
+        },
+    }
+}
+
+/// The least a device has for a render side with a scene: the G-buffer's attachments.
+pub const SCENE_LEAST: Capabilities = Capabilities { colour_attachments: 6, ..Capabilities::LEAST };
+
+/// The client's scene ([`ClientScene::PACKS`]) with the sketch's dynamic instances and the
+/// GPU scene's `capacities` in place of its own.
+pub fn client_scene(capacities: SceneDesc<'static>) -> ClientScene {
+    ClientScene { instances: INSTANCES, capacities, ..ClientScene::PACKS }
 }
 
 /// What a [`Watched`] swapchain and a [`WatchedDevice`] were asked, and how they answer.
@@ -186,6 +259,25 @@ pub struct Watch {
     pub destroyed: Mutex<Vec<ImageHandle>>,
     /// The samplers a [`WatchedDevice`] made and has not destroyed.
     pub samplers: Mutex<Vec<SamplerIndex>>,
+    /// Whether the encoders of the graphics role a [`WatchedDevice`] makes note their work.
+    pub note: AtomicBool,
+    /// The noted work of each graphics submit taken, in order.
+    pub work: Mutex<Vec<Vec<Work>>>,
+    /// The labels of the buffers and the graphics pipelines a [`WatchedDevice`] made.
+    buffers: Mutex<HashMap<BufferHandle, String>>,
+    pipelines: Mutex<HashMap<GraphicsPipelineHandle, String>>,
+    /// The bytes of each host write of a buffer the renderer keeps a frame's lights in.
+    pub lights: Mutex<Vec<Vec<u8>>>,
+    /// Whether a noted submit with a render pass is refused, without asking null: a frame's,
+    /// and not the empty one that gives a frame a region after torn frames.
+    pub refuse_frames: AtomicBool,
+    /// Whether a [`WatchedDevice`] answers each read of a timeline with the value the timeline
+    /// had at the first read since this was set: the GPU held behind every submit made since,
+    /// which null, running each submit as it is made, never is. A wait is null's to answer.
+    pub hold_frames: AtomicBool,
+    /// The timelines a [`WatchedDevice`] made, and the values they are held at.
+    timelines: Mutex<Vec<TimelineHandle>>,
+    held: Mutex<HashMap<TimelineHandle, u64>>,
 }
 
 impl Watch {
@@ -301,7 +393,8 @@ impl Swapchain for Watched {
 
 /// A device that passes every call to `inner`, noting each refusal of a submit or of a heap
 /// slot's write or clear and every image made and destroyed, that refuses an image's make
-/// or a present encoder on request, and that answers the reads of the presents' timeline as [`Watch::lag`] says.
+/// or a present encoder on request, and that answers the reads of the timelines as
+/// [`Watch::lag`] and [`Watch::hold_frames`] say.
 pub struct WatchedDevice {
     pub inner: Arc<dyn Device>,
     pub watch: Arc<Watch>,
@@ -321,7 +414,9 @@ impl Device for WatchedDevice {
     }
 
     fn create_buffer(&self, desc: &BufferDesc<'_>) -> Result<BufferHandle> {
-        self.inner.create_buffer(desc)
+        let buffer = self.inner.create_buffer(desc)?;
+        lock(&self.watch.buffers).insert(buffer, desc.label.to_owned());
+        Ok(buffer)
     }
 
     fn destroy_buffer(&self, buffer: BufferHandle) -> Result<()> {
@@ -339,7 +434,13 @@ impl Device for WatchedDevice {
         len: u64,
         fill: &mut dyn FnMut(&mut [u8]),
     ) -> Result<()> {
-        self.inner.write_buffer(buffer, offset, len, fill)
+        if lock(&self.watch.buffers).get(&buffer).is_none_or(|label| label != "cheddar::lights") {
+            return self.inner.write_buffer(buffer, offset, len, fill);
+        }
+        self.inner.write_buffer(buffer, offset, len, &mut |bytes| {
+            fill(bytes);
+            lock(&self.watch.lights).push(bytes.to_vec());
+        })
     }
 
     fn read_buffer(
@@ -415,7 +516,9 @@ impl Device for WatchedDevice {
         &self,
         desc: &GraphicsPipelineDesc<'_>,
     ) -> Result<GraphicsPipelineHandle> {
-        self.inner.create_graphics_pipeline(desc)
+        let pipeline = self.inner.create_graphics_pipeline(desc)?;
+        lock(&self.watch.pipelines).insert(pipeline, desc.label.to_owned());
+        Ok(pipeline)
     }
 
     fn create_compute_pipeline(
@@ -442,7 +545,9 @@ impl Device for WatchedDevice {
     }
 
     fn create_timeline(&self, initial: u64) -> Result<TimelineHandle> {
-        self.inner.create_timeline(initial)
+        let timeline = self.inner.create_timeline(initial)?;
+        lock(&self.watch.timelines).push(timeline);
+        Ok(timeline)
     }
 
     fn destroy_timeline(&self, timeline: TimelineHandle) -> Result<()> {
@@ -453,7 +558,21 @@ impl Device for WatchedDevice {
         if self.watch.lag.load(Ordering::Acquire) && lock(&self.watch.reads).contains(&timeline) {
             return Ok(lock(&self.watch.seen).get(&timeline).copied().unwrap_or(0));
         }
-        self.inner.timeline_value(timeline)
+        let mut held = lock(&self.watch.held);
+        if !self.watch.hold_frames.load(Ordering::Acquire) {
+            held.clear();
+            return self.inner.timeline_value(timeline);
+        }
+        if held.is_empty() {
+            for &timeline in &*lock(&self.watch.timelines) {
+                // One destroyed since has no value, and no reader.
+                if let Ok(value) = self.inner.timeline_value(timeline) {
+                    held.insert(timeline, value);
+                }
+            }
+        }
+        // One made since is held at its start.
+        Ok(held.get(&timeline).copied().unwrap_or(0))
     }
 
     fn signal_timeline(&self, point: TimelinePoint) -> Result<()> {
@@ -484,11 +603,12 @@ impl Device for WatchedDevice {
         if queue == QueueRole::Present {
             self.watch.encoders.fetch_add(1, Ordering::Relaxed);
         }
-        Ok(made)
+        let notes = queue == QueueRole::Graphics && self.watch.note.load(Ordering::Acquire);
+        Ok(if notes { work::noted(made, &self.watch) } else { made })
     }
 
     fn submit(&self, queue: QueueRole, submit: Submit<'_>) -> Result<()> {
-        self.watch.noted("a submit", self.inner.submit(queue, submit))
+        self.watch.noted("a submit", work::submit(&*self.inner, &self.watch, queue, submit))
     }
 
     fn create_swapchain(&self, desc: &SwapchainDesc) -> Result<Box<dyn Swapchain>> {

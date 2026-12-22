@@ -9,6 +9,7 @@
 //! (`lactose-rhi-metal`'s README, "Loss"), so the lost device's drop leaks nothing. The run's
 //! frames are waited for before it.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -38,7 +39,7 @@ fn open(request: DeviceRequest) -> Result<Arc<dyn Device>> {
 
 /// A run whose swapchains are Metal's own, within [`super::Watched`].
 fn run() -> Recovering {
-    on_device(Backend::Metal, open, |_, swapchain| swapchain)
+    on_device(Backend::Metal, None, open, |_, swapchain| swapchain)
 }
 
 /// Loses `device` to the GPU's watchdog: a graphics submit of no encoders that waits on a point
@@ -89,6 +90,26 @@ fn the_frames_from_the_second_after_the_watchdog_s_loss_are_a_control_run_s() {
         assert!(recovered.pixels == control.pixels, "{at}: the pixels");
         let drawn = control.pixels.iter().any(|pixel| *pixel != control.pixels[0]);
         assert!(drawn, "{at}: the control's frame is one colour");
+    }
+}
+
+/// The same over the client's scene and two cooked regions with a block and a tile each
+/// ([`super::grounded`]), streamed from their pack: from the second frame after the recovery
+/// the readback is the control's, its pixels byte for byte among it. The control's frame shows
+/// the ground, lit, beside the four emissive colours of the blocks' meshes and the clear
+/// colour.
+#[test]
+#[ignore = "needs a Metal device: cargo xtask gpu"]
+fn the_frames_after_a_recovery_over_packs_are_a_control_run_s_on_metal() {
+    let run = || on_device(Backend::Metal, Some("recovery_metal"), open, |_, swapchain| swapchain);
+    for steps in 2..=3 {
+        let (recovered, control, tick) = read_after_recovery(run, lose, steps);
+        let at = format!("Metal, frame {steps} after the recovery, tick {tick:?}");
+        later_after_recovery(&at, &recovered, &control);
+        assert!(recovered.pixels == control.pixels, "{at}: the pixels");
+        let colours: BTreeSet<_> = control.pixels.iter().collect();
+        println!("{at}: {} colours", colours.len());
+        assert!(colours.len() > 6, "{at}: the ground is lit: {colours:?}");
     }
 }
 
@@ -178,7 +199,7 @@ impl Swapchain for LostAtPresent {
 fn a_present_lost_to_the_watchdog_stops_the_run_and_the_recovered_run_presents() {
     let armed = Arc::new(AtomicBool::new(false));
     let seen = Arc::new(Mutex::new(None));
-    let mut run = on_device(Backend::Metal, open, {
+    let mut run = on_device(Backend::Metal, None, open, {
         let (armed, seen) = (Arc::clone(&armed), Arc::clone(&seen));
         move |device, inner| {
             let device = Arc::downgrade(device);

@@ -2,7 +2,10 @@
 //! handed the renderer, the latched camera and the fraction, the instance records the
 //! device's scatter wrote held to those placements exactly, and the target's pixels held to
 //! the reference at a quarter of a pixel's margin. `lactose-renderer`'s device test, "The
-//! CPU reference", is the same method on its own scenes.
+//! CPU reference", is the same method on its own scenes. A frame over the GPU scene, which
+//! draws cooked meshes and no triangle of the renderer's own, has its reference in [`scene`].
+
+pub mod scene;
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -31,15 +34,15 @@ use crate::render::LastFrame;
 /// moves a vertex by. [`reference`] refuses a scene where a vertex breaks one of the three.
 pub const MARGIN: f64 = 0.25;
 
-/// The bound of a vertex's coordinates relative to the camera's cell, in metres: the scene
-/// lies within six metres of the origin.
+/// The bound of a vertex's coordinates relative to the camera's cell, in metres: the sketch
+/// lies within six metres of the origin, and `tools/scene-gen`'s `reduced` within nine.
 pub const REACH: f32 = 10.0;
 
 /// The bound of each product the clip coordinates sum.
 pub const PRODUCT: f32 = 100.0;
 
-/// The least clip `w` of a vertex: the camera stands about fourteen metres from the scene's
-/// centre, and the nearest vertex is about ten metres before it.
+/// The least clip `w` of a vertex: the camera stands about fourteen metres from the origin,
+/// and the nearest vertex of either scene is about ten metres before it or more.
 pub const NEAREST: f64 = 8.0;
 
 /// The clear colour's bytes: `shader::CLEAR`.
@@ -54,7 +57,9 @@ pub fn colour(slot: usize) -> [u8; 4] {
 /// What the reference holds a pixel to.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Expected {
-    /// Inside one triangle by the margin and outside every other by it: its colour.
+    /// Inside a triangle by the margin, and near no edge of one that would be seen there: its
+    /// colour. The sketch's triangles do not overlap; of a scene's, the nearest the pixel is
+    /// inside.
     Drawn([u8; 4]),
     /// Outside every triangle by the margin: the clear colour.
     Clear,
@@ -107,7 +112,6 @@ pub fn reference(
     fraction: f32,
     extent: Extent,
 ) -> Result<Vec<Expected>> {
-    let (width, height) = (f64::from(extent.width), f64::from(extent.height));
     let mut triangles = Vec::new();
     for (slot, record) in records.iter().enumerate() {
         // The triangle pass reads no scale (renderer, "The swap").
@@ -115,19 +119,9 @@ pub fn reference(
         let drawn = drawn.transform;
         let mut window = [[0.0; 2]; 3];
         for (corner, vertex) in window.iter_mut().zip(TRIANGLE) {
-            let point = drawn.apply(vertex);
-            premises(slot, point, camera)?;
-            let [x, y, z, w] = camera.clip(point).map(f64::from);
-            if !(w >= NEAREST && z > 0.0 && z < w) {
-                return Err(invalid(format!(
-                    "slot {slot} lies outside the depth range or nearer than {NEAREST}"
-                )));
-            }
-            *corner = [(x / w + 1.0) / 2.0 * width, (1.0 - y / w) / 2.0 * height];
+            (*corner, _) = project(slot, drawn.apply(vertex), camera, extent)?;
         }
-        let [a, b, c] = window;
-        let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
-        if area.abs() <= 1.0 {
+        if window_area(&window).abs() <= 1.0 {
             return Err(invalid(format!("slot {slot}'s triangle covers a pixel or less")));
         }
         triangles.push((window, colour(slot)));
@@ -157,6 +151,31 @@ pub fn reference(
         }
     }
     Ok(out)
+}
+
+/// Where the vertex of `slot` at `point`, relative to the camera's cell, lies in the
+/// framebuffer's pixels, and its clip `w`; held to [`premises`], to the depth range and to
+/// [`NEAREST`].
+fn project(
+    slot: usize,
+    point: [f32; 3],
+    camera: &CameraData,
+    extent: Extent,
+) -> Result<([f64; 2], f64)> {
+    premises(slot, point, camera)?;
+    let [x, y, z, w] = camera.clip(point).map(f64::from);
+    if !(w >= NEAREST && z > 0.0 && z < w) {
+        return Err(invalid(format!(
+            "slot {slot} lies outside the depth range or nearer than {NEAREST}"
+        )));
+    }
+    let (width, height) = (f64::from(extent.width), f64::from(extent.height));
+    Ok(([(x / w + 1.0) / 2.0 * width, (1.0 - y / w) / 2.0 * height], w))
+}
+
+/// Twice the signed area of a triangle, in square pixels.
+fn window_area([a, b, c]: &[[f64; 2]; 3]) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
 }
 
 /// Holds one vertex at `point`, relative to the camera's cell, to [`REACH`] and
@@ -225,7 +244,7 @@ fn bits(record: &SceneInstance) -> [([i32; 3], [u32; 3], [u32; 4]); 2] {
 /// edge.
 fn side(window: &[[f64; 2]; 3], point: [f64; 2]) -> Side {
     let [a, b, c] = *window;
-    let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+    let area = window_area(window);
     let mut inside = true;
     for (from, to) in [(a, b), (b, c), (c, a)] {
         let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
@@ -286,9 +305,9 @@ pub fn surely_drawn(reference: &[Expected]) -> [usize; 7] {
 }
 
 /// Writes decision 5.1's dump of `frame` into `directory`: `last-frame.txt`, the fraction,
-/// the camera, each live record extract's placements give and each live record the device
-/// wrote, in text, and `last-frame.rgba`, the target's pixels as bytes, four a pixel, row by
-/// row from the top left.
+/// the camera, each live record extract's placements give, each live record the device wrote
+/// and, over a GPU scene, each static line of each region, in text, and `last-frame.rgba`,
+/// the target's pixels as bytes, four a pixel, row by row from the top left.
 ///
 /// # Errors
 ///
@@ -308,6 +327,12 @@ pub fn dump(frame: &LastFrame, directory: &Path) -> Result<()> {
             if record.place.flags & InstancePlace::LIVE != 0 {
                 let _ = writeln!(text, "{name} {slot} {record:?}");
             }
+        }
+    }
+    for region in frame.streamed.iter().flat_map(|streamed| &streamed.regions) {
+        let _ = writeln!(text, "region {} from slot {}", region.region.0, region.first);
+        for (slot, record) in (region.first..).zip(&region.records) {
+            let _ = writeln!(text, "static {slot} {:?} {:?}", record.place, record.turn);
         }
     }
     std::fs::write(directory.join("last-frame.txt"), text).map_err(io)?;

@@ -8,6 +8,7 @@ mod character;
 mod cook;
 mod digests;
 mod parameters;
+mod reduced;
 mod region;
 mod station;
 mod terrain;

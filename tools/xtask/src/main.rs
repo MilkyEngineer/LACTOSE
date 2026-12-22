@@ -100,9 +100,10 @@ cargo xtask <command>
                              with no --driver, on macOS, under moltenvk then kosmickrisp,
                              or kosmickrisp alone with --gpu-assisted; with --client,
                              then the release client on a window under each driver's
-                             environment, as shipped, with each present lagged and
-                             given an adapter no device has, exiting 3 where the
-                             screen locked and nothing else failed
+                             environment, as shipped, with each present lagged,
+                             given an adapter no device has, and over a cooked scene
+                             whose last frame it holds to the reference, exiting 3
+                             where the screen locked and nothing else failed
   help                       print this text
 
 Findings are printed as `path: message`. Exit status: 0 clean, 1 findings, 2 could not run,
@@ -410,6 +411,14 @@ fn client_lag(driver: vulkan::Driver) -> u32 {
 /// passes make fewer calls and do not raise the count of those that find a read pending.
 const METAL_CLIENT_LAG: u32 = 100;
 
+/// The scene `gpu --client`'s run over cooked packs draws, of `tools/scene-gen`: criterion
+/// 1(c)'s of the milestone 3 plan.
+const CLIENT_SCENE: &str = "reduced";
+
+/// The ID of [`CLIENT_SCENE`]'s one region, which the client is told to join, and how many
+/// instances the region places, each of which the run must show (`tools/scene-gen/README.md`).
+const CLIENT_REGION: (&str, usize) = ("12845299639868734099", 64);
+
 /// The status `gpu --client` exits with where the screen is locked: before it builds anything,
 /// having run nothing, or before a client run, having run nothing more, where the client runs
 /// the lock kept from running are the run's only failures ([`locked_alone`]). No window
@@ -571,7 +580,12 @@ fn run_gpu(args: &[&str]) -> Checked {
         Some(dir) => (PathBuf::from(dir), format!("cooked elsewhere, in {dir}")),
         None => (cook_engine_shaders(&context, &pin, &out)?, format!("Slang {}", pin.version)),
     };
-    let client = if args.client { Some(build_client(&context)?) } else { None };
+    let client = if args.client {
+        cook_client_scene(&context, &out)?;
+        Some(build_client(&context)?)
+    } else {
+        None
+    };
     let mut failures = Vec::new();
     if args.metal {
         failures.extend(
@@ -654,8 +668,8 @@ fn driver_choice<'c>(
 /// device tests of `lactose-rhi-metal` ([`run_metal_tests`]) where the step cooked the
 /// shaders itself (`cooked_here`) and the script's device is of the backend's required set
 /// ([`metal_tests_skipped`]); then, given the release `client`, where the tests ran, its runs
-/// on a window on the Metal backend ([`run_client_arms`]): plain, lagged, and given an adapter
-/// no device has. The driver selects nothing here; it is recorded. Its report is
+/// on a window on the Metal backend ([`run_client_arms`]): plain, lagged, given an adapter no
+/// device has, and over the cooked scene. The driver selects nothing here; it is recorded. Its report is
 /// `<out>/<driver>-metal.txt`, and a failure of the script fails the step before its tests
 /// run; failed client runs that a locked screen kept from running alone make the step's
 /// failure [`Failed::locked`].
@@ -744,7 +758,7 @@ fn run_metal(
     if let Some(binary) = client {
         let dir = root.join(out).join("client");
         fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        let arms = [ClientArm::Paced(0), ClientArm::Paced(METAL_CLIENT_LAG), ClientArm::Unnamed];
+        let arms = client_arms(METAL_CLIENT_LAG);
         let dirs = [shaders.as_path(), dir.as_path()];
         locked =
             run_client_arms(binary, ClientUnder::Metal, dirs, None, arms, &mut lines, &mut failed)?;
@@ -957,8 +971,8 @@ fn metal_test_command(
 /// ([`driver_choice`]) by [`DEVICE_INFO_TEST`]'s `DeviceInfo` line ([`kept_device`]), each
 /// with the settings of its own the validators give it (`Validators::test_settings`) and
 /// judged by decision 5.10's rule; the run's validators' canaries first; then, given the
-/// release `client`, its runs on a window ([`run_client`]): plain, lagged, and given an adapter
-/// no device has ([`ClientArm`]).
+/// release `client`, its runs on a window ([`run_client`]): plain, lagged, given an adapter no
+/// device has, and over the cooked scene ([`ClientArm`]).
 /// Its report is `<out>/<driver>-vulkan[-gpu-assisted].txt`, and a failed test or run fails
 /// the run, a client run among them that a locked screen kept from running, the lock read
 /// before each and again after it: such runs alone make the step's failure
@@ -1088,7 +1102,7 @@ fn run_vulkan(
         let dir = context.root.join(out).join("client");
         fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         run.refuse_overrides(&dir)?;
-        let arms = [ClientArm::Paced(0), ClientArm::Paced(client_lag(driver)), ClientArm::Unnamed];
+        let arms = client_arms(client_lag(driver));
         let under = ClientUnder::Vulkan(&run, driver);
         locked += run_client_arms(
             binary,
@@ -1276,6 +1290,31 @@ fn build_client(context: &Context) -> Result<PathBuf, String> {
     Ok(context.target_dir.join("release").join(format!("{CLIENT}{}", env::consts::EXE_SUFFIX)))
 }
 
+/// Writes [`CLIENT_SCENE`]'s sources and cooks them into the one pack of
+/// [`client_packs`]`(<out>/client)`, both emptied first: what the client's run over cooked
+/// packs mounts, under every driver.
+fn cook_client_scene(context: &Context, out: &Path) -> Result<(), String> {
+    let dir = context.root.join(out).join("client");
+    let (sources, packs) = (dir.join("sources"), client_packs(&dir));
+    for dir in [&sources, &packs] {
+        match fs::remove_dir_all(dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("{}: {e}", dir.display()));
+            }
+            _ => fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?,
+        }
+    }
+    eprintln!("gpu: cooking the scene `{CLIENT_SCENE}`");
+    scene::write(&context.cargo, &context.root, CLIENT_SCENE, &sources)?;
+    let pack = packs.join(format!("{CLIENT_SCENE}.pack"));
+    scene::cook(&context.cargo, &context.root, &sources, &pack)
+}
+
+/// The directory of packs the client's run over them mounts, of its runs' directory `dir`.
+fn client_packs(dir: &Path) -> PathBuf {
+    dir.join("packs")
+}
+
 /// The figure the client's present side logs at its close.
 #[derive(Debug, PartialEq, Eq)]
 struct PresentFigure {
@@ -1314,6 +1353,14 @@ enum ClientArm {
     /// Given [`NO_ADAPTER`], which the binary must refuse with the backend's `NotFound` and
     /// exit 1, before its first frame.
     Unnamed,
+    /// Over the pack [`cook_client_scene`] cooked, in the fixed-frame mode, which holds the
+    /// last frame to the reference: criterion 1(c) of the milestone 3 plan.
+    Streamed,
+}
+
+/// The client's runs of a step whose lagged one adds `lag` passes a present.
+fn client_arms(lag: u32) -> [ClientArm; 4] {
+    [ClientArm::Paced(0), ClientArm::Paced(lag), ClientArm::Unnamed, ClientArm::Streamed]
 }
 
 impl ClientArm {
@@ -1323,29 +1370,68 @@ impl ClientArm {
             Self::Paced(0) => "plain".to_owned(),
             Self::Paced(passes) => format!("lagged by {passes} passes"),
             Self::Unnamed => "given an adapter no device has".to_owned(),
+            Self::Streamed => format!("over the cooked scene `{CLIENT_SCENE}`"),
+        }
+    }
+
+    /// The run's own name in those of the files it writes.
+    fn file(self) -> String {
+        match self {
+            Self::Paced(passes) => passes.to_string(),
+            Self::Unnamed => "unnamed".to_owned(),
+            Self::Streamed => "streamed".to_owned(),
         }
     }
 
     /// The run's arguments on `backend`'s device `chosen`, where `--adapter` chose one, with
-    /// the shaders in `shaders` and the pipeline cache at `cache`: the adapter given is the
-    /// name the run is held to ([`judge`](Self::judge)), so that neither is without the other.
+    /// the shaders in the first of `dirs` and in the second, the client's runs' own, the packs
+    /// ([`client_packs`]) and its files, its pipeline cache among them, named from `under`: the
+    /// adapter given is the name the run is held to ([`judge`](Self::judge)), so that neither
+    /// is without the other.
     fn args(
         self,
         backend: measure::ClientBackend,
         chosen: Option<&measure::Chosen>,
-        shaders: &Path,
-        cache: &Path,
+        [shaders, dir]: [&Path; 2],
+        under: &str,
     ) -> Vec<String> {
         let adapter = match self {
-            Self::Paced(_) => chosen.map(|chosen| chosen.asked.as_str()),
+            Self::Paced(_) | Self::Streamed => chosen.map(|chosen| chosen.asked.as_str()),
             Self::Unnamed => Some(NO_ADAPTER),
         };
-        let mut list = measure::client_args(shaders, cache, backend, adapter);
-        list.extend(["--seconds".to_owned(), CLIENT_SECONDS.to_string()]);
+        let cache = dir.join(format!("{under}-{}.cache", self.file()));
+        let mut list = measure::client_args(shaders, &cache, backend, adapter);
+        let own = match self {
+            Self::Streamed => {
+                let dump = dir.join(format!("{under}-{}.dump", self.file()));
+                let path = |path: &Path| path.to_string_lossy().into_owned();
+                vec![
+                    "--packs".to_owned(),
+                    path(&client_packs(dir)),
+                    "--region".to_owned(),
+                    CLIENT_REGION.0.to_owned(),
+                    "--fixed".to_owned(),
+                    measure::TRIANGLE_FRAMES.to_owned(),
+                    path(&dump),
+                ]
+            }
+            Self::Paced(_) | Self::Unnamed => {
+                vec!["--seconds".to_owned(), CLIENT_SECONDS.to_string()]
+            }
+        };
+        list.extend(own);
         if let Self::Paced(passes) = self {
             list.extend(["--extra-present-passes".to_owned(), passes.to_string()]);
         }
         list
+    }
+
+    /// How long the run presents, for the log.
+    fn length(self) -> String {
+        match self {
+            Self::Paced(_) | Self::Unnamed => format!("{CLIENT_SECONDS} s"),
+            Self::Streamed => format!("{} frames", measure::TRIANGLE_FRAMES),
+        }
     }
 
     /// Judges the run that `ended` on `backend`, on the device `chosen` where `--adapter` chose
@@ -1359,7 +1445,11 @@ impl ClientArm {
     /// pending, which shows the lag reached the case it is for. A run on another adapter is
     /// recorded with its refusal's lines alone, and no figure of it. The unnamed run passes
     /// where the binary ended with 1 on the backend's `NotFound` for [`NO_ADAPTER`]
-    /// ([`unnamed_refusal`]), and no validator or driver said anything.
+    /// ([`unnamed_refusal`]), and no validator or driver said anything. The run over the cooked
+    /// scene passes as a paced run does but for its present side's figure, which is not read,
+    /// where it mounted a pack and ran the frames asked for, and its last frame was held to the
+    /// reference with a pixel surely of each instance ([`measure::streamed_failures`]); the
+    /// binary ends with 1 on a pixel that differs.
     fn judge(
         self,
         backend: measure::ClientBackend,
@@ -1367,10 +1457,9 @@ impl ClientArm {
         ended: &vulkan::Ended,
         metal: bool,
     ) -> (vulkan::Verdict, String, vulkan::Ended) {
-        let passes = match self {
-            Self::Unnamed => return unnamed_judged(backend, ended, metal),
-            Self::Paced(passes) => passes,
-        };
+        if self == Self::Unnamed {
+            return unnamed_judged(backend, ended, metal);
+        }
         if let Some(refusal) = chosen.and_then(|chosen| measure::adapter_refusal(ended, chosen)) {
             let kept = refusal.kept(ended);
             let mut verdict = vulkan::judge_ended(CLIENT, &kept, None, metal);
@@ -1379,6 +1468,14 @@ impl ClientArm {
             return (verdict, shown, kept);
         }
         let mut verdict = vulkan::judge_ended(CLIENT, ended, None, metal);
+        let Self::Paced(passes) = self else {
+            let failures = measure::streamed_failures(&ended.text(), CLIENT_REGION.1);
+            if verdict.failure.is_none() && !failures.is_empty() {
+                verdict.failure = Some(failures.join("; "));
+            }
+            let outcome = ended.stdout.lines().find(|line| line.starts_with("Outcome { "));
+            return (verdict, outcome.unwrap_or("no outcome").to_owned(), ended.clone());
+        };
         let figure = present_figure(&ended.stderr);
         if verdict.failure.is_none() {
             verdict.failure = match &figure {
@@ -1505,7 +1602,7 @@ fn run_client_arms(
     under: ClientUnder<'_>,
     dirs: [&Path; 2],
     chosen: Option<&measure::Chosen>,
-    arms: [ClientArm; 3],
+    arms: [ClientArm; 4],
     lines: &mut Vec<String>,
     failed: &mut Vec<String>,
 ) -> Result<usize, String> {
@@ -1543,7 +1640,7 @@ fn run_client_arms(
 }
 
 /// One run of the release client `binary` on a window, in a process of its own, under
-/// `under`'s environment and on its backend, for [`CLIENT_SECONDS`], as `arm` asks, given and
+/// `under`'s environment and on its backend, for [`ClientArm::length`], as `arm` asks, given and
 /// judged by [`ClientArm::judge`] against the device `chosen` where `--adapter` chose one.
 /// Returns its entry in the report, and its name where it failed.
 fn run_client(
@@ -1553,21 +1650,16 @@ fn run_client(
     chosen: Option<&measure::Chosen>,
     arm: ClientArm,
 ) -> Result<(String, Option<String>), String> {
-    let [shaders, dir] = dirs;
     let arm_name = arm.name();
     let name = format!("client, {arm_name}");
-    let cache = match arm {
-        ClientArm::Paced(passes) => dir.join(format!("{}-{passes}.cache", under.name())),
-        ClientArm::Unnamed => dir.join(format!("{}-unnamed.cache", under.name())),
-    };
     let backend = under.backend();
     let mut command = Command::new(binary);
     under
         .apply(&mut command)
-        .args(arm.args(backend, chosen, shaders, &cache))
-        .current_dir(dir)
+        .args(arm.args(backend, chosen, dirs, under.name()))
+        .current_dir(dirs[1])
         .stdin(Stdio::null());
-    eprintln!("gpu: {CLIENT} under {}, {arm_name}, {CLIENT_SECONDS} s", under.name());
+    eprintln!("gpu: {CLIENT} under {}, {arm_name}, {}", under.name(), arm.length());
     let deadline = std::time::Duration::from_secs(CLIENT_SECONDS.into()) + vulkan::DEADLINE;
     let ended = vulkan::run_bounded(&mut command, deadline)
         .map_err(|e| format!("cannot run {}: {e}", binary.display()))?;
@@ -1877,11 +1969,11 @@ fn heavy(args: &[&str]) -> Result<i32, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ClientArm, ClientUnder, DEVICE_INFO_TEST, DEVICE_TESTS, Failed, GpuArgs, METAL_API_ALONE,
-        METAL_BACKEND, METAL_CLIENT_LAG, METAL_TESTS, NO_ADAPTER, PresentFigure, kept_device,
-        locked_alone, locked_in, measure, metal_order, metal_test_command, metal_tests_skipped,
-        present_figure, taken, test_command, test_entry, unheld_alone, unnamed_refusal, vulkan,
-        vulkan_verdict,
+        CLIENT_REGION, ClientArm, ClientUnder, DEVICE_INFO_TEST, DEVICE_TESTS, Failed, GpuArgs,
+        METAL_API_ALONE, METAL_BACKEND, METAL_CLIENT_LAG, METAL_TESTS, NO_ADAPTER, PresentFigure,
+        client_arms, kept_device, locked_alone, locked_in, measure, metal_order,
+        metal_test_command, metal_tests_skipped, present_figure, taken, test_command, test_entry,
+        unheld_alone, unnamed_refusal, vulkan, vulkan_verdict,
     };
     use lactose_xtask::vulkan::{METAL_CANARIES, said};
     use std::path::Path;
@@ -2207,19 +2299,19 @@ mod tests {
     fn each_client_run_passes_its_adapter_and_is_held_to_it() {
         let chosen = measure::Chosen { asked: "(TM)".to_owned(), whole: false };
         let named = Some(&chosen);
-        let (shaders, cache) = (Path::new("shaders"), Path::new("cache"));
+        let dirs = [Path::new("shaders"), Path::new("client")];
         let adapter = |args: &[String]| {
             let at = args.iter().position(|arg| arg == "--adapter")?;
             args.get(at + 1).cloned()
         };
         let on = measure::ClientBackend::Vulkan;
-        for arm in [ClientArm::Paced(0), ClientArm::Paced(200)] {
-            let args = arm.args(on, named, shaders, cache);
+        for arm in [ClientArm::Paced(0), ClientArm::Paced(200), ClientArm::Streamed] {
+            let args = arm.args(on, named, dirs, "system");
             assert_eq!(adapter(&args).as_deref(), Some("(TM)"));
-            assert_eq!(adapter(&arm.args(on, None, shaders, cache)), None);
+            assert_eq!(adapter(&arm.args(on, None, dirs, "system")), None);
         }
         for chosen in [named, None] {
-            let unnamed = ClientArm::Unnamed.args(on, chosen, shaders, cache);
+            let unnamed = ClientArm::Unnamed.args(on, chosen, dirs, "system");
             assert_eq!(adapter(&unnamed).as_deref(), Some(NO_ADAPTER));
         }
         let close = "2026-12-01T08:50:00.000000Z  INFO lactose_app_client: the present side's \
@@ -2341,18 +2433,18 @@ mod tests {
     /// validators, an inherited adapter's name cleared, and judged as under them.
     #[test]
     fn each_client_run_names_its_step_s_backend() {
-        let (shaders, cache) = (Path::new("shaders"), Path::new("cache"));
+        let dirs = [Path::new("shaders"), Path::new("client")];
         let backend = |args: &[String]| {
             let at = args.iter().position(|arg| arg == "--backend")?;
             assert_eq!(args.iter().filter(|arg| *arg == "--backend").count(), 1, "{args:?}");
             args.get(at + 1).cloned()
         };
-        for arm in [ClientArm::Paced(0), ClientArm::Paced(METAL_CLIENT_LAG), ClientArm::Unnamed] {
+        for arm in client_arms(METAL_CLIENT_LAG) {
             for (asked, named) in [
                 (measure::ClientBackend::Vulkan, "vulkan"),
                 (measure::ClientBackend::Metal, "metal"),
             ] {
-                let args = arm.args(asked, None, shaders, cache);
+                let args = arm.args(asked, None, dirs, named);
                 assert_eq!(backend(&args).as_deref(), Some(named), "{arm:?}");
             }
         }
@@ -2377,6 +2469,60 @@ mod tests {
             assert!(envs.contains(&(name.to_owned(), Some(value.to_owned()))), "{envs:?}");
         }
         assert!(envs.contains(&("LACTOSE_GPU_ADAPTER".to_owned(), None)), "{envs:?}");
+    }
+
+    /// The run over the cooked scene names its packs, its region and the fixed-frame mode, whose
+    /// dump and cache are its own beside the other runs'; and passes on its outcome alone: a pack
+    /// mounted, the frames run, presented or not, and one of them compared, with a pixel surely
+    /// of each of the scene's instances.
+    #[test]
+    fn the_run_over_the_cooked_scene_passes_on_every_instance_held_to_the_reference() {
+        const DROPPED: &str = "drew: 0, held: 0, shed: 0, dropped: 606";
+        let on = measure::ClientBackend::Metal;
+        let dirs = [Path::new("shaders"), Path::new("client")];
+        let args = ClientArm::Streamed.args(on, None, dirs, "metal");
+        let packs = Path::new("client").join("packs").to_string_lossy().into_owned();
+        let at = args.iter().position(|arg| *arg == "--packs").expect("the packs");
+        assert_eq!(args[at + 1..at + 6], [&packs, "--region", CLIENT_REGION.0, "--fixed", "600"]);
+        assert!(args.iter().any(|arg| arg.contains("metal-streamed.cache")), "{args:?}");
+        assert!(args.last().is_some_and(|dump| dump.contains("metal-streamed.dump")), "{args:?}");
+        assert!(!args.iter().any(|arg| arg == "--seconds"), "{args:?}");
+
+        let outcome = |instances: usize| {
+            let surely = vec!["108"; instances].join(", ");
+            vulkan::Ended {
+                stdout: format!(
+                    "Outcome {{ packs: 1, frames: 606, drew: 600, held: 0, shed: 0, dropped: 0, \
+                     busy: 0, counts: Some(Counts {{ drawn: 12803, clear: 181215, margin: 2590 \
+                     }}), surely: Some([{surely}]), messages: 0, recoveries: 0 }}\n"
+                ),
+                ..client_ended(0, "")
+            }
+        };
+        let judged = |ended: &vulkan::Ended| ClientArm::Streamed.judge(on, None, ended, false);
+        let (verdict, shown, _) = judged(&outcome(CLIENT_REGION.1));
+        assert_eq!(verdict.failure, None, "{shown}");
+        assert!(shown.starts_with("Outcome { packs: 1, "), "{shown}");
+        let failure = |ended: &vulkan::Ended| judged(ended).0.failure.unwrap_or_default();
+        let short = failure(&outcome(CLIENT_REGION.1 - 1));
+        assert!(short.contains("63 instances were drawn, where the scene has 64"), "{short}");
+        let altered = |old: &str, new: &str| {
+            let mut ended = outcome(CLIENT_REGION.1);
+            assert!(ended.stdout.contains(old), "{old}");
+            ended.stdout = ended.stdout.replace(old, new);
+            ended
+        };
+        let few = failure(&altered("frames: 606, drew: 600", "frames: 6, drew: 0"));
+        assert_eq!(few, "6 frames ran, where 600 were asked for");
+        assert_eq!(failure(&altered("packs: 1", "packs: 0")), "the run mounted no pack");
+        let dropped = altered("drew: 600, held: 0, shed: 0, dropped: 0", DROPPED);
+        assert_eq!(judged(&dropped).0.failure, None, "a window dropped every present");
+        assert!(failure(&client_ended(0, "")).contains("no `Outcome` line"));
+        let differs = "lactose-app-client: InvalidData: pixel (3, 4) differs\n";
+        assert_eq!(failure(&client_ended(1, differs)), "the test failed");
+        let mut warned = outcome(CLIENT_REGION.1);
+        "2026-12-22T08:50:00.000000Z  WARN lactose_app_client: x\n".clone_into(&mut warned.stderr);
+        assert!(failure(&warned).contains("at warn or above"));
     }
 
     /// On the Metal backend the unnamed run passes on Metal's own `NotFound`, and not on

@@ -7,22 +7,23 @@
 //! ends the run with its error and leaves a shutdown that completes.
 //!
 //! Null reaches drawn, hidden, held and dropped frames through this wiring, and the test's
-//! device tears a frame by refusing a target's make. A frame that waits for a region and one
-//! torn by a refused submit are not reached: null runs each submit as it is made, and its
-//! control offers a loss and a stall of presents alone, neither of which leaves a frame's
-//! point unreached or refuses a call. `lactose-app`'s `tests/frame/states.rs` drives both
-//! over a scripted render side.
+//! device tears a frame by refusing a target's make. Null alone reaches neither a frame that
+//! waits for a region nor one torn by a refused submit: it runs each submit as it is made, and
+//! its control offers a loss and a stall of presents alone, neither of which leaves a frame's
+//! point unreached or refuses a call. `packs.rs` reaches both, over a device of the test's that
+//! holds every timeline where it was and refuses a frame's submit, and `lactose-app`'s
+//! `tests/frame/states.rs` drives both over a scripted render side.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use lactose_app::{
-    CookedWorld, PresentSide, RenderSide, Rendered, Shown, ShownError, ShownKept, Stopped,
-    TICK_PERIOD, Workers, WorldConfig, start_executor,
+    PresentSide, RenderSide, Rendered, Shown, ShownError, ShownKept, Stopped, TICK_PERIOD, Workers,
+    WorldConfig, start_executor,
 };
 use lactose_app_client::{
-    ClientRender, FIXED_SAMPLE, Frames, LastFrame, PresentBarrier, Wired, wire,
+    ClientRender, ClientScene, FIXED_SAMPLE, Frames, LastFrame, Play, PresentBarrier, Wired, wire,
 };
 use lactose_core::{ErrorKind, Result};
 use lactose_input_host::LatestSample;
@@ -66,6 +67,10 @@ pub struct Setup {
     pub lag: bool,
     /// The fixed-frame mode's readback, at this extent.
     pub readback: Option<Extent>,
+    /// The scene the render side is made with.
+    pub scene: Option<ClientScene>,
+    /// The work of the graphics submits noted ([`Watch::work`]).
+    pub note: bool,
 }
 
 impl Run {
@@ -82,27 +87,26 @@ impl Run {
         setup: Setup,
     ) -> Self {
         let executor = start_executor(workers).expect("an executor");
+        let play = Play { world, ..Play::sketch().expect("the sketch") };
+        Self::over(capabilities, executor, play, setup)
+    }
+
+    /// [`Self::with`], showing `play` on `executor`, which the run shuts down.
+    pub fn over(capabilities: Capabilities, executor: Executor, play: Play, setup: Setup) -> Self {
         let (inner, control, said) = null_device(capabilities);
         let platform = Arc::clone(executor.platform());
         let watch = Arc::new(Watch::default());
         watch.lag.store(setup.lag, Ordering::Release);
+        watch.note.store(setup.note, Ordering::Release);
         let device: Arc<dyn Device> =
             Arc::new(WatchedDevice { inner: Arc::clone(&inner), watch: Arc::clone(&watch) });
         // As the binary makes it, beside the device, at the window's first size.
         let inner = inner.create_swapchain(&SwapchainDesc { extent: E1 }).expect("a swapchain");
         let swapchain = Box::new(Watched { inner, watch: Arc::clone(&watch), skip: setup.skip });
         let shaders = null_shaders();
-        let wired = wire(
-            &executor,
-            &*platform,
-            &device,
-            swapchain,
-            &shaders,
-            None,
-            CookedWorld::empty(),
-            world,
-            setup.readback,
-        );
+        let (scene, readback) = (setup.scene.as_ref(), setup.readback);
+        let wired =
+            wire(&executor, &*platform, &device, swapchain, &shaders, scene, play, readback);
         let Wired { shown, present, frames, input, barrier } = wired.expect("wired");
         Self {
             executor,
@@ -164,15 +168,20 @@ impl Run {
 
     /// [`stop`](Self::stop), reading the fixed-frame mode's last frame from the render side
     /// after `Shown::stop` and before its drop, as the binary does.
-    pub fn stop_reading(mut self) -> Result<Option<LastFrame>> {
+    pub fn stop_reading(self) -> Result<Option<LastFrame>> {
+        self.stop_with(ClientRender::last_frame)
+    }
+
+    /// [`stop`](Self::stop), with what `read` reads of the render side after `Shown::stop` and
+    /// before its drop.
+    pub fn stop_with<T>(mut self, read: impl FnOnce(&ClientRender) -> T) -> T {
         let shown = self.shown.take().expect("a shown world");
         let stopped = bounded(&self.executor, shown.stop(), "the stop").expect("stopped");
         if let Some(present) = self.present.take() {
             drop(bounded(&self.executor, present.stop(), "the present thread's stop"));
         }
         let render: &dyn std::any::Any = &*stopped.render;
-        let last = render.downcast_ref::<ClientRender>().expect("the client's render side");
-        let read = last.last_frame();
+        let read = read(render.downcast_ref().expect("the client's render side"));
         self.finish(Some(stopped));
         read
     }

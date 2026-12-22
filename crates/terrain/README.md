@@ -14,9 +14,8 @@ The client binary registers the provider and hands it each region's arrival.
 **Status: implemented.** Every body is written: the tile, the cut, the export, the clipmap,
 the provider and its two stages, with the cook's two parts and the heights of `cargo xtask
 scene`. The rows of "Proof" run on the host, on null and on the M1's device, under native
-Metal, MoltenVK and KosmicKrisp. Owed elsewhere: the client's registration ("Not in this crate
-yet").
-This file is the contract that lane and the consumers below meet, and every sentence under
+Metal, MoltenVK and KosmicKrisp. `lactose-app-client` registers it ("What the client calls").
+This file is the contract the consumers below meet, and every sentence under
 "Behaviour the signatures cannot express" is one a dependent crate may rely on. Architecture
 sections 2, 3, 5.3, 12.4, 12.5 and 22.1 are the design; where this file and the architecture
 disagree, the architecture wins and this file is wrong. Decision D184 records the choices
@@ -53,7 +52,7 @@ no system, component or resource.
 | `terrain-impl` | Every body; the two stages; the cook's two parts; the heights of `cargo xtask scene`; its proofs | Every signature here, each rule below with the test that holds it ("Proof"), and what it inherits from other crates' texts |
 | The cook: `cook-region`'s step and `cook-collision`'s list of parts | The tile's part, `fn(&Region<'_>) -> Result<Option<(String, CookedAsset)>>`, and the collision's part, `fn(&Region<'_>) -> Result<Option<Vec<MeshSource>>>`; what of the scene source each reads | `HeightSource::{decode, cells, tile, ENDING}`, `region_side`, `HeightTile::{encode, collision}`, `tile_name`, `CookedAsset::new::<HeightTile>`; "The heights file", "The cut", "The collision export" |
 | `cargo xtask scene` (`lactose-scene-gen`) | The heights' writer, in the one format the cook reads | `HeightSource::{new, encode}`; "The scene" |
-| The client binary (`characters`): `lactose-app-client` | The registration; the heap slots it gives; the stages it hands in; how it forwards a region's arrival, its release and a frame's end | `Terrain::new` over `Renderer::device`, `Renderer::add_feature`, `Renderer::feature_mut`; `Terrain::HEAP_SLOTS`, none; `TerrainDesc::stages`; `Terrain::{admit, release, submitted, torn}`; `HeightTileLoader` for its store; "What the client calls" |
+| The client binary (`client-stream`): `lactose-app-client` | The registration; the heap slots it gives; the stages it hands in; how it forwards a region's arrival, its release and a frame's end | `Terrain::new` over `Renderer::device`, `Renderer::add_feature`, `Renderer::feature_mut`; `Terrain::HEAP_SLOTS`, none; `TerrainDesc::stages`; `Terrain::{admit, release, submitted, torn}`; `HeightTileLoader` for its store; "What the client calls" |
 | `characters-sim`: criterion 5(a), in `lactose-app`'s `integration` binary | Each root within the collision's tolerance of the surface, asserted against the cooked heights | `HeightTile::decode` of the cooked bytes and `HeightTile::height`, through a dev-dependency on this crate |
 | `scene-frame`, `measure-m3` | The reference over the terrain; the terrain's pipelines and its part of the frame | `clipmap::{centre, vertex, cell_of, relative}` and `HeightTile::at`, "The reference"; `Terrain::PIPELINES`, one; one draw of `clipmap::VERTICES` vertices in the geometry pass and at most one copy pass before it |
 | `memory-m3`, `budgets` | The tile's bytes, the buffers by pool, the collision's triangles and cooked bytes a region | `HeightTile::cooked_len`, `TerrainDesc::{tile_bytes, device_bytes, upload_bytes}`, `Terrain::{memory, stats}` through `Renderer::feature`; "Costs" |
@@ -921,8 +920,6 @@ rules:
 
 ## Not in this crate yet
 
-- **The client's registration**: lane `characters`, which gives `lactose-app-client` its
-  streamed world and its scene ("What the client calls").
 - **A morph or a filter between levels.** Decided against for milestone 3 ("Coarser levels
   subsample"). What would bring one: a pop that `characters`' picture shows at a level's
   edge. It is a change of the vertex stage and of `clipmap::vertex`'s statement, and of no
@@ -982,8 +979,8 @@ test otherwise.
 | The density count's time on the generated regions, release and the dev profile (`docs/verification.md`) | `terrain-impl`, its hand-back | `tools/scene-gen`'s `terrain::the_density_count_times_each_region`, printed, never asserted |
 | A region's terrain is in its collision (`crates/physics-api/README.md`, "Not in this crate yet") | `terrain-impl`, in `lactose-cook` | `terrain::the_generated_heights_cook`, and that README's bullet struck |
 | 256 characters walk the terrain's collision, each root within the collision's tolerance of `HeightTile::height` | `characters-sim`, `lactose-app`'s `integration` binary under SOUR | Criterion 5(a)'s session |
-| The client registers the terrain and forwards arrivals, releases and frame ends | `characters`, `lactose-app-client` | Its scene's turns on null, and criterion 5(b) |
+| The client registers the terrain and forwards arrivals, releases and frame ends | `client-stream`, `lactose-app-client` | On null: an arrival, `packs::the_regions_about_the_player_are_drawn_with_their_tiles`; a release, `packs::a_released_region_s_tile_leaves_the_terrain`; a frame's point, `packs::a_staging_slot_and_a_region_wait_for_the_frame_that_reads_them`; a frame's tear, `packs::a_torn_frame_s_tiles_are_carried_again`. Criterion 5(b) is `characters-picture`'s |
 | The comparison over the characters and the terrain | `scene-frame` | Criterion 5(b)'s file |
 | The terrain's pools, its device and upload bytes, a region's cooked bytes | `memory-m3` | Result file `memory-m3` |
 | The draw's time in the frame, on the M1 on Metal and under both Vulkan drivers | `terrain-impl`'s hand-back; `measure-m3` | `device::the_draw_s_time_in_the_frame`, printed, never asserted: the frame's GPU time with the terrain against the same frame without it, by `MetalDevice::gpu_time` of the frame's points or `Timestamps` around the frame, warm, with the machine, the load and the display stated. `cargo xtask gpu` runs it short under the validators; `LACTOSE_GPU_TERRAIN_TIME` set runs it whole, by hand, with no validation. Recorded, meets no criterion |
-| A new device rebuilds the terrain | `characters`, with `recovery`'s path | The client's recovery test, with a terrain registered |
+| A new device rebuilds the terrain | `client-stream`, on `recovery`'s path | `lactose-app-client`'s `recovery::the_frames_after_a_recovery_over_packs_are_a_control_runs` on null, and `recovery::metal::the_frames_after_a_recovery_over_packs_are_a_control_run_s_on_metal` |
