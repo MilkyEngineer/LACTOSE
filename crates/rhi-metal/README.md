@@ -241,9 +241,10 @@ is compiled and added.
   destroyed pipeline's and one made twice among them: about 52 KB of memory each on the M1, 3
   MB for the lit renderer's 58, which a device that makes and destroys pipelines without end
   would run out of.
-- **What Metal leaves behind.** Each archive it writes leaves a directory of 0.3 to 0.8 MB on
-  the disk after the process has ended, in `com.apple.gpuarchiver` under the per-user cache
-  directory (M1, macOS 27.2.1). It is Metal's: no option or order of release was found that has
+- **What Metal leaves behind.** Each archive it writes leaves a directory on the disk after the
+  process has ended, in `com.apple.gpuarchiver` under the per-user cache directory. It grows
+  with the archive: 0.3 to 0.8 MB for one of a few pipelines, 2.6 MB for the lit renderer's 58
+  (M1, macOS 27.2.1). It is Metal's: no option or order of release was found that has
   Metal remove it or put it elsewhere, and this backend does not touch it. A start that finds
   every pipeline writes nothing and leaves none, and neither does a write that Metal fails.
 - **What fails.** Bytes that fail a check, an archive Metal refuses, one given under shader
@@ -408,12 +409,13 @@ order is: a queue's lock or the heap's, never both and never two queues', the pr
 among them; then the records'; then one entry's, a handle's in a table or a heap slot's. The
 display-time record's lock, the test switches' and the binary archive's are leaves, taken under
 no other and holding none. The archive's is held across the driver calls that use it, since
-threads that share an `MTLBinaryArchive` with no lock crash inside Metal (`SAFETY.md`, "Objects
-of one thread at a time"): a pipeline's lookup, its compile and its add, and the making of a new
-archive and its serialise. So a device that keeps an archive makes its pipelines one at a time
-(48 small compute pipelines on four threads took 254 to 335 ms, and 101 to 117 ms on a device
-with none, on the M1), and a thread that makes one waits while another writes the cache; making
-a pipeline is setup, and no frame records or submits under this lock. A stage's library is made before it is taken.
+threads that share an `MTLBinaryArchive` with no lock crash inside Metal under API validation
+(`SAFETY.md`, "Objects of one thread at a time"): a pipeline's lookup, its compile and its add,
+and the making of a new archive and its serialise. So a device that keeps an archive makes its
+pipelines one at a time (48 small compute pipelines on four threads took 254 to 335 ms, and 101
+to 117 ms on a device with none, on the M1), and a thread that makes one waits while another
+writes the cache; making a pipeline is setup, and no frame records or submits under this lock. A
+stage's library is made before it is taken.
 Recording takes one entry's lock alone, once for each handle between resets, and never the
 records'; the count of a queue's command buffers is an atomic. A queue's lock is held across a
 submit's encoding and its commits, a present's `presentDrawable:` among them, and the heap's
@@ -529,7 +531,8 @@ the renderer's pipelines made cold and warm.
   third process finds in what the second wrote, each child with `TMPDIR` set to a directory
   others can read; a loaded cache that gains a draw sharing a stage with one it holds, by its
   vertex stage, its colour format or its write mask, and then a second, written each time and
-  every pipeline found in it, and a draw with no fragment stage counted as one; a cache with a byte flipped, cut short, or sealed under an identity with
+  every pipeline found in it, and a draw with no fragment stage counted as one; a cache with a
+  byte flipped, cut short, or sealed under an identity with
   any one of its five parts changed starts `Rejected`, the six pipelines made from their
   metallibs and a dispatch read back; the first 1,000 bytes of an archive, sealed again, which
   Metal refuses, start it `Rejected` too, in a child; four threads that make pipelines while

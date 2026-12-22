@@ -36,8 +36,8 @@ pub(crate) type Made<T> = core::result::Result<T, Retained<NSError>>;
 /// reads of its cache's file.
 const MOST_BYTES: u64 = 64 << 20;
 
-/// A pipeline's descriptor, given to the cache by the creation that made it and used under the
-/// archive's lock alone from then on.
+/// A pipeline's descriptor, given to the cache by the creation that made it. Where there is an
+/// archive it is used under its lock alone from then on; where there is none, by that creation.
 pub(crate) trait Descriptor: Send {
     /// Names the archive that the calls which take the descriptor look in, or none.
     fn look_in(&self, archive: Option<&BinaryArchive>);
@@ -76,9 +76,10 @@ struct Archive {
 }
 
 struct Held {
-    /// The archive that creations look in and add to. It is never serialised: Metal cannot be
-    /// relied on to write one that was in a file and gained a draw which shares a stage with one
-    /// it holds, and leaves empty an archive it fails to write ([`rebuilt`](Self::rebuilt)).
+    /// The archive that creations look in and add to. Once here it is not serialised: Metal
+    /// cannot be relied on to write one that was in a file and gained a draw which shares a stage
+    /// with one it holds, and leaves empty an archive it fails to write
+    /// ([`rebuilt`](Self::rebuilt)).
     archive: Owned<BinaryArchive>,
     /// The cache's bytes as they last were in a file, loaded or serialised; empty before either.
     /// They are the answer until the archive gains a pipeline.
@@ -166,9 +167,9 @@ impl Cache {
     ///
     /// The cache takes the descriptor, so that the thread which made it keeps no use of it, and
     /// keeps it where the archive holds the pipeline. The archive's lock is held throughout, so
-    /// that no other thread's write or add comes between the lookup and the add, on which
-    /// `Held::grown` rests. A pipeline Metal will not add is made all the same, and is compiled
-    /// again by the next process.
+    /// that no other thread uses the archive during these calls, and no write replaces it while
+    /// the descriptor names it. A pipeline Metal will not add is made all the same, and is
+    /// compiled again by the next process.
     pub(crate) fn pipeline<D: Descriptor + 'static, S>(
         &self,
         stages: u64,

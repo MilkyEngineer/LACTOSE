@@ -111,8 +111,8 @@ impl<T: ?Sized> Deref for Owned<T> {
 // SAFETY: Apple lets a command buffer or a command encoder move between threads as long as one
 // thread uses it at a time, and ties neither a binary archive nor a pipeline's descriptor to a
 // thread; every `Owned` is reached through `&mut` of its encoder, by the creation that made it
-// until the cache takes it, or under a lock (`SAFETY.md`, "Objects of one thread at a time"),
-// and its count is atomic.
+// alone, or under a lock (`SAFETY.md`, "Objects of one thread at a time"), and its count is
+// atomic.
 unsafe impl<T: ?Sized> Send for Owned<T> {}
 
 /// A command buffer committed to a queue, its status read by the thread that reads the

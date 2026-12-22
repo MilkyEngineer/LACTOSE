@@ -66,7 +66,8 @@ is checked first (the README's "The swapchain"):
    "The pipeline cache"; verification row 256).
 
 Beside these, Metal leaves files this crate does not remove: each binary archive it serialises
-leaves a directory of 0.3 to 0.8 MB, with the pipelines' compiled code, in
+leaves a directory that grows with it (0.3 to 0.8 MB for one of a few pipelines, 2.6 MB for the
+lit renderer's 58), with the pipelines' compiled code, in
 `com.apple.gpuarchiver` under the per-user cache directory, after the process has ended ("The
 binary archive").
 
@@ -113,12 +114,17 @@ binary archive").
   `Owned` too, neither class being marked `NS_SWIFT_SENDABLE`, and is used by another thread than
   the one that made it: a write adds every kept one to its new archive. The creation fills it and
   gives it to the cache by value (`Cache::pipeline`), with nothing of its own that uses it left:
-  the pool it was filled in has drained. From there every use is under the archive's lock, by the
-  creation and by any later write, and the lock's hold orders the one before the other. What it
+  the pool it was filled in has drained. Where the device keeps an archive, every use from there
+  is under the archive's lock, by the creation and by any later write, and the lock's hold orders
+  the one before the other. One that is not kept, and any on a device that keeps no archive, stays
+  with the creation's thread, which drops it with no lock held. What it
   names is the shared functions, and the archive only while a call looks in it: it names none as
   the lock is given up, whether the creation or the write did what it was for or failed
   (`a_descriptor_is_used_under_the_lock_and_names_no_archive_after`), so no old archive lives
-  through a kept descriptor.
+  through a kept descriptor. A write changes a descriptor whose pipeline another thread may be
+  drawing with, under no lock of the archive's: the pipeline state keeps no count of its
+  descriptor, so nothing reads it there (by its retain count, for a draw's and a kernel's, with
+  and without API validation, on the M1, macOS 27.2.1).
 
 ### Committed command buffers (`raw.rs`, `submit.rs`, `device.rs`)
 
@@ -216,7 +222,8 @@ binary archive").
   (`newRenderPipelineStateWithDescriptor:options:reflection:error:` and
   `newComputePipelineStateWithDescriptor:options:reflection:error:`) with a reflection
   out-parameter, which the binding types too narrowly: the descriptor, which retains the
-  functions and, for a lookup, the array of the archive it looks in, and the options are live through the
+  functions and, for a lookup, the array of the archive it looks in, and the options are live
+  through the
   call, the reflection is written back as an owned object or none, and an error is returned
   as one. The options ask for the bindings and, with an archive to look in, for a failure
   where it lacks the pipeline (`FailOnBinaryArchiveMiss`), which is an error like any other.
@@ -275,7 +282,8 @@ binary archive").
   `binaryArchives` naming the one looked in, from which Metal takes the code, and that one is
   serialised and takes the other's place once its bytes are read back. A failure at any step
   leaves the archive looked in, its bytes and `grown` as they were.
-- **What Metal leaves.** Each serialise that succeeds leaves a directory of 0.3 to 0.8 MB in
+- **What Metal leaves.** Each serialise that succeeds leaves a directory that grows with the
+  archive, 0.3 to 0.8 MB for a few pipelines and 2.6 MB for the lit renderer's 58, in
   `com.apple.gpuarchiver`, under the per-user cache directory, after the process has ended. On
   the M1 (macOS 27.2.1), with each pipeline made before it is added, as here, neither a load, a
   lookup, an add nor a serialise Metal fails left one, and neither the archive's release, a
