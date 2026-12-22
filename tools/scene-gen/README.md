@@ -25,6 +25,7 @@ station's count calls `ViewData::cull`, `cull`'s.
 |---|---|
 | `SCENES` | The scenes by name, in byte order: `characters`, `field-500k`, `field-5k`, `reduced`, `streaming`, `terrain`, `walkers`, `wall` |
 | `sources(scene)` | A scene's files, each a `Source`, in byte order of the paths: what the command writes. `NotFound` for a name not in `SCENES` |
+| `pack(scene)` | The assets of a scene that no source holds, as one pack's bytes: what `--pack` writes ("The command line"). `NotFound` for a scene with none |
 | `digests(scene)` | Each source's digest, files and values, in byte order of the names ("Digests") |
 | `Source` | One file: its path below the sources directory, `/`-separated, and its bytes |
 | `Field` | A field's parameters, each a public field ("The field"), with `field_500k()`, `field_5k()`, `streaming()`, `named(name)`, `validate()`, `sources()`, `placements()`, `view(station)`, `digests()` and `cook()` |
@@ -48,6 +49,22 @@ usage and exit 2. It deletes nothing, so a file a scene no longer writes stays w
 the workspace's root, with `<dir>` taken against the caller's working directory
 (`tools/xtask/README.md`). The binary is a tool that ships in no build and installs no panic
 hook, as `lactose-xtask` installs none.
+
+`scene-gen --pack SCENE PACK` writes the assets of `SCENE` that no source holds as one pack at
+`PACK`, through `lactose_asset::PackBuilder`: for `characters` and `walkers` the walker's four sim
+assets ("The sim assets"), each stored raw, and nothing the cook writes. It creates `PACK`'s
+directory, writes the pack whole beside it as `PACK.<process>.part`, and renames it into place, so
+that a reader sees the pack that was there or the whole new one. It prints nothing. A scene
+whose sources hold every asset, a name not in `SCENES` and a file it cannot write are each one line on
+stderr and exit status 1, and other arguments the usage and 2, as in the first form. `cargo xtask
+scene` runs the first form alone: it writes each source and nothing else. A run over the walk
+takes both packs from one directory:
+
+```text
+cargo xtask scene walkers SRC
+ricotta SRC DIR/walkers.pack
+scene-gen --pack walkers DIR/walkers-sim.pack
+```
 
 Every field scene writes the same files, the 64 mesh sources and its scene source, `field.scene`
 ("The scene source"). The mesh sources depend on the seed and the levels alone, which no field
@@ -646,8 +663,9 @@ byte order of the names:
   `idle` to `wave`: so set trigger 0 only on an idle character whose flag 0 is clear. A
   trigger set while walking, while waving, or on a tick when flag 0 is set in `idle` is
   consumed and lost. `walkers` names the machine and the skeleton in a region's set ("The
-  walkers"). Writing the assets into a pack for the client and filling `RenderRigs` from them is
-  lane `characters-picture`'s.
+  walkers"). `scene-gen --pack` writes the assets into the pack the client mounts beside the
+  scene's ("The command line"), and `lactose-app-client` fills `RenderRigs` from the two
+  (`crates/app-client/README.md`, "The rigs").
 
 ## Limits of a test-support leaf
 
@@ -700,6 +718,8 @@ byte order of the names:
 | The command writes each source of `wall` and nothing else | `wall::the_command_writes_each_source_of_the_wall` |
 | `walkers`' files are `characters`' two and `terrain`'s heights byte for byte, and its scene source `terrain.scene`'s but for the GUIDs, the mesh and the walkers' region's `spawnable` and `assets` | `walkers::the_sources_are_the_walkers_and_the_terrains` |
 | `walkers` cooks to `Character::cook()`'s assets, name for name and byte for byte, and to `terrain`'s blocks, tiles and collisions at each cell under region IDs `terrain` lacks; the walkers' region alone has a spawnable set, the mesh, the skeleton and the machine; and the cook and the sim assets together hold what the regions name and every dependency of it | `walkers::the_scene_cooks_to_the_walker_and_the_terrain` |
+| `--pack walkers` writes the sim assets and nothing else, name for name and byte for byte, and prints nothing; a store that mounts it beside the scene's cooked pack resolves the walkers' region's whole set, which one over the cooked pack alone fails `NotFound` | `walkers::the_command_packs_what_no_source_holds` |
+| A scene whose sources hold every asset, and one not in `SCENES`, are refused with exit status 1, and no file is made | `walkers::a_scene_with_nothing_to_pack_is_refused` |
 | `Walkers::SIDE` is the side the scene source writes | `walkers::the_side_is_the_scene_sources` |
 | The wall is a closed box wound outwards | `wall::tests::the_wall_is_a_closed_box_wound_outwards` |
 | `reduced` cooks to one region whose block holds its 64 placements in order, of four one-sided opaque quads that face +z, each of a material black but for its emissive colour | `reduced::the_reduced_scene_cooks_to_one_block_of_64_emissive_quads` |
