@@ -1,20 +1,21 @@
 //! The client binary (architecture section 2, "app-client").
 //!
-//! Usage: `lactose-app-client --shaders DIR [--packs DIR --region ID] [--cache FILE]
+//! Usage: `lactose-app-client --shaders DIR [--packs DIR --region ID [--walk]] [--cache FILE]
 //! [--seconds N] [--time-scale THOUSANDTHS] [--minimised] [--stamps FILE]` runs paced until
 //! the window is closed or `N` seconds have passed, at the time scale given, the window
 //! minimised, and `frame-pace`'s stamps written to `FILE`;
-//! `lactose-app-client --shaders DIR [--packs DIR --region ID] [--cache FILE] --fixed FRAMES
-//! DUMP` runs decision 5.1's fixed-frame mode for `FRAMES` steps, writes the last frame's dump
-//! into the directory `DUMP`, and holds the last frame to the CPU reference. `DIR` for
-//! `--shaders` is the cooked shaders' directory, which `cargo xtask gpu` writes under
+//! `lactose-app-client --shaders DIR [--packs DIR --region ID [--walk]] [--cache FILE] --fixed
+//! FRAMES DUMP` runs decision 5.1's fixed-frame mode for `FRAMES` steps, writes the last
+//! frame's dump into the directory `DUMP`, and holds the last frame to the CPU reference. `DIR`
+//! for `--shaders` is the cooked shaders' directory, which `cargo xtask gpu` writes under
 //! `target/gpu/shaders`; a stage the run needs that is missing from it, or does not decode,
 //! fails the run by the file's name before the window is made.
 //! `--packs DIR --region ID` streams the world from the cooked packs `DIR` holds, and player 1
 //! joins in the region `ID`, a decimal `RegionId`: the regions about the player load as in the
 //! game. An `ID` the packs' layout does not name fails the run `NotFound` before the first
 //! frame. Without the two the run shows the sketch, the seven rows of `game-sim`'s scene, and
-//! loads no asset.
+//! loads no asset. `--walk`, over packs in either mode, runs the walk's game in their place:
+//! 256 walkers in the region joined, whose own pack is among `DIR`'s.
 //! In either mode `--backend metal` or `--backend vulkan` makes the device on that backend,
 //! Metal where it is not given on macOS and Vulkan elsewhere (`Backend::DEFAULT`); Metal off
 //! macOS fails the run `Unsupported` before the window is made. The cache file is
@@ -24,8 +25,8 @@
 //! a test and measurement knob, makes each present draw its image `N` more times
 //! (`Options::extra_present_passes`). A flag given twice, a paced mode's flag with `--fixed`,
 //! an empty adapter name, a backend that is empty or neither `metal` nor `vulkan`, a time
-//! scale of zero, `--packs` or `--region` without the other, or a region that is not an ID is
-//! refused with the usage, as is an unknown flag.
+//! scale of zero, `--packs` or `--region` without the other, `--walk` without them, or a region
+//! that is not an ID is refused with the usage, as is an unknown flag.
 //!
 //! Prints the outcome and exits 0; exits 1 with the error, the backend's `NotFound` for an
 //! adapter no device's name contains among them, or 1 where a validator sent any message. A
