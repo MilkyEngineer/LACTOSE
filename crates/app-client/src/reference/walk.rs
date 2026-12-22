@@ -60,8 +60,9 @@ const SNAPPED: f64 = 0.044_194_173_824_159_22;
 
 const _: () = assert!(WINDOW_OFF + SNAPPED < MARGIN);
 
-/// How far a device may move a facet under a pixel's centre, in pixels: [`SNAPPED`], and what the
-/// clip rows' rounding comes to, under 0.0062 on the gate's frame.
+/// How far a device may move a facet under a pixel's centre, in pixels: [`SNAPPED`], and what
+/// [`VERTEX_OFF`] and the clip rows' rounding come to, under 0.0063 at the instants a fixed run
+/// ends on. [`Picture`] refuses a character's triangle where they come to more than is left here.
 const SHADED_OFF: f64 = 0.051;
 
 /// The most the depth test's value of a fragment is from its plane's, beside what moving the
@@ -137,6 +138,22 @@ impl Walk {
         let drawn = self.terrain + self.characters;
         Counts { drawn, clear: self.clear, margin: self.margin + self.one_depth }
     }
+
+    /// Refuses a frame that would hold the device to too little, `tiled` of whose regions have a
+    /// tile, and with a light in another cell than the camera's where `elsewhere`.
+    fn enough(&self, tiled: usize, elsewhere: bool) -> Result<()> {
+        let stepped = self.steps.iter().all(|&step| step > 2 * LIT_TOLERANCE + 1);
+        let held = [self.lit, self.characters, self.clear].iter().all(|&count| count > 0);
+        let unclamped = self.clamped <= CLAMPED;
+        let seen = self.seen >= SEEN;
+        if held && tiled == TILES as usize && elsewhere && stepped && unclamped && seen {
+            return Ok(());
+        }
+        Err(invalid(format!(
+            "the comparison holds the device to too little: {self:?}, regions with a tile {tiled} \
+             of {TILES}, a light in another cell {elsewhere}, characters seen of {SEEN}"
+        )))
+    }
 }
 
 /// Holds `last`, a frame of the walk, to the host's: its skinning pre-pass's output to
@@ -158,17 +175,8 @@ pub fn held(last: &LastFrame) -> Result<Walk> {
     let walk = Walk { skinned, ..compare(&last.pixels, &shown, last.extent)? };
     let cell = streamed.view.camera.cell;
     let elsewhere = streamed.placed.iter().any(|placed| placed.transform.position.cell != cell);
-    let stepped = walk.steps.iter().all(|&step| step > 2 * LIT_TOLERANCE + 1);
-    let held = [walk.lit, walk.characters, walk.clear].iter().all(|&count| count > 0);
     let tiled = streamed.regions.iter().filter(|region| tiles(region).next().is_some()).count();
-    let unclamped = walk.clamped <= CLAMPED;
-    let seen = walk.seen >= SEEN;
-    if !(held && tiled == TILES as usize && elsewhere && stepped && unclamped && seen) {
-        return Err(invalid(format!(
-            "the comparison holds the device to too little: {walk:?}, regions with a tile {tiled} \
-             of {TILES}, a light in another cell {elsewhere}, characters seen of {SEEN}"
-        )));
-    }
+    walk.enough(tiled, elsewhere)?;
     Ok(walk)
 }
 
@@ -451,9 +459,10 @@ impl Picture {
     /// # Errors
     ///
     /// `InvalidData` for a mesh the reference does not draw, a line that is not live or scales
-    /// it, a material whose base colour is not at the centre of a texel, and a triangle that may
-    /// be seen with a corner nearer than [`NEAREST`], or with one the device may put more than a
-    /// tenth of a pixel from the host's.
+    /// it, a vertex a hundred metres or more from the camera's cell on an axis, a material whose
+    /// base colour is not at the centre of a texel, and a triangle that may be seen with a corner
+    /// nearer than [`NEAREST`], or with one the device may put more than a tenth of a pixel from
+    /// the host's, or farther than its shading allows for.
     pub fn character(
         &mut self,
         mesh: &Mesh,
@@ -635,8 +644,12 @@ impl Picture {
                     continue;
                 }
                 if let Some(surface) = surface.take() {
+                    let surface = surface();
+                    if matches!(surface, Surface::Character(..)) && off > SHADED_OFF - SNAPPED {
+                        return Err(invalid(format!("its shading may be {off} of a pixel off")));
+                    }
                     index = u32::try_from(self.drawn.len()).expect("fewer triangles than pixels");
-                    self.drawn.push(Drawn { triangle, surface: surface() });
+                    self.drawn.push(Drawn { triangle, surface });
                 }
                 pixel.other = pixel.other.min(pixel.depth - pixel.off);
                 (pixel.depth, pixel.off, pixel.drawn) = (depth, inside_off, index);
@@ -710,5 +723,40 @@ impl Picture {
             })
         };
         self.pixels.iter().enumerate().map(shown).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Walk;
+
+    /// A frame at the bound of every floor passes, and one past any of them alone is refused.
+    #[test]
+    fn each_floor_alone_refuses_a_frame() {
+        let walk = Walk {
+            lit: 1,
+            characters: 1,
+            clear: 1,
+            seen: 48,
+            clamped: 16,
+            steps: [6, 6],
+            ..Walk::default()
+        };
+        assert!(walk.enough(16, true).is_ok());
+        let past = [
+            ("no lit ground", Walk { lit: 0, ..walk }, 16, true),
+            ("no pixel of a character", Walk { characters: 0, ..walk }, 16, true),
+            ("no clear pixel", Walk { clear: 0, ..walk }, 16, true),
+            ("a character too few", Walk { seen: 47, ..walk }, 16, true),
+            ("a pixel too many at the limit", Walk { clamped: 17, ..walk }, 16, true),
+            ("no step across", Walk { steps: [5, 6], ..walk }, 16, true),
+            ("no step down", Walk { steps: [6, 5], ..walk }, 16, true),
+            ("a region without its tile", walk, 15, true),
+            ("every light in the camera's cell", walk, 16, false),
+        ];
+        for (what, walk, tiled, elsewhere) in past {
+            let error = walk.enough(tiled, elsewhere).expect_err(what).to_string();
+            assert!(error.contains("holds the device to too little"), "{what}: {error}");
+        }
     }
 }

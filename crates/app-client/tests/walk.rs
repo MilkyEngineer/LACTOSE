@@ -863,7 +863,9 @@ fn the_walk_s_comparison_holds_its_vertices_and_its_floors() {
     });
 }
 
-/// A line that scales a character, and one that is not live, are refused, not drawn wrong.
+/// A line that scales a character, one that is not live and one too far off for the bound of a
+/// placed vertex are refused, not drawn wrong, and so is a frame at an extent where a device's
+/// rounding alone may move a character's shading.
 #[test]
 fn the_picture_refuses_a_line_it_does_not_draw() {
     let last = skinned(crowd());
@@ -879,6 +881,16 @@ fn the_picture_refuses_a_line_it_does_not_draw() {
     for error in [refused(|line| line.place.scale = 2.0), refused(|line| line.place.flags = 0)] {
         assert!(error.contains("is not live, or scales it"), "{error}");
     }
+    let far = refused(|line| {
+        line.place.previous.offset[1] += 120.0;
+        line.place.current.offset[1] += 120.0;
+    });
+    assert!(far.contains("too far from the camera's cell"), "{far}");
+
+    let mut wide = last;
+    wide.extent.width *= 2;
+    let error = picture(&wide, &wide.records).err().expect("refused").to_string();
+    assert!(error.contains("its shading may be"), "{error}");
 }
 
 /// Each instant the last frame of a run may be of: the join at each tick of a schedule that

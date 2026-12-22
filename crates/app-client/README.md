@@ -262,7 +262,10 @@ for these reasons:
   wide and its normal turns by 45 degrees across it, so on the coarsest grid that alone moves a
   channel past the tolerance at eighteen of the twenty instants below, by up to 19 units. The
   reference shades each walker's pixel at eight points `SHADED_OFF`, 0.051 of a pixel, about its
-  centre too, and leaves the pixel to the margin where a channel moves by more than one unit.
+  centre too, and leaves the pixel to the margin where a channel moves by more than one unit. That
+  is half a step of the grid on each axis, 0.0442, and the first reason's rounding, 0.0062 at most
+  at those instants; a frame where the rounding of a walker's corner comes to more than the 0.0068
+  left is refused. A device that truncates to the coarsest grid is outside it.
   Without it the M1 fails one pixel at the join at 780, on every driver, with nothing wrong.
 - A normal's 48 units are under a 200,000th of its length, `|N|` being at most 1.52 times `|n|` in
   the gate's frame, which moves no channel by a unit; what the tolerance is for is the G-buffer's
