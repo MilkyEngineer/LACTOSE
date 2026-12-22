@@ -12,16 +12,17 @@ are written against.
 | Determinism boundary | outside; it runs no world and registers nothing in one |
 | Unsafe | none, `#![forbid(unsafe_code)]` in the library and the binary |
 
-**Status: `characters`, `field-500k`, its reduced form, the streaming scene, `terrain` and
-`wall`.** The mesh sources, the placements, the stations, the scene source with its regions,
-the builder's meshes and static block, `terrain`'s heights, `wall`'s floor and wall, and
-`characters`' walker, a skinned mesh with its skeleton and its clips. A station's count calls `ViewData::cull`, `cull`'s.
+**Status: `characters`, `field-500k`, its reduced form, the streaming scene, `terrain`,
+`walkers` and `wall`.** The mesh sources, the placements, the stations, the scene source with
+its regions, the builder's meshes and static block, `terrain`'s heights, `wall`'s floor and
+wall, `characters`' walker, a skinned mesh with its skeleton and its clips, and `walkers`, which
+composes the walker and the terrain. A station's count calls `ViewData::cull`, `cull`'s.
 
 ## Surface
 
 | Item | What it is |
 |---|---|
-| `SCENES` | The scenes by name, in byte order: `characters`, `field-500k`, `field-5k`, `streaming`, `terrain`, `wall` |
+| `SCENES` | The scenes by name, in byte order: `characters`, `field-500k`, `field-5k`, `streaming`, `terrain`, `walkers`, `wall` |
 | `sources(scene)` | A scene's files, each a `Source`, in byte order of the paths: what the command writes. `NotFound` for a name not in `SCENES` |
 | `digests(scene)` | Each source's digest, files and values, in byte order of the names ("Digests") |
 | `Source` | One file: its path below the sources directory, `/`-separated, and its bytes |
@@ -33,6 +34,7 @@ the builder's meshes and static block, `terrain`'s heights, `wall`'s floor and w
 | `CookedField` | The field's mesh sources cooked by the cook's own code: `assets()`, `handles()`, `block(placements)` and `count(placements, view)` ("The builder") |
 | `StationCount` | What a view draws of the placements by the cull's rule: the survivors and their triangles |
 | `Character`, `Character::{walker, joints, marked, clips, sources, cook, sim_assets}` | The walker of `characters` ("The characters"): its joints, its marked joints in the sim skeleton's bone order and its clips as values, its sources, its sources cooked by `cook_in_memory`, and its sim clips and state machine built from the values and encoded by the cook ("The sim assets") |
+| `Walkers`, `Walkers::{CELL, SIDE, region, sources, cook, sim_assets}` | The scene `walkers` for a test ("The walkers"): the walkers' region's cell and ID and a region's side in metres, its sources, those cooked by `cook_in_memory`, and the walker's sim assets, `Character::sim_assets()` |
 | `CharacterJoint`, `MarkedJoint`, `CharacterClip`, `ClipChannel` | A joint's name, parent and rest; a marked joint's index and role; a clip's name, looping mark, length in ticks, keys and rotation channels, as `Scalar`s |
 
 ## The command line
@@ -50,8 +52,9 @@ Every field scene writes the same files, the 64 mesh sources and its scene sourc
 ("The scene source"). The mesh sources depend on the seed and the levels alone, which no field
 scene changes, so they are the same bytes in each; the scene source is each scene's own.
 `terrain` writes its scene source and its heights file ("The terrain"), `wall` its own ("The
-wall"), and `characters` the walker's two files ("The characters"). A
-later source joins the list of the scene that holds it.
+wall"), `characters` the walker's two files ("The characters"), and `walkers` its scene source
+beside the heights file and the walker's two ("The walkers"). A later source joins the list of
+the scene that holds it.
 
 ## The field
 
@@ -280,7 +283,7 @@ it ("The step from a scene source to its regions").
 own, and nothing `Field` holds reaches it, so a field's parameters move none of its bytes. It
 is the scene `crates/terrain/README.md` states ("The scene"): the heights the cook cuts into
 each region's tile and the terrain's piece of its collision (`tools/cook/README.md`, "The scene
-source" and "The collision kind"), and what `characters` composes with the walker.
+source" and "The collision kind"), and what `walkers` composes with the walker.
 
 - **The sources.** `terrain.scene` and `terrain/heights.heightfield`, under the rules of
   "Determinism". The heights file is written by `lactose-terrain`'s `HeightSource::encode`, so
@@ -316,7 +319,7 @@ source" and "The collision kind"), and what `characters` composes with the walke
   rectangle are the scene's parameters, constants of the module: a change to one moves the
   heights file's digest and nothing else.
 - **Digests.** `digests.txt` holds a line for each of the two files, after every line of
-  `streaming` and before `wall`'s. The scene has no values.
+  `streaming` and before `walkers`'. The scene has no values.
 
 ## The wall
 
@@ -355,12 +358,39 @@ contract.
 - **Digests.** `digests.txt` holds a line for each of the five files, after every line of the
   field scenes. The scene has no values.
 
+## The walkers
+
+`walkers` is the terrain with the walker's assets in one region's sets: what `game-sim`'s walk
+runs over in milestone 3's criterion 5(a) (`game/game-sim/README.md`, "The walk"; D190). Its
+module, `src/walkers.rs`, holds the scene's name, its GUID and what the walkers' region names;
+everything else is the code and the constants `characters` and `terrain` are written by, so a
+change of either is a change of both scenes.
+
+- **The sources.** `characters/walker.gltf` and `characters/walker.bin`, byte for byte
+  `characters`'; `terrain/heights.heightfield`, byte for byte `terrain`'s; and `walkers.scene`.
+- **The scene source.** `terrain.scene`'s bytes but for three things. `scene` is
+  `77616c6b657273000000000000000001`, `walkers` in ASCII and a number, and region `i`'s GUID is
+  that with its last byte `i + 2`, so no region ID is `terrain`'s; the seeds are `terrain`'s.
+  `meshes` lists the walker's mesh. The region at the cell (0, 0), the walkers' region, has that
+  mesh in `spawnable` and names `characters/walker.skeleton` and
+  `characters/walker.state-machine` in `assets` (`tools/cook/README.md`, "The scene source").
+- **What it leaves out.** No placement: the walk spawns the walkers. The clips are not named,
+  since they are the machine's dependencies, which a region's set reaches. The machine and the
+  clips are no source's ("The sim assets"), so the cook publishes the scene without them and a
+  store answers the walkers' region from `Walkers::cook()`'s assets and
+  `Walkers::sim_assets()`'s together.
+- **What it cooks to.** The walker's assets, equal to `Character::cook()`'s, and for each region
+  the tile and the collision of `terrain`'s region at that cell, an empty block and a baseline
+  of no row.
+- **Digests.** `digests.txt` holds a line for each of the four files, after every line of
+  `terrain` and before `wall`'s. The scene has no values. No other scene's digest moved.
+
 ## The characters
 
 `characters` is no field. Its module, `src/character.rs`, writes every byte from constants of
 its own, with no seed and no draw, and nothing `Field` holds reaches it, so no field parameter
 moves a byte of it. It is the content `lactose-presentation`'s pose is proven on, and the
-character `skin` and `characters` are written against: every joint, rule and count below is the
+character `skin` and the walk are written against: every joint, rule and count below is the
 contract. It holds the skinned mesh, its skeleton and its clips, and no terrain.
 
 - **The sources.** `characters/walker.gltf` and `characters/walker.bin`, under the rules of
@@ -531,8 +561,8 @@ byte order of the names:
   publishes, taken from the name rule and not from a cook, and its `bones` is 7. Its `looping`
   is the clip's mark. Its `frames` is the render clip's: the keys, less the closing key of a
   looping clip, frame `k` key `k`. Its `duration_ticks` is the clip's ticks, two a key
-  interval. It has no root track, since no channel moves a translation and `characters` moves
-  the characters itself, and no event.
+  interval. It has no root track, since no channel moves a translation and the walk moves the
+  walkers itself, and no event.
 
   | Clip | Looping | `frames` | `duration_ticks` |
   |---|---|---|---|
@@ -561,7 +591,7 @@ byte order of the names:
   rest, bit for bit: `hips`, `foot_left` and `foot_right` in `idle`; `spine` in `walk`; and
   `hips`, `spine`, `foot_left` and `foot_right` in `wave`. The samples are the values', not the
   `f32` keys the source writes.
-- **The machine**, the contract `characters`' sketch is written against: `game-sim` names its
+- **The machine**, the contract `game-sim`'s walk is written against: `game-sim` names its
   states by `StateKey::from_name` and its parameters by number. Its states, in the clips'
   order, so that `StateIndex` `i` is render clip `i`: 0 `idle`, 1 `walk` and 2 `wave`, each
   keyed by `StateKey::from_name` of its name, of the sim clip of that name, at speed one with
@@ -580,8 +610,9 @@ byte order of the names:
   not (`crates/anim/README.md`, the trigger rule), and `idle` to `walk` is tried before
   `idle` to `wave`: so set trigger 0 only on an idle character whose flag 0 is clear. A
   trigger set while walking, while waving, or on a tick when flag 0 is set in `idle` is
-  consumed and lost. Writing the assets into a pack, naming them in a region's set and
-  filling `RenderRigs` from them is `characters`'.
+  consumed and lost. `walkers` names the machine and the skeleton in a region's set ("The
+  walkers"). Writing the assets into a pack for the client and filling `RenderRigs` from them is
+  lane `characters-picture`'s.
 
 ## Limits of a test-support leaf
 
@@ -600,8 +631,6 @@ byte order of the names:
 
 ## Not in this crate yet
 
-- **The walker on the terrain.** `characters` holds the walker alone, and `terrain` the heights
-  alone: `characters`, the lane, composes them.
 - **The migrant's motion**: the scene source places it. The test that moves it across is
   `lactose-app-client`'s
   `scene_turns::the_streaming_migrant_widens_its_destination_which_is_readmitted_in_one_turn`
@@ -634,6 +663,9 @@ byte order of the names:
 | A draw and a placement depend on their key alone | `draw::tests::a_draw_depends_on_its_key_alone`, `field::tests::a_placement_does_not_depend_on_the_draws_before_it` |
 | `wall`'s two regions each cook to one collision under its name, in the region's asset set and golden: the floor's triangles, then in the first region the wall's, within the density rule; both meshes are drawn too | `wall::each_region_of_the_wall_cooks_to_one_collision` |
 | The command writes each source of `wall` and nothing else | `wall::the_command_writes_each_source_of_the_wall` |
+| `walkers`' files are `characters`' two and `terrain`'s heights byte for byte, and its scene source `terrain.scene`'s but for the GUIDs, the mesh and the walkers' region's `spawnable` and `assets` | `walkers::the_sources_are_the_walkers_and_the_terrains` |
+| `walkers` cooks to `Character::cook()`'s assets, name for name and byte for byte, and to `terrain`'s blocks, tiles and collisions at each cell under region IDs `terrain` lacks; the walkers' region alone has a spawnable set, the mesh, the skeleton and the machine; and the cook and the sim assets together hold what the regions name and every dependency of it | `walkers::the_scene_cooks_to_the_walker_and_the_terrain` |
+| `Walkers::SIDE` is the side the scene source writes | `walkers::the_side_is_the_scene_sources` |
 | The wall is a closed box wound outwards | `wall::tests::the_wall_is_a_closed_box_wound_outwards` |
 | The walker has 64 joints listed parents first, a tree of depth 8 or more with a joint of five children or more, the seven marked joints one of each role in the sim skeleton's order with `hips` above the other six, and `idle`, `walk` and `wave` of 120, 60 and 90 ticks, a looping clip's last key its first | `character::the_walkers_tree_is_parents_first` |
 | The command writes each source of `characters` and nothing else | `character::the_command_writes_the_characters` |
