@@ -426,6 +426,8 @@ change of either is a change of both scenes.
   `meshes` lists the walker's mesh. The region at the cell (0, 0), the walkers' region, has that
   mesh in `spawnable` and names `characters/walker.skeleton` and
   `characters/walker.state-machine` in `assets` (`tools/cook/README.md`, "The scene source").
+  Its ID is `0xf25cceaf2d1f2e77`, which is `17464060706807557751` in the decimal `--region`
+  takes.
 - **What it leaves out.** No placement: the walk spawns the walkers. The clips are not named,
   since they are the machine's dependencies, which a region's set reaches. The machine and the
   clips are no source's ("The sim assets"), so the cook publishes the scene without them and a

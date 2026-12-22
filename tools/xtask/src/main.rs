@@ -101,9 +101,10 @@ cargo xtask <command>
                              or kosmickrisp alone with --gpu-assisted; with --client,
                              then the release client on a window under each driver's
                              environment, as shipped, with each present lagged,
-                             given an adapter no device has, and over a cooked scene
-                             whose last frame it holds to the reference, exiting 3
-                             where the screen locked and nothing else failed
+                             given an adapter no device has, and over two cooked
+                             scenes whose last frames it holds to the reference, the
+                             second the walk's, exiting 3 where the screen locked and
+                             nothing else failed
   help                       print this text
 
 Findings are printed as `path: message`. Exit status: 0 clean, 1 findings, 2 could not run,
@@ -419,6 +420,14 @@ const CLIENT_SCENE: &str = "reduced";
 /// instances the region places, each of which the run must show (`tools/scene-gen/README.md`).
 const CLIENT_REGION: (&str, usize) = ("12845299639868734099", 64);
 
+/// The scene `gpu --client`'s run of the walk draws, of `tools/scene-gen`: criterion 5(b) of the
+/// milestone 3 plan.
+const WALK_SCENE: &str = "walkers";
+
+/// The ID of [`WALK_SCENE`]'s region the crowd is in, which the client is told to join, and how
+/// many walkers its last frame must be held to.
+const WALK_REGION: (&str, usize) = ("17464060706807557751", 256);
+
 /// The status `gpu --client` exits with where the screen is locked: before it builds anything,
 /// having run nothing, or before a client run, having run nothing more, where the client runs
 /// the lock kept from running are the run's only failures ([`locked_alone`]). No window
@@ -581,7 +590,7 @@ fn run_gpu(args: &[&str]) -> Checked {
         None => (cook_engine_shaders(&context, &pin, &out)?, format!("Slang {}", pin.version)),
     };
     let client = if args.client {
-        cook_client_scene(&context, &out)?;
+        cook_client_scenes(&context, &out)?;
         Some(build_client(&context)?)
     } else {
         None
@@ -669,7 +678,8 @@ fn driver_choice<'c>(
 /// shaders itself (`cooked_here`) and the script's device is of the backend's required set
 /// ([`metal_tests_skipped`]); then, given the release `client`, where the tests ran, its runs
 /// on a window on the Metal backend ([`run_client_arms`]): plain, lagged, given an adapter no
-/// device has, and over the cooked scene. The driver selects nothing here; it is recorded. Its report is
+/// device has, over the cooked scene and walking over another. The driver selects nothing here;
+/// it is recorded. Its report is
 /// `<out>/<driver>-metal.txt`, and a failure of the script fails the step before its tests
 /// run; failed client runs that a locked screen kept from running alone make the step's
 /// failure [`Failed::locked`].
@@ -972,7 +982,7 @@ fn metal_test_command(
 /// with the settings of its own the validators give it (`Validators::test_settings`) and
 /// judged by decision 5.10's rule; the run's validators' canaries first; then, given the
 /// release `client`, its runs on a window ([`run_client`]): plain, lagged, given an adapter no
-/// device has, and over the cooked scene ([`ClientArm`]).
+/// device has, over the cooked scene and walking over another ([`ClientArm`]).
 /// Its report is `<out>/<driver>-vulkan[-gpu-assisted].txt`, and a failed test or run fails
 /// the run, a client run among them that a locked screen kept from running, the lock read
 /// before each and again after it: such runs alone make the step's failure
@@ -1290,13 +1300,24 @@ fn build_client(context: &Context) -> Result<PathBuf, String> {
     Ok(context.target_dir.join("release").join(format!("{CLIENT}{}", env::consts::EXE_SUFFIX)))
 }
 
-/// Writes [`CLIENT_SCENE`]'s sources and cooks them into the one pack of
-/// [`client_packs`]`(<out>/client)`, both emptied first: what the client's run over cooked
-/// packs mounts, under every driver.
-fn cook_client_scene(context: &Context, out: &Path) -> Result<(), String> {
+/// Writes the sources of [`CLIENT_SCENE`] and of [`WALK_SCENE`] and cooks each into a pack of
+/// its own directory, [`client_packs`]`(<out>/client)` and [`walk_packs`]`(<out>/client)`, each
+/// emptied first, the second with the pack of the scene's assets no source holds beside it: what
+/// the client's runs over cooked packs mount, under every driver.
+fn cook_client_scenes(context: &Context, out: &Path) -> Result<(), String> {
     let dir = context.root.join(out).join("client");
-    let (sources, packs) = (dir.join("sources"), client_packs(&dir));
-    for dir in [&sources, &packs] {
+    let sources = dir.join("sources");
+    cook_scene(context, CLIENT_SCENE, [&sources, &client_packs(&dir)])?;
+    let packs = walk_packs(&dir);
+    cook_scene(context, WALK_SCENE, [&dir.join("walk").join("sources"), &packs])?;
+    let pack = packs.join(format!("{WALK_SCENE}-sim.pack"));
+    scene::pack(&context.cargo, &context.root, WALK_SCENE, &pack)
+}
+
+/// Writes the sources of `scene` into the first of `dirs` and cooks them into the one pack of
+/// the second, both emptied first.
+fn cook_scene(context: &Context, scene: &str, [sources, packs]: [&Path; 2]) -> Result<(), String> {
+    for dir in [sources, packs] {
         match fs::remove_dir_all(dir) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 return Err(format!("{}: {e}", dir.display()));
@@ -1304,15 +1325,20 @@ fn cook_client_scene(context: &Context, out: &Path) -> Result<(), String> {
             _ => fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?,
         }
     }
-    eprintln!("gpu: cooking the scene `{CLIENT_SCENE}`");
-    scene::write(&context.cargo, &context.root, CLIENT_SCENE, &sources)?;
-    let pack = packs.join(format!("{CLIENT_SCENE}.pack"));
-    scene::cook(&context.cargo, &context.root, &sources, &pack)
+    eprintln!("gpu: cooking the scene `{scene}`");
+    scene::write(&context.cargo, &context.root, scene, sources)?;
+    let pack = packs.join(format!("{scene}.pack"));
+    scene::cook(&context.cargo, &context.root, sources, &pack)
 }
 
 /// The directory of packs the client's run over them mounts, of its runs' directory `dir`.
 fn client_packs(dir: &Path) -> PathBuf {
     dir.join("packs")
+}
+
+/// The directory of packs the client's run of the walk mounts, of its runs' directory `dir`.
+fn walk_packs(dir: &Path) -> PathBuf {
+    dir.join("walk").join("packs")
 }
 
 /// The figure the client's present side logs at its close.
@@ -1353,14 +1379,23 @@ enum ClientArm {
     /// Given [`NO_ADAPTER`], which the binary must refuse with the backend's `NotFound` and
     /// exit 1, before its first frame.
     Unnamed,
-    /// Over the pack [`cook_client_scene`] cooked, in the fixed-frame mode, which holds the
-    /// last frame to the reference: criterion 1(c) of the milestone 3 plan.
+    /// Over the pack [`cook_client_scenes`] cooked of [`CLIENT_SCENE`], in the fixed-frame mode,
+    /// which holds the last frame to the reference: criterion 1(c) of the milestone 3 plan.
     Streamed,
+    /// The walk (`--walk`) over the packs of [`WALK_SCENE`], in the fixed-frame mode, which
+    /// holds the last frame's skinned vertices and its lit pixels to the host's: criterion 5(b).
+    Walk,
 }
 
 /// The client's runs of a step whose lagged one adds `lag` passes a present.
-fn client_arms(lag: u32) -> [ClientArm; 4] {
-    [ClientArm::Paced(0), ClientArm::Paced(lag), ClientArm::Unnamed, ClientArm::Streamed]
+fn client_arms(lag: u32) -> [ClientArm; 5] {
+    [
+        ClientArm::Paced(0),
+        ClientArm::Paced(lag),
+        ClientArm::Unnamed,
+        ClientArm::Streamed,
+        ClientArm::Walk,
+    ]
 }
 
 impl ClientArm {
@@ -1371,6 +1406,7 @@ impl ClientArm {
             Self::Paced(passes) => format!("lagged by {passes} passes"),
             Self::Unnamed => "given an adapter no device has".to_owned(),
             Self::Streamed => format!("over the cooked scene `{CLIENT_SCENE}`"),
+            Self::Walk => format!("walking over the cooked scene `{WALK_SCENE}`"),
         }
     }
 
@@ -1380,12 +1416,13 @@ impl ClientArm {
             Self::Paced(passes) => passes.to_string(),
             Self::Unnamed => "unnamed".to_owned(),
             Self::Streamed => "streamed".to_owned(),
+            Self::Walk => "walk".to_owned(),
         }
     }
 
     /// The run's arguments on `backend`'s device `chosen`, where `--adapter` chose one, with
     /// the shaders in the first of `dirs` and in the second, the client's runs' own, the packs
-    /// ([`client_packs`]) and its files, its pipeline cache among them, named from `under`: the
+    /// ([`client_packs`], [`walk_packs`]) and its files, its pipeline cache among them, named from `under`: the
     /// adapter given is the name the run is held to ([`judge`](Self::judge)), so that neither
     /// is without the other.
     fn args(
@@ -1396,24 +1433,24 @@ impl ClientArm {
         under: &str,
     ) -> Vec<String> {
         let adapter = match self {
-            Self::Paced(_) | Self::Streamed => chosen.map(|chosen| chosen.asked.as_str()),
             Self::Unnamed => Some(NO_ADAPTER),
+            _ => chosen.map(|chosen| chosen.asked.as_str()),
         };
         let cache = dir.join(format!("{under}-{}.cache", self.file()));
         let mut list = measure::client_args(shaders, &cache, backend, adapter);
         let own = match self {
-            Self::Streamed => {
+            Self::Streamed | Self::Walk => {
                 let dump = dir.join(format!("{under}-{}.dump", self.file()));
                 let path = |path: &Path| path.to_string_lossy().into_owned();
-                vec![
-                    "--packs".to_owned(),
-                    path(&client_packs(dir)),
-                    "--region".to_owned(),
-                    CLIENT_REGION.0.to_owned(),
-                    "--fixed".to_owned(),
-                    measure::TRIANGLE_FRAMES.to_owned(),
-                    path(&dump),
-                ]
+                let (packs, region, walk) = match self {
+                    Self::Walk => (walk_packs(dir), WALK_REGION.0, Some("--walk".to_owned())),
+                    _ => (client_packs(dir), CLIENT_REGION.0, None),
+                };
+                let packs = ["--packs".to_owned(), path(&packs)];
+                let region = ["--region".to_owned(), region.to_owned()];
+                let frames = measure::TRIANGLE_FRAMES.to_owned();
+                let fixed = ["--fixed".to_owned(), frames, path(&dump)];
+                packs.into_iter().chain(region).chain(walk).chain(fixed).collect()
             }
             Self::Paced(_) | Self::Unnamed => {
                 vec!["--seconds".to_owned(), CLIENT_SECONDS.to_string()]
@@ -1430,7 +1467,7 @@ impl ClientArm {
     fn length(self) -> String {
         match self {
             Self::Paced(_) | Self::Unnamed => format!("{CLIENT_SECONDS} s"),
-            Self::Streamed => format!("{} frames", measure::TRIANGLE_FRAMES),
+            Self::Streamed | Self::Walk => format!("{} frames", measure::TRIANGLE_FRAMES),
         }
     }
 
@@ -1449,7 +1486,8 @@ impl ClientArm {
     /// scene passes as a paced run does but for its present side's figure, which is not read,
     /// where it mounted a pack and ran the frames asked for, and its last frame was held to the
     /// reference with a pixel surely of each instance ([`measure::streamed_failures`]); the
-    /// binary ends with 1 on a pixel that differs.
+    /// binary ends with 1 on a pixel that differs. The walk's passes so too, where it mounted
+    /// both packs and its last frame was held to the whole crowd ([`measure::walk_failures`]).
     fn judge(
         self,
         backend: measure::ClientBackend,
@@ -1469,7 +1507,10 @@ impl ClientArm {
         }
         let mut verdict = vulkan::judge_ended(CLIENT, ended, None, metal);
         let Self::Paced(passes) = self else {
-            let failures = measure::streamed_failures(&ended.text(), CLIENT_REGION.1);
+            let failures = match self {
+                Self::Walk => measure::walk_failures(&ended.text(), WALK_REGION.1),
+                _ => measure::streamed_failures(&ended.text(), CLIENT_REGION.1),
+            };
             if verdict.failure.is_none() && !failures.is_empty() {
                 verdict.failure = Some(failures.join("; "));
             }
@@ -1602,7 +1643,7 @@ fn run_client_arms(
     under: ClientUnder<'_>,
     dirs: [&Path; 2],
     chosen: Option<&measure::Chosen>,
-    arms: [ClientArm; 4],
+    arms: [ClientArm; 5],
     lines: &mut Vec<String>,
     failed: &mut Vec<String>,
 ) -> Result<usize, String> {
@@ -1971,7 +2012,7 @@ mod tests {
     use super::{
         CLIENT_REGION, ClientArm, ClientUnder, DEVICE_INFO_TEST, DEVICE_TESTS, Failed, GpuArgs,
         METAL_API_ALONE, METAL_BACKEND, METAL_CLIENT_LAG, METAL_TESTS, NO_ADAPTER, PresentFigure,
-        client_arms, kept_device, locked_alone, locked_in, measure, metal_order,
+        WALK_REGION, client_arms, kept_device, locked_alone, locked_in, measure, metal_order,
         metal_test_command, metal_tests_skipped, present_figure, taken, test_command, test_entry,
         unheld_alone, unnamed_refusal, vulkan, vulkan_verdict,
     };
@@ -2305,7 +2346,9 @@ mod tests {
             args.get(at + 1).cloned()
         };
         let on = measure::ClientBackend::Vulkan;
-        for arm in [ClientArm::Paced(0), ClientArm::Paced(200), ClientArm::Streamed] {
+        for arm in
+            [ClientArm::Paced(0), ClientArm::Paced(200), ClientArm::Streamed, ClientArm::Walk]
+        {
             let args = arm.args(on, named, dirs, "system");
             assert_eq!(adapter(&args).as_deref(), Some("(TM)"));
             assert_eq!(adapter(&arm.args(on, None, dirs, "system")), None);
@@ -2523,6 +2566,41 @@ mod tests {
         let mut warned = outcome(CLIENT_REGION.1);
         "2026-12-22T08:50:00.000000Z  WARN lactose_app_client: x\n".clone_into(&mut warned.stderr);
         assert!(failure(&warned).contains("at warn or above"));
+    }
+
+    /// The walk's run names its own packs, its region and its game, its dump and cache beside
+    /// the other runs'; and passes on its outcome alone, as the run over the cooked scene does,
+    /// where its frame was held to the whole crowd.
+    #[test]
+    fn the_walk_s_run_passes_on_its_whole_crowd_held_to_the_host_s() {
+        let on = measure::ClientBackend::Metal;
+        let dirs = [Path::new("shaders"), Path::new("client")];
+        let args = ClientArm::Walk.args(on, None, dirs, "metal");
+        let packs = Path::new("client").join("walk").join("packs").to_string_lossy().into_owned();
+        let at = args.iter().position(|arg| *arg == "--packs").expect("the packs");
+        let own = [&packs, "--region", WALK_REGION.0, "--walk", "--fixed", "600"];
+        assert_eq!(args[at + 1..at + 7], own);
+        assert!(args.iter().any(|arg| arg.contains("metal-walk.cache")), "{args:?}");
+        assert!(args.last().is_some_and(|dump| dump.contains("metal-walk.dump")), "{args:?}");
+
+        let outcome = |characters: usize| vulkan::Ended {
+            stdout: format!(
+                "Outcome {{ packs: 2, frames: 606, drew: 600, held: 0, shed: 0, dropped: 0, busy: \
+                 0, counts: Some(Counts {{ drawn: 5, clear: 6, margin: 7 }}), surely: None, walk: \
+                 Some(Walk {{ skinned: Skinned {{ characters: {characters}, vertices: 1245184 }} \
+                 }}), messages: 0, recoveries: 0 }}\n"
+            ),
+            ..client_ended(0, "")
+        };
+        let judged = |ended: &vulkan::Ended| ClientArm::Walk.judge(on, None, ended, false);
+        let (verdict, shown, _) = judged(&outcome(WALK_REGION.1));
+        assert_eq!(verdict.failure, None, "{shown}");
+        assert!(shown.starts_with("Outcome { packs: 2, "), "{shown}");
+        let failure = |ended: &vulkan::Ended| judged(ended).0.failure.unwrap_or_default();
+        let short = failure(&outcome(WALK_REGION.1 - 1));
+        assert!(short.contains("255 characters were held"), "{short}");
+        let differs = "lactose-app-client: InvalidData: character 3, vertex 4: ...\n";
+        assert_eq!(failure(&client_ended(1, differs)), "the test failed");
     }
 
     /// On the Metal backend the unnamed run passes on Metal's own `NotFound`, and not on

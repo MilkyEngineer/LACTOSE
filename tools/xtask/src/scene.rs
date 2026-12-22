@@ -2,7 +2,8 @@
 //! running `lactose-scene-gen`'s binary, `scene-gen`, through `cargo run` (D178), as `gpu`
 //! runs `ricotta`. The driver links none of the generator, which reaches the cook and the
 //! renderer, so building it stays the first step of every CI job. [`cook`] makes a pack of the
-//! sources, for the client's run over one (`gpu --client`).
+//! sources, and [`pack`] writes the pack of the scene's assets no source holds, for the
+//! client's runs over them (`gpu --client`).
 //!
 //! Not a check.
 
@@ -34,6 +35,32 @@ pub fn write(cargo: &str, root: &Path, scene: &str, dir: &Path) -> Result<(), St
         .status()
         .map_err(|e| format!("cannot run scene-gen: {e}"))?;
     if status.success() { Ok(()) } else { Err(format!("scene-gen ended with {status}")) }
+}
+
+/// The command that writes the assets of the scene `scene` that no source holds as the pack
+/// `pack`, run by `cargo` from `root`, its output on standard error.
+fn pack_command(cargo: &str, root: &Path, scene: &str, pack: &Path) -> Command {
+    let mut command = Command::new(cargo);
+    command
+        .args(["run", "--locked", "--quiet", "--package", "lactose-scene-gen", "--bin"])
+        .args(["scene-gen", "--", "--pack", scene])
+        .arg(pack)
+        .current_dir(root)
+        .stdout(Stdio::from(io::stderr()));
+    command
+}
+
+/// Writes the assets of the scene `scene` that no source holds as the pack `pack`, an absolute
+/// path, by running `scene-gen --pack` with `cargo` from `root`.
+///
+/// # Errors
+/// If the generator cannot be run, or ends with a failure: a scene with no such asset, or a
+/// file it cannot write.
+pub fn pack(cargo: &str, root: &Path, scene: &str, pack: &Path) -> Result<(), String> {
+    let status = pack_command(cargo, root, scene, pack)
+        .status()
+        .map_err(|e| format!("cannot run scene-gen: {e}"))?;
+    if status.success() { Ok(()) } else { Err(format!("scene-gen --pack ended with {status}")) }
 }
 
 /// The command that cooks the sources under `sources` into the pack `pack`, run by `cargo`
@@ -81,6 +108,26 @@ mod tests {
             "--",
             "field-5k",
             "/out/scene",
+        ];
+        assert_eq!(command.get_args().collect::<Vec<_>>(), expected.map(OsStr::new));
+        assert_eq!(command.get_current_dir(), Some(Path::new("/repo")));
+    }
+
+    #[test]
+    fn the_generator_writes_a_pack_by_cargo_from_the_root() {
+        let command = pack_command("cargo", Path::new("/repo"), "walkers", Path::new("/o/s.pack"));
+        let expected = [
+            "run",
+            "--locked",
+            "--quiet",
+            "--package",
+            "lactose-scene-gen",
+            "--bin",
+            "scene-gen",
+            "--",
+            "--pack",
+            "walkers",
+            "/o/s.pack",
         ];
         assert_eq!(command.get_args().collect::<Vec<_>>(), expected.map(OsStr::new));
         assert_eq!(command.get_current_dir(), Some(Path::new("/repo")));

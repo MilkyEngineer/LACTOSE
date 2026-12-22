@@ -27,7 +27,7 @@ of a manifest it writes under the target directory.
 | `measure` | nothing: it runs the milestone measurements and writes their result files (below) |
 | `slang` | nothing: it installs the pinned Slang release under the target directory and prints its `slangc` (below) |
 | `scene <name> <dir>` | nothing: it writes the sources of the test scene `<name>` under `<dir>` by running `lactose-scene-gen`'s binary, `scene-gen`, through `cargo run`, so the driver links none of the generator (D178; `tools/scene-gen/README.md`) |
-| `gpu [--driver <name>] [--adapter <name>] [--only <metal\|vulkan>] [--gpu-assisted] [--cooked <dir>] [--client]` | the GPU run's rule of decision 5.10 of the milestone 2 plan: the Metal step on macOS and the Vulkan step (below); with no `--driver`, the M1's gate, under MoltenVK and KosmicKrisp; with `--client`, the release client on a window in each step, on the Metal backend in the Metal step and on the Vulkan backend under each driver, plain, lagged, given an adapter no device has, and over a cooked scene |
+| `gpu [--driver <name>] [--adapter <name>] [--only <metal\|vulkan>] [--gpu-assisted] [--cooked <dir>] [--client]` | the GPU run's rule of decision 5.10 of the milestone 2 plan: the Metal step on macOS and the Vulkan step (below); with no `--driver`, the M1's gate, under MoltenVK and KosmicKrisp; with `--client`, the release client on a window in each step, on the Metal backend in the Metal step and on the Vulkan backend under each driver, plain, lagged, given an adapter no device has, over a cooked scene, and walking over another |
 
 Findings are printed to standard output as `path: message`, one per line, and nothing else
 is printed there. The exit status is 0 for none, 1 for findings and 2 when a check could not
@@ -1165,11 +1165,11 @@ so each writes its report.
    step `--backend metal`, under Metal's API and shader validation, after its device tests, and
    only where they ran (a device of the required set and shaders this host cooked, so `--client`
    is refused beside `--cooked`). `--only metal --client` runs the Metal step's alone. Its caches
-   are `metal-<passes>.cache`, `metal-unnamed.cache` and `metal-streamed.cache` in
-   `target/gpu/client/`, and its entries are in the Metal step's report. No device test reaches
+   are `metal-<passes>.cache`, `metal-unnamed.cache`, `metal-streamed.cache` and
+   `metal-walk.cache` in `target/gpu/client/`, and its entries are in the Metal step's report. No device test reaches
    the client's present side (`crates/app-client/README.md`, "What proves it"): these runs do.
-   Each runs in a process of its own for `CLIENT_SECONDS` (5) from its first frame, the fourth for
-   its 600 frames instead, in `target/gpu/client/`, with the deadline of a device test past them,
+   Each runs in a process of its own for `CLIENT_SECONDS` (5) from its first frame, the fourth and
+   the fifth for their 600 frames instead, in `target/gpu/client/`, with the deadline of a device test past them,
    and is judged as one is, the client exiting 1 on any validator's
    message. With `--adapter <name>` the client is given `--adapter <name>`, and a run refused
    as not that adapter's (`measure::adapter_refusal`) fails: one that logged a `DeviceInfo`
@@ -1191,6 +1191,16 @@ so each writes its report.
    the frames were presented is not held, since a window may drop them.
    Its dump is `<driver>-streamed.dump` beside its cache. The present side's figure below is not
    read of it.
+   Each driver's fifth run is criterion 5(b)'s: the walk over the scene `walkers`, `--packs
+   target/gpu/client/walk/packs --region <the crowd's region> --walk --fixed 600`, at the walk's own
+   extent. The directory holds two packs, both written before the client is built: the scene's, as
+   `reduced`'s is written and cooked, and `scene-gen --pack`'s, of the walker's simulation assets,
+   which no source holds. The client holds its last frame's skinned vertices to the host's within
+   the pre-pass's bound and its image to its lit reference (`crates/app-client/README.md`, "The
+   walk's picture"), and exits 1 on a difference; the run passes where it ended well with both packs
+   mounted, at least 600 frames run, a frame compared and 256 walkers held
+   (`measure::walk_failures`), and its entry keeps the `Outcome` line, with the counts and the
+   worst differences. Its dump is `<driver>-walk.dump`, and its present side's figure is not read.
    The first two run under each driver: plain, as shipped, and lagged, with `--extra-present-passes`
    from `client_lag` in `src/main.rs` (`METAL_CLIENT_LAG` in the Metal step), which draws each
    present's image that many times more, so that the GPU runs behind the present thread. The present

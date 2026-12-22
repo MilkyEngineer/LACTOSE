@@ -2652,6 +2652,26 @@ pub fn outcome_figures(line: &str) -> Option<Vec<(String, String)>> {
 /// the frames were presented is not held: a window may drop them.
 #[must_use]
 pub fn triangle_failures(output: &str) -> Vec<String> {
+    let mut failures = fixed_failures(output);
+    if let Some(found) = output.lines().find_map(outcome_figures) {
+        let surely = found.iter().find(|(name, _)| name == "surely").map(|(_, list)| list);
+        match surely.map(String::as_str) {
+            Some("none") | None => {
+                failures.push("the run counted no pixels surely drawn".to_owned());
+            }
+            Some(list) => {
+                if list.split(", ").any(|n| n == "0") {
+                    failures.push(format!("a slot has no pixel surely its colour: [{list}]"));
+                }
+            }
+        }
+    }
+    failures
+}
+
+/// What [`triangle_failures`] holds of every fixed-frame run of the client binary, whatever its
+/// reference counts: the `Outcome` line, the frames, a comparison made and a quiet log.
+fn fixed_failures(output: &str) -> Vec<String> {
     let mut failures = Vec::new();
     let found = output.lines().find_map(outcome_figures);
     match &found {
@@ -2665,16 +2685,6 @@ pub fn triangle_failures(output: &str) -> Vec<String> {
             }
             if get("counts") == Some("none") {
                 failures.push("the last frame was not compared with the reference".to_owned());
-            }
-            match get("surely") {
-                Some("none") | None => {
-                    failures.push("the run counted no pixels surely drawn".to_owned());
-                }
-                Some(list) => {
-                    if list.split(", ").any(|n| n == "0") {
-                        failures.push(format!("a slot has no pixel surely its colour: [{list}]"));
-                    }
-                }
             }
         }
     }
@@ -2709,6 +2719,29 @@ pub fn streamed_failures(output: &str, instances: usize) -> Vec<String> {
     let counted = list.filter(|list| *list != "none").map(|list| list.split(", ").count());
     if let Some(counted) = counted.filter(|counted| *counted != instances) {
         failures.push(format!("{counted} instances were drawn, where the scene has {instances}"));
+    }
+    failures
+}
+
+/// Why the client binary's fixed-frame run over the walk's two packs fails criterion 5(b)
+/// beside what [`vulkan::judge`] reads: what every fixed-frame run is held to, another count of
+/// packs mounted, or a last frame that was not held, as the walk's is, to `characters` skinned
+/// on the host. The binary holds the pixels and the vertices itself, and exits 1 on a difference.
+#[must_use]
+pub fn walk_failures(output: &str, characters: usize) -> Vec<String> {
+    let mut failures = fixed_failures(output);
+    let Some(outcome) = output.lines().find_map(outcome_fields) else { return failures };
+    let packs = outcome_field(outcome, "packs").unwrap_or_default();
+    if packs != "2" {
+        failures.push(format!("the run mounted {packs} pack(s), where the walk has 2"));
+    }
+    let walk = outcome_field(outcome, "walk").unwrap_or_default();
+    let held = walk.split_once("Skinned { characters: ").and_then(|(_, rest)| rest.split_once(','));
+    let held = held.map_or("0", |(held, _)| held);
+    if held != characters.to_string() {
+        failures.push(format!(
+            "{held} characters were held to the host's, where the walk has {characters}"
+        ));
     }
     failures
 }
@@ -4624,6 +4657,33 @@ mod tests {
         assert_eq!(streamed_failures("", 64), ["the binary printed no `Outcome` line"]);
         let unseen = streamed.replace("[140, 151", "[0, 151");
         assert_eq!(streamed_failures(&unseen, drawn), triangle_failures(&unseen));
+    }
+
+    /// A run of the walk is held to both its packs and to its whole crowd, and counts no slot's
+    /// pixels: its reference has its own report.
+    #[test]
+    fn a_run_of_the_walk_fails_for_another_crowd_and_without_its_packs() {
+        let walk = "walk: Some(Walk { skinned: Skinned { characters: 256, vertices: 1245184, \
+                    position: 5.9, normal: 3.0, left_out: 0 }, terrain: 900000, clear: 5 })";
+        let start = OUTCOME.find("surely: ").unwrap();
+        let end = OUTCOME.find(", messages").unwrap();
+        let walked = format!("{}surely: None, {walk}{}", &OUTCOME[..start], &OUTCOME[end..]);
+        let walked = walked.replace("packs: 0", "packs: 2");
+        assert_eq!(walk_failures(&walked, 256), Vec::<String>::new(), "{walked}");
+        assert_eq!(
+            walk_failures(&walked, 255),
+            ["256 characters were held to the host's, where the walk has 255"]
+        );
+        let one = walked.replace("packs: 2", "packs: 1");
+        assert_eq!(walk_failures(&one, 256), ["the run mounted 1 pack(s), where the walk has 2"]);
+        let sketch = walked.replace(walk, "walk: None");
+        assert_eq!(
+            walk_failures(&sketch, 256),
+            ["0 characters were held to the host's, where the walk has 256"]
+        );
+        let short = walked.replace("frames: 600", "frames: 6");
+        assert_eq!(walk_failures(&short, 256), ["6 frames ran, where 600 were asked for"]);
+        assert_eq!(walk_failures("", 256), ["the binary printed no `Outcome` line"]);
     }
 
     /// The client's `DeviceInfo` line as the work desktop's run logged it on its discrete GPU.
