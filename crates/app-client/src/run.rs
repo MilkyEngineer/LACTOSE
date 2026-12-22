@@ -1013,9 +1013,10 @@ fn log_scene(render: &dyn RenderSide) {
     }
 }
 
-/// Writes `device`'s pipeline cache once the renderer's pipelines are made: a cache that
-/// cannot be written costs the next run its pipelines' time and nothing else. How the
-/// device's pipelines started is logged.
+/// Writes `device`'s pipeline cache once the renderer's pipelines are made, where the file does
+/// not hold its bytes already: a device that found every pipeline there leaves it as it is. A
+/// cache that cannot be written costs the next run its pipelines' time and nothing else. How
+/// the device's pipelines started is logged.
 fn store_cache(device: &dyn Device, cache: &PipelineCache) {
     tracing::info!(target: LOG_TARGET, "{:?}", device.pipeline_stats());
     if let Err(error) = device.pipeline_cache().and_then(|bytes| cache.store(&bytes)) {
@@ -1515,5 +1516,155 @@ mod tests {
         assert!(ended.try_recv().is_err(), "the drop is still blocked");
         go.send(()).expect("the blocked drop let go");
         ended.recv_timeout(Duration::from_secs(60)).expect("the left thread ends");
+    }
+}
+
+/// When the run writes the pipeline cache's file, on `lactose-rhi-null`, whose cache holds the
+/// stages it was given and those its pipelines were made from.
+#[cfg(test)]
+mod cache_file {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::{Duration, SystemTime};
+
+    use lactose_rhi_api::{
+        CacheStart, Capabilities, ComputePipelineDesc, CookedShader, Device, DeviceRequest,
+        HEAP_SLOTS_DEFAULT, Message, MessageSink, SAMPLERS_DEFAULT, ShaderStage, ShaderTarget,
+        StageDesc,
+    };
+    use lactose_rhi_null::NullDevice;
+
+    use super::store_cache;
+    use crate::shaders::PipelineCache;
+
+    struct Silent;
+
+    impl MessageSink for Silent {
+        fn message(&self, message: &Message<'_>) {
+            panic!("null said {message:?}");
+        }
+    }
+
+    /// A device given `cache`'s file, as the run's are, with a pipeline made of each of
+    /// `pushes`, a stage's push bytes, by which alone the stages differ.
+    fn device(cache: &PipelineCache, pushes: &[u32]) -> NullDevice {
+        let request = DeviceRequest {
+            adapter: None,
+            surface: None,
+            heap_slots: HEAP_SLOTS_DEFAULT,
+            samplers: SAMPLERS_DEFAULT,
+            pipeline_cache: cache.load(),
+            messages: Arc::new(Silent),
+        };
+        let device = NullDevice::new(request, Capabilities::LEAST).expect("a null device");
+        for &push_bytes in pushes {
+            let header = [0x0723_0203_u32, 0x0001_0000, 0, 1, 0];
+            let shader = CookedShader {
+                stage: ShaderStage::Compute,
+                target: ShaderTarget::SpirV,
+                entry: "main".to_owned(),
+                code: header.iter().flat_map(|word| word.to_le_bytes()).collect(),
+                heap: None,
+                constants: Vec::new(),
+                push_bytes,
+                inputs: 0,
+                outputs: 0,
+                workgroup: Some([1, 1, 1]),
+                varyings: Vec::new(),
+            };
+            let stage = StageDesc { shader: &shader, constants: &[] };
+            let desc = ComputePipelineDesc { label: "test", stage };
+            device.create_compute_pipeline(&desc).expect("a pipeline");
+        }
+        device
+    }
+
+    /// A cache file in a directory of the test's own.
+    struct File {
+        directory: PathBuf,
+        path: PathBuf,
+        cache: PipelineCache,
+    }
+
+    impl File {
+        fn new(test: &str) -> Self {
+            let directory = std::env::temp_dir()
+                .join(format!("lactose-app-client-store-{test}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&directory);
+            std::fs::create_dir_all(&directory).expect("the test's directory");
+            let path = directory.join("pipeline-cache.bin");
+            Self { cache: PipelineCache::at(&path), directory, path }
+        }
+
+        /// Stores `device`'s cache, and returns whether that wrote the file: a write is a new
+        /// file renamed over the old, whose time is not the one set here before it. Either way
+        /// the file then holds the device's bytes.
+        fn written(&self, device: &NullDevice) -> bool {
+            let long_ago = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+            if self.path.exists() {
+                let file = std::fs::OpenOptions::new().write(true).open(&self.path);
+                file.and_then(|file| file.set_modified(long_ago)).expect("the file's time set");
+            }
+            store_cache(device, &self.cache);
+            assert_eq!(self.cache.load(), device.pipeline_cache().expect("the cache"));
+            let now = std::fs::metadata(&self.path).expect("the cache's file");
+            now.modified().expect("the file's time") != long_ago
+        }
+    }
+
+    impl Drop for File {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.directory);
+        }
+    }
+
+    /// A device given the file, a start's or a recovery's, that finds every pipeline there
+    /// leaves it as it is.
+    #[test]
+    fn a_device_that_finds_every_pipeline_leaves_the_file_as_it_is() {
+        let file = File::new("warm");
+        assert!(file.written(&device(&file.cache, &[4, 8])), "the cold start");
+        for start in ["a warm start", "the next"] {
+            let device = device(&file.cache, &[4, 8]);
+            let stats = device.pipeline_stats();
+            assert_eq!((stats.cache, stats.stage_misses), (CacheStart::Loaded, 0), "{start}");
+            assert!(!file.written(&device), "{start} wrote the file");
+        }
+    }
+
+    /// A file that is missing as the device is made, or taken away since, is written.
+    #[test]
+    fn a_missing_file_is_written() {
+        let file = File::new("missing");
+        let cold = device(&file.cache, &[4]);
+        assert_eq!(cold.pipeline_stats().cache, CacheStart::Empty);
+        assert!(file.written(&cold));
+        let warm = device(&file.cache, &[4]);
+        std::fs::remove_file(&file.path).expect("the file taken away");
+        assert!(file.written(&warm));
+    }
+
+    /// A file the device rejects is replaced, though it is of the length the device writes.
+    #[test]
+    fn a_rejected_cache_is_written() {
+        let file = File::new("rejected");
+        assert!(file.written(&device(&file.cache, &[4])));
+        let mut bytes = file.cache.load();
+        *bytes.last_mut().expect("a sealed cache") ^= 1;
+        std::fs::write(&file.path, bytes).expect("the file");
+        let device = device(&file.cache, &[4]);
+        assert_eq!(device.pipeline_stats().cache, CacheStart::Rejected);
+        assert!(file.written(&device));
+    }
+
+    /// A device that found what the file holds and made one pipeline more writes them all.
+    #[test]
+    fn a_grown_cache_is_written() {
+        let file = File::new("grown");
+        assert!(file.written(&device(&file.cache, &[4])));
+        let grown = device(&file.cache, &[4, 8]);
+        let stats = grown.pipeline_stats();
+        assert_eq!((stats.cache, stats.stage_hits), (CacheStart::Loaded, 1));
+        assert!(file.written(&grown));
     }
 }

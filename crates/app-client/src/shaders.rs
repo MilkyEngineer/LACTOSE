@@ -204,9 +204,9 @@ const REPARSE_POINT: u32 = 0x0400;
 /// only the user can write (D167), which this type does not check. Another who can write
 /// its directory chooses the bytes the driver is handed: `load` reads a regular file alone,
 /// opened without following a link or waiting on a FIFO, and `store` writes through a file
-/// it creates new. On Windows that writer can still stall `load`'s open, and perhaps
-/// `store`'s rename, without bound, by an oplock it holds on the file it planted; std offers
-/// no flag against it, and it is verification row 256's to close.
+/// it creates new. On Windows that writer can still stall the open of the cache, which both
+/// make, and perhaps `store`'s rename, without bound, by an oplock it holds on the file it
+/// planted; std offers no flag against it, and it is verification row 256's to close.
 pub struct PipelineCache {
     path: PathBuf,
 }
@@ -231,6 +231,8 @@ impl PipelineCache {
     /// Writes `bytes` to the file, through a file beside it renamed over it, so that a run
     /// cut short leaves the old bytes or the new and never a mixture. The file beside it is
     /// created new, under a name drawn for the call; a run cut short may leave it behind.
+    /// A file that holds `bytes` already, read as [`load`](Self::load) reads it, is left as it
+    /// is.
     ///
     /// # Errors
     ///
@@ -242,6 +244,11 @@ impl PipelineCache {
                 ErrorKind::ResourceExhausted,
                 format!("{}: {} bytes, past {MOST_BYTES}", self.path.display(), bytes.len()),
             ));
+        }
+        // Held to the file as it now stands and not to what `load` gave, so that one taken away
+        // or replaced since is written.
+        if read_bounded(&self.path).is_some_and(|held| held == bytes) {
+            return Ok(());
         }
         if let Some(parent) = self.path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(|error| io(&self.path, &error))?;
@@ -612,6 +619,24 @@ mod tests {
         cache.store(b"the second run's bytes").expect("the second store");
         assert_eq!(cache.load(), b"the second run's bytes");
         assert_eq!(names(&root.join("made")), ["pipeline-cache.bin"]);
+        std::fs::remove_dir_all(&root).expect("the test's directory removed");
+    }
+
+    /// A link at the cache's path is no file that holds the bytes, though what it names does:
+    /// the store replaces it, and leaves what it named.
+    #[test]
+    fn a_link_at_the_cache_is_replaced_though_its_target_holds_the_bytes() {
+        let root = directory("store-over-link");
+        let target = root.join("elsewhere.bin");
+        std::fs::write(&target, b"the device's bytes").expect("the link's target");
+        let path = root.join("pipeline-cache.bin");
+        if !link(&target, &path) {
+            return;
+        }
+        let cache = PipelineCache::at(&path);
+        cache.store(b"the device's bytes").expect("the store");
+        assert_eq!(cache.load(), b"the device's bytes");
+        assert_eq!(names(&root), ["elsewhere.bin", "pipeline-cache.bin"]);
         std::fs::remove_dir_all(&root).expect("the test's directory removed");
     }
 
