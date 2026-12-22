@@ -14,10 +14,11 @@ fn over(executor: &Executor, content: &Content) -> Streamer {
     driver(executor, content, StreamBudget::UNBOUNDED, None, StreamPace::Lockstep)
 }
 
-/// Every kind of step the driver makes, a hold held back at the gate for as long as the
+/// Every kind of step the driver makes, two holds held back at the gate for as long as the
 /// test polls ten times, a widening and an unload: each step ran on a `Background` worker,
 /// none on the test's thread, which polls the driver as a frame does. `hold_longest` is at
-/// least as long as the hold the gate held back, and `release_longest` is filled.
+/// least the time the test measured with both holds in the gate, and `release_longest` is
+/// filled.
 #[test]
 fn the_drivers_store_steps_run_on_background_workers_and_the_longest_are_kept() {
     let content = content(&[A, B]);
@@ -26,14 +27,26 @@ fn the_drivers_store_steps_run_on_background_workers_and_the_longest_are_kept() 
     let stats = driver.stats();
     assert_eq!((stats.hold_longest, stats.release_longest), (Duration::ZERO, Duration::ZERO));
 
-    // The two regions' holds wait at the gate until the eleventh poll.
+    // The two regions' holds wait at the gate for ten polls. A hold's time starts when a
+    // worker runs its task, any while after the request, so the least it can have taken is
+    // counted from both seen in the gate.
     let back = content.gate.hold_back();
-    let held = std::time::Instant::now();
+    let asked = std::time::Instant::now();
     driver.request(A, near(1));
     driver.request(B, near(1));
     let mut input = TickInput::default();
-    settle_after(&mut driver, &mut input, |polls| polls <= 10, || drop(back));
-    let held = held.elapsed();
+    wait_until(&mut driver, &mut input, || content.gate.held_back() == 2);
+    let both = std::time::Instant::now();
+    wait(&mut driver, &mut input, 10);
+    let least = both.elapsed();
+    drop(back);
+    settle(&mut driver, &mut input);
+    let most = asked.elapsed();
+    // Every hold so far began and ended inside `most`, and two of them lasted `least` or more.
+    let gated = driver.stats().hold_longest;
+    assert!(least >= Duration::from_millis(10), "{least:?}");
+    assert!(gated >= least, "{gated:?} of {least:?}");
+    assert!(gated <= most, "{gated:?} of {most:?}");
     accept(&mut driver, &input);
 
     // A widening's hold and its narrower's release; an unload's release.
@@ -59,11 +72,9 @@ fn the_drivers_store_steps_run_on_background_workers_and_the_longest_are_kept() 
         assert!(background, "{step} on {thread:?}");
     }
 
-    // Ten polls a millisecond apart passed before the holds were let in, so the longest
-    // took at least ten milliseconds, and no longer than the test waited.
+    // The widening's hold, a later one, took nothing from the longest.
     let stats = driver.stats();
-    assert!(stats.hold_longest >= Duration::from_millis(10), "{:?}", stats.hold_longest);
-    assert!(stats.hold_longest <= held, "{:?} of {held:?}", stats.hold_longest);
+    assert!(stats.hold_longest >= gated, "{:?} of {gated:?}", stats.hold_longest);
     assert!(stats.release_longest > Duration::ZERO);
 }
 
