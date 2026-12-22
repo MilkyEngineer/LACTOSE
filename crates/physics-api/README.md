@@ -267,7 +267,9 @@ system there. `app` orders any other exclusive `Stage::Post` system against
   it stands. So is one thawed, whose row's velocity the sync gives back. The row's was
   another solver's (a save's, a region's before its reload), or this one's from before the
   freeze, and `Velocity` is persistent, replicated and hashed: a row that kept it would part
-  the world from the one it was saved from until the body moves again. The rule goes no
+  the world from the one it was saved from until the body moves again. A proxy is such a body:
+  on the tick it enters a prediction world, before anything has swept it, its row reads zero
+  and not the server's velocity, as it reads the sweep's on every tick after. The rule goes no
   further. A fixed body, a collider alone and a body in a frozen region keep their rows'
   velocities unreported, the frozen dynamic one's for its thaw; and a velocity a game writes
   to a kinematic body the solver steps stays in the row until a step reports the body, or a
