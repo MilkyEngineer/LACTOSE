@@ -145,15 +145,6 @@ impl Body {
         }
     }
 
-    /// Called when what [`kind`](Self::kind) answers may have changed from `was`: a body
-    /// made kinematic sweeps to where it stands, so the next step reports it whatever
-    /// velocity it was given.
-    fn turned(&mut self, was: BodyType) {
-        if was != BodyType::Kinematic && self.kind() == BodyType::Kinematic {
-            self.target.get_or_insert(self.transform);
-        }
-    }
-
     fn inverse_mass(&self) -> Scalar {
         let mass = self.body.map_or(Scalar::ZERO, |body| body.mass);
         if mass > Scalar::ZERO { Scalar::ONE / mass } else { Scalar::ONE }
@@ -398,7 +389,11 @@ impl PhysicsBackend for Fake {
         {
             let was = held.kind();
             held.body = body.copied();
-            held.turned(was);
+            // Made kinematic, it sweeps to where it stands, so the next step reports it
+            // whatever velocity it was given.
+            if was != BodyType::Kinematic && held.kind() == BodyType::Kinematic {
+                held.target.get_or_insert(held.transform);
+            }
             held.awake = true;
         }
     }
@@ -454,9 +449,7 @@ impl PhysicsBackend for Fake {
         if let Some(held) = self.body_mut(key)
             && held.frozen != frozen
         {
-            let was = held.kind();
             held.frozen = frozen;
-            held.turned(was);
             held.awake = true;
         }
     }

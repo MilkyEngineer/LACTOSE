@@ -217,8 +217,8 @@ pub trait PhysicsBackend: Send + Sync + 'static {
     /// change included: a ragdoll going limp, or a prediction-world row claimed or
     /// released, which the sync hands as kinematic while unclaimed and as the row's type
     /// while claimed), `None` when the row lost the component and the entity is a fixed
-    /// collider now. The handle stays. The next step reports a body this makes kinematic
-    /// ([`step`](Self::step)).
+    /// collider now. The handle stays. The next step reports a body this makes kinematic,
+    /// unless it is frozen ([`step`](Self::step)).
     fn set_body(&mut self, key: StableKey, body: Option<&RigidBody>);
 
     /// Replaces the body's [`Collider`] likewise; `None` when the row lost the component.
@@ -230,7 +230,7 @@ pub trait PhysicsBackend: Send + Sync + 'static {
     fn set_transform(&mut self, key: StableKey, transform: &Transform);
 
     /// A [`Velocity`] row write. Ignored for a kinematic body, whose velocity the sweep
-    /// gives ([`step`](Self::step)).
+    /// gives, but for the row's velocity after a thaw ([`step`](Self::step)).
     fn set_velocity(&mut self, key: StableKey, velocity: &Velocity);
 
     /// Makes the body a fixed collider at its current pose, or makes it its declared type
@@ -305,18 +305,23 @@ pub trait PhysicsBackend: Send + Sync + 'static {
     /// the step-input rule refuses steps nothing (see "Validation" above).
     ///
     /// A kinematic body's velocity is the one its sweep gives, zero but for the rounding of
-    /// its pose where it stands, and never one it is given. So the first step after a body
-    /// is made kinematic reports it, moved or not, with the velocity it has, whatever
-    /// velocity it was given: a dynamic body, a fixed one or a collider alone that
-    /// [`set_body`](Self::set_body) makes so, and a kinematic one that
-    /// [`set_frozen`](Self::set_frozen) thaws. And so does the first step after a kinematic
-    /// body is put in with a velocity that is not zero ([`BodyDesc::velocity`]). Its row
-    /// may hold another solver's velocity, or this one's from before the change, of which
-    /// the backend is not told: a row that kept it would differ, until the body moves, from
-    /// the row of the world it was saved from or of one loaded from its own save. No other
-    /// velocity a body is given is reported for its own sake: not one put in with a fixed
-    /// body, a collider alone or a frozen body, which the solver holds at rest, nor one
-    /// written to a kinematic body the solver steps.
+    /// its pose where it stands, and never one it is given. So a step reports a kinematic
+    /// body whose row may hold another, moved or not, with the velocity it has:
+    ///
+    /// - The first step after [`set_body`](Self::set_body) makes a dynamic body, a fixed one
+    ///   or a collider alone kinematic, whatever velocity it was given: the backend is not
+    ///   told what its row holds. In a frozen region the thaw's rule holds instead.
+    /// - The first step after a kinematic body is put in with a velocity that is not zero
+    ///   ([`BodyDesc::velocity`]), or is thawed and the [`set_velocity`](Self::set_velocity)
+    ///   that follows the [`set_frozen`](Self::set_frozen) gives one.
+    ///
+    /// Such a velocity is another solver's, or this one's from before the freeze or the
+    /// change: a row that kept it would differ, until the body moves, from the row of the
+    /// world it was saved from or of one loaded from its own save. No other velocity a body
+    /// is given is reported for its own sake: not one put in with a fixed body, a collider
+    /// alone or a frozen body, which the solver holds at rest, nor one written to a
+    /// kinematic body the solver steps.
+    ///
     /// [`conformance::kinematic_velocity`](crate::conformance::kinematic_velocity) holds a
     /// backend to this.
     ///

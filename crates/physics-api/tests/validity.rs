@@ -64,6 +64,8 @@ enum Deviation {
     PutInUnreported,
     /// Does not report a kinematic body that stands as it is thawed.
     ThawUnreported,
+    /// Reports a kinematic body thawed with no velocity.
+    EveryThaw,
     /// Does not report a body that stands as `set_body` makes it kinematic, where it was
     /// put in with a type and a velocity of which this is true.
     MadeKinematicUnreported(fn(Option<BodyType>, Option<Velocity>) -> bool),
@@ -205,6 +207,11 @@ impl PhysicsBackend for Deviant {
     fn set_frozen(&mut self, key: StableKey, frozen: bool) {
         match self.deviation {
             Deviation::ThawUnreported if !frozen => drop(self.silent.insert(key)),
+            // The fake keeps what a frozen body is given, and reports it for its thaw.
+            Deviation::EveryThaw if !frozen => {
+                let moving = Velocity { linear: Vec3::Y, angular: Vec3::ZERO };
+                self.inner.set_velocity(key, &moving);
+            }
             // Reported for its thaw.
             Deviation::MadeKinematicUnreported(_) => drop(self.silent.remove(&key)),
             _ => {}
@@ -524,6 +531,7 @@ fn a_backend_that_reports_a_given_velocity_wrongly_fails_the_run() {
             "the step after a thaw: a kinematic body thawed is not reported once:",
             Deviation::ThawUnreported,
         ),
+        ("the step after a thaw: reported for no reason:", Deviation::EveryThaw),
         ("the first step: reported for no reason:", Deviation::EveryBodyPutIn),
         (
             "the first step: a kinematic body put in with a velocity is reported as",

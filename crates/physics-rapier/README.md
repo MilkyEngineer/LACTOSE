@@ -140,8 +140,8 @@ the backend does not canonicalise.
 
 - **Bodies.** Every body that was moving before the step or after it (awake and dynamic, or
   kinematic with a non-zero velocity), every body a write placed or swept, every body made
-  kinematic since the last step, from a dynamic or a fixed one, a collider alone or a frozen
-  one, and every kinematic body put into the solver since then with a velocity that is not
+  kinematic since the last step, from a dynamic or a fixed one or a collider alone, and
+  every kinematic body put into the solver or thawed since then with a velocity that is not
   zero: once, in key order. Rapier is never given that velocity; it waits in the
   bookkeeping, as the change of type does, and so in the bytes, for the step that reports
   the body. A body that came to rest in the step is reported once more, with its zero

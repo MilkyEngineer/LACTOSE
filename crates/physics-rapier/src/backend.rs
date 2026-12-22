@@ -79,8 +79,9 @@ struct Moved {
     placed: BTreeSet<Key>,
     /// Given a pose to sweep to: reported whatever the solver says of its activity.
     swept: BTreeSet<Key>,
-    /// Made kinematic, or put in so with a velocity that is not zero, whose rows may hold
-    /// one the solver does not: reported, so that they hold the sweep's (the trait's `step`).
+    /// Made kinematic, or put in or thawed so with a velocity that is not zero, whose rows
+    /// may hold one the solver does not: reported, so that they hold the sweep's (the
+    /// trait's `step`).
     made_kinematic: BTreeSet<Key>,
 }
 
@@ -582,7 +583,8 @@ impl Rapier {
                 body.set_linvel(vector(parked.linear), true);
                 body.set_angvel(vector(parked.angular), true);
             }
-            if new_type == RigidBodyType::KinematicPositionBased {
+            // Its row may keep a velocity the bookkeeping was never told; a thaw brings it.
+            if new_type == RigidBodyType::KinematicPositionBased && !held.frozen {
                 moved.made_kinematic.insert(key);
             }
             wake = true;
@@ -660,7 +662,8 @@ impl Rapier {
             }
         }
 
-        // A velocity write: ignored for a kinematic or fixed body, kept for a frozen one.
+        // A velocity write: ignored for a kinematic or fixed body, kept for a frozen one. The
+        // one that comes with a thaw is the row's, not a write.
         if let Some(Plain(velocity)) = entry.velocity.take() {
             if new_type == RigidBodyType::Dynamic {
                 let (linear, angular) = (vector(velocity.linear), vector(velocity.angular));
@@ -674,6 +677,11 @@ impl Rapier {
                 }
             } else if parks(&wanted) {
                 entry.parked = Some(Plain(velocity));
+            } else if held.frozen
+                && new_type == RigidBodyType::KinematicPositionBased
+                && velocity != Velocity::ZERO
+            {
+                moved.made_kinematic.insert(key);
             }
         }
 

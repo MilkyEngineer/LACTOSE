@@ -562,7 +562,8 @@ fn reports(when: &str, reported: &[BodyState], expected: &[Expected<'_>]) -> Res
 ///   a backend may report that rounding at every step.
 /// - Each put in with a velocity, a fixed body and a collider alone are not reported, nor in
 ///   a frozen region a dynamic body, two kinematic ones, a fixed one and a collider alone;
-///   nor are these last two as they are made kinematic there.
+///   nor are these last two as they are made kinematic there, nor a kinematic body thawed
+///   that no velocity is given.
 /// - Thawed and given its row's velocity, as the sync does, a kinematic body that stands is
 ///   reported once in the same way, the two made so in the frozen region among them; one
 ///   also given a pose is reported there with the velocity of that sweep, not the one it
@@ -589,7 +590,7 @@ pub fn kinematic_velocity(mut backend: Box<dyn PhysicsBackend>) -> Result<()> {
     let (solid, limp) = (Some(RigidBody::fixed()), Some(RigidBody::dynamic()));
     let [standing, spinning, still, bare, fixed, collider] = [0, 1, 2, 3, 4, 5].map(sphere);
     let [dynamic, frozen, swept, post, wall, block, resting] = [6, 7, 8, 9, 10, 11, 12].map(sphere);
-    let turned = sphere(13);
+    let [turned, unmoving] = [13, 14].map(sphere);
     let rows = [
         (standing, kinematic, Some(&given), false),
         (spinning, kinematic, Some(&turning), false),
@@ -605,6 +606,7 @@ pub fn kinematic_velocity(mut backend: Box<dyn PhysicsBackend>) -> Result<()> {
         (block, None, Some(&given), true),
         (resting, limp, None, true),
         (turned, kinematic, Some(&given), false),
+        (unmoving, kinematic, None, true),
     ];
     for (index, &(key, body, velocity, frozen)) in (0..).zip(&rows) {
         let transform = if key == turned { far } else { place(index) };
@@ -628,6 +630,7 @@ pub fn kinematic_velocity(mut backend: Box<dyn PhysicsBackend>) -> Result<()> {
         backend.set_frozen(key, false);
         backend.set_velocity(key, &given);
     }
+    backend.set_frozen(unmoving, false);
     let target = Transform::at(place(8).translation + Vec3::Y);
     backend.set_transform(swept, &target);
     let sweep = Velocity { linear: Vec3::Y / quiet(3, &[]).dt, angular: Vec3::ZERO };
