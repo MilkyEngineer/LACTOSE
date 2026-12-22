@@ -254,7 +254,7 @@ is compiled and added.
   directories; it leaves the archive and the kept bytes as they were, and the next call makes
   its archive anew. Past 64 MiB the error is `ResourceExhausted`, naming the size, at every call
   of that device, each of which writes the archive again: the caller keeps the file it has, and
-  each start compiles what that file lacks until the pipelines are fewer or the file is removed.
+  each start compiles what that file lacks until a device makes fewer pipelines.
 - **Against Apple's advice.** `MTLBinaryArchive.h` recommends against updating an archive at run
   time in a shipping app, for what damage, storage and errors kept in it then ask for, and for
   archives filled in development and shipped as an asset. This backend does it all the same:
@@ -266,7 +266,9 @@ is compiled and added.
 The archive's cost beside the compile, by the lane's probe on the M1: 0.5 to 0.9 ms to open one
 of 43 kB, 0.03 to 0.5 ms for a pipeline found, 0.06 ms to add one just made, and as much to add
 one again to a new archive, its code taken from the old; 8 to 18 ms to write one of 43 to 54 kB,
-0.5 s one of 3.6 MB and 0.8 s one of 6 MB.
+0.5 s one of 3.6 MB and 0.8 s one of 6 MB. A write of the lit renderer's 58 pipelines, 3.8 MB,
+takes 0.29 to 0.31 s with the new archive's making (three runs, the release build, load average
+8).
 
 ## The layer's threads
 
