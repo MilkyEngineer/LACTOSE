@@ -367,7 +367,9 @@ The terrain is drawn as one mesh that is a function of the latched camera alone,
   of the regions the client holds, not of the view.
 - **A camera no terrain is drawn from.** Where the camera's cell is beyond `CELL_MAX` on x
   or z either way, or the eye's offset is not finite or is beyond `EYE_MAX` on x or z either
-  way, `centre` is `None` and the stage writes every vertex outside the clip volume.
+  way, `centre` is `None`. The stage makes the same test, the offset's on its bits so that
+  no compiler's fast math decides it, and writes every vertex outside the clip volume. The
+  host's `centre` is tested so; no device test draws from such a camera.
 - **The eye's height is not read.** The mesh is the same from any height. A camera far above
   the ground draws triangles finer than it needs, and never a wrong one.
 
@@ -590,9 +592,9 @@ device, takes no lock and waits for nothing. It adds, in this order:
   nothing. A tile admitted later is carried by the first frame declared once its samples are
   staged, as before.
 - **The imports.** The tiles buffer is `Exclusive`, on the graphics queue, with `last`
-  `ShaderRead` and no `ready`: from `Undefined` in the first frame that names it and in the
-  first after `torn`, which keeps its bytes on the one queue it is used on, and from
-  `ShaderRead` otherwise. The staging buffer is the same with `CopySource`. Both passes are
+  `ShaderRead` and no `ready`: from `Undefined` in the first frame that names it, and in the
+  first after `torn` or after a frame ended by neither call, which keeps its bytes on the
+  one queue it is used on, and from `ShaderRead` otherwise. The staging buffer is the same with `CopySource`. Both passes are
   the graphics role's, so the tiles buffer never reaches a second queue.
 - **A frame carries what was owed when its `geometry` was called.** `geometry` stores that
   in the declared word, and `submitted` reads it. An `admit` or a `release` between a
@@ -635,15 +637,14 @@ device, takes no lock and waits for nothing. It adds, in this order:
   a submit, so a torn frame cannot have changed it. So a tile carried before the torn frame
   stays drawn, and nothing is staged twice.
 - **What the torn frame's rule rests on**: the next frame's copy is ordered after whatever
-  ran of the torn frame's. The next frame imports the tiles buffer from `Undefined`, which
-  orders nothing before it. The order holds where the torn frame's copy and its geometry
-  pass are in one submit, as they are while both are the graphics role's and no pass on
-  another queue falls between them: the copy's closing transition to `ShaderRead` then
-  orders it before every later use of the buffer on that queue. It holds too where an
-  execution dependency orders the torn frame's work before the next frame's first import
-  of the buffer. A pass of a later provider on its own queue, declared between the copy and
-  the geometry pass, would split the submit, and then neither holds; that dependency is the
-  render graph's rule to give, and this crate does not change it.
+  ran of the torn frame's. The next frame imports the tiles buffer from `Undefined`, to
+  which `lactose-rhi-api` gives a source scope of every earlier command and write on its
+  queue (`crates/rhi-api/README.md`, a transition from `Undefined`), so its copy follows
+  whatever ran of the torn frame's submits, in one submit or several. The buffer is on one
+  queue, so no dependency between queues is owed for it. That the copy and the geometry
+  pass are one submit while both are the graphics role's is held too
+  (`provider::the_copy_and_the_geometry_pass_are_one_submit`), and the rule does not rest
+  on it.
 - **A frame ended by neither call** is ended by the next `geometry`, which owes again
   everything the earlier frame's copy was to carry, the empty table with it where that copy
   was to carry it: the next frame's copy is computed as any frame's is, from what the
@@ -838,14 +839,17 @@ no terrain, and `characters` composes the two.
 
 ### Costs
 
-What one region's terrain costs, for `memory-m3` and `budgets`. The bytes are the formats';
-the compressed bytes, the counts and the times were measured by this lane on value noise of
-the stated shape ("The scene"), whose corners were a hash of their cell and not the draws of
-stream `terrain.height` under the scene's seed, in a scratch program that is not checked in,
-on an Apple M1 at a load of about 9, the best of three runs. On the sixteen regions of the
-scene `terrain`, the count of each region timed alone took a median of 157.3 ms and a worst of
-170.8 ms in release, and 218.5 ms and 241.3 ms at the dev profile (`docs/verification.md`, the
-density count's row).
+What one region's terrain costs, for `memory-m3` and `budgets`. The bytes are the formats'.
+The table's compressed bytes, counts and times, and the estimates of the first point below,
+are lane `terrain-design`'s: measured on value noise of the stated shape ("The scene"),
+whose corners were a hash of their cell and not the draws of stream `terrain.height` under
+the scene's seed, in a scratch program that is not checked in, on an Apple M1 at a load of
+about 9, the best of three runs. The count's times on the scene and the draw's are lane
+`terrain-impl`'s: on the sixteen regions of the scene `terrain`, the count of each region
+timed alone took a median of 157.3 ms and a worst of 170.8 ms in release, and 218.5 ms and
+241.3 ms at the dev profile at a load of about 2, a figure that moves with the machine's load
+by about 40% (306.8 ms and 335.8 ms at load averages of 3.27 4.88 4.68)
+(`docs/verification.md`, the density count's row).
 
 | A region of | 128 m | 256 m |
 |---|---|---|
@@ -871,16 +875,20 @@ density count's row).
   128 m with a table of 4 and 4 staging slots are 1,065,280 and 266,576 bytes. A terrain
   under `field-500k` with every region held, 144 tiles of 256 m with a table of 16 and 4
   staging slots, is 38,048,320 and 1,060,944 bytes.
-- **The draw** is 589,824 vertex invocations a frame, each reading one entry and three
+- **The draw** is 589,824 vertex invocations a frame, each reading three entries and three
   samples, and at most 155,648 triangles rasterised. Its time is the frame's GPU time with
   the terrain against the same frame without it, by `MetalDevice::gpu_time` of the frame's
   points or `Timestamps` in submits of their own around the frame, never inside the geometry
   pass, where under MoltenVK a timestamp reads the encoder's end. Measured on the M1 by
   `device::the_draw_s_time_in_the_frame` with no validation, a lit frame of 1920 by 1080
   from level 0's eye with the sixteen regions resident, the medians of 60 warm frames: 0.81
-  ms on native Metal (1.48 against 0.67), 4.76 ms under MoltenVK (5.82 against 1.06) and
-  1.99 ms under KosmicKrisp (2.85 against 0.86) (`docs/verification.md`, the terrain's
-  draw's row). `measure-m3` records it beside the frame's.
+  ms on native Metal (1.48 against 0.67). The Vulkan figures are upper bounds, since the
+  pair of timestamps brackets the latch, MoltenVK's encoding of the frame on the host and any
+  idle of the queue besides the draw: medians of 4.76 ms under MoltenVK (5.82 against 1.06)
+  and 1.99 ms under KosmicKrisp (2.85 against 0.86), and the least frames with the terrain,
+  2.20 ms and 2.19 ms, about 1.1 ms and 1.3 ms over the medians without it, the tighter
+  figures to steer by (`docs/verification.md`, the terrain's draw's row). `measure-m3`
+  records it beside the frame's.
 
 ### Determinism
 
@@ -931,11 +939,14 @@ rules:
 
 ## Proof
 
-The facade's own proof is that it compiles: `src/lib.rs`'s static assertions (the provider
+Some rules are held at compile time: `src/lib.rs`'s static assertions (the provider
 `Send + Sync + 'static` and a `RenderFeature`; each record's size and offsets; the pipeline
-count within the 96; the lattice's bounds) and `tests/consumers.rs`. Every other rule is
-owed by the lane and the test named here. A lane that names a test otherwise says so in its
-hand-back.
+count within the 96; the lattice's bounds), and `tests/consumers.rs`, which pins the surface
+in the shapes each consumer writes against it. Every other rule is held by the test named
+here: the rows of `terrain-impl` by its tests in this crate, `lactose-cook` and
+`lactose-scene-gen`, and the device rows by `tests/device.rs` under `cargo xtask gpu`; the
+rows of a later lane are owed by that lane, which says so in its hand-back if it names a
+test otherwise.
 
 | Rule | Lane, and where | Test |
 |---|---|---|

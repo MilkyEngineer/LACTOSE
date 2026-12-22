@@ -988,11 +988,12 @@ impl RenderFeature for Between {
     }
 }
 
-/// What the torn frame's rule rests on (`README.md`): in a renderer's frame, under each
-/// queue layout, the terrain's copy and the geometry pass are in one submit, so the copy's
-/// closing transition orders it before every later use of the tiles buffer on that queue.
-/// A provider registered after the terrain whose compute pass falls between them splits
-/// the submit where compute has a queue of its own, as the README says it does.
+/// In a renderer's frame, under each queue layout, the terrain's copy and the geometry pass
+/// are in one submit, so the copy's closing transition orders it before every later use of
+/// the tiles buffer on that queue. A provider registered after the terrain whose compute
+/// pass falls between them splits the submit where compute has a queue of its own. What the
+/// torn frame's rule rests on (`README.md`) is the `Undefined` import, in one submit or
+/// several; this holds the frame's shape besides.
 #[test]
 fn the_copy_and_the_geometry_pass_are_one_submit() {
     let paths = [QueuePath::Shared, QueuePath::Own];
