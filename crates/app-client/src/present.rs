@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use lactose_app::{Finished, PresentReport, PresentSide, TARGETS};
+use lactose_app::{Finished, PresentReport, PresentSide, SHED_DEPTH, TARGETS};
 use lactose_core::{Error, ErrorKind, Result};
 use lactose_rhi_api::{
     Acquired, AddressMode, ColourAttachment, ColourTargetDesc, Cull, Device, DisplayTime, Encoder,
@@ -73,24 +73,36 @@ fn on<S>(state: S, queue: QueueRole) -> StateOn<S> {
     StateOn { state, queue }
 }
 
+/// The presents [`Waiting`] keeps, at most: past it the oldest is let go. A swapchain with a
+/// source of display times reports none for as long as the display takes none, which on native
+/// Metal is as long as other windows cover the client's. The frame reads the count against
+/// `SHED_DEPTH` alone, and at most [`ENCODERS`] of those kept are unfinished, so any bound that
+/// holds the assertion below changes no decision of the frame's.
+const KEPT: usize = 64;
+
+const _: () = assert!(KEPT >= SHED_DEPTH as usize + ENCODERS);
+
 /// The present side's count, `PresentReport::waiting` (`crates/app/README.md`, "The shedding
-/// rule"): of the presents made before a call, those finished on the device and not named
-/// displayed, neither they nor a later one, by the swapchain's display-time report.
-#[derive(Default, Debug)]
+/// rule"): of the newest [`KEPT`] presents made before a call, those finished on the device and
+/// not named displayed, neither they nor a later one, by the swapchain's display-time report.
+#[derive(Debug)]
 struct Waiting {
     /// The presents made and not yet known displayed, each with the value its `read`
-    /// signals, oldest first.
+    /// signals, oldest first, [`KEPT`] at most.
     made: VecDeque<(PresentId, u64)>,
 }
 
 impl Waiting {
-    /// No present made.
+    /// No present made, with room for all that are kept, so that no present allocates.
     fn new() -> Self {
-        Self::default()
+        Self { made: VecDeque::with_capacity(KEPT) }
     }
 
     /// The present `present` was made, its read signalling `read` on the side's timeline.
     fn presented(&mut self, present: PresentId, read: u64) {
+        if self.made.len() == KEPT {
+            self.made.pop_front();
+        }
         self.made.push_back((present, read));
     }
 
@@ -669,9 +681,11 @@ fn warn(what: &str, error: &lactose_core::Error) {
 mod tests {
     use std::time::Instant;
 
+    use lactose_app::SHED_DEPTH;
+    use lactose_core::hash::xxh64;
     use lactose_rhi_api::{DisplayTime, PresentId};
 
-    use super::Waiting;
+    use super::{ENCODERS, KEPT, Waiting};
 
     fn shown(present: u64) -> DisplayTime {
         DisplayTime { present: PresentId(present), shown: Instant::now() }
@@ -740,6 +754,87 @@ mod tests {
         // An id below every kept one changes nothing.
         assert_eq!(waiting.take(true, &[shown(6)], 2), Some(2));
         assert_eq!(waiting.kept(), 2);
+    }
+
+    /// A display that takes nothing for a minute at 60 Hz: the count climbs to `KEPT` and stays
+    /// there, and no more presents are kept. The first report then names the third newest
+    /// present, late, and the count is the two after it: those kept are the newest.
+    #[test]
+    fn presents_no_report_names_are_kept_to_a_bound_and_one_late_report_brings_the_count_down() {
+        let mut waiting = Waiting::new();
+        let room = waiting.made.capacity();
+        for k in 1..=3_600_u64 {
+            let count = waiting.take(true, &[], k - 1).expect("a count");
+            let before = usize::try_from(k - 1).expect("small");
+            assert_eq!(count as usize, before.min(KEPT), "call {k}");
+            waiting.presented(PresentId(k), k);
+            assert!(waiting.kept() <= KEPT, "{} kept after present {k}", waiting.kept());
+        }
+        assert_eq!(waiting.made.capacity(), room, "a present allocated");
+        assert_eq!(waiting.take(true, &[shown(3_598)], 3_600), Some(2));
+        assert_eq!(waiting.kept(), 2);
+    }
+
+    /// Every present not known displayed, with no bound: the count `Waiting` stands for.
+    #[derive(Default)]
+    struct Unbounded(Vec<(u64, u64)>);
+
+    impl Unbounded {
+        fn take(&mut self, displayed: &[DisplayTime], reached: u64) -> usize {
+            let newest = displayed.iter().map(|time| time.present.0).max().unwrap_or(0);
+            self.0.retain(|&(present, _)| present > newest);
+            self.0.iter().filter(|&&(_, read)| read <= reached).count()
+        }
+    }
+
+    /// The frame reads the count against `SHED_DEPTH` alone, and there the bounded count and
+    /// one with no bound agree at every call: over runs drawn from a seed, with stretches in
+    /// which the display takes nothing, reports lost and reports late by up to six calls, and
+    /// up to `ENCODERS` reads unfinished as a call begins.
+    #[test]
+    fn the_bound_changes_no_reading_of_the_count_against_the_depth() {
+        let encoders = u64::try_from(ENCODERS).expect("small");
+        let depth = SHED_DEPTH as usize;
+        let (mut at_depth, mut below, mut past) = (0, 0, 0);
+        for seed in 0..200_u64 {
+            let mut drawn = 0_u64;
+            // A number below `n`.
+            let mut draw = |n: u64| {
+                drawn += 1;
+                xxh64(&drawn.to_le_bytes(), seed) % n
+            };
+            let (mut bounded, mut unbounded) = (Waiting::new(), Unbounded::default());
+            // The reports to come, each with the call it comes at, and what is left of the
+            // stretch of calls whose presents have none.
+            let mut coming: Vec<(u64, u64)> = Vec::new();
+            let mut covered = 0_u64;
+            let mut reached = 0;
+            for call in 1..=1_500_u64 {
+                let reports: Vec<DisplayTime> =
+                    coming.iter().filter(|(at, _)| *at == call).map(|&(_, k)| shown(k)).collect();
+                coming.retain(|(at, _)| *at > call);
+                // Presents 1 to `call - 1` are made, and a timeline never falls.
+                reached = (call - 1).saturating_sub(draw(encoders + 1)).max(reached);
+                let count = bounded.take(true, &reports, reached).expect("a count");
+                let whole = unbounded.take(&reports, reached);
+                assert_eq!(count >= SHED_DEPTH, whole >= depth, "seed {seed}, call {call}");
+                *(if whole >= depth { &mut at_depth } else { &mut below }) += 1;
+                past += usize::from(whole > KEPT);
+                bounded.presented(PresentId(call), call);
+                unbounded.0.push((call, call));
+                if covered == 0 && draw(200) == 0 {
+                    covered = draw(300);
+                }
+                if covered > 0 {
+                    covered -= 1;
+                } else if draw(8) != 0 {
+                    coming.push((call + 1 + draw(6), call));
+                }
+            }
+        }
+        // The runs reach what they are for: both readings, and counts past the bound.
+        let each = [at_depth, below, past];
+        assert!(each.iter().all(|&calls| calls > 10_000), "{each:?}");
     }
 }
 

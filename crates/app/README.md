@@ -1436,8 +1436,9 @@ the row on the keeper's timed wait on Windows)
     on that floor meets the drop alone. The run at a depth of two under drift shows it:
     one shed, at 10 s, and then the latch 32.4 to 65.2 ms old at the display, 52.6 ms at
     the median, which is the drop's own figure. A count that stays at the depth because
-    the reports stopped sheds once as well, and then grows with each call; a window
-    resized at every frame may be that case under MoltenVK, by its source and not by a run
+    the reports stopped sheds once as well, and then grows with each call to the present
+    side's bound, where it has one, and sheds nothing more; a window resized at every
+    frame may be that case under MoltenVK, by its source and not by a run
     ("What D162 asks of other crates", *A present the display never took*). A frame
     dropped for a call in flight leaves the same gap as a shed frame and sets the same
     pass-over, once that call's report is in, and so does every other frame that queues no
@@ -2277,12 +2278,12 @@ Without the third no frame is shed and `frame-pace` has no age at the display.
     for an image whose swapchain is gone (`MVKImage.mm`, `endPresentation`). The count
     covers such a present once a later id is reported. Through a live resize that replaces
     the swapchain at every frame none may be until the resize ends, so the count climbs,
-    one frame is shed, the count grows with each call after it, and `frame-pace` has no
-    ages for those frames. That is read from the source and is suspected: no run has made
-    the resize. Two answers were named and neither is asked for: a backend that reads a
-    replaced swapchain's reports before it destroys it, once its presents complete, which
-    is this lane's; or a count that takes every present made before the last `resize` as
-    displayed, which is the binary's present side's.
+    one frame is shed, the count grows with each call after it to the present side's
+    bound, and `frame-pace` has no ages for those frames. That is read from the source
+    and is suspected: no run has made the resize. Two answers were named and neither is
+    asked for: a backend that reads a replaced swapchain's reports before it destroys it,
+    once its presents complete, which is this lane's; or a count that takes every present
+    made before the last `resize` as displayed, which is the binary's present side's.
   - *The time is on the host's monotonic clock,* in a form the caller can compare with an
     `Instant` it read. An `Instant` cannot be made from a raw clock value, so the form is
     the lane's: an offset from an `Instant` the backend read beside the driver's clock,
