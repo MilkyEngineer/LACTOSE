@@ -1014,9 +1014,9 @@ fn log_scene(render: &dyn RenderSide) {
 }
 
 /// Writes `device`'s pipeline cache once the renderer's pipelines are made, where the file does
-/// not hold its bytes already: a device that found every pipeline there leaves it as it is. A
-/// cache that cannot be written costs the next run its pipelines' time and nothing else. How
-/// the device's pipelines started is logged.
+/// not hold its bytes already: where the driver gives back the bytes it was given, a device that
+/// found every pipeline there leaves it as it is. A cache that cannot be written costs the next
+/// run its pipelines' time and nothing else. How the device's pipelines started is logged.
 fn store_cache(device: &dyn Device, cache: &PipelineCache) {
     tracing::info!(target: LOG_TARGET, "{:?}", device.pipeline_stats());
     if let Err(error) = device.pipeline_cache().and_then(|bytes| cache.store(&bytes)) {

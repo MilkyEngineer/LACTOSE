@@ -76,14 +76,17 @@ where only the user can write. This crate does not yet see to that: the file res
 working directory or where `--cache` puts it, and the crate checks neither the directory's
 owner nor who else can write it (D167; verification row 256). A writer of that directory
 still chooses the bytes the driver is handed. The crate reads a regular file alone, of at
-most 64 MiB, opened without following a link at the path or waiting on a FIFO, and checked
-as opened; and it writes through a file it creates new beside the cache, under a name drawn
-for each store, and renames that over the cache (the row on `PipelineCache`). A store reads
-the file first and leaves it as it is where it holds the device's bytes already: so a start
-that finds every pipeline in it writes nothing, while a file that is missing, cannot be read,
-was rejected or lacks a pipeline is written. On Windows that writer can still stall either
-read's open, and perhaps the rename, without bound, by an oplock it holds on the file it
-planted; std offers no flag against it, and row 256 owns it.
+most 64 MiB, opened without following a link at the path or waiting on a FIFO, and checked as
+opened; and it writes through a file it creates new beside the cache, under a name drawn for
+each store, and renames that over the cache (the row on `PipelineCache`). A store reads the
+file first and leaves it as it is where it holds the device's bytes already. On
+`lactose-rhi-null` and native Metal a start that finds every pipeline in the file gets those
+bytes back and writes nothing. A Vulkan driver need not give them back: under MoltenVK, and
+under KosmicKrisp with the scene's stages, a start that hit every stage got other bytes, so
+there each start writes the file. A file that is missing, cannot be read, was rejected or
+lacks a pipeline is written. On Windows that writer can still stall either read's open, and
+perhaps the rename, without bound, by an oplock it holds on the file it planted; std offers
+no flag against it, and row 256 owns it.
 Paced, the run ends when the window is closed or after `N` seconds. `--time-scale` sets the
 world's time scale in thousandths before the first frame (`Server::set_time_scale`): each
 frame starts at a tick's deadline, so it sets the frames' rate too. `--minimised` asks the
