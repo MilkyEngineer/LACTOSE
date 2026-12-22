@@ -349,6 +349,7 @@ fn the_walkers_walk_the_cooked_terrain_for_600_ticks() {
         assert_eq!(world.region_mode(region()), Some(RegionMode::Simulated));
         let physics = world.service::<Physics>().unwrap();
         assert!(physics.collision(region()).is_some(), "the collision is bound at {tick}");
+        assert_eq!(physics.collision_region(collision_key(region())), Some(region()));
         let written = &world.service::<Written>().unwrap().0;
         let now = walkers(world);
         assert_eq!(now.len(), WALKERS as usize);
@@ -359,7 +360,6 @@ fn the_walkers_walk_the_cooked_terrain_for_600_ticks() {
             let root = world.get::<Transform>(key).unwrap().translation;
             let bits = |v: Vec3| [v.x, v.y, v.z].map(Scalar::to_canonical_bits);
             assert_eq!(bits(root), bits(written[&key]), "{index} at {tick}: the mover's write");
-            assert_eq!(walker.misses, 1, "walker {index} at {tick}: the miss before the count");
 
             let cycle_tick = walker.cycle_tick(tick);
             let walking = cycle_tick < walk::WALK_TICKS;
@@ -406,9 +406,9 @@ fn the_walkers_walk_the_cooked_terrain_for_600_ticks() {
     content.executor.shutdown();
 }
 
-/// Holds the walker's row whole, its root inside the walkers' square and within the bound of
-/// the heights, and the ground under it its region's collision. Returns its distance from the
-/// heights in the bound's units.
+/// Holds the walker's row whole, its root inside the walkers' square, its ray on its region's
+/// collision at every tick but the first, and its root within the bound of the heights.
+/// Returns its distance from the heights in the bound's units.
 fn check_root(
     tile: &HeightTile,
     bound: &Bound,
@@ -427,7 +427,6 @@ fn check_root(
     assert!(whole, "walker {index}'s row");
     let physics = world.service::<Physics>().unwrap();
     assert!(physics.is_body(key), "walker {index} is a body");
-    assert_eq!(physics.collision_region(collision_key(region())), Some(region()));
 
     let root = world.get::<Transform>(key).unwrap().translation;
     let edges = Walkers::CELL.map(|cell| {
@@ -436,6 +435,7 @@ fn check_root(
     });
     let inside = edges[0].contains(&root.x) && edges[1].contains(&root.z);
     assert!(inside, "walker {index} left the square: {root:?}");
+    assert_eq!(walker.misses, 1, "walker {index}: the one miss, before the count");
     let units = bound.units(tile, root);
     let limit = Scalar::from_i32(Bound::UNITS);
     assert!(units <= limit, "walker {index} is {units:?} units off the heights at {root:?}");
