@@ -1136,9 +1136,10 @@ fn compared(
 }
 
 /// How far the motion across a render cell may be from the host's, in NDC, beyond one in a half
-/// float's last place: 2^-18, under a ten-thousandth of a pixel. The host's point moved by the
-/// cells' difference is rounded to `f32` again, where the stage's earlier position is exact
-/// at the lattice, and near zero a half float's last place is far finer than that rounding.
+/// float's last place: 2^-18. The host's moved point and the stage's two clip positions, a
+/// cell apart, round independently, so near zero they differ by many half-float units; 2^-18,
+/// about five times the largest such difference seen, is under two ten-thousandths of a pixel
+/// (1.83e-4 on x and 1.22e-4 on y at 96 by 64).
 const ACROSS_CELLS: f64 = 1.0 / 262_144.0;
 
 /// A half float's bits as its value.
@@ -1156,6 +1157,8 @@ fn half(bits: u16) -> f64 {
 /// The frame of `orbit` after a frame of `before`'s view: its motion target against
 /// `MotionView::motion` of each compared pixel's point from `before`'s camera, within one in
 /// a half float's last place on each axis, or across a render cell within [`ACROSS_CELLS`].
+/// It prints the largest difference in the last place, and the largest in NDC of those held
+/// to [`ACROSS_CELLS`].
 ///
 /// The reference's points are relative to the later camera's cell, and each is moved by the
 /// cells' difference before the earlier camera's matrix takes it, so a motion across a render
@@ -1188,7 +1191,7 @@ fn motion_compared(what: &str, gpu: &Gpu<'_>, tiles: &Tiles, before: &ViewData, 
                 "{what}: pixel {at}'s motion {got:?}, the host's {want:?}"
             );
             worst = worst.max(off);
-            if apart > farthest {
+            if off > 1 && apart > farthest {
                 farthest = apart;
             }
         }

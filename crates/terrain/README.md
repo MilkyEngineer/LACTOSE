@@ -594,8 +594,9 @@ device, takes no lock and waits for nothing. It adds, in this order:
 - **The imports.** The tiles buffer is `Exclusive`, on the graphics queue, with `last`
   `ShaderRead` and no `ready`: from `Undefined` in the first frame that names it, and in the
   first after `torn` or after a frame ended by neither call, which keeps its bytes on the
-  one queue it is used on, and from `ShaderRead` otherwise. The staging buffer is the same with `CopySource`. Both passes are
-  the graphics role's, so the tiles buffer never reaches a second queue.
+  one queue it is used on, and from `ShaderRead` otherwise. The staging buffer is the same
+  with `CopySource`. Both passes are the graphics role's, so the tiles buffer never reaches a
+  second queue.
 - **A frame carries what was owed when its `geometry` was called.** `geometry` stores that
   in the declared word, and `submitted` reads it. An `admit` or a `release` between a
   frame's `geometry` and its end is the next frame's.
@@ -799,8 +800,10 @@ seen at a grazing angle, so each level is given a view of its own.
   frames at level 0 whose pivot moves 0.1 m along z from 31.95 m, over the boundary between
   render cells 0 and 1, so that the two cameras' cells differ: the host moves the point by
   the cells' difference before the earlier camera takes it, and the motion read back is the
-  host's within one unit of a half float or within 2^-18 in NDC, since that point is rounded
-  again where the stage's is exact at the lattice.
+  host's within one unit of a half float or within 2^-18 in NDC. The host's moved point and
+  the stage's two clip positions, a cell apart, round independently, so near zero they differ
+  by many half-float units; 2^-18, about five times the largest such difference seen, is
+  under two ten-thousandths of a pixel (1.83e-4 on x and 1.22e-4 on y at 96 by 64).
 - **The mutations it fails**: a vertex a pixel off (the comparison, and the neighbours'
   assertion); a level dropped (that level's counts); the region's entry ignored, every quad
   reading one tile (the regions' pixels); the winding reversed (the frames from above draw

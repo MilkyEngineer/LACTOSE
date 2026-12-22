@@ -637,8 +637,10 @@ The static block is the first part. Lane `cook-collision` adds a region's collis
 (D174, "The collision kind" below): a module `src/region/collision.rs` whose part names its
 asset `collision_name(region)` and returns none for a region with no static collision, and its
 entry after the block's, and lane `terrain-impl` the tile so, `src/region/tile.rs`, its entry
-after the collision's. A part that needs the region's bounds, as the tile does, reads the cell
-and the side, and the step is not changed for it.
+after the collision's. That order is also the order in which a region's parts' refusals are
+reported: the step cooks the parts in it and stops at the first refusal. A part that needs
+the region's bounds, as the tile does, reads the cell and the side, and the step is not
+changed for it.
 What a part needs of a mesh's source beyond what `CookedMesh` holds, as the collision needs a
 source's export, it adds to `CookedMesh` where the `.gltf` sources are cooked.
 What a part needs of the scene source beyond the region's placements, as the collision needs
