@@ -217,6 +217,10 @@ is checked first (the README's "The swapchain"):
   none of the calls below is reached. The device's class does not tell: with both validators on
   it is API validation's. `an_archive_is_neither_opened_nor_serialised_under_shader_validation`
   hands such a device a real archive.
+- **The identity's getters.** `NSProcessInfo`'s `processInfo` and `operatingSystemVersionString`,
+  which any thread may read; and `MTLDevice`'s `architecture` (macOS 14), asked only of a device
+  that answers the selector (`raw::architecture`), and its `name`. An older system's identity
+  has an empty last part.
 - **The directory.** `confstr` is called twice for the per-user temporary directory, with a null
   buffer of no bytes for the length and with a live buffer of that length, and its value is read
   up to the first NUL inside it. The directory is then checked by its own metadata, no link
