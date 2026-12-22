@@ -1,5 +1,6 @@
 //! `lactose-app-client`'s one test target (D150): each file beside this one is a module of it,
-//! named after the file. `protocol`, the runner's module, is declared once here.
+//! named after the file. `protocol`, the runner's module, and `shared`, what this target shares
+//! with `lactose-renderer`'s, are declared once here.
 
 #![forbid(unsafe_code)]
 
@@ -14,6 +15,9 @@
 )]
 #[allow(dead_code, reason = "the runner's module as written; a test uses what it needs")]
 mod protocol;
+
+#[path = "../../renderer/tests/shared/mod.rs"]
+mod shared;
 
 mod capacities;
 mod extract;

@@ -38,8 +38,9 @@ use lactose_scene_gen::Character;
 use lactose_task::JobContext;
 
 use super::cooked;
-use super::cull::{handle, on, plain, position, run, skinned};
+use super::cull::run;
 use crate::common::{PATIENCE, REGION, TARGET, key, world_pass};
+use crate::shared::field::{handle, on, plain, position, skinned};
 
 /// The target of the frames that read the G-buffer: small, as `device::gbuffer`'s is.
 const EXTENT: Extent = Extent { width: 64, height: 64 };
@@ -1664,8 +1665,9 @@ fn the_pre_pass_s_gpu_time_for_256_walkers() {
     use lactose_rhi_metal::MetalDevice;
 
     use super::Kept;
-    use super::cull::{Fillers, Pace, filled, filler_pipeline};
     use crate::common::{executor, in_job};
+    use crate::shared::band::Pace;
+    use crate::shared::filled::{Fillers, filled, filler_pipeline};
 
     const TEST: &str = "the_pre_pass_s_gpu_time_for_256_walkers";
     const WALKERS: u32 = 256;

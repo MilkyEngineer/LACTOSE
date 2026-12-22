@@ -9,14 +9,11 @@
 pub mod logged;
 
 use std::collections::BTreeMap;
-use std::num::NonZeroU64;
-use std::ops::Range;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
 
 use lactose_asset_api::{AssetId, AssetRef};
-use lactose_core::{NetId, PlayerId, Result, StableKey, Tick};
-use lactose_ecs::{ClaimedBy, RegionConfig, RegionId, RegionMode, World, WorldKind};
+use lactose_core::{PlayerId, Result, StableKey, Tick};
+use lactose_ecs::{ClaimedBy, RegionConfig, RegionMode, World, WorldKind};
 use lactose_math::render::RenderPosition;
 use lactose_math::{Scalar, Vec3};
 use lactose_physics_api::Transform;
@@ -29,19 +26,14 @@ use lactose_renderer::{
     SceneInstance, StagingRow, shader,
 };
 use lactose_rhi_api::{
-    Capabilities, ConstantSlot, ConstantType, CookedShader, Device, DeviceRequest, Format, Message,
+    Capabilities, ConstantSlot, ConstantType, CookedShader, Device, DeviceRequest, Message,
     MessageSink, QueueRole, ShaderStage, ShaderTarget, Submit, TimelineHandle, TimelinePoint,
 };
 use lactose_rhi_null::NullDevice;
 use lactose_sim::{Simulation, SimulationBuilder, TickInput, TypeTable};
-use lactose_task::{Executor, GraphBuilder, GraphNode, JobContext};
+use lactose_task::Executor;
 
-/// The longest a test waits for a point or its job.
-pub const PATIENCE: Duration = Duration::from_secs(20);
-
-pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
+pub use crate::shared::{PATIENCE, REGION, TARGET, executor, in_job, key, lock, world_pass};
 
 pub(crate) struct Silent;
 
@@ -66,9 +58,6 @@ pub fn null_of(capabilities: Capabilities) -> Arc<dyn Device> {
     };
     Arc::new(NullDevice::new(request, capabilities).expect("a null device"))
 }
-
-/// The colour target's format every test uses.
-pub const TARGET: Format = Format::Rgba8Unorm;
 
 /// A cooked shader null takes: the smallest SPIR-V module null reads, with the reflection
 /// the renderer's interface asks of `stage`.
@@ -106,10 +95,6 @@ pub fn null_shaders() -> [CookedShader; 3] {
 
 // ---- Keys, rows and passes ----
 
-pub fn key(n: u64) -> StableKey {
-    StableKey::Net(NetId::runtime(NonZeroU64::new(n).expect("non-zero")).expect("a key"))
-}
-
 /// A placement `x` metres along x from the origin cell's centre.
 pub fn placed(x: f32) -> RenderTransform {
     RenderTransform {
@@ -126,20 +111,6 @@ pub fn row(n: u64, x: f32) -> InstanceRow {
         transform: placed(x),
         no_interpolate: false,
     }
-}
-
-/// One pass of a world, written through a sink of the test's own.
-pub fn world_pass(
-    renderer: &Renderer,
-    kind: WorldKind,
-    tick: Tick,
-    full: bool,
-    rows: &[InstanceRow],
-) {
-    let mut sink = renderer.sink();
-    sink.begin(ExtractPass { kind, tick, full });
-    sink.write(rows);
-    sink.end();
 }
 
 /// The timeline a test ends its frames on, and its last value.
@@ -353,12 +324,7 @@ pub fn scatter(
 
 // ---- A world with extract placed ----
 
-pub const REGION: RegionId = RegionId(1);
 pub const PLAYER: PlayerId = PlayerId(1);
-
-pub fn executor(workers: u32) -> Executor {
-    Executor::builder().frame_workers(workers).background_workers(1).build().expect("an executor")
-}
 
 /// A world of `kind` as `app` builds it, with extract placed and one region.
 pub fn simulation(kind: WorldKind) -> Simulation {
@@ -448,55 +414,6 @@ impl Rig {
         let events = simulation.world_mut().take_present_events();
         extract_state(&mut simulation).expect("setup ran").publish(events);
         self.simulation = Some(simulation);
-    }
-}
-
-// ---- A job ----
-
-type Body = Box<dyn FnOnce(&mut JobContext<'_>) + Send>;
-
-/// One unit that runs a closure once.
-struct Job(Mutex<Option<Body>>);
-
-impl GraphNode for Job {
-    fn name(&self) -> &'static str {
-        "test::frame"
-    }
-
-    fn units(&self) -> u32 {
-        1
-    }
-
-    fn run(&self, _units: Range<u32>, ctx: &mut JobContext<'_>) {
-        let body = lock(&self.0).take().expect("one unit, run once");
-        body(ctx);
-    }
-}
-
-/// Runs `body` as a job of `executor`'s and returns what it returned. A job that has not
-/// returned within [`PATIENCE`] aborts the process with a message, so that a wait inside
-/// the frame fails the test at the bound rather than at nextest's kill.
-pub fn in_job<R: Send + 'static>(
-    executor: &Executor,
-    body: impl FnOnce(&mut JobContext<'_>) -> R + Send + 'static,
-) -> R {
-    let (done, returned) = mpsc::channel();
-    let body: Body = Box::new(move |ctx| {
-        // The receiver is gone only where the test thread has aborted.
-        let _ = done.send(body(ctx));
-    });
-    let mut builder = GraphBuilder::new();
-    builder.add_node(Arc::new(Job(Mutex::new(Some(body)))));
-    let run = executor.run_graph(builder.build().expect("one node"));
-    match returned.recv_timeout(PATIENCE) {
-        Ok(out) => {
-            executor.block_on(run).expect("the job runs");
-            out
-        }
-        Err(error) => {
-            eprintln!("the test's job did not return: {error}");
-            std::process::abort();
-        }
     }
 }
 

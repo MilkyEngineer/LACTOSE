@@ -23,7 +23,7 @@
 //! checked in.
 
 use std::ops::{Deref, DerefMut};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -45,20 +45,17 @@ use lactose_renderer::{
 use lactose_rhi_api::conformance::LagRate;
 use lactose_rhi_api::{
     BufferCopy, BufferDesc, BufferHandle, BufferImageCopy, BufferReach, BufferState,
-    BufferTransition, BufferUsage, ComputePass, ComputePipelineDesc, ComputePipelineHandle,
-    CookedShader, Device, DeviceRequest, Extent, Format, HEAP_SLOTS_DEFAULT, ImageDesc,
-    ImageHandle, ImageMemory, ImageState, ImageUsage, MemoryClass, Message, MessageSink, PassReach,
-    QueueRole, Rect, SAMPLERS_DEFAULT, Sharing, StageDesc, StateOn, Submit, TimelinePoint,
+    BufferTransition, BufferUsage, ComputePass, ComputePipelineDesc, ComputePipelineHandle, Device,
+    Extent, Format, ImageDesc, ImageHandle, ImageMemory, ImageState, ImageUsage, MemoryClass,
+    PassReach, QueueRole, Rect, Sharing, StageDesc, StateOn, Submit, TimelinePoint,
 };
-#[cfg(target_os = "macos")]
-use lactose_rhi_metal::MetalDevice;
-use lactose_rhi_vulkan::VulkanDevice;
 use lactose_task::{Executor, JobContext};
 
 use crate::common::{
     PATIENCE, RegionLog, Rig, TARGET, executor, in_job, instances, key, placed, placements, row,
     scatter, scattered, simulation, spawn, world_pass,
 };
+use crate::shared::{Kept, cooked, make_device, on_metal};
 
 mod cull;
 mod gbuffer;
@@ -84,58 +81,6 @@ const PIXEL_BYTES: u64 = EXTENT.width as u64 * EXTENT.height as u64 * 4;
 
 /// `shader::CLEAR` as `Rgba8Unorm` reads it back.
 const CLEAR: [u8; 4] = [0, 0, 0, 255];
-
-/// A sink that keeps what it is sent and prints each message in the form the run's judge
-/// counts.
-#[derive(Default)]
-struct Kept(Mutex<Vec<String>>);
-
-impl MessageSink for Kept {
-    fn message(&self, message: &Message<'_>) {
-        eprintln!("message: {message:?}");
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).push(format!("{message:?}"));
-    }
-}
-
-/// Whether the run asks for native Metal: `LACTOSE_GPU_BACKEND` is `metal`, as the Metal step
-/// of `cargo xtask gpu` sets it. Otherwise the device is Vulkan's.
-fn on_metal() -> bool {
-    std::env::var("LACTOSE_GPU_BACKEND").is_ok_and(|backend| backend == "metal")
-}
-
-/// A device of the backend [`on_metal`] names, on the adapter `LACTOSE_GPU_ADAPTER` names or
-/// the first, with the default heap and sampler table and no surface.
-fn make_device(sink: &Arc<Kept>) -> Arc<dyn Device> {
-    let request = DeviceRequest {
-        adapter: std::env::var("LACTOSE_GPU_ADAPTER").ok(),
-        surface: None,
-        heap_slots: HEAP_SLOTS_DEFAULT,
-        samplers: SAMPLERS_DEFAULT,
-        pipeline_cache: Vec::new(),
-        messages: Arc::clone(sink) as _,
-    };
-    if on_metal() {
-        #[cfg(target_os = "macos")]
-        return Arc::new(MetalDevice::new(request).expect("a Metal device"));
-        #[cfg(not(target_os = "macos"))]
-        panic!("native Metal is asked for off macOS");
-    }
-    Arc::new(VulkanDevice::new(request).expect("a Vulkan device"))
-}
-
-/// The extension of the cooked shaders of the backend [`on_metal`] names.
-fn cooked_extension() -> &'static str {
-    if on_metal() { "msl" } else { "spirv" }
-}
-
-/// The cooked shader `<dir>/<source>.<entry>` for the device's backend, which `cargo xtask
-/// gpu` cooks from `shaders/` into the directory `LACTOSE_GPU_SHADERS` names.
-fn cooked(name: &str) -> CookedShader {
-    let dir = std::env::var_os("LACTOSE_GPU_SHADERS").expect("LACTOSE_GPU_SHADERS is set");
-    let path = std::path::Path::new(&dir).join(format!("{name}.{}", cooked_extension()));
-    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    CookedShader::decode(&bytes).expect("a cooked shader")
-}
 
 /// Runs `body` with a renderer on the test's device, then drops the last holder of the
 /// device, so that every message of its destroy is sent, fails the test on any message,
