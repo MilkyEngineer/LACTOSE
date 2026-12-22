@@ -640,10 +640,14 @@ destroy is caught too.
   and a rebuild right after a present, each image cleared to a colour its target is not,
   the target copied into its corner and that corner read back equal to the target, and the
   display-time report gives each id once and in order within its call's bound, where the
-  driver has a source. Each frame's graphics submit clears a 4096x4096 image 40 times ahead
-  of its target's clear, so that the target is written well after the present thread's
-  acquire returns: with a present's waits dropped from its submit on native Metal, the
-  present queue copies the target before the graphics queue clears it, and the first
+  driver has a source. On macOS the case orders its window in front of every other window of
+  its level, without activating it: under windows that cover it native Metal reports no
+  present (`lactose-rhi-metal`'s README). At least one present is reported; where none is,
+  the case fails and gives three readings of whether the window was occluded. Each frame's
+  graphics submit clears a 4096x4096 image 40 times ahead of its target's clear, a
+  transition between each two clears, so that the target is written well after the present
+  thread's acquire returns: with a present's waits dropped from its submit on native Metal,
+  the present queue copies the target before the graphics queue clears it, and the first
   readback differs, under Metal's validators, which report nothing. (`window`:
   `a_swapchain_on_the_window_is_made_resized_and_dropped_on_the_present_thread`, with
   `lactose-rhi-vulkan` as a dev-dependency and its `swapchain-copies` feature; each case
@@ -654,8 +658,9 @@ destroy is caught too.
   loader finds; the case prints the device it made. On Metal the device is refused off the
   main thread before any layer is made, its swapchain is BGRA8Unorm with three images, and
   the image the swapchain without copies is refused is `Usage` too. On the M1 the first
-  presents of a Metal layer go unreported: 125 to 129 of 131 reported, the gaps among
-  frames 1 to 6, where MoltenVK reports all 131.
+  presents of a Metal layer go unreported: 123 to 130 of 131 reported, the gaps among
+  frames 1 to 6 and, in most runs, 57 to 60, the last before the resize, each with a zero
+  `presentedTime`, where MoltenVK reports all 131.
 - The swapchain a shipped build makes: with the device's copies turned off, its images are
   colour attachments alone, which MoltenVK makes framebuffer-only. A present of the first
   image acquired whose encoder copies it is refused with `Rule::Usage`, with nothing

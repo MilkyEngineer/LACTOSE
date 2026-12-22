@@ -46,10 +46,17 @@ is one of three things:
 
 - The window's handle being lent, which is on the main thread inside a main-lane call, for
   the borrow of a `Window` the call holds: on macOS, the content view of winit's handle as
-  an `NSView` and its window's `performClose:`, which a close button sends; on Windows,
-  `PostMessageW` of `WM_CLOSE` to the window's handle and `IsWindowVisible` of it.
+  an `NSView`, its window's `performClose:`, which a close button sends, its window's
+  `orderFrontRegardless`, which takes no argument, and getters: the view's `layer`, that
+  layer's `sublayers`, the array's `count` and its `objectAtIndex:` of an index below that
+  count, and each sublayer's `isKindOfClass:` of `CAMetalLayer`, a class the process links;
+  on Windows, `PostMessageW` of `WM_CLOSE` to the window's handle and `IsWindowVisible` of
+  it.
 - The main thread, on which a main-lane call runs: on macOS, `NSApplication`'s `stop:` and
-  the application-defined event that makes it take effect, as winit's own stop posts.
+  the application-defined event that makes it take effect, as winit's own stop posts; and the
+  window that covers a case's, made by `initWithContentRect:styleMask:backing:defer:` of a
+  rectangle, the borderless style, the buffered store and a flag. The module holds that window
+  until it closes it, and `setReleasedWhenClosed:` keeps the close from releasing it too.
 - The calling thread, and locals the call writes: `pthread_get_qos_class_np` on macOS and
   `GetThreadPriority` of the thread's pseudo-handle on Windows, which read its scheduling
   back; `clock_gettime` of `CLOCK_THREAD_CPUTIME_ID` on Unix and `GetThreadTimes` of the

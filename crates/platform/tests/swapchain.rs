@@ -46,10 +46,13 @@ const TARGET: Extent = Extent { width: 8, height: 8 };
 const SLOTS: usize = 6;
 /// The lagging writer's image, cleared `LAG_CLEARS` times on the graphics queue ahead of each
 /// frame's target clear in the same submit: the target's clear then completes well after the
-/// present thread's acquire returns, so that a present whose submit did not wait for the
-/// frame's point would copy the target before it is written, and its readback would differ.
-/// Without it the 8x8 clear is done long before the present reads it, and the case passes
-/// with the present's waits dropped (reviewer-gpu's G1 on rhi-metal).
+/// present thread's acquire returns, so that on native Metal a present whose submit did not
+/// wait for the frame's point copies the target before it is written, and its readback
+/// differs. Without it the 8x8 clear is done long before the present reads it, and the case
+/// passes there with the present's waits dropped (reviewer-gpu's G1 on rhi-metal). Under
+/// MoltenVK each readback is right with those waits dropped, and the validation layer's
+/// messages fail the case; under KosmicKrisp the present shares the graphics queue, which
+/// orders the two, and the case passes.
 const LAG: Extent = Extent { width: 4096, height: 4096 };
 const LAG_CLEARS: u64 = 40;
 /// The block of the drawable that row 182 asks the present thread to record.
@@ -834,13 +837,23 @@ impl Frames {
         self.number += 1;
         let target = self.slots[at].target;
         let mut encoder = self.device.create_encoder(G, "frame")?;
-        // A transition from `Undefined` orders the clears after the last frame's on the queue.
+        // This transition from `Undefined` orders the first clear after the last frame's on the
+        // queue; the clears are ordered among themselves by the transitions between them.
         encoder.transition_images(&[image_to(
             self.lag,
             on(ImageState::Undefined, G),
             on(ImageState::ColourAttachment, G),
         )]);
         for at in 0..LAG_CLEARS {
+            if at > 0 {
+                // Two passes that draw into one attachment have a transition between them,
+                // which orders their writes (`lactose-rhi-api`'s README, "States").
+                encoder.transition_images(&[image_to(
+                    self.lag,
+                    on(ImageState::ColourAttachment, G),
+                    on(ImageState::ColourAttachment, G),
+                )]);
+            }
             clear(&mut *encoder, self.lag, colour(at));
         }
         encoder.transition_images(&[image_to(
@@ -962,6 +975,10 @@ fn quantile(values: &mut [Duration], at: f64) -> Duration {
 /// device has a source each id is reported once and in order, at a time between its present
 /// and its report, by a call within its bound, in a run whose presents are paced by the
 /// swapchain's images; the reports of each replaced swapchain that never came are printed.
+/// The window is first ordered in front of every other of its level, where `os` drives that:
+/// the display takes nothing of a window that others cover, and native Metal then reports no
+/// present. At least one present is reported; where none is, the case fails with three
+/// readings of whether the window was occluded.
 /// The device is dropped in a main-lane call, and nothing is sent to the sink.
 pub(crate) fn a_swapchain_on_the_window_is_made_resized_and_dropped_on_the_present_thread()
 -> Result<()> {
@@ -987,15 +1004,21 @@ pub(crate) fn a_swapchain_on_the_window_is_made_resized_and_dropped_on_the_prese
         assert_eq!(made.on.as_deref(), Some("present"));
         assert_eq!(made.extent, extent_of(reports.size()), "the swapchain is not the window's");
         assert!(made.images >= 2, "{} images", made.images);
+        let front = wait(main.run(|main| os::order_out(&main.window(), false)))?;
+        let occluded = || wait(main.run(|main| os::is_occluded(&main.window())));
         let next = frames.run(1, FRAMES)?;
+        let mut readings = vec![occluded()?];
         println!("stage: {FRAMES} frames presented at {:?}", made.extent);
         let before = reports.size();
         let asked = PixelSize { width: before.width / 4 * 2, height: before.height / 4 * 2 };
         wait(main.run(move |main| main.request_size(asked)))?;
         poll_until(ANSWER, "the asked size reported", || reports.size() == asked);
         let next = frames.run(next, FRAMES)?;
+        readings.push(occluded()?);
         let next = frames.run_then(next, 1, true)?;
         let last = frames.run(next, AFTER)?;
+        readings.push(occluded()?);
+        println!("stage: the window ordered to the front: {front}; read occluded: {readings:?}");
         let record = frames.finish()?;
         println!("stage: the swapchain was dropped on the present thread");
         stop(thread)?;
@@ -1051,7 +1074,7 @@ pub(crate) fn a_swapchain_on_the_window_is_made_resized_and_dropped_on_the_prese
         if !answered {
             println!("stage: the device has no display-time source: every call answered None");
         } else {
-            report(&record, REPORT_BOUND, apart_median)?;
+            report(&record, REPORT_BOUND, apart_median, &readings)?;
         }
         let others = sink.others();
         assert!(others.is_empty(), "messages: {others:?}");
@@ -1059,8 +1082,14 @@ pub(crate) fn a_swapchain_on_the_window_is_made_resized_and_dropped_on_the_prese
     })
 }
 
-/// The display-time report's checks and figures.
-fn report(record: &Record, bound: Duration, apart: Duration) -> Result<()> {
+/// The display-time report's checks and figures. `occluded` is what the window server said of
+/// the window through the run, `None` where it is not read.
+fn report(
+    record: &Record,
+    bound: Duration,
+    apart: Duration,
+    occluded: &[Option<bool>],
+) -> Result<()> {
     assert!(record.report_calls.iter().all(Option::is_some), "a call answered None after Some");
     let mut calls: Vec<Duration> = record.report_calls.iter().flatten().copied().collect();
     let longest = *calls.iter().max().expect("a call");
@@ -1134,7 +1163,12 @@ fn report(record: &Record, bound: Duration, apart: Duration) -> Result<()> {
             on.last()
         );
     }
-    assert!(!record.reports.is_empty(), "no present was reported");
+    assert!(
+        !record.reports.is_empty(),
+        "no present was reported; the window read occluded: {occluded:?}. The display takes \
+         nothing of a window that others cover, nor while the screen is locked or asleep, and \
+         native Metal then reports no present: run the case where its window is seen"
+    );
     Ok(())
 }
 

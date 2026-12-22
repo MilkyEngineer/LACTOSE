@@ -1022,14 +1022,16 @@ mod os {
             ns_view(window).window().expect("the view is in its window")
         }
 
-        /// Orders the window out of the screen's list, or back to its front. On the main
-        /// thread.
+        /// Orders the window out of the screen's list, or to its front: in front of the
+        /// active application's windows too, behind which `orderFront:` may leave a window of
+        /// an application that is not active, as a test's is. On the main thread.
         pub fn order_out(window: &Window, out: bool) -> bool {
             let window = ns_window(window);
             if out {
                 window.orderOut(None)
             } else {
-                window.orderFront(None)
+                // SAFETY: a live window, on the main thread; the call takes no argument.
+                unsafe { window.orderFrontRegardless() }
             }
             true
         }
