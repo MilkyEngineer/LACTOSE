@@ -281,9 +281,12 @@ system there. `app` orders any other exclusive `Stage::Post` system against
   move, and one a region brings when it is reloaded in one frame while the solver keeps
   another region's body. So write none there. And a kinematic body put in without a
   `Velocity` gains one only when a step first reports it, where a body made kinematic gains
-  it at the next step: a row without one, changed after a tick's step and saved on that
-  tick, parts from its save on that component, so spawn with a `Velocity` what is to be made
-  kinematic.
+  it at the next step: a row without one, or with one that is zero but for a sign, changed
+  after a tick's step and saved on that tick, parts from its save on that component, so spawn
+  with a `Velocity` what is to be made kinematic. A fixed body or a collider alone that is
+  made dynamic in a simulated region starts at rest, whatever velocity its row kept, but a
+  world loaded from a save taken between that change and the next step puts it in with the
+  row's: write `Velocity::ZERO` with the change.
 
 **The tick** (architecture sections 5.2, 5.3, 6.1 and 16)
 
