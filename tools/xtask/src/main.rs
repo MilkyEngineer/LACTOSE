@@ -390,6 +390,7 @@ const METAL_API_ALONE: &[(usize, &str)] = &[
     (0, "conformance::cache_corrupt_truncated_or_foreign_starts_empty"),
     (0, "conformance::warm_cache_hits_every_stage"),
     (0, "archive::a_second_process_finds_every_pipeline_of_a_good_archive"),
+    (0, "archive::a_draw_that_shares_a_stage_is_written_with_the_archive_it_was_added_to"),
     (
         0,
         "archive::a_damaged_foreign_or_truncated_cache_leaves_the_pipelines_built_from_the_metallib",
@@ -397,6 +398,9 @@ const METAL_API_ALONE: &[(usize, &str)] = &[
     (0, "archive::an_archive_metal_refuses_starts_the_cache_empty"),
     (0, "archive::threads_make_pipelines_while_another_serialises_the_archive"),
     (1, "archive::tests::the_copy_is_made_new_and_removed_once_the_archive_is_made"),
+    (1, "archive::tests::a_descriptor_is_used_under_the_lock_and_names_no_archive_after"),
+    (1, "archive::tests::a_write_that_fails_leaves_the_next_one_every_pipeline"),
+    (1, "archive::tests::an_archives_errors_name_no_path"),
     (1, "archive::tests::bytes_that_fail_a_check_and_a_directory_others_can_reach_make_no_copy"),
     (3, "device::cull::each_station_draws_the_references_triangles"),
     (3, "device::cull::no_filler_overlaps_a_frame_of_the_filled_loop"),
@@ -961,8 +965,8 @@ fn metal_order(index: usize, tests: &[String]) -> Vec<(vulkan::MetalValidators, 
 }
 
 /// The process of the Metal step's device test `test` of `binary`, under `validators`, with the
-/// cooked `shaders`, on the system's default device: an inherited adapter's name and a variable
-/// of a validator it runs without are cleared.
+/// cooked `shaders`, on the system's default device: an inherited adapter's name is cleared, and
+/// each variable that would turn on a validator it runs without.
 fn metal_test_command(
     binary: &Path,
     test: &str,
@@ -970,16 +974,13 @@ fn metal_test_command(
     shaders: &Path,
 ) -> Command {
     let mut command = Command::new(binary);
-    command
+    validators
+        .apply(&mut command)
         .env_remove("LACTOSE_GPU_ADAPTER")
-        .envs(validators.settings().iter().copied())
         .env("LACTOSE_GPU_SHADERS", shaders)
         .env(METAL_BACKEND.0, METAL_BACKEND.1)
         .args(["--exact", test, "--ignored", "--nocapture", "--test-threads", "1"])
         .stdin(Stdio::null());
-    for name in validators.cleared() {
-        command.env_remove(name);
-    }
     command
 }
 
@@ -1603,9 +1604,9 @@ impl ClientUnder<'_> {
     fn apply(self, command: &mut Command) -> &mut Command {
         match self {
             Self::Vulkan(run, _) => run.apply(command),
-            Self::Metal => command
-                .env_remove("LACTOSE_GPU_ADAPTER")
-                .envs(vulkan::MetalValidators::Both.settings().iter().copied()),
+            Self::Metal => {
+                vulkan::MetalValidators::Both.apply(command).env_remove("LACTOSE_GPU_ADAPTER")
+            }
         }
     }
 }
@@ -2022,13 +2023,13 @@ mod tests {
             .chain(alone(0))
             .collect();
         assert_eq!(metal_order(0, &without), expected);
-        assert_eq!(alone(0).count(), 15, "the rhi-metal binary's");
+        assert_eq!(alone(0).count(), 16, "the rhi-metal binary's");
         // That crate's library: no canary, its tests, then the archive's files alone again.
         let library = ["device::tests::a_test".to_owned()];
         let expected: Vec<_> =
             std::iter::once((both, "device::tests::a_test")).chain(alone(1)).collect();
         assert_eq!(metal_order(1, &library), expected);
-        assert_eq!(alone(1).count(), 2, "the rhi-metal library's");
+        assert_eq!(alone(1).count(), 5, "the rhi-metal library's");
         // The renderer's binary: no canary, its tests, then its station test, the filled
         // loop's check, the held frame's skinning and the pipelines' cache alone again.
         let station = "device::cull::each_station_draws_the_references_triangles";
@@ -2136,6 +2137,7 @@ mod tests {
         assert_eq!(set("MTL_DEBUG_LAYER_WARNING_MODE"), Some(Some("nslog".to_owned())));
         assert_eq!(set("MTL_SHADER_VALIDATION"), Some(None));
         assert_eq!(set("MTL_SHADER_VALIDATION_REPORT_TO_STDERR"), Some(None));
+        assert_eq!(set(vulkan::METAL_WRAPPER), Some(None));
         assert_eq!(set("LACTOSE_GPU_ADAPTER"), Some(None));
         assert_eq!(set("LACTOSE_GPU_SHADERS"), Some(Some("shaders".to_owned())));
         assert_eq!(set(METAL_BACKEND.0), Some(Some(METAL_BACKEND.1.to_owned())));
@@ -2149,6 +2151,10 @@ mod tests {
             name == "MTL_SHADER_VALIDATION" && value.is_some_and(|v| v == "1")
         });
         assert!(shader_set);
+        let cleared = |command: &Command| {
+            command.get_envs().any(|(name, value)| name == vulkan::METAL_WRAPPER && value.is_none())
+        };
+        assert!(cleared(&both));
         let log = |words: &str| format!("2026-12-09 09:00:00.000 integration[1:2] {words}\n");
         let api = log(vulkan::METAL_BANNERS[0]);
         let gpu = log(vulkan::METAL_BANNERS[1]);
@@ -2161,6 +2167,14 @@ mod tests {
         };
         let api_only = ended(api.clone());
         assert_eq!(vulkan::judge_metal("device::a_test", &api_only, alone).failure, None);
+        // A test is run there again to run: one that skips fails, as it does not under both.
+        let mut skips = ended(format!("{api}{gpu}"));
+        skips.stdout = "a_test: skipped, for a reason\n".to_owned();
+        let both_ran = vulkan::judge_metal("device::a_test", &skips, vulkan::MetalValidators::Both);
+        assert_eq!(both_ran.failure, None);
+        skips.stderr = api.clone();
+        let skipped = vulkan::judge_metal("device::a_test", &skips, alone);
+        assert!(skipped.failure.is_some_and(|why| why.contains("skipped")));
         assert!(
             vulkan::judge_metal("device::a_test", &api_only, vulkan::MetalValidators::Both)
                 .failure
@@ -2492,7 +2506,9 @@ mod tests {
         for (name, value) in vulkan::METAL_VALIDATION {
             assert!(envs.contains(&(name.to_owned(), Some(value.to_owned()))), "{envs:?}");
         }
-        assert!(envs.contains(&("LACTOSE_GPU_ADAPTER".to_owned(), None)), "{envs:?}");
+        for cleared in ["LACTOSE_GPU_ADAPTER", vulkan::METAL_WRAPPER] {
+            assert!(envs.contains(&(cleared.to_owned(), None)), "{envs:?}");
+        }
     }
 
     /// The run over the cooked scene names its packs, its region and the fixed-frame mode, whose
