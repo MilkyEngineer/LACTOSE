@@ -160,6 +160,12 @@ fn fresh(name: &str) -> PathBuf {
     dir
 }
 
+/// Removes `dir`, a [`fresh`] directory, and the binary's own once it holds no other.
+fn cleared(dir: &Path) {
+    std::fs::remove_dir_all(dir).unwrap();
+    let _ = dir.parent().map(std::fs::remove_dir);
+}
+
 fn command(arguments: &[&str], path: &Path) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_scene-gen"));
     command.args(arguments).arg(path).output().expect("the command runs")
@@ -238,6 +244,7 @@ fn the_command_packs_what_no_source_holds() {
     }
     io.shutdown();
     executor.shutdown();
+    cleared(&dir);
 }
 
 /// A scene whose assets are all cooked, and a name that is no scene's, exit 1 with a message
@@ -258,4 +265,5 @@ fn a_scene_with_nothing_to_pack_is_refused() {
     assert!(String::from_utf8(run.stderr).unwrap().contains("--pack SCENE PACK"));
     let run = command(&["--pack", "walkers", "one"], &dir);
     assert_eq!(run.status.code(), Some(2));
+    cleared(&dir);
 }
