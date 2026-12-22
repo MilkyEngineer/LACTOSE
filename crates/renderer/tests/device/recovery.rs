@@ -194,7 +194,7 @@ fn a_region_released_and_admitted_again_draws_what_it_drew() {
     let covered: Vec<usize> =
         (0..alone.len()).filter(|&p| alone[p].is_some_and(|p| p != LIT_CLEAR)).collect();
     assert!(!covered.is_empty(), "the block's instance is in view");
-    run(TEST, move |ctx, _, [rig]| {
+    run(TEST, move |ctx, _, rig| {
         let (mut rig, a) = placed_and_read(ctx, rig, &scene, lit());
         want.check("A", &a);
         rig.renderer.release(REGION).expect("the region is released");
