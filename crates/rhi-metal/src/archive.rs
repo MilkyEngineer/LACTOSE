@@ -1,6 +1,6 @@
 //! The pipeline cache as a binary archive: the bytes a request brings checked and handed to
-//! Metal through a private file, the pipelines found in the archive and added to it, and the
-//! archive serialised back to bytes.
+//! Metal through a private file, the pipelines found in the archive and added to it, and a new
+//! archive of them made and serialised to bytes where one was added.
 //!
 //! Metal opens and writes an archive by a file's name alone, so both go through a file in the
 //! per-user temporary directory that no other account can reach. While shader validation is on
@@ -21,10 +21,10 @@ use lactose_core::{Error, ErrorKind, Result};
 use lactose_rhi_api::{CacheIdentity, CacheStart, open_cache, seal_cache};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_foundation::{NSArray, NSError, NSProcessInfo, NSString, NSURL};
+use objc2_foundation::{NSError, NSProcessInfo, NSString, NSURL};
 use objc2_metal::{MTLBinaryArchive, MTLBinaryArchiveDescriptor, MTLDevice};
 
-use crate::raw::{self, Device, Owned, refused};
+use crate::raw::{self, Device, Owned};
 use crate::{cache, lock};
 
 pub(crate) type BinaryArchive = ProtocolObject<dyn MTLBinaryArchive>;
@@ -35,6 +35,17 @@ pub(crate) type Made<T> = core::result::Result<T, Retained<NSError>>;
 /// The most bytes a serialised archive is read back at: as many as `lactose-app-client`
 /// reads of its cache's file.
 const MOST_BYTES: u64 = 64 << 20;
+
+/// A pipeline's descriptor, given to the cache by the creation that made it and used under the
+/// archive's lock alone from then on.
+pub(crate) trait Descriptor: Send {
+    /// Names the archive that the calls which take the descriptor look in, or none.
+    fn look_in(&self, archive: Option<&BinaryArchive>);
+
+    /// Adds the pipeline to `archive`, its code taken from the archive it looks in where that
+    /// holds it, and compiled where it does not.
+    fn add_to(&self, archive: &BinaryArchive) -> Made<()>;
+}
 
 /// The device's pipeline cache: the identity its bytes are sealed under, and the archive.
 pub(crate) struct Cache {
@@ -65,14 +76,34 @@ struct Archive {
 }
 
 struct Held {
+    /// The archive that creations look in and add to. It is never serialised: Metal cannot be
+    /// relied on to write one that was in a file and gained a draw which shares a stage with one
+    /// it holds, and leaves empty an archive it fails to write ([`rebuilt`](Self::rebuilt)).
     archive: Owned<BinaryArchive>,
-    /// The archive's bytes as they last were in a file, loaded or serialised; empty before
-    /// either. `serializeToURL:` of an archive that gained nothing since does not write it:
-    /// Metal moves that earlier file, long removed, to the new name, and fails. So the bytes
-    /// are kept, and are the answer until the archive gains a pipeline.
+    /// The cache's bytes as they last were in a file, loaded or serialised; empty before either.
+    /// They are the answer until the archive gains a pipeline.
     bytes: Vec<u8>,
-    /// Whether a pipeline was added since `bytes`.
+    /// Whether a pipeline was added since `bytes`. Cleared once a new archive's bytes are read
+    /// back and not before: a write that fails at any step leaves all of this as it was, and the
+    /// next makes its archive anew.
     grown: bool,
+    /// The descriptor of each creation whose pipeline the archive holds, in the order they were
+    /// made: what the next write holds. None names an archive but while a call looks in it.
+    pipelines: Vec<Box<dyn Descriptor>>,
+}
+
+impl Held {
+    /// Makes a new archive of the kept pipelines, their code taken from the one looked in.
+    fn rebuilt(&self, device: &Device) -> Result<Owned<BinaryArchive>> {
+        let whole = binary_archive(device, None)?;
+        for pipeline in &self.pipelines {
+            pipeline.look_in(Some(&self.archive));
+            let added = pipeline.add_to(&whole);
+            pipeline.look_in(None);
+            added.map_err(|error| failed("a pipeline's add to a new archive", &error))?;
+        }
+        Ok(whole)
+    }
 }
 
 /// The stages of a creation the archive was asked for, by what it said; none where nothing was
@@ -96,9 +127,7 @@ impl Cache {
             raw::apple_family(device),
             &raw::architecture(device),
         );
-        let validated = std::env::var_os("MTL_SHADER_VALIDATION");
-        let directory =
-            (!cache::shader_validation(validated.as_deref())).then(user_temporary_directory);
+        let directory = (!shader_validation()).then(user_temporary_directory);
         Self::open_in(device, identity, directory, bytes)
     }
 
@@ -131,44 +160,50 @@ impl Cache {
         (Self { identity, keeping }, start)
     }
 
-    /// Makes a pipeline of `stages` stages, from the archive where it holds it. `make` is
-    /// given the archive to look in, and then must fail where the archive does not hold the
-    /// pipeline, or nothing to look in, and then compiles it; `add` adds the pipeline to the
-    /// archive.
+    /// Makes a pipeline of `stages` stages from its descriptor, out of the archive where it
+    /// holds it. `make` is told whether to look in the archive the descriptor then names, and
+    /// must fail where that lacks the pipeline; otherwise it compiles.
     ///
-    /// The archive's lock is held throughout, so that no other thread's serialise or add comes
-    /// between the lookup and the add, on which `Held::grown` rests. A pipeline Metal will not
-    /// add is made all the same, and is compiled again by the next process.
-    pub(crate) fn pipeline<S>(
+    /// The cache takes the descriptor, so that the thread which made it keeps no use of it, and
+    /// keeps it where the archive holds the pipeline. The archive's lock is held throughout, so
+    /// that no other thread's write or add comes between the lookup and the add, on which
+    /// `Held::grown` rests. A pipeline Metal will not add is made all the same, and is compiled
+    /// again by the next process.
+    pub(crate) fn pipeline<D: Descriptor + 'static, S>(
         &self,
         stages: u64,
-        make: impl Fn(Option<&NSArray<BinaryArchive>>) -> Made<S>,
-        add: impl FnOnce(&BinaryArchive) -> Made<()>,
+        descriptor: D,
+        make: impl Fn(&D, bool) -> Made<S>,
     ) -> (Made<S>, Stages) {
         let Keeping::Archive(archive) = &self.keeping else {
-            return (make(None), Stages::default());
+            return (make(&descriptor, false), Stages::default());
         };
         let mut held = lock(&archive.held);
-        // Before it was in a file the archive has all it holds yet to serialise, and a lookup
-        // would only cost a cold start's creations.
-        if !held.bytes.is_empty()
-            && let Ok(state) = make(Some(&NSArray::from_slice(&[&*held.archive])))
-        {
-            let hits = if archive.loaded { stages } else { 0 };
-            return (Ok(state), Stages { hits, misses: 0 });
+        let counted = if archive.loaded { stages } else { 0 };
+        // Before the first bytes the archive holds what this device added and no more, and a
+        // lookup would only cost a cold start's creations.
+        if !held.bytes.is_empty() {
+            descriptor.look_in(Some(&held.archive));
+            let found = make(&descriptor, true);
+            descriptor.look_in(None);
+            if found.is_ok() {
+                held.pipelines.push(Box::new(descriptor));
+                return (found, Stages { hits: counted, misses: 0 });
+            }
         }
-        let made = make(None);
-        if made.is_ok() && add(&held.archive).is_ok() {
+        let made = make(&descriptor, false);
+        if made.is_ok() && descriptor.add_to(&held.archive).is_ok() {
             held.grown = true;
+            held.pipelines.push(Box::new(descriptor));
         }
-        let misses = if archive.loaded { stages } else { 0 };
-        (made, Stages { hits: 0, misses })
+        (made, Stages { hits: 0, misses: counted })
     }
 
     /// The cache's bytes, sealed under the device's identity: of an empty payload while shader
     /// validation is on, and before the archive holds a pipeline, which Metal does not
-    /// serialise.
-    pub(crate) fn seal(&self) -> Result<Vec<u8>> {
+    /// serialise. Where a pipeline was added since the last bytes, those of a new archive of
+    /// every pipeline `device`, the cache's, made or found, which takes the old one's place.
+    pub(crate) fn seal(&self, device: &Device) -> Result<Vec<u8>> {
         let archive = match &self.keeping {
             Keeping::Nothing => return seal_cache(CacheIdentity(&self.identity), &[]),
             Keeping::Refused(why) => {
@@ -178,7 +213,9 @@ impl Cache {
         };
         let mut held = lock(&archive.held);
         if held.grown {
-            held.bytes = serialise(&held.archive, &archive.directory)?;
+            let whole = held.rebuilt(device)?;
+            held.bytes = serialise(&whole, &archive.directory)?;
+            held.archive = whole;
             held.grown = false;
         }
         seal_cache(CacheIdentity(&self.identity), &held.bytes)
@@ -194,9 +231,16 @@ impl Archive {
             Some(archive) => (archive, payload.to_vec(), true),
             None => (binary_archive(device, None)?, Vec::new(), false),
         };
-        let held = Mutex::new(Held { archive, bytes, grown: false });
+        let held = Mutex::new(Held { archive, bytes, grown: false, pipelines: Vec::new() });
         Ok(Self { directory, loaded, held })
     }
+}
+
+/// Whether this process runs under shader validation, by the two variables that turn it on.
+fn shader_validation() -> bool {
+    let validation = std::env::var_os("MTL_SHADER_VALIDATION");
+    let wrapper = std::env::var_os("METAL_DEVICE_WRAPPER_TYPE");
+    cache::shader_validation(validation.as_deref(), wrapper.as_deref())
 }
 
 /// Makes an archive: of the file at `path`, or an empty one.
@@ -208,7 +252,7 @@ fn binary_archive(device: &Device, path: Option<&Path>) -> Result<Owned<BinaryAr
     device
         .newBinaryArchiveWithDescriptor_error(&desc)
         .map(Owned::new)
-        .map_err(|error| refused("newBinaryArchiveWithDescriptor:error:", &error))
+        .map_err(|error| failed("newBinaryArchiveWithDescriptor:error:", &error))
 }
 
 /// Opens an archive's bytes through a private copy, which is removed before this returns:
@@ -216,12 +260,12 @@ fn binary_archive(device: &Device, path: Option<&Path>) -> Result<Owned<BinaryAr
 /// row 263). So the copy's life rests on no drop of the device, which a loss can leak.
 fn load(device: &Device, directory: &Path, payload: &[u8]) -> Result<Owned<BinaryArchive>> {
     let mut copy = PrivateFile::create(directory)?;
-    copy.file.write_all(payload)?;
+    copy.file.write_all(payload).map_err(|error| private(format!("a private file: {error}")))?;
     binary_archive(device, Some(&copy.path))
 }
 
-/// Serialises `archive`, which gained a pipeline since it last was in a file, through a
-/// private file, and returns the file's bytes.
+/// Serialises `archive`, made in this process and never yet in a file, through a private file,
+/// and returns the file's bytes.
 fn serialise(archive: &BinaryArchive, directory: &Path) -> Result<Vec<u8>> {
     check_directory(directory)?;
     // Metal writes beside the name and renames over it, keeping the mode of what is there: the
@@ -230,7 +274,7 @@ fn serialise(archive: &BinaryArchive, directory: &Path) -> Result<Vec<u8>> {
     let target = PrivateFile::create(directory)?;
     archive
         .serializeToURL_error(&*file_url(&target.path)?)
-        .map_err(|error| refused("serializeToURL:error:", &error))?;
+        .map_err(|error| failed("serializeToURL:error:", &error))?;
     read_back(&target.path)
 }
 
@@ -245,6 +289,12 @@ fn file_url(path: &Path) -> Result<Retained<NSURL>> {
 /// message names the directory, which is under the user's name.
 fn private(what: impl Into<String>) -> Error {
     Error::new(ErrorKind::Io, what.into())
+}
+
+/// The error of a call on an archive. Metal's own text names files under the user's
+/// directories, so its domain and code stand for it.
+fn failed(call: &str, error: &NSError) -> Error {
+    private(format!("{call} failed, {} {}", error.domain(), error.code()))
 }
 
 /// The user this process acts as.
@@ -327,7 +377,8 @@ impl PrivateFile {
         let made = Self { path, file };
         #[cfg(test)]
         tests::MADE.set(tests::MADE.get() + 1);
-        let metadata = made.file.metadata()?;
+        let metadata =
+            made.file.metadata().map_err(|error| private(format!("a private file: {error}")))?;
         if own_file(&metadata, user()) && metadata.mode() & 0o777 == 0o600 {
             Ok(made)
         } else {
@@ -346,12 +397,13 @@ impl Drop for PrivateFile {
 /// The bytes of the file Metal wrote at `path`: a regular one of this user's under one name,
 /// no link followed and no FIFO waited on, of at most [`MOST_BYTES`].
 fn read_back(path: &Path) -> Result<Vec<u8>> {
+    let unread = |error: std::io::Error| private(format!("the serialised archive: {error}"));
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
-        .map_err(|error| private(format!("the serialised archive: {error}")))?;
-    let metadata = file.metadata()?;
+        .map_err(unread)?;
+    let metadata = file.metadata().map_err(unread)?;
     if !own_file(&metadata, user()) {
         return Err(private("the serialised archive is not a file of this user's alone"));
     }
@@ -363,7 +415,7 @@ fn read_back(path: &Path) -> Result<Vec<u8>> {
         ));
     }
     let mut bytes = Vec::with_capacity(length as usize);
-    file.take(length).read_to_end(&mut bytes)?;
+    file.take(length).read_to_end(&mut bytes).map_err(unread)?;
     Ok(bytes)
 }
 
@@ -372,15 +424,20 @@ mod tests {
     use core::cell::Cell;
     use std::fs::DirBuilder;
     use std::os::unix::fs::{DirBuilderExt, symlink};
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::sync::{Arc, Weak};
 
     use lactose_rhi_api::{
-        ComputePipelineDesc, CookedShader, Device as _, DeviceRequest, HEAP_SLOTS_DEFAULT, Message,
-        MessageSink, SAMPLERS_DEFAULT, ShaderStage, ShaderTarget, StageDesc,
+        ComputePipelineDesc, ComputePipelineHandle, CookedShader, Device as _, DeviceRequest,
+        HEAP_SLOTS_DEFAULT, Message, MessageSink, SAMPLERS_DEFAULT, ShaderStage, ShaderTarget,
+        StageDesc,
     };
 
+    use objc2_metal::MTLLibrary;
+
     use super::*;
-    use crate::device::MetalDevice;
+    use crate::device::{MetalDevice, Shared};
+    use crate::pipeline::{self, Reads};
 
     std::thread_local! {
         /// The private files this thread made.
@@ -432,6 +489,8 @@ mod tests {
         assert!(metadata.is_file());
         assert_eq!(metadata.mode() & 0o7777, 0o600);
         assert_eq!((metadata.uid(), metadata.nlink()), (user(), 1));
+        assert!(own_file(&metadata, user()));
+        assert!(!own_file(&metadata, user() + 1), "another user's file is taken");
 
         let taken = PrivateFile::create_at(file.path.clone());
         assert!(taken.is_err(), "a name that is taken is taken again");
@@ -521,16 +580,18 @@ mod tests {
             .expect("a Metal device of the required set")
     }
 
-    /// Makes a pipeline of a kernel that writes `word`, another for each word.
-    fn kernel(device: &MetalDevice, word: u32) {
+    /// A kernel that writes `word`, another for each word.
+    fn source(word: u32) -> String {
+        format!("kernel void main0(device uint* out [[buffer(0)]]) {{ out[0] = {word}; }}")
+    }
+
+    /// Makes the pipeline of the kernel that writes `word`.
+    fn kernel(device: &MetalDevice, word: u32) -> ComputePipelineHandle {
         let shader = CookedShader {
             stage: ShaderStage::Compute,
             target: ShaderTarget::Msl,
             entry: "main0".to_owned(),
-            code: format!(
-                "kernel void main0(device uint* out [[buffer(0)]]) {{ out[0] = {word}; }}"
-            )
-            .into_bytes(),
+            code: source(word).into_bytes(),
             heap: None,
             constants: Vec::new(),
             push_bytes: 0,
@@ -542,7 +603,71 @@ mod tests {
         let stage = StageDesc { shader: &shader, constants: &[] };
         device
             .create_compute_pipeline(&ComputePipelineDesc { label: "archive", stage })
-            .expect("a pipeline");
+            .expect("a pipeline")
+    }
+
+    /// What the pipeline of [`kernel`] is held to read, by the reflection its creation gave.
+    fn reads(device: &MetalDevice, pipeline: ComputePipelineHandle) -> Reads {
+        device.shared().compute.resolve(pipeline).expect("a live pipeline").reads
+    }
+
+    /// The archive a cache keeps, with its lock not held.
+    fn kept(cache: &Cache) -> &Archive {
+        let Keeping::Archive(archive) = &cache.keeping else { panic!("the device keeps none") };
+        archive
+    }
+
+    /// A descriptor of no pipeline, which checks at each use that the lock of its device's
+    /// archive is held.
+    struct Stand {
+        shared: Weak<Shared>,
+        seen: Arc<Seen>,
+    }
+
+    /// What the cache did with a [`Stand`].
+    #[derive(Default)]
+    struct Seen {
+        uses: AtomicUsize,
+        /// Whether it names an archive, and whether it did as it was last added to one.
+        names: AtomicBool,
+        named: AtomicBool,
+        /// Whether its adds fail.
+        refuses: AtomicBool,
+    }
+
+    impl Seen {
+        /// The uses since the last call, whether an add took the code from an archive, and
+        /// whether the descriptor names one still.
+        fn take(&self) -> (usize, bool, bool) {
+            let named = self.named.swap(false, Ordering::Relaxed);
+            (self.uses.swap(0, Ordering::Relaxed), named, self.names.load(Ordering::Relaxed))
+        }
+    }
+
+    /// A lookup's miss, or an add's refusal.
+    fn refusal() -> Retained<NSError> {
+        NSError::new(1, objc2_foundation::ns_string!("refused"))
+    }
+
+    impl Stand {
+        fn used(&self) {
+            let shared = self.shared.upgrade().expect("the device");
+            assert!(kept(&shared.cache).held.try_lock().is_err(), "the archive's lock is let go");
+            self.seen.uses.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    impl Descriptor for Stand {
+        fn look_in(&self, archive: Option<&BinaryArchive>) {
+            self.used();
+            self.seen.names.store(archive.is_some(), Ordering::Relaxed);
+        }
+
+        fn add_to(&self, _: &BinaryArchive) -> Made<()> {
+            self.used();
+            self.seen.named.store(self.seen.names.load(Ordering::Relaxed), Ordering::Relaxed);
+            if self.seen.refuses.load(Ordering::Relaxed) { Err(refusal()) } else { Ok(()) }
+        }
     }
 
     /// The files of this process the backend left in the per-user temporary directory.
@@ -568,14 +693,15 @@ mod tests {
     #[test]
     #[ignore = "needs a Metal device: cargo xtask gpu"]
     fn the_copy_is_made_new_and_removed_once_the_archive_is_made() {
-        let validated = std::env::var_os("MTL_SHADER_VALIDATION");
         let first = device(&[]);
         assert_eq!(stats(&first), (CacheStart::Empty, 0, 0));
         let nothing = first.pipeline_cache().expect("the cache before any pipeline");
         assert_eq!((MADE.get(), left()), (0, 0));
-        kernel(&first, 1);
+        let made = kernel(&first, 1);
+        let pushed = Reads { push: true, heap: false };
+        assert_eq!(reads(&first, made), pushed, "the reflection of a pipeline compiled");
         let sealed = first.pipeline_cache().expect("the cache");
-        if cache::shader_validation(validated.as_deref()) {
+        if shader_validation() {
             assert_eq!(sealed, nothing, "an archive was serialised under shader validation");
             assert_eq!(stats(&device(&sealed)), (CacheStart::Loaded, 0, 0));
             assert_eq!((MADE.get(), left()), (0, 0), "a file was made under shader validation");
@@ -588,6 +714,12 @@ mod tests {
         let opened = raw::open(&request(Vec::new()), false).expect("a device");
         let directory = user_temporary_directory().expect("the per-user temporary directory");
         let identity = &first.shared().cache.identity;
+        let parts: Vec<&[u8]> = identity.split(|&byte| byte == 0).collect();
+        let family = raw::apple_family(&opened.device).to_string();
+        let architecture = raw::architecture(&opened.device);
+        let of_device =
+            [first.info().adapter.as_bytes(), family.as_bytes(), architecture.as_bytes()];
+        assert_eq!(parts[2..], of_device, "what the cache is sealed under");
         let payload = open_cache(&sealed, CacheIdentity(identity)).expect("the payload");
         let mut copy = PrivateFile::create(&directory).expect("the copy");
         copy.file.write_all(payload).expect("the copy's bytes");
@@ -601,8 +733,9 @@ mod tests {
         // dropped, as a loss may leave it.
         let second = device(&sealed);
         assert_eq!((MADE.get(), left()), (3, 0), "the second device's copy");
-        kernel(&second, 1);
+        let found = kernel(&second, 1);
         assert_eq!(stats(&second), (CacheStart::Loaded, 1, 0));
+        assert_eq!(reads(&second, found), pushed, "the reflection of a pipeline found");
         second.shared().mark_lost();
         assert!(second.pipeline_cache().is_err(), "a lost device gives its cache");
         core::mem::forget(second);
@@ -612,7 +745,7 @@ mod tests {
         assert_eq!(stats(&third), (CacheStart::Loaded, 1, 0));
 
         // Nothing is written again until the archive gains a pipeline, though one it holds is
-        // made again; Metal would look for the file it last read or wrote.
+        // made again.
         kernel(&first, 1);
         for (device, name) in [(&first, "the first"), (&third, "the third")] {
             for _ in 0..2 {
@@ -632,6 +765,153 @@ mod tests {
         assert_eq!((MADE.get(), left()), (8, 0));
     }
 
+    /// The archive's lock is held at every use of a descriptor and of the archive, by a creation
+    /// and by a write; a write takes the code from the archive looked in; and a descriptor names
+    /// none once either is done, whether it did what it was for or failed.
+    #[test]
+    #[ignore = "needs a Metal device: cargo xtask gpu"]
+    fn a_descriptor_is_used_under_the_lock_and_names_no_archive_after() {
+        if shader_validation() {
+            println!(
+                "a_descriptor_is_used_under_the_lock_and_names_no_archive_after: skipped, no \
+                 archive is made under shader validation"
+            );
+            return;
+        }
+        let device = device(&[]);
+        kernel(&device, 1);
+        let sealed = device.pipeline_cache().expect("the cache");
+        let cache = &device.shared().cache;
+        let archive = kept(cache);
+        let state = || {
+            let held = lock(&archive.held);
+            (held.pipelines.len(), held.grown)
+        };
+        assert_eq!((state(), MADE.get()), ((1, false), 1));
+
+        let seen = Arc::new(Seen::default());
+        let calls = Cell::new(0);
+        let creation = |finds: bool| {
+            let stand = Stand { shared: Arc::downgrade(device.shared()), seen: Arc::clone(&seen) };
+            let (made, stages) = cache.pipeline(1, stand, |stand: &Stand, find| {
+                assert!(archive.held.try_lock().is_err(), "the archive's lock is let go");
+                assert_eq!(stand.seen.names.load(Ordering::Relaxed), find, "what is looked in");
+                calls.set(calls.get() + 1);
+                if find && !finds { Err(refusal()) } else { Ok(()) }
+            });
+            assert!(made.is_ok());
+            assert_eq!(stages, Stages::default(), "a cold device counts its lookups");
+            calls.replace(0)
+        };
+
+        // Named, not found, named no more, compiled, and refused by the add: nothing is kept.
+        seen.refuses.store(true, Ordering::Relaxed);
+        assert_eq!((creation(false), seen.take()), (2, (3, false, false)));
+        assert_eq!(state(), (1, false), "a pipeline Metal would not add is kept");
+        assert!(device.pipeline_cache().expect("the cache") == sealed);
+        assert_eq!(MADE.get(), 1, "an archive that gained nothing was written");
+        // Added, and refused by the add to the new archive, which leaves all as it was.
+        seen.refuses.store(false, Ordering::Relaxed);
+        assert_eq!((creation(false), seen.take()), (2, (3, false, false)));
+        assert_eq!(state(), (2, true));
+        seen.refuses.store(true, Ordering::Relaxed);
+        for _ in 0..2 {
+            let error = device.pipeline_cache().expect_err("a write that lacks a pipeline");
+            assert_eq!(error.kind(), ErrorKind::Io);
+            assert_eq!(seen.take(), (3, true, false));
+            assert_eq!((state(), MADE.get()), ((2, true), 1));
+        }
+        // Written, then found, which is kept for the next write and asks for none.
+        seen.refuses.store(false, Ordering::Relaxed);
+        device.pipeline_cache().expect("the cache");
+        assert_eq!((seen.take(), state(), MADE.get()), ((3, true, false), (2, false), 2));
+        assert_eq!((creation(true), seen.take()), (1, (2, false, false)));
+        assert_eq!(state(), (3, false));
+    }
+
+    /// A write that fails leaves the next one everything: what was loaded and found, and what
+    /// was added before the failure and after. What was loaded and not asked for leaves the
+    /// cache.
+    #[test]
+    #[ignore = "needs a Metal device: cargo xtask gpu"]
+    fn a_write_that_fails_leaves_the_next_one_every_pipeline() {
+        if shader_validation() {
+            println!(
+                "a_write_that_fails_leaves_the_next_one_every_pipeline: skipped, no archive is \
+                 made under shader validation"
+            );
+            return;
+        }
+        let opened = raw::open(&request(Vec::new()), false).expect("a device");
+        let device = &*opened.device;
+        let own = Scratch::new("write", 0o700);
+        let cache = |bytes: &[u8]| {
+            Cache::open_in(device, b"an identity".to_vec(), Some(Ok(own.0.clone())), bytes)
+        };
+        // The stages found and missed as the kernel that writes `word` is made through `cache`.
+        let kernel = |cache: &Cache, word| {
+            let library = device
+                .newLibraryWithSource_options_error(&NSString::from_str(&source(word)), None)
+                .expect("a library");
+            let function =
+                library.newFunctionWithName(&NSString::from_str("main0")).expect("its kernel");
+            let (made, stages) = pipeline::compute_state(cache, device, "archive", &function);
+            made.expect("a pipeline");
+            (stages.hits, stages.misses)
+        };
+        let (cold, start) = cache(&[]);
+        assert_eq!(start, CacheStart::Empty);
+        kernel(&cold, 1);
+        kernel(&cold, 2);
+        let sealed = cold.seal(device).expect("the cache");
+
+        let (warm, start) = cache(&sealed);
+        assert_eq!(start, CacheStart::Loaded);
+        assert_eq!(kernel(&warm, 1), (1, 0));
+        assert_eq!(kernel(&warm, 3), (0, 1));
+        set_mode(&own.0, 0o755);
+        for _ in 0..2 {
+            let error = warm.seal(device).expect_err("a write into a directory others can reach");
+            assert_eq!(error.kind(), ErrorKind::Io);
+        }
+        assert_eq!(kernel(&warm, 4), (0, 1));
+        assert_eq!(kernel(&warm, 3), (1, 0), "a pipeline added before the failure");
+        set_mode(&own.0, 0o700);
+        let written = warm.seal(device).expect("the cache");
+        assert!(warm.seal(device).expect("the cache again") == written);
+
+        let (next, start) = cache(&written);
+        assert_eq!(start, CacheStart::Loaded);
+        let found = [1, 3, 4, 2].map(|word| kernel(&next, word));
+        assert_eq!(found, [(1, 0), (1, 0), (1, 0), (0, 1)]);
+        assert_eq!(std::fs::read_dir(&own.0).expect("the directory's entries").count(), 0);
+    }
+
+    /// The error of a call on an archive holds Metal's domain and code and not its text, which
+    /// names files under the user's directories.
+    #[test]
+    #[ignore = "needs a Metal device: cargo xtask gpu"]
+    fn an_archives_errors_name_no_path() {
+        if shader_validation() {
+            println!(
+                "an_archives_errors_name_no_path: skipped, no archive is made under shader \
+                 validation"
+            );
+            return;
+        }
+        let opened = raw::open(&request(Vec::new()), false).expect("a device");
+        let own = Scratch::new("errors", 0o700);
+        let empty = binary_archive(&opened.device, None).expect("an empty archive");
+        let unwritten = serialise(&empty, &own.0).expect_err("an archive of nothing");
+        let absent = binary_archive(&opened.device, Some(&own.0.join("absent")));
+        let unopened = absent.err().expect("an archive of no file");
+        for error in [unwritten, unopened] {
+            assert_eq!(error.kind(), ErrorKind::Io);
+            assert!(!error.message().contains('/'), "a path in an archive's error");
+            assert!(error.message().contains("failed, MTLBinaryArchiveDomain "), "{error}");
+        }
+    }
+
     /// Bytes that fail a check make no copy, and neither do any where there is no private
     /// directory; there the cache is an error to the caller, who keeps what it has.
     #[test]
@@ -642,37 +922,41 @@ mod tests {
         // A payload no archive is made of below: Metal never sees it.
         let sealed = seal_cache(CacheIdentity(&identity), b"a payload").expect("sealed");
         let open = Scratch::new("reached", 0o755);
+        let device = &*opened.device;
         let refused = || Some(check_directory(&open.0).map(|()| open.0.clone()));
-        let (kept, start) = Cache::open_in(&opened.device, identity.clone(), refused(), &sealed);
+        let (kept, start) = Cache::open_in(device, identity.clone(), refused(), &sealed);
         assert_eq!(start, CacheStart::Rejected);
-        assert_eq!(kept.seal().map_err(|error| error.kind()), Err(ErrorKind::Io));
-        let (_, start) = Cache::open_in(&opened.device, identity.clone(), refused(), &[]);
+        assert_eq!(kept.seal(device).map_err(|error| error.kind()), Err(ErrorKind::Io));
+        let (_, start) = Cache::open_in(device, identity.clone(), refused(), &[]);
         assert_eq!(start, CacheStart::Empty);
 
-        let (kept, start) = Cache::open_in(&opened.device, identity.clone(), None, &sealed);
+        let (kept, start) = Cache::open_in(device, identity.clone(), None, &sealed);
         assert_eq!(start, CacheStart::Rejected, "an archive under shader validation");
-        let empty = kept.seal().expect("the cache");
+        let empty = kept.seal(device).expect("the cache");
         assert_eq!(empty, seal_cache(CacheIdentity(&identity), &[]).expect("sealed"));
-        let (_, start) = Cache::open_in(&opened.device, identity.clone(), None, &empty);
+        let (_, start) = Cache::open_in(device, identity.clone(), None, &empty);
         assert_eq!(start, CacheStart::Loaded, "a seal of no payload");
         assert_eq!(MADE.get(), 0);
 
-        let validated = std::env::var_os("MTL_SHADER_VALIDATION");
-        if cache::shader_validation(validated.as_deref()) {
+        if shader_validation() {
             return;
         }
         let own = Scratch::new("own", 0o700);
         let directory = || Some(Ok(own.0.clone()));
         let mut flipped = sealed;
         flipped[0] ^= 1;
-        let (kept, start) = Cache::open_in(&opened.device, identity.clone(), directory(), &flipped);
+        let (kept, start) = Cache::open_in(device, identity.clone(), directory(), &flipped);
         assert_eq!((start, MADE.get()), (CacheStart::Rejected, 0));
-        assert_eq!(kept.seal().expect("the cache"), empty, "an archive that holds nothing");
-        // A pipeline is said to be added, and the directory opened to others before the seal.
-        let (made, _) = kept.pipeline(1, |_| Ok(()), |_| Ok(()));
-        made.expect("made");
+        assert_eq!(kept.seal(device).expect("the cache"), empty, "an archive that holds nothing");
+        // A pipeline is added, and the directory opened to others before the seal.
+        let library = device
+            .newLibraryWithSource_options_error(&NSString::from_str(&source(1)), None)
+            .expect("a library");
+        let function =
+            library.newFunctionWithName(&NSString::from_str("main0")).expect("its kernel");
+        pipeline::compute_state(&kept, device, "archive", &function).0.expect("made");
         set_mode(&own.0, 0o755);
-        assert_eq!(kept.seal().map_err(|error| error.kind()), Err(ErrorKind::Io));
+        assert_eq!(kept.seal(device).map_err(|error| error.kind()), Err(ErrorKind::Io));
         assert_eq!(MADE.get(), 0, "a file was made in a directory others can reach");
     }
 }

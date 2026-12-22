@@ -14,13 +14,18 @@ pub(crate) fn identity(system: &str, adapter: &str, family: i64, architecture: &
         .into_bytes()
 }
 
-/// Whether shader validation is on in a process whose `MTL_SHADER_VALIDATION` is `value`:
-/// unless the variable is absent, empty or `0`. Metal reads it as an integer (`2` turns the
-/// validation on), so a value of any other form counts as on, where the wrong answer costs a
-/// cache; taken as off, it could cost the process, since a load of an archive under shader
-/// validation can crash it.
-pub(crate) fn shader_validation(value: Option<&OsStr>) -> bool {
-    value.is_some_and(|value| !value.is_empty() && value != "0")
+/// Whether shader validation is on in a process whose `MTL_SHADER_VALIDATION` is `value` and
+/// whose `METAL_DEVICE_WRAPPER_TYPE`, Xcode's, is `wrapper`: unless the first is absent, empty
+/// or `0`, and the second is absent, empty, `0` or `1`. Metal reads the first as an integer (`2`
+/// turns the validation on), and `4` and `5` of the second turn it on whatever the first says.
+/// So a value of any other form counts as on, where the wrong answer costs a cache; taken as
+/// off, it could cost the process, since a load of an archive under shader validation can crash
+/// it.
+pub(crate) fn shader_validation(value: Option<&OsStr>, wrapper: Option<&OsStr>) -> bool {
+    let on = |value: Option<&OsStr>, off: &[&str]| {
+        value.is_some_and(|value| !off.iter().any(|off| value == *off))
+    };
+    on(value, &["", "0"]) || on(wrapper, &["", "0", "1"])
 }
 
 #[cfg(test)]
@@ -28,12 +33,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shader_validation_is_off_only_for_an_absent_an_empty_and_a_zero_value() {
-        for off in [None, Some(""), Some("0")] {
-            assert!(!shader_validation(off.map(OsStr::new)), "{off:?} counts as on");
+    fn shader_validation_is_off_only_for_the_values_of_both_variables_that_leave_it_off() {
+        let validated = |value: Option<&str>, wrapper: Option<&str>| {
+            shader_validation(value.map(OsStr::new), wrapper.map(OsStr::new))
+        };
+        let off = [None, Some(""), Some("0")];
+        let wrapper_off = [None, Some(""), Some("0"), Some("1")];
+        for value in off {
+            for wrapper in wrapper_off {
+                assert!(!validated(value, wrapper), "{value:?} and {wrapper:?} count as on");
+            }
+            for wrapper in ["2", "3", "4", "5", "01", "-1", "00", " "] {
+                assert!(validated(value, Some(wrapper)), "{value:?}, {wrapper:?} count as off");
+            }
         }
-        for on in ["1", "2", "01", "-1", " 1", "1x", "YES", "00", " "] {
-            assert!(shader_validation(Some(OsStr::new(on))), "{on:?} counts as off");
+        for value in ["1", "2", "01", "-1", " 1", "1x", "YES", "00", " "] {
+            for wrapper in wrapper_off {
+                assert!(validated(Some(value), wrapper), "{value:?}, {wrapper:?} count as off");
+            }
         }
     }
 

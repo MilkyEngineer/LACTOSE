@@ -761,8 +761,8 @@ impl MetalDevice {
     /// sink is sent nothing: Metal API validation and shader validation write to standard
     /// error. A pipeline cache in the request is checked against the device's identity, and its
     /// payload, a binary archive, opened by Metal from a private file that is gone when this
-    /// returns; while `MTL_SHADER_VALIDATION` turns shader validation on, no archive is opened
-    /// and one that is given is rejected (the README, "The pipeline cache").
+    /// returns; while the environment turns shader validation on, no archive is opened and one
+    /// that is given is rejected (the README, "The pipeline cache").
     ///
     /// A request with a surface makes a `CAMetalLayer` the sublayer of its AppKit window's
     /// view, which the device's swapchain presents to, and gives the present role a command
@@ -1564,7 +1564,7 @@ impl Device for MetalDevice {
     fn pipeline_cache(&self) -> Result<Vec<u8>> {
         objc2::rc::autoreleasepool(|_| {
             alive(&self.records())?;
-            self.shared.cache.seal()
+            self.shared.cache.seal(&self.shared.device)
         })
     }
 

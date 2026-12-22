@@ -1,8 +1,9 @@
 //! The pipeline cache as a binary archive, over the suite's cooked Metal libraries: a second
 //! process that finds every pipeline of the first's archive and one that finds what the second
-//! added, bytes that fail a check, an archive Metal refuses, threads that make pipelines as another serialises, and
-//! shader validation, under which no archive is opened or written. `cargo xtask gpu` runs each
-//! under both validators, and again under API validation alone, where an archive is made
+//! added, draws that share a stage with one of a loaded archive, bytes that fail a check, an
+//! archive Metal refuses, threads that make pipelines as another writes the cache, and shader
+//! validation, under which no archive is opened or written. `cargo xtask gpu` runs each under
+//! both validators, and again under API validation alone, where an archive is made
 //! (`METAL_API_ALONE` in `tools/xtask`).
 
 use std::ffi::OsStr;
@@ -38,9 +39,19 @@ const FILE: &str = "LACTOSE_METAL_ARCHIVE_FILE";
 /// The stages of the pipelines [`the_set`] makes.
 const SET_STAGES: u64 = 9;
 
-/// Whether this process runs under shader validation, which the backend makes no archive under.
+/// The stages of the suite's triangles.
+const TRIANGLES: (&str, &str) = ("triangles.vs_main", "triangles.fs_main");
+
+const DEPTH: DepthDesc =
+    DepthDesc { format: Format::Depth32Float, compare: Compare::GreaterEqual, write: true };
+
+/// Whether this process runs under shader validation, which the backend makes no archive under:
+/// by the backend's own rule, over both variables that turn it on.
 fn shader_validation() -> bool {
-    std::env::var_os("MTL_SHADER_VALIDATION").is_some_and(|value| value != "0")
+    let on = |name: &str, off: &[&str]| {
+        std::env::var_os(name).is_some_and(|value| !off.iter().any(|off| value == *off))
+    };
+    on("MTL_SHADER_VALIDATION", &["", "0"]) || on("METAL_DEVICE_WRAPPER_TYPE", &["", "0", "1"])
 }
 
 fn device(sink: &Arc<Counting>, pipeline_cache: Vec<u8>) -> MetalDevice {
@@ -63,20 +74,22 @@ fn specialised(device: &MetalDevice, value: u32) {
     kernel(device, "specialised.cs_main", &given);
 }
 
-/// The pipeline of a suite's vertex and fragment stage from their Metal libraries.
+/// The pipeline of a suite's vertex stage and fragment stage, if any, from their Metal
+/// libraries.
 fn draw(
     device: &MetalDevice,
-    [vertex, fragment]: [&str; 2],
+    vertex: &str,
+    fragment: Option<&str>,
     colour: &[ColourTargetDesc],
     depth: Option<DepthDesc>,
 ) {
     let shader =
         |name| suite_shader(name, Cooked::MetalLibrary).expect("the suite's cooked shaders");
-    let (vertex, fragment) = (shader(vertex), shader(fragment));
+    let (vertex, fragment) = (shader(vertex), fragment.map(shader));
     let desc = GraphicsPipelineDesc {
         label: "archive",
         vertex: StageDesc { shader: &vertex, constants: &[] },
-        fragment: Some(StageDesc { shader: &fragment, constants: &[] }),
+        fragment: fragment.as_ref().map(|shader| StageDesc { shader, constants: &[] }),
         colour,
         depth,
         cull: Cull::None,
@@ -90,13 +103,11 @@ fn draw(
 fn the_set(device: &MetalDevice) -> ComputePipelineHandle {
     let target = |write_mask| ColourTargetDesc { format: Format::Rgba8Unorm, write_mask };
     let one = [target(WriteMask::ALL)];
-    let triangles = ["triangles.vs_main", "triangles.fs_main"];
-    draw(device, triangles, &one, None);
-    let depth =
-        DepthDesc { format: Format::Depth32Float, compare: Compare::GreaterEqual, write: true };
-    draw(device, triangles, &one, Some(depth));
+    let (vertex, fragment) = TRIANGLES;
+    draw(device, vertex, Some(fragment), &one, None);
+    draw(device, vertex, Some(fragment), &one, Some(DEPTH));
     let two = [target(WriteMask::NONE), target(WriteMask::ALL)];
-    draw(device, ["gbuffer.vs_main", "gbuffer.fs_write"], &two, None);
+    draw(device, "gbuffer.vs_main", Some("gbuffer.fs_write"), &two, None);
     kernel(device, "store.cs_main", &[]);
     specialised(device, 7);
     kernel(device, "copy.cs_main", &[])
@@ -331,6 +342,76 @@ fn a_second_process_finds_every_pipeline_of_a_good_archive() {
     println!("{test}: passed");
 }
 
+/// A cache that was in a file is written again after it gains a draw that shares a stage with one
+/// it holds, by the device that loaded it and by the same one a second time, and every pipeline
+/// is found in what was written. Metal cannot be relied on to serialise the loaded archive then:
+/// it failed on the M1 for each of these draws, where the archive held the set. A draw into
+/// `Bgra8Unorm` is not among them, since Metal writes that one until a process with no validator
+/// has compiled its code.
+#[test]
+#[ignore = "needs a Metal device: cargo xtask gpu"]
+fn a_draw_that_shares_a_stage_is_written_with_the_archive_it_was_added_to() {
+    let test = "a_draw_that_shares_a_stage_is_written_with_the_archive_it_was_added_to";
+    if shader_validation() {
+        println!("{test}: skipped, no archive is made under shader validation");
+        return;
+    }
+    let (vertex, fragment) = TRIANGLES;
+    let rows = [
+        ("another vertex stage", "wide.vs_main", Format::Rgba8Unorm, WriteMask::ALL),
+        ("another format", vertex, Format::Rgba16Float, WriteMask::ALL),
+        ("another write mask", vertex, Format::Rgba8Unorm, WriteMask::NONE),
+    ];
+    let add = |device: &MetalDevice, row: usize| {
+        let (_, vertex, format, write_mask) = rows[row];
+        draw(device, vertex, Some(fragment), &[ColourTargetDesc { format, write_mask }], None);
+    };
+    let sink = Arc::new(Counting::default());
+    let cold = device(&sink, Vec::new());
+    the_set(&cold);
+    let sealed = cold.pipeline_cache().expect("the cache");
+    drop(cold);
+    let every = |sealed: Vec<u8>, added: &[usize], what: &str| {
+        let next = device(&sink, sealed);
+        the_set(&next);
+        for &row in added {
+            add(&next, row);
+        }
+        let stages = SET_STAGES + 2 * added.len() as u64;
+        assert_eq!(stats(&next), (CacheStart::Loaded, stages, 0), "{what}");
+        next
+    };
+    for (row, (what, ..)) in rows.iter().enumerate() {
+        let warm = every(sealed.clone(), &[], what);
+        add(&warm, row);
+        assert_eq!(stats(&warm), (CacheStart::Loaded, SET_STAGES, 2), "{what}");
+        let grown = warm.pipeline_cache().unwrap_or_else(|error| panic!("{what}: {error}"));
+        every(grown, &[row], what);
+        // The same device again, from the archive it made for that write.
+        let more = (row + 1) % rows.len();
+        add(&warm, more);
+        let grown = warm.pipeline_cache().unwrap_or_else(|error| panic!("{what}, then: {error}"));
+        every(grown, &[row, more], what);
+    }
+
+    // A draw with no fragment stage is one stage: found by the vertex stage the set holds, and
+    // missed by one it lacks until that is written.
+    let depth_only = |device: &MetalDevice, vertex| draw(device, vertex, None, &[], Some(DEPTH));
+    let warm = every(sealed, &[], "the set");
+    depth_only(&warm, vertex);
+    assert_eq!(stats(&warm), (CacheStart::Loaded, SET_STAGES + 1, 0));
+    depth_only(&warm, "wide.vs_main");
+    assert_eq!(stats(&warm), (CacheStart::Loaded, SET_STAGES + 1, 1));
+    let next = every(warm.pipeline_cache().expect("the cache"), &[], "the set");
+    depth_only(&next, vertex);
+    depth_only(&next, "wide.vs_main");
+    assert_eq!(stats(&next), (CacheStart::Loaded, SET_STAGES + 2, 0));
+    drop((warm, next));
+    assert_eq!(left(), [""; 0]);
+    assert_eq!(sink.count(), 0, "{:?}", sink.texts());
+    println!("{test}: passed");
+}
+
 /// Bytes that fail a check of the seal start the cache empty, with no message, and every
 /// pipeline is made from its Metal library: a byte flipped, a file cut short, and an archive of
 /// this device's under another backend's, another system's or another device's identity.
@@ -456,7 +537,11 @@ fn an_archive_is_neither_opened_nor_serialised_under_shader_validation() {
     let scratch = Scratch::new("lactose-archive-validated");
     let file = scratch.0.join("cache");
     let mut writer = again(test, "writer", &file);
-    for name in ["MTL_SHADER_VALIDATION", "MTL_SHADER_VALIDATION_REPORT_TO_STDERR"] {
+    for name in [
+        "MTL_SHADER_VALIDATION",
+        "MTL_SHADER_VALIDATION_REPORT_TO_STDERR",
+        "METAL_DEVICE_WRAPPER_TYPE",
+    ] {
         writer.env_remove(OsStr::new(name));
     }
     finishes("writer", &mut writer);

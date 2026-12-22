@@ -65,6 +65,11 @@ is checked first (the README's "The swapchain"):
    caller's duty the contract names, a file only the user can write (`crates/rhi-api/README.md`,
    "The pipeline cache"; verification row 256).
 
+Beside these, Metal leaves files this crate does not remove: each binary archive it serialises
+leaves a directory of 0.3 to 0.8 MB, with the pipelines' compiled code, in
+`com.apple.gpuarchiver` under the per-user cache directory, after the process has ended ("The
+binary archive").
+
 ## The sites, by kind
 
 ### Shared objects (`raw.rs`)
@@ -98,9 +103,22 @@ is checked first (the README's "The swapchain"):
   at a submit, never from two threads at once.
 - The pipeline cache's `MTLBinaryArchive` is `Owned` too. The SDK (macOS 27.2,
   `MTLBinaryArchive.h`) neither marks the protocol `NS_SWIFT_SENDABLE` nor says that threads
-  may use one at once, and ties it to no thread. It is reached under its lock alone
-  (`Archive::held`, `archive.rs`), by the creations that look in it or add to it and by its
-  serialise, on whichever thread makes the call.
+  may use one at once, and ties it to no thread. Used so with no lock, by four threads that
+  looked in it, compiled and added while a fifth serialised it, it ended in a segmentation
+  fault inside Metal under API validation, in each of four runs by hand (the M1, macOS
+  27.2.1). So every call that uses it is made under its lock (`Archive::held`, `archive.rs`):
+  a creation's lookup and add, and the making of a new archive from it, on whichever thread
+  makes the call. A pipeline state keeps no count of the archive it was found in.
+- A pipeline's descriptor (`MTLRenderPipelineDescriptor`, `MTLComputePipelineDescriptor`) is
+  `Owned` too, neither class being marked `NS_SWIFT_SENDABLE`, and is used by another thread than
+  the one that made it: a write adds every kept one to its new archive. The creation fills it and
+  gives it to the cache by value (`Cache::pipeline`), with nothing of its own that uses it left:
+  the pool it was filled in has drained. From there every use is under the archive's lock, by the
+  creation and by any later write, and the lock's hold orders the one before the other. What it
+  names is the shared functions, and the archive only while a call looks in it: it names none as
+  the lock is given up, whether the creation or the write did what it was for or failed
+  (`a_descriptor_is_used_under_the_lock_and_names_no_archive_after`), so no old archive lives
+  through a kept descriptor.
 
 ### Committed command buffers (`raw.rs`, `submit.rs`, `device.rs`)
 
@@ -198,7 +216,7 @@ is checked first (the README's "The swapchain"):
   (`newRenderPipelineStateWithDescriptor:options:reflection:error:` and
   `newComputePipelineStateWithDescriptor:options:reflection:error:`) with a reflection
   out-parameter, which the binding types too narrowly: the descriptor, which retains the
-  functions and the array of the archive it looks in, and the options are live through the
+  functions and, for a lookup, the array of the archive it looks in, and the options are live through the
   call, the reflection is written back as an owned object or none, and an error is returned
   as one. The options ask for the bindings and, with an archive to look in, for a failure
   where it lacks the pipeline (`FailOnBinaryArchiveMiss`), which is an error like any other.
@@ -212,21 +230,25 @@ is checked first (the README's "The swapchain"):
 
 - **No archive under shader validation.** Under it Metal's load of an archive that is sound
   without it ended in a segmentation fault, and of one written under it no pipeline was found
-  again (the spike's item 7). So where `MTL_SHADER_VALIDATION` is anything but absent, empty or
-  `0` as the device is made (`cache::shader_validation`), no `MTLBinaryArchive` is made and
-  none of the calls below is reached. The device's class does not tell: with both validators on
-  it is API validation's. `an_archive_is_neither_opened_nor_serialised_under_shader_validation`
-  hands such a device a real archive.
+  again (the spike's item 7). So no `MTLBinaryArchive` is made, and none of the calls below
+  is reached, unless as the device is made (`cache::shader_validation`)
+  `MTL_SHADER_VALIDATION` is absent, empty or `0` and `METAL_DEVICE_WRAPPER_TYPE`, whose `4`
+  and `5` turn it on whatever the first says, is absent, empty, `0` or `1`. The device's
+  class does not tell: with both validators on it is API validation's.
+  `an_archive_is_neither_opened_nor_serialised_under_shader_validation` hands such a device a
+  real archive.
 - **The identity's getters.** `NSProcessInfo`'s `processInfo` and `operatingSystemVersionString`,
   which any thread may read; and `MTLDevice`'s `architecture` (macOS 14), asked only of a device
   that answers the selector (`raw::architecture`), and its `name`. An older system's identity
   has an empty last part.
-- **The directory.** `confstr` is called twice for the per-user temporary directory, with a null
-  buffer of no bytes for the length and with a live buffer of that length, and its value is read
-  up to the first NUL inside it. The directory is then checked by its own metadata, no link
-  followed: a directory, the effective user's (`geteuid`, which takes nothing and cannot
-  fail), with no permission for a group or for others. So no other account but root can
-  replace, or put a link at, a name in it.
+- **The directory.** `confstr` is called twice for the per-user temporary directory, with a
+  null buffer of no bytes for the length and with a live buffer of that length, and its value
+  is read up to the first NUL inside it. `TMPDIR` has no say in it.
+  `DIRHELPER_USER_DIR_SUFFIX` can still move it to a directory inside that one, which the
+  same check covers; a suffix of `..` was ignored. The directory is then checked by its own
+  metadata, no link followed: a directory, the effective user's (`geteuid`, which takes
+  nothing and cannot fail), with no permission for a group or for others. So no other account
+  but root can replace, or put a link at, a name in it.
 - **The copy Metal opens.** The payload is written to a file made with `O_CREAT | O_EXCL` and
   mode 0600 under a name another process cannot predict, checked once open to be a regular
   file of the user's with that mode and one link, and Metal is given its URL
@@ -244,10 +266,21 @@ is checked first (the README's "The swapchain"):
   end in a segmentation fault, which a name no one else can make, made first, keeps out. The
   result is opened with `O_NOFOLLOW | O_NONBLOCK`, checked by its metadata once open (regular,
   the user's, one link, at most 64 MiB), read to the length seen and removed.
-- **No serialise with nothing new.** Metal answers one by moving the file it last read or wrote,
-  which is gone, and fails; with other bytes at that name it moves those. So `Held::grown` is
-  set by an add of a pipeline the lookup did not find, under the lock of both, and without it
-  the kept bytes are the answer.
+- **No archive is serialised twice, and none that was in a file.** Metal answers a serialise of
+  one that gained nothing since by moving the file it last read or wrote, which is gone, and
+  fails; with other bytes at that name it moves those. One that gained a draw sharing a stage with
+  one it holds it may fail to write, and leaves empty. So the archive looked in is never
+  serialised: where one was added since (`Held::grown`, set under the lock of the lookup and the
+  add), `Held::rebuilt` makes an empty archive, adds each kept descriptor to it with
+  `binaryArchives` naming the one looked in, from which Metal takes the code, and that one is
+  serialised and takes the other's place once its bytes are read back. A failure at any step
+  leaves the archive looked in, its bytes and `grown` as they were.
+- **What Metal leaves.** Each serialise that succeeds leaves a directory of 0.3 to 0.8 MB in
+  `com.apple.gpuarchiver`, under the per-user cache directory, after the process has ended. On
+  the M1 (macOS 27.2.1), with each pipeline made before it is added, as here, neither a load, a
+  lookup, an add nor a serialise Metal fails left one, and neither the archive's release, a
+  drained pool nor the process's exit removed one; the archive's descriptor has a URL alone, which
+  does not move it. The directory is Metal's, and this crate neither reads nor removes it.
 - **What stays unguarded.** A program running as the same user, or as root, can write to the
   copy between the check and Metal's read, as it can to the caller's own file; nothing here
   defends against it, and a build signed with the hardened runtime has the same directory
@@ -360,7 +393,7 @@ Every lock is a `std::sync::Mutex`, taken through `lock`, which passes a poisoni
 | a table entry's (`table.rs`) | one handle's object | an insert or a removal, after the records' hold that allocated or freed the handle; each resolve, by a `Device` method or an encoder |
 | a heap slot's (`Shared::slots`) | one slot's image | a heap write, after its first records' hold; a pass that declares the slot, as it begins |
 | the display-time record's (`Reports`) | each present's id and `presentedTime` since the last drain | a presented handler, on Metal's thread, to push one entry; `display_times`, to drain them. A leaf |
-| the binary archive's (`Archive::held`) | the pipeline cache's `MTLBinaryArchive`, the bytes it last was in a file, and whether it gained a pipeline since | `create_graphics_pipeline` and `create_compute_pipeline`, on a device that keeps an archive, after the stages' libraries are made: across the lookup, the compile of a pipeline not found and its add; `pipeline_cache`, across the serialise and its file. Held across those driver calls, with no other lock held or taken. A leaf |
+| the binary archive's (`Archive::held`) | the pipeline cache's `MTLBinaryArchive`, the bytes it last was in a file, whether it gained a pipeline since, and the descriptors of the pipelines it holds | `create_graphics_pipeline` and `create_compute_pipeline`, on a device that keeps an archive, after the stages' libraries are made: across the lookup, the compile of a pipeline not found and its add; `pipeline_cache`, across the making of a new archive, its serialise and its file. Held across those driver calls, with no other lock held or taken. A leaf |
 | the switches' (`Switches`, under `swapchain-copies`) | the acquire hook and the present hook | `set_acquire_hook` and `set_present_hook`, and an acquire and a present to clone the hook before any other lock, never across its call. A leaf |
 
 The order is: a queue's lock or the heap's, never both and never two queues', the present
@@ -390,7 +423,8 @@ and each queue's kept intervals (`timing.rs`), the pipeline cache's identity and
 shader validation (`cache.rs`), and the display-time record and its drain (`display.rs`). Miri
 cannot load Metal, so nothing that reaches `objc2` runs under it: `Mtl`,
 `Owned`, `Committed`, the heap's writes, the host copies, the encoders, the layer, the
-drawables and their handlers, and the helpers of `pipeline.rs` and `encoder.rs`, which are compiled
-on macOS alone. Those run on the M1 in `cargo xtask gpu`, under Metal API validation and shader
-validation, where a data race between two of this crate's threads is seen only if a validator or a
+drawables and their handlers, the binary archive (`archive.rs`), and the helpers of `pipeline.rs`
+and `encoder.rs`, which are compiled on macOS alone. Those run on the M1 in `cargo xtask gpu`,
+under Metal API validation and shader validation (the archive under API validation alone), where a
+data race between two of this crate's threads is seen only if a validator or a
 test's assertion meets it.

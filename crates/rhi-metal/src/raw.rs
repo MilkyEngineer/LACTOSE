@@ -90,7 +90,8 @@ unsafe impl<T: Shareable> Sync for Mtl<T> {}
 
 /// A counted Metal object that is not thread-safe, used by one thread at a time: a command
 /// buffer, a command encoder or a render pass's descriptor, which an encoder owns and its
-/// submit borrows; and the pipeline cache's binary archive, behind its lock.
+/// submit borrows; and, behind the pipeline cache's lock, its binary archive and the
+/// pipelines' descriptors, each given to the cache by the creation that made it.
 pub(crate) struct Owned<T: ?Sized>(Retained<T>);
 
 impl<T: ?Sized> Owned<T> {
@@ -108,9 +109,10 @@ impl<T: ?Sized> Deref for Owned<T> {
 }
 
 // SAFETY: Apple lets a command buffer or a command encoder move between threads as long as one
-// thread uses it at a time, and ties a binary archive to no thread; every `Owned` is reached
-// through `&mut` of its encoder or under a lock (`SAFETY.md`, "Objects of one thread at a
-// time"), and its count is atomic.
+// thread uses it at a time, and ties neither a binary archive nor a pipeline's descriptor to a
+// thread; every `Owned` is reached through `&mut` of its encoder, by the creation that made it
+// until the cache takes it, or under a lock (`SAFETY.md`, "Objects of one thread at a time"),
+// and its count is atomic.
 unsafe impl<T: ?Sized> Send for Owned<T> {}
 
 /// A command buffer committed to a queue, its status read by the thread that reads the
