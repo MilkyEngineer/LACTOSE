@@ -15,9 +15,11 @@
 #[allow(dead_code, reason = "the runner's module as written; a test uses what it needs")]
 mod protocol;
 
+mod capacities;
 mod extract;
 mod gpu;
 mod null;
+mod packs;
 mod present;
 mod recorded;
 mod recovery;

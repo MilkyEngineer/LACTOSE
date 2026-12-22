@@ -36,7 +36,7 @@ use lactose_rhi_api::{
 use lactose_rhi_vulkan::VulkanDevice;
 use lactose_sim::TimeScale;
 use lactose_task::{Executor, Lane, LaneCall, Platform, ThreadSpec, WorkerClass};
-use lactose_terrain::HeightTileLoader;
+use lactose_terrain::{HeightTileLoader, Terrain};
 
 use crate::game::{Frames, Play};
 use crate::present::ClientPresent;
@@ -898,6 +898,9 @@ fn run_on(
         }
         _ => Ok(()),
     };
+    if let (Some(_), Some(render)) = (&options.packs, &render) {
+        log_scene(&**render);
+    }
     // Step 4: the render side's drop, which waits for its last points (the graph's drop
     // waits for its timeline with no bound), on a thread of its own within `BOUND`.
     if let Some(render) = render
@@ -913,6 +916,24 @@ fn run_on(
     }
     written?;
     compared.map(|()| outcome)
+}
+
+/// Logs what the renderer and the terrain of a run over packs did and hold as the frames end:
+/// the last device's, where a recovery made another.
+fn log_scene(render: &dyn RenderSide) {
+    let render: &dyn std::any::Any = render;
+    let Some(render) = render.downcast_ref::<ClientRender>() else { return };
+    let renderer = render.renderer();
+    let info = |what: &dyn std::fmt::Debug| tracing::info!(target: LOG_TARGET, "{what:?}");
+    info(&renderer.scene_stats());
+    info(&renderer.memory());
+    if let Some(lights) = render.light_stats() {
+        info(&lights);
+    }
+    if let Some(terrain) = renderer.feature::<Terrain>() {
+        info(&terrain.stats());
+        info(&terrain.memory());
+    }
 }
 
 /// Writes `device`'s pipeline cache once the renderer's pipelines are made: a cache that

@@ -40,7 +40,7 @@ use lactose_renderer::{
     SceneDesc, StaticBlock, StaticInstance, Texture, TextureFormat, TextureUse, Vertex,
 };
 use lactose_rhi_api::{AddressMode, Extent, Filter, QueuePath, SamplerDesc, SwapchainDesc};
-use lactose_scene_gen::{Field, MESHES};
+use lactose_scene_gen::{Field, MESHES, Source};
 use lactose_sim::{RegionAtlas, RegionControl, TickInput};
 use lactose_task::{Executor, JobContext};
 
@@ -207,10 +207,10 @@ pub fn pinned(cells: &[Cell]) -> BTreeSet<RegionId> {
     cells.iter().map(|cell| cell.region).collect()
 }
 
-/// A store over the pack `field`'s sources cook to in memory, mounted and its layout
-/// published; the IO pool.
-fn cooked_field(executor: &Executor, field: &Field, dir: &Path) -> (CookedWorld, Io) {
-    let sources = field.sources().unwrap().into_iter().map(|s| (s.path, s.bytes)).collect();
+/// A store over the pack `sources` cook to in memory, mounted and its layout published; the IO
+/// pool.
+pub fn cooked_scene(executor: &Executor, sources: Vec<Source>, dir: &Path) -> (CookedWorld, Io) {
+    let sources = sources.into_iter().map(|s| (s.path, s.bytes)).collect();
     let cooked = lactose_cook::cook_in_memory(&sources).expect("the scene's sources cook");
     let mut pack = PackBuilder::new();
     for (published, asset) in &cooked {
@@ -219,7 +219,7 @@ fn cooked_field(executor: &Executor, field: &Field, dir: &Path) -> (CookedWorld,
     drop(cooked);
     let platform = Arc::clone(executor.platform());
     let io = Io::start(&*platform, IoConfig::for_platform(&*platform)).unwrap();
-    let path = dir.join("field.pack");
+    let path = dir.join("scene.pack");
     executor.block_on(io.replace(path.clone(), pack.finish().unwrap())).unwrap();
     let store = Store::new(executor.clone(), io.clone(), client_loaders()).unwrap();
     executor.block_on(store.mount(path)).unwrap();
@@ -756,7 +756,7 @@ fn the_streaming_migrant_widens_its_destination_which_is_readmitted_in_one_turn(
     let dir = directory("scene_turns_migrant");
     let executor = start_executor(Workers { frame_workers: Some(2), ..Workers::default() })
         .expect("an executor");
-    let (cooked, io) = cooked_field(&executor, &Field::streaming(), &dir);
+    let (cooked, io) = cooked_scene(&executor, Field::streaming().sources().unwrap(), &dir);
     let at = |x: i32, y: i32| {
         let entries = cooked.layout.entries();
         let entry = entries.iter().find(|entry| (entry.x, entry.y) == (x, y));

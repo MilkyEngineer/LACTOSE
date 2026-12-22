@@ -4,6 +4,8 @@
 //! Every wait of a test is bounded at [`WAIT_BOUND`] by a clock that is no worker's, a thread
 //! of the test's own, and fails past it with a message naming what never arrived.
 
+mod work;
+
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
@@ -27,6 +29,8 @@ use lactose_rhi_api::{
 use lactose_rhi_null::{Control, NullDevice, NullSurface};
 use lactose_task::Executor;
 use lactose_terrain::TerrainPush;
+
+pub use work::Work;
 
 /// The bound of every wait.
 pub const WAIT_BOUND: Duration = Duration::from_secs(10);
@@ -255,6 +259,18 @@ pub struct Watch {
     pub destroyed: Mutex<Vec<ImageHandle>>,
     /// The samplers a [`WatchedDevice`] made and has not destroyed.
     pub samplers: Mutex<Vec<SamplerIndex>>,
+    /// Whether the encoders of the graphics role a [`WatchedDevice`] makes note their work.
+    pub note: AtomicBool,
+    /// The noted work of each graphics submit taken, in order.
+    pub work: Mutex<Vec<Vec<Work>>>,
+    /// The labels of the buffers and the graphics pipelines a [`WatchedDevice`] made.
+    buffers: Mutex<HashMap<BufferHandle, String>>,
+    pipelines: Mutex<HashMap<GraphicsPipelineHandle, String>>,
+    /// The bytes of each host write of a buffer the renderer keeps a frame's lights in.
+    pub lights: Mutex<Vec<Vec<u8>>>,
+    /// Whether a noted submit with a render pass is refused, without asking null: a frame's,
+    /// and not the empty one that gives a frame a region after torn frames.
+    pub refuse_frames: AtomicBool,
 }
 
 impl Watch {
@@ -390,7 +406,9 @@ impl Device for WatchedDevice {
     }
 
     fn create_buffer(&self, desc: &BufferDesc<'_>) -> Result<BufferHandle> {
-        self.inner.create_buffer(desc)
+        let buffer = self.inner.create_buffer(desc)?;
+        lock(&self.watch.buffers).insert(buffer, desc.label.to_owned());
+        Ok(buffer)
     }
 
     fn destroy_buffer(&self, buffer: BufferHandle) -> Result<()> {
@@ -408,7 +426,13 @@ impl Device for WatchedDevice {
         len: u64,
         fill: &mut dyn FnMut(&mut [u8]),
     ) -> Result<()> {
-        self.inner.write_buffer(buffer, offset, len, fill)
+        if lock(&self.watch.buffers).get(&buffer).is_none_or(|label| label != "cheddar::lights") {
+            return self.inner.write_buffer(buffer, offset, len, fill);
+        }
+        self.inner.write_buffer(buffer, offset, len, &mut |bytes| {
+            fill(bytes);
+            lock(&self.watch.lights).push(bytes.to_vec());
+        })
     }
 
     fn read_buffer(
@@ -484,7 +508,9 @@ impl Device for WatchedDevice {
         &self,
         desc: &GraphicsPipelineDesc<'_>,
     ) -> Result<GraphicsPipelineHandle> {
-        self.inner.create_graphics_pipeline(desc)
+        let pipeline = self.inner.create_graphics_pipeline(desc)?;
+        lock(&self.watch.pipelines).insert(pipeline, desc.label.to_owned());
+        Ok(pipeline)
     }
 
     fn create_compute_pipeline(
@@ -553,11 +579,12 @@ impl Device for WatchedDevice {
         if queue == QueueRole::Present {
             self.watch.encoders.fetch_add(1, Ordering::Relaxed);
         }
-        Ok(made)
+        let notes = queue == QueueRole::Graphics && self.watch.note.load(Ordering::Acquire);
+        Ok(if notes { work::noted(made, &self.watch) } else { made })
     }
 
     fn submit(&self, queue: QueueRole, submit: Submit<'_>) -> Result<()> {
-        self.watch.noted("a submit", self.inner.submit(queue, submit))
+        self.watch.noted("a submit", work::submit(&*self.inner, &self.watch, queue, submit))
     }
 
     fn create_swapchain(&self, desc: &SwapchainDesc) -> Result<Box<dyn Swapchain>> {
