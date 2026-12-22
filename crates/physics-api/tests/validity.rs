@@ -2,13 +2,15 @@
 //! this crate's rules and nothing of its own, so the run that holds
 //! `lactose-physics-rapier` to them holds the fake too, and a test written against the
 //! fake sees what a real backend does with a refused value. And the run against backends
-//! that break the rules, one way each: every one of them fails it. The run of a kinematic
-//! body given a velocity (`README.md`, "Bodies") likewise, against the fake and against
-//! backends that report such a body wrongly.
+//! that break the rules, one way each: every one of them fails it. The run of a body put in
+//! or made kinematic (`README.md`, "Bodies") likewise, against the fake and against backends
+//! that report such a body wrongly.
 
 #![forbid(unsafe_code)]
 
 use crate::common;
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use common::fake::{CallLog, Fake};
 use lactose_core::{Result, StableKey, Tick};
@@ -60,8 +62,11 @@ enum Deviation {
     /// Drops the velocity a kinematic body of a simulated region is put in with, and so
     /// never reports the body for it.
     PutInUnreported,
-    /// Drops the one a kinematic body of a frozen region is put in with, likewise.
+    /// Does not report a kinematic body that stands as it is thawed.
     ThawUnreported,
+    /// Does not report a body that stands as `set_body` makes it kinematic, where it was
+    /// put in with a type and a velocity of which this is true.
+    MadeKinematicUnreported(fn(Option<BodyType>, Option<Velocity>) -> bool),
     /// Reports every body put in with a velocity in the first step.
     EveryBodyPutIn,
     /// Reports a kinematic body put in with a velocity as moving with it.
@@ -76,11 +81,21 @@ struct Deviant {
     /// The bodies put in with a velocity, as a step that believed their rows would report
     /// them. In no snapshot.
     given: Vec<BodyState>,
+    /// The type and the velocity each body was put in with.
+    put_in: BTreeMap<StableKey, (Option<BodyType>, Option<Velocity>)>,
+    /// The bodies never reported at rest.
+    silent: BTreeSet<StableKey>,
 }
 
 /// The fake but for `deviation`.
 fn deviant(deviation: Deviation) -> Box<dyn PhysicsBackend> {
-    Box::new(Deviant { inner: Fake::new(CallLog::default()), deviation, given: Vec::new() })
+    Box::new(Deviant {
+        inner: Fake::new(CallLog::default()),
+        deviation,
+        given: Vec::new(),
+        put_in: BTreeMap::new(),
+        silent: BTreeSet::new(),
+    })
 }
 
 fn finite_or(value: &mut Scalar, valid: Scalar) {
@@ -145,9 +160,10 @@ impl PhysicsBackend for Deviant {
         let mut desc = BodyDesc { body, collider: collider.as_ref(), ..*desc };
         let kinematic = desc.body.is_some_and(|body| body.body_type == BodyType::Kinematic);
         let (transform, teleported) = (*desc.transform, false);
+        let body_type = desc.body.map(|body| body.body_type);
+        self.put_in.insert(key, (body_type, desc.velocity.copied()));
         match self.deviation {
             Deviation::PutInUnreported if kinematic && !desc.frozen => desc.velocity = None,
-            Deviation::ThawUnreported if kinematic && desc.frozen => desc.velocity = None,
             Deviation::EveryBodyPutIn if desc.velocity.is_some() => {
                 let velocity = Velocity::ZERO;
                 self.given.push(BodyState { key, transform, velocity, teleported });
@@ -167,6 +183,12 @@ impl PhysicsBackend for Deviant {
     }
     fn set_body(&mut self, key: StableKey, body: Option<&RigidBody>) {
         let body = body.map(|body| self.body(body));
+        if let Deviation::MadeKinematicUnreported(which) = self.deviation
+            && let Some(&(body_type, velocity)) = self.put_in.get(&key)
+            && which(body_type, velocity)
+        {
+            self.silent.insert(key);
+        }
         self.inner.set_body(key, body.as_ref());
     }
     fn set_collider(&mut self, key: StableKey, collider: Option<&Collider>) {
@@ -181,6 +203,12 @@ impl PhysicsBackend for Deviant {
         self.inner.set_velocity(key, velocity);
     }
     fn set_frozen(&mut self, key: StableKey, frozen: bool) {
+        match self.deviation {
+            Deviation::ThawUnreported if !frozen => drop(self.silent.insert(key)),
+            // Reported for its thaw.
+            Deviation::MadeKinematicUnreported(_) => drop(self.silent.remove(&key)),
+            _ => {}
+        }
         self.inner.set_frozen(key, frozen);
     }
     fn create_joint(
@@ -227,6 +255,10 @@ impl PhysicsBackend for Deviant {
             _ => {}
         }
         self.inner.step(&StepInput { commands: &commands, ..input }, output);
+        let silent = |state: &BodyState| {
+            self.silent.contains(&state.key) && state.velocity == Velocity::ZERO
+        };
+        output.bodies.retain(|state| !silent(state));
         match self.deviation {
             Deviation::EveryBodyPutIn if input.tick == Tick(1) => {
                 let mut given = self.given.clone();
@@ -498,6 +530,22 @@ fn a_backend_that_reports_a_given_velocity_wrongly_fails_the_run() {
             Deviation::GivenVelocity,
         ),
         ("tick 1: reported", Deviation::OutsideTheBytes),
+        (
+            "the step after a change of type: a fixed body made kinematic is not reported once:",
+            Deviation::MadeKinematicUnreported(|_, _| true),
+        ),
+        (
+            "the step after a change of type: a collider alone made kinematic is not reported",
+            Deviation::MadeKinematicUnreported(|body_type, _| body_type.is_none()),
+        ),
+        (
+            "a fixed body with no velocity made kinematic is not reported once:",
+            Deviation::MadeKinematicUnreported(|_, velocity| velocity.is_none()),
+        ),
+        (
+            "the step after a change of type: a dynamic body made kinematic is not reported",
+            Deviation::MadeKinematicUnreported(|body_type, _| body_type == Some(BodyType::Dynamic)),
+        ),
     ];
     for (row, deviation) in deviations {
         let Err(error) = kinematic_velocity(deviant(deviation)) else {

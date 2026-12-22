@@ -159,11 +159,11 @@ fn a_body_without_velocity_gains_one_at_its_first_write_back() {
     assert_eq!(sync_calls(&h.take()), []);
 }
 
-/// `README.md`, "Bodies": the row of a kinematic body put in or thawed with a velocity
-/// holds what the solver has after the step, and the row of a fixed, a bare or a frozen body
-/// keeps what it held.
+/// `README.md`, "Bodies": the row of a body put in kinematic, thawed as one or made one
+/// holds the velocity the solver has after the step, and the row of a fixed, a bare or a
+/// frozen body keeps what it held.
 #[test]
-fn a_kinematic_row_put_in_or_thawed_with_a_velocity_loses_it_where_it_stands() {
+fn a_row_put_in_thawed_or_made_kinematic_loses_its_velocity_where_it_stands() {
     let mut h = Harness::new(WorldKind::Server);
     let frozen = RegionConfig { id: OTHER_REGION, seed: 2, mode: RegionMode::Frozen };
     h.world_mut().create_region(frozen).unwrap();
@@ -185,6 +185,11 @@ fn a_kinematic_row_put_in_or_thawed_with_a_velocity_loses_it_where_it_stands() {
     h = h.run(1);
     assert_eq!(velocities(&h), [0, 2, 3, 4, 0].map(moving));
     assert_ne!(*h.world().get::<Transform>(dynamic).unwrap(), at(15, 0, 0), "it moves again");
+    for key in [fixed, bare] {
+        h.script().at(4, When::Simulation, key, Action::SetBody(key, RigidBody::kinematic()));
+    }
+    h = h.run(1);
+    assert_eq!(velocities(&h), [0, 0, 0, 4, 0].map(moving));
 }
 
 /// Probe T: a frame that runs several ticks before its passes loses no teleport.

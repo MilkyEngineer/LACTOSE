@@ -79,9 +79,9 @@ struct Moved {
     placed: BTreeSet<Key>,
     /// Given a pose to sweep to: reported whatever the solver says of its activity.
     swept: BTreeSet<Key>,
-    /// Kinematic, and put in or thawed with a velocity that is not zero, which the solver
-    /// is not given: reported, so that the row holds the sweep's (the trait's `step`).
-    given: BTreeSet<Key>,
+    /// Made kinematic, or put in so with a velocity that is not zero, whose rows may hold
+    /// one the solver does not: reported, so that they hold the sweep's (the trait's `step`).
+    made_kinematic: BTreeSet<Key>,
 }
 
 impl PhysicsBackend for Rapier {
@@ -346,7 +346,7 @@ impl PhysicsBackend for Rapier {
             .into_iter()
             .chain(moved.placed.iter().copied())
             .chain(moved.swept.iter().copied())
-            .chain(moved.given.iter().copied())
+            .chain(moved.made_kinematic.iter().copied())
             .collect();
         reported.sort_unstable();
         reported.dedup();
@@ -513,7 +513,7 @@ impl Rapier {
             } else if body_type == RigidBodyType::KinematicPositionBased
                 && velocity != Velocity::ZERO
             {
-                moved.given.insert(key);
+                moved.made_kinematic.insert(key);
             }
         }
         let body = self.world.insert_body(builder);
@@ -581,6 +581,9 @@ impl Rapier {
             {
                 body.set_linvel(vector(parked.linear), true);
                 body.set_angvel(vector(parked.angular), true);
+            }
+            if new_type == RigidBodyType::KinematicPositionBased {
+                moved.made_kinematic.insert(key);
             }
             wake = true;
         }
@@ -657,8 +660,7 @@ impl Rapier {
             }
         }
 
-        // A velocity write: ignored for a kinematic or fixed body, kept for a frozen one. The
-        // one that comes with a thaw is the row's, not a write.
+        // A velocity write: ignored for a kinematic or fixed body, kept for a frozen one.
         if let Some(Plain(velocity)) = entry.velocity.take() {
             if new_type == RigidBodyType::Dynamic {
                 let (linear, angular) = (vector(velocity.linear), vector(velocity.angular));
@@ -672,11 +674,6 @@ impl Rapier {
                 }
             } else if parks(&wanted) {
                 entry.parked = Some(Plain(velocity));
-            } else if held.frozen
-                && new_type == RigidBodyType::KinematicPositionBased
-                && velocity != Velocity::ZERO
-            {
-                moved.given.insert(key);
             }
         }
 

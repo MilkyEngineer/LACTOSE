@@ -105,9 +105,8 @@ the backend does not canonicalise.
   holds this backend to these rules on the rows it lists, under one and four solver
   threads.
 - Every honoured write and command wakes the body. A kinematic body ignores velocity
-  writes, though one that comes as it is put in or thawed is reported ("What a step
-  reports"); a dynamic body in a frozen region keeps the velocity it was given for when it
-  thaws.
+  writes ("What a step reports" says when its row loses one); a dynamic body in a frozen
+  region keeps the velocity it was given for when it thaws.
 - A frozen body, and a collider without a `RigidBody`, is a fixed Rapier body at its last
   pose.
 - `create_joint` needs both bodies held (`NotFound` otherwise); the joint reaches Rapier at
@@ -140,12 +139,16 @@ the backend does not canonicalise.
 ## What a step reports
 
 - **Bodies.** Every body that was moving before the step or after it (awake and dynamic, or
-  kinematic with a non-zero velocity), every body a write placed or swept, and every
-  kinematic body put into the solver or thawed since the last step with a velocity that is
-  not zero: once, in key order. Rapier is never given that velocity; it waits in the
-  bookkeeping, and so in the bytes, for the step that reports the body. A body that came to
-  rest in the step is reported once more, with its zero velocity. `teleported` is set for a
-  body whose transform was written since the last step.
+  kinematic with a non-zero velocity), every body a write placed or swept, every body made
+  kinematic since the last step, from a dynamic or a fixed one, a collider alone or a frozen
+  one, and every kinematic body put into the solver since then with a velocity that is not
+  zero: once, in key order. Rapier is never given that velocity; it waits in the
+  bookkeeping, as the change of type does, and so in the bytes, for the step that reports
+  the body. A body that came to rest in the step is reported once more, with its zero
+  velocity. But a kinematic body that stands at a turned pose is mostly reported at every
+  step, with a velocity of 1e-14 to 1e-10: Rapier takes it from two equal poses, and the
+  products it forms of them do not always cancel. `teleported` is set for a body whose
+  transform was written since the last step.
 - **Contacts.** `Started` and `Stopped` go to both sides. The point is the deepest contact
   of the pair in world space and the normal points away from the target; a `Stopped` event
   carries zeros. `Impact` comes from Rapier's contact-force events (with Rapier's own

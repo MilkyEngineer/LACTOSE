@@ -75,7 +75,8 @@ impl Transform {
 /// made to it elsewhere is honoured at the next physics sync point, so the section 6.1
 /// `apply_gravity` kernel works on a body (set the body's `gravity_scale` to zero then, or
 /// the solver adds its own). A write to a kinematic body's velocity is ignored by the
-/// solver, which derives a kinematic body's velocity from where it sweeps. A dynamic or
+/// solver, which derives a kinematic body's velocity from where it sweeps, and stays in the
+/// row until a step reports the body, so make none (the README, "Bodies"). A dynamic or
 /// kinematic body without this component gains one at the first write-back.
 #[component(key = "physics::velocity", persistent, replicated)]
 #[derive(PartialEq, Debug)]

@@ -632,7 +632,10 @@ fn a_resumed_walk_goes_on_as_the_one_it_was_saved_from() {
                 let mut expected = went_on;
                 if after == 1 {
                     let (was, velocity) = rows[&key];
-                    stopped += u32::from(came_back == was && velocity != Velocity::ZERO);
+                    // A walker that stands at a turned pose mostly keeps a velocity of 1e-12
+                    // or so, and is reported for it: the save counts where it is zero.
+                    let rests = *a.get::<Velocity>(key).unwrap() == Velocity::ZERO;
+                    stopped += u32::from(rests && velocity != Velocity::ZERO);
                     expected.translation.y = came_back.translation.y;
                     let taken = went_on.translation - was.translation;
                     let rise = bound.difference * (taken.x.abs() + taken.z.abs());
