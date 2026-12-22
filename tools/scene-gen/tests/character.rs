@@ -366,6 +366,30 @@ fn the_walkers_sim_assets_pin_as_one_table() {
     executor.shutdown();
 }
 
+/// The cooked material's base colour is three texel centres, bit for bit: the linear values
+/// whose sRGB encodings are the bytes 225, 188 and 165, which `GBufferTexel::pack` and any
+/// device store as those bytes. The rest of the material is what the source writes.
+#[test]
+fn the_walkers_colour_is_at_texel_centres() {
+    let centre = |k: u8| {
+        let c = f64::from(k) / 255.0;
+        let base = Scalar::from_f64((c + 0.055) / 1.055);
+        base.powf(Scalar::from_f64(2.4)).to_f32()
+    };
+    let cooked = Character::walker().cook().unwrap();
+    let materials: Vec<&CookedAsset> = cooked
+        .iter()
+        .filter(|(_, asset)| asset.header.kind() == Material::KIND)
+        .map(|(_, asset)| asset)
+        .collect();
+    let [material] = materials[..] else { panic!("{} materials", materials.len()) };
+    let material = Material::decode(&material.bytes).unwrap();
+    let bits = material.base_colour.map(f32::to_bits);
+    assert_eq!(bits, [0x3f40_c0d2, 0x3f00_bd2b, 0x3ec0_a56e, 1.0f32.to_bits()]);
+    assert_eq!(bits[..3], [225, 188, 165].map(|k| centre(k).to_bits()));
+    assert_eq!((material.metallic, material.roughness), (0.0, 0.75));
+}
+
 /// The sim skeleton's bone parents, and each bone's chain of joints composed into its
 /// samples, parent first (`README.md`, "The sim assets"): from below the parent bone's joint
 /// down to the bone's own.

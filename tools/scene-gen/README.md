@@ -539,8 +539,9 @@ contract. It holds the skinned mesh, its skeleton and its clips, and no terrain.
   sim skeleton's bones are these seven in this order, each evaluated only.
   `Character::marked` gives them so, each with its joint index and its role's name.
 - **The mesh.** One level, no level mark, one opaque, one-sided material `skin` (base colour
-  0.75, 0.5, 0.375, 1, metallic 0, roughness 0.75), `POSITION` and `NORMAL` as `f32`,
-  `JOINTS_0` as unsigned bytes, `WEIGHTS_0` as normalised unsigned bytes and indices as `u16`.
+  0.7529422, 0.50288647, 0.37626213, 1, metallic 0, roughness 0.75), `POSITION` and `NORMAL` as
+  `f32`, `JOINTS_0` as unsigned bytes, `WEIGHTS_0` as normalised unsigned bytes and indices as
+  `u16`.
   It is a tube about each joint's link: eight rings of eight vertices, evenly from the parent's
   pivot at rest to the joint's (the top joint's from 0.125 m below its pivot to it), each ring a
   circle about the link of radius 0.0625 m, or a quarter of the link's length where that is
@@ -550,6 +551,12 @@ contract. It holds the skinned mesh, its skeleton and its clips, and no terrain.
   rest of 255; the top joint's tube is weighted to it alone. 4,096 vertices and 7,168 triangles
   in the source; the cooked mesh has 4,864 vertices, since the cook writes a vertex two
   clusters use once in each, and a radius of 2.3678463 m.
+- **The colour** is three texel centres of the G-buffer's base-colour target: each channel is the
+  linear value that encodes to a whole number of 255ths, 225, 188 and 165, so the device and a
+  reference on the host store one and the same texel and the walkers can be held to the lit
+  image's reference (`crates/renderer/README.md`, "The lit image's reference"). The source writes
+  each by the rule of "What makes the sources one set of bytes", and it reads back to the same
+  `f32`.
 - **Bind equals rest.** Each inverse bind matrix is the inverse of its joint's rest in the root
   space, computed in `Scalar` from the values the JSON writes and narrowed once. The mesh
   kind's check, `1e-4`, passes with its worst entry at `3.9e-8`, joint 61
@@ -725,6 +732,7 @@ byte order of the names:
 | `reduced` cooks to one region whose block holds its 64 placements in order, of four one-sided opaque quads that face +z, each of a material black but for its emissive colour | `reduced::the_reduced_scene_cooks_to_one_block_of_64_emissive_quads` |
 | The command writes each source of `reduced` and nothing else | `reduced::the_command_writes_each_source_of_the_reduced_scene` |
 | The walker has 64 joints listed parents first, a tree of depth 8 or more with a joint of five children or more, the seven marked joints one of each role in the sim skeleton's order with `hips` above the other six, and `idle`, `walk` and `wave` of 120, 60 and 90 ticks, a looping clip's last key its first | `character::the_walkers_tree_is_parents_first` |
+| The cooked `skin`'s base colour is the texel centres 225, 188 and 165 bit for bit, its roughness 0.75 and its metallic 0 | `character::the_walkers_colour_is_at_texel_centres` |
 | The command writes each source of `characters` and nothing else | `character::the_command_writes_the_characters` |
 | The generated characters cook: from the directory the command wrote and by `Character::cook()`, to the same names, IDs and versions; the kinds are the mesh, its material, the render skeleton, three render clips and the sim skeleton, each loaded through its loader; the mesh's 64 bones are the render skeleton's joints with the values' parents; each clip has 64 joints, its frames and its mark, and depends on the render skeleton; the sim skeleton loads through `SkeletonLoader` with seven bones, one of each role and none with a body, in the values' order, and no socket | `character::the_walker_cooks_to_its_kinds` |
 | Each inverse bind matrix inverts its joint's rest within the mesh kind's check with margin; the worst entry is printed | `character::tests::each_inverse_bind_matrix_inverts_its_rest_with_margin` |
