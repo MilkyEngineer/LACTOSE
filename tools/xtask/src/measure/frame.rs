@@ -606,7 +606,9 @@ const fn timed_in(layout: Layout) -> &'static str {
         Layout::Interval => {
             "Metal's interval: from the GPU's start on the frame's first command buffer to its end \
              on the last. An `idle` interval is from a frame's submit to the next one's less that \
-             time, and is not idle: the filler's dispatches keep the GPU at work in it"
+             time, and is not idle: small dispatches keep the GPU at work in it, at most 128 an \
+             interval (`intervals_at_128_fillers` counts those that reached it) and none of them \
+             timed"
         }
         Layout::InSubmit => {
             "in-submit: two timestamps, at the two ends of the frame's own commands. `floor` is a \
