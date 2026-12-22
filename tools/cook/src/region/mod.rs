@@ -161,7 +161,8 @@ pub(crate) fn cook(
             });
             set.insert(mesh.id());
         }
-        let spawnable = declared.spawnable.iter().map(|&mesh| meshes[mesh as usize].id).collect();
+        let spawnable = declared.spawnable.iter().map(|&mesh| meshes[mesh as usize].id);
+        let spawnable = spawnable.chain(declared.assets.iter().copied()).collect();
         let baseline = sealed(set, spawnable, schemas.clone(), rows).map_err(at)?;
         let (id, cooked) = RegionBaseline::cook(&baseline);
         let name = RegionBaseline::name(baseline.content_hash());

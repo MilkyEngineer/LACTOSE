@@ -674,3 +674,77 @@ fn the_collision_key_changes_no_byte_it_does_not_place() {
         assert!(none == cooked_from(&self::files(&listed)), "{}", listed["collision"]);
     }
 }
+
+/// The names a region's `assets` lists are in its baseline's spawnable set, beside the meshes
+/// `spawnable` lists, and in no other region's; one its asset set holds already is not. The
+/// cook holds none of the assets and says nothing of it. Nothing else the scene cooks to
+/// moves, and the list's order changes no byte.
+#[test]
+fn a_regions_assets_are_in_its_spawnable_set() {
+    let names = ["characters/walker.skeleton", "characters/walker.state-machine"];
+    let mut scene = scene();
+    // The knight's mesh is HOME's by its resident's row, so its asset set holds it.
+    scene["regions"][0]["assets"] = json!([names[0], "characters/knight.mesh"]);
+    scene["regions"][1]["assets"] = json!(names);
+    let assets = cooked_from(&files(&scene));
+    let layout = RegionLayout::decode(&assets[RegionLayout::NAME].bytes).unwrap();
+    let baseline = |guid: &str| {
+        let entry = layout.entry(region(guid)).unwrap();
+        Baseline::decode(&assets[&RegionBaseline::name(entry.baseline)].bytes).unwrap()
+    };
+    let set = |names: &[&str]| -> AssetSet {
+        names.iter().map(|name| AssetId::from_name(name)).collect()
+    };
+    let block = format!("regions/{:016x}.block", region(HOME));
+    assert_eq!(baseline(HOME).assets(), &set(&[&block, "characters/knight.mesh"]));
+    assert_eq!(baseline(HOME).spawnable(), &set(&names[..1]));
+    let both = set(&[names[0], names[1], "characters/knight.mesh"]);
+    assert_eq!(baseline(WEST).spawnable(), &both);
+
+    let kept = |assets: &BTreeMap<String, CookedAsset>| {
+        let baseline = |name: &String| name.starts_with("region_baseline/");
+        let kept = assets.iter().filter(|(name, _)| !baseline(name) && *name != RegionLayout::NAME);
+        kept.map(|(name, asset)| (name.clone(), asset.version())).collect::<Vec<_>>()
+    };
+    assert_eq!(kept(&assets), kept(&cooked()), "an asset but a baseline or the layout moved");
+    scene["regions"][1]["assets"] = json!([names[1], names[0]]);
+    assert!(assets == cooked_from(&files(&scene)), "the names in another order");
+}
+
+/// A region whose `assets` is empty cooks to the bytes of no key. With
+/// `the_region_assets_are_golden`, whose scene has none, a source from before the key cooks
+/// to the bytes it cooked to.
+#[test]
+fn an_empty_assets_key_gives_the_bytes_of_no_key() {
+    let mut scene = scene();
+    scene["regions"][0]["assets"] = json!([]);
+    assert!(cooked() == cooked_from(&files(&scene)));
+}
+
+#[test]
+fn each_refusal_of_the_assets_key() {
+    // Solved for: its xxh64 of seed zero is zero, the ID of no asset.
+    let none = "ioqEfmvohoJyU*]9";
+    assert_eq!(AssetId::from_name(none), AssetId::NONE);
+    for (case, value, words) in [
+        ("null", Value::Null, "`null`, where it is an array of strings"),
+        ("a string", json!("a.skeleton"), "`\"a.skeleton\"`, where it is an array of strings"),
+        ("an index", json!(["a.skeleton", 1]), "`[\"a.skeleton\",1]`, where it is an array"),
+        ("an empty name", json!(["a.skeleton", ""]), "``, an empty name"),
+        ("listed twice", json!(["a.skeleton", "b", "a.skeleton"]), "`a.skeleton`, listed twice"),
+        ("no asset's ID", json!([none]), "`ioqEfmvohoJyU*]9`, whose ID is that of no asset"),
+    ] {
+        let mut scene = scene();
+        scene["regions"][1]["assets"] = value;
+        let error = cook_in_memory(&files(&scene)).expect_err(case);
+        assert_eq!(error.kind(), ErrorKind::InvalidData, "{case}: {error}");
+        let says = format!("world.scene: region 1 at (-1, 0): `assets`: {words}");
+        assert!(error.message().starts_with(&says), "{case}: `{says}` does not begin {error}");
+    }
+    // A name two regions list is each one's own.
+    let mut scene = scene();
+    for region in 0..2 {
+        scene["regions"][region]["assets"] = json!(["a.skeleton"]);
+    }
+    cook_in_memory(&files(&scene)).unwrap();
+}
