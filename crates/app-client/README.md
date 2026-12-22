@@ -135,7 +135,7 @@ until a scene source states either. So a scene with no light shows its emissive 
 black, as criterion 1(c)'s does.
 
 **The scene's capacities.** The renderer and the terrain allocate every pool once, so each is a
-constant of `scene`, sized to the scenes of `tools/scene-gen` milestone 3 draws and no more:
+constant of `scene`, sized to the scenes of `tools/scene-gen` milestone 3 draws:
 `reduced`, `terrain` and the walkers of `characters`. `tests/capacities.rs` cooks each scene and
 holds every number to it. Every one is a stand-in until `budgets` measures the content. The
 content pools are sized to those scenes twice over, which is slack: nothing measured asks for the

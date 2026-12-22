@@ -1185,10 +1185,10 @@ so each writes its report.
    mode over the scene `reduced`, `--packs target/gpu/client/packs --region <its region> --fixed
    600`, whose sources the command writes and cooks once, before it builds the client, for every
    step it runs. The client holds its last frame to its reference and exits 1 on a pixel that
-   differs; the run passes where it ended well with a pack mounted, the 600 frames run, a frame
-   compared and a pixel surely of each of the scene's 64 instances (`measure::streamed_failures`),
-   and its entry keeps the `Outcome` line. How many of the frames were presented is not held, since
-   a window may drop them.
+   differs; the run passes where it ended well with a pack mounted, at least 600 frames run, those
+   that waited for the region among them, a frame compared and a pixel surely of each of the scene's
+   64 instances (`measure::streamed_failures`), and its entry keeps the `Outcome` line. How many of
+   the frames were presented is not held, since a window may drop them.
    Its dump is `<driver>-streamed.dump` beside its cache. The present side's figure below is not
    read of it.
    The first two run under each driver: plain, as shipped, and lagged, with `--extra-present-passes`
