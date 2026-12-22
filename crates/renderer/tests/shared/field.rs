@@ -14,20 +14,20 @@ use lactose_math::render::RenderPosition;
 use lactose_math::{Scalar, Vec3};
 use lactose_present_api::{ExtractPass, InstanceRow, InstanceSink, Light, RenderTransform};
 use lactose_render_graph::{
-    BufferId, BufferImport, CopyPassDecl, FrameDecl, GraphDesc, ImageImport, RecordedFrame,
-    RenderGraph,
+    BufferId, BufferImport, CopyPassDecl, FrameDecl, FrameEdge, GraphDesc, ImageImport,
+    RecordedFrame, RenderGraph, TransientMemory,
 };
 use lactose_renderer::{
     CameraLatch, ClusterRecord, CullCounts, CullReport, CullShaders, DrawEntry, FrameView,
-    GBufferDesc, HeapLayout, InstancePlace, InstanceTurn, LatchedCamera, LightSet, LightingShaders,
-    Material, MaterialRecord, Mesh, MeshCluster, MeshLevel, MeshPart, MeshRecord, Opened, Pipeline,
-    PipelineRange, PlacedLight, Projection, RegionArrival, Renderer, RendererDesc, SceneDesc,
-    SceneShaders, Shaders, SkinVertex, StagePair, Vertex, ViewData,
+    GBufferDesc, HeapLayout, InstancePlace, InstanceTurn, LatchedCamera, LightBin, LightSet,
+    LightingShaders, Material, MaterialRecord, Mesh, MeshCluster, MeshLevel, MeshPart, MeshRecord,
+    Opened, Pipeline, PipelineRange, PlacedLight, Projection, RegionArrival, Renderer,
+    RendererDesc, SceneDesc, SceneShaders, Shaders, SkinVertex, StagePair, Vertex, ViewData,
 };
 use lactose_rhi_api::{
-    BufferCopy, BufferDesc, BufferHandle, BufferUsage, Device, Extent, ImageDesc, ImageHandle,
-    ImageMemory, ImageState, ImageUsage, IndexedIndirectArgs, MemoryClass, QueueRole, Sharing,
-    StateOn, TimelinePoint,
+    BufferCopy, BufferDesc, BufferHandle, BufferUsage, Device, Encoder, Extent, ImageDesc,
+    ImageHandle, ImageMemory, ImageState, ImageUsage, IndexedIndirectArgs, MemoryClass, QueueRole,
+    Sharing, StateOn, TimelinePoint,
 };
 use lactose_scene_gen::{CookedField, Field, Placement, Station};
 use lactose_task::JobContext;
@@ -411,6 +411,27 @@ pub struct Rig {
     pub lights: Option<Vec<PlacedLight>>,
 }
 
+/// A caller's commands at an end of a frame.
+pub type Lend<'e> = &'e mut dyn FnMut(FrameEdge, &mut dyn Encoder) -> lactose_core::Result<()>;
+
+/// What a caller puts at the two ends of a frame's submit ([`Rig::record_between`]).
+#[derive(Default)]
+pub struct Ends<'e> {
+    /// The point the frame's submit waits for.
+    pub ready: Option<TimelinePoint>,
+    /// What is lent the frame's first encoder and its last ([`RenderGraph::record_lending`]).
+    pub lend: Option<Lend<'e>>,
+}
+
+/// A frame recorded, the buffers it reads back into with their sizes, and what
+/// [`Read::memory`] and [`Read::blocks`] say of its plan where it reads back.
+pub struct Recorded {
+    pub frame: RecordedFrame,
+    pub backs: Vec<(BufferHandle, u64)>,
+    pub memory: [Option<TransientMemory>; 6],
+    pub blocks: Vec<u64>,
+}
+
 /// What a frame read back.
 pub struct Read {
     pub view: ViewData,
@@ -420,6 +441,13 @@ pub struct Read {
     /// Which of the renderer's frames with a cull it was.
     pub frame: u64,
     pub bytes: Vec<Vec<u8>>,
+    /// The bin table's bytes, on a rig made with the lighting.
+    pub bins: Option<Vec<u8>>,
+    /// Where the frame's plan put the G-buffer's five targets, in `Target::G_BUFFER`'s order,
+    /// and the depth.
+    pub memory: [Option<TransientMemory>; 6],
+    /// The bytes of each memory block of the plan's.
+    pub blocks: Vec<u64>,
 }
 
 impl Read {
@@ -606,13 +634,18 @@ impl Rig {
         self.renderer
             .admit(&RegionArrival { region: REGION, assets })
             .expect("the region is admitted");
-        for frame in 0.. {
+        self.settle(ctx, pose);
+    }
+
+    /// Carries frames from `pose` until nothing admitted is pending, and returns how many.
+    pub fn settle(&mut self, ctx: &mut JobContext<'_>, pose: Pose) -> u32 {
+        for frame in 1..=65 {
             self.frame(ctx, pose, false);
             if self.renderer.scene_stats().pending == 0 {
-                return;
+                return frame;
             }
-            assert!(frame < 64, "the region arrives within 64 frames");
         }
+        panic!("what is admitted arrives within 65 frames");
     }
 
     /// Fills the compacted buffer and the arguments with [`CANARY`], in a frame of its own.
@@ -672,14 +705,15 @@ impl Rig {
     /// A frame from `pose` at the rig's fraction, its cull's outputs and inputs read back
     /// where `read` is set.
     pub fn frame(&mut self, ctx: &mut JobContext<'_>, pose: Pose, read: bool) -> Option<Read> {
-        let (recorded, backs) = self.record(ctx, read);
+        let Recorded { frame: recorded, backs, memory, blocks } =
+            self.record_between(ctx, read, Ends::default());
         let (point, camera) = self.send(recorded, pose);
         let device = Arc::clone(self.device());
         assert!(device.wait_timeline(point, PATIENCE).expect("a wait"), "the frame");
         if !read {
             return None;
         }
-        let bytes: Vec<Vec<u8>> = backs
+        let mut bytes: Vec<Vec<u8>> = backs
             .into_iter()
             .map(|(buffer, size)| {
                 let mut out = Vec::new();
@@ -691,6 +725,7 @@ impl Rig {
                 out
             })
             .collect();
+        let bins = (bytes.len() > OUTS.len()).then(|| bytes.pop().expect("the bin table"));
         let (yaw, pitch) = (camera.yaw, camera.pitch);
         let view = ViewData::orbit(
             pose.pivot,
@@ -703,7 +738,8 @@ impl Rig {
         );
         assert_eq!(view.camera, camera.data, "the view is the latched camera's");
         let counts = CullCounts::from_bytes(bytes[0].as_slice().try_into().expect("144 bytes"));
-        Some(Read { view, fraction: self.fraction, counts, frame: self.culled, bytes })
+        let (fraction, frame) = (self.fraction, self.culled);
+        Some(Read { view, fraction, counts, frame, bytes, bins, memory, blocks })
     }
 
     /// The next frame opened, written, declared and recorded, with a copy of each of its
@@ -713,6 +749,17 @@ impl Rig {
         ctx: &mut JobContext<'_>,
         read: bool,
     ) -> (RecordedFrame, Vec<(BufferHandle, u64)>) {
+        let Recorded { frame, backs, .. } = self.record_between(ctx, read, Ends::default());
+        (frame, backs)
+    }
+
+    /// [`record`](Self::record) with a caller's `ends`.
+    pub fn record_between(
+        &mut self,
+        ctx: &mut JobContext<'_>,
+        read: bool,
+        ends: Ends<'_>,
+    ) -> Recorded {
         self.open();
         self.write();
         if let Some(lights) = &self.lights {
@@ -731,7 +778,7 @@ impl Rig {
             initial: on(ImageState::Undefined),
             last: on(ImageState::ColourAttachment),
             handoff: None,
-            ready: None,
+            ready: ends.ready,
         });
         let view = FrameView { target, extent: self.extent, fraction: self.fraction };
         let declared = self.renderer.declare(&mut decl, &view).expect("the frame declares");
@@ -740,7 +787,7 @@ impl Rig {
         let device = Arc::clone(self.device());
         let mut backs = Vec::new();
         if read {
-            let sources: [BufferId; 11] = [
+            let mut sources: Vec<BufferId> = vec![
                 cull.counters,
                 cull.entries,
                 cull.arguments,
@@ -753,8 +800,13 @@ impl Rig {
                 scene.materials,
                 declared.turns,
             ];
+            let mut sizes = self.sizes.to_vec();
+            if let Some(lighting) = scene.g_buffer.and_then(|g_buffer| g_buffer.lighting) {
+                sources.push(lighting.bins);
+                sizes.push(LightBin::TABLE_BYTES);
+            }
             let mut copies = Vec::new();
-            for (source, size) in sources.into_iter().zip(self.sizes) {
+            for (&source, size) in sources.iter().zip(sizes) {
                 let buffer = device
                     .create_buffer(&BufferDesc {
                         label: "read back",
@@ -793,7 +845,19 @@ impl Rig {
             );
         }
         let compiled = self.graph.compile(decl).expect("the frame compiles");
-        (self.graph.record(compiled, ctx).expect("the frame records"), backs)
+        let (mut memory, mut blocks) = ([None; 6], Vec::new());
+        if read && let Some(g_buffer) = scene.g_buffer {
+            let plan = compiled.plan();
+            for (at, image) in g_buffer.targets.into_iter().chain([declared.depth]).enumerate() {
+                memory[at] = plan.transient(image);
+            }
+            blocks = plan.block_bytes().to_vec();
+        }
+        let frame = match ends.lend {
+            Some(lend) => self.graph.record_lending(compiled, ctx, lend),
+            None => self.graph.record(compiled, ctx),
+        };
+        Recorded { frame: frame.expect("the frame records"), backs, memory, blocks }
     }
 
     /// The recorded frame latched from `pose` and submitted: its point and its camera.

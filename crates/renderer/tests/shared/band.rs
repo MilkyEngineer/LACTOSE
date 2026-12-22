@@ -7,9 +7,13 @@ use lactose_rhi_api::TimelinePoint;
 pub struct Serial {
     /// The frames the warm-up submitted.
     pub warmed: usize,
-    /// Each frame's GPU time.
+    /// The GPU time of each frame that read one.
     pub times: Vec<f64>,
-    /// Each frame's idle interval: from its submit to the next frame's, less its GPU time.
+    /// The frames that read none: on Metal another submit's interval overlapped the frame's,
+    /// under Vulkan the queue kept no timestamp. A reading with one is no reading of the frame.
+    pub untimed: usize,
+    /// The idle interval of each frame that read a time: from its submit to the next frame's,
+    /// less its GPU time.
     pub idle: Vec<f64>,
     /// The host's preparation of each frame after the first.
     pub prepared: Vec<f64>,
@@ -20,12 +24,13 @@ pub struct Serial {
 /// A frame submitted in [`filled`]: its point, and the points of its submits.
 pub type Submitted = (TimelinePoint, Vec<TimelinePoint>);
 
-/// Each frame's idle interval, from its time and the submits of it and of the frame after it.
-pub fn idle_intervals(times: &[f64], submits: &[std::time::Instant]) -> Vec<f64> {
+/// The idle interval of each frame that read a time, from that time and the submits of the
+/// frame and of the one after it.
+pub fn idle_intervals(times: &[Option<f64>], submits: &[std::time::Instant]) -> Vec<f64> {
     times
         .iter()
         .zip(submits.windows(2))
-        .map(|(time, pair)| (pair[1] - pair[0]).as_secs_f64() * 1e3 - time)
+        .filter_map(|(time, pair)| Some((pair[1] - pair[0]).as_secs_f64() * 1e3 - (*time)?))
         .collect()
 }
 

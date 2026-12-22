@@ -918,17 +918,21 @@ fn the_frames_gpu_time_at_each_station_and_weight() {
                     assert!(device.wait_timeline(waited, PATIENCE).expect("a wait"), "a frame");
                     frames.pop();
                     // Read once every frame has ended, so that none is refused as pending.
-                    let times: Vec<f64> = frames
+                    let times: Vec<Option<f64>> = frames
                         .iter()
                         .map(|points| {
                             let time = metal.gpu_time(points).expect("a reading");
-                            time.expect("no frame overlaps another").as_secs_f64() * 1e3
+                            time.map(|time| time.as_secs_f64() * 1e3)
                         })
                         .collect();
                     let idle = idle_intervals(&times, &submits);
-                    Serial { warmed, times, idle, prepared, held: Vec::new() }
+                    let untimed = times.iter().filter(|time| time.is_none()).count();
+                    let times = times.into_iter().flatten().collect();
+                    Serial { warmed, times, untimed, idle, prepared, held: Vec::new() }
                 };
-                let Serial { warmed, mut times, mut idle, mut prepared, mut held } = serial;
+                let Serial { warmed, mut times, untimed, mut idle, mut prepared, mut held } =
+                    serial;
+                assert_eq!(untimed, 0, "no frame overlaps another");
                 // The filled loop's clause of the line, and its thread ended.
                 let (submitted, fillers) = match fillers {
                     Some(fillers) => {
@@ -1084,7 +1088,7 @@ fn no_filler_overlaps_a_frame_of_the_filled_loop() {
             read.held.iter().filter(|&&count| count == FILL_MOST).count(),
             FILL_MOST,
         );
-        assert_eq!(read.times.len(), 36, "every frame read a time");
+        assert_eq!((read.times.len(), read.untimed), (36, 0), "every frame read a time");
         assert!(read.held.iter().all(|&count| count > 0), "fillers ran in every interval");
         fillers.end();
         rig.finish();

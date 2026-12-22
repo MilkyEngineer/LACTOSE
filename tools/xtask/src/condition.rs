@@ -94,7 +94,7 @@ pub struct Evidence<'a> {
     /// The machine's samples, in order, the first from before the run.
     pub samples: &'a [Sample],
     /// The frames that read no time, by scenario: on Metal those another submit's interval
-    /// overlapped.
+    /// overlapped, under Vulkan those whose timestamps the queue did not keep.
     pub untimed: &'a [(String, u64)],
     /// Why the timestamp tests of the layout read in did not hold under the driver in this
     /// run, each a clause; empty where they held, and on Metal, which reads no timestamp.
@@ -136,7 +136,8 @@ pub fn trusted(evidence: &Evidence<'_>) -> Result<(), Vec<String>> {
     }
     for (scenario, frames) in evidence.untimed.iter().filter(|(_, frames)| *frames > 0) {
         reasons.push(format!(
-            "{scenario}: {frames} frame(s) read no time, another submit's interval overlapping"
+            "{scenario}: {frames} frame(s) read no time, another submit's interval overlapping \
+             or no timestamp kept"
         ));
     }
     reasons.extend(evidence.layout_failures.iter().cloned());

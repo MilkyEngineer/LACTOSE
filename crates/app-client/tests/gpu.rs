@@ -39,6 +39,8 @@
 //! writes; under `cargo xtask gpu`, which sets none, the run is short, the source-cold set is
 //! skipped and said so, and the reloaded set is the specialised one.
 
+mod scene;
+
 use std::path::{Path, PathBuf};
 
 use std::hash::{BuildHasher, Hasher};

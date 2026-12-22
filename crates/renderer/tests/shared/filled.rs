@@ -47,8 +47,9 @@ pub const FILL_FLIGHT: usize = 4;
 /// submit `fillers` keep the GPU at work; once the next frame is recorded and that frame has
 /// completed, the wait is added, the filler thread is stopped, the dispatches it left in
 /// flight are waited for, the frame's GPU time is read, and the next frame is submitted. The
-/// warm-up runs the same loop with no wait added. A frame that reads no time, or whose read
-/// is refused, fails the test.
+/// warm-up runs the same loop with no wait added. A frame of the warm-up that reads no time
+/// fails the test, as does any frame whose read is refused; one read after it is counted in
+/// [`Serial::untimed`], which the caller holds to zero.
 pub fn filled<R>(
     rig: &mut R,
     ctx: &mut JobContext<'_>,
@@ -72,7 +73,7 @@ pub fn filled<R>(
             }
             let held = fillers.halt();
             let time = metal.gpu_time(&points).expect("a reading");
-            (time.expect("no frame overlaps another").as_secs_f64() * 1e3, held)
+            (time.map(|time| time.as_secs_f64() * 1e3), held)
         });
         let (point, points) = sent(rig, recorded);
         let submitted = Instant::now();
@@ -84,7 +85,8 @@ pub fn filled<R>(
     let mut warmed = 0;
     while started.elapsed() < pace.warm {
         let recorded = moved(rig, ctx);
-        step(rig, recorded, Duration::ZERO);
+        let (read, _) = step(rig, recorded, Duration::ZERO);
+        assert!(read.is_none_or(|(time, _)| time.is_some()), "a frame of the warm-up overlapped");
         warmed += 1;
     }
     let mut recorded = moved(rig, ctx);
@@ -109,7 +111,9 @@ pub fn filled<R>(
     let (point, _) = before.expect("a frame");
     assert!(metal.wait_timeline(point, PATIENCE).expect("a wait"), "a frame");
     let idle = idle_intervals(&times, &submits);
-    Serial { warmed, times, idle, prepared, held }
+    let untimed = times.iter().filter(|time| time.is_none()).count();
+    let times = times.into_iter().flatten().collect();
+    Serial { warmed, times, untimed, idle, prepared, held }
 }
 
 /// The filler's pipeline: `shaders/measure/filler.slang`'s compute stage.

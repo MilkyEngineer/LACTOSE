@@ -7,13 +7,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use super::{
-    Backend, Devices, Header, Machine, Measurement, OnDevice, Options, Record, Sampler,
-    TRIANGLE_DEADLINE, WINDOWED, Workspace, build_client, canary_binaries, client_adapter,
-    default_workers, header, held, metal_canary, outcome_field, outcome_fields, outcome_figures,
-    pass_workers, read_file, run_canaries, shell_line, shown_path, validated_notes, write,
+    Backend, Devices, Header, METAL_BACKEND, Machine, Measurement, OnDevice, Options, Record, Run,
+    SHADERS_VAR, SHORT_VAR, Sampler, TRIANGLE_DEADLINE, WINDOWED, Workspace, build, build_client,
+    canary_binaries, capture, client_adapter, default_workers, device_rows, figures, header, held,
+    metal_canary, nextest_args, no_run, outcome_field, outcome_fields, outcome_figures,
+    pass_workers, read_file, run_canaries, shell_line, short_env, shown_path, validated_notes,
+    write,
 };
 use crate::client::{self, CLIENT, FixedRun, Judged};
-use crate::condition::{self, Facts, Watch};
+use crate::condition::{self, Evidence, Facts, Layout, Watch};
 use crate::measure::ClientBackend;
 use crate::vulkan;
 
@@ -93,15 +95,23 @@ pub(super) fn run_scene_frame(
     client::cook_scenes(&workspace.cargo, &workspace.root, &dir)?;
     let facts = Facts::read();
     let client = Client { workspace, options, machine, m, out, binary, shaders, dir, facts };
+    on_each(options, |backend| match backend {
+        Backend::Metal => client.on_metal(),
+        Backend::Vulkan(driver) => devices
+            .get(workspace, options, driver)
+            .and_then(|device| client.on_vulkan(driver, device)),
+    })
+}
+
+/// `run` on each of the run's backends, one that fails keeping none of the rest from running:
+/// every file written, or why each backend that failed did.
+fn on_each(
+    options: &Options,
+    mut run: impl FnMut(Backend) -> Result<Vec<PathBuf>, String>,
+) -> Result<Vec<PathBuf>, String> {
     let (mut written, mut failed) = (Vec::new(), Vec::new());
     for backend in options.backends(cfg!(target_os = "macos")) {
-        let result = match backend {
-            Backend::Metal => client.on_metal(),
-            Backend::Vulkan(driver) => devices
-                .get(workspace, options, driver)
-                .and_then(|device| client.on_vulkan(driver, device)),
-        };
-        match result {
+        match run(backend) {
             Ok(files) => written.extend(files),
             Err(why) => failed.push(format!("under {}: {why}", backend.name())),
         }
@@ -330,6 +340,288 @@ fn run_figures(
     found
 }
 
+/// The variable that names the layout [`Run::SceneField`]'s test reads a Vulkan driver's frames
+/// in: [`Layout::name`]'s.
+const LAYOUT_VAR: &str = "LACTOSE_MEASURE_LAYOUT";
+/// The variable that names the pipeline cache's file its pipelines are made with.
+const CACHE_VAR: &str = "LACTOSE_MEASURE_PIPELINE_CACHE";
+/// The test of its pipelines, beside the measurement's own.
+const PIPELINES_TEST: &str = "the_fields_pipelines";
+
+/// The timestamp tests of `lactose-rhi-vulkan` that print the driver's verdict on both writes
+/// inside the work's own submit, each with the work its line names.
+const IN_SUBMIT_TESTS: [(&str, &str); 2] = [
+    ("dispatch", "timestamps_in_a_lagging_dispatchs_submit_give_the_drivers_verdict"),
+    ("render pass", "timestamps_in_a_lagging_render_passs_submit_give_the_drivers_verdict"),
+];
+/// Those that hold the bracket, and fail where the driver does not.
+const BRACKET_TESTS: [&str; 2] = [
+    "timestamps_around_a_lagging_dispatch_read_its_lag",
+    "timestamps_in_submits_around_a_lagging_render_pass_read_its_lag",
+];
+
+/// A timestamp test, as an ignored test on a device.
+const fn timestamp_test(test: &'static str) -> Run {
+    Run::Device { package: "lactose-rhi-vulkan", file: "crates/rhi-vulkan/tests/device.rs", test }
+}
+
+/// The verdict on `work` in `output`, an in-submit test's: whether it held, and the verdict as
+/// the test wrote it.
+///
+/// # Errors
+///
+/// The test printed no verdict on `work`, or none this reads.
+fn verdict(output: &str, work: &str) -> Result<(bool, String), String> {
+    let start = format!("in-submit verdict: {work}: ");
+    // Under the test's own `test <name> ... ` where it is the first line printed.
+    let said = output.lines().find_map(|line| line.split_once(&start));
+    let (_, said) =
+        said.ok_or_else(|| format!("the timestamp test of a {work} gave no verdict"))?;
+    match said.split(',').next() {
+        Some("held") => Ok((true, said.to_owned())),
+        Some("failed") => Ok((false, said.to_owned())),
+        _ => Err(format!("the timestamp test of a {work} gave a verdict not known: `{said}`")),
+    }
+}
+
+/// The frames that read no time, by scenario, of `found`: each figure `<scenario>.frames_untimed`.
+///
+/// # Errors
+///
+/// A count that is none, or no such figure at all: nothing then says every frame read a time.
+fn untimed(found: &[(String, String)]) -> Result<Vec<(String, u64)>, String> {
+    let counts = found.iter().filter_map(|(name, value)| {
+        let scenario = name.strip_suffix(".frames_untimed")?;
+        let count = value.parse().map_err(|_| format!("`{name}` is `{value}`, not a count"));
+        Some(count.map(|count| (scenario.to_owned(), count)))
+    });
+    let counts = counts.collect::<Result<Vec<_>, _>>()?;
+    if counts.is_empty() {
+        return Err("the test printed no count of the frames that read no time".to_owned());
+    }
+    Ok(counts)
+}
+
+/// `scene-500k`: on each backend, a Vulkan driver's verdict on its timestamps, the pipelines
+/// made cold and then warm in processes of their own, and the field's frame at each station;
+/// one pair of files a backend, written where [`condition::trusted`] finds nothing against it.
+pub(super) fn run_scene_field(
+    workspace: &Workspace,
+    options: &Options,
+    machine: &Machine,
+    m: &'static Measurement,
+    out: &Path,
+    devices: &mut Devices,
+) -> Result<Vec<PathBuf>, String> {
+    let shaders = devices.shaders(workspace)?;
+    let dir = workspace.target_dir.join("measure").join(m.name);
+    fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    build(workspace, &no_run(&nextest_args(m.run)))?;
+    let facts = Facts::read();
+    let field = Field { workspace, options, machine, m, out, shaders, dir, facts };
+    on_each(options, |backend| match backend {
+        Backend::Metal => field.read(backend, None),
+        Backend::Vulkan(driver) => {
+            let device = devices.get(workspace, options, driver)?;
+            held(options.adapter.as_deref(), device.chosen.as_ref())?;
+            field.read(backend, Some(device))
+        }
+    })
+}
+
+/// What `scene-500k`'s processes share on every backend.
+struct Field<'a> {
+    workspace: &'a Workspace,
+    options: &'a Options,
+    machine: &'a Machine,
+    m: &'static Measurement,
+    out: &'a Path,
+    shaders: PathBuf,
+    /// The directory of the pipeline caches the runs keep between two processes.
+    dir: PathBuf,
+    facts: Facts,
+}
+
+impl Field<'_> {
+    /// The process of the ignored test `run` on `device`, or on native Metal where there is
+    /// none, with no validator, the engine's shaders and `extra`.
+    fn command(&self, run: Run, device: Option<&OnDevice>, extra: &[(&str, &Path)]) -> Command {
+        let mut command = Command::new(&self.workspace.cargo);
+        command.args(nextest_args(run)).current_dir(&self.workspace.root);
+        match device {
+            Some(device) => {
+                device.run.apply(&mut command);
+            }
+            None => {
+                let names = std::env::vars_os().filter_map(|(name, _)| name.into_string().ok());
+                for name in vulkan::cleared(names) {
+                    command.env_remove(name);
+                }
+                command.env(METAL_BACKEND.0, METAL_BACKEND.1);
+            }
+        }
+        // The variables of these tests, so that the caller's do not leak in.
+        for name in [SHORT_VAR, LAYOUT_VAR, CACHE_VAR] {
+            command.env_remove(name);
+        }
+        command.envs(short_env(self.options)).env(SHADERS_VAR, &self.shaders);
+        command.envs(extra.iter().copied());
+        pass_workers(&mut command, self.machine);
+        command
+    }
+
+    /// The layout `device`'s driver is read in (decision 5.17 of the milestone 3 plan): in the
+    /// frame's own submit where both works held there, and otherwise in the bracket. With it
+    /// the figures that say so, and why each of the layout's tests that failed did.
+    fn layout(&self, device: &OnDevice) -> Result<(Layout, Rows, Vec<String>), String> {
+        build(self.workspace, &no_run(&nextest_args(timestamp_test(BRACKET_TESTS[0]))))?;
+        let run = |test| {
+            eprintln!("measure: {}'s {test}", device.setting.driver);
+            capture(&mut self.command(timestamp_test(test), Some(device), &[]), |_, _| {})
+        };
+        let (mut both, mut rows) = (true, Rows::new());
+        for (work, test) in IN_SUBMIT_TESTS {
+            let (held, said) = verdict(&run(test)?, work)?;
+            both &= held;
+            rows.push((format!("layout.in_submit.{}", work.replace(' ', "_")), said));
+        }
+        if both {
+            return Ok((Layout::InSubmit, rows, Vec::new()));
+        }
+        let mut failures = Vec::new();
+        for test in BRACKET_TESTS {
+            let result = run(test);
+            let said = if result.is_ok() { "held" } else { "failed" };
+            rows.push((format!("layout.bracket.{test}"), said.to_owned()));
+            if let Err(why) = result {
+                failures.push(format!("the bracket does not hold under the driver: {test}: {why}"));
+            }
+        }
+        Ok((Layout::Bracket, rows, failures))
+    }
+
+    /// The figures of the field's pipelines made with no cache and then from the cache that run
+    /// wrote, each in a process of its own.
+    fn pipelines(&self, backend: Backend, device: Option<&OnDevice>) -> Result<Rows, String> {
+        let Some((package, file, _)) = self.m.run.ignored_test() else { return Ok(Rows::new()) };
+        let run = Run::Device { package, file, test: PIPELINES_TEST };
+        let cache = self.dir.join(format!("{}.pipelines", backend.name()));
+        // A run that was stopped may have left one.
+        let _ = fs::remove_file(&cache);
+        let mut rows = Rows::new();
+        for start in ["cold", "warm"] {
+            eprintln!("measure: the pipelines, {start}, under {}", backend.name());
+            let mut command = self.command(run, device, &[(CACHE_VAR, &cache)]);
+            let found = figures(&capture(&mut command, |_, _| {})?)?;
+            if !found.iter().any(|(name, _)| *name == format!("pipelines.{start}.count")) {
+                return Err(format!("the pipelines' test made none {start}"));
+            }
+            rows.extend(found);
+        }
+        fs::remove_file(&cache).map_err(|e| format!("{}: {e}", cache.display()))?;
+        Ok(rows)
+    }
+
+    fn read(&self, backend: Backend, device: Option<&OnDevice>) -> Result<Vec<PathBuf>, String> {
+        let (layout, layout_rows, layout_failures) = match device {
+            None => (Layout::Interval, Rows::new(), Vec::new()),
+            Some(device) => self.layout(device)?,
+        };
+        let pipelines = self.pipelines(backend, device)?;
+
+        let layout_name = Path::new(layout.name());
+        let named = [(LAYOUT_VAR, layout_name)];
+        // Metal's interval is the only one there, and no choice of the test's.
+        let extra = if device.is_some() { &named[..] } else { &[] };
+        let mut command = self.command(self.m.run, device, extra);
+        eprintln!("measure: {} under {}, {}", self.m.name, backend.name(), layout.name());
+        let watch = Watch::start();
+        let sampler = Sampler::start();
+        let output = capture(&mut command, |_, _| {});
+        let load = sampler.stop();
+        let samples = watch.stop();
+        let output = output?;
+        let mut found = figures(&output)?;
+        let untimed = untimed(&found)?;
+        let mut notes = match device {
+            Some(device) => device_rows(device, &found)?,
+            None => self.metal_rows(&found),
+        };
+        let workers = found.iter().find(|(name, _)| name == "frame_workers");
+        let workers = workers.map_or_else(|| "unreported".to_owned(), |(_, n)| n.clone());
+        found.extend(layout_rows);
+        found.extend(pipelines);
+
+        notes.push(("Timed in".to_owned(), timed_in(layout).to_owned()));
+        notes.extend(self.facts.rows());
+        notes.extend(condition::rows(&samples));
+        let mut shown = short_env(self.options);
+        shown.push((SHADERS_VAR, shown_path(&self.workspace.root, &self.shaders)));
+        shown.extend(extra.iter().map(|(name, _)| (*name, layout.name().to_owned())));
+        let ran = shell_line(&shown, "cargo", &nextest_args(self.m.run));
+        let mut header = header(self.options, self.machine, self.m, "release", workers, ran, load);
+        header.variant = Some(backend.name());
+        header.label = Some(field_label(backend, &self.facts.label()));
+        header.notes.extend(notes);
+        let evidence =
+            Evidence { samples: &samples, untimed: &untimed, layout_failures: &layout_failures };
+        let against = condition::trusted(&evidence).err().unwrap_or_default();
+        write_or_refuse(self.out, &header, &found, &output, &against)
+    }
+
+    /// The header's rows of the Metal device, by the name among `found`.
+    fn metal_rows(&self, found: &[(String, String)]) -> Rows {
+        let device = found.iter().find(|(name, _)| name == "device.adapter");
+        let device = device.map_or("unreported", |(_, name)| name.as_str());
+        vec![
+            ("Device".to_owned(), device.to_owned()),
+            ("Driver".to_owned(), {
+                format!("Metal, {}'s own, `--backend metal`", self.machine.os)
+            }),
+            (
+                "Validation".to_owned(),
+                "none: every variable that turns a validator of Metal's on is cleared".to_owned(),
+            ),
+        ]
+    }
+}
+
+/// Figures, or a header's rows: each a name and a value.
+type Rows = Vec<(String, String)>;
+
+/// The first line's label of `scene-500k`'s file under `backend` on the machine `label`
+/// describes: beside it, that decision 5.4 reads a layered driver against no criterion.
+fn field_label(backend: Backend, label: &str) -> String {
+    use vulkan::Driver::{KosmicKrisp, MoltenVk};
+
+    match backend {
+        Backend::Vulkan(MoltenVk | KosmicKrisp) => format!("{label}; read against no criterion"),
+        _ => label.to_owned(),
+    }
+}
+
+/// What the header says of `layout`: what a time holds, and what `idle` does.
+const fn timed_in(layout: Layout) -> &'static str {
+    match layout {
+        Layout::Interval => {
+            "Metal's interval: from the GPU's start on the frame's first command buffer to its end \
+             on the last. An `idle` interval is from a frame's submit to the next one's less that \
+             time, and is not idle: the filler's dispatches keep the GPU at work in it"
+        }
+        Layout::InSubmit => {
+            "in-submit: two timestamps, at the two ends of the frame's own commands. `floor` is a \
+             frame that clears the target and draws nothing, never subtracted. An `idle` interval \
+             is from a frame's submit to the next one's less its time"
+        }
+        Layout::Bracket => {
+            "bracket: two timestamps in submits of their own on either side of the frame's, each \
+             waiting on the one before, so a time holds the handoffs between the three. `floor` is \
+             a frame that clears the target and draws nothing, read so, and is never subtracted. \
+             An `idle` interval is from a frame's submit to the next one's less its time"
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::tests::sample_header;
@@ -463,6 +755,71 @@ mod tests {
         let early = outcome(FixedRun::Walk).replace("frames: 210", "frames: 209");
         let early = record(Some((FixedRun::Walk, ended(0, &early, ""))));
         assert!(settled("early", &early).1.unwrap_err().contains("150 from the join"));
+    }
+
+    #[test]
+    fn the_drivers_verdict_is_read_from_the_tests_own_line() {
+        let first = "test device::t ... in-submit verdict: dispatch: held, 0 of 64 rounds outside \
+                     the band\nok\n";
+        let held = "held, 0 of 64 rounds outside the band".to_owned();
+        assert_eq!(verdict(first, "dispatch"), Ok((true, held)));
+        let failed = "in-submit verdict: render pass: failed, 1 of 64 rounds outside the band\n";
+        assert!(matches!(verdict(failed, "render pass"), Ok((false, _))));
+        let none = "in-submit verdict: dispatch: failed, the queue keeps no valid bits\n";
+        assert!(matches!(verdict(none, "dispatch"), Ok((false, _))));
+        // A line of the other work, of no verdict known, or none at all is no pass.
+        assert!(verdict(failed, "dispatch").is_err());
+        assert!(verdict("in-submit verdict: dispatch: passed\n", "dispatch").is_err());
+        assert!(verdict("ok\n", "dispatch").is_err());
+    }
+
+    /// The tests the layout and the pipelines are read by, which no measurement names, exist, and
+    /// each verdict is printed where the runner reads it: on standard output.
+    #[test]
+    fn the_tests_beside_the_measurements_own_exist() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let timestamps = read_file(&root.join("crates/rhi-vulkan/tests/device.rs")).unwrap();
+        let works = IN_SUBMIT_TESTS.map(|(_, test)| test);
+        for test in works.iter().chain(&BRACKET_TESTS) {
+            assert!(timestamps.contains(&format!("fn {test}(")), "{test}");
+        }
+        assert_eq!(timestamps.matches(" println!(\"in-submit verdict: ").count(), 2);
+        let Some((_, file, _)) = super::super::find("scene-500k").unwrap().run.ignored_test()
+        else {
+            panic!("scene-500k is an ignored test");
+        };
+        let field = read_file(&root.join(file)).unwrap();
+        assert!(field.contains(&format!("fn {PIPELINES_TEST}(")));
+        for name in [LAYOUT_VAR, CACHE_VAR, Layout::InSubmit.name(), Layout::Bracket.name()] {
+            assert!(field.contains(&format!("\"{name}\"")), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_reading_with_a_frame_that_read_no_time_is_found_and_so_is_no_count() {
+        let figure = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+        let found = [
+            figure("near.unlit.frames_timed", "60"),
+            figure("near.unlit.frames_untimed", "0"),
+            figure("far.unlit.frames_untimed", "2"),
+        ];
+        let counts = untimed(&found).unwrap();
+        assert_eq!(counts, [("near.unlit".to_owned(), 0), ("far.unlit".to_owned(), 2)]);
+        assert!(untimed(&found[..1]).is_err());
+        assert!(untimed(&[figure("near.unlit.frames_untimed", "none")]).is_err());
+    }
+
+    #[test]
+    fn a_layered_drivers_file_says_it_meets_no_criterion() {
+        use vulkan::Driver::{KosmicKrisp, MoltenVk, System};
+
+        for driver in [MoltenVk, KosmicKrisp] {
+            let label = field_label(Backend::Vulkan(driver), "a GPU");
+            assert_eq!(label, "a GPU; read against no criterion");
+        }
+        for backend in [Backend::Metal, Backend::Vulkan(System)] {
+            assert_eq!(field_label(backend, "a GPU"), "a GPU");
+        }
     }
 
     /// A canary not heard shows no validator was on, whatever the runs say.

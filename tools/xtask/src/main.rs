@@ -29,7 +29,7 @@ use std::time::Instant;
 use lactose_xtask::client::{self, CLIENT, FixedRun};
 use lactose_xtask::harness::{self, Dirs, stand_in};
 use lactose_xtask::heavy;
-use lactose_xtask::measure;
+use lactose_xtask::measure::{self, METAL_BACKEND};
 use lactose_xtask::policy::Policy;
 use lactose_xtask::repo::Files;
 use lactose_xtask::scene;
@@ -344,21 +344,18 @@ const DEVICE_TESTS: [(&str, Option<&str>, &str); 10] = [
 /// the device's own objects; then the render graph's and the renderer's `device` modules,
 /// which run on native Metal where [`METAL_BACKEND`] says so; then the client's
 /// `recovery::metal::` module, whose losses are the GPU watchdog's; then the terrain's `device`
-/// module, which runs on native Metal as the renderer's does. Each needs a Metal device of the
+/// module, which runs on native Metal as the renderer's does; then the client's `gpu::scene::`
+/// module, `scene-500k`, run short, its figures discarded. Each needs a Metal device of the
 /// required set.
-const METAL_TESTS: [(&str, Option<&str>, &str); 6] = [
+const METAL_TESTS: [(&str, Option<&str>, &str); 7] = [
     ("lactose-rhi-metal", Some("integration"), ""),
     ("lactose-rhi-metal", None, ""),
     ("lactose-render-graph", Some("integration"), "device::"),
     ("lactose-renderer", Some("integration"), "device::"),
     ("lactose-app-client", Some("integration"), "recovery::metal::"),
     ("lactose-terrain", Some("integration"), "device::"),
+    ("lactose-app-client", Some("integration"), "gpu::scene::"),
 ];
-
-/// The variable and value by which the Metal step's processes ask the device tests of a crate
-/// that runs on more than one backend for native Metal; the Vulkan step clears the variable
-/// (`vulkan::CLEARED`).
-const METAL_BACKEND: (&str, &str) = ("LACTOSE_GPU_BACKEND", "metal");
 
 /// The device tests that the Metal step runs a second time, under API validation alone, after
 /// their binary's pass under both validators, each with the index in [`METAL_TESTS`] of its
@@ -980,6 +977,7 @@ fn metal_test_command(
         .env_remove("LACTOSE_GPU_ADAPTER")
         .env("LACTOSE_GPU_SHADERS", shaders)
         .env(METAL_BACKEND.0, METAL_BACKEND.1)
+        .env(measure::SHORT_VAR, "1")
         .args(["--exact", test, "--ignored", "--nocapture", "--test-threads", "1"])
         .stdin(Stdio::null());
     command
@@ -2018,6 +2016,7 @@ mod tests {
         // again after its pass under both.
         let terrain = ("lactose-terrain", Some("integration"), "device::");
         assert_eq!(METAL_TESTS[5], terrain);
+        assert_eq!(METAL_TESTS[6], (client.0, client.1, "gpu::scene::"));
         assert!(DEVICE_TESTS.contains(&terrain));
         let held = "device::a_pending_frame_copies_its_staging_slot_as_staged";
         let tests = ["device::a_test", held].map(str::to_owned);

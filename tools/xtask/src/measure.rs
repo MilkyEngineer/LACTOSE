@@ -36,6 +36,10 @@ mod frame;
 
 /// The variable a test reads to cut its repetitions in a short run.
 pub const SHORT_VAR: &str = "LACTOSE_MEASURE_SHORT";
+
+/// The variable and value by which a process asks the device tests of a crate that runs on more
+/// than one backend for native Metal; a Vulkan run clears the variable (`vulkan::CLEARED`).
+pub const METAL_BACKEND: (&str, &str) = ("LACTOSE_GPU_BACKEND", "metal");
 /// The variable that names the machine in the file names, in place of the CPU's slug.
 pub const MACHINE_VAR: &str = "LACTOSE_MEASURE_MACHINE";
 /// The variable the cost tests read for N, the frame workers of plan decision 5.1, in place
@@ -86,6 +90,19 @@ pub enum Run {
         /// The test's path inside the file's module.
         test: &'static str,
     },
+    /// `scene-500k`: an ignored test on a device, run in release with no validator on each of
+    /// [`Options::backends`], with the engine's shaders cooked; before it the driver's verdict
+    /// on where its timestamps may be written (decision 5.17 of the milestone 3 plan), and its
+    /// pipelines made cold and warm. A file is written where
+    /// [`trusted`](crate::condition::trusted) finds the run may be relied on.
+    SceneField {
+        /// The package.
+        package: &'static str,
+        /// Its integration test file, as [`Test`](Self::Test)'s.
+        file: &'static str,
+        /// The test's path inside the file's module.
+        test: &'static str,
+    },
     /// Criterion 1 (`triangle`): the client binary's fixed-frame run, in release, under every
     /// validator the host's pinned layer has, and each validator's canary in a process of its
     /// own beside it, once under each of [`Options::drivers`], judged by decision 5.10's rule
@@ -129,6 +146,7 @@ impl Run {
             Self::Test { .. }
                 | Self::Device { .. }
                 | Self::GpuCost { .. }
+                | Self::SceneField { .. }
                 | Self::FramePace
                 | Self::SpikeReplays
                 | Self::TaskBench
@@ -143,6 +161,7 @@ impl Run {
             self,
             Self::Device { .. }
                 | Self::GpuCost { .. }
+                | Self::SceneField { .. }
                 | Self::Triangle
                 | Self::SceneFrame
                 | Self::FramePace
@@ -154,7 +173,7 @@ impl Run {
     /// no flag on macOS there first ([`Options::backends`]).
     #[must_use]
     pub const fn on_metal(self) -> bool {
-        matches!(self, Self::SceneFrame)
+        matches!(self, Self::SceneFrame | Self::SceneField { .. })
     }
 
     /// The package, file and test of an ignored test, on a device or not.
@@ -162,7 +181,8 @@ impl Run {
         match self {
             Self::Test { package, file, test }
             | Self::Device { package, file, test }
-            | Self::GpuCost { package, file, test } => Some((package, file, test)),
+            | Self::GpuCost { package, file, test }
+            | Self::SceneField { package, file, test } => Some((package, file, test)),
             _ => None,
         }
     }
@@ -190,7 +210,7 @@ const fn device(package: &'static str, file: &'static str, test: &'static str) -
 }
 
 /// Every measurement, in the order `--all` runs them.
-pub const MEASUREMENTS: [Measurement; 20] = [
+pub const MEASUREMENTS: [Measurement; 21] = [
     Measurement {
         name: "tick-100k",
         what: "Criterion 1: the median step of the 100k scene on one frame worker and on N, S and the projected eight-core tick",
@@ -318,6 +338,16 @@ pub const MEASUREMENTS: [Measurement; 20] = [
         what: "The client binary shown and paced by its timer root, each frame and each present call stamped: the lateness of each frame's first tick, the record, its width and longest job, the submit and the hold, the present call's parts, `waiting`, and the latch's age at the display against the floor swept across the refresh",
         threshold: "none: recorded; the lateness read against D144's 1 ms on Windows and D156's 50 us on macOS, and D162's four readings (milestone 2 plan, section 4, row `frame-pace`)",
         run: Run::FramePace,
+    },
+    Measurement {
+        name: "scene-500k",
+        what: "Milestone 3's criteria 2 and 3: the GPU's time for the frame of `field-500k`, cooked, packed, streamed through the asset store and drawn at 2560 by 1440 with no validator, sixty frames after ten seconds of them at each of three stations with no light and lit by 256; the cull's verdict and the counts at each station, the pipelines made cold and warm, and the memory of the frame's transients",
+        threshold: "the median of the sixty frames with no light at each station: 4 ms on the M1 on native Metal (criterion 3), 2 ms on an RTX 3060-class GPU on Vulkan (criterion 2), and nothing under MoltenVK or KosmicKrisp (milestone 3 plan, section 4 and decisions 5.2 to 5.4 and 5.17)",
+        run: Run::SceneField {
+            package: "lactose-app-client",
+            file: "crates/app-client/tests/gpu/scene.rs",
+            test: "the_fields_frame_at_each_station",
+        },
     },
     Measurement {
         name: "scene-frame",
@@ -1915,6 +1945,9 @@ pub fn run(workspace: &Workspace, options: &Options) -> Result<Vec<PathBuf>, Str
                 run_gpu_cost(workspace, options, &machine, m, &out, &mut devices)
             }
             Run::Triangle => run_triangle(workspace, options, &machine, m, &out, &mut devices),
+            Run::SceneField { .. } => {
+                frame::run_scene_field(workspace, options, &machine, m, &out, &mut devices)
+            }
             Run::SceneFrame => {
                 frame::run_scene_frame(workspace, options, &machine, m, &out, &mut devices)
             }
@@ -5348,8 +5381,8 @@ mod tests {
         assert!(!names.contains(&"extract-50k") && !names.contains(&"remote-upload-5k"));
         assert!(!names.contains(&"gpu-cost") && !names.contains(&"triangle"), "{names:?}");
         assert!(!names.contains(&"frame-pace") && !names.contains(&"rhi-conformance"));
-        assert!(!names.contains(&"scene-frame"), "{names:?}");
-        assert_eq!(all.selected.len() + 7, MEASUREMENTS.len());
+        assert!(!names.contains(&"scene-frame") && !names.contains(&"scene-500k"), "{names:?}");
+        assert_eq!(all.selected.len() + 8, MEASUREMENTS.len());
         let error = parse(&["extract-50k", "--no-device"]).unwrap_err();
         assert!(error.contains("`extract-50k`"), "{error}");
         let named = parse(&["extract-50k", "--driver", "kosmickrisp", "--adapter", "Apple M1"]);

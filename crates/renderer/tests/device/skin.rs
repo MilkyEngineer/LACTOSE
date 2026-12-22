@@ -1772,6 +1772,7 @@ fn the_pre_pass_s_gpu_time_for_256_walkers() {
                 let pace = Pace { warm: Duration::from_secs(10), frames: 60, gap: Duration::ZERO };
                 rig.prepared.clear();
                 let serial = filled(&mut rig, ctx, &mut held, pace, &moved, &sent);
+                assert_eq!(serial.untimed, 0, "no frame overlaps another");
                 // The frames read: those recorded after the warm-up's.
                 let host = rig.prepared[serial.warmed..].to_vec();
                 (rig, serial, host, held)
