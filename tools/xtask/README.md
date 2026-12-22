@@ -1198,9 +1198,12 @@ so each writes its report.
    which no source holds. The client holds its last frame's skinned vertices to the host's within
    the pre-pass's bound and its image to its lit reference (`crates/app-client/README.md`, "The
    walk's picture"), and exits 1 on a difference; the run passes where it ended well with both packs
-   mounted, at least 150 frames run, a frame compared and 256 walkers held
-   (`measure::walk_failures`), and its entry keeps the `Outcome` line, with the counts and the
-   worst differences. Its dump is `<driver>-walk.dump`, and its present side's figure is not read.
+   mounted, at least 150 frames run, those that waited for the regions and the join's tick among
+   them, a frame compared and 256 walkers held (`measure::walk_failures`), and its entry keeps the
+   `Outcome` line, with the counts, the worst differences and `joined`, the join's tick within the
+   crowd's schedule: 60, and the counts of the client's README with it, unless the machine took
+   more steps than that to load the regions, which makes it another multiple of 60 and the picture
+   another of twenty. Its dump is `<driver>-walk.dump`, and its present side's figure is not read.
    It runs `measure::WALK_FRAMES` frames, 150, where the others in that mode run 600, for two
    reasons. The comparison reads the last frame alone, and at 2048 by 1536 a frame costs about
    0.13 s under Metal's shader validation. And 600 frames take 146 s under MoltenVK with its

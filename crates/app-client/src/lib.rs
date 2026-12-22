@@ -23,7 +23,9 @@ mod shaders;
 mod stamps;
 
 pub use characters::CharacterStats;
-pub use game::{Frames, GAME, InMemory, PACKS_GAME, Play, REGION, WALK_GAME};
+pub use game::{
+    Frames, GAME, InMemory, PACKS_GAME, Play, REGION, WALK_GAME, WALK_JOIN, WALK_SCHEDULE,
+};
 pub use present::{ClientPresent, HEAP};
 pub use render::{
     BOOM, CharacterPose, ClientRender, CrowdFrame, INSTANCES, LastFrame, PROJECTION, RegionLines,

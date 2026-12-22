@@ -6,6 +6,7 @@
 //! steps them from the driver thread, each joined and its point waited for.
 
 use std::cell::Cell;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -35,11 +36,11 @@ use lactose_rhi_api::{
     Swapchain, SwapchainDesc,
 };
 use lactose_rhi_vulkan::VulkanDevice;
-use lactose_sim::TimeScale;
+use lactose_sim::{RegionControl, TimeScale};
 use lactose_task::{Executor, Lane, LaneCall, Platform, ThreadSpec, WorkerClass};
 use lactose_terrain::{HeightTileLoader, Terrain};
 
-use crate::game::{Frames, Play};
+use crate::game::{Frames, Play, WALK_SCHEDULE};
 use crate::present::ClientPresent;
 use crate::reference::walk::Walk;
 use crate::reference::{self, Counts};
@@ -96,7 +97,9 @@ pub enum Mode {
     /// [`WALK_EXTENT`] over the walk, each drawn, then the last frame dumped into `dump` and
     /// held to the CPU reference. Over packs the steps are counted once the region joined, and
     /// every other region loaded with it, is admitted to the scene, so that what the last frame
-    /// draws does not hang on how long the store took; the steps before those draw too.
+    /// draws does not hang on how long the store took; the steps before those draw too. Over the
+    /// walk they are counted from the join, which waits for the regions
+    /// ([`Play::walk_fixed`]).
     Fixed {
         /// How many steps.
         frames: u32,
@@ -199,6 +202,11 @@ pub struct Outcome {
     pub dropped: u64,
     /// Frames that ran their ticks alone, the frame before still on the render side.
     pub busy: u64,
+    /// Over the walk in the fixed-frame mode, the tick of the join the frames compared are
+    /// counted from, within the crowd's schedule ([`WALK_SCHEDULE`]): which of the twenty
+    /// pictures the last frame is, [`WALK_JOIN`](crate::WALK_JOIN)'s own unless the regions took
+    /// more steps than that to load.
+    pub joined: Option<u32>,
     /// The fixed-frame mode's comparison of the last frame with the reference.
     pub counts: Option<Counts>,
     /// The fixed-frame mode's pixels surely drawn of each instance: over the sketch, in each
@@ -722,7 +730,9 @@ fn drive(
                     return Ok((play, None));
                 }
                 let rigs = rigs::load(executor, &store, &[rigs::WALKER])?;
-                Ok((Play::walk(cooked_world(executor, store)?, packs.region)?, Some(rigs)))
+                let fixed = matches!(options.mode, Mode::Fixed { .. });
+                let play = if fixed { Play::walk_fixed } else { Play::walk };
+                Ok((play(cooked_world(executor, store)?, packs.region)?, Some(rigs)))
             })
         }
     };
@@ -839,6 +849,11 @@ fn run_on(
     let scene = options.packs.as_ref().map(|_| ClientScene { rigs, ..ClientScene::PACKS });
     let scene = scene.as_ref();
     let made = Arc::clone(device.as_ref().expect("`drive` made the device"));
+    let joined = options.packs.as_ref().map(|packs| packs.region);
+    let mut awaited: BTreeSet<RegionId> = joined.into_iter().collect();
+    if let RegionControl::Anchored { pinned, .. } = &play.world.regions {
+        awaited.extend(pinned);
+    }
     let Wired { shown, present, frames, input, .. } =
         wire(executor, &**executor.platform(), &made, swapchain, shaders, scene, play, readback)?;
     store_cache(&*made, cache);
@@ -846,9 +861,8 @@ fn run_on(
     let mut written = Ok(());
     let ran = match &options.mode {
         Mode::Fixed { frames: steps, .. } => {
-            let joined = options.packs.as_ref().map(|packs| packs.region);
             let made = &*made;
-            let steps = (*steps, extent);
+            let (joined, steps) = (joined.map(|joined| (joined, &awaited)), (*steps, extent));
             fixed_frames(executor, main, made, shown, &input, frames, joined, steps, &mut outcome)
         }
         Mode::Paced { seconds, scale, minimised, stamps: path } => {
@@ -1035,9 +1049,10 @@ fn stop_with(executor: &Executor, shown: Shown, error: Error) -> Result<Ended> {
 /// frame is drawn. A step that did not draw fails the mode, as does a frame whose point is not
 /// reached within `BOUND`; on every path `exit` is queued as the frames end and the world stopped.
 ///
-/// With `joined`, a run over packs, the steps are counted once that region is loaded and the
-/// scene has admitted every region that is: a store answers when its reads end, and a frame
-/// before that has less to draw. `BOUND` holds that wait too.
+/// With `joined`, a run over packs, the steps are counted once that region and every one of the
+/// set beside it is loaded, the scene has admitted every region that is, and `frames` has given
+/// the join: a store answers when its reads end, and a frame before that has less to draw.
+/// `BOUND` holds the wait for the regions too.
 #[expect(clippy::too_many_arguments, reason = "the run's parts, each made by `run_on`")]
 fn fixed_frames(
     executor: &Executor,
@@ -1046,7 +1061,7 @@ fn fixed_frames(
     mut shown: Shown,
     input: &LatestSample,
     mut frames: Frames,
-    joined: Option<RegionId>,
+    joined: Option<(RegionId, &BTreeSet<RegionId>)>,
     (steps, extent): (u32, Extent),
     outcome: &mut Outcome,
 ) -> Result<Ended> {
@@ -1054,15 +1069,16 @@ fn fixed_frames(
     let mut waiting = joined;
     let mut left = steps;
     for step in 0.. {
-        if let Some(region) = waiting {
+        if let Some((region, awaited)) = waiting {
             let stream = shown.server().stream();
-            if shown.server().baseline(region).is_some() && stream.admitted >= stream.entered {
+            let loaded = awaited.iter().all(|&region| shown.server().baseline(region).is_some());
+            if loaded && stream.admitted >= stream.entered {
                 waiting = None;
             } else if start.elapsed() > BOUND {
                 exit(main);
                 let Stopped { server, render } = executor.block_on(shown.stop())?;
-                let loaded = server.simulation().world().regions();
-                let missing = off_the_scene(region, loaded, &on_the_scene(&*render));
+                let loaded: Vec<_> = server.simulation().world().regions().collect();
+                let missing = off_the_scene(region, &loaded, awaited, &on_the_scene(&*render));
                 let error = Error::new(
                     ErrorKind::Cancelled,
                     format!(
@@ -1077,14 +1093,15 @@ fn fixed_frames(
                 });
             }
         }
-        if waiting.is_none() {
+        let tick = shown.server().tick();
+        if waiting.is_none() && frames.settled(tick) {
             if left == 0 {
                 break;
             }
             left -= 1;
+            outcome.joined = frames.joined_at().map(|tick| tick.0 % WALK_SCHEDULE);
         }
         input.publish(FIXED_SAMPLE);
-        let tick = shown.server().tick();
         let time =
             lactose_app::FrameTime { now: start + TICK_PERIOD * step, fraction: FIXED_FRACTION };
         let stepped =
@@ -1135,19 +1152,20 @@ fn on_the_scene(render: &dyn RenderSide) -> Vec<RegionId> {
 }
 
 /// What a run over packs waited for in vain, as its error names it: `joined`, where it is not
-/// `loaded` or not `on` the scene, and each other region loaded and not `on` it. With none of
-/// them, a bundle entered a frame and the world did not take it.
+/// `loaded` or not `on` the scene, and each other region that is loaded or `awaited` and not
+/// `on` it. With none of them, a bundle entered a frame and the world did not take it.
 fn off_the_scene(
     joined: RegionId,
-    loaded: impl IntoIterator<Item = RegionId>,
+    loaded: &[RegionId],
+    awaited: &BTreeSet<RegionId>,
     on: &[RegionId],
 ) -> String {
-    let loaded: Vec<_> = loaded.into_iter().collect();
     let mut missing = Vec::new();
     if !(loaded.contains(&joined) && on.contains(&joined)) {
         missing.push(format!("region {}, the one joined", joined.0));
     }
-    let others = loaded.iter().filter(|region| **region != joined && !on.contains(region));
+    let others: BTreeSet<_> = awaited.iter().chain(loaded).collect();
+    let others = others.into_iter().filter(|region| **region != joined && !on.contains(region));
     missing.extend(others.map(|region| format!("region {}", region.0)));
     if missing.is_empty() {
         missing.push("a region whose bundle the world did not take".to_owned());
@@ -1351,6 +1369,7 @@ async fn paced(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -1434,18 +1453,21 @@ mod tests {
     }
 
     /// The error of a run whose regions did not all come names the one joined, whether the
-    /// world or the scene lacks it, and each other loaded and not on the scene.
+    /// world or the scene lacks it, and each other loaded or awaited and not on the scene.
     #[test]
     fn the_regions_off_the_scene_are_named_the_joined_one_or_another() {
+        let ids = |ids: &[u64]| ids.iter().copied().map(RegionId).collect::<Vec<_>>();
         let named = |loaded: &[u64], on: &[u64]| {
-            let ids = |ids: &[u64]| ids.iter().copied().map(RegionId).collect::<Vec<_>>();
-            off_the_scene(RegionId(5), ids(loaded), &ids(on))
+            off_the_scene(RegionId(5), &ids(loaded), &BTreeSet::from([RegionId(5)]), &ids(on))
         };
         assert_eq!(named(&[], &[]), "region 5, the one joined");
         assert_eq!(named(&[4, 5], &[4]), "region 5, the one joined");
         assert_eq!(named(&[4, 5, 6], &[5]), "region 4, region 6");
         assert_eq!(named(&[4, 5], &[]), "region 5, the one joined, region 4");
         assert_eq!(named(&[4, 5], &[4, 5]), "a region whose bundle the world did not take");
+        let awaited = [4, 5, 7].map(RegionId).into();
+        let named = off_the_scene(RegionId(5), &ids(&[4, 5]), &awaited, &ids(&[5]));
+        assert_eq!(named, "region 4, region 7", "one awaited and not loaded, and each once");
     }
 
     /// A value whose drop waits for a word on a channel, then says it ended.

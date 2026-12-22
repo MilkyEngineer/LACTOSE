@@ -2729,8 +2729,9 @@ pub fn streamed_failures(output: &str, instances: usize) -> Vec<String> {
 
 /// Why the client binary's fixed-frame run over the walk's two packs fails criterion 5(b)
 /// beside what [`vulkan::judge`] reads: what every fixed-frame run is held to, of [`WALK_FRAMES`]
-/// frames, another count of packs mounted, or a last frame that was not held, as the walk's is, to `characters` skinned
-/// on the host. The binary holds the pixels and the vertices itself, and exits 1 on a difference.
+/// frames, another count of packs mounted, no join its last frame is counted from, or a last
+/// frame that was not held, as the walk's is, to `characters` skinned on the host. The binary
+/// holds the pixels and the vertices itself, and exits 1 on a difference.
 #[must_use]
 pub fn walk_failures(output: &str, characters: usize) -> Vec<String> {
     let mut failures = fixed_failures(output, WALK_FRAMES);
@@ -2738,6 +2739,9 @@ pub fn walk_failures(output: &str, characters: usize) -> Vec<String> {
     let packs = outcome_field(outcome, "packs").unwrap_or_default();
     if packs != "2" {
         failures.push(format!("the run mounted {packs} pack(s), where the walk has 2"));
+    }
+    if !outcome_field(outcome, "joined").is_some_and(|joined| joined.starts_with("Some(")) {
+        failures.push("the run held no join, so its last frame may be of any tick".to_owned());
     }
     let walk = outcome_field(outcome, "walk").unwrap_or_default();
     let held = walk.split_once("Skinned { characters: ").and_then(|(_, rest)| rest.split_once(','));
@@ -4672,7 +4676,7 @@ mod tests {
         let start = OUTCOME.find("surely: ").unwrap();
         let end = OUTCOME.find(", messages").unwrap();
         let walked = format!("{}surely: None, {walk}{}", &OUTCOME[..start], &OUTCOME[end..]);
-        let walked = walked.replace("packs: 0", "packs: 2");
+        let walked = walked.replace("packs: 0", "packs: 2, joined: Some(60)");
         assert_eq!(walk_failures(&walked, 256), Vec::<String>::new(), "{walked}");
         assert_eq!(
             walk_failures(&walked, 255),
@@ -4680,6 +4684,12 @@ mod tests {
         );
         let one = walked.replace("packs: 2", "packs: 1");
         assert_eq!(walk_failures(&one, 256), ["the run mounted 1 pack(s), where the walk has 2"]);
+        for any in ["joined: None", "given: Some(60)"] {
+            assert_eq!(
+                walk_failures(&walked.replace("joined: Some(60)", any), 256),
+                ["the run held no join, so its last frame may be of any tick"]
+            );
+        }
         let sketch = walked.replace(walk, "walk: None");
         assert_eq!(
             walk_failures(&sketch, 256),

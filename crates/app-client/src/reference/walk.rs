@@ -26,8 +26,8 @@ use crate::scene::{LIGHTS, REGION_SIDE, TERRAIN_SURFACE};
 
 /// The characters of the walk that must be seen: have a pixel of theirs compared. Most of a
 /// walker's pixels lie within the margin of an edge, and some walkers stand behind others, so
-/// the picture does not hold every one; [`skin::held`] does (`README.md`, "The walk's picture",
-/// has the count of each driver).
+/// the picture does not hold every one; [`skin::held`] does. The least at any instant a fixed run
+/// ends on is 74 (`README.md`, "The walk's picture").
 pub const SEEN: usize = 64;
 
 /// The unit in the last place of a 32-bit float, against its value: half of it is the most one

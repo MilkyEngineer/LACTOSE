@@ -2590,8 +2590,8 @@ mod tests {
         let ran = |frames: u32, characters: usize| vulkan::Ended {
             stdout: format!(
                 "Outcome {{ packs: 2, frames: {frames}, drew: 140, held: 0, shed: 0, dropped: 0, \
-                 busy: 0, counts: Some(Counts {{ drawn: 5, clear: 6, margin: 7 }}), surely: None, \
-                 walk: Some(Walk {{ skinned: Skinned {{ characters: {characters}, vertices: \
+                 busy: 0, joined: Some(60), counts: Some(Counts {{ drawn: 5, clear: 6, margin: 7 \
+                 }}), surely: None, walk: Some(Walk {{ skinned: Skinned {{ characters: {characters}, vertices: \
                  1245184 }} }}), messages: 0, recoveries: 0 }}\n"
             ),
             ..client_ended(0, "")
@@ -2601,6 +2601,7 @@ mod tests {
         let (verdict, shown, _) = judged(&outcome(WALK_REGION.1));
         assert_eq!(verdict.failure, None, "{shown}");
         assert!(shown.starts_with("Outcome { packs: 2, "), "{shown}");
+        assert!(shown.contains("joined: Some(60)"), "which picture the run compared: {shown}");
         let failure = |ended: &vulkan::Ended| judged(ended).0.failure.unwrap_or_default();
         let short = failure(&outcome(WALK_REGION.1 - 1));
         assert!(short.contains("255 characters were held"), "{short}");
