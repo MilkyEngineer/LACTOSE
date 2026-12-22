@@ -105,7 +105,7 @@ fn nothing_said(run: &Run) {
 
 /// Each region of `render` and of its terrain: the bytes the renderer has to carry, and the
 /// tile's status.
-fn held(render: &ClientRender) -> Vec<(RegionId, u64, Option<TileStatus>)> {
+pub fn held(render: &ClientRender) -> Vec<(RegionId, u64, Option<TileStatus>)> {
     let terrain = render.renderer().feature::<Terrain>().expect("the terrain is registered");
     let regions = render.renderer().regions();
     regions.map(|(region, status)| (region, status.pending, terrain.region(region))).collect()
@@ -231,7 +231,8 @@ fn the_reduced_scene_s_lines_are_its_block_s_and_its_reference_draws_every_insta
     assert_eq!(last.extent, FIXED_EXTENT);
     assert_eq!(last.expected.len(), 0, "no row of the run has a mesh");
     let [region] = &frame.regions[..] else { panic!("one region: {}", frame.regions.len()) };
-    assert_eq!(region.records.len(), 64);
+    // What `cargo xtask gpu --client` gives `--region`, and how many instances it asks for.
+    assert_eq!((region.region.0, region.records.len()), (12_845_299_639_868_734_099, 64));
     assert_eq!(scene::held_to_blocks(frame).unwrap(), 64);
 
     let reference = scene::reference(frame, FIXED_FRACTION, last.extent).unwrap();

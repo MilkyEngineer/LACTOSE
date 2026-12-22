@@ -49,7 +49,7 @@ fn headless() -> bool {
 #[ignore = "needs a Vulkan device: cargo xtask gpu"]
 fn a_stale_present_resizes_and_a_refused_one_is_skipped_on_vulkan() {
     if headless() {
-        let run = on_device(Backend::Vulkan, open, |_, swapchain| swapchain);
+        let run = on_device(Backend::Vulkan, None, open, |_, swapchain| swapchain);
         a_stale_present_resizes_and_a_refused_one_is_skipped(run, "Vulkan");
     }
 }
