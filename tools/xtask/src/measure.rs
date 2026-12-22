@@ -29,7 +29,10 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::client::CLIENT;
 use crate::{pace, vulkan};
+
+mod frame;
 
 /// The variable a test reads to cut its repetitions in a short run.
 pub const SHORT_VAR: &str = "LACTOSE_MEASURE_SHORT";
@@ -88,6 +91,11 @@ pub enum Run {
     /// own beside it, once under each of [`Options::drivers`], judged by decision 5.10's rule
     /// ([`vulkan::judge`]).
     Triangle,
+    /// `scene-frame`: the client binary's two fixed-frame runs over cooked packs
+    /// ([`FixedRun`](crate::client::FixedRun)), in release, under every validator of each of
+    /// [`Options::backends`] with their canaries first, criteria 1(c) and 5(b) of the
+    /// milestone 3 plan. A backend whose comparisons do not both hold has no file.
+    SceneFrame,
     /// `frame-pace`: the client binary's paced run with its stamps, in release, no validator
     /// on, once under each of [`Options::drivers`]: at real time, then, where the swapchain
     /// reports display times, the floor run, made again from the fitted refresh where it
@@ -112,7 +120,8 @@ pub enum Run {
 impl Run {
     /// Whether `--short` cuts its repetitions, or the spike's replays, and so marks its files
     /// as short. The headless run has none to cut, and edit-to-playing keeps its five and
-    /// `triangle` its 600 frames so that a short run still yields the criterion's proof.
+    /// `triangle` and `scene-frame` their frames so that a short run still yields the
+    /// criterion's proof.
     #[must_use]
     pub const fn cut_by_short(self) -> bool {
         matches!(
@@ -126,7 +135,8 @@ impl Run {
         )
     }
 
-    /// Whether it needs a Vulkan device.
+    /// Whether it needs a device, a Vulkan one but where [`on_metal`](Self::on_metal) says
+    /// more.
     #[must_use]
     pub const fn on_device(self) -> bool {
         matches!(
@@ -134,9 +144,17 @@ impl Run {
             Self::Device { .. }
                 | Self::GpuCost { .. }
                 | Self::Triangle
+                | Self::SceneFrame
                 | Self::FramePace
                 | Self::Conformance
         )
+    }
+
+    /// Whether it runs on `lactose-rhi-metal` too: with `--backend metal` there alone, and with
+    /// no flag on macOS there first ([`Options::backends`]).
+    #[must_use]
+    pub const fn on_metal(self) -> bool {
+        matches!(self, Self::SceneFrame)
     }
 
     /// The package, file and test of an ignored test, on a device or not.
@@ -172,7 +190,7 @@ const fn device(package: &'static str, file: &'static str, test: &'static str) -
 }
 
 /// Every measurement, in the order `--all` runs them.
-pub const MEASUREMENTS: [Measurement; 19] = [
+pub const MEASUREMENTS: [Measurement; 20] = [
     Measurement {
         name: "tick-100k",
         what: "Criterion 1: the median step of the 100k scene on one frame worker and on N, S and the projected eight-core tick",
@@ -300,6 +318,12 @@ pub const MEASUREMENTS: [Measurement; 19] = [
         what: "The client binary shown and paced by its timer root, each frame and each present call stamped: the lateness of each frame's first tick, the record, its width and longest job, the submit and the hold, the present call's parts, `waiting`, and the latch's age at the display against the floor swept across the refresh",
         threshold: "none: recorded; the lateness read against D144's 1 ms on Windows and D156's 50 us on macOS, and D162's four readings (milestone 2 plan, section 4, row `frame-pace`)",
         run: Run::FramePace,
+    },
+    Measurement {
+        name: "scene-frame",
+        what: "Milestone 3's criteria 1(c) and 5(b): the client binary's fixed-frame runs over cooked packs, of 600 frames over the reduced scene once its region has loaded and of 150 of the walk's from the join over the characters on the terrain, under every validator of the backend with their canaries first, each run's last frame read back and held to the host's",
+        threshold: "both comparisons hold, each canary is heard and nothing else is said, or no file is written (milestone 3 plan, section 4, criteria 1(c) and 5(b))",
+        run: Run::SceneFrame,
     },
     Measurement {
         name: "rhi-conformance",
@@ -1032,8 +1056,11 @@ enum Load {
 struct Header {
     measurement: &'static Measurement,
     /// What the files of a measurement that writes several are named for beside it: the
-    /// driver's flag of one run under each driver.
+    /// driver's flag of one run under each driver, or `metal`.
     variant: Option<&'static str>,
+    /// What its first line says of the machine and of what the file is read against, where a
+    /// criterion's figure needs it said there (decisions 5.3 and 5.4 of the milestone 3 plan).
+    label: Option<String>,
     machine: String,
     date: String,
     short: bool,
@@ -1070,7 +1097,9 @@ fn markdown(header: &Header, figures: &[(String, String)], output: &str) -> Stri
     let mut text = String::new();
     let short = if header.short { ", short run" } else { "" };
     let under = header.variant.map_or_else(String::new, |variant| format!(" under {variant}"));
-    let _ = writeln!(text, "# {}{under}, {}, {}{short}\n", m.name, header.machine, header.date);
+    let label = header.label.as_ref().map_or_else(String::new, |label| format!(" ({label})"));
+    let (machine, date) = (&header.machine, &header.date);
+    let _ = writeln!(text, "# {}{under}, {machine}, {date}{short}{label}\n", m.name);
     let _ = writeln!(text, "{}. Threshold: {}.\n", m.what, m.threshold);
     if header.short {
         let _ = writeln!(
@@ -1124,7 +1153,7 @@ fn json(header: &Header, figures: &[(String, String)]) -> String {
         figures.iter().map(|(name, value)| (name.clone(), json_value(value))).collect();
     let notes: serde_json::Map<String, serde_json::Value> =
         header.notes.iter().map(|(name, value)| (name.clone(), value.as_str().into())).collect();
-    let value = serde_json::json!({
+    let mut value = serde_json::json!({
         "measurement": header.measurement.name,
         "machine": header.machine,
         "date": header.date,
@@ -1145,6 +1174,9 @@ fn json(header: &Header, figures: &[(String, String)]) -> String {
         "notes": notes,
         "figures": figures,
     });
+    if let Some(label) = &header.label {
+        value["label"] = label.as_str().into();
+    }
     let mut text = serde_json::to_string_pretty(&value).unwrap_or_default();
     text.push('\n');
     text
@@ -1574,6 +1606,8 @@ fn conformance_markdown(
 pub struct Options {
     selected: Vec<&'static Measurement>,
     short: bool,
+    /// `--backend metal`: the measurements on native Metal alone.
+    metal: bool,
     /// `--driver`: the driver of the measurements on a device, or the host's default.
     driver: Option<vulkan::Driver>,
     /// `--adapter`: the device's name, or the loader's first.
@@ -1635,6 +1669,24 @@ impl Options {
         }
     }
 
+    /// The backends of a measurement that runs on native Metal too, in order: Metal alone for
+    /// `--backend metal`; `--driver`'s alone; with neither, on `mac` Metal first, then
+    /// [`drivers`](Self::drivers)', which `--adapter` alone names a device of, so that Metal is
+    /// left out with it; elsewhere the system's.
+    fn backends(&self, mac: bool) -> Vec<Backend> {
+        if self.metal {
+            return vec![Backend::Metal];
+        }
+        let drivers = match self.driver {
+            Some(driver) => vec![driver],
+            None if mac => vulkan::MACOS_GATE.to_vec(),
+            None => vec![vulkan::Driver::System],
+        };
+        let metal = mac && self.driver.is_none() && self.adapter.is_none();
+        let metal = metal.then_some(Backend::Metal);
+        metal.into_iter().chain(drivers.into_iter().map(Backend::Vulkan)).collect()
+    }
+
     /// The command as given, `--out` as resolved.
     fn command(&self) -> String {
         let mut command = String::from("cargo xtask measure");
@@ -1646,13 +1698,38 @@ impl Options {
     }
 }
 
+/// What a measurement on a device runs on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Backend {
+    /// `lactose-rhi-metal`, on the system's default Metal device.
+    Metal,
+    /// `lactose-rhi-vulkan`, under a driver.
+    Vulkan(vulkan::Driver),
+}
+
+impl Backend {
+    /// The variant its files are named for: `metal`, or the driver's flag.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Metal => "metal",
+            Self::Vulkan(driver) => driver.name(),
+        }
+    }
+}
+
 /// Parses the arguments after `measure`: `--all` or names, `--short`, `--no-device` (which
-/// leaves out of `--all` the measurements on a device, and refuses one named), `--driver
+/// leaves out of `--all` the measurements on a device, and refuses one named), `--backend
+/// metal` (which refuses a measurement with no run there, and any machine but a Mac), `--driver
 /// <name>`, `--adapter <name>` and `--out <dir>`.
 pub fn parse(args: &[&str]) -> Result<Options, String> {
+    parse_on(args, cfg!(target_os = "macos"))
+}
+
+/// [`parse`] on a machine that is a Mac where `mac` says so.
+fn parse_on(args: &[&str], mac: bool) -> Result<Options, String> {
     let names = || MEASUREMENTS.iter().map(|m| m.name).collect::<Vec<_>>().join(", ");
     let (mut selected, mut all, mut short, mut out) = (Vec::new(), false, false, None);
-    let (mut no_device, mut driver, mut adapter) = (false, None, None);
+    let (mut no_device, mut metal, mut driver, mut adapter) = (false, false, None, None);
     let mut rest = args;
     while let [first, tail @ ..] = rest {
         rest = tail;
@@ -1664,6 +1741,21 @@ pub fn parse(args: &[&str]) -> Result<Options, String> {
                 let [dir, tail @ ..] = rest else { return Err("`--out` takes a directory".into()) };
                 if out.replace(PathBuf::from(dir)).is_some() {
                     return Err("`--out` is given once".into());
+                }
+                rest = tail;
+            }
+            "--backend" => {
+                let [name, tail @ ..] = rest else {
+                    return Err("`--backend` takes a name, `metal`".into());
+                };
+                if *name != "metal" {
+                    return Err(format!(
+                        "`--backend` takes `metal` alone, not `{name}`; `--driver` names a Vulkan \
+                         driver"
+                    ));
+                }
+                if std::mem::replace(&mut metal, true) {
+                    return Err("`--backend` is given once".into());
                 }
                 rest = tail;
             }
@@ -1706,6 +1798,24 @@ pub fn parse(args: &[&str]) -> Result<Options, String> {
     } else if let Some(m) = selected.iter().find(|m| no_device && m.run.on_device()) {
         return Err(format!("`--no-device` leaves out `{}`, which runs on a device", m.name));
     }
+    if metal {
+        if driver.is_some() || adapter.is_some() {
+            return Err("`--backend metal` takes the system's default Metal device, and \
+                        `--driver` and `--adapter` name a Vulkan one: give one or the other"
+                .into());
+        }
+        if !mac {
+            return Err("`--backend metal` runs on macOS alone".into());
+        }
+        let without: Vec<String> = selected
+            .iter()
+            .filter(|m| !m.run.on_metal())
+            .map(|m| format!("`{}`", m.name))
+            .collect();
+        if !without.is_empty() {
+            return Err(format!("`--backend metal`: no Metal run has {}", without.join(", ")));
+        }
+    }
     if (driver.is_some() || adapter.is_some()) && !selected.iter().any(|m| m.run.on_device()) {
         return Err("`--driver` and `--adapter` name the device, and no measurement on one \
                     is selected"
@@ -1714,6 +1824,7 @@ pub fn parse(args: &[&str]) -> Result<Options, String> {
     Ok(Options {
         selected,
         short,
+        metal,
         driver,
         adapter,
         out: out.unwrap_or_else(|| PathBuf::from(RESULTS)),
@@ -1804,6 +1915,9 @@ pub fn run(workspace: &Workspace, options: &Options) -> Result<Vec<PathBuf>, Str
                 run_gpu_cost(workspace, options, &machine, m, &out, &mut devices)
             }
             Run::Triangle => run_triangle(workspace, options, &machine, m, &out, &mut devices),
+            Run::SceneFrame => {
+                frame::run_scene_frame(workspace, options, &machine, m, &out, &mut devices)
+            }
             Run::FramePace => run_frame_pace(workspace, options, &machine, m, &out, &mut devices),
             Run::SpikeReplays => run_spike_replays(workspace, options, &machine, m, &out),
             Run::TaskBench => run_task_bench(workspace, options, &machine, &out),
@@ -1833,7 +1947,8 @@ pub fn run(workspace: &Workspace, options: &Options) -> Result<Vec<PathBuf>, Str
     }
 }
 
-fn command_output(program: &str, args: &[&str]) -> Option<String> {
+/// The standard output of `program` given `args`, trimmed, where it ran and succeeded.
+pub(crate) fn command_output(program: &str, args: &[&str]) -> Option<String> {
     let output = Command::new(program).args(args).stderr(Stdio::null()).output().ok()?;
     output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
@@ -2016,7 +2131,9 @@ fn capture(command: &mut Command, mut line: impl FnMut(&str, Duration)) -> Resul
 /// The arguments of `cargo nextest run` for one ignored test in release.
 fn nextest_args(run: Run) -> Vec<String> {
     let Some((package, file, test)) = run.ignored_test() else { return Vec::new() };
-    let module = file.rsplit('/').next().and_then(|name| name.strip_suffix(".rs")).unwrap_or(file);
+    // The module's path is the file's under the package's `tests`.
+    let module = file.split_once("/tests/").map_or(file, |(_, module)| module);
+    let module = module.strip_suffix(".rs").unwrap_or(module).replace('/', "::");
     [
         "nextest",
         "run",
@@ -2070,6 +2187,7 @@ fn header(
     Header {
         measurement: m,
         variant: None,
+        label: None,
         machine: machine.name.clone(),
         date: machine.date.clone(),
         short: options.short && m.run.cut_by_short(),
@@ -2576,9 +2694,6 @@ pub const WALK_FRAMES: &str = "150";
 /// the M1 under its validators, so this is a margin for a loaded machine.
 const TRIANGLE_DEADLINE: Duration = Duration::from_secs(600);
 
-/// The client binary's package and binary.
-const CLIENT: &str = "lactose-app-client";
-
 /// The test binaries of `lactose-rhi-vulkan` that hold the layer's canaries: its library's
 /// unit tests and its `integration` target.
 const CANARY_BINARIES: [Option<&str>; 2] = [None, Some("integration")];
@@ -2709,7 +2824,10 @@ fn fixed_failures(output: &str, frames: &str) -> Vec<String> {
 
 /// Why the client binary's fixed-frame run over a cooked scene of `instances` static instances
 /// fails criterion 1(c) beside what [`vulkan::judge`] reads: [`triangle_failures`]'s, no pack
-/// mounted, or a count of pixels surely drawn for more or fewer instances than the scene has.
+/// mounted, no frame of those that ran before the region had loaded, or a count of pixels surely
+/// drawn for more or fewer instances than the scene has. The binary counts the frames asked for
+/// from the load on, and a store answers a step after it is asked at the soonest, so a run of
+/// those frames alone counted from a region that had not loaded.
 #[must_use]
 pub fn streamed_failures(output: &str, instances: usize) -> Vec<String> {
     let mut failures = triangle_failures(output);
@@ -2719,6 +2837,13 @@ pub fn streamed_failures(output: &str, instances: usize) -> Vec<String> {
         failures.push("the run mounted no pack".to_owned());
     }
     let found = output.lines().find_map(outcome_figures).unwrap_or_default();
+    let ran = found.iter().find(|(name, _)| name == "frames").map(|(_, ran)| ran.as_str());
+    if ran == Some(TRIANGLE_FRAMES) {
+        failures.push(format!(
+            "{TRIANGLE_FRAMES} frames ran and none before the region had loaded, so they were not \
+             counted from its load"
+        ));
+    }
     let list = found.iter().find(|(name, _)| name == "surely").map(|(_, list)| list.as_str());
     let counted = list.filter(|list| *list != "none").map(|list| list.split(", ").count());
     if let Some(counted) = counted.filter(|counted| *counted != instances) {
@@ -3017,9 +3142,9 @@ fn triangle_run(chosen: Option<&Chosen>, ended: vulkan::Ended, metal: bool) -> T
     }
 }
 
-/// The rows, failures and output of one driver's `triangle` file.
+/// The rows, failures and output of one backend's file of the client binary's runs.
 #[derive(Debug, Default)]
-struct TriangleRecord {
+struct Record {
     found: Vec<(String, String)>,
     failures: Vec<String>,
     output: String,
@@ -3028,8 +3153,8 @@ struct TriangleRecord {
 /// One driver's `triangle` record: its `canaries`' rows, failures and output, then the
 /// fixed-frame run's as [`triangle_run`] judged it, a refused run's figures and output
 /// among none of them, then the criterion.
-fn triangle_record(canaries: TriangleRecord, client: TriangleRun) -> TriangleRecord {
-    let TriangleRecord { mut found, mut failures, mut output } = canaries;
+fn triangle_record(canaries: Record, client: TriangleRun) -> Record {
+    let Record { mut found, mut failures, mut output } = canaries;
     found.extend(client.found);
     failures.extend(client.failures);
     found.push((
@@ -3041,8 +3166,136 @@ fn triangle_record(canaries: TriangleRecord, client: TriangleRun) -> TriangleRec
         },
     ));
     output.push_str(&client.output);
-    TriangleRecord { found, failures, output }
+    Record { found, failures, output }
 }
+
+/// Builds the release client and returns its path.
+fn build_client(workspace: &Workspace) -> Result<PathBuf, String> {
+    let args = ["build", "--locked", "--release", "-p", CLIENT, "--bin", CLIENT];
+    build(workspace, &args.map(str::to_owned))?;
+    let name = format!("{CLIENT}{}", std::env::consts::EXE_SUFFIX);
+    Ok(workspace.target_dir.join("release").join(name))
+}
+
+/// The binaries of [`CANARY_BINARIES`], built, each with its ignored tests.
+fn canary_binaries(workspace: &Workspace) -> Result<Vec<(PathBuf, Vec<String>)>, String> {
+    let bin = workspace.target_dir.join("measure").join("bin");
+    let (cargo, root) = (&workspace.cargo, &workspace.root);
+    CANARY_BINARIES
+        .into_iter()
+        .map(|target| {
+            let binary = vulkan::test_binary(cargo, root, &bin, "lactose-rhi-vulkan", target)?;
+            let tests = vulkan::ignored_tests(&binary)?;
+            Ok((binary, tests))
+        })
+        .collect()
+}
+
+/// Runs each canary of `run`'s validators in a process of its own, from `binaries`, then
+/// Metal's API validation's where Metal's validation is on: their rows, failures and output.
+fn run_canaries(
+    workspace: &Workspace,
+    run: &vulkan::Run,
+    binaries: &[(PathBuf, Vec<String>)],
+) -> Result<Record, String> {
+    let mut canaries = Record::default();
+    let Record { found, failures, output } = &mut canaries;
+    // The canaries first: a layer that did not load reports nothing, and the run after
+    // would pass for clean.
+    for (canary, ids) in &run.canaries {
+        let name = canary.rsplit("::").next().unwrap_or(canary);
+        let Some((binary, _)) =
+            binaries.iter().find(|(_, tests)| tests.iter().any(|t| t == canary))
+        else {
+            failures.push(format!("{canary}: a listed canary no test binary holds"));
+            found.push((format!("canary.{name}"), "FAILED, no test binary holds it".to_owned()));
+            continue;
+        };
+        let mut command = Command::new(binary);
+        run.apply(&mut command)
+            .args(["--exact", canary, "--ignored", "--nocapture", "--test-threads", "1"])
+            .stdin(Stdio::null());
+        let ended = vulkan::run_bounded(&mut command, vulkan::DEADLINE)
+            .map_err(|e| format!("cannot run {}: {e}", binary.display()))?;
+        let verdict = vulkan::judge_ended(canary, &ended, Some(ids), run.metal);
+        output.push_str(&vulkan::entry("lactose-rhi-vulkan", canary, &[], &verdict, &ended));
+        let word = match (&verdict.failure, &verdict.said) {
+            (Some(_), _) => {
+                failures.push(format!("{canary}: {}", verdict.word()));
+                verdict.word()
+            }
+            // A canary skipped for what its device lacks, which it names.
+            (None, Some(said)) if said.starts_with("skipped, ") => said.clone(),
+            (None, _) => format!("heard {}", verdict.messages.len() + verdict.reports.len()),
+        };
+        found.push((format!("canary.{name}"), word));
+    }
+    if run.metal {
+        metal_canary(workspace, vulkan::METAL_CANARIES[0], &mut canaries)?;
+    }
+    Ok(canaries)
+}
+
+/// Runs the canary of the validator of Metal's that `canary` names, through Metal's script and
+/// under both, into `record`: heard where its message is and the script ended as it does.
+fn metal_canary(
+    workspace: &Workspace,
+    (canary, phrasings, aborts): (&str, &[&str], bool),
+    record: &mut Record,
+) -> Result<(), String> {
+    let step = vulkan::metal_step(&workspace.root, &["--canary", canary])?;
+    let word = match vulkan::said(phrasings, &step.stderr) {
+        Some(says) if step.status.success() != aborts => format!("heard `{says}`"),
+        _ => {
+            record.failures.push(format!(
+                "Metal {canary} validation's canary was not heard: it ended with {}",
+                step.status
+            ));
+            format!("FAILED, not heard; it ended with {}", step.status)
+        }
+    };
+    record.output.push_str(&format!("{} --canary {canary}: {word}\n", vulkan::METAL_SCRIPT));
+    record.found.push((format!("canary.metal_{canary}"), word));
+    Ok(())
+}
+
+/// The header's rows of `device` for the client binary's run on it named `named`, on a window
+/// under the validators of `run`, the layer `pin`'s. The first of `from` is the repository's
+/// root and the second the SDK's, which its variables' paths are written from.
+fn validated_notes(
+    device: &OnDevice,
+    named: Option<&str>,
+    run: &vulkan::Run,
+    pin: &vulkan::Pin,
+    [root, sdk]: [&Path; 2],
+) -> Vec<(String, String)> {
+    let mut notes = device_notes(&device.setting, named);
+    let environment: Vec<String> = run
+        .set
+        .iter()
+        .map(|(name, value)| format!("`{name}={}`", cut_path(value, root, Some(sdk))))
+        .collect();
+    for (name, value) in &mut notes {
+        match name.as_str() {
+            "Validation" => {
+                *value = format!(
+                    "the pinned layer {}'s core, synchronisation (with load after store) and \
+                     thread-safety validation{}, each canary run in a process of its own first",
+                    pin.version,
+                    if run.metal { ", and Metal's API and shader validation" } else { "" },
+                );
+            }
+            "Environment" => *value = environment.join(", "),
+            "Presentation" => WINDOWED.clone_into(value),
+            _ => {}
+        }
+    }
+    notes
+}
+
+/// The header's `Presentation` of the client binary's fixed-frame run.
+const WINDOWED: &str = "a window, the present thread drawing each frame's offscreen target to \
+                        the swapchain's image; the display held awake by the caller";
 
 /// `triangle`: under each driver, the layer's canaries, Metal's API validation's canary under
 /// MoltenVK, then the client binary's fixed-frame run, each in a process of its own under the
@@ -3062,27 +3315,8 @@ fn run_triangle(
     let sdk = vulkan::sdk(&pin, &workspace.target_dir)?;
     let dir = workspace.target_dir.join("measure").join("triangle");
     let [layers, no_layers] = vulkan::layer_dirs(&sdk, &dir)?;
-    let args: Vec<String> = ["build", "--locked", "--release", "-p", CLIENT, "--bin", CLIENT]
-        .map(str::to_owned)
-        .to_vec();
-    build(workspace, &args)?;
-    let binary = workspace
-        .target_dir
-        .join("release")
-        .join(format!("{CLIENT}{}", std::env::consts::EXE_SUFFIX));
-    let mut canary_binaries = Vec::new();
-    for target in CANARY_BINARIES {
-        let bin = workspace.target_dir.join("measure").join("bin");
-        let binary = vulkan::test_binary(
-            &workspace.cargo,
-            &workspace.root,
-            &bin,
-            "lactose-rhi-vulkan",
-            target,
-        )?;
-        let tests = vulkan::ignored_tests(&binary)?;
-        canary_binaries.push((binary, tests));
-    }
+    let binary = build_client(workspace)?;
+    let canary_binaries = canary_binaries(workspace)?;
     let mut written = Vec::new();
     let mut failed = Vec::new();
     for driver in options.drivers() {
@@ -3098,55 +3332,7 @@ fn run_triangle(
         )?;
         // The canaries run in the repository's root, the client in a directory of its own.
         run.refuse_overrides(&workspace.root)?;
-        let mut canaries = TriangleRecord::default();
-        let TriangleRecord { found, failures, output } = &mut canaries;
-        // The canaries first: a layer that did not load reports nothing, and the run after
-        // would pass for clean.
-        for (canary, ids) in &run.canaries {
-            let name = canary.rsplit("::").next().unwrap_or(canary);
-            let Some((binary, _)) =
-                canary_binaries.iter().find(|(_, tests)| tests.iter().any(|t| t == canary))
-            else {
-                failures.push(format!("{canary}: a listed canary no test binary holds"));
-                found
-                    .push((format!("canary.{name}"), "FAILED, no test binary holds it".to_owned()));
-                continue;
-            };
-            let mut command = Command::new(binary);
-            run.apply(&mut command)
-                .args(["--exact", canary, "--ignored", "--nocapture", "--test-threads", "1"])
-                .stdin(Stdio::null());
-            let ended = vulkan::run_bounded(&mut command, vulkan::DEADLINE)
-                .map_err(|e| format!("cannot run {}: {e}", binary.display()))?;
-            let verdict = vulkan::judge_ended(canary, &ended, Some(ids), run.metal);
-            output.push_str(&vulkan::entry("lactose-rhi-vulkan", canary, &[], &verdict, &ended));
-            let word = match (&verdict.failure, &verdict.said) {
-                (Some(_), _) => {
-                    failures.push(format!("{canary}: {}", verdict.word()));
-                    verdict.word()
-                }
-                // A canary skipped for what its device lacks, which it names.
-                (None, Some(said)) if said.starts_with("skipped, ") => said.clone(),
-                (None, _) => format!("heard {}", verdict.messages.len() + verdict.reports.len()),
-            };
-            found.push((format!("canary.{name}"), word));
-        }
-        if run.metal {
-            let (canary, phrasings, aborts) = vulkan::METAL_CANARIES[0];
-            let step = vulkan::metal_step(&workspace.root, &["--canary", canary])?;
-            let word = match vulkan::said(phrasings, &step.stderr) {
-                Some(says) if step.status.success() != aborts => format!("heard `{says}`"),
-                _ => {
-                    failures.push(format!(
-                        "Metal {canary} validation's canary was not heard: it ended with {}",
-                        step.status
-                    ));
-                    format!("FAILED, not heard; it ended with {}", step.status)
-                }
-            };
-            output.push_str(&format!("{} --canary {canary}: {word}\n", vulkan::METAL_SCRIPT));
-            found.push((format!("canary.metal_{canary}"), word));
-        }
+        let canaries = run_canaries(workspace, &run, &canary_binaries)?;
         let run_dir = dir.join(driver.name());
         let _ = fs::remove_dir_all(&run_dir);
         fs::create_dir_all(&run_dir).map_err(|e| format!("{}: {e}", run_dir.display()))?;
@@ -3172,42 +3358,15 @@ fn run_triangle(
             let names = device_names(&device.setting.info);
             names.into_iter().find(|name| chosen.is(name)).map(str::to_owned)
         });
-        let TriangleRecord { found, failures, output } = triangle_record(canaries, client);
+        let Record { found, failures, output } = triangle_record(canaries, client);
         let shown: Vec<String> =
             run_args.iter().map(|arg| shown_path(&workspace.root, Path::new(arg))).collect();
         let ran = shell_line(&[], &format!("target/release/{CLIENT}"), &shown);
         let mut header =
             header(options, machine, m, "release", default_workers(machine), ran, load);
         header.variant = Some(driver.name());
-        header.notes.extend(device_notes(&device.setting, named.as_deref()));
-        let environment: Vec<String> = run
-            .set
-            .iter()
-            .map(|(name, value)| {
-                format!("`{name}={}`", cut_path(value, &workspace.root, Some(&sdk.root)))
-            })
-            .collect();
-        for (name, value) in &mut header.notes {
-            match name.as_str() {
-                "Validation" => {
-                    *value = format!(
-                        "the pinned layer {}'s core, synchronisation (with load after store) and \
-                         thread-safety validation{}, each canary run in a process of its own \
-                         first",
-                        pin.version,
-                        if run.metal { ", and Metal's API and shader validation" } else { "" },
-                    );
-                }
-                "Environment" => *value = environment.join(", "),
-                "Presentation" => {
-                    *value = "a window, the present thread drawing each frame's offscreen \
-                              target to the swapchain's image; the display held awake by the \
-                              caller"
-                        .to_owned();
-                }
-                _ => {}
-            }
-        }
+        let from = [workspace.root.as_path(), &sdk.root];
+        header.notes.extend(validated_notes(device, named.as_deref(), &run, &pin, from));
         header.notes.push((
             "Present split".to_owned(),
             "the frames that drew split between queued (`drew`), `held`, `shed` and `dropped` \
@@ -4667,7 +4826,8 @@ mod tests {
     /// mounted no pack fails too: it drew another scene.
     #[test]
     fn a_streamed_run_fails_for_another_count_of_instances_and_without_a_pack() {
-        let streamed = OUTCOME.replace("packs: 0", "packs: 1");
+        let streamed =
+            OUTCOME.replace("packs: 0", "packs: 1").replace("frames: 600", "frames: 606");
         let surely = outcome_figures(&streamed).unwrap().pop().unwrap().1;
         let drawn = surely.split(", ").count();
         assert!(streamed_failures(&streamed, drawn).is_empty());
@@ -4675,7 +4835,12 @@ mod tests {
             streamed_failures(&streamed, drawn + 1),
             [format!("{drawn} instances were drawn, where the scene has {}", drawn + 1)]
         );
-        assert_eq!(streamed_failures(OUTCOME, drawn), ["the run mounted no pack"]);
+        let unmounted = streamed.replace("packs: 1", "packs: 0");
+        assert_eq!(streamed_failures(&unmounted, drawn), ["the run mounted no pack"]);
+        // The binary counts from the load, a step after the first at the soonest.
+        let early = streamed_failures(&streamed.replace("frames: 606", "frames: 600"), drawn);
+        assert_eq!(early.len(), 1, "{early:?}");
+        assert!(early[0].contains("none before the region had loaded"), "{early:?}");
         assert_eq!(streamed_failures("", 64), ["the binary printed no `Outcome` line"]);
         let unseen = streamed.replace("[140, 151", "[0, 151");
         assert_eq!(streamed_failures(&unseen, drawn), triangle_failures(&unseen));
@@ -5073,7 +5238,7 @@ mod tests {
     /// how it ended and no figure, its criterion not met.
     #[test]
     fn a_refused_triangle_run_s_file_keeps_its_canaries_and_no_figure() {
-        let canaries = || TriangleRecord {
+        let canaries = || Record {
             found: vec![("canary.core".to_owned(), "heard 1".to_owned())],
             failures: Vec::new(),
             output: "canary entry\n".to_owned(),
@@ -5183,7 +5348,8 @@ mod tests {
         assert!(!names.contains(&"extract-50k") && !names.contains(&"remote-upload-5k"));
         assert!(!names.contains(&"gpu-cost") && !names.contains(&"triangle"), "{names:?}");
         assert!(!names.contains(&"frame-pace") && !names.contains(&"rhi-conformance"));
-        assert_eq!(all.selected.len() + 6, MEASUREMENTS.len());
+        assert!(!names.contains(&"scene-frame"), "{names:?}");
+        assert_eq!(all.selected.len() + 7, MEASUREMENTS.len());
         let error = parse(&["extract-50k", "--no-device"]).unwrap_err();
         assert!(error.contains("`extract-50k`"), "{error}");
         let named = parse(&["extract-50k", "--driver", "kosmickrisp", "--adapter", "Apple M1"]);
@@ -5207,6 +5373,48 @@ mod tests {
         assert!(empty.contains("not an empty one"), "{empty}");
         assert!(parse(&["gpu-cost", "--adapter", "a", "--adapter", "b"]).is_err());
         assert!(parse(&["gpu-cost", "--adapter"]).is_err());
+    }
+
+    /// `--backend metal` goes with no Vulkan flag, on a Mac, for a measurement with a run there,
+    /// and each refusal says which.
+    #[test]
+    fn the_metal_backend_is_taken_on_a_mac_by_a_measurement_with_a_run_there() {
+        let asked = parse_on(&["scene-frame", "--backend", "metal"], true).unwrap();
+        assert_eq!(asked.backends(true), [Backend::Metal]);
+        assert!(asked.command().ends_with("scene-frame --backend metal"), "{}", asked.command());
+        let refused = |args: &[&str], mac| parse_on(args, mac).unwrap_err();
+        let metal = ["scene-frame", "--backend", "metal"];
+        assert_eq!(refused(&metal, false), "`--backend metal` runs on macOS alone");
+        let with = |more: &[&str]| refused(&[&metal[..], more].concat(), true);
+        for more in [["--driver", "moltenvk"], ["--adapter", "Apple M1"]] {
+            assert!(with(&more).contains("give one or the other"), "{more:?}");
+        }
+        assert_eq!(with(&["--backend", "metal"]), "`--backend` is given once");
+        assert_eq!(with(&["triangle"]), "`--backend metal`: no Metal run has `triangle`");
+        assert!(with(&["--no-device"]).contains("`--no-device` leaves out `scene-frame`"));
+        let all = refused(&["--all", "--backend", "metal"], true);
+        assert!(all.contains("`tick-100k`") && !all.contains("`scene-frame`"), "{all}");
+        let other = refused(&["scene-frame", "--backend", "vulkan"], true);
+        assert!(other.contains("not `vulkan`; `--driver` names"), "{other}");
+        assert!(refused(&["scene-frame", "--backend"], true).contains("takes a name, `metal`"));
+        assert!(
+            refused(&["scene-frame", "--driver", "metal"], true).contains("no driver is named")
+        );
+    }
+
+    /// With no flag a Mac reads Metal first, then both Vulkan drivers, and another machine its
+    /// system's; a driver or an adapter named is a Vulkan one.
+    #[test]
+    fn a_mac_reads_metal_first_and_then_its_two_vulkan_drivers() {
+        let order = |args: &[&str], mac| {
+            let options = parse_on(args, mac).unwrap();
+            options.backends(mac).into_iter().map(Backend::name).collect::<Vec<_>>()
+        };
+        assert_eq!(order(&["scene-frame"], true), ["metal", "moltenvk", "kosmickrisp"]);
+        assert_eq!(order(&["scene-frame"], false), ["system"]);
+        assert_eq!(order(&["scene-frame", "--driver", "kosmickrisp"], true), ["kosmickrisp"]);
+        let named = ["scene-frame", "--adapter", "Apple M1"];
+        assert_eq!(order(&named, true), ["moltenvk", "kosmickrisp"]);
     }
 
     /// `vulkaninfo`'s text output under MoltenVK on the M1, cut to what the header reads, and
@@ -5525,10 +5733,11 @@ mod tests {
         assert!(parse(&["rhi-conformance", "--no-device"]).is_err());
     }
 
-    fn sample_header() -> Header {
+    pub(super) fn sample_header() -> Header {
         Header {
             measurement: find("tick-100k").unwrap(),
             variant: None,
+            label: None,
             machine: "apple-m1".into(),
             date: "2026-11-15".into(),
             short: true,
@@ -5579,6 +5788,25 @@ mod tests {
         ));
         let value: serde_json::Value = serde_json::from_str(&json(&short, &figures)).unwrap();
         assert_eq!(value["load"]["processor_idle_percent"], serde_json::Value::Null);
+    }
+
+    /// A label is in the first line and under a key of its own; a file without one has neither,
+    /// so that the measurements that had none write what they wrote.
+    #[test]
+    fn a_labelled_file_says_so_in_its_first_line_and_another_is_as_it_was() {
+        let bare = sample_header();
+        let figures = [("a".to_owned(), "1".to_owned())];
+        let first =
+            |header: &Header| markdown(header, &figures, "").lines().next().map(str::to_owned);
+        assert_eq!(first(&bare).as_deref(), Some("# tick-100k, apple-m1, 2026-11-15, short run"));
+        assert!(!json(&bare, &figures).contains("label"));
+        let labelled = Header { label: Some("a part".into()), variant: Some("metal"), ..bare };
+        assert_eq!(
+            first(&labelled).as_deref(),
+            Some("# tick-100k under metal, apple-m1, 2026-11-15, short run (a part)")
+        );
+        let value: serde_json::Value = serde_json::from_str(&json(&labelled, &figures)).unwrap();
+        assert_eq!(value["label"], serde_json::json!("a part"));
     }
 
     #[test]
