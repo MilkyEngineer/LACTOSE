@@ -147,6 +147,10 @@ struct Recorded {
 }
 
 /// What a fixed frame drew with and what it drew: decision 5.1's dump and the image read.
+///
+/// It is the host's alone: [`ClientRender::last_frame`] copies every byte out of the device's
+/// memory, and the assets it names are the store's, each held by its handle. So it is compared
+/// after the device, the render side and the window are gone.
 #[derive(Clone, Debug)]
 pub struct LastFrame {
     /// The target's extent.
@@ -170,7 +174,8 @@ pub struct LastFrame {
     pub streamed: Option<StreamedFrame>,
 }
 
-/// What a fixed frame over the GPU scene drew beside the dynamic instances.
+/// What a fixed frame over the GPU scene drew beside the dynamic instances: the host's alone,
+/// as the [`LastFrame`] that holds it is.
 #[derive(Clone, Debug)]
 pub struct StreamedFrame {
     /// The view the frame latched: its camera is [`LastFrame::camera`].

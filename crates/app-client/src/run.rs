@@ -43,7 +43,7 @@ use crate::game::{Frames, Play};
 use crate::present::ClientPresent;
 use crate::reference::walk::Walk;
 use crate::reference::{self, Counts};
-use crate::render::ClientRender;
+use crate::render::{ClientRender, LastFrame};
 use crate::rigs;
 use crate::scene::ClientScene;
 use crate::shaders::{CookedShaders, PipelineCache};
@@ -363,8 +363,19 @@ pub fn run(options: Options) -> Result<Outcome> {
         Err(_) => Err(Error::new(ErrorKind::Cancelled, "the driver thread outlived its bound")),
     };
     executor.shutdown();
-    pumped?;
-    outcome
+    both(pumped, outcome)
+}
+
+/// `second`, or the error of `first`; where each is an error, one that says both, of `first`'s
+/// kind, so that neither the shutdown nor the comparison hides what the other found.
+fn both<T>(first: Result<()>, second: Result<T>) -> Result<T> {
+    match (first, second) {
+        (Ok(()), second) => second,
+        (Err(first), Ok(_)) => Err(first),
+        (Err(first), Err(second)) => {
+            Err(Error::new(first.kind(), format!("{}; and then {second}", first.message())))
+        }
+    }
 }
 
 /// What a run of frames leaves for the shutdown: the render side and the world if it
@@ -785,15 +796,16 @@ fn drive(
         // "Shutdown": the last device, in a main-lane call, where its surface is dropped.
         exit(&main);
         let dropped = executor.block_on(main.run(move |_: &mut MainThread| drop(device)));
-        let counted = ran?;
-        dropped?;
+        let (counted, last) = ran?;
         outcome = Outcome {
             packs: outcome.packs,
             messages: messages.count.load(Ordering::Relaxed),
             recoveries,
             ..counted
         };
-        Ok(())
+        // With the device and the window let go: the walk's reference can take more than the
+        // second after which the pump warns that the window is held.
+        both(dropped, last.map_or(Ok(()), |last| compare_last(&last, options, &mut outcome)))
     });
     io.shutdown();
     drop(exit_on_drop);
@@ -805,7 +817,8 @@ fn drive(
 /// returns. A paced frame that loses its device and keeps its world is recovered through
 /// `devices`, at most [`RECOVERIES`] times, and `device` then holds the device made, or the
 /// one `Unrecovered` hands back. A render side whose drop outlives step 4's bound ends the
-/// process instead, in either mode and in a recovery.
+/// process instead, in either mode and in a recovery. The fixed-frame mode's last frame is read
+/// before that drop and returned with the outcome, not yet compared.
 #[expect(clippy::too_many_arguments, reason = "the run's parts, each made by `drive`")]
 fn run_on(
     executor: &Executor,
@@ -819,7 +832,7 @@ fn run_on(
     cache: &PipelineCache,
     reports: WindowReports,
     options: &Options,
-) -> Result<Outcome> {
+) -> Result<(Outcome, Option<LastFrame>)> {
     let mut outcome = Outcome::default();
     let extent = fixed_extent(options);
     let readback = matches!(options.mode, Mode::Fixed { .. }).then_some(extent);
@@ -937,12 +950,9 @@ fn run_on(
         drop(executor.block_on(present.stop()));
     }
     let Ended { server, render, error } = ran?;
-    let compared = match (&options.mode, &render) {
-        (Mode::Fixed { dump, .. }, Some(render)) if error.is_none() => {
-            let joined = options.packs.as_ref().map(|packs| packs.region);
-            compare_last(&**render, joined, dump, &mut outcome)
-        }
-        _ => Ok(()),
+    let last = match (&options.mode, &render) {
+        (Mode::Fixed { .. }, Some(render)) if error.is_none() => read_last(&**render).map(Some),
+        _ => Ok(None),
     };
     if let (Some(_), Some(render)) = (&options.packs, &render) {
         log_scene(&**render);
@@ -952,7 +962,11 @@ fn run_on(
     if let Some(render) = render
         && !drop_within(&**executor.platform(), render, BOUND)
     {
-        unanswered(error.as_ref());
+        // The process ends here, so what its last frame came to is said first.
+        let compared = last.and_then(|last| {
+            last.map_or(Ok(()), |last| compare_last(&last, options, &mut outcome))
+        });
+        unanswered(error.as_ref().or(compared.as_ref().err()));
     }
     if let Some(server) = server {
         server.shutdown();
@@ -961,7 +975,7 @@ fn run_on(
         return Err(error);
     }
     written?;
-    compared.map(|()| outcome)
+    last.map(|last| (outcome, last))
 }
 
 /// Logs what the renderer and the terrain of a run over packs did and hold as the frames end:
@@ -1151,6 +1165,37 @@ impl Outcome {
     }
 }
 
+/// The last fixed frame, copied off the device.
+fn read_last(render: &dyn RenderSide) -> Result<LastFrame> {
+    let render: &dyn std::any::Any = render;
+    render
+        .downcast_ref::<ClientRender>()
+        .ok_or_else(|| Error::new(ErrorKind::InvalidData, "the render side is not the client's"))?
+        .last_frame()?
+        .ok_or_else(|| Error::new(ErrorKind::InvalidData, "no fixed frame was drawn"))
+}
+
+/// [`compared`] of the last frame of a run with `options`, its result logged as it is made: what
+/// ends the run after it, or a validator's message, does not keep it from being read.
+fn compare_last(last: &LastFrame, options: &Options, outcome: &mut Outcome) -> Result<()> {
+    let Mode::Fixed { dump, .. } = &options.mode else { return Ok(()) };
+    let joined = options.packs.as_ref().map(|packs| packs.region);
+    let result = compared(last, joined, dump, outcome);
+    match &result {
+        Ok(()) => tracing::info!(
+            target: LOG_TARGET,
+            "the last frame holds to the reference: {:?}, {:?}",
+            outcome.counts,
+            outcome.walk
+        ),
+        Err(error) => tracing::error!(
+            target: LOG_TARGET,
+            "the last frame does not hold to the reference: {error}"
+        ),
+    }
+    result
+}
+
 /// Decision 5.1's comparison: the last frame dumped; the records the device's scatter wrote
 /// held to the placements extract handed the renderer; the reference rasterised, every
 /// instance surely drawn somewhere in it; and the pixels compared. Without packs the live
@@ -1159,20 +1204,13 @@ impl Outcome {
 /// static lines are held to the blocks of the regions on the device, `joined` among them, and
 /// the reference is rasterised from those. Over the walk the live records are its crowd's, held
 /// with the skinning pre-pass and the pixels by [`reference::walk::held`].
-fn compare_last(
-    render: &dyn RenderSide,
+fn compared(
+    last: &LastFrame,
     joined: Option<RegionId>,
     dump: &std::path::Path,
     outcome: &mut Outcome,
 ) -> Result<()> {
-    let render: &dyn std::any::Any = render;
-    let render = render
-        .downcast_ref::<ClientRender>()
-        .ok_or_else(|| Error::new(ErrorKind::InvalidData, "the render side is not the client's"))?;
-    let last = render
-        .last_frame()?
-        .ok_or_else(|| Error::new(ErrorKind::InvalidData, "no fixed frame was drawn"))?;
-    reference::dump(&last, dump)?;
+    reference::dump(last, dump)?;
     let invalid = |what: String| Error::new(ErrorKind::InvalidData, what);
     let live = reference::held_to(&last.records, &last.expected)?;
     let rows = match &last.streamed {
@@ -1197,7 +1235,7 @@ fn compare_last(
                 return Err(invalid(format!("region {} is not on the device", joined.0)));
             }
             if streamed.crowd.is_some() {
-                let walk = reference::walk::held(&last)?;
+                let walk = reference::walk::held(last)?;
                 outcome.counts = Some(walk.counts());
                 outcome.walk = Some(walk);
                 return Ok(());
@@ -1317,12 +1355,12 @@ mod tests {
     use std::time::Duration;
 
     use lactose_app::{Workers, start_executor};
-    use lactose_core::ErrorKind;
+    use lactose_core::{Error, ErrorKind, Result};
     use lactose_ecs::RegionId;
     use lactose_io::{Io, IoConfig};
     use lactose_task::StdPlatform;
 
-    use super::{Backend, Mode, Options, checked, drop_within, listed, off_the_scene};
+    use super::{Backend, Mode, Options, both, checked, drop_within, listed, off_the_scene};
 
     fn options(backend: Backend, adapter: Option<&str>) -> Options {
         Options {
@@ -1334,6 +1372,22 @@ mod tests {
             mode: Mode::Paced { seconds: None, scale: None, minimised: false, stamps: None },
             extra_present_passes: 0,
         }
+    }
+
+    /// Of the shutdown's error and the comparison's, either alone is the run's, and both are
+    /// said where there are both.
+    #[test]
+    fn neither_the_shutdown_nor_the_comparison_hides_the_other_s_error() {
+        let shutdown = || Err(Error::new(ErrorKind::Cancelled, "the pump stopped"));
+        let compared = || Err(Error::new(ErrorKind::InvalidData, "7 pixels differ"));
+        let said = |result: Result<()>| result.unwrap_err().to_string();
+        assert_eq!(both(Ok(()), Ok(3)).unwrap(), 3);
+        assert_eq!(said(both(shutdown(), Ok(()))), said(shutdown()));
+        assert_eq!(said(both(Ok(()), compared())), said(compared()));
+        let each: Error = both::<()>(shutdown(), compared()).unwrap_err();
+        assert_eq!(each.kind(), ErrorKind::Cancelled);
+        let each = each.to_string();
+        assert!(each.contains("the pump stopped") && each.contains("7 pixels differ"), "{each}");
     }
 
     /// An empty adapter's name is refused before anything is made; any other is the device's

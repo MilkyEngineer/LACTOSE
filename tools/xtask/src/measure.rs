@@ -2568,6 +2568,10 @@ fn run_gpu_cost(
 /// The frames of `triangle`'s fixed-frame run, criterion 1's.
 pub const TRIANGLE_FRAMES: &str = "600";
 
+/// The frames of the walk's fixed-frame run, criterion 5(b)'s. Its comparison reads the last one
+/// alone, and at the walk's extent each costs about 0.13 s under Metal's shader validation.
+pub const WALK_FRAMES: &str = "150";
+
 /// How long `triangle`'s run of the client binary may take: the run is about 20 seconds on
 /// the M1 under its validators, so this is a margin for a loaded machine.
 const TRIANGLE_DEADLINE: Duration = Duration::from_secs(600);
@@ -2652,7 +2656,7 @@ pub fn outcome_figures(line: &str) -> Option<Vec<(String, String)>> {
 /// the frames were presented is not held: a window may drop them.
 #[must_use]
 pub fn triangle_failures(output: &str) -> Vec<String> {
-    let mut failures = fixed_failures(output);
+    let mut failures = fixed_failures(output, TRIANGLE_FRAMES);
     if let Some(found) = output.lines().find_map(outcome_figures) {
         let surely = found.iter().find(|(name, _)| name == "surely").map(|(_, list)| list);
         match surely.map(String::as_str) {
@@ -2670,8 +2674,8 @@ pub fn triangle_failures(output: &str) -> Vec<String> {
 }
 
 /// What [`triangle_failures`] holds of every fixed-frame run of the client binary, whatever its
-/// reference counts: the `Outcome` line, the frames, a comparison made and a quiet log.
-fn fixed_failures(output: &str) -> Vec<String> {
+/// reference counts: the `Outcome` line, the `frames` asked for, a comparison made and a quiet log.
+fn fixed_failures(output: &str, frames: &str) -> Vec<String> {
     let mut failures = Vec::new();
     let found = output.lines().find_map(outcome_figures);
     match &found {
@@ -2680,8 +2684,8 @@ fn fixed_failures(output: &str) -> Vec<String> {
             let get = |name: &str| found.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str());
             let count = |text: &str| text.parse::<u64>().unwrap_or(0);
             let ran = get("frames").map_or(0, count);
-            if ran < count(TRIANGLE_FRAMES) {
-                failures.push(format!("{ran} frames ran, where {TRIANGLE_FRAMES} were asked for"));
+            if ran < count(frames) {
+                failures.push(format!("{ran} frames ran, where {frames} were asked for"));
             }
             if get("counts") == Some("none") {
                 failures.push("the last frame was not compared with the reference".to_owned());
@@ -2724,12 +2728,12 @@ pub fn streamed_failures(output: &str, instances: usize) -> Vec<String> {
 }
 
 /// Why the client binary's fixed-frame run over the walk's two packs fails criterion 5(b)
-/// beside what [`vulkan::judge`] reads: what every fixed-frame run is held to, another count of
-/// packs mounted, or a last frame that was not held, as the walk's is, to `characters` skinned
+/// beside what [`vulkan::judge`] reads: what every fixed-frame run is held to, of [`WALK_FRAMES`]
+/// frames, another count of packs mounted, or a last frame that was not held, as the walk's is, to `characters` skinned
 /// on the host. The binary holds the pixels and the vertices itself, and exits 1 on a difference.
 #[must_use]
 pub fn walk_failures(output: &str, characters: usize) -> Vec<String> {
-    let mut failures = fixed_failures(output);
+    let mut failures = fixed_failures(output, WALK_FRAMES);
     let Some(outcome) = output.lines().find_map(outcome_fields) else { return failures };
     let packs = outcome_field(outcome, "packs").unwrap_or_default();
     if packs != "2" {
@@ -4682,7 +4686,7 @@ mod tests {
             ["0 characters were held to the host's, where the walk has 256"]
         );
         let short = walked.replace("frames: 600", "frames: 6");
-        assert_eq!(walk_failures(&short, 256), ["6 frames ran, where 600 were asked for"]);
+        assert_eq!(walk_failures(&short, 256), ["6 frames ran, where 150 were asked for"]);
         assert_eq!(walk_failures("", 256), ["the binary printed no `Outcome` line"]);
     }
 

@@ -1422,9 +1422,9 @@ impl ClientArm {
 
     /// The run's arguments on `backend`'s device `chosen`, where `--adapter` chose one, with
     /// the shaders in the first of `dirs` and in the second, the client's runs' own, the packs
-    /// ([`client_packs`], [`walk_packs`]) and its files, its pipeline cache among them, named from `under`: the
-    /// adapter given is the name the run is held to ([`judge`](Self::judge)), so that neither
-    /// is without the other.
+    /// ([`client_packs`], [`walk_packs`]) and its files, its pipeline cache among them, named
+    /// from `under`: the adapter given is the name the run is held to ([`judge`](Self::judge)),
+    /// so that neither is without the other.
     fn args(
         self,
         backend: measure::ClientBackend,
@@ -1448,8 +1448,7 @@ impl ClientArm {
                 };
                 let packs = ["--packs".to_owned(), path(&packs)];
                 let region = ["--region".to_owned(), region.to_owned()];
-                let frames = measure::TRIANGLE_FRAMES.to_owned();
-                let fixed = ["--fixed".to_owned(), frames, path(&dump)];
+                let fixed = ["--fixed".to_owned(), self.frames().to_owned(), path(&dump)];
                 packs.into_iter().chain(region).chain(walk).chain(fixed).collect()
             }
             Self::Paced(_) | Self::Unnamed => {
@@ -1463,11 +1462,16 @@ impl ClientArm {
         list
     }
 
+    /// The frames a run in the fixed-frame mode is asked for.
+    fn frames(self) -> &'static str {
+        if self == Self::Walk { measure::WALK_FRAMES } else { measure::TRIANGLE_FRAMES }
+    }
+
     /// How long the run presents, for the log.
     fn length(self) -> String {
         match self {
             Self::Paced(_) | Self::Unnamed => format!("{CLIENT_SECONDS} s"),
-            Self::Streamed | Self::Walk => format!("{} frames", measure::TRIANGLE_FRAMES),
+            Self::Streamed | Self::Walk => format!("{} frames", self.frames()),
         }
     }
 
@@ -2578,20 +2582,21 @@ mod tests {
         let args = ClientArm::Walk.args(on, None, dirs, "metal");
         let packs = Path::new("client").join("walk").join("packs").to_string_lossy().into_owned();
         let at = args.iter().position(|arg| *arg == "--packs").expect("the packs");
-        let own = [&packs, "--region", WALK_REGION.0, "--walk", "--fixed", "600"];
+        let own = [&packs, "--region", WALK_REGION.0, "--walk", "--fixed", "150"];
         assert_eq!(args[at + 1..at + 7], own);
         assert!(args.iter().any(|arg| arg.contains("metal-walk.cache")), "{args:?}");
         assert!(args.last().is_some_and(|dump| dump.contains("metal-walk.dump")), "{args:?}");
 
-        let outcome = |characters: usize| vulkan::Ended {
+        let ran = |frames: u32, characters: usize| vulkan::Ended {
             stdout: format!(
-                "Outcome {{ packs: 2, frames: 606, drew: 600, held: 0, shed: 0, dropped: 0, busy: \
-                 0, counts: Some(Counts {{ drawn: 5, clear: 6, margin: 7 }}), surely: None, walk: \
-                 Some(Walk {{ skinned: Skinned {{ characters: {characters}, vertices: 1245184 }} \
-                 }}), messages: 0, recoveries: 0 }}\n"
+                "Outcome {{ packs: 2, frames: {frames}, drew: 140, held: 0, shed: 0, dropped: 0, \
+                 busy: 0, counts: Some(Counts {{ drawn: 5, clear: 6, margin: 7 }}), surely: None, \
+                 walk: Some(Walk {{ skinned: Skinned {{ characters: {characters}, vertices: \
+                 1245184 }} }}), messages: 0, recoveries: 0 }}\n"
             ),
             ..client_ended(0, "")
         };
+        let outcome = |characters| ran(156, characters);
         let judged = |ended: &vulkan::Ended| ClientArm::Walk.judge(on, None, ended, false);
         let (verdict, shown, _) = judged(&outcome(WALK_REGION.1));
         assert_eq!(verdict.failure, None, "{shown}");
@@ -2599,6 +2604,8 @@ mod tests {
         let failure = |ended: &vulkan::Ended| judged(ended).0.failure.unwrap_or_default();
         let short = failure(&outcome(WALK_REGION.1 - 1));
         assert!(short.contains("255 characters were held"), "{short}");
+        let early = failure(&ran(149, WALK_REGION.1));
+        assert!(early.contains("149 frames ran, where 150 were asked for"), "{early}");
         let differs = "lactose-app-client: InvalidData: character 3, vertex 4: ...\n";
         assert_eq!(failure(&client_ended(1, differs)), "the test failed");
     }
