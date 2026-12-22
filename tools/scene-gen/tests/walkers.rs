@@ -1,0 +1,138 @@
+//! The scene `walkers` (`README.md`, "The walkers"): its sources are the walker's and the
+//! terrain's with one region's sets added, and it cooks to the walker's assets, the terrain's
+//! tiles and collisions, and one region whose spawnable set names what a walker's row does.
+
+use std::collections::BTreeMap;
+
+use lactose_asset::RegionBaseline;
+use lactose_asset_api::{AssetId, AssetSet, CookedAsset};
+use lactose_bundle::{Baseline, LayoutEntry, RegionLayout};
+use lactose_cook::{Published, cook_in_memory};
+use lactose_scene_gen::{Character, SCENES, Walkers, sources};
+
+/// The first thirty digits of each scene's GUID and of its regions': `README.md`.
+const TERRAIN: &str = "7465727261696e0000000000000000";
+const WALKERS: &str = "77616c6b6572730000000000000000";
+
+fn text(scene: &str, path: &str) -> String {
+    let sources = sources(scene).unwrap();
+    let source = sources.into_iter().find(|source| source.path == path).expect("the source");
+    String::from_utf8(source.bytes).unwrap()
+}
+
+/// The walker's two files are `characters`' and the heights file `terrain`'s, byte for byte,
+/// and the scene source is `terrain`'s with three changes: the GUIDs, the one mesh, and the
+/// region at (0, 0), whose `spawnable` lists the mesh and whose `assets` names the skeleton
+/// and the state machine.
+#[test]
+fn the_sources_are_the_walkers_and_the_terrains() {
+    assert!(SCENES.contains(&"walkers"));
+    let walkers = sources("walkers").unwrap();
+    assert_eq!(walkers, Walkers::sources());
+    let paths: Vec<&str> = walkers.iter().map(|source| source.path.as_str()).collect();
+    let [bin, gltf] = ["characters/walker.bin", "characters/walker.gltf"];
+    assert_eq!(paths, [bin, gltf, "terrain/heights.heightfield", "walkers.scene"]);
+    assert_eq!(walkers[..2], sources("characters").unwrap()[..]);
+    assert_eq!(walkers[2], sources("terrain").unwrap()[1]);
+
+    let terrain = text("terrain", "terrain.scene");
+    assert_eq!(terrain.matches(TERRAIN).count(), 17, "the scene's GUID and sixteen regions'");
+    let home = "\"cell\":[0,0],\"seed\":11,\"spawnable\":[";
+    assert_eq!(terrain.matches(home).count(), 1);
+    let held = format!(
+        "{home}0],\"assets\":[\"characters/walker.skeleton\",\"characters/walker.state-machine\"]"
+    );
+    let expected = terrain
+        .replace(TERRAIN, WALKERS)
+        .replace("\"meshes\":[]", "\"meshes\":[\"characters/walker.gltf\"]")
+        .replace(&format!("{home}]"), &held);
+    assert_eq!(text("walkers", "walkers.scene"), expected);
+}
+
+/// The cooked assets of `cooked`, by name.
+fn by_name(cooked: Vec<(Published, CookedAsset)>) -> BTreeMap<String, CookedAsset> {
+    cooked.into_iter().map(|(published, asset)| (published.name, asset)).collect()
+}
+
+/// The layout's entry at `cell`, and its baseline.
+fn region(assets: &BTreeMap<String, CookedAsset>, cell: [i32; 2]) -> (LayoutEntry, Baseline) {
+    let layout = RegionLayout::decode(&assets[RegionLayout::NAME].bytes).unwrap();
+    let entry = layout.entries().iter().find(|entry| [entry.x, entry.y] == cell);
+    let entry = *entry.expect("a region at the cell");
+    let baseline = Baseline::decode(&assets[&RegionBaseline::name(entry.baseline)].bytes);
+    (entry, baseline.unwrap())
+}
+
+/// The scene cooks to the walker's assets, equal to `Character::cook()`'s name for name and
+/// byte for byte, and to `terrain`'s tiles and collisions, region for region of the cells,
+/// under region IDs no region of `terrain` has. The walkers' region alone has a spawnable set:
+/// the mesh, the skeleton and the machine. `Walkers::cook()` and `sim_assets()` together hold
+/// each asset a region names and each one's dependencies.
+#[test]
+fn the_scene_cooks_to_the_walker_and_the_terrain() {
+    let assets = by_name(Walkers::cook().unwrap());
+    let walker = by_name(Character::walker().cook().unwrap());
+    let cooked: BTreeMap<String, CookedAsset> = assets
+        .iter()
+        .filter(|(name, _)| name.starts_with("characters/"))
+        .map(|(name, asset)| (name.clone(), asset.clone()))
+        .collect();
+    let names: Vec<&String> = cooked.keys().collect();
+    assert_eq!(names, walker.keys().collect::<Vec<_>>());
+    for (name, asset) in &cooked {
+        assert!(*asset == walker[name], "{name} is not `Character::cook()`'s");
+    }
+
+    let terrain: BTreeMap<String, Vec<u8>> =
+        sources("terrain").unwrap().into_iter().map(|s| (s.path, s.bytes)).collect();
+    let terrain = by_name(cook_in_memory(&terrain).unwrap());
+    let layout = RegionLayout::decode(&terrain[RegionLayout::NAME].bytes).unwrap();
+    assert_eq!(layout.entries().len(), 16);
+    let mut held: AssetSet = AssetSet::new();
+    for theirs in layout.entries() {
+        let cell = [theirs.x, theirs.y];
+        let (entry, baseline) = region(&assets, cell);
+        assert!(layout.entry(entry.region).is_none(), "{cell:?} has an ID of `terrain`'s");
+        assert_eq!(entry.seed, theirs.seed);
+        for part in ["block", "collision", "heights"] {
+            let bytes = |assets: &BTreeMap<String, CookedAsset>, region: u64| {
+                assets[&format!("regions/{region:016x}.{part}")].bytes.clone()
+            };
+            let equal = bytes(&assets, entry.region) == bytes(&terrain, theirs.region);
+            assert!(equal, "the {part} of {cell:?}");
+        }
+        assert!(baseline.archetypes().is_empty(), "no placement, no row");
+        let walkers = cell == Walkers::CELL;
+        assert_eq!(walkers, entry.region == Walkers::region(), "{cell:?}");
+        let named = [
+            "characters/walker.mesh",
+            "characters/walker.skeleton",
+            "characters/walker.state-machine",
+        ];
+        let named = named.map(AssetId::from_name).into_iter().filter(|_| walkers);
+        assert_eq!(baseline.spawnable(), &named.collect::<AssetSet>(), "{cell:?}");
+        for id in baseline.assets().iter().chain(baseline.spawnable().iter()) {
+            held.insert(id);
+        }
+    }
+
+    let sim = Walkers::sim_assets().unwrap();
+    assert!(sim == Character::walker().sim_assets().unwrap());
+    let sim = by_name(sim);
+    assert!(sim.keys().all(|name| !assets.contains_key(name)), "an asset the cook holds");
+    let all: BTreeMap<AssetId, &CookedAsset> =
+        assets.iter().chain(&sim).map(|(name, asset)| (AssetId::from_name(name), asset)).collect();
+    for id in held.iter() {
+        let asset = all.get(&id).expect("an asset a region names");
+        for dependency in asset.header.dependencies() {
+            assert!(all.contains_key(dependency), "a dependency of {id:?}");
+        }
+    }
+}
+
+/// The side the scene source writes is the value a test reads.
+#[test]
+fn the_side_is_the_scene_sources() {
+    let side = format!("\"side\":{},", Walkers::SIDE);
+    assert!(text("walkers", "walkers.scene").contains(&side));
+}

@@ -54,7 +54,7 @@ no system, component or resource.
 | The cook: `cook-region`'s step and `cook-collision`'s list of parts | The tile's part, `fn(&Region<'_>) -> Result<Option<(String, CookedAsset)>>`, and the collision's part, `fn(&Region<'_>) -> Result<Option<Vec<MeshSource>>>`; what of the scene source each reads | `HeightSource::{decode, cells, tile, ENDING}`, `region_side`, `HeightTile::{encode, collision}`, `tile_name`, `CookedAsset::new::<HeightTile>`; "The heights file", "The cut", "The collision export" |
 | `cargo xtask scene` (`lactose-scene-gen`) | The heights' writer, in the one format the cook reads | `HeightSource::{new, encode}`; "The scene" |
 | The client binary (`characters`): `lactose-app-client` | The registration; the heap slots it gives; the stages it hands in; how it forwards a region's arrival, its release and a frame's end | `Terrain::new` over `Renderer::device`, `Renderer::add_feature`, `Renderer::feature_mut`; `Terrain::HEAP_SLOTS`, none; `TerrainDesc::stages`; `Terrain::{admit, release, submitted, torn}`; `HeightTileLoader` for its store; "What the client calls" |
-| `characters`: criterion 5(a), in `lactose-app`'s `integration` binary | Each root within the collision's tolerance of the surface, asserted against the cooked heights | `HeightTile::decode` of the cooked bytes and `HeightTile::height`, through a dev-dependency on this crate |
+| `characters-sim`: criterion 5(a), in `lactose-app`'s `integration` binary | Each root within the collision's tolerance of the surface, asserted against the cooked heights | `HeightTile::decode` of the cooked bytes and `HeightTile::height`, through a dev-dependency on this crate |
 | `scene-frame`, `measure-m3` | The reference over the terrain; the terrain's pipelines and its part of the frame | `clipmap::{centre, vertex, cell_of, relative}` and `HeightTile::at`, "The reference"; `Terrain::PIPELINES`, one; one draw of `clipmap::VERTICES` vertices in the geometry pass and at most one copy pass before it |
 | `memory-m3`, `budgets` | The tile's bytes, the buffers by pool, the collision's triangles and cooked bytes a region | `HeightTile::cooked_len`, `TerrainDesc::{tile_bytes, device_bytes, upload_bytes}`, `Terrain::{memory, stats}` through `Renderer::feature`; "Costs" |
 | `recovery` (D183) and every later device loss | What a new device rebuilds | "A lost device": a new `Terrain` on the new device, and every loaded region admitted again |
@@ -815,7 +815,7 @@ seen at a grazing angle, so each level is given a view of its own.
 
 What `cargo xtask scene` gains, which `terrain-impl` builds in `tools/scene-gen` and states in
 that crate's README. It is a scene of its own, `terrain`, and a line of `SCENES`; `pose` adds
-no terrain, and `characters` composes the two.
+no terrain, and `characters-sim` composes the two.
 
 - **The sources.** `terrain.scene` and `terrain/heights.heightfield`, under the generator's
   "Determinism". The scene source's `terrain` key names the heights file.
@@ -981,7 +981,7 @@ test otherwise.
 | The cook's refusals: a covered cell with no region, a side or a rectangle off the rule, a name off the ending | `terrain-impl`, in `lactose-cook` | `terrain::each_refusal_names_its_rule` |
 | The density count's time on the generated regions, release and the dev profile (`docs/verification.md`) | `terrain-impl`, its hand-back | `tools/scene-gen`'s `terrain::the_density_count_times_each_region`, printed, never asserted |
 | A region's terrain is in its collision (`crates/physics-api/README.md`, "Not in this crate yet") | `terrain-impl`, in `lactose-cook` | `terrain::the_generated_heights_cook`, and that README's bullet struck |
-| 256 characters walk the terrain's collision, each root within the collision's tolerance of `HeightTile::height` | `characters`, `lactose-app`'s `integration` binary under SOUR | Criterion 5(a)'s session |
+| 256 characters walk the terrain's collision, each root within the collision's tolerance of `HeightTile::height` | `characters-sim`, `lactose-app`'s `integration` binary under SOUR | Criterion 5(a)'s session |
 | The client registers the terrain and forwards arrivals, releases and frame ends | `characters`, `lactose-app-client` | Its scene's turns on null, and criterion 5(b) |
 | The comparison over the characters and the terrain | `scene-frame` | Criterion 5(b)'s file |
 | The terrain's pools, its device and upload bytes, a region's cooked bytes | `memory-m3` | Result file `memory-m3` |

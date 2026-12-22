@@ -402,6 +402,10 @@ streaming values/placements 0xef7166c9bd3c65de
 streaming values/stations/near 0x9633f840d0a5721f
 terrain terrain.scene 0x3d2175cba15e8ba8
 terrain terrain/heights.heightfield 0xab17a105470c606c
+walkers characters/walker.bin 0x3212d05b357b5531
+walkers characters/walker.gltf 0xacf88c519ac71116
+walkers terrain/heights.heightfield 0xab17a105470c606c
+walkers walkers.scene 0x92bdc78ec2fd6010
 wall wall.scene 0x4412bde36ce34388
 wall wall/floor.bin 0x1ae5e4ce6c2761e0
 wall wall/floor.gltf 0xabc5871129d42330

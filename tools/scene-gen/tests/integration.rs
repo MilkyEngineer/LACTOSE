@@ -11,4 +11,5 @@ mod parameters;
 mod region;
 mod station;
 mod terrain;
+mod walkers;
 mod wall;

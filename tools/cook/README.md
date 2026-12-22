@@ -500,9 +500,9 @@ below.
 
 It is one JSON object in UTF-8, with whitespace between tokens free. Every object of it has
 exactly the keys stated here, each once and in any order: an unknown key, a key written twice,
-a key missing (but a placement's `guid` and the top level's `collision` and `terrain`), a
-`null` for any value (those three among them), an object written as an array and anything after the object are refused
-(`InvalidData`). The top-level object:
+a key missing (but a placement's `guid`, a region's `assets` and the top level's `collision`
+and `terrain`), a `null` for any value (those four among them), an object written as an array
+and anything after the object are refused (`InvalidData`). The top-level object:
 
 | Key | Value |
 |---|---|
@@ -522,6 +522,7 @@ A region object:
 | `cell` | `[x, y]`, two integers in an `i32`: the region's cell in the atlas, `x` along the world's x and `y` along its z |
 | `seed` | An integer in a `u64`: the seed the region is created with in its cooked state |
 | `spawnable` | An array of mesh indices, each once: the meshes a spawn or a migrant may name in the region beyond its residents' (`crates/bundle/README.md`, "A region's asset set") |
+| `assets` | Optional. An array of asset names, each a string that is not empty and each once: the assets a spawn may name in the region that no mesh index reaches, a skeleton and a state machine among them. Each enters the region's spawnable set as `AssetId::from_name` of the name, beside the meshes `spawnable` lists (`crates/bundle/README.md`, "A region's asset set"). The cook holds no such asset and looks in no pack for one: a name that no mounted pack answers is the store's `NotFound` when the region's set is held. A region without the key, or with an empty array, names none |
 
 A placement object:
 
@@ -548,7 +549,10 @@ A placement object:
   two regions at one cell or of one ID; a moving placement's transform that
   `Transform::validate` refuses, or a static one's rotation off unit length by more than the
   block's thousandth; a scale not above zero, or a moving placement's not one. A mesh path
-  that no `.gltf` source of the cook cooks to a mesh is refused (`NotFound`).
+  that no `.gltf` source of the cook cooks to a mesh is refused (`NotFound`). A region's
+  `assets` is refused for a value that is not an array of strings, an empty name, a name given
+  twice in one region, and a name whose ID is `AssetId::NONE`, each `InvalidData` naming the
+  scene source's path, the region by its index and cell, and the name.
 - **`terrain` names one file for the scene** (D184). The heights cross to the cook as bits in
   a file of their own, `lactose-terrain`'s `HeightSource`, so no height is parsed from a
   decimal. The file is read because the key names it, as a `.gltf` source's buffer is: through
@@ -573,6 +577,10 @@ A placement object:
   the key is optional and its absence means what the format meant before it: a source written
   without it cooks to the same bytes, and a cook that predates it refuses a source that
   carries it, as an unknown key.
+- **`assets` names what no source of the cook makes** (D190). The format carries no version,
+  so the key is optional and its absence means what the format meant before it: a source
+  without it cooks to the bytes it cooked to before, and a cook from before the key refuses a
+  source that has it, as an unknown key.
 
 ## The step from a scene source to its regions
 
@@ -614,7 +622,8 @@ terrain.
   are refused (`InvalidData`).
 - **The baseline.** `Baseline::from_rows` of the region's rows, with its asset set: the ID of
   each part the region cooks to, and each mesh a row names; then `with_spawnable` of the
-  region's spawnable set, its meshes' IDs, which leaves out those the asset set holds. It is
+  region's spawnable set, its meshes' IDs and its `assets`' IDs together, which leaves out
+  those the asset set holds. It is
   published as `lactose_asset::RegionBaseline::cook` writes it, under
   `RegionBaseline::name` of its content hash. No two regions' baselines are equal: each
   region's asset set holds its block, which is named by the region's ID.
@@ -1185,6 +1194,9 @@ the SPIR-V and MSL of two hosts, and loads the macOS host's metallibs.
 | A placement that makes a triangle's three positions one point leaves the triangle out and writes its vertices; a region whose entering placements give no triangle is refused by the mesh rules, naming the region, and is not cooked to no asset | `tests/region.rs`, `a_placement_that_merges_positions_leaves_its_triangles_out` |
 | A static placement whose rotation is off unit length by just under the block's thousandth is placed by its rotation made unit | `tests/region.rs`, `a_rotation_off_unit_length_places_by_the_unit_rotation` |
 | Two cooks of a scene with the key, and one with every object's keys reversed, are equal; an empty `collision`, or one that lists only a mesh no static placement names, gives the bytes of no key, and the list's order changes no byte | `tests/region.rs`, `the_collision_key_changes_no_byte_it_does_not_place` |
+| The names a region's `assets` lists are in its baseline's spawnable set beside its meshes, not one its asset set holds, and in no other region's; no other asset of the scene moves but the baselines and the layout, and the list's order changes no byte | `tests/region.rs`, `a_regions_assets_are_in_its_spawnable_set` |
+| An empty `assets` gives the bytes of no key, and a source without it the bytes it cooked to before | `tests/region.rs`, `an_empty_assets_key_gives_the_bytes_of_no_key`, `the_region_assets_are_golden` |
+| The `assets` key's refusals: `null`, a string, an array with a number, an empty name, a name twice, and a name whose ID is `AssetId::NONE`, each naming the scene source, the region by its index and cell, and the name; one name in two regions is not refused | `tests/region.rs`, `each_refusal_of_the_assets_key` |
 | Pieces whose surfaces differ are refused; pieces of one surface are concatenated in order with their indices offset | `src/region/collision.rs`, `pieces_whose_surfaces_differ_are_refused` |
 | `lactose-scene-gen`'s `wall` cooks each of its two regions to one collision, golden | `tools/scene-gen/README.md`, "Proof for milestone 3" |
 | The knight cooks to its render skeleton, its six joints worked out by hand from `knight.gltf` (two nodes above the top joint composed into its rest, the half turn, a branch), golden by its published version, with no dependency; its mesh, material and sim skeleton keep their goldens, run unchanged, and the name lists gain `characters/knight.render-skeleton` | `tests/render.rs`, `the_knights_render_skeleton_is_its_six_joints`; `tests/mesh.rs`, `the_knight_cooks_to_its_skeleton_its_mesh_and_its_material`, `a_skeleton_and_a_mesh_have_the_bytes_each_has_alone`; `tests/skeleton.rs` |

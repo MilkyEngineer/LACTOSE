@@ -3,12 +3,14 @@
 
 use std::collections::BTreeSet;
 
+use lactose_asset_api::AssetId;
 use lactose_bundle::AuthoredGuid;
 use lactose_core::{Result, xxh64};
 use lactose_ecs::RegionId;
 use lactose_math::{Quat, Scalar, Vec3};
 use lactose_physics_api::Transform;
 use serde::Deserialize;
+use serde_json::Value;
 
 use crate::gltf::invalid;
 use crate::json;
@@ -46,6 +48,10 @@ pub(crate) struct Region {
     pub(crate) seed: u64,
     /// The meshes, by index, a resident of the region may name beyond its own asset set.
     pub(crate) spawnable: BTreeSet<u32>,
+    /// The assets a resident may name that no mesh index reaches, each `AssetId::from_name`
+    /// of a name the `assets` key lists, in the source's order: empty where the region has
+    /// no key.
+    pub(crate) assets: Vec<AssetId>,
 }
 
 /// One placement of a scene source.
@@ -97,6 +103,10 @@ struct RegionFile {
     cell: [i32; 2],
     seed: u64,
     spawnable: Vec<u32>,
+    /// Optional, and refused as `null`. Read as it is written, so that `read_assets` names
+    /// the region whatever the value is.
+    #[serde(default, deserialize_with = "present_value")]
+    assets: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -170,7 +180,9 @@ impl Scene {
                     return Err(at(format!("its spawnable set: mesh {index}, listed twice")));
                 }
             }
-            regions.push(Region { id, cell: region.cell, seed: region.seed, spawnable });
+            let assets = region.assets.as_ref().map_or(Ok(Vec::new()), read_assets);
+            let assets = assets.map_err(|what| at(format!("`assets`: {what}")))?;
+            regions.push(Region { id, cell: region.cell, seed: region.seed, spawnable, assets });
         }
         let placements = file.placements.into_iter().enumerate().map(|(index, placement)| {
             Placement::read(placement, mesh)
@@ -234,11 +246,41 @@ impl Placement {
     }
 }
 
+/// The IDs of the names a region's `assets` lists, in its order.
+fn read_assets(value: &Value) -> core::result::Result<Vec<AssetId>, String> {
+    let not_names = || format!("`{value}`, where it is an array of strings");
+    let listed = value.as_array().ok_or_else(not_names)?;
+    let mut names = BTreeSet::new();
+    let mut ids = Vec::with_capacity(listed.len());
+    for name in listed {
+        let name = name.as_str().ok_or_else(not_names)?;
+        if name.is_empty() {
+            return Err("``, an empty name".to_owned());
+        }
+        if !names.insert(name) {
+            return Err(format!("`{name}`, listed twice"));
+        }
+        let id = AssetId::from_name(name);
+        if id == AssetId::NONE {
+            return Err(format!("`{name}`, whose ID is that of no asset"));
+        }
+        ids.push(id);
+    }
+    Ok(ids)
+}
+
 /// A key that may be left out but, when present, is a string: `null` is refused.
 fn present<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> core::result::Result<Option<String>, D::Error> {
     String::deserialize(deserializer).map(Some)
+}
+
+/// A key that may be left out and, when present, is kept whatever its value, `null` too.
+fn present_value<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> core::result::Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
 }
 
 /// A key that may be left out but, when present, is an object and nothing else: `null` is

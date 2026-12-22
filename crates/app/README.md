@@ -3925,6 +3925,22 @@ row is still owed. The third is what its brief holds it to beside the tests.
 | `Headless::start` awaits every `Mount` before it asks the store for anything, the layout's request included, and before the world is built; SOUR's sessions run the store with `MemoryBudget::UNBOUNDED`, and with the IO window set before the first hold and never changed; the wait's two checks, each an `error` log, a counter and a `debug_assert!`; every helper that opens a SOUR recorder for a world of this crate's asserts `StreamPace::Lockstep` first | *What `Lockstep` asks of the store*, *What the wait checks* |
 | The collision mesh's loader: in `simulation_loaders()` from whichever of `stream-impl` and `collision-impl` merges second | `the_loader_list_names_every_simulation_kind_of_the_engine` |
 
+## Proof for D190
+
+Criterion 5(a) of the milestone 3 plan: `game-sim`'s walk (`game/game-sim/README.md`, "The
+walk") over the scene `walkers` of `tools/scene-gen`, in `tests/characters.rs`. The scene and
+the walker's simulation assets are cooked in memory, written as one pack and streamed under
+`Lockstep` by an `Anchored` world that pins the walkers' region, inside both of its
+preconditions: the one mount is before the first request, and the budgets are unbounded.
+
+| Test | The rule it fails without |
+|---|---|
+| `the_walkers_walk_the_cooked_terrain_for_600_ticks`, recorded under SOUR with its `::physics` stream | 600 counted ticks after three in which the region loads, each step reporting no failure and no refusal. At each counted tick: 256 walkers, each row whole; each root in the walkers' square and within `16 · 2^-52 · S` of `HeightTile::height` of the cooked heights (`game/game-sim/README.md`, "The bound"); each translation bit for bit what the mover wrote, read by a probe of the test's ahead of the solver's sync, so that the solver moved none; each walking walker facing the step it took; no state held; no miss; each state the schedule's, but for the 84 walkers at or past their cycle's wave tick at the first counted one, 82 of which were spawned past it and never asked for that wave: theirs is held to the schedule from their next cycle, at most 100 ticks in, so 4,180 of the 153,600 walker-ticks are not. The region's table holds the mesh, the skeleton, the machine and its three clips, through the scene source's `assets` key |
+| `the_walks_square_is_the_cooked_regions` | The walk's ground, which is constants, is the cooked layout's entry and the cooked tile's origin and side |
+| `a_resumed_walk_goes_on_as_the_one_it_was_saved_from`, not recorded, as no resume in this crate's tests is | Architecture section 15.5's fourth bullet for this world: saved, and resumed with the walkers' region pinned beside the world that goes on, every discrete column is equal at every tick, `Walker::misses` among them, and x, z and the yaw are the same bits. y may differ on the first tick, which casts before the region's collision is bound, by what the ground can rise under one step; it is equal after, and the world hash from the third tick for this save: one on the tick of a walker's last step may leave that row its `Velocity` until it walks again (`game/game-sim/README.md`, "A load") |
+| `a_join_elsewhere_spawns_a_crowd_that_misses` | A second crowd is its own region's, whatever another region holds, and a ray that hits another region's collision is a miss, which keeps y, takes x and z, and is counted; the region's table lacks the walker's assets, and the step's asset failures name the three |
+| `a_second_join_spawns_no_second_crowd` | The region's content is spawned once; the player's row at each join |
+
 ## Proof for the shown frame
 
 The shown frame is implemented, over `Executor::run_job`. What holds it, and by what:

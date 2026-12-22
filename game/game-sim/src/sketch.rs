@@ -63,7 +63,7 @@ impl Orbit {
 /// Writes the row's `Transform` from its [`Orbit`] at the tick being run, every tick, and
 /// never `Teleported`, so the row is interpolated.
 #[system(name = "game_sim::orbit", worlds = [server, prediction])]
-fn orbit(ctx: Ctx, orbit: &Orbit, transform: Mut<Transform>) {
+pub(crate) fn orbit(ctx: Ctx, orbit: &Orbit, transform: Mut<Transform>) {
     if let Some(placed) = orbit.at(ctx.tick().0) {
         *transform = placed;
     }

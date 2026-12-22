@@ -15109,3 +15109,98 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
 - Driven by: the milestone 3 plan's row `anim-bytes` and its decision 5.13; D147's one half
   turn, D186's simulation side and D178's generated content; the coordinator's rulings on the
   lane's brief, Q1 to Q12.
+
+**D190. A scene source's region names the assets no mesh index reaches by an optional key, `assets`; the walk is a module of `game-sim` with its own registration, whose content is its region's and is spawned once; a walker is a kinematic capsule its mover places from a ray cast down, with no contact; a root is within 16 units of `2^-52 · S` of `HeightTile::height`, which is criterion 5(a)'s "collision's tolerance"; and the three platforms are held by the first scheduled nightly** (§5.1, §8.2, §8.3, §13, §14, `game-sim`, `tools/cook`, `tools/scene-gen`, `lactose-app`, `lactose-physics-api`)
+- Why: the milestone 3 plan's criterion 5(a), and what D186 and D187 left to `characters`: how
+  the walker's simulation assets reach a pack, a region's asset set and a client's store. The
+  row `characters` was cut in three, `characters-sim`, `client-stream` and
+  `characters-picture`, for the reasons in the plan's "Order" (`docs/plans/milestone-3.md`,
+  section 3). This entry is `characters-sim`'s and holds what binds the other two as well. If
+  `characters-picture` departs from what it says of that lane's work, it amends the entry at
+  its merge.
+  - *A region's sets.* A region of a scene source may hold `assets`, an array of asset names,
+    each a string that is not empty and each once. Each enters the region's spawnable set as
+    `AssetId::from_name` of the name, beside the meshes `spawnable` lists. The cook holds no
+    such asset and looks in no pack for one: a name no mounted pack answers is the store's
+    `NotFound` when the region's set is held. The format carries no version, so the key is
+    optional, and a source without it cooks to the bytes it cooked to before. The scene
+    `walkers` is the terrain's sixteen regions under a GUID of its own, with no placement; its
+    region at the cell (0, 0) has the walker's mesh in `spawnable` and names
+    `characters/walker.skeleton` and `characters/walker.state-machine`, and not the clips,
+    which are the machine's dependencies and so in the set. Rules out: the path that widens a
+    region's set when a spawn names an asset outside it, by which the criterion's recording
+    would hold a `NotFound` failure and a widening for the scene's own content; a cook part,
+    which cooks an asset from a source, where the walker's clips and machine have none. Would
+    change it: a clip or a machine processor from a source (D187's own condition), after which
+    the names come from the cook's outputs and the key stays for what has no source.
+  - *A pack and a client's store.* `scene-gen --pack SCENE PACK` writes a pack of the scene's
+    assets that no source holds. The client mounts it with the others under `--packs`, and
+    `client_loaders()` already holds the simulation's loaders. The client chooses the walk by a
+    second `Game` under a flag. Decided here, built by `characters-picture`; until then the
+    recorded session builds its pack in the test. The region policies of the session and of the
+    client need not be equal. Rules out: `cargo xtask scene` writing a pack, whose output is
+    sources.
+  - *The mover.* A walker's body is kinematic, its `Transform` at the root on the ground, and
+    its capsule lifted so that its lowest point is the root. In `Stage::Simulation` the mover
+    computes x, z and the yaw from the walker's row and the tick, casts `Physics::cast_ray`
+    straight down from 16 m, above every sample, and writes the hit's point as the
+    translation. The capsules are in one collision group, `WALKER`, which the ray's
+    `QueryFilter` leaves out: `exclude` is one key, so it would keep the ray off the walker's
+    own capsule and not off another's. A ray that meets anything but `collision_key` of its
+    region, or nothing, leaves y as the row has it, and where the region's collision is bound
+    it is a miss, counted in the walker's row, where the world hash holds it. The count is of
+    those ticks alone, because queries answer from the last step's state and the collision is
+    bound after the mover has run: every load of the region has one tick with no ground to
+    hit, a resume's too, and a count of it would leave a resumed world unequal for good to the
+    one it was saved from (section 15.5). On that tick a walker takes its x and z and keeps
+    the y of its row, so after a resume y may differ for one tick and `Velocity` for two;
+    every discrete column is equal throughout, and the world hashes from the third tick,
+    unless a walker was saved on the tick of its cycle's last step: the solver need not report
+    a kinematic body that it is given at rest, so that row may keep the step's `Velocity`
+    until the walker walks again, 121 ticks after the save. A
+    collision the solver refused is not counted either: `Physics::collision_refusal` reports
+    it, and the session asserts at every counted tick that the collision is bound. A kinematic
+    body and a bound collision make no contact pair, so the walk reads no contact;
+    `crates/physics-api/README.md`'s row for `game-sim`, which said a character rests on the
+    collision and slides over it, is amended. Rules out: a dynamic capsule, whose resting
+    height is the solver's tolerance and not the ground's; a ray with no body, which leaves
+    the solver's stream nothing that moves; a shape cast, which answers a capsule's first
+    touch and so no height a test can hold. Would change it: the owner wanting characters that
+    rest by contact at milestone 3, or milestone 4 predicting walkers.
+  - *The bound.* Each root's height is within `16 · 2^-52 · S` of `HeightTile::height` at the
+    root's x and z, `S = |Y0| + M + side · D`: `Y0` the ray's start, `M` the tile's greatest
+    height in magnitude, `D` the greatest difference of two samples a metre apart, `side` the
+    tile's cells along an edge. This is criterion 5(a)'s "collision's tolerance". It is no
+    slack of the collision, whose triangles are the tile's own samples: it is the roundings of
+    two ways to evaluate one plane. Counted from the code to first order, in units of `2^-52`:
+    the cast is at most `1.5 |Y0| + 2M + 4D`, since both triangles of a cell have a normal
+    whose y is 1 in magnitude, so the division is exact and the hit's x and z are the ray's;
+    `height` is at most `2M` at this origin, where the subtraction of the origin is exact; and
+    the sum is under `2.75 S`, 1.46 units at the walk's heights. The count assumes the
+    triangles' vertices in the order the tile lists them and `|Y0| > M`; a tile whose origin
+    has a negative coordinate adds under `(side + 1) · D`, which `S` has a term for. Neither
+    path fuses a multiply and an add. **Measured on the M1**: the worst of 153,600 roots is
+    0.504 units, 5.3e-15 m. Rules out: an absolute tolerance, which a taller terrain breaks
+    and a flat one hides a fault under.
+  - *The walk's place.* A module `walk` of `game-sim` beside `sketch`, with its own
+    `register_types`, `register_systems` and `sessions`, and one component, `walk::walker`,
+    whose key names its module: the `sketch::` keys are those the binary's components had. A
+    `Game` lists both the sketch's registration and the walk's, in either order: the walk's
+    applier spawns the player's `Counter` through the sketch's and its mover is ordered after
+    the sketch's `orbit`, the other writer of `Transform` in that stage. No key, applier or
+    recorded stream of the sketch moves. The walkers, the lights and the camera's target are
+    the region's content, spawned where the join's region holds no walker, and a leave
+    despawns none; the player's row is spawned at every join. A world tells an applier no
+    metres, so the ground is constants, the cell (0, 0) and 128 m, which the session's module
+    holds equal to what `walkers` cooks. A join in a region whose table lacks the walk's
+    assets spawns the crowd all the same, and the asset failures are what report it. Rules
+    out: the walk in the sketch's registration, which would move every recorded hash of it.
+    Would change it: an applier that can ask its world for a region's bounds.
+  - *The three platforms.* The first scheduled nightly at or after the merge is the record that
+    the session's two streams are equal on linux-x64, windows-x64 and macos-arm64
+    (`docs/verification.md`), and `characters-picture` does not merge before it. Rules out: a
+    dispatched run; a golden hash, which would pin a value where the claim is an equality.
+- Driven by: the milestone 3 plan's row `characters-sim`, criterion 5(a) and decision 5.13;
+  D186's and D187's open clauses, D184's one lattice of samples, D145's `::physics` stream and
+  D152's rule on where a game registers; the coordinator's rulings on the lane's brief, R1 to
+  R12.

@@ -496,6 +496,7 @@ dependencies = [
 name = "game-sim"
 version = "0.0.0"
 dependencies = [
+ "lactose-anim",
  "lactose-asset-api",
  "lactose-core",
  "lactose-ecs",
@@ -784,8 +785,10 @@ dependencies = [
  "lactose-render-graph",
  "lactose-renderer",
  "lactose-rhi-api",
+ "lactose-scene-gen",
  "lactose-sim",
  "lactose-task",
+ "lactose-terrain",
  "rayon",
  "tracing",
 ]
