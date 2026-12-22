@@ -303,4 +303,30 @@ mod tests {
         let baseline = sealed(set(&[block, mesh]), AssetSet::new(), schemas(), vec![row()]);
         assert_eq!(baseline.unwrap().assets(), &set(&[block, mesh]));
     }
+
+    /// A region's parts are cooked in the order of [`PARTS`], its block, its collision and
+    /// its tile, and then its baseline, before the region layout. The cook publishes by name,
+    /// so this order is the step's alone (`README.md`, "The step from a scene source to its
+    /// regions").
+    #[test]
+    fn a_region_cooks_its_parts_in_their_order() {
+        let source = br#"{"scene":"000102030405060708090a0b0c0d0e0f","side":32,"meshes":[],
+            "terrain":{"heights":"terrain/heights.heightfield"},"regions":[{"guid":
+            "4444444444444444444444444444444d","cell":[0,0],"seed":1,"spawnable":[]}],
+            "placements":[]}"#;
+        let scene = Scene::parse(source).unwrap();
+        let heights = HeightSource::new([0, 0], [32, 32], vec![0.5; 33 * 33]).unwrap();
+        let names: Vec<String> = cook(&scene, &BTreeMap::new(), Some(&heights))
+            .unwrap()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        let id = scene.regions[0].id;
+        let ends = [".block", ".collision", ".heights"];
+        let parts: Vec<String> =
+            ends.iter().map(|end| format!("regions/{:016x}{end}", id.0)).collect();
+        assert_eq!(names[..3], parts[..], "{names:?}");
+        assert!(names[3].starts_with("region_baseline/"), "{names:?}");
+        assert_eq!(names[4..], [RegionLayout::NAME.to_owned()], "{names:?}");
+    }
 }

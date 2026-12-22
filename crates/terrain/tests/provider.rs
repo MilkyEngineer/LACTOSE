@@ -661,11 +661,23 @@ fn shapes(mode: Mode, queues: QueueLayout, ctx: &mut JobContext<'_>) {
     assert_eq!((part.copied(), part.drew(&device)), (None, true), "{case}");
     assert_ne!(part.tiles_from, undefined, "{case}");
 
-    // The tile released: its entry emptied, the copy alone.
+    // A draw-only frame torn: the next draw-only frame imports the tiles buffer from
+    // `Undefined`, and the one after it from the state that one left.
+    let part = rig.frame(End::Torn, ctx);
+    assert_eq!(part.submits, 0, "{case}: a torn frame submits nothing");
+    let part = rig.frame(End::Submitted, ctx);
+    assert_eq!((part.copied(), part.drew(&device)), (None, true), "{case}");
+    assert_eq!(part.tiles_from, undefined, "{case}: the draw-only frame after the torn one");
+    let part = rig.frame(End::Submitted, ctx);
+    assert_eq!((part.copied(), part.drew(&device)), (None, true), "{case}");
+    assert_ne!(part.tiles_from, undefined, "{case}: a draw-only frame after a draw-only one");
+
+    // The tile released: its entry emptied, the copy alone, from the state the draws left.
     assert!(rig.terrain().release(RegionId(1)));
     let part = rig.frame(End::Submitted, ctx);
     let want = [emptied(0)];
     assert_eq!((part.copied(), part.drew(&device)), (Some(&want[..]), false), "{case}");
+    assert_eq!(part.tiles_from, Some(BufferState::ShaderRead), "{case}: the copy after the draws");
 
     // A torn frame: tiles 2 and 3 staged and named, the frame torn, tile 2 released and its
     // tile slot and entry taken at once by tile 4, carried next with tile 3. The frame after
@@ -791,7 +803,8 @@ impl Flight {
 /// No staging range is written while a submit that reads it is pending, with frames held
 /// in flight, on a device that reports `coherent_host_memory` and on one that does not,
 /// where null refuses a copy of a range written and not flushed. Over one staging slot: a
-/// slot a frame named is free once its point is reached, not at `submitted`; nor at
+/// slot a frame named is free once its point is reached, at that point and not at
+/// `submitted`; nor at
 /// `release` while that frame is pending; nor at `torn`; an unended frame's slot is held
 /// past the next `geometry`, and its released tile's past a later frame's `torn`; and a
 /// `torn` with no `geometry` since the last frame ended changes nothing the next frame
@@ -838,17 +851,17 @@ fn in_flight(coherent: bool, ctx: &mut JobContext<'_>) {
     terrain.submitted(point);
     assert_eq!(waits(&terrain, 2), (Some(QUEUED), 1));
     flight.clean("at `submitted`");
+    // At its point, and not only past it: the frame's point reached and no frame since, a
+    // `submitted` with no `geometry` since frees the slot, and tile 2 takes it.
     flight.release(hold, point);
-    let (point, part) = flight.free(&terrain, ctx);
-    assert_eq!(part.copied(), None, "tile 2 waits for the next `submitted`");
-    wait(point);
     terrain.submitted(point);
     flight.clean("tile 2 staged");
 
     // Nor at `release` while the frame that named it is pending. Tile 3 takes tile 2's
     // tile slot at once, and waits for the staging slot.
     let (point, hold, part) = flight.held(&terrain, ctx);
-    assert_eq!(part.copied(), Some(&[entry(1, 0), samples(1, 0)][..]));
+    let want = [entry(1, 0), samples(1, 0)];
+    assert_eq!(part.copied(), Some(&want[..]), "tile 2 staged at its slot's point");
     assert!(terrain.release(RegionId(2)));
     assert_eq!(admit(&mut terrain, 3, [0, 1]), QUEUED);
     assert_eq!(waits(&terrain, 3), (Some(QUEUED), 1));
