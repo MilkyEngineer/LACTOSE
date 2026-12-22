@@ -19,6 +19,9 @@ lactose-cook.workspace = true
 # `Clip` and `StateMachine`, the values the walker's sim clips and machine are built as, and
 # `SkeletonLoader`, `ClipLoader` and `StateMachineLoader`, which the tests load them through.
 lactose-anim.workspace = true
+# `PackBuilder`, which writes the assets of a scene that no source holds as a pack, and
+# `RegionBaseline::name`, the name a region's baseline is published under.
+lactose-asset.workspace = true
 # `AssetRef`, `CookedAsset`, `Loader` and `UntypedHandle`: what the builder hands a test.
 lactose-asset-api.workspace = true
 # `xxh64`, the keyed draws' hash and the digests', and the error taxonomy.
@@ -40,8 +43,6 @@ lactose-terrain.workspace = true
 [dev-dependencies]
 # A row's component bytes, held to the placement's transform's by the scene source's tests.
 bytemuck.workspace = true
-# `RegionBaseline::name`, the name a region's baseline is published under.
-lactose-asset.workspace = true
 # A cooked region's baseline and the region layout, read back by the scene source's tests.
 lactose-bundle.workspace = true
 # The directory cook the in-memory cook is held to: `cook` runs over the pool, driven by

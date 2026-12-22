@@ -10,6 +10,9 @@ license.workspace = true
 autotests = false
 
 [dependencies]
+# `StateMachine`, the type of the machine's reference `RenderRigs::insert` keys a rig by, and
+# the states' keys the rig table's clips are held to (D186).
+lactose-anim.workspace = true
 # The assembly: the shown frame, the executor, the policy and the registration values.
 lactose-app.workspace = true
 # The asset store and its pack set, mounted at start (D136: `lactose-app` takes no
