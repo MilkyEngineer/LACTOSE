@@ -2728,10 +2728,10 @@ pub fn streamed_failures(output: &str, instances: usize) -> Vec<String> {
 }
 
 /// Why the client binary's fixed-frame run over the walk's two packs fails criterion 5(b)
-/// beside what [`vulkan::judge`] reads: what every fixed-frame run is held to, of [`WALK_FRAMES`]
-/// frames, another count of packs mounted, no join its last frame is counted from, or a last
-/// frame that was not held, as the walk's is, to `characters` skinned on the host. The binary
-/// holds the pixels and the vertices itself, and exits 1 on a difference.
+/// beside what [`vulkan::judge`] reads: what every fixed-frame run is held to, another count of
+/// packs mounted, no join its last frame is counted from, fewer than [`WALK_FRAMES`] frames from
+/// that join on, or a last frame that was not held, as the walk's is, to `characters` skinned on
+/// the host. The binary holds the pixels and the vertices itself, and exits 1 on a difference.
 #[must_use]
 pub fn walk_failures(output: &str, characters: usize) -> Vec<String> {
     let mut failures = fixed_failures(output, WALK_FRAMES);
@@ -2740,8 +2740,22 @@ pub fn walk_failures(output: &str, characters: usize) -> Vec<String> {
     if packs != "2" {
         failures.push(format!("the run mounted {packs} pack(s), where the walk has 2"));
     }
-    if !outcome_field(outcome, "joined").is_some_and(|joined| joined.starts_with("Some(")) {
-        failures.push("the run held no join, so its last frame may be of any tick".to_owned());
+    let joined = outcome_field(outcome, "joined").unwrap_or_default();
+    let joined = joined.strip_prefix("Some(").and_then(|joined| joined.strip_suffix(')'));
+    match joined.and_then(|joined| joined.parse::<u64>().ok()) {
+        None => {
+            failures.push("the run held no join, so its last frame may be of any tick".to_owned());
+        }
+        // A frame runs each tick from the first, so those before the join are its tick's count.
+        Some(joined) => {
+            let ran = outcome_field(outcome, "frames").unwrap_or_default();
+            let least = joined + WALK_FRAMES.parse::<u64>().expect("a number of frames");
+            if ran.parse::<u64>().is_ok_and(|ran| ran < least) {
+                failures.push(format!(
+                    "{ran} frames ran, where {WALK_FRAMES} from the join at {joined} make {least}"
+                ));
+            }
+        }
     }
     let walk = outcome_field(outcome, "walk").unwrap_or_default();
     let held = walk.split_once("Skinned { characters: ").and_then(|(_, rest)| rest.split_once(','));
@@ -4672,11 +4686,12 @@ mod tests {
     #[test]
     fn a_run_of_the_walk_fails_for_another_crowd_and_without_its_packs() {
         let walk = "walk: Some(Walk { skinned: Skinned { characters: 256, vertices: 1245184, \
-                    position: 5.9, normal: 3.0, left_out: 0 }, terrain: 900000, clear: 5 })";
+                    position: 5.9, normal: 3.0 }, terrain: 900000, lit: 800000, clear: 5 })";
         let start = OUTCOME.find("surely: ").unwrap();
         let end = OUTCOME.find(", messages").unwrap();
         let walked = format!("{}surely: None, {walk}{}", &OUTCOME[..start], &OUTCOME[end..]);
         let walked = walked.replace("packs: 0", "packs: 2, joined: Some(60)");
+        let walked = walked.replace("frames: 600", "frames: 210");
         assert_eq!(walk_failures(&walked, 256), Vec::<String>::new(), "{walked}");
         assert_eq!(
             walk_failures(&walked, 255),
@@ -4695,8 +4710,19 @@ mod tests {
             walk_failures(&sketch, 256),
             ["0 characters were held to the host's, where the walk has 256"]
         );
-        let short = walked.replace("frames: 600", "frames: 6");
-        assert_eq!(walk_failures(&short, 256), ["6 frames ran, where 150 were asked for"]);
+        // The sixty before the join are none of the 150.
+        for ran in [150, 209] {
+            let short = walked.replace("frames: 210", &format!("frames: {ran}"));
+            assert_eq!(
+                walk_failures(&short, 256),
+                [format!("{ran} frames ran, where 150 from the join at 60 make 210")]
+            );
+        }
+        let last = walked.replace("Some(60)", "Some(1200)");
+        assert_eq!(
+            walk_failures(&last, 256),
+            ["210 frames ran, where 150 from the join at 1200 make 1350"]
+        );
         assert_eq!(walk_failures("", 256), ["the binary printed no `Outcome` line"]);
     }
 

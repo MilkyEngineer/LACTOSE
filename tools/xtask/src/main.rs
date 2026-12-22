@@ -2582,7 +2582,7 @@ mod tests {
         let args = ClientArm::Walk.args(on, None, dirs, "metal");
         let packs = Path::new("client").join("walk").join("packs").to_string_lossy().into_owned();
         let at = args.iter().position(|arg| *arg == "--packs").expect("the packs");
-        let own = [&packs, "--region", WALK_REGION.0, "--walk", "--fixed", "150"];
+        let own = [&packs, "--region", WALK_REGION.0, "--walk", "--fixed", measure::WALK_FRAMES];
         assert_eq!(args[at + 1..at + 7], own);
         assert!(args.iter().any(|arg| arg.contains("metal-walk.cache")), "{args:?}");
         assert!(args.last().is_some_and(|dump| dump.contains("metal-walk.dump")), "{args:?}");
@@ -2596,7 +2596,7 @@ mod tests {
             ),
             ..client_ended(0, "")
         };
-        let outcome = |characters| ran(156, characters);
+        let outcome = |characters| ran(210, characters);
         let judged = |ended: &vulkan::Ended| ClientArm::Walk.judge(on, None, ended, false);
         let (verdict, shown, _) = judged(&outcome(WALK_REGION.1));
         assert_eq!(verdict.failure, None, "{shown}");
@@ -2605,8 +2605,8 @@ mod tests {
         let failure = |ended: &vulkan::Ended| judged(ended).0.failure.unwrap_or_default();
         let short = failure(&outcome(WALK_REGION.1 - 1));
         assert!(short.contains("255 characters were held"), "{short}");
-        let early = failure(&ran(149, WALK_REGION.1));
-        assert!(early.contains("149 frames ran, where 150 were asked for"), "{early}");
+        let early = failure(&ran(209, WALK_REGION.1));
+        assert!(early.contains("209 frames ran, where 150 from the join"), "{early}");
         let differs = "lactose-app-client: InvalidData: character 3, vertex 4: ...\n";
         assert_eq!(failure(&client_ended(1, differs)), "the test failed");
     }
