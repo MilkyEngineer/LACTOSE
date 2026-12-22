@@ -1487,13 +1487,13 @@ fn timestamps_in_submits_around_a_lagging_render_pass_read_its_lag() {
 }
 
 /// Both timestamps of a pair in the submit that holds the work between them, in its own
-/// encoder, over 16 rounds of about 100 ms ([`PASS`]): `record` records `rounds` of the work.
+/// encoder, over 64 rounds of about 100 ms ([`PASS`]): `record` records `rounds` of the work.
 /// Prints each round and then the driver's verdict on `work` in that layout, which
 /// `cargo xtask measure` reads:
 ///
 /// ```text
-/// in-submit verdict: dispatch: held, 0 of 16 rounds outside the band
-/// in-submit verdict: render pass: failed, 3 of 16 rounds outside the band
+/// in-submit verdict: dispatch: held, 0 of 64 rounds outside the band
+/// in-submit verdict: render pass: failed, 3 of 64 rounds outside the band
 /// ```
 ///
 /// It held only where every round is in [`within_the_lag`]'s band, a round too short to tell
@@ -1501,7 +1501,9 @@ fn timestamps_in_submits_around_a_lagging_render_pass_read_its_lag() {
 /// milestone 3 plan), so a failure is a verdict and fails no test: both M1 drivers may latch
 /// a timestamp at a Metal pass boundary near its write. A layer's message still fails it.
 fn in_submit(work: &str, device: &VulkanDevice, lag: Lag, record: impl Fn(&mut dyn Encoder, u32)) {
-    const ROUNDS: usize = 16;
+    // Under MoltenVK with no validator about one round in ten of the render pass's latches
+    // early: 16 rounds pass one run in four, and a measurement's layout would be luck.
+    const ROUNDS: usize = 64;
     let stamps = device.create_timestamps(QueueRole::Graphics, 2).expect("a timestamp pool");
     let mut outside = 0;
     for round in 0..ROUNDS {
@@ -1513,7 +1515,7 @@ fn in_submit(work: &str, device: &VulkanDevice, lag: Lag, record: impl Fn(&mut d
         let (_, host) = chained(device, vec![vec![encoder]]);
         let read = written(&stamps, 2);
         if stamps.valid_bits() == 0 {
-            eprintln!("in-submit verdict: {work}: failed, the queue keeps no valid bits");
+            println!("in-submit verdict: {work}: failed, the queue keeps no valid bits");
             return;
         }
         let (Some(start), Some(end)) = (read[0], read[1]) else {
@@ -1528,9 +1530,7 @@ fn in_submit(work: &str, device: &VulkanDevice, lag: Lag, record: impl Fn(&mut d
         );
     }
     let verdict = if outside == 0 { "held" } else { "failed" };
-    eprintln!(
-        "in-submit verdict: {work}: {verdict}, {outside} of {ROUNDS} rounds outside the band"
-    );
+    println!("in-submit verdict: {work}: {verdict}, {outside} of {ROUNDS} rounds outside the band");
 }
 
 /// The driver's verdict on both timestamps inside a lagging dispatch's own submit

@@ -359,13 +359,15 @@ plan). The **bracket**, which the device tests hold to a lagging dispatch and to
 lagging render pass under both drivers, each round within 0.8 of its own host time less 2 ms, is
 each write in an encoder submitted alone, the work's submit between them, each submit waiting on
 the one before. **In-submit** is both writes in the encoder that holds the work. There the tests
-give a verdict and fail no gate: 16 rounds of each work held to the same band, one outside it a
+give a verdict and fail no gate: 64 rounds of each work held to the same band, one outside it a
 failure, printed as `in-submit verdict: <work>: held` or `failed` with the count, which
 `cargo xtask measure` reads to choose a frame's layout, in-submit where both works held and the
-bracket otherwise. Neither M1 driver passes both. MoltenVK held the dispatch and read 1 render
-pass of 16 in 0.19 ms of its 100, and KosmicKrisp held the render pass and read all 16 dispatches
-in about 0.06 ms of their 100 (22 December 2026, under the gate's validators), so both are read
-in the bracket. No other driver has been asked.
+bracket otherwise. Neither M1 driver passes both. MoltenVK held every dispatch and read some render
+passes in 0.05 to 0.2 ms of their 100: 2 of 64 under the gate's validators, and with none 6, 7 and
+8 of 64 in three runs. At 16 rounds, which the tests ran first, it passed 2 runs of 8 with no
+validator, which is why they run 64. KosmicKrisp held the render pass and read all 64 dispatches in
+about 0.06 ms of their 100 (22 December 2026). So both are read in the bracket. No other driver
+has been asked.
 
 The dispatch and the render pass last about 100 ms on any GPU, their rounds timed on the device
 first under the test's own validation; a timestamp latched a quarter of the work early or late
