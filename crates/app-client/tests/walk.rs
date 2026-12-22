@@ -10,6 +10,7 @@
 //! them is `cargo xtask gpu --client`'s (`README.md`, "What proves it").
 
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -48,11 +49,11 @@ use crate::support::{SCENE_LEAST, bounded, lock, null_device, null_shaders, warn
 
 const CROWD: u32 = walk::WALKERS;
 
-/// What `--packs DIR` mounts for the walk: the scene's cook, and its simulation pack.
-fn cooked(executor: &Executor, name: &str) -> (Arc<Store>, CookedWorld) {
+/// What `--packs DIR` mounts for the walk, from `dir`: the scene's cook, and its simulation pack.
+fn cooked(executor: &Executor, dir: &Path) -> (Arc<Store>, CookedWorld) {
     let beside = [("scene-sim.pack", pack("walkers").unwrap())];
     let sources = sources("walkers").unwrap();
-    let (store, cooked, _io) = cooked_packs(executor, sources, &beside, &directory(name));
+    let (store, cooked, _io) = cooked_packs(executor, sources, &beside, dir);
     (store, cooked)
 }
 
@@ -143,7 +144,8 @@ struct Walked {
 /// are drawn, then `after` frames more, each drawn.
 fn walked(name: &str, scene: ClientScene<'_>, after: u32) -> Walked {
     let executor = start_executor(workers()).expect("an executor");
-    let (store, cooked) = cooked(&executor, name);
+    let dir = directory(name);
+    let (store, cooked) = cooked(&executor, &dir);
     let rigs = rigs::load(&executor, &store, &[WALKER]).expect("the walker's rig");
     let region = RegionId(Walkers::region());
     let Play { game, world, cooked, mut frames } = Play::walk(cooked, region).expect("a walk");
@@ -201,9 +203,10 @@ fn walked(name: &str, scene: ClientScene<'_>, after: u32) -> Walked {
     let mesh = store.newest(AssetId::from_name(WALKER.mesh));
     let Readiness::Ready(mesh) = mesh else { panic!("the walker's mesh") };
     let mesh = mesh.downcast().unwrap();
-    drop(stopped);
+    drop((stopped, store));
     executor.shutdown();
     assert_eq!(*lock(&said.texts), Vec::<String>::new());
+    let _ = std::fs::remove_dir_all(&dir);
     Walked { last, posed, stats, states, mesh }
 }
 
@@ -272,6 +275,7 @@ fn a_rig_that_does_not_load_or_does_not_fit_is_an_error_with_its_names() {
         assert!(logged.contains(name), "{logged}");
     }
     executor.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // ---- The poses and their hand-over ----

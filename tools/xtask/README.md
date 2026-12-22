@@ -1201,10 +1201,12 @@ so each writes its report.
    mounted, at least 150 frames run, a frame compared and 256 walkers held
    (`measure::walk_failures`), and its entry keeps the `Outcome` line, with the counts and the
    worst differences. Its dump is `<driver>-walk.dump`, and its present side's figure is not read.
-   It runs `measure::WALK_FRAMES` frames, 150, where the others in that mode run 600: the
-   comparison reads the last frame alone, and at 2048 by 1536 a frame costs about 0.13 s under
-   Metal's shader validation. By hand on the M1 on 22 December 2026 600 frames took 86 s on Metal,
-   146 s under MoltenVK, past the deadline, and 9 s under KosmicKrisp, which runs without it.
+   It runs `measure::WALK_FRAMES` frames, 150, where the others in that mode run 600, for two
+   reasons. The comparison reads the last frame alone, and at 2048 by 1536 a frame costs about
+   0.13 s under Metal's shader validation. And 600 frames take 146 s under MoltenVK with its
+   validators, past the run's deadline of 125 s, so the arm would fail there. By hand on the M1 on
+   22 December 2026 they took 86 s on Metal, and 9 s under KosmicKrisp, which runs without
+   Metal's validation.
    The first two run under each driver: plain, as shipped, and lagged, with `--extra-present-passes`
    from `client_lag` in `src/main.rs` (`METAL_CLIENT_LAG` in the Metal step), which draws each
    present's image that many times more, so that the GPU runs behind the present thread. The present
