@@ -3925,6 +3925,20 @@ row is still owed. The third is what its brief holds it to beside the tests.
 | `Headless::start` awaits every `Mount` before it asks the store for anything, the layout's request included, and before the world is built; SOUR's sessions run the store with `MemoryBudget::UNBOUNDED`, and with the IO window set before the first hold and never changed; the wait's two checks, each an `error` log, a counter and a `debug_assert!`; every helper that opens a SOUR recorder for a world of this crate's asserts `StreamPace::Lockstep` first | *What `Lockstep` asks of the store*, *What the wait checks* |
 | The collision mesh's loader: in `simulation_loaders()` from whichever of `stream-impl` and `collision-impl` merges second | `the_loader_list_names_every_simulation_kind_of_the_engine` |
 
+## Proof for D190
+
+Criterion 5(a) of the milestone 3 plan: `game-sim`'s walk (`game/game-sim/README.md`, "The
+walk") over the scene `walkers` of `tools/scene-gen`, in `tests/characters.rs`. The scene and
+the walker's simulation assets are cooked in memory, written as one pack and streamed under
+`Lockstep` by an `Anchored` world that pins the walkers' region, inside both of its
+preconditions: the one mount is before the first request, and the budgets are unbounded.
+
+| Test | The rule it fails without |
+|---|---|
+| `the_walkers_walk_the_cooked_terrain_for_600_ticks`, recorded under SOUR with its `::physics` stream | 600 counted ticks after three in which the region loads, each step reporting no failure and no refusal. At each counted tick: 256 walkers, each row whole; each root in the walkers' square and within `16 · 2^-52 · S` of `HeightTile::height` of the cooked heights (`game/game-sim/README.md`, "The bound"); each translation bit for bit what the mover wrote, read by a probe of the test's ahead of the solver's sync, so that the solver moved none; each state the schedule's, none held; one miss a walker, before the count. The region's table holds the mesh, the skeleton, the machine and its three clips, through the scene source's `assets` key |
+| `the_walks_square_is_the_cooked_regions` | The walk's ground, which is constants, is the cooked layout's entry and the cooked tile's origin and side |
+| `a_second_join_spawns_no_second_crowd` | The region's content is spawned once; the player's row at each join |
+
 ## Proof for the shown frame
 
 The shown frame is implemented, over `Executor::run_job`. What holds it, and by what:
