@@ -111,7 +111,10 @@ session, in `crates/app/tests/characters.rs`.
   saved with. No miss is counted, since every load has such a tick. So after a resume, against
   the world that was not reloaded, y may differ for that tick and `Velocity`, which the solver
   takes from two ticks' roots, for that one and the next; every discrete column is equal
-  throughout, `misses` among them, and the world hashes are equal from the third tick.
+  throughout, `misses` among them. The world hashes are equal from the third tick, unless a
+  walker was saved on the tick of its cycle's last step: the solver need not report a
+  kinematic body that it is given at rest, so that walker's row may keep the step's `Velocity`
+  until it walks again, 121 ticks after the save, and the hashes are equal from there.
 - **The walk reads no contact.** A kinematic body and a bound collision make no contact pair,
   and the bound below does not depend on that: it is the ray's arithmetic alone.
 
@@ -156,7 +159,7 @@ The session prints the worst of its 153,600 roots: 0.504 units, 5.3e-15 m, on th
 |---|---|
 | Criterion 5(a): 600 ticks over the cooked terrain, each root in the square, within the bound and bit for bit where its mover put it, each walker facing the step it took, each state at its schedule's ticks, no miss, no asset failure | `crates/app/tests/characters.rs`, `the_walkers_walk_the_cooked_terrain_for_600_ticks`, recorded under SOUR with its `::physics` stream |
 | `CELL` and `SIDE` are the scene's | The same file, `the_walks_square_is_the_cooked_regions` |
-| A load: after a save and a resume every discrete column equals the world's that went on at every tick, x, z and the yaw bit for bit, y within a step's rise on the first tick and equal after it, the world hash from the third | The same file, `a_resumed_walk_goes_on_as_the_one_it_was_saved_from` |
+| A load: after a save and a resume every discrete column equals the world's that went on at every tick, x, z and the yaw bit for bit, y within a step's rise on the first tick and equal after it, the world hash from the third for this save ("A load", above) | The same file, `a_resumed_walk_goes_on_as_the_one_it_was_saved_from` |
 | A join in another region spawns a crowd there though the first region holds one, and each of its rays, which meets the first region's ground, is a miss: y kept, x and z taken, `misses` one more; the asset failures name the three assets | The same file, `a_join_elsewhere_spawns_a_crowd_that_misses` |
 | A second player's join spawns no second crowd | The same file, `a_second_join_spawns_no_second_crowd`; `walk::tests::the_content_is_spawned_once_and_a_leave_keeps_it` |
 | Walkers are spawned in index order, no two at one place in the schedule, and the camera's target is in the square | `walk::tests::a_join_spawns_the_player_and_then_the_walkers_in_index_order` |

@@ -549,7 +549,9 @@ fn same<T: Component + PartialEq + std::fmt::Debug>(a: &World, b: &World, key: S
 /// and x, z and the yaw are the same bits. The tick that loads the region casts before its
 /// collision is bound, so a walker's y on it is the one it was saved with: within what its
 /// ground can rise under one step. `Velocity`, which the solver takes from two ticks' roots,
-/// is behind for one tick more, and from the third the worlds hash equal.
+/// is behind for one tick more, and from the third the worlds hash equal. That last holds for
+/// this save: one on the tick of a walker's last step of a cycle may leave its row that step's
+/// `Velocity` until it walks again (`game/game-sim/README.md`, "A load").
 #[test]
 fn a_resumed_walk_goes_on_as_the_one_it_was_saved_from() {
     let executor = start_executor(Workers::default()).unwrap();
