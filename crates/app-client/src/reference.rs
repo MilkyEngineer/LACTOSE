@@ -57,7 +57,9 @@ pub fn colour(slot: usize) -> [u8; 4] {
 /// What the reference holds a pixel to.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Expected {
-    /// Inside one triangle by the margin and outside every other by it: its colour.
+    /// Inside a triangle by the margin, and near no edge of one that would be seen there: its
+    /// colour. The sketch's triangles do not overlap; of a scene's, the nearest the pixel is
+    /// inside.
     Drawn([u8; 4]),
     /// Outside every triangle by the margin: the clear colour.
     Clear,

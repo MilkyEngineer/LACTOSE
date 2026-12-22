@@ -46,20 +46,21 @@ pub const WALKERS: u32 = 256;
 /// The dynamic instances: the walkers, and the room the client keeps without a scene.
 pub const DYNAMIC_INSTANCES: u32 = WALKERS + crate::render::INSTANCES;
 
-/// The versions of a region's content the content pools hold at once. A region whose table
-/// moves is admitted again while the frames that drew its older assets are still on the
-/// device, so those are freed later than the new ones arrive.
-const VERSIONS: u32 = 2;
+/// How many times over a content pool holds what the scenes put in it: slack. No measurement
+/// asks for the second: a region let go gives its ranges of these pools back at once, and the
+/// driver releases before it admits (`crates/renderer/README.md`, "Arrival and departure").
+/// `budgets` sizes the pools.
+const SLACK: u32 = 2;
 
 /// The static instances: `reduced`'s 64.
-pub const STATIC_INSTANCES: u32 = VERSIONS * 64;
+pub const STATIC_INSTANCES: u32 = SLACK * 64;
 
 /// The mesh table's records: three for each of the walker's mesh and `reduced`'s four quads,
 /// one a mesh, one a level and one a part.
-pub const MESH_RECORDS: u32 = VERSIONS * (1 + 4) * 3;
+pub const MESH_RECORDS: u32 = SLACK * (1 + 4) * 3;
 
 /// The clusters: the walker's and one for each quad.
-pub const CLUSTERS: u32 = VERSIONS * (WALKER_CLUSTERS + 4);
+pub const CLUSTERS: u32 = SLACK * (WALKER_CLUSTERS + 4);
 
 /// The clusters of the walker's mesh.
 const WALKER_CLUSTERS: u32 = 112;
@@ -74,16 +75,16 @@ const WALKER_VERTICES: u32 = 4_864;
 const WALKER_BONES: u32 = 64;
 
 /// The vertices: the walker's and four for each quad.
-pub const VERTICES: u32 = VERSIONS * (WALKER_VERTICES + 16);
+pub const VERTICES: u32 = SLACK * (WALKER_VERTICES + 16);
 
 /// The index pool's bytes: three a triangle, a mesh's rounded up to a multiple of four.
-pub const INDEX_BYTES: u32 = VERSIONS * (WALKER_TRIANGLES * 3 + 4 * 8);
+pub const INDEX_BYTES: u32 = SLACK * (WALKER_TRIANGLES * 3 + 4 * 8);
 
 /// The skin pool's vertices: the walker's.
-pub const SKIN_VERTICES: u32 = VERSIONS * WALKER_VERTICES;
+pub const SKIN_VERTICES: u32 = SLACK * WALKER_VERTICES;
 
 /// The materials: the walker's and the quads' four.
-pub const MATERIALS: u32 = VERSIONS * (1 + 4);
+pub const MATERIALS: u32 = SLACK * (1 + 4);
 
 /// The skinning pre-pass's output: every walker's vertices.
 pub const SKINNED_VERTICES: u32 = WALKERS * WALKER_VERTICES;

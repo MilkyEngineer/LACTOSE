@@ -1447,8 +1447,9 @@ impl ClientArm {
     /// where the binary ended with 1 on the backend's `NotFound` for [`NO_ADAPTER`]
     /// ([`unnamed_refusal`]), and no validator or driver said anything. The run over the cooked
     /// scene passes as a paced run does but for its present side's figure, which is not read,
-    /// where its last frame was held to the reference with a pixel surely of each instance
-    /// ([`measure::streamed_failures`]); the binary ends with 1 on a pixel that differs.
+    /// where it mounted a pack and ran the frames asked for, and its last frame was held to the
+    /// reference with a pixel surely of each instance ([`measure::streamed_failures`]); the
+    /// binary ends with 1 on a pixel that differs.
     fn judge(
         self,
         backend: measure::ClientBackend,
@@ -2471,10 +2472,12 @@ mod tests {
     }
 
     /// The run over the cooked scene names its packs, its region and the fixed-frame mode, whose
-    /// dump and cache are its own beside the other runs'; and passes on its outcome alone: one
-    /// frame compared, with a pixel surely of each of the scene's instances.
+    /// dump and cache are its own beside the other runs'; and passes on its outcome alone: a pack
+    /// mounted, the frames run, presented or not, and one of them compared, with a pixel surely
+    /// of each of the scene's instances.
     #[test]
     fn the_run_over_the_cooked_scene_passes_on_every_instance_held_to_the_reference() {
+        const DROPPED: &str = "drew: 0, held: 0, shed: 0, dropped: 606";
         let on = measure::ClientBackend::Metal;
         let dirs = [Path::new("shaders"), Path::new("client")];
         let args = ClientArm::Streamed.args(on, None, dirs, "metal");
@@ -2503,6 +2506,17 @@ mod tests {
         let failure = |ended: &vulkan::Ended| judged(ended).0.failure.unwrap_or_default();
         let short = failure(&outcome(CLIENT_REGION.1 - 1));
         assert!(short.contains("63 instances were drawn, where the scene has 64"), "{short}");
+        let altered = |old: &str, new: &str| {
+            let mut ended = outcome(CLIENT_REGION.1);
+            assert!(ended.stdout.contains(old), "{old}");
+            ended.stdout = ended.stdout.replace(old, new);
+            ended
+        };
+        let few = failure(&altered("frames: 606, drew: 600", "frames: 6, drew: 0"));
+        assert_eq!(few, "6 frames ran, where 600 were asked for");
+        assert_eq!(failure(&altered("packs: 1", "packs: 0")), "the run mounted no pack");
+        let dropped = altered("drew: 600, held: 0, shed: 0, dropped: 0", DROPPED);
+        assert_eq!(judged(&dropped).0.failure, None, "a window dropped every present");
         assert!(failure(&client_ended(0, "")).contains("no `Outcome` line"));
         let differs = "lactose-app-client: InvalidData: pixel (3, 4) differs\n";
         assert_eq!(failure(&client_ended(1, differs)), "the test failed");

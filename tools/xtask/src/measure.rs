@@ -2579,57 +2579,64 @@ const CLIENT: &str = "lactose-app-client";
 /// unit tests and its `integration` target.
 const CANARY_BINARIES: [Option<&str>; 2] = [None, Some("integration")];
 
+/// The fields of the client binary's `Outcome` line, as its `Debug` prints them between its
+/// braces. `None` where the line is not one.
+fn outcome_fields(line: &str) -> Option<&str> {
+    line.trim().strip_prefix("Outcome { ")?.strip_suffix(" }")
+}
+
+/// A field's value in `text`: what follows `name: ` at its start or after a `, ` or `{ `.
+fn outcome_field(text: &str, name: &str) -> Option<String> {
+    let key = format!("{name}: ");
+    let at = text
+        .match_indices(&key)
+        .map(|(at, _)| at)
+        .find(|&at| at == 0 || text[..at].ends_with(", ") || text[..at].ends_with("{ "))?;
+    let rest = &text[at + key.len()..];
+    let end = if rest.starts_with("Some(") {
+        // To the parenthesis that closes `Some(`.
+        let mut depth = 0usize;
+        rest.char_indices().find_map(|(at, c)| match c {
+            '(' | '[' | '{' => {
+                depth += 1;
+                None
+            }
+            ')' | ']' | '}' => {
+                depth -= 1;
+                (depth == 0).then_some(at + 1)
+            }
+            _ => None,
+        })?
+    } else {
+        rest.find(", ").unwrap_or(rest.len())
+    };
+    Some(rest[..end].to_owned())
+}
+
 /// The figures of the client binary's `Outcome` line, as its `Debug` prints it: each count
 /// under its field's name, the comparison's counts as `counts.<field>` and `surely` as its
 /// list, `none` for a field that is `None`. `None` where the line is not one.
 #[must_use]
 pub fn outcome_figures(line: &str) -> Option<Vec<(String, String)>> {
-    let body = line.trim().strip_prefix("Outcome { ")?.strip_suffix(" }")?;
-    // A field's value: what follows `name: ` at the start of `text` or after a `, ` or `{ `.
-    let field = |text: &str, name: &str| -> Option<String> {
-        let key = format!("{name}: ");
-        let at = text
-            .match_indices(&key)
-            .map(|(at, _)| at)
-            .find(|&at| at == 0 || text[..at].ends_with(", ") || text[..at].ends_with("{ "))?;
-        let rest = &text[at + key.len()..];
-        let end = if rest.starts_with("Some(") {
-            // To the parenthesis that closes `Some(`.
-            let mut depth = 0usize;
-            rest.char_indices().find_map(|(at, c)| match c {
-                '(' | '[' | '{' => {
-                    depth += 1;
-                    None
-                }
-                ')' | ']' | '}' => {
-                    depth -= 1;
-                    (depth == 0).then_some(at + 1)
-                }
-                _ => None,
-            })?
-        } else {
-            rest.find(", ").unwrap_or(rest.len())
-        };
-        Some(rest[..end].to_owned())
-    };
+    let body = outcome_fields(line)?;
     let mut found = Vec::new();
     for name in ["frames", "drew", "held", "shed", "dropped", "busy", "messages"] {
-        let value = field(body, name)?;
+        let value = outcome_field(body, name)?;
         value.parse::<u64>().ok()?;
         found.push((name.to_owned(), value));
     }
-    match field(body, "counts")?.as_str() {
+    match outcome_field(body, "counts")?.as_str() {
         "None" => found.push(("counts".to_owned(), "none".to_owned())),
         counts => {
             let inner = counts.strip_prefix("Some(Counts { ")?.strip_suffix(" })")?;
             for name in ["drawn", "clear", "margin"] {
-                let value = field(inner, name)?;
+                let value = outcome_field(inner, name)?;
                 value.parse::<u64>().ok()?;
                 found.push((format!("counts.{name}"), value));
             }
         }
     }
-    match field(body, "surely")?.as_str() {
+    match outcome_field(body, "surely")?.as_str() {
         "None" => found.push(("surely".to_owned(), "none".to_owned())),
         surely => {
             let list = surely.strip_prefix("Some([")?.strip_suffix("])")?;
@@ -2640,8 +2647,9 @@ pub fn outcome_figures(line: &str) -> Option<Vec<(String, String)>> {
 }
 
 /// Why the client binary's fixed-frame run fails criterion 1 beside what [`vulkan::judge`]
-/// reads: no `Outcome` line, the comparison not made, a slot with no pixel surely its
-/// colour, or a line its log wrote at warn or above.
+/// reads: no `Outcome` line, fewer than [`TRIANGLE_FRAMES`] frames, the comparison not made, a
+/// slot with no pixel surely its colour, or a line its log wrote at warn or above. How many of
+/// the frames were presented is not held: a window may drop them.
 #[must_use]
 pub fn triangle_failures(output: &str) -> Vec<String> {
     let mut failures = Vec::new();
@@ -2650,6 +2658,11 @@ pub fn triangle_failures(output: &str) -> Vec<String> {
         None => failures.push("the binary printed no `Outcome` line".to_owned()),
         Some(found) => {
             let get = |name: &str| found.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str());
+            let count = |text: &str| text.parse::<u64>().unwrap_or(0);
+            let ran = get("frames").map_or(0, count);
+            if ran < count(TRIANGLE_FRAMES) {
+                failures.push(format!("{ran} frames ran, where {TRIANGLE_FRAMES} were asked for"));
+            }
             if get("counts") == Some("none") {
                 failures.push("the last frame was not compared with the reference".to_owned());
             }
@@ -2681,11 +2694,16 @@ pub fn triangle_failures(output: &str) -> Vec<String> {
 }
 
 /// Why the client binary's fixed-frame run over a cooked scene of `instances` static instances
-/// fails criterion 1(c) beside what [`vulkan::judge`] reads: [`triangle_failures`]'s, or a
-/// count of pixels surely drawn for more or fewer instances than the scene has.
+/// fails criterion 1(c) beside what [`vulkan::judge`] reads: [`triangle_failures`]'s, no pack
+/// mounted, or a count of pixels surely drawn for more or fewer instances than the scene has.
 #[must_use]
 pub fn streamed_failures(output: &str, instances: usize) -> Vec<String> {
     let mut failures = triangle_failures(output);
+    if let Some(outcome) = output.lines().find_map(outcome_fields)
+        && outcome_field(outcome, "packs").is_none_or(|packs| packs == "0")
+    {
+        failures.push("the run mounted no pack".to_owned());
+    }
     let found = output.lines().find_map(outcome_figures).unwrap_or_default();
     let list = found.iter().find(|(name, _)| name == "surely").map(|(_, list)| list.as_str());
     let counted = list.filter(|list| *list != "none").map(|list| list.split(", ").count());
@@ -4573,19 +4591,38 @@ mod tests {
         assert!(triangle_failures(&format!("the WARN word\n{OUTCOME}")).is_empty());
     }
 
-    /// A run over a cooked scene is held to the scene's count of instances too: a scene cooked
-    /// a row short is drawn as its own reference says, and only the count tells it.
+    /// The run's frames are held to those asked for, however few of them were presented.
     #[test]
-    fn a_streamed_run_fails_for_another_count_of_instances() {
-        let surely = outcome_figures(OUTCOME).unwrap().pop().unwrap().1;
-        let drawn = surely.split(", ").count();
-        assert!(streamed_failures(OUTCOME, drawn).is_empty());
+    fn the_run_fails_for_fewer_frames_than_it_was_asked_for() {
+        let of = |ran: u64, drew: u64, dropped: u64| {
+            let ran = OUTCOME.replace("frames: 600", &format!("frames: {ran}"));
+            ran.replace("drew: 571", &format!("drew: {drew}"))
+                .replace("dropped: 27", &format!("dropped: {dropped}"))
+        };
         assert_eq!(
-            streamed_failures(OUTCOME, drawn + 1),
+            triangle_failures(&of(599, 599, 0)),
+            ["599 frames ran, where 600 were asked for"]
+        );
+        assert_eq!(triangle_failures(&of(0, 0, 0)), ["0 frames ran, where 600 were asked for"]);
+        assert!(triangle_failures(&of(606, 0, 606)).is_empty(), "a window dropped every present");
+    }
+
+    /// A run over a cooked scene is held to the scene's count of instances too: a scene cooked
+    /// a row short is drawn as its own reference says, and only the count tells it. One that
+    /// mounted no pack fails too: it drew another scene.
+    #[test]
+    fn a_streamed_run_fails_for_another_count_of_instances_and_without_a_pack() {
+        let streamed = OUTCOME.replace("packs: 0", "packs: 1");
+        let surely = outcome_figures(&streamed).unwrap().pop().unwrap().1;
+        let drawn = surely.split(", ").count();
+        assert!(streamed_failures(&streamed, drawn).is_empty());
+        assert_eq!(
+            streamed_failures(&streamed, drawn + 1),
             [format!("{drawn} instances were drawn, where the scene has {}", drawn + 1)]
         );
+        assert_eq!(streamed_failures(OUTCOME, drawn), ["the run mounted no pack"]);
         assert_eq!(streamed_failures("", 64), ["the binary printed no `Outcome` line"]);
-        let unseen = OUTCOME.replace("[140, 151", "[0, 151");
+        let unseen = streamed.replace("[140, 151", "[0, 151");
         assert_eq!(streamed_failures(&unseen, drawn), triangle_failures(&unseen));
     }
 

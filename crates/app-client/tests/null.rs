@@ -7,11 +7,12 @@
 //! ends the run with its error and leaves a shutdown that completes.
 //!
 //! Null reaches drawn, hidden, held and dropped frames through this wiring, and the test's
-//! device tears a frame by refusing a target's make. A frame that waits for a region and one
-//! torn by a refused submit are not reached: null runs each submit as it is made, and its
-//! control offers a loss and a stall of presents alone, neither of which leaves a frame's
-//! point unreached or refuses a call. `lactose-app`'s `tests/frame/states.rs` drives both
-//! over a scripted render side.
+//! device tears a frame by refusing a target's make. Null alone reaches neither a frame that
+//! waits for a region nor one torn by a refused submit: it runs each submit as it is made, and
+//! its control offers a loss and a stall of presents alone, neither of which leaves a frame's
+//! point unreached or refuses a call. `packs.rs` reaches both, over a device of the test's that
+//! holds every timeline where it was and refuses a frame's submit, and `lactose-app`'s
+//! `tests/frame/states.rs` drives both over a scripted render side.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;

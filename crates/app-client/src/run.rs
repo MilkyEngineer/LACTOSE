@@ -6,7 +6,7 @@
 //! steps them from the driver thread, each joined and its point waited for.
 
 use std::cell::Cell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -631,6 +631,13 @@ pub fn client_loaders() -> Vec<ErasedLoader> {
     loaders
 }
 
+/// The packs of `directory`, in the order they are mounted. An error names the directory.
+fn listed(executor: &Executor, io: &Io, directory: &Path) -> Result<Vec<PathBuf>> {
+    executor.block_on(pack_set(io, directory)).map_err(|error| {
+        Error::new(error.kind(), format!("the packs of {}: {error}", directory.display()))
+    })
+}
+
 /// The cooked world of the packs mounted in `store`: the store and the layout they publish,
 /// waited for on the calling thread, off the workers.
 fn cooked_world(executor: &Executor, store: Arc<Store>) -> Result<CookedWorld> {
@@ -666,7 +673,7 @@ fn drive(
         None => Play::sketch(),
         Some(packs) => {
             Store::new(executor.clone(), io.clone(), client_loaders()).and_then(|store| {
-                for pack in executor.block_on(pack_set(&io, packs.directory.clone()))? {
+                for pack in listed(executor, &io, &packs.directory)? {
                     executor.block_on(store.mount(pack))?;
                     outcome.packs += 1;
                 }
@@ -997,14 +1004,21 @@ fn fixed_frames(
                 waiting = None;
             } else if start.elapsed() > BOUND {
                 exit(main);
+                let Stopped { server, render } = executor.block_on(shown.stop())?;
+                let loaded = server.simulation().world().regions();
+                let missing = off_the_scene(region, loaded, &on_the_scene(&*render));
                 let error = Error::new(
                     ErrorKind::Cancelled,
                     format!(
-                        "region {} was not on the scene within {BOUND:?}: {stream:?}",
-                        region.0
+                        "not on the scene within {BOUND:?}, the log holding the cause: {missing}; \
+                         {stream:?}"
                     ),
                 );
-                return stop_with(executor, shown, error);
+                return Ok(Ended {
+                    server: Some(server),
+                    render: Some(render),
+                    error: Some(error),
+                });
             }
         }
         if waiting.is_none() {
@@ -1053,6 +1067,36 @@ fn fixed_frames(
     exit(main);
     let Stopped { server, render } = executor.block_on(shown.stop())?;
     Ok(Ended { server: Some(server), render: Some(render), error: None })
+}
+
+/// The regions the renderer of `render` holds.
+fn on_the_scene(render: &dyn RenderSide) -> Vec<RegionId> {
+    let render: &dyn std::any::Any = render;
+    let render = render.downcast_ref::<ClientRender>();
+    render.map_or_else(Vec::new, |render| {
+        render.renderer().regions().map(|(region, _)| region).collect()
+    })
+}
+
+/// What a run over packs waited for in vain, as its error names it: `joined`, where it is not
+/// `loaded` or not `on` the scene, and each other region loaded and not `on` it. With none of
+/// them, a bundle entered a frame and the world did not take it.
+fn off_the_scene(
+    joined: RegionId,
+    loaded: impl IntoIterator<Item = RegionId>,
+    on: &[RegionId],
+) -> String {
+    let loaded: Vec<_> = loaded.into_iter().collect();
+    let mut missing = Vec::new();
+    if !(loaded.contains(&joined) && on.contains(&joined)) {
+        missing.push(format!("region {}, the one joined", joined.0));
+    }
+    let others = loaded.iter().filter(|region| **region != joined && !on.contains(region));
+    missing.extend(others.map(|region| format!("region {}", region.0)));
+    if missing.is_empty() {
+        missing.push("a region whose bundle the world did not take".to_owned());
+    }
+    missing.join(", ")
 }
 
 impl Outcome {
@@ -1219,10 +1263,13 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
+    use lactose_app::{Workers, start_executor};
     use lactose_core::ErrorKind;
+    use lactose_ecs::RegionId;
+    use lactose_io::{Io, IoConfig};
     use lactose_task::StdPlatform;
 
-    use super::{Backend, Mode, Options, checked, drop_within};
+    use super::{Backend, Mode, Options, checked, drop_within, listed, off_the_scene};
 
     fn options(backend: Backend, adapter: Option<&str>) -> Options {
         Options {
@@ -1264,6 +1311,34 @@ mod tests {
         assert_eq!(Backend::Metal.shader_extension(), "msl");
         assert_eq!(Backend::Vulkan.shader_extension(), "spirv");
         assert_ne!(Backend::Metal.default_cache(), Backend::Vulkan.default_cache());
+    }
+
+    /// A `--packs` directory that is not there ends the run with an error that names it.
+    #[test]
+    fn a_missing_packs_directory_is_named() {
+        let executor = start_executor(Workers::default()).expect("an executor");
+        let config = IoConfig::for_platform(&StdPlatform);
+        let io = Io::start(&StdPlatform, config).expect("the I/O threads");
+        let missing = std::env::temp_dir().join("lactose-client-packs-that-are-not-there");
+        let error = listed(&executor, &io, &missing).expect_err("no directory");
+        assert_eq!(error.kind(), ErrorKind::NotFound);
+        assert!(error.to_string().contains(&missing.display().to_string()), "{error}");
+        executor.shutdown();
+    }
+
+    /// The error of a run whose regions did not all come names the one joined, whether the
+    /// world or the scene lacks it, and each other loaded and not on the scene.
+    #[test]
+    fn the_regions_off_the_scene_are_named_the_joined_one_or_another() {
+        let named = |loaded: &[u64], on: &[u64]| {
+            let ids = |ids: &[u64]| ids.iter().copied().map(RegionId).collect::<Vec<_>>();
+            off_the_scene(RegionId(5), ids(loaded), &ids(on))
+        };
+        assert_eq!(named(&[], &[]), "region 5, the one joined");
+        assert_eq!(named(&[4, 5], &[4]), "region 5, the one joined");
+        assert_eq!(named(&[4, 5, 6], &[5]), "region 4, region 6");
+        assert_eq!(named(&[4, 5], &[]), "region 5, the one joined, region 4");
+        assert_eq!(named(&[4, 5], &[4, 5]), "a region whose bundle the world did not take");
     }
 
     /// A value whose drop waits for a word on a channel, then says it ended.

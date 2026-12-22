@@ -620,18 +620,18 @@ standard error as it comes.
   through the Metal script, each in a process of its own, then the client binary, built in release,
   `--fixed 600 --backend vulkan`, under the environment `gpu` gives its tests, with the pinned
   layer: the binary's default backend on macOS is Metal, which this file does not run. Each is
-  judged by `vulkan::judge`; the run also fails without an `Outcome` line, without the comparison,
-  with a slot of no pixel surely its colour, or with a line logged at warn or above. The file
-  records each canary's word, the `Outcome`'s figures and the criterion, and the measurement fails
-  after writing it where the criterion is not met. It presents: the screen must be unlocked and the
-  display awake. On Windows it
-  runs under `--driver system`, with the SDK the pin names installed. With `--adapter <name>`
-  the binary is given `--adapter <name>`, which the canaries' tests take as
-  `LACTOSE_GPU_ADAPTER`; the canaries log no device, so nothing holds them to it, and they
-  take the device chosen where their loader enumerates in the order `vulkaninfo` listed. The
-  listing and the canaries load one loader on macOS and Windows; on Linux under `--driver
-  system` the listing loads the system's and the canaries the pinned SDK's, so there the order
-  is assumed of two loaders. The run is held to it (`measure::adapter_refusal`): a run that
+  judged by `vulkan::judge`; the run also fails without an `Outcome` line, with fewer than its 600
+  frames run, without the comparison, with a slot of no pixel surely its colour, or with a line
+  logged at warn or above. The file records each canary's word, the `Outcome`'s figures and the
+  criterion, and the measurement fails after writing it where the criterion is not met. It
+  presents: the screen must be unlocked and the display awake. On Windows it runs under `--driver
+  system`, with the SDK the pin names installed. With `--adapter <name>` the binary is given
+  `--adapter <name>`, which the canaries' tests take as `LACTOSE_GPU_ADAPTER`; the canaries log no
+  device, so nothing holds them to it, and they take the device chosen where their loader
+  enumerates in the order `vulkaninfo` listed. The listing and the canaries load one loader on
+  macOS and Windows; on Linux under `--driver system` the listing loads the system's and the
+  canaries the pinned SDK's, so there the order is assumed of two loaders. The run is held to it
+  (`measure::adapter_refusal`): a run that
   logged a `DeviceInfo` line naming another device, by a name that does not contain `<name>` or,
   where `<name>` is the chosen device's whole name, by any other, is refused, and the file keeps
   that line and the run's exit status alone; one that ended with a failure before it
@@ -1185,8 +1185,10 @@ so each writes its report.
    mode over the scene `reduced`, `--packs target/gpu/client/packs --region <its region> --fixed
    600`, whose sources the command writes and cooks once, before it builds the client, for every
    step it runs. The client holds its last frame to its reference and exits 1 on a pixel that
-   differs; the run passes where it ended well, a frame compared and a pixel surely of each of the
-   scene's 64 instances (`measure::streamed_failures`), and its entry keeps the `Outcome` line.
+   differs; the run passes where it ended well with a pack mounted, the 600 frames run, a frame
+   compared and a pixel surely of each of the scene's 64 instances (`measure::streamed_failures`),
+   and its entry keeps the `Outcome` line. How many of the frames were presented is not held, since
+   a window may drop them.
    Its dump is `<driver>-streamed.dump` beside its cache. The present side's figure below is not
    read of it.
    The first two run under each driver: plain, as shipped, and lagged, with `--extra-present-passes`

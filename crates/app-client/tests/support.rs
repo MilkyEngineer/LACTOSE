@@ -271,6 +271,13 @@ pub struct Watch {
     /// Whether a noted submit with a render pass is refused, without asking null: a frame's,
     /// and not the empty one that gives a frame a region after torn frames.
     pub refuse_frames: AtomicBool,
+    /// Whether a [`WatchedDevice`] answers each read of a timeline with the value the timeline
+    /// had at the first read since this was set: the GPU held behind every submit made since,
+    /// which null, running each submit as it is made, never is. A wait is null's to answer.
+    pub hold_frames: AtomicBool,
+    /// The timelines a [`WatchedDevice`] made, and the values they are held at.
+    timelines: Mutex<Vec<TimelineHandle>>,
+    held: Mutex<HashMap<TimelineHandle, u64>>,
 }
 
 impl Watch {
@@ -386,7 +393,8 @@ impl Swapchain for Watched {
 
 /// A device that passes every call to `inner`, noting each refusal of a submit or of a heap
 /// slot's write or clear and every image made and destroyed, that refuses an image's make
-/// or a present encoder on request, and that answers the reads of the presents' timeline as [`Watch::lag`] says.
+/// or a present encoder on request, and that answers the reads of the timelines as
+/// [`Watch::lag`] and [`Watch::hold_frames`] say.
 pub struct WatchedDevice {
     pub inner: Arc<dyn Device>,
     pub watch: Arc<Watch>,
@@ -537,7 +545,9 @@ impl Device for WatchedDevice {
     }
 
     fn create_timeline(&self, initial: u64) -> Result<TimelineHandle> {
-        self.inner.create_timeline(initial)
+        let timeline = self.inner.create_timeline(initial)?;
+        lock(&self.watch.timelines).push(timeline);
+        Ok(timeline)
     }
 
     fn destroy_timeline(&self, timeline: TimelineHandle) -> Result<()> {
@@ -548,7 +558,21 @@ impl Device for WatchedDevice {
         if self.watch.lag.load(Ordering::Acquire) && lock(&self.watch.reads).contains(&timeline) {
             return Ok(lock(&self.watch.seen).get(&timeline).copied().unwrap_or(0));
         }
-        self.inner.timeline_value(timeline)
+        let mut held = lock(&self.watch.held);
+        if !self.watch.hold_frames.load(Ordering::Acquire) {
+            held.clear();
+            return self.inner.timeline_value(timeline);
+        }
+        if held.is_empty() {
+            for &timeline in &*lock(&self.watch.timelines) {
+                // One destroyed since has no value, and no reader.
+                if let Ok(value) = self.inner.timeline_value(timeline) {
+                    held.insert(timeline, value);
+                }
+            }
+        }
+        // One made since is held at its start.
+        Ok(held.get(&timeline).copied().unwrap_or(0))
     }
 
     fn signal_timeline(&self, point: TimelinePoint) -> Result<()> {
