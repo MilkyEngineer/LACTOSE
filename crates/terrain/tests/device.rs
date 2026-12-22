@@ -1135,9 +1135,27 @@ fn compared(
     (reference, read, compared)
 }
 
+/// How far the motion across a render cell may be from the host's, in NDC, beyond one in a half
+/// float's last place: 2^-18, under a ten-thousandth of a pixel. The host's point moved by the
+/// cells' difference is rounded to `f32` again, where the stage's earlier position is exact
+/// at the lattice, and near zero a half float's last place is far finer than that rounding.
+const ACROSS_CELLS: f64 = 1.0 / 262_144.0;
+
+/// A half float's bits as its value.
+fn half(bits: u16) -> f64 {
+    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exponent = (bits >> 10) & 0x1f;
+    let mantissa = f64::from(bits & 0x3ff);
+    // 2^24 and 2^25, so each product is exact.
+    sign * match exponent {
+        0 => mantissa / 16_777_216.0,
+        _ => (1024.0 + mantissa) * f64::from(1_u32 << exponent) / 33_554_432.0,
+    }
+}
+
 /// The frame of `orbit` after a frame of `before`'s view: its motion target against
 /// `MotionView::motion` of each compared pixel's point from `before`'s camera, within one in
-/// a half float's last place on each axis.
+/// a half float's last place on each axis, or across a render cell within [`ACROSS_CELLS`].
 ///
 /// The reference's points are relative to the later camera's cell, and each is moved by the
 /// cells' difference before the earlier camera's matrix takes it, so a motion across a render
@@ -1151,7 +1169,9 @@ fn motion_compared(what: &str, gpu: &Gpu<'_>, tiles: &Tiles, before: &ViewData, 
         let cells = after.camera.cell[axis] - before.camera.cell[axis];
         cells as f32 * RenderPosition::CELL_SIZE
     });
+    let slack = if by == [0.0; 3] { 0.0 } else { ACROSS_CELLS };
     let mut worst = 0;
+    let mut farthest: f64 = 0.0;
     let mut checked = 0;
     for (at, face, w, weights) in reference.terrain() {
         let point = reference.point(face, w, weights);
@@ -1162,13 +1182,23 @@ fn motion_compared(what: &str, gpu: &Gpu<'_>, tiles: &Tiles, before: &ViewData, 
         assert!(ordered(want[0]).abs() > 1, "{what}: the host's motion at {at} is not zero");
         for axis in 0..2 {
             let off = ordered(got[axis]).abs_diff(ordered(want[axis]));
-            assert!(off <= 1, "{what}: pixel {at}'s motion {got:?}, the host's {want:?}");
+            let apart = (half(got[axis]) - half(want[axis])).abs();
+            assert!(
+                off <= 1 || apart <= slack,
+                "{what}: pixel {at}'s motion {got:?}, the host's {want:?}"
+            );
             worst = worst.max(off);
+            if apart > farthest {
+                farthest = apart;
+            }
         }
         checked += 1;
     }
     assert!(checked >= 1500, "{what}: {checked} motions compared");
-    eprintln!("{what}: the motion's largest difference {worst} at {checked} compared pixels");
+    eprintln!(
+        "{what}: the motion's largest difference {worst} in the last place, {farthest:e} in NDC, \
+         at {checked} compared pixels"
+    );
 }
 
 /// The compared terrain pixels of `region` at `level`.
