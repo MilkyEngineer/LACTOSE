@@ -758,7 +758,8 @@ impl Rig {
     }
 }
 
-/// Runs `body` in a job with the test's device and one lit rig, as [`run_rigs`] does.
+/// Runs `body` in a job with the test's device and one lit rig, made as [`run_rigs`] makes
+/// its rigs.
 pub(super) fn run(
     test: &str,
     body: impl FnOnce(&mut JobContext<'_>, &Arc<dyn Device>, Rig) + Send + 'static,

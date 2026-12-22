@@ -22,7 +22,11 @@ fn over(executor: &Executor, content: &Content) -> Streamer {
 #[test]
 fn the_drivers_store_steps_run_on_background_workers_and_the_longest_are_kept() {
     let content = content(&[A, B]);
-    let executor = executor();
+    // A held-back hold keeps the `Background` worker it runs on and two are held back at once,
+    // so the executor has two.
+    let workers =
+        Workers { frame_workers: Some(2), background_workers: Some(2), ..Workers::default() };
+    let executor = start_executor(workers).unwrap();
     let mut driver = over(&executor, &content);
     let stats = driver.stats();
     assert_eq!((stats.hold_longest, stats.release_longest), (Duration::ZERO, Duration::ZERO));
