@@ -43,7 +43,7 @@ consumer writes: a change that breaks one is a signature change to list.
 | `ImageId`, `BufferId`, `PassId` | What a declaration hands back: a number in that declaration |
 | `RenderPassDecl`, `ComputePassDecl`, `CopyPassDecl`, `ColourUse`, `DepthUse`, `BufferUse`, `BufferAccess` | What a pass uses, and how |
 | `RenderRecorder`, `ComputeRecorder`, `CopyRecorder` | What a pass's recorder is lent: the commands of its kind of pass, over ids |
-| `CompiledFrame`, `CompiledPlan`, `PlannedPass`, `TransientMemory`, `GraphKey` | What a declaration compiled to: the kept passes in graph order with queue and submit, which passes were culled, where each transient lives, the key, and whether this compile made the plan |
+| `CompiledFrame`, `CompiledPlan`, `PlannedPass`, `TransientMemory`, `GraphKey` | What a declaration compiled to: the kept passes in graph order with queue and submit, which passes were culled, where each transient lives, the bytes of each block, the key, and whether this compile made the plan |
 | `RecordedFrame` | A frame recorded and not yet submitted |
 | `History` | The history ping-pong: two resources of the caller's that swap roles every frame |
 | `LOG_TARGET` | `gouda`, the target of the graph's spans |

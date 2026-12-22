@@ -3,7 +3,9 @@
 //! engine's shader, a workgroup or an entry point the module does not declare, a heap past
 //! the driver's support and a resource past the device's size, the pipeline cache's start
 //! from bytes that fail each check and a cache directory that cannot be written, the drops
-//! while a thread unwinds, timestamps around a lagging dispatch and a lagging render pass, and
+//! while a thread unwinds, timestamps around a lagging dispatch and a lagging render pass, the
+//! driver's verdict on both with the timestamps in the work's own submit, the times of its
+//! creation feedback, and
 //! each validator's canary but thread safety's, which is a unit test (`src/canary.rs`), and
 //! the one device and driver on which GPU-assisted validation's address canary skips where
 //! its read is not heard.
@@ -27,7 +29,7 @@ use lactose_rhi_api::{
     QueueRole, Rect, RenderPass, Rule, SamplerDesc, Sharing, StageDesc, StateOn, Store, Submit,
     Target, TimelinePoint, WriteMask,
 };
-use lactose_rhi_vulkan::{Timestamps, VulkanDevice};
+use lactose_rhi_vulkan::{StageTimes, Timestamps, VulkanDevice};
 
 use crate::{Counting, engine_shader, request, suite_shader};
 
@@ -445,10 +447,17 @@ fn lag_held(device: &VulkanDevice, point: TimelinePoint, lag: Lag, submitted: In
 /// (from [`lag_of`] for a lag), so that what it records after is in flight when its submit
 /// returns.
 fn lagging(device: &VulkanDevice, role: QueueRole, rounds: u32) -> Box<dyn Encoder> {
+    let mut encoder = device.create_encoder(role, "lagging").expect("an encoder");
+    lag_into(device, &mut *encoder, rounds);
+    encoder
+}
+
+/// Records [`lagging`]'s dispatch of `rounds` into `encoder`.
+fn lag_into(device: &VulkanDevice, encoder: &mut dyn Encoder, rounds: u32) {
+    let role = encoder.queue();
     let pipeline = kernel(device, "store.cs_main");
     let scratch = buffer(device, BufferUsage::DEVICE_ADDRESS, MemoryClass::Device);
     let on = |state| StateOn { state, queue: role };
-    let mut encoder = device.create_encoder(role, "lagging").expect("an encoder");
     encoder.transition_buffers(&[BufferTransition {
         buffer: scratch,
         from: on(BufferState::Undefined),
@@ -467,7 +476,6 @@ fn lagging(device: &VulkanDevice, role: QueueRole, rounds: u32) -> Box<dyn Encod
     encoder.push_bytes(16, &7u32.to_le_bytes());
     encoder.dispatch([1, 1, 1]);
     encoder.end_pass();
-    encoder
 }
 
 /// A promise of a compute submit in flight, with no gate, is pending: a graphics signal of
@@ -1227,18 +1235,29 @@ fn chained(
 fn within_the_lag(rounds: &[(Duration, Duration)], lag: Lag) {
     for (round, &(gpu, host)) in rounds.iter().enumerate() {
         eprintln!("round {round}: {gpu:?} on the GPU and {host:?} on the host");
-        let floor = host.mul_f64(0.8).saturating_sub(Duration::from_millis(2));
-        assert!(
-            floor > host.mul_f64(0.75),
-            "the lag held: round {round} lasted {host:?} on the host, too short for the band to \
-             tell a timestamp latched a quarter of it early or late; {lag}"
-        );
-        assert!(gpu <= host, "round {round}: {gpu:?} on the GPU, past the host's {host:?}");
-        assert!(
-            gpu >= floor,
-            "round {round}: {gpu:?} on the GPU, under the band's {floor:?}; {lag}"
-        );
+        if let Err(why) = in_the_band(gpu, host) {
+            panic!("round {round}: {why}; {lag}");
+        }
     }
+}
+
+/// Whether `gpu`, a round's time between two timestamps, is in [`within_the_lag`]'s band of
+/// `host`, its time on the host; or why it is not, a round too short to tell among them.
+fn in_the_band(gpu: Duration, host: Duration) -> Result<(), String> {
+    let floor = host.mul_f64(0.8).saturating_sub(Duration::from_millis(2));
+    if floor <= host.mul_f64(0.75) {
+        return Err(format!(
+            "the lag held: it lasted {host:?} on the host, too short for the band to tell a \
+             timestamp latched a quarter of it early or late"
+        ));
+    }
+    if gpu > host {
+        return Err(format!("{gpu:?} on the GPU, past the host's {host:?}"));
+    }
+    if gpu < floor {
+        return Err(format!("{gpu:?} on the GPU, under the band's {floor:?}"));
+    }
+    Ok(())
 }
 
 /// Timestamps around a lagging dispatch, each written in an encoder submitted alone, the
@@ -1378,6 +1397,12 @@ impl LagPass {
     /// An encoder of the one render pass, each pixel `lag` rounds.
     fn encoder(&self, device: &VulkanDevice, lag: u32) -> Box<dyn Encoder> {
         let mut encoder = device.create_encoder(QueueRole::Graphics, "lag").expect("an encoder");
+        self.draw_into(&mut *encoder, lag);
+        encoder
+    }
+
+    /// Records the one render pass, each pixel `lag` rounds, into `encoder`.
+    fn draw_into(&self, encoder: &mut dyn Encoder, lag: u32) {
         let colour = [ColourAttachment {
             target: Target { image: self.image, mip: 0, layer: 0 },
             load: Load::Clear([0.0; 4]),
@@ -1397,7 +1422,6 @@ impl LagPass {
         encoder.push_bytes(0, &push);
         encoder.draw(0..3, 0..1);
         encoder.end_pass();
-        encoder
     }
 }
 
@@ -1458,6 +1482,109 @@ fn timestamps_in_submits_around_a_lagging_render_pass_read_its_lag() {
         within_the_lag(&rounds, lag);
     }
     drop(stamps);
+    drop(device);
+    assert_eq!(sink.count(), 0, "{:?}", sink.texts());
+}
+
+/// Both timestamps of a pair in the submit that holds the work between them, in its own
+/// encoder, over 16 rounds of about 100 ms ([`PASS`]): `record` records `rounds` of the work.
+/// Prints each round and then the driver's verdict on `work` in that layout, which
+/// `cargo xtask measure` reads:
+///
+/// ```text
+/// in-submit verdict: dispatch: held, 0 of 16 rounds outside the band
+/// in-submit verdict: render pass: failed, 3 of 16 rounds outside the band
+/// ```
+///
+/// It held only where every round is in [`within_the_lag`]'s band, a round too short to tell
+/// counted outside. A driver that fails is read in the bracket instead (decision 5.17 of the
+/// milestone 3 plan), so a failure is a verdict and fails no test: both M1 drivers may latch
+/// a timestamp at a Metal pass boundary near its write. A layer's message still fails it.
+fn in_submit(work: &str, device: &VulkanDevice, lag: Lag, record: impl Fn(&mut dyn Encoder, u32)) {
+    const ROUNDS: usize = 16;
+    let stamps = device.create_timestamps(QueueRole::Graphics, 2).expect("a timestamp pool");
+    let mut outside = 0;
+    for round in 0..ROUNDS {
+        let mut encoder =
+            device.create_encoder(QueueRole::Graphics, "in-submit").expect("an encoder");
+        stamps.write(&mut *encoder, 0).expect("the first write");
+        record(&mut *encoder, lag.rounds());
+        stamps.write(&mut *encoder, 1).expect("the second write");
+        let (_, host) = chained(device, vec![vec![encoder]]);
+        let read = written(&stamps, 2);
+        if stamps.valid_bits() == 0 {
+            eprintln!("in-submit verdict: {work}: failed, the queue keeps no valid bits");
+            return;
+        }
+        let (Some(start), Some(end)) = (read[0], read[1]) else {
+            panic!("round {round}: the written timestamps did not both read: {read:?}");
+        };
+        let gpu = stamps.elapsed(start, end);
+        let judged = in_the_band(gpu, host);
+        outside += usize::from(judged.is_err());
+        eprintln!(
+            "round {round}: {gpu:?} on the GPU and {host:?} on the host{}",
+            judged.err().map_or_else(String::new, |why| format!(": {why}; {lag}"))
+        );
+    }
+    let verdict = if outside == 0 { "held" } else { "failed" };
+    eprintln!(
+        "in-submit verdict: {work}: {verdict}, {outside} of {ROUNDS} rounds outside the band"
+    );
+}
+
+/// The driver's verdict on both timestamps inside a lagging dispatch's own submit
+/// ([`in_submit`]), beside [`timestamps_around_a_lagging_dispatch_read_its_lag`]'s bracket.
+#[test]
+#[ignore = "needs a Vulkan driver: cargo xtask gpu"]
+fn timestamps_in_a_lagging_dispatchs_submit_give_the_drivers_verdict() {
+    let sink = Arc::new(Counting::default());
+    let device = device(&sink);
+    let lag = lag_of(&device, QueueRole::Graphics, PASS);
+    in_submit("dispatch", &device, lag, |encoder, rounds| lag_into(&device, encoder, rounds));
+    drop(device);
+    assert_eq!(sink.count(), 0, "{:?}", sink.texts());
+}
+
+/// The driver's verdict on both timestamps inside a lagging render pass's own submit
+/// ([`in_submit`]), beside
+/// [`timestamps_in_submits_around_a_lagging_render_pass_read_its_lag`]'s bracket.
+#[test]
+#[ignore = "needs a Vulkan driver: cargo xtask gpu"]
+fn timestamps_in_a_lagging_render_passs_submit_give_the_drivers_verdict() {
+    let sink = Arc::new(Counting::default());
+    let device = device(&sink);
+    let work = LagPass::new(&device);
+    let rate =
+        LagRate::time(1 << 8, |lag| chained(&device, vec![vec![work.encoder(&device, lag)]]).1);
+    in_submit("render pass", &device, rate.lag(PASS), |encoder, rounds| {
+        work.draw_into(encoder, rounds);
+    });
+    drop(device);
+    assert_eq!(sink.count(), 0, "{:?}", sink.texts());
+}
+
+/// The driver's creation feedback gives a time for each stage it counts as a hit or a miss,
+/// and none where it counts none, never zero in place of silence.
+#[test]
+#[ignore = "needs a Vulkan driver: cargo xtask gpu"]
+fn creation_feedback_times_the_stages_it_reports() {
+    let sink = Arc::new(Counting::default());
+    let device = device(&sink);
+    assert_eq!(device.stage_times(), StageTimes::default(), "a device that made no pipeline");
+    let heard = |device: &VulkanDevice| {
+        let stats = device.pipeline_stats();
+        stats.stage_hits + stats.stage_misses
+    };
+    kernel(&device, "store.cs_main");
+    let compute = heard(&device);
+    LagPass::new(&device);
+    let drawn = heard(&device) - compute;
+    let times = device.stage_times();
+    eprintln!("{compute} of 1 compute and {drawn} of 2 drawn stages reported: {times:?}");
+    assert_eq!(times.compute.is_some(), compute == 1);
+    let of_drawn = [times.vertex, times.fragment].iter().flatten().count() as u64;
+    assert_eq!(of_drawn, drawn);
     drop(device);
     assert_eq!(sink.count(), 0, "{:?}", sink.texts());
 }

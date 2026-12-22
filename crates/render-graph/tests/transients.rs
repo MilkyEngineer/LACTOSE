@@ -472,6 +472,12 @@ fn placements_are_aligned_inside_their_block_and_apart_while_alive() {
             assert_eq!(size, placement.size, "{}", desc.label);
             assert_eq!(offset % placement.alignment, 0, "{}", desc.label);
         }
+        // The one block ends where the transient furthest into it does.
+        let ends = placed.iter().map(|&(block, offset, size)| {
+            assert_eq!(block, 0, "{placed:?}");
+            offset + size
+        });
+        assert_eq!(compiled.plan().block_bytes(), [ends.max().expect("three")], "{placed:?}");
         let [(_, a_at, a_size), (_, b_at, b_size), (_, c_at, _)] = placed[..] else {
             unreachable!()
         };

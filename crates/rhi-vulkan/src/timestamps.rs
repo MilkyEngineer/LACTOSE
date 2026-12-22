@@ -44,13 +44,14 @@ impl Drop for QueryObj {
 /// and none where it writes no timestamps.
 ///
 /// Both M1 drivers may latch a timestamp at a boundary of a Metal pass near its write rather
-/// than where the queue's order puts it. The layout the device test holds to a lagging
-/// dispatch and a lagging render pass under both is each of the two in an encoder submitted
-/// alone, the work's submit between them, each submit waiting on the one before; the pair
-/// reads the work with the queue's handoffs between the three submits. And
-/// MoltenVK makes a result available in the command buffer's completion handler, which may
-/// run a moment after a wait sees the submit's signal, so a reader polls
-/// [`read`](Self::read) until the timestamps it wrote are `Some`.
+/// than where the queue's order puts it. The layout the device test holds to a lagging dispatch
+/// and a lagging render pass under both is each of the two in an encoder submitted alone, the
+/// work's submit between them, each submit waiting on the one before; the pair reads the work
+/// with the queue's handoffs between the three submits. Both writes in the work's own encoder
+/// read the work alone, where the driver passes the device tests of that layout, which neither
+/// M1 driver does (`README.md`, "Timestamps"). And MoltenVK makes a result available in the
+/// command buffer's completion handler, which may run a moment after a wait sees the submit's
+/// signal, so a reader polls [`read`](Self::read) until the timestamps it wrote are `Some`.
 pub struct Timestamps {
     shared: Arc<Shared>,
     role: QueueRole,

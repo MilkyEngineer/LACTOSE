@@ -409,7 +409,14 @@ impl RenderGraph {
             destroy(device, &transients, &blocks);
             return Err(error);
         }
-        Ok(CompiledPlan::new(key, Arc::clone(&self.owner), derived.parts, transients, blocks))
+        Ok(CompiledPlan::new(
+            key,
+            Arc::clone(&self.owner),
+            derived.parts,
+            transients,
+            blocks,
+            derived.blocks,
+        ))
     }
 
     /// Frees the encoders of every frame whose point is seen reached, and destroys the

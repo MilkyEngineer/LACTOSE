@@ -81,8 +81,9 @@ pub struct CompiledPlan {
     culled: Vec<bool>,
     /// For each declared image, the transient the plan made for it.
     pub(crate) transients: Vec<Option<Transient>>,
-    /// The memory blocks the placed transients are in, by number.
+    /// The memory blocks the placed transients are in, by number, and the bytes of each.
     pub(crate) blocks: Vec<MemoryBlockHandle>,
+    block_bytes: Vec<u64>,
     /// The frame's submits, in the order they are made.
     pub(crate) submits: Vec<SubmitPlan>,
     /// The frame's recording jobs, in submission order: each submit's are a run of them.
@@ -215,9 +216,22 @@ impl CompiledPlan {
         parts: PlanParts,
         transients: Vec<Option<Transient>>,
         blocks: Vec<MemoryBlockHandle>,
+        block_bytes: Vec<u64>,
     ) -> Self {
         let PlanParts { views, queues, passes, culled, submits, jobs } = parts;
-        Self { key, owner, views, queues, passes, culled, transients, blocks, submits, jobs }
+        Self {
+            key,
+            owner,
+            views,
+            queues,
+            passes,
+            culled,
+            transients,
+            blocks,
+            block_bytes,
+            submits,
+            jobs,
+        }
     }
 
     /// The key the plan is cached under.
@@ -277,6 +291,14 @@ impl CompiledPlan {
             .copied()
             .flatten()
             .map(|transient| transient.memory)
+    }
+
+    /// The bytes of each memory block the plan made, by the number
+    /// [`TransientMemory::Placed`] names it by; empty where no transient is placed. A
+    /// transient of [`TransientMemory::Own`] or [`TransientMemory::Memoryless`] is in none.
+    #[must_use]
+    pub fn block_bytes(&self) -> &[u64] {
+        &self.block_bytes
     }
 }
 
