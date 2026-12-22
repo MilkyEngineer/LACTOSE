@@ -8,6 +8,8 @@ publish.workspace = true
 license.workspace = true
 
 [dependencies]
+# The walkers' rig, state and parameters, and the set the drive runs in.
+lactose-anim.workspace = true
 # `AssetRef` of the scene's mesh.
 lactose-asset-api.workspace = true
 lactose-core.workspace = true

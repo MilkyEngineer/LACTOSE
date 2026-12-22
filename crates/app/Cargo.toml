@@ -79,6 +79,12 @@ lactose-reflect.workspace = true
 # this crate names either (D162).
 lactose-render-graph.workspace = true
 lactose-renderer.workspace = true
+# `tests/characters.rs`: the scene `walkers`, cooked in memory, and the walker's simulation
+# assets. A test-support leaf that reaches the cook, which this crate may not name (D182).
+lactose-scene-gen.workspace = true
+# `tests/characters.rs`: `HeightTile`, the cooked heights each walker's root is held against
+# (criterion 5(a)). On `[server_denylist]`, which binds normal and build edges.
+lactose-terrain.workspace = true
 
 # The integration tests as one test binary, whose root declares the files of tests/ as
 # modules (D150).
