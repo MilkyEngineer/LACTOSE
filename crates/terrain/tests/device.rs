@@ -1135,6 +1135,42 @@ fn compared(
     (reference, read, compared)
 }
 
+/// The frame of `orbit` after a frame of `before`'s view: its motion target against
+/// `MotionView::motion` of each compared pixel's point from `before`'s camera, within one in
+/// a half float's last place on each axis.
+///
+/// The reference's points are relative to the later camera's cell, and each is moved by the
+/// cells' difference before the earlier camera's matrix takes it, so a motion across a render
+/// cell is the host's too.
+fn motion_compared(what: &str, gpu: &Gpu<'_>, tiles: &Tiles, before: &ViewData, orbit: Orbit) {
+    let after = orbit.view(EXTENT, PROJECTION);
+    let read = gpu.frame(Shot::read(orbit));
+    assert_eq!(read.view, after, "{what}: the latched view");
+    let reference = Reference::new(tiles, &after, EXTENT, PROJECTION);
+    let by: [f32; 3] = core::array::from_fn(|axis| {
+        let cells = after.camera.cell[axis] - before.camera.cell[axis];
+        cells as f32 * RenderPosition::CELL_SIZE
+    });
+    let mut worst = 0;
+    let mut checked = 0;
+    for (at, face, w, weights) in reference.terrain() {
+        let point = reference.point(face, w, weights);
+        let earlier = core::array::from_fn(|axis| point[axis] + by[axis]);
+        let host = MotionView::motion(after.camera.clip(point), before.camera.clip(earlier));
+        let want = reference.texel(face, w, host).motion;
+        let got = read.motion[at];
+        assert!(ordered(want[0]).abs() > 1, "{what}: the host's motion at {at} is not zero");
+        for axis in 0..2 {
+            let off = ordered(got[axis]).abs_diff(ordered(want[axis]));
+            assert!(off <= 1, "{what}: pixel {at}'s motion {got:?}, the host's {want:?}");
+            worst = worst.max(off);
+        }
+        checked += 1;
+    }
+    assert!(checked >= 1500, "{what}: {checked} motions compared");
+    eprintln!("{what}: the motion's largest difference {worst} at {checked} compared pixels");
+}
+
 /// The compared terrain pixels of `region` at `level`.
 fn count(reference: &Reference, level: u32, region: [i32; 2]) -> usize {
     reference.counts().get(&(level, region)).copied().unwrap_or(0)
@@ -1144,7 +1180,8 @@ fn count(reference: &Reference, level: u32, region: [i32; 2]) -> usize {
 
 /// `README.md`, "The reference", the frames from above at levels 0, 1 and 2 against the
 /// reference, each with its counts and the neighbours' assertion; the motion of a second
-/// frame at each level against `MotionView::motion`; the hole; and the frame from below,
+/// frame at each level, and of a frame whose camera has crossed into the next render cell,
+/// against `MotionView::motion`; the hole; and the frame from below,
 /// byte for byte the frame of a renderer with no terrain.
 #[test]
 #[ignore = "needs a GPU; run by `cargo xtask gpu`"]
@@ -1216,36 +1253,23 @@ fn the_terrain_drawn_is_the_reference() {
             let centre =
                 clipmap::centre(RenderPosition { cell: after.camera.cell, offset: after.eye });
             assert_eq!(centre, Some([0, 0]), "{what}: the moved view's centre");
-            assert_eq!(after.camera.cell, view.camera.cell);
-            let motion = gpu.frame(Shot::read(moved));
-            let beside = Reference::new(&tiles, &after, EXTENT, PROJECTION);
-            let mut worst = 0;
-            let mut checked = 0;
-            for (at, face, w, weights) in beside.terrain() {
-                let point = beside.point(face, w, weights);
-                let host = MotionView::motion(after.camera.clip(point), view.camera.clip(point));
-                let want = beside.texel(face, w, host).motion;
-                let got = motion.motion[at];
-                assert!(
-                    ordered(want[0]).abs() > 1,
-                    "{what}: the host's motion at {at} is not zero"
-                );
-                for axis in 0..2 {
-                    let off = ordered(got[axis]).abs_diff(ordered(want[axis]));
-                    assert!(off <= 1, "{what}: pixel {at}'s motion {got:?}, the host's {want:?}");
-                    worst = worst.max(off);
-                }
-                checked += 1;
-            }
-            assert!(checked >= 1500, "{what}: {checked} motions compared");
-            eprintln!(
-                "{what}: the motion's largest difference {worst} at {checked} compared pixels"
-            );
+            motion_compared(&what, &gpu, &tiles, &view, moved);
             if level == 0 {
                 level_zero = Some((reference, read, set));
             }
         }
         eprintln!("the neighbours' least greatest difference {least}, against {step}");
+        // A motion across a render cell: the pivot, and so the camera's cell, moved over the
+        // boundary between cells 0 and 1 on z, where the earlier position the stage computes
+        // is relative to the earlier camera's cell, not to this frame's.
+        let start = Orbit { pivot: [48.5, 0.0, 31.95], ..Orbit::above(0) };
+        let view = start.view(EXTENT, PROJECTION);
+        let crossed = start.moved(0.1);
+        let after = crossed.view(EXTENT, PROJECTION);
+        assert_eq!([view.camera.cell[2], after.camera.cell[2]], [0, 1], "the move crosses a cell");
+        assert_eq!(view.camera.cell[..2], after.camera.cell[..2]);
+        gpu.frame(Shot::plain(start));
+        motion_compared("across a cell", &gpu, &tiles, &view, crossed);
         // The hole: region (0, -1) released, every pixel of no face the clear, and region
         // (0, 0)'s pixels what they were.
         let (full, before, set) = level_zero.expect("level 0's frame");

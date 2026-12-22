@@ -62,8 +62,10 @@ bool centre_of(int3 cell, float offset[3], out int2 centre)
         if (cells[axis] < -CELL_MAX || cells[axis] > CELL_MAX)
             return false;
         float at = offsets[axis];
-        // `isfinite` and the range in one: a NaN fails both comparisons.
-        if (!(at >= -EYE_MAX && at <= EYE_MAX))
+        // `isfinite` and the range in one, on the bits: the magnitude's bits order as the
+        // magnitude does, and an infinity's and a NaN's are above every finite one's. No
+        // comparison of a float decides it, so a compiler's fast math cannot.
+        if ((asuint(at) & 0x7fffffffu) > asuint(EYE_MAX))
             return false;
         centre[axis] = cells[axis] * CELL + int(floor(at));
     }
@@ -153,12 +155,19 @@ bool height_at(TerrainPush push, int2 region, int2 point, out float height)
     return true;
 }
 
+// `a * b` as the host's `wrapping_mul`, in `uint` as `wrapping_sub` is.
+int wrapping_mul(int a, int b)
+{
+    return int(uint(a) * uint(b));
+}
+
 // `clipmap::relative`: x and z a difference of integers, y the height less the cell's
-// metres, an exact product.
+// metres, an exact product. The earlier camera's cell is not held to `CELL_MAX`, so its
+// product wraps as the host's does.
 float3 relative(int2 point, float height, int3 cell)
 {
-    float x = float(wrapping_sub(point.x, cell.x * CELL));
-    float z = float(wrapping_sub(point.y, cell.z * CELL));
+    float x = float(wrapping_sub(point.x, wrapping_mul(cell.x, CELL)));
+    float z = float(wrapping_sub(point.y, wrapping_mul(cell.z, CELL)));
     return float3(x, height - float(cell.y) * CELL_SIZE, z);
 }
 
