@@ -45,8 +45,8 @@ use lactose_sim::TimeScale;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage: lactose-app-client --shaders DIR [--packs DIR --region ID] [--cache FILE] \
-         [--backend metal|vulkan] [--adapter NAME] [--extra-present-passes N] \
+        "usage: lactose-app-client --shaders DIR [--packs DIR --region ID [--walk]] \
+         [--cache FILE] [--backend metal|vulkan] [--adapter NAME] [--extra-present-passes N] \
          [[--seconds N] [--time-scale THOUSANDTHS] [--minimised] [--stamps FILE] \
          | --fixed FRAMES DUMP]"
     );
@@ -55,12 +55,13 @@ fn usage() -> ExitCode {
 
 /// The options, or `None` for an unknown flag, a flag without its values, a flag given
 /// twice, a paced mode's flag with `--fixed`, an empty adapter name, a backend other than
-/// `metal` or `vulkan`, a time scale of zero, `--packs` or `--region` without the other, or
-/// a region that is not an ID.
+/// `metal` or `vulkan`, a time scale of zero, `--packs` or `--region` without the other,
+/// `--walk` without them, or a region that is not an ID.
 fn parse(mut args: impl Iterator<Item = String>) -> Option<Options> {
     let mut shaders = None;
     let mut directory = None;
     let mut region = None;
+    let mut walk = None;
     let mut cache = None;
     let mut seconds = None;
     let mut scale = None;
@@ -79,6 +80,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Option<Options> {
             "--shaders" => once(&mut shaders, PathBuf::from(args.next()?))?,
             "--packs" => once(&mut directory, PathBuf::from(args.next()?))?,
             "--region" => once(&mut region, RegionId(args.next()?.parse().ok()?))?,
+            "--walk" => once(&mut walk, true)?,
             "--cache" => once(&mut cache, PathBuf::from(args.next()?))?,
             // An empty name is a part of every adapter's, so it would choose none.
             "--adapter" => once(&mut adapter, args.next().filter(|name| !name.is_empty())?)?,
@@ -113,8 +115,8 @@ fn parse(mut args: impl Iterator<Item = String>) -> Option<Options> {
     };
     // The run joins somewhere in a world it streams, so neither says enough alone.
     let packs = match (directory, region) {
-        (Some(directory), Some(region)) => Some(Packs { directory, region }),
-        (None, None) => None,
+        (Some(directory), Some(region)) => Some(Packs { directory, region, walk: walk.is_some() }),
+        (None, None) if walk.is_none() => None,
         _ => return None,
     };
     let backend = backend.unwrap_or(Backend::DEFAULT);
@@ -209,7 +211,7 @@ mod tests {
     #[test]
     fn packs_and_the_region_joined_are_given_together_and_once() {
         assert_eq!(parsed(&["--shaders", "s"]).expect("the defaults").packs, None);
-        let expected = Packs { directory: "cooked".into(), region: RegionId(7) };
+        let expected = Packs { directory: "cooked".into(), region: RegionId(7), walk: false };
         for args in [
             &["--shaders", "s", "--packs", "cooked", "--region", "7"][..],
             &["--region", "7", "--fixed", "6", "d", "--packs", "cooked", "--shaders", "s"],
@@ -229,6 +231,21 @@ mod tests {
             let args = [&["--shaders", "s"], refused].concat();
             assert!(parsed(&args).is_none(), "{refused:?}");
         }
+    }
+
+    /// `--walk` chooses the walk's game over the packs, in both modes, and is refused without
+    /// them and given twice.
+    #[test]
+    fn the_walk_is_a_game_over_packs_given_once() {
+        let packs = ["--shaders", "s", "--packs", "cooked", "--region", "7"];
+        for mode in [&["--walk"][..], &["--walk", "--fixed", "6", "d"], &["--walk", "--minimised"]]
+        {
+            let given = parsed(&[&packs[..], mode].concat()).and_then(|given| given.packs);
+            assert!(given.expect("packs").walk, "{mode:?}");
+        }
+        assert!(parsed(&["--shaders", "s", "--walk"]).is_none(), "no packs");
+        assert!(parsed(&["--shaders", "s", "--walk", "--packs", "cooked"]).is_none(), "no region");
+        assert!(parsed(&[&packs[..], &["--walk", "--walk"]].concat()).is_none(), "given twice");
     }
 
     /// A region the command line names and the packs' layout does not is refused where the

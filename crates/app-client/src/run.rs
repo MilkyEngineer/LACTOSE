@@ -28,6 +28,7 @@ use lactose_platform::{
     ClientPlatform, MainThread, PixelSize, PresentThread, WindowDesc, WindowReports, event_pump,
     present_thread,
 };
+use lactose_presentation::{RenderClipLoader, RenderRigs, RenderSkeletonLoader};
 use lactose_renderer::{MaterialLoader, MeshLoader, StaticBlockLoader, TextureLoader};
 use lactose_rhi_api::{
     Device, DeviceRequest, Extent, HEAP_SLOTS_DEFAULT, Message, MessageSink, SAMPLERS_DEFAULT,
@@ -40,8 +41,10 @@ use lactose_terrain::{HeightTileLoader, Terrain};
 
 use crate::game::{Frames, Play};
 use crate::present::ClientPresent;
+use crate::reference::walk::Walk;
 use crate::reference::{self, Counts};
 use crate::render::ClientRender;
+use crate::rigs;
 use crate::scene::ClientScene;
 use crate::shaders::{CookedShaders, PipelineCache};
 use crate::stamps::{self, FrameStamp, Stamp};
@@ -51,6 +54,12 @@ pub const LOG_TARGET: &str = "lactose_app_client";
 
 /// The fixed-frame mode's extent: the window's and the target's.
 pub const FIXED_EXTENT: Extent = Extent { width: 512, height: 384 };
+
+/// The fixed-frame mode's extent over the walk. Its reference compares no pixel within a quarter
+/// of a pixel of an edge, and a walker's facets are about a pixel wide at the boom's end at
+/// this extent, and a quarter of that at [`FIXED_EXTENT`], where next to none is left
+/// (`README.md`, "The walk's picture").
+pub const WALK_EXTENT: Extent = Extent { width: 2048, height: 1536 };
 
 /// The fixed-frame mode's fraction: from the second step on, a frame's pair is the last two
 /// ticks stepped, so any fixed fraction is reproducible.
@@ -83,11 +92,11 @@ pub enum Mode {
         /// none (`README.md`, "Stamps").
         stamps: Option<PathBuf>,
     },
-    /// Decision 5.1's fixed-frame mode: `frames` steps at [`FIXED_EXTENT`], each drawn, then
-    /// the last frame dumped into `dump` and held to the CPU reference. Over packs the steps
-    /// are counted once the region joined, and every other region loaded with it, is admitted
-    /// to the scene, so that what the last frame draws does not hang on how long the store
-    /// took; the steps before those draw too.
+    /// Decision 5.1's fixed-frame mode: `frames` steps at [`FIXED_EXTENT`], or at
+    /// [`WALK_EXTENT`] over the walk, each drawn, then the last frame dumped into `dump` and
+    /// held to the CPU reference. Over packs the steps are counted once the region joined, and
+    /// every other region loaded with it, is admitted to the scene, so that what the last frame
+    /// draws does not hang on how long the store took; the steps before those draw too.
     Fixed {
         /// How many steps.
         frames: u32,
@@ -165,6 +174,10 @@ pub struct Packs {
     /// The region the player joins. One the packs' layout does not name fails the run with
     /// `NotFound` before the device is made.
     pub region: RegionId,
+    /// Whether the run's game is the walk's ([`WALK_GAME`](crate::WALK_GAME)), its characters
+    /// posed from the rigs of [`rigs::WALKER`](crate::rigs::WALKER), in place of
+    /// [`PACKS_GAME`](crate::PACKS_GAME).
+    pub walk: bool,
 }
 
 /// What a run did. The four counts of frames that drew are the present side's, in both
@@ -192,6 +205,8 @@ pub struct Outcome {
     /// of the seven slots' colours; over packs, of each static instance of the regions on the
     /// device ([`Reference::surely`](crate::reference::scene::Reference::surely)).
     pub surely: Option<Vec<usize>>,
+    /// The fixed-frame mode's two comparisons over the walk, criterion 5(b).
+    pub walk: Option<Walk>,
     /// Messages the device's validators sent, every device's of the run.
     pub messages: usize,
     /// The recoveries the run made after a lost device ([`DeviceMaker::recoveries`]).
@@ -256,10 +271,19 @@ fn drop_within<T: Send + 'static>(platform: &dyn Platform, value: T, bound: Dura
     !matches!(ended.recv_timeout(bound), Err(mpsc::RecvTimeoutError::Timeout))
 }
 
+/// The extent a fixed-frame run of `options` draws at.
+fn fixed_extent(options: &Options) -> Extent {
+    let walk = options.packs.as_ref().is_some_and(|packs| packs.walk);
+    if walk { WALK_EXTENT } else { FIXED_EXTENT }
+}
+
 /// The window's size as it is made: the fixed-frame mode's extent, or 1280 by 720.
-fn window_size(mode: &Mode) -> PixelSize {
-    match mode {
-        Mode::Fixed { .. } => PixelSize { width: FIXED_EXTENT.width, height: FIXED_EXTENT.height },
+fn window_size(options: &Options) -> PixelSize {
+    match options.mode {
+        Mode::Fixed { .. } => {
+            let Extent { width, height } = fixed_extent(options);
+            PixelSize { width, height }
+        }
         Mode::Paced { .. } => PixelSize { width: 1280, height: 720 },
     }
 }
@@ -309,7 +333,7 @@ pub fn run(options: Options) -> Result<Outcome> {
     checked(&options)?;
     let shaders = CookedShaders::read(&options.shaders, options.backend, options.packs.is_some())?;
     crate::present::set_extra_passes(options.extra_present_passes);
-    let size = window_size(&options.mode);
+    let size = window_size(&options);
     let (main, pump) = event_pump(WindowDesc { title: "LACTOSE".to_owned(), size })?;
     let platform: Arc<dyn Platform> = Arc::new(ClientPlatform::new());
     let executor =
@@ -410,7 +434,7 @@ pub fn wire(
     device: &Arc<dyn Device>,
     swapchain: Box<dyn Swapchain>,
     shaders: &CookedShaders,
-    scene: Option<&ClientScene>,
+    scene: Option<&ClientScene<'_>>,
     play: Play,
     readback: Option<Extent>,
 ) -> Result<Wired> {
@@ -446,7 +470,7 @@ fn sides(
     device: &Arc<dyn Device>,
     swapchain: Box<dyn Swapchain>,
     shaders: &CookedShaders,
-    scene: Option<&ClientScene>,
+    scene: Option<&ClientScene<'_>>,
     input: &Arc<LatestSample>,
     readback: Option<Extent>,
 ) -> Result<Sides> {
@@ -564,7 +588,7 @@ pub fn recover(
     lost: Lost,
     devices: &mut DeviceMaker<'_>,
     shaders: &CookedShaders,
-    scene: Option<&ClientScene>,
+    scene: Option<&ClientScene<'_>>,
     readback: Option<Extent>,
 ) -> core::result::Result<(Wired, Arc<dyn Device>), Unrecovered> {
     let started = Instant::now();
@@ -617,7 +641,8 @@ pub fn recover(
 
 /// The loaders of a client's store: [`lactose_app::simulation_loaders`], then the
 /// renderer's mesh, material, texture and static block loaders and the terrain's height
-/// tile loader, so that a region's set loads whole for the simulation and for the scene.
+/// tile loader, so that a region's set loads whole for the simulation and for the scene; and
+/// the presentation's two, of the assets [`rigs`](crate::rigs) asks for.
 #[must_use]
 pub fn client_loaders() -> Vec<ErasedLoader> {
     let mut loaders = lactose_app::simulation_loaders();
@@ -627,6 +652,8 @@ pub fn client_loaders() -> Vec<ErasedLoader> {
         ErasedLoader::new(TextureLoader),
         ErasedLoader::new(StaticBlockLoader),
         ErasedLoader::new(HeightTileLoader),
+        ErasedLoader::new(RenderSkeletonLoader),
+        ErasedLoader::new(RenderClipLoader),
     ]);
     loaders
 }
@@ -668,25 +695,32 @@ fn drive(
     let mut outcome = Outcome::default();
     let io = Io::start(&**platform, IoConfig::for_platform(&**platform))?;
     // The world and what feeds it: over the cooked pack set (D136), every pack mounted before
-    // the store is asked for anything, or the sketch, which has no store.
+    // the store is asked for anything, or the sketch, which has no store. Over the walk, its
+    // characters' rigs beside them.
     let play = match &options.packs {
-        None => Play::sketch(),
+        None => Play::sketch().map(|play| (play, None)),
         Some(packs) => {
             Store::new(executor.clone(), io.clone(), client_loaders()).and_then(|store| {
                 for pack in listed(executor, &io, &packs.directory)? {
                     executor.block_on(store.mount(pack))?;
                     outcome.packs += 1;
                 }
-                Play::over_packs(cooked_world(executor, Arc::new(store))?, packs.region)
+                let store = Arc::new(store);
+                if !packs.walk {
+                    let play = Play::over_packs(cooked_world(executor, store)?, packs.region)?;
+                    return Ok((play, None));
+                }
+                let rigs = rigs::load(executor, &store, &[rigs::WALKER])?;
+                Ok((Play::walk(cooked_world(executor, store)?, packs.region)?, Some(rigs)))
             })
         }
     };
-    let ran = play.and_then(|play| {
+    let ran = play.and_then(|(play, rigs)| {
         let messages = Arc::new(Messages::default());
         let cache = PipelineCache::at(&options.cache);
         // A window reported empty at its making is swapchained at the size it was asked
         // for, and the first frame's extent resizes it.
-        let asked = window_size(&options.mode);
+        let asked = window_size(options);
         let fallback = Extent { width: asked.width, height: asked.height };
         let backend = options.backend;
         let first_reports = Cell::new(None);
@@ -740,6 +774,7 @@ fn drive(
             swapchain,
             shaders,
             play,
+            rigs.as_ref(),
             &cache,
             reports,
             options,
@@ -780,13 +815,16 @@ fn run_on(
     swapchain: Box<dyn Swapchain>,
     shaders: &CookedShaders,
     play: Play,
+    rigs: Option<&RenderRigs>,
     cache: &PipelineCache,
     reports: WindowReports,
     options: &Options,
 ) -> Result<Outcome> {
     let mut outcome = Outcome::default();
-    let readback = matches!(options.mode, Mode::Fixed { .. }).then_some(FIXED_EXTENT);
-    let scene = options.packs.as_ref().map(|_| &ClientScene::PACKS);
+    let extent = fixed_extent(options);
+    let readback = matches!(options.mode, Mode::Fixed { .. }).then_some(extent);
+    let scene = options.packs.as_ref().map(|_| ClientScene { rigs, ..ClientScene::PACKS });
+    let scene = scene.as_ref();
     let made = Arc::clone(device.as_ref().expect("`drive` made the device"));
     let Wired { shown, present, frames, input, .. } =
         wire(executor, &**executor.platform(), &made, swapchain, shaders, scene, play, readback)?;
@@ -796,7 +834,8 @@ fn run_on(
     let ran = match &options.mode {
         Mode::Fixed { frames: steps, .. } => {
             let joined = options.packs.as_ref().map(|packs| packs.region);
-            let (made, steps) = (&*made, *steps);
+            let made = &*made;
+            let steps = (*steps, extent);
             fixed_frames(executor, main, made, shown, &input, frames, joined, steps, &mut outcome)
         }
         Mode::Paced { seconds, scale, minimised, stamps: path } => {
@@ -937,6 +976,9 @@ fn log_scene(render: &dyn RenderSide) {
     if let Some(lights) = render.light_stats() {
         info(&lights);
     }
+    if let Some(characters) = render.character_stats() {
+        info(&characters);
+    }
     if let Some(terrain) = renderer.feature::<Terrain>() {
         info(&terrain.stats());
         info(&terrain.memory());
@@ -974,10 +1016,10 @@ fn stop_with(executor: &Executor, shown: Shown, error: Error) -> Result<Ended> {
     Ok(Ended { server: Some(server), render: Some(render), error: Some(error) })
 }
 
-/// The fixed-frame mode's steps: one step and its frame at a time, each joined and its point
-/// waited for, so that a region is free at every step and every tick's frame is drawn. A
-/// step that did not draw fails the mode, as does a frame whose point is not reached within
-/// `BOUND`; on every path `exit` is queued as the frames end and the world stopped.
+/// The fixed-frame mode's `steps` steps at `extent`: one step and its frame at a time, each
+/// joined and its point waited for, so that a region is free at every step and every tick's
+/// frame is drawn. A step that did not draw fails the mode, as does a frame whose point is not
+/// reached within `BOUND`; on every path `exit` is queued as the frames end and the world stopped.
 ///
 /// With `joined`, a run over packs, the steps are counted once that region is loaded and the
 /// scene has admitted every region that is: a store answers when its reads end, and a frame
@@ -991,7 +1033,7 @@ fn fixed_frames(
     input: &LatestSample,
     mut frames: Frames,
     joined: Option<RegionId>,
-    steps: u32,
+    (steps, extent): (u32, Extent),
     outcome: &mut Outcome,
 ) -> Result<Ended> {
     let start = Instant::now();
@@ -1032,7 +1074,7 @@ fn fixed_frames(
         let time =
             lactose_app::FrameTime { now: start + TICK_PERIOD * step, fraction: FIXED_FRACTION };
         let stepped =
-            executor.block_on(shown.step(executor, frames.next(tick), time, Some(FIXED_EXTENT)));
+            executor.block_on(shown.step(executor, frames.next(tick), time, Some(extent)));
         let (next, _output, rendered) = match stepped {
             Ok(stepped) => stepped,
             Err(failure) => {
@@ -1115,7 +1157,8 @@ impl Outcome {
 /// records are the sketch's `game_sim::SCENE_ROWS`, and the reference is rasterised from
 /// their placements. With them no record is live, since no row of such a run has a mesh, the
 /// static lines are held to the blocks of the regions on the device, `joined` among them, and
-/// the reference is rasterised from those.
+/// the reference is rasterised from those. Over the walk the live records are its crowd's, held
+/// with the skinning pre-pass and the pixels by [`reference::walk::held`].
 fn compare_last(
     render: &dyn RenderSide,
     joined: Option<RegionId>,
@@ -1132,7 +1175,11 @@ fn compare_last(
     reference::dump(&last, dump)?;
     let invalid = |what: String| Error::new(ErrorKind::InvalidData, what);
     let live = reference::held_to(&last.records, &last.expected)?;
-    let rows = if last.streamed.is_some() { 0 } else { game_sim::SCENE_ROWS as usize };
+    let rows = match &last.streamed {
+        None => game_sim::SCENE_ROWS,
+        Some(streamed) if streamed.crowd.is_some() => game_sim::walk::WALKERS,
+        Some(_) => 0,
+    } as usize;
     if live != rows {
         return Err(invalid(format!("{live} instances are live, not the scene's {rows}")));
     }
@@ -1148,6 +1195,12 @@ fn compare_last(
                 && !streamed.regions.iter().any(|region| region.region == joined)
             {
                 return Err(invalid(format!("region {} is not on the device", joined.0)));
+            }
+            if streamed.crowd.is_some() {
+                let walk = reference::walk::held(&last)?;
+                outcome.counts = Some(walk.counts());
+                outcome.walk = Some(walk);
+                return Ok(());
             }
             if reference::scene::held_to_blocks(streamed)? == 0 {
                 return Err(invalid("no region on the device has an instance".to_owned()));

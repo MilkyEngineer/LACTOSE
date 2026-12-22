@@ -10,25 +10,29 @@
 
 #![forbid(unsafe_code)]
 
+mod characters;
 mod extracted;
 mod game;
 mod present;
 pub mod reference;
 mod render;
+pub mod rigs;
 mod run;
 pub mod scene;
 mod shaders;
 mod stamps;
 
-pub use game::{Frames, GAME, InMemory, PACKS_GAME, Play, REGION};
+pub use characters::CharacterStats;
+pub use game::{Frames, GAME, InMemory, PACKS_GAME, Play, REGION, WALK_GAME};
 pub use present::{ClientPresent, HEAP};
 pub use render::{
-    BOOM, ClientRender, INSTANCES, LastFrame, PROJECTION, RegionLines, StreamedFrame, TARGET_FORMAT,
+    BOOM, CharacterPose, ClientRender, CrowdFrame, INSTANCES, LastFrame, PROJECTION, RegionLines,
+    SkinCounts, StreamedFrame, TARGET_FORMAT,
 };
 pub use run::{
     Backend, DeviceMaker, FIXED_EXTENT, FIXED_FRACTION, FIXED_SAMPLE, LOG_TARGET, Lost, Mode,
-    Options, Outcome, Packs, PresentBarrier, RECOVERIES, Unrecovered, Wired, client_loaders,
-    recover, run, wire,
+    Options, Outcome, Packs, PresentBarrier, RECOVERIES, Unrecovered, WALK_EXTENT, Wired,
+    client_loaders, recover, run, wire,
 };
 pub use scene::{ClientScene, SceneTerrain};
 pub use shaders::{CookedPair, CookedShaders, PipelineCache, SceneStages};

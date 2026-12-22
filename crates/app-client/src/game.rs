@@ -1,9 +1,9 @@
 //! What the client shows: the sketch, `game-sim`'s registration with the scene's session
 //! applier over one region's content in memory; or, over cooked packs, the same registration
-//! with the game's own sessions; and the frames that join one player. As in the headless
-//! binary, the registration values are the binary's, since a game crate may name neither
-//! `lactose-app` nor `lactose-persist`, and they pass no setup and no migration function
-//! (architecture section 8.1).
+//! with the game's own sessions, or with the walk's beside it; and the frames that join one
+//! player. As in the headless binary, the registration values are the binary's, since a game
+//! crate may name neither `lactose-app` nor `lactose-persist`, and they pass no setup and no
+//! migration function (architecture section 8.1).
 
 use std::sync::Arc;
 
@@ -25,6 +25,14 @@ static GAME_SIM: CrateRegistration = CrateRegistration {
     migrations: None,
 };
 
+static GAME_SIM_WALK: CrateRegistration = CrateRegistration {
+    name: "game-sim walk",
+    types: game_sim::walk::register_types,
+    setup: None,
+    systems: game_sim::walk::register_systems,
+    migrations: None,
+};
+
 /// `game-sim` with [`game_sim::scene`] as its session applier: the join of the first frame
 /// spawns the seven rows that orbit.
 pub static GAME: Game =
@@ -34,6 +42,16 @@ pub static GAME: Game =
 /// spawns the player's claimed and anchored row, so that the regions about the player load.
 pub static PACKS_GAME: Game =
     Game { name: "packs", crates: &[GAME_SIM], order: None, sessions: Some(game_sim::sessions) };
+
+/// The game of a run over the walk's packs: `game-sim`'s sketch, whose row the join spawns, and
+/// its walk, with [`game_sim::walk::sessions`], whose first join in a region spawns the crowd,
+/// its lights and the camera's target there: what criterion 5(a)'s test records.
+pub static WALK_GAME: Game = Game {
+    name: "walk",
+    crates: &[GAME_SIM, GAME_SIM_WALK],
+    order: None,
+    sessions: Some(game_sim::walk::sessions),
+};
 
 /// The region the scene runs in.
 pub const REGION: RegionId = RegionId(1);
@@ -157,6 +175,21 @@ impl Play {
     ///
     /// `NotFound` for a `region` the layout does not name.
     pub fn over_packs(cooked: CookedWorld, region: RegionId) -> Result<Self> {
+        Self::streamed(&PACKS_GAME, cooked, region)
+    }
+
+    /// [`over_packs`](Self::over_packs) with [`WALK_GAME`], over packs that hold the walk's
+    /// scene and its simulation assets. The regions loaded are those about the player, who
+    /// joins the walkers' own.
+    ///
+    /// # Errors
+    ///
+    /// `NotFound` for a `region` the layout does not name.
+    pub fn walk(cooked: CookedWorld, region: RegionId) -> Result<Self> {
+        Self::streamed(&WALK_GAME, cooked, region)
+    }
+
+    fn streamed(game: &'static Game, cooked: CookedWorld, region: RegionId) -> Result<Self> {
         if !cooked.layout.entries().iter().any(|entry| entry.region == region.0) {
             return Err(Error::new(
                 ErrorKind::NotFound,
@@ -166,6 +199,6 @@ impl Play {
         let mut world = WorldConfig::shown();
         let atlas = RegionAtlas::from_layout(&cooked.layout)?;
         world.regions = RegionControl::Anchored { atlas, pinned: Default::default() };
-        Ok(Self { game: &PACKS_GAME, world, cooked, frames: Frames::joined(region) })
+        Ok(Self { game, world, cooked, frames: Frames::joined(region) })
     }
 }

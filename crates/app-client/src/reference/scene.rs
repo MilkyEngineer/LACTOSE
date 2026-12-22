@@ -9,8 +9,8 @@ use std::collections::HashMap;
 use lactose_asset_api::{Asset, AssetHandle, AssetId, AssetVersion};
 use lactose_core::Result;
 use lactose_renderer::{
-    GBufferTexel, InstancePlace, LightHeader, LightSet, Material, MaterialRecord, Mesh, Pipeline,
-    SceneInstance, StaticBlock, SurfaceInput, ViewData,
+    GBufferTexel, InstancePlace, LightHeader, LightRecord, LightSet, Material, MaterialRecord,
+    Mesh, Pipeline, SceneInstance, StaticBlock, SurfaceInput, SurfaceSample, ViewData,
 };
 use lactose_rhi_api::Extent;
 use lactose_terrain::HeightTile;
@@ -94,7 +94,7 @@ pub fn rasterise(triangles: &[Triangle], extent: Extent) -> Result<Vec<Cover>> {
 
 /// Where `centre` meets the plane of `triangle`, number `at`: the weights in the window,
 /// each over its corner's `w`, made to sum to one.
-fn hit(at: usize, triangle: &Triangle, centre: [f64; 2]) -> Hit {
+pub(super) fn hit(at: usize, triangle: &Triangle, centre: [f64; 2]) -> Hit {
     let [a, b, c] = triangle.window;
     let area = window_area(&triangle.window);
     let window = [[centre, b, c], [a, centre, c], [a, b, centre]];
@@ -113,10 +113,8 @@ struct Surface {
     back: bool,
 }
 
-/// The bytes of `surface` at `hit` of `pixel`, by the renderer's public functions: the
-/// material's sample, packed into the G-buffer and read back from it, lit at the point the
-/// lighting stage rebuilds, and encoded for the display. The frame is lit by
-/// `LightSet::NONE`: no light, no ambient radiance and an exposure of one.
+/// The bytes of `surface` at `hit` of `pixel`, lit by `LightSet::NONE`: no light, no ambient
+/// radiance and an exposure of one.
 fn shade(
     surface: &Surface,
     hit: &Hit,
@@ -124,8 +122,24 @@ fn shade(
     extent: Extent,
     pixel: [u32; 2],
 ) -> Result<[u8; 4]> {
+    let mut sample = sample_of(&surface.material, &surface.normals, hit.weights);
+    if surface.back {
+        sample.normal = sample.normal.map(|c| -c);
+    }
+    let LightSet { ambient, exposure, .. } = LightSet::NONE;
+    let header = LightHeader { count: 0, ambient, exposure };
+    display(&sample, hit.w, view, extent, pixel, &header, &[])
+}
+
+/// The sample of `material`, its textures the renderer's defaults, where the corners' `normals`
+/// have `weights`: the front face's.
+pub(super) fn sample_of(
+    material: &MaterialRecord,
+    normals: &[[f64; 3]; 3],
+    weights: [f64; 3],
+) -> SurfaceSample {
     let normal: [f64; 3] = core::array::from_fn(|axis| {
-        surface.normals.iter().zip(hit.weights).map(|(normal, weight)| normal[axis] * weight).sum()
+        normals.iter().zip(weights).map(|(normal, weight)| normal[axis] * weight).sum()
     });
     let length = normal.iter().map(|c| c * c).sum::<f64>().sqrt();
     // What the default textures sample: white, and the flat normal, which reads neither
@@ -137,18 +151,27 @@ fn shade(
         emissive: [1.0; 3],
         frame: [[0.0; 3], [0.0; 3], normal.map(|c| (c / length) as f32)],
     };
-    let mut sample = surface.material.sample(&input);
-    if surface.back {
-        sample.normal = sample.normal.map(|c| -c);
-    }
-    let texel = GBufferTexel::pack(&sample, [0.0; 2], hit.w as f32);
+    material.sample(&input)
+}
+
+/// The bytes of a pixel whose surface is `sample` at the clip `w`, by the renderer's public
+/// functions: the sample packed into the G-buffer and read back from it, lit by `records` under
+/// `header` at the point the lighting stage rebuilds, and encoded for the display.
+pub(super) fn display(
+    sample: &SurfaceSample,
+    w: f64,
+    view: &ViewData,
+    extent: Extent,
+    pixel: [u32; 2],
+    header: &LightHeader,
+    records: &[LightRecord],
+) -> Result<[u8; 4]> {
+    let texel = GBufferTexel::pack(sample, [0.0; 2], w as f32);
     let read = texel
         .surface()
         .ok_or_else(|| invalid(format!("pixel {pixel:?} packs a texel that holds no surface")))?;
     let point = view.surface_point(extent, pixel, texel.distance);
-    let LightSet { ambient, exposure, .. } = LightSet::NONE;
-    let header = LightHeader { count: 0, ambient, exposure };
-    Ok(header.display(read.lit(point, view, &header, &[])))
+    Ok(header.display(read.lit(point, view, header, records)))
 }
 
 /// The reference of one frame.
@@ -162,10 +185,10 @@ pub struct Reference {
 }
 
 /// One region's assets by their ID.
-struct Assets<'a>(&'a RegionLines);
+pub(super) struct Assets<'a>(pub(super) &'a RegionLines);
 
 impl Assets<'_> {
-    fn get<T: Asset>(&self, id: AssetId) -> Result<AssetHandle<T>> {
+    pub(super) fn get<T: Asset>(&self, id: AssetId) -> Result<AssetHandle<T>> {
         let handle = self.0.assets.iter().find(|handle| handle.id() == id);
         handle.and_then(|handle| handle.clone().downcast::<T>().ok()).ok_or_else(|| {
             let (region, id) = (self.0.region.0, id.to_bits());
@@ -368,7 +391,7 @@ fn faces_away(points: &[[f32; 3]; 3], eye: [f32; 3]) -> bool {
 
 /// The record the material table holds of `material`, its texture words left zero: what
 /// `MaterialRecord::sample` reads of it. `None` for a material with a texture.
-fn record_of(material: &Material) -> Option<MaterialRecord> {
+pub(super) fn record_of(material: &Material) -> Option<MaterialRecord> {
     material.textures.iter().all(Option::is_none).then_some(MaterialRecord {
         base_colour: material.base_colour,
         emissive: material.emissive,

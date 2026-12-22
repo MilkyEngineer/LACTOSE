@@ -3,9 +3,13 @@
 //! device's scatter wrote held to those placements exactly, and the target's pixels held to
 //! the reference at a quarter of a pixel's margin. `lactose-renderer`'s device test, "The
 //! CPU reference", is the same method on its own scenes. A frame over the GPU scene, which
-//! draws cooked meshes and no triangle of the renderer's own, has its reference in [`scene`].
+//! draws cooked meshes and no triangle of the renderer's own, has its reference in [`scene`],
+//! and one of the walk, whose characters are skinned on the device and stand on its terrain
+//! under its lights, in [`walk`] and [`skin`].
 
 pub mod scene;
+pub mod skin;
+pub mod walk;
 
 use std::fmt::Write as _;
 use std::path::Path;

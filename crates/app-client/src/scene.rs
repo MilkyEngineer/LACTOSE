@@ -5,6 +5,7 @@
 //! the walker lit by 16 lights; `terrain`, sixteen regions of one tile each; and `reduced`,
 //! 64 static quads.
 
+use lactose_presentation::RenderRigs;
 use lactose_renderer::{HeapLayout, Pipeline, SceneDesc};
 use lactose_terrain::TerrainSurface;
 
@@ -13,7 +14,7 @@ use lactose_terrain::TerrainSurface;
 /// which are [`CookedShaders::scene`](crate::CookedShaders::scene)'s. A value a recovery uses
 /// again on each new device.
 #[derive(Clone, Copy, Debug)]
-pub struct ClientScene {
+pub struct ClientScene<'a> {
     /// The slots of dynamic instances, `RendererDesc::instances`, and as many rows a frame.
     pub instances: u32,
     /// The GPU scene. Its `shaders` are not read.
@@ -22,6 +23,9 @@ pub struct ClientScene {
     pub lights: u32,
     /// The terrain.
     pub terrain: SceneTerrain,
+    /// The rigs the frame's characters are posed from, or `None` for a scene of none, whose
+    /// frames pose nothing. The render side holds a table of its own.
+    pub rigs: Option<&'a RenderRigs>,
 }
 
 /// The terrain of a [`ClientScene`]: `TerrainDesc` without its stages and its target.
@@ -127,7 +131,7 @@ pub const TILE_STAGING: u32 = 4;
 pub const TERRAIN_SURFACE: TerrainSurface =
     TerrainSurface { base_colour: [0.064_803_265, 0.116_970_666, 0.039_546_236], roughness: 0.875 };
 
-impl ClientScene {
+impl ClientScene<'static> {
     /// The client's scene: what a run over cooked packs is made with.
     pub const PACKS: Self = Self {
         instances: DYNAMIC_INSTANCES,
@@ -165,5 +169,6 @@ impl ClientScene {
             staging: TILE_STAGING,
             surface: TERRAIN_SURFACE,
         },
+        rigs: None,
     };
 }

@@ -154,7 +154,7 @@ struct Recovering {
     said: Arc<Said>,
     devices: DeviceMaker<'static>,
     shaders: CookedShaders,
-    scene: Option<ClientScene>,
+    scene: Option<ClientScene<'static>>,
     readback: Option<Extent>,
     /// The run's reference to its device, which [`Lost`] carries.
     device: Option<Arc<dyn Device>>,
@@ -176,7 +176,7 @@ impl Recovering {
         capabilities: Capabilities,
         readback: Option<Extent>,
         fail_at: Option<usize>,
-        scene: Option<ClientScene>,
+        scene: Option<ClientScene<'static>>,
         play: Play,
     ) -> Self {
         let said = Arc::new(Said::default());
@@ -195,7 +195,7 @@ impl Recovering {
         made: Rc<RefCell<Made>>,
         said: Arc<Said>,
         shaders: CookedShaders,
-        scene: Option<ClientScene>,
+        scene: Option<ClientScene<'static>>,
         play: Play,
         readback: Option<Extent>,
     ) -> Self {
@@ -623,7 +623,7 @@ fn lit() -> Box<dyn SessionApplier> {
 /// [`LIT_GAME`] over `packs.rs`'s ground, cooked in memory and mounted at `name`, its two
 /// regions pinned, each with a block and a tile, and its stream in lockstep, so that a region
 /// is loaded at the same tick in every run.
-fn grounded(name: &str) -> (Executor, ClientScene, Play) {
+fn grounded(name: &str) -> (Executor, ClientScene<'static>, Play) {
     let executor = start_executor(workers()).expect("an executor");
     let (cooked, _io) = cooked_scene(&executor, ground(), &directory(name));
     let regions = [[0, 0], [1, 0]].map(|cell| region_at(&cooked, cell));

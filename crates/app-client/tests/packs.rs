@@ -246,7 +246,7 @@ struct Alone {
 }
 
 impl Alone {
-    fn new(scene: &ClientScene, readback: Option<Extent>) -> Self {
+    fn new(scene: &ClientScene<'_>, readback: Option<Extent>) -> Self {
         let executor = start_executor(workers()).expect("an executor");
         let (inner, _control, _said) = null_device(SCENE_LEAST);
         let watch = Arc::new(Watch::default());

@@ -29,3 +29,4 @@ mod streaming;
 mod support;
 mod timing;
 mod upload;
+mod walk;
