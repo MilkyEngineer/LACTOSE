@@ -24,7 +24,7 @@ and the wiring, and `main` calls it, so that criterion 3(c)'s recorded test link
 | `Play`, `Frames` | What a run shows and what feeds it: the game, the `WorldConfig`, the `CookedWorld` and the input of each tick. `Play::sketch` is the run without packs, and `Play::over_packs` the run over them, player 1 joining in the region it is given, which it refuses `NotFound` where the layout does not name it. One value a run is made from, each constructor giving the four that belong together. Nothing holds them to it: the fields are public, for a test's own game or world, and `wire` takes the scene apart from it |
 | `GAME`, `InMemory`, `REGION` | The run without packs: `game-sim`'s registration with `game_sim::scene` as its sessions, so a join spawns the scene's seven orbiting rows. The bundle of one region, an empty baseline and one asset, built in memory with its table pinned against a published set of the binary's own, which the first tick's input carries with player 1's join. The world is `Directed` over `CookedWorld::empty()` and streams nothing |
 | `PACKS_GAME` | The run over packs: the same registration with `game_sim::sessions`, whose join spawns the player's claimed and anchored row, so that the regions about the player load. The world is `Anchored` over the atlas of the packs' layout, with nothing pinned |
-| `WALK_GAME` | The run over packs with `--walk`: `game-sim`'s registration and its walk's, with `game_sim::walk::sessions`, whose first join in a region spawns the crowd, its lights and the camera's target there. It is the game criterion 5(a)'s test records, and `Play::walk` is `Play::over_packs` with it ("The walk") |
+| `WALK_GAME` | The run over packs with `--walk`: `game-sim`'s registration and its walk's, with `game_sim::walk::sessions`, whose first join in a region spawns the crowd, its lights and the camera's target there. It is the game criterion 5(a)'s test records, and `Play::walk` is `Play::over_packs` with it ("The walk"). `Play::walk_fixed` is the same for the fixed-frame mode, its regions pinned and its join held for them until a tick `WALK_JOIN` divides (`Frames::held`, `Frames::settled`; "The walk's picture") |
 | `rigs` | `CharacterRig`, a character's machine, mesh, render skeleton and render clips by their assets' names; `WALKER`, the walker's; and `load`, which reads the assets from a store into the `RenderRigs` a `ClientScene` lends ("The rigs") |
 | `CharacterStats` | What a render side with rigs did with its characters: the last frame's `PoseCounts` and `HandOver`, and the palettes there was no room for over every frame |
 | `ClientScene`, `SceneTerrain`, `scene` | What the scene of a run over packs is made with: the instances, the `SceneDesc`, the lights, and the terrain's side, pools and one surface. `ClientScene::PACKS` is the binary's, and `scene` names each number of it ("The scene of a run over packs"). Its `rigs` are `None` there, and `run` gives the walk's |
@@ -270,32 +270,67 @@ or no step between neighbours, across and down, that a shift by a pixel would sh
 
 **The extent** is `WALK_EXTENT`, 2048 by 1536, where the other fixed frames are 512 by 384. At the
 boom's 48 metres a walker's facets are about a pixel wide there, and a quarter of that at 512 by
-384, where the margin leaves next to nothing. The last frame of the gate's 150, on the M1 on 22
-December 2026:
+384, where the margin leaves next to nothing.
 
-| | Metal | MoltenVK | KosmicKrisp |
-|---|---|---|---|
-| position, worst of 32 units | 5.98 | 5.98 | 5.98 |
-| normal, worst of 48 units | 3.81 | 3.81 | 3.81 |
-| normals left out | 0 | 0 | 0 |
-| pixels compared on the terrain | 2,437,687 | 2,437,783 | 2,437,758 |
-| on walkers | 627 | 633 | 632 |
-| on the clear colour | 360,151 | 360,151 | 360,151 |
-| within the margin | 347,263 | 347,161 | 347,187 |
-| at one depth | 0 | 0 | 0 |
-| walkers with a pixel compared | 82 | 80 | 79 |
-| worst channel, of 2 | 1 | 1 | 1 |
+**The instant.** The crowd's schedule starts at the world's first tick and repeats after
+`WALK_SCHEDULE`, 1,200, and the join spawns the crowd, so what the last frame shows hangs on
+the join's tick alone. In this mode the join is therefore held (`Play::walk_fixed`): every region
+of the layout is pinned, so that they load with no player, and player 1 joins at the first tick
+`WALK_JOIN`, 60, divides at which all of them are on the scene. The frames are counted from it.
+On the M1 the sixteen are there after 12 to 24 steps, so the join is at tick 60 and each run
+compares one and the same frame; on a machine that needs more than 60 it is another of twenty.
+`Outcome::joined` says which, the join's tick within the schedule. The reference is the host's
+alone, and so are its counts, so a run with `joined: Some(60)` and other counts than these has
+another picture. The last frame of the gate's 150, on the M1 on 22 December 2026, the same figures
+under native Metal, MoltenVK and KosmicKrisp:
 
-In three more runs of 150 frames, by hand on Metal the same day, 153 or 154 of the 256 were walking
-in the frame compared, 23 or 24 stood idle and 79 waved, and 23 or 24 of them were between two
-clips. How many steps the regions take to load moves that frame's tick, and the counts with it.
+| | |
+|---|---|
+| position, worst of 32 units | 5.98 |
+| normal, worst of 48 units | 3.81 |
+| normals left out | 0 |
+| pixels compared on the terrain | 2,437,026 |
+| on walkers | 632 |
+| on the clear colour | 360,151 |
+| within the margin | 347,919 |
+| at one depth | 0 |
+| walkers with a pixel compared | 77 |
+| worst channel, of 2 | 1 |
+
+In it 153 of the 256 walk, 24 stand and 79 wave, 22 of them between two clips.
+
+The floors hold at all twenty: `tests/walk.rs` runs the walk to each on the host and counts what
+the reference holds (`the_picture_holds_enough_at_every_instant_a_run_may_end_on`, ignored, about
+seven minutes, by hand where the walk's layout, its camera or the extent changes: `cargo test -p
+lactose-app-client --test integration -- --ignored --nocapture walk::the_picture_holds`). The least
+of each count, with the join it is at:
+
+| | Least | Joined at |
+|---|---|---|
+| walkers with a pixel compared, `SEEN` 64 | 74 | 180 |
+| pixels on walkers | 526 | 1,080 |
+| pixels on the terrain | 2,434,396 | 780 |
+| pixels on the clear colour | 360,151 | each |
+| pixels of the walker with the most | 31 | 480 |
+| walkers that walk | 151 | 300, 600, 900, 1,200 |
+| that stand | 23 | 180, 480, 780, 1,080 |
+| that wave | 75 | 120, 420, 720, 1,020 |
+| between two clips | 22 | 60, 180 and every 300 after each |
+
+**What the pin gives up.** The walk held here never joins while its region loads. The paced
+`--walk` does: its join is in the first tick's input, the world holds it until the region is
+there, and the crowd appears over a scene that is still filling. On null
+`a_crowd_past_its_palettes_is_counted_and_said_once` runs that game, `Play::walk`, to a whole
+crowd. On a device the fixed run over packs without `--walk`, criterion 1(c)'s, joins while its
+regions load, with no crowd. A walk joined while it loads is run on a device by hand alone: no
+gate runs the paced `--walk`.
 
 **What the picture can hide.** Most of a walker's pixels are within the margin of an edge, others
-of the 256 are outside the frame, and only about 80 have a pixel compared. So the picture does not
-say of each walker that it is drawn. Tried on the host's own image, one walker at a time, it
-refuses a frame with that walker left out for 82 of the 256, and one with it in the next walker's
-palette for 29, since many neighbours are in nearly one pose. Every palette one walker off it
-refuses, at 5,653 pixels of the terrain and 394 of the walkers. What it cannot see of one walker
+of the 256 are outside the frame, and only 77 have a pixel compared. So the picture does not say
+of each walker that it is drawn. Tried on the host's own image, one walker at a time, it refuses a
+frame with that walker left out for 76 of the 256, and one with it in the next walker's palette for
+47, since many neighbours are in nearly one pose. Every palette one walker off it
+refuses, at 127 pixels of the terrain and 143 of the walkers. What it cannot see of one walker
 the vertices do: each of the 256 is held whole, and one without its palette, or with another's, is
 refused there.
 
@@ -420,22 +455,23 @@ well ends with an error that says both.
 
 Over packs, the `FRAMES` steps are counted once the region joined is loaded and the scene has
 admitted every region that is, within the same ten seconds, since a store answers when its
-reads end. A run that waits past them ends with an error that names the regions not on the
-scene, the one joined or another; the log holds the cause, a load that failed or an admission
-refused. With `--walk` the last frame is held as "The walk's picture" says. Without it the frame
-has no dynamic instance, no row of such a run having a mesh, and is held in three steps. The
-line the device holds of each static instance, copied out behind the frame, is what the
-region's block says an arrival writes, bit for bit, each live, with one index for a mesh and
-no two meshes' the same (`reference::scene::held_to_blocks`); the region joined is among
-them. The reference places every triangle of every instance by that line and the frame's
-latched view, rasterises them in 64-bit floats, the nearest first where they overlap, and
-shades each pixel by the renderer's own functions: the material's sample packed into the
-G-buffer and read back, lit by no light, and encoded for the display. And every pixel is
-held to it by the same `MARGIN` and `compare`, each instance surely drawn somewhere. What
-the reference does not draw it refuses, and draws no picture without it: a light, a height
-tile, a texture, a mesh with bones or a second level, a pipeline that tests alpha or
-deforms, a triangle of a pixel or less, a vertex outside the depth range, and two triangles
-a pixel lies inside too near in depth to order.
+reads end. Over the walk they are counted from the player's join, which waits for all of the
+layout's regions ("The walk's picture"). A run that waits past the ten seconds ends with an
+error that names the regions not on the scene, the one joined or another; the log holds the
+cause, a load that failed or an admission refused. With `--walk` the last frame is held as "The
+walk's picture" says. Without it the frame has no dynamic instance, no row of such a run having
+a mesh, and is held in three steps. The line the device holds of each static instance, copied
+out behind the frame, is what the region's block says an arrival writes, bit for bit, each live,
+with one index for a mesh and no two meshes' the same (`reference::scene::held_to_blocks`); the
+region joined is among them. The reference places every triangle of every instance by that line
+and the frame's latched view, rasterises them in 64-bit floats, the nearest first where they
+overlap, and shades each pixel by the renderer's own functions: the material's sample packed
+into the G-buffer and read back, lit by no light, and encoded for the display. And every pixel
+is held to it by the same `MARGIN` and `compare`, each instance surely drawn somewhere. What the
+reference does not draw it refuses, and draws no picture without it: a light, a height tile, a
+texture, a mesh with bones or a second level, a pipeline that tests alpha or deforms, a triangle
+of a pixel or less, a vertex outside the depth range, and two triangles a pixel lies inside too
+near in depth to order.
 
 ## Rules a caller should know
 
@@ -541,7 +577,7 @@ Threads are numbered as each first stamps. A record is a frame's job from its st
 | Criterion 3(c) | `tests/recorded.rs`, `a_shown_world_on_null_hashes_as_the_world_unshown`, listed in `[harness]` with its `::physics` stream: 48 steps of the scene on `lactose-rhi-null` with one queue, through drawn, hidden and held frames and the extent going E1, hidden, E2, E1, each step beside the same world built by `build_server` and stepped by `Server::step`; the hashes are equal at every tick, and the shown world's, with its physics snapshot's, are recorded under the runner's session |
 | The run on null | `tests/null.rs`, on one queue and on several, through a device and a swapchain that note every refusal: the extent E1, hidden, E2 and E1 again, every frame drawn and queued; presents stalled over E1, E2 and E1 again, which holds frames on one queue and drops them with a present queue of its own, and sheds none, since null reports no display time; the stall let go and frames queued again; nothing refused but the presents and resizes null holds as pending past the stall, and no message. A step whose name is asserted waits until every present call so far has made its last swapchain call and then for a no-op queued on the present lane behind them, which runs once each has been replied to (`Run::settled`), so no name rests on a pace. With every second present call's acquire answered with no image, so that the call makes no submit and, on several queues, its target's release meets no acquire, the frames that draw that target again take it back from `Undefined` and null refuses nothing (verification row 230), each step settled so every frame but the hidden one is queued. Every target the render side made, at E1, E2 and E1 again, is destroyed (`retired-never-destroyed`); with the make of the new target at the change to E2 refused, that frame is torn, every later one drawn, and every target made destroyed, nothing refused (`r3-m3-slot-kept`, the retired image left in its slot). With every present's read kept pending until a wait sees it, on each layout, each frame that takes a target back waits for its last read, and null refuses nothing (`render-no-ready`). With the fixed-frame mode's readback at E1, the last frame's placements, those extract handed the renderer, hold the scene's seven instances (`scene-six-rows`, a join suppressed), and a last frame at E2 reads none (`readback-any-extent`); null runs no shader, so the device run holds the records to them. A clean shutdown logs no warning on any thread, its capture the process's subscriber (the renderer's drop's wait restored fails it, and a present side's `close` that destroys its timeline twice, which warns on the present thread). A lost device ends the next step with `DeviceLost`, and what the failure kept shuts down. A frame that waits for a region and one torn by a refused submit are not reached here, since null's control offers a loss and a stall of presents alone. `tests/packs.rs` reaches both, through a device that holds the timelines and refuses a frame's submit (`a_staging_slot_and_a_region_wait_for_the_frame_that_reads_them`, `a_torn_frame_s_tiles_are_carried_again`), and `lactose-app`'s `tests/frame/states.rs` drives both over a scripted render side |
 | A run over packs on null | `tests/packs.rs`, on `lactose-rhi-null` through a device that notes each pass, draw, copy and submit, over scenes cooked by the test and mounted with `client_loaders`. Over `terrain` the world `Anchored` admits the sixteen regions about the player, the frame's passes are the G-buffer's and the lighting's, and the terrain's draw is in the geometry pass (`the_regions_about_the_player_are_drawn_with_their_tiles`). With every timeline held where it was, the frame after the one that reads the staging slots carries no tile and the one after that waits for a region, so the point of a frame's submit reaches the terrain and the renderer (`a_staging_slot_and_a_region_wait_for_the_frame_that_reads_them`: `terrain-point-one`, `renderer-point-one`). Over `reduced` with a second region and ground under both, a frame refused its submit is torn, and the terrain carries the tiles it held again (`a_torn_frame_s_tiles_are_carried_again`); and with the render side alone, offered those two regions as the driver offers them: an admission answers the bytes of the block and of the tile (`an_admission_answers_the_bytes_of_the_block_and_of_the_tile`); a region released leaves the terrain with the renderer (`a_released_region_s_tile_leaves_the_terrain`), and one the renderer refuses leaves no tile (`a_region_the_renderer_refuses_leaves_no_tile`); the empty submit that gives a frame a region after torn ones reaches the terrain (`the_empty_submit_after_torn_frames_reaches_the_terrain`); and a last frame that drew a part of a region is refused (`a_last_frame_is_refused_while_a_region_has_bytes_to_come`). The static lines read back are the block's, the region is the one `cargo xtask gpu --client` names, and the reference surely draws each of the 64 instances (`the_reduced_scene_s_lines_are_its_block_s_and_its_reference_draws_every_instance`). The bytes handed to the lights' buffer are the world's lights in their keys' order, a moving one where the frame's fraction puts it between two ticks (`a_world_s_lights_are_handed_to_the_frame_in_their_keys_order`). The reference refuses each thing it does not draw, and its rasteriser keeps the nearer of two triangles and refuses a tie. Null runs no shader: the pixels are the device's row below |
-| The walk on null | `tests/walk.rs`, over the scene `walkers` and the walker's simulation pack, on `lactose-rhi-null`: every walker posed at the frame's fraction, its palette the one a second pose of the same pair gives and neither end's, handed over and skinned in its frame, with sixteen lights lit (`every_walker_is_posed_at_the_frame_s_fraction_and_skinned_in_its_frame`); each clip of the rig table its state's; a rig that is not in a pack, does not load or does not fit refused by its names; the camera 48 metres from the rig's target; a crowd past its palettes counted at every frame and said once; no characters without rigs; and the two comparisons over the host's own output and image, each refusing what it is for, a palette of the frame before, another walker's range, a walker left out, the crowd at rest, every palette one walker off and the terrain missing among them |
+| The walk on null | `tests/walk.rs`, over the scene `walkers` and the walker's simulation pack, on `lactose-rhi-null`: every walker posed at the frame's fraction, its palette the one a second pose of the same pair gives and neither end's, handed over and skinned in its frame, with sixteen lights lit, at a join `WALK_JOIN` divides, some of the crowd walking, some standing, some waving and some between two clips (`every_walker_is_posed_at_the_frame_s_fraction_and_skinned_in_its_frame`); each clip of the rig table its state's; a rig that is not in a pack, does not load or does not fit refused by its names; the camera 48 metres from the rig's target; a crowd joined while its regions load, past its palettes, counted at every frame and said once; no characters without rigs; and the two comparisons over the host's own output and image, each refusing what it is for, a palette of the frame before, another walker's range, a walker left out, the crowd at rest, every palette one walker off and the terrain missing among them |
 | The scene's capacities | `tests/capacities.rs`: `tools/scene-gen`'s scenes cooked, and each pool of `ClientScene::PACKS` held to what they put in it ("The scene of a run over packs") |
 | The recovery on null | `tests/recovery.rs`, on `lactose-rhi-null`, where a readback's pixels prove nothing (null moves no bytes for an image copy) and the records and placements read back through buffers are the evidence. On each layout: frames drawn, the device lost, the step failed with `DeviceLost` and the world kept, `recover` over a `DeviceMaker` of null devices that send to one sink, and frames drawn on the new device; inside the closure, once it dropped the reference it was given, no clone of the lost device is left, the run's nor null's own; the recovery counted and logged at `warn`, nothing said, and the shutdown after it logs no warning. With a scene over `tests/scene_turns.rs`'s content, two regions pinned: the first turn after the recovery admits both to the new renderer, with no look at the store (the driver's `looks` and the store's `ResidencyStats` unchanged) and no readmission counted. Over packs, with `ClientScene::PACKS`, two regions, a light and moving rows, against a control run that lost nothing (`the_frames_after_a_recovery_over_packs_are_a_control_runs`): both regions are admitted twice in all, the terrain holds what the control's does with nothing pending, and the second to the fourth frames after the recovery read back the control's view, lights and lines. On each layout against a control run that lost nothing, at the same ticks: the fixed-frame readback's placements, records, camera and fraction equal from the second frame after the recovery to the fourth; the first pairs its tick's snapshot with itself, each live instance's previous placement its current and that the control's current, where the control moves an instance. Three recoveries of devices each lost at its first frame, and the fourth `recover` gives `Unrecovered` with `DeviceLost`, the world and the lost device's last reference, the maker not called; a maker that fails gives its error, the world and no device; each shutdown completes |
 | The recovery on the paced path | `tests/recovery/paced.rs`, on `lactose-rhi-null`, frames through `Shown::frame` on a frame-critical root as `paced` drives them, `ShownKept::Shown` handed back across the root's join and `recover` called off the workers. On each layout: with one frame worker and with two, a loss between two paced frames fails the next with `DeviceLost` and the world kept, the recovery lets every clone of the lost device go and keeps the `LatestSample`, and paced frames on the new device draw; with one, two and four frame workers at eight seeds, four losses each from another thread at a moment of a paced frame between 0.2 and 50.2 ms into its root, three recovered and the fourth giving `Unrecovered`, not stuck, with the world and the lost device's last reference, no device left after; a loss while hidden failing a shown frame after the hidden ones, a recovery whose first frames are hidden drawing once shown; and a recovery whose render side or present side cannot be made, here with shaders other than `wire`'s, giving `Unrecovered` with `InvalidData`, the world and the new device's last reference, the lost device let go and nothing counted. The binary's maker closure's order and `run_on`'s loop over devices are held by review alone; `lactose-platform`'s window case `a_device_lost_on_the_window_is_made_again_on_it_and_presents` holds that order on a window, on native Metal, in its own code. No test of this crate reaches either |
@@ -553,4 +589,4 @@ Threads are numbered as each first stamps. A record is a frame's job from its st
 | Both layouts under synchronisation validation | The fault probe, `tools/xtask/fault-probe.py` (`tools/xtask/README.md`, "Fault probe"): a build of a patched copy (each present call sleeps 40 ms, every 13th makes no submit, every 97th draw is torn), paced for 20 s with the Khronos layer's core, synchronisation and thread-safety validation on the Vulkan backend and Metal's API and shader validation on the Metal backend and under MoltenVK. On the M1 on 14 December 2026, of 1,201 frames each: under KosmicKrisp, whose window device serves the present role from the graphics queue, 438 queued, 408 held and 346 busy, 33 calls that made no submit and 8 torn draws; under MoltenVK and on native Metal, whose window devices give the present role a queue of its own, 396 queued and 792 dropped, 30 calls that made no submit and 12 torn draws; no message and no line at `warn` or above in any (verification rows 230 and 254) |
 | Criterion 1 | The binary's fixed-frame mode, 600 frames, on the M1 under MoltenVK and KosmicKrisp with the Khronos layer, and under MoltenVK with Metal API and Metal shader validation, each validator's canary in its own process, with no line at `warn` or above: the records the device's scatter wrote equal the placements extract handed the renderer, the scene's seven instances are live and each is surely drawn, and every pixel is as the reference rasterised from those placements says. Decision 5.1's four mutations each fail it at its first wrong pixel; the scatter writing nothing, or slots 0 and 1 each written with the other's row, at slot 0's record; a join suppressed at the live count; and a scene of six rows at an instance surely drawn nowhere, under both drivers. Under both the last frame has 1,044 pixels surely drawn, 195,304 surely clear and 260 within the margin of an edge. On native Metal (`--backend metal`), under Metal's API and shader validation together, each validator's canary heard in a process of its own, the same frame met it on 14 December 2026 with the same three counts, the same pixels surely drawn of each slot, no message and no line; with the client's shader extension fixed to `spirv` the Metal run is refused before its first frame, `Unsupported: a shader for SpirV: Metal takes MSL or a Metal library`. Run by hand under the GPU lock (`docs/verification.md`); the Windows laptop's run is owed |
 | Criterion 1(c) of milestone 3 | The binary's fixed-frame mode over the cooked scene `reduced`, 600 frames, run by every `cargo xtask gpu --client` on each driver with its validators (`tools/xtask/README.md`, "GPU runs", step 7): the line the device holds of each of the 64 static quads is its block's, every pixel is as the reference of the G-buffer and the lighting says ("The fixed-frame mode"), and each quad is surely drawn. Met on the M1 on 22 December 2026 on native Metal, under Metal's API and shader validation, and under MoltenVK, under the Khronos layer beside them, and recorded under KosmicKrisp: the same three counts on each, 12,803 pixels surely drawn, 181,215 surely clear and 2,590 within the margin, and the same pixels surely drawn of each quad, 108 at the least, with no message and no line. On native Metal each of these fails it, beside a control that passes: the last instance left out of the cull, a corner of each mesh moved about a pixel, and the clears skipped, each at its first wrong pixel; the arrival writing no line, and two slots each written with the other's line, at slot 320, the first of the static ones; the region's admission suppressed, since the region is not on the device; and the client's renderer made with no G-buffer, whose first frame is torn. The reference takes the meshes, the materials, the instances' places and the camera from the run itself, so it holds none of them: a scene cooked otherwise is drawn as its own reference says, and the client passes on it. The scene's sources, its meshes and places among them, `tools/scene-gen`'s digests of `reduced` hold; that all of its 64 instances are drawn, and that the run mounted a pack and ran its frames, the command does (`measure::streamed_failures`). And the margin hides a small error of one quad: with a single quad moved up by a whole pixel, the frame passes for six of the 64 |
-| Criterion 5(b) of milestone 3 | The binary's fixed-frame mode with `--walk`, 150 frames, run by every `cargo xtask gpu --client` on each driver with its validators (`tools/xtask/README.md`, "GPU runs", step 7): the pre-pass's vertices of all 256 walkers within `SkinVertex::apply`'s bound of the host's, and the image within `LIT_TOLERANCE` of its reference ("The walk's picture", with the figures of each driver). Met on the M1 on 22 December 2026 on native Metal and under MoltenVK and KosmicKrisp. Each of these fails it: the palettes of the frame before, a walker's range read at another's offset, the terrain left out of the reference and the walkers' reference at rest. No CI job runs the client on a GPU, so there is no figure of lavapipe's |
+| Criterion 5(b) of milestone 3 | The binary's fixed-frame mode with `--walk`, 150 frames, run by every `cargo xtask gpu --client` on each driver with its validators (`tools/xtask/README.md`, "GPU runs", step 7): the pre-pass's vertices of all 256 walkers within `SkinVertex::apply`'s bound of the host's, and the image within `LIT_TOLERANCE` of its reference ("The walk's picture", with its figures). Met on the M1 on 22 December 2026 on native Metal and under MoltenVK and KosmicKrisp. Each of these fails it: the palettes of the frame before, a walker's range read at another's offset, the terrain left out of the reference and the walkers' reference at rest. No CI job runs the client on a GPU, so there is no figure of lavapipe's |
