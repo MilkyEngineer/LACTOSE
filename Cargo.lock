@@ -822,6 +822,7 @@ dependencies = [
  "lactose-scene-gen",
  "lactose-sim",
  "lactose-task",
+ "lactose-terrain",
  "libc",
  "rayon",
  "tracing",

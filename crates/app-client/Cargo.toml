@@ -42,6 +42,9 @@ lactose-rhi-api.workspace = true
 lactose-rhi-vulkan.workspace = true
 lactose-sim.workspace = true
 lactose-task.workspace = true
+# The terrain's `RenderFeature`, which this binary registers with its renderer, and the
+# loader of its height tiles (architecture section 12.5).
+lactose-terrain.workspace = true
 # The game: the mover and the scene's session applier.
 game-sim.workspace = true
 tracing.workspace = true
