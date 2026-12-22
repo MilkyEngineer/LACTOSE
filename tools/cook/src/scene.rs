@@ -25,6 +25,10 @@ pub(crate) struct Scene {
     /// The meshes, by index, whose static placements enter their region's collision: the
     /// `collision` key's, empty where the source has none.
     pub(crate) collision: BTreeSet<u32>,
+    /// The path below the sources of the scene's heights file, the `terrain` key's
+    /// `heights`, or `None` for a scene with no terrain. Read as it is written: the cook
+    /// holds the file to its rules.
+    pub(crate) heights: Option<String>,
     /// The regions, in the source's order, each at a cell of its own and of an ID of its
     /// own.
     pub(crate) regions: Vec<Region>,
@@ -71,10 +75,19 @@ struct SceneFile {
     /// Optional, and refused as `null` as any value is: `Vec`'s own reading refuses it.
     #[serde(default)]
     collision: Vec<u32>,
+    /// Optional, and refused as `null`, an array or an object of another key.
+    #[serde(default, deserialize_with = "present_object")]
+    terrain: Option<TerrainFile>,
     #[serde(deserialize_with = "json::objects")]
     regions: Vec<RegionFile>,
     #[serde(deserialize_with = "json::objects")]
     placements: Vec<PlacementFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TerrainFile {
+    heights: String,
 }
 
 #[derive(Deserialize)]
@@ -164,7 +177,8 @@ impl Scene {
                 .map_err(|what| invalid(format!("placement {index}: {what}")))
         });
         let placements = placements.collect::<Result<_>>()?;
-        Ok(Self { guid, side, meshes: file.meshes, collision, regions, placements })
+        let heights = file.terrain.map(|terrain| terrain.heights);
+        Ok(Self { guid, side, meshes: file.meshes, collision, heights, regions, placements })
     }
 
     /// The cell of the region that holds `placement`: `floor(x / side)` and
@@ -225,6 +239,14 @@ fn present<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> core::result::Result<Option<String>, D::Error> {
     String::deserialize(deserializer).map(Some)
+}
+
+/// A key that may be left out but, when present, is an object and nothing else: `null` is
+/// refused.
+fn present_object<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> core::result::Result<Option<T>, D::Error> {
+    json::object(deserializer).map(Some)
 }
 
 /// An authored GUID written as 32 lowercase hexadecimal digits, the first byte first.

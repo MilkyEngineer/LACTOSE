@@ -1205,10 +1205,6 @@ and neither collision method: the backend that binds no mesh.
 
 ## Not in this crate yet
 
-- A region's terrain in its collision (D174, D184): the cook writes a region's static scenery
-  into it, and a terrain's part joins the cook's list of the collision's parts after the
-  scenery's, as one piece, `lactose-terrain`'s `HeightTile::collision` of the region's tile
-  (lane `terrain-impl`, which strikes this bullet).
 - A mesh as a `Collider` row's shape: a `ShapeKind::Mesh` with an `AssetRef<CollisionMesh>`
   field on `Shape`, for a mesh that moves, is instanced or belongs to an entity. Not built,
   by decision (D174): a region's cooked scenery is bound with no row, so nothing needs

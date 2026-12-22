@@ -907,9 +907,11 @@ so each writes its report.
    the device's facts show `lactose-rhi-metal`'s required set (argument buffers tier 2, an
    Apple GPU family, the Metal 3 family): every ignored test of `lactose-rhi-metal`'s
    `integration` binary, then of its library, then those of the render graph's and the
-   renderer's `integration` binaries in their `device` modules (`METAL_TESTS` in
-   `src/main.rs`), each in a process of its own on the system's default Metal device, with
-   `LACTOSE_GPU_SHADERS` naming the cooked shaders, `LACTOSE_GPU_BACKEND=metal`, by which the
+   renderer's `integration` binaries in their `device` modules, of `lactose-app-client`'s
+   in its `recovery::metal::` module and of `lactose-terrain`'s in its `device` module
+   (`METAL_TESTS` in `src/main.rs`), each in a process of its own on the system's default
+   Metal device, with `LACTOSE_GPU_SHADERS` naming the cooked shaders,
+   `LACTOSE_GPU_BACKEND=metal`, by which the
    render crates' tests make a `MetalDevice` and read the cooked MSL, and an inherited
    `LACTOSE_GPU_ADAPTER` cleared, under both validators set as above. The Vulkan step clears
    `LACTOSE_GPU_BACKEND`, so the same tests run there on the driver's device. API validation's
@@ -947,6 +949,9 @@ so each writes its report.
    "Skinning"). Each is named
    with the index in `METAL_TESTS` of its binary, runs after that binary's pass, and fails the step
    where that binary does not hold it.
+   Of `lactose-terrain`'s `integration` binary it names the held frame, whose copy reads a
+   staging slot the host would write again were the slot freed before the frame's point
+   (`crates/terrain/README.md`, "Proof").
 
    Every test binary of the Metal and Vulkan steps, and of `measure`'s canaries, is run from
    a hard link (a copy where the file system cannot link) in `target/gpu/bin/`
@@ -960,10 +965,12 @@ so each writes its report.
    `DEVICE_TESTS` in `src/main.rs` lists, which are `lactose-rhi-vulkan`'s library's unit
    tests, of its `canary` and `swapchain` modules alone, so that no other ignored unit test
    runs as a device test, its `integration` binary, the `device` modules of
-   `lactose-render-graph`'s and `lactose-renderer`'s `integration` binaries, and the
+   `lactose-render-graph`'s and `lactose-renderer`'s `integration` binaries, the
    `extract`, `upload` and `gpu` modules of `lactose-app-client`'s, the measurements on a device,
    whose figures are discarded (every device test runs with `LACTOSE_MEASURE_SHORT=1`,
-   which only they read), each in a
+   which only they read), and its `recovery::vulkan::` module, and the `device` module of
+   `lactose-terrain`'s, whose draw's time runs short, its figures discarded, unless
+   `LACTOSE_GPU_TERRAIN_TIME` is set, which no step sets, each in a
    process of its own, built with `cargo test --no-run` and run by its exact name. Under each driver it sets the loader's environment for its children:
    - the layer is the Khronos validation layer of the Vulkan SDK that
      `tools/xtask/vulkan-layer.toml` pins, refused unless its manifest names the pinned layer at

@@ -12,16 +12,16 @@ are written against.
 | Determinism boundary | outside; it runs no world and registers nothing in one |
 | Unsafe | none, `#![forbid(unsafe_code)]` in the library and the binary |
 
-**Status: `characters`, `field-500k`, its reduced form, the streaming scene and `wall`.** The
-mesh sources, the placements, the stations, the scene source with its regions, the builder's
-meshes and static block, `wall`'s floor and wall, and `characters`' walker, a skinned mesh with
-its skeleton and its clips. A station's count calls `ViewData::cull`, `cull`'s.
+**Status: `characters`, `field-500k`, its reduced form, the streaming scene, `terrain` and
+`wall`.** The mesh sources, the placements, the stations, the scene source with its regions,
+the builder's meshes and static block, `terrain`'s heights, `wall`'s floor and wall, and
+`characters`' walker, a skinned mesh with its skeleton and its clips. A station's count calls `ViewData::cull`, `cull`'s.
 
 ## Surface
 
 | Item | What it is |
 |---|---|
-| `SCENES` | The scenes by name, in byte order: `characters`, `field-500k`, `field-5k`, `streaming`, `wall` |
+| `SCENES` | The scenes by name, in byte order: `characters`, `field-500k`, `field-5k`, `streaming`, `terrain`, `wall` |
 | `sources(scene)` | A scene's files, each a `Source`, in byte order of the paths: what the command writes. `NotFound` for a name not in `SCENES` |
 | `digests(scene)` | Each source's digest, files and values, in byte order of the names ("Digests") |
 | `Source` | One file: its path below the sources directory, `/`-separated, and its bytes |
@@ -48,8 +48,9 @@ hook, as `lactose-xtask` installs none.
 
 Every field scene writes the same files, the 64 mesh sources and its scene source, `field.scene`
 ("The scene source"). The mesh sources depend on the seed and the levels alone, which no field
-scene changes, so they are the same bytes in each; the scene source is each scene's own. `wall`
-writes its own ("The wall"), and `characters` the walker's two files ("The characters"). A
+scene changes, so they are the same bytes in each; the scene source is each scene's own.
+`terrain` writes its scene source and its heights file ("The terrain"), `wall` its own ("The
+wall"), and `characters` the walker's two files ("The characters"). A
 later source joins the list of the scene that holds it.
 
 ## The field
@@ -231,7 +232,9 @@ amendment of this section by the lane that makes it.
   draws each; `placement.mesh`, `placement.yaw` and `placement.jitter` (two draws, x then z), by
   placement; `placement.guid`, two draws, by placement; `scene.guid`, two draws, at index zero;
   `region.guid`, two draws, and `region.seed`, one, by region, keyed by the cell as `x` in the
-  high 32 bits and `y` in the low, each its `i32`'s two's-complement bits. A GUID is the first
+  high 32 bits and `y` in the low, each its `i32`'s two's-complement bits; and
+  `terrain.height`, one draw an octave, the octave's number the draw's, by a corner of the
+  octave's cells, keyed as a region's cell is, under `terrain`'s own seed ("The terrain"). A GUID is the first
   draw's hexadecimal digits then the second's. They are not the simulation's generator:
   section 8.2's is reached through a world, which the generator does not run.
 - **Bytes.** A buffer is little-endian by `to_le_bytes`. Text is UTF-8 with no byte-order mark,
@@ -270,6 +273,50 @@ it ("The step from a scene source to its regions").
   (`crates/bundle/README.md`, "A region's asset set"). Every other mover's mesh is in every
   region's asset set or spawnable set. A migrant whose destination holds no placement, and so
   no region, is refused (`InvalidData`). `field-500k` and `field-5k` have no migrant.
+
+## The terrain
+
+`terrain` is no field. Its module, `src/terrain.rs`, writes every byte from constants of its
+own, and nothing `Field` holds reaches it, so a field's parameters move none of its bytes. It
+is the scene `crates/terrain/README.md` states ("The scene"): the heights the cook cuts into
+each region's tile and the terrain's piece of its collision (`tools/cook/README.md`, "The scene
+source" and "The collision kind"), and what `characters` composes with the walker.
+
+- **The sources.** `terrain.scene` and `terrain/heights.heightfield`, under the rules of
+  "Determinism". The heights file is written by `lactose-terrain`'s `HeightSource::encode`, so
+  the writer and the cook's reader are one format.
+- **The scene source.** `scene` is `7465727261696e000000000000000001`, `terrain` in ASCII and
+  a number; `side` 128 m; `meshes` empty, with no `collision` and no placement; `terrain`
+  names the heights file. Sixteen regions, one at each cell from (-2, -2) to (1, 1), in
+  ascending order of the cells, x outer: region `i` of them has the scene's GUID with its last
+  byte `i + 2`, the seed `i + 1` and an empty `spawnable`. The GUIDs and seeds are written as
+  constants, so no draw is made for them. Every region holds no placement, so each cooks to an
+  empty block, a baseline of no row, its tile and its collision, the terrain's alone.
+- **The heights.** One rectangle from (-256, -256) over (512, 512): 513 by 513 samples, row
+  by row of ascending z and each row of ascending x, 1,052,704 bytes. The sample at the
+  lattice point (x, z) is a sum over four octaves, octave 0 first, each operation in
+  `Scalar` in the order written, and the sum narrowed once to an `f32`:
+
+  ```text
+  height(x, z) = 0 + amplitude[0] * blend[0] + ... + amplitude[3] * blend[3]
+  period       = 128, 64, 32, 16 metres         amplitude = 8, 4, 1, 0.25 metres
+  cx, fx       = floor(x / period), (x - cx * period) / period, in integers then exactly;
+                 and so cz, fz
+  s(t)         = t * t * (3 - 2 * t)
+  blend        = c00.lerp(c10, s(fx)).lerp(c01.lerp(c11, s(fx)), s(fz)),
+                 lerp(a, b, t) = a + (b - a) * t (`Scalar::lerp`)
+  cij          = 2 * unit(draw) - 1, the draw of stream `terrain.height`, seed
+                 0x7465727261696e00 (`terrain` in ASCII), index the corner (cx + i, cz + j)
+                 keyed as a region's cell, number the octave
+  ```
+
+  So the heights are within 13.25 m of zero, the amplitudes' sum, and no slope along an axis is
+  over 0.52, the octaves' greatest slopes summed (`1.5 * 2 * amplitude / period` each); the
+  generated heights reach 11.17 m and 0.257. The period, the amplitude, the seed and the
+  rectangle are the scene's parameters, constants of the module: a change to one moves the
+  heights file's digest and nothing else.
+- **Digests.** `digests.txt` holds a line for each of the two files, after every line of
+  `streaming` and before `wall`'s. The scene has no values.
 
 ## The wall
 
@@ -539,7 +586,8 @@ byte order of the names:
 ## Limits of a test-support leaf
 
 - **A crate the generator reaches names it for its integration tests alone.** It depends on
-  `lactose-cook` and `lactose-renderer`, so `lactose-renderer`'s dev-dependency on it is a cycle,
+  `lactose-cook`, `lactose-renderer` and `lactose-terrain`, whose `HeightSource` writes
+  `terrain`'s heights file, so `lactose-renderer`'s dev-dependency on it is a cycle,
   which cargo permits: the renderer's integration tests link one build of the renderer, which
   the generator's types are of, where a unit test would see a second build.
   `lactose-presentation`'s dev-dependency on it is the same cycle, through `lactose-cook`,
@@ -552,12 +600,8 @@ byte order of the names:
 
 ## Not in this crate yet
 
-- **The heights**, `terrain-impl`'s. They join as a module and a line of `SCENES` or of a
-  scene's sources. `characters` holds the walker alone: `characters`, the lane, composes it
-  with the terrain.
-- **The scene `terrain`**, `terrain-impl`'s (D184; `crates/terrain/README.md`, "The scene"): its
-  sources are `terrain.scene` and `terrain/heights.heightfield`, the second written through
-  `lactose-terrain`'s `HeightSource`, so the generator names that crate from then.
+- **The walker on the terrain.** `characters` holds the walker alone, and `terrain` the heights
+  alone: `characters`, the lane, composes them.
 - **The migrant's motion**: the scene source places it. The test that moves it across is
   `lactose-app-client`'s
   `scene_turns::the_streaming_migrant_widens_its_destination_which_is_readmitted_in_one_turn`
@@ -598,6 +642,10 @@ byte order of the names:
 | The walker's machine, its three sim clips and its sim skeleton pin as one table, each version golden on each host: each state's clip is the skeleton's by ID and by bone count, 7, and of its render clip's frames and looping, decoded through `RenderClipLoader`; each loads through its loader with its header's dependencies; one store over one pack of the walker's assets, cooked and built, resolves the machine to the three clips and the skeleton and nothing else | `character::the_walkers_sim_assets_pin_as_one_table` |
 | The chains are the walker's, against the cooked sim skeleton's parents and the marked joints; a bone no channel of a clip turns is at the sim skeleton's rest in each frame of it, bit for bit | `character::a_bone_no_channel_turns_is_at_its_rest_bit_for_bit` |
 | Each sample of each sim clip is within 2^-40 of a reference composed in the test with its own quaternion product, turn of a vector and half turn; the worst, `4.4e-16`, is printed. The same reference from the `f32` keys the source writes is `6.8e-8` off, outside the bound | `character::each_sim_sample_matches_a_reference_composed_here` |
+| The command writes `terrain`'s scene source and heights file and nothing else, the heights 513 by 513 samples from (-256, -256) | `terrain::the_command_writes_each_source_of_the_terrain` |
+| The heights are within 13.25 m of zero, and no slope between neighbouring samples along an axis is over 0.52 | `terrain::the_heights_hold_their_bounds` |
+| The generated heights cook, from the directory the command wrote and in memory, to the same names, IDs and versions: each of the sixteen regions has its tile, `HeightSource::tile` of the generated heights, in its asset set, and its collision, the tile's export alone, each by its bytes | `terrain::the_generated_heights_cook` |
+| Verification row 306: the density count's time on each generated region, printed, at the dev profile and in release | `terrain::the_density_count_times_each_region`, ignored, with `--run-ignored only --no-capture` |
 | The walker's names and IDs, cooked and built, are eleven, distinct, and none `AssetId::NONE` | `character::the_walkers_names_and_ids_are_distinct` |
 | The machine is "The sim assets"' contract, field by field | `character::the_walkers_machine_is_its_contract` |
 | A pose of the walker equals a reference evaluated from its values, and every skinned vertex stays within the mesh's radius | `crates/presentation/README.md`, "Proof for milestone 3" |

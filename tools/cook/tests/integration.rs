@@ -13,4 +13,5 @@ mod region;
 mod render;
 mod shader;
 mod skeleton;
+mod terrain;
 mod texture;

@@ -2,9 +2,8 @@
 //! provider trait, and the collision a tile exports (architecture sections 2, 12.4 and
 //! 12.5; D184). `README.md` is the contract.
 //!
-//! **Status: facade.** Every signature is final and every body is `todo!()`; lane
-//! `terrain-impl` writes the bodies, the two stages, the cook's parts and the heights of
-//! `cargo xtask scene`.
+//! **Status: implemented** (`terrain-impl`): the tile, the cut, the export, the clipmap and
+//! the provider, with the cook's parts and the heights of `cargo xtask scene`.
 //!
 //! - [`HeightTile`] is one region's heights on the metre lattice, the asset the cook
 //!   publishes under [`tile_name`]; [`HeightSource`] is the scene's heights it is cut
@@ -15,12 +14,6 @@
 //!   arrival, and drawing the clipmap [`clipmap`] states into the geometry pass.
 
 #![forbid(unsafe_code)]
-#![allow(
-    dead_code,
-    unused_variables,
-    reason = "facade: every body is `todo!()`, so no argument and no private field is read; \
-              lane `terrain-impl` removes this with the last of them"
-)]
 
 pub mod clipmap;
 mod provider;

@@ -17,6 +17,7 @@ mod field;
 mod json;
 mod mesh;
 mod scene;
+mod terrain;
 mod wall;
 
 use lactose_core::Result;
@@ -26,8 +27,9 @@ pub use character::{Character, CharacterClip, CharacterJoint, ClipChannel, Marke
 pub use field::{Field, Level, MESHES, Placement, Station};
 
 /// The scenes by name, in byte order: `characters`, which is no field, `field-500k`, its
-/// reduced form `field-5k`, `streaming`, and `wall`, which is no field either.
-pub const SCENES: &[&str] = &["characters", "field-500k", "field-5k", "streaming", "wall"];
+/// reduced form `field-5k`, `streaming`, and `terrain` and `wall`, which are no field either.
+pub const SCENES: &[&str] =
+    &["characters", "field-500k", "field-5k", "streaming", "terrain", "wall"];
 
 /// One file of a scene: its path below the sources directory, `/`-separated, and its bytes.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -44,6 +46,9 @@ pub fn sources(scene: &str) -> Result<Vec<Source>> {
     if scene == character::NAME {
         return Ok(Character::walker().sources());
     }
+    if scene == terrain::NAME {
+        return Ok(terrain::sources());
+    }
     if scene == wall::NAME {
         return Ok(wall::sources());
     }
@@ -55,6 +60,9 @@ pub fn sources(scene: &str) -> Result<Vec<Source>> {
 pub fn digests(scene: &str) -> Result<Vec<(String, u64)>> {
     if scene == character::NAME {
         return Ok(character::digests());
+    }
+    if scene == terrain::NAME {
+        return Ok(terrain::digests());
     }
     if scene == wall::NAME {
         return Ok(wall::digests());

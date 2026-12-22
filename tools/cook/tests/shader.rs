@@ -730,8 +730,9 @@ fn the_engine_shader_cooks_to_what_its_code_declares_and_loads_from_the_pack() {
         if cfg!(target_os = "macos") { &["metallib", "msl", "spirv"] } else { &["msl", "spirv"] };
     // `shaders/client/`'s entries, which `lactose-app-client` runs, `shaders/conformance/`'s,
     // which the RHI suites run, `shaders/measure/`'s, which `cargo xtask measure` runs but for
-    // the filler, which `lactose-renderer`'s device test runs, and `shaders/renderer/`'s,
-    // which `lactose-renderer` runs, cook into the pack beside the surface's, in name order.
+    // the filler, which `lactose-renderer`'s device test runs, `shaders/renderer/`'s, which
+    // `lactose-renderer` runs, and `shaders/terrain/`'s, which `lactose-terrain` runs, cook
+    // into the pack beside the surface's, in name order.
     let entries = [
         "client/present.fs_main",
         "client/present.vs_main",
@@ -791,6 +792,8 @@ fn the_engine_shader_cooks_to_what_its_code_declares_and_loads_from_the_pack() {
         "surface.fs_main",
         "surface.fs_resolve",
         "surface.vs_main",
+        "terrain/terrain.fs_main",
+        "terrain/terrain.vs_main",
     ];
     let mut expected = Vec::new();
     for entry in entries {
@@ -822,8 +825,10 @@ fn the_engine_shader_cooks_to_what_its_code_declares_and_loads_from_the_pack() {
         if !asset.name.starts_with("surface.") {
             // The RHI suites hold a conformance shader's reflection to what they run,
             // `lactose-renderer`'s `Renderer::new` a renderer shader's, which its `graph` and
-            // `device` tests hold, and the device a client shader's when `lactose-app-client`
-            // makes its present pass, which its binary's fixed-frame run makes.
+            // `device` tests hold, `lactose-terrain`'s `Terrain::new` a terrain shader's,
+            // which its `device` tests hold, and the device a client shader's when
+            // `lactose-app-client` makes its present pass, which its binary's fixed-frame run
+            // makes.
             let stage = match &entry[..3] {
                 "cs_" => ShaderStage::Compute,
                 "vs_" => ShaderStage::Vertex,

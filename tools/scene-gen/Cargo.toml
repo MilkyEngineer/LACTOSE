@@ -34,6 +34,8 @@ lactose-present-api.workspace = true
 lactose-renderer.workspace = true
 # `Extent`, a station's target.
 lactose-rhi-api.workspace = true
+# `HeightSource`, through which the scene `terrain` writes its heights file.
+lactose-terrain.workspace = true
 
 [dev-dependencies]
 # A row's component bytes, held to the placement's transform's by the scene source's tests.

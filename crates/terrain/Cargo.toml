@@ -31,6 +31,27 @@ lactose-renderer.workspace = true
 # buffer through.
 lactose-rhi-api.workspace = true
 
+[dev-dependencies]
+# The latched camera's sample, which the null and the device proofs drive a renderer frame
+# through.
+lactose-input-host.workspace = true
+# The light and its transform the `device` test's lit frame is lit by (`PlacedLight`).
+lactose-present-api.workspace = true
+# The device the null proofs run the provider on: its leak check, its refusal of a use
+# outside a buffer's usages and of a copy of a range written and not flushed.
+lactose-rhi-null.workspace = true
+# The device the `device` tests run the terrain on, under `cargo xtask gpu`'s drivers and
+# validation; a plain run ignores them.
+lactose-rhi-vulkan.workspace = true
+# The executor whose job context records a frame through the graph, in the null and the
+# device proofs.
+lactose-task.workspace = true
+
+# The device the `device` tests run the terrain on in the Metal step of `cargo xtask gpu`,
+# which asks for native Metal by `LACTOSE_GPU_BACKEND`.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+lactose-rhi-metal.workspace = true
+
 # The integration tests as one test binary, whose root declares the others as modules
 # (D150).
 [[test]]

@@ -4,11 +4,12 @@
 //!
 //! A part is what a region cooks to beside its baseline, one asset of the region's
 //! placements whose ID joins the region's asset set. Each part is a module here with an
-//! entry in [`PARTS`]: the static block is the first, and a region's collision the second
-//! (D174).
+//! entry in [`PARTS`]: the static block is the first, a region's collision the second
+//! (D174), and its height tile the third (D184).
 
 mod block;
 mod collision;
+mod tile;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,9 +24,12 @@ use lactose_math::Scalar;
 use lactose_physics_api::{MeshSource, Transform};
 use lactose_present_api::MeshInstance;
 use lactose_reflect::{AssetReference, FieldVisitor, Reflect, ScalarField};
+use lactose_terrain::HeightSource;
 
 use crate::gltf::invalid;
 use crate::scene::{Placement, Scene};
+
+pub(crate) use tile::{heights, terrain};
 
 /// One mesh a scene source lists, as its glTF source cooked.
 #[derive(Clone, Debug)]
@@ -47,10 +51,8 @@ pub(crate) struct Region<'a> {
     /// The region's cell in the atlas, its x along the world's x and its y along the
     /// world's z: the region holds each placement whose `floor(x / side)` and
     /// `floor(z / side)`, in 64-bit floats, are these.
-    #[expect(dead_code, reason = "neither the block nor the scenery needs bounds; a terrain may")]
     pub(crate) cell: [i32; 2],
     /// The edge of the region's square cell, in metres, the scene's.
-    #[expect(dead_code, reason = "neither the block nor the scenery needs bounds; a terrain may")]
     pub(crate) side: Scalar,
     /// The region's placements, each with its index in the scene source, in the source's
     /// order.
@@ -60,6 +62,9 @@ pub(crate) struct Region<'a> {
     /// The meshes, by index, whose static placements enter a region's collision: the scene
     /// source's `collision` list.
     pub(crate) collision: &'a BTreeSet<u32>,
+    /// The scene's heights, decoded and checked once for the scene ([`heights`]), or `None`
+    /// for a scene with no terrain.
+    pub(crate) heights: Option<&'a HeightSource>,
 }
 
 /// A part: the named asset a region cooks to of its placements, or `None` where the region
@@ -67,15 +72,17 @@ pub(crate) struct Region<'a> {
 type Part = fn(&Region<'_>) -> Result<Option<(String, CookedAsset)>>;
 
 /// The parts of every region, in the order they are cooked.
-const PARTS: [Part; 2] = [block::cook, collision::cook];
+const PARTS: [Part; 3] = [block::cook, collision::cook, tile::cook];
 
 /// The assets a scene source cooks to (`README.md`, "The step from a scene source to its
 /// regions"): each region's parts and baseline, in ascending order of the regions' IDs, and
 /// the region layout last. `meshes` holds each mesh the cook's glTF sources cooked to, by
-/// the source's path below the sources.
+/// the source's path below the sources, and `heights` the scene's heights as [`heights`]
+/// gave them, or `None` for a scene with no terrain.
 pub(crate) fn cook(
     scene: &Scene,
     meshes: &BTreeMap<String, CookedMesh>,
+    heights: Option<&HeightSource>,
 ) -> Result<Vec<(String, CookedAsset)>> {
     let meshes = scene
         .meshes
@@ -127,6 +134,7 @@ pub(crate) fn cook(
             placements: core::mem::take(&mut held[index]),
             meshes: &meshes,
             collision: &scene.collision,
+            heights,
         };
         let mut set = AssetSet::new();
         for part in PARTS {
@@ -294,5 +302,31 @@ mod tests {
         assert!(error.message().contains("the region's asset set omits"), "{error}");
         let baseline = sealed(set(&[block, mesh]), AssetSet::new(), schemas(), vec![row()]);
         assert_eq!(baseline.unwrap().assets(), &set(&[block, mesh]));
+    }
+
+    /// A region's parts are cooked in the order of [`PARTS`], its block, its collision and
+    /// its tile, and then its baseline, before the region layout. The cook publishes by name,
+    /// so this order is the step's alone (`README.md`, "The step from a scene source to its
+    /// regions").
+    #[test]
+    fn a_region_cooks_its_parts_in_their_order() {
+        let source = br#"{"scene":"000102030405060708090a0b0c0d0e0f","side":32,"meshes":[],
+            "terrain":{"heights":"terrain/heights.heightfield"},"regions":[{"guid":
+            "4444444444444444444444444444444d","cell":[0,0],"seed":1,"spawnable":[]}],
+            "placements":[]}"#;
+        let scene = Scene::parse(source).unwrap();
+        let heights = HeightSource::new([0, 0], [32, 32], vec![0.5; 33 * 33]).unwrap();
+        let names: Vec<String> = cook(&scene, &BTreeMap::new(), Some(&heights))
+            .unwrap()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        let id = scene.regions[0].id;
+        let ends = [".block", ".collision", ".heights"];
+        let parts: Vec<String> =
+            ends.iter().map(|end| format!("regions/{:016x}{end}", id.0)).collect();
+        assert_eq!(names[..3], parts[..], "{names:?}");
+        assert!(names[3].starts_with("region_baseline/"), "{names:?}");
+        assert_eq!(names[4..], [RegionLayout::NAME.to_owned()], "{names:?}");
     }
 }

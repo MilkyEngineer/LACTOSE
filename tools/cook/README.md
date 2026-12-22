@@ -10,8 +10,9 @@ kinds ("Several kinds from one source"). From milestone 2 it cooks `rhi-api`'s `
 one for each entry point of a Slang source and each target, compiled by the pinned Slang
 release and on macOS by Apple's `metal`, and checked on what they emitted ("The shader
 kind"). From milestone 3 it also cooks a scene source to its regions: each region's static
-block, its collision where it has one, and its baseline, and the world's region layout ("The
-scene source", "The step from a scene source to its regions", "The collision kind"). All go
+block, its collision where it has one, its height tile where the scene's terrain covers it,
+and its baseline, and the world's region layout ("The scene source", "The step from a scene
+source to its regions", "The collision kind"). All go
 into one pack through `lactose-asset`'s `PackBuilder`.
 
 | | |
@@ -24,7 +25,8 @@ into one pack through `lactose-asset`'s `PackBuilder`.
 the shader kind of milestone 2's `slang` row, the mesh, material and texture kinds of milestone
 3's `cook-mesh` row, the render skeleton and render clip kinds of its `pose` row, and a scene
 source's regions, milestone 3's `cook-region` row, with each region's collision, its
-`cook-collision` row. This file is the contract of the command line, the
+`cook-collision` row, and each region's height tile and the terrain's part of its collision,
+its `terrain-impl` row. This file is the contract of the command line, the
 source schema, the rule from a source to its kinds, the scene source and the rule from it to its
 regions, and the shader checks; the cooked pack set, the rule by which a process mounts what the
 cooker writes, is `lactose-asset`'s ("The cooked pack set" below).
@@ -498,8 +500,8 @@ below.
 
 It is one JSON object in UTF-8, with whitespace between tokens free. Every object of it has
 exactly the keys stated here, each once and in any order: an unknown key, a key written twice,
-a key missing (but a placement's `guid` and the top level's `collision`), a `null` for any value
-(those two among them), an object written as an array and anything after the object are refused
+a key missing (but a placement's `guid` and the top level's `collision` and `terrain`), a
+`null` for any value (those three among them), an object written as an array and anything after the object are refused
 (`InvalidData`). The top-level object:
 
 | Key | Value |
@@ -508,6 +510,7 @@ a key missing (but a placement's `guid` and the top level's `collision`), a `nul
 | `side` | The edge of a region's square cell in metres: a number above zero |
 | `meshes` | An array of strings, each the path below `SOURCES` of a `.gltf` source that cooks to a mesh, each once. A placement names a mesh by its index here |
 | `collision` | Optional. An array of mesh indices, each once and in any order: the meshes whose static placements enter their region's collision ("The collision kind", "What goes in it"). A source without the key, or with an empty array, lists none and cooks no collision |
+| `terrain` | Optional. An object with exactly one key, `heights`: a string, the path below `SOURCES` of the scene's heights file, whose name ends in `.heightfield` (`crates/terrain/README.md`, "The heights file"). A source without the key has no terrain |
 | `regions` | An array of region objects |
 | `placements` | An array of placement objects, in the order the cook keeps |
 
@@ -546,6 +549,21 @@ A placement object:
   `Transform::validate` refuses, or a static one's rotation off unit length by more than the
   block's thousandth; a scale not above zero, or a moving placement's not one. A mesh path
   that no `.gltf` source of the cook cooks to a mesh is refused (`NotFound`).
+- **`terrain` names one file for the scene** (D184). The heights cross to the cook as bits in
+  a file of their own, `lactose-terrain`'s `HeightSource`, so no height is parsed from a
+  decimal. The file is read because the key names it, as a `.gltf` source's buffer is: through
+  the listing, in its exact case, and no listing finds it as a source of its own. It is read
+  and checked once for the scene, before any region cooks, and each refusal names the scene
+  source's path, then `the terrain`, then the rule: a path the listing does not hold in
+  exactly its case (`NotFound`); a name not ending in `.heightfield`; bytes
+  `HeightSource::decode` refuses, with its kind; a `side` that `region_side` refuses (not a
+  whole number of metres, over 1024, or not a multiple of 32); heights whose origin or extent
+  is not a multiple of the side (`HeightSource::cells`); and a cell the heights cover where no
+  region of the scene is, the first in rows of ascending z, each row in ascending x
+  (`InvalidData` for each but the first). A region the heights do not cover has no terrain.
+  The key is optional, and its absence means what the format meant before it, as
+  `collision`'s does: a source without it reads no heights file and cooks to the bytes it
+  cooked to, and a cook that predates it refuses a source that carries it, as an unknown key.
 - **`collision` says which scenery collides** (D174's addendum). It lists meshes and not
   placements, as `spawnable` does, and it is the scene's and not a region's, since a mesh
   collides wherever it stands. A static placement of a mesh it lists is drawn and enters its
@@ -561,7 +579,8 @@ A placement object:
 The cook reads the scene source after every `.gltf` source has cooked, and cooks it to each
 region's parts and baseline and to the world's region layout. Nothing is written unless every
 region cooks, and every refusal names the scene source's path, then what it is about: the
-region by its ID and cell, the placement by its index or the mesh by its index and path.
+region by its ID and cell, the placement by its index, the mesh by its index and path, or the
+terrain.
 
 - **The region rule.** A placement is in the region whose cell is `(floor(x / side),
   floor(z / side))`: its translation's x and z and the side, each its `Scalar` widened exactly
@@ -580,6 +599,14 @@ region by its ID and cell, the placement by its index or the mesh by its index a
   for byte, `StaticBlock::encode` of the block `lactose-scene-gen`'s builder makes of the
   region's placements. A static placement of a mesh with bones, and a block
   `StaticBlock::validate` refuses, are refused (`InvalidData`).
+- **The collision**, the second part ("The collision kind" below).
+- **The tile**, the third part (D184), `src/region/tile.rs`: `lactose-terrain`'s
+  `tile_name(region)`, `regions/` and the region's ID as sixteen lowercase hexadecimal digits,
+  `.heights`, kind `terrain::height_tile` at `HeightTile`'s version. It is
+  `HeightSource::tile` of the scene's heights at the region's cell and side, its samples the
+  heights' bits copied (`crates/terrain/README.md`, "The cut"), written by `HeightTile::encode`
+  with no dependency, and loaded back through `HeightTileLoader` before it is added. A region
+  of a scene with no terrain, or one the heights do not cover, has none.
 - **The rows.** A moving placement is a row: its cooked ID `cooked_net_id(scene, guid, [])`
   (`crates/bundle/README.md`, "Cooked identity"), and two components, `lactose_physics_api`'s
   `Transform` of its translation and rotation and `lactose_present_api`'s `MeshInstance` of
@@ -609,12 +636,15 @@ the asset to the pack and its ID to the region's asset set, and is not changed f
 The static block is the first part. Lane `cook-collision` adds a region's collision so
 (D174, "The collision kind" below): a module `src/region/collision.rs` whose part names its
 asset `collision_name(region)` and returns none for a region with no static collision, and its
-entry after the block's. A part that needs the region's bounds, as a collision's density rule
-or a terrain's export may, reads the cell and the side, and the step is not changed for it.
+entry after the block's, and lane `terrain-impl` the tile so, `src/region/tile.rs`, its entry
+after the collision's. That order is also the order in which a region's parts' refusals are
+reported: the step cooks the parts in it and stops at the first refusal. A part that needs
+the region's bounds, as the tile does, reads the cell and the side, and the step is not
+changed for it.
 What a part needs of a mesh's source beyond what `CookedMesh` holds, as the collision needs a
 source's export, it adds to `CookedMesh` where the `.gltf` sources are cooked.
 What a part needs of the scene source beyond the region's placements, as the collision needs
-the scene's `collision` list and a terrain will need what the source states of its region, it
+the scene's `collision` list and the tile the scene's heights, decoded once for the scene, it
 adds to the region the step hands a part, where the step makes it. How the step adds a part's
 asset and the asset's ID is not changed for that.
 
@@ -651,8 +681,10 @@ wrote it, by the milestone 3 plan's rows of their names:
   the step from a scene source to its regions, which lane `cook-region` owns ("Adding a
   part" above), and it takes its pieces from the collision's own list of parts, one entry a
   part, in the order their pieces are concatenated: the scenery's, from `collision-impl`'s
-  export, is the only entry, and a region's terrain joins as an entry after it (lane
-  `terrain-impl`). A part is a function of the region the step hands it, and gives the
+  export, is the first entry, and the terrain's, which lane `terrain-impl` added, the second:
+  one piece, the export of the region's height tile (`HeightTile::collision`), which reads the
+  region's cell, the scene's side and the scene's heights and no placement and no mesh. A
+  part is a function of the region the step hands it, and gives the
   pieces it adds, each a `MeshSource` in simulation space, or nothing where it has nothing
   for the region. The export reaches the part through `CookedMesh`, made once a mesh where
   the `.gltf` sources are cooked, and the scene's `collision` list through the region.
@@ -674,13 +706,14 @@ What both are held to:
   every reader finds it by `collision_asset(region)` in the region's table, and the
   region's asset set lists it. A region with no static collision has no such asset: one no
   part has anything for, which for the scenery is a region that holds no static placement of
-  a mesh `collision` lists. A region that holds such a placement and whose parts give no
+  a mesh `collision` lists, and for the terrain a region with no tile. A region with a tile
+  has a collision whether or not `collision` lists a mesh. A region that holds such a placement and whose parts give no
   triangle, every one of them left out, is not such a region: its mesh is assembled, and
   `MeshSource::validate` refuses it by the mesh rules' "at least one triangle", so the cook
   fails naming the region and nothing is written.
 - **What goes in it.** All of the region's static collision as one mesh in simulation
-  space: its terrain's export, a `MeshSource` from `lactose-terrain`, and the exports of
-  its static scenery's sources, each moved to where it is placed. The scenery that enters is
+  space: the exports of its static scenery's sources, each moved to where it is placed, and
+  its terrain's export, a `MeshSource` from `lactose-terrain`, already in simulation space. The scenery that enters is
   the region's static placements of the meshes the scene source's `collision` key lists ("The
   scene source"), in the scene source's order: each is in the region of its translation's
   cell, as the block takes it, wherever its triangles reach. A placed vertex is the export's
@@ -1079,7 +1112,11 @@ the SPIR-V and MSL of two hosts, and loads the macOS host's metallibs.
   `a_scene_source_cooks_to_the_same_bytes_twice_in_any_key_order` cooks one scene twice and
   once with the keys of each of its objects reversed. `lactose-scene-gen`'s
   `two_cooks_of_a_scene_source_are_equal` cooks the streaming scene twice, and its digests
-  hold each scene source's bytes on each host.
+  hold each scene source's bytes on each host. A region's tile and the terrain's piece of its
+  collision compute no float: the cut copies the heights' bits and the export widens each
+  `f32` exactly (`crates/terrain/README.md`, "The cut" and "The collision export"), and
+  `tests/terrain.rs`'s `the_regions_cook_to_their_tiles_and_their_collisions` holds them by
+  their versions on each host.
 - **Clips and state machines built in code.** An encoder writes each field's bits as the
   value holds them, in the listed order. `clip_samples` composes with the operations of
   "Numbers" in `f64`, reads no map, and rounds to the build's `Scalar` once: a builder's
@@ -1093,10 +1130,10 @@ the SPIR-V and MSL of two hosts, and loads the macOS host's metallibs.
 - The other kinds: `lactose-anim`'s sim clip and state machine read from a source, a glTF
   animation or a machine's source, which no processor reads: the encoders write them from
   values built in code ("Clips and state machines built in code"; decision 5.13 of the
-  milestone 3 plan); terrain (architecture section 2's list); and `.glb`.
+  milestone 3 plan); and `.glb`.
 - Of a scene: a placement of a skinned mesh as a static instance, which the block cannot
   draw; a component on a row beyond its transform and its mesh; a moving placement's scale;
-  a region's terrain; a collision stated for a placement and not for its mesh, and a mesh
+  a collision stated for a placement and not for its mesh, and a mesh
   that collides and is not drawn (D174's addendum); and more than one scene source a cook.
 - Of meshes and textures: generated levels of detail and a mesh simplifier, and
   block-compressed textures (decision 5.8, D170); JPEG and other image formats (D176);
@@ -1164,6 +1201,10 @@ the SPIR-V and MSL of two hosts, and loads the macOS host's metallibs.
 | `clip_samples` on a tree of five joints, a chain of three with an unmarked joint between two bones, a branch and a joint in no chain: two frames of samples worked out by hand, the root's alone turned, and the same samples from rotations of length 1 + 2^-21; a root bone below an unmarked top joint, composed from the top; and each refusal by its message, a rotation twice the unit and a translation that is not a number among them | `src/anim.rs`, `the_samples_compose_each_chain_and_turn_the_root_alone`, `a_tree_bones_or_poses_the_skeletons_reading_refuses_are_refused` |
 | `lactose-scene-gen`'s walker's sim clips and state machine pin with its sim skeleton as one table, golden; a bone no channel turns is at the skeleton's rest bit for bit; each sample is within a stated bound of a reference | `tools/scene-gen/README.md`, "Proof for milestone 3" |
 | Row 136: one call of `MeshLoader` on a mesh of three levels of 1,024, 128 and 16 triangles and on a stated mesh of 65,536 vertices, and of `TextureLoader` on sRGB textures of 512, 1,024, 2,048 and `Texture::SIDE_MAX`, 4,096, texels a side with their mips: the kind's loader's `load` alone, the store's synchronous call, against the 0.5 ms slice | `tests/mesh.rs`, `the_mesh_kind_loads_against_the_slice`; `tests/texture.rs`, `the_texture_kind_loads_against_the_slice`; with `--run-ignored only --release --no-capture` |
+| A scene source's `terrain` cooks each region the heights cover to its tile, `HeightSource::tile` of the heights at its cell, under `tile_name`, of no dependency and in its asset set, a `-0.0` of the heights written `0.0`; and to its collision, the scenery's placed pieces and then the tile's export, or the export alone where no listed placement stands. A region the heights do not cover has no tile, and its collision is the scenery's alone. Each by its bytes, and golden by its version | `tests/terrain.rs`, `the_regions_cook_to_their_tiles_and_their_collisions` |
+| Each refusal of a terrain names the scene source's path, `the terrain` and the rule, with its kind: a covered cell with no region, a side of 48 and of 32.5, an origin and an extent off the side, bytes that are no heights file, a name off `.heightfield`, a path not listed and one listed in another case (`NotFound`); and the key's own, a `null`, a string, an array, no key, a `null` or a number for `heights`, a second key and a key twice | `tests/terrain.rs`, `each_refusal_names_its_rule` |
+| A scene without the key reads no heights file, though one lies beside it, and cooks no tile; every scene test and golden before the key runs unchanged | `tests/terrain.rs`, `a_scene_without_the_key_has_no_terrain`; `tests/region.rs` |
+| `lactose-scene-gen`'s `terrain` cooks its sixteen regions to their tiles and to collisions of the terrain alone, from the directory the command wrote and in memory | `tools/scene-gen/README.md`, "Proof for milestone 3" |
 
 ## Proof for milestone 2
 

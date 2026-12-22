@@ -1,7 +1,7 @@
-//! Compile-only: what each lane written against the terrain's facade writes, type-checked
-//! and never run, since every deciding body is `todo!()`. One section for each consumer of
-//! `README.md`, "What each consumer needs". They pin the surface: a change that breaks one
-//! is a signature change to list.
+//! Compile-only: what each lane written against the terrain's surface writes, type-checked
+//! and never called; no test is here, and the behaviour is the other tests'. One section for
+//! each consumer of `README.md`, "What each consumer needs". They pin the surface: a change
+//! that breaks one is a signature change to list.
 
 #![allow(dead_code, unused_variables, missing_docs)]
 

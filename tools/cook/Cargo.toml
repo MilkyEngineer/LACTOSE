@@ -52,6 +52,9 @@ lactose-rhi-api.workspace = true
 lactose-renderer.workspace = true
 # `Executor::block_on` drives the pool's futures in the binary (D130).
 lactose-task.workspace = true
+# `HeightSource`, `HeightTile` and its loader, `tile_name` and `region_side`: the scene's
+# heights cut to each region's tile and its collision (D184).
+lactose-terrain.workspace = true
 # A component's bytes in a baseline's row.
 bytemuck.workspace = true
 # The sRGB curve of a colour texture's mips, the same bits on every host (`pow`).
