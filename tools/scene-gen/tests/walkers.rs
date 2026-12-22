@@ -58,7 +58,7 @@ fn by_name(cooked: Vec<(Published, CookedAsset)>) -> BTreeMap<String, CookedAsse
 fn region(assets: &BTreeMap<String, CookedAsset>, cell: [i32; 2]) -> (LayoutEntry, Baseline) {
     let layout = RegionLayout::decode(&assets[RegionLayout::NAME].bytes).unwrap();
     let entry = layout.entries().iter().find(|entry| [entry.x, entry.y] == cell);
-    let entry = entry.expect("a region at the cell").clone();
+    let entry = *entry.expect("a region at the cell");
     let baseline = Baseline::decode(&assets[&RegionBaseline::name(entry.baseline)].bytes);
     (entry, baseline.unwrap())
 }
