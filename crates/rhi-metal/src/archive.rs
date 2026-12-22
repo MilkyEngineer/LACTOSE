@@ -829,6 +829,38 @@ mod tests {
         assert_eq!(state(), (3, false));
     }
 
+    /// Metal's own failure to serialise, here of a new archive that nothing went into, leaves the
+    /// archive looked in where it was: Metal empties the one it fails to write.
+    #[test]
+    #[ignore = "needs a Metal device: cargo xtask gpu"]
+    fn an_archive_metal_fails_to_write_does_not_take_the_place_of_the_one_looked_in() {
+        if shader_validation() {
+            println!(
+                "an_archive_metal_fails_to_write_does_not_take_the_place_of_the_one_looked_in: \
+                 skipped, no archive is made under shader validation"
+            );
+            return;
+        }
+        let device = device(&[]);
+        let archive = kept(&device.shared().cache);
+        let looked_in = || {
+            let held = lock(&archive.held);
+            (core::ptr::from_ref::<BinaryArchive>(&held.archive).addr(), held.grown)
+        };
+        let stand = Stand { shared: Arc::downgrade(device.shared()), seen: Arc::default() };
+        assert!(device.shared().cache.pipeline(1, stand, |_, _| Ok(())).0.is_ok());
+        let before = looked_in();
+        assert!(before.1);
+        let error = device.pipeline_cache().expect_err("an archive of nothing");
+        assert!(error.message().starts_with("serializeToURL:error: failed, "), "{error}");
+        assert_eq!((looked_in(), left()), (before, 0));
+        // With a pipeline that goes in, the next write is whole.
+        kernel(&device, 1);
+        let warm = super::tests::device(&device.pipeline_cache().expect("the cache"));
+        kernel(&warm, 1);
+        assert_eq!(stats(&warm), (CacheStart::Loaded, 1, 0));
+    }
+
     /// A write that fails leaves the next one everything: what was loaded and found, and what
     /// was added before the failure and after. What was loaded and not asked for leaves the
     /// cache.
@@ -907,8 +939,9 @@ mod tests {
         let unopened = absent.err().expect("an archive of no file");
         for error in [unwritten, unopened] {
             assert_eq!(error.kind(), ErrorKind::Io);
-            assert!(!error.message().contains('/'), "a path in an archive's error");
-            assert!(error.message().contains("failed, MTLBinaryArchiveDomain "), "{error}");
+            let (_, why) = error.message().split_once(" failed, ").expect("the call that failed");
+            let code = why.strip_prefix("MTLBinaryArchiveDomain ").expect("the error's domain");
+            assert!(code.parse::<i64>().is_ok(), "more than a domain and a code");
         }
     }
 

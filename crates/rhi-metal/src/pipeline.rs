@@ -527,4 +527,13 @@ mod tests {
         assert_eq!(write_mask(WriteMask::ALL), MTLColorWriteMask::All);
         assert_eq!(write_mask(WriteMask::NONE), MTLColorWriteMask::None);
     }
+
+    /// Metal gives the reflection of a pipeline it finds on the M1 (macOS 27.2.1) though it is
+    /// not asked for, so no pipeline shows that a lookup asks.
+    #[test]
+    fn a_lookup_asks_for_the_reflection_and_to_fail_on_a_miss() {
+        let reflection = MTLPipelineOption::ArgumentInfo.0;
+        assert_eq!(options(false).0, reflection);
+        assert_eq!(options(true).0, reflection | MTLPipelineOption::FailOnBinaryArchiveMiss.0);
+    }
 }

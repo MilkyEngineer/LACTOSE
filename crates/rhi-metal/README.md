@@ -537,32 +537,33 @@ the renderer's pipelines made cold and warm.
   drops outside its entry lock and a race of its generations on threads (`table.rs`), the
   holders' count (`holders.rs`), the waits' slices (`wait.rs`), the cache's identity, each of
   its parts told from the others, and the values of the two variables that count as shader
-  validation on (`cache.rs`), the private directory's and file's owner, mode and kind, with a taken name, a
-  link, a directory others can reach and another user's refused, and the bound of what is read
-  back (`archive.rs`), a constant's size and the write mask (`pipeline.rs`), and a dispatch's
-  limit, an integer clear, a copy's rows and the overlap of two regions (`encoder.rs`), and the
-  GPU-time reading's decision over the records and each queue's kept intervals (`timing.rs`): a
-  frame's span, each refusal, the pending submit on either queue, a submit stamped and not yet
-  kept, the overlap from the other queue and the window on both; and on a device, Metal's
-  blocking past a queue's bound, a completed submit's command buffers released on a thread with
-  no pool, completed command buffers still held taking no place in a queue's bound
-  (`SAFETY.md`, "Committed command buffers"), the GPU time of the encoders' command buffers
-  alone, the head left out, a frame beside a submit stamped and not kept refused, and a lost
-  device's reading refused (`device.rs`); the archive's files, one a load and one a write that
-  has something to write, each gone once Metal has read or written it, over two devices alive
-  at once and a third made after one was lost and leaked, and none made for bytes that fail a
-  check, in a directory others can reach or under shader validation; what a cache is sealed
-  under, and the reflection of a pipeline found; the archive's lock held at each use of a
-  descriptor, which names no archive after a creation or a write, done or failed; a write that
-  fails, after which the next holds every pipeline made or found; and an archive's errors, which
-  name no path (`archive.rs`); the
-  display-time record's drain, a present the display never took left out, each report once in
-  increasing id, and the latest 64 kept (`display.rs`); a window that is not AppKit's, or a
-  request off the main thread, refused before any layer is made (`surface.rs`); and on a
-  device, the drawable cap read back from the layer, and each present submitted on the present
-  queue and none on the graphics queue (`swapchain.rs`). The nightly job runs those of
-  `records.rs`, `table.rs`, `holders.rs`, `wait.rs`, `timing.rs`, `cache.rs` and `display.rs`
-  under Miri on Linux ("What Miri covers" in `SAFETY.md`).
+  validation on (`cache.rs`), the private directory's and file's owner, mode and kind, with a
+  taken name, a link, a directory others can reach and another user's refused, and the bound
+  of what is read back (`archive.rs`), a constant's size, the write mask and what a lookup
+  asks of Metal (`pipeline.rs`), and a dispatch's limit, an integer clear, a copy's rows and
+  the overlap of two regions (`encoder.rs`), and the GPU-time reading's decision over the
+  records and each queue's kept intervals (`timing.rs`): a frame's span, each refusal, the
+  pending submit on either queue, a submit stamped and not yet kept, the overlap from the
+  other queue and the window on both; and on a device, Metal's blocking past a queue's bound,
+  a completed submit's command buffers released on a thread with no pool, completed command
+  buffers still held taking no place in a queue's bound (`SAFETY.md`, "Committed command
+  buffers"), the GPU time of the encoders' command buffers alone, the head left out, a frame
+  beside a submit stamped and not kept refused, and a lost device's reading refused
+  (`device.rs`); the archive's files, one a load and one a write that has something to write,
+  each gone once Metal has read or written it, over two devices alive at once and a third
+  made after one was lost and leaked, and none made for bytes that fail a check, in a
+  directory others can reach or under shader validation; what a cache is sealed under, and
+  the reflection of a pipeline found; the archive's lock held at each use of a descriptor,
+  which names no archive after a creation or a write, done or failed; a write that fails, by
+  its directory or by Metal, after which the next holds every pipeline made or found; and an
+  archive's errors, which name no path (`archive.rs`); the display-time record's drain, a
+  present the display never took left out, each report once in increasing id, and the latest
+  64 kept (`display.rs`); a window that is not AppKit's, or a request off the main thread,
+  refused before any layer is made (`surface.rs`); and on a device, the drawable cap read
+  back from the layer, and each present submitted on the present queue and none on the
+  graphics queue (`swapchain.rs`). The nightly job runs those of `records.rs`, `table.rs`,
+  `holders.rs`, `wait.rs`, `timing.rs`, `cache.rs` and `display.rs` under Miri on Linux
+  ("What Miri covers" in `SAFETY.md`).
 - The window: `lactose-platform`'s `tests/window.rs` runs its swapchain cases on this
   backend's window device too, under Metal's validators, three of them its own: an acquire
   held where `nextDrawable` would wait, which holds no lock; a present that holds its queue,

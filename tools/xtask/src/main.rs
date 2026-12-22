@@ -400,6 +400,10 @@ const METAL_API_ALONE: &[(usize, &str)] = &[
     (1, "archive::tests::the_copy_is_made_new_and_removed_once_the_archive_is_made"),
     (1, "archive::tests::a_descriptor_is_used_under_the_lock_and_names_no_archive_after"),
     (1, "archive::tests::a_write_that_fails_leaves_the_next_one_every_pipeline"),
+    (
+        1,
+        "archive::tests::an_archive_metal_fails_to_write_does_not_take_the_place_of_the_one_looked_in",
+    ),
     (1, "archive::tests::an_archives_errors_name_no_path"),
     (1, "archive::tests::bytes_that_fail_a_check_and_a_directory_others_can_reach_make_no_copy"),
     (3, "device::cull::each_station_draws_the_references_triangles"),
@@ -2029,7 +2033,7 @@ mod tests {
         let expected: Vec<_> =
             std::iter::once((both, "device::tests::a_test")).chain(alone(1)).collect();
         assert_eq!(metal_order(1, &library), expected);
-        assert_eq!(alone(1).count(), 5, "the rhi-metal library's");
+        assert_eq!(alone(1).count(), 6, "the rhi-metal library's");
         // The renderer's binary: no canary, its tests, then its station test, the filled
         // loop's check, the held frame's skinning and the pipelines' cache alone again.
         let station = "device::cull::each_station_draws_the_references_triangles";

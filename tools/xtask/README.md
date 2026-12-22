@@ -955,7 +955,7 @@ so each writes its report.
    And it names the tests that have something to show of a binary archive, which
    `lactose-rhi-metal` neither opens nor writes under shader validation
    (`crates/rhi-metal/README.md`, "The pipeline cache"): the suite's three cases of the pipeline
-   cache, that crate's five of the archive in its `integration` binary and five of it in its
+   cache, that crate's five of the archive in its `integration` binary and six of it in its
    library, and the renderer's pipelines made cold and warm. A test that says it skipped fails in
    this pass, which is there for what it shows. Every process of the step is run with
    `METAL_DEVICE_WRAPPER_TYPE` cleared, which turns Metal's validators on beside the settings.
