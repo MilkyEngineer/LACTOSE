@@ -19,14 +19,14 @@ use lactose_present_api::InstanceRow;
 use lactose_renderer::{LightRecord, StaticBlock, StaticInstance, ViewData};
 use lactose_rhi_api::{Device, QueueRole, Submit, TimelinePoint};
 
-use super::cull::handle;
 use super::lighting::{
     BOOM, EXTENT, LIT_CLEAR, PROJECTION, Placed, RANGE, Read, Rig, Set, assets, check_bins,
-    compare, emissive_scene, header, light_at, pivot, placed_rig, point, records, reference, rows,
-    run, shaded,
+    compare, emissive_scene, header, light_at, pivot, placed_rig, records, reference, rows, run,
+    shaded,
 };
 use super::{Kept, make_device, on_metal};
 use crate::common::{REGION, executor, in_job};
+use crate::shared::field::{handle, point};
 
 /// The scene's instance the region's static block holds.
 const STATIC: usize = 0;

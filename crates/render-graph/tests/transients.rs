@@ -310,6 +310,9 @@ fn memoryless_frame(set: Capabilities) -> [Option<TransientMemory>; 2] {
         );
         let compiled = graph.compile(decl).expect("a plan");
         let memory = [depth_image, local].map(|image| compiled.plan().transient(image));
+        // A block is made for what is placed, and none where nothing is.
+        let placed = memory.iter().any(|m| matches!(m, Some(TransientMemory::Placed { .. })));
+        assert_eq!(compiled.plan().block_bytes().is_empty(), !placed, "{memory:?}");
         let recorded = graph.record(compiled, ctx).expect("a recorded frame");
         let point = graph.submit(recorded).expect("null accepts the frame");
         reached(&**graph.device(), point);
@@ -472,6 +475,12 @@ fn placements_are_aligned_inside_their_block_and_apart_while_alive() {
             assert_eq!(size, placement.size, "{}", desc.label);
             assert_eq!(offset % placement.alignment, 0, "{}", desc.label);
         }
+        // The one block ends where the transient furthest into it does.
+        let ends = placed.iter().map(|&(block, offset, size)| {
+            assert_eq!(block, 0, "{placed:?}");
+            offset + size
+        });
+        assert_eq!(compiled.plan().block_bytes(), [ends.max().expect("three")], "{placed:?}");
         let [(_, a_at, a_size), (_, b_at, b_size), (_, c_at, _)] = placed[..] else {
             unreachable!()
         };

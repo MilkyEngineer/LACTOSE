@@ -28,6 +28,7 @@ leaves to the backend.
 | `VulkanDevice::headless(DeviceRequest)` | As `new`, presenting to a surface no window shows (`VK_EXT_headless_surface`), for tests that need a swapchain; `InvalidData` for a request that names a window, the caller's error, and `Unsupported` on a driver with no headless surface |
 | `VulkanDevice::create_timestamps(QueueRole, u32)` | A pool of that many GPU timestamps for the role's encoders, reset on the host ("Timestamps"); `Unsupported` where the device offers no `hostQueryReset` |
 | `Timestamps::write(&mut dyn Encoder, u32)`, `Timestamps::read()`, `Timestamps::valid_bits()` | One timestamp's write into an encoder of the role, outside any pass; each timestamp's nanoseconds once its write has completed; the bits the role's queue keeps |
+| `VulkanDevice::stage_times()`, `StageTimes` | The time the driver's creation feedback gives the stages of the pipelines made, summed by stage; `None` for a stage none was given for |
 
 `VulkanDevice` is a `Device`; its encoders are `Box<dyn Encoder>`.
 
@@ -124,7 +125,12 @@ images are colour attachments and nothing else, and nothing that ships turns it 
   an id `BuiltIn WorkgroupSize`. Each creation asks the driver for its creation feedback; a
   stage the driver marks as an application cache hit counts as a hit in `pipeline_stats`,
   and one it does not mark valid counts neither way: lavapipe (Mesa 26.0.8) marks the
-  pipeline's feedback valid and zeroes every stage's, so it counts no stage.
+  pipeline's feedback valid and zeroes every stage's, so it counts no stage. The time a valid
+  stage's feedback gives is summed by stage for `stage_times`, outside the contract as the
+  timestamps are: it is the driver's own word, beside the host's time of the whole calls in
+  `pipeline_stats`, and a stage the driver says nothing of reads `None`, never zero. Both M1
+  drivers mark every stage's valid. The stages' times may overlap: under KosmicKrisp they sum to
+  more than the host's time of the calls, so they are no shares of it.
 - **The pipeline cache** is sealed with `lactose-rhi-api`'s seal under the vendor, the device
   and the driver's cache UUID. Where the sealed bytes are kept is the caller's. A payload that
   fails the seal, whose Vulkan header names another device, or that the driver refuses, starts
@@ -347,35 +353,62 @@ a Metal pass of its own: with the first in an encoder of its own and the second 
 pass's encoder after the pass, in one submit or with the first in a submit of its own, it latched
 the second at a quarter point of a 21 ms pass in some rounds (0.24 or 0.75 of the host's time).
 KosmicKrisp read that pass in every layout tried, and around a dispatch it read under 0.12 ms
-with both writes in the dispatch's encoder. The layout the device test holds to a lagging
-dispatch and to 16 rounds of a lagging render pass under both drivers, each round within 0.8 of
-its own host time less 2 ms, is each write in an encoder submitted alone, the work's submit
-between them, each submit waiting on the one before. The dispatch and the render pass last
-about 100 ms on any GPU, their rounds timed on the device first under the test's own
-validation; a timestamp latched a quarter of the work early or late falls under the band once
-a round lasts 40 ms on the host, and each round is held to that first, so that a lag that
-fell short fails as one. The render pass draws into a 1024 x 1024 target, by an estimate of
-how many fragments the M1 runs at once some 64 waves of about 1.6 ms each: the M1 restarts its
-GPU, and either driver loses the device, where a render pass's fragments each run long, at
-loads of 16 to 40 a 256 x 256 target's of about 25 ms in most runs of 16 rounds. The large
-target weakens the band's catch of MoltenVK's latch with the second timestamp in the pass's
-encoder: without Metal's validation, at 256 x 256 it latched at about a quarter of the pass
-and failed every run, and at 1024 x 1024 it reads mostly 0.85 to 0.99 of the host's time, with
-sporadic early latches, and failed the band in 3 of 5 runs; with Metal's API and shader
-validation on, as the gate's MoltenVK step runs, even 256 x 256 showed no quarter latch in 2
-runs. Fixed at about 21 ms on the M1, the pass ran in 4.3 to 7.5 ms on the
-desktop's RX 9060 XT under GPU-assisted validation, and with a band the first and slowest
-round set the fastest fell under it. The pair then reads the work with the queue's handoffs
-between the three submits, about 0.4 ms under MoltenVK and 0.7 ms under KosmicKrisp around an
-empty pass on the M1, and `gpu-cost` writes its pair that way and reads a pass with its clear
-alone as well. The encoder holds the pool until its submit has completed or, unwinding with
-it pending, leaks it with the device. `read` asks the driver for every timestamp with its
-availability and waits for nothing: a timestamp is `None` until its write has completed and the
-driver has made it available, which MoltenVK does in the command buffer's completion handler, up
-to a couple of milliseconds after a wait saw the submit's signal on the M1, so a reader polls.
-Each is masked to the role's queue's `timestampValidBits` and scaled by `timestampPeriod`; on a
-queue that keeps none, `write` records nothing and `read` gives `None`, which a caller reports
-as host time alone.
+with both writes in the dispatch's encoder.
+
+There are two layouts, and the tests judge a driver in both (decision 5.17 of the milestone 3 plan).
+The **bracket**, which the device tests hold to a lagging dispatch and to 16 rounds of a lagging
+render pass under both drivers, each round within 0.8 of its own host time less 2 ms, is each write
+in an encoder submitted alone, the work's submit between them, each submit waiting on the one
+before. **In-submit** is both writes in the encoder that holds the work. There the tests give a
+verdict and fail no gate: 64 rounds of each work held to the same band, one outside it, or more than
+3 ms short of the host, a failure, printed as `in-submit verdict: <work>: held` or `failed` with the
+count and the most any round was short, which `cargo xtask measure` reads to choose a frame's
+layout, in-submit where both works held and the bracket otherwise. The band alone takes a round up
+to 22 ms short, and a frame's budget is 2 to 4 ms; the bracket's tests keep the band alone, their
+rounds at most 1.8 ms short on the M1. Each is printed in the run's output and none is in the file,
+so a frame read in the bracket for a criterion is read with those rounds beside its budget. *Held*
+says that no round was more than 3 ms short and no more: a driver short by less in every round
+holds, so the most it was short is read beside the budget. Neither M1 driver passes both. MoltenVK
+held every dispatch and read some render passes in 0.05 to 0.2 ms of their 100: 2 of 64 under the
+gate's validators, and with none 6, 7, 8 and 12 of 64 in four runs, the last the recorded hold's.
+Those are the old band's counts, before the 3 ms. Judged with it, and with no validator, on 23
+December 2026: at a load of 3.8 MoltenVK held the dispatch, at most 1.75 ms short, and failed 7
+render passes of 64; at 9 to 10 it failed 47, of which 45 read 9.5 to 12.4 ms short, which the band
+takes, and 9 dispatches that read their 100 ms on the GPU while the host was 3.4 to 11.6 ms late.
+KosmicKrisp held the render pass in both runs, at most 1.3 ms short. Under the gate's validators, at
+a load of 8 to 10, MoltenVK's rounds of both works were 3 to 5 ms short in 48 and 49 of 64, so a
+verdict beside a gate says nothing of the driver. A verdict is therefore one of a machine with
+nothing else running, and is taken again where the rounds outside read the GPU's time as the others
+do and the host alone was late. A late host sends a driver to the bracket, which overstates a frame
+where its own rounds read right, as both M1 drivers' did, and it lets no short reading pass. At 16
+rounds, which the tests ran first, MoltenVK passed 2 runs of 8 with no validator, which is why they
+run 64. KosmicKrisp held the render pass and read all 64 dispatches in about 0.06 ms of their 100
+(22 December 2026). So both are read in the bracket. No other driver has been asked.
+
+The dispatch and the render pass last about 100 ms on any GPU, their rounds timed on the device
+first under the test's own validation; a timestamp latched a quarter of the work early or late
+falls under the band once a round lasts 40 ms on the host, and each round is held to that first,
+so that a lag that fell short fails as one. The render pass draws into a 1024 x 1024 target, by an
+estimate of how many fragments the M1 runs at once some 64 waves of about 1.6 ms each: the M1
+restarts its GPU, and either driver loses the device, where a render pass's fragments each run
+long, at loads of 16 to 40 a 256 x 256 target's of about 25 ms in most runs of 16 rounds. The
+large target weakens the band's catch of MoltenVK's latch with the second timestamp in the pass's
+encoder: without Metal's validation, at 256 x 256 it latched at about a quarter of the pass and
+failed every run, and at 1024 x 1024 it reads mostly 0.85 to 0.99 of the host's time, with
+sporadic early latches, and failed the band in 3 of 5 runs; with Metal's API and shader validation
+on, as the gate's MoltenVK step runs, even 256 x 256 showed no quarter latch in 2 runs. Fixed at
+about 21 ms on the M1, the pass ran in 4.3 to 7.5 ms on the desktop's RX 9060 XT under
+GPU-assisted validation, and with a band the first and slowest round set the fastest fell under
+it. The pair then reads the work with the queue's handoffs between the three submits, about 0.4 ms
+under MoltenVK and 0.7 ms under KosmicKrisp around an empty pass on the M1, and `gpu-cost` writes
+its pair that way and reads a pass with its clear alone as well. The encoder holds the pool until
+its submit has completed or, unwinding with it pending, leaks it with the device. `read` asks the
+driver for every timestamp with its availability and waits for nothing: a timestamp is `None`
+until its write has completed and the driver has made it available, which MoltenVK does in the
+command buffer's completion handler, up to a couple of milliseconds after a wait saw the submit's
+signal on the M1, so a reader polls. Each is masked to the role's queue's `timestampValidBits` and
+scaled by `timestampPeriod`; on a queue that keeps none, `write` records nothing and `read` gives
+`None`, which a caller reports as host time alone.
 
 ## Locks
 
@@ -417,21 +450,22 @@ drivers: MoltenVK under Metal API and shader validation as well, and KosmicKrisp
   through a staging copy and read back through a copy; the engine's shader,
   `shaders/surface.slang` as cooked, making its two pipelines, not run; a compute stage whose
   workgroup is not its module's, refused; an entry point the module lacks, or declares for the
-  other stage, refused; a graphics signal, and a host signal, beside a lagging compute
-  submit's promise, refused while it is in flight, skipped where compute shares the graphics
-  queue; a heap and sampler table past the driver's support refused
-  `Unsupported`, and one within it made; a buffer and a block past the device's size refused
-  `ResourceExhausted`; a cache that fails a check (a corrupt payload, a truncated file, a
-  wrong checksum, a stale header) starting empty, the driver's own bytes loading, and the
-  length of the driver's payload and the length its header states printed; a cache whose
-  directory cannot be written, which the run reports and goes past; and the drops while a
-  thread unwinds: a last holder with a submit pending leaks the device and keeps its
-  messengers' sink, one with nothing pending destroys everything, and an encoder dropped with
-  its submit pending hands its pools to the last holder. A lagging submit's dispatch lasts
-  about a second, its rounds timed on the device first under the test's own validation, and
-  each test that needs it in flight, the canaries across queues and across submits among them,
-  checks that it held, printing the lag and the host's time from its submit to the check at
-  each check.
+  other stage, refused; a graphics signal, and a host signal, beside a lagging compute submit's
+  promise, refused while it is in flight, skipped where compute shares the graphics queue; a heap
+  and sampler table past the driver's support refused `Unsupported`, and one within it made; a
+  buffer and a block past the device's size refused `ResourceExhausted`; timestamps around a
+  lagging dispatch and a lagging render pass in the bracket, and the driver's verdict on both in
+  the work's own submit ("Timestamps"); a time for each stage the creation feedback reports, and
+  none for one it does not; a cache that fails a check (a corrupt payload, a truncated file, a
+  wrong checksum, a stale header) starting empty, the driver's own bytes loading, and the length
+  of the driver's payload and the length its header states printed; a cache whose directory cannot
+  be written, which the run reports and goes past; and the drops while a thread unwinds: a last
+  holder with a submit pending leaks the device and keeps its messengers' sink, one with nothing
+  pending destroys everything, and an encoder dropped with its submit pending hands its pools to
+  the last holder. A lagging submit's dispatch lasts about a second, its rounds timed on the
+  device first under the test's own validation, and each test that needs it in flight, the
+  canaries across queues and across submits among them, checks that it held, printing the lag and
+  the host's time from its submit to the check at each check.
 - Each validator's canary, a misuse whose message alone the run must hear. In
   `tests/device.rs`: core, an image declared in a state it is not in; synchronisation, two
   copies into one range; its load-after-store check, a target stored by one render pass and

@@ -36,13 +36,14 @@ consumer writes: a change that breaks one is a signature change to list.
 
 | Item | Purpose |
 |---|---|
-| `RenderGraph`, `GraphDesc`, `GraphStats` | The graph of one device: `new`, `device`, `compile`, `record`, `submit`, `last_frame`, `last_frame_points`, `stats`; what it is made with; its counts |
+| `RenderGraph`, `GraphDesc`, `GraphStats` | The graph of one device: `new`, `device`, `compile`, `record`, `record_lending`, `submit`, `last_frame`, `last_frame_points`, `stats`; what it is made with; its counts |
+| `FrameEdge` | Which end of a frame `record_lending` lends an encoder at ("Recording") |
 | `FrameDecl` | One frame's declaration: `new`, `views`, `import_image`, `import_buffer`, `transient_image`, `render_pass`, `compute_pass`, `copy_pass` |
 | `ImageImport`, `BufferImport`, `TransientImage` | What an image or a buffer is declared with |
 | `ImageId`, `BufferId`, `PassId` | What a declaration hands back: a number in that declaration |
 | `RenderPassDecl`, `ComputePassDecl`, `CopyPassDecl`, `ColourUse`, `DepthUse`, `BufferUse`, `BufferAccess` | What a pass uses, and how |
 | `RenderRecorder`, `ComputeRecorder`, `CopyRecorder` | What a pass's recorder is lent: the commands of its kind of pass, over ids |
-| `CompiledFrame`, `CompiledPlan`, `PlannedPass`, `TransientMemory`, `GraphKey` | What a declaration compiled to: the kept passes in graph order with queue and submit, which passes were culled, where each transient lives, the key, and whether this compile made the plan |
+| `CompiledFrame`, `CompiledPlan`, `PlannedPass`, `TransientMemory`, `GraphKey` | What a declaration compiled to: the kept passes in graph order with queue and submit, which passes were culled, where each transient lives, the bytes of each block, the key, and whether this compile made the plan |
 | `RecordedFrame` | A frame recorded and not yet submitted |
 | `History` | The history ping-pong: two resources of the caller's that swap roles every frame |
 | `LOG_TARGET` | `gouda`, the target of the graph's spans |
@@ -486,9 +487,26 @@ Three things these consumers must know that no signature shows:
   transition between two copies into one resource ("States"), and a recorder cannot record
   one. Copies into one destination from two sources are two copy passes, and the graph
   records the transition between them.
+- `record_lending` is `record` with a function of the caller's, lent the frame's first
+  submit's first encoder at `FrameEdge::First`, after the encoders are made and before any job
+  is forked, and its last submit's last encoder at `FrameEdge::Last`, after every job has
+  finished and none breached. Both calls are on the calling worker and outside any pass, so a
+  backend's timestamps can bracket a one-queue frame inside its own submits (decision 5.17 of
+  the milestone 3 plan), its opening and closing transitions between them. Where a submit
+  between the two is another queue's, it may run before `First`'s commands: they bracket only
+  the work of their own queue. The function leaves no pass open, resets nothing and names no
+  resource of the frame: the plan does not know what it records. The device refuses a pass left
+  open at `submit`; a reset at `Last` drops that encoder's commands, and a transition of a
+  frame's resource leaves the graph's state wrong, both with no error.
+- Lending changes nothing else. The plan, its key and its cache do not depend on it, and the
+  frame's commands are those `record` records, in the same order. An error of the function's
+  is returned as it gave it, and frees the encoders as `record`'s own errors do; after one at
+  `First` no recorder has been called. A frame whose first and last submits are made to
+  different queues is `InvalidData` before the function is called: no one queue's order
+  brackets it.
 - A panic in a recorder aborts the process, as any scope child's does.
-- After an error from `record` nothing of the frame is submitted, and its encoders are
-  reset and free.
+- After an error from `record` or `record_lending` nothing of the frame is submitted, and its
+  encoders are reset and free.
 
 ### Submission
 

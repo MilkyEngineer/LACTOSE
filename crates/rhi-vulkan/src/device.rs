@@ -22,7 +22,7 @@ use crate::convert::{self, aspect, buffer_usage, image_usage};
 use crate::encoder::VulkanEncoder;
 use crate::heap::Heap;
 use crate::holders::Holders;
-use crate::pipeline::{self, Cache};
+use crate::pipeline::{self, Cache, StageTimes};
 use crate::raw::{self, Raw, Want, driver, image_info};
 use crate::records::{
     BlockRec, BufferRec, ImageRec, PipelineRec, QUEUES, Records, Stamps, TimelineRec, queue_index,
@@ -675,6 +675,16 @@ impl VulkanDevice {
             ));
         }
         Self::open(&request, Some(Target::Headless))
+    }
+
+    /// The time the driver's creation feedback gives the stages of the pipelines made so far,
+    /// summed by stage: the driver's own word, beside [`PipelineStats::creation`]'s host time
+    /// of the whole calls. A driver may give a pipeline's stages no feedback (`README.md`,
+    /// "What the device makes"), and then they add nothing here. Outside the facade, as
+    /// [`create_timestamps`](Self::create_timestamps) is.
+    #[must_use]
+    pub fn stage_times(&self) -> StageTimes {
+        self.records().stage_times
     }
 
     fn open(request: &DeviceRequest, target: Option<Target>) -> Result<Self> {
@@ -1419,11 +1429,12 @@ impl Device for VulkanDevice {
     ) -> Result<GraphicsPipelineHandle> {
         alive(&self.records())?;
         let start = Instant::now();
-        let (object, hits, misses) = pipeline::graphics(&self.shared, desc)?;
+        let (object, made) = pipeline::graphics(&self.shared, desc)?;
         let handle = {
-            let mut records = self.records();
-            alive(&records)?;
-            pipeline::count(&mut records.stats, hits, misses, start);
+            let mut guard = self.records();
+            alive(&guard)?;
+            let records = &mut *guard;
+            pipeline::count(&mut records.stats, &mut records.stage_times, made, start);
             records.graphics.insert(PipelineRec::default())?
         };
         self.shared.graphics.insert(handle, Arc::new(object));
@@ -1436,11 +1447,12 @@ impl Device for VulkanDevice {
     ) -> Result<ComputePipelineHandle> {
         alive(&self.records())?;
         let start = Instant::now();
-        let (object, hits, misses) = pipeline::compute(&self.shared, desc)?;
+        let (object, made) = pipeline::compute(&self.shared, desc)?;
         let handle = {
-            let mut records = self.records();
-            alive(&records)?;
-            pipeline::count(&mut records.stats, hits, misses, start);
+            let mut guard = self.records();
+            alive(&guard)?;
+            let records = &mut *guard;
+            pipeline::count(&mut records.stats, &mut records.stage_times, made, start);
             records.compute.insert(PipelineRec::default())?
         };
         self.shared.compute.insert(handle, Arc::new(object));

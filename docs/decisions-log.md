@@ -15212,3 +15212,60 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
   D186's and D187's open clauses, D184's one lattice of samples, D145's `::physics` stream and
   D152's rule on where a game registers; the coordinator's rulings on the lane's brief, R1 to
   R12.
+
+**D192. `lactose-render-graph` lends a caller the frame's first and last encoder through `RenderGraph::record_lending` and gives a plan's block sizes as `CompiledPlan::block_bytes`; `lactose-rhi-vulkan` gives creation feedback's time by stage as `VulkanDevice::stage_times`; the in-submit layout is judged over 64 rounds** (§12.3, `lactose-render-graph`, `lactose-rhi-vulkan`, `tools/xtask`)
+- Why: the milestone 3 plan's decision 5.17 reads criterion 2 with both timestamps inside the
+  frame's own submits where the driver passes the two timestamp tests so, which needs the graph
+  to lend a caller its submit's first and last encoder outside any pass. The plan's section 4
+  asks `scene-500k` for each block's bytes and for the driver's feedback by stage, which no
+  public item gave.
+  - *The lending.* `record_lending(frame, ctx, lend)` is `record` with a function of the
+    caller's, called twice on the calling worker and outside any pass: at `FrameEdge::First` with
+    the first submit's first encoder before any job is forked, and at `FrameEdge::Last` with the
+    last submit's last encoder after every job has finished and none breached. The opening and
+    closing transitions lie between the two. Where a submit between them is another queue's, it
+    may run before the commands at `First`: the two bracket their own queue's work alone. An error
+    of the function's comes back unchanged and nothing is submitted. A frame whose first and last
+    submits are on different queues is `InvalidData` before the function is called, since no one
+    queue's order brackets it. The plan, its key and its cache do not depend on it. Rules out:
+    encoders kept by the caller and passed in, which would let one outlive its frame; a timestamp in
+    the graph's own vocabulary, which puts a backend's query into `rhi-api` for one measurement; a
+    pass of the caller's at each end, which the graph would order and could move, and whose
+    transitions fall outside the bracket. Would change it: a second caller that needs a pass's own
+    encoder, which is a recorder's business and another call.
+  - *A plan's blocks.* `CompiledPlan::block_bytes() -> &[u64]`, one size for each block by the
+    number `TransientMemory::Placed` names, empty where nothing is placed. A memoryless transient
+    or one with memory of its own is in none. On the M1 `scene-500k`'s plan has no block on native
+    Metal and one of 120,848,384 bytes under each Vulkan driver.
+  - *Feedback by stage.* `StageTimes { vertex, fragment, compute }`, each an `Option<Duration>`
+    summed over the pipelines the device has made, `None` where no valid feedback came, so that a
+    driver that reports none does not read as zero. It is an inherent method of `VulkanDevice`
+    beside `create_timestamps`, and `PipelineStats`, which every backend fills, is unchanged:
+    Metal has no such figure. Rules out: a field of `PipelineStats` that two backends leave empty.
+  - *The rounds and the 3 ms.* The in-submit form of each timestamp test asks for its margin in
+    every one of 64 rounds, where it was written with 16. MoltenVK gives a render pass a time
+    latched too early in one round of five to ten, so at 16 the test passed 2 of 8 runs, and once
+    a short measurement was read in a layout the driver does not hold. At 64 it has failed in
+    every run. The cost is about 7 s a test and driver. A round is also outside where it reads
+    more than 3 ms short of the host's time. The band alone, 0.8 of the host's time less 2 ms,
+    takes a round of 100 ms read 22 ms short, where criterion 2's budget is 2 ms, and MoltenVK
+    read up to 45 of 64 render passes about a tenth short inside it. A round read right was at
+    most 2.5 ms short on the M1 at a load of 4, the host's submit and its wake. *Held*
+    therefore claims that no round was more than 3 ms short and no more: a driver short by less in
+    every round holds, so the most any round was short is printed and kept in the file, and the
+    session that reads criterion 2 reads it beside the 2 ms. A loaded host fails a driver that
+    read the work right, which is then read in the bracket: that overstates where the bracket's own
+    rounds read right. Its tests keep the band alone and print each round, at most 1.8 ms short on
+    the M1, and the file holds no figure of them, so the session reads those too. Rules out: a limit
+    at criterion 2's 2 ms, which a round read right on the M1 went over. Would change it: a driver
+    whose rounds on a quiet machine are more than 3 ms late by the host's part alone.
+  - *Open without the laptop.* Criterion 2, its file and its layout. The laptop's files for all
+    four measurements, so criteria 1(c) and 5(b) on a discrete GPU. `budgets`, which needs
+    `memory-m3` on the M1 and the laptop, and through it criterion 6 and its floors. The thirteen
+    barrier mutations of D172's list. The header's laptop fields and the refusal's laptop half,
+    which are built and tested on texts and have never run on that hardware. The laptop's halves
+    of verification rows 265, 269, 271, 274, 295 and 301, the first of them open to milestone 5
+    for the classes' own figures. The exit's steps that read the laptop's files.
+- Driven by: the milestone 3 plan's row `measure-m3` and its decisions 5.4, 5.17 and 5.18; D158's
+  placed blocks, D170's method and D172's list; verification rows 270, 272, 274 and 295; the
+  coordinator's rulings on the lane's brief.

@@ -1,21 +1,25 @@
 //! Recording on null: a recorder's breach, the first in graph order of two, the encoders
 //! under a lagging device and `record`'s own read of the timeline, a frame of another graph,
-//! recording in parallel, and the same commands under chaos.
+//! recording in parallel, the same commands under chaos, and the two encoders
+//! `record_lending` lends.
 
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use lactose_core::ErrorKind;
+use lactose_core::{Error, ErrorKind};
 use lactose_render_graph::{
-    BufferAccess, BufferImport, BufferUse, ComputePassDecl, CopyPassDecl, FrameDecl,
+    BufferAccess, BufferImport, BufferUse, ComputePassDecl, CopyPassDecl, FrameDecl, FrameEdge,
 };
-use lactose_rhi_api::{BufferCopy, BufferState, ImageState, Load, QueueRole, Rule, Sharing};
+use lactose_rhi_api::{
+    BufferCopy, BufferHandle, BufferState, BufferTransition, Encoder, ImageHandle, ImageState,
+    Load, QueueLayout, QueueRole, Rule, Sharing,
+};
 use lactose_task::ChaosConfig;
 
 use crate::common::{
     G, LAYOUTS, Recorded, buffer, colour, compute_pipeline, define_buffer, device, draws, executor,
     frame, fresh_buffer, graph, held, home, image, image_import, in_job, in_job_of, lines, lock,
-    on, reached,
+    on, reached, several,
 };
 
 /// A copy call's regions reach the device as the recorder gave them: two that write apart
@@ -640,4 +644,287 @@ fn the_first_breach_in_graph_order_is_reported_when_a_later_job_breaches_first()
         executor.shutdown();
         assert_eq!(saw_later, Some(true), "{queues:?}: the later job breached first");
     }
+}
+
+/// A resource of the test's own for each [`FrameEdge`], which no frame declares, and the
+/// function that marks each end of a frame by its transition.
+#[derive(Clone, Copy)]
+struct Marks([BufferHandle; 2]);
+
+impl Marks {
+    fn new(device: &crate::common::Logged) -> Self {
+        Self(["first", "last"].map(|label| buffer(device, label, Sharing::Exclusive)))
+    }
+
+    /// The mark of `edge`, recorded into `encoder`.
+    fn leave(self, edge: FrameEdge, encoder: &mut dyn Encoder) {
+        let role = encoder.queue();
+        encoder.transition_buffers(&[BufferTransition {
+            buffer: self.0[usize::from(edge == FrameEdge::Last)],
+            from: on(BufferState::Undefined, role),
+            to: on(BufferState::CopyDestination, role),
+        }]);
+    }
+
+    /// The marks among `lines`, each by its edge and its line.
+    fn found(self, lines: &[String]) -> Vec<(FrameEdge, usize)> {
+        let of = |line: &String| {
+            let named = |edge: usize| line.contains(&format!("{:?}", self.0[edge]));
+            [FrameEdge::First, FrameEdge::Last].into_iter().zip([0, 1]).find(|&(_, at)| named(at))
+        };
+        lines
+            .iter()
+            .enumerate()
+            .filter_map(|(at, line)| of(line).map(|(edge, _)| (edge, at)))
+            .collect()
+    }
+
+    /// Takes the marks out of `submitted`.
+    fn take(self, submitted: &mut [(QueueRole, Vec<Recorded>)]) {
+        for encoder in submitted.iter_mut().flat_map(|(_, encoders)| encoders) {
+            encoder.commands.retain(|line| self.found(std::slice::from_ref(line)).is_empty());
+        }
+    }
+}
+
+/// What a test's recorders and its lent function did, in order.
+type Events = Arc<Mutex<Vec<&'static str>>>;
+
+/// A frame of `passes` render passes into `target` with a compute pass of its own buffer in
+/// the middle, or at the front where `computed_first`: on a device whose compute role has a
+/// queue of its own that pass is a submit between two of the graphics role's, or before the
+/// one. Each recorder says so in `events`.
+fn edged_frame(
+    device: &crate::common::Logged,
+    (target, written): (ImageHandle, BufferHandle),
+    passes: usize,
+    computed_first: bool,
+    events: &Events,
+) -> FrameDecl<'static> {
+    let mut decl = FrameDecl::new(1);
+    let target = decl.import_image(&image_import(
+        "target",
+        target,
+        on(ImageState::Undefined, G),
+        on(ImageState::SampledRead, G),
+    ));
+    let written = decl.import_buffer(&fresh_buffer(
+        "written",
+        written,
+        home(device),
+        BufferState::ShaderWrite,
+    ));
+    for at in 0..passes {
+        if at == if computed_first { 0 } else { passes / 2 } {
+            let events = Arc::clone(events);
+            decl.compute_pass(
+                &ComputePassDecl {
+                    label: "alone",
+                    sampled: &[],
+                    buffers: &[BufferUse { buffer: written, access: BufferAccess::Write }],
+                    slots: &[],
+                },
+                move |_| lock(&events).push("pass"),
+            );
+        }
+        let events = Arc::clone(events);
+        decl.render_pass(&draws("draw", &[colour(target, Load::Clear([0.0; 4]))]), move |_| {
+            lock(&events).push("pass");
+        });
+    }
+    decl
+}
+
+/// `record_lending` lends the frame's two ends and changes nothing between them, for one job,
+/// several jobs of one submit and, where compute has a queue of its own, several submits: the
+/// function runs before every recorder and after every one; its first command is the first of
+/// the first submit's first encoder, before the opening transitions, and its last the last of
+/// the last submit's last encoder, after the closing ones; and with those two taken out, the
+/// commands are those `record` submits of the same frame. The plan is one: the second frame,
+/// lent or not, is a hit of the first's.
+#[test]
+fn a_frames_two_ends_are_lent_and_its_commands_are_records() {
+    for queues in LAYOUTS {
+        for (jobs, passes) in [(1, 2), (1, 4), (3, 6)] {
+            let [lent, plain] = [true, false].map(|lending| {
+                let device = device(queues);
+                let handles = (
+                    image(&*device, "target", Sharing::Exclusive),
+                    buffer(&*device, "written", Sharing::Exclusive),
+                );
+                let marks = Marks::new(&device);
+                let logged = Arc::clone(&device);
+                let events = Events::default();
+                let seen = Arc::clone(&events);
+                in_job(move |ctx| {
+                    let mut graph = graph(&device, jobs, 1);
+                    for lend in [lending, false, lending] {
+                        let decl = edged_frame(&device, handles, passes, false, &events);
+                        let compiled = graph.compile(decl).expect("a plan");
+                        let recorded = if lend {
+                            let events = Arc::clone(&events);
+                            graph.record_lending(compiled, ctx, &mut |edge, encoder| {
+                                lock(&events).push(match edge {
+                                    FrameEdge::First => "first",
+                                    FrameEdge::Last => "last",
+                                });
+                                marks.leave(edge, encoder);
+                                Ok(())
+                            })
+                        } else {
+                            graph.record(compiled, ctx)
+                        };
+                        let point = graph.submit(recorded.expect("a recorded frame"));
+                        reached(&**graph.device(), point.expect("a frame"));
+                    }
+                    let stats = graph.stats();
+                    assert_eq!((stats.compiles, stats.hits), (1, 2), "one plan, lent or not");
+                });
+                let mut submitted = logged.take_submitted();
+                assert_eq!(submitted.len() % 3, 0, "three frames of one plan");
+                let each = submitted.len() / 3;
+                assert_eq!(each, if queues == QueueLayout::ONE { 1 } else { 3 });
+                for (frame, lend) in submitted.chunks(each).zip([lending, false, lending]) {
+                    let lines = lines(frame);
+                    let ends = [(FrameEdge::First, 0), (FrameEdge::Last, lines.len() - 1)];
+                    let ends = if lend { &ends[..] } else { &[] };
+                    assert_eq!(marks.found(&lines), ends, "{queues:?}, {jobs} jobs: {lines:#?}");
+                }
+                marks.take(&mut submitted);
+                let events = lock(&seen).clone();
+                (numbered(submitted), events)
+            });
+            let what = format!("{queues:?}, {jobs} jobs, {passes} passes");
+            assert_eq!(lent.0, plain.0, "{what}: the frame's own commands");
+
+            let recorders = passes + 1;
+            let frame = |lend: bool| {
+                let mut events = vec!["pass"; recorders];
+                if lend {
+                    events.insert(0, "first");
+                    events.push("last");
+                }
+                events
+            };
+            assert_eq!(lent.1, [frame(true), frame(false), frame(true)].concat(), "{what}");
+        }
+    }
+}
+
+/// An error of the lent function's, at either call, is `record_lending`'s, unchanged: no
+/// recorder has run after one at `First`, every one has after one at `Last`, nothing is
+/// submitted, and every encoder is free, reset and taken by the next frame, which makes none.
+#[test]
+fn an_error_at_either_end_frees_the_frames_encoders() {
+    for queues in LAYOUTS {
+        for refused in [FrameEdge::First, FrameEdge::Last] {
+            let device = device(queues);
+            let handles = (
+                image(&*device, "target", Sharing::Exclusive),
+                buffer(&*device, "written", Sharing::Exclusive),
+            );
+            let marks = Marks::new(&device);
+            in_job(move |ctx| {
+                let mut graph = graph(&device, 2, 1);
+                let events = Events::default();
+                let decl = edged_frame(&device, handles, 4, false, &events);
+                let compiled = graph.compile(decl).expect("a plan");
+                let jobs = compiled.plan().jobs();
+                let error = graph
+                    .record_lending(compiled, ctx, &mut |edge, encoder| {
+                        marks.leave(edge, encoder);
+                        if edge == refused {
+                            return Err(Error::new(ErrorKind::Unsupported, "the caller's own"));
+                        }
+                        Ok(())
+                    })
+                    .err()
+                    .expect("the caller's error");
+                assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+                assert!(error.to_string().contains("the caller's own"), "{error}");
+                let ran = lock(&events).len();
+                assert_eq!(ran, if refused == FrameEdge::First { 0 } else { 5 });
+                assert_eq!(graph.stats().encoders, jobs, "{refused:?}: each encoder is free");
+                assert!(device.take_submitted().is_empty());
+
+                let decl = edged_frame(&device, handles, 4, false, &events);
+                let compiled = graph.compile(decl).expect("a plan");
+                let recorded = graph.record(compiled, ctx).expect("a recorded frame");
+                assert_eq!(graph.stats().encoders, 0, "the next frame took them");
+                let point = graph.submit(recorded).expect("a frame");
+                reached(&**graph.device(), point);
+                assert_eq!(graph.stats().encoders, jobs, "and made none");
+                let left = marks.found(&lines(&device.take_submitted()));
+                assert_eq!(left, [], "an encoder not reset");
+            });
+        }
+    }
+}
+
+/// A frame whose first submit is the compute queue's and whose last is the graphics queue's
+/// lends nothing: it is refused before the function is called, a recorder runs or an encoder
+/// is made. On one queue the same declaration is one submit, and is lent.
+#[test]
+fn a_frame_that_ends_on_another_queue_than_it_began_lends_nothing() {
+    for queues in LAYOUTS {
+        let device = device(queues);
+        let handles = (
+            image(&*device, "target", Sharing::Exclusive),
+            buffer(&*device, "written", Sharing::Exclusive),
+        );
+        in_job(move |ctx| {
+            let mut graph = graph(&device, 2, 1);
+            let events = Events::default();
+            let decl = edged_frame(&device, handles, 2, true, &events);
+            let compiled = graph.compile(decl).expect("a plan");
+            let mut calls = 0;
+            let recorded = graph.record_lending(compiled, ctx, &mut |_, _| {
+                calls += 1;
+                Ok(())
+            });
+            if several(&*device) {
+                let error = recorded.err().expect("a refusal");
+                assert_eq!(error.kind(), ErrorKind::InvalidData, "{error}");
+                assert!(error.to_string().contains("Compute"), "{error}");
+                assert_eq!((calls, lock(&events).len(), graph.stats().encoders), (0, 0, 0));
+            } else {
+                assert_eq!(calls, 2);
+                let point = graph.submit(recorded.expect("a recorded frame")).expect("a frame");
+                reached(&**graph.device(), point);
+            }
+        });
+    }
+}
+
+/// A recorder's breach is `record_lending`'s error before the last encoder is lent: a frame
+/// that is not recorded has no end.
+#[test]
+fn a_breached_frame_is_not_lent_at_its_end() {
+    let device = device(QueueLayout::ONE);
+    let target = image(&*device, "target", Sharing::Exclusive);
+    let stray = buffer(&*device, "stray", Sharing::Exclusive);
+    in_job(move |ctx| {
+        let mut graph = graph(&device, 1, 1);
+        let mut decl = FrameDecl::new(1);
+        let target = decl.import_image(&image_import(
+            "target",
+            target,
+            on(ImageState::Undefined, G),
+            on(ImageState::ColourAttachment, G),
+        ));
+        let stray = decl.import_buffer(&fresh_buffer("stray", stray, G, BufferState::ShaderRead));
+        decl.render_pass(&draws("draw", &[colour(target, Load::Clear([0.0; 4]))]), move |pass| {
+            // No use of the pass's names it.
+            pass.push_address(0, stray, 0);
+        });
+        let compiled = graph.compile(decl).expect("a plan");
+        let mut edges = Vec::new();
+        let recorded = graph.record_lending(compiled, ctx, &mut |edge, _| {
+            edges.push(edge);
+            Ok(())
+        });
+        assert_eq!(recorded.err().expect("a breach").kind(), ErrorKind::InvalidData);
+        assert_eq!(edges, [FrameEdge::First]);
+        assert_eq!(graph.stats().encoders, 1, "its encoder is free");
+    });
 }

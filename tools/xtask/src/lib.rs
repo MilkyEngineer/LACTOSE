@@ -13,12 +13,16 @@
 //! Slang release, which the binary's `gpu` command cooks the engine's shaders with. Nor is
 //! [`vulkan`]: it holds the pinned validation layer, the loader's environment for a driver
 //! and the rule a device test passes by, for the `gpu` command's Vulkan step. Nor is
-//! [`scene`]: it writes a test scene's sources by running `lactose-scene-gen`'s binary.
+//! [`scene`]: it writes a test scene's sources by running `lactose-scene-gen`'s binary, and
+//! [`client`] is the client binary's fixed-frame runs over two of them, for `gpu --client` and
+//! for [`measure`], whose [`condition`] reads the machine a GPU's figure is taken on.
 
 #![forbid(unsafe_code)]
 
 pub mod boundary;
 pub mod check_groups;
+pub mod client;
+pub mod condition;
 pub mod features;
 pub mod harness;
 pub mod heavy;

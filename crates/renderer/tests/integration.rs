@@ -21,6 +21,7 @@ mod scene_kinds;
 mod scene_records;
 mod scene_values;
 mod sequences;
+mod shared;
 mod slots;
 mod values;
 mod writers;

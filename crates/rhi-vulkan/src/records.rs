@@ -19,6 +19,7 @@ use lactose_rhi_api::{
     TimelineHandle, TimelinePoint,
 };
 
+use crate::pipeline::StageTimes;
 use crate::table::{CAPACITY, generation};
 
 /// The queues: graphics, compute and present, by the role that names each.
@@ -255,6 +256,8 @@ pub(crate) struct Records {
     pub(crate) samplers: Vec<bool>,
     pub(crate) queues: [QueueRec; QUEUES],
     pub(crate) stats: PipelineStats,
+    /// The creation times the driver gave those pipelines' stages.
+    pub(crate) stage_times: StageTimes,
     /// The device's swapchain lives.
     pub(crate) swapchain: bool,
 }
@@ -297,6 +300,7 @@ impl Records {
                 stage_misses: 0,
                 creation: core::time::Duration::ZERO,
             },
+            stage_times: StageTimes::default(),
             swapchain: false,
         }
     }

@@ -21,7 +21,6 @@ use lactose_core::Tick;
 use lactose_ecs::WorldKind;
 use lactose_input_host::{LatestSample, RawSample};
 use lactose_math::render::RenderPosition;
-use lactose_math::{Scalar, Vec3};
 use lactose_present_api::{InstanceRow, Light, RenderTransform};
 use lactose_render_graph::{
     BufferId, BufferImport, CopyPassDecl, FrameDecl, GraphDesc, ImageId, ImageImport, RenderGraph,
@@ -43,9 +42,9 @@ use lactose_rhi_api::{
 };
 use lactose_task::{Executor, JobContext};
 
-use super::cull::{handle, on, plain, position};
 use super::{Kept, cooked, make_device, on_metal};
 use crate::common::{PATIENCE, REGION, TARGET, executor, in_job, key, world_pass};
+use crate::shared::field::{colour, handle, lighting_stages, on, plain, point, position, scalar};
 
 /// Wider than high, so that the bins' columns and rows and `surface_point`'s two axes are
 /// each held at a pixel size of their own.
@@ -362,23 +361,11 @@ pub(super) fn rows(scene: &[Placed], cells: i32) -> Vec<InstanceRow> {
         .collect()
 }
 
-fn scalar(x: f64) -> Scalar {
-    Scalar::from_f64(x)
-}
-
-fn colour([r, g, b]: [f64; 3]) -> Vec3 {
-    Vec3::new(scalar(r), scalar(g), scalar(b))
-}
-
 /// A light at `at` metres from [`ORIGIN`], `cells` cells further along `x`, unturned: a spot
 /// points along `-Z`, at the wall.
 pub(super) fn light_at(at: [f64; 3], cells: i32, light: Light) -> PlacedLight {
     let position = placed_at(ORIGIN, at, cells);
     PlacedLight { transform: RenderTransform { position, rotation: UNTURNED }, light }
-}
-
-pub(super) fn point(rgb: [f64; 3], intensity: f64, range: f64) -> Light {
-    Light::point(colour(rgb), scalar(intensity), scalar(range))
 }
 
 fn spot(rgb: [f64; 3], intensity: f64, range: f64, inner: f64, outer: f64) -> Light {
@@ -442,20 +429,6 @@ pub(super) struct Read {
     pub(super) pixels: Vec<[u8; 4]>,
     pub(super) bins: Vec<LightBin>,
     memory: [Option<TransientMemory>; 6],
-}
-
-/// The lighting's seven cooked stages, in `LightingShaders`' order.
-pub(super) fn lighting_stages() -> [lactose_rhi_api::CookedShader; 7] {
-    [
-        "renderer/depth_only.vs_main",
-        "renderer/depth_only.fs_main",
-        "renderer/forward.vs_main",
-        "renderer/forward.fs_main",
-        "renderer/bin.cs_main",
-        "renderer/lighting.vs_main",
-        "renderer/lighting.fs_main",
-    ]
-    .map(cooked)
 }
 
 /// The heap slots a rig's scene takes: its textures, the two defaults first.

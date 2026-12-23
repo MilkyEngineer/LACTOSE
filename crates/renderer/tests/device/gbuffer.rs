@@ -34,8 +34,9 @@ use lactose_rhi_api::{
 use lactose_task::JobContext;
 
 use super::cooked;
-use super::cull::{handle, on, plain, position, run};
+use super::cull::run;
 use crate::common::{PATIENCE, REGION, TARGET, key, world_pass};
+use crate::shared::field::{handle, on, plain, position};
 
 /// The target: small, so that the frame's error in 32-bit floats is far below each bound
 /// (`README.md`, "The bounds").

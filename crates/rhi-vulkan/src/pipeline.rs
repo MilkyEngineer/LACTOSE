@@ -6,7 +6,7 @@
 //! ([`Rule::Capability`]) and never handed to the driver.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ash::vk;
 use lactose_core::{Error, ErrorKind, Result};
@@ -137,12 +137,61 @@ fn header_matches(properties: &vk::PhysicalDeviceProperties, payload: &[u8]) -> 
         && payload[FIELDS..held] == properties.pipeline_cache_uuid[..held - FIELDS]
 }
 
-/// Adds a creation to the counts.
-pub(crate) fn count(stats: &mut PipelineStats, hits: u64, misses: u64, start: Instant) {
+/// The time the driver's creation feedback gives the stages of the pipelines a device has
+/// made, summed by stage ([`VulkanDevice::stage_times`](crate::VulkanDevice::stage_times)).
+/// `None` for a stage no valid feedback was given for: a driver that reports none reads so,
+/// never as zero.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct StageTimes {
+    /// The vertex stages'.
+    pub vertex: Option<Duration>,
+    /// The fragment stages'.
+    pub fragment: Option<Duration>,
+    /// The compute stages'.
+    pub compute: Option<Duration>,
+}
+
+impl StageTimes {
+    /// Adds `time`, a valid feedback's, to `stage`'s.
+    fn add(&mut self, stage: ShaderStage, time: Duration) {
+        let sum = match stage {
+            ShaderStage::Vertex => &mut self.vertex,
+            ShaderStage::Fragment => &mut self.fragment,
+            ShaderStage::Compute => &mut self.compute,
+        };
+        *sum = Some(sum.unwrap_or_default() + time);
+    }
+}
+
+/// What the driver's creation feedback says of one pipeline's stages.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub(crate) struct Feedback {
+    hits: u64,
+    misses: u64,
+    times: StageTimes,
+}
+
+/// Adds a creation to the counts and its stages' times to `times`.
+pub(crate) fn count(
+    stats: &mut PipelineStats,
+    times: &mut StageTimes,
+    made: Feedback,
+    start: Instant,
+) {
     stats.pipelines += 1;
-    stats.stage_hits += hits;
-    stats.stage_misses += misses;
+    stats.stage_hits += made.hits;
+    stats.stage_misses += made.misses;
     stats.creation += start.elapsed();
+    let of = [
+        (ShaderStage::Vertex, made.times.vertex),
+        (ShaderStage::Fragment, made.times.fragment),
+        (ShaderStage::Compute, made.times.compute),
+    ];
+    for (stage, time) in of {
+        if let Some(time) = time {
+            times.add(stage, time);
+        }
+    }
 }
 
 fn invalid(what: impl Into<String>) -> Error {
@@ -375,26 +424,34 @@ impl Drop for Modules<'_> {
     }
 }
 
-/// The hits and misses the driver's creation feedback reports for the stages.
-fn feedback(stages: &[vk::PipelineCreationFeedback]) -> (u64, u64) {
-    let valid = stages
-        .iter()
-        .filter(|stage| stage.flags.contains(vk::PipelineCreationFeedbackFlags::VALID));
-    let hits = valid
-        .clone()
-        .filter(|stage| {
-            stage.flags.contains(vk::PipelineCreationFeedbackFlags::APPLICATION_PIPELINE_CACHE_HIT)
-        })
-        .count() as u64;
-    (hits, valid.count() as u64 - hits)
+/// What the driver's creation feedback reports for the stages, in the order they were given:
+/// a stage whose feedback it does not mark valid is neither a hit nor a miss and has no time.
+fn feedback(
+    stages: impl IntoIterator<Item = ShaderStage>,
+    given: &[vk::PipelineCreationFeedback],
+) -> Feedback {
+    let mut read = Feedback::default();
+    for (stage, given) in stages.into_iter().zip(given) {
+        if !given.flags.contains(vk::PipelineCreationFeedbackFlags::VALID) {
+            continue;
+        }
+        let hit = vk::PipelineCreationFeedbackFlags::APPLICATION_PIPELINE_CACHE_HIT;
+        if given.flags.contains(hit) {
+            read.hits += 1;
+        } else {
+            read.misses += 1;
+        }
+        read.times.add(stage, Duration::from_nanos(given.duration));
+    }
+    read
 }
 
-/// Checks a graphics pipeline's description and makes it; returns it with its stages'
-/// cache hits and misses.
+/// Checks a graphics pipeline's description and makes it; returns it with what the driver's
+/// feedback says of its stages.
 pub(crate) fn graphics(
     shared: &Shared,
     desc: &GraphicsPipelineDesc<'_>,
-) -> Result<(GraphicsObj, u64, u64)> {
+) -> Result<(GraphicsObj, Feedback)> {
     let caps = &shared.caps;
     let vertex = stage(caps, &desc.vertex, ShaderStage::Vertex)?;
     let fragment = desc
@@ -534,7 +591,7 @@ pub(crate) fn graphics(
     let made = unsafe { raw.device.create_graphics_pipelines(shared.cache.cache, &[info], None) };
     let pipeline = made.map_err(|(_, e)| driver(e, "vkCreateGraphicsPipelines"))?[0];
     drop(modules);
-    let (hits, misses) = feedback(&stage_feedback);
+    let made = feedback([ShaderStage::Vertex, ShaderStage::Fragment], &stage_feedback);
     let object = GraphicsObj {
         raw: Arc::clone(&shared.raw),
         pipeline,
@@ -542,14 +599,14 @@ pub(crate) fn graphics(
         depth: desc.depth.map(|depth| depth.format),
         inputs,
     };
-    Ok((object, hits, misses))
+    Ok((object, made))
 }
 
 /// Checks a compute pipeline's description and makes it.
 pub(crate) fn compute(
     shared: &Shared,
     desc: &ComputePipelineDesc<'_>,
-) -> Result<(ComputeObj, u64, u64)> {
+) -> Result<(ComputeObj, Feedback)> {
     let stage = stage(&shared.caps, &desc.stage, ShaderStage::Compute)?;
     let raw = &*shared.raw;
     let mut modules = Modules { raw, made: Vec::new() };
@@ -574,8 +631,8 @@ pub(crate) fn compute(
     let made = unsafe { raw.device.create_compute_pipelines(shared.cache.cache, &[info], None) };
     let pipeline = made.map_err(|(_, e)| driver(e, "vkCreateComputePipelines"))?[0];
     drop(modules);
-    let (hits, misses) = feedback(&stage_feedback);
-    Ok((ComputeObj { raw: Arc::clone(&shared.raw), pipeline }, hits, misses))
+    let made = feedback([ShaderStage::Compute], &stage_feedback);
+    Ok((ComputeObj { raw: Arc::clone(&shared.raw), pipeline }, made))
 }
 
 #[cfg(test)]
@@ -699,6 +756,50 @@ mod tests {
         }
         header.extend_from_slice(&properties.pipeline_cache_uuid);
         (properties, header)
+    }
+
+    /// A stage's feedback of `nanos`, valid or not, a cache hit or not.
+    fn given(nanos: u64, valid: bool, hit: bool) -> vk::PipelineCreationFeedback {
+        let mut flags = vk::PipelineCreationFeedbackFlags::empty();
+        if valid {
+            flags |= vk::PipelineCreationFeedbackFlags::VALID;
+        }
+        if hit {
+            flags |= vk::PipelineCreationFeedbackFlags::APPLICATION_PIPELINE_CACHE_HIT;
+        }
+        vk::PipelineCreationFeedback { flags, duration: nanos }
+    }
+
+    #[test]
+    fn a_stages_times_are_summed_and_one_with_no_valid_feedback_reads_none() {
+        let drawn = [ShaderStage::Vertex, ShaderStage::Fragment];
+        let nanos = |of: u64| Some(Duration::from_nanos(of));
+        let mut stats = crate::records::Records::new(1, 1, CacheStart::Empty).stats;
+        let mut times = StageTimes::default();
+        let start = Instant::now();
+        // Feedback marked invalid is no hit, no miss and no time, whatever it holds.
+        let unheard = feedback(drawn, &[given(5, false, false), given(6, false, true)]);
+        assert_eq!(unheard, Feedback::default());
+        count(&mut stats, &mut times, unheard, start);
+        assert_eq!(times, StageTimes { vertex: None, fragment: None, compute: None });
+        // One stage valid and the other not: the one is counted alone.
+        count(
+            &mut stats,
+            &mut times,
+            feedback(drawn, &[given(7, true, true), given(8, false, false)]),
+            start,
+        );
+        assert_eq!(times, StageTimes { vertex: nanos(7), ..StageTimes::default() });
+        // A vertex stage alone, and a valid feedback of no time, which is a time.
+        count(&mut stats, &mut times, feedback(drawn, &[given(30, true, false)]), start);
+        count(
+            &mut stats,
+            &mut times,
+            feedback([ShaderStage::Compute], &[given(0, true, false)]),
+            start,
+        );
+        assert_eq!(times, StageTimes { vertex: nanos(37), fragment: None, compute: nanos(0) });
+        assert_eq!((stats.pipelines, stats.stage_hits, stats.stage_misses), (4, 1, 2));
     }
 
     #[test]

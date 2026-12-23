@@ -26,9 +26,10 @@ use std::path::{Path, PathBuf};
 use std::process::{self, Command, ExitCode, Stdio};
 use std::time::Instant;
 
+use lactose_xtask::client::{self, CLIENT, FixedRun};
 use lactose_xtask::harness::{self, Dirs, stand_in};
 use lactose_xtask::heavy;
-use lactose_xtask::measure;
+use lactose_xtask::measure::{self, METAL_BACKEND};
 use lactose_xtask::policy::Policy;
 use lactose_xtask::repo::Files;
 use lactose_xtask::scene;
@@ -76,14 +77,15 @@ cargo xtask <command>
                              run the program once it holds one of <n> machine-wide slots
                              (default 2, the same for every caller on the machine), and
                              exit with its status
-  measure (--all | <name>…) [--short] [--no-device] [--driver <name>] [--adapter <name>]
-          [--out <dir>]
+  measure (--all | <name>…) [--short] [--no-device] [--backend metal | [--driver <name>]
+          [--adapter <name>]] [--out <dir>]
                              run the milestone measurements and write each one's result
                              files to docs/results (or <dir>); --short cuts repetitions
                              and marks the files as short; --no-device leaves out those
-                             on a Vulkan device, which run with no layer under --driver
+                             on a device, which run with no layer under --driver
                              (moltenvk on macOS, system elsewhere) on --adapter (the
-                             loader's first); the names are in docs/results/README.md
+                             loader's first), and those that run on native Metal too on
+                             --backend metal alone; the names are in docs/results/README.md
   slang                      install the pinned Slang release under the target directory,
                              from tools/cook/slang.toml, and print its slangc's path
   scene <name> <dir>         write the sources of the test scene <name> under <dir>, by
@@ -342,21 +344,18 @@ const DEVICE_TESTS: [(&str, Option<&str>, &str); 10] = [
 /// the device's own objects; then the render graph's and the renderer's `device` modules,
 /// which run on native Metal where [`METAL_BACKEND`] says so; then the client's
 /// `recovery::metal::` module, whose losses are the GPU watchdog's; then the terrain's `device`
-/// module, which runs on native Metal as the renderer's does. Each needs a Metal device of the
+/// module, which runs on native Metal as the renderer's does; then the client's `gpu::scene::`
+/// module, `scene-500k`, run short, its figures discarded. Each needs a Metal device of the
 /// required set.
-const METAL_TESTS: [(&str, Option<&str>, &str); 6] = [
+const METAL_TESTS: [(&str, Option<&str>, &str); 7] = [
     ("lactose-rhi-metal", Some("integration"), ""),
     ("lactose-rhi-metal", None, ""),
     ("lactose-render-graph", Some("integration"), "device::"),
     ("lactose-renderer", Some("integration"), "device::"),
     ("lactose-app-client", Some("integration"), "recovery::metal::"),
     ("lactose-terrain", Some("integration"), "device::"),
+    ("lactose-app-client", Some("integration"), "gpu::scene::"),
 ];
-
-/// The variable and value by which the Metal step's processes ask the device tests of a crate
-/// that runs on more than one backend for native Metal; the Vulkan step clears the variable
-/// (`vulkan::CLEARED`).
-const METAL_BACKEND: (&str, &str) = ("LACTOSE_GPU_BACKEND", "metal");
 
 /// The device tests that the Metal step runs a second time, under API validation alone, after
 /// their binary's pass under both validators, each with the index in [`METAL_TESTS`] of its
@@ -414,9 +413,6 @@ const METAL_API_ALONE: &[(usize, &str)] = &[
     (5, "device::a_pending_frame_copies_its_staging_slot_as_staged"),
 ];
 
-/// The client binary `gpu --client` runs.
-const CLIENT: &str = "lactose-app-client";
-
 /// How long each of `gpu --client`'s runs of the client presents, in seconds, from its
 /// first frame.
 const CLIENT_SECONDS: u32 = 5;
@@ -436,22 +432,6 @@ fn client_lag(driver: vulkan::Driver) -> u32 {
 /// Metal backend under both of Metal's validators, set on the M1 as [`client_lag`]'s are: more
 /// passes make fewer calls and do not raise the count of those that find a read pending.
 const METAL_CLIENT_LAG: u32 = 100;
-
-/// The scene `gpu --client`'s run over cooked packs draws, of `tools/scene-gen`: criterion
-/// 1(c)'s of the milestone 3 plan.
-const CLIENT_SCENE: &str = "reduced";
-
-/// The ID of [`CLIENT_SCENE`]'s one region, which the client is told to join, and how many
-/// instances the region places, each of which the run must show (`tools/scene-gen/README.md`).
-const CLIENT_REGION: (&str, usize) = ("12845299639868734099", 64);
-
-/// The scene `gpu --client`'s run of the walk draws, of `tools/scene-gen`: criterion 5(b) of the
-/// milestone 3 plan.
-const WALK_SCENE: &str = "walkers";
-
-/// The ID of [`WALK_SCENE`]'s region the crowd is in, which the client is told to join, and how
-/// many walkers its last frame must be held to.
-const WALK_REGION: (&str, usize) = ("17464060706807557751", 256);
 
 /// The status `gpu --client` exits with where the screen is locked: before it builds anything,
 /// having run nothing, or before a client run, having run nothing more, where the client runs
@@ -615,7 +595,11 @@ fn run_gpu(args: &[&str]) -> Checked {
         None => (cook_engine_shaders(&context, &pin, &out)?, format!("Slang {}", pin.version)),
     };
     let client = if args.client {
-        cook_client_scenes(&context, &out)?;
+        client::cook_scenes(
+            &context.cargo,
+            &context.root,
+            &context.root.join(&out).join("client"),
+        )?;
         Some(build_client(&context)?)
     } else {
         None
@@ -993,6 +977,7 @@ fn metal_test_command(
         .env_remove("LACTOSE_GPU_ADAPTER")
         .env("LACTOSE_GPU_SHADERS", shaders)
         .env(METAL_BACKEND.0, METAL_BACKEND.1)
+        .env(measure::SHORT_VAR, "1")
         .args(["--exact", test, "--ignored", "--nocapture", "--test-threads", "1"])
         .stdin(Stdio::null());
     command
@@ -1322,47 +1307,6 @@ fn build_client(context: &Context) -> Result<PathBuf, String> {
     Ok(context.target_dir.join("release").join(format!("{CLIENT}{}", env::consts::EXE_SUFFIX)))
 }
 
-/// Writes the sources of [`CLIENT_SCENE`] and of [`WALK_SCENE`] and cooks each into a pack of
-/// its own directory, [`client_packs`]`(<out>/client)` and [`walk_packs`]`(<out>/client)`, each
-/// emptied first, the second with the pack of the scene's assets no source holds beside it: what
-/// the client's runs over cooked packs mount, under every driver.
-fn cook_client_scenes(context: &Context, out: &Path) -> Result<(), String> {
-    let dir = context.root.join(out).join("client");
-    let sources = dir.join("sources");
-    cook_scene(context, CLIENT_SCENE, [&sources, &client_packs(&dir)])?;
-    let packs = walk_packs(&dir);
-    cook_scene(context, WALK_SCENE, [&dir.join("walk").join("sources"), &packs])?;
-    let pack = packs.join(format!("{WALK_SCENE}-sim.pack"));
-    scene::pack(&context.cargo, &context.root, WALK_SCENE, &pack)
-}
-
-/// Writes the sources of `scene` into the first of `dirs` and cooks them into the one pack of
-/// the second, both emptied first.
-fn cook_scene(context: &Context, scene: &str, [sources, packs]: [&Path; 2]) -> Result<(), String> {
-    for dir in [sources, packs] {
-        match fs::remove_dir_all(dir) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(format!("{}: {e}", dir.display()));
-            }
-            _ => fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?,
-        }
-    }
-    eprintln!("gpu: cooking the scene `{scene}`");
-    scene::write(&context.cargo, &context.root, scene, sources)?;
-    let pack = packs.join(format!("{scene}.pack"));
-    scene::cook(&context.cargo, &context.root, sources, &pack)
-}
-
-/// The directory of packs the client's run over them mounts, of its runs' directory `dir`.
-fn client_packs(dir: &Path) -> PathBuf {
-    dir.join("packs")
-}
-
-/// The directory of packs the client's run of the walk mounts, of its runs' directory `dir`.
-fn walk_packs(dir: &Path) -> PathBuf {
-    dir.join("walk").join("packs")
-}
-
 /// The figure the client's present side logs at its close.
 #[derive(Debug, PartialEq, Eq)]
 struct PresentFigure {
@@ -1401,12 +1345,9 @@ enum ClientArm {
     /// Given [`NO_ADAPTER`], which the binary must refuse with the backend's `NotFound` and
     /// exit 1, before its first frame.
     Unnamed,
-    /// Over the pack [`cook_client_scenes`] cooked of [`CLIENT_SCENE`], in the fixed-frame mode,
-    /// which holds the last frame to the reference: criterion 1(c) of the milestone 3 plan.
-    Streamed,
-    /// The walk (`--walk`) over the packs of [`WALK_SCENE`], in the fixed-frame mode, which
-    /// holds the last frame's skinned vertices and its lit pixels to the host's: criterion 5(b).
-    Walk,
+    /// Over the packs [`client::cook_scenes`] cooked, in the fixed-frame mode, which holds the
+    /// last frame to the reference or to the host's.
+    Fixed(FixedRun),
 }
 
 /// The client's runs of a step whose lagged one adds `lag` passes a present.
@@ -1415,8 +1356,8 @@ fn client_arms(lag: u32) -> [ClientArm; 5] {
         ClientArm::Paced(0),
         ClientArm::Paced(lag),
         ClientArm::Unnamed,
-        ClientArm::Streamed,
-        ClientArm::Walk,
+        ClientArm::Fixed(FixedRun::Streamed),
+        ClientArm::Fixed(FixedRun::Walk),
     ]
 }
 
@@ -1427,73 +1368,47 @@ impl ClientArm {
             Self::Paced(0) => "plain".to_owned(),
             Self::Paced(passes) => format!("lagged by {passes} passes"),
             Self::Unnamed => "given an adapter no device has".to_owned(),
-            Self::Streamed => format!("over the cooked scene `{CLIENT_SCENE}`"),
-            Self::Walk => format!("walking over the cooked scene `{WALK_SCENE}`"),
-        }
-    }
-
-    /// The run's own name in those of the files it writes.
-    fn file(self) -> String {
-        match self {
-            Self::Paced(passes) => passes.to_string(),
-            Self::Unnamed => "unnamed".to_owned(),
-            Self::Streamed => "streamed".to_owned(),
-            Self::Walk => "walk".to_owned(),
+            Self::Fixed(run @ FixedRun::Streamed) => {
+                format!("over the cooked scene `{}`", run.scene())
+            }
+            Self::Fixed(run @ FixedRun::Walk) => {
+                format!("walking over the cooked scene `{}`", run.scene())
+            }
         }
     }
 
     /// The run's arguments on `backend`'s device `chosen`, where `--adapter` chose one, with
     /// the shaders in the first of `dirs` and in the second, the client's runs' own, the packs
-    /// ([`client_packs`], [`walk_packs`]) and its files, its pipeline cache among them, named
-    /// from `under`: the adapter given is the name the run is held to ([`judge`](Self::judge)),
-    /// so that neither is without the other.
+    /// and its files, its pipeline cache among them, named from `under` ([`FixedRun::args`]):
+    /// the adapter given is the name the run is held to ([`judge`](Self::judge)), so that
+    /// neither is without the other.
     fn args(
         self,
         backend: measure::ClientBackend,
         chosen: Option<&measure::Chosen>,
-        [shaders, dir]: [&Path; 2],
+        dirs @ [shaders, dir]: [&Path; 2],
         under: &str,
     ) -> Vec<String> {
-        let adapter = match self {
-            Self::Unnamed => Some(NO_ADAPTER),
-            _ => chosen.map(|chosen| chosen.asked.as_str()),
+        let chosen = chosen.map(|chosen| chosen.asked.as_str());
+        let (file, adapter) = match self {
+            Self::Fixed(run) => return run.args(backend, chosen, dirs, under),
+            Self::Paced(passes) => (passes.to_string(), chosen),
+            Self::Unnamed => ("unnamed".to_owned(), Some(NO_ADAPTER)),
         };
-        let cache = dir.join(format!("{under}-{}.cache", self.file()));
+        let cache = dir.join(format!("{under}-{file}.cache"));
         let mut list = measure::client_args(shaders, &cache, backend, adapter);
-        let own = match self {
-            Self::Streamed | Self::Walk => {
-                let dump = dir.join(format!("{under}-{}.dump", self.file()));
-                let path = |path: &Path| path.to_string_lossy().into_owned();
-                let (packs, region, walk) = match self {
-                    Self::Walk => (walk_packs(dir), WALK_REGION.0, Some("--walk".to_owned())),
-                    _ => (client_packs(dir), CLIENT_REGION.0, None),
-                };
-                let packs = ["--packs".to_owned(), path(&packs)];
-                let region = ["--region".to_owned(), region.to_owned()];
-                let fixed = ["--fixed".to_owned(), self.frames().to_owned(), path(&dump)];
-                packs.into_iter().chain(region).chain(walk).chain(fixed).collect()
-            }
-            Self::Paced(_) | Self::Unnamed => {
-                vec!["--seconds".to_owned(), CLIENT_SECONDS.to_string()]
-            }
-        };
-        list.extend(own);
+        list.extend(["--seconds".to_owned(), CLIENT_SECONDS.to_string()]);
         if let Self::Paced(passes) = self {
             list.extend(["--extra-present-passes".to_owned(), passes.to_string()]);
         }
         list
     }
 
-    /// The frames a run in the fixed-frame mode is asked for.
-    fn frames(self) -> &'static str {
-        if self == Self::Walk { measure::WALK_FRAMES } else { measure::TRIANGLE_FRAMES }
-    }
-
     /// How long the run presents, for the log.
     fn length(self) -> String {
         match self {
             Self::Paced(_) | Self::Unnamed => format!("{CLIENT_SECONDS} s"),
-            Self::Streamed | Self::Walk => format!("{} frames", self.frames()),
+            Self::Fixed(run) => format!("{} frames", run.frames()),
         }
     }
 
@@ -1506,43 +1421,26 @@ impl ClientArm {
     /// ([`measure::adapter_refusal`]), its present side's figure logged and no reset of a
     /// reached encoder refused; a lagged run only where a call began with its oldest read
     /// pending, which shows the lag reached the case it is for. A run on another adapter is
-    /// recorded with its refusal's lines alone, and no figure of it. The unnamed run passes
-    /// where the binary ended with 1 on the backend's `NotFound` for [`NO_ADAPTER`]
-    /// ([`unnamed_refusal`]), and no validator or driver said anything. The run over the cooked
-    /// scene passes as a paced run does but for its present side's figure, which is not read,
-    /// where it mounted a pack and ran the frames asked for, and its last frame was held to the
-    /// reference with a pixel surely of each instance ([`measure::streamed_failures`]); the
-    /// binary ends with 1 on a pixel that differs. The walk's passes so too, where it mounted
-    /// both packs and its last frame was held to the whole crowd ([`measure::walk_failures`]).
+    /// recorded with its refusal's lines alone, and no figure of it ([`client::refused`]). The
+    /// unnamed run passes where the binary ended with 1 on the backend's `NotFound` for
+    /// [`NO_ADAPTER`] ([`unnamed_refusal`]), and no validator or driver said anything. A run over
+    /// the cooked packs passes by [`FixedRun::judge`], and its present side's figure is not read.
     fn judge(
         self,
         backend: measure::ClientBackend,
         chosen: Option<&measure::Chosen>,
         ended: &vulkan::Ended,
         metal: bool,
-    ) -> (vulkan::Verdict, String, vulkan::Ended) {
-        if self == Self::Unnamed {
-            return unnamed_judged(backend, ended, metal);
-        }
-        if let Some(refusal) = chosen.and_then(|chosen| measure::adapter_refusal(ended, chosen)) {
-            let kept = refusal.kept(ended);
-            let mut verdict = vulkan::judge_ended(CLIENT, &kept, None, metal);
-            verdict.failure = Some(refusal.why);
-            let shown = "no figure recorded: the run is not the adapter's".to_owned();
-            return (verdict, shown, kept);
+    ) -> client::Judged {
+        let passes = match self {
+            Self::Unnamed => return unnamed_judged(backend, ended, metal),
+            Self::Fixed(run) => return run.judge(chosen, ended, metal),
+            Self::Paced(passes) => passes,
+        };
+        if let Some(judged) = client::refused(chosen, ended, metal) {
+            return judged;
         }
         let mut verdict = vulkan::judge_ended(CLIENT, ended, None, metal);
-        let Self::Paced(passes) = self else {
-            let failures = match self {
-                Self::Walk => measure::walk_failures(&ended.text(), WALK_REGION.1),
-                _ => measure::streamed_failures(&ended.text(), CLIENT_REGION.1),
-            };
-            if verdict.failure.is_none() && !failures.is_empty() {
-                verdict.failure = Some(failures.join("; "));
-            }
-            let outcome = ended.stdout.lines().find(|line| line.starts_with("Outcome { "));
-            return (verdict, outcome.unwrap_or("no outcome").to_owned(), ended.clone());
-        };
         let figure = present_figure(&ended.stderr);
         if verdict.failure.is_none() {
             verdict.failure = match &figure {
@@ -1589,7 +1487,7 @@ fn unnamed_judged(
     backend: measure::ClientBackend,
     ended: &vulkan::Ended,
     metal: bool,
-) -> (vulkan::Verdict, String, vulkan::Ended) {
+) -> client::Judged {
     let refused = unnamed_refusal(backend);
     // Its exit of 1 is the case's; what the validators and the driver said is judged as of a
     // run that ended well.
@@ -2036,9 +1934,9 @@ fn heavy(args: &[&str]) -> Result<i32, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CLIENT_REGION, ClientArm, ClientUnder, DEVICE_INFO_TEST, DEVICE_TESTS, Failed, GpuArgs,
+        ClientArm, ClientUnder, DEVICE_INFO_TEST, DEVICE_TESTS, Failed, FixedRun, GpuArgs,
         METAL_API_ALONE, METAL_BACKEND, METAL_CLIENT_LAG, METAL_TESTS, NO_ADAPTER, PresentFigure,
-        WALK_REGION, client_arms, kept_device, locked_alone, locked_in, measure, metal_order,
+        client_arms, kept_device, locked_alone, locked_in, measure, metal_order,
         metal_test_command, metal_tests_skipped, present_figure, taken, test_command, test_entry,
         unheld_alone, unnamed_refusal, vulkan, vulkan_verdict,
     };
@@ -2118,6 +2016,7 @@ mod tests {
         // again after its pass under both.
         let terrain = ("lactose-terrain", Some("integration"), "device::");
         assert_eq!(METAL_TESTS[5], terrain);
+        assert_eq!(METAL_TESTS[6], (client.0, client.1, "gpu::scene::"));
         assert!(DEVICE_TESTS.contains(&terrain));
         let held = "device::a_pending_frame_copies_its_staging_slot_as_staged";
         let tests = ["device::a_test", held].map(str::to_owned);
@@ -2392,9 +2291,12 @@ mod tests {
             args.get(at + 1).cloned()
         };
         let on = measure::ClientBackend::Vulkan;
-        for arm in
-            [ClientArm::Paced(0), ClientArm::Paced(200), ClientArm::Streamed, ClientArm::Walk]
-        {
+        for arm in [
+            ClientArm::Paced(0),
+            ClientArm::Paced(200),
+            ClientArm::Fixed(FixedRun::Streamed),
+            ClientArm::Fixed(FixedRun::Walk),
+        ] {
             let args = arm.args(on, named, dirs, "system");
             assert_eq!(adapter(&args).as_deref(), Some("(TM)"));
             assert_eq!(adapter(&arm.args(on, None, dirs, "system")), None);
@@ -2571,10 +2473,13 @@ mod tests {
         const DROPPED: &str = "drew: 0, held: 0, shed: 0, dropped: 606";
         let on = measure::ClientBackend::Metal;
         let dirs = [Path::new("shaders"), Path::new("client")];
-        let args = ClientArm::Streamed.args(on, None, dirs, "metal");
+        let args = ClientArm::Fixed(FixedRun::Streamed).args(on, None, dirs, "metal");
         let packs = Path::new("client").join("packs").to_string_lossy().into_owned();
         let at = args.iter().position(|arg| *arg == "--packs").expect("the packs");
-        assert_eq!(args[at + 1..at + 6], [&packs, "--region", CLIENT_REGION.0, "--fixed", "600"]);
+        assert_eq!(
+            args[at + 1..at + 6],
+            [&packs, "--region", FixedRun::Streamed.region(), "--fixed", "600"]
+        );
         assert!(args.iter().any(|arg| arg.contains("metal-streamed.cache")), "{args:?}");
         assert!(args.last().is_some_and(|dump| dump.contains("metal-streamed.dump")), "{args:?}");
         assert!(!args.iter().any(|arg| arg == "--seconds"), "{args:?}");
@@ -2590,15 +2495,17 @@ mod tests {
                 ..client_ended(0, "")
             }
         };
-        let judged = |ended: &vulkan::Ended| ClientArm::Streamed.judge(on, None, ended, false);
-        let (verdict, shown, _) = judged(&outcome(CLIENT_REGION.1));
+        let judged = |ended: &vulkan::Ended| {
+            ClientArm::Fixed(FixedRun::Streamed).judge(on, None, ended, false)
+        };
+        let (verdict, shown, _) = judged(&outcome(FixedRun::Streamed.held()));
         assert_eq!(verdict.failure, None, "{shown}");
         assert!(shown.starts_with("Outcome { packs: 1, "), "{shown}");
         let failure = |ended: &vulkan::Ended| judged(ended).0.failure.unwrap_or_default();
-        let short = failure(&outcome(CLIENT_REGION.1 - 1));
+        let short = failure(&outcome(FixedRun::Streamed.held() - 1));
         assert!(short.contains("63 instances were drawn, where the scene has 64"), "{short}");
         let altered = |old: &str, new: &str| {
-            let mut ended = outcome(CLIENT_REGION.1);
+            let mut ended = outcome(FixedRun::Streamed.held());
             assert!(ended.stdout.contains(old), "{old}");
             ended.stdout = ended.stdout.replace(old, new);
             ended
@@ -2611,7 +2518,7 @@ mod tests {
         assert!(failure(&client_ended(0, "")).contains("no `Outcome` line"));
         let differs = "lactose-app-client: InvalidData: pixel (3, 4) differs\n";
         assert_eq!(failure(&client_ended(1, differs)), "the test failed");
-        let mut warned = outcome(CLIENT_REGION.1);
+        let mut warned = outcome(FixedRun::Streamed.held());
         "2026-12-22T08:50:00.000000Z  WARN lactose_app_client: x\n".clone_into(&mut warned.stderr);
         assert!(failure(&warned).contains("at warn or above"));
     }
@@ -2623,10 +2530,17 @@ mod tests {
     fn the_walk_s_run_passes_on_its_whole_crowd_held_to_the_host_s() {
         let on = measure::ClientBackend::Metal;
         let dirs = [Path::new("shaders"), Path::new("client")];
-        let args = ClientArm::Walk.args(on, None, dirs, "metal");
+        let args = ClientArm::Fixed(FixedRun::Walk).args(on, None, dirs, "metal");
         let packs = Path::new("client").join("walk").join("packs").to_string_lossy().into_owned();
         let at = args.iter().position(|arg| *arg == "--packs").expect("the packs");
-        let own = [&packs, "--region", WALK_REGION.0, "--walk", "--fixed", measure::WALK_FRAMES];
+        let own = [
+            &packs,
+            "--region",
+            FixedRun::Walk.region(),
+            "--walk",
+            "--fixed",
+            measure::WALK_FRAMES,
+        ];
         assert_eq!(args[at + 1..at + 7], own);
         assert!(args.iter().any(|arg| arg.contains("metal-walk.cache")), "{args:?}");
         assert!(args.last().is_some_and(|dump| dump.contains("metal-walk.dump")), "{args:?}");
@@ -2641,15 +2555,16 @@ mod tests {
             ..client_ended(0, "")
         };
         let outcome = |characters| ran(210, characters);
-        let judged = |ended: &vulkan::Ended| ClientArm::Walk.judge(on, None, ended, false);
-        let (verdict, shown, _) = judged(&outcome(WALK_REGION.1));
+        let judged =
+            |ended: &vulkan::Ended| ClientArm::Fixed(FixedRun::Walk).judge(on, None, ended, false);
+        let (verdict, shown, _) = judged(&outcome(FixedRun::Walk.held()));
         assert_eq!(verdict.failure, None, "{shown}");
         assert!(shown.starts_with("Outcome { packs: 2, "), "{shown}");
         assert!(shown.contains("joined: Some(60)"), "which picture the run compared: {shown}");
         let failure = |ended: &vulkan::Ended| judged(ended).0.failure.unwrap_or_default();
-        let short = failure(&outcome(WALK_REGION.1 - 1));
+        let short = failure(&outcome(FixedRun::Walk.held() - 1));
         assert!(short.contains("255 characters were held"), "{short}");
-        let early = failure(&ran(209, WALK_REGION.1));
+        let early = failure(&ran(209, FixedRun::Walk.held()));
         assert!(early.contains("209 frames ran, where 150 from the join"), "{early}");
         let differs = "lactose-app-client: InvalidData: character 3, vertex 4: ...\n";
         assert_eq!(failure(&client_ended(1, differs)), "the test failed");
