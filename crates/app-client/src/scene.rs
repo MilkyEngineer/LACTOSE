@@ -5,6 +5,7 @@
 //! regions of one tile each; and `reduced`, 64 static quads. Every set of capacities is at or
 //! under [`ClientScene::CEILING`], milestone 3's budget of them (D194).
 
+use lactose_app::StreamBudget;
 use lactose_presentation::RenderRigs;
 use lactose_renderer::{HeapLayout, Pipeline, SceneDesc};
 use lactose_terrain::TerrainSurface;
@@ -137,10 +138,8 @@ impl ClientScene<'static> {
     /// field, and no run of the client is made with it: `memory-m3` measures under it. Its side,
     /// surface and rigs are content and bound nothing.
     ///
-    /// Its slots bound a mesh's detail, by the renderer's 32-bit check: a mesh without bones
-    /// may hold 2,862 triangles in its largest level, and one with bones 28,596. A pack that
-    /// asks for fewer slots gets more in proportion: 13,015 at 100,000 static and 10,000
-    /// dynamic.
+    /// Its slots bound a mesh's detail, by the renderer's 32-bit check: `README.md`, "The
+    /// scene's capacities", gives the triangles a mesh may hold.
     pub const CEILING: Self = Self {
         instances: 50_064,
         capacities: SceneDesc {
@@ -176,7 +175,8 @@ impl ClientScene<'static> {
         lights: 256,
         terrain: SceneTerrain {
             side: REGION_SIDE,
-            capacity: 64,
+            // A tile a region: no more are resident than the driver's budget of them.
+            capacity: StreamBudget::ONE_ANCHOR.regions,
             table: 8,
             staging: 4,
             surface: TERRAIN_SURFACE,

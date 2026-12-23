@@ -3,7 +3,7 @@
 //! `reduced` and `terrain` cooked in memory. A capacity is what those scenes need and no more,
 //! so a scene that grows fails here and not at an arrival the renderer refuses.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use lactose_app::WorldConfig;
 use lactose_app_client::scene::{
@@ -177,6 +177,53 @@ fn every_set_is_at_or_under_the_ceiling() {
         }
     }
     assert_eq!(ClientScene::PACKS.lights, ClientScene::CEILING.lights);
+}
+
+/// The ceiling is the set D194 decides. Its figures stand here a second time, as literals:
+/// the one exception to a number written once, since the decision is a text, and nothing else
+/// fails where the constant leaves it. A figure that moves is a decision's to move, and moves
+/// here with it. What D194 does not name is the heap's slots and the texture lanes, which are
+/// no scene's content.
+#[test]
+fn the_ceiling_is_the_decisions() {
+    const STATIC: [u32; 4] = [
+        0,
+        Pipeline::ALPHA_TESTED,
+        Pipeline::TWO_SIDED,
+        Pipeline::ALPHA_TESTED | Pipeline::TWO_SIDED,
+    ];
+    let mut decided: Vec<(String, u64)> = [
+        ("static_instances", 450_000),
+        ("instances", 50_064),
+        ("mesh_records", 1_024),
+        ("clusters", 16_384),
+        ("vertices", 1_048_576),
+        ("index_bytes", 4_194_304),
+        ("skin_vertices", 131_072),
+        ("materials", 256),
+        ("textures", 2),
+        ("texture_bytes", 8),
+        ("entries", 131_072),
+        ("skinned_vertices", 1_245_184),
+        ("palette_bones", 16_384),
+        ("arrival_bytes", 6_291_456),
+        ("lights", 256),
+        ("terrain.capacity", 64),
+        ("terrain.table", 8),
+        ("terrain.staging", 4),
+    ]
+    .map(|(name, count)| (name.to_owned(), count))
+    .into();
+    decided.extend(STATIC.map(|pipeline| (format!("triangles[{pipeline}]"), 524_288)));
+    decided.push((format!("triangles[{}]", Pipeline::SKINNED), 1_835_008));
+
+    let mut ceiling: BTreeMap<_, _> = capacities(&ClientScene::CEILING).into_iter().collect();
+    for (name, count) in decided {
+        assert_eq!(ceiling.remove(&name), Some(count), "{name}");
+    }
+    ceiling.retain(|_, count| *count > 0);
+    let left: Vec<_> = ceiling.into_keys().collect();
+    assert_eq!(left, ["heap.caller", "texture_lanes"], "a capacity the decision does not name");
 }
 
 /// The terrain's pools: `terrain`'s sixteen regions of one tile of the region's side, each at
