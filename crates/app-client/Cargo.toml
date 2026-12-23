@@ -6,7 +6,8 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
-# One test target, `integration`, whose modules are the files of `tests/` (D150).
+# Test targets are named below: `integration`, whose modules are the files of `tests/`
+# (D150), and `memory`, which is kept separate from it.
 autotests = false
 
 [dependencies]
