@@ -1163,7 +1163,8 @@ fn boned(mut mesh: Mesh) -> Mesh {
 }
 
 /// Asserts that the 32-bit check refuses a mesh of one triangle more than `bound` in its
-/// largest level, with bones or without, and passes one of `bound`.
+/// largest level, with bones or without, naming the mesh, its triangles and `bound`, and
+/// passes one of `bound`.
 fn assert_bound(renderer: &mut Renderer, bound: u64, bones: bool) {
     for (triangles, refused) in [(bound + 1, true), (bound, false)] {
         let mesh = many("mat", triangles as u32);
@@ -1173,6 +1174,11 @@ fn assert_bound(renderer: &mut Renderer, bound: u64, bones: bool) {
         // The check comes before the pools, which hold no such mesh.
         let kind = if refused { ErrorKind::Unsupported } else { ErrorKind::ResourceExhausted };
         assert_eq!(error.kind(), kind, "{triangles} triangles, bones: {bones}: {error}");
+        if refused {
+            let mesh = format!("the mesh {:#018x} has {triangles} triangles", id("mesh").to_bits());
+            assert!(error.message().starts_with(&mesh), "{error}");
+            assert!(error.message().contains(&format!("at most {bound}:")), "{error}");
+        }
     }
 }
 
@@ -1191,11 +1197,14 @@ fn a_mesh_with_bones_is_held_to_the_32_bit_bound_of_the_dynamic_slots_alone() {
 
 /// The entries' counter adds the clusters of both kinds of mesh: with every slot drawing a
 /// mesh at its kind's bound, one triangle a cluster, it stays below 2^32. Over the slots of
-/// the client's ceiling (`ClientScene::CEILING`), and over other splits.
+/// the client's ceiling (`ClientScene::CEILING`), over the smaller set its README gives a
+/// bound for, and over other splits.
 #[test]
 fn both_kinds_of_mesh_at_their_bounds_leave_the_entries_below_2_to_the_32() {
     let whole = 1_u64 << 32;
-    for (dynamic, statics) in [(50_064, 450_000), (50_064, 50_064), (100_000, 1), (65_536, 0)] {
+    let splits =
+        [(50_064, 450_000), (10_000, 100_000), (50_064, 50_064), (100_000, 1), (65_536, 0)];
+    for (dynamic, statics) in splits {
         let over = |scene: &mut SceneDesc<'_>| scene.static_instances = statics;
         let mut renderer = ok(make_over(Logged::new(), dynamic, over, None));
         let (dynamic, statics) = (u64::from(dynamic), u64::from(statics));
@@ -1211,6 +1220,9 @@ fn both_kinds_of_mesh_at_their_bounds_leave_the_entries_below_2_to_the_32() {
         assert!(entries <= whole / 3 * 2, "{dynamic} and {statics} slots: {entries} entries");
         if statics == 450_000 {
             assert_eq!((with, without, entries), (28_596, 2_862, 2_719_530_144));
+        }
+        if statics == 100_000 {
+            assert_eq!(without, 13_015);
         }
     }
 }

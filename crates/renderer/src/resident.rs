@@ -747,10 +747,15 @@ impl Scene {
         for mesh in &meshes {
             let statics = if mesh.bones > 0 { 0 } else { self.statics };
             let lines = u64::from(self.dynamic) + u64::from(statics);
-            if u128::from(lines) * u128::from(largest_level(mesh)) * 3 >= 1 << 32 {
-                return Err(unsupported(
-                    "a mesh whose largest level could overflow the cull's 32-bit counts",
-                ));
+            let triangles = largest_level(mesh);
+            if u128::from(lines) * u128::from(triangles) * 3 >= 1 << 32 {
+                return Err(unsupported(format!(
+                    "the mesh {:#018x} has {triangles} triangles in its largest level, where a \
+                     mesh that {lines} slots can name has at most {}: the cull's counts are \
+                     32-bit",
+                    mesh.id().to_bits(),
+                    u64::from(u32::MAX) / (3 * lines),
+                )));
             }
         }
         if materials.iter().any(|material| material.surface != 0) {
