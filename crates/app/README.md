@@ -2718,7 +2718,11 @@ D175" names what holds it.
 - **Budgets** (decision 5.14). Four refusals, each a value (`StreamRefusal`), a counter
   (`StreamStats::refused_*`), one `warn` when it is reported and a test that provokes it.
   - *Regions resident at once*, `StreamBudget::regions`: the regions the driver holds
-    anything of the store for (*Holds*). A request past it is `Regions` and waits.
+    anything of the store for (*Holds*). A request past it is `Regions` and waits. The
+    count compared is the one at the poll's start, a finished diff not yet taken back
+    among it, and one for each load the poll has started. `StreamStats::resident_peak` is
+    the highest it came to: 41 over `field-500k`'s walk in `memory-m3`, where 36 regions
+    are loaded at the most.
   - *A region's host bytes by tag*, `StreamBudget::region_bytes`, read through
     `StreamConfig::probe`. Under each tag, `live` is the probe's reading less the floor
     the driver sampled when it was built, and zero where the reading is below the floor;
@@ -2733,7 +2737,8 @@ D175" names what holds it.
     to ask, not the one that grew; the baseline counts under `AllocTag::Asset` while its
     region is resident. A tag's bytes hold a part that does not grow with the regions, so
     the least budget that refuses no start is the greatest, over the states a start is
-    tried in, of `live` over the regions resident and one, which `memory-m3` records.
+    tried in, of `live` over the regions resident and one, of which `memory-m3` records
+    those at its settled readings; a start tried while assets decode meets more.
     With no probe the rule is not applied.
   - *Bytes of loads in flight*, and bytes resident: the store's
     (`lactose_asset_api::Budgets`), set by the binary on a background task where it
@@ -3888,6 +3893,7 @@ row is still owed. The third is what its brief holds it to beside the tests.
 | `a_region_does_not_enter_before_its_set_is_pinned` | A region enters only with the table of its whole set: one asset delayed holds the region back, and the bundle carries the table. Under `Free`: under `Lockstep` a delayed asset delays the step, not the region | today |
 | `the_order_loads_end_in_does_not_reach_a_lockstep_frame` | *Determinism*: five steps over three regions under a `regions` budget of two (a shared asset, a widening of two regions, a failing asset in each of two regions in one wait, an unload and reload, a budget's refusal), run twice, the holds of one region answering last in the one run and the other's in the other. The gate shows the two orders differed; every step's whole frame (`loaded` by seed, mode, baseline hash, overlay digest, resources and table; `assets`; `failures`; `unloaded`) and what the wait reported are equal | today |
 | `the_regions_budget_refuses_the_least_urgent_and_tries_again` | `Regions` as a value and a counter; `request` only records, so the more urgent request loads whichever was made first; the refusal is reported once and the request starts when a region goes | today |
+| `the_highest_count_is_the_one_a_start_was_compared_at` | *Budgets*: a load started in the poll that takes back a finished diff is compared at a count with that diff's region in it; `resident_peak` is that count, and a budget one lower refuses the start in the same poll | today |
 | `the_region_budget_refuses_by_tag` | `HostBytes` from the floor, naming the tag; a reading below the floor is zero; the probe is read again at each poll; a `u64::MAX` budget refuses nothing with a region resident. Under `Free`: a recorded session has no probe | today |
 | `a_stores_refusal_is_reported_once_and_tried_again` | The store's own memory budget refuses one asset of a region's set (`set_budgets` on the store; the test's gate refuses nothing): the hold's `ResourceExhausted` is `Store` and enters `TickInput::failures` once; the refused load's own release starts no try; the region is held again after the driver lets another region go; and with the retried load kept in flight in the store over many polls, `newest` still the old failure, the retry is neither reported nor cancelled, and the region enters when the load ends. Under `Free`: a `Lockstep` session's store refuses nothing for memory | today |
 | `a_region_with_no_loader_or_no_layout_entry_is_refused` | `Loader` for an index-only simulation kind; `Load` (`NotFound`) outside the layout | today |

@@ -34,7 +34,7 @@ use lactose_io::{Io, IoConfig};
 use lactose_persist::{Migrations, SchemaTable};
 use lactose_reflect::Registry;
 use lactose_sim::{RegionExport, RegionUrgency, ResidentAssets, TickInput};
-use lactose_task::Executor;
+use lactose_task::{Executor, WorkerClass};
 
 mod checks;
 mod drops;
@@ -999,6 +999,39 @@ fn the_regions_budget_refuses_the_least_urgent_and_tries_again() {
     assert!(frame.refusals.is_empty(), "a refusal is reported once");
     assert!(matches!(driver.stored().get(&A), Some(StoredRegion::Records { .. })));
     assert_eq!(driver.stats().resident_peak, 1);
+}
+
+/// The count a start is compared at holds a diff that has ended until the poll takes it back,
+/// after its starts, and `resident_peak` is that count: the least budget that refuses nothing.
+#[test]
+fn the_highest_count_is_the_one_a_start_was_compared_at() {
+    let content = content(&[A, B]);
+    // One background worker runs what it is given in the order it was given.
+    let workers = Workers { background_workers: Some(1), ..Workers::default() };
+    let executor = start_executor(workers).unwrap();
+    let asked_as_a_diff_ends = |regions: u32| {
+        let budget = StreamBudget { regions, ..StreamBudget::UNBOUNDED };
+        let mut driver = driver(&executor, &content, budget, None, StreamPace::Free);
+        driver.request(A, near(1));
+        let mut input = TickInput::default();
+        assert_eq!(settle(&mut driver, &mut input).entered, [A]);
+        accept(&mut driver, &input);
+        assert_eq!(driver.stats().resident_peak, 1);
+
+        driver.unloaded(export_of(A, &content.baselines[&A]));
+        executor.block_on(executor.spawn(WorkerClass::Background, async {})).unwrap();
+        driver.request(B, near(1));
+        let frame = driver.poll(&mut TickInput::default()).unwrap();
+        assert_eq!(driver.stats().unloaded, 1, "the diff had ended before the poll");
+        (frame.refusals, driver.stats())
+    };
+
+    let (refusals, stats) = asked_as_a_diff_ends(2);
+    assert!(refusals.is_empty(), "{refusals:?}");
+    assert_eq!((stats.resident, stats.resident_peak), (1, 2), "B, and A beside it at the start");
+    let (refusals, stats) = asked_as_a_diff_ends(stats.resident_peak - 1);
+    assert_eq!(refusals, [StreamRefusal::Regions { region: B, budget: 1 }]);
+    assert_eq!((stats.resident, stats.resident_peak), (0, 1));
 }
 
 /// The components every world maintains, and no other.
