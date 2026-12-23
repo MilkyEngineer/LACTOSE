@@ -1078,11 +1078,13 @@ node of the mesh. A body's contact state against a mesh grows with the triangles
 reach, about one manifold a triangle, and so does the step. So the cook bounds how finely a region's
 collision is cut: it refuses one of which a cube of edge 1.25 m, placed anywhere, meets more than 32
 triangles' bounding boxes, the most a body of diameter up to 1 m holds against one region (D174).
-The two figures stand until section 22.1's budgets are set. It is a content rule too, and the cook
+The two figures are section 22.1's, and they stand (D194). It is a content rule too, and the cook
 enforces it: nothing inside the boundary reads it. What bounds the size of cooked scenery inside the
 boundary is the region collision budget, in bytes of the cooked asset
-(`PhysicsConfig::region_collision_bytes`), checked when the sync would bind: a mesh over it is
-refused as a value and counted, and nothing panics. A region's budget of host memory is another
+(`PhysicsConfig::region_collision_bytes`), 1 MiB (D194), checked when the sync would bind: a mesh
+over it is refused as a value and counted, and nothing panics. The cook refuses a region's collision
+over the same figure, so a pack it writes holds none a bind refuses, and the loader's one call for
+the mesh (section 5.1) is bounded by the mesh's size. A region's budget of host memory is another
 figure, outside the boundary. A mesh is not a `Collider` row's shape.
 
 ## 11. Time and pacing
@@ -1265,7 +1267,9 @@ and ragdoll bodies.
   and gives the world the region's bundle, its table and each failure through a tick's input,
   so an arrival and an unload take effect at a tick boundary as recorded input, and no hold,
   priority, budget or order of completion is state. A binary's step does not wait for the
-  driver, the first step after a start from a save excepted; a session that must reproduce
+  driver, the first step after a start from a save excepted, and takes in no more regions than its
+  budget names, one (D194), the most urgent whose load has ended, so that it applies one region's
+  rows whatever ended together, where a step that waits takes in all; a session that must reproduce
   without its journal runs it in lockstep, where every step waits, inside a bound, until each
   load asked for has ended, over a store whose index does not change once anything has been
   asked of it, whose memory budget refuses nothing and whose IO window is set before the
@@ -1276,7 +1280,12 @@ and ragdoll bodies.
   host memory by `AllocTag`. The bytes resident and the bytes of loads in flight are the
   store's (D173), and the GPU's capacities the renderer's (D172). Each refusal is a value and
   a counter, holds back the least urgent request, and unloads nothing: under `Anchored` the
-  policy alone unloads (D175).
+  policy alone unloads (D175). The numbers are D194's, from measurement files and held to the
+  floors by accounting. A binary sets them: a library's default bounds nothing, and a recorded
+  session reads no allocator and leaves the store's memory unbounded. A region's share is a brake,
+  read where a load starts: what is resident is bounded by the store's budget and a kind's own.
+  The regions a step takes in are a pace beside them: it refuses nothing and bounds no region's
+  own rows.
 - Streaming leads the player by a hard distance; the server holds a player at a region boundary
   until the client acknowledges readiness, an acknowledgement that enters the server tick as a
   journaled input (milestone 4). A client-only asset failure is a tick-stamped event

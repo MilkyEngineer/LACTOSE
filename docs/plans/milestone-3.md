@@ -23,6 +23,12 @@ alone, and the floors are held by a sum over them (section 4 and decision 5.14).
 question 3 of section 9 had a run on the laptop show a PC's two figures whole. It now shows each of
 the three worlds under them, and the three together are held by the sum, as the Mac's already were.
 
+Amended again on 23 December 2026 on the owner's answer: the budgets' numbers come from the M1's
+files alone. A PC's two floors hold by the same sum as the Mac's, and the laptop's run of
+`memory-m3` stays owed as a row and is no condition of `budgets` (decision 5.14, D194). Lane
+`budgets-impl` sets the numbers in the binaries before the record and builds the one region a
+step takes in under the free pace, nine runs (section 3).
+
 One figure of this draft is not the tree's. The GPU review built the first draft's frame as a
 native Metal program and ran it on the M1 under load. This plan calls it "the sketch" and quotes
 it as steering: it is hand-written, it is not the engine, and it is in no result file. A new row
@@ -69,7 +75,7 @@ its parts are proven in different places.
 | 4 | Regions persist across unload and reload | A recorded session under SOUR in which a region that holds every kind of overlay record is unloaded and reloaded through the store. Its persistent columns after the reload equal those before the unload, and the world hash at the session's last tick equals a control's in which the region stayed loaded and nothing in it was stepped meanwhile (decision 5.9). A save taken while the region is unloaded loads to the same columns | CI, on three platforms, in workers mode on a pull request and the full matrix nightly | `lactose-app`'s `integration` binary; the nightly's run id | `persist-stream`, `stream-impl` |
 | 5(a) | Skinned characters on terrain: the simulation | A recorded session in which 256 characters walk a cooked terrain's collision for 600 ticks. The hash is equal on three platforms. Each character's root stays within the collision's tolerance of the terrain's surface, asserted against the cooked heights | CI, on three platforms | `lactose-app`'s `integration` binary | `collision-impl`, `terrain-impl`, `characters-sim` |
 | 5(b) | Skinned characters on terrain: the picture | The fixed-frame mode draws the same characters on the terrain. The skinning pre-pass's output, read back, equals the host's pose of each character's vertices within a stated bound, and `scene-frame`'s comparison holds over the characters and the terrain | The M1 on Metal; the discrete GPU | `scene-frame`; `cargo xtask gpu --client` | `skin`, `pose`, `characters-picture` |
-| 6 | Memory budgets per region, GPU and streaming, including the baseline-resident cost of overlay diffing (section 22.1) | A planner's decision that fixes each budget as a number, from result file `memory-m3` and against the floor the owner names (decision 5.14, question 3). Each budget is enforced by a refusal that a test provokes | The M1 and the laptop | `memory-m3`; the decision's entry | `measure-m3`, `budgets` |
+| 6 | Memory budgets per region, GPU and streaming, including the baseline-resident cost of overlay diffing (section 22.1) | A planner's decision that fixes each budget as a number, from result file `memory-m3` and against the floor the owner names (decision 5.14, question 3). Each budget is enforced by a refusal that a test provokes | The M1; a PC's two floors by accounting (D194) | `memory-m3` and `region-cycle`; D194 | `measure-m3`, `budgets`, `budgets-impl` |
 
 Section 22 also names what milestone 3 delivers. Each has a proof, though no criterion counts it.
 
@@ -214,7 +220,8 @@ a brief is written from: it names every lane whose merge a proof of the row requ
 | Lane | What it does | Needs | Proof it owes | Runs |
 |---|---|---|---|---|
 | `measure-m3` | `cargo xtask measure` gains `scene-500k`, `scene-frame`, `region-cycle` and `memory-m3` (section 4), with a file for each driver and `--backend metal` for a measurement that runs on `rhi-metal` (decision 5.18). `scene-500k` reads `field-500k` in its cooked form, through the store. The Vulkan reading's two layouts, with the graph's amendment that lends a caller its submit's first and last encoder (decision 5.17). A header gains the machine's memory, the GPU's dedicated memory, an Apple GPU's core count, and the power and thermal fields of section 4. With `reviewer-gpu` | `cull`, `lighting`, `metal-suite`, `metal-layer`, `stream-impl`, `characters-picture` | Each measurement runs on the M1 and writes a file the checks of `docs/results/README.md` accept. No criterion file is written on battery, where the GPU's reading of time fails its own test, on Metal where a frame's interval overlapped another's, or where any sample taken during the run shows a thermal or power cap that was not active at its start (section 4) | 8 |
-| `budgets` | A planner's decision: section 22.1's budgets as numbers, the texture pool's headroom among them, and whether the next plan asks the renderer for an arrival that extends a held region (decision 5.14, D175); rows 119 and 138's rulings; and what bounds a region's collision: its figure in cooked bytes and the density rule's two figures (D174, decision 5.12) | `memory-m3` on the M1 and the laptop, and `collision-impl`'s reading for row 147 | The entry and its amendments, and each budget's refusal named by test | 3 |
+| `budgets` | A planner's decision: section 22.1's budgets as numbers, the texture pool's headroom among them, and whether the next plan asks the renderer for an arrival that extends a held region (decision 5.14, D175); rows 119 and 138's rulings; and what bounds a region's collision: its figure in cooked bytes and the density rule's two figures (D174, decision 5.12) | `memory-m3` and `region-cycle` on the M1 (D194: the laptop's run is a row and no condition), and `collision-impl`'s reading for row 147 | The entry and its amendments, and each budget's refusal named by test | 3 |
+| `budgets-impl` | Sets D194's numbers where a binary builds its world, under the free pace: the tagged allocator and the host probe in both binaries, the driver's and the store's budgets, the collision figure at the cook and in a world's config, and the client's ceiling set with 256 lights. `HeadlessConfig` gains the store's budgets and the client's options the probe. Builds the regions a step takes in: a third number of the driver's budget, one in both binaries, the pick by the driver's order, and nothing held back in a step that waits | `budgets`, approved by the owner (D194) | A test that 64 regions refuse one anchor nothing across a walk and a jump; the region share provoked under `AllocTag::Asset` through a binary's probe; the cook's refusal of a collision over 1 MiB and of an asset over the store's window; every pack's set at or under the ceiling; tests that regions whose loads ended together enter one a step under the number, the most urgent first, and all in one frame in lockstep and at the first step from a save; `memory-m3`'s three worlds and `region-cycle` read again under the budgets with no refusal and no overflow, before the record; SOUR's hashes unmoved | 9 |
 | The exit | Section 7's steps: the files, the criteria review by `reviewer` and `reviewer-gpu`, the project review the owner opted into, and their fix round | Every queue drained | Section 7 | about 12 |
 
 **Order.** Queues R, G, S and W start together once the hash is recorded: `metal-core`,
@@ -226,13 +233,14 @@ a brief is written from: it names every lane whose merge a proof of the row requ
 | G | `scene-design`, `scene-gen`, `cook-mesh`, `scene-impl`, `cull`, `lighting-design`, `lighting`, `skin`, `recovery`, `surface-dispatch` and its decision | 80 |
 | S | `residency-design`, `residency-impl`, `stream-design`, `cook-region`, `persist-stream`, `stream-impl`, `io-measure` | 47 |
 | W | `collision-design`, `collision-impl`, `cook-collision`, `terrain-design`, `terrain-impl`, `pose`, `anim-bytes`, `boom`, `characters-sim`, `client-stream`, `characters-picture` | 74 |
-| M | `measure-m3`, `budgets`, the exit | 23 |
-| | | 260 |
+| M | `measure-m3`, `budgets`, `budgets-impl`, the exit | 32 |
+| | | 269 |
 
 The longest chain is `scene-design`, `scene-impl`, `cull`, `lighting`, `terrain-impl`,
-`client-stream`, `characters-picture`, `measure-m3`, `budgets`, the exit: 80 runs one after
-another, since the exit waits
-for the owner's approval of `budgets` (section 7). `cook-mesh` and `lighting-design` run beside
+`client-stream`, `characters-picture`, `measure-m3`, `budgets`, `budgets-impl`, the exit: 89 runs
+one after another, since the exit waits
+for the owner's approval of `budgets` and for the record, which follows `budgets-impl` (section 7,
+D194). `cook-mesh` and `lighting-design` run beside
 `scene-impl` and end before it by the model, so their edges to `cull` do not lengthen the chain.
 `scene-gen` gained an edge to `cook-mesh` and two runs at its brief, after `cook-mesh` and
 `scene-impl` had merged: its builder cooks the generated sources through the cook (D178). The
@@ -296,7 +304,7 @@ since the picture registers the walk the simulation's lane writes. What would ch
 track where there are two when `terrain-impl` merges, which leaves the count and puts all three
 lanes on the chain.
 
-**The floor against what milestone 2 spent.** 260 is a floor, by the conventions' model.
+**The floor against what milestone 2 spent.** 269 is a floor, by the conventions' model.
 Milestone 2's plan counted the same way: 186 runs over 24 lanes and about 23 of documents, "about
 200", and "about 240 if a third of the lanes take four or five" rounds
 (`docs/plans/milestone-2.md`, section 3). Its record stood at about 485 on 8 December 2026, with
@@ -310,7 +318,7 @@ the plan's 209. Three things made the difference, and each is in this plan too.
 - 24 lanes ran that the plan did not name. Most followed a first run on a window, on the laptop
   or in the gate.
 
-So this plan expects about 600 runs, and about 185 on its longest chain, by milestone 2's ratio.
+So this plan expects about 620 runs, and about 205 on its longest chain, by milestone 2's ratio.
 Both are estimates: the count is of files and not of runs, milestone 2 is not over, and nothing
 shows the ratio carries. The owner plans usage by the expected figure and not by the floor.
 
@@ -699,7 +707,11 @@ Five questions are `scene-design`'s first, and this plan recommends an answer to
 instances take a contiguous run of slots for their region, allocated when the region arrives
 and freed when it leaves, with no hashing by key and no pass through `Renderer::prepare`. That
 call took 21.4 ms on one worker for 100,000 replaced keys as steering on a loaded M1 (rows 220
-and 238), and a region's arrival must not cost a frame. The compacted index is not a bare index
+and 238), and a region's arrival must not cost a frame. That holds for its static instances. Its
+rows are the step's own cost: every region whose load had ended entered one step, about 1.4 ms a
+region on the M1, and under the free pace a step now takes in one (D194, lane `budgets-impl`). A
+region whose own rows pass a frame is the verification row's on a step of the store. The
+compacted index is not a bare index
 into the vertex pool, since one draw for a pipeline has no instance of its own. It names a
 surviving cluster and a vertex within it, and the vertex stage reads the cluster's instance and
 vertex base from the table the cull wrote and reads the vertex through the pool's address, as
@@ -778,7 +790,7 @@ cube holds the reach of a body of diameter up to 1 m, and the solver gives a bod
 each triangle whose box meets its reach, so 32 is the most such a body holds against one
 region's collision. The cook's count is never below the solver's. A loader and a bind refuse no
 mesh for its density, so the rule is no input to a simulation. `budgets` sets the rule's two
-figures beside the budget's, and 1.25 m and 32 stand until it does. The route to
+figures beside the budget's: 1.25 m and 32 stand, and the budget is 1 MiB (D194). The route to
 `acos` and `cos` (row 165) is closed before `ShapeKind::Mesh` is registered in any world: by a
 patch under section 8.2 where the route is reached, and by building cooked meshes without the
 feature that computes pseudo-normals where it is not needed. Whether the cooker emits the
@@ -811,8 +823,8 @@ the next plan asks the renderer for a report. A region's budget is in
 bytes of host memory by `AllocTag`, its resident baseline counted in it, since an unload's diff
 needs the baseline resident. The streaming budget is the regions resident at once and the bytes
 of loads in flight. Each has a refusal that is a value and a counter, and a test that provokes
-it. The numbers are a planner's decision, `budgets`, taken from `memory-m3` on the M1 and the
-laptop against the floor the owner names (question 3), before the exit.
+it. The numbers are a planner's decision, `budgets`, taken from `memory-m3` and `region-cycle` on
+the M1 against the floor the owner names (question 3), before the exit (D194).
 
 The texture pool's two capacities carry headroom, and `budgets` owns the rule (D175). The
 renderer refuses an arrival for a region it holds, and a released texture keeps its slot and
@@ -834,8 +846,11 @@ owner is asked for its runs then.
 
 The floor this plan recommends has three figures. A Mac with 8 GB of unified memory, the
 smallest M1. A PC with 16 GB of RAM. A discrete card with 8 GB. The PC's two are the laptop's
-own, 15.71 GiB visible to Windows and 8,188 MiB on the card, so a run there shows each
-section of `memory-m3`'s file under them. No process holds that file's three worlds (section 4),
+own, 15.71 GiB visible to Windows and 8,188 MiB on the card. A run there would show each section
+of `memory-m3`'s file under them, and none is waited for: the owner ruled on 23 December 2026 that
+the numbers come from the M1's files alone, so the PC's two hold by the accounting below, as the
+Mac's does, and the laptop's run stays owed as a row (D194). No process holds that file's three
+worlds (section 4),
 so on either platform the three together are held to the floor by one accounting: the bytes each
 capacity asks for; for each tag its bytes when the streaming driver is built, and over them the
 greater of its budget and `memory-m3`'s figure, both taken at the regions budgeted; and what no
@@ -1563,7 +1578,8 @@ lane's edit or the coordinator's, after the hold.
 
 Milestone 3 exits when these have happened, in this order.
 
-1. A measurement commit exists, named as D165 named milestone 2's. The M1's quiet window and the
+1. A measurement commit exists, named as D165 named milestone 2's, and holds lane `budgets-impl`,
+   so each file is read under the budgets (D194). The M1's quiet window and the
    laptop's session have run on it, and `scene-500k`, `scene-frame`, `region-cycle` and
    `memory-m3` are on main for each.
 2. Every queue of section 3 has drained, so section 22's delivers are on main.

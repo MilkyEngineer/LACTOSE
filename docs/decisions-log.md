@@ -15464,3 +15464,184 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
   which stays right while the refusal stands. D177's "adopted or declined" now reads as declined.
   The clauses that carry the divergence, the sort and a discrete GPU's reading to milestone 5: the
   plan's, the verification row's, and those of the lane's result files, the record of their day.
+
+**D194. Milestone 3's memory budgets are numbers from the M1's files, held to three floors by accounting for the milestone's content: 64 regions resident for one anchor, 96 MiB resident and 16 MiB in flight in the store, 8 MiB of `AllocTag::Asset` a region as a brake where a load starts, 1 MiB of cooked collision a region under a density rule that stands at 1.25 m and 32, and one ceiling set of GPU capacities with 256 lights; a step that does not wait takes in one region, the most urgent whose load has ended; the diff keeps whole components, and the next plan asks the renderer for a light bin's overflow report and for no arrival that extends a held region** (§5.1, §10, §14, §22.1, `lactose-app`, `lactose-app-client`, `lactose-app-headless`, `lactose-asset-api`, `lactose-physics-api`, `lactose-renderer`, `lactose-terrain`, `tools/cook`)
+- Why: section 22.1 owes the budgets by milestone 3. The milestone 3 plan's decision 5.14 fixed
+  their shape, so lanes built the refusals, and left the numbers to a file. The files are
+  `memory-m3` on the M1's three drivers, in two rounds, at `96b45ef7` and at `7b305387`, and
+  `region-cycle` at `7b305387`, all of 23 December 2026. The owner ruled on 23 December 2026
+  that the numbers come from the M1's files alone: a PC's two floors hold by the accounting, as
+  the Mac's does, and the laptop's run stays owed as a row and is no condition of this entry.
+  - *The rule for a number.* A budget sits over what the files' runs took, so those runs read no
+    refusal under it and their figures stand, and under what the accounting carries. Where a
+    bound is known the number is the bound. Where none is, it is the greatest reading and at
+    least a quarter, rounded up to a round unit, and it is a judgement that the record's files
+    are read against: a reading over a budget there reopens that number and no other.
+  - *The driver's.* `StreamBudget::regions` is 64, for one anchor. Under the default policy one
+    anchor keeps at most 36 regions loaded, and the driver's count, which includes a region
+    whose diff still runs, read 41 on `field-500k`'s walk in the round at `7b305387`. After a
+    jump it reaches 61 by the policy's radii: 36 let go with their diffs running and 25 asked
+    for. 64 is over that, so one anchor is refused nothing unless it jumps again before the
+    first jump's diffs end. Two anchors apart keep more and a pinned region counts, so a
+    server's number is a row's. `region_bytes` is 8 MiB for `AllocTag::Asset`, and it is a
+    brake and no bound: it is compared where a load starts, every start of one poll against the
+    same live bytes, and it caps nothing a started load then takes. The greatest quotient at a
+    settled reading was 5,526,375 bytes, in `walkers` at sixteen regions in the first round, and
+    a share of 3,140,000 refuses no start there. 8 MiB carries a region whose collision is at
+    its budget. `walkers`' greatest sampled `Asset`, loader calls in flight included, was
+    119,108,064 bytes over its floor, in the first round, under the 142,606,336 the share
+    allows at sixteen resident. Every other tag is unbounded. `Io` and `Task` are the store's
+    and the executor's and follow no region. Twelve tags are set by no shipped code and read
+    zero. `Untagged` holds their bytes and what outlives a region, and a refusal frees nothing,
+    so a share there could refuse a start for ever.
+  - *The store's.* `IoBudget::in_flight_bytes` is 16 MiB: over the 12,888,480 bytes `walkers`
+    had in flight with no window, and 2.3 times `region-cycle`'s baseline of 7,201,214, the
+    largest asset measured. A load over the window is refused when accepted, so 16 MiB is also
+    the largest asset a pack may hold, at its cooked size. The cook refuses none over it until
+    the lane below. `MemoryBudget::resident_bytes` is 96 MiB. 64 regions that each hold a
+    collision at its budget, a block and a baseline of `field-500k`'s and a terrain tile are
+    84,727,680 bytes, so for content of that weight the driver's regions budget refuses before
+    the store's does; the greatest charged in any world was 14,269,588. It is 2.7 MiB of cooked
+    content a region for the 36 a walking anchor keeps. With the collision budget it is what
+    bounds `Asset`: at most 64 collisions at 7.28 times their cooked bytes and the rest at a
+    mesh's 1.76, 548 MB. A budget charges a version at its cooked length and no kind gets a
+    factor, since the one kind far over twice, the collision mesh, has a budget of its own. A
+    recorded session leaves the store's memory unbounded, as `StreamPace::Lockstep` requires,
+    and passes no probe (D175).
+  - *A region's collision* is held to 1 MiB of cooked bytes,
+    `PhysicsConfig::region_collision_bytes`, and the cook refuses one over the same figure, so
+    no pack it writes holds a mesh a bind refuses and peers cannot differ on cooked content. The
+    milestone's mesh, a 128 m region's sheet of 1 m cells, is 792,640 bytes, which leaves
+    255,936 for scenery: about 10,000 triangles, 9,140 as separate boxes and 10,664 as closed
+    meshes. On the heap a mesh holds 7.28 times
+    its cooked bytes, and 17.87 times while its loader's call runs, so one at the budget is
+    7.6 MB held, inside the 8 MiB share, and 18.7 MB in the call. The density rule's two figures
+    stand at 1.25 m and 32 and are no longer provisional: the edge is the reach of a 1 m body on
+    this backend, which a test holds, and the terrain's sheet counts 18 and leaves fourteen for
+    scenery laid on it.
+  - *The GPU's capacities* are one ceiling set, and a pack's own set is chosen at load at or
+    under it: 450,000 static and 50,064 dynamic instances, 1,024 mesh records, 16,384 clusters,
+    1,048,576 vertices, 4,194,304 index bytes, 131,072 skin vertices, 256 materials, 131,072
+    entries, 524,288 triangles for each of the four static pipelines and 1,835,008 for the
+    skinned one, 1,245,184 skinned vertices, 16,384 palette bones, 6 MiB of arrival bytes, 256
+    lights, and 64 terrain tiles in a table eight wide with four staged. It is the set
+    `field-500k` ran under in the file with `walkers`' skinned pools, and two capacities raised
+    over it. The skin pool takes a character's mesh of up to 131,072 vertices, since `admit`
+    takes a skinned mesh's whole count from it. The arrival bytes take a texture of 1024 a side
+    at four bytes a pixel with its mips, 5,592,404 bytes, since `admit` refuses a texture of
+    more bytes than a frame carries. So its bytes are a file's and those two additions: at most
+    246 MB a device on Metal and 488 MB on a Vulkan driver, whose graph blocks are 241,696,768
+    of it, offscreen at 2560 by 1440. Each pool is at least twice its mark in the file, but those
+    bounded otherwise: the skinned pipeline's triangles, 1.39 times their mark where decision
+    5.6 asks a quarter, and the skinned vertices and palette bones, which are 256 walkers' own
+    counts. The static slots are 2.7 times the highest slot 10,000 orders of loads reached in
+    the unit test, 165,909, and the file's was 151,137. 256 lights is the count the plan
+    records a lit frame at. Under it a bin held up to 160 where it keeps 31 (`scene-500k`, at
+    `15faadea`), and over 31 at every station, so the next plan asks the renderer for a report
+    of a bin's overflow. The tiles follow the regions budget. The texture pool keeps its two
+    defaults, two slots and 8 bytes: no generated scene has a texture, so none fits, and
+    decision 5.14's headroom rule stands for the first pack that has one. A frame copies at
+    most its set's arrival bytes, about 1.6 ms on the M1 at 6 MiB by the 1.096 ms read at
+    4 MiB: every pack of the milestone keeps 1 MiB, and the pack that takes more reads its own
+    frame.
+  - *The baseline's cost.* An unload's diff needs the baseline resident. It costs 88 bytes a row
+    on the heap and 72 cooked in `region-cycle`, 8,800,000 and 7,201,214 for 100,000 rows,
+    counted in the `Asset` share and charged by the store at its cooked size.
+  - *The accounting* holds for the milestone's content and for none heavier. Host memory is
+    1,363 MB: `Asset` from the store's budget and the collision's, 548 MB; four loader calls at
+    the collision budget, 75 MB; `Io` at fourteen windows, 235 MB; `Untagged` at a stated
+    48 MiB against a file's 30.7 MB at 64 regions; `Task` at a stated 1 MiB; the records 128
+    unloaded regions keep decoded, 92 MB; `walkers`' whole content kept by handles, 94 MB; and
+    the rest of the process at a stated 256 MiB against 159 MB read on Metal, the one driver
+    whose footprint is read. Device memory is a set for each device standing, at most four:
+    `RECOVERIES` stays 3 (D183). The Mac's floor of 8 GiB less 3 GiB for the system carries
+    2,349 MB on Metal and 3,316 MB on its Vulkan drivers, and by scaling 4,672 MB there at 3840
+    by 2160. A PC's 15.71 GiB less 4 GiB carries its 1,363 MB 9.2 times over. Its card's
+    8,188 MiB less 1 GiB carries four sets, 1,953 MB, 3.8 times over. The three reserves are
+    judgements. The terms a PC could upset are what NVIDIA's driver takes for a set and the rest
+    of a Windows process, and no M1 file reads either.
+  - *The loader's call.* A collision mesh's call took 14.7 to 22.4 ms over six runs, the longest
+    in the first round, and cannot yield. It runs on a `Background` worker and no frame waits on
+    it: it delays its own region and the loads queued behind that worker. It is bounded by the
+    mesh's size at the cook, about 30 ms at 1 MiB on the M1. The verification row's own rule,
+    that a call longer than a frame reopens the decode with a bound on the kind's size first, is
+    waived for milestone 3: a bound that held the call to a frame is about 590 KB, under the
+    milestone's own mesh, and a decode in pieces is a cooked acceleration structure, a design
+    round and a lane that changes the kind's format, which no criterion reads. A step that
+    takes regions in is another cost, the step's own, and the next clause's.
+  - *A step takes in one region.* Every region whose bundle was ready entered the step that
+    found it: five at most borders of `field-500k`'s walk and up to 24 at its join, each
+    applied row by row on one thread. A probe on the null device (23 December 2026, walks of
+    sixteen borders, each figure a walk's median over its borders) read a border's worst step
+    at 8.4 to 10.7 ms where the cores ran at about 3.0 GHz and at 19.7 to 23.3 ms at about
+    1.2 GHz, the clock a client with little else to do was given, and the join's at 35 to 40
+    and 66 to 70 ms: about 1.4 ms a region of some 410 rows on a step of 1.5 ms, at the faster
+    clock. So `StreamBudget` gains the regions a step takes in, and the number is 1. A poll
+    that is not a wait's puts into its frame the bundle of one region, the first in the
+    driver's order of those whose loads have ended: the greater urgency, by what the
+    lifecycle last said, then the lower `RegionId`. The others keep their bundles and their
+    holds and enter in later steps. A wait's poll takes all of them, so `StreamPace::Lockstep`
+    keeps its frames, and so does the first step of a world started from a save. A caller's
+    own bundles, a table and a failure are neither counted nor held back.
+    `StreamBudget::UNBOUNDED` holds no number, so a world a test builds is as it was. No hash
+    should move, since under the free pace the tick a region enters was already the
+    machine's and recorded input (D175); the lane's SOUR run is the proof. With one region in
+    and one out a step the probe's trial read 3.0 to 3.9 ms in six walks and 8.9 ms in one for
+    a border's worst step, and 2.2 to 3.2 and 6.1 ms for the join's. The cost is time to
+    arrive. A border's regions were all drawn after ten steps and not seven, and the last of a
+    join's 24 enters 23 steps later, 0.4 s, the region the player stands in first. A region is
+    asked for a region's side of travel before it is active, 128 m here, so the delay is the
+    difference between there and not there only for a join or a jump that lands at a border,
+    and for eight steps at most for one anchor. The number counts regions and no time. It does
+    not bound a region's own rows, of which 100,000 take 198 ms: that stays with the row on a
+    step of the store. It does not bound the step in which regions leave, 11 to 15 ms at the
+    slower clock and 16.3 at most: the tick a region leaves is state, a bound there moves
+    hashes, and it is a new row's. A frame that runs two steps takes in two.
+  - *The diff keeps whole components.* On `region-cycle`'s section of 323,198 bytes `SetField`
+    saves 30,000 where one of a transform's two fields changed and costs 21,000 where both did,
+    15,325 and 2,987 compressed, beside a baseline of 7,201,214. No per-component rule is
+    gained.
+  - *No arrival that extends a held region.* `streaming`'s readmission queued 11,136 bytes
+    again of 4,441,472 admitted, left no frame undrawn and took one turn of under a millisecond,
+    one frame after the move. The next plan does not ask the renderer for the entry.
+  - *Built, and owed by a lane.* Every refusal is built and a test provokes each, the region
+    share's under another tag and through a stand-in probe. No binary sets a number: neither
+    installs the tagged allocator, so neither can pass a probe; `HeadlessConfig` has no place
+    for the store's budgets and the client's options none for a probe; the cook refuses no
+    collision and no asset by its size; and the client's capacities are stand-ins with 16
+    lights. Lane `budgets-impl` sets them before the record, builds the one region a step
+    takes in with its tests, proves that 64 regions refuse one anchor nothing across a jump,
+    and reads `memory-m3`'s three worlds and `region-cycle` again under the budgets, with no
+    refusal and no overflow.
+  - *Carried as rows.* What outlives a region under no budget; the host budget against what is
+    no region's; the regions budget for more than one anchor; the first textured pack, which
+    owes the texture pool's two numbers and the cook's check of a texture; the step in which
+    regions leave, and any step on a device; a region whose own rows pass a frame; the quiet
+    reading of a slot's take over a mesh; the laptop's run.
+- Rules out: a share on `Untagged`, and on any tag no code sets; a regions budget at the 36 one
+  anchor keeps, which refuses at every border; a 256 m region with a sheet of 1 m cells, whose
+  collision is 3,158,080 bytes; more than about 10,000 triangles of scenery in the collision of
+  a 128 m region with such a sheet; an asset over 16 MiB; a texture over 6 MiB with its mips; a
+  character's mesh over 131,072 vertices; more than 256 lights in a frame; waiting for a
+  Windows machine; every region whose load has ended entering one step under the free pace;
+  in this milestone, a bound on the regions a tick lets go, and a load that enters a region
+  over several steps.
+- What would change it: the record's files reading over a budget; a region whose collision must
+  pass 1 MiB, which costs 7.3 MB held, 17.9 MB in a call, about 30 ms a call and 1 MiB a region
+  of the store for each MiB; a pack whose shared set outweighs its share of `Asset`; a component
+  of hundreds of bytes changed a field at a time; a textured region whose readmission is refused
+  or leaves it undrawn; the laptop's run reading a set at over 3.8 times the M1's; a step
+  read on a device with room for two regions, or without room for the step in which regions
+  leave; content whose regions are light enough that a join's queue is seen, which makes the
+  number a count of rows, a region still entering whole.
+- Driven by: the milestone 3 plan's row `budgets`, its criterion 6 and its decisions 5.6, 5.12
+  and 5.14; the owner's ruling of 23 December 2026; D129, D136, D139, D170, D172 to D177, D183
+  and D184; the verification rows on whole-component records, SILO's load call, SILO's loads in
+  flight, a prediction world's fixed colliders, a compacted index buffer's overflow, the memory
+  milestone 3 budgets against, what a budget charges, a light bin's overflow, a held region
+  whose set widens, and a step of the store; the probe of a border's steps of 23 December
+  2026; the review of this entry and the coordinator's rulings on it.
+- Replaced: the plan's sentences that take the numbers from the laptop as well as the M1;
+  "provisional" for the density rule's two figures; `StreamBudget::UNBOUNDED` as what a binary
+  runs under; under the free pace, a region's bundle entering the frame of the poll that
+  finds it ready.
