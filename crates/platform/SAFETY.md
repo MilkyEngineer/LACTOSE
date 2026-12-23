@@ -49,9 +49,11 @@ is one of three things:
   an `NSView`, its window's `performClose:`, which a close button sends, its window's
   `orderFrontRegardless`, which takes no argument, and getters: the view's `layer`, that
   layer's `sublayers`, the array's `count` and its `objectAtIndex:` of an index below that
-  count, and each sublayer's `isKindOfClass:` of `CAMetalLayer`, a class the process links;
-  on Windows, `PostMessageW` of `WM_CLOSE` to the window's handle and `IsWindowVisible` of
-  it.
+  count, and each sublayer's `isKindOfClass:` of `CAMetalLayer`, a class the process links.
+  The module keeps weak references to the view's layer and to one such sublayer, which it
+  loads, and reads the `bounds` of, on the main thread, after a `flush` of `CATransaction`,
+  past the view's life: a load gives a live layer, retained, or none; on Windows,
+  `PostMessageW` of `WM_CLOSE` to the window's handle and `IsWindowVisible` of it.
 - The main thread, on which a main-lane call runs: on macOS, `NSApplication`'s `stop:` and
   the application-defined event that makes it take effect, as winit's own stop posts; and the
   window that covers a case's, made by `initWithContentRect:styleMask:backing:defer:` of a

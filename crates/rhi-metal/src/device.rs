@@ -394,13 +394,17 @@ impl Shared {
     /// that draws or copies into a drawable's image was given it as an attachment or a copy's
     /// image, which Metal retains for it and a kept submit counts, and no heap slot names one,
     /// its usage holding no `SAMPLED`. So the layer leaves its view and the window is let go,
-    /// as where nothing leaks (`Surface`'s drop), and nothing is waited for.
+    /// as where nothing leaks (`Surface`'s drop), and nothing is waited for. The surface's count
+    /// of the layer alone is leaked with the device, for a present left unended
+    /// ([`Surface::keep_layer`]).
     fn leak(self: &Arc<Self>) {
         core::mem::forget(Arc::clone(self));
         // The swapchain, which alone keeps another count of the surface, gives it up before its
         // hold of the device, so this count is the last. It is dropped once the lock is given up.
         let surface = lock(&self.surface).take();
-        drop(surface);
+        if let Some(surface) = surface {
+            surface.keep_layer();
+        }
     }
 
     /// The device's surface, counted once more, if it was made with one: for the swapchain's
@@ -2036,16 +2040,27 @@ mod tests {
         assert_eq!(read.map_err(|error| error.kind()), Err(ErrorKind::DeviceLost));
     }
 
-    /// A lost device whose drop leaks lets its surface go at once (D195), here with its last
-    /// holder the swapchain, which keeps a count of the surface of its own, and the command
-    /// buffers it left unended are ended by the watchdog, under the leaked device and with the
-    /// surface gone: read from counts of them kept past the drop, which nothing but this test
-    /// has. The times are printed.
+    /// A lost device whose drop leaks lets its surface go at once and keeps the layer (D195), here
+    /// with its last holder the swapchain, which keeps a count of the surface of its own, and the
+    /// command buffers it left unended are ended by the watchdog, under the leaked device, with
+    /// the surface gone and the layer alive: read from counts of them kept past the drop, which
+    /// nothing but this test has. The times are printed.
     #[test]
     #[ignore = "needs a Metal device: cargo xtask gpu"]
     fn a_lost_device_that_leaks_lets_its_surface_go() {
+        use objc2::rc::{Weak, autoreleasepool};
+        use objc2_quartz_core::{CAMetalLayer, CATransaction};
+
         /// The submits behind the one the watchdog fails first.
         const BEHIND: usize = 2;
+
+        /// Whether the layer is alive, past the flush of the implicit transaction that its
+        /// making opened on this thread, which has no run loop, and which holds the layer.
+        fn alive(layer: &Weak<CAMetalLayer>) -> bool {
+            CATransaction::flush();
+            autoreleasepool(|_| layer.load().is_some())
+        }
+
         let device = MetalDevice::headless(request()).expect("a headless Metal device");
         let extent = Extent { width: 64, height: 64 };
         let swapchain = device.create_swapchain(&SwapchainDesc { extent }).expect("a swapchain");
@@ -2063,7 +2078,10 @@ mod tests {
         assert_eq!(kept.len(), 1 + BEHIND, "one command buffer a submit of no encoders");
         assert!(device.wait_timeline(gate, PATIENCE).is_err() && device.is_lost(), "the loss");
         let lost = start.elapsed();
-        let surface = Arc::downgrade(&device.shared.surface().expect("a headless layer"));
+        let (surface, layer) = {
+            let surface = device.shared.surface().expect("a headless layer");
+            (Arc::downgrade(&surface), Weak::new(surface.layer()))
+        };
         drop(device);
         assert!(surface.upgrade().is_some(), "the swapchain holds the device and its surface");
         drop(swapchain);
@@ -2071,6 +2089,7 @@ mod tests {
         let unended = kept.iter().filter(|buffer| !ended(buffer.status())).count();
         assert!(unended > 0, "every command buffer had ended, and the drop leaked nothing");
         assert!(surface.upgrade().is_none(), "the leaked device kept its surface");
+        assert!(alive(&layer), "the drop that leaks released the layer");
         let mut ends = [None; 1 + BEHIND];
         while ends.contains(&None) {
             assert!(start.elapsed() < 3 * PATIENCE, "a kept command buffer never ended");
@@ -2082,6 +2101,7 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(1));
         }
+        assert!(alive(&layer), "the layer went before the kept command buffers had ended");
         let ends = ends.map(Option::unwrap_or_default);
         eprintln!(
             "after the gated submit, the loss was seen at {lost:?}, the device was dropped, \

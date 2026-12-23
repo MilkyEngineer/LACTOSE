@@ -281,6 +281,10 @@ const DRIVER_LINES: [&str; 7] = [
     "failed assertion",
 ];
 
+/// What Foundation says of an object deallocated under an observer it does not clean up, as the
+/// view's layer is under a leaked device's: no case expects it.
+const OBSERVED: &str = "key value observers";
+
 /// Runs `case`'s child under its deadline. It reads the child's output while it waits, so a
 /// child that writes more than a pipe holds is not blocked into a false hang; past the
 /// deadline it kills the child and fails, naming the last stage the child printed. It
@@ -331,6 +335,8 @@ fn parent(case: &Case) {
         .filter(|line| !expected.iter().any(|words| line.contains(words)))
         .collect();
     assert!(driver.is_empty(), "the driver or Metal's validation said: {driver:?}");
+    let observed = stderr.lines().find(|line| line.contains(OBSERVED));
+    assert!(observed.is_none(), "Foundation said: {observed:?}");
     let Some(status) = status else {
         panic!(
             "the subprocess passed its deadline of {DEADLINE:?} after the stage {:?}",
@@ -1011,14 +1017,14 @@ mod os {
         use std::cell::RefCell;
 
         use lactose_platform::Window;
-        use objc2::rc::Retained;
+        use objc2::rc::{Retained, Weak, autoreleasepool};
         use objc2::runtime::AnyObject;
         use objc2::{class, msg_send, msg_send_id};
         use objc2_app_kit::{
             NSApplication, NSEvent, NSEventModifierFlags, NSEventSubtype, NSEventType, NSView,
             NSWindow, NSWindowOcclusionState, NSWindowStyleMask,
         };
-        use objc2_foundation::{MainThreadMarker, NSPoint};
+        use objc2_foundation::{MainThreadMarker, NSPoint, NSRect};
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
         /// winit's content view of the window, which lives while the window does.
@@ -1091,27 +1097,84 @@ mod os {
             Some(!state.contains(NSWindowOcclusionState::Visible))
         }
 
-        /// How many `CAMetalLayer`s the window's view's layer holds as its sublayers.
-        pub fn metal_layers(window: &Window) -> usize {
+        /// The view's layer and its sublayers that are `CAMetalLayer`s; none for a view with no
+        /// layer. On the main thread.
+        fn layers(window: &Window) -> Option<(Retained<AnyObject>, Vec<Retained<AnyObject>>)> {
             let view = ns_view(window);
             // SAFETY: `layer`, `sublayers`, `count` and `objectAtIndex:` are getters of a
             // live view, its layer and the layer's array, with an index below its count;
             // `isKindOfClass:` takes a class, which `class!` looks up and the process
-            // links (QuartzCore, through the Metal backend). On the main thread.
+            // links (QuartzCore, through the Metal backend). Each sublayer is retained while
+            // the array holds it. On the main thread.
             unsafe {
                 let layer: Option<Retained<AnyObject>> = msg_send_id![view, layer];
-                let Some(layer) = layer else { return 0 };
+                let layer = layer?;
                 let sublayers: Option<Retained<AnyObject>> = msg_send_id![&layer, sublayers];
-                let Some(sublayers) = sublayers else { return 0 };
+                let Some(sublayers) = sublayers else { return Some((layer, Vec::new())) };
                 let count: usize = msg_send![&sublayers, count];
-                (0..count)
-                    .filter(|&at| {
-                        let sublayer: *mut AnyObject = msg_send![&sublayers, objectAtIndex: at];
+                let metal = (0..count)
+                    .map(|at| -> Retained<AnyObject> {
+                        msg_send_id![&sublayers, objectAtIndex: at]
+                    })
+                    .filter(|sublayer| {
                         let metal: bool = msg_send![sublayer, isKindOfClass: class!(CAMetalLayer)];
                         metal
                     })
-                    .count()
+                    .collect();
+                Some((layer, metal))
             }
+        }
+
+        /// How many `CAMetalLayer`s the window's view's layer holds as its sublayers.
+        pub fn metal_layers(window: &Window) -> usize {
+            autoreleasepool(|_| layers(window).map_or(0, |(_, metal)| metal.len()))
+        }
+
+        std::thread_local! {
+            /// The layers `watch_layers` was given, the main thread's alone: weak references,
+            /// which keep neither.
+            static WATCHED: RefCell<Option<Layers<Weak<AnyObject>>>> =
+                const { RefCell::new(None) };
+        }
+
+        /// Of a window's view, its own layer and the one Metal layer the view held then.
+        #[derive(Clone, Copy, Debug)]
+        pub struct Layers<T> {
+            pub view: T,
+            pub metal: T,
+        }
+
+        /// Watches the window's view's layer and its one Metal layer, past their leaving the
+        /// view and the window's close. On the main thread.
+        pub fn watch_layers(window: &Window) {
+            autoreleasepool(|_| {
+                let (view, metal) = layers(window).expect("the view has a layer");
+                let [metal] = &metal[..] else { panic!("{} Metal layers", metal.len()) };
+                let (view, metal) = (Weak::from_retained(&view), Weak::from_retained(metal));
+                WATCHED.set(Some(Layers { view, metal }));
+            });
+        }
+
+        /// The width and height, in points, of the bounds of each layer watched that is alive,
+        /// once this thread's open transaction, which may hold one, is committed; none where no
+        /// layer was watched. On the main thread.
+        pub fn watched_layers() -> Option<Layers<Option<(f64, f64)>>> {
+            // SAFETY: a class method of `CATransaction`, a class the process links, with no
+            // argument and nothing returned.
+            let () = unsafe { msg_send![class!(CATransaction), flush] };
+            let size = |layer: &Weak<AnyObject>| {
+                autoreleasepool(|_| {
+                    let layer = layer.load()?;
+                    // SAFETY: `bounds` is a getter of a live layer, of a `CGRect`, which
+                    // `NSRect` is; the bounds change on this thread alone.
+                    let bounds: NSRect = unsafe { msg_send![&layer, bounds] };
+                    Some((bounds.size.width, bounds.size.height))
+                })
+            };
+            WATCHED.with_borrow(|watched| {
+                let watched = watched.as_ref()?;
+                Some(Layers { view: size(&watched.view), metal: size(&watched.metal) })
+            })
         }
 
         /// What the close button sends: `performClose:`, which asks the delegate, and so

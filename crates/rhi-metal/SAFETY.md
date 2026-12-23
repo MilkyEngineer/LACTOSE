@@ -172,11 +172,12 @@ binary archive").
   not ended it leaks the device (`mem::forget` of one count), so that the heap's argument
   buffer, its placeholder, the samplers and the queues, which a command buffer still on the
   GPU may reach and Metal keeps none of for it, live for the process. A drop while a panic
-  unwinds with a submit pending leaks it too. Each takes the surface out and drops it (D195):
-  a command buffer still on the GPU reaches no part of it, since no heap slot names a
-  drawable's image, whose usage never holds `SAMPLED`; one it draws or copies into it was
-  given, so Metal retains the image for it, and the leaked submit counts it too; and a
-  present's command buffer keeps its drawable until it has ended (`README.md`, "Loss").
+  unwinds with a submit pending leaks it too. Each takes the surface out and drops it, so that
+  the window is let go, and leaks its count of the layer (D195): no heap slot names a drawable's
+  image, whose usage never holds `SAMPLED`; one a command buffer draws or copies into it was
+  given, so Metal retains the image for it, and the leaked submit counts it too; and a present's
+  command buffer keeps its drawable until it has ended, but not the layer, which Apple does not
+  say a present may outlive (`README.md`, "Loss").
 
 ### Events (`raw.rs`, `device.rs`)
 
@@ -348,9 +349,14 @@ binary archive").
   window's source, which it lets go after the layer has left the view, and is `Send` because
   both are: `raw-window-metal` releases a `Layer` on any thread, as Core Animation allows, and
   a `SurfaceSource` is `Send` and `Sync`. A layer no view shows, and a view's own layer, are not
-  sent it. A device that leaks sends it as one that does not: the swapchain, which alone
-  counts the surface beside the device, gives its count up before its hold of the device, so
-  by the last holder's drop no thread is inside a call of the layer.
+  sent it. A device that leaks sends it as one that does not, and then forgets its count of the
+  layer where the other releases it (`Surface::keep_layer`): the swapchain, which alone counts
+  the surface beside the device, gives its count up before its hold of the device, so by the
+  last holder's drop no thread is inside a call of the layer. A layer so kept stays
+  `raw-window-metal`'s observer of the view's own layer, a weak reference of its own to it: each
+  change of that layer's bounds or scale sets the kept one's, on the main thread, and the view's
+  layer goes at the window's close with its observer registered, which that crate allows and
+  `lactose-platform`'s window cases do.
 
 ### The drawable (`swapchain.rs`)
 

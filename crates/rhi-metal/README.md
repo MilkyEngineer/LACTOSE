@@ -167,21 +167,24 @@ counts every line.
   at every gate, on each Apple GPU and macOS the Metal step runs on, and holds the loss to
   between 4 and 10 s from the submit: five losses on the M1 under macOS 27.2.1, by hand at
   load averages 58 to 34, took 5.046 to 5.054 s (verification row 201). The device's drop
-  after a loss leaks the device, all but its surface, where a kept command buffer has not
+  after a loss leaks the device, and lets its window go, where a kept command buffer has not
   ended ("Locks", the drop that waits): every live resource in its tables, once for each device
-  lost, so a process that recovers by making new devices leaks a full set each time. The leak
-  is narrowed no further: what an unended command buffer may reach is any image a heap slot
-  names, through the argument buffer's resource IDs, and any buffer through an address in
-  push bytes or in another buffer, none of which Metal keeps for the command buffer, so the
-  narrower set is the device's live resources again; and a wait for the unended buffers
-  instead would hold the drop for the watchdog's five seconds more after each loss. The
-  watchdog fails every buffer behind the failed one, and all of them together: 2 and 6
-  submits behind one that failed 5.04 to 5.10 s after its commit each ended in error 10.01 s
-  after it (the M1, macOS 27.2.1).
-- **The surface is not leaked** (D195). A drop that leaks, after a loss or while a panic
-  unwinds, takes the surface out of the device and drops it: the layer leaves its view and
-  the window is let go, on the main thread, as where nothing leaks ("The layer's threads"),
-  and the drop still waits for nothing. An unended command buffer does not reach the surface:
+  lost, so a process that recovers by making new devices leaks a full set each time. The leak is
+  narrowed no further: what an unended command buffer may reach is any image a heap slot names,
+  through the argument buffer's resource IDs, and any buffer through an address in push bytes or
+  in another buffer, none of which Metal keeps for the command buffer, so the narrower set is
+  the device's live resources again; and a wait for the unended buffers instead would hold the
+  drop for the watchdog's five seconds more after each loss. The watchdog fails every buffer
+  behind the failed one, and all of them together: 2 and 6 submits behind one that failed 5.00
+  to 5.10 s after its commit each ended in error 10.00 to 10.01 s after it (the M1, macOS
+  27.2.1).
+- **The window is not leaked, and the layer is** (D195). A drop that leaks, after a loss or
+  while a panic unwinds, takes the surface out of the device and drops it: the layer leaves
+  its view and the window is let go, on the main thread, as where nothing leaks ("The layer's
+  threads"), and the drop still waits for nothing. The surface's count of the layer alone is
+  kept, leaked with the device, at both places and for every layer: the layer and the
+  drawables it pools, three at most, for each drop that leaks. An unended command buffer
+  reaches nothing else of the surface:
   - No heap slot names a drawable's image. Its usage is `COLOUR`, with the two copies' under
     the `swapchain-copies` feature, and `write_heap_slot` refuses an image whose usage does not
     hold `SAMPLED`. A command buffer that draws or copies into one was given it as a pass's
@@ -189,10 +192,12 @@ counts every line.
     the image too, for good, as it does each image a kept present drew into.
   - A present left unended keeps its drawable until its command buffer has ended, which after
     a loss is the watchdog's five seconds at most, and lets it go then, though the leaked
-    submit still counts the command buffer. A drawable does not keep its layer: the layer
-    went 0.4 ms after the surface's release with a present about 0.3 s from its end, on a
-    window, under both validators. Neither is in Apple's documentation; the M1 shows both
-    (macOS 27.2.1; `an_unended_present_keeps_its_drawable_and_not_its_layer`).
+    submit still counts the command buffer. A drawable does not keep its layer. Neither is in
+    Apple's documentation; the M1 shows both (macOS 27.2.1;
+    `an_unended_present_keeps_its_drawable_and_not_its_layer`). Nor does Apple say what a
+    present does whose layer is gone, or that it is safe, so the drop that leaks keeps the
+    layer: the present ends on a live layer no view shows, as `MetalDevice::headless` presents,
+    and as `lactose-platform`'s case of a drop while a thread unwinds ends one.
 
 ## The pipeline cache
 
@@ -309,10 +314,13 @@ cases on Metal heard no such warning.
 
 A drawable does not keep its layer ("Loss"), but Core Animation keeps one it was given a change
 of until the transaction is committed, so the layer's last release, which removes
-`raw-window-metal`'s observers, may come after the surface's, up to 4 ms after it in three drops
-on the M1, and on another thread, as its drop allows. The surface keeps the window's `Arc` until
-the layer has left the view. A device whose drop leaks lets its surface go in the same way
-(D195), so the table's last row holds of it too. `lactose-platform`'s
+`raw-window-metal`'s observers, may come after the surface's, up to 4 ms after it in three
+drops on the M1, and on another thread, as its drop allows. The surface keeps the window's
+`Arc` until the layer has left the view. A device whose drop leaks lets its surface go in the
+same way (D195), so the table's last row holds of it too, but its count of the layer is kept:
+the layer stays an observer of the view's own layer, which sets its `bounds` and
+`contentsScale` on the main thread, until that goes with the window, before its observer, as
+`raw-window-metal` allows. `lactose-platform`'s
 `a_device_dropped_off_the_main_thread_detaches_its_layer_there` drops the device on another
 thread while a main-lane call holds the main thread, and finds the layer in the view until that
 call returns and gone after.
@@ -473,9 +481,9 @@ a later command buffer's wait on one queue returned only after an earlier one's 
 handler, held 300 ms, had returned. After a loss it waits for none of these, since a command
 buffer behind the failed one waits for an event nothing signals until the watchdog fails it
 too: the drop reads each kept command buffer's status once and returns. Where one has not
-ended, it leaks the device, every object of it but the surface, for the life of the process,
-since what a command buffer reaches through the heap's argument buffer is the device's and
-Metal keeps none of it for the command buffer; the surface it drops ("Loss").
+ended, it leaks the device, every object of it and its count of the layer, for the life of the
+process, since what a command buffer reaches through the heap's argument buffer is the device's
+and Metal keeps none of it for the command buffer; the window it lets go ("Loss").
 
 ## Tests
 
@@ -605,7 +613,7 @@ the renderer's pipelines made cold and warm.
   held where `nextDrawable` would wait, which holds no lock; a present that holds its queue,
   beside which the frame's submits complete; the device dropped off the main thread, whose
   layer leaves the view on it; a device lost and made again on its window; and two whose drop
-  leaks and lets the window go, after a loss and while a panic unwinds
+  leaks, keeps the layer and lets the window go, after a loss and while a panic unwinds
   (`crates/platform/README.md`, "Proof").
 
 ## Records

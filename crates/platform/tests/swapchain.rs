@@ -2005,10 +2005,18 @@ fn window_held(main: &MainThread) -> (usize, usize) {
     (Arc::strong_count(&window), os::metal_layers(&window))
 }
 
+/// The bounds' sizes, now, of the layers `os::watch_layers` was given.
+#[cfg(target_os = "macos")]
+fn watched_layers(main: &Lane<MainThread>) -> Result<os::Layers<Option<(f64, f64)>>> {
+    wait(main.run(|_| os::watched_layers()))?.ok_or_else(|| failed("no layer is watched"))
+}
+
 /// Pumps while `body` drives, and once it has let go of everything it made, asks the pump to
 /// exit and gives it [`crate::BOUND`] to return by itself, which it does once nothing holds
 /// the window. `body` returns what it found wrong; all of it is said at once, with a pump that
-/// did not return, since a window kept shows in each.
+/// did not return, since a window kept shows in each. It watches the layer of the device that
+/// leaks and the view's own (`os::watch_layers`): with the window closed the view's own goes,
+/// under its observer, and the leaked one stays.
 #[cfg(target_os = "macos")]
 fn lets_the_window_go(
     body: impl FnOnce(&Lane<MainThread>) -> Result<Vec<String>> + Send + 'static,
@@ -2029,8 +2037,8 @@ fn lets_the_window_go(
             if wrong.is_empty() {
                 return Ok(());
             }
-            eprintln!("the window was kept: {}", wrong.join("; "));
-            // The main thread is inside a pump that waits for a window something keeps, so
+            eprintln!("the drop that leaks: {}", wrong.join("; "));
+            // The main thread may be inside a pump that waits for a window something keeps, so
             // the case ends here.
             std::process::exit(101)
         }
@@ -2039,9 +2047,22 @@ fn lets_the_window_go(
     let pumped = pump.run();
     returned.store(true, Ordering::SeqCst);
     let checked = driver.finish();
-    println!("stage: the pump returned");
     pumped?;
-    checked
+    checked?;
+    if os::watched_layers().is_some() {
+        let view = || os::watched_layers().and_then(|layers| layers.view);
+        let closed = Instant::now();
+        let gone = within(ANSWER, || view().is_none());
+        println!(
+            "stage: {:?} after the pump returned the view's own layer had gone: {gone}",
+            closed.elapsed()
+        );
+        assert!(gone, "the view's own layer is alive {ANSWER:?} after the window's close");
+        let leaked = os::watched_layers().and_then(|layers| layers.metal);
+        assert!(leaked.is_some(), "the leaked layer went at the window's close");
+    }
+    println!("stage: the pump returned");
+    Ok(())
 }
 
 /// A lost device whose last drop leaks lets its window go (D195), on native Metal: as
@@ -2050,10 +2071,11 @@ fn lets_the_window_go(
 /// main-lane call the window's strong count is what it was before the first device and the
 /// view holds no Metal layer after the drop, and one after the new device's making. The new
 /// device then presents, across a resize of the window, until six and a half seconds past the
-/// loss, by when the watchdog has ended the submit left behind, with its device leaked and its
-/// layer gone; the end is out of this case's sight, and `lactose-rhi-metal`'s
-/// `a_lost_device_that_leaks_lets_its_surface_go` reads it. Once the new device is dropped the
-/// pump returns by itself.
+/// loss, by when the watchdog has ended the submit left behind; the end is out of this case's
+/// sight, and `lactose-rhi-metal`'s `a_lost_device_that_leaks_lets_its_surface_go` reads it.
+/// The lost device's layer, out of the view, is alive to the last, and takes the view's new
+/// bounds at the resize, as `raw-window-metal`'s observer of the view's layer sets them. Once
+/// the new device is dropped the pump returns by itself.
 #[cfg(target_os = "macos")]
 pub(crate) fn a_lost_device_that_leaks_lets_the_window_go() -> Result<()> {
     const CASE: &str = "a_lost_device_that_leaks_lets_the_window_go";
@@ -2075,6 +2097,7 @@ pub(crate) fn a_lost_device_that_leaks_lets_the_window_go() -> Result<()> {
         cleared.present_and_wait()?;
         let Cleared { swapchain, kept, device: clone, .. } = cleared;
         drop((kept, clone));
+        wait(main.run(|main| os::watch_layers(&main.window())))?;
         let submitted = lose(&device, true)?;
         let lost = Instant::now();
         println!("stage: the watchdog lost the device {:?} after its submit", lost - submitted);
@@ -2126,14 +2149,25 @@ pub(crate) fn a_lost_device_that_leaks_lets_the_window_go() -> Result<()> {
         while lost.elapsed() < PAST / 2 {
             cleared.present_and_wait()?;
         }
+        let sized = watched_layers(main)?;
         let size = reports.size();
         let asked = PixelSize { width: size.width / 4 * 2, height: size.height / 4 * 2 };
         wait(main.run(move |main| main.request_size(asked)))?;
         poll_until(ANSWER, "the asked size reported", || reports.size() == asked);
+        let resized = watched_layers(main)?;
+        println!("stage: the watched layers' bounds were {sized:?}, then {resized:?}");
+        if resized.metal.is_none() {
+            wrong.push("its layer went with it".to_owned());
+        } else if resized.metal != resized.view || resized.view == sized.view {
+            wrong.push(format!("its layer did not follow the view's: {sized:?}, {resized:?}"));
+        }
         cleared.extent = extent_of(asked);
         cleared.swapchain.resize(cleared.extent)?;
         while lost.elapsed() < PAST {
             cleared.present_and_wait()?;
+        }
+        if watched_layers(main)?.metal.is_none() {
+            wrong.push("its layer had gone past the watchdog's end".to_owned());
         }
         println!(
             "stage: the new device presented {} frames, each shown, across a resize to {asked:?}, \
@@ -2155,7 +2189,8 @@ pub(crate) fn a_lost_device_that_leaks_lets_the_window_go() -> Result<()> {
 /// lags is on the GPU, its drawable with it. The thread is not the main one, so the layer
 /// leaves the view through the main queue; the window's strong count is then what it was
 /// before the device. The window is resized at once, while the present's command buffer may
-/// still keep the drawable; the pump runs until that has ended, and then returns by itself.
+/// still keep the drawable; the pump runs until that has ended, on a layer that is alive then,
+/// and then returns by itself.
 #[cfg(target_os = "macos")]
 pub(crate) fn a_device_dropped_while_its_thread_unwinds_lets_the_window_go() -> Result<()> {
     const CASE: &str = "a_device_dropped_while_its_thread_unwinds_lets_the_window_go";
@@ -2190,6 +2225,7 @@ pub(crate) fn a_device_dropped_while_its_thread_unwinds_lets_the_window_go() -> 
         assert!(device.wait_timeline(shown, PATIENCE)?, "the first lagging present completes");
         let lagged = committed.elapsed();
 
+        wait(main.run(|main| os::watch_layers(&main.window())))?;
         let gate = TimelinePoint { timeline: device.create_timeline(0)?, value: 1 };
         device.submit(G, Submit { encoders: &mut [], waits: &[gate], signals: &[] })?;
         let shown = cleared.present_lagging(lag)?;
@@ -2208,6 +2244,10 @@ pub(crate) fn a_device_dropped_while_its_thread_unwinds_lets_the_window_go() -> 
             held == (before, 0)
         });
         let left = committed.elapsed();
+        let mut wrong = Vec::new();
+        if watched_layers(main)?.metal.is_none() {
+            wrong.push("its layer went with it".to_owned());
+        }
         let size = reports.size();
         let asked = PixelSize { width: size.width / 4 * 2, height: size.height / 4 * 2 };
         wait(main.run(move |main| main.request_size(asked)))?;
@@ -2215,6 +2255,9 @@ pub(crate) fn a_device_dropped_while_its_thread_unwinds_lets_the_window_go() -> 
         poll_until(ANSWER, "the asked size reported", || reports.size() == asked);
         // The pump runs on until the present left unended has ended too, twice over.
         std::thread::sleep((2 * lagged).saturating_sub(committed.elapsed()));
+        if watched_layers(main)?.metal.is_none() {
+            wrong.push("its layer had gone once its present had ended".to_owned());
+        }
         let (count, layers) = held;
         println!(
             "stage: a lagging present ended {lagged:?} after its commit; {left:?} after the \
@@ -2222,7 +2265,6 @@ pub(crate) fn a_device_dropped_while_its_thread_unwinds_lets_the_window_go() -> 
              had {count} strong references, {before} before the device, and its view {layers} \
              Metal layers; the window was resized {resized:?} after that commit"
         );
-        let mut wrong = Vec::new();
         if !let_go {
             wrong.push(format!(
                 "{count} strong references and {layers} Metal layers in the view {ANSWER:?} \
