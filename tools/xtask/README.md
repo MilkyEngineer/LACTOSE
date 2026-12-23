@@ -688,9 +688,10 @@ standard error as it comes.
 
   With neither `--backend` nor `--driver` it runs on Metal and MoltenVK, and KosmicKrisp only where
   `--driver` names it. It cooks 19 times, `--short` cuts nothing of the cooks or the creation, and
-  nothing but the next `cooks` deletes the builds. Not read, and carried to milestone 5: what
-  surfaces that differ between neighbouring pixels cost and whether a sort by surface repays itself,
-  on an RTX 3060-class GPU and on the M1, and this measurement on a discrete GPU under Vulkan.
+  nothing but the next `cooks` deletes the builds. Not read: what surfaces that differ between
+  neighbouring pixels cost, whether a sort by surface repays itself, and this measurement on a
+  discrete GPU under Vulkan. The decision on `docs/proposals/artist-surfaces.md` says whether any is
+  owed.
 - `scene-frame` is `gpu --client`'s two fixed-frame runs, started and judged by the code that command
   uses (`src/client.rs`), after the canaries of the backend's validators.
 - A milestone 3 file's header carries the machine's facts and its state before, during and after the

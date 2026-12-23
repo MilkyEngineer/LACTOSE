@@ -131,10 +131,11 @@ const SAID: &str = "No generated surface is drawn: `Renderer::admit` refuses eve
                     wider `SurfaceInput`, or a later case may cost more; none is read. What a drawn \
                     surface costs is its own code's and is not read either. The figure can refuse a \
                     count. It cannot show that a game's own set fits a frame";
-/// What every file carries to a later milestone.
-const CARRIED: &str = "to milestone 5: what surfaces that differ between neighbouring pixels cost, \
-                       whether a sort by surface repays itself (on an RTX 3060-class GPU and on the \
-                       M1), and this measurement on a discrete GPU under Vulkan";
+/// What no file of this measurement reads.
+const NOT_READ: &str = "what surfaces that differ between neighbouring pixels cost, whether a \
+                        sort by surface repays itself, and this measurement on a discrete GPU \
+                        under Vulkan. The decision on `docs/proposals/artist-surfaces.md` says \
+                        whether any is owed";
 /// What the creation's file says of a cold process.
 const COLD: &str = "a start from an empty pipeline cache, with the 32 fragment functions new to \
                     Metal and compiled from source, as the client does today: each cold process has \
@@ -565,7 +566,7 @@ impl Dispatch<'_> {
                  SPIR-V",
             ),
             note("What the metallib is not", "read by any run: the tests compile the MSL"),
-            note("Carried", CARRIED),
+            note("Not read", NOT_READ),
         ];
         write(self.field.out, &header, &found, "")
     }
@@ -738,7 +739,7 @@ impl Dispatch<'_> {
             },
         ));
         header.notes.push(note("Said of the figure", SAID));
-        header.notes.push(note("Carried", CARRIED));
+        header.notes.push(note("Not read", NOT_READ));
         let files = write(self.field.out, &header, &found, &output)?;
         let ended = processes.iter().all(|(_, ran)| ran.failed.is_none());
         if against.is_empty() || (!read && ended) {
@@ -892,7 +893,7 @@ impl Dispatch<'_> {
         if !against.is_empty() {
             notes.push(note("Refused, and in no mean", &against.join("; ")));
         }
-        notes.push(note("Carried", CARRIED));
+        notes.push(note("Not read", NOT_READ));
         header.notes.extend(notes);
         write(self.field.out, &header, &rows, &output)
     }
