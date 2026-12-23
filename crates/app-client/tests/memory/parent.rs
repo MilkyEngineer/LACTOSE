@@ -12,7 +12,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use lactose_app_client::rigs::WALKER;
-use lactose_asset::{PackBuilder, RegionBaseline, RegionBaselineLoader, Storage};
+use lactose_asset::{RegionBaseline, RegionBaselineLoader};
 use lactose_asset_api::{Asset, AssetId, CookedAsset, Loader};
 use lactose_bundle::{RegionLayout, RegionLayoutLoader};
 use lactose_core::ThreadClass;
@@ -23,6 +23,7 @@ use lactose_scene_gen::{Field, Walkers};
 use crate::heap::factor;
 use crate::kinds::{KINDS, loaders, name};
 use crate::shared::on_metal;
+use crate::support::field::{cook_field, write_pack};
 use crate::timing::{enter, figure};
 use crate::worlds::{ASSETS, BESIDE_PACK, SCENE_PACK, migrant_mesh};
 
@@ -52,11 +53,7 @@ pub struct Content {
 }
 
 pub fn field(field: &Field) -> Content {
-    let cooked = field.sources().expect("the field's sources");
-    let sources = cooked.into_iter().map(|source| (source.path, source.bytes)).collect();
-    let cooked = lactose_cook::cook_in_memory(&sources).expect("the field cooks");
-    let assets: Cooked = cooked.into_iter().map(|(at, asset)| (at.id, asset)).collect();
-    Content { assets, kept: Vec::new(), rows: None, beside: Vec::new() }
+    Content { assets: cook_field(field), kept: Vec::new(), rows: None, beside: Vec::new() }
 }
 
 /// `streaming`, with the migrant's mesh at another version in its second pack.
@@ -113,10 +110,10 @@ pub fn measure(test: &str, section: &str, cook: fn() -> Content, world: fn(&Path
     let beside: BTreeSet<_> = content.beside.iter().map(|(id, _)| *id).collect();
     let later = content.beside.iter().any(|(id, asset)| content.assets[id].bytes != asset.bytes);
     let first = content.assets.iter().filter(|(id, _)| later || !beside.contains(id));
-    let pack_bytes = write(&dir.0.join(SCENE_PACK), first);
+    let pack_bytes = write_pack(&dir.0.join(SCENE_PACK), first);
     if !content.beside.is_empty() {
         let beside = content.beside.iter().map(|(id, asset)| (id, asset));
-        write(&dir.0.join(BESIDE_PACK), beside);
+        write_pack(&dir.0.join(BESIDE_PACK), beside);
     }
     let ids: String = content.assets.keys().map(|id| format!("{}\n", id.to_bits())).collect();
     std::fs::write(dir.0.join(ASSETS), ids).expect("the assets are listed");
@@ -141,16 +138,6 @@ pub fn measure(test: &str, section: &str, cook: fn() -> Content, world: fn(&Path
     drop(dir);
     by_kind(section, &content, &said.stdout);
     factors(section, &content.assets);
-}
-
-fn write<'a>(path: &Path, assets: impl Iterator<Item = (&'a AssetId, &'a CookedAsset)>) -> usize {
-    let mut pack = PackBuilder::new();
-    for (id, asset) in assets {
-        pack.add(*id, asset, Storage::Raw).expect("an asset once");
-    }
-    let bytes = pack.finish().expect("a pack");
-    std::fs::write(path, &bytes).expect("the pack is written");
-    bytes.len()
 }
 
 // ---- The measured process ----

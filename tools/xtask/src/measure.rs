@@ -218,7 +218,7 @@ const fn device(package: &'static str, file: &'static str, test: &'static str) -
 }
 
 /// Every measurement, in the order `--all` runs them.
-pub const MEASUREMENTS: [Measurement; 23] = [
+pub const MEASUREMENTS: [Measurement; 24] = [
     Measurement {
         name: "tick-100k",
         what: "Criterion 1: the median step of the 100k scene on one frame worker and on N, S and the projected eight-core tick",
@@ -329,6 +329,16 @@ pub const MEASUREMENTS: [Measurement; 23] = [
             "lactose-app-client",
             "crates/app-client/tests/stall.rs",
             "the_record_beside_the_physics_phase",
+        ),
+    },
+    Measurement {
+        name: "io-pool",
+        what: "The client's IO pool of one, two and four threads under `field-500k` streamed on null around a player who joins and crosses sixteen region borders, over a pack in no cache and one in memory, with its threads of their class and of none, and beside a competing read: the frames while regions load and the rest, the time to drawn, each read's wait and its time, and another caller's two requests",
+        threshold: "the three rules of its test's own text, read of two runs an hour apart (docs/verification.md, `Client IO pool size` and `Utility QoS and IO on Apple`; D173)",
+        run: test(
+            "lactose-app-client",
+            "crates/app-client/tests/io_pool.rs",
+            "the_walks_reads_by_pool_and_class",
         ),
     },
     Measurement {

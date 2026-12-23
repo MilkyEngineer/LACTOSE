@@ -568,6 +568,9 @@ standard error as it comes.
   test's whole output. A test that prints no figure, a figure line that does not read, or a
   figure named twice fails its measurement. nextest runs it with `--retries 0`, so that no
   failed attempt's output or time is read.
+- `io-pool` is such a test and needs no device. It keeps its packs, about 28 MB each, in cargo's
+  directory for a test's files and removes each as its arm ends. Its arms over a pack in no cache
+  are macOS's: elsewhere their figures say why they are not read.
 - A measurement on a Vulkan device (`extract-50k`, `remote-upload-5k`, `gpu-cost`) runs under the
   driver `--driver` names, `moltenvk` by default on macOS and `system` elsewhere, on the adapter
   `--adapter` names or the loader's first, with no layer: the inherited variables `gpu`

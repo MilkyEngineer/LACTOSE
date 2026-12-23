@@ -5,16 +5,17 @@ use std::path::Path;
 
 use game_sim::walk::WALKERS as CROWD;
 use lactose_app::StreamRefusal;
-use lactose_app_client::{BOOM, ClientScene, INSTANCES, Play};
+use lactose_app_client::{BOOM, ClientScene, Play};
 use lactose_asset_api::{AssetCatalog, AssetId, Readiness};
 use lactose_core::{ErrorKind, StableKey};
 use lactose_ecs::RegionId;
 use lactose_physics_api::Transform;
 use lactose_present_api::{CameraRig, MeshInstance};
-use lactose_renderer::{Pipeline, RegionStatus, SceneDesc};
+use lactose_renderer::RegionStatus;
 use lactose_scene_gen::{Field, MESHES, Walkers};
 
-use crate::stepped::{At, Call, Run, Setup};
+use crate::stepped::{Call, Run, Setup};
+use crate::support::field::{At, generous, square};
 use crate::support::lock;
 use crate::timing::{micros, short};
 
@@ -42,34 +43,6 @@ pub fn migrant_mesh() -> AssetId {
     AssetId::from_name(&format!("field/mesh-{:02}.mesh", MESHES - 1))
 }
 
-/// A field's scene, generous: every static instance of the whole field and every moving one
-/// has a slot, and each other pool holds the field's 64 meshes, their materials and what its
-/// frames draw several times over, so that nothing is refused and no peak is a capacity's.
-/// The terrain is the client's own; no field has any.
-fn generous(field: &Field) -> ClientScene<'static> {
-    let mut triangles = [0; Pipeline::COUNT];
-    // The pipelines without a skin, which are a field's.
-    triangles[..Pipeline::SKINNED as usize].fill(1 << 19);
-    ClientScene {
-        instances: field.moving + INSTANCES,
-        capacities: SceneDesc {
-            static_instances: field.instances - field.moving,
-            mesh_records: 1 << 10,
-            clusters: 1 << 14,
-            vertices: 1 << 20,
-            index_bytes: 1 << 22,
-            skin_vertices: 0,
-            materials: 1 << 8,
-            entries: 1 << 17,
-            triangles,
-            skinned_vertices: 0,
-            palette_bones: 0,
-            ..ClientScene::PACKS.capacities
-        },
-        ..ClientScene::PACKS
-    }
-}
-
 /// `field-500k`: the player joins four cells from the field's middle and walks a closed square
 /// of sixteen region borders, every ring of it inside the field. A short run crosses one.
 pub fn field_500k(dir: &Path) {
@@ -86,12 +59,7 @@ pub fn field_500k(dir: &Path) {
     run.read("one region");
     run.join();
     run.read("ring full");
-    let square = (-1..=2)
-        .map(|x| (x, -2))
-        .chain((-1..=2).map(|z| (2, z)))
-        .chain((-2..=1).rev().map(|x| (x, 2)))
-        .chain((-2..=1).rev().map(|z| (-2, z)));
-    for at in square.take(if short() { 1 } else { 16 }) {
+    for at in square().take(if short() { 1 } else { 16 }) {
         run.cross(at);
         run.read(&format!("({}, {})", at.0, at.1));
     }

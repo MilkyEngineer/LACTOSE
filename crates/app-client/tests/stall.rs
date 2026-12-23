@@ -82,7 +82,10 @@ use tracing::subscriber::Interest;
 use tracing::{Metadata, Subscriber};
 
 use crate::support::{bounded, lock, null_device, null_shaders};
-use crate::timing::{enter, figure, measured_workers, median, micros, percentile, short, spread};
+use crate::timing::{
+    enter, figure, measured_workers, median, median_and_worst, micros, short, spread,
+    spread_of_enough,
+};
 
 include!("../../sim/tests/cost/scene.rs");
 
@@ -92,8 +95,6 @@ const FIRST_BODY: u64 = 2_000_000;
 /// The instances the binary's scene shows.
 const INSTANCES: u64 = 7;
 const WARM_UP: u32 = 10;
-/// Under this many samples a figure gives its median and its worst, and no 99th percentile.
-const PERCENTILE_SAMPLES: usize = 100;
 
 fn s(value: f64) -> Scalar {
     Scalar::from_f64(value)
@@ -522,26 +523,6 @@ fn records(prefix: &str, records: &[Timed]) {
     }
     spread(&format!("{prefix}.record"), records.iter().map(Timed::time).collect());
     spread(&format!("{prefix}.start_wait"), records.iter().map(Timed::start_wait).collect());
-}
-
-/// The median and the worst of `spans`, as figures `<name>.p50_us` and `<name>.max_us`;
-/// nothing for none.
-fn median_and_worst(name: &str, mut spans: Vec<Duration>) {
-    if spans.is_empty() {
-        return;
-    }
-    spans.sort_unstable();
-    figure(&format!("{name}.p50_us"), micros(percentile(&spans, 0.5)));
-    figure(&format!("{name}.max_us"), micros(spans[spans.len() - 1]));
-}
-
-/// [`spread`] from [`PERCENTILE_SAMPLES`] on, else [`median_and_worst`].
-fn spread_of_enough(name: &str, spans: Vec<Duration>) {
-    if spans.len() >= PERCENTILE_SAMPLES {
-        spread(name, spans);
-    } else {
-        median_and_worst(name, spans);
-    }
 }
 
 /// The gate's figures of one reservation under `<prefix>.gate`, over the openings of the

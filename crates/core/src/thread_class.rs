@@ -23,6 +23,9 @@ pub enum ThreadClass {
     /// decodes nothing, since asset decode runs on background workers. Utility priority like
     /// `Background`, as its own class so a platform that pins by class and index never puts
     /// it on a background worker's core.
+    /// On macOS it sets no IO policy, though the system throttles a utility thread's IO behind
+    /// other threads': every policy of `setiopolicy_np` that would lift that also takes the
+    /// thread's scheduling class away.
     Io,
 }
 
