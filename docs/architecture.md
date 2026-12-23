@@ -289,8 +289,8 @@ owns its data and may be cancelled by drop. Waiting is an `.await`.
   which the store yields before and cannot yield inside. A hold or a release of a region's
   asset set is one step of the store, whose length follows the set and which cannot yield
   inside either (D136, D173; `docs/verification.md` has the rows).
-- IO threads (`ThreadClass::Io`, the pool in `io`) run at utility QoS, half the cores on client and
-  server (section 9.7), separate from the background workers.
+- IO threads (`ThreadClass::Io`, the pool in `io`) run at utility QoS with no IO policy, half the
+  cores on client and server (section 9.7), separate from the background workers.
 - The platform thread pumps OS events. A dedicated present thread calls present so a blocking
   `nextDrawable` or FIFO present never stalls the event pump or a worker. It also submits every
   command that reads or writes a swapchain image, on a present queue no other thread submits to
@@ -1024,8 +1024,8 @@ interaction keep it possible later. No system may hold a direct reference across
   the boundary and becomes part of that region's state; its body is a fixed collider until the
   region activates.
 - **Server IO** uses `io`'s pool sized to half the cores (`IoConfig::for_platform`, the client's
-  default too until measured), separate from the background workers, so region publish latency does
-  not grow with player count.
+  rule too, which milestone 5 reads again), separate from the background workers, so region publish
+  latency does not grow with player count.
 - **Packet parsing** runs on the dedicated network thread (section 5.1).
 
 ## 10. Snapshots

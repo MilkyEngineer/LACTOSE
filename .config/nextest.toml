@@ -12,3 +12,10 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 [[profile.default.overrides]]
 filter = 'test(/^spike::ten_minutes_/)'
 slow-timeout = { period = "60s", terminate-after = 10 }
+
+# `io-pool`'s full form (`crates/app-client/tests/io_pool.rs`) is eighteen walks of 18 s, paced
+# by the tick and not by the machine: 326 s on an M1 at a load average of 2 to 3. Ten periods
+# leave nearly twice that.
+[[profile.default.overrides]]
+filter = 'test(=io_pool::the_walks_reads_by_pool_and_class)'
+slow-timeout = { period = "60s", terminate-after = 10 }

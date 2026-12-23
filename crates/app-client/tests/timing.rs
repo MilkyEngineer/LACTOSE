@@ -1,6 +1,6 @@
-//! What the measurements share (`extract`, `upload`, `stall`, `gpu`): the figure lines `cargo xtask
-//! measure` reads, the short run, N and the task role, the percentiles, a Vulkan device whose
-//! messages the run's judge counts, and a frame's end with an empty submit.
+//! What the measurements share (`extract`, `upload`, `stall`, `gpu`, `io_pool`): the figure lines
+//! `cargo xtask measure` reads, the short run, N and the task role, the percentiles, a Vulkan
+//! device whose messages the run's judge counts, and a frame's end with an empty submit.
 //!
 //! A measurement prints each figure once as `measure: <name> <value>` and asserts on counts
 //! alone, never on a time.
@@ -26,6 +26,9 @@ const SHORT_VAR: &str = "LACTOSE_MEASURE_SHORT";
 
 /// The variable that sets N in place of the topology's, as `cargo xtask measure` passes it.
 const WORKERS_VAR: &str = "LACTOSE_MEASURE_WORKERS";
+
+/// Under this many samples a figure gives its median and its worst, and no 99th percentile.
+pub const PERCENTILE_SAMPLES: usize = 100;
 
 /// Whether the run is short: fewer repetitions, the same figures, which mean nothing.
 pub fn short() -> bool {
@@ -58,6 +61,26 @@ pub fn spread(name: &str, mut spans: Vec<Duration>) {
     figure(&format!("{name}.max_us"), micros(spans[spans.len() - 1]));
 }
 
+/// The median and the worst of `spans`, as figures `<name>.p50_us` and `<name>.max_us`;
+/// nothing for none.
+pub fn median_and_worst(name: &str, mut spans: Vec<Duration>) {
+    if spans.is_empty() {
+        return;
+    }
+    spans.sort_unstable();
+    figure(&format!("{name}.p50_us"), micros(percentile(&spans, 0.5)));
+    figure(&format!("{name}.max_us"), micros(spans[spans.len() - 1]));
+}
+
+/// [`spread`] from [`PERCENTILE_SAMPLES`] on, else [`median_and_worst`].
+pub fn spread_of_enough(name: &str, spans: Vec<Duration>) {
+    if spans.len() >= PERCENTILE_SAMPLES {
+        spread(name, spans);
+    } else {
+        median_and_worst(name, spans);
+    }
+}
+
 /// The median of `spans`.
 pub fn median(mut spans: Vec<Duration>) -> Duration {
     assert!(!spans.is_empty(), "nothing was timed");
@@ -67,12 +90,12 @@ pub fn median(mut spans: Vec<Duration>) -> Duration {
 
 /// N of the milestone plans' section 4: the performance cores the platform reports or, on a
 /// part that reports no core types, its physical cores, at most eight; [`WORKERS_VAR`]
-/// overrides it. The one copy in this crate's tests, which `extract.rs`, `upload.rs` and
-/// `stall.rs` share; `crates/app/tests/cost.rs` and `crates/sim/tests/cost.rs` hold the
+/// overrides it. The one copy in this crate's tests, which `extract.rs`, `upload.rs`,
+/// `stall.rs` and `io_pool.rs` share; `crates/app/tests/cost.rs` and `crates/sim/tests/cost.rs` hold the
 /// other two copies of the rule (sim's also returns the topology), and the three must match.
 ///
 /// The first call takes the foreground task role for the process and prints the role it ran
-/// in as the figure `task_role` (D164): the three tests call this before they start their
+/// in as the figure `task_role` (D164): the four tests call this before they start their
 /// executor, so each runs, and its file reads, in that role. The role is taken for the
 /// process and cannot be given back.
 pub fn measured_workers() -> u32 {

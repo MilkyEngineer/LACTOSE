@@ -9,7 +9,9 @@ use lactose_task::{CoreTopology, Platform};
 /// The one setting is the thread count. Architecture section 9.7 sizes the server's pool at
 /// half the cores, separate from the background workers, so a region publish never waits
 /// behind another; [`IoConfig::for_platform`] is that rule, and a client uses the same
-/// rule until a measurement says otherwise (`docs/verification.md`). `app` may set the
+/// rule. `cargo xtask measure io-pool` had no result on an M1, its passes not repeating
+/// within 0.25 ms, so nothing says whether four threads cost the client a frame; it is read
+/// again at milestone 5 (`docs/verification.md`, "Client IO pool size"). `app` may set the
 /// count directly with [`IoConfig::new`]. `#[non_exhaustive]`, so a later setting (a
 /// backend, a priority) is a new field with a default and no caller's code changes.
 #[non_exhaustive]

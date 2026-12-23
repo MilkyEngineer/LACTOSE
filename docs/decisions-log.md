@@ -1244,6 +1244,26 @@ editorial pass rather than one taken from a review.
   machine is at hand to read it on. Until then the blocking backend's reads on one `File` run one
   at a time on Windows, as this entry states, and nothing is written for either choice. Replaced:
   "a milestone 3 row decides", in the milestone alone.
+- Addendum (lane `io-measure`; 23 December 2026): *the pool's threads keep their utility class and
+  are given no IO policy, and the client keeps the server's rule until milestone 5.* Replaced: "A
+  verification row measures the client at milestone 3."
+  - An IO policy is no way out of the class's IO tier. On macOS 27.2 `setiopolicy_np` on a utility
+    thread, for the disk and the thread, returns 0 for `IOPOL_IMPORTANT` and `IOPOL_STANDARD`, and
+    `qos_class_self` then reads no class; the default and passive policies keep the class, and
+    by XNU's source lift nothing. So no thread has the class for the CPU and a policy that would
+    lift its reads.
+  - A region of this size does not wait for what the class costs its reads. `io-pool`, two quiet
+    runs on the M1 (the verification row "Utility QoS and IO on Apple"): beside a competing read
+    every region was drawn within 219 ms with the class and with none. That is a count of ticks,
+    which reads sixteen times slower do not move. What would change it: a region drawn after more
+    than a second beside other IO, in at most half of that with no class; or a run in which the
+    class makes the median of the large reads beside other IO half as long again as none does.
+  - The client's size has no result: in both runs some arms' steps beside a read did not repeat
+    within 0.25 ms (the row "Client IO pool size"). A smaller pool would be a rule from noise.
+    What would change it: passes that repeat, and four threads over one by more than 0.5 ms at
+    the 90th percentile of those steps.
+  - Both are read over meshes and blocks of `field-500k` alone. No texture and no terrain was
+    read, and the heavier regions of milestone 5 are.
 
 **D131. The `app` facade: what sections 2, 5.1, 9.2, 11, 14, 15.3, 16, 18 and 19 left open** (§2, §3, §4, §5.1, §9.2, §9.3, §11, §14, §15.2, §15.3, §16, §18, §19, §22, `lactose-app`, `lactose-io`, `lactose-persist`, `lactose-predict`, `lactose-sim`, `lactose-task`)
 - Why: the facade is written before the headless binary, the milestone 1 netcode spike and the
@@ -12305,7 +12325,11 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
     `AssetResidency::set_budgets` names the type, so it lives with the trait, in a crate that
     boundary crates use and that takes no dependency on `lactose-io`. Rules out a priority
     field on `io`'s requests and a budget in the pool. What would change it: `io-measure`
-    showing another caller's reads starved behind the store's.
+    showing another caller's reads starved behind the store's. It showed none (23 December 2026):
+    behind a join's 48 reads, 4.98 MB of meshes and blocks, cold, on one thread, a small read by
+    another caller was answered within 8.2 ms (about 0.1 on a quiet pool) and a replace of 1 MiB
+    within 27 and 36 ms in its two runs (13.6 to 25.8 quiet), against the second the rule allowed.
+    So the one queue stays, and this clause is closed for a load of this size.
   - *A kind the binary has no loader for is published from the index (decision 5.11).* Its
     handle is index-only (`UntypedHandle::from_index`): the identity, version and kind the
     index records, and no content. Nothing of it is read, so it is not hashed and its cooked

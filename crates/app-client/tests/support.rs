@@ -5,6 +5,7 @@
 //! and fails past it with a message naming what never arrived: at [`WAIT_BOUND`], or at
 //! [`LOADS_BOUND`] for a step that waits its regions' loads out.
 
+pub mod field;
 mod late;
 mod work;
 

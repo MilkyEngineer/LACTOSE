@@ -99,9 +99,9 @@ the ones this plan already knows a lane for, so that pass can cite it.
 | 84 | `lactose-sim` (D118) is implemented and reviewed | `stream-design` | Whether `sim` gains a frame-level request for a region a game system wants ahead of any anchor, decided with the sketch in `game-sim`. The hash's cost over regions is SOUR's and is recorded by `region-cycle` |
 | 97 | Artist-defined surfaces behind fixed pipelines | `lighting-design`, `surface-dispatch`, a planner's decision | `SurfaceSample`'s layout frozen by the facade. The spike's file: no function table from the pinned Slang on either backend, and what the cooked switch costs the frame at 1, 16 and 128 surfaces and the pipelines' creation at 1, 16, 64 and 128, on Metal and on MoltenVK. The proposal declined as written (D193): on the M1 on Metal sixteen surfaces cost a frame that draws only the standard one 0.18 to 0.34 ms, over the 0.10 ms fixed before the run. Nothing is carried: the sort's effect at 64 is owed by a proposal that reopens it |
 | 119 | Whole-component records against a field-level diff | `measure-m3`, then `budgets` | `region-cycle` records both sizes on the streaming scene. The decision says whether the diff gains a per-component rule |
-| 127 | Client IO pool size | `io-measure` | The pool's size on the M1's four and four, under the streaming scene |
+| 127 | Client IO pool size | Re-gated to 5 | Read twice on the M1's four and four with no result: some arms' steps beside a read did not repeat within 0.25 ms. Half the cores stays; read again on milestone 5's heavier regions, with passes made to repeat first (decision 5.19) |
 | 128 | Windows pack reads | Re-gated to 4 | A handle per pool thread against overlapped reads, on a Windows machine, with row 140's figure (decision 5.19) |
-| 129 | Utility QoS and IO on Apple | `io-measure` | Whether utility QoS throttles the pool's reads, against `setiopolicy_np` |
+| 129 | Utility QoS and IO on Apple | `io-measure` | Done: beside a competing read the pool's threads drew every region as soon with their class as with none, which reads of 5 ms each would not have changed, and utility stays for want of a reason to change it. `setiopolicy_np` is no alternative, since it takes the class away |
 | 132 | The store's frame-entry rule | `stream-impl` | The rule re-checked where `asset` drives the tables. `PinnedTable::pin` replaces `Cooked::pin` |
 | 136 | SILO's load call against section 5.1's 0.5 ms slice | `residency-design`, `residency-impl` | Whether the store slices the baseline's decode and the version hash. The baseline, a mesh pool and a texture measured against the slice |
 | 137 | Kinds a binary has no loader for | `residency-design` | Publication from the pack's index alone, an `asset-api` amendment (decision 5.11). Criterion 4 runs in a binary that links no renderer, so it is on that criterion's chain |
@@ -1004,6 +1004,15 @@ Rows 139's second half and 143 go with it. Row 140's figures on Linux and Window
 Row 128, pack reads on Windows, to milestone 4, by the owner on 23 December 2026: no Windows machine
 is at hand to read it on, and a comparison nobody can run is not written ahead of it. `io-measure`
 keeps rows 127 and 129, and what it builds runs on Windows too.
+
+Row 127, the client's IO pool size, to milestone 5, on 23 December 2026: in both of `io-measure`'s
+runs some arms' steps beside a read did not repeat within 0.25 ms, and by its rule that is no
+result, so four threads are shown neither to cost a frame nor to cost it nothing. The client keeps
+half its cores, and the question waits for milestone 5's regions, heavier by their textures and
+terrain. The passes did not repeat for a reason that was not the regions': the arms beside a
+competing process repeated within 0.13 ms, and steps beside no read drifted by up to 0.44. So
+milestone 5 first makes its passes repeat, by a calibration chain as `remote-upload-5k` has or by
+another hold on the clock, or the rule gives no result again.
 
 **5.20 Milestone 2's open numbers, and what this plan does on either side of each.**
 

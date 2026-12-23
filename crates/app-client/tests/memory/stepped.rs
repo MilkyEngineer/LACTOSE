@@ -13,9 +13,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lactose_app::{
-    CookedWorld, Draw, Finished, FrameCounts, FrameTime, PresentReport, PresentSide, Region,
-    RegionScene, RenderSide, Shown, Start, StreamRefusal, StreamStats, Submitted, TICK_PERIOD,
-    Workers, build_shown, start_executor,
+    CookedWorld, Draw, FrameCounts, FrameTime, PresentSide, Region, RegionScene, RenderSide, Shown,
+    Start, StreamRefusal, StreamStats, Submitted, TICK_PERIOD, Workers, build_shown,
+    start_executor,
 };
 use lactose_app_client::{
     Backend, CharacterStats, ClientRender, ClientScene, CookedShaders, FIXED_FRACTION,
@@ -34,13 +34,14 @@ use lactose_platform::{PresentThread, present_thread};
 use lactose_present_api::{InstanceSink, PresentFrame};
 use lactose_renderer::{MemoryReport, Pipeline, Pool, PoolUse, RegionStatus, SceneStats};
 use lactose_rhi_api::{Device, Extent, QueuePath};
-use lactose_sim::{RegionControl, StreamingAnchor};
+use lactose_sim::RegionControl;
 use lactose_task::{Executor, JobContext};
 use lactose_terrain::{Terrain, TerrainMemory, TerrainPool, TerrainStats};
 
 use crate::heap::{ByTag, Peaks, Sampler, live, quotient, set_tags};
 use crate::kinds::{Loads, clocked_loaders};
 use crate::shared::{Kept, make_device, on_metal};
+use crate::support::field::{At, Expected, Unshown, move_player};
 use crate::support::{Late, MadeImage, Watch, WatchedDevice, bounded, lock};
 use crate::timing::{figure, identity, measured_workers, micros};
 
@@ -52,64 +53,6 @@ const QUIET: u32 = 8;
 
 /// The longest the driver is waited for.
 const PATIENCE: Duration = Duration::from_secs(60);
-
-/// A region's cell in the atlas, (x, z).
-pub type At = (i32, i32);
-
-// ---- The regions a run should hold ----
-
-/// The regions the world should hold for where the player stands, counted by the test and not
-/// read from the driver: those within two cells of the player, those held before within three,
-/// and the pinned one (`WorldConfig::shown`'s radii).
-pub struct Expected {
-    cells: BTreeMap<RegionId, At>,
-    pinned: RegionId,
-    pub loaded: BTreeSet<RegionId>,
-    /// Every region loaded at some time.
-    pub ever: BTreeSet<RegionId>,
-    /// Loads, and of them those of a region held before.
-    pub admissions: u64,
-    pub again: u64,
-    pub releases: u64,
-    /// The admissions of a region whose set widened or whose table moved.
-    pub readmitted: u64,
-}
-
-impl Expected {
-    pub fn new(cells: BTreeMap<RegionId, At>, pinned: RegionId) -> Self {
-        let held = BTreeSet::from([pinned]);
-        let (loaded, ever) = (held.clone(), held);
-        Self { cells, pinned, loaded, ever, admissions: 1, again: 0, releases: 0, readmitted: 0 }
-    }
-
-    /// The player stands at `at`.
-    pub fn stand(&mut self, at: At) {
-        let within = |region: &RegionId, cells: i32| {
-            let (x, z) = self.cells[region];
-            (x - at.0).abs().max((z - at.1).abs()) <= cells
-        };
-        let mut loaded: BTreeSet<_> =
-            self.cells.keys().copied().filter(|region| within(region, 2)).collect();
-        loaded.extend(self.loaded.iter().copied().filter(|region| within(region, 3)));
-        loaded.insert(self.pinned);
-        self.releases += self.loaded.difference(&loaded).count() as u64;
-        for region in loaded.difference(&self.loaded) {
-            self.admissions += 1;
-            self.again += u64::from(!self.ever.insert(*region));
-        }
-        self.loaded = loaded;
-    }
-
-    /// The regions loaded once and let go: the session keeps the records of each.
-    pub fn let_go(&self) -> usize {
-        self.ever.len() - self.loaded.len()
-    }
-
-    pub fn region(&self, at: At) -> RegionId {
-        let mut here = self.cells.iter().filter(|&(_, &cell)| cell == at);
-        *here.next().expect("a region at the cell").0
-    }
-}
 
 // ---- What the render side holds ----
 
@@ -214,17 +157,6 @@ impl RenderSide for Reported {
         }
         Ok(submitted)
     }
-}
-
-/// The present side of a run with no window: it reads no target and shows none.
-struct Unshown;
-
-impl PresentSide for Unshown {
-    fn present(&mut self, _finished: Finished) -> Result<PresentReport> {
-        Ok(PresentReport { read: None, shown: false, waiting: None })
-    }
-
-    fn close(&mut self) {}
 }
 
 // ---- The run ----
@@ -508,13 +440,7 @@ impl Run {
         let (from, steps) = (self.at, (to.0 - self.at.0).abs() + (to.1 - self.at.1).abs());
         assert_eq!(steps, 1, "a border at a time: {from:?} to {to:?}");
         let (from, into) = (self.expected.region(from), self.expected.region(to));
-        let world = self.shown_mut().server_mut().simulation_mut().world_mut();
-        let mut anchors =
-            world.entities_in(from).filter(|&key| world.get::<StreamingAnchor>(key).is_some());
-        let player = anchors.next().expect("the player's row in its region");
-        assert!(anchors.next().is_none(), "one anchor");
-        drop(anchors);
-        world.move_to_region(player, into).unwrap();
+        move_player(self.shown_mut().server_mut().simulation_mut().world_mut(), from, into);
         self.at = to;
         self.expected.stand(to);
     }

@@ -23,6 +23,7 @@ mod boom;
 mod capacities;
 mod extract;
 mod gpu;
+mod io_pool;
 mod null;
 mod packs;
 mod present;
