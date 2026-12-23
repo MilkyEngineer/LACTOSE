@@ -30,8 +30,9 @@ pub struct CameraLatch<'a> {
     /// and takes the yaw and the pitch of what it read.
     pub input: &'a LatestSample,
     /// The distance from the pivot back to the eye in metres, zero or more: the boom
-    /// length the presentation schedule's collision found. The latch does not check it
-    /// again.
+    /// length the caller's collision found for the sample `input` holds. The latch does
+    /// not check it again: the recheck at the latch (architecture section 5.3) is the
+    /// caller's, made before this call.
     pub boom: f32,
     /// The projection.
     pub projection: Projection,

@@ -28,8 +28,8 @@ use lactose_app_client::reference::walk::{
 use lactose_app_client::rigs::{self, CharacterRig, WALKER};
 use lactose_app_client::{
     CharacterPose, CharacterStats, ClientPresent, ClientRender, ClientScene, FIXED_FRACTION,
-    FIXED_SAMPLE, Frames, LastFrame, Play, SkinCounts, StreamedFrame, WALK_EXTENT, WALK_JOIN,
-    WALK_SCHEDULE,
+    FIXED_SAMPLE, Frames, LastFrame, PROJECTION, Play, SkinCounts, StreamedFrame, WALK_EXTENT,
+    WALK_JOIN, WALK_SCHEDULE,
 };
 use lactose_asset::Store;
 use lactose_asset_api::{
@@ -37,13 +37,15 @@ use lactose_asset_api::{
 };
 use lactose_core::{ErrorKind, PlayerId, Result, StableKey};
 use lactose_ecs::{RegionId, WorldKind};
-use lactose_input_host::LatestSample;
-use lactose_math::Scalar;
+use lactose_input_host::{LatestSample, RawSample};
 use lactose_math::render::RenderPosition;
+use lactose_math::{Scalar, Vec3};
 use lactose_platform::PresentThread;
 use lactose_present_api::{InstanceSink, PresentFrame};
 use lactose_presentation::{HandOver, PoseCounts, Poses, RenderRig, RenderRigs};
-use lactose_renderer::{BoneTransform, InstancePlace, LightStats, Mesh, SceneInstance, Vertex};
+use lactose_renderer::{
+    BoneTransform, CameraData, InstancePlace, LightStats, Mesh, SceneInstance, Vertex,
+};
 use lactose_rhi_api::{Extent, QueuePath, SwapchainDesc};
 use lactose_scene_gen::{Walkers, pack, sources};
 use lactose_sim::{SessionEvent, TickInput};
@@ -473,10 +475,19 @@ fn every_walker_is_posed_at_the_frame_s_fraction_and_skinned_in_its_frame() {
 }
 
 /// The camera turns about the walk's rig, twelve metres over the middle of the square, at its
-/// boom's 48 metres. Without a focus the pivot is the origin.
+/// boom's 48 metres, bit for bit: the regions' collision is in the table, and the ground is out
+/// of the boom's way. Without a focus the pivot is the origin.
 #[test]
 fn the_camera_follows_the_walk_s_rig() {
-    let view = streamed(&crowd().last).view;
+    let last = &crowd().last;
+    let middle = walk::SIDE / 2;
+    let target =
+        RenderPosition::from_sim(Vec3::from_array([middle, 12, middle].map(Scalar::from_u32)));
+    let RawSample { yaw, pitch, .. } = FIXED_SAMPLE;
+    let camera = CameraData::orbit(target, yaw, pitch, 48.0, PROJECTION, last.extent);
+    assert_eq!(last.camera.to_bytes(), camera.to_bytes());
+
+    let view = streamed(last).view;
     let middle = walk::SIDE as f32 / 2.0;
     let from = [middle, 12.0, middle];
     let along: [f32; 3] = core::array::from_fn(|axis| {

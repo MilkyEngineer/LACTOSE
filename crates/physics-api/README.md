@@ -1090,8 +1090,9 @@ rule" below names the test that holds each sentence)
   how that lane meets the constraint is its own, and nothing here builds it.
   `lactose-predict` changes no signature: a ring slot holds the two snapshots as before.
 - **The asset's own queries.** `CollisionMesh::cast_ray` and `cast_sphere` ask one mesh
-  with no world: what the boom calls in the presentation schedule, on a `&CollisionMesh`
-  read from a clone of the region's `PinnedTable` by `collision_asset(region)`. They are
+  with no world: what the boom calls in the presentation schedule and again at the late
+  latch, on the `&CollisionMesh` behind an `AssetHandle<CollisionMesh>` it took from the
+  region's pinned set by the ID of `collision_asset(region)`. They are
   in simulation space, apply no `CollisionGroups` (a caller that filters reads
   `surface()`), hit a triangle from either side, and answer nothing for a parameter the
   query-parameter rule refuses, a centre that is not finite, or a radius that is not
@@ -1101,7 +1102,7 @@ rule" below names the test that holds each sentence)
   solvers hold, so there is no second copy of the collision for presentation.
 - **Who holds it, and on which thread it is read.** One built structure is held by: the
   asset, which the store's published state, each `PinnedTable` naming it (a world's
-  region resource, each `WorldSnapshot` of it, the driver's and presentation's clones)
+  region resource, each `WorldSnapshot` of it, the driver's clones)
   and each `AssetHandle` keep alive; each solver that has it bound; and each backend copy
   a prediction slot holds. It is read by three kinds of reader at once: a stepping
   world's solver, on that world's solver pool during `step` and on the frame workers that
@@ -1128,8 +1129,8 @@ rule" below names the test that holds each sentence)
   nothing observable depends on which. The last holder is often not the unload: each
   prediction slot taken while the region was loaded holds the mesh, by its
   `WorldSnapshot`'s table and by its backend copy, until the ring evicts it, a ring's
-  depth of ticks later, and presentation's clone of the table holds it until
-  presentation lets go. So the free may land on a slot's eviction, inside a tick, or on
+  depth of ticks later, and the boom's handle holds it until the region's release reaches
+  the render side. So the free may land on a slot's eviction, inside a tick, or on
   presentation, and nothing here moves it off a frame: that is accepted at the cost
   measured, a last drop of 0.5 to 1.8 µs at the median and 22 µs at the most for meshes
   of 8 thousand to a million triangles on an Apple M1 (`lactose-physics-rapier`'s

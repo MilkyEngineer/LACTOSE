@@ -142,7 +142,7 @@ fn remote_upload_of_5k_rows() {
             let pair = snapshot.acquire().expect("published");
             let started = Instant::now();
             let remote = RemoteView { buffer: reader, at };
-            let view = PresentView { fraction: 0.5, focus: None, remote: Some(remote) };
+            let view = PresentView { fraction: 0.5, focus: None, boom: None, remote: Some(remote) };
             let shown = presentation.frame(&pair, &view, &mut Ignored);
             let sampled = started.elapsed();
             assert_eq!(presentation.remote().len() + shown.missing, REMOTE as usize);

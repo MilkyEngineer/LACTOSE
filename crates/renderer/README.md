@@ -876,8 +876,11 @@ table, which already holds each instance's mesh; it adds no field to the row.
   while a publish is in flight (`lactose-input-host`). The caller makes it between
   `RenderGraph::record` and `RenderGraph::submit` (graph, "A frame, by step"). No recorder
   reads the camera's bytes; shaders reach it through its address.
-- The boom is the caller's value. The recheck of the boom at the latch is not in milestone 2
-  (decision 5.4).
+- The boom is the caller's value, and so is its recheck at the latch (architecture section
+  5.3): `latch` checks nothing. `lactose-app-client` reads the newest sample once, casts the
+  boom for it and hands the latch a `LatestSample` of its own that holds that sample, so the
+  camera is latched with the sample the boom was cast for (D174, the addendum of 22 December
+  2026).
 - A declared frame is latched once before it is submitted, at the frame's one extent, the
   `FrameView::extent` `declare` stored, so that the aspect ratio is the viewport's.
   `CameraLatch` carries no extent. `latch` refuses (`InvalidData`) a prepared frame that was
@@ -3285,7 +3288,10 @@ amendment of the kind section 20 allows.
   skinning and the heap's use by materials are declared and not built ("The GPU scene
   (facade)"; "Of the scene" below). `SlotHolder::mesh` is kept and not drawn until
   `scene-impl`.
-- **The cascade pads and the boom's recheck at the latch.** Decision 5.4.
+- **The cascade pads, and the clamp of the latched deltas to them.** They wait for the lane
+  that first fits shadow cascades on the CPU (architecture section 5.3; the milestone 3
+  plan's decision 5.8 builds no cascade). The boom's recheck at the latch is the caller's,
+  and is made: "The camera and the latch" above.
 - **Device-lost recovery.** Built and tested by `recovery` (D183), through the entries
   "Recovery" names: on null, and on native Metal after the GPU's watchdog loses the device.
   A device of a Vulkan driver is not lost by its suite, so its recovery is not shown on one.

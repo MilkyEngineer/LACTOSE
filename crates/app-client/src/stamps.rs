@@ -77,7 +77,8 @@ pub(crate) enum Stamp {
     Submit {
         /// Its entry.
         entered: Instant,
-        /// The latch: just before the camera latch reads the input.
+        /// The latch: just before the render side reads the input that the boom is rechecked
+        /// for and the camera is latched with.
         latched: Instant,
         /// Its return.
         returned: Instant,

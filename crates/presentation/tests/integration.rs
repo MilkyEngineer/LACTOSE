@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+mod boom;
 mod camera;
 mod common;
 mod cooked;

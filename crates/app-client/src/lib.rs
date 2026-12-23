@@ -28,8 +28,8 @@ pub use game::{
 };
 pub use present::{ClientPresent, HEAP};
 pub use render::{
-    BOOM, CharacterPose, ClientRender, CrowdFrame, INSTANCES, LastFrame, PROJECTION, RegionLines,
-    SkinCounts, StreamedFrame, TARGET_FORMAT,
+    BOOM, BOOM_RADIUS, CharacterPose, ClientRender, CrowdFrame, INSTANCES, LastFrame, PROJECTION,
+    RegionLines, SkinCounts, StreamedFrame, TARGET_FORMAT,
 };
 pub use run::{
     Backend, DeviceMaker, FIXED_EXTENT, FIXED_FRACTION, FIXED_SAMPLE, LOG_TARGET, Lost, Mode,

@@ -19,6 +19,7 @@ mod protocol;
 #[path = "../../renderer/tests/shared/mod.rs"]
 mod shared;
 
+mod boom;
 mod capacities;
 mod extract;
 mod gpu;

@@ -12939,6 +12939,51 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
   collides and is not drawn, which stays a plan question. What would change it: content in
   which one mesh collides in some placements and not in others, which adds a placement's key
   the same way; and a collision shape that is not the drawn mesh.
+- Addendum (the planner's ruling before lane `boom`; 22 December 2026): *the client's render
+  side holds the boom to the meshes of the regions its renderer holds, in the schedule and
+  again at the latch for the latch's own sample.* `lactose-presentation`'s `BoomCollision`
+  keeps one `AssetHandle<CollisionMesh>` a region: the handle of the region's pinned set
+  whose ID is `collision_asset(region)`'s. The client's render side owns it, and an entry
+  changes only where `Renderer::admit` or `Renderer::release` has answered `Ok`, in the
+  scene's turn (D175). So the boom is held to the regions the renderer holds, at the tables
+  it holds them at: a region held back keeps the older mesh, a refused one has none, and a
+  render side made after a lost device is filled by the admissions the driver makes again
+  (D183). Every held mesh is asked and the least answer is the boom, which carries it over a
+  region's border; a mesh gives no bounds, so nothing is pruned. The cast is a sphere of
+  0.25 m, the client's constant, chosen over the near rectangle's corner (0.150 m from the
+  eye at 16:9, 0.225 m at 32:9), from the pivot in simulation space back along the orbit, at
+  most the rig's rest length. The boom lengthens as it shortens, at once: no easing and no
+  state. A mesh the sphere already touches answers zero whichever way it moves, so it is
+  asked by a ray, less the radius measured across the triangle the ray meets, and that is
+  capped by what a sphere of half the radius travels where that sphere starts free. The eye
+  is then never past a surface the line meets, and keeps half the radius from every surface
+  wherever the pivot does. As a pivot crosses the radius the rule equals the sphere's own
+  limit where the sphere would first touch the face the ray meets, or where both meet
+  nothing. Elsewhere the boom steps, by up to the rest length: where the line runs into the
+  touched surface and ends, or passes its edge, before the ray meets it, which beside a
+  wall's end or a post is about a hundred degrees of the level directions; and where an edge
+  or a face farther along comes within the radius and the ray does not reach it. It steps
+  again at half the radius, where the cap ends. Section 5.3's recheck is the client's. In
+  `submit`, after the latch's stamp, the render side reads the shared `LatestSample` once,
+  casts for that sample, publishes it into a `LatestSample` of its own and hands that slot
+  to `Renderer::latch`, which reads its slot once as before and checks nothing. The
+  recheck's answer replaces the schedule's, longer or shorter. D161's exclusion of the
+  recheck was milestone 2's (that plan's decision 5.4), and no signature of the renderer
+  changes. No pad and no clamp exist: milestone 3 fits no cascade on the CPU (its plan's
+  decision 5.8), and the lane that first does owes both. Rules out a second read of the
+  input at the latch, which can latch a newer sample than the boom was cast for; a sample or
+  a function in `CameraLatch`, which changes the renderer's surface for its one caller;
+  putting the recheck off, which leaves section 5.3's sentence unmet with no lane to meet
+  it, and unmade the one cast the camera is drawn with; the snapshot carrying the regions'
+  tables, and a store in presentation, whose answer can be newer than what is held; zero for
+  every touching sphere, which drops the camera into a character that stands by a wall;
+  easing; and any read of a world or a `Physics`. What would change it: a second caller of
+  `Renderer::latch` that must recheck, which moves the sample into `CameraLatch`; a measured
+  recheck the frame cannot carry; and a camera that follows a colliding character no wider
+  than the sphere (the walker's capsule is 0.25 m), whose pivot then lives at the radius:
+  the remedy is the largest sphere that starts free, found by halving the radius with the
+  cast there is, or a cast in `lactose-physics-api` that knows the contacts it starts in, or
+  a sphere narrower than the capsule, with a person's judgement of the feel at milestone 5.
 
 **D175. Region streaming is a driver outside the boundary over the store's residency: the cooked region layout as one asset, a region's asset set as its baseline's two sets and its residents', a region the driver loads entering a tick only with the pinned table of its whole set, an unload that is the save's diff against the held baseline, the binds beside the container's index, `Cooked` replaced by `CookedWorld`, budgets whose refusals are values, `StreamingTarget` for a region wanted ahead of any anchor, a lockstep pace that is a function of the requests and the content over a store that is left alone, and a scene given each loaded region in the frame's own turn** (§3, §4, §8.1, §8.2, §9.3, §9.7, §14, §15.2, §15.3, §15.4, §15.5, `lactose-bundle`, `lactose-sim`, `lactose-persist`, `lactose-app`, `lactose-asset-api`, `docs/verification.md`)
 - Why: the milestone 3 plan's row `stream-design` and its decisions 5.9, 5.10, 5.11 and 5.14
