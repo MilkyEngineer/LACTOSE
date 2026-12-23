@@ -15339,3 +15339,104 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
 - Driven by: the milestone 3 plan's row `measure-m3` and its decisions 5.4, 5.17 and 5.18; D158's
   placed blocks, D170's method and D172's list; verification rows 270, 272, 274 and 295; the
   coordinator's rulings on the lane's brief.
+
+**D193. `docs/proposals/artist-surfaces.md` is declined as written: on the M1 on Metal a cooked switch of sixteen surfaces costs a frame that draws only the standard one 0.18 to 0.34 ms, over the 0.10 ms fixed before the run; section 12.5's "No free-form artist shaders" stands, the switch keeps its one case, and nothing is carried** (§12.5, `lactose-renderer`, `docs/proposals/artist-surfaces.md`, `docs/plans/milestone-3.md`, `docs/verification.md`)
+- Why: the proposal put a game's surfaces into the fragment stages as one cooked switch over the
+  game's whole set, and was to be decided on a measurement at 1, 16 and 128 surfaces (D153; the
+  milestone 3 plan's decision 5.21). No function table could be built to set against the switch:
+  Slang 2026.20, the pin, lowers a dynamic interface call to a `switch` in the MSL and in the SPIR-V
+  alike, which is a fact of the pin and rules a table neither in nor out under a later one. So lane
+  `surface-dispatch` read the switch alone, and the rule this decision follows was fixed before its
+  first run.
+  - *The rule.* A switch of surfaces that no pixel takes may cost the frame of criterion 3 0.10 ms
+    on the M1 on Metal, a quarter of what `far` leaves of the criterion's 4 ms: such cases buy
+    nothing, and the margin must carry what the scene does not draw yet. With c the cost at the
+    worse of `near` and `far` and n the set's noise, a count is under the bound when c + n is below
+    it and over when c - n is above. The proposal is adopted only with sixteen under, and declined
+    as written with sixteen over, whatever 128 reads.
+  - *The figures* (`docs/results/spike-surface-dispatch-apple-m1-2026-12-23.md`; the second of two
+    sets, n = 0.048 ms). Sixteen surfaces, the standard one and fifteen generated, cost 0.179 ms at
+    `near` and 0.342 ms at `far`, and 128 cost 0.458 and 0.788 ms. All four are real by the file's
+    rule and over the bound. The first set gives the same row: there sixteen's 0.199 ms at `near` is
+    over the bound but not shown to be real, at n = 0.079 ms. Over both sets the criterion's own
+    frame is 4.36 to 4.39 ms at `far` with 128, over its 4 ms, and 3.92 to 3.94 ms with sixteen. The
+    answer does not rest on the quarter: by the same rule no bound below 0.39 ms has sixteen under
+    it, and `far` leaves 0.40 to 0.42 ms over both sets.
+  - *The review's control* (round 1 of the lane, in the same file; short sets of its own, n = 0.027
+    and 0.044 ms). The lane's sixteen, rebuilt, read 0.180 and 0.342 ms. Sixteen light cases, of two
+    one-line operations each and no loop, read 0.273 and 0.304 ms, and the lane's sixteen without
+    their loops 0.225 and 0.268 ms. Two cases, the standard surface and the longest of the lane's
+    first fifteen, read 0.053 and 0.039 ms: not shown to be real, and under the bound by this
+    decision's own rule, with c + n at 0.097 and 0.083 ms. The cost goes with a set of sixteen and
+    not with its longest case alone.
+  - *What the figures are not.* They are one Apple M1's, under macOS 27.2.1, for cases of generated
+    arithmetic, with `SurfaceInput` as it is and every pixel on case zero. They give no cost for
+    each surface: 128 cost between two and three times what sixteen do. They do not show that
+    lighter surfaces fit: sixteen light ones did not. Nothing was read between two cases and
+    sixteen, and the count of cases was not separated from the size of the code, so the cause is not
+    known. Not read at all: a drawn surface, a case that samples and a wider `SurfaceInput`.
+    MoltenVK's medians are printed and held to nothing: 0.198 and 0.315 ms more for sixteen.
+  - *The pipelines' creation* is recorded and held to no bound. On Metal the 58 pipelines took 1.06,
+    4.19, 13.3 and 27.3 s at 1, 16, 64 and 128 surfaces with the 32 fragment functions that hold the
+    switch new to Metal and compiled from source, as the client does today, and 24 to 42 ms from the
+    cache. A client that ships metallibs, as section 2 has it, was not read.
+  - *What stays as built* is D177's, and keeping it is right. `SurfaceSample` is frozen.
+    `surface_sample` keeps its one case, `MaterialRecord::surface` its word and `Renderer::admit`
+    its refusal of every surface but zero. The build of one case is the engine's own cooked stages,
+    at which every figure of criterion 3 was read, so whatever its one case costs is inside those
+    figures, and taking it out would change a record's bytes, two stages and the crate's contract
+    for no figure. A surface other than zero means nothing, so the refusal, and not the switch's
+    default, answers one. `SurfaceInput` stays the standard surface's, unfrozen, and nothing is owed
+    on it. A second lighting model is not ruled on (`crates/renderer/README.md`, "The standard
+    surface"): the lane that adds one reads its cost to a frame that does not use it, since such
+    cases were not free here.
+  - *Nothing is carried.* With one surface no two neighbouring pixels differ in surface, so what
+    that costs, and whether a sort by surface repays itself, are not questions of the engine as it
+    stands, and a row for them would gate a milestone on a design nobody has adopted. They are owed
+    by a proposal that reopens this one with more than one surface in a pipeline. A discrete GPU's
+    reading is owed by none: the M1's 4 ms refused the proposal.
+  - *Meanwhile a game has* the standard surface's four textures and its factors, the material axes
+    as far as they are built, and a provider: `RenderFeature::geometry` draws lit surfaces inside
+    the geometry pass from the provider's own pipelines and cooked stages, whose code fills a
+    `SurfaceSample` itself, as `lactose-terrain`'s does, and `RenderFeature::declare` adds passes
+    over the lit target. A provider is a backend crate with its line in `crate-tiers.toml`, as
+    `lactose-terrain` is, or the client binary's own: a `game-` crate cannot name
+    `lactose-renderer`. A provider's draws are of its own buffers, not of the GPU scene's instances.
+  - *The proposal's text* is kept as it was proposed. Its reason, that the constraints bind the
+    pipeline count and not the surface math, is what these figures contradict. Other parts were
+    stale before it was decided, the main ones being its replacement for section 12.5's paragraph,
+    which would delete what D177 has since written there, a surface that discards, where the stage
+    alone does (D177), a surface selected by a material ID, where the switch is on
+    `MaterialRecord::surface`, and the axes as generics and link-time constants, where they are a
+    constant a pipeline is made with (D177). A proposal that reopens it rewrites those first.
+  - Rules out: adopting the proposal on its argument, or at sixteen on these figures; a ceiling
+    chosen by creation time.
+  - Would change it. The occasion is a material that a game needs and that the textures, the factors
+    and a provider cannot draw. What then reopens it is one of these, each through a planner's
+    proposal with a reading of its own. *Another mechanism*: for one, a surface in pipelines of its
+    own, binned by the cull as the material axes are, so that a frame would pay for a surface only
+    where it is drawn and the cost would move to the pipeline count and to the pipelines' creation;
+    `crates/renderer/README.md` counts 59 of section 12.5's 96 before a provider's, and of the 37
+    left, a surface over all sixteen combinations of the material axes takes 16 in the G-buffer pass
+    alone. *A smaller set*: `cargo xtask measure surface-dispatch` with counts between two and
+    sixteen in place of its three says whether a ceiling below sixteen is under the bound, and an
+    adoption on it promises a ceiling the cooker enforces and no budget, read again with the first
+    real surface. The counts, the bound and the two medians an M1's set is held to are constants of
+    `tools/xtask/src/measure/dispatch.rs`. A later reading first sets them from the frame of its
+    day, or its sets are discarded. *Another machine or compiler*: the same command with sixteen
+    under the bound on the machine criterion 3 names, after the Slang pin, the system's Metal
+    compiler, or the criterion's machine or budget has changed, reopens the proposal as written; a
+    discrete GPU's figure alone does not.
+- Driven by: the milestone 3 plan's row `surface-dispatch`, its decision 5.21 and step 4 of its
+  exit; the verification row "Artist-defined surfaces behind fixed pipelines"; D47, D153, D170 and
+  D177; the planner's rulings on the lane's brief, made on 23 December 2026 before its first run,
+  and the rules committed with the measurement before it; the review of the lane, round 1, and its
+  control; the review of this decision.
+- Replaced: the proposal's status line. D177's sentences that the spike replaces the function's
+  body, which it did in a generated copy alone, and that what a cooked surface reads is the spike's
+  and the decision's, where it is for the proposal that brings one. D177's sentence that the
+  fragment stage of each of the three pass types calls the switch, wrong as built, not by this
+  decision: two call it, and the depth-only stage works out the standard surface's alpha itself,
+  which stays right while the refusal stands. D177's "adopted or declined" now reads as declined.
+  The clauses that carry the divergence, the sort and a discrete GPU's reading to milestone 5: the
+  plan's, the verification row's, and those of the lane's result files, the record of their day.

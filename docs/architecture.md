@@ -1192,10 +1192,11 @@ instance's and the camera's. Clustered lights are binned on the GPU in camera-ce
 space after the latch: the caller hands each frame its lights in ascending `StableKey` order,
 and a compute pass bins them into a grid fixed to the view.
 
-Uber-shader with a material ID and a bindless parameter block. No free-form artist shaders.
-A surface is evaluated by one cooked switch that returns a `SurfaceSample`, whose layout is
-frozen; the G-buffer holds the sample, and the lighting reads no material (D177). A vertex
-carries no tangent: a normal map's frame comes from screen-space derivatives.
+Uber-shader with a material ID and a bindless parameter block. No free-form artist shaders
+(D193). A surface is evaluated by one cooked switch that returns a `SurfaceSample`, whose layout
+is frozen, and the standard surface is its one case; the G-buffer holds the sample, and the
+lighting reads no material (D177). A vertex carries no tangent: a normal map's frame comes from
+screen-space derivatives.
 Permutation axes: material (alpha-tested, two-sided, skinned, vertex-deformed) by pass type
 (G-buffer, depth-only, forward transparent). Those axes give 48 graphics pipelines; the budget
 is 96 to leave room for post-processing, compute, UI and debug pipelines. All are created at

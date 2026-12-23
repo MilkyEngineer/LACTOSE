@@ -1,12 +1,13 @@
 # Proposal: artist-defined surfaces behind fixed pipelines
 
-Status: proposal, not applied; `docs/architecture.md` section 12.5 ("No free-form artist
-shaders") stands until it is decided. It is decided at milestone 3, with deferred lighting
-on `rhi-metal`, where a G-buffer pass exists (D153); milestone 2's lane `slang` proves the
-mechanism it rests on. Its measurements are the verification items below, and it is either
-adopted as an amendment to sections 12.2, 12.5 and 14 with a numbered decision
-entry in the merge commit, or declined with the reason recorded in the decisions log. Nothing
-in the sim track changes meanwhile.
+Status: declined as written (D193), and not applied. `docs/architecture.md` section 12.5's
+"No free-form artist shaders" stands. Lane `surface-dispatch` read the cooked switch alone,
+since the pinned Slang makes no function table to set against it: on the M1 on Metal sixteen
+surfaces cost a frame that draws only the standard one 0.18 to 0.34 ms, over the 0.10 ms
+fixed before the run (`docs/results/spike-surface-dispatch-apple-m1-2026-12-23.md`). The
+text below is kept as it was proposed: its amendments, its entry and its rows are not
+applied, and parts of it were stale before it was decided. D193 lists the main ones, and
+says what was read and what was not, what a game has meanwhile, and what would reopen this.
 
 ## Architecture amendments (exact text)
 

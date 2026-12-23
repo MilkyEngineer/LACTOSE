@@ -279,7 +279,8 @@ What this facade leaves to the lanes after it, since no signature here does:
   `MotionView`; `lighting` writes the rest. Each proves what it writes ("The G-buffer's
   proof").
 - **`surface-dispatch` and the decision after it: what a cooked surface reads.**
-  `SurfaceInput` is the standard surface's and is not frozen.
+  `SurfaceInput` is the standard surface's and is not frozen. Decided (D193): no cooked
+  surface exists, nothing is owed, and what one reads is for the proposal that brings one.
 - **`budgets`: `GBufferDesc::lights`.** A number a file gives (decision 5.14), at most
   `LightRecord::MAX`, read against `Pool::Lights`' `peak` and `refused`, which counts
   what the capacity left out and no set handed over with no region open. A bin's 31 is
@@ -3380,8 +3381,10 @@ point here.
   fixed, the geometry pass after the lighting's draw, and so are its six targets ("The
   pipelines made at load").
 - **A second shading model, and a cooked surface.** `SurfaceSample::model` and
-  `MaterialRecord::surface` name them; the spike of decision 5.21 and the decision after
-  it say whether either exists ("The standard surface").
+  `MaterialRecord::surface` name them. No cooked surface exists: the proposal for one was
+  declined as written (D193), so the switch has its one case and `Renderer::admit`
+  refuses every surface but zero. A second model is not built, and that decision does
+  not rule on one ("The standard surface").
 - **A tangent in the vertex.** "The standard surface".
 - **A count of the bins that overflowed, in a report.** A bin's own count word says it,
   and a caller reads the table back ("The bins"). A report beside the cull's is a
