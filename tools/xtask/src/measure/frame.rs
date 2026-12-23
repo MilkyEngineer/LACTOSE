@@ -104,7 +104,7 @@ pub(super) fn run_scene_frame(
     client::cook_scenes(&workspace.cargo, &workspace.root, &dir)?;
     let facts = Facts::read();
     let client = Client { workspace, options, machine, m, out, binary, shaders, dir, facts };
-    on_each(options, |backend| match backend {
+    on_each(options.backends(cfg!(target_os = "macos")), |backend| match backend {
         Backend::Metal => client.on_metal(),
         Backend::Vulkan(driver) => devices
             .get(workspace, options, driver)
@@ -112,14 +112,14 @@ pub(super) fn run_scene_frame(
     })
 }
 
-/// `run` on each of the run's backends, one that fails keeping none of the rest from running:
+/// `run` on each of `backends`, one that fails keeping none of the rest from running:
 /// every file written, or why each backend that failed did.
 pub(super) fn on_each(
-    options: &Options,
+    backends: impl IntoIterator<Item = Backend>,
     mut run: impl FnMut(Backend) -> Result<Vec<PathBuf>, String>,
 ) -> Result<Vec<PathBuf>, String> {
     let (mut written, mut failed) = (Vec::new(), Vec::new());
-    for backend in options.backends(cfg!(target_os = "macos")) {
+    for backend in backends {
         match run(backend) {
             Ok(files) => written.extend(files),
             Err(why) => failed.push(format!("under {}: {why}", backend.name())),
@@ -352,11 +352,11 @@ fn run_figures(
 
 /// The variable that names the layout [`Run::SceneField`]'s test reads a Vulkan driver's frames
 /// in: [`Layout::name`]'s.
-const LAYOUT_VAR: &str = "LACTOSE_MEASURE_LAYOUT";
+pub(super) const LAYOUT_VAR: &str = "LACTOSE_MEASURE_LAYOUT";
 /// The variable that names the pipeline cache's file its pipelines are made with.
-const CACHE_VAR: &str = "LACTOSE_MEASURE_PIPELINE_CACHE";
+pub(super) const CACHE_VAR: &str = "LACTOSE_MEASURE_PIPELINE_CACHE";
 /// The test of its pipelines, beside the measurement's own.
-const PIPELINES_TEST: &str = "the_fields_pipelines";
+pub(super) const PIPELINES_TEST: &str = "the_fields_pipelines";
 
 /// The timestamp tests of `lactose-rhi-vulkan` that print the driver's verdict on both writes
 /// inside the work's own submit, each with the work its line names.
@@ -424,7 +424,7 @@ fn layout_by(
 /// # Errors
 ///
 /// A count that is none, or no such figure at all: nothing then says every frame read a time.
-fn untimed(found: &[(String, String)]) -> Result<Vec<(String, u64)>, String> {
+pub(super) fn untimed(found: &[(String, String)]) -> Result<Vec<(String, u64)>, String> {
     let counts = found.iter().filter_map(|(name, value)| {
         let scenario = name.strip_suffix(".frames_untimed")?;
         let count = value.parse().map_err(|_| format!("`{name}` is `{value}`, not a count"));
@@ -454,7 +454,7 @@ pub(super) fn run_scene_field(
     build(workspace, &no_run(&nextest_args(m.run, TARGET)))?;
     let facts = Facts::read();
     let field = Field { workspace, options, machine, m, out, shaders, dir, facts };
-    on_each(options, |backend| match backend {
+    on_each(options.backends(cfg!(target_os = "macos")), |backend| match backend {
         Backend::Metal => field.read(backend, None),
         Backend::Vulkan(driver) => {
             let device = devices.get(workspace, options, driver)?;
@@ -464,7 +464,8 @@ pub(super) fn run_scene_field(
     })
 }
 
-/// What the processes of `scene-500k`, and of `memory-m3`, share on every backend.
+/// What the processes of `scene-500k`, of `memory-m3` and of `surface-dispatch` share on every
+/// backend.
 pub(super) struct Field<'a> {
     pub(super) workspace: &'a Workspace,
     pub(super) options: &'a Options,
@@ -478,8 +479,8 @@ pub(super) struct Field<'a> {
 }
 
 impl Field<'_> {
-    /// The process of the ignored test `run` of `target` on `device`, or on native Metal where there is
-    /// none, with no validator, the engine's shaders and `extra`.
+    /// The process of the ignored test `run` of `target` on `device`, or on native Metal where there
+    /// is none, with no validator, the engine's shaders and `extra`, which may name others.
     pub(super) fn command(
         &self,
         run: Run,
@@ -514,7 +515,7 @@ impl Field<'_> {
     /// The layout `device`'s driver is read in (decision 5.17 of the milestone 3 plan): in the
     /// frame's own submit where both works held there, and otherwise in the bracket. With it
     /// the figures that say so, and why each of the layout's tests that failed did.
-    fn layout(&self, device: &OnDevice) -> Result<(Layout, Rows, Vec<String>), String> {
+    pub(super) fn layout(&self, device: &OnDevice) -> Result<(Layout, Rows, Vec<String>), String> {
         build(self.workspace, &no_run(&nextest_args(timestamp_test(BRACKET_TESTS[0]), TARGET)))?;
         layout_by(|test| {
             eprintln!("measure: {}'s {test}", device.setting.driver);
@@ -538,7 +539,8 @@ impl Field<'_> {
             if !found.iter().any(|(name, _)| *name == format!("pipelines.{start}.count")) {
                 return Err(format!("the pipelines' test made none {start}"));
             }
-            rows.extend(found);
+            // The device's own figures are the frames' process's to give, once in a file.
+            rows.extend(found.into_iter().filter(|(name, _)| name.starts_with("pipelines.")));
         }
         fs::remove_file(&cache).map_err(|e| format!("{}: {e}", cache.display()))?;
         Ok(rows)
@@ -614,7 +616,7 @@ impl Field<'_> {
 }
 
 /// Figures, or a header's rows: each a name and a value.
-type Rows = Vec<(String, String)>;
+pub(super) type Rows = Vec<(String, String)>;
 
 /// The first line's label of `scene-500k`'s file under `backend` on the machine `label`
 /// describes: beside it, that decision 5.4 reads a layered driver against no criterion.
@@ -635,7 +637,7 @@ const MARKS: &str = "the most any frame of the run drew, the untimed checks and 
                      range of the compacted buffer in triangles. Counts, and no times";
 
 /// What the header says of `layout`: what a time holds, and what `idle` does.
-const fn timed_in(layout: Layout) -> &'static str {
+pub(super) const fn timed_in(layout: Layout) -> &'static str {
     match layout {
         Layout::Interval => {
             "Metal's interval: from the GPU's start on the frame's first command buffer to its end \
@@ -820,13 +822,16 @@ mod tests {
         let options = super::super::parse(&["scene-500k"]).unwrap();
         let asked = options.backends(cfg!(target_os = "macos"));
         let mut ran = Vec::new();
-        let result = on_each(&options, |backend| {
+        let result = on_each(asked.clone(), |backend| {
             ran.push(backend);
             if ran.len() == 1 { Err("no device".to_owned()) } else { Ok(Vec::new()) }
         });
         assert_eq!(ran, asked);
         assert_eq!(result, Err(format!("under {}: no device", asked[0].name())));
-        assert_eq!(on_each(&options, |_| Ok(vec![PathBuf::new()])).unwrap().len(), asked.len());
+        assert_eq!(
+            on_each(asked.clone(), |_| Ok(vec![PathBuf::new()])).unwrap().len(),
+            asked.len()
+        );
     }
 
     /// The layout is in-submit where both works held there, with no bracket run; else the

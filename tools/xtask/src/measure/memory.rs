@@ -129,7 +129,7 @@ pub(super) fn run_memory(
     // Every world is a test of one target.
     build(workspace, &no_run(&nextest_args(WORLDS[0].run(), MEMORY_TARGET)))?;
     let field = Field { workspace, options, machine, m, out, shaders, dir, facts: Facts::read() };
-    on_each(options, |backend| match backend {
+    on_each(options.backends(cfg!(target_os = "macos")), |backend| match backend {
         Backend::Metal => read(&field, backend, None),
         Backend::Vulkan(driver) => {
             let device = devices.get(workspace, options, driver)?;

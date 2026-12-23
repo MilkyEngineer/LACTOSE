@@ -78,14 +78,16 @@ cargo xtask <command>
                              (default 2, the same for every caller on the machine), and
                              exit with its status
   measure (--all | <name>…) [--short] [--no-device] [--backend metal | [--driver <name>]
-          [--adapter <name>]] [--out <dir>]
+          [--adapter <name>]] [--part <name>] [--out <dir>]
                              run the milestone measurements and write each one's result
                              files to docs/results (or <dir>); --short cuts repetitions
                              and marks the files as short; --no-device leaves out those
                              on a device, which run with no layer under --driver
                              (moltenvk on macOS, system elsewhere) on --adapter (the
                              loader's first), and those that run on native Metal too on
-                             --backend metal alone; the names are in docs/results/README.md
+                             --backend metal alone; --part runs one part of
+                             surface-dispatch, cooks, warm-up, frames or creation; the
+                             names are in docs/results/README.md
   slang                      install the pinned Slang release under the target directory,
                              from tools/cook/slang.toml, and print its slangc's path
   scene <name> <dir>         write the sources of the test scene <name> under <dir>, by

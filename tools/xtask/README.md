@@ -551,7 +551,7 @@ whose build is done. CI never uses `heavy`: its runners are single-tenant.
 ## Measurements
 
 `cargo xtask measure (--all | <name>…) [--short] [--no-device] [--backend metal | [--driver
-<name>] [--adapter <name>]] [--out <dir>]` runs the measurements the
+<name>] [--adapter <name>]] [--part <name>] [--out <dir>]` runs the measurements the
 milestone criteria rest on and writes each one's result files to `docs/results` (or
 `<dir>`, which must be inside the repository; an absolute one is written relative to its
 root in the files), with the header of `docs/plans/milestone-1.md`, section 4. The names, what each
@@ -662,6 +662,37 @@ standard error as it comes.
   `LACTOSE_MEASURE_LAYOUT`. Then its pipelines, by `gpu::scene::the_fields_pipelines` run twice with
   `LACTOSE_MEASURE_PIPELINE_CACHE` naming one file in `target/measure/scene-500k/`, removed first
   and after: cold, and from what the cold run wrote.
+- `surface-dispatch` (`src/measure/dispatch.rs`) is no test of its own: it gives `scene-500k`'s two,
+  `the_fields_pipelines` and `the_fields_frame_at_each_station`, the engine's shaders cooked again
+  with a `switch` of 1, 16, 64 and 128 surfaces in place of the shipped one, through
+  `LACTOSE_GPU_SHADERS`. `src/measure/surfaces.rs` writes the surfaces from a fixed seed into a copy
+  of `shaders/`, and refuses a shipped module in which it does not find the switch once. Four parts,
+  in order, or one under `--part <name>`, which no other measurement takes:
+  - `cooks` cooks each build into `target/measure/surface-dispatch/`, eight salted ones a backend
+    among them, since a cold creation needs functions that Metal's own cache has never had. A build
+    is refused unless the largest `switch` of the forward and the G-buffer fragment stages has every
+    surface's case in the MSL and in the SPIR-V, every other stage is the shipped one byte for byte,
+    and a salt changed both stages that hold the switch. It empties that directory first, removes a
+    build it refuses, and once every proof holds writes the commit to `cooked-at` there: the parts
+    after it refuse to run without that file, and the frames' and the creation's files print it.
+  - `warm-up` makes the pipelines of the builds of 1, 16 and 128 once on each backend and writes no
+    file. The frames' test makes them inside a job that 20 seconds abort, which a first compile of
+    128 surfaces may pass, so it is run after the last cook and before the frames, and the test
+    binary is not built again between the two.
+  - `frames` reads the frames: on Metal six processes, 1, 16, 128, 128, 16, 1, held to
+    `condition::trusted` one by one and to the rules in `dispatch.rs`'s comment, which were committed
+    before a figure was read; under a Vulkan driver one process a build, held to nothing. A discarded
+    set's files are written, say why, and fail the run.
+  - `creation` makes the pipelines of all four builds, two cold processes and two warm a build on each
+    backend. A salted build is used once, so a second creation wants the cooks again. A process that is
+    killed or refused is recorded and the rest go on, but for its build's larger counts.
+
+  With neither `--backend` nor `--driver` it runs on Metal and MoltenVK, and KosmicKrisp only where
+  `--driver` names it. It cooks 19 times, `--short` cuts nothing of the cooks or the creation, and
+  nothing but the next `cooks` deletes the builds. Not read: what surfaces that differ between
+  neighbouring pixels cost, whether a sort by surface repays itself, and this measurement on a
+  discrete GPU under Vulkan. The decision on `docs/proposals/artist-surfaces.md` says whether any is
+  owed.
 - `scene-frame` is `gpu --client`'s two fixed-frame runs, started and judged by the code that command
   uses (`src/client.rs`), after the canaries of the backend's validators.
 - `memory-m3` (`src/measure/memory.rs`) runs the ignored tests of `lactose-app-client`'s `memory`

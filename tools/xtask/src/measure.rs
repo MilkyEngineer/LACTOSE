@@ -33,8 +33,10 @@ use crate::client::CLIENT;
 use crate::test_targets::TARGET;
 use crate::{pace, vulkan};
 
+mod dispatch;
 mod frame;
 mod memory;
+mod surfaces;
 
 /// The variable a test reads to cut its repetitions in a short run.
 pub const SHORT_VAR: &str = "LACTOSE_MEASURE_SHORT";
@@ -105,6 +107,19 @@ pub enum Run {
         /// The test's path inside the file's module.
         test: &'static str,
     },
+    /// `surface-dispatch`: `scene-500k`'s two tests as they are, on each of
+    /// [`Options::backends`] but KosmicKrisp, with the shaders of `shaders/` cooked for a
+    /// `switch` of so many surfaces: the cooks, the warm-up of Metal's own cache, the frames and
+    /// the pipelines' creation, each alone under `--part`. A file is written whatever it reads,
+    /// and says where it is no reading.
+    SurfaceDispatch {
+        /// The package.
+        package: &'static str,
+        /// Its integration test file, as [`Test`](Self::Test)'s.
+        file: &'static str,
+        /// The frames' test's path inside the file's module.
+        test: &'static str,
+    },
     /// Criterion 1 (`triangle`): the client binary's fixed-frame run, in release, under every
     /// validator the host's pinned layer has, and each validator's canary in a process of its
     /// own beside it, once under each of [`Options::drivers`], judged by decision 5.10's rule
@@ -153,6 +168,7 @@ impl Run {
                 | Self::Device { .. }
                 | Self::GpuCost { .. }
                 | Self::SceneField { .. }
+                | Self::SurfaceDispatch { .. }
                 | Self::FramePace
                 | Self::SpikeReplays
                 | Self::Memory
@@ -169,6 +185,7 @@ impl Run {
             Self::Device { .. }
                 | Self::GpuCost { .. }
                 | Self::SceneField { .. }
+                | Self::SurfaceDispatch { .. }
                 | Self::Triangle
                 | Self::SceneFrame
                 | Self::FramePace
@@ -181,7 +198,13 @@ impl Run {
     /// no flag on macOS there first ([`Options::backends`]).
     #[must_use]
     pub const fn on_metal(self) -> bool {
-        matches!(self, Self::SceneFrame | Self::SceneField { .. } | Self::Memory)
+        matches!(
+            self,
+            Self::SceneFrame
+                | Self::SceneField { .. }
+                | Self::SurfaceDispatch { .. }
+                | Self::Memory
+        )
     }
 
     /// The package, file and test of an ignored test, on a device or not.
@@ -190,7 +213,8 @@ impl Run {
             Self::Test { package, file, test }
             | Self::Device { package, file, test }
             | Self::GpuCost { package, file, test }
-            | Self::SceneField { package, file, test } => Some((package, file, test)),
+            | Self::SceneField { package, file, test }
+            | Self::SurfaceDispatch { package, file, test } => Some((package, file, test)),
             _ => None,
         }
     }
@@ -218,7 +242,7 @@ const fn device(package: &'static str, file: &'static str, test: &'static str) -
 }
 
 /// Every measurement, in the order `--all` runs them.
-pub const MEASUREMENTS: [Measurement; 23] = [
+pub const MEASUREMENTS: [Measurement; 24] = [
     Measurement {
         name: "tick-100k",
         what: "Criterion 1: the median step of the 100k scene on one frame worker and on N, S and the projected eight-core tick",
@@ -374,6 +398,16 @@ pub const MEASUREMENTS: [Measurement; 23] = [
         what: "What the client holds of host and device memory over milestone 3's streaming worlds, each in a process of its own, at 2560 by 1440 with no validator: `field-500k` around one player who crosses sixteen region borders, the walkers on their terrain, and `streaming` with a region that widens and is admitted again; by allocation tag, by asset kind, by renderer pool and by region, each time the driver is settled",
         threshold: "none: recorded, for milestone 3's budgets (its plan, section 4)",
         run: Run::Memory,
+    },
+    Measurement {
+        name: "surface-dispatch",
+        what: "What a cooked `switch` of 16 and of 128 surfaces costs the frame of `field-500k`, which draws the standard surface alone, and what 1, 16, 64 and 128 surfaces add to the creation of its 58 pipelines, cold and warm, on native Metal and under MoltenVK, over generated surfaces cooked into the engine's shaders with the pinned Slang; and each cook's time and bytes",
+        threshold: "none: the frame is set beside the bound of 0.10 ms by rules fixed before it was read (`tools/xtask/src/measure/dispatch.rs`), and a planner's decision follows the file (milestone 3 plan, section 3; `docs/proposals/artist-surfaces.md`)",
+        run: Run::SurfaceDispatch {
+            package: "lactose-app-client",
+            file: "crates/app-client/tests/gpu/scene.rs",
+            test: "the_fields_frame_at_each_station",
+        },
     },
     Measurement {
         name: "rhi-conformance",
@@ -1105,6 +1139,8 @@ enum Load {
 #[derive(Clone, Debug)]
 struct Header {
     measurement: &'static Measurement,
+    /// The part of the measurement its files are named for too, where it has several.
+    part: Option<&'static str>,
     /// What the files of a measurement that writes several are named for beside it: the
     /// driver's flag of one run under each driver, or `metal`.
     variant: Option<&'static str>,
@@ -1146,10 +1182,11 @@ fn markdown(header: &Header, figures: &[(String, String)], output: &str) -> Stri
     let m = header.measurement;
     let mut text = String::new();
     let short = if header.short { ", short run" } else { "" };
+    let part = header.part.map_or_else(String::new, |part| format!(", {part}"));
     let under = header.variant.map_or_else(String::new, |variant| format!(" under {variant}"));
     let label = header.label.as_ref().map_or_else(String::new, |label| format!(" ({label})"));
     let (machine, date) = (&header.machine, &header.date);
-    let _ = writeln!(text, "# {}{under}, {machine}, {date}{short}{label}\n", m.name);
+    let _ = writeln!(text, "# {}{part}{under}, {machine}, {date}{short}{label}\n", m.name);
     let _ = writeln!(text, "{}. Threshold: {}.\n", m.what, m.threshold);
     if header.short {
         let _ = writeln!(
@@ -1662,6 +1699,8 @@ pub struct Options {
     driver: Option<vulkan::Driver>,
     /// `--adapter`: the device's name, or the loader's first.
     adapter: Option<String>,
+    /// `--part`: the one part to run of the measurement that has parts, or all of them.
+    part: Option<dispatch::Part>,
     /// The directory the result files are written to, relative to the repository root once
     /// [`resolved`](Self::resolved).
     out: PathBuf,
@@ -1770,7 +1809,8 @@ impl Backend {
 /// Parses the arguments after `measure`: `--all` or names, `--short`, `--no-device` (which
 /// leaves out of `--all` the measurements on a device, and refuses one named), `--backend
 /// metal` (which refuses a measurement with no run there, and any machine but a Mac), `--driver
-/// <name>`, `--adapter <name>` and `--out <dir>`.
+/// <name>`, `--adapter <name>`, `--part <name>`, which `surface-dispatch` alone has, and `--out
+/// <dir>`.
 pub fn parse(args: &[&str]) -> Result<Options, String> {
     parse_on(args, cfg!(target_os = "macos"))
 }
@@ -1780,6 +1820,7 @@ fn parse_on(args: &[&str], mac: bool) -> Result<Options, String> {
     let names = || MEASUREMENTS.iter().map(|m| m.name).collect::<Vec<_>>().join(", ");
     let (mut selected, mut all, mut short, mut out) = (Vec::new(), false, false, None);
     let (mut no_device, mut metal, mut driver, mut adapter) = (false, false, None, None);
+    let mut part = None;
     let mut rest = args;
     while let [first, tail @ ..] = rest {
         rest = tail;
@@ -1816,6 +1857,18 @@ fn parse_on(args: &[&str], mac: bool) -> Result<Options, String> {
                 })?;
                 if driver.replace(given).is_some() {
                     return Err("`--driver` is given once".into());
+                }
+                rest = tail;
+            }
+            "--part" => {
+                let [name, tail @ ..] = rest else { return Err("`--part` takes a name".into()) };
+                let parts = dispatch::Part::ALL;
+                let given =
+                    parts.into_iter().find(|part| part.name() == *name).ok_or_else(|| {
+                        format!("no part is named `{name}`: {}", parts.map(|p| p.name()).join(", "))
+                    })?;
+                if part.replace(given).is_some() {
+                    return Err("`--part` is given once".into());
                 }
                 rest = tail;
             }
@@ -1871,12 +1924,17 @@ fn parse_on(args: &[&str], mac: bool) -> Result<Options, String> {
                     is selected"
             .into());
     }
+    let has_parts = |m: &Measurement| matches!(m.run, Run::SurfaceDispatch { .. });
+    if part.is_some() && !matches!(selected[..], [m] if has_parts(m)) {
+        return Err("`--part` names a part of `surface-dispatch`, given alone".into());
+    }
     Ok(Options {
         selected,
         short,
         metal,
         driver,
         adapter,
+        part,
         out: out.unwrap_or_else(|| PathBuf::from(RESULTS)),
         args: args.iter().map(|arg| (*arg).to_owned()).collect(),
     })
@@ -1967,6 +2025,9 @@ pub fn run(workspace: &Workspace, options: &Options) -> Result<Vec<PathBuf>, Str
             Run::Triangle => run_triangle(workspace, options, &machine, m, &out, &mut devices),
             Run::SceneField { .. } => {
                 frame::run_scene_field(workspace, options, &machine, m, &out, &mut devices)
+            }
+            Run::SurfaceDispatch { .. } => {
+                dispatch::run_surface_dispatch(workspace, options, &machine, m, &out, &mut devices)
             }
             Run::SceneFrame => {
                 frame::run_scene_frame(workspace, options, &machine, m, &out, &mut devices)
@@ -2246,6 +2307,7 @@ fn header(
 ) -> Header {
     Header {
         measurement: m,
+        part: None,
         variant: None,
         label: None,
         machine: machine.name.clone(),
@@ -2273,13 +2335,11 @@ fn default_workers(machine: &Machine) -> String {
     )
 }
 
-/// The stem of `header`'s files: [`file_stem`]'s, the measurement's name followed by its
-/// variant where it has one.
+/// The stem of `header`'s files: [`file_stem`]'s, the measurement's name followed by its part
+/// and its variant where it has them.
 fn header_stem(header: &Header) -> String {
-    let name = match header.variant {
-        Some(variant) => format!("{}-{variant}", header.measurement.name),
-        None => header.measurement.name.to_owned(),
-    };
+    let names = [Some(header.measurement.name), header.part, header.variant];
+    let name = names.into_iter().flatten().collect::<Vec<_>>().join("-");
     file_stem(&name, &header.machine, &header.date, header.short)
 }
 
@@ -5430,7 +5490,8 @@ mod tests {
         assert!(!names.contains(&"frame-pace") && !names.contains(&"rhi-conformance"));
         assert!(!names.contains(&"scene-frame") && !names.contains(&"scene-500k"), "{names:?}");
         assert!(!names.contains(&"memory-m3"), "{names:?}");
-        assert_eq!(all.selected.len() + 9, MEASUREMENTS.len());
+        assert!(!names.contains(&"surface-dispatch"), "{names:?}");
+        assert_eq!(all.selected.len() + 10, MEASUREMENTS.len());
         let error = parse(&["extract-50k", "--no-device"]).unwrap_err();
         assert!(error.contains("`extract-50k`"), "{error}");
         let named = parse(&["extract-50k", "--driver", "kosmickrisp", "--adapter", "Apple M1"]);
@@ -5817,6 +5878,7 @@ mod tests {
     pub(super) fn sample_header() -> Header {
         Header {
             measurement: find("tick-100k").unwrap(),
+            part: None,
             variant: None,
             label: None,
             machine: "apple-m1".into(),
