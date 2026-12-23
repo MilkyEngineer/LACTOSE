@@ -2,13 +2,13 @@
 //! server world starts.
 
 use lactose_ecs::LayoutConfig;
-use lactose_physics_api::PhysicsConfig;
+use lactose_physics_api::{PhysicsConfig, REGION_COLLISION_BYTES};
 use lactose_sim::{RegionControl, RegionPolicy};
 
 use crate::runtime::LOG_RETENTION;
 use crate::save::SavedWorld;
 use crate::shown::RECORD_RESERVATION;
-use crate::stream::StreamConfig;
+use crate::stream::{HostProbe, StreamBudget, StreamConfig};
 
 /// What the assembly decides for one world: the storage layout, who decides which regions
 /// are loaded, the region policy, the physics configuration, the log retention and the
@@ -64,6 +64,19 @@ impl WorldConfig {
         let mut config = Self::headless();
         config.physics.reserved_workers = RECORD_RESERVATION;
         config
+    }
+
+    /// This configuration under the budgets of a binary that streams about one anchor (D194):
+    /// [`StreamBudget::ONE_ANCHOR`], with `probe` as the driver's reading of host memory, and
+    /// [`REGION_COLLISION_BYTES`] of a region's collision. The store's are
+    /// `Budgets::STREAMED`, set where the store is made. A recorded session takes none of
+    /// this: it passes no probe (D175).
+    #[must_use]
+    pub fn budgeted(mut self, probe: Option<HostProbe>) -> Self {
+        self.stream.budget = StreamBudget::ONE_ANCHOR;
+        self.stream.probe = probe;
+        self.physics.region_collision_bytes = REGION_COLLISION_BYTES;
+        self
     }
 }
 

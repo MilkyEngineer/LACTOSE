@@ -33,11 +33,11 @@ use lactose_app::{
     install_crash_hook,
 };
 use lactose_asset_api::{
-    Asset, AssetId, AssetKind, AssetSet, AssetVersion, LoadPriority, PinnedTable, PublishedAssets,
-    Readiness, UntypedHandle, VersionTable,
+    Asset, AssetId, AssetKind, AssetSet, AssetVersion, Budgets, LoadPriority, PinnedTable,
+    PublishedAssets, Readiness, UntypedHandle, VersionTable,
 };
 use lactose_bundle::Baseline;
-use lactose_core::{Error, ErrorKind, PlayerId, Result, Tick};
+use lactose_core::{AllocTag, Error, ErrorKind, PlayerId, Result, TaggedAlloc, Tick};
 use lactose_ecs::{RegionId, RegionMode};
 use lactose_sim::{RegionAtlas, RegionBundle, RegionControl, SessionEvent, TickInput};
 
@@ -144,6 +144,38 @@ fn joined(region: RegionId) -> Frames {
     })
 }
 
+// ---- The budgets (D194) ----
+
+/// The process's allocator, which counts live bytes by tag (D150).
+#[global_allocator]
+static ALLOCATOR: TaggedAlloc = TaggedAlloc::system();
+
+/// The driver's probe: what the process holds under `tag`.
+fn live_bytes(tag: AllocTag) -> u64 {
+    ALLOCATOR.stats(tag).live_bytes as u64
+}
+
+/// What the binary runs: a world over the cooked directory `packs`, `Anchored` with nothing
+/// pinned, whose atlas `Headless::start` writes from the directory's layout, or `Directed`
+/// with none; under the budgets of a binary that streams about one anchor, which is one
+/// player's number: a server's, for players apart, is a row of `docs/verification.md`.
+fn config(packs: Option<PathBuf>, saves: Option<PathBuf>) -> HeadlessConfig {
+    let mut world = WorldConfig::headless().budgeted(Some(live_bytes));
+    if packs.is_some() {
+        world.regions =
+            RegionControl::Anchored { atlas: RegionAtlas::new(), pinned: Default::default() };
+    }
+    let budgets = Budgets::STREAMED;
+    HeadlessConfig {
+        workers: Workers::default(),
+        world,
+        start: Start::Fresh,
+        saves,
+        packs,
+        budgets,
+    }
+}
+
 // ---- `main` ----
 
 /// What the command line asks for.
@@ -223,25 +255,13 @@ fn main() -> Result<ExitCode> {
     install_crash_hook("lactose-app-headless", Some(crash_dir()));
     install_subscriber();
     let Args { packs, ticks, save_to } = Args::parse(std::env::args_os().skip(1))?;
-    let mut world = WorldConfig::headless();
     let (directory, mut frames) = match packs {
-        // `Headless::start` writes the atlas from the directory's layout.
-        Some((directory, region)) => {
-            world.regions =
-                RegionControl::Anchored { atlas: RegionAtlas::new(), pinned: Default::default() };
-            (Some(directory), joined(region))
-        }
+        Some((directory, region)) => (Some(directory), joined(region)),
         None => (None, frames(&InMemory::new(RegionId(1))?)?),
     };
     let streams = directory.is_some();
-    let config = HeadlessConfig {
-        workers: Workers::default(),
-        world,
-        start: Start::Fresh,
-        saves: save_to.as_deref().and_then(Path::parent).map(Path::to_path_buf),
-        packs: directory,
-    };
-    let mut app = Headless::start(&GAME, config)?;
+    let saves = save_to.as_deref().and_then(Path::parent).map(Path::to_path_buf);
+    let mut app = Headless::start(&GAME, config(directory, saves))?;
     if let Some(panics) = test_hook::frames() {
         frames = panics;
     }
@@ -274,7 +294,89 @@ fn main() -> Result<ExitCode> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use lactose_app::{Server, StreamStats};
+    use lactose_asset::{PackBuilder, RegionBaseline, Storage};
+    use lactose_bundle::{LayoutEntry, RegionLayout};
+
     use super::*;
+
+    /// What streamed in the binary's own world, its share of `AllocTag::Asset` set to `share`
+    /// bytes a region where that is `Some`, over a row of nine regions of one empty baseline.
+    /// Player 1 joins at one end and player 2, once the first's three regions are loaded, at
+    /// the other; stepped until `ends`.
+    fn streamed(share: Option<u64>, ends: impl Fn(&StreamStats) -> bool) -> StreamStats {
+        let dir =
+            std::env::temp_dir().join(format!("lactose-app-headless-share-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let baseline = Baseline::from_rows(AssetSet::new(), [], []).unwrap();
+        let entries = (0..9_u8).map(|x| LayoutEntry {
+            region: 1 + u64::from(x),
+            x: i32::from(x),
+            y: 0,
+            seed: 1,
+            baseline: baseline.content_hash(),
+        });
+        let layout = RegionLayout::from_entries(entries.collect::<Vec<_>>()).unwrap();
+        let mut pack = PackBuilder::new();
+        for (id, cooked) in [RegionBaseline::cook(&baseline), layout.cook()] {
+            pack.add(id, &cooked, Storage::Raw).unwrap();
+        }
+        std::fs::write(dir.join("content.pack"), pack.finish().unwrap()).unwrap();
+
+        let mut config = config(Some(dir.clone()), None);
+        assert!(config.world.stream.probe.is_some(), "the binary passes its probe");
+        if let Some(share) = share {
+            config.world.stream.budget.region_bytes[AllocTag::Asset as usize] = share;
+        }
+        let mut app = Headless::start(&GAME, config).unwrap();
+        let mut joins = [(1, 1), (2, 9)].into_iter();
+        let mut wanted = 0;
+        let mut ended = None;
+        for _ in 0..10_000 {
+            let mut frame = TickInput::default();
+            let stats = app.server().map(Server::stream).unwrap();
+            if stats.entered == wanted
+                && let Some((player, region)) = joins.next()
+            {
+                let join = SessionEvent::Join { region: RegionId(region) };
+                frame.sessions.insert(PlayerId(player), join);
+                wanted += 3;
+            }
+            let out = app.step(frame).unwrap();
+            assert!(out.failures.is_empty(), "{out:?}");
+            let stats = app.server().map(Server::stream).unwrap();
+            if ends(&stats) {
+                ended = Some(stats);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        app.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+        ended.expect("the run came to its end")
+    }
+
+    /// The region share refuses through the binary's own probe over the allocator the binary
+    /// installs, which this process has as its own: a byte a region, against what the first
+    /// player's regions left resident, refuses the second's.
+    #[test]
+    fn the_share_of_a_region_refuses_through_the_binarys_probe() {
+        let stats = streamed(Some(1), |stats| stats.refused_host_bytes > 0);
+        assert_eq!((stats.entered, stats.refused_regions), (3, 0), "{stats:?}");
+    }
+
+    /// Under the binary's own share the same world is refused nothing.
+    #[test]
+    fn the_binarys_own_budgets_refuse_nothing_of_two_players_regions() {
+        let stats = streamed(None, |stats| stats.entered == 6);
+        assert_eq!(
+            (stats.refused_host_bytes, stats.refused_regions, stats.refused_store),
+            (0, 0, 0)
+        );
+    }
 
     fn parse(args: &[&str]) -> Result<Args> {
         Args::parse(args.iter().map(std::ffi::OsString::from))

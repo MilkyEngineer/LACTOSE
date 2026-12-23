@@ -243,8 +243,9 @@ What the lanes after it must still decide, since no signature here does:
   parallel and one job hands the palettes over, after the remote batch's `RemoteWriter`
   has been dropped.
 - **`budgets`: the capacities.** Every field of `SceneDesc` is a number a file gives
-  (decision 5.14). Until `budgets`, `cull` sets `entries` and `triangles` from the
-  reference's count at the heaviest station plus a quarter (decision 5.6).
+  (decision 5.14). The client's are at or under `ClientScene::CEILING` (D194), whose
+  `entries` and `triangles` are over the reference's count at the heaviest station by at
+  least a quarter (decision 5.6).
 
 ### What each consumer of the G-buffer needs
 
@@ -281,7 +282,7 @@ What this facade leaves to the lanes after it, since no signature here does:
 - **`surface-dispatch` and the decision after it: what a cooked surface reads.**
   `SurfaceInput` is the standard surface's and is not frozen. Decided (D193): no cooked
   surface exists, nothing is owed, and what one reads is for the proposal that brings one.
-- **`budgets`: `GBufferDesc::lights`.** A number a file gives (decision 5.14), at most
+- **`budgets`: `GBufferDesc::lights`.** The client's is `scene::LIGHTS` (D194), at most
   `LightRecord::MAX`, read against `Pool::Lights`' `peak` and `refused`, which counts
   what the capacity left out and no set handed over with no region open. A bin's 31 is
   the record's layout and no capacity: no file can move it, and no counter reports a bin
@@ -3391,8 +3392,8 @@ point here.
   counter the binning would add to atomically and a word of the region's report buffer.
   A bin's 31 is the record's layout and no capacity of decision 5.14, so no counter is
   owed: `measure-m3` records the largest count a bin holds under 256 lights and how many
-  bins hold more than 31, and `budgets` says from that whether the next plan asks for the
-  report.
+  bins hold more than 31, and since a bin held up to 160 the next plan asks for the report
+  (D194).
 - **A validator in the cook.** A module a validator refuses cooks clean today ("The
   G-buffer's shader interface"); whether the cook runs one is a row of the verification
   list and no lane's of milestone 3.

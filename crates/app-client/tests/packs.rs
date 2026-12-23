@@ -525,6 +525,9 @@ fn the_rasteriser_keeps_the_nearer_triangle_and_refuses_a_tie() {
 /// The lights of [`lit`], in their keys' order.
 const LIT: u32 = 18;
 
+/// The lights a frame holds here, fewer than [`LIT`].
+const HELD: u32 = 16;
+
 /// The one of them that moves, on [`ORBIT`].
 const MOVING: u32 = 5;
 
@@ -579,7 +582,7 @@ static LIT_GAME: Game =
     Game { name: "lit", crates: PACKS_GAME.crates, order: None, sessions: Some(lit) };
 
 /// A world's lights reach each frame: every row with a transform is given, in its key's order,
-/// the first sixteen that light are the frame's records on the device, bit for bit, the one past
+/// the first [`HELD`] that light are the frame's records on the device, bit for bit, the one past
 /// the capacity is dropped, and the frame's ambient is none and its exposure one. The one that
 /// moves is where the frame's fraction puts it between the two ticks the frame shows, which is
 /// where neither of them does.
@@ -588,7 +591,8 @@ fn a_world_s_lights_are_handed_to_the_frame_in_their_keys_order() {
     let executor = start_executor(workers()).expect("an executor");
     let sketch = Play::sketch().expect("the sketch");
     let play = Play { game: &LIT_GAME, world: WorldConfig::shown(), ..sketch };
-    let setup = Setup { scene: Some(ClientScene::PACKS), ..Setup::default() };
+    let scene = ClientScene { lights: HELD, ..ClientScene::PACKS };
+    let setup = Setup { scene: Some(scene), ..Setup::default() };
     let mut run = Run::over(SCENE_LEAST, executor, play, setup);
     for _ in 0..4 {
         assert_eq!(run.settled(Some(E1)), "drawn");
@@ -597,7 +601,7 @@ fn a_world_s_lights_are_handed_to_the_frame_in_their_keys_order() {
     let watch = Arc::clone(&run.watch);
     let tick = run.shown().server().tick().0;
     let stats = run.stop_with(ClientRender::light_stats).expect("a frame was lit");
-    assert_eq!(stats, LightStats { given: LIT, lit: 16, unlit: 1, dropped: 1 });
+    assert_eq!(stats, LightStats { given: LIT, lit: HELD, unlit: 1, dropped: 1 });
 
     let (before, after) = (on_the_orbit(tick - 1), on_the_orbit(tick));
     // A run's frames are at a half ([`Run::try_step`]).
@@ -613,14 +617,14 @@ fn a_world_s_lights_are_handed_to_the_frame_in_their_keys_order() {
             let transform = RenderTransform::from_sim(&transform);
             LightRecord::of(&PlacedLight { transform, light })
         });
-        let header = LightHeader { count: 16, ambient: [0.0; 3], exposure: 1.0 };
+        let header = LightHeader { count: HELD, ambient: [0.0; 3], exposure: 1.0 };
         let mut expected = header.to_bytes().to_vec();
-        expected.extend(records.take(16).flat_map(|record| record.to_bytes()));
+        expected.extend(records.take(HELD as usize).flat_map(|record| record.to_bytes()));
         expected
     };
     let writes = lock(&watch.lights);
     let written = writes.last().expect("the lights are written");
     assert!(*written != expected(before), "the light is taken at the older tick");
     assert!(*written != expected(after), "the light is taken at the newer tick");
-    assert!(*written == expected(between), "the sixteen records, in their keys' order");
+    assert!(*written == expected(between), "the records held, in their keys' order");
 }

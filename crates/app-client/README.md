@@ -148,12 +148,12 @@ until a scene source states either. So a scene with no light shows its emissive 
 black, as criterion 1(c)'s does.
 
 **The scene's capacities.** The renderer and the terrain allocate every pool once, so each is a
-constant of `scene`, sized to the scenes of `tools/scene-gen` milestone 3 draws:
-`reduced`, `terrain` and the walkers of `characters`. `tests/capacities.rs` cooks each scene and
-holds every number to it. Every one is a stand-in until `budgets` measures the content. The
-content pools are sized to those scenes twice over, which is slack: nothing measured asks for the
-second, since a region let go gives its ranges of them back at once and the driver releases before
-it admits (`crates/renderer/README.md`, "Arrival and departure").
+constant of `scene`, sized to the scenes of `tools/scene-gen` milestone 3 draws: `reduced`,
+`terrain` and the walkers of `characters`. `tests/capacities.rs` cooks each scene and holds
+every number to it. The content pools are sized to those scenes twice over, which is slack:
+nothing measured asks for the second, since a region let go gives its ranges of them back at
+once and the driver releases before it admits (`crates/renderer/README.md`, "Arrival and
+departure").
 
 | Constant | Value | What it holds |
 |---|---|---|
@@ -170,9 +170,22 @@ it admits (`crates/renderer/README.md`, "Arrival and departure").
 | `TRIANGLES`, `SKINNED_TRIANGLES` | 128 and 1,835,008 | the triangles a frame draws with the opaque one-sided pipeline, the quads', and with its skinned form, the walkers' |
 | `SKINNED_VERTICES`, `PALETTE_BONES` | 1,245,184 and 16,384 | 256 walkers' vertices, and their 64 bones each |
 | `ARRIVAL_BYTES` | 1,048,576 | the bytes of arrivals a frame carries: the walker's mesh is under half of it |
-| `LIGHTS` | 16 | `characters`' lights a frame |
+| `LIGHTS` | `CEILING`'s | the lights a frame holds: the ceiling's, over the sixteen of `characters`. 64 bytes each and no more: the binning and the shading go by the lights a frame is given |
 | `REGION_SIDE` | 128 | the side of a region in metres |
 | `TILES`, `TILE_TABLE`, `TILE_STAGING` | 16, 8 and 4 | `terrain`'s sixteen tiles; a table as wide as the seven regions across that `WorldConfig::shown` keeps about a player, rounded up to a power of two; the tiles on their way at once |
+
+**The ceiling.** `ClientScene::CEILING` is milestone 3's budget of these capacities (D194), and
+no run of the client is made with it: a pack's own set is chosen at load, at or under it field
+by field, and a scene past it is one the milestone's device memory does not carry.
+`tests/capacities.rs` holds `PACKS` and the set `field-500k` is measured under to it
+(`every_set_is_at_or_under_the_ceiling`), naming every field, so that a capacity added to the
+renderer or the terrain does not compile there until it is held. The other budgets of a run
+over packs are set where it is built, and `run` sets each: the store's, `Budgets::STREAMED`,
+before a pack is mounted; and the driver's, the binary's probe with them, and a region's
+collision by `WorldConfig::budgeted`. A world that waits for its loads (`StreamPace::Lockstep`)
+is refused under them, as `Headless::start` refuses one. Without `--packs` a run streams
+nothing and has none of them. The driver's `regions` holds for the walk's fixed-frame mode too,
+which pins every region of its layout: a layout of more regions than that would not load whole.
 
 The textures are the renderer's two defaults, since no scene has one. A region past a capacity is
 refused by the renderer or the terrain at its admission, and the driver offers it again.
@@ -317,17 +330,18 @@ boom's 48 metres a walker's facets are about a pixel wide there, and a quarter o
 
 **The instant.** The crowd's schedule starts at the world's first tick and repeats after
 `WALK_SCHEDULE`, 1,200, and the join spawns the crowd, so what the last frame shows hangs on
-the join's tick alone. In this mode the join is therefore held (`Play::walk_fixed`): every region
-of the layout is pinned, so that they load with no player, and player 1 joins at the first tick
-`WALK_JOIN`, 60, divides at which all of them are on the scene. The frames are counted from it.
-On an idle M1 the sixteen are there after 12 to 24 steps, so the join is at tick 60 and each run
-compares one and the same frame. A machine that needs more than 60 compares another of twenty: a
-gate run on the M1 under Metal's validators, at a load of 7 to 14, joined at 120. `Outcome::joined`
-says which, the join's tick within the schedule. The reference is drawn on the host from the run's
-own palettes, lights, tiles, camera and lines, so it holds none of those: the null tests do. Its
-counts are the host's, so on one machine a run with `joined: Some(60)` and other counts than these
-has another picture. No gate reads them. The last frame of the gate's 150, on the M1 on 22 December
-2026, the same figures under native Metal, MoltenVK and KosmicKrisp:
+the join's tick alone. In this mode the join is therefore held (`Play::walk_fixed`): every
+region of the layout is pinned, so that they load with no player, and player 1 joins at the
+first tick `WALK_JOIN`, 60, divides at which all of them are on the scene. The frames are
+counted from it. The sixteen enter one a step. On the M1, at a load of 4, they are there after
+34 to 38 steps, so the join is at tick 60 and each run compares one and the same frame. A
+machine that needs more than 60 compares another of twenty: a gate run on the M1 under Metal's
+validators, at a load of 7 to 14, joined at 120. `Outcome::joined` says which, the join's tick
+within the schedule. The reference is drawn on the host from the run's own palettes, lights,
+tiles, camera and lines, so it holds none of those: the null tests do. Its counts are the
+host's, so on one machine a run with `joined: Some(60)` and other counts than these has another
+picture. No gate reads them. The last frame of the gate's 150, on the M1 on 22 December 2026,
+the same figures under native Metal, MoltenVK and KosmicKrisp:
 
 | | |
 |---|---|

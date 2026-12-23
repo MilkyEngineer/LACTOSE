@@ -24,8 +24,8 @@ use lactose_app::{
     StepOutput, StreamConfig, StreamPace, TICK_PERIOD, Workers, WorldConfig, build_server, load,
 };
 use lactose_asset_api::{
-    Asset, AssetId, AssetKind, AssetSet, AssetVersion, LoadPriority, PinnedTable, PublishedAssets,
-    Readiness, UntypedHandle, VersionTable,
+    Asset, AssetId, AssetKind, AssetSet, AssetVersion, Budgets, IoBudget, LoadPriority,
+    MemoryBudget, PinnedTable, PublishedAssets, Readiness, UntypedHandle, VersionTable,
 };
 use lactose_bundle::Baseline;
 use lactose_core::{Error, ErrorKind, PlayerId, Result, StableKey, Tick};
@@ -162,6 +162,7 @@ fn headless_main(ticks: u32, save_to: Option<PathBuf>) -> Result<ExitCode> {
         start: Start::Fresh,
         saves: save_to.as_deref().and_then(Path::parent).map(Path::to_path_buf),
         packs: None,
+        budgets: Budgets::UNBOUNDED,
     };
     let mut app = Headless::start(&GAME, config)?;
     let report: RunReport = app.run(ticks, frames(cooked)?)?;
@@ -196,6 +197,7 @@ fn resume_main(slot: &[u8], ticks: u32) -> Result<RunReport> {
         start: Start::Loaded(saved),
         saves: None,
         packs: None,
+        budgets: Budgets::UNBOUNDED,
     };
     let mut app = Headless::start(&GAME, config)?;
     let report = app.run(ticks, lent(&cooked)?)?;
@@ -329,8 +331,14 @@ fn recorded_run(test: &str, ticks: u32, scenario: &Scenario) -> Result<()> {
         WorldConfig { layout, regions: RegionControl::Directed, stream, ..WorldConfig::headless() };
     // A `Free` session records no hash under SOUR (`README.md`, "Streaming").
     assert!(matches!(world.stream.pace, StreamPace::Lockstep), "a recorded world is Lockstep");
-    let config_applied =
-        HeadlessConfig { workers, world, start: Start::Fresh, saves: None, packs: None };
+    let config_applied = HeadlessConfig {
+        workers,
+        world,
+        start: Start::Fresh,
+        saves: None,
+        packs: None,
+        budgets: Budgets::UNBOUNDED,
+    };
     let cooked = Arc::new(InMemory::new(RegionId(1))?);
     let mut app = Headless::start(scenario.game, config_applied)?;
     // What the assembly built, as its world and executor report it, never the session's
@@ -490,7 +498,8 @@ const TICKS: u32 = 30;
 fn app(workers: Workers, start: Start, saves: Option<PathBuf>) -> (Headless, Arc<InMemory>) {
     let cooked = Arc::new(InMemory::new(RegionId(1)).expect("the content"));
     let world = WorldConfig::headless();
-    let config = HeadlessConfig { workers, world, start, saves, packs: None };
+    let config =
+        HeadlessConfig { workers, world, start, saves, packs: None, budgets: Budgets::UNBOUNDED };
     let app = Headless::start(&GAME, config).expect("the app starts");
     (app, cooked)
 }
@@ -759,6 +768,7 @@ fn headless_start_over_a_cooked_directory_streams_from_its_layout() {
         start: Start::Fresh,
         saves: None,
         packs: Some(dir.clone()),
+        budgets: Budgets::UNBOUNDED,
     };
     let warnings = StoreWarnings::default();
     let mut app = tracing::subscriber::with_default(warnings.clone(), || {
@@ -823,6 +833,77 @@ impl tracing::Subscriber for StoreWarnings {
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
+/// A finite memory budget for the store of a `Lockstep` world is refused before anything is
+/// started, with a directory and with none; the window is not, nor is either under the free
+/// pace, nor the same world with the store's memory unbounded.
+#[test]
+fn headless_start_refuses_a_memory_budget_under_lockstep() {
+    let started = |pace: StreamPace, budgets: Budgets, packs: Option<PathBuf>| {
+        let mut world = WorldConfig::headless();
+        world.stream.pace = pace;
+        let start = Start::Fresh;
+        let config =
+            HeadlessConfig { workers: with_workers(2), world, start, saves: None, packs, budgets };
+        Headless::start(&GAME, config).map(Headless::shutdown)
+    };
+    let window = Budgets { memory: MemoryBudget::UNBOUNDED, io: IoBudget::STREAMED };
+    // The directory is not there, which the refusal does not come to read.
+    for packs in [None, Some(PathBuf::from("no-such-directory"))] {
+        let error = started(StreamPace::Lockstep, Budgets::STREAMED, packs).err();
+        let error = error.expect("refused");
+        assert_eq!(error.kind(), ErrorKind::InvalidData, "{error}");
+        assert!(error.message().contains("Lockstep"), "{error}");
+    }
+    started(StreamPace::Lockstep, window, None).expect("a recorded session's budgets");
+    started(StreamPace::Free, Budgets::STREAMED, None).expect("a binary's budgets");
+}
+
+/// The store's budgets are set before the store is asked for anything: the layout, the first
+/// load a start asks for, is refused by a budget a byte under its size, and is not by one at
+/// it.
+#[test]
+fn headless_start_sets_the_budgets_before_the_layouts_load() {
+    use lactose_asset::{PackBuilder, Storage};
+    use lactose_bundle::{LayoutEntry, RegionLayout};
+
+    let dir = scratch("budgets");
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = LayoutEntry { region: 7, x: 0, y: 0, seed: 7, baseline: 1 };
+    let (id, cooked) = RegionLayout::from_entries([entry]).unwrap().cook();
+    let mut pack = PackBuilder::new();
+    pack.add(id, &cooked, Storage::Raw).unwrap();
+    std::fs::write(dir.join("a.pack"), pack.finish().unwrap()).unwrap();
+    let size = cooked.bytes.len() as u64;
+
+    let started = |budgets: Budgets| {
+        let config = HeadlessConfig {
+            workers: with_workers(2),
+            world: WorldConfig::headless(),
+            start: Start::Fresh,
+            saves: None,
+            packs: Some(dir.clone()),
+            budgets,
+        };
+        Headless::start(&GAME, config).map(Headless::shutdown)
+    };
+    let memory = |resident_bytes| Budgets {
+        memory: MemoryBudget { resident_bytes },
+        io: IoBudget::UNBOUNDED,
+    };
+    let window = |in_flight_bytes| Budgets {
+        memory: MemoryBudget::UNBOUNDED,
+        io: IoBudget { in_flight_bytes },
+    };
+    for budgets in [memory(size - 1), window(size - 1)] {
+        let error = started(budgets).expect_err("the layout is over the budget");
+        assert_eq!(error.kind(), ErrorKind::ResourceExhausted, "{error}");
+    }
+    for budgets in [memory(size), window(size)] {
+        started(budgets).expect("the layout is at the budget");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An `Anchored` world with no cooked directory is refused as an empty atlas is.
 #[test]
 fn headless_start_refuses_an_anchored_world_with_no_directory() {
@@ -837,6 +918,7 @@ fn headless_start_refuses_an_anchored_world_with_no_directory() {
         start: Start::Fresh,
         saves: None,
         packs: None,
+        budgets: Budgets::UNBOUNDED,
     };
     let error = Headless::start(&GAME, config).err().expect("refused");
     assert_eq!(error.kind(), ErrorKind::InvalidData, "{error}");

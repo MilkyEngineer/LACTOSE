@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use lactose_asset::{Store, pack_set};
-use lactose_asset_api::{AssetCatalog, AssetResidency, LoadPriority, Readiness};
+use lactose_asset_api::{AssetCatalog, AssetResidency, Budgets, LoadPriority, Readiness};
 use lactose_bundle::RegionLayout;
 use lactose_core::{Error, ErrorKind, Result, Tick};
 use lactose_io::{Io, IoConfig};
@@ -40,6 +40,12 @@ pub struct HeadlessConfig {
     /// in the set's order, one of them publishing the region layout. `None` for a world
     /// whose frames carry their own bundles, built over `CookedWorld::empty()`.
     pub packs: Option<PathBuf>,
+    /// The budgets of the store over `packs`, unread with no directory:
+    /// `Budgets::STREAMED` in a binary, `Budgets::UNBOUNDED` in a test that is about no
+    /// budget. A finite memory budget under `StreamPace::Lockstep` is refused
+    /// ([`StreamConfig::check_store`](crate::StreamConfig::check_store)), whether or not
+    /// `packs` names a directory.
+    pub budgets: Budgets,
 }
 
 /// The headless app: the executor, the IO pool, the server world and the policy. Built by
@@ -71,13 +77,16 @@ pub struct RunReport {
 }
 
 impl Headless {
-    /// [`start_executor`](crate::start_executor) with `config.workers`; then
-    /// `Io::start(&platform, IoConfig::for_platform(&platform))` with `config.workers`'
-    /// platform, or `StdPlatform` when it is `None`; then `Io::create_dir_all` of
-    /// `config.saves` when `Some`, blocked on; then, when `config.packs` names a directory,
-    /// its pack set listed with `lactose_asset::pack_set` on that IO pool, a
-    /// `lactose_asset::Store` with [`simulation_loaders`](crate::simulation_loaders) and
-    /// its budgets left `Budgets::UNBOUNDED`, every member mounted in the set's order and
+    /// `config.budgets` held to `config.world.stream`'s pace
+    /// ([`StreamConfig::check_store`](crate::StreamConfig::check_store)), before anything
+    /// is started; then [`start_executor`](crate::start_executor) with `config.workers`;
+    /// then `Io::start(&platform, IoConfig::for_platform(&platform))` with
+    /// `config.workers`' platform, or `StdPlatform` when it is `None`; then
+    /// `Io::create_dir_all` of `config.saves` when `Some`, blocked on; then, when
+    /// `config.packs` names a directory, its pack set listed with
+    /// `lactose_asset::pack_set` on that IO pool, a `lactose_asset::Store` with
+    /// [`simulation_loaders`](crate::simulation_loaders) and `config.budgets` set before
+    /// anything is mounted or asked of it, every member mounted in the set's order and
     /// every mount awaited before anything is asked of the store, the layout's request
     /// included, and then the layout (`RegionLayout::ID`) requested and waited for on this
     /// thread; where `config.world.regions` is `Anchored`, its atlas replaced with
@@ -85,12 +94,13 @@ impl Headless {
     /// [`build_server`](crate::build_server) with `config.world`, `config.start` and that
     /// store and layout, or `CookedWorld::empty()` with no directory. So the store's index
     /// is fixed before the store is asked for anything, as `StreamPace::Lockstep` asks
-    /// (`README.md`, "Streaming", *What `Lockstep` asks of the store*). Fails as they fail,
-    /// a set that publishes no layout with `NotFound`, with what was started shut down
-    /// again in reverse; the policy's response to a startup failure is `Stop`, so the
+    /// (`README.md`, "Streaming", *What `Lockstep` asks of the store*). Fails as they
+    /// fail, a set that publishes no layout with `NotFound`, with what was started shut
+    /// down again in reverse; the policy's response to a startup failure is `Stop`, so the
     /// binary's `main` returns it.
     pub fn start(game: &Game, config: HeadlessConfig) -> Result<Self> {
-        let HeadlessConfig { workers, mut world, start, saves, packs } = config;
+        let HeadlessConfig { workers, mut world, start, saves, packs, budgets } = config;
+        world.stream.check_store(budgets).inspect_err(startup)?;
         let replay = workers.replay.is_some();
         let executor = start_executor(workers).inspect_err(startup)?;
         let platform = Arc::clone(executor.platform());
@@ -107,7 +117,7 @@ impl Headless {
             Some(saves) => executor.block_on(io.create_dir_all(saves)),
             None => Ok(()),
         }
-        .and_then(|()| cooked_world(&executor, &io, packs, &mut store))
+        .and_then(|()| cooked_world(&executor, &io, packs, budgets, &mut store))
         .and_then(|cooked| {
             if let (Some(_), RegionControl::Anchored { atlas, .. }) = (&store, &mut world.regions) {
                 *atlas = RegionAtlas::from_layout(&cooked.layout)?;
@@ -338,6 +348,7 @@ fn cooked_world(
     executor: &Executor,
     io: &Io,
     packs: Option<PathBuf>,
+    budgets: Budgets,
     store: &mut Option<Arc<Store>>,
 ) -> Result<CookedWorld> {
     let Some(directory) = packs else { return Ok(CookedWorld::empty()) };
@@ -345,6 +356,8 @@ fn cooked_world(
     let packs = executor.block_on(pack_set(io, directory))?;
     let built = Arc::new(Store::new(executor.clone(), io.clone(), simulation_loaders())?);
     *store = Some(Arc::clone(&built));
+    // The layout's own load is held to them, and every load after it.
+    built.set_budgets(budgets);
     // Every mount ends before the store is asked for anything (`StreamPace::Lockstep`).
     for pack in packs {
         executor.block_on(built.mount(pack))?;
