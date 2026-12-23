@@ -59,12 +59,12 @@ use crate::spike::{RunnerSession, protocol_error};
 // ---- What every measurement shares ----
 
 /// Whether `cargo xtask measure --short` runs the test: fewer repetitions, the same figures.
-fn short() -> bool {
+pub(crate) fn short() -> bool {
     std::env::var_os("LACTOSE_MEASURE_SHORT").is_some()
 }
 
 /// One figure for `cargo xtask measure`, which reads the lines that start `measure: `.
-fn figure(name: &str, value: impl std::fmt::Display) {
+pub(crate) fn figure(name: &str, value: impl std::fmt::Display) {
     println!("measure: {name} {value}");
 }
 
@@ -90,7 +90,7 @@ const WORKERS_VAR: &str = "LACTOSE_MEASURE_WORKERS";
 /// `performance`; at most eight. [`WORKERS_VAR`] overrides it, a whole number above zero;
 /// empty, it is unset, as `cargo xtask measure` reads it. `lactose-sim`'s cost test has a copy
 /// of this rule, and the two must match.
-fn measured_workers() -> u32 {
+pub(crate) fn measured_workers() -> u32 {
     if let Some(value) = std::env::var_os(WORKERS_VAR).filter(|value| !value.is_empty()) {
         let value = value.to_string_lossy();
         return value

@@ -211,7 +211,7 @@ const fn device(package: &'static str, file: &'static str, test: &'static str) -
 }
 
 /// Every measurement, in the order `--all` runs them.
-pub const MEASUREMENTS: [Measurement; 21] = [
+pub const MEASUREMENTS: [Measurement; 22] = [
     Measurement {
         name: "tick-100k",
         what: "Criterion 1: the median step of the 100k scene on one frame worker and on N, S and the projected eight-core tick",
@@ -239,6 +239,12 @@ pub const MEASUREMENTS: [Measurement; 21] = [
         what: "The full diff of a 100k-row region reloaded in place on Rapier (D124)",
         threshold: "none: recorded (docs/verification.md)",
         run: test("lactose-app", "crates/app/tests/cost.rs", "cost_of_a_100k_reload"),
+    },
+    Measurement {
+        name: "region-cycle",
+        what: "A region of 100,000 cooked rows, with every record an unload writes, let go and taken back sixty times by an anchor on a headless world over the asset store: the unload's diff, the reload's decode and apply, the baseline resident, the overlay whole-component and field-level, the store's steps and lookups, the hash over the loaded regions and each loader's longest call",
+        threshold: "none: recorded (milestone 3 plan, section 4; docs/verification.md)",
+        run: test("lactose-app", "crates/app/tests/cycle.rs", "cost_of_a_region_cycle"),
     },
     Measurement {
         name: "bone-bodies",
