@@ -83,6 +83,7 @@ impl Pass {
         steps(prefix, std::slice::from_ref(self));
 
         figure(&at("drawn.join_us"), micros(self.drawn().next().expect("a join")));
+        figure(&at("entered.join_us"), micros(self.stages[0].entered - self.stages[0].asked));
         median_and_worst(&at("drawn.border"), self.drawn().skip(1).collect());
         figure(&at("past_the_dwell"), self.stages.iter().map(|stage| stage.over).sum::<u32>());
 

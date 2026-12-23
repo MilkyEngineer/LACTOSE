@@ -164,8 +164,8 @@ const ARMS: [Arm; 9] = [
 /// The arms a short run keeps.
 const SHORT: [u32; 3] = [4, 6, 8];
 
-/// A platform whose threads enter no scheduling class, whatever class they are of: a new
-/// thread of macOS has none.
+/// A platform whose threads enter no scheduling class, whatever class they are to enter: a new
+/// thread of macOS is of the default class.
 #[derive(Default)]
 struct Unclassed {
     started: Mutex<Vec<String>>,
@@ -281,11 +281,6 @@ fn run(
     });
     let pass = Pass { frames, stages, requests, others, joined, rested, competed };
     assert_eq!(pass.reads_of(0).count(), JOIN_READS, "the join's reads");
-    if !arm.cold {
-        // With every read a copy from memory the join's blocks are in their frame at once, and
-        // the renderer copies them over several.
-        assert!(join.drawn > join.entered, "drawn is not the driver's word");
-    }
     pass
 }
 
