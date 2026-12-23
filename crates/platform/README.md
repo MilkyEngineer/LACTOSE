@@ -722,8 +722,8 @@ destroy is caught too.
     gated submit pending and a present on the GPU behind a lagging clear. The layer leaves
     the view and the window's count is what it was, the window is resized at once, and the
     pump goes on until twice the lag has passed. On the M1 the layer had left within 7 ms of
-    the present's commit, and a present waited for ended 0.29 to 0.35 s after its own, in
-    four runs. (`window`: `a_device_dropped_while_its_thread_unwinds_lets_the_window_go`.)
+    the present's commit, and a present waited for ended about 0.3 s after its own. (`window`:
+    `a_device_dropped_while_its_thread_unwinds_lets_the_window_go`.)
 - `ClientPlatform` reports `StdPlatform`'s topology and hardware threads, and enters the
   class of each thread it makes. (`integration`: `threads::`; the present class read back,
   in `opens_pumps_and_closes`.)

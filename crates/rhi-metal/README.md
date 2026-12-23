@@ -176,7 +176,7 @@ counts every line.
   narrower set is the device's live resources again; and a wait for the unended buffers
   instead would hold the drop for the watchdog's five seconds more after each loss. The
   watchdog fails every buffer behind the failed one, and all of them together: 2 and 6
-  submits behind one that failed 5.05 to 5.10 s after its commit each ended in error 10.01 s
+  submits behind one that failed 5.04 to 5.10 s after its commit each ended in error 10.01 s
   after it (the M1, macOS 27.2.1).
 - **The surface is not leaked** (D195). A drop that leaks, after a loss or while a panic
   unwinds, takes the surface out of the device and drops it: the layer leaves its view and
