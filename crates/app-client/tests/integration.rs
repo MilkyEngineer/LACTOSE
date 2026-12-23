@@ -1,6 +1,6 @@
-//! `lactose-app-client`'s one test target (D150): each file beside this one is a module of it,
-//! named after the file. `protocol`, the runner's module, and `shared`, what this target shares
-//! with `lactose-renderer`'s, are declared once here.
+//! `lactose-app-client`'s test target (D150): each file beside this one is a module of it, named
+//! after the file, but `memory.rs`, a target of its own. `protocol`, the runner's module, and
+//! `shared`, what this target shares with `lactose-renderer`'s, are declared once here.
 
 #![forbid(unsafe_code)]
 
