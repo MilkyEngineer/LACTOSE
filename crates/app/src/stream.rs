@@ -279,8 +279,8 @@ pub struct StreamConfig {
     /// The driver's budgets, and the regions a step takes in.
     pub budget: StreamBudget,
     /// How the driver reads host memory, or `None`: the region budget is then not
-    /// applied. A recorded session passes `None`, since the allocator's counters are no
-    /// function of its inputs.
+    /// applied. The allocator's counters are no function of a recorded session's inputs, so
+    /// [`build_server`](crate::build_server) refuses one under [`StreamPace::Lockstep`].
     pub probe: Option<HostProbe>,
     /// When a step waits for the driver.
     pub pace: StreamPace,

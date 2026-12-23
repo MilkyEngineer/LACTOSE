@@ -70,7 +70,7 @@ impl WorldConfig {
     /// [`StreamBudget::ONE_ANCHOR`], with `probe` as the driver's reading of host memory, and
     /// [`REGION_COLLISION_BYTES`] of a region's collision. The store's are
     /// `Budgets::STREAMED`, set where the store is made. A recorded session takes none of
-    /// this: it passes no probe (D175).
+    /// this, and a `Lockstep` world is refused a probe where it is built (D175).
     #[must_use]
     pub fn budgeted(mut self, probe: Option<HostProbe>) -> Self {
         self.stream.budget = StreamBudget::ONE_ANCHOR;

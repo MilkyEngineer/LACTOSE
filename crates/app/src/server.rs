@@ -137,9 +137,9 @@ impl From<Box<Failed>> for ServerError {
 /// "Streaming", *A start from a save*). The first step then waits for them. Fails as the
 /// builder fails (a registration or setup error carries its crate's name;
 /// `log_retention` below the cap is `InvalidData`), as the solver pool fails, with
-/// `InvalidData` where `config.stream.budget.entering` is zero, and, when `start` is
-/// `Loaded` and `config.regions` is `Anchored`, with `InvalidData` if a saved region is not
-/// in the atlas.
+/// `InvalidData` where `config.stream.budget.entering` is zero or a `Lockstep` world has a
+/// probe, and, when `start` is `Loaded` and `config.regions` is `Anchored`, with
+/// `InvalidData` if a saved region is not in the atlas.
 pub fn build_server(
     executor: &Executor,
     game: &Game,
@@ -195,6 +195,13 @@ pub(crate) fn build_world(
         return Err(Error::new(
             ErrorKind::InvalidData,
             "a step takes in at least one region: `StreamBudget::entering` is zero",
+        ));
+    }
+    if stream.pace == StreamPace::Lockstep && stream.probe.is_some() {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "a `Lockstep` world has a probe of host memory: what the region budget refuses by \
+             it is the allocator's, and no function of the world's input",
         ));
     }
     let (mut builder, solver) = assemble::world(executor, game, &config, WorldKind::Server, types)?;
@@ -1224,6 +1231,7 @@ pub(crate) mod tests {
     use lactose_sim::RegionAtlas;
 
     use super::*;
+    use crate::HostProbe;
     use crate::runtime::tests::SLOW_EXIT;
 
     /// A game with no crate.
@@ -1995,6 +2003,25 @@ pub(crate) mod tests {
         let server = step(&executor, server, TickInput::default());
         assert_eq!((regions(&server), server.stream().waiting_to_enter), (2, 0));
         server.shutdown();
+        executor.shutdown();
+    }
+
+    /// A `Lockstep` world is built only without a probe, since by the allocator's counters a
+    /// region budget would refuse what no input of the world decides. A `Free` world is built
+    /// with one.
+    #[test]
+    fn a_lockstep_world_with_a_probe_is_refused() {
+        let executor = Executor::builder().frame_workers(2).background_workers(1).build().unwrap();
+        let built = |pace: StreamPace, probe: Option<HostProbe>| {
+            let mut config = WorldConfig::headless().budgeted(probe);
+            config.stream.pace = pace;
+            build_server(&executor, &EMPTY, config, Start::Fresh, CookedWorld::empty())
+        };
+        let error = built(StreamPace::Lockstep, Some(|_| 0)).err().expect("refused");
+        assert_eq!(error.kind(), ErrorKind::InvalidData, "{error}");
+        assert!(error.message().contains("Lockstep"), "{error}");
+        built(StreamPace::Lockstep, None).expect("a recorded session's").shutdown();
+        built(StreamPace::Free, Some(|_| 0)).expect("a binary's").shutdown();
         executor.shutdown();
     }
 

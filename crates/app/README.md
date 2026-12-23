@@ -2885,12 +2885,12 @@ D175" names what holds it.
     refused then loads once the diffs of those that left have ended. The headless server is
     given the same numbers, and what a server of players apart needs is a row of
     `docs/verification.md`.
-  - *A recorded session's.* It is a `Lockstep` world with no probe (*Determinism*), over a
-    store whose memory is unbounded. So `resident_bytes` and `region_bytes` do not hold in
-    it, and `entering` does not either, since a wait's poll takes in every region. What may
-    hold is a function of what it simulates: `regions`, the store's window, and
-    `region_collision_bytes`, which is an input to the simulation and the same for every
-    peer. No session SOUR records sets one.
+  - *A recorded session's.* It is a `Lockstep` world with no probe, which every build of a
+    world refuses otherwise (`InvalidData`, *Determinism*), over a store whose memory is
+    unbounded. So `resident_bytes` and `region_bytes` do not hold in it, and `entering` does
+    not either, since a wait's poll takes in every region. What may hold is a function of what
+    it simulates: `regions`, the store's window, and `region_collision_bytes`, which is an
+    input to the simulation and the same for every peer. No session SOUR records sets one.
   - *What the numbers are held to.* A `regions` budget no smaller than the regions one anchor
     keeps loaded, or that anchor's ring stays part loaded for as long as it stays. The store's
     memory budget unbounded in every `Lockstep` session (*Determinism*), so that its number for
@@ -3246,9 +3246,10 @@ D175" names what holds it.
        a change refuses would follow which loads had started.
 
     SOUR's sessions run so. Of the budgets a recorded session can therefore hold a
-    `Regions` refusal alone. `HostBytes` needs a probe, which a recorded session does
-    not have, and the store's memory refusal is provoked under `Free`:
-    `the_region_budget_refuses_by_tag` and
+    `Regions` refusal alone. `HostBytes` needs a probe, and `build_server` and
+    `build_shown` refuse a `Lockstep` world that has one (`InvalidData`), since what the
+    process holds is the allocator's and the machine's. That refusal and the store's for
+    memory are provoked under `Free`: `the_region_budget_refuses_by_tag` and
     `a_stores_refusal_is_reported_once_and_tried_again` record no hash under SOUR, and
     assert the value, the counter, the one report and the retry. The directory watch
     (milestone 5) mounts and retires in a running session and so will run under `Free`
@@ -3947,6 +3948,7 @@ row is still owed. The third is what its brief holds it to beside the tests.
 | `an_error_among_ready_regions_ends_in_the_poll_that_finds_it`, `a_callers_bundles_a_table_and_a_failure_are_neither_counted_nor_held_back` (`tests/stream/entering.rs`) | *What a step takes in*: what is no bundle of the driver's own neither waits for the number nor uses it | today |
 | `a_region_that_waits_to_enter_is_let_go_as_a_loading_one`, `a_cancelled_regions_bundle_is_not_dropped_on_the_calling_thread` (`tests/stream/entering.rs`) | *Holds* and *Threads*, for a region that waits to enter: a `Cancel`, a caller's entry and the driver's end each release its holds, and its bundle is dropped in the task that releases | today |
 | `a_step_takes_in_at_least_one_region_and_the_next_is_named_as_waiting_to_enter` (`src/server.rs`) | A world whose step takes in no region is not built; the text of a wait's error names a region that waits to enter | today |
+| `a_lockstep_world_with_a_probe_is_refused` (`src/server.rs`), `headless_start_refuses_a_probe_under_lockstep` (`tests/headless.rs`), `a_shown_lockstep_world_with_a_probe_is_refused` (`tests/frame/ends.rs`) | *Determinism*: a `Lockstep` world is built only without a probe, and a `Free` one is built with one | today |
 | `the_highest_count_is_the_one_a_start_was_compared_at` | *Budgets*: a load started in the poll that takes back a finished diff is compared at a count with that diff's region in it; `resident_peak` is that count, and a budget one lower refuses the start in the same poll | today |
 | `the_region_budget_refuses_by_tag` | `HostBytes` from the floor, naming the tag; a reading below the floor is zero; the probe is read again at each poll; a `u64::MAX` budget refuses nothing with a region resident. Under `Free`: a recorded session has no probe | today |
 | `a_stores_refusal_is_reported_once_and_tried_again` | The store's own memory budget refuses one asset of a region's set (`set_budgets` on the store; the test's gate refuses nothing): the hold's `ResourceExhausted` is `Store` and enters `TickInput::failures` once; the refused load's own release starts no try; the region is held again after the driver lets another region go; and with the retried load kept in flight in the store over many polls, `newest` still the old failure, the retry is neither reported nor cancelled, and the region enters when the load ends. Under `Free`: a `Lockstep` session's store refuses nothing for memory | today |

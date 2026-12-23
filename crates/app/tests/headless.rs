@@ -20,8 +20,9 @@ use std::time::Duration;
 use game_sim::Counter;
 use lactose_app::{
     CATCH_UP_CAP, CookedWorld, CrateRegistration, ErrorPolicy, Game, Headless, HeadlessConfig,
-    LOG_RETENTION, LOG_TARGET, LifecycleFailures, Response, RunReport, Server, Source, Start,
-    StepOutput, StreamConfig, StreamPace, TICK_PERIOD, Workers, WorldConfig, build_server, load,
+    HostProbe, LOG_RETENTION, LOG_TARGET, LifecycleFailures, Response, RunReport, Server, Source,
+    Start, StepOutput, StreamConfig, StreamPace, TICK_PERIOD, Workers, WorldConfig, build_server,
+    load,
 };
 use lactose_asset_api::{
     Asset, AssetId, AssetKind, AssetSet, AssetVersion, Budgets, IoBudget, LoadPriority,
@@ -856,6 +857,32 @@ fn headless_start_refuses_a_memory_budget_under_lockstep() {
     }
     started(StreamPace::Lockstep, window, None).expect("a recorded session's budgets");
     started(StreamPace::Free, Budgets::STREAMED, None).expect("a binary's budgets");
+}
+
+/// A probe of host memory is refused under `Lockstep` through the headless entry too, and is
+/// not under the free pace, nor is a `Lockstep` world without one.
+#[test]
+fn headless_start_refuses_a_probe_under_lockstep() {
+    let started = |pace: StreamPace, probe: Option<HostProbe>| {
+        let mut world = WorldConfig::headless();
+        world.stream.pace = pace;
+        world.stream.probe = probe;
+        let (start, budgets) = (Start::Fresh, Budgets::UNBOUNDED);
+        let config = HeadlessConfig {
+            workers: with_workers(2),
+            world,
+            start,
+            saves: None,
+            packs: None,
+            budgets,
+        };
+        Headless::start(&GAME, config).map(Headless::shutdown)
+    };
+    let error = started(StreamPace::Lockstep, Some(|_| 0)).expect_err("refused");
+    assert_eq!(error.kind(), ErrorKind::InvalidData, "{error}");
+    assert!(error.message().contains("Lockstep"), "{error}");
+    started(StreamPace::Lockstep, None).expect("a recorded session's");
+    started(StreamPace::Free, Some(|_| 0)).expect("a binary's");
 }
 
 /// The store's budgets are set before the store is asked for anything: the layout, the first

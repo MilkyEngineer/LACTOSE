@@ -21,8 +21,9 @@ use game_sim::Orbit;
 use lactose_app::{
     CookedWorld, CrateRegistration, Draw, Finished, FrameCounts, FrameTime, Game, PresentLane,
     PresentReport, PresentSide, Region, RegionScene, RenderSide, Rendered, Server, Shown,
-    ShownError, ShownKept, ShownOutput, ShownStats, Start, StepOutput, Stopped, StreamPace,
-    Submitted, TICK_PERIOD, TargetIndex, WorldConfig, build_server, build_shown, show_again,
+    ShownError, ShownKept, ShownOutput, ShownStats, Start, StepOutput, Stopped, StreamConfig,
+    StreamPace, Submitted, TICK_PERIOD, TargetIndex, WorldConfig, build_server, build_shown,
+    show_again,
 };
 use lactose_asset_api::{Asset, AssetId, AssetKind, AssetRef, AssetSet, UntypedHandle};
 use lactose_bundle::Baseline;
@@ -781,6 +782,16 @@ impl Rig {
             config.log_retention = retention;
         }
         Self::build(executor, script, &setup, config, CookedWorld::empty(), frames)
+            .expect("the shown world")
+    }
+
+    /// A rig whose world streams as `stream` says, or the build's refusal of it.
+    pub fn streaming(stream: StreamConfig) -> Result<Self> {
+        let executor = Executor::builder().frame_workers(2).background_workers(1).build()?;
+        let config = WorldConfig { stream, ..WorldConfig::shown() };
+        let frames = frames(&Arc::new(InMemory::new(REGION)?));
+        let (script, setup) = (Arc::new(Script::default()), Setup::new(2, false));
+        Self::build(executor, script, &setup, config, CookedWorld::empty(), frames)
     }
 
     fn build(
@@ -790,13 +801,12 @@ impl Rig {
         config: WorldConfig,
         cooked: CookedWorld,
         frames: Box<dyn FnMut(Tick) -> Option<TickInput> + Send>,
-    ) -> Self {
+    ) -> Result<Self> {
         let (lane, present) = present_thread(Arc::clone(&script));
         let render = Box::new(ScriptedRender::new(Arc::clone(&script), setup.shared));
-        let shown = build_shown(&executor, &GAME, config, Start::Fresh, cooked, render, lane)
-            .expect("the shown world");
+        let shown = build_shown(&executor, &GAME, config, Start::Fresh, cooked, render, lane)?;
         let (present, shared) = (Some(present), setup.shared);
-        Self { executor, script, shown: Some(shown), frames, present, queued: 0, shared }
+        Ok(Self { executor, script, shown: Some(shown), frames, present, queued: 0, shared })
     }
 
     /// A shown world over a store of [`REGION`], `Anchored` with the region pinned, under
@@ -831,7 +841,8 @@ impl Rig {
         let script = Arc::new(Script::default());
         let setup = Setup::new(frame_workers, false);
         let rig =
-            Self::build(executor, script, &setup, config, shown_store.cooked.clone(), joined());
+            Self::build(executor, script, &setup, config, shown_store.cooked.clone(), joined())
+                .expect("the shown world");
         (rig, headless, [shown_store, headless_store])
     }
 

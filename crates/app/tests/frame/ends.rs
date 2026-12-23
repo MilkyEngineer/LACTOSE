@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
-use lactose_app::{ErrorPolicy, Response, ShownKept, Source, TICK_PERIOD};
+use lactose_app::{
+    ErrorPolicy, HostProbe, Response, ShownKept, Source, StreamConfig, StreamPace, TICK_PERIOD,
+};
 use lactose_core::{Error, ErrorKind};
 use lactose_sim::TickInput;
 use lactose_task::WorkerClass;
@@ -24,6 +26,19 @@ fn the_policy_stops_for_a_lost_device_and_logs_every_other_render_error() {
         assert_eq!(policy.respond(Source::Render, &Error::new(kind, "other")), Response::Log);
     }
     assert_eq!(ErrorPolicy::MILESTONE_1.respond(Source::Render, &lost), Response::Stop);
+}
+
+/// A shown world is held as a headless one: a `Lockstep` world with a probe of host memory is
+/// refused, and one without, or a `Free` one with it, is built.
+#[test]
+fn a_shown_lockstep_world_with_a_probe_is_refused() {
+    let built = |pace: StreamPace, probe: Option<HostProbe>| {
+        Rig::streaming(StreamConfig { pace, probe, ..StreamConfig::UNBOUNDED })
+    };
+    let error = built(StreamPace::Lockstep, Some(|_| 0)).err().expect("refused");
+    assert_eq!(error.kind(), ErrorKind::InvalidData, "{error}");
+    built(StreamPace::Lockstep, None).expect("a recorded session's").stop();
+    built(StreamPace::Free, Some(|_| 0)).expect("a binary's").stop();
 }
 
 /// A lost device from each method that can report one ends the run with the world and the
