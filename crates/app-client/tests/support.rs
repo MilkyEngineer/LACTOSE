@@ -5,6 +5,7 @@
 //! and fails past it with a message naming what never arrived: at [`WAIT_BOUND`], or at
 //! [`LOADS_BOUND`] for a step that waits its regions' loads out.
 
+mod late;
 mod work;
 
 use std::collections::{HashMap, HashSet};
@@ -24,14 +25,16 @@ use lactose_rhi_api::{
     ConstantSlot, ConstantType, CookedShader, Device, DeviceInfo, DeviceRequest, DisplayTime,
     Encoder, Extent, Format, GraphicsPipelineDesc, GraphicsPipelineHandle, HEAP_SET,
     HEAP_SLOTS_DEFAULT, HeapArray, HeapArrayKind, HeapForm, HeapSlot, HeapUse, ImageDesc,
-    ImageHandle, MemoryBlockDesc, MemoryBlockHandle, Message, MessageSink, PipelineStats,
-    Placement, PresentId, Presented, QueueRole, Rule, SAMPLERS_DEFAULT, SamplerDesc, SamplerIndex,
-    ShaderStage, ShaderTarget, Submit, Swapchain, SwapchainDesc, TimelineHandle, TimelinePoint,
+    ImageHandle, ImageMemory, MemoryBlockDesc, MemoryBlockHandle, Message, MessageSink,
+    PipelineStats, Placement, PresentId, Presented, QueueRole, Rule, SAMPLERS_DEFAULT, SamplerDesc,
+    SamplerIndex, ShaderStage, ShaderTarget, Submit, Swapchain, SwapchainDesc, TimelineHandle,
+    TimelinePoint,
 };
 use lactose_rhi_null::{Control, NullDevice, NullSurface};
 use lactose_task::Executor;
 use lactose_terrain::TerrainPush;
 
+pub use late::Late;
 pub use work::Work;
 
 /// The bound of every wait but those [`LOADS_BOUND`] is for.
@@ -212,6 +215,15 @@ pub fn client_scene(capacities: SceneDesc<'static>) -> ClientScene<'static> {
     ClientScene { instances: INSTANCES, capacities, ..ClientScene::PACKS }
 }
 
+/// An image a [`WatchedDevice`] made in no block: the bytes its description holds, and
+/// whether the device gave it none of them.
+#[allow(dead_code, reason = "the `memory` target alone reads one")]
+pub struct MadeImage {
+    pub label: String,
+    pub bytes: u64,
+    pub memoryless: bool,
+}
+
 /// What a [`Watched`] swapchain and a [`WatchedDevice`] were asked, and how they answer.
 #[derive(Default)]
 pub struct Watch {
@@ -264,6 +276,10 @@ pub struct Watch {
     /// The images a [`WatchedDevice`] made, and those it destroyed.
     pub made: Mutex<Vec<ImageHandle>>,
     pub destroyed: Mutex<Vec<ImageHandle>>,
+    /// The bytes of each memory block a [`WatchedDevice`] made and has not destroyed.
+    pub blocks: Mutex<HashMap<MemoryBlockHandle, u64>>,
+    /// Each image placed in no block a [`WatchedDevice`] made and has not destroyed.
+    pub images: Mutex<HashMap<ImageHandle, MadeImage>>,
     /// The samplers a [`WatchedDevice`] made and has not destroyed.
     pub samplers: Mutex<Vec<SamplerIndex>>,
     /// Whether the encoders of the graphics role a [`WatchedDevice`] makes note their work.
@@ -474,12 +490,26 @@ impl Device for WatchedDevice {
         }
         let image = self.inner.create_image(desc)?;
         lock(&self.watch.made).push(image);
+        if !matches!(desc.memory, ImageMemory::Placed { .. }) {
+            let texels = |mip: u32| {
+                let side = |of: u32| u64::from((of >> mip).max(1));
+                side(desc.extent.width) * side(desc.extent.height)
+            };
+            let texels = (0..desc.mips).map(texels).sum::<u64>() * u64::from(desc.layers);
+            let made = MadeImage {
+                label: desc.label.to_owned(),
+                bytes: texels * u64::from(desc.format.texel_bytes()),
+                memoryless: self.inner.image_memoryless(image)?,
+            };
+            lock(&self.watch.images).insert(image, made);
+        }
         Ok(image)
     }
 
     fn destroy_image(&self, image: ImageHandle) -> Result<()> {
         self.inner.destroy_image(image)?;
         lock(&self.watch.destroyed).push(image);
+        lock(&self.watch.images).remove(&image);
         Ok(())
     }
 
@@ -492,11 +522,15 @@ impl Device for WatchedDevice {
     }
 
     fn create_memory_block(&self, desc: &MemoryBlockDesc<'_>) -> Result<MemoryBlockHandle> {
-        self.inner.create_memory_block(desc)
+        let block = self.inner.create_memory_block(desc)?;
+        lock(&self.watch.blocks).insert(block, desc.size);
+        Ok(block)
     }
 
     fn destroy_memory_block(&self, block: MemoryBlockHandle) -> Result<()> {
-        self.inner.destroy_memory_block(block)
+        self.inner.destroy_memory_block(block)?;
+        lock(&self.watch.blocks).remove(&block);
+        Ok(())
     }
 
     fn write_heap_slot(&self, slot: HeapSlot, image: ImageHandle) -> Result<()> {

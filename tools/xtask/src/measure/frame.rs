@@ -114,7 +114,7 @@ pub(super) fn run_scene_frame(
 
 /// `run` on each of the run's backends, one that fails keeping none of the rest from running:
 /// every file written, or why each backend that failed did.
-fn on_each(
+pub(super) fn on_each(
     options: &Options,
     mut run: impl FnMut(Backend) -> Result<Vec<PathBuf>, String>,
 ) -> Result<Vec<PathBuf>, String> {
@@ -464,25 +464,31 @@ pub(super) fn run_scene_field(
     })
 }
 
-/// What `scene-500k`'s processes share on every backend.
-struct Field<'a> {
-    workspace: &'a Workspace,
-    options: &'a Options,
-    machine: &'a Machine,
-    m: &'static Measurement,
-    out: &'a Path,
-    shaders: PathBuf,
-    /// The directory of the pipeline caches the runs keep between two processes.
-    dir: PathBuf,
-    facts: Facts,
+/// What the processes of `scene-500k`, and of `memory-m3`, share on every backend.
+pub(super) struct Field<'a> {
+    pub(super) workspace: &'a Workspace,
+    pub(super) options: &'a Options,
+    pub(super) machine: &'a Machine,
+    pub(super) m: &'static Measurement,
+    pub(super) out: &'a Path,
+    pub(super) shaders: PathBuf,
+    /// The directory of the pipeline caches `scene-500k`'s runs keep between two processes.
+    pub(super) dir: PathBuf,
+    pub(super) facts: Facts,
 }
 
 impl Field<'_> {
-    /// The process of the ignored test `run` on `device`, or on native Metal where there is
+    /// The process of the ignored test `run` of `target` on `device`, or on native Metal where there is
     /// none, with no validator, the engine's shaders and `extra`.
-    fn command(&self, run: Run, device: Option<&OnDevice>, extra: &[(&str, &Path)]) -> Command {
+    pub(super) fn command(
+        &self,
+        run: Run,
+        target: &str,
+        device: Option<&OnDevice>,
+        extra: &[(&str, &Path)],
+    ) -> Command {
         let mut command = Command::new(&self.workspace.cargo);
-        command.args(nextest_args(run, TARGET)).current_dir(&self.workspace.root);
+        command.args(nextest_args(run, target)).current_dir(&self.workspace.root);
         match device {
             Some(device) => {
                 device.run.apply(&mut command);
@@ -512,7 +518,7 @@ impl Field<'_> {
         build(self.workspace, &no_run(&nextest_args(timestamp_test(BRACKET_TESTS[0]), TARGET)))?;
         layout_by(|test| {
             eprintln!("measure: {}'s {test}", device.setting.driver);
-            capture(&mut self.command(timestamp_test(test), Some(device), &[]), |_, _| {})
+            capture(&mut self.command(timestamp_test(test), TARGET, Some(device), &[]), |_, _| {})
         })
     }
 
@@ -527,7 +533,7 @@ impl Field<'_> {
         let mut rows = Rows::new();
         for start in ["cold", "warm"] {
             eprintln!("measure: the pipelines, {start}, under {}", backend.name());
-            let mut command = self.command(run, device, &[(CACHE_VAR, &cache)]);
+            let mut command = self.command(run, TARGET, device, &[(CACHE_VAR, &cache)]);
             let found = figures(&capture(&mut command, |_, _| {})?)?;
             if !found.iter().any(|(name, _)| *name == format!("pipelines.{start}.count")) {
                 return Err(format!("the pipelines' test made none {start}"));
@@ -549,7 +555,7 @@ impl Field<'_> {
         let named = [(LAYOUT_VAR, layout_name)];
         // Metal's interval is the only one there, and no choice of the test's.
         let extra = if device.is_some() { &named[..] } else { &[] };
-        let mut command = self.command(self.m.run, device, extra);
+        let mut command = self.command(self.m.run, TARGET, device, extra);
         eprintln!("measure: {} under {}, {}", self.m.name, backend.name(), layout.name());
         let watch = Watch::start();
         let sampler = Sampler::start();
@@ -591,7 +597,7 @@ impl Field<'_> {
     }
 
     /// The header's rows of the Metal device, by the name among `found`.
-    fn metal_rows(&self, found: &[(String, String)]) -> Rows {
+    pub(super) fn metal_rows(&self, found: &[(String, String)]) -> Rows {
         let device = found.iter().find(|(name, _)| name == "device.adapter");
         let device = device.map_or("unreported", |(_, name)| name.as_str());
         vec![

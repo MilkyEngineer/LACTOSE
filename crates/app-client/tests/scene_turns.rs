@@ -23,9 +23,8 @@ use lactose_app::{
 use lactose_app_client::{ClientPresent, ClientRender, GAME, client_loaders};
 use lactose_asset::{PackBuilder, RegionBaseline, Storage, Store};
 use lactose_asset_api::{
-    Asset, AssetCatalog, AssetId, AssetRef, AssetResidency, AssetSet, AssetVersion, Budgets,
-    CookedAsset, HoldId, LoadPriority, PinnedTable, PublishedAssets, Readiness, ResidencyStats,
-    UntypedHandle, VersionTable,
+    Asset, AssetCatalog, AssetId, AssetRef, AssetResidency, AssetSet, CookedAsset, LoadPriority,
+    Readiness, UntypedHandle,
 };
 use lactose_bundle::{Baseline, LayoutEntry, RegionLayout};
 use lactose_core::{ErrorKind, Result, StableKey};
@@ -44,7 +43,7 @@ use lactose_scene_gen::{Field, MESHES, Source};
 use lactose_sim::{RegionAtlas, RegionControl, TickInput};
 use lactose_task::{Executor, JobContext};
 
-use crate::support::{SCENE_LEAST, bounded, client_scene, lock, null_device, null_shaders};
+use crate::support::{Late, SCENE_LEAST, bounded, client_scene, lock, null_device, null_shaders};
 
 const EXTENT: Extent = Extent { width: 64, height: 48 };
 
@@ -582,92 +581,6 @@ fn a_readmission_refused_for_a_late_freed_texture_is_admitted_in_a_later_turn() 
 
 // ---- Case (a) ----
 
-/// A store whose `pinned` answers `Pending` once for the first hold that names `late`'s
-/// asset after `armed` is set and the store's own answer names a version of `shared`
-/// other than `old`, and whose generation then moves by one: that hold's table moves a
-/// poll after every other hold's.
-struct Late {
-    inner: Arc<Store>,
-    state: Mutex<LateState>,
-}
-
-#[derive(Default)]
-struct LateState {
-    sets: std::collections::BTreeMap<u64, AssetSet>,
-    armed: Option<(AssetId, AssetId, AssetVersion)>,
-    moves: u64,
-    held_back: u32,
-}
-
-impl PublishedAssets for Late {
-    fn request(&self, id: AssetId, version: AssetVersion, priority: LoadPriority) {
-        self.inner.request(id, version, priority);
-    }
-
-    fn get(&self, id: AssetId, version: AssetVersion) -> Readiness<UntypedHandle> {
-        self.inner.get(id, version)
-    }
-}
-
-impl AssetCatalog for Late {
-    fn request_newest(&self, id: AssetId, priority: LoadPriority) {
-        self.inner.request_newest(id, priority);
-    }
-
-    fn newest(&self, id: AssetId) -> Readiness<UntypedHandle> {
-        self.inner.newest(id)
-    }
-
-    fn resolve(&self, set: &AssetSet) -> Readiness<VersionTable> {
-        self.inner.resolve(set)
-    }
-
-    fn generation(&self) -> u64 {
-        self.inner.generation() + lock(&self.state).moves
-    }
-}
-
-impl AssetResidency for Late {
-    fn hold(&self, set: &AssetSet, priority: LoadPriority) -> HoldId {
-        let hold = self.inner.hold(set, priority);
-        lock(&self.state).sets.insert(hold.to_bits(), set.clone());
-        hold
-    }
-
-    fn pinned(&self, hold: HoldId) -> Option<Readiness<PinnedTable>> {
-        let answer = self.inner.pinned(hold);
-        let mut state = lock(&self.state);
-        if let Some((late, shared, old)) = state.armed
-            && state.sets.get(&hold.to_bits()).is_some_and(|set| set.contains(late))
-            && let Some(Readiness::Ready(table)) = &answer
-            && table.table().get(shared).is_some_and(|version| version != old)
-        {
-            state.armed = None;
-            state.moves += 1;
-            state.held_back += 1;
-            return Some(Readiness::Pending);
-        }
-        answer
-    }
-
-    fn release(&self, hold: HoldId) -> Result<()> {
-        lock(&self.state).sets.remove(&hold.to_bits());
-        self.inner.release(hold)
-    }
-
-    fn unload(&self, id: AssetId, version: AssetVersion) {
-        self.inner.unload(id, version);
-    }
-
-    fn set_budgets(&self, budgets: Budgets) {
-        self.inner.set_budgets(budgets);
-    }
-
-    fn stats(&self) -> ResidencyStats {
-        self.inner.stats()
-    }
-}
-
 /// Case (a): two regions share an asset, and one region's table moves a poll before the
 /// other's. The driver meets the version disagreement with no refused call.
 ///
@@ -688,7 +601,7 @@ fn two_regions_whose_shared_texture_moves_a_poll_apart_move_in_one_turn_with_no_
         Cell { region: two, x: 1, texture: "shared-tex" },
     ];
     let (store, cooked, io) = content(&executor, &cells, &dir);
-    let late = Arc::new(Late { inner: Arc::clone(&store), state: Mutex::default() });
+    let late = Arc::new(Late::new(&store));
     let cooked = CookedWorld { store: Arc::clone(&late) as Arc<dyn AssetResidency>, ..cooked };
     let mut session = Session::new(&executor, cooked, pinned(&cells), capacities(1 << 12));
 
@@ -703,12 +616,12 @@ fn two_regions_whose_shared_texture_moves_a_poll_apart_move_in_one_turn_with_no_
     };
     let old = handle.version();
     let before = session.calls().len();
-    lock(&late.state).armed = Some((id("2-block"), id("shared-tex"), old));
+    late.hold_back(id("2-block"), id("shared-tex"), old);
     publish(&executor, &store, &io, &dir, "shared-tex", 2);
     session.until("both admitted again", |calls| {
         admitted(calls, one) == 2 && admitted(calls, two) == 2
     });
-    assert_eq!(lock(&late.state).held_back, 1, "region 2's table was held back a poll");
+    assert_eq!(late.held_back(), 1, "region 2's table was held back a poll");
 
     let calls = session.calls();
     assert!(
@@ -765,8 +678,8 @@ fn two_regions_whose_shared_texture_moves_a_poll_apart_move_in_one_turn_with_no_
 /// `World::move_to_region`, as a system's command would at the step's apply. The move
 /// raises no `AssetFailure` (each step asserts none), `StreamStats::widened` rises by one,
 /// and `readmitted_bytes` by that admission's bytes, at a stated `arrival_bytes`. The
-/// frames until nothing of the destination is pending are `memory-m3`'s to read: no reading
-/// of `RegionStatus::pending` reaches a test through `ClientRender`.
+/// frames until nothing of the destination is pending are `memory-m3`'s to read, on a
+/// device, through `ClientRender::renderer()` and `Renderer::region`.
 #[test]
 fn the_streaming_migrant_widens_its_destination_which_is_readmitted_in_one_turn() {
     let dir = directory("scene_turns_migrant");
