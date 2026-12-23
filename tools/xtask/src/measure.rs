@@ -30,6 +30,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::client::CLIENT;
+use crate::test_targets::TARGET;
 use crate::{pace, vulkan};
 
 mod frame;
@@ -2161,12 +2162,18 @@ fn capture(command: &mut Command, mut line: impl FnMut(&str, Duration)) -> Resul
     if status.success() { Ok(output) } else { Err(format!("the command ended with {status}")) }
 }
 
-/// The arguments of `cargo nextest run` for one ignored test in release.
-fn nextest_args(run: Run) -> Vec<String> {
+/// The arguments of `cargo nextest run` for one ignored test in release, of the package's
+/// test target `target`: [`TARGET`], or one `[test_targets]` keeps separate.
+fn nextest_args(run: Run, target: &str) -> Vec<String> {
     let Some((package, file, test)) = run.ignored_test() else { return Vec::new() };
-    // The module's path is the file's under the package's `tests`.
+    // The module's path is the file's under the package's `tests`; the target's root has none.
     let module = file.split_once("/tests/").map_or(file, |(_, module)| module);
-    let module = module.strip_suffix(".rs").unwrap_or(module).replace('/', "::");
+    let module = module.strip_suffix(".rs").unwrap_or(module);
+    let path = if module == target {
+        test.to_owned()
+    } else {
+        format!("{}::{test}", module.replace('/', "::"))
+    };
     [
         "nextest",
         "run",
@@ -2176,7 +2183,7 @@ fn nextest_args(run: Run) -> Vec<String> {
         "--package",
         package,
         "--test",
-        "integration",
+        target,
         "--run-ignored",
         "only",
         // A retried test's output holds every attempt, and its time the failed ones'.
@@ -2185,7 +2192,7 @@ fn nextest_args(run: Run) -> Vec<String> {
         "--no-capture",
         "--no-tests=fail",
         "-E",
-        &format!("test(={module}::{test})"),
+        &format!("test(={path})"),
     ]
     .iter()
     .map(|arg| (*arg).to_owned())
@@ -2194,7 +2201,7 @@ fn nextest_args(run: Run) -> Vec<String> {
 
 fn probe(workspace: &Workspace, machine: &Machine) -> Result<Vec<(String, String)>, String> {
     let mut command = Command::new(&workspace.cargo);
-    command.args(nextest_args(PROBE)).current_dir(&workspace.root);
+    command.args(nextest_args(PROBE, TARGET)).current_dir(&workspace.root);
     pass_workers(&mut command, machine);
     figures(&capture(&mut command, |_, _| {})?)
 }
@@ -2496,7 +2503,7 @@ fn run_test_with(
     if let Some(device) = device {
         held(options.adapter.as_deref(), device.chosen.as_ref())?;
     }
-    let args = nextest_args(m.run);
+    let args = nextest_args(m.run, TARGET);
     build(workspace, &no_run(&args))?;
     let env = short_env(options);
     let mut command = Command::new(&workspace.cargo);
@@ -3821,14 +3828,14 @@ fn run_spike_replays(
     out: &Path,
 ) -> Result<Vec<PathBuf>, String> {
     // Every replay is a test of one target.
-    build(workspace, &no_run(&nextest_args(REPLAYS[0].run())))?;
+    build(workspace, &no_run(&nextest_args(REPLAYS[0].run(), TARGET)))?;
     let sampler = Sampler::start();
     let (mut found, mut output, mut ran) = (Vec::new(), String::new(), Vec::new());
     let mut reported = std::collections::BTreeSet::new();
     let mut most_held = (0, String::new());
     for replay in replays(options.short) {
         let mut command = Command::new(&workspace.cargo);
-        command.args(nextest_args(replay.run())).current_dir(&workspace.root);
+        command.args(nextest_args(replay.run(), TARGET)).current_dir(&workspace.root);
         // The replays read neither; a caller's must not reach them unrecorded.
         command.env_remove(SHORT_VAR).env_remove(WORKERS_VAR);
         // From the test's first line to its report: the build, whose output is not on
@@ -3857,7 +3864,7 @@ fn run_spike_replays(
         ran.push(format!("`{}`", replay.test));
     }
     let load = sampler.stop();
-    let args = nextest_args(test("lactose-app", SPIKE_FILE, "<replay>"));
+    let args = nextest_args(test("lactose-app", SPIKE_FILE, "<replay>"), TARGET);
     let workers = format!("{SPIKE_WORKERS}, the spike's");
     let mut header =
         header(options, machine, m, "release", workers, shell_line(&[], "cargo", &args), load);
@@ -4343,7 +4350,7 @@ mod tests {
     fn a_measured_test_is_never_retried() {
         for run in [PROBE, REPLAYS[0].run()].into_iter().chain(MEASUREMENTS.iter().map(|m| m.run)) {
             if let Some((_, _, test)) = run.ignored_test() {
-                let args = nextest_args(run);
+                let args = nextest_args(run, TARGET);
                 let at = args.iter().position(|arg| arg == "--retries").unwrap();
                 assert_eq!(args[at + 1], "0", "{test}");
             }
@@ -4353,13 +4360,26 @@ mod tests {
     /// A test is selected in its package's one test binary by its path there (D150).
     #[test]
     fn a_measured_test_is_named_by_its_path_in_the_integration_target() {
-        let args = nextest_args(PROBE);
+        let args = nextest_args(PROBE, TARGET);
         let at = args.iter().position(|arg| arg == "--test").unwrap();
         assert_eq!(args[at + 1], "integration");
         assert_eq!(args.last().unwrap(), "test(=cost::the_topology_the_executor_detects)");
-        let args =
-            nextest_args(MEASUREMENTS.iter().find(|m| m.name == "composed-tick").unwrap().run);
+        let args = nextest_args(
+            MEASUREMENTS.iter().find(|m| m.name == "composed-tick").unwrap().run,
+            TARGET,
+        );
         assert_eq!(args.last().unwrap(), "test(=cost::composed::cost_of_the_composed_tick)");
+    }
+
+    /// A target `[test_targets]` keeps separate has its tests in its root, so their paths name
+    /// no module.
+    #[test]
+    fn a_measured_test_in_a_separate_target_is_named_in_its_root() {
+        let args =
+            nextest_args(test("lactose-asset", "crates/asset/tests/memory.rs", "a"), "memory");
+        let at = args.iter().position(|arg| arg == "--test").unwrap();
+        assert_eq!(args[at + 1], "memory");
+        assert_eq!(args.last().unwrap(), "test(=a)");
     }
 
     /// Review r1 of spike-net-file, M1: serde_json's default float parse is not correctly

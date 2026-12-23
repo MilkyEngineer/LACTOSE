@@ -17,6 +17,7 @@ use super::{
 use crate::client::{self, CLIENT, FixedRun, Judged};
 use crate::condition::{self, Evidence, Facts, Layout, Watch, Watched};
 use crate::measure::ClientBackend;
+use crate::test_targets::TARGET;
 use crate::vulkan;
 
 /// Writes the files of a run where nothing is said against it, and otherwise none: its figures
@@ -450,7 +451,7 @@ pub(super) fn run_scene_field(
     let shaders = devices.shaders(workspace)?;
     let dir = workspace.target_dir.join("measure").join(m.name);
     fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    build(workspace, &no_run(&nextest_args(m.run)))?;
+    build(workspace, &no_run(&nextest_args(m.run, TARGET)))?;
     let facts = Facts::read();
     let field = Field { workspace, options, machine, m, out, shaders, dir, facts };
     on_each(options, |backend| match backend {
@@ -481,7 +482,7 @@ impl Field<'_> {
     /// none, with no validator, the engine's shaders and `extra`.
     fn command(&self, run: Run, device: Option<&OnDevice>, extra: &[(&str, &Path)]) -> Command {
         let mut command = Command::new(&self.workspace.cargo);
-        command.args(nextest_args(run)).current_dir(&self.workspace.root);
+        command.args(nextest_args(run, TARGET)).current_dir(&self.workspace.root);
         match device {
             Some(device) => {
                 device.run.apply(&mut command);
@@ -508,7 +509,7 @@ impl Field<'_> {
     /// frame's own submit where both works held there, and otherwise in the bracket. With it
     /// the figures that say so, and why each of the layout's tests that failed did.
     fn layout(&self, device: &OnDevice) -> Result<(Layout, Rows, Vec<String>), String> {
-        build(self.workspace, &no_run(&nextest_args(timestamp_test(BRACKET_TESTS[0]))))?;
+        build(self.workspace, &no_run(&nextest_args(timestamp_test(BRACKET_TESTS[0]), TARGET)))?;
         layout_by(|test| {
             eprintln!("measure: {}'s {test}", device.setting.driver);
             capture(&mut self.command(timestamp_test(test), Some(device), &[]), |_, _| {})
@@ -574,7 +575,7 @@ impl Field<'_> {
         let mut shown = short_env(self.options);
         shown.push((SHADERS_VAR, shown_path(&self.workspace.root, &self.shaders)));
         shown.extend(extra.iter().map(|(name, _)| (*name, layout.name().to_owned())));
-        let ran = shell_line(&shown, "cargo", &nextest_args(self.m.run));
+        let ran = shell_line(&shown, "cargo", &nextest_args(self.m.run, TARGET));
         let mut header = header(self.options, self.machine, self.m, "release", workers, ran, load);
         header.variant = Some(backend.name());
         header.label = Some(field_label(backend, &self.facts.label()));

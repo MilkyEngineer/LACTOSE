@@ -87,5 +87,11 @@ lactose-rhi-null.workspace = true
 name = "integration"
 path = "tests/integration.rs"
 
+# A binary of its own ([test_targets] in tools/xtask/ci-policy.toml): its `#[global_allocator]`
+# would count every other test's allocations too in the package's one binary.
+[[test]]
+name = "memory"
+path = "tests/memory.rs"
+
 [lints]
 workspace = true
