@@ -9,18 +9,19 @@ use std::process::{Command, Stdio};
 use super::{
     Backend, Devices, Header, METAL_BACKEND, Machine, Measurement, OnDevice, Options, Record, Run,
     SHADERS_VAR, SHORT_VAR, Sampler, TRIANGLE_DEADLINE, WINDOWED, Workspace, build, build_client,
-    canary_binaries, capture, client_adapter, default_workers, device_rows, figures, header, held,
-    metal_canary, nextest_args, no_run, outcome_field, outcome_fields, outcome_figures,
-    pass_workers, read_file, run_canaries, shell_line, short_env, shown_path, validated_notes,
-    write,
+    canary_binaries, capture, client_adapter, default_workers, device_rows, figures, header,
+    header_stem, held, metal_canary, nextest_args, no_run, outcome_field, outcome_fields,
+    outcome_figures, pass_workers, read_file, run_canaries, shell_line, short_env, shown_path,
+    validated_notes, write,
 };
 use crate::client::{self, CLIENT, FixedRun, Judged};
-use crate::condition::{self, Evidence, Facts, Layout, Watch};
+use crate::condition::{self, Evidence, Facts, Layout, Watch, Watched};
 use crate::measure::ClientBackend;
 use crate::vulkan;
 
 /// Writes the files of a run where nothing is said against it, and otherwise none: its figures
-/// go to standard error, and every reason is the error.
+/// go to standard error, and every reason is the error, with each file of the run's name that
+/// stands from an earlier one.
 ///
 /// # Errors
 ///
@@ -38,7 +39,14 @@ fn write_or_refuse(
     for (name, value) in figures {
         eprintln!("measure: not recorded: {name} {value}");
     }
-    Err(format!("no file is written: {}", against.join("; ")))
+    let mut why = format!("no file is written: {}", against.join("; "));
+    for kind in ["md", "json"] {
+        let file = format!("{}.{kind}", header_stem(header));
+        if out.join(&file).exists() {
+            why.push_str(&format!("; {file} is an earlier run's"));
+        }
+    }
+    Err(why)
 }
 
 /// What the client's runs on one backend are made under, every validator it has on.
@@ -226,7 +234,7 @@ impl Client<'_> {
             judged.push((run, run.judge(chosen, &ended, under.metal())));
         }
         let load = sampler.stop();
-        let samples = watch.stop();
+        let samples = watch.stop().samples;
         let named = judged.iter().find_map(|(_, (_, _, ended))| client_adapter(&ended.text()));
         let Record { found, failures, output } = frame_record(canaries, &judged);
         let workers = default_workers(self.machine);
@@ -242,7 +250,8 @@ impl Client<'_> {
             "over `reduced` a pixel surely drawn or surely clear is the reference's exactly or the \
              run fails, and one within a quarter of a pixel of an edge is one of the colours that \
              meet there; over `walkers` a pixel within that margin is not compared, and another is \
-             the host's within the lit tolerance or the run fails"
+             the host's within 2 of 255 in each channel or the run fails; a walker's vertex is the \
+             host's within 32 units of position and 48 of normal"
                 .to_owned(),
         ));
         write_or_refuse(self.out, &header, &found, &output, &failures)
@@ -384,6 +393,31 @@ fn verdict(output: &str, work: &str) -> Result<(bool, String), String> {
     }
 }
 
+/// [`Field::layout`]'s answer, `run` giving a timestamp test's output, or why it failed.
+fn layout_by(
+    run: impl Fn(&'static str) -> Result<String, String>,
+) -> Result<(Layout, Rows, Vec<String>), String> {
+    let (mut both, mut rows) = (true, Rows::new());
+    for (work, test) in IN_SUBMIT_TESTS {
+        let (held, said) = verdict(&run(test)?, work)?;
+        both &= held;
+        rows.push((format!("layout.in_submit.{}", work.replace(' ', "_")), said));
+    }
+    if both {
+        return Ok((Layout::InSubmit, rows, Vec::new()));
+    }
+    let mut failures = Vec::new();
+    for test in BRACKET_TESTS {
+        let result = run(test);
+        let said = if result.is_ok() { "held" } else { "failed" };
+        rows.push((format!("layout.bracket.{test}"), said.to_owned()));
+        if let Err(why) = result {
+            failures.push(format!("the bracket does not hold under the driver: {test}: {why}"));
+        }
+    }
+    Ok((Layout::Bracket, rows, failures))
+}
+
 /// The frames that read no time, by scenario, of `found`: each figure `<scenario>.frames_untimed`.
 ///
 /// # Errors
@@ -475,29 +509,10 @@ impl Field<'_> {
     /// the figures that say so, and why each of the layout's tests that failed did.
     fn layout(&self, device: &OnDevice) -> Result<(Layout, Rows, Vec<String>), String> {
         build(self.workspace, &no_run(&nextest_args(timestamp_test(BRACKET_TESTS[0]))))?;
-        let run = |test| {
+        layout_by(|test| {
             eprintln!("measure: {}'s {test}", device.setting.driver);
             capture(&mut self.command(timestamp_test(test), Some(device), &[]), |_, _| {})
-        };
-        let (mut both, mut rows) = (true, Rows::new());
-        for (work, test) in IN_SUBMIT_TESTS {
-            let (held, said) = verdict(&run(test)?, work)?;
-            both &= held;
-            rows.push((format!("layout.in_submit.{}", work.replace(' ', "_")), said));
-        }
-        if both {
-            return Ok((Layout::InSubmit, rows, Vec::new()));
-        }
-        let mut failures = Vec::new();
-        for test in BRACKET_TESTS {
-            let result = run(test);
-            let said = if result.is_ok() { "held" } else { "failed" };
-            rows.push((format!("layout.bracket.{test}"), said.to_owned()));
-            if let Err(why) = result {
-                failures.push(format!("the bracket does not hold under the driver: {test}: {why}"));
-            }
-        }
-        Ok((Layout::Bracket, rows, failures))
+        })
     }
 
     /// The figures of the field's pipelines made with no cache and then from the cache that run
@@ -539,7 +554,7 @@ impl Field<'_> {
         let sampler = Sampler::start();
         let output = capture(&mut command, |_, _| {});
         let load = sampler.stop();
-        let samples = watch.stop();
+        let Watched { samples, parted } = watch.stop();
         let output = output?;
         let mut found = figures(&output)?;
         let untimed = untimed(&found)?;
@@ -564,8 +579,12 @@ impl Field<'_> {
         header.variant = Some(backend.name());
         header.label = Some(field_label(backend, &self.facts.label()));
         header.notes.extend(notes);
-        let evidence =
-            Evidence { samples: &samples, untimed: &untimed, layout_failures: &layout_failures };
+        let evidence = Evidence {
+            samples: &samples,
+            parted,
+            untimed: &untimed,
+            layout_failures: &layout_failures,
+        };
         let against = condition::trusted(&evidence).err().unwrap_or_default();
         write_or_refuse(self.out, &header, &found, &output, &against)
     }
@@ -625,9 +644,9 @@ const fn timed_in(layout: Layout) -> &'static str {
         }
         Layout::Bracket => {
             "bracket: two timestamps in submits of their own on either side of the frame's, each \
-             waiting on the one before, so a time holds the handoffs between the three. `floor` is \
-             a frame that clears the target and draws nothing, read so, and is never subtracted. \
-             An `idle` interval is from a frame's submit to the next one's less its time"
+             waiting on the one before, so a time holds the handoffs between the three and the \
+             host's submit of the frame. `floor` is a frame that clears the target and draws \
+             nothing, read so, and is never subtracted. An `idle` interval is from a frame's submit to the next one's less its time"
         }
     }
 }
@@ -767,13 +786,82 @@ mod tests {
         assert!(settled("early", &early).1.unwrap_err().contains("150 from the join"));
     }
 
+    /// A refused run's error names the files an earlier one of its name left, and leaves them.
+    #[test]
+    fn a_refusal_names_the_earlier_files_that_stand() {
+        let out = std::env::temp_dir().join(format!("xtask-frame-{}-stands", std::process::id()));
+        fs::create_dir_all(&out).unwrap();
+        let (header, figures) = (sample_header(), [("a".to_owned(), "1".to_owned())]);
+        let refuse = || write_or_refuse(&out, &header, &figures, "", &["hot".to_owned()]);
+        assert_eq!(refuse(), Err("no file is written: hot".to_owned()));
+        let written = write_or_refuse(&out, &header, &figures, "", &[]).unwrap();
+        let read = || written.iter().map(|file| fs::read(file).unwrap()).collect::<Vec<_>>();
+        let before = read();
+        let error = refuse().unwrap_err();
+        for file in &written {
+            let name = file.file_name().unwrap().to_str().unwrap();
+            assert!(error.contains(&format!("; {name} is an earlier run's")), "{error}");
+        }
+        assert_eq!(read(), before);
+        fs::remove_dir_all(&out).unwrap();
+    }
+
+    /// A backend that fails is the measurement's failure and keeps none after it from running.
+    #[test]
+    fn a_backend_that_fails_keeps_none_after_it_from_running() {
+        let options = super::super::parse(&["scene-500k"]).unwrap();
+        let asked = options.backends(cfg!(target_os = "macos"));
+        let mut ran = Vec::new();
+        let result = on_each(&options, |backend| {
+            ran.push(backend);
+            if ran.len() == 1 { Err("no device".to_owned()) } else { Ok(Vec::new()) }
+        });
+        assert_eq!(ran, asked);
+        assert_eq!(result, Err(format!("under {}: no device", asked[0].name())));
+        assert_eq!(on_each(&options, |_| Ok(vec![PathBuf::new()])).unwrap().len(), asked.len());
+    }
+
+    /// The layout is in-submit where both works held there, with no bracket run; else the
+    /// bracket, each of its failures against the file; and a test with no verdict is an error.
+    #[test]
+    fn a_layout_is_chosen_by_both_verdicts_and_a_failed_bracket_is_said() {
+        let said = |test: &str, held: [bool; 2]| {
+            let at = IN_SUBMIT_TESTS.iter().position(|(_, in_submit)| *in_submit == test)?;
+            let word = if held[at] { "held, 0" } else { "failed, 7" };
+            let rounds = "of 64 rounds outside the band, at most 1.75ms short";
+            Some(format!("in-submit verdict: {}: {word} {rounds}\n", IN_SUBMIT_TESTS[at].0))
+        };
+        let (layout, rows, failures) = layout_by(|test| {
+            Ok(said(test, [true; 2]).unwrap_or_else(|| panic!("{test} was not needed")))
+        })
+        .unwrap();
+        assert_eq!((layout, failures.len()), (Layout::InSubmit, 0));
+        let names: Vec<&str> = rows.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["layout.in_submit.dispatch", "layout.in_submit.render_pass"]);
+        assert!(rows.iter().all(|(_, said)| said.ends_with("at most 1.75ms short")), "{rows:?}");
+
+        for held in [[true, false], [false, true], [false; 2]] {
+            let (layout, rows, failures) =
+                layout_by(|test| Ok(said(test, held).unwrap_or_default())).unwrap();
+            assert_eq!((layout, rows.len(), failures.len()), (Layout::Bracket, 4, 0), "{held:?}");
+        }
+        let (layout, rows, failures) =
+            layout_by(|test| said(test, [false; 2]).ok_or_else(|| "it ended with 101".to_owned()))
+                .unwrap();
+        assert_eq!((layout, failures.len()), (Layout::Bracket, 2));
+        assert!(rows[2..].iter().all(|(_, said)| said == "failed"), "{rows:?}");
+        assert!(layout_by(|_| Ok("ok\n".to_owned())).is_err());
+        assert!(layout_by(|_| Err("it ended with 101".to_owned())).is_err());
+    }
+
     #[test]
     fn the_drivers_verdict_is_read_from_the_tests_own_line() {
         let first = "test device::t ... in-submit verdict: dispatch: held, 0 of 64 rounds outside \
-                     the band\nok\n";
-        let held = "held, 0 of 64 rounds outside the band".to_owned();
+                     the band, at most 1.75ms short\nok\n";
+        let held = "held, 0 of 64 rounds outside the band, at most 1.75ms short".to_owned();
         assert_eq!(verdict(first, "dispatch"), Ok((true, held)));
-        let failed = "in-submit verdict: render pass: failed, 1 of 64 rounds outside the band\n";
+        let failed = "in-submit verdict: render pass: failed, 1 of 64 rounds outside the band, at \
+                      most 95ms short\n";
         assert!(matches!(verdict(failed, "render pass"), Ok((false, _))));
         let none = "in-submit verdict: dispatch: failed, the queue keeps no valid bits\n";
         assert!(matches!(verdict(none, "dispatch"), Ok((false, _))));

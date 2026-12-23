@@ -59,11 +59,11 @@ pub struct GraphStats {
 /// ([`RenderGraph::record_lending`]).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum FrameEdge {
-    /// Before every command of the frame: the first encoder of its first submit, nothing yet
-    /// recorded into it.
+    /// Before every command the frame records for this queue: the first encoder of its first
+    /// submit, nothing yet recorded into it.
     First,
-    /// After every command of the frame: the last encoder of its last submit, the frame's
-    /// closing transitions recorded.
+    /// After every command the frame records for this queue: the last encoder of its last
+    /// submit, its closing transitions recorded.
     Last,
 }
 
@@ -477,14 +477,18 @@ impl RenderGraph {
 
     /// [`record`](Self::record), lending `lend` the encoder at each end of the frame, outside
     /// any pass: at [`FrameEdge::First`] once the encoders are made and before any job records,
-    /// and at [`FrameEdge::Last`] once every job has. It is for commands that bracket the whole
-    /// frame inside its own submits, such as a backend's timestamps, which a pass's recorder
-    /// cannot reach (`README.md`, "Recording").
+    /// and at [`FrameEdge::Last`] once every job has. It is for commands that bracket a
+    /// one-queue frame inside its own submits, such as a backend's timestamps, which a pass's
+    /// recorder cannot reach (`README.md`, "Recording"). Where a submit between the two is
+    /// another queue's, it may run before `First`'s commands: they bracket only the work of
+    /// their own queue.
     ///
     /// Both calls are made on the calling worker. `lend` leaves no pass open, resets no
-    /// encoder and names no resource of the frame: the plan does not know what it records, and
-    /// what it breaks the device refuses at `submit`. The plan, its key and its cache do not
-    /// depend on it, and the frame's own commands are those `record` records, in their order.
+    /// encoder and names no resource of the frame: the plan does not know what it records.
+    /// The device refuses a pass left open at `submit`; a reset at `Last` drops that encoder's
+    /// commands, and a transition of a frame's resource leaves the graph's state wrong, both
+    /// with no error. The plan, its key and its cache do not depend on `lend`, and the frame's
+    /// own commands are those `record` records, in their order.
     ///
     /// # Errors
     ///

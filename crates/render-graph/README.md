@@ -491,10 +491,13 @@ Three things these consumers must know that no signature shows:
   submit's first encoder at `FrameEdge::First`, after the encoders are made and before any job
   is forked, and its last submit's last encoder at `FrameEdge::Last`, after every job has
   finished and none breached. Both calls are on the calling worker and outside any pass, so a
-  backend's timestamps can bracket the whole frame inside its own submits (decision 5.17 of
-  the milestone 3 plan), its opening and closing transitions between them. The function leaves
-  no pass open, resets nothing and names no resource of the frame: the plan does not know what
-  it records.
+  backend's timestamps can bracket a one-queue frame inside its own submits (decision 5.17 of
+  the milestone 3 plan), its opening and closing transitions between them. Where a submit
+  between the two is another queue's, it may run before `First`'s commands: they bracket only
+  the work of their own queue. The function leaves no pass open, resets nothing and names no
+  resource of the frame: the plan does not know what it records. The device refuses a pass left
+  open at `submit`; a reset at `Last` drops that encoder's commands, and a transition of a
+  frame's resource leaves the graph's state wrong, both with no error.
 - Lending changes nothing else. The plan, its key and its cache do not depend on it, and the
   frame's commands are those `record` records, in the same order. An error of the function's
   is returned as it gave it, and frees the encoders as `record`'s own errors do; after one at

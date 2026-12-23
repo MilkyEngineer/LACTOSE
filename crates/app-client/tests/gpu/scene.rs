@@ -20,9 +20,11 @@
 //! - on Metal in the band's loop, [`filled`](crate::shared::filled::filled), each frame's time
 //!   from its first command buffer's start to its last's end;
 //! - under Vulkan by two of `lactose-rhi-vulkan`'s timestamps ([`Layout`]), the ten seconds
-//!   back to back. The bracket reads the frame with the queue's handoffs between its three
-//!   submits, which `floor`, a frame that clears the target and draws nothing, reads by
-//!   itself in the same layout.
+//!   back to back. The bracket reads the frame with what lies between its three submits: the
+//!   queue's handoffs, and the host's latch and submit of the frame, made after the first
+//!   timestamp's submit. `floor`, a frame that clears the target and draws nothing, is read in
+//!   the same layout. Its submit is shorter, so it is no measure of what the bracket adds to a
+//!   loaded frame.
 //!
 //! After the last timed frame the renderer's own counts give the cull's high-water marks
 //! ([`marks`]).
@@ -751,6 +753,9 @@ fn report(name: &str, serial: &Serial) -> usize {
     figure(&format!("{name}.warmed"), warmed);
     figure(&format!("{name}.frames_timed"), times.len());
     figure(&format!("{name}.frames_untimed"), untimed);
+    // Every time in the frames' order: a quantile does not say how many frames were slow, or when.
+    let every: Vec<String> = times.iter().map(|time| format!("{time:.3}")).collect();
+    figure(&format!("{name}.gpu_ms"), format!("[{}]", every.join(", ")));
     let quantiles = |part: &str, values: &[f64], at: &[(&str, f64)]| {
         let mut values = values.to_vec();
         values.sort_by(f64::total_cmp);

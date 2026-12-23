@@ -11,7 +11,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::measure::command_output;
 
@@ -24,6 +24,10 @@ pub const UNREAD: &str = "unread";
 
 /// How often a discrete GPU is sampled through a run.
 const PERIOD: Duration = Duration::from_secs(5);
+
+/// How far the wall clock may part from the steady one over a run. More is a machine that slept
+/// through a part of it, or a clock set by hand or by its time server, and either refuses.
+const PARTED: Duration = Duration::from_secs(2);
 
 /// The fields `nvidia-smi` is asked for, in [`NvidiaGpu`]'s order.
 const NVIDIA_FIELDS: &str = "name,driver_version,memory.total,power.default_limit,power.limit,\
@@ -93,6 +97,8 @@ impl Layout {
 pub struct Evidence<'a> {
     /// The machine's samples, in order, the first from before the run.
     pub samples: &'a [Sample],
+    /// How far the wall clock parted from the steady one over the run ([`Watched::parted`]).
+    pub parted: Duration,
     /// The frames that read no time, by scenario: on Metal those another submit's interval
     /// overlapped, under Vulkan those whose timestamps the queue did not keep.
     pub untimed: &'a [(String, u64)],
@@ -102,13 +108,14 @@ pub struct Evidence<'a> {
 }
 
 /// Whether a file may be written of a run that rests on `evidence`: `Ok`, or every reason it may
-/// not. A cap active at the first sample and unchanged since is no reason, and the header states
-/// it; one whose value moved is a cap the first sample did not show.
+/// not. A cap active at the first sample and unchanged since is no reason, a low-power mode among
+/// them, and the header states it; one whose value moved is a cap the first sample did not show.
 ///
 /// # Errors
 ///
 /// A sample is missing or unreadable, or shows the battery; a sample after the first shows a cap
-/// the first did not; a frame read no time; a timestamp test did not hold.
+/// the first did not; the machine slept or its clock was set; a frame read no time; a timestamp
+/// test did not hold.
 pub fn trusted(evidence: &Evidence<'_>) -> Result<(), Vec<String>> {
     let mut reasons = Vec::new();
     let Some((first, later)) = evidence.samples.split_first() else {
@@ -133,6 +140,13 @@ pub fn trusted(evidence: &Evidence<'_>) -> Result<(), Vec<String>> {
                 reasons.push(format!("{}: {cap}, which was not active at the start", sample.at));
             }
         }
+    }
+    if evidence.parted > PARTED {
+        reasons.push(format!(
+            "the wall clock and the steady one parted by {:.1} s over the run: the machine slept, \
+             or its clock was set",
+            evidence.parted.as_secs_f64()
+        ));
     }
     for (scenario, frames) in evidence.untimed.iter().filter(|(_, frames)| *frames > 0) {
         reasons.push(format!(
@@ -551,7 +565,8 @@ impl NvidiaGpu {
     }
 
     /// The caps of its power or heat that hold its clocks, or why they are not known: a reason
-    /// outside those `nvml.h` names is an error.
+    /// outside those `nvml.h` names is an error. The power cap is named with the limit it holds
+    /// the GPU to, so that a limit that moves under it is another cap to [`trusted`].
     fn caps(&self) -> Result<Vec<String>, String> {
         let bits = self.bits()?;
         let known = NVIDIA_CAPS.iter().fold(NVIDIA_OTHER, |known, (bit, _)| known | bit);
@@ -559,7 +574,12 @@ impl NvidiaGpu {
             return Err(format!("`nvidia-smi` gives a reason not known: `{}`", self.reasons));
         }
         let active = NVIDIA_CAPS.iter().filter(|(bit, _)| bits & bit != 0);
-        Ok(active.map(|(_, name)| (*name).to_owned()).collect())
+        Ok(active
+            .map(|(bit, name)| match bit {
+                0x04 => format!("{name} at {} W", self.limit),
+                _ => (*name).to_owned(),
+            })
+            .collect())
     }
 
     /// Its state for the header. A draw read while the GPU is idle is the query waking it, and
@@ -568,8 +588,12 @@ impl NvidiaGpu {
         let idle = self.bits().is_ok_and(|bits| bits & 0x01 != 0);
         let draw = if idle { String::new() } else { format!("{} W, ", self.draw) };
         format!(
-            "{draw}{} MHz graphics, {} MHz memory, {}, {} C",
-            self.graphics_clock, self.memory_clock, self.performance_state, self.temperature
+            "{draw}limit {} W, {} MHz graphics, {} MHz memory, {}, {} C",
+            self.limit,
+            self.graphics_clock,
+            self.memory_clock,
+            self.performance_state,
+            self.temperature
         )
     }
 }
@@ -585,14 +609,34 @@ fn nvidia_smi() -> Result<NvidiaGpu, String> {
 /// GPU is discrete, and one after. A Mac is not sampled through the run: its GPU shares the
 /// machine with the sampler.
 pub struct Watch {
+    /// The start by both clocks. `Instant` leaves out the time a Mac sleeps, so a run's own
+    /// timings show nothing of a sleep and only the wall clock does. Where a system's `Instant`
+    /// counts a sleep, the two show a clock that was set and nothing else.
+    started: (SystemTime, Instant),
     before: Sample,
     through: Option<(thread::JoinHandle<Vec<Sample>>, Arc<AtomicBool>)>,
+}
+
+/// What a [`Watch`] saw of its run.
+#[derive(Debug)]
+pub struct Watched {
+    /// Every sample in order, from before the run to after it.
+    pub samples: Vec<Sample>,
+    /// How far the wall clock parted from the steady one over the run, either way.
+    pub parted: Duration,
+}
+
+/// How far a wall clock that went from `from` to `to` parted from the `steady` time between them,
+/// either way: one set back may end before it began.
+fn parted(from: SystemTime, to: SystemTime, steady: Duration) -> Duration {
+    to.duration_since(from + steady).unwrap_or_else(|before| before.duration())
 }
 
 impl Watch {
     /// The first sample taken, and the sampling through the run started.
     #[must_use]
     pub fn start() -> Self {
+        let started = (SystemTime::now(), Instant::now());
         let before = sample("before");
         let through = (!cfg!(target_os = "macos")).then(|| {
             let stop = Arc::new(AtomicBool::new(false));
@@ -610,12 +654,17 @@ impl Watch {
             });
             (thread, stop)
         });
-        Self { before, through }
+        Self { started, before, through }
     }
 
-    /// Every sample in order, the last taken now.
+    /// What was seen of the run, its last sample taken now.
     #[must_use]
-    pub fn stop(self) -> Vec<Sample> {
+    pub fn stop(self) -> Watched {
+        self.ended(|| sample("after"))
+    }
+
+    /// [`stop`](Self::stop), the last sample `after`'s, taken once the sampler has ended.
+    fn ended(self, after: impl FnOnce() -> Sample) -> Watched {
         let mut samples = vec![self.before];
         if let Some((thread, stop)) = self.through {
             stop.store(true, Ordering::Release);
@@ -630,8 +679,9 @@ impl Watch {
                 }),
             }
         }
-        samples.push(sample("after"));
-        samples
+        samples.push(after());
+        let (wall, steady) = self.started;
+        Watched { samples, parted: parted(wall, SystemTime::now(), steady.elapsed()) }
     }
 }
 
@@ -659,7 +709,20 @@ mod tests {
     }
 
     fn judged(samples: &[Sample]) -> Result<(), Vec<String>> {
-        trusted(&Evidence { samples, untimed: &[], layout_failures: &[] })
+        trusted(&Evidence { samples, ..CALM_RUN })
+    }
+
+    /// The evidence of a run nothing is said against, but for its samples.
+    const CALM_RUN: Evidence<'static> =
+        Evidence { samples: &[], parted: Duration::ZERO, untimed: &[], layout_failures: &[] };
+
+    /// A sample of the machine of [`LOADED`]'s GPU on the mains, its limit `limit` and its
+    /// clocks held for `reasons`.
+    fn laptop(at: &str, limit: &str, reasons: u64) -> Sample {
+        let reasons = format!("{reasons:#018x}");
+        let text = LOADED.replace("85.00", limit).replace("0x0000000000000004", &reasons);
+        let online = Ok("Online".to_owned());
+        discrete_sample(at, online, Ok(String::new()), NvidiaGpu::parse(&text))
     }
 
     #[test]
@@ -724,12 +787,15 @@ mod tests {
     #[test]
     fn a_discrete_gpu_s_report_gives_its_limits_its_state_and_its_caps() {
         let gpu = NvidiaGpu::parse(LOADED).unwrap();
-        assert_eq!(gpu.caps(), Ok(vec!["software power cap".to_owned()]));
-        assert_eq!(gpu.state(), "84.10 W, 2100 MHz graphics, 8001 MHz memory, P0, 71 C");
+        assert_eq!(gpu.caps(), Ok(vec!["software power cap at 85.00 W".to_owned()]));
+        assert_eq!(
+            gpu.state(),
+            "84.10 W, limit 85.00 W, 2100 MHz graphics, 8001 MHz memory, P0, 71 C"
+        );
         let with = |reasons: &str| NvidiaGpu { reasons: reasons.to_owned(), ..gpu.clone() };
         // At idle the draw is the query's own.
         assert_eq!(with("0x0000000000000001").caps(), Ok(Vec::new()));
-        assert!(!with("0x0000000000000001").state().contains(" W"));
+        assert!(with("0x0000000000000001").state().starts_with("limit 85.00 W, 2100 MHz"));
         assert_eq!(with("0x0000000000000068").caps().unwrap().len(), 3);
         // A reason not known, one not given and another shape of answer are errors.
         assert!(with("0x0000000000000200").caps().is_err());
@@ -779,18 +845,116 @@ mod tests {
         // A frame with no time, and a layout whose test failed.
         let untimed = [("far".to_owned(), 0), ("near".to_owned(), 1)];
         let failures = ["the bracket's render pass test failed".to_owned()];
-        let evidence = Evidence { samples: &calm, untimed: &untimed, layout_failures: &[] };
+        let evidence = Evidence { samples: &calm, untimed: &untimed, ..CALM_RUN };
         let refused = trusted(&evidence).unwrap_err();
         assert_eq!(refused.len(), 1, "{refused:?}");
         assert!(refused[0].starts_with("near: 1 frame(s) read no time"));
-        let evidence = Evidence { samples: &calm, untimed: &[], layout_failures: &failures };
+        let evidence = Evidence { samples: &calm, layout_failures: &failures, ..CALM_RUN };
         assert_eq!(trusted(&evidence).unwrap_err(), failures);
         let all = Evidence {
             samples: &[on_battery("before"), mac("after", &hot)],
+            parted: Duration::from_secs(60),
             untimed: &untimed,
             layout_failures: &failures,
         };
-        assert_eq!(trusted(&all).unwrap_err().len(), 4);
+        assert_eq!(trusted(&all).unwrap_err().len(), 5);
+    }
+
+    #[test]
+    fn a_low_power_mode_on_from_the_start_is_stated_and_one_that_came_on_refuses() {
+        let set = |at: &str, on| mac_sample(at, Ok(MAINS.into()), thermal_caps(CALM, 8), Ok(on));
+        let from_the_start = [set("before", true), set("after", true)];
+        assert_eq!(judged(&from_the_start), Ok(()));
+        let stated = rows(&from_the_start);
+        assert_eq!(stated[1].1, "low-power mode, at each of 2 samples");
+        assert_eq!(stated[2].1, "low-power mode on, at each of 2 samples");
+        assert_eq!(
+            judged(&[set("before", false), set("after", true)]).unwrap_err(),
+            ["after: low-power mode, which was not active at the start"]
+        );
+    }
+
+    /// A discrete GPU's samples through a run: a cap that came, a limit that moved under the
+    /// cap, one that moved with none, and a sample `nvidia-smi` did not give.
+    #[test]
+    fn a_discrete_gpu_s_samples_refuse_a_cap_that_came_and_a_limit_that_moved_under_one() {
+        let (idle, power, slowdown) = (0x01, 0x04, 0x08);
+        let calm = [laptop("before", "85.00", idle), laptop("5 s", "85.00", 0)];
+        assert_eq!(judged(&calm), Ok(()));
+        let held = ["before", "5 s", "after"].map(|at| laptop(at, "85.00", power));
+        assert_eq!(judged(&held), Ok(()));
+        assert_eq!(rows(&held)[1].1, "software power cap at 85.00 W, at each of 3 samples");
+
+        let came = [calm[0].clone(), laptop("5 s", "85.00", slowdown), laptop("after", "85.00", 0)];
+        assert_eq!(
+            judged(&came).unwrap_err(),
+            ["5 s: hardware slowdown, which was not active at the start"]
+        );
+        let fell = [held[0].clone(), laptop("5 s", "40.00", power), held[2].clone()];
+        assert_eq!(
+            judged(&fell).unwrap_err(),
+            ["5 s: software power cap at 40.00 W, which was not active at the start"]
+        );
+        // With no cap active the limit holds nothing, and each sample's is stated.
+        let moved = [laptop("before", "85.00", 0), laptop("after", "40.00", 0)];
+        assert_eq!(judged(&moved), Ok(()));
+        let stated = &rows(&moved)[2].1;
+        assert!(stated.contains("before: Windows power mode balanced, 84.10 W, limit 85.00 W"));
+        assert!(stated.contains("after: Windows power mode balanced, 84.10 W, limit 40.00 W"));
+
+        let silent = |at: &str| {
+            let failed = Err("`nvidia-smi` could not be run".to_owned());
+            discrete_sample(at, Ok("Online".to_owned()), Ok(String::new()), failed)
+        };
+        assert_eq!(judged(&[calm[0].clone(), silent("after")]).unwrap_err().len(), 1);
+        assert_eq!(judged(&[silent("before"), calm[1].clone()]).unwrap_err().len(), 1);
+    }
+
+    /// A machine that slept, and a clock set forward or back, refuse; a run's own seconds and a
+    /// time server's slew do not.
+    #[test]
+    fn a_run_the_two_clocks_part_over_is_refused() {
+        let (minute, from) = (Duration::from_secs(60), SystemTime::UNIX_EPOCH + PERIOD * 100);
+        assert_eq!(parted(from, from + minute, minute), Duration::ZERO);
+        assert_eq!(parted(from, from + minute * 3, minute), minute * 2);
+        assert_eq!(parted(from, from - minute, minute), minute * 2);
+
+        let calm = [mac("before", CALM), mac("after", CALM)];
+        let after = |parted| trusted(&Evidence { samples: &calm, parted, ..CALM_RUN });
+        assert_eq!(after(Duration::from_millis(1900)), Ok(()));
+        let refused = after(Duration::from_millis(2100)).unwrap_err();
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        assert!(refused[0].contains("parted by 2.1 s over the run"), "{refused:?}");
+    }
+
+    /// The watch gives its own clocks' parting, and a sampler that ended early is a sample that
+    /// could not be read. The last sample is told: a process spawned here would hold a copy of
+    /// the locks `heavy`'s tests drop beside this one.
+    #[test]
+    fn a_sampler_that_ended_early_and_a_sleep_reach_what_the_watch_gives() {
+        let began = SystemTime::now() - Duration::from_secs(3600);
+        let sampler = thread::spawn(|| -> Vec<Sample> { panic!("the test's own") });
+        let watched = Watch {
+            started: (began, Instant::now()),
+            before: mac("before", CALM),
+            through: Some((sampler, Arc::new(AtomicBool::new(false)))),
+        }
+        .ended(|| mac("after", CALM));
+        assert!(watched.parted > PARTED, "{:?}", watched.parted);
+        let at: Vec<&str> = watched.samples.iter().map(|sample| sample.at.as_str()).collect();
+        assert_eq!(at, ["before", "through", "after"]);
+        let refused = judged(&watched.samples).unwrap_err();
+        assert_eq!(refused.len(), 2, "{refused:?}");
+        assert!(refused.iter().all(|why| why.starts_with("through: ")), "{refused:?}");
+    }
+
+    /// No state is read on Linux, so no run there may be relied on.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_run_on_linux_is_refused() {
+        let refused = judged(&[sample("before"), sample("after")]).unwrap_err();
+        assert_eq!(refused.len(), 4, "{refused:?}");
+        assert!(refused.iter().all(|why| why.contains("this system's is not read")));
     }
 
     #[test]

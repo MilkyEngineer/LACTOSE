@@ -310,6 +310,9 @@ fn memoryless_frame(set: Capabilities) -> [Option<TransientMemory>; 2] {
         );
         let compiled = graph.compile(decl).expect("a plan");
         let memory = [depth_image, local].map(|image| compiled.plan().transient(image));
+        // A block is made for what is placed, and none where nothing is.
+        let placed = memory.iter().any(|m| matches!(m, Some(TransientMemory::Placed { .. })));
+        assert_eq!(compiled.plan().block_bytes().is_empty(), !placed, "{memory:?}");
         let recorded = graph.record(compiled, ctx).expect("a recorded frame");
         let point = graph.submit(recorded).expect("null accepts the frame");
         reached(&**graph.device(), point);

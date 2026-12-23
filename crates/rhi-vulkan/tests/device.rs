@@ -1486,26 +1486,67 @@ fn timestamps_in_submits_around_a_lagging_render_pass_read_its_lag() {
     assert_eq!(sink.count(), 0, "{:?}", sink.texts());
 }
 
+/// The most a round of [`in_submit`] may read under its time on the host. The band alone lets
+/// 22 ms of a round of 100 ms go unread where a frame's budget is 2 to 4 ms, and MoltenVK read
+/// rounds of a render pass a tenth short inside it. A round read right was at most 1.8 ms short
+/// on an M1 with nothing else running, the host's submit and its wake from the wait. A loaded
+/// host wakes later and fails a driver that read the work right (`README.md`, "Timestamps"),
+/// which is then read in the bracket: that overstates a frame and never understates it.
+const SHORT: Duration = Duration::from_millis(3);
+
+/// Whether [`in_submit`] takes `gpu`, a round's time between two timestamps of its own submit,
+/// for `host`, its time on the host: in [`within_the_lag`]'s band and no more than [`SHORT`]
+/// under it; or why not.
+fn read_in_submit(gpu: Duration, host: Duration) -> Result<(), String> {
+    in_the_band(gpu, host)?;
+    let short = host.saturating_sub(gpu);
+    if short > SHORT {
+        return Err(format!("{gpu:?} on the GPU, {short:?} short of the host's {host:?}"));
+    }
+    Ok(())
+}
+
+/// The in-submit judgment on told rounds: one that reads a tenth of its work short is inside the
+/// bracket's band and no reading of a frame.
+#[test]
+fn a_round_read_more_than_3_ms_short_in_its_submit_is_outside() {
+    let ms = |tenths: u64| Duration::from_micros(100 * tenths);
+    let host = ms(1000);
+    for held in [1000, 990, 971, 970] {
+        assert_eq!(read_in_submit(ms(held), host), Ok(()), "{held}");
+    }
+    for outside in [969, 900, 790, 750, 1] {
+        assert!(read_in_submit(ms(outside), host).is_err(), "{outside}");
+    }
+    assert_eq!(in_the_band(ms(900), host), Ok(()), "the bracket's band is the wider");
+    // Longer than the host's, and a round too short for the band to tell a quarter.
+    assert!(read_in_submit(ms(1001), host).is_err());
+    assert!(read_in_submit(ms(300), ms(300)).is_err());
+}
+
 /// Both timestamps of a pair in the submit that holds the work between them, in its own
 /// encoder, over 64 rounds of about 100 ms ([`PASS`]): `record` records `rounds` of the work.
 /// Prints each round and then the driver's verdict on `work` in that layout, which
 /// `cargo xtask measure` reads:
 ///
 /// ```text
-/// in-submit verdict: dispatch: held, 0 of 64 rounds outside the band
-/// in-submit verdict: render pass: failed, 3 of 64 rounds outside the band
+/// in-submit verdict: dispatch: held, 0 of 64 rounds outside the band, at most 1.2ms short
+/// in-submit verdict: render pass: failed, 3 of 64 rounds outside the band, at most 99.8ms short
 /// ```
 ///
-/// It held only where every round is in [`within_the_lag`]'s band, a round too short to tell
-/// counted outside. A driver that fails is read in the bracket instead (decision 5.17 of the
-/// milestone 3 plan), so a failure is a verdict and fails no test: both M1 drivers may latch
-/// a timestamp at a Metal pass boundary near its write. A layer's message still fails it.
+/// It held only where [`read_in_submit`] takes every round, a round too short to tell counted
+/// outside. The last figure is the most any round read under its time on the host: a driver
+/// short by less than [`SHORT`] in every round holds, so a reader of the verdict reads that
+/// figure beside a frame's budget. A driver that fails is read in the bracket instead (decision
+/// 5.17 of the milestone 3 plan), so a failure is a verdict and fails no test: both M1 drivers
+/// may latch a timestamp at a Metal pass boundary near its write. A layer's message still fails
+/// it.
 fn in_submit(work: &str, device: &VulkanDevice, lag: Lag, record: impl Fn(&mut dyn Encoder, u32)) {
-    // Under MoltenVK with no validator about one round in ten of the render pass's latches
+    // Under MoltenVK with no validator one round in five to ten of the render pass's latches
     // early: 16 rounds pass one run in four, and a measurement's layout would be luck.
     const ROUNDS: usize = 64;
     let stamps = device.create_timestamps(QueueRole::Graphics, 2).expect("a timestamp pool");
-    let mut outside = 0;
+    let (mut outside, mut greatest) = (0, Duration::ZERO);
     for round in 0..ROUNDS {
         let mut encoder =
             device.create_encoder(QueueRole::Graphics, "in-submit").expect("an encoder");
@@ -1522,7 +1563,8 @@ fn in_submit(work: &str, device: &VulkanDevice, lag: Lag, record: impl Fn(&mut d
             panic!("round {round}: the written timestamps did not both read: {read:?}");
         };
         let gpu = stamps.elapsed(start, end);
-        let judged = in_the_band(gpu, host);
+        let judged = read_in_submit(gpu, host);
+        greatest = greatest.max(host.saturating_sub(gpu));
         outside += usize::from(judged.is_err());
         eprintln!(
             "round {round}: {gpu:?} on the GPU and {host:?} on the host{}",
@@ -1530,7 +1572,9 @@ fn in_submit(work: &str, device: &VulkanDevice, lag: Lag, record: impl Fn(&mut d
         );
     }
     let verdict = if outside == 0 { "held" } else { "failed" };
-    println!("in-submit verdict: {work}: {verdict}, {outside} of {ROUNDS} rounds outside the band");
+    let rounds =
+        format!("{outside} of {ROUNDS} rounds outside the band, at most {greatest:?} short");
+    println!("in-submit verdict: {work}: {verdict}, {rounds}");
 }
 
 /// The driver's verdict on both timestamps inside a lagging dispatch's own submit

@@ -105,36 +105,45 @@ It runs on native Metal as well as under the Vulkan drivers. With neither `--bac
 `--driver` it runs on macOS on Metal first, then under MoltenVK and KosmicKrisp, each backend's
 files named and headed for it (`scene-frame-metal-<machine>-<date>`). `--backend metal` runs it
 there alone, on the system's default device, and is refused off macOS, beside `--driver` or
-`--adapter`, which name a Vulkan device, and for a measurement with no Metal run.
+`--adapter`, which name a Vulkan device, and for a measurement with no Metal run. `--adapter` alone
+names a Vulkan device, so it leaves Metal out.
 
 `scene-500k` reads the GPU's time for the frame of `field-500k` at each of three stations, on the
-backends and in the order `scene-frame` runs on, with no validator. Before a Vulkan driver's
-frames, `lactose-rhi-vulkan`'s timestamp tests give the driver's verdict (decision 5.17 of the
-milestone 3 plan): one that holds both writes inside a lagging dispatch's submit and inside a
-lagging render pass's is read so, and any other in the bracket, each write in a submit of its own;
-`layout.*` holds what each test said. On Metal a time is the interval from the GPU's start on the
-frame's first command buffer to its end on the last. A frame that clears the target and draws
-nothing is read in the same layout beside a Vulkan driver's (`floor.*`), and is never subtracted.
-What a time holds, and what an `idle` interval does, is the header's **Timed in** row. The field's
-pipelines are made first, in two processes: with no cache, and from the cache the first wrote.
-Under MoltenVK and KosmicKrisp a file's first line says that it is read against no criterion.
+backends and in the order `scene-frame` runs on, with no validator. Before a Vulkan driver's frames,
+`lactose-rhi-vulkan`'s timestamp tests give the driver's verdict (decision 5.17 of the milestone 3
+plan): one that holds both writes inside a lagging dispatch's submit and inside a lagging render
+pass's is read so, and any other in the bracket, each write in a submit of its own; `layout.*` holds
+what each test said. An in-submit test fails a driver that reads any round of its work more than 3
+ms short of the host's time, and says the most any round was short: a driver short by less in every
+round holds, so a file read in-submit is read with that figure beside its threshold. On Metal a time
+is the interval from the GPU's start on the frame's first command buffer to its end on the last. A
+frame that clears the target and draws nothing is read in the same layout beside a Vulkan driver's
+(`floor.*`), and is never subtracted. What a time holds, and what an `idle` interval does, is the
+header's **Timed in** row. The field's pipelines are made first, in two processes: with no cache,
+and from the cache the first wrote. Cold is cold in the engine's cache alone: what the driver or the
+system keeps, such as Metal's per-user shader cache, lies below it unseen, so a cold time may be a
+warm one. `<station>.<light>.gpu_ms` is every timed frame's time in the frames' order. Under
+MoltenVK and KosmicKrisp a file's first line says that it is read against no criterion.
 
 **`scene-500k` writes no file where its reading can't be trusted**, and says why: a machine on
-battery or in a low-power mode, a sample of either that could not be read, a discrete GPU whose caps
-of power or heat changed after the first sample, a frame that read no time (on Metal, one another
+battery, a sample of its power or its heat that could not be read, a cap of power or heat the first
+sample did not show (one there from the start, a low-power mode among them, is stated and not
+refused, and so is the load), a machine that slept or whose clock was set during the run (the wall
+clock and the steady one parting by more than 2 s), a frame that read no time (on Metal, one another
 submit's interval overlapped), or a driver whose bracket does not hold either. A reading that misses
-its threshold is written.
+its threshold is written. A refusal leaves an earlier run's files of the same name where they are,
+and names them.
 
-The header of a milestone 3 file adds what a GPU's figure is read beside (`docs/plans/milestone-3.md`,
-section 4): the machine's memory, the GPU's dedicated memory (none on an Apple part, whose memory is
-unified), an Apple GPU's core count, a discrete GPU's power limits, driver, maker's performance mode
-and which GPU drives the panel; and the state the run was made in, the power source, the active caps
-of power and heat, the low-power mode, and a discrete GPU's draw, clocks, performance state and
-temperature, sampled before and after it and, on a discrete GPU, every five seconds through it. A
-fact that cannot be read is `unread`, never a guess. The maker's mode is read in the maker's own
-tool alone, and `LACTOSE_MEASURE_MAKER_MODE=<name>` gives it. The first line names an Apple part's
-core count and memory, or says that a discrete GPU is a stand-in, with the part and its power
-limit.
+The header of a milestone 3 file adds what a GPU's figure is read beside
+(`docs/plans/milestone-3.md`, section 4): the machine's memory, the GPU's dedicated memory (none on
+an Apple part, whose memory is unified), an Apple GPU's core count, a discrete GPU's power limits,
+driver, maker's performance mode and which GPU drives the panel; and the state the run was made in,
+the power source, the active caps of power and heat, the low-power mode, and a discrete GPU's draw,
+power limit, clocks, performance state and temperature, sampled before and after it and, on a
+discrete GPU, every five seconds through it. A fact that cannot be read is `unread`, never a guess.
+The maker's mode is read in the maker's own tool alone, and `LACTOSE_MEASURE_MAKER_MODE=<name>`
+gives it. The first line names an Apple part's core count and memory, or says that a discrete GPU is
+a stand-in, with the part and its power limit.
 
 `rhi-conformance` is criterion 2's record, not a measurement of time: it runs the gate's Vulkan
 step, `cargo xtask gpu --only vulkan`, on the host's drivers as `gpu-cost` does, and again under
