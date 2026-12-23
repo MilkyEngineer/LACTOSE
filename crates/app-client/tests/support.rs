@@ -1,8 +1,9 @@
 //! What the null runs share: a null device with the window's stand-in, the shaders null
 //! takes, a swapchain and a device that watch what is asked of them, and the bounded waits.
 //!
-//! Every wait of a test is bounded at [`WAIT_BOUND`] by a clock that is no worker's, a thread
-//! of the test's own, and fails past it with a message naming what never arrived.
+//! Every wait of a test is bounded by a clock that is no worker's, a thread of the test's own,
+//! and fails past it with a message naming what never arrived: at [`WAIT_BOUND`], or at
+//! [`LOADS_BOUND`] for a step that waits its regions' loads out.
 
 mod work;
 
@@ -14,6 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
+use lactose_app::SETTLE_LIMIT;
 use lactose_app_client::{ClientScene, CookedPair, CookedShaders, INSTANCES, SceneStages};
 use lactose_core::{Error, ErrorKind, Result};
 use lactose_renderer::{SceneDesc, Target, shader};
@@ -32,8 +34,13 @@ use lactose_terrain::TerrainPush;
 
 pub use work::Work;
 
-/// The bound of every wait.
+/// The bound of every wait but those [`LOADS_BOUND`] is for.
 pub const WAIT_BOUND: Duration = Duration::from_secs(10);
+
+/// The bound of a step that waits its regions' loads out, as one under `StreamPace::Lockstep`
+/// may. The engine ends that wait itself at [`SETTLE_LIMIT`], with an error that names each
+/// region and what its load waits on: a bound no longer than that limit hides the error.
+pub const LOADS_BOUND: Duration = SETTLE_LIMIT.saturating_add(WAIT_BOUND);
 
 pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -694,6 +701,16 @@ impl<W: Future> Future for Bounded<W> {
 /// `wait`, driven by `Executor::block_on` on the calling thread, within [`WAIT_BOUND`],
 /// kept by a thread of the test's own; past the bound the test fails naming `what`.
 pub fn bounded<W: Future>(executor: &Executor, wait: W, what: &str) -> W::Output {
+    bounded_by(WAIT_BOUND, executor, wait, what)
+}
+
+/// [`bounded`] within `bound`.
+pub fn bounded_by<W: Future>(
+    bound: Duration,
+    executor: &Executor,
+    wait: W,
+    what: &str,
+) -> W::Output {
     let expiry = Arc::new(Expiry { passed: AtomicBool::new(false), waker: Mutex::new(None) });
     let (resolved, ended) = mpsc::channel::<()>();
     let keeper = {
@@ -701,7 +718,7 @@ pub fn bounded<W: Future>(executor: &Executor, wait: W, what: &str) -> W::Output
         std::thread::Builder::new()
             .name("wait-bound".to_owned())
             .spawn(move || {
-                if ended.recv_timeout(WAIT_BOUND) == Err(mpsc::RecvTimeoutError::Timeout) {
+                if ended.recv_timeout(bound) == Err(mpsc::RecvTimeoutError::Timeout) {
                     expiry.passed.store(true, Ordering::Release);
                     if let Some(waker) = lock(&expiry.waker).take() {
                         waker.wake();

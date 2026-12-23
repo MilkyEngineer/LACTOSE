@@ -57,8 +57,8 @@ use crate::null::{E1, layouts, name, workers};
 use crate::packs::{ground, held, region_at};
 use crate::scene_turns::{Cell, capacities, content, cooked_scene, directory, pinned};
 use crate::support::{
-    SCENE_LEAST, Said, Watch, Watched, WatchedDevice, bounded, client_scene, lock, null_device_to,
-    null_shaders, warnings,
+    LOADS_BOUND, SCENE_LEAST, Said, WAIT_BOUND, Watch, Watched, WatchedDevice, bounded, bounded_by,
+    client_scene, lock, null_device_to, null_shaders, warnings,
 };
 use crate::walk;
 
@@ -165,6 +165,9 @@ struct Recovering {
     frames: Option<Frames>,
     input: Arc<LatestSample>,
     barrier: PresentBarrier,
+    /// A step's bound and what its message names. In lockstep any step may wait for loads, so
+    /// each has [`LOADS_BOUND`].
+    step_bound: (Duration, &'static str),
     start: Instant,
     steps: u32,
 }
@@ -201,6 +204,10 @@ impl Recovering {
         play: Play,
         readback: Option<Extent>,
     ) -> Self {
+        let step_bound = match play.world.stream.pace {
+            StreamPace::Lockstep => (LOADS_BOUND, "a step that waits its regions' loads out"),
+            StreamPace::Free => (WAIT_BOUND, "a step"),
+        };
         let (device, swapchain) = devices.first().expect("the first device");
         let platform = Arc::clone(executor.platform());
         let wired = wire(
@@ -228,6 +235,7 @@ impl Recovering {
             frames: Some(frames),
             input,
             barrier,
+            step_bound,
             start: Instant::now(),
             steps: 0,
         }
@@ -248,8 +256,9 @@ impl Recovering {
         let input = self.frames.as_mut().expect("the frames").next(shown.server().tick());
         let time = FrameTime { now: self.start + TICK_PERIOD * self.steps, fraction: 0.5 };
         self.steps += 1;
-        let stepped =
-            bounded(&self.executor, shown.step(&self.executor, input, time, extent), "a step");
+        let (bound, what) = self.step_bound;
+        let step = shown.step(&self.executor, input, time, extent);
+        let stepped = bounded_by(bound, &self.executor, step, what);
         let (shown, output, rendered) = stepped?;
         assert!(output.failures.is_empty(), "step {}: {:?}", self.steps, output.failures);
         self.shown = Some(shown);
