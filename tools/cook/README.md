@@ -742,38 +742,41 @@ What both are held to:
   surface, so parts whose `MeshSurface`s differ are refused (`InvalidData`).
 - **Its size.** The length of the bytes written is the figure the region collision budget
   reads at run time (`PhysicsConfig::region_collision_bytes`), and the pack's index holds
-  it. That figure bounds how much mesh a region has, not how finely it is cut.
-- **Its density.** How finely a region's collision is cut is bounded by the cook's
-  density rule (D174; the milestone 3 plan's decision 5.12): the cook refuses a region's
-  collision of which a cube of edge 1.25 m, placed anywhere, meets more than 32
-  triangles' bounding boxes. The rule is checked on the region's assembled mesh, so
-  triangles that different parts stack or lay across one another are counted together,
-  and a region over it fails the cook. The cube holds the reach of a body of diameter
-  up to 1 m, and the solver keeps a manifold for each triangle whose box meets a body's
-  reach, so such a body holds at most 32 against one region (`lactose-physics-rapier`'s
-  README, "What grows with a mesh", has the reach); the cook's count is never below the
-  solver's. The cook counts by `lactose-physics-api`'s `density_count`, given the rule's two
-  figures. It answers whether a cube meets more than the limit, exactly, of the mesh as its
-  vertices are placed and with no margin: the cook refuses what the sentence above refuses
-  and nothing else. So a sheet of 0.5 m cells, which counts 32, cooks placed level, moved
-  anywhere and turned about the vertical, whether its placed vertices are exact or round.
-  Placed tilted it may not: turned 45 degrees about x, the sheet's boxes grow on y and a cube
-  meets 40 of them, and the cook refuses it. The count stops at the first cube over the
-  limit, so a mesh far over it, as a drawn mesh of thousands of triangles listed under
-  `collision` is, is refused at that cube and not counted whole (that crate's README has the
-  times). The count is taken of a mesh the mesh rules accept, so the cook checks those
-  first, and a mesh both refuse fails by the mesh rules. The count reads no figure and
-  refuses nothing: the refusal is written in this crate and in no other. The two figures are
-  `lactose-physics-api`'s `DENSITY_EDGE` and
-  `DENSITY_LIMIT`, which the solver's test there reads too, so a figure `budgets` moves
-  moves both; they are provisional, and `budgets` sets them. No loader and no bind reads
-  them, so the rule is no input to a simulation, and it is not one of the mesh rules of
+  it. The cook refuses a region whose bytes pass `lactose-physics-api`'s
+  `REGION_COLLISION_BYTES` (D194), the figure a binary sets that budget to, so no pack holds
+  a mesh a bind refuses: `InvalidData`, naming the scene source's path, the region by its ID
+  and cell, and both figures. It compares the encoded bytes, which are what the bind compares
+  (`CollisionMesh::cooked_len`) and what the store charges. That figure bounds how much mesh
+  a region has, not how finely it is cut.
+- **Its density.** How finely a region's collision is cut is bounded by the cook's density rule
+  (D174; the milestone 3 plan's decision 5.12): the cook refuses a region's collision of which
+  a cube of edge 1.25 m, placed anywhere, meets more than 32 triangles' bounding boxes. The
+  rule is checked on the region's assembled mesh, so triangles that different parts stack or
+  lay across one another are counted together, and a region over it fails the cook. The cube
+  holds the reach of a body of diameter up to 1 m, and the solver keeps a manifold for each
+  triangle whose box meets a body's reach, so such a body holds at most 32 against one region
+  (`lactose-physics-rapier`'s README, "What grows with a mesh", has the reach); the cook's
+  count is never below the solver's. The cook counts by `lactose-physics-api`'s
+  `density_count`, given the rule's two figures. It answers whether a cube meets more than the
+  limit, exactly, of the mesh as its vertices are placed and with no margin: the cook refuses
+  what the sentence above refuses and nothing else. So a sheet of 0.5 m cells, which counts 32,
+  cooks placed level, moved anywhere and turned about the vertical, whether its placed vertices
+  are exact or round. Placed tilted it may not: turned 45 degrees about x, the sheet's boxes
+  grow on y and a cube meets 40 of them, and the cook refuses it. The count stops at the first
+  cube over the limit, so a mesh far over it, as a drawn mesh of thousands of triangles listed
+  under `collision` is, is refused at that cube and not counted whole (that crate's README has
+  the times). The count is taken of a mesh the mesh rules accept, so the cook checks those
+  first, and a mesh both refuse fails by the mesh rules. The count reads no figure and refuses
+  nothing: the refusal is written in this crate and in no other. The two figures are
+  `lactose-physics-api`'s `DENSITY_EDGE` and `DENSITY_LIMIT`, which the solver's test there
+  reads too, so a figure that moves moves both (D194). No loader and no bind reads them, so the
+  rule is no input to a simulation, and it is not one of the mesh rules of
   `MeshSource::validate`. The order is `MeshSource::validate`, then the count, then
-  `MeshSource::encode`. A region over the rule fails the cook (`InvalidData`) naming the
-  scene source's path, the region by its ID and cell, and the first cube the count finds
-  over the limit: its low corner and the boxes it meets. That is not the region's greatest
-  count, and the region may hold other such cubes. Nothing is written. Every refusal of the
-  part names the scene source and the region so, as the step's refusals do.
+  `MeshSource::encode`, then the bound on its size. A region over the rule fails the cook
+  (`InvalidData`) naming the scene source's path, the region by its ID and cell, and the first
+  cube the count finds over the limit: its low corner and the boxes it meets. That is not the
+  region's greatest count, and the region may hold other such cubes. Nothing is written. Every
+  refusal of the part names the scene source and the region so, as the step's refusals do.
 
 ## The checks
 
@@ -1175,6 +1178,7 @@ the SPIR-V and MSL of two hosts, and loads the macOS host's metallibs.
 | A bind at rest passes the tolerance with an exporter's `f32` rounding over a chain of 256 joints, a skin's most, and a turn of `1e-2` radians or a shift of a millimetre a metre does not | `src/mesh.rs`, `a_bind_at_rest_passes_and_another_pose_does_not` |
 | The PNG refusals: interlaced, animated, a JPEG under a PNG's name, a damaged CRC, an Adler-32 wrong alone, a truncated file, bytes that are no PNG, and a width or a height above 4096 | `tests/texture.rs`, `each_refused_image` |
 | A mesh source cooks to the same pack twice and from its tree written in reverse order | `tests/mesh.rs`, `a_mesh_source_cooks_to_the_same_bytes_twice` |
+| An asset of more cooked bytes than `IoBudget::STREAMED` has in flight is refused by both entries, naming its source, the asset and both figures (D194), and one at the window is not. Every asset of a cook is added through one check | `tests/texture.rs`, `an_asset_over_the_stores_window_is_refused`; `src/assets.rs`, `an_asset_of_the_window_is_taken_and_one_a_byte_over_is_not` |
 | Assets whose dependencies form a cycle are refused before the pack, naming the cycle; a dependency outside the pack is not followed | `src/cook.rs`, `dependencies_that_form_a_cycle_are_refused`, `the_cook_identifies_its_assets_and_refuses_a_cycle_among_them` |
 | Weights quantised to sum to 255, ties to the first, each byte its share rounded down or up, over two million sets; clusters within both bounds, each closed at the bound and not before, holding every vertex they name; the least radius | `src/mesh.rs`'s tests |
 | The sRGB curve round trip, and the mips' means, linear and sRGB, on a side of one and an odd side | `src/texture.rs`'s tests |

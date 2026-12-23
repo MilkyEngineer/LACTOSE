@@ -41,6 +41,7 @@ use std::process::ExitCode;
 
 use lactose_app::install_crash_hook;
 use lactose_app_client::{Backend, Mode, Options, Packs, install_log, run};
+use lactose_core::{AllocTag, TaggedAlloc};
 use lactose_ecs::RegionId;
 use lactose_sim::TimeScale;
 
@@ -129,7 +130,17 @@ fn parse(mut args: impl Iterator<Item = String>) -> Option<Options> {
         adapter,
         mode,
         extra_present_passes: extra.unwrap_or(0),
+        probe: Some(live_bytes),
     })
+}
+
+/// The process's allocator, which counts live bytes by tag (D150).
+#[global_allocator]
+static ALLOCATOR: TaggedAlloc = TaggedAlloc::system();
+
+/// The streaming driver's probe: what the process holds under `tag`.
+fn live_bytes(tag: AllocTag) -> u64 {
+    ALLOCATOR.stats(tag).live_bytes as u64
 }
 
 fn crash_dir() -> PathBuf {
@@ -172,7 +183,7 @@ mod tests {
     use lactose_app_client::{Backend, Play};
     use lactose_asset_api::{AssetVersion, UntypedHandle};
     use lactose_bundle::{LayoutEntry, RegionLayout};
-    use lactose_core::ErrorKind;
+    use lactose_core::{AllocTag, ErrorKind};
     use lactose_ecs::RegionId;
     use lactose_sim::{RegionControl, TimeScale};
 
@@ -207,6 +218,19 @@ mod tests {
             ["--shaders", "s", "--extra-present-passes", "1", "--extra-present-passes", "2"];
         assert!(parsed(&twice).is_none());
         assert!(parsed(&["--shaders", "s", "--extra-present-passes", "many"]).is_none());
+    }
+
+    /// The options carry a probe that reads the allocator this process runs on.
+    #[test]
+    fn the_probe_reads_what_the_process_holds() {
+        let probe = parsed(&["--shaders", "s"]).expect("the defaults").probe.expect("a probe");
+        let before = probe(AllocTag::Asset);
+        let held = {
+            let _asset = AllocTag::Asset.scope();
+            vec![1_u8; 1 << 20]
+        };
+        assert!(probe(AllocTag::Asset) >= before + (1 << 20));
+        drop(held);
     }
 
     #[test]

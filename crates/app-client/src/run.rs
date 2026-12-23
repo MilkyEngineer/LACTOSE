@@ -14,12 +14,14 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use lactose_app::{
-    CookedWorld, JOIN_MARGIN, PresentLane, PresentSide, RenderSide, Rendered, SHED_DEPTH, Server,
-    Shown, ShownError, ShownKept, Start, Stopped, TICK_PERIOD, Workers, build_shown, show_again,
-    start_executor,
+    CookedWorld, HostProbe, JOIN_MARGIN, PresentLane, PresentSide, RenderSide, Rendered,
+    SHED_DEPTH, Server, Shown, ShownError, ShownKept, Start, Stopped, TICK_PERIOD, Workers,
+    build_shown, show_again, start_executor,
 };
 use lactose_asset::{Store, pack_set};
-use lactose_asset_api::{AssetCatalog, AssetResidency, ErasedLoader, LoadPriority, Readiness};
+use lactose_asset_api::{
+    AssetCatalog, AssetResidency, Budgets, ErasedLoader, LoadPriority, Readiness,
+};
 use lactose_bundle::RegionLayout;
 use lactose_core::{Error, ErrorKind, Result, ThreadClass, Tick};
 use lactose_ecs::RegionId;
@@ -167,6 +169,9 @@ pub struct Options {
     /// present's read later, so that reads are pending as later present calls begin. A test
     /// and measurement knob (`README.md`, "Usage"), zero in the binary as shipped.
     pub extra_present_passes: u32,
+    /// How the streaming driver reads host memory: the binary's function over its own
+    /// allocator, which a library cannot name. `None` applies no region's share of a tag.
+    pub probe: Option<HostProbe>,
 }
 
 /// The cooked packs of a run, and where in their world it starts.
@@ -684,6 +689,33 @@ fn listed(executor: &Executor, io: &Io, directory: &Path) -> Result<Vec<PathBuf>
     })
 }
 
+/// The store of a run, `budgets` set before it is asked for anything, with every pack of
+/// `directory` mounted, and how many there are.
+fn mounted(
+    executor: &Executor,
+    io: &Io,
+    directory: &Path,
+    budgets: Budgets,
+) -> Result<(Arc<Store>, usize)> {
+    let store = Store::new(executor.clone(), io.clone(), client_loaders())?;
+    store.set_budgets(budgets);
+    let packs = listed(executor, io, directory)?;
+    let count = packs.len();
+    for pack in packs {
+        executor.block_on(store.mount(pack))?;
+    }
+    Ok((Arc::new(store), count))
+}
+
+/// `play` under the budgets of a binary (`WorldConfig::budgeted`), its world held to those of
+/// the store it streams from, [`Budgets::STREAMED`]: a `Lockstep` world is refused
+/// `InvalidData`, as `Headless::start` refuses one.
+fn budgeted(mut play: Play, probe: Option<HostProbe>) -> Result<Play> {
+    play.world = play.world.budgeted(probe);
+    play.world.stream.check_store(Budgets::STREAMED)?;
+    Ok(play)
+}
+
 /// The cooked world of the packs mounted in `store`: the store and the layout they publish,
 /// waited for on the calling thread, off the workers.
 fn cooked_world(executor: &Executor, store: Arc<Store>) -> Result<CookedWorld> {
@@ -702,6 +734,34 @@ fn cooked_world(executor: &Executor, store: Arc<Store>) -> Result<CookedWorld> {
     Ok(CookedWorld { store: store as Arc<dyn AssetResidency>, layout })
 }
 
+/// What a run is fed from ([`fed`]).
+struct Fed {
+    play: Play,
+    /// The rigs of the walk's characters, which no other run has.
+    rigs: Option<RenderRigs>,
+    /// The packs mounted.
+    packs: usize,
+}
+
+/// The world of a run and what feeds it: over the cooked pack set (D136), every pack mounted
+/// before the store is asked for anything, the store and the world under the binary's budgets
+/// and the options' probe; or the sketch, which has no store and none of them.
+fn fed(executor: &Executor, io: &Io, options: &Options) -> Result<Fed> {
+    let Some(packs) = &options.packs else {
+        return Ok(Fed { play: Play::sketch()?, rigs: None, packs: 0 });
+    };
+    let (store, count) = mounted(executor, io, &packs.directory, Budgets::STREAMED)?;
+    let (play, rigs) = if packs.walk {
+        let rigs = rigs::load(executor, &store, &[rigs::WALKER])?;
+        let fixed = matches!(options.mode, Mode::Fixed { .. });
+        let play = if fixed { Play::walk_fixed } else { Play::walk };
+        (play(cooked_world(executor, store)?, packs.region)?, Some(rigs))
+    } else {
+        (Play::over_packs(cooked_world(executor, store)?, packs.region)?, None)
+    };
+    Ok(Fed { play: budgeted(play, options.probe)?, rigs, packs: count })
+}
+
 /// The driver thread: everything but the pump, in `main`'s order, then the shutdown's.
 fn drive(
     executor: &Executor,
@@ -713,30 +773,7 @@ fn drive(
     let exit_on_drop = ExitOnDrop(main.clone());
     let mut outcome = Outcome::default();
     let io = Io::start(&**platform, IoConfig::for_platform(&**platform))?;
-    // The world and what feeds it: over the cooked pack set (D136), every pack mounted before
-    // the store is asked for anything, or the sketch, which has no store. Over the walk, its
-    // characters' rigs beside them.
-    let play = match &options.packs {
-        None => Play::sketch().map(|play| (play, None)),
-        Some(packs) => {
-            Store::new(executor.clone(), io.clone(), client_loaders()).and_then(|store| {
-                for pack in listed(executor, &io, &packs.directory)? {
-                    executor.block_on(store.mount(pack))?;
-                    outcome.packs += 1;
-                }
-                let store = Arc::new(store);
-                if !packs.walk {
-                    let play = Play::over_packs(cooked_world(executor, store)?, packs.region)?;
-                    return Ok((play, None));
-                }
-                let rigs = rigs::load(executor, &store, &[rigs::WALKER])?;
-                let fixed = matches!(options.mode, Mode::Fixed { .. });
-                let play = if fixed { Play::walk_fixed } else { Play::walk };
-                Ok((play(cooked_world(executor, store)?, packs.region)?, Some(rigs)))
-            })
-        }
-    };
-    let ran = play.and_then(|(play, rigs)| {
+    let ran = fed(executor, &io, options).and_then(|Fed { play, rigs, packs }| {
         let messages = Arc::new(Messages::default());
         let cache = PipelineCache::at(&options.cache);
         // A window reported empty at its making is swapchained at the size it was asked
@@ -808,7 +845,7 @@ fn drive(
         let dropped = executor.block_on(main.run(move |_: &mut MainThread| drop(device)));
         let (counted, last) = ran?;
         outcome = Outcome {
-            packs: outcome.packs,
+            packs,
             messages: messages.count.load(Ordering::Relaxed),
             recoveries,
             ..counted
@@ -1376,19 +1413,27 @@ async fn paced(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
-    use std::sync::mpsc;
+    use std::path::PathBuf;
+    use std::sync::{Arc, mpsc};
     use std::time::Duration;
 
-    use lactose_app::{Workers, start_executor};
-    use lactose_core::{Error, ErrorKind, Result, Tick};
+    use lactose_app::{HostProbe, StreamBudget, StreamPace, Workers, WorldConfig, start_executor};
+    use lactose_asset::{PackBuilder, Storage};
+    use lactose_asset_api::{
+        AssetId, Budgets, CookedAsset, IoBudget, LoadPriority, MemoryBudget, Readiness,
+    };
+    use lactose_bundle::{LayoutEntry, RegionLayout};
+    use lactose_core::{AllocTag, Error, ErrorKind, Result, Tick};
     use lactose_ecs::RegionId;
     use lactose_io::{Io, IoConfig};
+    use lactose_physics_api::REGION_COLLISION_BYTES;
     use lactose_task::StdPlatform;
 
     use super::{
-        Backend, Mode, Options, both, checked, drop_within, listed, off_the_scene,
-        within_the_schedule,
+        Backend, Fed, Mode, Options, Packs, both, budgeted, checked, cooked_world, drop_within,
+        fed, listed, mounted, off_the_scene, within_the_schedule,
     };
+    use crate::game::Play;
 
     fn options(backend: Backend, adapter: Option<&str>) -> Options {
         Options {
@@ -1399,6 +1444,7 @@ mod tests {
             adapter: adapter.map(str::to_owned),
             mode: Mode::Paced { seconds: None, scale: None, minimised: false, stamps: None },
             extra_present_passes: 0,
+            probe: None,
         }
     }
 
@@ -1458,6 +1504,98 @@ mod tests {
         let error = listed(&executor, &io, &missing).expect_err("no directory");
         assert_eq!(error.kind(), ErrorKind::NotFound);
         assert!(error.to_string().contains(&missing.display().to_string()), "{error}");
+        executor.shutdown();
+    }
+
+    /// A run over packs is under the binary's budgets, its probe with them, and a world that
+    /// waits for its loads is refused over a store with a memory budget.
+    #[test]
+    fn a_run_over_packs_is_budgeted_and_a_lockstep_one_is_refused() {
+        let probe: HostProbe = |tag| tag as u64;
+        let play = budgeted(Play::sketch().expect("a play"), Some(probe)).expect("the free pace");
+        let WorldConfig { stream, physics, .. } = &play.world;
+        assert_eq!(stream.budget, StreamBudget::ONE_ANCHOR);
+        assert_eq!(stream.probe.expect("a probe")(AllocTag::Asset), AllocTag::Asset as u64);
+        assert_eq!(physics.region_collision_bytes, REGION_COLLISION_BYTES);
+
+        let mut play = Play::sketch().expect("a play");
+        play.world.stream.pace = StreamPace::Lockstep;
+        let error = budgeted(play, Some(probe)).err().expect("refused");
+        assert_eq!(error.kind(), ErrorKind::InvalidData, "{error}");
+        assert!(error.message().contains("Lockstep"), "{error}");
+    }
+
+    /// A directory of one pack, `name` in its own: a layout of region 7 alone, and `asset`
+    /// beside it. The directory and the layout's cooked bytes.
+    fn one_pack(name: &str, asset: Option<(AssetId, CookedAsset)>) -> (PathBuf, u64) {
+        let entry = LayoutEntry { region: 7, x: 0, y: 0, seed: 7, baseline: 1 };
+        let (id, layout) = RegionLayout::from_entries([entry]).expect("one region").cook();
+        let mut pack = PackBuilder::new();
+        pack.add(id, &layout, Storage::Raw).expect("the layout");
+        if let Some((id, asset)) = &asset {
+            pack.add(*id, asset, Storage::Raw).expect("the asset");
+        }
+        let directory =
+            std::env::temp_dir().join(format!("lactose-client-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("a directory");
+        std::fs::write(directory.join("a.pack"), pack.finish().expect("a pack")).expect("written");
+        (directory, layout.bytes.len() as u64)
+    }
+
+    /// What `drive` runs over packs, by the function it calls: the world has the binary's
+    /// budgets and reads the options' probe, and the store has the binary's too, which refuse
+    /// an asset of a byte over its window.
+    #[test]
+    fn a_run_over_packs_is_fed_under_the_binarys_budgets() {
+        let over = usize::try_from(IoBudget::STREAMED.in_flight_bytes).expect("a length") + 1;
+        let heavy = AssetId::from_name("heavy.texture");
+        let asset = CookedAsset::new::<lactose_renderer::Texture>(vec![0; over], []);
+        let (directory, _) = one_pack("fed", Some((heavy, asset)));
+        let executor = start_executor(Workers::default()).expect("an executor");
+        let config = IoConfig::for_platform(&StdPlatform);
+        let io = Io::start(&StdPlatform, config).expect("the I/O threads");
+        let packs = Packs { directory: directory.clone(), region: RegionId(7), walk: false };
+        let probe: HostProbe = |tag| tag as u64 + 5;
+        let options =
+            Options { packs: Some(packs), probe: Some(probe), ..options(Backend::Vulkan, None) };
+        let Fed { play, rigs, packs } = fed(&executor, &io, &options).expect("fed");
+        assert_eq!((rigs.is_none(), packs), (true, 1));
+        let WorldConfig { stream, physics, .. } = &play.world;
+        assert_eq!(stream.budget, StreamBudget::ONE_ANCHOR);
+        assert_eq!(physics.region_collision_bytes, REGION_COLLISION_BYTES);
+        let read = stream.probe.expect("the options' probe");
+        assert_eq!(read(AllocTag::Asset), AllocTag::Asset as u64 + 5);
+        let store = Arc::clone(&play.cooked.store);
+        store.request_newest(heavy, LoadPriority(0));
+        let Readiness::Failed(failure) = store.newest(heavy) else { panic!("not refused") };
+        assert_eq!(failure.kind, ErrorKind::ResourceExhausted);
+        drop((play, store));
+        let _ = std::fs::remove_dir_all(&directory);
+        io.shutdown();
+        executor.shutdown();
+    }
+
+    /// The store's budgets are set before the store is asked for anything: the layout, the
+    /// first load a run asks for, is refused by a memory budget a byte under its size, and is
+    /// not by one at it.
+    #[test]
+    fn a_runs_store_has_its_budgets_before_the_layouts_load() {
+        let (directory, size) = one_pack("budgets", None);
+        let executor = start_executor(Workers::default()).expect("an executor");
+        let config = IoConfig::for_platform(&StdPlatform);
+        let io = Io::start(&StdPlatform, config).expect("the I/O threads");
+        let layout = |resident_bytes| {
+            let memory = MemoryBudget { resident_bytes };
+            let budgets = Budgets { memory, io: IoBudget::STREAMED };
+            let (store, count) = mounted(&executor, &io, &directory, budgets).expect("mounted");
+            assert_eq!(count, 1);
+            cooked_world(&executor, store).map(|cooked| cooked.layout.entries().len())
+        };
+        let error = layout(size - 1).expect_err("over the budget");
+        assert_eq!(error.kind(), ErrorKind::ResourceExhausted, "{error}");
+        assert_eq!(layout(size).expect("at the budget"), 1);
+        let _ = std::fs::remove_dir_all(&directory);
+        io.shutdown();
         executor.shutdown();
     }
 

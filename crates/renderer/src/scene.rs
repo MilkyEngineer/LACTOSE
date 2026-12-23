@@ -490,8 +490,9 @@ impl Renderer {
     /// Each refusal is whole: after an error the renderer is as it was, but for the
     /// counts and for a sampler the call made, which stays in the device's table.
     /// `ErrorKind::Unsupported` on a renderer with no scene, for a mesh whose
-    /// largest level could overflow a 32-bit count (decision 5.6), for a material whose
-    /// surface is not zero, and for a texture larger than a frame carries.
+    /// largest level could overflow a 32-bit count over the slots that can name it
+    /// (decision 5.6), for a material whose surface is not zero, and for a texture larger
+    /// than a frame carries.
     /// `ErrorKind::InvalidData` for a region already held, a set that is not closed, an
     /// asset named twice, two static blocks, a block that names a mesh with bones, and
     /// an asset its `validate` refuses. `ErrorKind::VersionMismatch` for an

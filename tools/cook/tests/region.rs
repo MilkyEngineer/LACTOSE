@@ -4,8 +4,11 @@
 
 use std::collections::BTreeMap;
 
-use lactose_asset::RegionBaseline;
-use lactose_asset_api::{Asset as _, AssetId, AssetRef, AssetSet, CookedAsset, Loader as _};
+use lactose_asset::{RegionBaseline, Store};
+use lactose_asset_api::{
+    Asset as _, AssetCatalog as _, AssetId, AssetRef, AssetResidency as _, AssetSet, Budgets,
+    CookedAsset, ErasedLoader, IoBudget, LoadPriority, Loader as _, MemoryBudget, Readiness,
+};
 use lactose_bundle::{AuthoredGuid, Baseline, LayoutEntry, RegionLayout, cooked_net_id};
 use lactose_cook::{collision_export, cook, cook_in_memory};
 use lactose_core::{ErrorKind, xxh64};
@@ -13,7 +16,7 @@ use lactose_ecs::RegionId;
 use lactose_math::{Quat, Scalar, Vec3};
 use lactose_physics_api::{
     CollisionMesh, CollisionMeshLoader, DENSITY_EDGE, DENSITY_LIMIT, MeshSource, MeshSurface,
-    Transform, collision_asset, collision_name, density_count,
+    REGION_COLLISION_BYTES, Transform, collision_asset, collision_name, density_count,
 };
 use lactose_present_api::{MeshInstance, RenderTransform};
 use lactose_reflect::Reflect;
@@ -533,6 +536,112 @@ fn sheet() -> Vec<(String, Vec<u8>)> {
     gltf.json["meshes"] = json!([{ "primitives": [primitive] }]);
     gltf.json["nodes"] = json!([{ "mesh": 0 }]);
     gltf.files("sheet")
+}
+
+/// The units a mesh of `vertices` vertices and `triangles` triangles is cooked in, twelve
+/// bytes each past the form's fixed part: a vertex is two of them and a triangle one.
+fn units(mesh: &MeshSource) -> usize {
+    2 * mesh.vertices.len() + mesh.triangles.len()
+}
+
+/// A region's collision of exactly `REGION_COLLISION_BYTES` cooks, and the next length a mesh
+/// can have, twelve bytes more, is refused naming the scene source, the region and both
+/// figures, with nothing written. `HOME`'s collision is sheets one above another, three
+/// metres apart so that the density rule counts each alone, and as many slabs and single
+/// triangles as make up the length.
+#[test]
+fn a_region_collision_over_its_budget_is_refused() {
+    let mut beside = scene();
+    let listed = beside["meshes"].as_array_mut().unwrap();
+    listed.extend([json!("sheet.gltf"), json!("slab.gltf"), json!("stack-1.gltf")]);
+    beside["collision"] = json!([2, 3, 4]);
+    let files = |scene: &Value| {
+        let mut files = collision_files(scene);
+        files.extend(sheet());
+        files
+    };
+    let assets = cooked_from(&files(&beside));
+    let [sheet, slab, triangle] =
+        ["sheet.mesh", "slab.mesh", "stack-1.mesh"].map(|name| units(&export_of(&assets, name)));
+
+    let source = |length: usize| {
+        let empty = 24 + 2 * Scalar::BYTES;
+        assert_eq!((length - empty) % 12, 0, "a length a mesh can have");
+        let mut left = (length - empty) / 12;
+        // Enough is left after the sheets for slabs and triangles to reach any count.
+        let sheets = left / sheet - 1;
+        left -= sheets * sheet;
+        let triangles = (0..slab).find(|n| (left - n * triangle).is_multiple_of(slab)).unwrap();
+        let slabs = (left - triangles * triangle) / slab;
+        let mut scene = beside.clone();
+        let placements = scene["placements"].as_array_mut().unwrap();
+        let of = [(2, sheets, 8), (3, slabs, 1), (4, triangles, 1)];
+        let meshes =
+            of.iter().flat_map(|&(mesh, count, scale)| core::iter::repeat_n((mesh, scale), count));
+        placements.extend(meshes.enumerate().map(|(index, (mesh, scale))| {
+            json!({
+                "mesh": mesh, "translation": [20, 3 * index, 20], "rotation": [0, 0, 0, 1],
+                "scale": scale,
+            })
+        }));
+        files(&scene)
+    };
+
+    let budget = usize::try_from(REGION_COLLISION_BYTES).unwrap();
+    let assets = cooked_from(&source(budget));
+    let cooked = &assets[&collision_name(RegionId(region(HOME)))];
+    assert_eq!(cooked.bytes.len(), budget);
+    let error = refused_on_disk("collision-over", &source(budget + 12));
+    assert_eq!(error.kind(), ErrorKind::InvalidData, "{error}");
+    let says = format!(
+        "world.scene: region {:#018x} at (0, 0): its collision: {} cooked bytes, where a \
+         region's budget is {REGION_COLLISION_BYTES}",
+        region(HOME),
+        budget + 12
+    );
+    assert_eq!(error.message(), says);
+}
+
+/// The length the cook holds a collision to is the one a bind and a store count: for a pack
+/// the cook wrote, `CollisionMesh::cooked_len`, which a bind compares with
+/// `PhysicsConfig::region_collision_bytes`, and the store's charge, which it compares with
+/// both its budgets, are the cooked bytes' length. A store given exactly that length loads
+/// the mesh, and one given a byte less of either budget refuses it.
+#[test]
+fn the_cooks_size_is_the_binds_and_the_stores() {
+    let files = collision_files(&collision_scene());
+    let length = cooked_from(&files)[&collision_name(RegionId(region(HOME)))].bytes.len() as u64;
+    let env = Env::new("one-size");
+    let sources = env.dir.join("sources");
+    env.write_owned(&sources, &files.into_iter().collect::<Vec<_>>());
+    let pack = env.dir.join("one-size.pack");
+    env.wait(cook(&env.io, &sources, &pack, None)).unwrap();
+
+    let id = collision_asset(RegionId(region(HOME))).id();
+    let loaded = |resident_bytes: u64, in_flight_bytes: u64| {
+        let loader = CollisionMeshLoader::new(lactose_physics_rapier::mesh_builder());
+        let loaders = vec![ErasedLoader::new(loader)];
+        let store = Store::new(env.executor.clone(), env.io.clone(), loaders).unwrap();
+        store.set_budgets(Budgets {
+            memory: MemoryBudget { resident_bytes },
+            io: IoBudget { in_flight_bytes },
+        });
+        env.wait(store.mount(&pack)).unwrap();
+        store.request_newest(id, LoadPriority(0));
+        env.wait(store.settled());
+        match store.newest(id) {
+            Readiness::Ready(handle) => {
+                let mesh = handle.downcast::<CollisionMesh>().unwrap();
+                assert_eq!(store.stats().resident_bytes, length);
+                Ok(mesh.cooked_len())
+            }
+            Readiness::Failed(failure) => Err(failure.kind),
+            Readiness::Pending => panic!("the store is settled"),
+        }
+    };
+    assert_eq!(loaded(length, length), Ok(length));
+    assert_eq!(loaded(length - 1, length), Err(ErrorKind::ResourceExhausted));
+    assert_eq!(loaded(length, length - 1), Err(ErrorKind::ResourceExhausted));
 }
 
 /// A level sheet at the limit cooks wherever it is moved or turned about the vertical: one

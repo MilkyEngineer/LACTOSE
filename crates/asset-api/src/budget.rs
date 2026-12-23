@@ -30,8 +30,9 @@ pub struct LoadPriority(pub u8);
 ///
 /// The charge follows residency and nothing else. Content that only a handle keeps alive
 /// after the store unloaded its version is not charged, as a renderer's handles keep an
-/// asset it is still carrying when its region is released. Nothing counts that memory yet:
-/// lane `budgets` owes it (`README.md`, "A region's set reaching a renderer").
+/// asset it is still carrying when its region is released. No budget counts that memory: it
+/// is a row of `docs/verification.md` (D194; `README.md`, "A region's set reaching a
+/// renderer").
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct MemoryBudget {
     /// Bytes of loaded asset data resident at once, summed over every published version
@@ -42,6 +43,10 @@ pub struct MemoryBudget {
 impl MemoryBudget {
     /// No limit: what a store starts with.
     pub const UNBOUNDED: Self = Self { resident_bytes: u64::MAX };
+
+    /// What a binary that streams regions gives its store: 96 MiB (D194), for one anchor's
+    /// regions.
+    pub const STREAMED: Self = Self { resident_bytes: 96 << 20 };
 }
 
 /// A limit on the loads a store has in flight at once: the streaming budget's bytes of
@@ -78,6 +83,11 @@ pub struct IoBudget {
 impl IoBudget {
     /// No limit: what a store starts with. No load waits to start.
     pub const UNBOUNDED: Self = Self { in_flight_bytes: u64::MAX };
+
+    /// What a binary that streams regions gives its store: 16 MiB (D194). A load over the
+    /// window is refused, so it is the most cooked bytes one asset has, and the cook refuses
+    /// an asset of more.
+    pub const STREAMED: Self = Self { in_flight_bytes: 16 << 20 };
 }
 
 /// The two budgets a store applies, set together with
@@ -94,4 +104,9 @@ impl Budgets {
     /// No limit of either kind: what a store starts with, under which it behaves as a
     /// store without budgets does.
     pub const UNBOUNDED: Self = Self { memory: MemoryBudget::UNBOUNDED, io: IoBudget::UNBOUNDED };
+
+    /// Both limits of a binary that streams regions (D194): [`MemoryBudget::STREAMED`] and
+    /// [`IoBudget::STREAMED`]. A recorded session takes the second alone, since a store that
+    /// refuses by its memory makes a refusal of the machine's timing.
+    pub const STREAMED: Self = Self { memory: MemoryBudget::STREAMED, io: IoBudget::STREAMED };
 }

@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use lactose_app::{
-    CookedWorld, SavedWorld, Server, Start, StoredRegion, StreamRefusal, WorldConfig, build_server,
-    load as app_load,
+    CookedWorld, SavedWorld, Server, Start, StoredRegion, StreamPace, StreamRefusal, WorldConfig,
+    build_server, load as app_load,
 };
 use lactose_asset::RegionBaseline;
 use lactose_asset_api::{AssetId, Readiness};
@@ -884,5 +884,38 @@ fn a_save_through_a_file_whose_regions_never_loaded_carries_them_and_resumes_equ
     assert!(loaded(&resumed).contains(&112), "a region the second file carried, loaded");
     went_on.shutdown();
     resumed.shutdown();
+    executor.shutdown();
+}
+
+/// `README.md`, "Streaming", *What a step takes in*: the first step of a world started from
+/// a save waits, so it takes in every region the save had loaded, whatever the number a
+/// step takes in and under `Free`. The step after it takes in one.
+#[test]
+fn a_first_step_from_a_save_takes_in_every_saved_region_and_the_next_steps_one_each() {
+    let executor = executor(2);
+    let content = Content::new();
+    let saved = saved_grid(&executor, &content);
+    let mut config = anchored([100, 101, 102, 103]);
+    config.stream.pace = StreamPace::Free;
+    config.stream.budget.entering = 1;
+    let server = server(&executor, config, Start::Loaded(saved), &content);
+    let (mut server, out) = step(&executor, server, TickInput::default());
+    assert!(out.failures.is_empty() && out.refusals.is_empty(), "{out:?}");
+    assert_eq!(loaded(&server), BTreeSet::from([100, 101, 102, 103]));
+
+    // A join wants the rest of the grid, which enters one region a step.
+    let join = session(1, SessionEvent::Join { region: RegionId(112) });
+    (server, _) = step(&executor, server, join);
+    for _ in 0..5_000 {
+        let before = loaded(&server).len();
+        if before == 25 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        (server, _) = step(&executor, server, TickInput::default());
+        assert!(loaded(&server).len() <= before + 1, "more than one region in a step");
+    }
+    assert_eq!(loaded(&server), grid_ids());
+    server.shutdown();
     executor.shutdown();
 }

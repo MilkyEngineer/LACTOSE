@@ -6,8 +6,8 @@ use lactose_asset_api::CookedAsset;
 use lactose_core::Result;
 use lactose_math::Scalar;
 use lactose_physics_api::{
-    CollisionMesh, DENSITY_EDGE, DENSITY_LIMIT, MeshSource, Transform, collision_name,
-    density_count,
+    CollisionMesh, DENSITY_EDGE, DENSITY_LIMIT, MeshSource, REGION_COLLISION_BYTES, Transform,
+    collision_name, density_count,
 };
 
 use super::Region;
@@ -25,7 +25,8 @@ const PARTS: [Part; 2] = [scenery, terrain];
 /// The region's collision, named `collision_name(region)`, or `None` where no part has
 /// anything for the region. The pieces are assembled ([`assembled`]), and the mesh is held
 /// to the mesh rules (`MeshSource::validate`), then to the density rule, then written by
-/// `MeshSource::encode` and read back; each refusal is `InvalidData`.
+/// `MeshSource::encode`, held to its bytes ([`fits`]) and read back; each refusal is
+/// `InvalidData`.
 pub(super) fn cook(region: &Region<'_>) -> Result<Option<(String, CookedAsset)>> {
     let mut pieces = Vec::new();
     let mut any = false;
@@ -54,9 +55,23 @@ pub(super) fn cook(region: &Region<'_>) -> Result<Option<(String, CookedAsset)>>
     }
     let mut bytes = Vec::new();
     mesh.encode(&mut bytes)?;
+    fits(&bytes)?;
     let decoded = MeshSource::decode(&bytes)?;
     assert_eq!(decoded, mesh, "the encoder and the decoder disagree on the byte form");
     Ok(Some((collision_name(region.id), CookedAsset::new::<CollisionMesh>(bytes, []))))
+}
+
+/// Refuses a region's collision of `cooked` bytes over [`REGION_COLLISION_BYTES`]: a world
+/// that sets that budget refuses to bind it, by `CollisionMesh::cooked_len`, which is the
+/// length of these bytes.
+fn fits(cooked: &[u8]) -> Result<()> {
+    if cooked.len() as u64 > REGION_COLLISION_BYTES {
+        return Err(invalid(format!(
+            "its collision: {} cooked bytes, where a region's budget is {REGION_COLLISION_BYTES}",
+            cooked.len()
+        )));
+    }
+    Ok(())
 }
 
 /// The scenery's part: the region's static placements of the meshes the scene source's
@@ -138,6 +153,22 @@ mod tests {
             triangles: vec![[0, 1, 2]],
             surface,
         }
+    }
+
+    /// A collision of the budget's cooked bytes fits, and one of a byte more does not, both
+    /// figures in the refusal. A mesh's lengths go up by twelve, so a cook's own first length
+    /// over the budget is not this one (`tests/region.rs` cooks it).
+    #[test]
+    fn a_collision_of_the_budget_fits_and_one_a_byte_over_does_not() {
+        let budget = usize::try_from(REGION_COLLISION_BYTES).unwrap();
+        fits(&vec![0; budget]).unwrap();
+        let error = fits(&vec![0; budget + 1]).unwrap_err();
+        assert_eq!(error.kind(), lactose_core::ErrorKind::InvalidData, "{error}");
+        let says = format!(
+            "its collision: {} cooked bytes, where a region's budget is {budget}",
+            budget + 1
+        );
+        assert_eq!(error.message(), says);
     }
 
     /// Pieces whose surfaces differ are refused naming both; pieces of one surface are

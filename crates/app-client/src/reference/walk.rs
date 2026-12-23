@@ -22,7 +22,7 @@ use super::scene::{Assets, Triangle, display, hit, record_of, sample_of};
 use super::skin::{self, Skinned};
 use super::{CLEAR, Counts, MARGIN, NEAREST, invalid, window_area};
 use crate::render::{LastFrame, RegionLines, StreamedFrame};
-use crate::scene::{LIGHTS, REGION_SIDE, TERRAIN_SURFACE, TILES};
+use crate::scene::{REGION_SIDE, TERRAIN_SURFACE, TILES};
 
 /// The characters of the walk that must be seen: have a pixel of theirs compared. Most of a
 /// walker's pixels lie within the margin of an edge, and some walkers stand behind others, so
@@ -665,12 +665,12 @@ impl Picture {
     ///
     /// `InvalidData` for a light that makes no record, and for more than a bin holds.
     pub fn shown(&self, lights: &[PlacedLight]) -> Result<Vec<Shown>> {
-        // So no bin can be full.
-        const { assert!(LIGHTS <= LightBin::LIGHTS) };
         let records: Vec<_> = lights.iter().filter_map(LightRecord::of).collect();
-        if records.len() != lights.len() || records.len() > LIGHTS as usize {
+        // So no bin can be full.
+        const MOST: u32 = LightBin::LIGHTS;
+        if records.len() != lights.len() || records.len() > MOST as usize {
             let (lit, given) = (records.len(), lights.len());
-            return Err(invalid(format!("{lit} of {given} lights are lit, {LIGHTS} at most")));
+            return Err(invalid(format!("{lit} of {given} lights are lit, {MOST} at most")));
         }
         let LightSet { ambient, exposure, .. } = LightSet::NONE;
         let header = LightHeader { count: records.len() as u32, ambient, exposure };

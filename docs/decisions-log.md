@@ -15508,8 +15508,10 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
     anchor keeps at most 36 regions loaded, and the driver's count, which includes a region
     whose diff still runs, read 41 on `field-500k`'s walk in the round at `7b305387`. After a
     jump it reaches 61 by the policy's radii: 36 let go with their diffs running and 25 asked
-    for. 64 is over that, so one anchor is refused nothing unless it jumps again before the
-    first jump's diffs end. Two anchors apart keep more and a pinned region counts, so a
+    for. 64 is over that, so one anchor is refused nothing on a walk or at a jump. It is
+    refused where it crosses a border while a jump's target still stands, and may be where it
+    jumps again before the first jump's diffs end; what the first costs is the addendum's.
+    Two anchors apart keep more and a pinned region counts, so a
     server's number is a row's. `region_bytes` is 8 MiB for `AllocTag::Asset`, and it is a
     brake and no bound: it is compared where a load starts, every start of one poll against the
     same live bytes, and it caps nothing a started load then takes. The greatest quotient at a
@@ -15614,8 +15616,12 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
     should move, since under the free pace the tick a region enters was already the
     machine's and recorded input (D175); the lane's SOUR run is the proof. With one region in
     and one out a step the probe's trial read 3.0 to 3.9 ms in six walks and 8.9 ms in one for
-    a border's worst step, and 2.2 to 3.2 and 6.1 ms for the join's. The cost is time to
-    arrive. A border's regions were all drawn after ten steps and not seven, and the last of a
+    a border's worst step, and 2.2 to 3.2 and 6.1 ms for the join's. That trial held back
+    what leaves too, and what is built does not, so its border figures are of nothing built:
+    there a border's worst step is the one in which regions leave, and the lane read 10.2 to
+    14.0 ms for it as a walk's median and 16.4 at most, on a machine that was not idle (the
+    verification row on that step). The join has no leavers, and the lane read 5.5 to 6.0 ms.
+    The cost is time to arrive. A border's regions were all drawn after ten steps and not seven, and the last of a
     join's 24 enters 23 steps later, 0.4 s, the region the player stands in first. A region is
     asked for a region's side of travel before it is active, 128 m here, so the delay is the
     difference between there and not there only for a join or a jump that lands at a border,
@@ -15672,6 +15678,58 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
   "provisional" for the density rule's two figures; `StreamBudget::UNBOUNDED` as what a binary
   runs under; under the free pace, a region's bundle entering the frame of the poll that
   finds it ready.
+- Addendum (lane `budgets-impl`; 23 December 2026): *the numbers are set, each a constant once.*
+  - `REGION_COLLISION_BYTES` is `lactose-physics-api`'s, beside the density rule's two figures;
+    `Budgets::STREAMED`, with its two parts, `lactose-asset-api`'s; `StreamBudget::ONE_ANCHOR`
+    `lactose-app`'s; and `ClientScene::CEILING` `lactose-app-client`'s. The cook refuses over the
+    first two, and compares what a bind and the store compare: the cooked bytes.
+  - `WorldConfig::budgeted` sets the driver's budget, its probe and the collision's bytes in one
+    call, and both binaries make it. The headless binary has no edge to `lactose-physics-api`,
+    so the figure reaches it there.
+  - `StreamConfig::check_store` refuses a finite memory budget for a store under
+    `StreamPace::Lockstep`, which was asked for in words alone. `Headless::start` and the client
+    call it before a world is built. A finite IO window passes, as D175 allows. A probe under
+    `Lockstep` is refused where the world is built, for every caller.
+  - `StreamBudget::entering` is counted for each poll. A step that failed leaves its frame to the
+    next, whose own poll adds its region, so that a step takes in one more for each step that
+    failed before it.
+  - *A border crossed while a jump's target stands* is refused two regions at a border, of the
+    outer edge of the ring that is streamed, and up to six where it crosses a corner. Neither
+    cost a step. The lane read the border by hand over `field-500k` on the null device, six
+    crossings: each region entered at the step it did with no regions budget (load 3.21 8.59
+    8.37 before and 2.16 6.64 7.64 after, not idle). The reviewer of the lane's first round read
+    both, sixteen crossings of each at a step every 16 ms: the ring was whole after 9 to 10
+    steps west and 13 to 14 at the corner under the budget, and after 9 to 10 and 13 without it
+    (load 8.89 7.16 5.81 before and 9.22 8.16 6.32 after, not idle). A border crossed after the
+    jump's move is refused nothing, at a peak of 61.
+  - *The ceiling had never been run with `walkers`*, whose skinned pools it holds beside
+    `field-500k`'s slots, and under it `admit` refused the walker's mesh. The check of the
+    plan's decision 5.6 multiplied all 500,064 slots by the 7,168 triangles of the mesh's
+    largest level and by three, 2.5 times 2^32. The coordinator ruled that the check counts the
+    slots that can name the mesh: the dynamic ones alone for a mesh with bones, which no block
+    names, and every slot for any other, as before. A pipeline's counters take one kind of mesh
+    alone, and the entries' counter, which takes both, stays within two thirds of 2^32. The
+    walker then asks for 1,076,576,256 of 4,294,967,296, and no number of this entry moves.
+    The three worlds then ran in their short forms under the ceiling on the M1's three drivers,
+    not idle, and nothing was refused. One device's set is the same in each world, the skinned
+    pools full in `walkers`: 241,632,924 bytes under native Metal, under the 246,462,648
+    computed for it when the numbers were settled (load 6.48 10.00 8.78 before and 7.78 9.56
+    8.80 after), and 483,329,692 under MoltenVK and under KosmicKrisp, under the 488,159,416
+    computed (load 4.39 4.48 5.17 to 7.14 6.80 6.10, and 3.08 4.81 5.37 to 2.52 4.31 5.14). The
+    full forms are still to run.
+  - *The ceiling bounds a mesh's detail*, which nobody had stated: at 450,000 static and 50,064
+    dynamic slots a mesh without bones may hold 2,862 triangles in its largest level, and one
+    with bones 28,596. A pack that asks for fewer slots gets more in proportion: 13,015 at
+    100,000 static and 10,000 dynamic. The owner was told of the 2,862 after the approval, and
+    ruled on 23 December 2026 that a rule by what is resident comes at milestone 5.
+    Rules out a lower count of static slots, which would not hold `field-500k`'s known mark
+    beside the walker; and a walker cooked under 2,862 triangles, which moves its files.
+  - *What the lane's first review changed:* a probe under `Lockstep` is refused by code and not
+    by words; the client's feeding of a run is a function a test runs; a mesh over its bound is
+    refused by a message that names it, its triangles and the bound; every asset of a cook goes
+    through one check of its size; the ceiling's tiles are written from
+    `StreamBudget::ONE_ANCHOR`; and a test holds the ceiling to this entry's figures, which it
+    writes a second time, the one exception to a constant once.
 
 **D195. A Metal device whose last drop leaks lets its surface go first: the layer out of its view, then its count of the layer and the window's, on the main thread, with everything a command buffer can reach still leaked; lane `metal-loss` builds it before milestone 3's record, with the unwinding test's own panic; a `VkDevice` lost under MoltenVK and `lactose-rhi-vulkan`'s `wait_timeline` after a loss are not in it** (§12.1, §19, §20, `lactose-rhi-metal`, `lactose-platform`, `lactose-rhi-api`, `lactose-rhi-vulkan`)
 - Why: the owner ruled on 14 December 2026 that a later backend lane mends the window a leaking

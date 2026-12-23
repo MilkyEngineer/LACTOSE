@@ -3,19 +3,21 @@
 //! `reduced` and `terrain` cooked in memory. A capacity is what those scenes need and no more,
 //! so a scene that grows fails here and not at an arrival the renderer refuses.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use lactose_app::WorldConfig;
 use lactose_app_client::scene::{
-    ARRIVAL_BYTES, DYNAMIC_INSTANCES, LIGHTS, REGION_SIDE, STATIC_INSTANCES, TERRAIN_SURFACE,
+    ARRIVAL_BYTES, DYNAMIC_INSTANCES, REGION_SIDE, STATIC_INSTANCES, SceneTerrain, TERRAIN_SURFACE,
     TILE_STAGING, TILE_TABLE, TILES, WALKERS,
 };
 use lactose_app_client::{ClientScene, HEAP, INSTANCES};
 use lactose_asset_api::{Asset, CookedAsset};
 use lactose_cook::cook_in_memory;
-use lactose_renderer::{Mesh, Pipeline, StaticBlock, Texture};
-use lactose_scene_gen::{Character, sources};
+use lactose_renderer::{HeapLayout, Mesh, Pipeline, SceneDesc, StaticBlock, Texture};
+use lactose_scene_gen::{Character, Field, sources};
 use lactose_terrain::{HeightTile, TileEntry};
+
+use crate::support::field::generous;
 
 /// How many times over a content pool holds what the scenes put in it.
 const SLACK: u32 = 2;
@@ -81,7 +83,7 @@ fn the_frame_pools_hold_every_walker_and_every_quad() {
     let block = assets.iter().find(|asset| asset.header.kind() == StaticBlock::KIND).unwrap();
     let block = StaticBlock::decode(&block.bytes).unwrap();
     let quads = count(block.instances.len());
-    let ClientScene { instances, capacities: scene, lights, .. } = ClientScene::PACKS;
+    let ClientScene { instances, capacities: scene, .. } = ClientScene::PACKS;
 
     assert_eq!((WALKERS, walker.bones), (256, 64));
     assert_eq!(scene.skinned_vertices, WALKERS * count(walker.vertices.len()));
@@ -89,7 +91,6 @@ fn the_frame_pools_hold_every_walker_and_every_quad() {
     assert_eq!((instances, DYNAMIC_INSTANCES), (WALKERS + INSTANCES, WALKERS + INSTANCES));
     assert_eq!((quads, scene.static_instances), (64, SLACK * quads));
     assert_eq!(STATIC_INSTANCES, scene.static_instances);
-    assert_eq!((lights, LIGHTS), (16, 16));
 
     // A mesh is drawn by one level at a time, and each of these has one.
     let mut triangles = [0; Pipeline::COUNT];
@@ -105,6 +106,124 @@ fn the_frame_pools_hold_every_walker_and_every_quad() {
     assert_eq!(scene.triangles, triangles);
     assert_eq!(scene.entries, clusters);
     assert_eq!(scene.heap.caller as usize, HEAP.len(), "the present side's slots");
+}
+
+/// Every capacity of `scene` by its name. The patterns name every field and leave none out
+/// with `..`, so a field added to one of the four does not compile here until it is counted,
+/// or named as one that takes no memory.
+fn capacities(scene: &ClientScene<'_>) -> Vec<(String, u64)> {
+    let ClientScene { instances, capacities, lights, terrain, rigs: _ } = *scene;
+    let SceneDesc {
+        static_instances,
+        mesh_records,
+        clusters,
+        vertices,
+        index_bytes,
+        skin_vertices,
+        materials,
+        textures,
+        texture_bytes,
+        entries,
+        triangles,
+        skinned_vertices,
+        palette_bones,
+        arrival_bytes,
+        texture_lanes,
+        heap: HeapLayout { caller, transients },
+        shaders: _,
+    } = capacities;
+    let SceneTerrain { side: _, capacity, table, staging, surface: _ } = terrain;
+    let counts = [
+        ("instances", instances),
+        ("static_instances", static_instances),
+        ("mesh_records", mesh_records),
+        ("clusters", clusters),
+        ("vertices", vertices),
+        ("index_bytes", index_bytes),
+        ("skin_vertices", skin_vertices),
+        ("materials", materials),
+        ("textures", textures),
+        ("entries", entries),
+        ("skinned_vertices", skinned_vertices),
+        ("palette_bones", palette_bones),
+        ("arrival_bytes", arrival_bytes),
+        ("texture_lanes", texture_lanes),
+        ("heap.caller", caller),
+        ("heap.transients", transients),
+        ("lights", lights),
+        ("terrain.capacity", capacity),
+        ("terrain.table", table),
+        ("terrain.staging", staging),
+    ];
+    let mut named: Vec<_> =
+        counts.into_iter().map(|(name, count)| (name.to_owned(), u64::from(count))).collect();
+    named.push(("texture_bytes".to_owned(), texture_bytes));
+    let drawn = triangles.into_iter().enumerate();
+    named.extend(drawn.map(|(pipeline, count)| (format!("triangles[{pipeline}]"), count.into())));
+    named
+}
+
+/// Each set a client's scene is made with is at or under the budget of them, capacity by
+/// capacity: the packs' own, and the one `field-500k` is measured under. The lights are the
+/// budget's: over `walkers`' sixteen, and a pool of 64 bytes each.
+#[test]
+fn every_set_is_at_or_under_the_ceiling() {
+    let ceiling = capacities(&ClientScene::CEILING);
+    let field = generous(&Field::field_500k());
+    for (set, scene) in [("the packs'", &ClientScene::PACKS), ("`field-500k`'s", &field)] {
+        for ((name, count), (same, most)) in capacities(scene).into_iter().zip(&ceiling) {
+            assert_eq!(&name, same);
+            assert!(count <= *most, "{set} `{name}` is {count}, over the ceiling's {most}");
+        }
+    }
+    assert_eq!(ClientScene::PACKS.lights, ClientScene::CEILING.lights);
+}
+
+/// The ceiling is the set D194 decides. Its figures stand here a second time, as literals:
+/// the one exception to a number written once, since the decision is a text, and nothing else
+/// fails where the constant leaves it. A figure that moves is a decision's to move, and moves
+/// here with it. What D194 does not name is the heap's slots and the texture lanes, which are
+/// no scene's content.
+#[test]
+fn the_ceiling_is_the_decisions() {
+    const STATIC: [u32; 4] = [
+        0,
+        Pipeline::ALPHA_TESTED,
+        Pipeline::TWO_SIDED,
+        Pipeline::ALPHA_TESTED | Pipeline::TWO_SIDED,
+    ];
+    let mut decided: Vec<(String, u64)> = [
+        ("static_instances", 450_000),
+        ("instances", 50_064),
+        ("mesh_records", 1_024),
+        ("clusters", 16_384),
+        ("vertices", 1_048_576),
+        ("index_bytes", 4_194_304),
+        ("skin_vertices", 131_072),
+        ("materials", 256),
+        ("textures", 2),
+        ("texture_bytes", 8),
+        ("entries", 131_072),
+        ("skinned_vertices", 1_245_184),
+        ("palette_bones", 16_384),
+        ("arrival_bytes", 6_291_456),
+        ("lights", 256),
+        ("terrain.capacity", 64),
+        ("terrain.table", 8),
+        ("terrain.staging", 4),
+    ]
+    .map(|(name, count)| (name.to_owned(), count))
+    .into();
+    decided.extend(STATIC.map(|pipeline| (format!("triangles[{pipeline}]"), 524_288)));
+    decided.push((format!("triangles[{}]", Pipeline::SKINNED), 1_835_008));
+
+    let mut ceiling: BTreeMap<_, _> = capacities(&ClientScene::CEILING).into_iter().collect();
+    for (name, count) in decided {
+        assert_eq!(ceiling.remove(&name), Some(count), "{name}");
+    }
+    ceiling.retain(|_, count| *count > 0);
+    let left: Vec<_> = ceiling.into_keys().collect();
+    assert_eq!(left, ["heap.caller", "texture_lanes"], "a capacity the decision does not name");
 }
 
 /// The terrain's pools: `terrain`'s sixteen regions of one tile of the region's side, each at

@@ -116,7 +116,7 @@ constructors and accessors are `#[doc(hidden)]`: the backend's, not game code's.
 | The boom (lane `boom`, in the client's presentation schedule) | The one immutable asset, queried with no world | `CollisionMesh::cast_sphere` and `cast_ray` on `&CollisionMesh`, read from a region's `PinnedTable` by `collision_asset(region)` or from an `AssetHandle<CollisionMesh>`; `CollisionMesh` is `Send + Sync`, has no `&mut` method and answers from every thread while solvers that hold it step ("A region's collision", the threads bullet) |
 | `sim`, `persist`, `app` (lane `stream-design`) | When a region's collision enters a solver and leaves it, at a tick boundary, as recorded state; what the driver must do for it | Nothing to call: the region's table, which arrives in `TickInput::assets` or a `RegionBundle` and is installed at the input sync point, is the whole input, and the physics sync point of the same tick binds or unbinds. The table names `collision_asset(region)`, so the region's `AssetSet` does and the store's hold on the set keeps it resident ("A region's collision", the binding and the store bullets) |
 | The cook (lane `collision-impl`'s kind, encoding and source export, under `cook-mesh`'s rule from a source to its kinds; lane `cook-collision`'s assembly of a region's mesh, as a module under `cook-region`'s step, and its density rule) | The collision kind's declared shape, and where a part's surface comes from | Kind `physics::collision_mesh`, `FORMAT_VERSION` 1, the ending `.collision`, the bytes `MeshSource::encode` writes, no dependency, one asset a region under `collision_name(region)` ("A region's collision", the cooked form; `tools/cook/README.md`, "The collision kind"). glTF carries no friction, restitution or collision groups, so a mesh source's export carries `MeshSurface::default()` unless `cook-mesh`'s rule comes to name a convention for stating another; every part of a region carries the same surface or the region is refused |
-| `budgets` | The bound on a region's collision inside the boundary, its refusal as a value and a counter, and the figures to set its number from; what the figure does not bound | `PhysicsConfig::region_collision_bytes` in cooked bytes, the store's size of a version, beside the region's budget of host bytes by `AllocTag`, which stands outside the boundary and is not this crate's; `CollisionRefusal::OverBudget`; `CollisionStats::{refusals, cooked_bytes, largest}`; the test that provokes it is in the table below. The density of a mesh's triangles under a body, which the snapshot, the copy and the step grow with, is bounded by the cook's density rule (`tools/cook/README.md`, "Its density") and by nothing here. The cook holds the rule, and this crate its count and its two figures, `density_count`, `DENSITY_EDGE` and `DENSITY_LIMIT` ("A region's collision", the density count); the figures are provisional and `budgets`' to set beside this one; no loader and no bind reads them ("A region's collision", what a bound collision costs) |
+| `budgets` | The bound on a region's collision inside the boundary, its refusal as a value and a counter, and the figures to set its number from; what the figure does not bound | `PhysicsConfig::region_collision_bytes` in cooked bytes, the store's size of a version, beside the region's budget of host bytes by `AllocTag`, which stands outside the boundary and is not this crate's; `CollisionRefusal::OverBudget`; `CollisionStats::{refusals, cooked_bytes, largest}`; the test that provokes it is in the table below. The density of a mesh's triangles under a body, which the snapshot, the copy and the step grow with, is bounded by the cook's density rule (`tools/cook/README.md`, "Its density") and by nothing here. The cook holds the rule, and this crate its count and its two figures, `density_count`, `DENSITY_EDGE` and `DENSITY_LIMIT` ("A region's collision", the density count); the figures stand as D194 set them, beside this budget's number, `REGION_COLLISION_BYTES`; no loader and no bind reads them ("A region's collision", what a bound collision costs) |
 | `game-sim` (lane `characters-sim`, criterion 5(a), D190) | 256 characters walking a cooked terrain's collision for 600 ticks, the hash equal on three platforms | A character's capsule is a row, a kinematic body its mover places by a `Transform` write; the terrain is its region's bound collision; `Physics::cast_ray` straight down, in `Stage::Simulation`, answers the collision's key and the ground's height from the last step, through a `QueryFilter` whose groups leave the characters' capsules out; a kinematic body and a collision make no contact pair, so the walk reads no contact. A collision holds a dynamic body up, and the contact's `other` is the collision's key, told from an entity by `Physics::collision_region`: `conformance::region_collision` asserts that, and no character does |
 | The scalar decision | Nothing here depends on the width | "The scalar" below |
 
@@ -890,24 +890,23 @@ rule" below names the test that holds each sentence)
   solver pool (`lactose-physics-rapier`'s README, "A region's collision"), so a wrapper's
   restore belongs where blocking is allowed, as a step does.
 - **The budget.** `PhysicsConfig::region_collision_bytes` bounds one region's mesh by its
-  cooked length: a mesh is within it when `cooked_len <= region_collision_bytes`. It is
-  the bound inside the determinism boundary that a region's collision has where the
-  bound of 64 bounds `Collider` rows and proxies (D139; the milestone 3 plan's decision
-  5.12). It is in cooked bytes because the check is the sync's and what it decides
-  changes the simulation, so architecture section 8.2 requires a figure equal on every
-  host: the cooked length is the store's size of a version (the length of the cooked
-  bytes as a loader is handed them: `lactose-asset-api`, D173), known from a pack's
-  index before any load, and the cook can refuse the same figure before it writes. It is
-  not the region's memory budget. That one (the plan's decision 5.14) is in bytes of
-  host memory by `AllocTag` and stands outside the boundary, `stream-design`'s and
-  `budgets`' as D173 left it: the host bytes a built mesh occupies vary with the
-  allocator and the platform, are counted there, and decide nothing in a tick. `budgets`
-  sets this figure's number, from the backend's measured host bytes a cooked byte
-  (`lactose-physics-rapier`'s README, "A region's collision"), so that a mesh within it
-  fits the host budget. Like gravity, every peer of a session sets the same figure.
-  `CollisionStats` is what a budget panel and a test read: `bound`, `cooked_bytes` (the
-  sum over the bound meshes), `largest`, `refused`, `refusals`. The default, `u64::MAX`,
-  bounds nothing.
+  cooked length: a mesh is within it when `cooked_len <= region_collision_bytes`. It is the
+  bound inside the determinism boundary that a region's collision has where the bound of 64
+  bounds `Collider` rows and proxies (D139; the milestone 3 plan's decision 5.12). It is in
+  cooked bytes because the check is the sync's and what it decides changes the simulation, so
+  architecture section 8.2 requires a figure equal on every host: the cooked length is the
+  store's size of a version (the length of the cooked bytes as a loader is handed them:
+  `lactose-asset-api`, D173), known from a pack's index before any load, and the cook can
+  refuse the same figure before it writes. It is not the region's memory budget. That one (the
+  plan's decision 5.14) is in bytes of host memory by `AllocTag` and stands outside the
+  boundary, `lactose-app`'s driver's (`StreamBudget::region_bytes`): the host bytes a built
+  mesh occupies vary with the allocator and the platform, are counted there, and decide nothing
+  in a tick. The figure's number is `REGION_COLLISION_BYTES` (D194), which a binary sets and
+  the cook refuses a mesh over, chosen from the backend's measured host bytes a cooked byte
+  (`lactose-physics-rapier`'s README, "A region's collision") so that a mesh within it fits the
+  host budget. Like gravity, every peer of a session sets the same figure. `CollisionStats` is
+  what a budget panel and a test read: `bound`, `cooked_bytes` (the sum over the bound meshes),
+  `largest`, `refused`, `refusals`. The default, `u64::MAX`, bounds nothing.
 - **What a bound collision costs.** Its vertices, triangles and nodes are held once a
   process, in host memory, however many worlds and slots hold it: a bound collision's
   bytes and its copy carry no vertex, triangle or node of the mesh, and a bind, a
@@ -943,8 +942,7 @@ rule" below names the test that holds each sentence)
   "What grows with a mesh", has the reach). Of the table's rows the rule admits the
   cells of 2 m and 1 m and refuses the three finer. The rule is the cook's, checked on
   the region's assembled mesh (`tools/cook/README.md`, "The collision kind") by this
-  crate's count and figures ("The density count" below); the two figures are provisional,
-  and `budgets` sets them. No
+  crate's count and figures ("The density count" below); the two figures are D194's. No
   loader and no bind reads them, so the rule is no input to a simulation, and this crate
   states the cost and enforces no density. The rule bounds a body's share and not a
   world's: a slot's cost over a mesh is its bodies near the mesh times that share, and
@@ -959,24 +957,23 @@ rule" below names the test that holds each sentence)
   `corner` are that cube's: more than `limit`, and not the greatest. So `boxes` is above
   `limit` exactly when a cube meets more than `limit`, and a `limit` of `u32::MAX` gives the
   greatest count of any mesh. The rule's figures are `DENSITY_EDGE`, 1.25 m, and
-  `DENSITY_LIMIT`, 32, each a figure of the cook's rule, provisional and `budgets`' to set.
-  The count reads neither: its caller gives it both. A triangle's box is closed, and so is the
-  cube: a box is in the cube when, on every axis, its high side is at or above the cube's low
-  corner and its low side is at or below the cube's far side, compared exactly and not as the
-  sum rounds. Touching counts, as parry's `intersects` counts it. So the count is the rule's
-  own, of the mesh as its vertices are written, and has no margin: the cook refuses what the
-  rule's sentence refuses and nothing else, and the solver's count for a body whose box is up
-  to 1 m across is never above the greatest count, since the cube holds that body's reach. A
-  flat sheet laid along two axes, of square cells of 2 m, 1 m or 0.5 m, two triangles a cell,
-  counts 8, 18 and 32 wherever it is moved to, whether its vertices are exact in binary or
-  round: the cube's far side falls at least a quarter of a metre inside a cell of each. A
-  sheet of 0.25 m cells counts 98, and one of 0.125 m cells 288, where its vertices are
-  exact; there the cube's far side
-  touches a row of cells, and where the vertices round a row may stand off by the rounding, so
-  the count is that or less. The cubes compared come from the boxes: for each box, in the
-  triangles' order, the cubes that hold it and whose low corner's x is its high side, by y and
-  then by z ascending. So at or under `limit` the answer is a function of the boxes and not of
-  the triangles' order, and over it the cube found depends on that order. `corner`'s
+  `DENSITY_LIMIT`, 32, each a figure of the cook's rule (D194). The count reads neither: its
+  caller gives it both. A triangle's box is closed, and so is the cube: a box is in the cube
+  when, on every axis, its high side is at or above the cube's low corner and its low side is
+  at or below the cube's far side, compared exactly and not as the sum rounds. Touching counts,
+  as parry's `intersects` counts it. So the count is the rule's own, of the mesh as its
+  vertices are written, and has no margin: the cook refuses what the rule's sentence refuses
+  and nothing else, and the solver's count for a body whose box is up to 1 m across is never
+  above the greatest count, since the cube holds that body's reach. A flat sheet laid along two
+  axes, of square cells of 2 m, 1 m or 0.5 m, two triangles a cell, counts 8, 18 and 32
+  wherever it is moved to, whether its vertices are exact in binary or round: the cube's far
+  side falls at least a quarter of a metre inside a cell of each. A sheet of 0.25 m cells
+  counts 98, and one of 0.125 m cells 288, where its vertices are exact; there the cube's far
+  side touches a row of cells, and where the vertices round a row may stand off by the
+  rounding, so the count is that or less. The cubes compared come from the boxes: for each box,
+  in the triangles' order, the cubes that hold it and whose low corner's x is its high side, by
+  y and then by z ascending. So at or under `limit` the answer is a function of the boxes and
+  not of the triangles' order, and over it the cube found depends on that order. `corner`'s
   coordinates are high sides of boxes, and its y may be of a box the cube does not meet. Two
   earlier forms of the count are ruled out. A window wider than the cube and open on its far
   side: at 1.5 m a 0.5 m sheet whose vertices round let a fifth row in and counted 50, where
@@ -984,30 +981,29 @@ rule" below names the test that holds each sentence)
   count of the greatest alone: it held every box's near boxes at once and counted a mesh far
   over the limit whole, so that 4,000 triangles of about 0.1 m scattered through a 2 m cube
   took 39 s to refuse, and a sphere of 8,100 triangles 5.5 s and 515 MB (the first review's
-  finding and the planner's ruling on it). Its time grows with the boxes counted and, for
-  each, with the boxes in the grid's cells about it and with the boxes in its slab on x once
-  for each distinct height among them: a flat sheet has one height, and a surface whose
-  heights differ has up to as many as the slab holds. A box's near boxes are found when it is
-  counted, through a grid of cells in levels of doubling edge, each box at the level of its
-  size, so one large triangle among small ones costs what a small one does. Triangles much
-  longer than the cube's edge share the cells of their level whether they are near or not, and
-  each is compared with every other there. Its memory is the grid and one box's near boxes.
-  The count runs until the first cube over `limit`: a mesh that is dense throughout stops at
-  one of its first boxes, and a mesh at or under `limit` is counted whole. In release on an
-  Apple M1 at a load of about 5, at `DENSITY_LIMIT`: a flat 0.5 m sheet of 4,608 triangles
-  took 18 ms, and of 131,072 triangles, a region of 128 m, 0.62 s; a 1 m sheet of 32,768
-  triangles whose every vertex has its own height, as a terrain's has, took 0.26 s; 8,000
-  slivers 0.5 m apart took 10 ms at 4 m long and 0.36 s at 4 km; the scattered 4,000 triangles
-  were refused in 1.2 ms, 64,000 of them in 40 ms, and the sphere of 8,100 in 3.9 ms, at a
-  peak resident size of 3.5 MB, the mesh's own included. At a `limit` of `u32::MAX` every mesh
-  is counted whole, and the greatest count of a dense one costs by nearly the cube of the
-  triangles within a few metres: 1,000 of the scattered triangles took 0.88 s. No reader in
-  the tree asks that of such a mesh. Its arithmetic is IEEE addition, subtraction, division,
-  floor and comparison, so its answer is the same on every host. It is stated for a mesh
-  `MeshSource::validate` accepts. It refuses nothing, and nothing in this crate calls it: its
-  readers are the cook, which gives it `DENSITY_LIMIT` and refuses by the answer, and
-  `lactose-physics-rapier`'s test of the rule in the solver (`src/density.rs`), which makes
-  the cook's call.
+  finding and the planner's ruling on it). Its time grows with the boxes counted and, for each,
+  with the boxes in the grid's cells about it and with the boxes in its slab on x once for each
+  distinct height among them: a flat sheet has one height, and a surface whose heights differ
+  has up to as many as the slab holds. A box's near boxes are found when it is counted, through
+  a grid of cells in levels of doubling edge, each box at the level of its size, so one large
+  triangle among small ones costs what a small one does. Triangles much longer than the cube's
+  edge share the cells of their level whether they are near or not, and each is compared with
+  every other there. Its memory is the grid and one box's near boxes. The count runs until the
+  first cube over `limit`: a mesh that is dense throughout stops at one of its first boxes, and
+  a mesh at or under `limit` is counted whole. In release on an Apple M1 at a load of about 5,
+  at `DENSITY_LIMIT`: a flat 0.5 m sheet of 4,608 triangles took 18 ms, and of 131,072
+  triangles, a region of 128 m, 0.62 s; a 1 m sheet of 32,768 triangles whose every vertex has
+  its own height, as a terrain's has, took 0.26 s; 8,000 slivers 0.5 m apart took 10 ms at 4 m
+  long and 0.36 s at 4 km; the scattered 4,000 triangles were refused in 1.2 ms, 64,000 of them
+  in 40 ms, and the sphere of 8,100 in 3.9 ms, at a peak resident size of 3.5 MB, the mesh's
+  own included. At a `limit` of `u32::MAX` every mesh is counted whole, and the greatest count
+  of a dense one costs by nearly the cube of the triangles within a few metres: 1,000 of the
+  scattered triangles took 0.88 s. No reader in the tree asks that of such a mesh. Its
+  arithmetic is IEEE addition, subtraction, division, floor and comparison, so its answer is
+  the same on every host. It is stated for a mesh `MeshSource::validate` accepts. It refuses
+  nothing, and nothing in this crate calls it: its readers are the cook, which gives it
+  `DENSITY_LIMIT` and refuses by the answer, and `lactose-physics-rapier`'s test of the rule in
+  the solver (`src/density.rs`), which makes the cook's call.
 - **Its key.** In a solver, in a query's hit and in an event's `other`, a region's
   collision is `collision_key(region)`: the cooked `Net` key of `xxh64`, seed zero, over
   the bytes `physics::region_collision` and the region's ID as eight little-endian bytes.
@@ -1191,7 +1187,7 @@ and neither collision method: the backend that binds no mesh.
 |---|---|---|
 | The name and the key are functions of the region alone; no entity key of the tests equals one | `a_region_names_its_collision_by_one_rule`, `a_collision_key_is_a_cooked_key_of_the_region_alone`, `a_region_names_its_collision_and_no_entity_shares_the_key` | `src/collision.rs`, `tests/collision.rs` |
 | `MeshVersion` is sixteen bytes both ways | `a_mesh_version_is_sixteen_bytes_both_ways` | `src/collision.rs` |
-| The default budget is `u64::MAX`, which bounds no mesh, so a world configured before `budgets` refuses none for its size | `the_default_budget_bounds_no_mesh` | `tests/collision.rs` |
+| The default budget is `u64::MAX`, which bounds no mesh, so a world a test configures refuses none for its size | `the_default_budget_bounds_no_mesh` | `tests/collision.rs` |
 | A backend that implements neither method binds nothing, keeps no reference and is unchanged; the provided bodies of a wrapper that forwards neither never reach the backend inside | `a_backend_that_binds_no_mesh_refuses_the_bind_and_ignores_the_unbind`, on `Bare`, whose call-log assertion fails if a call reaches the fake inside, which logs both | `tests/collision.rs` |
 | A backend that wraps another forwards `bind_collision`, `unbind_collision`, `copy` and `restore_copy`: over the wrapper a region's collision is bound and not refused, and a rollback across its unload restores it from the slot | `a_wrapped_backend_binds_a_region_collision_and_rolls_it_back`, over `Flaky`, which forwards all four, in `lactose-predict`'s `tests/physics.rs` | `lactose-predict`, `tests/physics.rs` |
 | A backend's builder is inside the boundary: a shipped `impl MeshBuilder` in a crate outside it is a finding of `cargo xtask boundary` (D99) | `a_mesh_builder_outside_the_boundary_is_reported` | `tools/xtask`, `src/boundary.rs` |
@@ -1250,26 +1246,25 @@ and neither collision method: the backend that binds no mesh.
   edge correction for a body sliding over a flat seam between triangles: no consumer of
   milestone 3 asks, and the last needs the pseudo-normals the route above is closed
   against.
-- A bound on how finely a mesh is cut. The contact state a body holds against a mesh,
-  and with it the snapshot's bytes, a slot's copy and the step, grow with the triangles
-  within the body's reach ("A region's collision", what a bound collision costs), and
+- A bound on how finely a mesh is cut. The contact state a body holds against a mesh, and with
+  it the snapshot's bytes, a slot's copy and the step, grow with the triangles within the
+  body's reach ("A region's collision", what a bound collision costs), and
   `region_collision_bytes` bounds a mesh's size, not its density. The bound is the cook's
-  density rule (D174; the milestone 3 plan's decision 5.12), which lane `cook-collision`
-  holds with its count: the cook refuses a region's collision of which a cube of edge
-  1.25 m, placed anywhere, meets more than 32 triangles' bounding boxes, at figures that
-  are provisional and that `budgets` sets. No loader and no bind reads the rule, it is
-  not one of the mesh rules of `MeshSource::validate`, and a mesh over it loads and binds
-  as any other: this crate has no `PhysicsConfig` term and no `CollisionRefusal` for
-  density. What would bring one is a mesh that reaches a store from a cook other than the
-  tree's, which moves the check to the bind. The count the rule needs is in this crate,
-  beside `MeshSource::validate` and not in it, with the rule's two figures as constants
-  (`density_count`, `DENSITY_EDGE`, `DENSITY_LIMIT`): lane `cook-collision`'s amendment of this
-  surface (architecture section 20). They are here so that the cook and the solver's test in
-  `lactose-physics-rapier` read one count and one pair of figures, and a figure `budgets`
-  moves moves both. Nothing a world runs calls the count or reads a figure: no loader, no
-  bind, no `validate` and no `encode`. The count reads no figure and refuses nothing: its
-  caller gives it the limit, so that it can stop at the first cube over it, and the refusal
-  is the cook's.
+  density rule (D174; the milestone 3 plan's decision 5.12), which lane `cook-collision` holds
+  with its count: the cook refuses a region's collision of which a cube of edge 1.25 m, placed
+  anywhere, meets more than 32 triangles' bounding boxes, at figures D194 set. No loader and no
+  bind reads the rule, it is not one of the mesh rules of `MeshSource::validate`, and a mesh
+  over it loads and binds as any other: this crate has no `PhysicsConfig` term and no
+  `CollisionRefusal` for density. What would bring one is a mesh that reaches a store from a
+  cook other than the tree's, which moves the check to the bind. The count the rule needs is in
+  this crate, beside `MeshSource::validate` and not in it, with the rule's two figures as
+  constants (`density_count`, `DENSITY_EDGE`, `DENSITY_LIMIT`): lane `cook-collision`'s
+  amendment of this surface (architecture section 20). They are here so that the cook and the
+  solver's test in `lactose-physics-rapier` read one count and one pair of figures, and a
+  figure that moves moves both. Nothing a world runs calls the count or reads a figure: no
+  loader, no bind, no `validate` and no `encode`. The count reads no figure and refuses
+  nothing: its caller gives it the limit, so that it can stop at the first cube over it, and
+  the refusal is the cook's.
 - Several colliders on one body: child rows carrying `Collider` and a reference to the
   body, when a shape needs it. One collider per entity today.
 - Continuous collision detection for fast projectiles: a `RigidBody` field with a schema

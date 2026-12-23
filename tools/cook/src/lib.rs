@@ -15,6 +15,7 @@
 #![forbid(unsafe_code)]
 
 mod anim;
+mod assets;
 mod codec;
 mod collision;
 mod cook;

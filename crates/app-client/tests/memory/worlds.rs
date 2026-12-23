@@ -5,17 +5,17 @@ use std::path::Path;
 
 use game_sim::walk::WALKERS as CROWD;
 use lactose_app::StreamRefusal;
-use lactose_app_client::{BOOM, ClientScene, Play};
+use lactose_app_client::{BOOM, Play};
 use lactose_asset_api::{AssetCatalog, AssetId, Readiness};
 use lactose_core::{ErrorKind, StableKey};
 use lactose_ecs::RegionId;
 use lactose_physics_api::Transform;
 use lactose_present_api::{CameraRig, MeshInstance};
 use lactose_renderer::RegionStatus;
-use lactose_scene_gen::{Field, MESHES, Walkers};
+use lactose_scene_gen::{MESHES, Walkers};
 
 use crate::stepped::{Call, Run, Setup};
-use crate::support::field::{At, generous, square};
+use crate::support::field::{At, square};
 use crate::support::lock;
 use crate::timing::{micros, short};
 
@@ -53,7 +53,6 @@ pub fn field_500k(dir: &Path) {
         play: Play::over_packs,
         pinned: (0, 0),
         join: (-2, -2),
-        scene: generous(&Field::field_500k()),
         characters: false,
     });
     run.read("one region");
@@ -88,7 +87,6 @@ pub fn walkers(dir: &Path) {
         play: Play::walk,
         pinned: (0, 0),
         join: (0, 0),
-        scene: ClientScene::PACKS,
         characters: true,
     });
     let region = run.expected.region((0, 0));
@@ -136,7 +134,6 @@ pub fn streaming(dir: &Path) {
         play: Play::over_packs,
         pinned: (0, 0),
         join: (-2, -2),
-        scene: generous(&Field::streaming()),
         characters: false,
     });
     run.read("one region");

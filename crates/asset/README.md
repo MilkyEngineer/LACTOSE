@@ -924,8 +924,8 @@ Everything is at target `silo` (`LOG_TARGET`), the store's codename (architectur
 ## Not in this crate yet
 
 - **The budgets' numbers.** The store applies whatever `set_budgets` gives it, unbounded
-  until then; the numbers and their file are lane `budgets`' (milestone 3), from row 138's
-  peaks.
+  until then. A binary gives it `Budgets::STREAMED` of `lactose-asset-api` (D194), before it
+  mounts a pack.
 - **Watching a directory** for the cooker's output (milestone 5, with the `io` request
   `crates/io/README.md` names). Until then whoever knows the cooker ran calls `mount`.
   The watch must leave the store naming what a fresh process mounting the cooked pack

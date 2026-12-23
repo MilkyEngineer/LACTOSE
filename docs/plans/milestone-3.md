@@ -711,8 +711,9 @@ and the visibility buffer are stages two and three and are not built. The compac
 three. A workgroup adds up its survivors in its own shared memory and makes one atomic add for
 each pipeline. That is the baseline and not a fallback, and it needs no capability: subgroup
 arithmetic is not in the required set and is not used. The 32-bit bound is checked at load:
-instance slots, times the largest level's triangles, times three, is under 2^32, or the scene is
-refused. `field-500k` gives 1.5e9. Each pipeline's compacted index buffer has a fixed capacity,
+the slots that can name a mesh, times its largest level's triangles, times three, is under 2^32,
+or its region is refused. Those slots are the dynamic ones alone for a mesh with bones, which no
+cooked block names, and every slot for any other (D194's addendum). `field-500k` gives 1.5e9. Each pipeline's compacted index buffer has a fixed capacity,
 set at load. A frame whose survivors exceed it draws what fits, counts the rest and reports the
 count; it never writes past the buffer and never reallocates in the frame.
 
@@ -725,7 +726,7 @@ test fills the whole buffer with a canary before the frame. It asserts that no d
 the canary, that every drawn triangle is in the reference, that drawn plus reported equals the
 reference's total, and that nothing past the buffer changed.
 
-Until `budgets` merges, the capacity is provisional: the reference's count at the heaviest
+The capacity was provisional until D194 set it: the reference's count at the heaviest
 station plus a quarter, set by `cull`. Each weight of the curve loads with its own reference's
 count plus a quarter, and a point with a non-zero overflow count is void. `budgets` sets no
 capacity under `field-500k`'s recorded high-water mark, so the timing files taken before it

@@ -96,10 +96,20 @@ fn make_with(
     edit: impl FnOnce(&mut SceneDesc<'_>),
     g_buffer: Option<&GBufferDesc<'_>>,
 ) -> Result<Renderer> {
+    make_over(device, D, edit, g_buffer)
+}
+
+/// `make_with`, over `dynamic` dynamic slots in place of [`D`].
+fn make_over(
+    device: Arc<dyn Device>,
+    dynamic: u32,
+    edit: impl FnOnce(&mut SceneDesc<'_>),
+    g_buffer: Option<&GBufferDesc<'_>>,
+) -> Result<Renderer> {
     let [scatter, vertex, fragment] = null_shaders();
     let shaders =
         Shaders { scatter: &scatter, vertex: &vertex, fragment: &fragment, target: TARGET };
-    let desc = RendererDesc { instances: D, rows: 64, regions: 2, shaders: Some(shaders) };
+    let desc = RendererDesc { instances: dynamic, rows: 64, regions: 2, shaders: Some(shaders) };
     let [tag, vacate] = stages();
     let mut scene = capacities(4096);
     scene.shaders = Some(SceneShaders { tag: &tag, vacate: &vacate, skin: None, cull: None });
@@ -1140,6 +1150,79 @@ fn a_mesh_one_triangle_past_the_32_bit_bound_is_refused_and_the_bound_taken() {
             assert_eq!(kind, Some(ErrorKind::Unsupported), "{triangles} triangles");
         } else {
             assert_ne!(kind, Some(ErrorKind::Unsupported), "{triangles} triangles");
+        }
+    }
+}
+
+/// `mesh` with one bone, which holds every vertex.
+fn boned(mut mesh: Mesh) -> Mesh {
+    mesh.bones = 1;
+    mesh.skin = skin(mesh.vertices.len());
+    mesh.parts[0].pipeline = Pipeline::new(Pipeline::SKINNED).expect("an axis");
+    mesh
+}
+
+/// Asserts that the 32-bit check refuses a mesh of one triangle more than `bound` in its
+/// largest level, with bones or without, naming the mesh, its triangles and `bound`, and
+/// passes one of `bound`.
+fn assert_bound(renderer: &mut Renderer, bound: u64, bones: bool) {
+    for (triangles, refused) in [(bound + 1, true), (bound, false)] {
+        let mesh = many("mat", triangles as u32);
+        let mesh = if bones { boned(mesh) } else { mesh };
+        let assets = [handle("mat", 1, material(None, None, 0.5)), handle("mesh", 1, mesh)];
+        let error = renderer.admit(&arrival(1, &assets)).expect_err("pools for neither");
+        // The check comes before the pools, which hold no such mesh.
+        let kind = if refused { ErrorKind::Unsupported } else { ErrorKind::ResourceExhausted };
+        assert_eq!(error.kind(), kind, "{triangles} triangles, bones: {bones}: {error}");
+        if refused {
+            let mesh = format!("the mesh {:#018x} has {triangles} triangles", id("mesh").to_bits());
+            assert!(error.message().starts_with(&mesh), "{error}");
+            assert!(error.message().contains(&format!("at most {bound}:")), "{error}");
+        }
+    }
+}
+
+#[test]
+fn a_mesh_with_bones_is_held_to_the_32_bit_bound_of_the_dynamic_slots_alone() {
+    // A static slot names no mesh with bones, so however many there are, `D` lines of three
+    // indices for each triangle stay below 2^32.
+    let dynamic = 1_u32 << 16;
+    let bound = ((1_u64 << 32) - 1) / (3 * u64::from(dynamic));
+    for statics in [0, 1 << 16] {
+        let over = |scene: &mut SceneDesc<'_>| scene.static_instances = statics;
+        let mut renderer = ok(make_over(Logged::new(), dynamic, over, None));
+        assert_bound(&mut renderer, bound, true);
+    }
+}
+
+/// The entries' counter adds the clusters of both kinds of mesh: with every slot drawing a
+/// mesh at its kind's bound, one triangle a cluster, it stays below 2^32. Over the slots of
+/// the client's ceiling (`ClientScene::CEILING`), over the smaller set its README gives a
+/// bound for, and over other splits.
+#[test]
+fn both_kinds_of_mesh_at_their_bounds_leave_the_entries_below_2_to_the_32() {
+    let whole = 1_u64 << 32;
+    let splits =
+        [(50_064, 450_000), (10_000, 100_000), (50_064, 50_064), (100_000, 1), (65_536, 0)];
+    for (dynamic, statics) in splits {
+        let over = |scene: &mut SceneDesc<'_>| scene.static_instances = statics;
+        let mut renderer = ok(make_over(Logged::new(), dynamic, over, None));
+        let (dynamic, statics) = (u64::from(dynamic), u64::from(statics));
+        let with = (whole - 1) / (3 * dynamic);
+        let without = (whole - 1) / (3 * (dynamic + statics));
+        // What `admit` takes is these bounds and no more.
+        assert_bound(&mut renderer, with, true);
+        assert_bound(&mut renderer, without, false);
+        // A dynamic slot names either kind and a static one a mesh without bones, so the most
+        // is every dynamic slot at the greater bound.
+        assert!(with >= without);
+        let entries = dynamic * with + statics * without;
+        assert!(entries <= whole / 3 * 2, "{dynamic} and {statics} slots: {entries} entries");
+        if statics == 450_000 {
+            assert_eq!((with, without, entries), (28_596, 2_862, 2_719_530_144));
+        }
+        if statics == 100_000 {
+            assert_eq!(without, 13_015);
         }
     }
 }

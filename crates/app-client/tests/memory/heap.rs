@@ -19,7 +19,13 @@ pub type ByTag = [u64; AllocTag::COUNT];
 
 /// The live bytes of each tag now.
 pub fn live() -> ByTag {
-    AllocTag::ALL.map(|tag| ALLOCATOR.stats(tag).live_bytes as u64)
+    AllocTag::ALL.map(probe)
+}
+
+/// The live bytes under one tag: the probe a world of these is given (`HostProbe`), as the
+/// client's binary gives its own.
+pub fn probe(tag: AllocTag) -> u64 {
+    ALLOCATOR.stats(tag).live_bytes as u64
 }
 
 /// The tags something was ever allocated under. The rest are set by nothing in the process,
