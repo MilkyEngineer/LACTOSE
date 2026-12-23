@@ -180,9 +180,9 @@ impl Scene {
     }
 }
 
-/// A view with no focus and no remote rows, at `fraction`.
+/// A view with no focus, no collision and no remote rows, at `fraction`.
 pub fn view(fraction: f32) -> PresentView<'static> {
-    PresentView { fraction, focus: None, remote: None }
+    PresentView { fraction, focus: None, boom: None, remote: None }
 }
 
 // ---- The sinks ----

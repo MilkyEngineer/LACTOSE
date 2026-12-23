@@ -2,7 +2,7 @@
 
 The presentation schedule (architecture sections 5.3 and 13): what runs once a render frame on
 a world's presentation snapshot. It interpolates between the snapshot pair, places the camera
-rig's pivot and boom, samples every remote entity of a client's replicated world from the
+rig's pivot and holds its boom to the static collision of the regions shown, samples every remote entity of a client's replicated world from the
 interpolation buffer in one batch call and writes the placements through the renderer's
 ring, and hands the frame's presentation events to a sink, each once. It poses each character
 of the snapshot from its render clips as a palette of bone transforms and hands the palettes to
@@ -15,8 +15,9 @@ the caller, and it owns the two kinds the pose reads: the render skeleton and th
 | Unsafe | none, `#![forbid(unsafe_code)]` |
 
 **Status: implemented for milestone 2**, as decision 5.5 of `docs/plans/milestone-2.md` scopes
-it, **and the pose for milestone 3**, row `pose` of `docs/plans/milestone-3.md` (D186). Every
-sentence under "Behaviour the signatures cannot express" is one a dependent crate may rely on;
+it, **and for milestone 3 the pose**, row `pose` of `docs/plans/milestone-3.md` (D186), **and
+the boom's collision**, row `boom` (D174's addendum of 22 December 2026). Every sentence under
+"Behaviour the signatures cannot express" is one a dependent crate may rely on;
 "Proof for milestone 2" and "Proof for milestone 3" name the test that holds each.
 Architecture sections 5.3, 12.4 and 13 are the design; where this file and the architecture
 disagree, the architecture wins and this file is wrong. `crates/present-api/README.md` (the
@@ -28,18 +29,22 @@ crate builds on and never restates.
 
 Amending a signature is allowed in the change that needs it. Say so in the change
 description and list what changed, because `lactose-app` (the client's frame) is written
-against this surface.
+against this surface. Row `boom` amended it: `BoomCollision` and `BoomView` are new,
+`PresentView` gained `boom`, and `CameraPose` gained `at` and `rest`, and its `boom` is no longer
+the rest length alone.
 
 ## Surface
 
 | Item | Purpose |
 |---|---|
 | `Presentation`, `Presentation::{new, frame, remote}` | The schedule of one shown world: what the remote sample keeps between frames. It runs once a frame on the pair the frame acquired, and lends the remote rows it sampled |
-| `PresentView`, `RemoteView` | What a frame is shown at: the frame's fraction, the row the camera follows, and the interpolation buffer and server time the remote rows are sampled at |
+| `PresentView`, `RemoteView` | What a frame is shown at: the frame's fraction, the row the camera follows, what its boom is held to, and the interpolation buffer and server time the remote rows are sampled at |
 | `ScheduleOutput` | What `frame` returns by value: the camera, and the count of remote rows left out |
 | `EventSink` | Where the frame's events go, each once: `emitted`, `cancelled` |
 | `interpolate` | The transform a frame shows a presented row at |
-| `CameraPose` | The pivot and the boom a frame's camera is latched with |
+| `CameraPose` | The pivot and the boom a frame's camera is latched with, and what the boom is asked again from: the pivot in simulation space, `at`, and the rig's rest length, `rest` |
+| `BoomCollision`, `BoomCollision::{new, admit, release, boom}` | The static collision a boom is held to: the `CollisionMesh` of each region the render side holds, kept from the region's pinned set, and the boom of a pose at an orbit against them ("The boom") |
+| `BoomView` | What the schedule holds the boom to: a `BoomCollision`, the orbit and the sphere's radius |
 | `Orbit`, `Orbit::{of, forward, yaw_rotation}` | The rig's yaw and pitch from the newest raw sample, and its directions |
 | `upload` | The remote rows written from the frame's job, in forked writes |
 | `Poses`, `Poses::{new, pose, hand_over}` | The frame's palettes, kept between frames: `pose` poses every character of the pair's newer snapshot in forked batches; `hand_over` gives each palette to the caller's closure |
@@ -55,9 +60,9 @@ implementation's to reshape.
 
 | Consumer | Needs | Given by |
 |---|---|---|
-| `lactose-app` (the client's frame, `frame-impl`), as `frame-design` proposes its facade (D162, not merged yet): the render side's `present` and `draw` | In `present`, on the pair the frame acquired: the frame's events delivered, the camera's pivot and boom for the latch, the remote rows sampled and kept for `draw`; in `draw`, the remote rows uploaded with no copy | `Presentation::new()`; `Presentation::frame(&pair, &view, sink)` with the pair `SnapshotReader::acquire` gave and a `PresentView` at the frame's fraction; `ScheduleOutput::{camera, missing}`; `CameraPose::{pivot, boom}` into `CameraLatch`; `upload(ctx, presentation.remote(), \|rows\| writer.write(rows))` with the writer of `Renderer::remote` |
+| `lactose-app` (the client's frame, `frame-impl`), as `frame-design` proposes its facade (D162, not merged yet): the render side's `present` and `draw` | In `present`, on the pair the frame acquired: the frame's events delivered, the camera's pivot and boom for the latch, the remote rows sampled and kept for `draw`; in `draw`, the remote rows uploaded with no copy | `Presentation::new()`; `Presentation::frame(&pair, &view, sink)` with the pair `SnapshotReader::acquire` gave and a `PresentView` at the frame's fraction; `ScheduleOutput::{camera, missing}`; `CameraPose::pivot` into `CameraLatch`, with the boom `BoomCollision::boom` answers for the latch's own sample; `upload(ctx, presentation.remote(), \|rows\| writer.write(rows))` with the writer of `Renderer::remote` |
 | Audio, effects and the debug overlay (milestone 5) | Requests to start, cancellations to stop, each once | `EventSink::{emitted, cancelled}` |
-| Boom collision (milestone 3) | The direction the rig casts along | `Orbit::forward` |
+| The render side's scene and its latch (`lactose-app-client`, row `boom`) | The meshes of the regions the renderer holds, and the boom for the schedule's orbit and again for the latch's | `BoomCollision::admit(region, assets)` and `release(region)` where the renderer has answered `Ok`; `PresentView::boom`; `BoomCollision::boom(&pose, Orbit::of(&sample), radius)` for the sample the latch is handed |
 | `game-present`, lights and decals of a world that simulates | A presented row's placement at the frame's time | `interpolate` on the acquired pair |
 | `characters-picture` (milestone 3), the client's frame | The characters' palettes, made in `present` on the pair the frame acquired and handed to `Renderer::palette` between `open` and `prepare`, after the remote batch's writer is dropped; the rigs filled once, when the assets are published | `RenderRigs::insert(machine, mesh, RenderRig { skeleton, clips })`, the clips by the `StateIndex` of the state names the machine is built from; `Poses::pose(ctx, &pair, fraction, &rigs)`; `Poses::hand_over(\|kind, key, bones\| renderer.palette(kind, key, bones))`; `HandOver::exhausted`, the palettes the region had no room for |
 | `skin` (milestone 3) | A palette's rule, to read the pre-pass back against | "The pose" below; `BoneTransform` is the renderer's |
@@ -74,8 +79,8 @@ implementation's to reshape.
   system, component, resource, applier or hand-written `impl Reflect` (decision 5.18). It
   reads the pair, the interpolation buffer and what the caller passes, and writes nothing a
   world holds.
-- `frame` delivers the pair's events, places the camera and samples the remote rows, in that
-  order, and returns the camera and the count of remote rows left out. The remote rows stay
+- `frame` delivers the pair's events, places the camera, finds its boom and samples the remote
+  rows, in that order, and returns the camera and the count of remote rows left out. The remote rows stay
   in the `Presentation` until the next call, and `remote` lends them: the frame samples them in
   `present` and uploads them in `draw` with no copy.
 
@@ -114,13 +119,11 @@ implementation's to reshape.
 **The camera rig** (architecture section 13)
 
 - With a focus whose row the newer snapshot holds with a `Transform` and a `CameraRig`,
-  `ScheduleOutput::camera` is `CameraPose { pivot, boom }`: the pivot
-  `RenderPosition::from_sim` of `CameraRig::pivot_of` the row's interpolated transform, by the
-  newer snapshot's rig; the boom its rest length as an `f32`, zero where it is negative or NaN.
-  Without one it is `None`, and the frame keeps whatever camera it had.
-- The boom is the rest length at milestone 2: boom collision needs the static collision asset
-  of milestone 3 (decision 5.5), and `CameraLatch::boom` is the value the collision will
-  find.
+  `ScheduleOutput::camera` is a `CameraPose`: `at` is `CameraRig::pivot_of` the row's
+  interpolated transform, by the newer snapshot's rig, and `pivot` its
+  `RenderPosition::from_sim`; `rest` is the rig's rest length as an `f32`, zero where it is
+  negative or NaN; `boom` is what "The boom" finds from them. Without one it is `None`, and the
+  frame keeps whatever camera it had.
 - The orbit is the latch's: `Renderer::latch` reads the newest raw sample's yaw and pitch
   itself and computes the camera with `CameraData::orbit`, the one statement of the latched
   camera. `Orbit` is the rig's own view of the same angles, in the world frame of section 5.3
@@ -135,6 +138,50 @@ implementation's to reshape.
   statement, not the drawn camera's: the camera drawn is `CameraData::orbit`'s, which
   `lactose-renderer` holds to `aim` and `Yaw::rotation` itself (verification row 95), since it
   cannot depend on this crate.
+
+**The boom** (architecture sections 5.3 and 13; D174's addendum of 22 December 2026)
+
+- With a `PresentView::boom`, `CameraPose::boom` is `BoomCollision::boom` of the pose at the
+  view's orbit and radius: how far a sphere travels from the pivot back along the orbit before
+  it meets a mesh of the table. Without one it is the rest length.
+- The table keeps one `AssetHandle<CollisionMesh>` a region, the handle of the region's pinned
+  set whose ID is `collision_asset(region)`'s, and changes at `admit` and `release` alone. A set
+  that names no collision keeps no entry; a handle that is index-only or of another kind is an
+  error and keeps none; each `admit` replaces what the region had. No function of the table takes
+  a world, a resource or a `Physics`, so a boom is asked while any world steps.
+- Every mesh is asked and the least answer is the boom, which carries it over a region's border. A
+  mesh gives no bounds, so nothing is pruned.
+- One mesh's answer, with `back` for the orbit's `forward` negated:
+  1. `cast_sphere` of the radius from the pivot along `back`, at most the rest length. No hit is
+     the rest length, and a distance above zero is that distance.
+  2. A distance of zero is a sphere that starts touching, whichever way it moves, so a ray is
+     asked in its place, from the pivot along `back` for the rest length. No hit is the rest
+     length. A hit is its distance less the radius measured across the triangle it meets,
+     `distance - radius / |normal . back|`, and zero where that is not above zero: a ray along the
+     triangle it meets has no quotient, and no boom.
+  3. That is capped by what a sphere of half the radius travels, where that sphere starts free and
+     meets something.
+  The eye is then never past a surface the line meets, and keeps half the radius from every
+  surface wherever the pivot does. A pivot 0.2 m from a wall has no boom into the wall, and a
+  whole one along it or away from it.
+- The boom is from zero to the rest length, never NaN, and with nothing met it is the rest length
+  bit for bit. A rest length of zero asks no mesh. An orbit that is not finite, and a radius that
+  is not finite or not above zero, meet nothing, as the casts answer nothing for them: the boom is
+  the rest length.
+- The boom has no state: it lengthens as it shortens, at once, with no easing. A caller that
+  latches a newer sample than the schedule's asks again for that sample's orbit, and the answer
+  replaces the schedule's, longer or shorter (section 5.3's recheck, the client's).
+- As a pivot crosses the radius the rule equals the sphere's own limit where the sphere would
+  first touch the face the ray meets, or where both meet nothing. Elsewhere the boom steps, by up
+  to the rest length: where the line runs into the touched surface and ends, or passes its edge,
+  before the ray meets it, which beside a wall's end or a post is about a hundred degrees of the
+  level directions; and where an edge or a face farther along comes within the radius and the ray
+  does not reach it. It steps again at half the radius, where the cap ends. A pivot nearer a
+  surface than half the radius has the ray's answer alone. The ray's answer takes the triangle it
+  meets for its whole plane, so it can shorten more than a sphere would.
+- A pivot exactly on a triangle is outside the rule: its boom is within zero and the rest length,
+  and no more is promised. The pinned backend was seen to give zero at a slant or straight into
+  the wall's face, and the rest length along it or away from it.
 
 **Remote rows** (architecture section 5.3)
 
@@ -397,9 +444,8 @@ rest, with no clip, every entry is the identity's within the bound.
 
 ## Not in this crate yet
 
-- Boom collision (milestone 3, with the static collision asset); the visual blend of a
-  correction (milestone 4); the prediction
-  world's copy shadowing the replicated one, tested when `Client` holds both worlds (milestone
+- A boom that eases, or that knows a moving body: only the static collision of a region holds it.
+- The visual blend of a correction (milestone 4); the prediction world's copy shadowing the replicated one, tested when `Client` holds both worlds (milestone
   4); UI animation, the audio listener and markers (milestone 5). Decision 5.5.
 - The presentation time of the remote rows: `RemoteView::at` is the caller's, from the clock
   estimate, about two send intervals behind the newest received tick (net-host).
@@ -417,7 +463,7 @@ timing.
 
 | What | How |
 |---|---|
-| The camera rig's orbit (verification row 95, this crate's part) | `camera.rs`: for the six samples whose derived values `lactose-input` pins, and every 97th yaw unit at every 129th pitch unit with both limits, the raw sample at the sample's angles quantises back to it, and `Orbit::forward` and `Orbit::yaw_rotation` are its `aim` and `Yaw::rotation` within the angles' rounding; the cardinal directions of the world frame; the pose: the pivot is the rig's offset turned with the row from the interpolated transform, the boom the rest length, zero for a negative or NaN one, and no camera without a focus or a rig |
+| The camera rig's orbit (verification row 95, this crate's part) | `camera.rs`: for the six samples whose derived values `lactose-input` pins, and every 97th yaw unit at every 129th pitch unit with both limits, the raw sample at the sample's angles quantises back to it, and `Orbit::forward` and `Orbit::yaw_rotation` are its `aim` and `Yaw::rotation` within the angles' rounding; the cardinal directions of the world frame; the pose: the pivot is the rig's offset turned with the row from the interpolated transform, the boom with nothing to hold it the rest length, zero for a negative or NaN one, and no camera without a focus or a rig |
 | A re-spawned body (verification row 99) | `interpolation.rs`: a prediction world's body despawned and spawned again under its key at x 10, from x 0: without `Teleported` the frame shows x 5 at fraction 0.5 and the camera's pivot with it; with `Teleported` at the newer snapshot's tick it shows x 10 at every fraction; one teleported at the older snapshot's tick blends. The fraction as the weight over a pair two ticks apart, its exact ends, the clamp and NaN; the rotation `slerp`ed; a pair of one tick shown as it is |
 | The camera with the mesh it follows | `interpolation.rs`: a row with a mesh and a `CameraRig` moved 4 m a tick over one, two and five ticks between publications, extract's rows written to a model of the renderer's sink (present-api, "What the sink keeps"): at nine fractions of the frame the camera's pivot is where `FrameView::fraction`'s rule draws the mesh |
 | Each remote slot written once a frame | `remote.rs`: a client world of 600 remote rows, a row with a slot and no mesh, one with a mesh and no slot, and one whose slot never received a state: every remote row once, ascending, with its mesh, at its sample, frame after frame with and without a publication; a released slot keeps its row where it was shown, one never shown is left out and counted; a despawned row is gone; a frame with no remote view has none. The upload of 0, 1, 256, 257 and 600 rows: each row in exactly one call, none empty, none over 256, the calls together the rows; and of 600 rows on four workers, each call waiting until two have been in progress at once: two were. That the rows are sampled in one `sample_batch` call, each slot once, is by inspection: no test counts the samples |
@@ -427,12 +473,13 @@ timing.
 
 ## Proof for milestone 3
 
-The pose's tests are modules of the one binary: `cooked.rs` with `cooked/skeleton.rs` and
+The boom's tests are the module `boom.rs`. The pose's tests are modules of the one binary: `cooked.rs` with `cooked/skeleton.rs` and
 `cooked/clip.rs`, `pose.rs` with `pose/rows.rs`, and a case of `cost.rs`. Every rule of "The
 render kinds" and "The pose" fails one of them when it is removed.
 
 | What | How |
 |---|---|
+| The boom | `boom.rs`, over meshes that answer what a test told them and record what they were asked, since this crate may not name the backend: the schedule casts one sphere from the pivot in simulation space, of the view's radius, back along the view's orbit at four yaws and two pitches, for the rest length; the least of three meshes in every order of admission, and a released region not asked; no mesh and no hit the rest length bit for bit, and an answer past it no more; an orbit and a radius that are no cast's; a rig with no rest length asking nothing; each arm of the touching rule, a grazing normal's zero, and the cap of half the radius where that sphere starts free, touches too and meets nothing; `admit`'s and `release`'s entries. Over cooked meshes and the shipped backend: `lactose-app-client`'s `tests/boom.rs` |
 | Golden bytes for both kinds, at version 1 | `cooked/skeleton.rs`: a three-joint skeleton, a top joint turned half a turn with a child and a branch, written by hand as 242 bytes; `cooked/clip.rs`: a two-frame one-shot of two joints (189 bytes) and a one-frame looping clip of three (105 bytes). Each module: the round trip both ways; another version a `VersionMismatch`; every prefix, a byte more and counts the bytes cannot hold refused; each refusal of `validate` one at a time by the field it names, with the tolerances' edges held on both sides; the loader given another dependency set |
 | A pose equals a reference evaluated from the clip's keys | `pose.rs`, `the_pose_is_the_reference_at_every_phase_and_blend`: the test's own `f64` code, written from "The pose", composes the walker's rests from `lactose-scene-gen`'s values, inverts the binds, turns the top joint, samples each clip's keys and blends; the palettes made from the walker as `Character::cook()` cooks it are held to it within "The pose's bound" at phase zero, each frame, each interval's midpoint, one unit below a looping clip's wrap and `Phase::END` of the one-shot, and at blends between two looping clips and between a looping clip and the one-shot, at weights 1, 3/4, 1/2 and 1/4 and after the blend ends; and on a copy of the idle clip whose every other frame is negated, so consecutive keys differ in sign. It prints the bound and the worst measured |
 | At rest | `a_palette_at_rest_is_the_identity`: the walker before its first advance, and the knight's render skeleton, every entry the identity's within the bound |

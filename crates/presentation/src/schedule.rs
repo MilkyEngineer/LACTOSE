@@ -7,6 +7,7 @@ use lactose_net_host::InterpolationReader;
 use lactose_net_host::interpolation::PresentationTime;
 use lactose_present_api::{InstanceRow, PresentFrame};
 
+use crate::boom::BoomView;
 use crate::camera::CameraPose;
 use crate::remote::RemoteRows;
 
@@ -30,6 +31,8 @@ pub struct PresentView<'a> {
     pub fraction: f32,
     /// The row whose `CameraRig` the camera follows, if any.
     pub focus: Option<StableKey>,
+    /// What the camera's boom is held to; `None` leaves it at the rig's rest length.
+    pub boom: Option<BoomView<'a>>,
     /// The remote rows' source, for a client's replicated world; `None` samples none.
     pub remote: Option<RemoteView<'a>>,
 }
@@ -47,7 +50,7 @@ pub struct RemoteView<'a> {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct ScheduleOutput {
     /// The camera, if the view has a focus and the newer snapshot holds its transform and
-    /// its `CameraRig`.
+    /// its `CameraRig`. Its boom is the one found where the view has a [`BoomView`].
     pub camera: Option<CameraPose>,
     /// The remote rows left out: their slot held no state and they were not shown in the
     /// previous frame. Zero without a [`RemoteView`].
@@ -71,9 +74,10 @@ impl Presentation {
 
     /// Runs the schedule once on `frame`, the pair the caller acquired from the world's
     /// `SnapshotReader`: hands its events to `events` (every emission, then every
-    /// cancellation, in the batch's order), places the camera on the focus, and samples the
-    /// remote rows of the newer snapshot, which [`remote`](Self::remote) then lends. Returns
-    /// the camera and the count of remote rows left out.
+    /// cancellation, in the batch's order), places the camera on the focus and finds its
+    /// boom, and samples the remote rows of the newer snapshot, which
+    /// [`remote`](Self::remote) then lends. Returns the camera and the count of remote rows
+    /// left out.
     ///
     /// The events are those `frame` carries, so the caller gives each pair it acquires to
     /// one call, once: then each event published is delivered once, whatever the cadence of
@@ -94,7 +98,10 @@ impl Presentation {
         for key in &batch.cancelled {
             events.cancelled(*key);
         }
-        let camera = view.focus.and_then(|focus| CameraPose::of(frame, focus, view.fraction));
+        let mut camera = view.focus.and_then(|focus| CameraPose::of(frame, focus, view.fraction));
+        if let (Some(pose), Some(boom)) = (&mut camera, view.boom) {
+            pose.boom = boom.collision.boom(pose, boom.orbit, boom.radius);
+        }
         match view.remote {
             Some(remote) => self.remote.sample(frame.newer(), remote.buffer, remote.at),
             None => self.remote.clear(),

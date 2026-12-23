@@ -45,24 +45,29 @@ pub struct CameraPose {
     /// The rig's pivot, [`CameraRig::pivot_of`] the row's [`interpolate`]d transform, in
     /// render space.
     pub pivot: RenderPosition,
-    /// The boom's length in metres, zero or more. At milestone 2 it is the rig's rest
-    /// length: boom collision needs the static collision asset of milestone 3
-    /// (`docs/plans/milestone-2.md`, decision 5.5).
+    /// The same pivot in simulation space, where the boom is cast from: a
+    /// [`RenderPosition`] has no way back.
+    pub at: Vec3,
+    /// The rig's rest length in metres, zero or more: the most the boom can be.
+    pub rest: f32,
+    /// The boom's length in metres, from zero to [`rest`](Self::rest): what
+    /// [`BoomCollision::boom`](crate::BoomCollision::boom) found for the orbit of the view's
+    /// [`BoomView`](crate::BoomView), and the rest length where the view had none. A caller
+    /// that latches a newer sample asks again, for that sample's orbit.
     pub boom: f32,
 }
 
 impl CameraPose {
     /// The pose of the rig on the row `key` of `frame` at `fraction`, or `None` if the newer
     /// snapshot holds no transform or no [`CameraRig`] for it. The rig is the newer
-    /// snapshot's; a negative or NaN rest length is zero.
+    /// snapshot's; a negative or NaN rest length is zero. The boom is the rest length.
     pub(crate) fn of(frame: &PresentFrame<'_>, key: StableKey, fraction: f32) -> Option<Self> {
         let rig = frame.newer().get::<CameraRig>(key)?;
         let shown = interpolate(frame, key, fraction)?;
-        let boom = rig.boom.to_f32();
-        Some(Self {
-            pivot: RenderPosition::from_sim(rig.pivot_of(&shown)),
-            boom: if boom > 0.0 { boom } else { 0.0 },
-        })
+        let at = rig.pivot_of(&shown);
+        let rest = rig.boom.to_f32();
+        let rest = if rest > 0.0 { rest } else { 0.0 };
+        Some(Self { pivot: RenderPosition::from_sim(at), at, rest, boom: rest })
     }
 }
 
@@ -76,7 +81,8 @@ impl CameraPose {
 /// angles' 32-bit rounding.
 ///
 /// `lactose-renderer`'s `CameraData::orbit` is the one statement of the latched camera;
-/// this is the rig's own, which boom collision will cast along.
+/// this is the rig's own, which [`BoomCollision::boom`](crate::BoomCollision::boom) casts back
+/// along.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Orbit {
     /// The yaw in radians, as the sample holds it.
@@ -95,7 +101,8 @@ impl Orbit {
 
     /// The direction the rig looks along, from the pivot away from the eye: `-Z` turned by
     /// the pitch about `+X`, then by the yaw about `+Y`, in `lactose_math`'s scalars. A unit
-    /// vector up to rounding.
+    /// vector up to rounding. The boom is cast along its negation, the line the latch puts
+    /// the eye on.
     #[must_use]
     pub fn forward(self) -> Vec3 {
         let pitch = Quat::from_rotation_x(Scalar::from_f32(self.pitch));

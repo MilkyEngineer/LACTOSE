@@ -19,6 +19,8 @@
 //! - [`interpolate`] is the transform a frame shows a presented row at.
 //! - [`CameraPose`] is the pivot and boom a frame's camera is latched with; [`Orbit`] is the
 //!   rig's direction from the newest raw sample.
+//! - [`BoomCollision`] keeps the collision meshes a boom is held to and answers it:
+//!   [`Presentation::frame`] asks it through a [`BoomView`], the caller again at the latch.
 //! - [`EventSink`] is where the frame's events go; [`upload`] writes the remote rows from the
 //!   frame's job.
 //! - [`Poses::pose`] poses a frame's characters from a [`RenderRigs`] table, and
@@ -50,6 +52,7 @@
 
 #![forbid(unsafe_code)]
 
+mod boom;
 mod bytes;
 mod camera;
 mod clip;
@@ -58,6 +61,7 @@ mod remote;
 mod schedule;
 mod skeleton;
 
+pub use boom::{BoomCollision, BoomView};
 pub use camera::{CameraPose, Orbit, interpolate};
 pub use clip::{RenderClip, RenderClipLoader};
 pub use pose::{HandOver, PoseCounts, Poses, RenderRig, RenderRigs};
@@ -73,7 +77,9 @@ const _: () = {
     send::<Presentation>();
     send::<Poses>();
     shared::<RenderRigs>();
+    shared::<BoomCollision>();
     plain::<CameraPose>();
     plain::<Orbit>();
     plain::<ScheduleOutput>();
+    plain::<BoomView<'static>>();
 };

@@ -15,6 +15,7 @@
 #[allow(dead_code, reason = "the runner's module as written; a test uses what it needs")]
 mod protocol;
 
+mod boom;
 mod capacities;
 mod extract;
 mod gpu;

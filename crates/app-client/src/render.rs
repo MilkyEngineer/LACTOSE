@@ -14,10 +14,12 @@ use lactose_asset_api::{AssetId, UntypedHandle};
 use lactose_core::{Error, ErrorKind, Result, StableKey};
 use lactose_ecs::{PresentEmission, PresentEventKey, RegionId, WorldKind};
 use lactose_input_host::LatestSample;
-use lactose_math::Vec3;
 use lactose_math::render::RenderPosition;
+use lactose_math::{Scalar, Vec3};
 use lactose_present_api::{CameraRig, InstanceSink, Light, PresentFrame, RenderTransform};
-use lactose_presentation::{EventSink, PresentView, Presentation, interpolate};
+use lactose_presentation::{
+    BoomCollision, BoomView, CameraPose, EventSink, Orbit, PresentView, Presentation, interpolate,
+};
 use lactose_render_graph::{
     BufferImport, CopyPassDecl, FrameDecl, GraphDesc, ImageImport, RecordedFrame, RenderGraph,
 };
@@ -54,6 +56,12 @@ pub const PROJECTION: Projection = Projection { fov_y: 1.0, near: 0.1, far: 1000
 /// The camera's distance from its pivot, in metres, while the presentation schedule names
 /// none: a world with no camera rig has its pivot at the origin and its distance this.
 pub const BOOM: f32 = 14.0;
+
+/// The radius of the sphere the boom is cast with, in metres: past the farthest point of the
+/// near rectangle from the eye, so that where the sphere is clear of a wall the near plane is.
+/// A corner is `near * sqrt(1 + tan(fov_y / 2)^2 * (1 + aspect^2))` away, 0.150 m at 16:9 and
+/// 0.225 m at 32:9: the radius holds to an aspect of about 4.
+pub const BOOM_RADIUS: Scalar = Scalar::from_f64(0.25);
 
 /// Each pixel of a readback, `TARGET_FORMAT`'s four bytes.
 pub const PIXEL_BYTES: u32 = 4;
@@ -268,11 +276,17 @@ pub struct ClientRender {
     renderer: Renderer,
     /// The frame recorded and not yet submitted.
     recorded: Option<Recorded>,
-    /// What the binary publishes and the latch reads.
+    /// What the binary publishes: `present` reads it for the schedule's boom, and `submit`
+    /// for the boom's recheck and the latch.
     input: Arc<LatestSample>,
+    /// The sample `submit` rechecked the boom for, which the latch reads. This render side
+    /// alone publishes to it, so the camera is latched with the sample the boom was cast for.
+    checked: LatestSample,
     schedule: Presentation,
-    pivot: RenderPosition,
-    boom: f32,
+    /// The collision of the regions the renderer holds, at the tables it holds them at.
+    collision: BoomCollision,
+    /// The camera the schedule last answered, its boom the schedule's; `None` before one.
+    pose: Option<CameraPose>,
     fraction: f32,
     /// With a scene, the lights of the frame `present` last scheduled, ascending by key, which
     /// its draw hands the renderer; and what the renderer did with the last set handed over.
@@ -408,9 +422,10 @@ impl ClientRender {
             renderer,
             recorded: None,
             input,
+            checked: LatestSample::new(),
             schedule: Presentation::new(),
-            pivot: RenderPosition::from_sim(Vec3::ZERO),
-            boom: BOOM,
+            collision: BoomCollision::new(),
+            pose: None,
             fraction: 0.0,
             lights: scene.map(|_| Vec::new()),
             lit: None,
@@ -904,6 +919,15 @@ impl RegionScene for ClientRender {
                 if let Some(readback) = &mut self.images.readback {
                     readback.held.insert(region, assets.to_vec());
                 }
+                // The region is drawn all the same, and no boom is held to it.
+                if let Err(failure) = self.collision.admit(region, assets) {
+                    tracing::warn!(
+                        target: crate::LOG_TARGET,
+                        region = region.0,
+                        ?failure,
+                        "a region's collision cannot be read: no boom is held to it"
+                    );
+                }
                 Ok(admission.bytes + tile)
             }
             Err(error) => {
@@ -917,6 +941,7 @@ impl RegionScene for ClientRender {
 
     fn release(&mut self, region: RegionId) -> Result<()> {
         self.renderer.release(region)?;
+        self.collision.release(region);
         if let Some(terrain) = self.renderer.feature_mut::<Terrain>() {
             terrain.release(region);
         }
@@ -977,12 +1002,11 @@ impl RenderSide for ClientRender {
         // The camera follows the first rig of the newer snapshot, in key order: the walk's
         // one. With none the schedule names no camera, and the frame keeps its own.
         let focus = frame.newer().rows::<CameraRig>().next().map(|(key, _)| key);
-        let view = PresentView { fraction: time.fraction, focus, remote: None };
+        let orbit = Orbit::of(&self.input.read());
+        let boom = Some(BoomView { collision: &self.collision, orbit, radius: BOOM_RADIUS });
+        let view = PresentView { fraction: time.fraction, focus, boom, remote: None };
         let output = self.schedule.frame(frame, &view, &mut NoEvents);
-        if let Some(pose) = output.camera {
-            self.pivot = pose.pivot;
-            self.boom = pose.boom;
-        }
+        self.pose = output.camera.or(self.pose);
         self.fraction = time.fraction;
         // Handed to the renderer by the frame's draw, the one place between the renderer's
         // `open` and its `prepare`. The rows come in ascending key order, which is the order
@@ -1138,14 +1162,18 @@ impl ClientRender {
             .take()
             .ok_or_else(|| Error::new(ErrorKind::InvalidData, "no frame is recorded"))?;
         let copying = self.copying.take();
-        let latch = CameraLatch {
-            pivot: self.pivot,
-            input: &self.input,
-            boom: self.boom,
-            projection: PROJECTION,
-        };
-        // The latch's age is counted from here: the latch reads the input next.
+        // The latch's age is counted from here: the input is read next, once, and the age
+        // holds the boom's recheck.
         self.latched = stamps::now();
+        let sample = self.input.read();
+        let (pivot, boom) = match &self.pose {
+            Some(pose) => (pose.pivot, self.collision.boom(pose, Orbit::of(&sample), BOOM_RADIUS)),
+            None => (RenderPosition::from_sim(Vec3::ZERO), BOOM),
+        };
+        // The latch reads a slot, and the shared one may hold a newer sample by then than the
+        // boom was cast for.
+        self.checked.publish(sample);
+        let latch = CameraLatch { pivot, input: &self.checked, boom, projection: PROJECTION };
         let latched = match self.renderer.latch(&latch) {
             Ok(latched) => latched,
             Err(error) => {
@@ -1153,6 +1181,11 @@ impl ClientRender {
                 return Err(error);
             }
         };
+        debug_assert_eq!(
+            [latched.yaw, latched.pitch].map(f32::to_bits),
+            [sample.yaw, sample.pitch].map(f32::to_bits),
+            "the camera is latched with the sample the boom was cast for"
+        );
         let point = match self.graph.submit(frame) {
             Ok(point) => point,
             Err(error) => {
@@ -1169,9 +1202,8 @@ impl ClientRender {
             // A frame at another extent copied nothing into the target's buffers.
             readback.drawn[at] = copying.filter(|_| extent == readback.extent).map(|lines| {
                 // The latch's own view: the camera bit for bit, and the eye.
-                let (yaw, pitch, boom) = (latched.yaw, latched.pitch, self.boom);
-                let range = ViewData::RANGE_MAX;
-                let view = ViewData::orbit(self.pivot, yaw, pitch, boom, PROJECTION, extent, range);
+                let (yaw, pitch, range) = (latched.yaw, latched.pitch, ViewData::RANGE_MAX);
+                let view = ViewData::orbit(pivot, yaw, pitch, boom, PROJECTION, extent, range);
                 debug_assert_eq!(view.camera, latched.data, "the latch computes `orbit`'s");
                 Copied { view, fraction: self.fraction, lights: self.lit, lines }
             });
