@@ -34,6 +34,7 @@ use crate::test_targets::TARGET;
 use crate::{pace, vulkan};
 
 mod frame;
+mod memory;
 
 /// The variable a test reads to cut its repetitions in a short run.
 pub const SHORT_VAR: &str = "LACTOSE_MEASURE_SHORT";
@@ -122,6 +123,10 @@ pub enum Run {
     /// The netcode spike's ten-minute replays (`REPLAYS`), ignored tests run in release one
     /// at a time, each of which prints its figures as one JSON object.
     SpikeReplays,
+    /// `memory-m3`: the ignored tests of `lactose-app-client`'s `memory` target
+    /// (`memory::WORLDS`), one at a time, in release with no validator on each of
+    /// [`Options::backends`], into one pair of files a backend.
+    Memory,
     /// `cargo bench -p lactose-task --bench whisk`, which writes its own pair of files.
     TaskBench,
     /// `cargo run -p lactose-app-headless -- 120`, dev profile.
@@ -150,6 +155,7 @@ impl Run {
                 | Self::SceneField { .. }
                 | Self::FramePace
                 | Self::SpikeReplays
+                | Self::Memory
                 | Self::TaskBench
         )
     }
@@ -166,6 +172,7 @@ impl Run {
                 | Self::Triangle
                 | Self::SceneFrame
                 | Self::FramePace
+                | Self::Memory
                 | Self::Conformance
         )
     }
@@ -174,7 +181,7 @@ impl Run {
     /// no flag on macOS there first ([`Options::backends`]).
     #[must_use]
     pub const fn on_metal(self) -> bool {
-        matches!(self, Self::SceneFrame | Self::SceneField { .. })
+        matches!(self, Self::SceneFrame | Self::SceneField { .. } | Self::Memory)
     }
 
     /// The package, file and test of an ignored test, on a device or not.
@@ -211,7 +218,7 @@ const fn device(package: &'static str, file: &'static str, test: &'static str) -
 }
 
 /// Every measurement, in the order `--all` runs them.
-pub const MEASUREMENTS: [Measurement; 21] = [
+pub const MEASUREMENTS: [Measurement; 23] = [
     Measurement {
         name: "tick-100k",
         what: "Criterion 1: the median step of the 100k scene on one frame worker and on N, S and the projected eight-core tick",
@@ -239,6 +246,12 @@ pub const MEASUREMENTS: [Measurement; 21] = [
         what: "The full diff of a 100k-row region reloaded in place on Rapier (D124)",
         threshold: "none: recorded (docs/verification.md)",
         run: test("lactose-app", "crates/app/tests/cost.rs", "cost_of_a_100k_reload"),
+    },
+    Measurement {
+        name: "region-cycle",
+        what: "A region of 100,000 cooked rows, with every record an unload writes, let go and taken back sixty times by an anchor on a headless world over the asset store: the unload's diff, the reload's decode and apply, the baseline resident, the overlay whole-component and field-level, the store's steps and lookups, the hash over the loaded regions and each loader's longest call",
+        threshold: "none: recorded (milestone 3 plan, section 4; docs/verification.md)",
+        run: test("lactose-app", "crates/app/tests/cycle.rs", "cost_of_a_region_cycle"),
     },
     Measurement {
         name: "bone-bodies",
@@ -355,6 +368,12 @@ pub const MEASUREMENTS: [Measurement; 21] = [
         what: "Milestone 3's criteria 1(c) and 5(b): the client binary's fixed-frame runs over cooked packs, of 600 frames over the reduced scene once its region has loaded and of 150 of the walk's from the join over the characters on the terrain, under every validator of the backend with their canaries first, each run's last frame read back and held to the host's",
         threshold: "both comparisons hold, each canary is heard and nothing else is said, or no file is written (milestone 3 plan, section 4, criteria 1(c) and 5(b))",
         run: Run::SceneFrame,
+    },
+    Measurement {
+        name: "memory-m3",
+        what: "What the client holds of host and device memory over milestone 3's streaming worlds, each in a process of its own, at 2560 by 1440 with no validator: `field-500k` around one player who crosses sixteen region borders, the walkers on their terrain, and `streaming` with a region that widens and is admitted again; by allocation tag, by asset kind, by renderer pool and by region, each time the driver is settled",
+        threshold: "none: recorded, for milestone 3's budgets (its plan, section 4)",
+        run: Run::Memory,
     },
     Measurement {
         name: "rhi-conformance",
@@ -1952,6 +1971,7 @@ pub fn run(workspace: &Workspace, options: &Options) -> Result<Vec<PathBuf>, Str
             Run::SceneFrame => {
                 frame::run_scene_frame(workspace, options, &machine, m, &out, &mut devices)
             }
+            Run::Memory => memory::run_memory(workspace, options, &machine, m, &out, &mut devices),
             Run::FramePace => run_frame_pace(workspace, options, &machine, m, &out, &mut devices),
             Run::SpikeReplays => run_spike_replays(workspace, options, &machine, m, &out),
             Run::TaskBench => run_task_bench(workspace, options, &machine, &out),
@@ -4778,7 +4798,13 @@ mod tests {
             threshold: "",
             run: replay.run(),
         });
-        for m in MEASUREMENTS.iter().chain(&replays).chain([&Measurement {
+        let worlds = memory::WORLDS.map(|world| Measurement {
+            name: world.test,
+            what: "",
+            threshold: "",
+            run: world.run(),
+        });
+        for m in MEASUREMENTS.iter().chain(&replays).chain(&worlds).chain([&Measurement {
             name: "probe",
             what: "",
             threshold: "",
@@ -4795,7 +4821,8 @@ mod tests {
                 let attributes = &before[before.rfind("#[test]").unwrap()..];
                 assert!(attributes.contains("#[ignore"), "{test} is ignored");
             }
-            if m.name != "probe" && !m.name.starts_with("ten_minutes_of_") {
+            let part = replays.iter().chain(&worlds).any(|part| part.name == m.name);
+            if m.name != "probe" && !part {
                 assert!(readme.contains(&format!("`{}`", m.name)), "{} in the README", m.name);
             }
         }
@@ -5402,7 +5429,8 @@ mod tests {
         assert!(!names.contains(&"gpu-cost") && !names.contains(&"triangle"), "{names:?}");
         assert!(!names.contains(&"frame-pace") && !names.contains(&"rhi-conformance"));
         assert!(!names.contains(&"scene-frame") && !names.contains(&"scene-500k"), "{names:?}");
-        assert_eq!(all.selected.len() + 8, MEASUREMENTS.len());
+        assert!(!names.contains(&"memory-m3"), "{names:?}");
+        assert_eq!(all.selected.len() + 9, MEASUREMENTS.len());
         let error = parse(&["extract-50k", "--no-device"]).unwrap_err();
         assert!(error.contains("`extract-50k`"), "{error}");
         let named = parse(&["extract-50k", "--driver", "kosmickrisp", "--adapter", "Apple M1"]);

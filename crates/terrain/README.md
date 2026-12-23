@@ -840,8 +840,10 @@ no terrain, and `characters-sim` composes the two.
   `tools/scene-gen/README.md`'s, and moves the heights file's digest and nothing else.
 - **Digests.** `digests.txt` gains a line for each of the two files. The scene has no
   values.
-- **A terrain under a field scene** is not this crate's to add (`memory-m3`'s brief rules
-  it). It fits the design: `field-500k`'s regions are 256 m, a multiple of 32 m under
+- **A terrain under a field scene** is not this crate's to add, and `memory-m3` lays none: it
+  reads the terrain in a world of its own, `walkers`, and `budgets` scales a region's figures
+  to 256 m by the formats' bytes (the milestone 3 plan, section 4; "Costs"). It fits the
+  design all the same: `field-500k`'s regions are 256 m, a multiple of 32 m under
   `SIDE_MAX`, and its scene source would name one heights file that covers whole cells and
   list a region at each ("Costs").
 

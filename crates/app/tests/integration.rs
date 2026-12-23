@@ -18,6 +18,7 @@ mod protocol;
 
 mod characters;
 mod cost;
+mod cycle;
 mod frame;
 mod headless;
 mod packed;

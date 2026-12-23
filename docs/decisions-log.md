@@ -14541,6 +14541,11 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
   `measure-m3`, and its decisions 5.10, 5.11 and 5.14; D147, D172, D173, D175 and D178;
   verification rows 144 and 145, and the rows on a store's step, on `pinned`'s cost and on a
   held region whose set widens.
+- Addendum (lane measure-m3-memory, 23 December 2026): `ClientRender::renderer()` lends the
+  renderer since `client-stream` (`980697ff`), so `Renderer::region` and `Renderer::regions`
+  reach a test through it, and `memory-m3` reads `RegionStatus` so. The clause "no reading of
+  `RegionStatus` reaches a test through `ClientRender`, and none is added" was true when
+  written.
 
 **D183. A lost device is made again by the closure that made it, called again, with no constructor trait; `lactose-app` shows the kept world again through a new render side and tells the streaming driver itself; `Shown::stop` takes the world's extract outputs out; a run recovers at most three times, and the fixed-frame mode not at all** (§3, §12.1, §19, `lactose-app`, `lactose-app-client`, `lactose-renderer`, `lactose-rhi-api`, `lactose-rhi-metal`, `lactose-platform`)
 - Why: section 19 gives the recovery one line. D162 stops a run on a lost device with the

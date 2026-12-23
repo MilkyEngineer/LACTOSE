@@ -643,13 +643,14 @@ standard error as it comes.
   no one device (above), no other adapter's figures are filed under the machine name given for
   this one.
 - `frame-pace` is not a test either (section "frame-pace" below).
-- `scene-500k` and `scene-frame` are milestone 3's, and run on native Metal as well as under the
-  Vulkan drivers. With neither `--backend` nor `--driver` they run on each of the host's: Metal,
-  MoltenVK and KosmicKrisp in that order on macOS, `system` elsewhere. A backend that fails keeps
-  none after it from running, and the measurement then fails. `--backend metal` runs them there
-  alone; it is refused off macOS, beside `--driver` or `--adapter`, which name a Vulkan device, and
-  for a measurement with no Metal run. `--adapter` alone names a Vulkan device, so it leaves Metal
-  out. A run on Metal clears every variable a Vulkan run clears, Metal's validators' among them.
+- `scene-500k`, `scene-frame` and `memory-m3` are milestone 3's, and run on native Metal as well as
+  under the Vulkan drivers. With neither `--backend` nor `--driver` they run on each of the host's:
+  Metal, MoltenVK and KosmicKrisp in that order on macOS, `system` elsewhere. A backend that fails
+  keeps none after it from running, and the measurement then fails. `--backend metal` runs them
+  there alone; it is refused off macOS, beside `--driver` or `--adapter`, which name a Vulkan
+  device, and for a measurement with no Metal run. `--adapter` alone names a Vulkan device, so it
+  leaves Metal out. A run on Metal clears every variable a Vulkan run clears, Metal's validators'
+  among them.
 - `scene-500k` (`src/measure/frame.rs`) is an ignored test,
   `gpu::scene::the_fields_frame_at_each_station`, with two readings before it, each in processes of
   their own. First a Vulkan driver's layout, by `lactose-rhi-vulkan`'s timestamp tests: the two that
@@ -663,6 +664,13 @@ standard error as it comes.
   and after: cold, and from what the cold run wrote.
 - `scene-frame` is `gpu --client`'s two fixed-frame runs, started and judged by the code that command
   uses (`src/client.rs`), after the canaries of the backend's validators.
+- `memory-m3` (`src/measure/memory.rs`) runs the ignored tests of `lactose-app-client`'s `memory`
+  target one at a time, one for each world, and writes one file a backend with a section each. A
+  test is the parent of the process it measures and starts it itself, under the system's `time -l`
+  on native Metal alone; the tool drops the variables macOS finds the Vulkan loader by. A figure
+  every world prints, the device's and the workers', is kept once, and one that differs between
+  two worlds fails the measurement. Its figures are counts and bytes, so no state of the machine
+  refuses its file.
 - A milestone 3 file's header carries the machine's facts and its state before, during and after the
   run (`src/condition.rs`; the fields are in `docs/results/README.md`), and `scene-500k`'s is
   written only where `condition::trusted` finds nothing against the reading: no battery, no sample

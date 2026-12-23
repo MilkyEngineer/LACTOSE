@@ -831,6 +831,10 @@ impl Streamer {
                 },
             );
             resident += 1;
+            // What the budget would have had to allow: the finished diffs counted at this
+            // poll's start are gone at its end, where the gauge is read again.
+            let peak = &mut self.state.stats.resident_peak;
+            *peak = (*peak).max(resident);
         }
     }
 

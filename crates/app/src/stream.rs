@@ -485,9 +485,12 @@ impl StreamRefusal {
 /// each refusal. Counts are of the driver's life and never fall.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct StreamStats {
-    /// Regions resident now: what [`StreamBudget::regions`] is compared with.
+    /// Regions resident now, between two polls. A poll compares [`StreamBudget::regions`]
+    /// with this count as it begins, and one more for each load it has started: an unload's
+    /// diff that has ended counts until that poll takes it back, after its starts.
     pub resident: u32,
-    /// The highest `resident` so far.
+    /// The highest count so far, as a start left it or as a poll ended. No start was made
+    /// that a [`StreamBudget::regions`] of this would have refused.
     pub resident_peak: u32,
     /// Bundles the driver put into a frame.
     pub entered: u64,
