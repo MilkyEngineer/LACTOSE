@@ -741,8 +741,12 @@ impl Scene {
                 }
             }
         }
-        let lines = u64::from(self.dynamic) + u64::from(self.statics);
+        // Times the slots that can name the mesh: no block names one with bones, as checked
+        // above. No pipeline draws both kinds. The entries' counter adds both, in clusters of
+        // a triangle or more: a third of 2^32 for each kind, by the factor of three.
         for mesh in &meshes {
+            let statics = if mesh.bones > 0 { 0 } else { self.statics };
+            let lines = u64::from(self.dynamic) + u64::from(statics);
             if u128::from(lines) * u128::from(largest_level(mesh)) * 3 >= 1 << 32 {
                 return Err(unsupported(
                     "a mesh whose largest level could overflow the cull's 32-bit counts",
