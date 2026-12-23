@@ -97,14 +97,13 @@ close:
   surface is destroyed, the layer is sent `removeFromSuperlayer` on the main thread alone,
   where AppKit's view tree is changed, and the surface's retain of it is released there:
   called there at once, or moved to a closure the main queue runs
-  (`raw_window_metal::Layer` is `Send`). That retain need not be the last. A drawable
-  retains its layer, and MoltenVK 1.4.2 releases a presented drawable on Metal's completion
-  thread after it signals the present fence, so the layer's last release, and with it the
-  drop of `raw-window-metal`'s `ObserverLayer`, which removes its key-value observers of the
-  view's layer, may run on that thread; that crate's drop allows it, holding the view's
-  layer weakly. Nothing here takes the observers' removal to be on the main thread. A
-  surface never destroyed, on the leak path, leaks its layer with it, since the driver may
-  still present to it.
+  (`raw_window_metal::Layer` is `Send`). That retain need not be the last. Core Animation
+  keeps a layer it was given a change of until the transaction is committed, so the layer's
+  last release, and with it the drop of `raw-window-metal`'s `ObserverLayer`, which removes
+  its key-value observers of the view's layer, may run later and on another thread; that
+  crate's drop allows it, holding the view's layer weakly. Nothing here takes the observers'
+  removal to be on the main thread. A surface never destroyed, on the leak path, leaks its
+  layer with it, since the driver may still present to it.
 - An acquire signals a semaphore no operation is pending on: one never used, or one whose
   waiting submit the present queue's timeline shows complete. A present's submit waits for
   the acquire's semaphore once and signals the image's present semaphore, whose last wait,
