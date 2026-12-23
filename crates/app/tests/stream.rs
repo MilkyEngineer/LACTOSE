@@ -38,6 +38,7 @@ use lactose_task::{Executor, WorkerClass};
 
 mod checks;
 mod drops;
+mod entering;
 mod failures;
 mod holds;
 mod order;
@@ -1069,7 +1070,7 @@ fn the_region_budget_refuses_by_tag() {
     let executor = executor();
     let mut region_bytes = [u64::MAX; AllocTag::COUNT];
     region_bytes[AllocTag::Ecs as usize] = 999;
-    let budget = StreamBudget { regions: u32::MAX, region_bytes };
+    let budget = StreamBudget { region_bytes, ..StreamBudget::UNBOUNDED };
     LIVE.store(4096, Ordering::Relaxed);
     let mut driver = driver(&executor, &content, budget, Some(probe), StreamPace::Free);
     // The process has grown by 1000 bytes of `Ecs` with no region resident: one region's

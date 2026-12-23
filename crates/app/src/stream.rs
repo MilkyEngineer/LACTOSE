@@ -191,13 +191,21 @@ pub struct StreamBudget {
     /// are resident: the product of [`StreamRefusal::HostBytes`] saturates. Read only
     /// where [`StreamConfig::probe`] is `Some`.
     pub region_bytes: [u64; AllocTag::COUNT],
+    /// The regions a step takes in: how many of the bundles that are ready a poll puts into
+    /// its frame, the most urgent first, where the poll is not a wait's. The others keep
+    /// their holds and enter in later steps. A pace and no limit: it refuses nothing, and
+    /// it counts regions, so it bounds no region's own rows. Never counted and never held
+    /// back: a caller's own bundles, later tables and failures. At least one:
+    /// [`build_server`](crate::build_server) refuses zero as `InvalidData`, since no region
+    /// would ever enter (`README.md`, "Streaming", *What a step takes in*).
+    pub entering: u32,
 }
 
 impl StreamBudget {
-    /// No limit of either kind: what a world runs under until lane `budgets` gives the
-    /// numbers from a file.
+    /// No limit of any kind: a library's default, which a binary replaces and a recorded
+    /// session or a test keeps.
     pub const UNBOUNDED: Self =
-        Self { regions: u32::MAX, region_bytes: [u64::MAX; AllocTag::COUNT] };
+        Self { regions: u32::MAX, region_bytes: [u64::MAX; AllocTag::COUNT], entering: u32::MAX };
 }
 
 /// The live bytes the process's allocator charges to a tag: the binary's function over
@@ -209,8 +217,9 @@ pub type HostProbe = fn(AllocTag) -> u64;
 pub enum StreamPace {
     /// A step never waits, but the first step of a world started from a save, which waits
     /// under either pace (`README.md`, "Streaming", *A start from a save*): a region
-    /// enters with the first tick that begins after its work is done. Which tick that is
-    /// depends on the machine; the frames that result are the session's recorded input.
+    /// enters with the first tick that begins after its work is done and in which its turn
+    /// comes, [`StreamBudget::entering`] regions a tick. Which tick that is depends on the
+    /// machine; the frames that result are the session's recorded input.
     /// What a binary runs.
     #[default]
     Free,
@@ -255,7 +264,7 @@ pub const SETTLE_LIMIT: Duration = Duration::from_secs(60);
 /// `stream-impl` adds the field.
 #[derive(Clone, Copy, Debug)]
 pub struct StreamConfig {
-    /// The driver's budgets.
+    /// The driver's budgets, and the regions a step takes in.
     pub budget: StreamBudget,
     /// How the driver reads host memory, or `None`: the region budget is then not
     /// applied. A recorded session passes `None`, since the allocator's counters are no
@@ -492,6 +501,9 @@ pub struct StreamStats {
     /// The highest count so far, as a start left it or as a poll ended. No start was made
     /// that a [`StreamBudget::regions`] of this would have refused.
     pub resident_peak: u32,
+    /// Of `resident`, the regions whose bundle is ready and in no frame yet, between two
+    /// polls: they wait for a step to take them in ([`StreamBudget::entering`]).
+    pub waiting_to_enter: u32,
     /// Bundles the driver put into a frame.
     pub entered: u64,
     /// Exports diffed and kept.
@@ -566,9 +578,9 @@ pub struct StreamFrame {
 /// **Ownership.** One owner, the task that drives the frame; every method takes `&mut
 /// self` or `&self` from that task and none blocks or waits. The driver holds, by
 /// `RegionId`: each region's holds as `HoldId` values, never keys and never saved; the
-/// baseline, the staged records and the pinned table of each region it loads; the join
-/// handle of each background task it started; and a clone of the executor it was built
-/// with, on which all of them run. Steps of the store (`hold`, `release`) and pure work
+/// baseline, the staged records, the pinned table and the ready bundle of each region it
+/// loads; the join handle of each background task it started; and a clone of the executor
+/// it was built with, on which all of them run. Steps of the store (`hold`, `release`) and pure work
 /// (`EncodedSection::decode`, `Loader::stage`, `Loader::bundle`,
 /// `RegionRecords::from_export`) run on `WorkerClass::Background` tasks and come back
 /// through their join handles, which [`poll`](Self::poll) looks at and never awaits. One
@@ -591,10 +603,11 @@ pub struct StreamFrame {
 /// it. Neither awaits anything else, so a wait for the driver's own tasks is never a wait
 /// for a load.
 ///
-/// **Large content is dropped off the owner's thread.** An unloaded region's baseline
-/// moves into the task that releases its holds. A table a later one replaced is kept
-/// until the first [`poll`](Self::poll) that finds in its `input`, at the poll's start and
-/// before it adds an entry, no `assets` entry the driver made for the table's region: the
+/// **Large content is dropped off the owner's thread.** An unloaded region's baseline, and
+/// the bundle of a load that ends before it entered, move into the task that releases the
+/// region's holds. A table a later one replaced is kept until the first
+/// [`poll`](Self::poll) that finds in its `input`, at the poll's start and before it adds an
+/// entry, no `assets` entry the driver made for the table's region: the
 /// sync point that took the entry dropped the world's clone of the replaced table, and a
 /// step that failed before its sync point leaves the entry in `input`. The table is then
 /// moved into a background task. Where the driver replaces its entry in a frame that has
@@ -683,11 +696,11 @@ impl Streamer {
     }
 
     /// Answers `RegionRequest::Cancel { region }`: the request is withdrawn. A load in
-    /// progress ends and its holds are released on a background task; a hold whose name a
-    /// task has yet to return is among them, that task moving into the release, awaited
-    /// there and never dropped. The region's stored state is as it was. A bundle already
-    /// put into a frame is the world's to refuse, and [`refused`](Self::refused) then
-    /// ends it.
+    /// progress ends, one whose bundle waits to enter like any other, and its holds are
+    /// released on a background task; a hold whose name a task has yet to return is among
+    /// them, that task moving into the release, awaited there and never dropped. The
+    /// region's stored state is as it was. A bundle already put into a frame is the world's to
+    /// refuse, and [`refused`](Self::refused) then ends it.
     pub fn cancel(&mut self, region: RegionId) {
         self.cancel_inner(region);
     }
@@ -706,14 +719,19 @@ impl Streamer {
     ///    poll of its last look; never otherwise) and moves each region's load on. A look
     ///    that answers `Failed` is not acted on. The driver asks `AssetCatalog::newest` of
     ///    each asset of the hold's set; if any is `Pending` it waits for the generation,
-    ///    and if none is it calls `pinned` again and acts on that answer.
+    ///    and if none is it calls `pinned` again and acts on that answer;
+    /// 4. it puts into the frame, of the regions whose bundle is ready, the first
+    ///    [`StreamBudget::entering`] in the driver's order at the urgencies it has now:
+    ///    the greater urgency, then the lower `RegionId`. Under [`StreamPace::Lockstep`],
+    ///    and in the polls of the wait `Server::step` makes at the first step from a save,
+    ///    it puts in all of them (`README.md`, "Streaming", *What a step takes in*).
     ///
     /// A driver that read the generation after its looks would miss a publication made
     /// between the two and never look again. It fills `input`:
     ///
-    /// - `loaded` gains the bundle of every region whose load is whole: its baseline, its
-    ///   staged records and its pinned table (`RegionBundle::assets` is `Some`: a region
-    ///   the driver loads never enters without the table of its set);
+    /// - `loaded` gains the bundle of each region step 4 takes, its load whole: its
+    ///   baseline, its staged records and its pinned table (`RegionBundle::assets` is
+    ///   `Some`: a region the driver loads never enters without the table of its set);
     /// - an entry of `loaded` the caller put there for a region the driver stores and is
     ///   not loading itself is replaced by the stored state, built here, on the task that
     ///   drives the frame, as `Server::step` builds it today: the section decoded if it
@@ -736,11 +754,12 @@ impl Streamer {
     ///   is in flight (D173 as amended with D175), so the failure of the try before is
     ///   never read as the retry's.
     ///
-    /// What a poll leaves in `input` is a function of which work had ended, never of the
-    /// order it ended in. Fails only where an unload's diff failed: that region's saved
-    /// state is lost, and the caller ends the world as `Server::step` does today.
+    /// What a poll leaves in `input` is a function of which work had ended at each poll so
+    /// far, never of the order it ended in between two. Fails only where an unload's diff
+    /// failed: that region's saved state is lost, and the caller ends the world as
+    /// `Server::step` does today.
     pub fn poll(&mut self, input: &mut TickInput) -> Result<StreamFrame> {
-        self.poll_with(input, Waker::noop(), None)
+        self.poll_with(input, Waker::noop(), self.config.pace == StreamPace::Lockstep, None)
     }
 
     /// After a step, for each bundle of the step's frame that the sync point loaded, the
@@ -884,7 +903,11 @@ impl Streamer {
     /// The counts and gauges.
     #[must_use]
     pub fn stats(&self) -> StreamStats {
-        StreamStats { resident: self.state.resident(), ..self.state.stats }
+        StreamStats {
+            resident: self.state.resident(),
+            waiting_to_enter: self.state.waiting_to_enter(),
+            ..self.state.stats
+        }
     }
 }
 

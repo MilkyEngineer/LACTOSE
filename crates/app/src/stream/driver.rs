@@ -42,6 +42,7 @@ pub(super) struct Releasing {
     pub(super) tasks: Vec<HoldTask>,
     pub(super) tables: Vec<PinnedTable>,
     pub(super) baselines: Vec<Arc<Baseline>>,
+    pub(super) bundles: Vec<RegionBundle>,
 }
 
 impl Releasing {
@@ -102,6 +103,9 @@ enum Step {
     Set,
     /// Its bundle built on a background task.
     Bundle(Task<Result<RegionBundle>>),
+    /// Its bundle built and kept here until a poll puts it into a frame (*What a step takes
+    /// in*).
+    Kept(RegionBundle),
     /// Its bundle in a frame, which the caller's `accepted` or `refused` ends.
     InFrame,
 }
@@ -113,6 +117,7 @@ impl Step {
             Self::Stage(_) => "the stage of its records",
             Self::Set => "its set's hold",
             Self::Bundle(_) => "its bundle",
+            Self::Kept(_) => "a step to enter with",
             Self::InFrame => "the sync point",
         }
     }
@@ -326,6 +331,12 @@ impl State {
         u32::try_from(regions.len()).unwrap_or(u32::MAX)
     }
 
+    /// The regions whose bundle is built and in no frame yet.
+    pub(super) fn waiting_to_enter(&self) -> u32 {
+        let kept = self.loads.values().filter(|load| matches!(load.step, Step::Kept(_))).count();
+        u32::try_from(kept).unwrap_or(u32::MAX)
+    }
+
     /// Whether a diff of `region` that no `accepted` superseded is running.
     fn diffing(&self, region: RegionId) -> bool {
         self.diffs.get(&region).is_some_and(|diffs| diffs.iter().any(|diff| !diff.superseded))
@@ -499,9 +510,9 @@ impl Streamer {
     fn release(&mut self, region: RegionId, what: Releasing, counts: bool, try_id: Option<TryId>) {
         if what.is_empty() && try_id.is_none() {
             self.state.dropping.extend(what.tables);
-            if !what.baselines.is_empty() {
-                let baselines = what.baselines;
-                let task = async move { drop(baselines) };
+            if !what.baselines.is_empty() || !what.bundles.is_empty() {
+                let content = (what.bundles, what.baselines);
+                let task = async move { drop(content) };
                 self.executor.spawn(WorkerClass::Background, task).detach();
             }
             return;
@@ -511,23 +522,24 @@ impl Streamer {
         self.spawned();
     }
 
-    /// The poll, with the waker its tasks are polled with and, in a server's wait, the
-    /// tick of the step it is for.
+    /// The poll, with the waker its tasks are polled with, whether it is a wait's and, in a
+    /// server's step, the tick of that step.
     pub(crate) fn poll_with(
         &mut self,
         input: &mut TickInput,
         waker: &Waker,
+        waits: bool,
         stepping: Option<Tick>,
     ) -> Result<StreamFrame> {
         self.state.waker = Some(waker.clone());
         self.state.stepping = stepping;
-        let result = self.poll_inner(input);
+        let result = self.poll_inner(input, waits);
         self.state.waker = None;
         self.state.stepping = None;
         result
     }
 
-    pub(super) fn poll_inner(&mut self, input: &mut TickInput) -> Result<StreamFrame> {
+    fn poll_inner(&mut self, input: &mut TickInput, waits: bool) -> Result<StreamFrame> {
         self.state.polls += 1;
         // Step 1: the generation, before any look.
         let now = self.store().generation();
@@ -552,6 +564,8 @@ impl Streamer {
             self.loaded_of(region, now, input);
             self.waiting_of(region, input, &mut frame);
         }
+        // Step 4: the bundles this frame takes in.
+        self.enter(waits, input, &mut frame);
         self.owed();
         self.prune();
         let dropping = std::mem::take(&mut self.state.dropping);
@@ -851,6 +865,9 @@ impl Streamer {
         let mut what = Releasing::default();
         what.baselines.extend(load.baseline);
         what.tables.extend(load.table);
+        if let Step::Kept(bundle) = load.step {
+            what.bundles.push(bundle);
+        }
         for hold in [load.baseline_hold, load.set_hold].into_iter().flatten() {
             what.hold(hold);
         }
@@ -999,7 +1016,7 @@ impl Streamer {
         if !self.hold_returned(region, frame) {
             return;
         }
-        if !self.work_returned(region, input, frame) {
+        if !self.work_returned(region, frame) {
             return;
         }
         // The look, and the next step.
@@ -1070,14 +1087,9 @@ impl Streamer {
         true
     }
 
-    /// The work task of `region`'s load, if it returned. False where the load ended or
-    /// entered a frame.
-    fn work_returned(
-        &mut self,
-        region: RegionId,
-        input: &mut TickInput,
-        frame: &mut StreamFrame,
-    ) -> bool {
+    /// The work task of `region`'s load, if it returned. False where the load ended or its
+    /// bundle is built.
+    fn work_returned(&mut self, region: RegionId, frame: &mut StreamFrame) -> bool {
         let waker = self.waker();
         let Some(load) = self.state.loads.get_mut(&region) else { return false };
         let worked = match &mut load.step {
@@ -1085,10 +1097,9 @@ impl Streamer {
                 load.step = Step::Set;
                 Work::Staged(result.and_then(|staged| staged))
             }),
-            Step::Bundle(task) => ready(task, &waker).map(|result| {
-                load.step = Step::InFrame;
-                Work::Bundled(result.and_then(|bundle| bundle))
-            }),
+            Step::Bundle(task) => {
+                ready(task, &waker).map(|result| Work::Bundled(result.and_then(|bundle| bundle)))
+            }
             _ => None,
         };
         match worked {
@@ -1115,10 +1126,9 @@ impl Streamer {
                 true
             }
             Some(Work::Bundled(Ok(bundle))) => {
-                input.loaded.insert(region, bundle);
-                frame.entered.push(region);
-                self.state.stats.entered += 1;
-                let try_id = self.state.loads[&region].try_id;
+                load.step = Step::Kept(bundle);
+                // The store can refuse nothing of this load any more.
+                let try_id = load.try_id;
                 self.state.end_try(try_id, false);
                 if self.state.owed_try == Some(try_id) {
                     self.state.owed_try = None;
@@ -1130,6 +1140,30 @@ impl Streamer {
                 let refusal = StreamRefusal::Load { region, kind: error.kind() };
                 self.end_load(region, Some(refusal), None, frame);
                 false
+            }
+        }
+    }
+
+    /// *What a step takes in*: puts the kept bundles into the frame, all of them where
+    /// `waits`, else the first `StreamBudget::entering` in *Order*.
+    fn enter(&mut self, waits: bool, input: &mut TickInput, frame: &mut StreamFrame) {
+        let mut kept: Vec<(RegionUrgency, RegionId)> = self
+            .state
+            .loads
+            .iter()
+            .filter(|(_, load)| matches!(load.step, Step::Kept(_)))
+            .map(|(&region, load)| (load.urgency, region))
+            .collect();
+        if !waits {
+            kept.sort_by(order);
+            kept.truncate(usize::try_from(self.config.budget.entering).unwrap_or(usize::MAX));
+        }
+        for (_, region) in kept {
+            let load = self.state.loads.get_mut(&region).expect("found above");
+            if let Step::Kept(bundle) = std::mem::replace(&mut load.step, Step::InFrame) {
+                input.loaded.insert(region, bundle);
+                frame.entered.push(region);
+                self.state.stats.entered += 1;
             }
         }
     }
@@ -1661,6 +1695,10 @@ impl Streamer {
             if matches!(load.step, Step::InFrame) {
                 continue;
             }
+            if matches!(load.step, Step::Kept(_)) {
+                lines.push(format!("region {} waits on {}", region.0, load.step.name()));
+                continue;
+            }
             if load.taking.is_some() {
                 lines.push(format!("region {} waits on a hold's task", region.0));
                 continue;
@@ -1740,6 +1778,9 @@ impl Streamer {
         for (_, load) in std::mem::take(&mut state.loads) {
             what.baselines.extend(load.baseline);
             what.tables.extend(load.table);
+            if let Step::Kept(bundle) = load.step {
+                what.bundles.push(bundle);
+            }
             for hold in [load.baseline_hold, load.set_hold].into_iter().flatten() {
                 what.hold(hold);
             }
@@ -1762,11 +1803,12 @@ impl Streamer {
         }
         for (_, diffs) in std::mem::take(&mut state.diffs) {
             for diff in diffs {
-                let Releasing { names, tasks, tables, baselines } = diff.release;
+                let Releasing { names, tasks, tables, baselines, bundles } = diff.release;
                 what.names.extend(names);
                 what.tasks.extend(tasks);
                 what.tables.extend(tables);
                 what.baselines.extend(baselines);
+                what.bundles.extend(bundles);
             }
         }
         for (_, tables) in std::mem::take(&mut state.replaced) {
@@ -1800,9 +1842,10 @@ fn spawn_release(
 }
 
 /// The body of a task that releases: it awaits each hold task and releases each name, then
-/// drops the tables and the baselines, then the store. Returns the longest release.
+/// drops the tables, the bundles and the baselines, then the store. Returns the longest
+/// release.
 pub(super) async fn release_all(store: Arc<dyn AssetResidency>, what: Releasing) -> Duration {
-    let Releasing { mut names, tasks, tables, baselines } = what;
+    let Releasing { mut names, tasks, tables, baselines, bundles } = what;
     for task in tasks {
         if let Ok((name, _)) = task.await {
             names.push(name);
@@ -1817,6 +1860,7 @@ pub(super) async fn release_all(store: Arc<dyn AssetResidency>, what: Releasing)
         longest = longest.max(started.elapsed());
     }
     drop(tables);
+    drop(bundles);
     drop(baselines);
     drop(store);
     longest

@@ -2514,10 +2514,11 @@ D175" names what holds it.
      `Loader::bundle(&staged.records, baseline, mode, Some(pinned))`, `mode` being `Frozen`
      under `Anchored`, where the policy decides from then on, and `Simulated` for a
      `Start::Loaded` region under `Directed`.
-  6. The next `poll` puts the bundle into `TickInput::loaded`. So a region the driver
-     loads never enters a tick without the table of its whole set, and never before every
-     asset of the set is published and resident (decision 5.11; the plan's proof for
-     `stream-impl`).
+  6. The `poll` that finds the bundle built keeps it in the load, and that poll or a
+     later one puts it into `TickInput::loaded` when its turn comes (*What a step takes
+     in*). So a region the driver loads never enters a tick without the table of its whole
+     set, and never before every asset of the set is published and resident (decision
+     5.11; the plan's proof for `stream-impl`).
   7. After the step the driver is told what the sync point did with the bundle.
      `accepted(region, baseline)`: the region is loaded, its stored state leaves
      `Streamer::stored`, and the scene is offered it from its next turn.
@@ -2534,7 +2535,7 @@ D175" names what holds it.
   the ring, try again. The holds of a new try are new holds: each answers `Pending`
   while what it retries is in flight, and never the failure that ended the try before
   (*Failures*, *A retry*).
-- **A poll.** `poll` does three things, in this order.
+- **A poll.** `poll` does four things, in this order.
   1. It reads `AssetCatalog::generation`, once, before any look. Read after the looks, a
      publication made between a look and the read would be recorded as seen by a hold
      that was looked at before it, no later move would come for it, and the hold would
@@ -2549,17 +2550,47 @@ D175" names what holds it.
   3. It works the regions in ascending `RegionId` order: for each it takes what the
      region's tasks finished, looks at each hold of the region that is owed a look
      (*Looks*), and moves the load on.
+  4. It puts into the frame the bundles its step takes in (*What a step takes in*).
   A poll blocks on nothing and awaits no task. What it leaves in a frame is a function of
-  which work had ended when it ran, never of the order that work ended in.
-- **Order.** Where the driver orders regions (the starts of a poll, the admissions of
-  each step of a scene's turn) the greater `RegionUrgency` comes first, then the lower
-  `RegionId`. A
-  region's urgency is the one the driver last had for it: its request's, or that of the
-  latest `urgency` call made while the region waited or loaded. The lifecycle reports no
-  urgency for a loaded region (`RegionLifecycle::urgency` is `Some` exactly for a
-  requested one), so a loaded region keeps the urgency it loaded with until it unloads:
-  among loaded regions the scene's order is the order they were wanted in, not where the
-  anchors are now, and a widening's hold is taken at `load_priority` of that urgency.
+  which work had ended when it and the polls before it ran, never of the order in which
+  the work that ended between two polls did.
+- **What a step takes in** (D194). A region enters whole, and its rows are applied one by
+  one on one thread at the sync point, so a step that took in every region whose load had
+  ended was as long as their number made it. `StreamBudget::entering` is how many a poll
+  puts into its frame.
+  - The poll that finds a load's bundle built keeps it in the load, with the region's
+    holds, its table and its baseline. Once the poll has worked every region, it puts the
+    first `entering` of the kept bundles into the frame in *Order*, by the urgency each
+    load has now. So a region that is ready later and is more urgent enters before one
+    that waited, and an urgency that rises moves a kept region forward. The rest stay kept
+    for a later poll. Taken in the walk of step 3 instead, the lowest `RegionId` would
+    enter first, and a player who joins could wait for the region it stands in.
+  - A wait's poll puts in all of them, whatever the number: every poll under `Lockstep`,
+    and those of the first step from a save under either pace, which the server tells the
+    driver. So a step that waits ends with none kept.
+  - Neither counted nor held back: a bundle a caller put into the frame, a replacement
+    built for one, a later table, a failure. A load that ends in an error ends in the poll
+    that finds the error.
+  - A kept region is loading in every other respect. It is resident, for the budget and
+    for the store. Its request stands, so the server tells the driver its urgency after
+    each step. The driver is not `settled` while one is kept, and a save writes its stored
+    state. A `Cancel`, a caller's entry for the region and the driver's end release its
+    holds as any load's, its bundle dropped in the task that releases. Its try is over
+    (*Budgets*): the store can refuse it nothing more.
+  - Under `Free` the frame of a step that failed before its sync point goes into the next
+    step's (*The wait's bound*), whose own poll adds its number to it.
+  - `StreamStats::waiting_to_enter` is the regions kept, a gauge. The number refuses
+    nothing, so it has no counter. Zero is no number: no region would ever enter, and
+    `build_server` refuses it as `InvalidData`. It counts regions and no time: it bounds
+    neither a region's own rows nor the step in which regions leave, whose tick is state.
+- **Order.** Where the driver orders regions (the starts of a poll, the regions a step takes
+  in, the admissions of each step of a scene's turn) the greater `RegionUrgency` comes first,
+  then the lower `RegionId`. A region's urgency is the one the driver last had for it: its
+  request's, or that of the latest `urgency` call made while the region waited or loaded. The
+  lifecycle reports no urgency for a loaded region (`RegionLifecycle::urgency` is `Some`
+  exactly for a requested one), so a loaded region keeps the urgency it loaded with until it
+  unloads: among loaded regions the scene's order is the order they were wanted in, not where
+  the anchors are now, and a widening's hold is taken at `load_priority` of that urgency.
 - **Looks.** The driver calls `pinned(hold)` once when it takes a hold's name, and again
   for a live hold in each poll whose generation, read in step 1, is not the one read in
   step 1 of the poll of that hold's last look; and at no other time: not after a scene's
@@ -2790,8 +2821,8 @@ D175" names what holds it.
       their requests came to be owed: the earlier poll first and, among the requests one
       poll left owed, in *Order* as the poll that starts the try finds it. A try starts
       at the first poll, called after the one that left its request owed, that finds no
-      other request's owed try in flight: the one before it has put its bundle into a
-      frame, or has ended and had its release taken back.
+      other request's owed try in flight: the one before it has its bundle built, or has
+      ended and had its release taken back.
     - A request owed again, its owed try having overlapped a refused try, comes to be
       owed at a later poll and so starts behind every request already owed. *Order*
       alone would not do: a more urgent request refused at every try would start again
@@ -3111,7 +3142,8 @@ D175" names what holds it.
   value. Nothing mutable is shared, and the driver adds no lock, atomic or channel. A
   hold's name exists in one place at a time: the task that takes it, then the driver's
   entry for the region, then the task that releases it (*Holds*). The last reference to
-  large content is dropped off the frame's task. An unloaded region's baseline, and at
+  large content is dropped off the frame's task. The bundle of a region that is let go
+  while it waits to enter, whose rows are the region's, an unloaded region's baseline, and at
   the driver's end its tables, its baselines and its `Arc` of the store, move into the
   task that releases. A table a later one replaced cannot go at once: the world holds a
   clone of it until the sync point of the step that carries its successor, and drops
@@ -3145,8 +3177,9 @@ D175" names what holds it.
   `LoadPriority`, a budget's gauge, a counter, the generation, the order in which loads
   or tasks ended inside the wait for a frame, or which thread ran anything: none of them
   is in a frame.
-  - Under `StreamPace::Free` the tick a region enters depends on the machine. The frames
-    are then the session's recorded input, and a replay of the journal's frames
+  - Under `StreamPace::Free` the tick a region enters depends on the machine: on when its
+    bundle is ready, and on how many more urgent ones wait with it (*What a step takes
+    in*). The frames are then the session's recorded input, and a replay of the journal's frames
     reproduces the session with no store at all.
   - Under `StreamPace::Lockstep` a step waits for `settled`, polling into the one frame.
     `settled` holds once no request waits that the next poll would start, every load
@@ -3893,6 +3926,11 @@ row is still owed. The third is what its brief holds it to beside the tests.
 | `a_region_does_not_enter_before_its_set_is_pinned` | A region enters only with the table of its whole set: one asset delayed holds the region back, and the bundle carries the table. Under `Free`: under `Lockstep` a delayed asset delays the step, not the region | today |
 | `the_order_loads_end_in_does_not_reach_a_lockstep_frame` | *Determinism*: five steps over three regions under a `regions` budget of two (a shared asset, a widening of two regions, a failing asset in each of two regions in one wait, an unload and reload, a budget's refusal), run twice, the holds of one region answering last in the one run and the other's in the other. The gate shows the two orders differed; every step's whole frame (`loaded` by seed, mode, baseline hash, overlay digest, resources and table; `assets`; `failures`; `unloaded`) and what the wait reported are equal | today |
 | `the_regions_budget_refuses_the_least_urgent_and_tries_again` | `Regions` as a value and a counter; `request` only records, so the more urgent request loads whichever was made first; the refusal is reported once and the request starts when a region goes | today |
+| `regions_ready_at_one_poll_enter_one_a_poll_in_order`, `a_nearer_region_ready_later_enters_before_a_farther_one_that_waited`, `an_urgency_that_moves_reorders_the_regions_that_wait`, `the_number_is_the_regions_a_poll_takes_in` (`tests/stream/entering.rs`) | *What a step takes in*: `StreamBudget::entering` of the ready bundles a poll, in *Order* by the urgencies of that poll and not by `RegionId` or by who waited longest; a region that waits is resident and unsettled, and `StreamStats::waiting_to_enter` counts it | today |
+| `a_lockstep_poll_and_an_unbounded_one_take_in_every_ready_region` (`tests/stream/entering.rs`), `the_first_step_from_a_save_holds_no_ready_region_back` (`src/server.rs`), `a_first_step_from_a_save_takes_in_every_saved_region_and_the_next_steps_one_each` (`tests/proof/store.rs`) | *What a step takes in*: a wait's polls take in every ready region whatever the number, those of a first step from a save among them under `Free` | today |
+| `an_error_among_ready_regions_ends_in_the_poll_that_finds_it`, `a_callers_bundles_a_table_and_a_failure_are_neither_counted_nor_held_back` (`tests/stream/entering.rs`) | *What a step takes in*: what is no bundle of the driver's own neither waits for the number nor uses it | today |
+| `a_region_that_waits_to_enter_is_let_go_as_a_loading_one`, `a_cancelled_regions_bundle_is_not_dropped_on_the_calling_thread` (`tests/stream/entering.rs`) | *Holds* and *Threads*, for a region that waits to enter: a `Cancel`, a caller's entry and the driver's end each release its holds, and its bundle is dropped in the task that releases | today |
+| `a_step_takes_in_at_least_one_region_and_the_next_is_named_as_waiting_to_enter` (`src/server.rs`) | A world whose step takes in no region is not built; the text of a wait's error names a region that waits to enter | today |
 | `the_highest_count_is_the_one_a_start_was_compared_at` | *Budgets*: a load started in the poll that takes back a finished diff is compared at a count with that diff's region in it; `resident_peak` is that count, and a budget one lower refuses the start in the same poll | today |
 | `the_region_budget_refuses_by_tag` | `HostBytes` from the floor, naming the tag; a reading below the floor is zero; the probe is read again at each poll; a `u64::MAX` budget refuses nothing with a region resident. Under `Free`: a recorded session has no probe | today |
 | `a_stores_refusal_is_reported_once_and_tried_again` | The store's own memory budget refuses one asset of a region's set (`set_budgets` on the store; the test's gate refuses nothing): the hold's `ResourceExhausted` is `Store` and enters `TickInput::failures` once; the refused load's own release starts no try; the region is held again after the driver lets another region go; and with the retried load kept in flight in the store over many polls, `newest` still the old failure, the retry is neither reported nor cancelled, and the region enters when the load ends. Under `Free`: a `Lockstep` session's store refuses nothing for memory | today |

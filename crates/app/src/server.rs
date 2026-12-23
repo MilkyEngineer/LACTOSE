@@ -136,9 +136,10 @@ impl From<Box<Failed>> for ServerError {
 /// lifecycle's `Load` requests bringing the others back as players join (`README.md`,
 /// "Streaming", *A start from a save*). The first step then waits for them. Fails as the
 /// builder fails (a registration or setup error carries its crate's name;
-/// `log_retention` below the cap is `InvalidData`), as the solver pool fails, and, when
-/// `start` is `Loaded` and `config.regions` is `Anchored`, with `InvalidData` if a saved
-/// region is not in the atlas.
+/// `log_retention` below the cap is `InvalidData`), as the solver pool fails, with
+/// `InvalidData` where `config.stream.budget.entering` is zero, and, when `start` is
+/// `Loaded` and `config.regions` is `Anchored`, with `InvalidData` if a saved region is not
+/// in the atlas.
 pub fn build_server(
     executor: &Executor,
     game: &Game,
@@ -190,6 +191,12 @@ pub(crate) fn build_world(
         RegionControl::Anchored { .. } => RegionMode::Frozen,
     };
     let stream = config.stream;
+    if stream.budget.entering == 0 {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "a step takes in at least one region: `StreamBudget::entering` is zero",
+        ));
+    }
     let (mut builder, solver) = assemble::world(executor, game, &config, WorldKind::Server, types)?;
     if let Some(sessions) = game.sessions {
         builder = builder.sessions(sessions());
@@ -855,7 +862,7 @@ impl Core {
         let mut refusals = Vec::new();
         let waited = loop {
             let waker = poll_fn(|cx| Poll::Ready(cx.waker().clone())).await;
-            match self.stream.poll_with(frame, &waker, Some(stepping)) {
+            match self.stream.poll_with(frame, &waker, waits, Some(stepping)) {
                 Ok(polled) => {
                     marks.loaded.extend(polled.entered);
                     refusals.extend(polled.refusals);
@@ -1443,14 +1450,23 @@ pub(crate) mod tests {
         const FORMAT_VERSION: u32 = 1;
     }
 
-    /// A `Lockstep` server whose pinned regions 1 and 2 have baselines published in its
-    /// store, region 2's naming [`LATE`], which is not. Its first step, which requests the
-    /// pinned regions from the lifecycle, has run.
-    fn two_pinned(executor: &Executor) -> (Server, Arc<Answers>) {
+    /// Publishes [`LATE`] in `store`.
+    fn publish_late(store: &Answers) {
+        store.publish(UntypedHandle::new(LATE, AssetVersion::from_bits(1).unwrap(), Late));
+    }
+
+    /// The set of [`LATE`] alone.
+    fn late() -> AssetSet {
+        AssetSet::from_iter([LATE])
+    }
+
+    /// A store in which the baselines of regions 1 and 2 are published, naming `names` in
+    /// that order, and the world over it.
+    fn two_regions(names: [AssetSet; 2]) -> (Arc<Answers>, CookedWorld) {
         let version = AssetVersion::from_bits(1).unwrap();
         let store = Arc::new(Answers::default());
         let mut entries = Vec::new();
-        for (region, names) in [(1, AssetSet::new()), (2, AssetSet::from_iter([LATE]))] {
+        for (region, names) in (1..).zip(names) {
             let baseline = Baseline::from_rows(names, [], []).unwrap();
             let (id, cooked) = RegionBaseline::cook(&baseline);
             let asset = RegionBaselineLoader.load(&cooked.bytes, &[]).unwrap();
@@ -1468,13 +1484,27 @@ pub(crate) mod tests {
         let layout = UntypedHandle::new(RegionLayout::ID, version, layout)
             .downcast::<RegionLayout>()
             .unwrap();
+        let cooked = CookedWorld { store: Arc::clone(&store) as Arc<dyn AssetResidency>, layout };
+        (store, cooked)
+    }
+
+    /// Whether `text`, what a server's loads wait on, says that regions 1 and 2 have each
+    /// looked for its set, which is not whole.
+    fn both_wait_for_their_sets(text: &str) -> bool {
+        text.matches("waits on its set's hold, pending since").count() == 2
+    }
+
+    /// A `Lockstep` server whose pinned regions 1 and 2 have baselines published in its
+    /// store, region 2's naming [`LATE`], which is not. Its first step, which requests the
+    /// pinned regions from the lifecycle, has run.
+    fn two_pinned(executor: &Executor) -> (Server, Arc<Answers>) {
+        let (store, cooked) = two_regions([AssetSet::new(), late()]);
         let mut config = WorldConfig::headless();
         config.stream.pace = StreamPace::Lockstep;
         config.regions = RegionControl::Anchored {
-            atlas: RegionAtlas::from_layout(&layout).unwrap(),
+            atlas: RegionAtlas::from_layout(&cooked.layout).unwrap(),
             pinned: BTreeSet::from([RegionId(1), RegionId(2)]),
         };
-        let cooked = CookedWorld { store: Arc::clone(&store) as Arc<dyn AssetResidency>, layout };
         let server = build_server(executor, &EMPTY, config, Start::Fresh, cooked).unwrap();
         let (server, _) = executor.block_on(server.step(executor, TickInput::default())).unwrap();
         (server, store)
@@ -1538,7 +1568,7 @@ pub(crate) mod tests {
             let store = Arc::clone(&store);
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(200));
-                store.publish(UntypedHandle::new(LATE, AssetVersion::from_bits(1).unwrap(), Late));
+                publish_late(&store);
             })
         };
         let began = Instant::now();
@@ -1572,7 +1602,7 @@ pub(crate) mod tests {
         assert!(server.core.carry.loaded.contains_key(&RegionId(1)), "region 1's bundle");
         assert_eq!(server.stream().entered, 1);
 
-        store.publish(UntypedHandle::new(LATE, AssetVersion::from_bits(1).unwrap(), Late));
+        publish_late(&store);
         let (next, out) = executor.block_on(server.step(&executor, TickInput::default())).unwrap();
         server = next;
         assert!(out.failures.is_empty(), "{out:?}");
@@ -1925,6 +1955,100 @@ pub(crate) mod tests {
         let (server, saved) = executor.block_on(save).unwrap();
         assert_eq!(seed_of(&saved.regions[&ONE]), 2, "the second unload's records");
         assert_eq!(seed_of(&server.kept()[&ONE]), 2);
+        server.shutdown();
+        executor.shutdown();
+    }
+
+    /// *What a step takes in*, at a build and in the text of a wait's error. No region ever
+    /// enters a world whose step takes in none, so the build refuses zero. Of two pinned
+    /// regions whose bundles are ready one enters and the other waits, and what it waits on
+    /// is named.
+    #[test]
+    fn a_step_takes_in_at_least_one_region_and_the_next_is_named_as_waiting_to_enter() {
+        let executor = Executor::builder().frame_workers(2).background_workers(1).build().unwrap();
+        let config = |entering: u32| {
+            let mut config = WorldConfig::headless();
+            config.stream.budget.entering = entering;
+            config
+        };
+        let none = build_server(&executor, &EMPTY, config(0), Start::Fresh, CookedWorld::empty());
+        assert_eq!(none.err().expect("refused").kind(), ErrorKind::InvalidData);
+
+        let (store, cooked) = two_regions([late(), late()]);
+        let mut config = config(1);
+        config.regions = RegionControl::Anchored {
+            atlas: RegionAtlas::from_layout(&cooked.layout).unwrap(),
+            pinned: BTreeSet::from([RegionId(1), RegionId(2)]),
+        };
+        let server = build_server(&executor, &EMPTY, config, Start::Fresh, cooked).unwrap();
+        let regions = |server: &Server| server.simulation().world().regions().count();
+        let server = step_until(&executor, server, |server| {
+            both_wait_for_their_sets(&server.core.stream.waiting_on())
+        });
+        publish_late(&store);
+        // One step finds both sets and starts both bundles; the next finds both built.
+        let server = step(&executor, server, TickInput::default());
+        executor.block_on(executor.spawn(WorkerClass::Background, async {})).unwrap();
+        let server = step(&executor, server, TickInput::default());
+        assert_eq!((regions(&server), server.stream().waiting_to_enter), (1, 1));
+        assert_eq!(server.core.stream.waiting_on(), "region 2 waits on a step to enter with");
+        let server = step(&executor, server, TickInput::default());
+        assert_eq!((regions(&server), server.stream().waiting_to_enter), (2, 0));
+        server.shutdown();
+        executor.shutdown();
+    }
+
+    /// *What a step takes in*, at a start from a save: the first step waits, so each of its
+    /// polls takes in every region whose bundle is ready, and no region it waits for is ever
+    /// one that waits on a step to enter with. With a bound of zero a step is one poll, and
+    /// its error names what is still waited for.
+    #[test]
+    fn the_first_step_from_a_save_holds_no_ready_region_back() {
+        let executor = Executor::builder().frame_workers(2).background_workers(1).build().unwrap();
+        let (store, cooked) = two_regions([late(), late()]);
+        publish_late(&store);
+        let mut config = WorldConfig::headless();
+        config.regions = RegionControl::Anchored {
+            atlas: RegionAtlas::from_layout(&cooked.layout).unwrap(),
+            pinned: BTreeSet::from([RegionId(1), RegionId(2)]),
+        };
+        let server = build_server(&executor, &EMPTY, config, Start::Fresh, cooked).unwrap();
+        let regions = |server: &Server| server.simulation().world().regions().count();
+        let server = step_until(&executor, server, |server| {
+            server.simulation().world().regions().count() == 2
+        });
+        let (server, saved) = executor.block_on(server.save_point(&executor)).unwrap();
+        let file = executor.block_on(server.encode_save(&executor, saved)).unwrap();
+        server.shutdown();
+
+        let saved = crate::save::load(&EMPTY, &file).unwrap();
+        let (store, cooked) = two_regions([late(), late()]);
+        let mut config = WorldConfig::headless();
+        config.stream.budget.entering = 1;
+        let mut server =
+            build_server(&executor, &EMPTY, config, Start::Loaded(saved), cooked).unwrap();
+        server.core.limit = Duration::ZERO;
+        let mut stepped = None;
+        for _ in 0..5_000 {
+            match executor.block_on(server.step(&executor, TickInput::default())) {
+                Ok((server, _)) => {
+                    stepped = Some(server);
+                    break;
+                }
+                Err(failed) => {
+                    let message = failed.error.to_string();
+                    assert!(!message.contains("waits on a step to enter with"), "{message}");
+                    if both_wait_for_their_sets(&message) {
+                        publish_late(&store);
+                    }
+                    server = failed.server.expect("kept");
+                }
+            }
+            // The poll that finds both sets starts both bundles; the next finds both built.
+            executor.block_on(executor.spawn(WorkerClass::Background, async {})).unwrap();
+        }
+        let server = stepped.expect("the first step waits for two regions");
+        assert_eq!(regions(&server), 2);
         server.shutdown();
         executor.shutdown();
     }
