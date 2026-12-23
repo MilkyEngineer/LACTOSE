@@ -42,7 +42,15 @@ pub(super) const WORLDS: [World; 3] = [
 ];
 
 /// What the header says of the figures, each a row: what a reading is, and what it is not.
-const NOTES: [(&str, &str); 9] = [
+const NOTES: [(&str, &str); 10] = [
+    (
+        "Budgets",
+        "each world runs under milestone 3's numbers (D194), and nothing was refused in any, \
+         which is asserted. `<figure>.budget` is the number a figure is read against and is \
+         asserted against none; `regions.entered_a_step.budget` is what the driver holds a step \
+         to. The share of a tag is compared where a load starts, so a peak between two readings \
+         may pass it",
+    ),
     (
         "Worlds",
         "three sections, each of a process that held its world alone. No process held the three \
@@ -88,8 +96,8 @@ const NOTES: [(&str, &str); 9] = [
          `graph.memoryless_images` counts the graph's transients that take no memory. \
          A pool's peak is of its use, which for `StaticSlots` is a count and not the highest \
          slot. Nothing of any other pool is given back while a region is held, so its peak is \
-         its whole figure. The capacities are the test's own, generous so that nothing is \
-         refused, and asserted against no budget",
+         its whole figure. The capacities are the client's ceiling, the budget of them, and \
+         the packs' own set of the client is under it",
     ),
     (
         "Highest slot",

@@ -1,6 +1,7 @@
 //! The measured process's world: packs mounted from disk, the client's own render side on a
 //! device with no surface, stepped at the tick's pace; what it held each time the driver was
-//! settled ([`Reading`]); and the figures of it all.
+//! settled ([`Reading`]); and the figures of it all. The world runs under the budgets a client's
+//! has, and its scene is the most of each capacity a client's may be made with.
 //!
 //! No system is added. The player's row is moved between two steps with
 //! `World::move_to_region`, as a system's command would at the step's apply.
@@ -14,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use lactose_app::{
     CookedWorld, Draw, FrameCounts, FrameTime, PresentSide, Region, RegionScene, RenderSide, Shown,
-    Start, StreamRefusal, StreamStats, Submitted, TICK_PERIOD, Workers, build_shown,
+    Start, StreamBudget, StreamRefusal, StreamStats, Submitted, TICK_PERIOD, Workers, build_shown,
     start_executor,
 };
 use lactose_app_client::{
@@ -23,13 +24,15 @@ use lactose_app_client::{
 };
 use lactose_asset::Store;
 use lactose_asset_api::{
-    AssetCatalog, AssetId, AssetResidency, LoadPriority, Readiness, ResidencyStats, UntypedHandle,
+    AssetCatalog, AssetId, AssetResidency, Budgets, LoadPriority, Readiness, ResidencyStats,
+    UntypedHandle,
 };
 use lactose_bundle::RegionLayout;
 use lactose_core::{AllocTag, Result};
 use lactose_ecs::RegionId;
 use lactose_input_host::LatestSample;
 use lactose_io::{Io, IoConfig};
+use lactose_physics_api::{CollisionStats, Physics};
 use lactose_platform::{PresentThread, present_thread};
 use lactose_present_api::{InstanceSink, PresentFrame};
 use lactose_renderer::{MemoryReport, Pipeline, Pool, PoolUse, RegionStatus, SceneStats};
@@ -38,7 +41,7 @@ use lactose_sim::RegionControl;
 use lactose_task::{Executor, JobContext};
 use lactose_terrain::{Terrain, TerrainMemory, TerrainPool, TerrainStats};
 
-use crate::heap::{ByTag, Peaks, Sampler, live, quotient, set_tags};
+use crate::heap::{ByTag, Peaks, Sampler, live, probe, quotient, set_tags};
 use crate::kinds::{Loads, clocked_loaders};
 use crate::shared::{Kept, make_device, on_metal};
 use crate::support::field::{At, Expected, Unshown, move_player};
@@ -50,6 +53,9 @@ const EXTENT: Extent = Extent { width: 2560, height: 1440 };
 
 /// How many steps in a row the driver must read settled before a reading is taken.
 const QUIET: u32 = 8;
+
+/// The scene of every world: the budget of a client's device memory.
+const SCENE: ClientScene<'static> = ClientScene::CEILING;
 
 /// The longest the driver is waited for.
 const PATIENCE: Duration = Duration::from_secs(60);
@@ -162,7 +168,7 @@ impl RenderSide for Reported {
 // ---- The run ----
 
 /// What a world is made of.
-pub struct Setup<'a> {
+pub struct Setup {
     /// The section's name, which each of its figures starts with.
     pub name: &'static str,
     /// The packs, in the order they are mounted.
@@ -173,7 +179,6 @@ pub struct Setup<'a> {
     /// The cell whose region is pinned, and the cell the player joins.
     pub pinned: At,
     pub join: At,
-    pub scene: ClientScene<'a>,
     /// Whether the scene's characters are drawn, with the client's own rigs.
     pub characters: bool,
 }
@@ -188,6 +193,7 @@ pub struct Reading {
     let_go: usize,
     pools: Option<MemoryReport>,
     highest: u64,
+    collision: CollisionStats,
 }
 
 impl Reading {
@@ -214,7 +220,9 @@ pub struct Run {
     watch: Arc<Watch>,
     messages: Arc<Kept>,
     loads: Loads,
-    dynamic_slots: u32,
+    /// The driver's budgets, and a region's of collision.
+    budget: StreamBudget,
+    collision_budget: u64,
     start: Instant,
     steps: u32,
     /// `steps`, for the sampler.
@@ -230,7 +238,7 @@ pub struct Run {
 impl Run {
     /// Mounts the packs, makes the device and the client's render side on it, and builds the
     /// world, whose first reading is taken before its first step: the floor of every tag.
-    pub fn new(setup: Setup<'_>) -> Self {
+    pub fn new(setup: Setup) -> Self {
         let workers = measured_workers();
         figure("frame_workers", workers);
         let executor =
@@ -240,6 +248,7 @@ impl Run {
         let io = Io::start(&*platform, IoConfig::for_platform(&*platform)).unwrap();
         let (loaders, loads) = clocked_loaders();
         let store = Arc::new(Store::new(executor.clone(), io.clone(), loaders).unwrap());
+        store.set_budgets(Budgets::STREAMED);
         let step = Arc::new(AtomicU32::new(0));
         let sampler = Sampler::start(Arc::clone(&store), Arc::clone(&step), setup.assets);
         for pack in setup.packs {
@@ -269,6 +278,9 @@ impl Run {
             panic!("a world over packs is anchored");
         };
         held.insert(pinned);
+        play.world = play.world.budgeted(Some(probe));
+        let budget = play.world.stream.budget;
+        let collision_budget = play.world.physics.region_collision_bytes;
         // The join waits for the reading of the pinned region alone.
         play.frames = Frames::held(join);
 
@@ -281,7 +293,7 @@ impl Run {
         let backend = if on_metal() { Backend::Metal } else { Backend::Vulkan };
         let shaders = CookedShaders::read(shaders.as_ref(), backend, true).expect("the stages");
         let input = Arc::new(LatestSample::new());
-        let scene = ClientScene { rigs: rigs.as_ref(), ..setup.scene };
+        let scene = ClientScene { rigs: rigs.as_ref(), ..SCENE };
         let inner = ClientRender::with_scene(&device, &shaders, &scene, Arc::clone(&input), None)
             .expect("the client's render side");
         drop((rigs, shaders));
@@ -311,7 +323,8 @@ impl Run {
             watch,
             messages,
             loads,
-            dynamic_slots: setup.scene.instances,
+            budget,
+            collision_budget,
             start: Instant::now(),
             steps: 0,
             step,
@@ -322,9 +335,9 @@ impl Run {
             readings: Vec::new(),
         };
         run.built(floor);
-        run.figure("scene", format!("{:?}", setup.scene.capacities));
-        run.figure("scene.dynamic_instances", setup.scene.instances);
-        run.figure("scene.lights", setup.scene.lights);
+        run.figure("scene", format!("{:?}", SCENE.capacities));
+        run.figure("scene.dynamic_instances", SCENE.instances);
+        run.figure("scene.lights", SCENE.lights);
         run
     }
 
@@ -344,6 +357,7 @@ impl Run {
             let_go: 0,
             pools: None,
             highest: 0,
+            collision: CollisionStats::default(),
         });
     }
 
@@ -452,7 +466,7 @@ impl Run {
         let server = self.shown().server();
         let (stream, held) = (server.stream(), self.expected.loaded.clone());
         let (let_go, expected) = (server.kept().len(), &self.expected);
-        assert!(self.refusals.is_empty(), "refused at generous capacities: {:?}", self.refusals);
+        assert!(self.refusals.is_empty(), "refused under the budgets: {:?}", self.refusals);
         assert_eq!(self.frames.joined_at().is_some(), self.joining, "{name}: the player's join");
         assert_eq!(stream.admitted, expected.admissions + expected.readmitted);
         let seen = lock(&self.seen);
@@ -468,9 +482,7 @@ impl Run {
         assert_eq!(seen.refused, 0);
         let ends = |status: &RegionStatus| {
             let run = status.block?;
-            Some(
-                u64::from(run.first.index()) + u64::from(run.count) - u64::from(self.dynamic_slots),
-            )
+            Some(u64::from(run.first.index()) + u64::from(run.count) - u64::from(SCENE.instances))
         };
         let highest = seen.regions.values().filter_map(ends).max().unwrap_or(0);
         assert!(
@@ -482,7 +494,11 @@ impl Run {
         eprintln!("read {name}: {} regions, step {}", held.len(), self.steps);
         let name = name.to_owned();
         let residency = self.store.stats();
-        let reading = Reading { name, tags, residency, stream, held, let_go, pools, highest };
+        let world = self.shown().server().simulation().world();
+        let collision = world.service::<Physics>().expect("the world's solver").collision_stats();
+        assert_eq!((collision.refused, collision.refusals), (0, 0), "no collision refused");
+        let reading =
+            Reading { name, tags, residency, stream, held, let_go, pools, highest, collision };
         self.readings.push(reading);
     }
 
@@ -499,6 +515,13 @@ impl Run {
 
     fn figure(&self, name: impl Display, value: impl Display) {
         figure(&format!("{}.{name}", self.name), value);
+    }
+
+    /// The budget the figure `name` is read against, beside it.
+    fn beside(&self, name: impl Display, budget: impl Into<u64>) {
+        let budget = budget.into();
+        let shown = if budget == u64::MAX { "none".to_owned() } else { budget.to_string() };
+        self.figure(format_args!("{name}.budget"), shown);
     }
 
     /// A figure for each reading, in the readings' order.
@@ -523,6 +546,8 @@ impl Run {
         self.column("regions.loaded", |r| r.held.len());
         self.column("regions.let_go", |r| r.let_go);
         self.column("regions.resident_peak", |r| r.stream.resident_peak);
+        self.beside("regions.resident_peak", self.budget.regions);
+        self.beside("regions.entered_a_step", self.budget.entering);
         let most = self.held.iter().map(|(_, held)| held.len()).max().unwrap_or(0);
         self.figure("regions.most_loaded", most);
         let expected = &self.expected;
@@ -532,6 +557,9 @@ impl Run {
         self.figure("releases", expected.releases);
         self.figure("frames", lock(&self.seen).frames);
         // For the parent, which has the cooked world: the regions of each reading.
+        self.column("collision.bound", |r| r.collision.bound);
+        self.column("collision.largest_cooked_bytes", |r| r.collision.largest);
+        self.beside("collision.largest_cooked_bytes", self.collision_budget);
         for reading in &self.readings {
             let regions = reading.held.iter().map(|region| region.0);
             println!("held: {} {}", reading.name.replace(' ', "_"), ids(regions));
@@ -549,6 +577,8 @@ impl Run {
             self.column(format_args!("tag.{tag:?}.quotient"), |r| r.after_a_frame(quotient(r)));
             let greatest = self.readings[1..].iter().map(quotient).max().unwrap_or(0);
             self.figure(format_args!("tag.{tag:?}.greatest_quotient"), greatest);
+            let share = self.budget.region_bytes[at];
+            self.beside(format_args!("tag.{tag:?}.greatest_quotient"), share);
             let sampled = peaks.by_tag[at];
             let peak = sampled.beside(self.readings.iter().map(|r| r.tags[at]));
             // The store's bytes stand still at a reading, so the sampler saw those itself.
@@ -580,8 +610,11 @@ impl Run {
         let read = self.readings.iter().map(|r| r.residency.charged_bytes);
         let seen = read.chain([peaks.store.charged_bytes]).max().unwrap_or(0);
         assert!(charged_peak >= seen, "the store's peak, {charged_peak}, is no lower than {seen}");
+        let budgets = Budgets::STREAMED;
         self.figure("asset.charged_peak", charged_peak);
+        self.beside("asset.charged_peak", budgets.memory.resident_bytes);
         self.figure("asset.in_flight_peak", last.in_flight_peak);
+        self.beside("asset.in_flight_peak", budgets.io.in_flight_bytes);
         self.column("asset.in_flight_bytes", |r| r.residency.in_flight_bytes);
         self.figure("asset.cancelled", last.cancelled);
         self.figure("asset.at_tag_peak.charged_bytes", peaks.store.charged_bytes);
@@ -602,9 +635,9 @@ impl Run {
         let memory = seen.memory.expect("a frame");
         let scene = seen.scene.expect("a frame");
         let none = [scene.refused, scene.overflow_frames, scene.palettes_dropped];
-        assert_eq!(none, [0; 3], "nothing refused at generous capacities: {scene:?}");
+        assert_eq!(none, [0; 3], "nothing refused under the ceiling: {scene:?}");
         let print = |name: &dyn Display, pool: PoolUse| {
-            assert_eq!(pool.refused, 0, "{name}: refused at a generous capacity");
+            assert_eq!(pool.refused, 0, "{name}: refused under the ceiling");
             self.figure(format_args!("{name}.capacity"), pool.capacity);
             self.figure(format_args!("{name}.peak"), pool.peak);
         };

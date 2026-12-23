@@ -10,7 +10,10 @@
 //! read by tag, by pool and by region each time the driver is settled. The measured process
 //! holds no other world, and none of the cook.
 //!
-//! Every assertion is on a count, a set or an order. A figure is asserted against no budget.
+//! Each world runs under milestone 3's budgets (D194): the store's, the driver's with this
+//! binary's allocator as its probe, a region's collision, and `ClientScene::CEILING`. Every
+//! assertion is on a count, a set or an order, that nothing is refused under them among them.
+//! A figure is asserted against no budget: each is printed beside its own.
 
 #![forbid(unsafe_code)]
 

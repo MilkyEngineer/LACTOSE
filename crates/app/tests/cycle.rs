@@ -7,11 +7,12 @@
 //!
 //! The world is a headless `Anchored` server of `game-sim`'s sketch on the frame workers
 //! [`measured_workers`] gives, stepped a tick's period apart as a server is, its driver under
-//! `StreamPace::Free` so that no step waits for a load. The atlas is the subject at cell (0, 0)
-//! and fifteen pinned neighbours at x 2 to 6 and z -1 to 1. The player's row goes between the
-//! neighbour two cells off, from which the subject is loaded `Frozen`, and the one six cells
-//! off, from which it is let go. No system writes a row of a `Frozen` region, so the subject
-//! is reloaded with the columns it was unloaded with.
+//! `StreamPace::Free` so that no step waits for a load, and store and world under milestone
+//! 3's budgets (D194) but the share of a tag, since this binary's allocator counts none. The
+//! atlas is the subject at cell (0, 0) and fifteen pinned neighbours at x 2 to 6 and
+//! z -1 to 1. The player's row goes between the neighbour two cells off, from which the subject is
+//! loaded `Frozen`, and the one six cells off, from which it is let go. No system writes a row
+//! of a `Frozen` region, so the subject is reloaded with the columns it was unloaded with.
 //!
 //! A call "alone" is made once a cycle over that cycle's own export and baseline, on a
 //! background worker, where the driver makes it ([`on_background`]). What the driver kept of
@@ -34,7 +35,7 @@ use lactose_app::{
 use lactose_asset::{PackBuilder, RegionBaseline, RegionBaselineLoader, Storage, Store};
 use lactose_asset_api::{
     Asset, AssetCatalog, AssetId, AssetKind, AssetRef, AssetResidency, AssetSet, AssetVersion,
-    CookedAsset, ErasedLoader, HoldId, LoadPriority, Loader, PublishedAssets, Readiness,
+    Budgets, CookedAsset, ErasedLoader, HoldId, LoadPriority, Loader, PublishedAssets, Readiness,
 };
 use lactose_bundle::{
     Baseline, BaselineRow, ComponentData, LayoutEntry, Overlay, Record, RegionLayout,
@@ -46,7 +47,7 @@ use lactose_input::player_entity;
 use lactose_io::{Io, IoConfig};
 use lactose_math::{Scalar, Vec3};
 use lactose_persist::{Migrations, RegionRecords};
-use lactose_physics_api::{CollisionMeshLoader, Transform, collision_asset};
+use lactose_physics_api::{CollisionMeshLoader, Physics, Transform, collision_asset};
 use lactose_present_api::{MeshAsset, MeshInstance};
 use lactose_reflect::Reflect;
 use lactose_scene_gen::{Field, MESHES, Placement, Walkers};
@@ -183,6 +184,7 @@ fn mounted(
     let path = dir.0.join("content.pack");
     executor.block_on(io.replace(path.clone(), pack)).unwrap();
     let store = Arc::new(Store::new(executor.clone(), io.clone(), loaders).unwrap());
+    store.set_budgets(Budgets::STREAMED);
     executor.block_on(store.mount(path)).unwrap();
     store.request_newest(RegionLayout::ID, LoadPriority(255));
     executor.block_on(store.settled());
@@ -725,7 +727,8 @@ fn cost_of_a_region_cycle() {
     let atlas = RegionAtlas::from_layout(&mounted.cooked.layout).unwrap();
     let pinned: BTreeSet<_> = (0..NEIGHBOURS).map(|n| RegionId(2 + n)).collect();
     let regions = RegionControl::Anchored { atlas, pinned };
-    let config = WorldConfig { regions, ..WorldConfig::headless() };
+    let config = WorldConfig { regions, ..WorldConfig::headless() }.budgeted(None);
+    let (budget, collision) = (config.stream.budget, config.physics.region_collision_bytes);
     let radii = RegionPolicy { activation_radius: 1, streaming_radius: 2, release_radius: 3 };
     assert_eq!(config.policy, radii, "what the cells were chosen for");
     let server =
@@ -888,6 +891,10 @@ fn cost_of_a_region_cycle() {
     }
     store.release(hold).unwrap();
 
+    let physics = session.world().service::<Physics>().expect("the world's solver");
+    let bound = physics.collision_stats();
+    assert_eq!((bound.bound, bound.refusals), (1, 0), "the subject's collision, and no refusal");
+    let largest = bound.largest;
     let stats = session.server().stream();
     let refused = [
         stats.refused_regions,
@@ -934,6 +941,18 @@ fn cost_of_a_region_cycle() {
     figure("baseline.resident_bytes", resident_bytes(&baseline));
     figure("store.resident_bytes_loaded", resident.0);
     figure("store.resident_bytes_unloaded", resident.1);
+    // Each budget beside the figure it is read against. Nothing was refused under them.
+    let held = store.stats();
+    assert_eq!((held.refused_resident, held.refused_in_flight), (0, 0), "no load refused");
+    figure("store.charged_peak", held.charged_peak);
+    figure("store.charged_peak.budget", Budgets::STREAMED.memory.resident_bytes);
+    figure("store.in_flight_peak", held.in_flight_peak);
+    figure("store.in_flight_peak.budget", Budgets::STREAMED.io.in_flight_bytes);
+    figure("driver.resident_peak", stats.resident_peak);
+    figure("driver.resident_peak.budget", budget.regions);
+    figure("driver.entered_a_step.budget", budget.entering);
+    figure("collision.largest_cooked_bytes", largest);
+    figure("collision.largest_cooked_bytes.budget", collision);
 
     for (name, sizes) in [
         ("whole_component.one_field_changed", whole[0]),

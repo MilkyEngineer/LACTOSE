@@ -136,6 +136,11 @@ impl ClientScene<'static> {
     /// device's memory (D194). A pack's own set is chosen at load, at or under it field by
     /// field, and no run of the client is made with it: `memory-m3` measures under it. Its side,
     /// surface and rigs are content and bound nothing.
+    ///
+    /// Its slots bound a mesh's detail, by the renderer's 32-bit check: a mesh without bones
+    /// may hold 2,862 triangles in its largest level, and one with bones 28,596. A pack that
+    /// asks for fewer slots gets more in proportion: 13,015 at 100,000 static and 10,000
+    /// dynamic.
     pub const CEILING: Self = Self {
         instances: 50_064,
         capacities: SceneDesc {

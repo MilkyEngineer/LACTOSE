@@ -179,13 +179,17 @@ no run of the client is made with it: a pack's own set is chosen at load, at or 
 by field, and a scene past it is one the milestone's device memory does not carry.
 `tests/capacities.rs` holds `PACKS` and the set `field-500k` is measured under to it
 (`every_set_is_at_or_under_the_ceiling`), naming every field, so that a capacity added to the
-renderer or the terrain does not compile there until it is held. The other budgets of a run
-over packs are set where it is built, and `run` sets each: the store's, `Budgets::STREAMED`,
-before a pack is mounted; and the driver's, the binary's probe with them, and a region's
-collision by `WorldConfig::budgeted`. A world that waits for its loads (`StreamPace::Lockstep`)
-is refused under them, as `Headless::start` refuses one. Without `--packs` a run streams
-nothing and has none of them. The driver's `regions` holds for the walk's fixed-frame mode too,
-which pins every region of its layout: a layout of more regions than that would not load whole.
+renderer or the terrain does not compile there until it is held. Its slots bound a mesh's
+detail, by the renderer's 32-bit check (`crates/renderer/README.md`, "Pools and tables"): a
+mesh without bones may hold 2,862 triangles in its largest level, and one with bones 28,596. A
+pack that asks for fewer slots gets more in proportion: 13,015 at 100,000 static and 10,000
+dynamic. The other budgets of a run over packs are set where it is built, and `run` sets each:
+the store's, `Budgets::STREAMED`, before a pack is mounted; and the driver's, the binary's
+probe with them, and a region's collision by `WorldConfig::budgeted`. A world that waits for
+its loads (`StreamPace::Lockstep`) is refused under them, as `Headless::start` refuses one.
+Without `--packs` a run streams nothing and has none of them. The driver's `regions` holds for
+the walk's fixed-frame mode too, which pins every region of its layout: a layout of more
+regions than that would not load whole.
 
 The textures are the renderer's two defaults, since no scene has one. A region past a capacity is
 refused by the renderer or the terrain at its admission, and the driver offers it again.
