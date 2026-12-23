@@ -365,22 +365,25 @@ verdict and fail no gate: 64 rounds of each work held to the same band, one outs
 count and the most any round was short, which `cargo xtask measure` reads to choose a frame's
 layout, in-submit where both works held and the bracket otherwise. The band alone takes a round up
 to 22 ms short, and a frame's budget is 2 to 4 ms; the bracket's tests keep the band alone, their
-rounds at most 1.8 ms short on the M1 and each printed. *Held* says that no round was more than 3 ms
-short and no more: a driver short by less in every round holds, so the most it was short is read
-beside the budget. Neither M1 driver passes both. MoltenVK held every dispatch and read some render
-passes in 0.05 to 0.2 ms of their 100: 2 of 64 under the gate's validators, and with none 6, 7, 8
-and 12 of 64 in four runs, the last the recorded hold's. Those are the old band's counts, before the
-3 ms. Judged with it, and with no validator, on 23 December 2026: at a load of 3.8 MoltenVK held the
-dispatch, at most 1.75 ms short, and failed 7 render passes of 64; at 9 to 10 it failed 47, of which
-45 read 9.5 to 12.4 ms short, which the band takes, and 9 dispatches that read their 100 ms on the
-GPU while the host was 3.4 to 11.6 ms late. KosmicKrisp held the render pass in both runs, at most
-1.3 ms short. Under the gate's validators, at a load of 8 to 10, MoltenVK's rounds of both works
-were 3 to 5 ms short in 48 and 49 of 64, so a verdict beside a gate says nothing of the driver. A
-verdict is therefore one of a machine with nothing else running; a late host sends a driver to the
-bracket, which overstates a frame, and never the other way. At 16 rounds, which the tests ran first,
-it passed 2 runs of 8 with no validator, which is why they run 64. KosmicKrisp held the render pass
-and read all 64 dispatches in about 0.06 ms of their 100 (22 December 2026). So both are read in the
-bracket. No other driver has been asked.
+rounds at most 1.8 ms short on the M1. Each is printed in the run's output and none is in the file,
+so a frame read in the bracket for a criterion is read with those rounds beside its budget. *Held*
+says that no round was more than 3 ms short and no more: a driver short by less in every round
+holds, so the most it was short is read beside the budget. Neither M1 driver passes both. MoltenVK
+held every dispatch and read some render passes in 0.05 to 0.2 ms of their 100: 2 of 64 under the
+gate's validators, and with none 6, 7, 8 and 12 of 64 in four runs, the last the recorded hold's.
+Those are the old band's counts, before the 3 ms. Judged with it, and with no validator, on 23
+December 2026: at a load of 3.8 MoltenVK held the dispatch, at most 1.75 ms short, and failed 7
+render passes of 64; at 9 to 10 it failed 47, of which 45 read 9.5 to 12.4 ms short, which the band
+takes, and 9 dispatches that read their 100 ms on the GPU while the host was 3.4 to 11.6 ms late.
+KosmicKrisp held the render pass in both runs, at most 1.3 ms short. Under the gate's validators, at
+a load of 8 to 10, MoltenVK's rounds of both works were 3 to 5 ms short in 48 and 49 of 64, so a
+verdict beside a gate says nothing of the driver. A verdict is therefore one of a machine with
+nothing else running, and is taken again where the rounds outside read the GPU's time as the others
+do and the host alone was late. A late host sends a driver to the bracket, which overstates a frame
+where its own rounds read right, as both M1 drivers' did, and it lets no short reading pass. At 16
+rounds, which the tests ran first, MoltenVK passed 2 runs of 8 with no validator, which is why they
+run 64. KosmicKrisp held the render pass and read all 64 dispatches in about 0.06 ms of their 100
+(22 December 2026). So both are read in the bracket. No other driver has been asked.
 
 The dispatch and the render pass last about 100 ms on any GPU, their rounds timed on the device
 first under the test's own validation; a timestamp latched a quarter of the work early or late

@@ -115,15 +115,18 @@ plan): one that holds both writes inside a lagging dispatch's submit and inside 
 pass's is read so, and any other in the bracket, each write in a submit of its own; `layout.*` holds
 what each test said. An in-submit test fails a driver that reads any round of its work more than 3
 ms short of the host's time, and says the most any round was short: a driver short by less in every
-round holds, so a file read in-submit is read with that figure beside its threshold. On Metal a time
-is the interval from the GPU's start on the frame's first command buffer to its end on the last. A
-frame that clears the target and draws nothing is read in the same layout beside a Vulkan driver's
-(`floor.*`), and is never subtracted. What a time holds, and what an `idle` interval does, is the
-header's **Timed in** row. The field's pipelines are made first, in two processes: with no cache,
-and from the cache the first wrote. Cold is cold in the engine's cache alone: what the driver or the
-system keeps, such as Metal's per-user shader cache, lies below it unseen, so a cold time may be a
-warm one. `<station>.<light>.gpu_ms` is every timed frame's time in the frames' order. Under
-MoltenVK and KosmicKrisp a file's first line says that it is read against no criterion.
+round holds, so a file read in-submit is read with that figure beside its threshold. The bracket's
+tests hold a round to the wider band alone, which takes one of 100 ms up to 22 ms short, and the
+file says `held` and no more: a file read in the bracket is read with the rounds those tests print
+in the run's output. On Metal a time is the interval from the GPU's start on the frame's first
+command buffer to its end on the last. A frame that clears the target and draws nothing is read in
+the same layout beside a Vulkan driver's (`floor.*`), and is never subtracted. What a time holds,
+and what an `idle` interval does, is the header's **Timed in** row. The field's pipelines are made
+first, in two processes: with no cache, and from the cache the first wrote. Cold is cold in the
+engine's cache alone: what the driver or the system keeps, such as Metal's per-user shader cache,
+lies below it unseen, so a cold time may be a warm one. `<station>.<light>.gpu_ms` is every timed
+frame's time in the frames' order. Under MoltenVK and KosmicKrisp a file's first line says that it
+is read against no criterion.
 
 **`scene-500k` writes no file where its reading can't be trusted**, and says why: a machine on
 battery, a sample of its power or its heat that could not be read, a cap of power or heat the first
@@ -143,7 +146,10 @@ power limit, clocks, performance state and temperature, sampled before and after
 discrete GPU, every five seconds through it. A fact that cannot be read is `unread`, never a guess.
 The maker's mode is read in the maker's own tool alone, and `LACTOSE_MEASURE_MAKER_MODE=<name>`
 gives it. The first line names an Apple part's core count and memory, or says that a discrete GPU is
-a stand-in, with the part and its power limit.
+a stand-in, with the part and its power limit. That limit was read before the run. One that moved
+before the first sample, or at a sample that shows no power cap, refuses nothing and is in the
+**Power and thermal state** row alone, so a criterion's file is read with that row's limits against
+the first line's.
 
 `rhi-conformance` is criterion 2's record, not a measurement of time: it runs the gate's Vulkan
 step, `cargo xtask gpu --only vulkan`, on the host's drivers as `gpu-cost` does, and again under

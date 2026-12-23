@@ -646,7 +646,8 @@ const fn timed_in(layout: Layout) -> &'static str {
             "bracket: two timestamps in submits of their own on either side of the frame's, each \
              waiting on the one before, so a time holds the handoffs between the three and the \
              host's submit of the frame. `floor` is a frame that clears the target and draws \
-             nothing, read so, and is never subtracted. An `idle` interval is from a frame's submit to the next one's less its time"
+             nothing, read so, and is never subtracted. An `idle` interval is from a frame's \
+             submit to the next one's less its time"
         }
     }
 }

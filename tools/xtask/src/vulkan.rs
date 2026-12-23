@@ -2463,6 +2463,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_test_past_its_deadline_is_killed_and_recorded_failed() {
+        let _spawn = crate::heavy::tests::SPAWN.write().unwrap_or_else(|held| held.into_inner());
         let started = Instant::now();
         let ended = run_bounded(Command::new("sleep").arg("600"), Duration::from_millis(200))
             .expect("sleep runs");
@@ -2601,6 +2602,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_process_a_signal_killed_is_recorded_with_its_signal() {
+        let _spawn = crate::heavy::tests::SPAWN.write().unwrap_or_else(|held| held.into_inner());
         let mut command = Command::new("sh");
         command.args(["-c", "echo out; echo err >&2; kill -SEGV $$"]);
         let died = run_bounded(&mut command, Duration::from_secs(60)).expect("sh runs");

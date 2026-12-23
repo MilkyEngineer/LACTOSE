@@ -196,7 +196,7 @@ pub fn exit_code(status: ExitStatus) -> i32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::any::Any;
     use std::sync::{PoisonError, RwLock, mpsc};
 
@@ -204,10 +204,10 @@ mod tests {
 
     /// A spawned process holds a copy of each descriptor of this one, a slot's lock among them,
     /// until its exec closes them, and under `cargo test` the tests of this binary share one
-    /// process: each test holds this for reading while it works with slots, and the test that
-    /// spawns a process holds it for writing, so that no other test's slot outlives its holder
-    /// in the child.
-    static SPAWN: RwLock<()> = RwLock::new(());
+    /// process: each test holds this for reading while it works with slots, and a test that
+    /// spawns a process, here or in another module, holds it for writing, so that no other
+    /// test's slot outlives its holder in the child.
+    pub(crate) static SPAWN: RwLock<()> = RwLock::new(());
 
     /// A scratch directory whose `lactose-heavy` child does not exist yet, removed on drop.
     struct Scratch {

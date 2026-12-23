@@ -1488,10 +1488,10 @@ fn timestamps_in_submits_around_a_lagging_render_pass_read_its_lag() {
 
 /// The most a round of [`in_submit`] may read under its time on the host. The band alone lets
 /// 22 ms of a round of 100 ms go unread where a frame's budget is 2 to 4 ms, and MoltenVK read
-/// rounds of a render pass a tenth short inside it. A round read right was at most 1.8 ms short
-/// on an M1 with nothing else running, the host's submit and its wake from the wait. A loaded
-/// host wakes later and fails a driver that read the work right (`README.md`, "Timestamps"),
-/// which is then read in the bracket: that overstates a frame and never understates it.
+/// rounds of a render pass a tenth short inside it. A round read right was at most 2.5 ms short
+/// on an M1 at a load of 4, the host's submit and its wake from the wait. A loaded host wakes
+/// later and fails a driver that read the work right (`README.md`, "Timestamps"), which is then
+/// read in the bracket: that overstates a frame where the bracket's own rounds read right.
 const SHORT: Duration = Duration::from_millis(3);
 
 /// Whether [`in_submit`] takes `gpu`, a round's time between two timestamps of its own submit,
