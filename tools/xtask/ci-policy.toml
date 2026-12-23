@@ -129,6 +129,7 @@ separate = [
   # A binary has one `#[global_allocator]`. Each of these installs its own to count
   # allocations, which in the package's one binary would count every other test too (and
   # `lactose-asset`'s three could not share it).
+  "lactose-app-client::memory",
   "lactose-asset::drop",
   "lactose-asset::index",
   "lactose-asset::memory",
