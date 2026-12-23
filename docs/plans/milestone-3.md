@@ -141,7 +141,7 @@ milestone 2's to close or re-gate; this plan names where the waiting half lands.
 
 | Row | Opening words | Lands in | The waiting half |
 |---|---|---|---|
-| 18 | Native Metal | The freeze decision, then `metal-core` | What `rhi-metal` may still amend (decision 5.16) |
+| 18 | Native Metal | The freeze decision, then `metal-core` | What `rhi-metal` may still amend (decision 5.16). The decision is D196, written at this milestone's exit; `metal-core` did not wait for it |
 | 183 | The viewport bounds an Apple GPU honours | `metal-core` | `viewport_bounds` reported by `rhi-metal`, probed in x and in y |
 | 184 | Metal's event order | `metal-suite` | The order re-checked with `rhi-metal`'s own encoders |
 | 188 | The hosted macOS runners' Metal device | `metal-suite` | Whether CI runs `rhi-metal`'s device tests (decision 5.20) |

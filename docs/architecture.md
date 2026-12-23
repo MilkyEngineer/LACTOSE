@@ -1524,11 +1524,11 @@ The policy is in section 3.
   a lane of its own, and so is each backend of an interface crate (`physics-rapier` behind
   `physics-api`, `asset` behind `asset-api`, the RHI backends behind `rhi-api`, `net` behind
   `net-host`). An interface crate a backend implements is frozen once its first backend
-  passes its conformance suite, a null or test backend not counting. `rhi-api` stays unstable
-  until the native Metal spike has run. `io` has no `-api`; its backends sit behind a trait
-  inside the crate.
+  passes its conformance suite, a null or test backend not counting. `rhi-api` is frozen: the
+  native Metal spike has run, and `rhi-vulkan` and `rhi-metal` pass its suite (D196). `io` has
+  no `-api`; its backends sit behind a trait inside the crate.
 - Amending an interface in the same PR as the implementation that needs it is permitted and
-  must be called out.
+  must be called out. An amendment of `rhi-api` is made under the three rules of D196.
 - One crate per lane, or one change whose brief names the crates it crosses. Build what the
   next milestone needs; the interface crate is the place for extension points, not the
   implementation.

@@ -30,8 +30,9 @@ file takes on the native Metal spike's three conflicts, which its merge wrote in
 spikes are the evidence, and are cited as **RHI** (`docs/results/spike-rhi-apple-m1-2026-11-15.md`)
 and **Metal** (`docs/results/spike-metal-apple-m1-2026-11-17.md`).
 
-The interface is unstable (D43) until `vulkan`'s merge freezes it (decision 5.13). Amending a
-signature is allowed in the change that needs it. Say so in the change description and list
+The interface is frozen (D196): it froze at `vulkan`'s merge, as architecture section 20 rules.
+An amendment is made in the change that needs it, under the three rules of D196 in
+`docs/decisions-log.md`. Say so in the change description and list
 what changed, because `lactose-rhi-null`, `lactose-rhi-vulkan`, `lactose-render-graph`,
 `lactose-renderer`, `lactose-platform` and `lactose-app` are written against this surface.
 `tests/consumers.rs` is a compile-only sketch of what each of them writes, a backend
@@ -1268,7 +1269,7 @@ through `Harness::shader` by the name `<source>.<entry>`. The contract cases mak
 pipelines of stand-in stages that do nothing, which the suite builds for
 `Harness::shader_target`: SPIR-V modules unless the backend names another target, MSL sources
 of an entry point `main0` for `metal`. A backend's tests carry one test for each case, named
-after it. There are 190: 159 contract cases and 31 output cases.
+after it. There are 191: 159 contract cases and 32 output cases.
 
 - A **contract** case asserts what the contract says of calls and results. It needs no
   shader to run and no pixel, so null passes it as a device does. A case that names a rule
@@ -1655,7 +1656,7 @@ away, which makes `nextDrawable` return nil at once; the timeout's nil is not sh
 M1. MoltenVK cannot show it, as it takes the drawable inside the
 submit (plan decision 5.6). `tests/tables.rs` holds the table to itself: names distinct, a
 rule only on a contract case, every rule with a case that provokes it, the device-run
-refusals exactly the 64 named above, and every case named in this file. Every clause of the
+refusals exactly the 69 named above, and every case named in this file. Every clause of the
 rules table's "Every backend" column has a case. A clause of its "Null alone" column with
 none here gets its case from `rhi-null`, with the check, as an amendment to list.
 
@@ -1664,7 +1665,7 @@ none here gets its case from `rhi-null`, with the check, as an amendment to list
 The native Metal spike found three sentences of the architecture and the decision log that
 its result contradicts (Metal, "Against the architecture"). This crate's merge amends the
 two of section 12.1 to the side the facade takes, and D158 records that side for all three;
-the freeze decision at `vulkan`'s merge keeps or amends it (decision 5.13).
+the freeze decision keeps it, and D43's warning on indirect command buffers lapses (D196).
 
 1. **Section 12.1, "residency calls where the backend needs them".** The facade has no
    residency call. A pass declares what it reaches, and a backend that needs residency
@@ -1706,7 +1707,7 @@ consumer's use of the surface, and a backend's implementation of every trait wit
 and not `Sync`, every handle plain data of eight bytes, and the indirect record twenty
 bytes. `tests/tables.rs` runs the rule names, the refusal's round trip (wrapped in other
 errors too), the queue layout, the indirect record's bytes, the suite table's consistency,
-and this file's naming of every case and of the 64 a device runs. The bodies the crate has,
+and this file's naming of every case and of the 69 a device runs. The bodies the crate has,
 the cooked shader's `encode` and `decode`, `seal_cache` and `open_cache`, and the suite's
 contract cases, run in `lactose-rhi-null`'s tests: every contract case under its five
 capability sets, the cooked shader's round trip and refusals, and a device started from

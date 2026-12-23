@@ -105,8 +105,8 @@ validation-clean run on one driver is evidence, not proof. Expect defects of tha
    finding. The surface carries what native Metal needs (D43, D45): the resources a pass reaches
    through the bindless heap, so `rhi-metal` can declare residency per encoder; aliasing as a
    relation the backend fences, not raw offsets; heaps. Indirect command buffers are not in it
-   until the freeze decides (D43, D158). A call only Vulkan
-   can honour is a finding while `rhi-api` is unstable (section 20).
+   (D43, D158, D196). A call only Vulkan
+   can honour is a finding (section 20, D196).
 
    For the RHI surface and `rhi-null`: the null backend keeps the state the caller carries between
    calls (plan decision 5.10) and checks every usage rule the `rhi-api` contract states, failing the

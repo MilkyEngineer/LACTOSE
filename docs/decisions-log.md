@@ -584,6 +584,10 @@ editorial pass rather than one taken from a review.
 - Replaced: revision 1's multi-draw indirect with count buffers; revision 2's zero-instance
   draws as the primary path; revisions 3 and 3.1's fixed-vertex-count clusters with degenerate
   padding (R3-21).
+- Addendum (the freeze decision, D196; 23 December 2026): *the sentence on emulated indirect-count
+  is KosmicKrisp's.* The pinned MoltenVK 1.4.2 reports no indirect count and records nothing for the
+  count's calls (the verification row "MoltenVK multi-draw-indirect is a CPU loop"). The decision
+  does not rest on it.
 
 **D43. Native Metal in milestone 3; `rhi-api` unstable until the Metal spike** (§2 Graphics, §12.1, §20)
 - Why: the GPU-driven path is CPU-bound on MoltenVK (R2-5). Freezing `rhi-api` after Vulkan
@@ -592,6 +596,10 @@ editorial pass rather than one taken from a review.
 - Driven by: R2-5, R2-10.
 - Replaced: revision 2's macOS through MoltenVK with native Metal "second", and every `-api`
   frozen once its first backend passed conformance.
+- Addendum (the freeze decision, D196; 23 December 2026): *the spike ran on 17 November 2026, and
+  `rhi-api` is frozen.* Residency, argument buffers and heaps are in the facade as the spike found
+  them (D158), indirect command buffers stayed out of it, and `rhi-metal` was built on it with no
+  signature changed.
 
 **D44. Slang emits MSL and metallib directly; pipeline caches persisted** (§12.2, §2 Shaders)
 - Why: SPIR-V to Metal at cook time needs Apple's `metal` compiler, which does not run on Linux.
@@ -608,6 +616,10 @@ editorial pass rather than one taken from a review.
   resources, which need residency calls.
 - Driven by: R2-27.
 - Replaced: revision 2's "the backend emits barriers or relies on Metal's hazard tracking".
+- Addendum (the freeze decision, D196; 23 December 2026): *"explicitly" is read as D158 read it.*
+  Residency is explicit, and derived from each pass's declaration, and a placed image is fenced at
+  every use. A declared resource is under Metal's own tracking. The premise holds on the M1: a
+  removed residency call is reported by shader validation (the verification row "Native Metal").
 
 **D46. Deferred lighting with the G-buffer in tile memory** (§12.5, §12.1)
 - Why: the uber-shader needed a lighting architecture (R1-23). On tile-based GPUs an off-chip
@@ -15769,3 +15781,129 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
   `crates/platform/README.md`, "Shutdown"; `crates/rhi-api/README.md`, "Device loss".
 - Replaced: D179's "the loss leak stays whole", by its addendum; in the verification rows, "the
   backend lane held for the backends' watchdog losses" and "the next lane that edits that file".
+
+**D196. `rhi-api` is frozen: it froze by section 20's rule at `vulkan`'s merge, what was amended since is listed with its reason, the native Metal spike's three conflicts stay as D158 settled them, and a later amendment is made in the change that needs it under three rules** (§12.1, §20, §22, `lactose-rhi-api`, `lactose-rhi-null`, `lactose-rhi-vulkan`, `lactose-rhi-metal`)
+- Why: the milestone 2 plan's decision 5.13 and its exit's step 5 owed a planner's decision that
+  records the freeze, and none was written. Section 20 still said the interface "stays unstable
+  until the native Metal spike has run". The spike ran on 17 November 2026, `lactose-rhi-vulkan`
+  passed the suite and merged on 23 November 2026 at `ae399a7f`, and `lactose-rhi-metal` has since
+  been built against the facade in four lanes. This entry is the record. It changes no code.
+  - *What is frozen.* The signatures of `lactose-rhi-api`; every sentence of its README under
+    "Behaviour the signatures cannot express", which a dependent crate may rely on; and the
+    conformance suite that holds them, 191 cases, 159 contract and 32 output. `lactose-rhi-null`
+    passes every contract case under five capability sets. `lactose-rhi-vulkan` passes the suite
+    under MoltenVK and under KosmicKrisp on the M1, with the skips its README lists, and on lavapipe
+    in CI, and passed it on a discrete GPU's Windows driver at `dfd276d`, when it held 186 cases
+    (`docs/results/rhi-conformance-system-laptop-windows-2026-12-08.md`). `lactose-rhi-metal` passes
+    154 of the 191 and skips 37, each with its reason. Three things are known against that, each a
+    backend's and none the interface's. The five cases added since `dfd276d` have run on no vendor's
+    Windows driver. `lactose-rhi-vulkan` skips the four loss cases, its harness losing no device.
+    And it breaks one frozen sentence today: after a loss its `wait_timeline` answers `DeviceLost`
+    for a point already reached, where "Device loss" has `Ok(true)`, which the second of the skipped
+    cases would fail. It is mended with the first loss of a `VkDevice` a test can make (the
+    verification row "Device-lost recovery").
+  - *What was amended since `vulkan`'s merge.* No signature that stood then has changed or gone.
+    Added to the surface: `ImageRange::overlaps` (`rhi-repeat`); `PresentId`, `DisplayTime`,
+    `Swapchain::last_present` and `Swapchain::display_times` (`swapchain`, D162);
+    `conformance::LagRate` and `Lag` (`lag-hold`, D165); `Harness::shader_target` (`metal-core`,
+    D171).
+  - *What changed in what a call does or a backend must do, each with its reason.* One transition
+    call names each subresource once, and a wait orders the signal it waits for and its queue's
+    earlier submits alone, since Vulkan orders neither the barriers of one call nor the signals of
+    one submit; a failed submit's promises stay pending until its stamp and its waits are known
+    reached, so that nothing is ordered through them (`rhi-repeat`, D158). `HostRead` crosses queue
+    families by a transfer, for the graph's readback (`graph-impl`, D160). Each present has an id
+    and a swapchain reports display times, for the frame's pacing; and the present thread names a
+    finished image for the span of one present call, its heap slot keeping the last between calls
+    (`swapchain`, D162). `resize` says what a driver's error is (`swapchain-late`, D158).
+    `wait_timeline` answers `false` only once its timeout has passed by the host's clock, since
+    AMD's Windows driver returned early, and the suite's limit cases skip a dimension whose limit is
+    `u32::MAX` (`windows-fixes`). The pipeline cache takes no key, and its payload is the third
+    accepted residual (D167). A sink is passed every warning and error but the loader's notice of a
+    driver the environment disabled (`no-dozen`, D168). A backend may bound the command buffers a
+    queue holds and refuses past the bound, since Metal blocks there; `rhi-metal`'s dispatch limits
+    are 33,554,431, 33,554,431 and 67,108,863 groups, the most of its widest workgroup that stay
+    under 2^32 threads in a dimension, in place of MoltenVK's 2^30, which ran nothing for a
+    workgroup four wide; and a metallib's magic is the backend's check and its version the loader's
+    (`metal-core`, D171). `fullDrawIndexUint32` joins the required set, for the global vertex pool's
+    indices (`scene-impl`, D172). A host signal's reached mark holds back no submit (`host-mark`).
+    Recovery is the closure that made the device, called again, with no constructor trait, and the
+    last reference to the lost device is dropped before the next is made on its window (`recovery`,
+    D183). Under shader validation `pipeline_cache` seals an empty payload, and a payload that is
+    not empty starts the cache `Rejected`, since Metal's load of an archive crashes there
+    (`metal-archive`).
+  - *What was added to the suite.* Sixteen cases, from 175 to 191: eight with `rhi-repeat`, two with
+    `graph-impl`, one with `swapchain`, one with `scene-impl`, three with `metal-suite` (D179) and
+    one with `cull`, the six-target local read.
+  - *Every commit that touched the crate is counted.* Twenty on main since `vulkan`'s merge,
+    eighteen merges and two commits of documents. Twelve changed a rule and are named above:
+    `rhi-repeat`, `graph-impl`, `swapchain`, `swapchain-late`, `windows-fixes`, D167's commit,
+    `no-dozen`, `metal-core`, `scene-impl`, `host-mark`, `recovery` and `metal-archive`. Eight
+    changed none: `vulkan`'s fix round 4, a suite check of lavapipe's stage counts; `lag-hold`,
+    `laptop-gate` and `lag-first`, the lag and its text; the milestone 3 plan's row citations;
+    `metal-suite` and `cull`, cases of rules that stood; and `metal-layer`, Metal's column of the
+    backends' records.
+  - *Conflict 1, section 12.1's "residency calls where the backend needs them"*, stays as D158 took
+    it and as section 12.1 now reads. The facade has no residency call, and `lactose-rhi-metal`
+    derives each from a pass's declaration.
+  - *Conflict 2, section 12.1 and D45's "explicitly rather than relying on automatic hazard
+    tracking"*, stays the same way. A declared resource is under Metal's own tracking, and a placed
+    image is untracked and fenced at every use. D45's premise holds: with a residency call removed,
+    Metal shader validation reports the load on the M1, for a buffer reached by address and for a
+    heap slot's texture (the verification row "Native Metal"). Residency is explicit, and derived.
+  - *Conflict 3, D43's indirect command buffers*: they stay out of the facade, and D43's warning
+    lapses. Of the four things it expected to force breaking changes, residency, argument buffers
+    and heaps are in the facade as the spike found them, and `lactose-rhi-metal` passes the suite on
+    `draw_indexed_indirect` with no indirect command buffer. A form the GPU encodes stays open to
+    `rhi-metal` as an addition, under the first rule below, once a file shows that the draw for each
+    pipeline is what Metal's frame waits on. No sentence of the architecture changes for any of the
+    three: `rhi-api`'s merge amended section 12.1's two (D158).
+  - *D42's sentence on MoltenVK is corrected as a record.* "Emulated indirect-count still encodes
+    the maximum draw count" fits KosmicKrisp. The pinned MoltenVK 1.4.2 reports no indirect count
+    and records nothing for the count's calls (the verification row "MoltenVK multi-draw-indirect is
+    a CPU loop"). D42's decision does not rest on it.
+  - *How an amendment is made from here.* In the change that needs it, called out at its merge, as
+    section 20 has it, under one of three rules. An addition, which is a new field, variant, call,
+    capability or case that changes what no call already means, lands with null and both device
+    backends passing the suite; a device backend may skip a case by a capability it does not report,
+    and prints why. A change to what a call already does, or to what a backend must do for it, lands
+    the same way, with an entry or an addendum in this log that gives its reason and `reviewer-gpu`
+    at its first review. A change or a removal of a signature that stands, or a change that reopens
+    one of the three conflicts, is a planner's decision before a lane starts. The milestone 2 plan
+    sent the second kind to the planner too. Since `vulkan`'s merge one went there (D167). The
+    others were made in lanes; three of them, `windows-fixes`, `host-mark` and `metal-archive`,
+    wrote no entry, and this one is their record, and `host-mark` had no GPU review. The rule keeps
+    the lane and asks for both. So it is lighter than the milestone 2 plan's rule and stricter than
+    what was done. Its ground is not that the lighter path was always walked whole: it is that what
+    those changes lacked was an entry or a GPU review, which the rule now requires of every one, and
+    that a planner's pass before each would have written what the lane's own entry writes. The
+    coordinator may still send one to the planner, as D167 went.
+  - *What may still be asked of it, by name.* A `Capabilities` limit on the records of one
+    `draw_indexed_indirect`, which no backend checks: Vulkan guarantees 65,535 where multi-draw is
+    offered, the frame passes one and `gpu-cost` 10,000, so it is owed by the first caller that
+    passes a count it does not hold to 65,535. Narrower G-buffer formats, if a discrete GPU's frame
+    misses 2 ms (the verification row "The G-buffer is 28 bytes a pixel"). A form of the indirect
+    draw the GPU encodes on Metal. The README's "Not in this crate yet". Each is an addition.
+    Milestone 4 is the network, its server draws nothing, and nothing of it is known to need the
+    interface.
+  - *What a submit not yet ended may rely on* is frozen as the README states it under "Handles and
+    lifetimes" and "Device loss". The lane that lets a lost Metal device's window go adds one
+    sentence there, that no drop after a loss keeps the window. It changes what a backend must do,
+    so it is the second rule's case: that lane's entry is its record and `reviewer-gpu` reads it. It
+    is shown on native Metal alone, and the row "Device-lost recovery" carries Vulkan's side.
+- Rules out: a freeze decision in a file of its own beside this log; a freeze that waits for a PC
+  with a GPU or for the loss cases on Vulkan, which are a backend's proof and not the interface; a
+  planner's pass before every change to what a call does; a change to what a call does with no entry
+  or no GPU review; indirect command buffers kept open as a reason to hold the interface unstable.
+- What would change it: a backend that cannot meet a frozen sentence without a change to a
+  signature, which is the third rule's case; a driver in reach whose limit on an indirect draw's
+  records a frame meets, which makes the first named addition a lane; the five newer cases failing
+  on a discrete GPU's driver by the interface's fault and not the backend's.
+- Driven by: the milestone 2 plan's decision 5.13, its criterion 2 and its exit's step 5; the
+  milestone 3 plan's decision 5.16; D42, D43, D45, D153, D158;
+  `docs/results/spike-metal-apple-m1-2026-11-17.md`, "Against the architecture";
+  `docs/proposals/milestone-2-sittings.md`, "Two points for the freeze decision"; the verification
+  row "Native Metal".
+- Replaced: section 20's "`rhi-api` stays unstable until the native Metal spike has run"; the
+  milestone 2 plan's `docs/plans/rhi-freeze-decision.md`, which is this entry; its decision 5.13's
+  "That one goes to the planner before its merge", by the second rule.
