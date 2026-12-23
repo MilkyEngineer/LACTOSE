@@ -14,18 +14,19 @@
 //! in reverse in one process ([`ARMS`]).
 //!
 //! - *Utility* is the pool as shipped. *No class* gives `Io::start` alone a platform whose
-//!   threads enter no class ([`Unclassed`]): macOS throttles the IO of a utility thread, and
-//!   setting an IO policy on such a thread takes its class away, so a thread is never of the
-//!   class for the CPU and unthrottled for the disk.
+//!   threads enter no class ([`Unclassed`]): macOS puts the IO of a utility thread in a tier it
+//!   may throttle, and setting an IO policy on such a thread takes its class away, so a thread
+//!   is never of the class for the CPU and of the first tier for the disk.
 //! - *Cold* is a fresh copy of the pack that is in no cache, one for each arm and pass, so a
 //!   region's first read is the disk's and a region taken back is warm, as in the game. An arm
 //!   whose reads of 64 KiB and more do not take three times the warm arm's of as many threads,
 //!   at the median, is not shown cold. *Warm* is the pack read whole before the walk, as a
 //!   session's second visit finds it.
 //! - *Beside a competing read*: a process of no class reads a second copy past the cache again
-//!   and again while the arm runs. macOS holds a utility thread's read back only while IO of a
-//!   higher tier is in flight on the device, or was in the last 25 ms, so this is the throttle
-//!   at its worst and not a usual machine.
+//!   and again while the arm runs. macOS is to hold a utility thread's read back only while IO
+//!   of a higher tier is in flight on the device, or was in the last 25 ms, so here is where a
+//!   throttle would show, and no usual machine. That it showed is read from arms 8 and 9, never
+//!   taken as given.
 //!
 //! The cold arms, the pool with no class and the competing read are macOS's (`dd`'s uncached
 //! reads and the IO tiers): elsewhere their figures say they are not read.
@@ -35,15 +36,16 @@
 //! By arm and pass. A *load frame* is a step begun before every region the world should hold was
 //! drawn, from the join or a border on; the rest are *quiet*. A *read frame* is a step some part
 //! of which ran while a pool's thread was in a read. Both are given for the join and for the
-//! borders apart. *Drawn* is from a border's
-//! `move_to_region`, or the call of the step whose input holds the join, to the return of the
-//! first step after which every region expected is on the scene with nothing of its arrival still
-//! to copy (`RegionStatus::pending`). A read's *wait* is from its submit to a pool's thread
-//! entering it, and its time from there to the thread's leaving it, both from `lactose-io`'s
-//! spans. The *other caller* submits one small read of a file of its own and one replace of
-//! 1 MiB just after the join's last read, each timed to its answer, and the same two once the
-//! walk has ended and the pool is quiet; it does so in every arm, so its replace is part of each
-//! arm's join.
+//! borders apart.
+//!
+//! *Drawn* is from a border's `move_to_region`, or the call of the step whose input holds the
+//! join, to the return of the first step after which every region expected is on the scene with
+//! nothing of its arrival still to copy (`RegionStatus::pending`). A read's *wait* is from its
+//! submit to a pool's thread entering it, and its time from there to the thread's leaving it,
+//! both from `lactose-io`'s spans. The *other caller* submits one small read of a file of its
+//! own and one replace of 1 MiB just after the join's last read, each timed to its answer, and
+//! the same two once the walk has ended and the pool is quiet; it does so in every arm, so its
+//! replace is part of each arm's join.
 //!
 //! # The rules
 //!
@@ -76,9 +78,11 @@
 //!
 //! Rule 1 first read the 99th percentile of every load frame. Short runs showed that to be a
 //! step of the join's own work, run beside no read, so the rule was changed to the frames its
-//! question is about before the first full run, with no pool yet compared with another. A step
-//! here is about half a millisecond of work at the median, on the null device, and a client's
-//! whole frame does more: "no contention" is read at that load.
+//! question is about before the first full run, with no pool yet compared with another. The run
+//! made next was killed at the runner's limit in its seventeenth walk of eighteen: it answered
+//! no rule and is neither of the two, and its partial figures were seen. A quiet step here takes
+//! about 1.6 ms at the median on a quiet M1, on the null device, and about 0.4 ms beside the
+//! competing read, and a client's whole frame does more: "no contention" is read at that load.
 
 mod disk;
 mod figures;
