@@ -14420,6 +14420,17 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
   `device::cull::each_station_draws_the_references_triangles`, which a return of Slang 2026.20's
   workgroup-memory race fails, and which shader validation hides. A name its binary does not
   hold fails the step.
+- Addendum (the planner's ruling before lane `metal-loss`, D195; 23 December 2026): *the loss leak
+  stays whole but for the surface.* What an unended command buffer may reach is as above, and the
+  device's live resources stay leaked for it. The surface is not among them: no heap slot names a
+  drawable's image, whose usage is never `SAMPLED`; a command buffer that draws or copies into one
+  was given it as a pass's attachment or a copy's image, which `commandBuffer` retains, and the
+  leaked device's kept submit counts it too; `useResource`, which retains nothing, is never given
+  one; nothing of the GPU's reaches a view or a window. We take it, unproved, that a present's
+  command buffer keeps its drawable and that a drawable keeps its layer, and the image's count needs
+  neither. So the drop that leaks takes the layer out of its view, releases the surface's count of
+  it and lets the window go, on the main thread, as the drop that leaks nothing does, and still
+  waits for nothing. The drop that leaks while a panic unwinds does the same.
 
 **D181. A scene source's region is named by its authored GUID, and its `RegionId` is the xxh64, seed zero, of the GUID's sixteen bytes; a placement is in the region of its cell, the floor of its x and of its z over the region's side in 64-bit floats; a region's spawnable set is declared by the scene source; what a region cooks to beside its baseline is a list of parts, each a module under the cook's step; and the cook refuses a region whose asset set omits an asset a resident's component names, read back through each component's reflection** (§7, §14, §15, `tools/cook`, `tools/scene-gen`, `lactose-bundle`, `lactose-asset`, `lactose-renderer`)
 - Why: D175 gave `cook-region` the baseline's format 3, the region layout and the cook's
@@ -15645,3 +15656,116 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
   "provisional" for the density rule's two figures; `StreamBudget::UNBOUNDED` as what a binary
   runs under; under the free pace, a region's bundle entering the frame of the poll that
   finds it ready.
+
+**D195. A Metal device whose last drop leaks lets its surface go first: the layer out of its view, then its count of the layer and the window's, on the main thread, with everything a command buffer can reach still leaked; lane `metal-loss` builds it before milestone 3's record, with the unwinding test's own panic; a `VkDevice` lost under MoltenVK and `lactose-rhi-vulkan`'s `wait_timeline` after a loss are not in it** (§12.1, §19, §20, `lactose-rhi-metal`, `lactose-platform`, `lactose-rhi-api`, `lactose-rhi-vulkan`)
+- Why: the owner ruled on 14 December 2026 that a later backend lane mends the window a leaking
+  Metal loss keeps, and that it gates milestone 3 (D183; the verification row "A lost Metal device
+  whose drop leaks keeps its surface"). This entry is that lane's design. It does not reopen the
+  ruling.
+  - *What leaks, and why the window goes with it.* `Shared::let_go` forgets a count of the device at
+    two places: where its thread unwinds a panic with a submit pending and no loss, and where the
+    device is lost and a command buffer it kept has not ended. The device's last field is its
+    surface, so the layer stays in its view and the surface's `Arc` of the window is never dropped.
+    `EventPump::run` returns once the window is let go, so a client that loses its device with work
+    unended does not exit by itself. The row's hand run of 21 December 2026 on the M1 showed it: the
+    window's strong count 3 against 2, the lost layer still in the view beside the new one, and a
+    pump that warned each second until the case's deadline of 60 s.
+  - *The surface goes as the drop that leaks nothing lets it go.* At both places the last holder
+    forgets its count and then takes the surface out of the device and drops it. The surface's drop
+    is unchanged: the layer leaves its view, then the surface's count of the layer is released, then
+    the window's, on the main thread, at once where the drop runs there and from the main queue
+    where it does not. Nothing waits, so the drop still returns at once after a loss. The swapchain
+    has gone by then, since it is a holder of the device.
+  - *An unended command buffer does not reach the surface.* What it may reach is what D179 names: an
+    image a heap slot names and a buffer an address reaches, none of which Metal keeps for it. A
+    drawable's image is neither. Its usage is `COLOUR`, with the two copy usages under the test
+    feature, and a heap slot takes an image whose usage holds `SAMPLED`, so no slot names one. A
+    command buffer that draws or copies into a drawable's image was given it as a pass's attachment
+    or a copy's image, which `commandBuffer` retains, and the leaked device's kept submit counts it
+    too; `useResource`, which retains nothing, is never given one. So nothing the GPU writes is
+    freed under it, and that rests on the image's count alone. We take it, unproved, that a
+    present's command buffer keeps its drawable until it ends, and that a drawable keeps its layer.
+    The count needs neither; what they bear on is a present that ends after its layer was let go,
+    which the lane tests where it can build the case and `reviewer-gpu` reads where it cannot. No
+    object of the GPU's reaches a view or a window. A layer no view shows already takes presents
+    (`MetalDevice::headless`).
+  - *What stays leaked* is everything else of the device: the `MTLDevice`, the queues and their
+    events, the heap's argument buffer, the placeholder and the samplers, every table's objects, the
+    kept submits with their command buffers and what they reached, a drawable's image among them,
+    the gates and the archive.
+  - *What is known, what was seen, and what the lane must test.* From Apple's headers: a command
+    buffer made by `commandBuffer` keeps strong references to the resources used within it, and
+    `useResource` does not retain what it is given; `presentDrawable:` adds a present made when the
+    command buffer is scheduled, and says nothing of what keeps the drawable. From AppKit's headers:
+    `NSResponder`, and so `NSView`, is bound to the main actor, so a view's layers are changed on
+    the main thread. From this tree's runs: the row's hand run; a layer taken out of its view from
+    another thread through the main queue (`lactose-platform`'s window cases); presents on a layer
+    no view shows (the suite's swapchain cases); the watchdog failing a submit whose wait is unmet
+    at about 5.05 s on the M1 under macOS 27.2.1. Unproved, each a test or a reading the lane owes:
+    that a present's command buffer keeps its drawable until it ends; that a drawable keeps its
+    layer, which `surface.rs` states and Apple does not; that nothing complains when the watchdog
+    ends an unended buffer some five seconds after its layer left the view and its window was let
+    go; that the observer `raw-window-metal` gives a layer is harmless across a resize and the
+    window's close while a kept drawable holds the layer; and "about five seconds a submit" for the
+    buffers behind the failed one, which is by reading.
+  - *The lane is `metal-loss`, in queue R: small, with `reviewer-gpu`, six runs, and seven where its
+    shape of the surface adds `reviewer-concurrency`.* It changes `lactose-rhi-metal`'s source, a
+    measured input (D165), so it merges before the measurement commit, beside `budgets-impl`, with
+    which it shares no crate. The surface must be takeable behind a shared reference to the device,
+    and the shape is the lane's. A lock held across `nextDrawable` or across `detach`, or `unsafe`
+    beyond the driver's calls, adds `reviewer-concurrency` and the seventh run; a leaf lock held
+    across neither does not. It owes the window case of `lactose-platform` with a graphics submit
+    left unended behind the failed one, which at the lane's base fails on the window's count, on the
+    view's layers and on a pump that does not return; the same case run past the watchdog's end of
+    the unended buffer, with evidence that the buffer ended, through a resize, to a pump that
+    returns by itself; and a test of the unwinding place.
+  - *The interface gains one sentence, and it changes what a backend must do.* Under "Device loss",
+    `crates/rhi-api/README.md` says that no drop after a loss keeps the window. This entry is that
+    change's record, and `reviewer-gpu` reads it with the lane. It is shown on native Metal alone.
+    It is not shown for `lactose-rhi-vulkan`: its last drop after a loss waits for the device to
+    idle and destroys what it made, no test loses a `VkDevice`, and what MoltenVK does there is
+    unknown. The sentence says so in its own words, and the row "Device-lost recovery" carries it.
+  - *The unwinding test's own panic rides with it.* `lactose-rhi-vulkan`'s
+    `a_drop_while_unwinding_with_a_submit_pending_keeps_the_messengers_sink` makes its device inside
+    the closure it catches, so a refused device reads as a freed sink (the verification row on that
+    test). The mend is a few lines of test text in a file the M1's gate runs under both Vulkan
+    drivers. It changes no behaviour and asks no reviewer the lane lacks, and with no PC with a GPU
+    at hand the next lane to open that file may be the sitting that shows the wrong text again. It
+    is a commit of its own.
+  - *`lactose-rhi-vulkan`'s `wait_timeline` after a loss is a defect, and does not ride.* After a
+    loss `lactose-rhi-api` has a wait answer `Ok(true)` for a point already reached and `DeviceLost`
+    otherwise ("Device loss"; the suite's `waits_return_at_once_after_a_loss`). The null backend and
+    `lactose-rhi-metal` look at the point first. `lactose-rhi-vulkan` asks first whether the device
+    is lost, and answers `DeviceLost` for every point. Its harness loses no device, so it skips the
+    suite's four loss cases under every driver, and no test in the repository loses a `VkDevice`:
+    the lane could not see the mend fail at its base. The mend is not one line either, since what a
+    lost `VkDevice`'s semaphore may still be asked is known only from a real loss. Every caller
+    takes `DeviceLost` from a wait as the loss, so no path of milestone 3 reads the difference. It
+    goes with the loss of a `VkDevice`, below.
+  - *A `VkDevice` lost under MoltenVK is not in the lane.* The exit asks whether MoltenVK and
+    KosmicKrisp leave the M1's gate (the milestone 3 plan, section 7, step 8). If MoltenVK stays,
+    the milestone 4 plan owes a lane of about eight runs, with `reviewer-gpu`: the harness's `lose`
+    by the watchdog, so that the four loss cases run on `lactose-rhi-vulkan`; `wait_timeline`'s
+    mend, which the second of them fails without; the drop of a lost `VkDevice` with submits behind
+    the failed one, where `vkDeviceWaitIdle` and the destroys under unended Metal command buffers
+    are unknown; the window case's sibling, which is where "no drop after a loss keeps the window"
+    is first shown for Vulkan; and the client's recovery over a scene. If MoltenVK leaves, none of
+    it is built there, and the defect and the drop wait for the first driver a test can lose a
+    `VkDevice` on, with the laptop's session at milestone 5. Either way the row "Device-lost
+    recovery" no longer names milestone 3.
+- Rules out: a drop that waits for the watchdog, five seconds or more a loss; a narrower leak, which
+  D179 ruled out and this entry does not reopen; a surface kept because the device is; the window
+  let go from a thread that is not the main one; a mend of `wait_timeline` that no test saw fail;
+  the MoltenVK loss built before the owner has said whether MoltenVK stays.
+- What would change it: `reviewer-gpu` finding a way an unended command buffer reaches a drawable's
+  image that nothing keeps, or a drawable found not to keep its layer, either of which leaves the
+  layer's count leaked and lets go of the view and the window alone; a complaint from AppKit,
+  QuartzCore or Metal's validation when the watchdog ends a buffer whose layer has left its view,
+  which stops the lane for a ruling; a fault at the unwinding place that the loss place does not
+  show, which leaves that place's leak whole.
+- Driven by: the owner's ruling of 14 December 2026; D153, D159, D165, D179, D183; the verification
+  rows "Device-lost recovery", "A lost Metal device whose drop leaks keeps its surface" and the one
+  on `a_drop_while_unwinding_with_a_submit_pending_keeps_the_messengers_sink`;
+  `crates/platform/README.md`, "Shutdown"; `crates/rhi-api/README.md`, "Device loss".
+- Replaced: D179's "the loss leak stays whole", by its addendum; in the verification rows, "the
+  backend lane held for the backends' watchdog losses" and "the next lane that edits that file".

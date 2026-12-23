@@ -29,6 +29,10 @@ files alone. A PC's two floors hold by the same sum as the Mac's, and the laptop
 `budgets-impl` sets the numbers in the binaries before the record and builds the one region a
 step takes in under the free pace, nine runs (section 3).
 
+Amended by D195, on the owner's ruling of 14 December 2026: lane `metal-loss` joins queue R, six
+runs, or seven with `reviewer-concurrency`, and the measurement commit holds it (sections 3 and
+7). It lets the window of a lost Metal device go where the device's drop leaks.
+
 One figure of this draft is not the tree's. The GPU review built the first draft's frame as a
 native Metal program and ran it on the M1 under load. This plan calls it "the sketch" and quotes
 it as steering: it is hand-written, it is not the engine, and it is in no result file. A new row
@@ -171,6 +175,7 @@ a brief is written from: it names every lane whose merge a proof of the row requ
 | `metal-suite` | The suite's output cases on Metal. One new output case, which `rhi-vulkan` passes in the same change: indirect arguments and an index buffer, both written by a compute pass whose submit is made to lag, read by an indexed indirect draw. The spike drew from arguments the host wrote (its item 5); arguments and indices a compute pass writes were not tried. The existing case `dispatch_indirect_reads_its_counts` is run on Metal: the spike's "Not shown" lists an indirect dispatch. The GPU-time reading of decision 5.17 over a frame's command buffers. The graph's and the renderer's device tests on Metal. With `reviewer-gpu`; a third fix round is expected | `metal-core` | The output cases under both validators, and the hazard readbacks again under Metal API validation alone (decision 5.18). The proof says which pass each guard's removal fails in. Under shader validation: a missing residency call on a heap slot or on a buffer reached by address, which no readback shows (row 18). Under API validation alone, by a readback: a dropped fence, a heap slot rewritten while a pending frame reads it, a lagging writer's output read early. In either pass, by a readback: a sampler made without `supportArgumentBuffers`. The reading's two tests (decision 5.17). The graph's and the renderer's device tests pass on Metal. Rows 184, 202's second half, 218, 219, 223, 225, 226, and 247's Metal half. The measurement D160 leaves to this lane; the block per group of transients that share bytes is decision 5.22's, and no lane of this milestone builds it | 10 |
 | `metal-layer` | The swapchain over `CAMetalLayer`: the drawable cap, a nil `nextDrawable`, a resize, an occluded window, present on the present thread alone (section 5.1, D153, D159). `lactose-app-client` wires Metal on macOS and still runs on a Vulkan driver when a run asks for one. `lactose-platform`'s window cases and the swapchain's window cases run on Metal. The client's fault probe (row 254). With `reviewer-gpu` and `reviewer-concurrency` | `metal-suite` | Criterion 1 of milestone 2, the triangle, on Metal under both validators. The window cases, as subprocesses. A present that blocks stalls neither the event pump nor a worker, by the test that shows it on Vulkan | 9 |
 | `metal-archive` | The pipeline cache on Metal: a binary archive in a private copy whose directory the backend names itself, in the user's temporary directory, created new and readable by the user alone (D167). No archive is opened or serialised while shader validation is on. The identity the spike names is compared before the facade's length and checksum. Small, with `reviewer-gpu` | `metal-suite` | Row 263: `SAFETY.md`, the owner-and-mode test, the copy's removal. A damaged archive, a foreign identity and a truncated file each leave the pipelines built from the metallib. A second process that reloads a good archive with fail-on-miss finds every pipeline (the spike's item 7) | 6 |
+| `metal-loss` | A Metal device whose last drop leaks lets its surface go first (D195): at both places `Shared::let_go` forgets its count, the layer leaves its view, then the surface's count of the layer and the window's are released, on the main thread, as the drop that leaks nothing does, and nothing waits. Everything a command buffer may reach stays leaked. `crates/rhi-api/README.md` gains the sentence that no drop after a loss keeps the window, a change to what a backend must do that D195 records, shown on native Metal and not for `lactose-rhi-vulkan`. `lactose-rhi-vulkan`'s `a_drop_while_unwinding_with_a_submit_pending_keeps_the_messengers_sink` takes its own panic alone, in a commit of its own. A `VkDevice` lost under MoltenVK and `wait_timeline` after a loss there are not this lane's. Small, with `reviewer-gpu`; a shape that holds a lock across `nextDrawable` or `detach`, or needs `unsafe` beyond the driver's calls, adds `reviewer-concurrency` and a seventh run, and a leaf lock held across neither does not | `recovery`, `metal-layer` | The verification row "A lost Metal device whose drop leaks keeps its surface": `lactose-platform`'s window case with a graphics submit left unended behind the failed one, which at the lane's base fails on the window's count, on the view's layers and on a pump that does not return; the same case run past the watchdog's end of the unended buffer, with evidence that it ended, and through a resize, to a pump that returns by itself; a test of the place that leaks while a panic unwinds. The M1's gate, the Metal step and both Vulkan drivers | 6 |
 
 **Queue G, the GPU scene.** Criteria 1 to 3 wait for it.
 
@@ -229,12 +234,12 @@ a brief is written from: it names every lane whose merge a proof of the row requ
 
 | Queue | Lanes | Runs |
 |---|---|---|
-| R | `metal-core`, `metal-suite`, `metal-layer`, `metal-archive` | 36 |
+| R | `metal-core`, `metal-suite`, `metal-layer`, `metal-archive`, `metal-loss` | 42 |
 | G | `scene-design`, `scene-gen`, `cook-mesh`, `scene-impl`, `cull`, `lighting-design`, `lighting`, `skin`, `recovery`, `surface-dispatch` and its decision | 80 |
 | S | `residency-design`, `residency-impl`, `stream-design`, `cook-region`, `persist-stream`, `stream-impl`, `io-measure` | 47 |
 | W | `collision-design`, `collision-impl`, `cook-collision`, `terrain-design`, `terrain-impl`, `pose`, `anim-bytes`, `boom`, `characters-sim`, `client-stream`, `characters-picture` | 74 |
 | M | `measure-m3`, `budgets`, `budgets-impl`, the exit | 32 |
-| | | 269 |
+| | | 275 |
 
 The longest chain is `scene-design`, `scene-impl`, `cull`, `lighting`, `terrain-impl`,
 `client-stream`, `characters-picture`, `measure-m3`, `budgets`, `budgets-impl`, the exit: 89 runs
@@ -251,7 +256,9 @@ gains at most two. The second is `metal-core`, `metal-suite`, `metal-layer`: 30 
 41 of the first. The third is `residency-design`, `residency-impl`, `persist-stream`, `stream-impl`.
 `stream-design` waits for two facades, so `scene-design` and `residency-design` are briefed
 first. `io-measure`, `boom`, `metal-archive` and `surface-dispatch` are on no criterion's
-chain, and the coordinator fills free slots with them.
+chain, and the coordinator fills free slots with them. `metal-loss` is on no criterion's chain
+either, and the record waits for it (D195): by the model it runs beside `budgets-impl`, six
+or seven runs against nine, so the longest chain stays 89 runs.
 
 **The static block is a builder's in `lactose-scene-gen`, and `cook-region` stays off `cull`'s
 chain.** `cull` proves criteria 1(a) and 1(b) on `field-500k` before any region is cooked. Its
@@ -304,7 +311,7 @@ since the picture registers the walk the simulation's lane writes. What would ch
 track where there are two when `terrain-impl` merges, which leaves the count and puts all three
 lanes on the chain.
 
-**The floor against what milestone 2 spent.** 269 is a floor, by the conventions' model.
+**The floor against what milestone 2 spent.** 275 is a floor, by the conventions' model.
 Milestone 2's plan counted the same way: 186 runs over 24 lanes and about 23 of documents, "about
 200", and "about 240 if a third of the lanes take four or five" rounds
 (`docs/plans/milestone-2.md`, section 3). Its record stood at about 485 on 8 December 2026, with
@@ -318,7 +325,7 @@ the plan's 209. Three things made the difference, and each is in this plan too.
 - 24 lanes ran that the plan did not name. Most followed a first run on a window, on the laptop
   or in the gate.
 
-So this plan expects about 620 runs, and about 205 on its longest chain, by milestone 2's ratio.
+So this plan expects about 630 runs, and about 205 on its longest chain, by milestone 2's ratio.
 Both are estimates: the count is of files and not of runs, milestone 2 is not over, and nothing
 shows the ratio carries. The owner plans usage by the expected figure and not by the floor.
 
@@ -1579,7 +1586,8 @@ lane's edit or the coordinator's, after the hold.
 Milestone 3 exits when these have happened, in this order.
 
 1. A measurement commit exists, named as D165 named milestone 2's, and holds lane `budgets-impl`,
-   so each file is read under the budgets (D194). The M1's quiet window and the
+   so each file is read under the budgets (D194), and lane `metal-loss`, which changes
+   `lactose-rhi-metal`, a measured input (D195). The M1's quiet window and the
    laptop's session have run on it, and `scene-500k`, `scene-frame`, `region-cycle` and
    `memory-m3` are on main for each.
 2. Every queue of section 3 has drained, so section 22's delivers are on main.
@@ -1601,7 +1609,8 @@ Milestone 3 exits when these have happened, in this order.
    (decisions 5.3 and 5.17). Whether a project review reads the seams at that commit is asked
    then.
 8. The owner is asked whether MoltenVK and KosmicKrisp leave the M1's gate, with each driver's
-   record: what each caught, what each skipped, and the gate's wall time for each step, which
+   record, and with what MoltenVK's staying owes, a lane for a `VkDevice` lost under it (D195):
+   what each caught, what each skipped, and the gate's wall time for each step, which
    `metal-suite` recorded.
 9. The planner writes the milestone 4 plan.
 
