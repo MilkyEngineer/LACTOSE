@@ -149,6 +149,9 @@ const COLD: &str = "a start from an empty pipeline cache, with the 32 fragment f
 const WARMED: &str = "warm";
 /// The file in a salted build's directory that says a cold process has had it.
 const USED: &str = "used";
+/// The file in the measurement's directory that names the commit its builds were cooked at. It
+/// is there only where every build holds its proofs.
+const COOKED_AT: &str = "cooked-at";
 
 /// `surface-dispatch`: the parts `--part` names, or all of them in order.
 ///
@@ -236,6 +239,45 @@ fn salted_name(backend: Backend, surfaces: u32, round: u32) -> String {
 /// The marker of [`Part::WarmUp`] in a build's directory.
 fn warm_name(backend: Backend) -> String {
     format!("warm-{}", backend.name())
+}
+
+/// Whether a set of `backend` on a machine of `cpu` is held to the medians `scene-500k` has on
+/// the M1. A short run's numbers mean nothing, so it is held to none.
+fn held_to_base(backend: Backend, cpu: &str, short: bool) -> bool {
+    backend == Backend::Metal && cpu == "Apple M1" && !short
+}
+
+/// Empties `dir`, the measurement's: every build and marker of an earlier run goes, and the
+/// commit they were cooked at with them, so that no part reads a build of another cook.
+fn emptied(dir: &Path) -> Result<(), String> {
+    let failed = |e: std::io::Error| format!("{}: {e}", dir.display());
+    if dir.exists() {
+        fs::remove_dir_all(dir).map_err(failed)?;
+    }
+    fs::create_dir_all(dir).map_err(failed)
+}
+
+/// What the proofs say of the build in the directory `build`, which is removed where they refuse
+/// it, so that no part measures it.
+fn kept(build: &Path, held: Result<(), String>) -> Result<(), String> {
+    held.map_err(|why| {
+        let name = build.file_name().unwrap_or_default().to_string_lossy();
+        match fs::remove_dir_all(build) {
+            Ok(()) => format!("{name}: {why}"),
+            Err(e) => format!("{name}: {why}; and it could not be removed: {e}"),
+        }
+    })
+}
+
+/// The commit the builds in `dir` were cooked at.
+///
+/// # Errors
+///
+/// No cooks whose every build held its proofs stand there.
+fn cooked_at(dir: &Path) -> Result<String, String> {
+    fs::read_to_string(dir.join(COOKED_AT)).map_err(|_| {
+        "no builds that hold their proofs are cooked: `--part cooks` makes them".to_owned()
+    })
 }
 
 /// What the parts share: `scene-500k`'s processes, on this measurement's builds.
@@ -451,11 +493,13 @@ impl Dispatch<'_> {
             Ok(cooked)
         };
 
+        emptied(&self.field.dir)?;
         let engine = cook(&build_name(1), 1, None)?;
         let mut largest = None;
         for surfaces in &FRAMED[1..] {
-            let cooked = cook(&build_name(*surfaces), *surfaces, None)?;
-            cooked.held(*surfaces, &engine, &[]).map_err(|why| format!("{surfaces}: {why}"))?;
+            let name = build_name(*surfaces);
+            let cooked = cook(&name, *surfaces, None)?;
+            kept(&self.dir(&name), cooked.held(*surfaces, &engine, &[]))?;
             largest = Some(cooked);
         }
         let largest = largest.expect("a build with generated surfaces");
@@ -471,14 +515,15 @@ impl Dispatch<'_> {
                     let salt = salt.wrapping_add(1_000 * salted.len() as u32) % (1 << 23);
                     let cooked = cook(&name, surfaces, Some(salt))?;
                     let earlier: Vec<&Cooked> = salted.iter().chain([&engine]).collect();
-                    cooked
-                        .held(surfaces, &engine, &earlier)
-                        .map_err(|why| format!("{name}: {why}"))?;
+                    kept(&self.dir(&name), cooked.held(surfaces, &engine, &earlier))?;
                     salted.push(cooked);
                 }
             }
         }
         let load = sampler.stop();
+        let stamp = self.dir(COOKED_AT);
+        fs::write(&stamp, &self.field.machine.commit)
+            .map_err(|e| format!("{}: {e}", stamp.display()))?;
 
         let sizes = largest.case_sizes(FRAMED[2])?;
         for (what, sizes) in [("msl_lines", &sizes.0), ("spirv_instructions", &sizes.1)] {
@@ -531,6 +576,7 @@ impl Dispatch<'_> {
     /// build when the frame's test makes its pipelines inside one, where 20 seconds abort it. A
     /// build killed twice is marked so and is not framed. Writes no file.
     fn warm_up(&self, backend: Backend, device: Option<&OnDevice>) -> Result<Vec<PathBuf>, String> {
+        cooked_at(&self.field.dir)?;
         self.build_tests()?;
         for surfaces in FRAMED {
             let name = build_name(surfaces);
@@ -564,6 +610,7 @@ impl Dispatch<'_> {
 
     /// One set of the frames, and its file.
     fn frames(&self, backend: Backend, device: Option<&OnDevice>) -> Result<Vec<PathBuf>, String> {
+        let cooked_at = cooked_at(&self.field.dir)?;
         let (mut framed, mut left_out) = (Vec::new(), Vec::new());
         for surfaces in FRAMED {
             let marker = self.dir(&build_name(surfaces)).join(warm_name(backend));
@@ -590,7 +637,7 @@ impl Dispatch<'_> {
 
         // Whether the set is read, or its medians printed alone.
         let read = !layered(backend);
-        let on_m1 = backend == Backend::Metal && self.field.machine.cpu == "Apple M1";
+        let on_base = held_to_base(backend, &self.field.machine.cpu, self.field.options.short);
         let order = order(&framed, read);
         let mut left: Vec<u32> = order.iter().rev().copied().collect();
         let (mut processes, mut readings, mut against) = (Vec::new(), Vec::new(), Vec::new());
@@ -609,7 +656,7 @@ impl Dispatch<'_> {
             let why = match &reading {
                 _ if ran.against().is_some() => ran.against(),
                 Err(why) => Some(why.clone()),
-                Ok(reading) if surfaces == 1 && on_m1 => reading.off_base(),
+                Ok(reading) if surfaces == 1 && on_base => reading.off_base(),
                 Ok(_) => None,
             };
             eprintln!("measure: {:.0} s, {reading:?}, against it: {why:?}", ran.seconds);
@@ -673,6 +720,7 @@ impl Dispatch<'_> {
         let mut header = self.header(Part::Frames, workers, ran, load);
         header.variant = Some(backend.name());
         header.notes = self.machine_rows(device, &first, &samples)?;
+        header.notes.push(note("Builds cooked at", &format!("`{cooked_at}`")));
         header.notes.push(note("Timed in", timed_in(layout)));
         header.notes.push(note(
             "Read",
@@ -710,6 +758,7 @@ impl Dispatch<'_> {
         backend: Backend,
         device: Option<&OnDevice>,
     ) -> Result<Vec<PathBuf>, String> {
+        let cooked_at = cooked_at(&self.field.dir)?;
         for round in 0..ROUNDS {
             for surfaces in CREATED {
                 let name = salted_name(backend, surfaces, round);
@@ -729,6 +778,10 @@ impl Dispatch<'_> {
         let first = self.process(run, device, &build_name(1), &[], &[], false)?;
         if let Some(why) = &first.failed {
             return Err(format!("the engine's own build did not run: {why}"));
+        }
+        // A device that is not the one `--adapter` names is refused before a salted build is used.
+        if let Some(device) = device {
+            device_rows(device, &first.found)?;
         }
         let mut found = Rows::new();
         let (mut samples, mut output) = (Vec::new(), String::new());
@@ -809,6 +862,7 @@ impl Dispatch<'_> {
         header.variant = Some(backend.name());
         header.notes = self.machine_rows(device, &first.found, &samples)?;
         let mut notes = vec![
+            note("Builds cooked at", &format!("`{cooked_at}`")),
             note("Cold", COLD),
             note(
                 "Warm",
@@ -1416,6 +1470,52 @@ mod tests {
         assert_eq!(figure_of(&rows, "t16.near.less_one_ms"), Some("-0.010"), "the last run");
         let layered = |driver| layered(Backend::Vulkan(driver));
         assert!(layered(vulkan::Driver::MoltenVk) && !layered(vulkan::Driver::System));
+    }
+
+    #[test]
+    fn a_short_run_is_held_to_no_medians() {
+        assert!(held_to_base(Backend::Metal, "Apple M1", false));
+        assert!(!held_to_base(Backend::Metal, "Apple M1", true));
+        assert!(!held_to_base(Backend::Metal, "Apple M2", false));
+        assert!(!held_to_base(Backend::Vulkan(vulkan::Driver::MoltenVk), "Apple M1", false));
+    }
+
+    /// A measurement's directory with the builds of 1, 16 and 128, each with a warm-up's marker.
+    fn builds(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir()
+            .join(format!("measure-surface-dispatch-{name}-{}", std::process::id()));
+        emptied(&dir).unwrap();
+        for surfaces in FRAMED {
+            let build = dir.join(build_name(surfaces));
+            fs::create_dir_all(build.join("shaders")).unwrap();
+            fs::write(build.join(warm_name(Backend::Metal)), WARMED).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn a_refused_build_is_removed_and_one_that_holds_is_kept() {
+        let dir = builds("refused");
+        assert_eq!(kept(&dir.join("1"), Ok(())), Ok(()));
+        let why = kept(&dir.join("16"), Err("15 cases".to_owned())).unwrap_err();
+        assert_eq!(why, "16: 15 cases");
+        assert!(dir.join("1").is_dir() && dir.join("128").is_dir());
+        assert!(!dir.join("16").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A cook that is refused leaves neither an earlier run's builds nor its commit, so the parts
+    /// after it have nothing to read.
+    #[test]
+    fn the_cooks_leave_no_earlier_build_and_no_commit_until_every_proof_holds() {
+        let dir = builds("emptied");
+        assert!(cooked_at(&dir).unwrap_err().contains("`--part cooks`"));
+        fs::write(dir.join(COOKED_AT), "0123456789ab").unwrap();
+        assert_eq!(cooked_at(&dir).as_deref(), Ok("0123456789ab"));
+        emptied(&dir).unwrap();
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        assert!(cooked_at(&dir).is_err());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

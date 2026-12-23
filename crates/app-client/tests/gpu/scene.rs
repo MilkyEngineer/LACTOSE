@@ -193,6 +193,7 @@ fn the_fields_pipelines() {
     let messages = Arc::new(Messages::default());
     let gpu = Gpu::open(kept.unwrap_or_default(), &messages);
     let device = gpu.device();
+    identity(&*device);
     let content = Content::new(Field::field_5k());
     let field = &content.field;
     let needed = content.needed(&[field.view(&field.stations[0])]);

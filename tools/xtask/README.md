@@ -671,7 +671,9 @@ standard error as it comes.
     among them, since a cold creation needs functions that Metal's own cache has never had. A build
     is refused unless the largest `switch` of the forward and the G-buffer fragment stages has every
     surface's case in the MSL and in the SPIR-V, every other stage is the shipped one byte for byte,
-    and a salt changed both stages that hold the switch.
+    and a salt changed both stages that hold the switch. It empties that directory first, removes a
+    build it refuses, and once every proof holds writes the commit to `cooked-at` there: the parts
+    after it refuse to run without that file, and the frames' and the creation's files print it.
   - `warm-up` makes the pipelines of the builds of 1, 16 and 128 once on each backend and writes no
     file. The frames' test makes them inside a job that 20 seconds abort, which a first compile of
     128 surfaces may pass, so it is run after the last cook and before the frames, and the test
@@ -685,10 +687,10 @@ standard error as it comes.
     killed or refused is recorded and the rest go on, but for its build's larger counts.
 
   With neither `--backend` nor `--driver` it runs on Metal and MoltenVK, and KosmicKrisp only where
-  `--driver` names it. It cooks 19 times, and nothing deletes the builds. Not read, and carried to
-  milestone 5: what surfaces that differ between neighbouring pixels cost and whether a sort by
-  surface repays itself, on an RTX 3060-class GPU and on the M1, and this measurement on a discrete
-  GPU under Vulkan.
+  `--driver` names it. It cooks 19 times, `--short` cuts nothing of the cooks or the creation, and
+  nothing but the next `cooks` deletes the builds. Not read, and carried to milestone 5: what
+  surfaces that differ between neighbouring pixels cost and whether a sort by surface repays itself,
+  on an RTX 3060-class GPU and on the M1, and this measurement on a discrete GPU under Vulkan.
 - `scene-frame` is `gpu --client`'s two fixed-frame runs, started and judged by the code that command
   uses (`src/client.rs`), after the canaries of the backend's validators.
 - A milestone 3 file's header carries the machine's facts and its state before, during and after the

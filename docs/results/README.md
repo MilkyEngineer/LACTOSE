@@ -152,17 +152,20 @@ before the first sample, or at a sample that shows no power cap, refuses nothing
 the first line's.
 
 `surface-dispatch` is made in four parts, which `--part <name>` runs one at a time and which run in
-this order without it: `cooks`, `warm-up`, `frames` and `creation`. On the M1 they fall in
-different holds: the cooks load every core, and the frames want a quiet machine. Each part but the
-warm-up, which prints and writes nothing, writes files named for it and for its backend
-(`surface-dispatch-frames-metal-<machine>-<date>`). The frames are read on builds the warm-up has had
-Metal compile, since their test makes its pipelines inside a job that 20 seconds abort, and each cold
-creation needs a cook no process has had, so a second `creation` follows a second `cooks`. **Unlike
-`scene-500k`'s, a set of frames that is no reading is written**, with `set.outcome` saying that it is
-discarded and why, and the command then fails: a repeat goes into a directory of its own by `--out`
-and is checked in as a `-run<n>`. Carried to milestone 5 and closed by none of its files: what
-surfaces that differ between neighbouring pixels cost, whether a sort by surface repays itself, on an
-RTX 3060-class GPU and on the M1, and this measurement on a discrete GPU under Vulkan.
+this order without it: `cooks`, `warm-up`, `frames` and `creation`. On the M1 they fall in different
+holds: the cooks load every core, and the frames want a quiet machine. Each part but the warm-up,
+which prints and writes nothing, writes files named for it and for its backend
+(`surface-dispatch-frames-metal-<machine>-<date>`). The frames are read on builds the warm-up has
+had Metal compile, since their test makes its pipelines inside a job that 20 seconds abort, and each
+cold creation needs a cook no process has had, so a second `creation` follows a second `cooks`.
+**Unlike `scene-500k`'s, a set of frames that is no reading is written**, with `set.outcome` saying
+that it is discarded and why, and the command then fails, before the creation where no `--part` was
+given (`--part creation` then makes it from the same cooks): a repeat goes into a directory of its
+own by `--out` and is checked in as a `-run<n>`. The frames' and the creation's files name the
+commit their builds were cooked at (`Builds cooked at`). Carried to milestone 5 and closed by none
+of its files: what surfaces that differ between neighbouring pixels cost, whether a sort by surface
+repays itself, on an RTX 3060-class GPU and on the M1, and this measurement on a discrete GPU under
+Vulkan.
 
 `rhi-conformance` is criterion 2's record, not a measurement of time: it runs the gate's Vulkan
 step, `cargo xtask gpu --only vulkan`, on the host's drivers as `gpu-cost` does, and again under

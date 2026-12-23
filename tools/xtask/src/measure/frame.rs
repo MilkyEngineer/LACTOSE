@@ -538,7 +538,8 @@ impl Field<'_> {
             if !found.iter().any(|(name, _)| *name == format!("pipelines.{start}.count")) {
                 return Err(format!("the pipelines' test made none {start}"));
             }
-            rows.extend(found);
+            // The device's own figures are the frames' process's to give, once in a file.
+            rows.extend(found.into_iter().filter(|(name, _)| name.starts_with("pipelines.")));
         }
         fs::remove_file(&cache).map_err(|e| format!("{}: {e}", cache.display()))?;
         Ok(rows)
