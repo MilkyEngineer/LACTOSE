@@ -1,8 +1,9 @@
 //! `ExtractSink::write` from several jobs (`README.md`, "Writers", "Concurrency"): the units
 //! of one graph node write disjoint rows of one pass through one sink at once, as extract's
 //! forked jobs do, and the pass is read back with every row once. A run in which no two
-//! writes overlapped shows nothing of that, so the test makes the overlap, counts the writes in
-//! flight, and runs again when it never saw two; it fails if no run of several did.
+//! writes overlapped shows nothing of that, so the test makes the overlap: the first write is
+//! held until it has seen a second in flight. It runs again when none came, and fails if none
+//! did in any run of several.
 
 use std::collections::BTreeSet;
 use std::ops::Range;
@@ -21,18 +22,15 @@ use crate::common::{executor, key, null, ok, row};
 const ROWS: u32 = 4096;
 const UNITS: u32 = 64;
 
-/// The longest a run's first write waits for a second. It bounds a run and is no measure of
-/// one: a run past it still reads every row once.
+/// The longest a run's first write waits for a second, and the second for the first. It bounds
+/// a run and is no measure of one: a run past it still reads every row once.
 const MEETING: Duration = Duration::from_secs(1);
 
 /// Each unit writes its share of the rows, in batches of a few rows.
 struct Writers {
     sink: Arc<ExtractSink>,
     rows: Vec<InstanceRow>,
-    /// The writes in flight, and the most seen at once.
-    in_flight: AtomicU32,
-    most: AtomicU32,
-    /// The writes that have begun, and whether the first has seen the second.
+    /// The writes that have begun, and whether the first saw the second while it was held.
     begun: AtomicU32,
     met: AtomicBool,
 }
@@ -58,7 +56,7 @@ impl Writers {
         match self.begun.fetch_add(1, Ordering::Relaxed) {
             0 => {
                 wait(&|| self.begun.load(Ordering::Relaxed) > 1);
-                self.met.store(true, Ordering::Relaxed);
+                self.met.store(self.begun.load(Ordering::Relaxed) > 1, Ordering::Relaxed);
             }
             1 => wait(&|| self.met.load(Ordering::Relaxed)),
             _ => {}
@@ -80,11 +78,8 @@ impl GraphNode for Writers {
         for unit in units {
             let mine = &self.rows[unit as usize * share..(unit as usize + 1) * share];
             for batch in mine.chunks(7) {
-                let now = self.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
-                self.most.fetch_max(now, Ordering::Relaxed);
                 self.meet();
                 self.sink.write(batch);
-                self.in_flight.fetch_sub(1, Ordering::Relaxed);
             }
         }
     }
@@ -97,11 +92,11 @@ const RUNS: u32 = 20;
 fn rows_written_from_several_jobs_are_each_read_once() {
     for run in 1..=RUNS {
         if writes_from_several_jobs_overlapped() {
-            eprintln!("two writes overlapped in run {run}");
+            eprintln!("the held write met another in run {run}");
             return;
         }
     }
-    panic!("no two writes overlapped in {RUNS} runs");
+    panic!("the held write met no other in {RUNS} runs");
 }
 
 /// One run: whether two writes overlapped. Every row is read once whichever.
@@ -117,14 +112,12 @@ fn writes_from_several_jobs_overlapped() -> bool {
     let writers = Arc::new(Writers {
         sink: Arc::clone(&sink),
         rows: rows.clone(),
-        in_flight: AtomicU32::new(0),
-        most: AtomicU32::new(0),
         begun: AtomicU32::new(0),
         met: AtomicBool::new(false),
     });
     builder.add_node(Arc::clone(&writers) as Arc<dyn GraphNode>);
     executor.block_on(executor.run_graph(builder.build().expect("one node"))).expect("the run");
-    let overlapped = writers.most.load(Ordering::Relaxed) > 1;
+    let overlapped = writers.met.load(Ordering::Relaxed);
     // The run held no reference to its graph once it resolved (lactose-task, `GraphRun`), and
     // the graph went with the statement above, so this is the node's last.
     drop(writers);
