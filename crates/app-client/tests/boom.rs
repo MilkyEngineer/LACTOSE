@@ -473,6 +473,28 @@ fn a_sample_newer_than_the_schedule_s_is_latched_with_its_own_boom() {
     run.stop();
 }
 
+/// Once its rig's row is gone the camera keeps its pose, and the boom is rechecked for each
+/// frame's own sample against the regions held then.
+#[test]
+fn a_kept_pose_is_rechecked() {
+    let mut run = Run::packs("boom_kept");
+    let both = table(&run.store, &run.regions);
+    let (into, along) = (sample(0.0, 0.0), sample(QUARTER, 0.0));
+    let held = bits(&camera(BEFORE, &into, CASES[0].expected(&both)));
+    assert_eq!(bits(&run.shot(BEFORE, [into; 2], 6.0)), held);
+    let key = run.rig().expect("the row");
+    let server = run.shown.as_mut().expect("a shown world").server_mut();
+    server.simulation_mut().world_mut().despawn(key).unwrap();
+    *lock(&run.told.samples) = Some([into, along]);
+    assert_eq!(bits(&run.drawn(4)), bits(&camera(BEFORE, &along, 6.0)));
+    assert!(run.rig().is_none());
+    *lock(&run.told.samples) = Some([along, into]);
+    assert_eq!(bits(&run.drawn(4)), held);
+    *lock(&run.told.release) = Some(run.regions[0]);
+    assert_eq!(bits(&run.drawn(4)), bits(&camera(BEFORE, &into, 6.0)));
+    run.stop();
+}
+
 /// Stops the publisher when dropped, so that a panic on the test's thread fails the test
 /// instead of leaving the scope joining a thread that never ends.
 struct Stop<'a>(&'a AtomicBool);
@@ -607,8 +629,9 @@ fn a_pivot_on_a_triangle_has_a_boom_within_its_rest_length() {
 
 // ---- Beside a world that steps ----
 
-/// How many ticks the world steps.
-const STEPPED: u32 = 90;
+/// The fewest ticks the world is hashed at, its first among them: enough for the ball to reach
+/// the wall.
+const STEPPED: usize = 90;
 
 /// A server world on Rapier with `mesh` bound as `region`'s collision, and a ball rolling over
 /// its floor to the wall.
@@ -647,9 +670,10 @@ fn hashes(simulation: &Simulation) -> (Tick, u64, u64) {
 /// A thread asks the boom of every case while a world bound to the same mesh steps: each answer
 /// is the quiet one, and the world's hashes are those of a run with no reader. The stepping
 /// thread makes an epoch odd for the whole of each tick, and the reader counts a boom it asked
-/// between two equal odd readings of it: one asked wholly inside a tick. That no boom can read
-/// the world is by type: the table holds asset handles, and none of its functions takes a
-/// world, a resource or a `Physics`.
+/// between two equal odd readings of it: one asked wholly inside a tick. The world steps until
+/// there is one, and a quiet world then steps as many ticks. That no boom can read the world is
+/// by type: the table holds asset handles, and none of its functions takes a world, a resource
+/// or a `Physics`.
 #[test]
 fn a_boom_is_asked_while_a_world_steps_on_its_mesh() {
     let executor = start_executor(workers()).expect("an executor");
@@ -659,24 +683,13 @@ fn a_boom_is_asked_while_a_world_steps_on_its_mesh() {
     load(&executor, &store, &[region]);
     let mesh = collision(&store, region);
     let table = table(&store, &[region]);
-    let booms = || {
-        let boom = |case: &Case| {
-            let orbit = Orbit { yaw: case.yaw, pitch: case.pitch };
-            table.boom(&pose(case.pivot, case.rest), orbit, BOOM_RADIUS).to_bits()
-        };
-        CASES.each_ref().map(boom)
+    let boom = |case: &Case| {
+        let orbit = Orbit { yaw: case.yaw, pitch: case.pitch };
+        table.boom(&pose(case.pivot, case.rest), orbit, BOOM_RADIUS).to_bits()
     };
-    let alone = booms();
+    let alone = CASES.each_ref().map(boom);
     let tick =
         |world: Simulation| executor.block_on(world.step(&executor, TickInput::default())).unwrap();
-
-    let mut world = stepping_world(&executor, region, &mesh);
-    let mut quiet = vec![hashes(&world)];
-    for _ in 1..STEPPED {
-        world = tick(world);
-        quiet.push(hashes(&world));
-    }
-    drop(world);
 
     let mut world = stepping_world(&executor, region, &mesh);
     let mut asked = vec![hashes(&world)];
@@ -688,13 +701,15 @@ fn a_boom_is_asked_while_a_world_steps_on_its_mesh() {
             // Relaxed, as every access to the flags and to `inside`: each is read for its own
             // value alone, and publishes no other memory.
             while !stop.load(Ordering::Relaxed) {
-                // SeqCst gives one total order of the bumps and the reads.
-                let before = epoch.load(Ordering::SeqCst);
-                let answer = booms();
-                let after = epoch.load(Ordering::SeqCst);
-                assert_eq!(answer, alone);
-                inside
-                    .fetch_add(usize::from(before == after && before % 2 == 1), Ordering::Relaxed);
+                for (case, alone) in CASES.iter().zip(alone) {
+                    // SeqCst gives one total order of the bumps and the reads.
+                    let before = epoch.load(Ordering::SeqCst);
+                    let answer = boom(case);
+                    let after = epoch.load(Ordering::SeqCst);
+                    assert_eq!(answer, alone, "{}", case.name);
+                    let whole = before == after && before % 2 == 1;
+                    inside.fetch_add(usize::from(whole), Ordering::Relaxed);
+                }
                 began.store(true, Ordering::Relaxed);
             }
         });
@@ -703,7 +718,11 @@ fn a_boom_is_asked_while_a_world_steps_on_its_mesh() {
         while !began.load(Ordering::Relaxed) && since.elapsed() < Duration::from_secs(10) {
             std::thread::yield_now();
         }
-        for _ in 1..STEPPED {
+        // On past the ball's ticks until a boom falls inside one, however the threads are run.
+        let (since, most) = (Instant::now(), Duration::from_secs(60));
+        while asked.len() < STEPPED
+            || (inside.load(Ordering::Relaxed) == 0 && since.elapsed() < most)
+        {
             epoch.fetch_add(1, Ordering::SeqCst);
             world = tick(world);
             epoch.fetch_add(1, Ordering::SeqCst);
@@ -712,11 +731,18 @@ fn a_boom_is_asked_while_a_world_steps_on_its_mesh() {
         drop(stopping);
         world
     });
+    let mut quiet_world = stepping_world(&executor, region, &mesh);
+    let mut quiet = vec![hashes(&quiet_world)];
+    while quiet.len() < asked.len() {
+        quiet_world = tick(quiet_world);
+        quiet.push(hashes(&quiet_world));
+    }
+    drop(quiet_world);
     assert_eq!(asked, quiet, "the stepping world's hashes, tick for tick");
     let inside = inside.into_inner();
-    println!("{inside} rounds of the cases' booms asked wholly inside a tick");
+    println!("{inside} booms asked wholly inside one of {} ticks", asked.len() - 1);
     assert!(inside > 0, "no boom was asked wholly inside a tick");
-    assert_eq!(booms(), alone);
+    assert_eq!(CASES.each_ref().map(boom), alone);
     // The ball met the wall's face, a radius before it.
     let rows = world.world();
     let ball = rows.entities_in(region).next().expect("the ball");

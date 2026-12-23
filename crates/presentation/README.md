@@ -2,11 +2,12 @@
 
 The presentation schedule (architecture sections 5.3 and 13): what runs once a render frame on
 a world's presentation snapshot. It interpolates between the snapshot pair, places the camera
-rig's pivot and holds its boom to the static collision of the regions shown, samples every remote entity of a client's replicated world from the
-interpolation buffer in one batch call and writes the placements through the renderer's
-ring, and hands the frame's presentation events to a sink, each once. It poses each character
-of the snapshot from its render clips as a palette of bone transforms and hands the palettes to
-the caller, and it owns the two kinds the pose reads: the render skeleton and the render clip.
+rig's pivot and holds its boom to the static collision of the regions shown, samples every
+remote entity of a client's replicated world from the interpolation buffer in one batch call and
+writes the placements through the renderer's ring, and hands the frame's presentation events to a
+sink, each once. It poses each character of the snapshot from its render clips as a palette of
+bone transforms and hands the palettes to the caller, and it owns the two kinds the pose reads:
+the render skeleton and the render clip.
 
 | | |
 |---|---|
@@ -80,9 +81,9 @@ implementation's to reshape.
   reads the pair, the interpolation buffer and what the caller passes, and writes nothing a
   world holds.
 - `frame` delivers the pair's events, places the camera, finds its boom and samples the remote
-  rows, in that order, and returns the camera and the count of remote rows left out. The remote rows stay
-  in the `Presentation` until the next call, and `remote` lends them: the frame samples them in
-  `present` and uploads them in `draw` with no copy.
+  rows, in that order, and returns the camera and the count of remote rows left out. The remote
+  rows stay in the `Presentation` until the next call, and `remote` lends them: the frame samples
+  them in `present` and uploads them in `draw` with no copy.
 
 **Events**
 
@@ -161,13 +162,14 @@ implementation's to reshape.
      triangle it meets has no quotient, and no boom.
   3. That is capped by what a sphere of half the radius travels, where that sphere starts free and
      meets something.
+
   The eye is then never past a surface the line meets, and keeps half the radius from every
   surface wherever the pivot does. A pivot 0.2 m from a wall has no boom into the wall, and a
   whole one along it or away from it.
 - The boom is from zero to the rest length, never NaN, and with nothing met it is the rest length
-  bit for bit. A rest length of zero asks no mesh. An orbit that is not finite, and a radius that
-  is not finite or not above zero, meet nothing, as the casts answer nothing for them: the boom is
-  the rest length.
+  bit for bit. A rest length of zero asks no mesh. An orbit or a rest length that is not finite,
+  and a radius that is not finite or not above zero, meet nothing, as the casts answer nothing for
+  them: the boom is the rest length, infinite where that is.
 - The boom has no state: it lengthens as it shortens, at once, with no easing. A caller that
   latches a newer sample than the schedule's asks again for that sample's orbit, and the answer
   replaces the schedule's, longer or shorter (section 5.3's recheck, the client's).
@@ -445,8 +447,9 @@ rest, with no clip, every entry is the identity's within the bound.
 ## Not in this crate yet
 
 - A boom that eases, or that knows a moving body: only the static collision of a region holds it.
-- The visual blend of a correction (milestone 4); the prediction world's copy shadowing the replicated one, tested when `Client` holds both worlds (milestone
-  4); UI animation, the audio listener and markers (milestone 5). Decision 5.5.
+- The visual blend of a correction (milestone 4); the prediction world's copy shadowing the
+  replicated one, tested when `Client` holds both worlds (milestone 4); UI animation, the audio
+  listener and markers (milestone 5). Decision 5.5.
 - The presentation time of the remote rows: `RemoteView::at` is the caller's, from the clock
   estimate, about two send intervals behind the newest received tick (net-host).
 - Device sources: every proof drives the camera with scripted samples.
@@ -473,9 +476,10 @@ timing.
 
 ## Proof for milestone 3
 
-The boom's tests are the module `boom.rs`. The pose's tests are modules of the one binary: `cooked.rs` with `cooked/skeleton.rs` and
-`cooked/clip.rs`, `pose.rs` with `pose/rows.rs`, and a case of `cost.rs`. Every rule of "The
-render kinds" and "The pose" fails one of them when it is removed.
+The boom's tests are the module `boom.rs`. The pose's tests are modules of the one binary:
+`cooked.rs` with `cooked/skeleton.rs` and `cooked/clip.rs`, `pose.rs` with `pose/rows.rs`, and a
+case of `cost.rs`. Every rule of "The render kinds" and "The pose" fails one of them when it is
+removed.
 
 | What | How |
 |---|---|

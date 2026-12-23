@@ -59,8 +59,9 @@ impl BoomCollision {
     /// for a mesh the sphere touches where it starts, and where that rule steps.
     ///
     /// A function of its arguments and the table alone: the boom lengthens as it shortens, at
-    /// once. A rest length that is not above zero asks no mesh and is a boom of zero. An orbit
-    /// that is not finite, and a radius that is not finite or not above zero, meet nothing.
+    /// once. A rest length that is not above zero asks no mesh and is a boom of zero. An orbit or
+    /// a rest length that is not finite, and a radius that is not finite or not above zero, meet
+    /// nothing.
     #[must_use]
     pub fn boom(&self, pose: &CameraPose, orbit: Orbit, radius: Scalar) -> f32 {
         // NaN is neither.

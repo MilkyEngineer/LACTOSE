@@ -262,10 +262,11 @@ fn with_nothing_in_the_way_the_boom_is_the_rest_length() {
     assert_eq!(past, REST);
 }
 
-/// An orbit that is not finite and a radius that is not finite or not above zero are casts the
-/// asset answers nothing to: no structure is asked, and the boom is the rest length.
+/// An orbit or a rest length that is not finite and a radius that is not finite or not above
+/// zero are casts the asset answers nothing to: no structure is asked, and the boom is the rest
+/// length.
 #[test]
-fn an_orbit_or_a_radius_with_no_cast_meets_nothing() {
+fn an_orbit_a_rest_length_or_a_radius_with_no_cast_meets_nothing() {
     let asked = Asked::default();
     let table = table(&[Told::free(1.0)], &asked);
     for angle in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
@@ -276,6 +277,8 @@ fn an_orbit_or_a_radius_with_no_cast_meets_nothing() {
     for radius in [0.0, -0.0, -0.25, f64::NAN, f64::INFINITY] {
         assert_eq!(table.boom(&pose(REST), LEVEL, scalar(radius)), REST, "{radius}");
     }
+    let endless = table.boom(&pose(f32::INFINITY), LEVEL, scalar(RADIUS));
+    assert_eq!(endless, f32::INFINITY);
     assert_eq!(meshes(&asked), [0_u32; 0]);
 }
 
