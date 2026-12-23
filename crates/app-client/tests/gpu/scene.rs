@@ -24,6 +24,9 @@
 //!   submits, which `floor`, a frame that clears the target and draws nothing, reads by
 //!   itself in the same layout.
 //!
+//! After the last timed frame the renderer's own counts give the cull's high-water marks
+//! ([`marks`]).
+//!
 //! The pipelines are read apart, [`the_fields_pipelines`], in a process of their own for a cold
 //! cache and another for a warm one.
 
@@ -41,7 +44,7 @@ use lactose_present_api::InstanceRow;
 use lactose_render_graph::{
     ColourUse, FrameDecl, FrameEdge, ImageImport, RecordedFrame, RenderPassDecl, TransientMemory,
 };
-use lactose_renderer::{InstancePlace, LightBin, Pool, RegionArrival, Target};
+use lactose_renderer::{InstancePlace, LightBin, MemoryReport, Pool, RegionArrival, Target};
 #[cfg(target_os = "macos")]
 use lactose_rhi_api::ComputePipelineHandle;
 use lactose_rhi_api::{
@@ -156,6 +159,7 @@ fn the_fields_frame_at_each_station() {
     // The last frames' report is read as the next frame opens.
     rig.open();
     assert_eq!(rig.renderer.scene_stats().overflow_frames, 0, "within the capacities");
+    marks(&rig.renderer.memory());
     rig.renderer.prepare().expect("the frame prepares");
     rig.renderer.torn();
     assert_eq!(device.pipeline_stats().pipelines, pipelines, "no pipeline after the load");
@@ -475,6 +479,22 @@ fn memory(read: &Read) {
         figure(&format!("memory.{name}"), memory);
     }
     figure("memory.block_bytes", format!("{:?}", read.blocks));
+}
+
+/// The most any frame of the run drew of each of the cull's fixed capacities, from `report`,
+/// which the renderer keeps from the counts every frame leaves, timed or not: the entry table
+/// in entries, and each pipeline's range of the compacted buffer in triangles, by the
+/// pipeline's index. A pipeline no mesh of the field has a part in has no range.
+fn marks(report: &MemoryReport) {
+    let ranges = report.compacted.into_iter().enumerate().filter(|(_, range)| range.capacity > 0);
+    let ranges = ranges.map(|(index, range)| (format!("pipeline_{index}"), range));
+    let entries = ("entries".to_owned(), report.pool(Pool::Entries));
+    for (name, pool) in std::iter::once(entries).chain(ranges) {
+        assert!(pool.peak > 0, "{name}: some frame drew of it");
+        figure(&format!("marks.{name}.capacity"), pool.capacity);
+        figure(&format!("marks.{name}.peak"), pool.peak);
+        figure(&format!("marks.{name}.refused"), pool.refused);
+    }
 }
 
 // ---- The loops ----

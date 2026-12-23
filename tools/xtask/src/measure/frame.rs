@@ -553,6 +553,7 @@ impl Field<'_> {
         found.extend(pipelines);
 
         notes.push(("Timed in".to_owned(), timed_in(layout).to_owned()));
+        notes.push(("High-water marks".to_owned(), MARKS.to_owned()));
         notes.extend(self.facts.rows());
         notes.extend(condition::rows(&samples));
         let mut shown = short_env(self.options);
@@ -599,6 +600,13 @@ fn field_label(backend: Backend, label: &str) -> String {
         _ => label.to_owned(),
     }
 }
+
+/// What the header says of the cull's high-water marks, the figures `marks.*`: what they are
+/// the most of.
+const MARKS: &str = "the most any frame of the run drew, the untimed checks and every timed frame \
+                     among them, with every region of the field held and under the field's own view \
+                     at its three stations: of the entry table in entries, and of each pipeline's \
+                     range of the compacted buffer in triangles. Counts, and no times";
 
 /// What the header says of `layout`: what a time holds, and what `idle` does.
 const fn timed_in(layout: Layout) -> &'static str {
