@@ -250,12 +250,12 @@ pub(crate) const COMMAND_BUFFERS_MAX: usize = 256;
 ///
 /// The locks, in the one order any call takes them: a queue's (`queues`) or the heap's
 /// (`heap_state`), never both; then the records' (`records`); then one entry's, a handle's
-/// in a table or a heap slot's (`slots`). The pipeline cache's (`cache`) is a leaf, taken with
-/// no other held. Recording takes an entry's lock alone. No lock but a queue's, the heap's or
-/// the pipeline cache's is held across a driver call, and none across a wait or the caller's
-/// closure. A destroying call is one: the last count of a driver object is dropped
-/// once the records', entry and slot locks are given up. `SAFETY.md`, "Locks", lists the
-/// calls that take each.
+/// in a table or a heap slot's (`slots`). The pipeline cache's (`cache`) and the surface's
+/// (`surface`) are leaves, taken with no other held. Recording takes an entry's lock alone. No
+/// lock but a queue's, the heap's or the pipeline cache's is held across a driver call, and none
+/// across a wait or the caller's closure. A destroying call is one: the last count of a driver
+/// object is dropped once the records', entry and slot locks are given up. `SAFETY.md`,
+/// "Locks", lists the calls that take each.
 pub(crate) struct Shared {
     pub(crate) device: Mtl<raw::Device>,
     pub(crate) caps: Capabilities,
@@ -298,9 +298,12 @@ pub(crate) struct Shared {
     /// `MetalDevice::set_present_hook`).
     #[cfg(feature = "swapchain-copies")]
     switches: Switches,
-    /// The layer the device presents to, if it was made with one. Last: dropped after every
-    /// object above, it takes the layer out of its view and then lets the window go.
-    pub(crate) surface: Option<Surface>,
+    /// The layer the device presents to, if it was made with one ([`Self::surface`]). Last:
+    /// dropped after every object above, it takes the layer out of its view and then lets the
+    /// window go. The last holder that leaks the device takes it out first ([`Self::leak`]).
+    /// Behind a leaf lock, taken by a swapchain's making and by that take, never by a frame, and
+    /// held across no driver call.
+    surface: Mutex<Option<Arc<Surface>>>,
 }
 
 /// The window tests' switches, each behind a leaf lock no driver call is made under.
@@ -332,15 +335,13 @@ impl Shared {
     /// contract's last drop waits for every submit, then for each command buffer it kept to
     /// end, then for one committed after all of them on each queue it gave work, so that
     /// shader validation's report of each is written first ([`Self::end_last`]). One made
-    /// while the thread unwinds a panic with a submit pending leaks the device instead, which
-    /// keeps every object a command buffer in flight may use for the life of the process.
+    /// while the thread unwinds a panic with a submit pending leaks the device instead
+    /// ([`Self::leak`]).
     ///
     /// After a loss it waits for nothing: a command buffer behind the one that failed waits
     /// for an event nothing will signal until the GPU's watchdog fails it too, about five
-    /// seconds a submit. It reads whether every kept command buffer has ended, and where one
-    /// has not, it leaks the device: what a command buffer reaches through the heap's
-    /// argument buffer, the placeholder and the samplers, is the device's, and Metal keeps
-    /// none of it for the command buffer.
+    /// seconds later. It reads whether every kept command buffer has ended, and where one has
+    /// not, it leaks the device.
     pub(crate) fn let_go(self: &Arc<Self>) {
         if !self.holders.let_go() {
             return;
@@ -351,7 +352,7 @@ impl Shared {
                 records.any_pending() && !records.lost
             };
             if pending {
-                core::mem::forget(Arc::clone(self));
+                self.leak();
                 return;
             }
         }
@@ -381,9 +382,31 @@ impl Shared {
                 .flat_map(|queue| self.kept(queue))
                 .any(|buffer| !ended(buffer.status()));
             if unended {
-                core::mem::forget(Arc::clone(self));
+                self.leak();
             }
         }
+    }
+
+    /// Leaks the device, for its last holder, but for its surface (D195). What a command buffer
+    /// reaches through the heap's argument buffer, the placeholder and the samplers, is the
+    /// device's, and Metal keeps none of it for the command buffer, so every object of the
+    /// device lives for the life of the process. No command buffer reaches the surface: one
+    /// that draws or copies into a drawable's image was given it as an attachment or a copy's
+    /// image, which Metal retains for it and a kept submit counts, and no heap slot names one,
+    /// its usage holding no `SAMPLED`. So the layer leaves its view and the window is let go,
+    /// as where nothing leaks (`Surface`'s drop), and nothing is waited for.
+    fn leak(self: &Arc<Self>) {
+        core::mem::forget(Arc::clone(self));
+        // The swapchain, which alone keeps another count of the surface, gives it up before its
+        // hold of the device, so this count is the last. It is dropped once the lock is given up.
+        let surface = lock(&self.surface).take();
+        drop(surface);
+    }
+
+    /// The device's surface, counted once more, if it was made with one: for the swapchain's
+    /// making. A count kept must be given up before its keeper lets go of the device.
+    pub(crate) fn surface(&self) -> Option<Arc<Surface>> {
+        lock(&self.surface).clone()
     }
 
     /// Commits an empty command buffer to `queue` and waits for it to end. Metal ends a queue's
@@ -849,7 +872,7 @@ impl MetalDevice {
             copies: AtomicBool::new(cfg!(feature = "swapchain-copies")),
             #[cfg(feature = "swapchain-copies")]
             switches: Switches::default(),
-            surface,
+            surface: Mutex::new(surface.map(Arc::new)),
         };
         Ok(Self { shared: Arc::new(shared) })
     }
@@ -1732,7 +1755,7 @@ impl Device for MetalDevice {
     fn create_swapchain(&self, desc: &SwapchainDesc) -> Result<Box<dyn Swapchain>> {
         objc2::rc::autoreleasepool(|_| {
             alive(&self.records())?;
-            if self.shared.surface.is_none() {
+            if self.shared.surface().is_none() {
                 return Err(unsupported("a swapchain of a device made with no surface"));
             }
             let made = MetalSwapchain::new(&self.shared, desc.extent)?;
@@ -1838,16 +1861,19 @@ mod tests {
         }
     }
 
-    fn device() -> MetalDevice {
-        MetalDevice::new(DeviceRequest {
+    fn request() -> DeviceRequest {
+        DeviceRequest {
             adapter: std::env::var("LACTOSE_GPU_ADAPTER").ok(),
             surface: None,
             heap_slots: HEAP_SLOTS_DEFAULT,
             samplers: SAMPLERS_DEFAULT,
             pipeline_cache: Vec::new(),
             messages: Arc::new(Silent),
-        })
-        .expect("a Metal device of the required set")
+        }
+    }
+
+    fn device() -> MetalDevice {
+        MetalDevice::new(request()).expect("a Metal device of the required set")
     }
 
     /// The bound the backend opens its queues with is Metal's: a thread that asks a queue
@@ -2008,6 +2034,60 @@ mod tests {
         device.shared.mark_lost();
         let read = device.gpu_time(&[frame]);
         assert_eq!(read.map_err(|error| error.kind()), Err(ErrorKind::DeviceLost));
+    }
+
+    /// A lost device whose drop leaks lets its surface go at once (D195), here with its last
+    /// holder the swapchain, which keeps a count of the surface of its own, and the command
+    /// buffers it left unended are ended by the watchdog, under the leaked device and with the
+    /// surface gone: read from counts of them kept past the drop, which nothing but this test
+    /// has. The times are printed.
+    #[test]
+    #[ignore = "needs a Metal device: cargo xtask gpu"]
+    fn a_lost_device_that_leaks_lets_its_surface_go() {
+        /// The submits behind the one the watchdog fails first.
+        const BEHIND: usize = 2;
+        let device = MetalDevice::headless(request()).expect("a headless Metal device");
+        let extent = Extent { width: 64, height: 64 };
+        let swapchain = device.create_swapchain(&SwapchainDesc { extent }).expect("a swapchain");
+        let gate = TimelinePoint { timeline: device.create_timeline(0).expect("one"), value: 1 };
+        let submit = |waits: &[TimelinePoint]| {
+            let submit = Submit { encoders: &mut [], waits, signals: &[] };
+            device.submit(QueueRole::Graphics, submit).expect("the submit");
+        };
+        let start = Instant::now();
+        submit(&[gate]);
+        for _ in 0..BEHIND {
+            submit(&[]);
+        }
+        let kept = device.shared.kept(0);
+        assert_eq!(kept.len(), 1 + BEHIND, "one command buffer a submit of no encoders");
+        assert!(device.wait_timeline(gate, PATIENCE).is_err() && device.is_lost(), "the loss");
+        let lost = start.elapsed();
+        let surface = Arc::downgrade(&device.shared.surface().expect("a headless layer"));
+        drop(device);
+        assert!(surface.upgrade().is_some(), "the swapchain holds the device and its surface");
+        drop(swapchain);
+        let dropped = start.elapsed();
+        let unended = kept.iter().filter(|buffer| !ended(buffer.status())).count();
+        assert!(unended > 0, "every command buffer had ended, and the drop leaked nothing");
+        assert!(surface.upgrade().is_none(), "the leaked device kept its surface");
+        let mut ends = [None; 1 + BEHIND];
+        while ends.contains(&None) {
+            assert!(start.elapsed() < 3 * PATIENCE, "a kept command buffer never ended");
+            for (end, buffer) in ends.iter_mut().zip(&kept) {
+                if end.is_none() && ended(buffer.status()) {
+                    assert_eq!(buffer.status(), MTLCommandBufferStatus::Error, "completed");
+                    *end = Some(start.elapsed());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let ends = ends.map(Option::unwrap_or_default);
+        eprintln!(
+            "after the gated submit, the loss was seen at {lost:?}, the device was dropped, \
+             {unended} command buffers unended, by {dropped:?}, and the watchdog had ended \
+             each by {ends:?}"
+        );
     }
 
     /// A completed submit's command buffers are released on a thread with no autorelease

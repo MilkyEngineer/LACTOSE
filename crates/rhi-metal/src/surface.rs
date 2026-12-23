@@ -269,11 +269,11 @@ impl Drop for Surface {
 /// tree is changed: at once on it, or later from its queue, which runs once the thread
 /// returns to its run loop. The window's source is let go there after the layer has left
 /// the view, so that the view outlives the layer in it. The surface's retain of the layer is
-/// released there too, but it need not be the last: a drawable retains its layer, and Metal
-/// releases a presented one on a thread of its own once the display is done with it. So the
-/// layer's drop, which removes its observers of the view's layer, may run on that thread, as
-/// `raw-window-metal`'s drop allows. A view's own layer, and a layer no view shows
-/// (`pre_existing` both), stay as they are.
+/// released there too, but it need not be the last: Core Animation keeps a layer it was given
+/// a change of until the transaction is committed. So the layer's drop, which removes its
+/// observers of the view's layer, may run later and on another thread, as `raw-window-metal`'s
+/// drop allows. A view's own layer, and a layer no view shows (`pre_existing` both), stay as
+/// they are.
 fn detach(layer: Layer, source: Option<Arc<dyn SurfaceSource>>) {
     if layer.pre_existing() {
         // Dropped in this order, not the parameters' reverse one: the window outlives the layer.

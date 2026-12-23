@@ -2,13 +2,17 @@
 //! main-lane call, its swapchain made, resized and dropped on the present thread, frames
 //! presented across a resize with the swapchain image read back, the display-time report,
 //! the drawable of a minimised or occluded window, and on native Metal an acquire held where
-//! it waits, a present that holds its queue, and the layer removed on the main thread. Each case makes a `lactose-rhi-metal` device where `LACTOSE_GPU_BACKEND` is
-//! `metal`, as the Metal step of `cargo xtask gpu` sets it, and otherwise a
+//! it waits, a present that holds its queue, the layer removed on the main thread, and a
+//! device that lets its window go though its drop leaks. Each case makes a
+//! `lactose-rhi-metal` device where `LACTOSE_GPU_BACKEND` is `metal`, as the Metal step of
+//! `cargo xtask gpu` sets it, and otherwise a
 //! `lactose-rhi-vulkan` device on the driver the loader finds; it skips, naming why, where
 //! that driver makes no swapchain on the window.
 
 use core::future::Future;
 use core::ops::Deref;
+#[cfg(target_os = "macos")]
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -30,6 +34,8 @@ use lactose_rhi_metal::MetalDevice;
 use lactose_rhi_vulkan::VulkanDevice;
 use lactose_task::{Executor, Lane, WorkerClass};
 
+#[cfg(target_os = "macos")]
+use crate::drive;
 use crate::{ANSWER, desc, failed, os, poll_until, pump_with, wait, wait_within};
 
 /// How long a case waits for what a driver under the validation layer may be slow over: a
@@ -55,6 +61,10 @@ const SLOTS: usize = 6;
 /// orders the two, and the case passes.
 const LAG: Extent = Extent { width: 4096, height: 4096 };
 const LAG_CLEARS: u64 = 40;
+/// The clears of [`LAG`] a present's own encoder makes to be on the GPU, unended, while its
+/// device is dropped and its layer leaves the view.
+#[cfg(target_os = "macos")]
+const LAG_PRESENT_CLEARS: u64 = 2000;
 /// The block of the drawable that row 182 asks the present thread to record.
 const BLOCK: Duration = Duration::from_secs(1);
 /// MoltenVK's message when no drawable came within its attempts: the minimised window's
@@ -290,6 +300,22 @@ fn clear(encoder: &mut dyn Encoder, image: ImageHandle, rgba: [u8; 4]) {
         reach: PassReach::NOTHING,
     });
     encoder.end_pass();
+}
+
+/// Records `clears` clears of `lag`, an image of [`LAG`] that `queue` alone uses.
+fn lagging_clears(encoder: &mut dyn Encoder, lag: ImageHandle, queue: QueueRole, clears: u64) {
+    for at in 0..clears {
+        // The first transition, from `Undefined`, orders the first clear after the last use of
+        // the image on the queue. Two passes that draw into one attachment have a transition
+        // between them, which orders their writes (`lactose-rhi-api`'s README, "States").
+        let from = if at == 0 { ImageState::Undefined } else { ImageState::ColourAttachment };
+        encoder.transition_images(&[image_to(
+            lag,
+            on(from, queue),
+            on(ImageState::ColourAttachment, queue),
+        )]);
+        clear(encoder, lag, colour(at));
+    }
 }
 
 fn extent_of(size: PixelSize) -> Extent {
@@ -837,25 +863,7 @@ impl Frames {
         self.number += 1;
         let target = self.slots[at].target;
         let mut encoder = self.device.create_encoder(G, "frame")?;
-        // This transition from `Undefined` orders the first clear after the last frame's on the
-        // queue; the clears are ordered among themselves by the transitions between them.
-        encoder.transition_images(&[image_to(
-            self.lag,
-            on(ImageState::Undefined, G),
-            on(ImageState::ColourAttachment, G),
-        )]);
-        for at in 0..LAG_CLEARS {
-            if at > 0 {
-                // Two passes that draw into one attachment have a transition between them,
-                // which orders their writes (`lactose-rhi-api`'s README, "States").
-                encoder.transition_images(&[image_to(
-                    self.lag,
-                    on(ImageState::ColourAttachment, G),
-                    on(ImageState::ColourAttachment, G),
-                )]);
-            }
-            clear(&mut *encoder, self.lag, colour(at));
-        }
+        lagging_clears(&mut *encoder, self.lag, G, LAG_CLEARS);
         encoder.transition_images(&[image_to(
             target,
             on(ImageState::Undefined, G),
@@ -1309,8 +1317,17 @@ impl Cleared {
     /// Presents `image` cleared to the next frame's colour, its submit signalling the next
     /// point of `shown`.
     fn present(&mut self, image: ImageHandle) -> Result<Presented> {
+        let encoder = self.device.create_encoder(P, "present")?;
+        self.present_after(image, encoder)
+    }
+
+    /// [`present`](Self::present), the clear recorded after what `encoder` holds.
+    fn present_after(
+        &mut self,
+        image: ImageHandle,
+        mut encoder: Box<dyn Encoder>,
+    ) -> Result<Presented> {
         let frame = self.presents + 1;
-        let mut encoder = self.device.create_encoder(P, "present")?;
         encoder.transition_images(&[image_to(
             image,
             on(ImageState::Undefined, P),
@@ -1331,6 +1348,30 @@ impl Cleared {
         self.kept.push(encoder);
         self.presents = frame;
         Ok(presented)
+    }
+
+    /// The next image presented and shown, its point waited for and its encoder let go.
+    #[cfg(target_os = "macos")]
+    fn present_and_wait(&mut self) -> Result<()> {
+        let image = self.image()?;
+        assert_eq!(self.present(image)?, Presented::Shown);
+        let shown = TimelinePoint { timeline: self.shown, value: self.presents };
+        if !self.device.wait_timeline(shown, PATIENCE)? {
+            return Err(failed(format!("present {} did not complete", self.presents)));
+        }
+        self.kept.clear();
+        Ok(())
+    }
+
+    /// The next image presented by an encoder that first clears `lag`, an image of [`LAG`],
+    /// [`LAG_PRESENT_CLEARS`] times; returns the point its submit signals.
+    #[cfg(target_os = "macos")]
+    fn present_lagging(&mut self, lag: ImageHandle) -> Result<TimelinePoint> {
+        let image = self.image()?;
+        let mut encoder = self.device.create_encoder(P, "lagging present")?;
+        lagging_clears(&mut *encoder, lag, P, LAG_PRESENT_CLEARS);
+        assert_eq!(self.present_after(image, encoder)?, Presented::Shown);
+        Ok(TimelinePoint { timeline: self.shown, value: self.presents })
     }
 
     /// Waits for the last present's point, then lets the encoders and the swapchain go.
@@ -1841,6 +1882,27 @@ pub(crate) fn a_device_dropped_off_the_main_thread_detaches_its_layer_there() ->
     })
 }
 
+/// Loses `device` by the GPU's watchdog through a graphics submit gated on a point nothing
+/// signals, and returns the instant of that submit. With `behind`, a submit of no encoders is
+/// committed after it on its queue: its command buffer waits for the queue's event, which the
+/// failed one never signals, so it is unended when the loss is seen, until the watchdog fails
+/// it too.
+#[cfg(target_os = "macos")]
+fn lose(device: &Gpu, behind: bool) -> Result<Instant> {
+    let point = |timeline| TimelinePoint { timeline, value: 1 };
+    let gate = point(device.create_timeline(0)?);
+    let done = point(device.create_timeline(0)?);
+    let start = Instant::now();
+    device.submit(G, Submit { encoders: &mut [], waits: &[gate], signals: &[done] })?;
+    if behind {
+        let after = point(device.create_timeline(0)?);
+        device.submit(G, Submit { encoders: &mut [], waits: &[], signals: &[after] })?;
+    }
+    let waited = device.wait_timeline(done, PATIENCE);
+    assert!(device.is_lost(), "the watchdog loses the device: the wait returned {waited:?}");
+    Ok(start)
+}
+
 /// The recovery's main-lane order on a real window, on native Metal (D179, D183): a device on
 /// the window, which has presented and whose every present has completed, is lost by the GPU's
 /// watchdog through one gated submit with nothing behind it; one main-lane call drops its
@@ -1848,7 +1910,8 @@ pub(crate) fn a_device_dropped_off_the_main_thread_detaches_its_layer_there() ->
 /// before the first device was made and the view holds no Metal layer, and then makes a new
 /// device on the same window and its swapchain, one layer in the view; and a present on the
 /// new swapchain is `Shown`. The lost device's one unended command buffer is the gated one,
-/// which the watchdog ends, so its drop leaks nothing and lets the window go.
+/// which the watchdog ends, so its drop leaks nothing and lets the window go;
+/// `a_lost_device_that_leaks_lets_the_window_go` is the case of a drop that leaks.
 #[cfg(target_os = "macos")]
 pub(crate) fn a_device_lost_on_the_window_is_made_again_on_it_and_presents() -> Result<()> {
     const CASE: &str = "a_device_lost_on_the_window_is_made_again_on_it_and_presents";
@@ -1880,17 +1943,7 @@ pub(crate) fn a_device_lost_on_the_window_is_made_again_on_it_and_presents() -> 
         let Cleared { swapchain, kept, device: clone, .. } = cleared;
         drop((kept, clone));
 
-        let (gate, done) = (device.create_timeline(0)?, device.create_timeline(0)?);
-        let (gate, done) = (
-            TimelinePoint { timeline: gate, value: 1 },
-            TimelinePoint { timeline: done, value: 1 },
-        );
-        let start = Instant::now();
-        let none: &mut [Box<dyn Encoder>] = &mut [];
-        device.submit(G, Submit { encoders: none, waits: &[gate], signals: &[done] })?;
-        let waited = device.wait_timeline(done, PATIENCE);
-        let lost = start.elapsed();
-        assert!(device.is_lost(), "the watchdog loses the device: the wait returned {waited:?}");
+        let lost = lose(&device, false)?.elapsed();
         println!("stage: the watchdog lost the device {lost:?} after the gated submit");
 
         let device = Arc::into_inner(device).ok_or_else(|| failed("the device is still shared"))?;
@@ -1941,6 +1994,244 @@ pub(crate) fn a_device_lost_on_the_window_is_made_again_on_it_and_presents() -> 
         let others = sink.others();
         assert!(others.is_empty(), "messages: {others:?}");
         Ok(())
+    })
+}
+
+/// The strong count of the window's `Arc`, this read's own among them, and how many Metal
+/// layers its view holds.
+#[cfg(target_os = "macos")]
+fn window_held(main: &MainThread) -> (usize, usize) {
+    let window = main.window();
+    (Arc::strong_count(&window), os::metal_layers(&window))
+}
+
+/// Pumps while `body` drives, and once it has let go of everything it made, asks the pump to
+/// exit and gives it [`crate::BOUND`] to return by itself, which it does once nothing holds
+/// the window. `body` returns what it found wrong; all of it is said at once, with a pump that
+/// did not return, since a window kept shows in each.
+#[cfg(target_os = "macos")]
+fn lets_the_window_go(
+    body: impl FnOnce(&Lane<MainThread>) -> Result<Vec<String>> + Send + 'static,
+) -> Result<()> {
+    let (main, pump) = event_pump(desc())?;
+    let returned = Arc::new(AtomicBool::new(false));
+    let driver = drive(&main, {
+        let returned = Arc::clone(&returned);
+        move |main| {
+            let mut wrong = body(&main)?;
+            drop(main.run(MainThread::exit));
+            let asked = Instant::now();
+            if within(crate::BOUND, || returned.load(Ordering::SeqCst)) {
+                println!("stage: the pump had returned {:?} after its exit", asked.elapsed());
+            } else {
+                wrong.push(format!("the pump had not returned {:?} after its exit", crate::BOUND));
+            }
+            if wrong.is_empty() {
+                return Ok(());
+            }
+            eprintln!("the window was kept: {}", wrong.join("; "));
+            // The main thread is inside a pump that waits for a window something keeps, so
+            // the case ends here.
+            std::process::exit(101)
+        }
+    })?;
+    println!("stage: pumping");
+    let pumped = pump.run();
+    returned.store(true, Ordering::SeqCst);
+    let checked = driver.finish();
+    println!("stage: the pump returned");
+    pumped?;
+    checked
+}
+
+/// A lost device whose last drop leaks lets its window go (D195), on native Metal: as
+/// `a_device_lost_on_the_window_is_made_again_on_it_and_presents`, but with a submit left
+/// unended behind the one the watchdog failed, so that the drop leaks the device. In the one
+/// main-lane call the window's strong count is what it was before the first device and the
+/// view holds no Metal layer after the drop, and one after the new device's making. The new
+/// device then presents, across a resize of the window, until six and a half seconds past the
+/// loss, by when the watchdog has ended the submit left behind, with its device leaked and its
+/// layer gone; the end is out of this case's sight, and `lactose-rhi-metal`'s
+/// `a_lost_device_that_leaks_lets_its_surface_go` reads it. Once the new device is dropped the
+/// pump returns by itself.
+#[cfg(target_os = "macos")]
+pub(crate) fn a_lost_device_that_leaks_lets_the_window_go() -> Result<()> {
+    const CASE: &str = "a_lost_device_that_leaks_lets_the_window_go";
+    /// How long past the loss the new device presents.
+    const PAST: Duration = Duration::from_millis(6500);
+    if !on_metal() {
+        println!("{CASE}: skipped, the watchdog's loss is native Metal's here");
+        return Ok(());
+    }
+    lets_the_window_go(|main| {
+        let (before, _) = wait(main.run(|main| window_held(main)))?;
+        let sink = Sink::new(None);
+        let Some(device) = device_on_the_window(main, &sink, CASE)? else {
+            return Ok(Vec::new());
+        };
+        let reports = wait(main.run(|main| main.window().reports()))?;
+        let extent = extent_of(reports.size());
+        let mut cleared = Cleared::make(&device, extent, device.create_timeline(0)?)?;
+        cleared.present_and_wait()?;
+        let Cleared { swapchain, kept, device: clone, .. } = cleared;
+        drop((kept, clone));
+        let submitted = lose(&device, true)?;
+        let lost = Instant::now();
+        println!("stage: the watchdog lost the device {:?} after its submit", lost - submitted);
+
+        let device = Arc::into_inner(device).ok_or_else(|| failed("the device is still shared"))?;
+        let ((count, layers), made, (_, layered)) = wait_within(
+            PATIENCE,
+            main.run({
+                let sink = Arc::clone(&sink);
+                move |main| {
+                    drop(swapchain);
+                    drop(device);
+                    let let_go = window_held(main);
+                    let made = Gpu::new(request(&sink, main.window())).and_then(|device| {
+                        let swapchain = device.create_swapchain(&SwapchainDesc { extent })?;
+                        Ok((device, swapchain))
+                    });
+                    (let_go, made, window_held(main))
+                }
+            }),
+        )?;
+        println!(
+            "stage: after the lost device's drop the window had {count} strong references, \
+             {before} before the first device, and its view {layers} Metal layers, then \
+             {layered} with the new device's"
+        );
+        let mut wrong = Vec::new();
+        if count != before {
+            wrong.push(format!("{count} strong references after the drop, not {before}"));
+        }
+        if layers != 0 {
+            wrong.push(format!("{layers} Metal layers in the view after the drop, not 0"));
+        }
+        if layered != 1 {
+            wrong.push(format!("{layered} Metal layers with the new device's, not 1"));
+        }
+
+        let (device, swapchain) = made?;
+        let device = Arc::new(device);
+        let shown = device.create_timeline(0)?;
+        let mut cleared = Cleared {
+            device: Arc::clone(&device),
+            swapchain,
+            extent,
+            shown,
+            presents: 0,
+            kept: Vec::new(),
+        };
+        while lost.elapsed() < PAST / 2 {
+            cleared.present_and_wait()?;
+        }
+        let size = reports.size();
+        let asked = PixelSize { width: size.width / 4 * 2, height: size.height / 4 * 2 };
+        wait(main.run(move |main| main.request_size(asked)))?;
+        poll_until(ANSWER, "the asked size reported", || reports.size() == asked);
+        cleared.extent = extent_of(asked);
+        cleared.swapchain.resize(cleared.extent)?;
+        while lost.elapsed() < PAST {
+            cleared.present_and_wait()?;
+        }
+        println!(
+            "stage: the new device presented {} frames, each shown, across a resize to {asked:?}, \
+             until {:?} after the loss",
+            cleared.presents,
+            lost.elapsed()
+        );
+        cleared.finish()?;
+        drop_on_the_main_thread(main, device)?;
+        let others = sink.others();
+        assert!(others.is_empty(), "messages: {others:?}");
+        Ok(wrong)
+    })
+}
+
+/// A device dropped on a thread that unwinds a panic with submits pending leaks, and lets its
+/// window go (D195), on native Metal: a graphics submit gated on a point nothing signals keeps
+/// one pending, so that the drop leaks however slow the machine is, and a present whose encoder
+/// lags is on the GPU, its drawable with it. The thread is not the main one, so the layer
+/// leaves the view through the main queue; the window's strong count is then what it was
+/// before the device. The window is resized at once, while the present's command buffer may
+/// still keep the drawable; the pump runs until that has ended, and then returns by itself.
+#[cfg(target_os = "macos")]
+pub(crate) fn a_device_dropped_while_its_thread_unwinds_lets_the_window_go() -> Result<()> {
+    const CASE: &str = "a_device_dropped_while_its_thread_unwinds_lets_the_window_go";
+    const PANIC: &str = "the device's thread unwinds, on purpose";
+    if !on_metal() {
+        println!("{CASE}: skipped, the leak while unwinding is native Metal's here");
+        return Ok(());
+    }
+    lets_the_window_go(|main| {
+        let (before, _) = wait(main.run(|main| window_held(main)))?;
+        let sink = Sink::new(None);
+        let Some(device) = device_on_the_window(main, &sink, CASE)? else {
+            return Ok(Vec::new());
+        };
+        let reports = wait(main.run(|main| main.window().reports()))?;
+        let extent = extent_of(reports.size());
+        let mut cleared = Cleared::make(&device, extent, device.create_timeline(0)?)?;
+        cleared.present_and_wait()?;
+        let lag = device.create_image(&ImageDesc {
+            label: "lagging present",
+            format: cleared.swapchain.format(),
+            extent: LAG,
+            mips: 1,
+            layers: 1,
+            usage: ImageUsage::COLOUR,
+            memory: ImageMemory::Own,
+            sharing: Sharing::Exclusive,
+        })?;
+        // The lag's length from the present's commit, by a present that is waited for.
+        let shown = cleared.present_lagging(lag)?;
+        let committed = Instant::now();
+        assert!(device.wait_timeline(shown, PATIENCE)?, "the first lagging present completes");
+        let lagged = committed.elapsed();
+
+        let gate = TimelinePoint { timeline: device.create_timeline(0)?, value: 1 };
+        device.submit(G, Submit { encoders: &mut [], waits: &[gate], signals: &[] })?;
+        let shown = cleared.present_lagging(lag)?;
+        let committed = Instant::now();
+        assert!(!device.wait_timeline(shown, Duration::ZERO)?, "the lagging present ended early");
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _holders = (cleared, device);
+            std::panic::panic_any(PANIC);
+        }));
+        let caught = caught.expect_err("the closure panics");
+        assert_eq!(caught.downcast_ref::<&str>(), Some(&PANIC), "another panic");
+
+        let mut held = (0, 0);
+        let let_go = within(ANSWER, || {
+            held = wait(main.run(|main| window_held(main))).expect("the pump runs");
+            held == (before, 0)
+        });
+        let left = committed.elapsed();
+        let size = reports.size();
+        let asked = PixelSize { width: size.width / 4 * 2, height: size.height / 4 * 2 };
+        wait(main.run(move |main| main.request_size(asked)))?;
+        let resized = committed.elapsed();
+        poll_until(ANSWER, "the asked size reported", || reports.size() == asked);
+        // The pump runs on until the present left unended has ended too, twice over.
+        std::thread::sleep((2 * lagged).saturating_sub(committed.elapsed()));
+        let (count, layers) = held;
+        println!(
+            "stage: a lagging present ended {lagged:?} after its commit; {left:?} after the \
+             commit of one left unended, whose device its unwinding thread dropped, the window \
+             had {count} strong references, {before} before the device, and its view {layers} \
+             Metal layers; the window was resized {resized:?} after that commit"
+        );
+        let mut wrong = Vec::new();
+        if !let_go {
+            wrong.push(format!(
+                "{count} strong references and {layers} Metal layers in the view {ANSWER:?} \
+                 after the drop, not {before} and 0"
+            ));
+        }
+        let others = sink.others();
+        assert!(others.is_empty(), "messages: {others:?}");
+        Ok(wrong)
     })
 }
 

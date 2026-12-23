@@ -167,14 +167,32 @@ counts every line.
   at every gate, on each Apple GPU and macOS the Metal step runs on, and holds the loss to
   between 4 and 10 s from the submit: five losses on the M1 under macOS 27.2.1, by hand at
   load averages 58 to 34, took 5.046 to 5.054 s (verification row 201). The device's drop
-  after a loss leaks the whole device where a kept command buffer has not ended ("Locks",
-  the drop that waits): every live resource in its tables, once for each device lost, so a process
-  that recovers by making new devices leaks a full set each time. The leak is not narrowed: what
-  an unended command buffer may reach is any image a heap slot names, through the argument
-  buffer's resource IDs, and any buffer through an address in push bytes or in another
-  buffer, none of which Metal keeps for the command buffer, so the narrower set is the
-  device's live resources again; and a wait for the unended buffers instead would hold the
-  drop for the watchdog's five seconds or more after each loss.
+  after a loss leaks the device, all but its surface, where a kept command buffer has not
+  ended ("Locks", the drop that waits): every live resource in its tables, once for each device
+  lost, so a process that recovers by making new devices leaks a full set each time. The leak
+  is narrowed no further: what an unended command buffer may reach is any image a heap slot
+  names, through the argument buffer's resource IDs, and any buffer through an address in
+  push bytes or in another buffer, none of which Metal keeps for the command buffer, so the
+  narrower set is the device's live resources again; and a wait for the unended buffers
+  instead would hold the drop for the watchdog's five seconds more after each loss. The
+  watchdog fails every buffer behind the failed one, and all of them together: 2 and 6
+  submits behind one that failed 5.05 to 5.10 s after its commit each ended in error 10.01 s
+  after it (the M1, macOS 27.2.1).
+- **The surface is not leaked** (D195). A drop that leaks, after a loss or while a panic
+  unwinds, takes the surface out of the device and drops it: the layer leaves its view and
+  the window is let go, on the main thread, as where nothing leaks ("The layer's threads"),
+  and the drop still waits for nothing. An unended command buffer does not reach the surface:
+  - No heap slot names a drawable's image. Its usage is `COLOUR`, with the two copies' under
+    the `swapchain-copies` feature, and `write_heap_slot` refuses an image whose usage does not
+    hold `SAMPLED`. A command buffer that draws or copies into one was given it as a pass's
+    attachment or a copy's image, which Metal retains for it, and the leaked submit counts
+    the image too, for good, as it does each image a kept present drew into.
+  - A present left unended keeps its drawable until its command buffer has ended, which after
+    a loss is the watchdog's five seconds at most, and lets it go then, though the leaked
+    submit still counts the command buffer. A drawable does not keep its layer: the layer
+    went 0.4 ms after the surface's release with a present about 0.3 s from its end, on a
+    window, under both validators. Neither is in Apple's documentation; the M1 shows both
+    (macOS 27.2.1; `an_unended_present_keeps_its_drawable_and_not_its_layer`).
 
 ## The pipeline cache
 
@@ -289,12 +307,15 @@ cases on Metal heard no such warning.
 | `bounds`, `contentsScale` | By `raw-window-metal`'s observer of the view, on the main thread: the view's bounds, and its window's backing scale | By `create_swapchain` and `resize`, on the thread that holds the swapchain: the main thread for its making in the client, then the present thread; inside the transaction that sets the size, for the empty-surface rule alone ("The swapchain"); the extent is the caller's, from `lactose-platform`'s window |
 | Its place in the view | Taken out by `removeFromSuperlayer`, on the main thread, as the device's last holder drops: at once where that is the main thread, and otherwise from the main queue (`dispatch`), which runs once the main thread returns to its run loop | — |
 
-A drawable retains its layer, and Metal releases a presented drawable on a thread of its own,
-so the layer's last release, which removes `raw-window-metal`'s observers, may run there, as its
-drop allows. The surface keeps the window's `Arc` until the layer has left the view.
-`lactose-platform`'s `a_device_dropped_off_the_main_thread_detaches_its_layer_there` drops the
-device on another thread while a main-lane call holds the main thread, and finds the layer in
-the view until that call returns and gone after.
+A drawable does not keep its layer ("Loss"), but Core Animation keeps one it was given a change
+of until the transaction is committed, so the layer's last release, which removes
+`raw-window-metal`'s observers, may come after the surface's, up to 4 ms after it in three drops
+on the M1, and on another thread, as its drop allows. The surface keeps the window's `Arc` until
+the layer has left the view. A device whose drop leaks lets its surface go in the same way
+(D195), so the table's last row holds of it too. `lactose-platform`'s
+`a_device_dropped_off_the_main_thread_detaches_its_layer_there` drops the device on another
+thread while a main-lane call holds the main thread, and finds the layer in the view until that
+call returns and gone after.
 
 ## The swapchain
 
@@ -412,15 +433,17 @@ The six items the contract's "The display-time report" asks of each backend:
 `Shared::records` holds every record (`src/records.rs`) and each queue's submits in flight. The
 order is: a queue's lock or the heap's, never both and never two queues', the present queue's
 among them; then the records'; then one entry's, a handle's in a table or a heap slot's. The
-display-time record's lock, the test switches' and the binary archive's are leaves, taken under
-no other and holding none. The archive's is held across the driver calls that use it, since
-threads that share an `MTLBinaryArchive` with no lock crash inside Metal under API validation
+display-time record's lock, the test switches', the surface's and the binary archive's are leaves,
+taken under no other and holding none. The surface's is held to count the surface for a
+swapchain's life, as it is made, or to take it out of a device that leaks, and across no driver
+call: no frame takes it. The archive's is held across the driver calls that use it, since threads
+that share an `MTLBinaryArchive` with no lock crash inside Metal under API validation
 (`SAFETY.md`, "Objects of one thread at a time"): a pipeline's lookup, its compile and its add,
 and the making of a new archive and its serialise. So a device that keeps an archive makes its
-pipelines one at a time (48 small compute pipelines on four threads took 254 to 335 ms, and 101
-to 117 ms on a device with none, on the M1), and a thread that makes one waits while another
-writes the cache; making a pipeline is setup, and no frame records or submits under this lock. A
-stage's library is made before it is taken.
+pipelines one at a time (48 small compute pipelines on four threads took 254 to 335 ms, and 101 to
+117 ms on a device with none, on the M1), and a thread that makes one waits while another writes
+the cache; making a pipeline is setup, and no frame records or submits under this lock. A stage's
+library is made before it is taken.
 Recording takes one entry's lock alone, once for each handle between resets, and never the
 records'; the count of a queue's command buffers is an atomic. A queue's lock is held across a
 submit's encoding and its commits, a present's `presentDrawable:` among them, and the heap's
@@ -450,9 +473,9 @@ a later command buffer's wait on one queue returned only after an earlier one's 
 handler, held 300 ms, had returned. After a loss it waits for none of these, since a command
 buffer behind the failed one waits for an event nothing signals until the watchdog fails it
 too: the drop reads each kept command buffer's status once and returns. Where one has not
-ended, it leaks the device, every object of it, for the life of the process, since what a
-command buffer reaches through the heap's argument buffer is the device's and Metal keeps
-none of it for the command buffer.
+ended, it leaks the device, every object of it but the surface, for the life of the process,
+since what a command buffer reaches through the heap's argument buffer is the device's and
+Metal keeps none of it for the command buffer; the surface it drops ("Loss").
 
 ## Tests
 
@@ -558,27 +581,32 @@ the renderer's pipelines made cold and warm.
   a completed submit's command buffers released on a thread with no pool, completed command
   buffers still held taking no place in a queue's bound (`SAFETY.md`, "Committed command
   buffers"), the GPU time of the encoders' command buffers alone, the head left out, a frame
-  beside a submit stamped and not kept refused, and a lost device's reading refused
-  (`device.rs`); the archive's files, one a load and one a write that has something to write,
-  each gone once Metal has read or written it, over two devices alive at once and a third
-  made after one was lost and leaked, and none made for bytes that fail a check, in a
-  directory others can reach or under shader validation; what a cache is sealed under, and
-  the reflection of a pipeline found; the archive's lock held at each use of a descriptor,
-  which names no archive after a creation or a write, done or failed; a write that fails, by
-  its directory or by Metal, after which the next holds every pipeline made or found; and an
-  archive's errors, which name no path (`archive.rs`); the display-time record's drain, a
-  present the display never took left out, each report once in increasing id, and the latest
-  64 kept (`display.rs`); a window that is not AppKit's, or a request off the main thread,
-  refused before any layer is made (`surface.rs`); and on a device, the drawable cap read
-  back from the layer, and each present submitted on the present queue and none on the
-  graphics queue (`swapchain.rs`). The nightly job runs those of `records.rs`, `table.rs`,
-  `holders.rs`, `wait.rs`, `timing.rs`, `cache.rs` and `display.rs` under Miri on Linux
-  ("What Miri covers" in `SAFETY.md`).
+  beside a submit stamped and not kept refused, a lost device's reading refused, and a lost
+  device with two submits left unended behind the failed one, whose drop lets its surface go
+  at once and whose command buffers, counted past the drop, the watchdog then ends in error,
+  the times printed (`device.rs`); the archive's files, one a load and one a write that has
+  something to write, each gone once Metal has read or written it, over two devices alive at
+  once and a third made after one was lost and leaked, and none made for bytes that fail a
+  check, in a directory others can reach or under shader validation; what a cache is sealed
+  under, and the reflection of a pipeline found; the archive's lock held at each use of a
+  descriptor, which names no archive after a creation or a write, done or failed; a write that
+  fails, by its directory or by Metal, after which the next holds every pipeline made or
+  found; and an archive's errors, which name no path (`archive.rs`); the display-time record's
+  drain, a present the display never took left out, each report once in increasing id, and the
+  latest 64 kept (`display.rs`); a window that is not AppKit's, or a request off the main
+  thread, refused before any layer is made (`surface.rs`); and on a device, the drawable cap
+  read back from the layer, each present submitted on the present queue and none on the
+  graphics queue, and an unended present that keeps its drawable and not its layer
+  (`swapchain.rs`). The nightly job runs those of `records.rs`, `table.rs`, `holders.rs`,
+  `wait.rs`, `timing.rs`, `cache.rs` and `display.rs` under Miri on Linux ("What Miri covers"
+  in `SAFETY.md`).
 - The window: `lactose-platform`'s `tests/window.rs` runs its swapchain cases on this
-  backend's window device too, under Metal's validators, three of them its own: an acquire
+  backend's window device too, under Metal's validators, six of them its own: an acquire
   held where `nextDrawable` would wait, which holds no lock; a present that holds its queue,
-  beside which the frame's submits complete; and the device dropped off the main thread,
-  whose layer leaves the view on it (`crates/platform/README.md`, "Proof").
+  beside which the frame's submits complete; the device dropped off the main thread, whose
+  layer leaves the view on it; a device lost and made again on its window; and two whose drop
+  leaks and lets the window go, after a loss and while a panic unwinds
+  (`crates/platform/README.md`, "Proof").
 
 ## Records
 

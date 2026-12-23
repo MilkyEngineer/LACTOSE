@@ -9,12 +9,12 @@ declare; and FFI to Core Animation and AppKit for the window's layer, through
 (`pthread_main_np`, `clock_gettime`), and to CoreGraphics for the layer's colour space, which
 the binding does not declare; and, for the pipeline cache Metal keeps in a binary archive, two
 getters and a constructor of Foundation through `objc2-foundation` 0.2.2 (`NSProcessInfo`,
-`NSURL`) and two more calls of the C library (`confstr`, `geteuid`). No `unsafe` of this crate is
-anything else: it has no
-`unsafe` data structure, its unit tests have none but a stand-in window's (`surface.rs`: a
-handle no call dereferences, lent as a `WindowHandle` and refused before any use, and the
-`Send` and `Sync` of the type that holds it), and its integration tests forbid it. On every
-target but macOS the crate is empty and forbids `unsafe`.
+`NSURL`) and two more calls of the C library (`confstr`, `geteuid`). No `unsafe` of this crate
+is anything else: it has no `unsafe` data structure, its unit tests have none but driver calls
+of these kinds and a stand-in window's (`surface.rs`: a handle no call dereferences, lent as a
+`WindowHandle` and refused before any use, and the `Send` and `Sync` of the type that holds
+it), and its integration tests forbid it. On every target but macOS the crate is empty and
+forbids `unsafe`.
 
 The methods of `MetalDevice` and its encoders are safe, and their callers forbid `unsafe`, so
 no call they make may reach undefined behaviour through this crate's code. Each driver call is
@@ -171,7 +171,12 @@ binary archive").
   loss it waits for neither: it reads each kept command buffer's status, and where one has
   not ended it leaks the device (`mem::forget` of one count), so that the heap's argument
   buffer, its placeholder, the samplers and the queues, which a command buffer still on the
-  GPU may reach and Metal keeps none of for it, live for the process.
+  GPU may reach and Metal keeps none of for it, live for the process. A drop while a panic
+  unwinds with a submit pending leaks it too. Each takes the surface out and drops it (D195):
+  a command buffer still on the GPU reaches no part of it, since no heap slot names a
+  drawable's image, whose usage never holds `SAMPLED`; one it draws or copies into it was
+  given, so Metal retains the image for it, and the leaked submit counts it too; and a
+  present's command buffer keeps its drawable until it has ended (`README.md`, "Loss").
 
 ### Events (`raw.rs`, `device.rs`)
 
@@ -342,7 +347,10 @@ binary archive").
   block `dispatch::Queue::main().exec_async` runs there. The block owns the layer and the
   window's source, which it lets go after the layer has left the view, and is `Send` because
   both are: `raw-window-metal` releases a `Layer` on any thread, as Core Animation allows, and
-  a `SurfaceSource` is `Send` and `Sync`. A layer no view shows, and a view's own layer, are not sent it.
+  a `SurfaceSource` is `Send` and `Sync`. A layer no view shows, and a view's own layer, are not
+  sent it. A device that leaks sends it as one that does not: the swapchain, which alone
+  counts the surface beside the device, gives its count up before its hold of the device, so
+  by the last holder's drop no thread is inside a call of the layer.
 
 ### The drawable (`swapchain.rs`)
 
@@ -403,22 +411,23 @@ Every lock is a `std::sync::Mutex`, taken through `lock`, which passes a poisoni
 | the display-time record's (`Reports`) | each present's id and `presentedTime` since the last drain | a presented handler, on Metal's thread, to push one entry; `display_times`, to drain them. A leaf |
 | the binary archive's (`Archive::held`) | the pipeline cache's `MTLBinaryArchive`, the bytes it last was in a file, whether it gained a pipeline since, and the descriptors of the pipelines it holds | `create_graphics_pipeline` and `create_compute_pipeline`, on a device that keeps an archive, after the stages' libraries are made: across the lookup, the compile of a pipeline not found and its add; `pipeline_cache`, across the making of a new archive, its serialise and its file. Held across those driver calls, with no other lock held or taken. A leaf |
 | the switches' (`Switches`, under `swapchain-copies`) | the acquire hook and the present hook | `set_acquire_hook` and `set_present_hook`, and an acquire and a present to clone the hook before any other lock, never across its call. A leaf |
+| the surface's (`Shared::surface`) | the count of the `Surface` the device was made with, until a drop that leaks takes it | `create_swapchain`, to look for it and to count it for the swapchain's life, and the last holder's drop that leaks, to take it out; no frame takes it, and it is never held across a call of the layer or the surface's own drop. A leaf |
 
 The order is: a queue's lock or the heap's, never both and never two queues', the present
 queue's among them; then the records'; then one entry's, a table's or a slot's, never two. The
-display-time record's, the archive's and the switches' locks are leaves, taken under no other.
-An encoder takes one entry's lock alone, never the records'. A queue's lock is held across the
-submit's encoding, its reads of its timelines' values (`read_timeline`), its encoders' ending
-(`close`) and the event waits and signals it encodes, and across its commits, which return at
-once. The heap's lock is held across a read of the queues (`read_queues`, or `settled`), which
-reads each kept command buffer's status and each queue's event and drops the submits found
-ended, and across a slot's or a sampler's write into the argument buffer and a sampler's
-making. No lock is held across a wait, `nextDrawable` or the caller's closure, but the present
-hook a window test sets to run under the present queue's lock, and neither the records' lock
-nor an entry's or a slot's across a driver call, a status read of a command buffer or the
-release of an object a drop may make last: what a hold takes out is dropped after it. The count
-of a queue's live command buffers is an atomic (`Shared::live`), so that an encoder's first
-command counts its buffer under no lock.
+display-time record's, the archive's, the switches' and the surface's locks are leaves, taken
+under no other. An encoder takes one entry's lock alone, never the records'. A queue's lock is
+held across the submit's encoding, its reads of its timelines' values (`read_timeline`), its
+encoders' ending (`close`) and the event waits and signals it encodes, and across its commits,
+which return at once. The heap's lock is held across a read of the queues (`read_queues`, or
+`settled`), which reads each kept command buffer's status and each queue's event and drops the
+submits found ended, and across a slot's or a sampler's write into the argument buffer and a
+sampler's making. No lock is held across a wait, `nextDrawable` or the caller's closure, but
+the present hook a window test sets to run under the present queue's lock, and neither the
+records' lock nor an entry's or a slot's across a driver call, a status read of a command
+buffer or the release of an object a drop may make last: what a hold takes out is dropped after
+it. The count of a queue's live command buffers is an atomic (`Shared::live`), so that an
+encoder's first command counts its buffer under no lock.
 
 ## What Miri covers
 

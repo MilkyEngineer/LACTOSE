@@ -184,6 +184,18 @@ const CASES: &[Case] = &[
         child: swapchain::a_device_lost_on_the_window_is_made_again_on_it_and_presents,
         expect: Expect::Done,
     },
+    #[cfg(target_os = "macos")]
+    Case {
+        name: "a_lost_device_that_leaks_lets_the_window_go",
+        child: swapchain::a_lost_device_that_leaks_lets_the_window_go,
+        expect: Expect::Done,
+    },
+    #[cfg(target_os = "macos")]
+    Case {
+        name: "a_device_dropped_while_its_thread_unwinds_lets_the_window_go",
+        child: swapchain::a_device_dropped_while_its_thread_unwinds_lets_the_window_go,
+        expect: Expect::Done,
+    },
 ];
 
 fn main() -> ExitCode {
