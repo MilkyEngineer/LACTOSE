@@ -33,6 +33,14 @@ Amended by D195, on the owner's ruling of 14 December 2026: lane `metal-loss` jo
 runs, or seven with `reviewer-concurrency`, and the measurement commit holds it (sections 3 and
 7). It lets the window of a lost Metal device go where the device's drop leaks.
 
+Amended for the exit on 23 December 2026, on the owner's answer: milestone 3 exits on the M1's
+files and on CI, no PC with a GPU being at hand. Criterion 2 and the discrete GPU's halves of
+criteria 1(b), 1(c) and 5(b) are not read and are carried to milestone 5, and no verdict calls
+them met (D197). Section 1's rows, section 4's sittings, decision 5.3 and section 7's steps 1,
+6, 7 and 8 say so. Every other line that waits for the laptop's session, for the laptop's run
+after a push, for a desktop's sitting or for the stand-in stands as the plan's record and holds
+no exit.
+
 One figure of this draft is not the tree's. The GPU review built the first draft's frame as a
 native Metal program and ran it on the M1 under load. This plan calls it "the sketch" and quotes
 it as steering: it is hand-written, it is not the engine, and it is in no result file. A new row
@@ -61,6 +69,11 @@ Conventions:
 - "The Vulkan drivers on the M1" are MoltenVK and KosmicKrisp, both of which the M1's merge gate
   runs (D154's addendum). "Metal" is `lactose-rhi-metal`, which this milestone builds.
 - "The stand-in" is the discrete GPU, read in place of an RTX 3060-class part (decision 5.3).
+  No PC with a GPU is at hand for milestone 3's exit, so the stand-in reads nothing in it.
+  Whatever below waits for the laptop's session, for the laptop's run after a push, for a
+  desktop's sitting or for the stand-in is not read in milestone 3, holds no exit, and is
+  carried to the milestone its row of `docs/verification.md` names: 5 for criterion 2 and for
+  the discrete GPU's halves of criteria 1(b), 1(c) and 5(b) (D197).
 - "The sketch" is the GPU review's native Metal program, as above. Its figures are of frames
   submitted one at a time unless the text says otherwise.
 
@@ -72,13 +85,13 @@ its parts are proven in different places.
 | # | Criterion | What proves it | Machine | File or run | Closed by |
 |---|---|---|---|---|---|
 | 1(a) | 500,000 instances, one indexed indirect draw per pipeline | Scene `field-500k` (decision 5.1) is held in the GPU scene. `lactose-rhi-null` keeps no call log, so a test-side wrapper over it counts the frame's encoder calls, as `Logged` does in `crates/render-graph/tests/common/mod.rs`: one `draw_indexed_indirect` with a count of one for each pipeline that has a cluster in the scene, at most 48, and no other draw but these: a `RenderFeature` provider's, in its own passes and inside the geometry pass; and in a lit frame the lighting's one `draw` of three vertices and one instance, after the local read (D177). The count is taken without the lighting and with it. A build that draws per instance, per mesh or per cluster fails the count | CI, on null | `lactose-renderer`'s `integration` binary | `cull`; `lighting`, for the lit frame |
-| 1(b) | Through compacted index buffers | Each pipeline's compacted index buffer is filled with a canary before the frame. After it, the buffer and the indirect arguments are read back through a copy, at each camera station. The arguments' index count is three times the triangles a reference cull on the host gives for the same latched view, and the drawn slots hold those triangles as a multiset, so a triangle written twice fails and so does a drawn slot the frame did not write (decision 5.5). The reference classifies with a stated margin, and an instance inside it may go either way, whole. Four logic mutations fail the comparison: a frustum plane flipped, the level of detail off by one, a cluster's index base wrong, a pipeline's count dropped. Sixteen hazards are named for the cull's chain in the table of `crates/renderer/README.md`, "The cull chain's hazards", and thirteen barrier mutations are built, rows 1, 2 and 16 of the README's table being one encoder line told apart by which producer lags, and rows 6 and 8 of it one Vulkan transition; each is run on the discrete GPU, its producer made to lag where it is a shader, and a mutant no device run in reach can fail is held by review, as the README's table marks it (decision 5.5, whose seven D172's list extends). Those between two dispatches may fail under KosmicKrisp on the M1, which is a record, not the proof; all thirteen are run on the discrete GPU, the build of rows 1, 2 and 16 once with each producer lagging, each beside its control, and a mutant no device run in reach can fail is recorded as held by review, as the README's table marks it. On Metal a missing residency call on a buffer the vertex stage reaches by address fails under Metal shader validation, not by a readback (row 18) | lavapipe on every pull request at 5,000 instances; the M1 on Metal and on both Vulkan drivers, and the discrete GPU, at 500,000; the barrier mutations under KosmicKrisp on the M1 and at the laptop's session | `cargo xtask gpu`; `tools/xtask/barrier-mutations.py`; result file `scene-500k` records the comparison's verdict beside the time | `cull`, `measure-m3`, the laptop's session |
-| 1(c) | The frame is the one drawn | The client's fixed-frame mode (the milestone 2 plan's decision 5.1) draws a reduced scene of 64 instances through the GPU scene, the cull and the G-buffer. A reference rasterised on the host from the mode's dump is compared at pixel centres, by that decision's margin. The client runs on Metal once `metal-layer` has merged. Before that the same frame is a device test of `lactose-renderer` on Metal, with no window | The M1 on Metal and on MoltenVK; the discrete GPU | Result file `triangle`, re-run on the milestone 3 frame under its own name, `scene-frame` | `lighting`, as a device test on Metal and under the M1's two Vulkan drivers; `client-stream`, in the client on Metal and under MoltenVK; `measure-m3` |
-| 2 | At most 2 ms GPU on RTX 3060-class at 1440p, on Vulkan | The GPU-driven path's time on `field-500k` (decisions 5.1 and 5.2): the median of sixty frames at each of three stations, submitted one at a time after ten seconds of back-to-back frames, each station at or under 2 ms, on `lactose-rhi-vulkan`. The figure is the raw reading of decision 5.17. It is read on the stand-in and labelled with the part and its power limit; the class's own figure is carried (decision 5.3, question 1) | The discrete GPU, on mains power, its power and thermal state sampled through the run | `scene-500k` | `measure-m3`, the laptop's session |
+| 1(b) | Through compacted index buffers | Each pipeline's compacted index buffer is filled with a canary before the frame. After it, the buffer and the indirect arguments are read back through a copy, at each camera station. The arguments' index count is three times the triangles a reference cull on the host gives for the same latched view, and the drawn slots hold those triangles as a multiset, so a triangle written twice fails and so does a drawn slot the frame did not write (decision 5.5). The reference classifies with a stated margin, and an instance inside it may go either way, whole. Four logic mutations fail the comparison: a frustum plane flipped, the level of detail off by one, a cluster's index base wrong, a pipeline's count dropped. Sixteen hazards are named for the cull's chain in the table of `crates/renderer/README.md`, "The cull chain's hazards", and thirteen barrier mutations are built, rows 1, 2 and 16 of the README's table being one encoder line told apart by which producer lags, and rows 6 and 8 of it one Vulkan transition; each is run on the discrete GPU, its producer made to lag where it is a shader, and a mutant no device run in reach can fail is held by review, as the README's table marks it (decision 5.5, whose seven D172's list extends). Those between two dispatches may fail under KosmicKrisp on the M1, which is a record, not the proof; all thirteen are run on the discrete GPU, the build of rows 1, 2 and 16 once with each producer lagging, each beside its control, and a mutant no device run in reach can fail is recorded as held by review, as the README's table marks it. On Metal a missing residency call on a buffer the vertex stage reaches by address fails under Metal shader validation, not by a readback (row 18) | lavapipe on every pull request at 5,000 instances; the M1 on Metal and on both Vulkan drivers at 500,000; the barrier mutations under KosmicKrisp on the M1. The discrete GPU's half, the comparison at 500,000 and the thirteen mutations there, three with a producer lagging, is not read in milestone 3 and is carried to milestone 5 (D197) | `cargo xtask gpu`; `tools/xtask/barrier-mutations.py`; result file `scene-500k` records the comparison's verdict beside the time | `cull`, `measure-m3`; the discrete GPU's half, the laptop's session at milestone 5 |
+| 1(c) | The frame is the one drawn | The client's fixed-frame mode (the milestone 2 plan's decision 5.1) draws a reduced scene of 64 instances through the GPU scene, the cull and the G-buffer. A reference rasterised on the host from the mode's dump is compared at pixel centres, by that decision's margin. The client runs on Metal once `metal-layer` has merged. Before that the same frame is a device test of `lactose-renderer` on Metal, with no window | The M1 on Metal and on MoltenVK. The discrete GPU's half is not read in milestone 3 and is carried to milestone 5 (D197) | Result file `triangle`, re-run on the milestone 3 frame under its own name, `scene-frame` | `lighting`, as a device test on Metal and under the M1's two Vulkan drivers; `client-stream`, in the client on Metal and under MoltenVK; `measure-m3` |
+| 2 | At most 2 ms GPU on RTX 3060-class at 1440p, on Vulkan | The GPU-driven path's time on `field-500k` (decisions 5.1 and 5.2): the median of sixty frames at each of three stations, submitted one at a time after ten seconds of back-to-back frames, each station at or under 2 ms, on `lactose-rhi-vulkan`. The figure is the raw reading of decision 5.17. It is read on the stand-in and labelled with the part and its power limit; the class's own figure is carried (decision 5.3, question 1). **Not read in milestone 3, and carried to milestone 5** (D197): no PC with a GPU is at hand to run the frame, and no verdict of the exit calls this criterion met | The discrete GPU, on mains power, its power and thermal state sampled through the run | `scene-500k` | `measure-m3`, which builds the measurement; the laptop's session at milestone 5 |
 | 3 | At most 4 ms GPU on M1-class at 1440p, on Metal | The same scene, stations and reading on `lactose-rhi-metal`, each station at or under 4 ms. The file is labelled as an M1's with an 8-core GPU and 16 GiB, and the 7-core part is carried with the class's figure (decision 5.3). The same frame on both Vulkan drivers on the M1 is recorded beside it and meets no criterion (decision 5.4) | The M1, in a quiet window, its thermal state read before and after | `scene-500k` | `measure-m3` |
 | 4 | Regions persist across unload and reload | A recorded session under SOUR in which a region that holds every kind of overlay record is unloaded and reloaded through the store. Its persistent columns after the reload equal those before the unload, and the world hash at the session's last tick equals a control's in which the region stayed loaded and nothing in it was stepped meanwhile (decision 5.9). A save taken while the region is unloaded loads to the same columns | CI, on three platforms, in workers mode on a pull request and the full matrix nightly | `lactose-app`'s `integration` binary; the nightly's run id | `persist-stream`, `stream-impl` |
 | 5(a) | Skinned characters on terrain: the simulation | A recorded session in which 256 characters walk a cooked terrain's collision for 600 ticks. The hash is equal on three platforms. Each character's root stays within the collision's tolerance of the terrain's surface, asserted against the cooked heights | CI, on three platforms | `lactose-app`'s `integration` binary | `collision-impl`, `terrain-impl`, `characters-sim` |
-| 5(b) | Skinned characters on terrain: the picture | The fixed-frame mode draws the same characters on the terrain. The skinning pre-pass's output, read back, equals the host's pose of each character's vertices within a stated bound, and `scene-frame`'s comparison holds over the characters and the terrain | The M1 on Metal; the discrete GPU | `scene-frame`; `cargo xtask gpu --client` | `skin`, `pose`, `characters-picture` |
+| 5(b) | Skinned characters on terrain: the picture | The fixed-frame mode draws the same characters on the terrain. The skinning pre-pass's output, read back, equals the host's pose of each character's vertices within a stated bound, and `scene-frame`'s comparison holds over the characters and the terrain | The M1 on Metal. The discrete GPU's half is not read in milestone 3 and is carried to milestone 5 (D197) | `scene-frame`; `cargo xtask gpu --client` | `skin`, `pose`, `characters-picture` |
 | 6 | Memory budgets per region, GPU and streaming, including the baseline-resident cost of overlay diffing (section 22.1) | A planner's decision that fixes each budget as a number, from result file `memory-m3` and against the floor the owner names (decision 5.14, question 3). Each budget is enforced by a refusal that a test provokes | The M1; a PC's two floors by accounting (D194) | `memory-m3` and `region-cycle`; D194 | `measure-m3`, `budgets`, `budgets-impl` |
 
 Section 22 also names what milestone 3 delivers. Each has a proof, though no criterion counts it.
@@ -407,7 +420,10 @@ offscreen target needs no window, so the remote session bounds nothing the steer
   first. Each scenario that reads a GPU time starts after 120 s with the GPU idle and takes its
   reading within about three minutes of load: a fanless M1 read 10 to 15% longer past its third
   minute of load with no warning from `pmset` (D170's second addendum).
-- *The laptop's session*: `scene-500k`, `scene-frame`, `region-cycle` and `memory-m3` on the
+- *The laptop's session*, which milestone 3's exit does not wait for and milestone 5 runs
+  (D197). Two of its four files carry the criteria; `region-cycle` and `memory-m3` prove none
+  there, and each is read at the milestone its own row names, in this session or before it.
+  It runs `scene-500k`, `scene-frame`, `region-cycle` and `memory-m3` on the
   discrete GPU, on mains power, with `--adapter`, under the Windows pin D165 set. Before them,
   the two timestamp tests in both layouts (decision 5.17). With them, the thirteen barrier
   mutations of D172's list, which extends decision 5.5's seven, each beside its control, by
@@ -420,7 +436,9 @@ hold is repeated is asked when that commit is chosen, not here.
 The laptop also runs after `cull`'s push, as D153 rules for every push that touches a GPU crate.
 That run reads decision 5.1's curve on the discrete GPU as steering, and the barrier mutations
 for the first time. A station over 2 ms there is reported to the owner with the curve, since
-nothing has yet measured the discrete side at all.
+nothing has yet measured the discrete side at all. No such run is recorded: no file and no row
+holds a run by a PC with a GPU of a commit later than milestone 2's measurement commit, and the
+curve and the mutations are first read on a discrete GPU at the laptop's session (D197).
 
 | Measurement | Workload | Read against |
 |---|---|---|
@@ -603,7 +621,12 @@ sketch's lights add 2.4 ms, which with `away`'s 1.76 ms is over the budget befor
 drawn.
 
 **5.3 "RTX 3060-class" is read on the stand-in, and the class's own figure is carried.** No RTX
-3060 is on hand, and the desktop's GPU is unknown (row 169). The stand-in is an RTX 4070 Laptop
+3060 is on hand, and the desktop's GPU was unknown when this was written (row 169). Its sittings
+of 9 December 2026 name an AMD Radeon RX 9060 XT, whose standing against an RTX 3060 on this
+frame was not measured. No PC with a GPU is at hand for the exit either, so milestone 3 does
+not read the stand-in: criterion 2 is not read, no verdict calls it met, and it is carried to
+milestone 5, where the laptop's session reads it as this decision says (D197). The stand-in is
+an RTX 4070 Laptop
 GPU at an 85 W power limit, with 8 GB at about 256 GB/s (a 128-bit bus, by spec pages), as
 section 4 records. A desktop RTX 3060 12 GB draws 170 W and has about 360 GB/s, by third-party
 spec pages. So the stand-in has more shader cores, half the power and less memory bandwidth,
@@ -612,7 +635,9 @@ on this frame is not known, and this plan quotes no ratio. So neither outcome on
 settles the class. A pass shows the path meets 2 ms on Vulkan on a discrete GPU. A miss is a
 miss on the stand-in: the criterion is not called met, and the owner rules with the figures
 whether it is carried, waits for a card, or the frame is made lighter. Criterion 2 is closed on
-the stand-in's file, labelled with the part and its power limit, as milestone 1 closed on the
+the stand-in's file, labelled with the part and its power limit, when that file exists. Until
+then it is not read, and no verdict calls it met (D197). Milestone 3 closes with it carried
+whole, to the session at milestone 5 that reads it, much as milestone 1 closed on the
 M1's files with its x86 half carried (D151). The same holds on the other side. The M1 on hand
 has eight GPU cores and 16 GiB, and the smallest M1 has seven and 8 GB, so criterion 3's file is
 labelled an 8-core part's. Decision 5.1's band is the 8-core part's too: a frame at its top
@@ -1587,9 +1612,10 @@ Milestone 3 exits when these have happened, in this order.
 
 1. A measurement commit exists, named as D165 named milestone 2's, and holds lane `budgets-impl`,
    so each file is read under the budgets (D194), and lane `metal-loss`, which changes
-   `lactose-rhi-metal`, a measured input (D195). The M1's quiet window and the
-   laptop's session have run on it, and `scene-500k`, `scene-frame`, `region-cycle` and
-   `memory-m3` are on main for each.
+   `lactose-rhi-metal`, a measured input (D195). The M1's quiet window has run
+   on it, and `scene-500k`, `scene-frame`, `region-cycle` and `memory-m3` are on main for the
+   M1. The laptop's session is no part of this exit: what it reads is carried to milestone 5
+   (D197).
 2. Every queue of section 3 has drained, so section 22's delivers are on main.
 3. The `gpu (lavapipe)` job is green on main with the suite's new case. A nightly at or after
    the measurement commit whose `sour` jobs pass has compared criteria 4 and 5(a) equal on three
@@ -1600,18 +1626,22 @@ Milestone 3 exits when these have happened, in this order.
    milestone 3 Done or re-gated.
 6. A `reviewer` and a `reviewer-gpu` read each criterion of section 1 against its test and its
    file. They report one verdict for each: met; met as restated, naming the decision; met on the
-   stand-in, for criterion 2; met on the 8-core part, for criterion 3; or not met. They check
+   8-core part, for criterion 3; not read and carried to milestone 5; or not met. Criterion 2 and
+   the discrete GPU's halves of criteria 1(b), 1(c) and 5(b) get that one and no other (D197),
+   so 1(b), 1(c) and 5(b) each get two verdicts, the M1's half and the carried one. They check
    that each timed file was read from frames submitted one at a time, and that no sample taken
    during its run shows a thermal or power cap that was not active at its start. They re-run
    what they can on the M1.
 7. The owner rules on every "not met": another lane, or a restatement recorded in the decisions
-   log. A miss on the stand-in is ruled on with the figures, the reading's floor among them
+   log. A criterion not read is no miss and is not ruled on here (D197). A miss on the stand-in
+   is ruled on when it is read, with the figures, the reading's floor among them
    (decisions 5.3 and 5.17). Whether a project review reads the seams at that commit is asked
    then.
 8. The owner is asked whether MoltenVK and KosmicKrisp leave the M1's gate, with each driver's
    record, and with what MoltenVK's staying owes, a lane for a `VkDevice` lost under it (D195):
    what each caught, what each skipped, and the gate's wall time for each step, which
-   `metal-suite` recorded.
+   `metal-suite` recorded. The question also says that, until a PC with a GPU runs it, the two
+   drivers and CI's lavapipe are the only places `lactose-rhi-vulkan` runs the frame (D197).
 9. The planner writes the milestone 4 plan.
 
 ## 8. What this plan could not verify

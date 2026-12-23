@@ -11863,6 +11863,10 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
   a watch in milestone 3 in a smaller form, by a poll of the packs' trailers. Replaced: D153's
   *Re-gated*, in the watch, its dev session and the mount's cost alone; the plan's row `watch`,
   and its count of runs.
+- Addendum (the exit on the M1's files and CI, D197; 23 December 2026): *the stand-in reads nothing
+  in milestone 3.* No PC with a GPU is at hand for the exit, so criterion 2 and the discrete GPU's
+  halves of criteria 1(b), 1(c) and 5(b) are not read in it, are carried to milestone 5, and are
+  called met by no verdict. What stands in for an RTX 3060 stands for the session that reads them.
 
 **D171. `lactose-rhi-metal` without a window, and its device tests in the Metal step of `cargo xtask gpu`** (§3, §12.1, §20, §21, `lactose-rhi-metal`, `lactose-rhi-api`, `tools/xtask`, `crate-tiers.toml`, `tools/xtask/ci-policy.toml`, `.github/workflows/nightly.yml`)
 - Why: the milestone 3 plan's lane `metal-core`, under its decisions 5.16, 5.18 and 5.20, D158
@@ -15907,3 +15911,75 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
 - Replaced: section 20's "`rhi-api` stays unstable until the native Metal spike has run"; the
   milestone 2 plan's `docs/plans/rhi-freeze-decision.md`, which is this entry; its decision 5.13's
   "That one goes to the planner before its merge", by the second rule.
+
+**D197. Milestone 3 exits on the M1's files and on CI: criterion 2 and the discrete GPU's halves of criteria 1(b), 1(c) and 5(b) are not read and are carried to milestone 5, no verdict of the exit calls any of them met, and D170's stand-in stands for the session that reads them** (§20, §22, the milestone 3 plan's sections 1, 4, 5.3 and 7)
+- Why: no PC with a GPU is at hand, and the milestone 3 plan's exit waits for the laptop's session
+  (its section 7, step 1). The owner answered on 23 December 2026: milestone 3 closes on the Mac's
+  results and the automatic checks; the PC's speed target and picture checks are written down as not
+  tested and move to milestone 5; the risk accepted is that a problem only a PC shows is found
+  later, with more built on top of it.
+  - *What is not read.* Criterion 2 whole: `scene-500k` on `lactose-rhi-vulkan` on a discrete GPU
+    under Windows, against 2 ms. Of criterion 1(b), the comparison at 500,000 instances there and
+    the thirteen barrier mutations, three with a producer lagging. Of criterion 1(c), `scene-frame`
+    there. Of criterion 5(b), the characters and the terrain there. With them go the two timestamp
+    tests on that driver, which choose the layout the 2 ms is read in (the plan's decision 5.17),
+    and the power and thermal fields of a file from it. The session's other two files prove no
+    criterion there: `memory-m3` on the laptop is D194's row already, and `region-cycle` is read on
+    the M1, the x86 reading of its hash's cost being its own row's, at milestone 4.
+  - *The words.* Each is "not read, and carried to milestone 5". None is "met", "met as restated" or
+    "met on the stand-in", in the exit's verdicts or anywhere after them. D151 is the precedent for
+    a half carried: milestone 1 closed on the M1's files with its x86 half read in milestone 2. This
+    entry carries more than a half, since criterion 2 has no part the M1 reads. It says so, and does
+    not restate the criterion.
+  - *What the exit still reads.* Criterion 1(a) on null in CI. Criterion 1(b) on the M1 under Metal
+    and both Vulkan drivers at 500,000 instances, and on lavapipe at 5,000 on every pull request.
+    Criterion 1(c) on the M1 under Metal and MoltenVK. Criteria 3, 4 and 5(a), criterion 5(b) on the
+    M1 on Metal, and criterion 6 (D194). The measurement commit holds the M1's four files, and the
+    M1's quiet window is its one sitting.
+  - *The stand-in stands.* The session that reads the carried parts is the plan's laptop's session,
+    at the commit of milestone 3's record or a later one. It reads criterion 2 on the part at hand:
+    a part of the class or slower reads the class itself, and the RTX 4070 Laptop GPU at an 85 W
+    limit reads it as D170's stand-in, labelled so, with the class's own figure still carried. The
+    desktop's GPU is an AMD Radeon RX 9060 XT, named by its sittings of 9 December 2026, and its
+    standing against an RTX 3060 on this frame was not measured, so a figure from it is labelled the
+    same way. A PC with a GPU at hand before milestone 5 runs the session then, and the owner rules
+    on a miss when it is read.
+  - *What no PC with a GPU has run is wider than a time.* No file under `docs/results` and no
+    verification row records a run by a PC with a GPU of a commit later than `dfd276d`, milestone
+    2's measurement commit, of 8 December 2026. `metal-core` merged the next day, and every lane of
+    the GPU scene after it. CI's hosted Windows and Linux runners ran the later commits, on the null
+    backend and, on Linux, on lavapipe. So nothing of milestone 3's frame, the GPU scene, the cull,
+    the lighting, the skinning or the terrain, is known to have run on a discrete GPU or on any
+    Windows driver. Lavapipe in CI is the one driver outside Apple's machines that runs its device
+    tests, at 5,000 instances, each dispatch to its end. Section 20's runs on the laptop after each
+    push of a GPU crate are owed from that commit. Of the thirteen barrier mutations three builds
+    lag a producer. What the session is first to show is rows 6, 7 and 8 of the renderer's table of
+    hazards, the indirect arguments and the index fetch. Rows 1, 2 and 16 are caught under
+    KosmicKrisp on the M1, as a record. The rest stay on review and null after the session too. This
+    is inside the risk the owner accepted. It is named so that the risk is not read as a timing
+    alone.
+  - *What milestone 4 should not rest on.* Its criteria are a server's tick, a joining client's
+    convergence, a replayed session's hashes and a solo traversal's corrections at 100 ms and 1%
+    loss, and its server draws nothing, so none of them reads this frame. Two things wait for the
+    session all the same: a proof placed on a Windows client that draws the scene, and any budget or
+    pace sized against the frame's GPU time on a PC, for which the M1's figures are the only ones.
+    Which x86 machine reads milestone 4's own timings is its plan's question.
+  - *Exit step 8 carries one more fact.* Until the session, MoltenVK and KosmicKrisp on the M1 and
+    lavapipe in CI are the only places `lactose-rhi-vulkan` runs the frame, which is the first of
+    the plan's four reasons for keeping both drivers in the gate (its decision 5.4). The question to
+    the owner says so.
+- Rules out: a criterion called met for a GPU no file names; criterion 2 restated to the M1 or to a
+  Vulkan driver on it; an exit that waits for a machine no one has; a second question to the owner,
+  since what is carried is what the answer named.
+- What would change it: a PC with a GPU at hand before the measurement commit, which puts the
+  laptop's session back in step 1; the session reading a miss, which the owner rules on with the
+  figures (the plan's decisions 5.3 and 5.17).
+- Driven by: the owner's answer of 23 December 2026; D151, D153, D160, D165, D170, D172, D194; the
+  milestone 3 plan's section 7; the verification rows on the classes' own figures, the weight of
+  `field-500k`, the G-buffer's bytes, the power and thermal state behind a GPU figure, the bracket's
+  hand-offs, the cull chain's barriers, the lighting's barriers, the cull's margin, the geometry
+  pass's local read, the lit image's tolerance, the skinning pre-pass's bound and the terrain's
+  staging.
+- Replaced: the plan's exit step 1's laptop's session and step 6's "met on the stand-in, for
+  criterion 2"; its decision 5.3's "Criterion 2 is closed on the stand-in's file" as a thing
+  milestone 3 does; section 22's reading of the Vulkan figure as one in hand.

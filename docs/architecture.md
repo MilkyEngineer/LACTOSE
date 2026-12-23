@@ -1547,7 +1547,10 @@ The policy is in section 3.
   ships none. RHI conformance runs under lavapipe on Linux CI on every pull
   request. No GPU runner is hosted: hardware runs are the development Mac's at every merge of a
   GPU crate, the Windows laptop's after each such push, and the desktop's at the measurement
-  commit (D153). From milestone 3 the Mac's runs include `lactose-rhi-metal` (D170).
+  commit (D153). From milestone 3 the Mac's runs include `lactose-rhi-metal` (D170). No run by
+  a PC with a GPU is recorded after milestone 2's measurement commit: the laptop's and the
+  desktop's are owed from then, and what they were to show of milestone 3 is carried to
+  milestone 5 (D197).
 - Each crate's `README.md` states responsibility, tier, boundary status and unsafe status.
 - Agents: `.claude/agents/` defines the standard set and `docs/agents.md` the process. `lane`
   implements one crate or fix round in its own worktree against a brief; `architect` writes a
@@ -1621,7 +1624,7 @@ in the expansion against the final type, never by what the macro parsed;
 | 2 | Pixels | `platform`, `rhi-api`, `rhi-null`, `rhi-vulkan`, `render-graph`, minimal `renderer`, Slang toolchain, `present-api`, presentation snapshot and schedule | A triangle through the graph on Windows and macOS. MoltenVK, KosmicKrisp and native Metal spikes recorded, and `rhi-api` frozen or amended on their findings. Overlap with exclusive extract; extract at most 1 ms for 50k dirty rows; remote transform upload at most 1 ms for 5k entities at 144 Hz. lavapipe CI; macOS shader runner. |
 | 3 | GPU-driven | GPU scene with cell-plus-offset, cluster submission, culling, deferred tile-local lighting, streaming regions with `persist` overlay against the cooked baseline, `terrain`, pose evaluation, `rhi-metal` | 500k instances through compacted index buffers with one indexed indirect draw per pipeline, at most 2 ms GPU on RTX 3060-class and 4 ms on M1-class at 1440p, on Vulkan and Metal. Regions persist across unload and reload. Skinned characters on terrain. |
 | 4 | Network | `net`, interest management, bandwidth prioritisation, reconciliation, resync, late join, client and server `app`, SOUR architecture mode on every PR | Thirty-two simulated clients joining and leaving under injected latency and loss, with the server tick under 16 ms and each joining client converged within 2 s. A recorded server session replayed on aarch64 hashes equal. Solo traversal over static geometry at 100 ms round trip with 1% loss produces fewer than one correction per minute. |
-| 5 | Game | `game-sim`, `game-present`, `audio`, `ui`, `nav`, input mapping, `debug-ui` | A playable slice: terrain, climbing, physics objects, co-op interaction, gamepad, sound. |
+| 5 | Game | `game-sim`, `game-present`, `audio`, `ui`, `nav`, input mapping, `debug-ui` | A playable slice: terrain, climbing, physics objects, co-op interaction, gamepad, sound. Milestone 3's criteria on a discrete GPU, carried (D197). |
 
 Milestone 1 exited on 16 November 2026, with milestone 0's carried criteria, on the Apple M1's
 files under macOS 14.7.4 (`docs/plans/milestone-1.md`, section 7); the x86 half of both is read
@@ -1674,9 +1677,11 @@ device's own clock, on frames submitted one at a time, as the median of sixty fr
 three camera stations, two of which draw a triangle count the plan fixes and the result file
 records. The same frame under 256 lights is recorded and meets no budget. Metal is
 `lactose-rhi-metal` on an Apple M1, held to 4 ms. Vulkan is `lactose-rhi-vulkan` on a discrete
-GPU under Windows, held to 2 ms. No RTX 3060-class part was on hand: the figure is an RTX 4070
-Laptop GPU's at an 85 W power limit, whose standing against the class was not measured, and the
-class's own figure is carried in `docs/verification.md`. The M1's figure is an 8-core part's,
+GPU under Windows, held to 2 ms. No RTX 3060-class part was on hand: the figure is to be an RTX
+4070 Laptop GPU's at an 85 W power limit, whose standing against the class was not measured, and
+the class's own figure is carried in `docs/verification.md`. No PC with a GPU is at hand for the
+milestone's exit, so the Vulkan figure is not read in milestone 3 (D197, below).
+The M1's figure is an 8-core part's,
 and a 7-core part's is carried with it. The frame under MoltenVK and KosmicKrisp is recorded and
 meets no criterion. One indexed indirect draw for each pipeline is counted on the null backend,
 and the compacted buffers are compared as multisets with a reference cull on the host. A region
@@ -1684,6 +1689,14 @@ persists when its persistent columns, compared after an unload and a reload thro
 equal those before, in a recorded session whose region holds each kind of overlay record.
 Skinned characters on terrain are 256 characters walking a cooked terrain's collision in a
 recorded session, drawn through the skinning pre-pass.
+
+Milestone 3 exits on the Apple M1's files and on CI: no PC with a GPU is at hand (D197). What a
+discrete GPU under Windows was to show is not read in it and is carried to milestone 5: the 2 ms
+of the Vulkan figure, the compacted buffers' comparison there and the thirteen barrier mutations,
+three with a producer lagging, the frame against its reference, and the skinned characters and
+the terrain there. None of them is called met. The row "The classes' own figures for milestone
+3's GPU budgets" of `docs/verification.md` holds the figure and the comparison itself, and names
+the row that carries each of the others.
 
 ### 22.1 Decided later, by milestone
 
