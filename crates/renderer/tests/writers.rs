@@ -38,8 +38,9 @@ struct Writers {
 impl Writers {
     /// Makes the overlap, once a run: the first write waits in flight for a second, and the
     /// second until the first has seen it, so that both go on to the sink together, however
-    /// long the first was off its core. A worker makes its writes one after another, so the
-    /// second is another worker's.
+    /// long the first was off its core. A worker makes its writes one after another, so a
+    /// second made while the first waits is another worker's. Past its bound the first goes on
+    /// unmet, and the second, whose ever it is, waits its own bound out for nothing.
     ///
     /// One can always come. The first write is made before any other unit has run, and the
     /// worker that makes it has by then halved the node's range onto its empty deque and
