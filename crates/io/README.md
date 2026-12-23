@@ -288,9 +288,10 @@ runs, the span constructors.
   frames; it decodes nothing.
 - `IoConfig::for_topology` is `(performance + efficiency).div_ceil(2).max(1)`: four
   threads on a 4+4 part, eight on a server the topology reports as fifteen homogeneous
-  cores, one on a four-vCPU runner. Client and server use the same rule until a
-  measurement says otherwise (`docs/verification.md`); `app` may set `pool_threads`
-  directly with `IoConfig::new`.
+  cores, one on a four-vCPU runner. Client and server use the same rule: `cargo xtask
+  measure io-pool` gave no ground for another on an M1, over regions of meshes and blocks
+  alone, and is read again on milestone 5's heavier ones (`docs/verification.md`, "Client IO
+  pool size"); `app` may set `pool_threads` directly with `IoConfig::new`.
 - `Io` is `Clone`, and every clone is the one pool. `Io::shutdown(self)` stops it:
   requests already started finish; requests queued or waiting behind a replace of their
   path, and requests submitted after it from any clone, resolve `Cancelled`; then it
@@ -382,9 +383,11 @@ own events.
   load, in the order `LoadPriority` gives. So the reads this pool starts are those of the
   loads in the window, in that order, and besides them at most one read for each pool
   thread of a load cancelled while its read ran: a cancelled load's read that the pool has
-  not started never starts, and one it has started runs to its end, outside the window. A
-  pool of its own budget is worth revisiting only if `io-measure` shows
-  reads of other callers starved behind SILO's.
+  not started never starts, and one it has started runs to its end, outside the window.
+  `cargo xtask measure io-pool` showed no other caller starved behind SILO's reads: behind
+  the 48 of a join (5 MB, meshes and blocks alone), a small read and a replace of 1 MiB were
+  each answered within 36 ms on an M1, on a cold pool of one thread. A budget of the pool's
+  own is worth revisiting only for a load that makes such a wait a second.
 - **Writes other than the atomic replace**: appending to a file, writing a range, a pack
   larger than memory streamed out by the cooker. The cooker writes each output whole; a
   pack that no longer fits is milestone 3's problem and will want an appending writer with
