@@ -34,6 +34,8 @@ use crate::test_targets::TARGET;
 use crate::{pace, vulkan};
 
 mod frame;
+#[cfg(test)]
+mod surfaces;
 
 /// The variable a test reads to cut its repetitions in a short run.
 pub const SHORT_VAR: &str = "LACTOSE_MEASURE_SHORT";
