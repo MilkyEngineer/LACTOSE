@@ -1239,6 +1239,11 @@ editorial pass rather than one taken from a review.
       - 0.95 ms for the same frame decoding to 1 MiB;
       - 0.84 ms for one-byte blocks (2.5 ms before);
       - 0.61 ms for 32 MiB of level-3 text.
+- Addendum (the owner's answer; 23 December 2026): *the row on pack reads on Windows is decided at
+  milestone 4 and not at 3*, with a mount's cost there (D170's addendum of the same day). No Windows
+  machine is at hand to read it on. Until then the blocking backend's reads on one `File` run one
+  at a time on Windows, as this entry states, and nothing is written for either choice. Replaced:
+  "a milestone 3 row decides", in the milestone alone.
 
 **D131. The `app` facade: what sections 2, 5.1, 9.2, 11, 14, 15.3, 16, 18 and 19 left open** (§2, §3, §4, §5.1, §9.2, §9.3, §11, §14, §15.2, §15.3, §16, §18, §19, §22, `lactose-app`, `lactose-io`, `lactose-persist`, `lactose-predict`, `lactose-sim`, `lactose-task`)
 - Why: the facade is written before the headless binary, the milestone 1 netcode spike and the
