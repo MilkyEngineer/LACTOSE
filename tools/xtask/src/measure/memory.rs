@@ -95,7 +95,8 @@ const NOTES: [(&str, &str); 9] = [
         "Highest slot",
         "`static_slots.highest` is the highest static slot a region's run ended at, at each \
          reading, for the one order these regions arrived in. A test of the renderer's walks \
-         the same borders in 10,000 orders and reaches 165,909 at most",
+         the same borders in 10,000 orders and reaches 165,909 at most, the most of the orders \
+         drawn and no bound: 50,000 reach 169,597",
     ),
     (
         "Footprint",
@@ -106,10 +107,11 @@ const NOTES: [(&str, &str); 9] = [
     ),
     (
         "Not here",
-        "a let-go region's kept records, whose bytes `region-cycle` reads (`regions.let_go` \
-         counts the regions that keep some); a save's stored sections, since no measurement \
-         loads a save; and the sets of lost devices, of which a client can keep up to three \
-         more. No budget bounds any of them",
+        "a let-go region's kept records, which a session keeps decoded: `region-cycle` reads \
+         the bytes of their encoded section, which are fewer (`regions.let_go` counts the \
+         regions that keep some); a save's stored sections, since no measurement loads a save; \
+         and the sets of lost devices, of which a client can keep up to three more. No budget \
+         bounds any of them",
     ),
 ];
 

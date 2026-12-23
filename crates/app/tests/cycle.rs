@@ -944,9 +944,10 @@ fn cost_of_a_region_cycle() {
         figure(&format!("overlay.{name}_bytes"), sizes.bytes);
         figure(&format!("overlay.{name}_compressed_bytes"), sizes.compressed);
     }
-    // `StoredRegion::Records`: the session keeps the records decoded for as long as the region
-    // is not loaded.
-    figure("kept_of_an_unloaded_region.uncompressed_bytes", whole[0].bytes);
+    // The session keeps the records decoded (`StoredRegion::Records`) for as long as the
+    // region is not loaded, which takes more than their section and is not read here: this
+    // binary's allocator counts nothing by tag.
+    figure("kept_of_an_unloaded_region.encoded_section_bytes", whole[0].bytes);
     figure("kept_of_an_unloaded_region.budget_that_counts_it", "none");
 
     let longest = |name: &str, stats: StreamStats| {

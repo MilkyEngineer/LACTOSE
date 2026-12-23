@@ -42,6 +42,21 @@ pub struct Most {
     pub step: u32,
 }
 
+impl Most {
+    /// The highest of the samples and of `readings`, which are samples too: one may fall
+    /// between two of the sampler's.
+    pub fn beside(self, readings: impl IntoIterator<Item = u64>) -> u64 {
+        readings.into_iter().fold(self.bytes, u64::max)
+    }
+}
+
+/// The least a region's budget under a tag must be for a load to start with `regions` resident
+/// and `live` bytes under it: those above `floor`, over the regions and the one that starts
+/// (`crates/app/README.md`, "Streaming", *Budgets*).
+pub fn quotient(live: u64, floor: u64, regions: usize) -> u64 {
+    live.saturating_sub(floor).div_ceil(regions as u64 + 1)
+}
+
 /// What a [`Sampler`] saw.
 pub struct Peaks {
     pub by_tag: [Most; AllocTag::COUNT],
@@ -185,4 +200,19 @@ impl Drop for Ended<'_> {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Release);
     }
+}
+
+#[test]
+fn a_quotient_is_what_is_above_the_floor_over_the_regions_and_one() {
+    assert_eq!(quotient(1_300, 100, 2), 400);
+    assert_eq!(quotient(1_301, 100, 2), 401, "rounded up: 400 would refuse the start");
+    assert_eq!(quotient(1_300, 100, 0), 1_200, "a first load");
+    assert_eq!(quotient(99, 100, 2), 0, "below the floor");
+}
+
+#[test]
+fn a_peak_is_the_highest_of_the_samples_and_the_readings() {
+    let sampled = Most { bytes: 70, step: 3 };
+    assert_eq!(sampled.beside([10, 60]), 70);
+    assert_eq!(sampled.beside([10, 80, 60]), 80);
 }

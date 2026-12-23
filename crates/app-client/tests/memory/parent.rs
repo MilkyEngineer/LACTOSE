@@ -13,9 +13,10 @@ use std::time::{Duration, Instant};
 
 use lactose_app_client::rigs::WALKER;
 use lactose_asset::{PackBuilder, RegionBaseline, RegionBaselineLoader, Storage};
-use lactose_asset_api::{AssetId, CookedAsset, Loader};
+use lactose_asset_api::{Asset, AssetId, CookedAsset, Loader};
 use lactose_bundle::{RegionLayout, RegionLayoutLoader};
 use lactose_core::ThreadClass;
+use lactose_physics_api::CollisionMesh;
 use lactose_renderer::{Mesh, MeshLoader};
 use lactose_scene_gen::{Field, Walkers};
 
@@ -261,6 +262,19 @@ impl Held {
     }
 }
 
+#[test]
+fn the_tools_two_figures_are_read_by_their_names() {
+    let said = [
+        "        6.61 real         1.20 user         0.40 sys",
+        "           123338752  maximum resident set size",
+        "                   0  average shared memory size",
+        "           357647296  peak memory footprint",
+    ];
+    let held = Held::said(&said.join("\n")).expect("both figures");
+    assert_eq!((held.resident, held.footprint), (123_338_752, 357_647_296));
+    assert!(Held::said(said[0]).is_none());
+}
+
 // ---- The cooked bytes behind a reading ----
 
 /// The set of every asset the store keeps while it holds `regions`: the layout, what the rigs
@@ -350,6 +364,10 @@ fn factors(section: &str, assets: &Cooked) {
             figure(&format!("{section}.kind.{kind}.{name}"), value);
         };
         let ratio = |bytes: u64| format!("{:.2}", bytes as f64 / factor.cooked as f64);
+        if loader.kind() == CollisionMesh::KIND {
+            // Its build works in memory it gives back, for milliseconds a call.
+            assert!(factor.most > factor.held, "{kind}: the most a call held is sampled");
+        }
         print("cooked_bytes", &factor.cooked);
         print("held_bytes", &factor.held);
         print("most_bytes", &factor.most);

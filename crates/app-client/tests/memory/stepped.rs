@@ -38,7 +38,7 @@ use lactose_sim::{RegionControl, StreamingAnchor};
 use lactose_task::{Executor, JobContext};
 use lactose_terrain::{Terrain, TerrainMemory, TerrainPool, TerrainStats};
 
-use crate::heap::{ByTag, Peaks, Sampler, live, set_tags};
+use crate::heap::{ByTag, Peaks, Sampler, live, quotient, set_tags};
 use crate::kinds::{Loads, clocked_loaders};
 use crate::shared::{Kept, make_device, on_metal};
 use crate::support::{Late, MadeImage, Watch, WatchedDevice, bounded, lock};
@@ -618,21 +618,18 @@ impl Run {
         for tag in &set {
             let at = *tag as usize;
             self.column(format_args!("tag.{tag:?}.bytes"), |r| r.tags[at]);
-            let quotient = |r: &Reading| {
-                r.tags[at].saturating_sub(floor[at]).div_ceil(r.held.len() as u64 + 1)
-            };
+            let quotient = |r: &Reading| quotient(r.tags[at], floor[at], r.held.len());
             // The first reading is the floor itself, and gives no quotient.
             self.column(format_args!("tag.{tag:?}.quotient"), |r| r.after_a_frame(quotient(r)));
             let greatest = self.readings[1..].iter().map(quotient).max().unwrap_or(0);
             self.figure(format_args!("tag.{tag:?}.greatest_quotient"), greatest);
-            // A sample may fall beside a reading's own instant, so the readings are samples too;
-            // but the store's bytes stand still at a reading, so the sampler saw those itself.
-            let read = self.readings.iter().map(|r| r.tags[at]).max().unwrap_or(0);
             let sampled = peaks.by_tag[at];
+            let peak = sampled.beside(self.readings.iter().map(|r| r.tags[at]));
+            // The store's bytes stand still at a reading, so the sampler saw those itself.
             if *tag == AllocTag::Asset {
-                assert!(sampled.bytes >= read, "the sampler ran to the last reading");
+                assert_eq!(peak, sampled.bytes, "the sampler ran to the last reading");
             }
-            self.figure(format_args!("tag.{tag:?}.peak_bytes"), sampled.bytes.max(read));
+            self.figure(format_args!("tag.{tag:?}.peak_bytes"), peak);
             let beside = self.held_in(sampled.step).len();
             self.figure(format_args!("tag.{tag:?}.peak_regions"), beside);
         }
@@ -653,7 +650,11 @@ impl Run {
         let last = self.readings.last().expect("a reading").residency;
         assert_eq!((last.refused_resident, last.refused_in_flight), (0, 0), "no load refused");
         self.column("asset.resident_bytes", |r| r.residency.resident_bytes);
-        self.figure("asset.charged_peak", last.charged_peak);
+        let charged_peak = last.charged_peak;
+        let read = self.readings.iter().map(|r| r.residency.charged_bytes);
+        let seen = read.chain([peaks.store.charged_bytes]).max().unwrap_or(0);
+        assert!(charged_peak >= seen, "the store's peak, {charged_peak}, is no lower than {seen}");
+        self.figure("asset.charged_peak", charged_peak);
         self.figure("asset.in_flight_peak", last.in_flight_peak);
         self.column("asset.in_flight_bytes", |r| r.residency.in_flight_bytes);
         self.figure("asset.cancelled", last.cancelled);
