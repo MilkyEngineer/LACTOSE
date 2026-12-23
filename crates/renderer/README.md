@@ -1881,7 +1881,10 @@ numbers the caller allocates. `HeapLayout` divides it, lowest first:
   texel bytes of every image it holds. What a driver rounds up to is in none; the
   graph's transients are the graph's to report.
 - A pool is never grown, so `capacity` is the budget and `peak` against it is what
-  `budgets` reads (decision 5.14). `memory-m3` records the report at each station.
+  `budgets` reads (decision 5.14). For the static slots it reads one figure more, the
+  highest slot first fit reached ("Not in this crate yet", *Defragmenting a pool*).
+  `memory-m3` records the report at each of its readings, and `scene-500k` the cull's
+  marks, the most over its three stations, with every region held.
 
 ### Recovery
 
@@ -3335,7 +3338,15 @@ What the GPU scene's facade leaves out, each with why. None has an extension poi
 - **Levels of detail made by the cook, block-compressed textures, texture streaming by
   mip.** Levels are authored (decision 5.8); compression is milestone 5's (D170).
 - **Defragmenting a pool.** A range is freed whole and taken first fit; nothing moves.
-  `region-cycle` measures what that costs.
+  What that costs is how far above its peak a pool's highest unit lies. In the milestone's
+  scenes the static slots alone cycle: a host test replays `field-500k`'s walk of region
+  borders in many orders of arrival and holds the greatest slot reached, and `memory-m3`
+  reads one order on a device (verification, the row on `Renderer::admit`). The walk's peak
+  is 132,714 slots in every order. The slots it reached lie between 136,405 and 165,909 over
+  10,000 orders of arrival, a quarter above the peak at the most, and a wander of 5,000
+  borders with a peak of 132,738 reached 161,479
+  (`the_fields_walk_in_many_orders_reaches_a_quarter_above_the_static_slots_peak`). The
+  greatest is that of the orders drawn and not a bound: 50,000 of them reached 169,597.
 - **Several views.** One view, one cull, one set of outputs.
 - **A forked `palette` or `admit`.** Each takes `&mut Renderer` ("The scene's
   concurrency").

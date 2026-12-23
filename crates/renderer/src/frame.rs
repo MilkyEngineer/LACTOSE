@@ -1695,7 +1695,10 @@ impl Drop for Made<'_> {
 
 #[cfg(all(test, not(feature = "loom")))]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
+    use crate::arena::Ranges;
 
     #[test]
     fn the_batch_bound_is_refused_one_past_u32_max_and_accepted_at_it() {
@@ -2021,5 +2024,139 @@ mod tests {
             assert_eq!(ranges(&renderer, pool), [(0, capacity(&renderer, pool))], "{pool:?}");
             assert_eq!(renderer.memory().pools[pool as usize].used, 0, "{pool:?}");
         }
+    }
+
+    /// The static slots of a renderer that holds `field-500k`'s regions about one anchor, as
+    /// one order of arrival takes them.
+    struct Cycled<'a> {
+        /// The static instances of each region, by its cell.
+        blocks: &'a BTreeMap<(i32, i32), u64>,
+        slots: Ranges,
+        held: BTreeMap<(i32, i32), u64>,
+        /// One above the highest slot a block reached.
+        reached: u64,
+        most_held: usize,
+        admitted: u32,
+        released: u32,
+        /// SplitMix64's state, which orders the arrivals of a turn.
+        random: u64,
+    }
+
+    impl<'a> Cycled<'a> {
+        fn new(blocks: &'a BTreeMap<(i32, i32), u64>, seed: u64) -> Self {
+            let (slots, held) = (Ranges::new(1 << 20), BTreeMap::new());
+            let (reached, most_held, admitted, released) = (0, 0, 0, 0);
+            Self { blocks, slots, held, reached, most_held, admitted, released, random: seed }
+        }
+
+        fn draw(&mut self, below: usize) -> usize {
+            self.random = self.random.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.random;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            ((z ^ (z >> 31)) % below as u64) as usize
+        }
+
+        fn admit(&mut self, cell: (i32, i32)) {
+            let count = self.blocks[&cell];
+            let first = self.slots.take(count).expect("room");
+            self.held.insert(cell, first);
+            self.reached = self.reached.max(first + count);
+            self.most_held = self.most_held.max(self.held.len());
+            self.admitted += 1;
+        }
+
+        /// The turn of an anchor that enters `cell`: every region more than three cells from
+        /// it is released but the pinned one, then every region within two is admitted, in an
+        /// order drawn.
+        fn enter(&mut self, cell: (i32, i32)) {
+            let from = |(x, z): (i32, i32)| (x - cell.0).abs().max((z - cell.1).abs());
+            let left: Vec<_> =
+                self.held.keys().copied().filter(|&at| at != PINNED && from(at) > 3).collect();
+            for at in left {
+                let first = self.held.remove(&at).expect("held");
+                self.slots.free(first, self.blocks[&at]);
+                self.released += 1;
+            }
+            let mut wanted: Vec<_> = self
+                .blocks
+                .keys()
+                .copied()
+                .filter(|&at| from(at) <= 2 && !self.held.contains_key(&at))
+                .collect();
+            while !wanted.is_empty() {
+                let at = self.draw(wanted.len());
+                self.admit(wanted.swap_remove(at));
+            }
+        }
+    }
+
+    /// The region held before an anchor joins and through every turn after.
+    const PINNED: (i32, i32) = (0, 0);
+
+    /// What first fit costs the static slots, the one pool the milestone's scenes cycle
+    /// (verification, the row on `Renderer::admit`): the walk `memory-m3` takes over
+    /// `field-500k`, in many orders of arrival, and a long wander over the same field. The
+    /// README states the figures. The greatest is of the orders drawn and bounds no other.
+    #[test]
+    #[cfg_attr(miri, ignore = "half a million placements, and no memory of its own to check")]
+    fn the_fields_walk_in_many_orders_reaches_a_quarter_above_the_static_slots_peak() {
+        const ORDERS: u64 = 10_000;
+        const BORDERS: u32 = 5_000;
+        let field = lactose_scene_gen::Field::field_500k();
+        let side = field.region.to_f64();
+        let mut blocks: BTreeMap<(i32, i32), u64> = BTreeMap::new();
+        for placement in field.placements().expect("the field") {
+            // The cook's cell rule (`tools/cook/README.md`), written from its statement. A
+            // moving instance is a row and no block's.
+            let at = placement.transform.translation;
+            let cell = |value: f64| (value / side).floor() as i32;
+            if !placement.moving {
+                *blocks.entry((cell(at.x.to_f64()), cell(at.z.to_f64()))).or_default() += 1;
+            }
+        }
+        assert_eq!((blocks.len(), blocks.values().sum::<u64>()), (144, 450_000));
+
+        // The join, then a closed square of sixteen borders, four a side.
+        let mut walk = vec![(-2, -2)];
+        for (x, z) in [(1, 0), (0, 1), (-1, 0), (0, -1)] {
+            for _ in 0..4 {
+                let (at_x, at_z) = walk[walk.len() - 1];
+                walk.push((at_x + x, at_z + z));
+            }
+        }
+        let mut reached = Vec::new();
+        for seed in 0..ORDERS {
+            let mut cycled = Cycled::new(&blocks, seed);
+            cycled.admit(PINNED);
+            for &cell in &walk {
+                cycled.enter(cell);
+            }
+            let counts = (cycled.admitted, cycled.released, cycled.most_held, cycled.held.len());
+            assert_eq!(counts, (102, 69, 36, 33), "seed {seed}");
+            assert_eq!(cycled.slots.counts().peak, 132_714, "seed {seed}: the same in every order");
+            reached.push(cycled.reached);
+        }
+        let least = reached.iter().min().copied().expect("an order");
+        let greatest = reached.iter().max().copied().expect("an order");
+        assert_eq!((least, greatest), (136_405, 165_909));
+
+        // The wander: one border a turn, to a cell of the field, in one order drawn.
+        let mut cycled = Cycled::new(&blocks, ORDERS);
+        cycled.admit(PINNED);
+        let mut at = walk[0];
+        cycled.enter(at);
+        for _ in 0..BORDERS {
+            loop {
+                let (x, z) = [(1, 0), (0, 1), (-1, 0), (0, -1)][cycled.draw(4)];
+                let next = (at.0 + x, at.1 + z);
+                if blocks.contains_key(&next) {
+                    at = next;
+                    break;
+                }
+            }
+            cycled.enter(at);
+        }
+        assert_eq!((cycled.slots.counts().peak, cycled.reached), (132_738, 161_479));
     }
 }
