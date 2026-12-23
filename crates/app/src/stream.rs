@@ -16,8 +16,8 @@ use std::time::Duration;
 use lactose_anim::{ClipLoader, SkeletonLoader, StateMachineLoader};
 use lactose_asset_api::{
     AssetCatalog, AssetFailure, AssetHandle, AssetId, AssetKind, AssetResidency, AssetSet,
-    AssetVersion, Budgets, ErasedLoader, HoldId, LoadPriority, PinnedTable, PublishedAssets,
-    Readiness, ResidencyStats, UntypedHandle, VersionTable,
+    AssetVersion, Budgets, ErasedLoader, HoldId, LoadPriority, MemoryBudget, PinnedTable,
+    PublishedAssets, Readiness, ResidencyStats, UntypedHandle, VersionTable,
 };
 use lactose_bundle::{Baseline, RegionLayout, RegionLayoutLoader};
 use lactose_core::{AllocTag, Error, ErrorKind, Result};
@@ -206,6 +206,18 @@ impl StreamBudget {
     /// session or a test keeps.
     pub const UNBOUNDED: Self =
         Self { regions: u32::MAX, region_bytes: [u64::MAX; AllocTag::COUNT], entering: u32::MAX };
+
+    /// What a binary gives a world one anchor streams (D194). 64 regions, over the 61 one
+    /// anchor has resident at a jump under `RegionPolicy`'s default, so it is refused none
+    /// unless it crosses a border or jumps again while a jump is under way: a region refused
+    /// then loads once the diffs of those that left have ended. 8 MiB of `AllocTag::Asset` a
+    /// region, a brake on a start and no bound on what a started load takes, and no other
+    /// tag, since no other follows the regions. One region a step.
+    pub const ONE_ANCHOR: Self = {
+        let mut region_bytes = [u64::MAX; AllocTag::COUNT];
+        region_bytes[AllocTag::Asset as usize] = 8 << 20;
+        Self { regions: 64, region_bytes, entering: 1 }
+    };
 }
 
 /// The live bytes the process's allocator charges to a tag: the binary's function over
@@ -278,6 +290,31 @@ impl StreamConfig {
     /// No budget, no probe, [`StreamPace::Free`].
     pub const UNBOUNDED: Self =
         Self { budget: StreamBudget::UNBOUNDED, probe: None, pace: StreamPace::Free };
+
+    /// Refuses a store's `budgets` a world of this configuration cannot run over: under
+    /// [`StreamPace::Lockstep`] a finite memory budget, since what a store has resident as a
+    /// load is accepted is the machine's timing, and so would its refusal be
+    /// (`README.md`, "Streaming", *What `Lockstep` asks of the store*). The window is allowed:
+    /// it refuses by a load's own size, and holds back the rest.
+    /// [`Headless::start`](crate::Headless::start) asks this, and so does whoever else makes a
+    /// store for a world: the server is handed its store and cannot.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidData`.
+    pub fn check_store(&self, budgets: Budgets) -> Result<()> {
+        if self.pace == StreamPace::Lockstep && budgets.memory != MemoryBudget::UNBOUNDED {
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "a `Lockstep` world's store has a memory budget of {} bytes: what it refuses \
+                     is the machine's timing",
+                    budgets.memory.resident_bytes
+                ),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// The store's priority for a region's holds, from the urgency the lifecycle reports for

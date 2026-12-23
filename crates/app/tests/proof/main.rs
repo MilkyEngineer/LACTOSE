@@ -10,6 +10,7 @@
 mod client;
 mod common;
 mod cross_section;
+mod one_anchor;
 #[path = "../packed.rs"]
 mod packed;
 mod registration;
