@@ -3193,7 +3193,7 @@ D175" names what holds it.
     `the_region_budget_refuses_by_tag` and
     `a_stores_refusal_is_reported_once_and_tried_again` record no hash under SOUR, and
     assert the value, the counter, the one report and the retry. The directory watch
-    (lane `watch`) mounts and retires in a running session and so runs under `Free`
+    (milestone 5) mounts and retires in a running session and so will run under `Free`
     alone. Criterion 4, criterion 5(a) and `collision-impl`'s recorded session run
     `Lockstep` within both preconditions.
 

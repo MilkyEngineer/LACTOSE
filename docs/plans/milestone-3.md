@@ -106,10 +106,10 @@ the ones this plan already knows a lane for, so that pass can cite it.
 | 136 | SILO's load call against section 5.1's 0.5 ms slice | `residency-design`, `residency-impl` | Whether the store slices the baseline's decode and the version hash. The baseline, a mesh pool and a texture measured against the slice |
 | 137 | Kinds a binary has no loader for | `residency-design` | Publication from the pack's index alone, an `asset-api` amendment (decision 5.11). Criterion 4 runs in a binary that links no renderer, so it is on that criterion's chain |
 | 138 | SILO bounds no loads in flight | `residency-impl`, then `budgets` | A bound in bytes on loads in flight, `LoadPriority` binding, and the peak of `AllocTag::Io` and `AllocTag::Asset` in `memory-m3` |
-| 139 | Mounted packs are never unmounted | `residency-impl`, `watch` | Unloading a version and retiring a pack with residency. The dev session's descriptor count under the watch loop |
-| 140 | Mount cost (D136) | `watch` | The mount's cost on Linux and Windows, in the watch loop's dev session |
+| 139 | Mounted packs are never unmounted | `residency-impl`; its second half re-gated to 5 | Unloading a version and retiring a pack with residency. The dev session's descriptor count waits for the watch loop (decision 5.19) |
+| 140 | Mount cost (D136) | Re-gated to 4 | The mount's cost on Linux and Windows, with the server, the first program there to mount a pack beside a world that steps (decision 5.19) |
 | 141 | Lookups wait behind long steps | `residency-design` | Lookups off the lock, or long steps split. No lane calls a lookup from a frame-critical worker before this merges |
-| 143 | The cooked pack set of a fresh process | `watch` | The watch leaves the store naming what a fresh process would, with no shadowed version named in between |
+| 143 | The cooked pack set of a fresh process | Re-gated to 5 | The watch leaves the store naming what a fresh process would, with no shadowed version named in between (decision 5.19) |
 | 144 | A region's current baseline | `stream-design`, `persist-stream`, `cook-region`, `stream-impl` | The cooked region layout: a region's baseline hash, seed and atlas cell. `app::load` runs migrate, rebase and bundle against it |
 | 145 | The lookup path's linearisation point | `stream-impl`, `measure-m3` | The lock's contention on the streaming scene, recorded in `region-cycle` |
 | 147 | A prediction world holds at most 64 fixed colliders | `collision-design`, `collision-impl`, `cook-collision`, then `budgets` | How cooked static scenery reaches a prediction world's solver outside the per-tick snapshot, and what replaces the bound (decision 5.12): for cooked scenery, the budget in cooked bytes and the cook's density rule (D174). `collision-impl` reads a slot over a mesh at the rule's limit, `cook-collision` holds the rule, and `budgets` sets the figures. Sections 9.4 and 10 change at `collision-design`'s merge |
@@ -192,7 +192,6 @@ a brief is written from: it names every lane whose merge a proof of the row requ
 | `persist-stream` | `lactose-persist`: the overlay against a streamed baseline, a section's asset table, residents' assets, the binds beside the index, and a region's load through migrate, rebase and bundle against its current baseline, `Loader::stage` then `Loader::bundle` (D175) | `stream-design`, `residency-impl` | Section 15.5's test, "unload and reload a region; persistent columns match", for each record kind. Golden bytes for the container's change. Rows 66, 144 and 159's half | 7 |
 | `stream-impl` | `lactose-sim` and `lactose-app`: the ring over the store, in the headless binary and in the client's local world, where a region's arrival and departure reach the GPU scene. With `reviewer-concurrency` | `persist-stream`, `cook-region`, `residency-impl`, `scene-impl` | Criterion 4. Rows 132 and 145. A region never enters `Simulated` before its set is published (section 14), by a test that delays one asset. A cooked region's block of `field-500k`, arriving through the store, equals byte for byte the block `lactose-scene-gen`'s builder makes of that region's placements for the same seed | 8 |
 | `io-measure` | The three IO rows, as measurements under the streaming scene. Small | `stream-impl` | Rows 127, 128 and 129, each with a ruling or a re-gate | 5 |
-| `watch` | The directory watch (D153's re-gate): `io`'s request, the store's follow, the cooker's part. Off every criterion's chain, and last in its queue | `residency-impl`, `cook-region` | Rows 139's second half, 140 and 143 | 7 |
 
 **Queue W, the world.** Criterion 5 waits for it.
 
@@ -225,10 +224,10 @@ a brief is written from: it names every lane whose merge a proof of the row requ
 |---|---|---|
 | R | `metal-core`, `metal-suite`, `metal-layer`, `metal-archive` | 36 |
 | G | `scene-design`, `scene-gen`, `cook-mesh`, `scene-impl`, `cull`, `lighting-design`, `lighting`, `skin`, `recovery`, `surface-dispatch` and its decision | 80 |
-| S | `residency-design`, `residency-impl`, `stream-design`, `cook-region`, `persist-stream`, `stream-impl`, `io-measure`, `watch` | 54 |
+| S | `residency-design`, `residency-impl`, `stream-design`, `cook-region`, `persist-stream`, `stream-impl`, `io-measure` | 47 |
 | W | `collision-design`, `collision-impl`, `cook-collision`, `terrain-design`, `terrain-impl`, `pose`, `anim-bytes`, `boom`, `characters-sim`, `client-stream`, `characters-picture` | 74 |
 | M | `measure-m3`, `budgets`, the exit | 23 |
-| | | 267 |
+| | | 260 |
 
 The longest chain is `scene-design`, `scene-impl`, `cull`, `lighting`, `terrain-impl`,
 `client-stream`, `characters-picture`, `measure-m3`, `budgets`, the exit: 80 runs one after
@@ -243,7 +242,7 @@ gains at most two. The second is `metal-core`, `metal-suite`, `metal-layer`: 30 
 `recovery`, `client-stream` and `measure-m3` wait for, and `client-stream` cannot start before run
 41 of the first. The third is `residency-design`, `residency-impl`, `persist-stream`, `stream-impl`.
 `stream-design` waits for two facades, so `scene-design` and `residency-design` are briefed
-first. `watch`, `io-measure`, `boom`, `metal-archive` and `surface-dispatch` are on no criterion's
+first. `io-measure`, `boom`, `metal-archive` and `surface-dispatch` are on no criterion's
 chain, and the coordinator fills free slots with them.
 
 **The static block is a builder's in `lactose-scene-gen`, and `cook-region` stays off `cull`'s
@@ -297,7 +296,7 @@ since the picture registers the walk the simulation's lane writes. What would ch
 track where there are two when `terrain-impl` merges, which leaves the count and puts all three
 lanes on the chain.
 
-**The floor against what milestone 2 spent.** 267 is a floor, by the conventions' model.
+**The floor against what milestone 2 spent.** 260 is a floor, by the conventions' model.
 Milestone 2's plan counted the same way: 186 runs over 24 lanes and about 23 of documents, "about
 200", and "about 240 if a third of the lanes take four or five" rounds
 (`docs/plans/milestone-2.md`, section 3). Its record stood at about 485 on 8 December 2026, with
@@ -994,6 +993,13 @@ change it: nothing this plan foresees.
 rebase drops is logged and discarded. The streaming pack writer (`crates/asset/README.md`) to
 milestone 5: `field-500k`'s pack fits in memory. Block-compressed textures and a mesh simplifier
 to milestone 5. The hold at a region boundary stays milestone 4's.
+
+The directory watch to milestone 5, by the owner on 23 December 2026, when its lane `watch` was
+about to be briefed; queue S held it at 7 runs. It is on no criterion's chain. No program mounts a
+pack after its start, scenes are generated and cooked whole, and a session keeps the layout and the
+baselines it started with (D175), so nobody would yet use what it shows. Milestone 4 would open the
+client's half again, since a hot reload is coordinated by the server (architecture section 8.2).
+Rows 139's second half and 143 go with it. Row 140's figures on Linux and Windows go to milestone 4.
 
 **5.20 Milestone 2's open numbers, and what this plan does on either side of each.**
 

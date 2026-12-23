@@ -1064,9 +1064,10 @@ Which packs a fresh process mounts, and in which order, is `lactose-asset`'s rul
 directly in a cooked directory whose names end in `.pack`, in byte order of the names, a
 later name naming the version where two packs hold one asset. So a team orders the packs
 it cooks by naming them (`00-base.pack`, `10-dlc.pack`, `90-patch.pack`), and a re-cook
-that writes its pack at the same path keeps its name's rank in the order. Milestone 3's
+that writes its pack at the same path keeps its name's rank in the order. Milestone 5's
 directory watch must leave the store naming what a fresh process mounting the set would
-name, with no version the set shadows named in between; how is milestone 3's to decide (D153).
+name, with no version the set shadows named in between; how is milestone 5's to decide (D170's
+addendum of 23 December 2026).
 
 ## Determinism
 
@@ -1156,7 +1157,7 @@ the SPIR-V and MSL of two hosts, and loads the macOS host's metallibs.
   constants' types, which the format carries as lengths. The Metal buffer indices are
   checked, not carried: the push block at `[[buffer(0)]]` and the heap at `[[buffer(1)]]`.
 - A processor registry and a choice of processor by anything but the `.gltf` ending.
-- Incremental cooks, a cache, and the directory watch of milestone 3 (D153).
+- Incremental cooks, a cache, and the directory watch of milestone 5.
 
 ## Proof for milestone 3
 

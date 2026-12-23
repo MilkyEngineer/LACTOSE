@@ -11811,6 +11811,21 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
   the previous placement, sized at 0.125 ms with the GPU kept at work; a filler read to overlap a
   frame, which is no reading; the stand-in's GPU read to slow while it waits for the host, which
   brings the fillers to criterion 2's loop.
+- Addendum (the owner's two answers; 23 December 2026): *the directory watch goes to milestone 5,
+  and a mount's cost on Linux and Windows to milestone 4.* D153 had sent the watch, its dev
+  session and that figure to milestone 3. The lane was off every criterion's chain and last in its
+  queue, and its draft found no user for it: no program mounts a pack after its start, scenes are
+  generated and cooked whole, and a session keeps the layout and the baselines it started with
+  (D175). Milestone 4 would open the client's half again, since a hot reload is coordinated by the
+  server (section 8.2). The mount's cost no longer waits for the watch: D173 took lookups off the
+  store's lock, so the figure decides nothing before a server on x86-64 mounts a pack beside a
+  world that steps. What the watch owes stays as D147 and D173 word it: the store left naming what
+  a fresh process would, with no shadowed version named in between, and the primitive that
+  replaces a set of packs, if it needs one. `Store::retire` takes every pack mounted from a path,
+  so a pack cooked again at its own path cannot be replaced by a mount and a retirement. Rules out
+  a watch in milestone 3 in a smaller form, by a poll of the packs' trailers. Replaced: D153's
+  *Re-gated*, in the watch, its dev session and the mount's cost alone; the plan's row `watch`,
+  and its count of runs.
 
 **D171. `lactose-rhi-metal` without a window, and its device tests in the Metal step of `cargo xtask gpu`** (§3, §12.1, §20, §21, `lactose-rhi-metal`, `lactose-rhi-api`, `tools/xtask`, `crate-tiers.toml`, `tools/xtask/ci-policy.toml`, `.github/workflows/nightly.yml`)
 - Why: the milestone 3 plan's lane `metal-core`, under its decisions 5.16, 5.18 and 5.20, D158

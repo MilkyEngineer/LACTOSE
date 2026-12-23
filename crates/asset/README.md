@@ -62,7 +62,7 @@ the lock), and what `Mount` and `Settled` hold.
 | A boundary world (architecture section 8.2) | Exact versions only; reads that touch no store, no lock and no atomic | `dyn PublishedAssets`; `PinnedTable`, which owns its assets and outlives the store |
 | Code outside the boundary (the renderer and presentation, milestone 2) | The newest version of an asset by typed reference; to see a reload by asking again, and to know when asking again can matter | `dyn AssetCatalog::newest_typed`, `generation` |
 | `app` at milestone 3, with residency (D173) | The same, and: a region's set kept resident at a priority that follows its anchor, and let go when the region unloads; the set's table already pinned, so that no unloading comes between resolving and pinning; the assets as one slice for the renderer; the steps made off a frame that has a deadline; a budget's refusal as a value and a counter | `AssetResidency::hold`, `pinned`, `release`, `set_budgets`, `stats`; `PinnedTable::handles`; `tests/sketch.rs` section 3, which replaces the row above's calls with these and shows the steps made from a `Background` task. "Residency" below |
-| The watch loop (milestone 3, lane `watch`) | A replaced pack out of the mount order, its descriptor closed and its index freed; superseded versions out of memory | `Store::retire`; a hold keeps the current version only; `AssetResidency::unload` for a version a request claimed. `tests/sketch.rs` section 7. The call that replaces a set of packs in one step is that lane's |
+| The watch loop (milestone 5) | A replaced pack out of the mount order, its descriptor closed and its index freed; superseded versions out of memory | `Store::retire`; a hold keeps the current version only; `AssetResidency::unload` for a version a request claimed. `tests/sketch.rs` section 7. The call that replaces a set of packs in one step is the watch's |
 | A client or a replay (milestone 4) | A table it was given, loaded by exact version, whichever pack holds each version, however many newer packs are mounted | `request(id, version)` searches every mounted pack; `PinnedTable::pin` |
 | RICOTTA (`tools/cook`), the milestone 1 skeleton | A writer for the file the store mounts, so that the cooker states no frame rule and no index layout; the version each asset was recorded under; a repeated ID reported; the baseline's name, ID and bytes, the name for its collision report over every name it publishes; a way for its output to reach a running store | `PackBuilder`, `Storage`, `RegionBaseline::name` and `RegionBaseline::cook`; the bytes written whole with `Io::replace`; "The pack format" and "Mounting" below. The cooker is a leaf crate and may name this one |
 | The dev loop (architecture section 18) | A newly cooked pack visible in a running store without a restart and without the caller listing what changed; a restart that reads no payload it does not need | `Store::mount`: the store reloads what it follows, and a mount reads a pack's tail only |
@@ -842,9 +842,9 @@ new one with the old. The cooker does not keep cooked packs apart:
 `pack_set` names, where two packs hold one asset, the version of the pack whose name sorts
 last (D147), and `tools/cook/README.md`, "The cooked pack set", orders a base, its additions
 and a patch so. Replacing a set of overlapping packs one mount and one retirement at a time
-can name, between two calls, a version the new set shadows; so `watch`, which owes the
-replacement, may need a primitive here that replaces a set of packs in one step, and row 139
-owes that decision.
+can name, between two calls, a version the new set shadows; so the directory watch, which
+owes the replacement at milestone 5, may need a primitive here that replaces a set of packs
+in one step, and row 139 owes that decision.
 
 **What holds these rules.** Each rule's test, and the mutation it was shown to catch in a
 scratch copy (lane `residency-impl`).
@@ -926,13 +926,13 @@ Everything is at target `silo` (`LOG_TARGET`), the store's codename (architectur
 - **The budgets' numbers.** The store applies whatever `set_budgets` gives it, unbounded
   until then; the numbers and their file are lane `budgets`' (milestone 3), from row 138's
   peaks.
-- **Watching a directory** for the cooker's output (milestone 3, with the `io` request
+- **Watching a directory** for the cooker's output (milestone 5, with the `io` request
   `crates/io/README.md` names). Until then whoever knows the cooker ran calls `mount`.
   The watch must leave the store naming what a fresh process mounting the cooked pack
   set ("Mounting") would name, with no version the set shadows named in between; how is
-  milestone 3's to decide (D147, D153).
+  milestone 5's to decide (D147, D170's addendum of 23 December 2026).
 - **Replacing a set of packs in one step, and merging packs.** `Store::retire` takes one
-  path's packs out ("Residency" above); whether `watch` needs a set replaced with no
+  path's packs out ("Residency" above); whether the watch needs a set replaced with no
   shadowed version named in between is row 139's. Nothing merges packs.
 - **A streaming pack writer**, for a pack that does not fit in memory (milestone 5, with
   `io`'s appending writer). The index carries explicit offsets so that it needs no new
