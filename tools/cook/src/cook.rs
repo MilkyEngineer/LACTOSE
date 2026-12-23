@@ -9,7 +9,8 @@ use std::task::{Context, Poll, Waker};
 
 use lactose_asset::{PackBuilder, Storage};
 use lactose_asset_api::{
-    Asset, AssetId, AssetKind, AssetRef, AssetVersion, CookedAsset, CookedHeader, Loader, Processor,
+    Asset, AssetId, AssetKind, AssetRef, AssetVersion, CookedAsset, CookedHeader, IoBudget, Loader,
+    Processor,
 };
 use lactose_core::{Error, ErrorKind, Result};
 use lactose_io::{EntryKind, Io};
@@ -96,8 +97,11 @@ pub struct Published {
 /// name below `sources` that is not UTF-8, for a source the processor or the shader checks
 /// refuse (the message starts with the source's path below `sources`, then names the node
 /// or the entry point), for a link module with no shader beside it, and for two names
-/// that hash to one ID or a name that hashes to `AssetId::NONE`, and for assets whose
-/// dependencies form a cycle; `Unsupported` for a `.glb` file, an entry that is neither a
+/// that hash to one ID or a name that hashes to `AssetId::NONE`, for assets whose
+/// dependencies form a cycle, for a region's collision over
+/// `lactose_physics_api::REGION_COLLISION_BYTES`, and for any asset of more cooked bytes than
+/// `IoBudget::STREAMED` has in flight, which a store under that budget never loads;
+/// `Unsupported` for a `.glb` file, an entry that is neither a
 /// file nor a directory (a symbolic link among them), and a source a mesh's reading refuses
 /// so, a JPEG image among them; `NotFound` if `sources` holds no `.gltf` and no shader
 /// source, a shader source and `shaders` is `None`, or a source's URI, or a scene source's
@@ -144,6 +148,7 @@ pub async fn cook(
                     header: CookedHeader::new(SHADER_KIND, COOKED_SHADER_VERSION, []),
                     bytes,
                 };
+                fits(&cooked.name, &asset).map_err(at(&source.path))?;
                 assets.push((cooked.name, asset, Some((cooked.shader.code, whole))));
             }
         }
@@ -269,10 +274,14 @@ async fn gltf_assets(read: Sources<'_>, listed: &Listed) -> Result<Vec<(String, 
         if !Geometry::names_a_mesh(&bytes).map_err(at(path))? {
             let cooked = SkeletonProcessor.process(&bytes).map_err(at(path))?;
             let name = format!("{}{SKELETON}", path.strip_suffix(SOURCE).expect("a source"));
+            fits(&name, &cooked).map_err(at(path))?;
             assets.push((name, cooked));
             continue;
         }
         let source = mesh_source(read, &listed.files, path, &bytes).await.map_err(at(path))?;
+        for (name, cooked) in &source.assets {
+            fits(name, cooked).map_err(at(path))?;
+        }
         assets.extend(source.assets);
         textures.extend(source.textures.into_iter().map(|request| (request.name(), request)));
     }
@@ -281,6 +290,7 @@ async fn gltf_assets(read: Sources<'_>, listed: &Listed) -> Result<Vec<(String, 
             read_listed(read, &listed.files, &request.image).await.map_err(at(&request.image))?;
         let texture = texture::texture(&bytes, request.format).map_err(at(&request.image))?;
         let cooked = checked(TextureLoader, &texture, texture.encode(), [])?;
+        fits(&name, &cooked).map_err(at(&request.image))?;
         assets.push((name, cooked));
     }
     Ok(assets)
@@ -321,7 +331,26 @@ async fn scene_assets(
         }
         None => None,
     };
-    region::cook(&scene, &meshes, heights.as_ref()).map_err(at(path))
+    let cooked = region::cook(&scene, &meshes, heights.as_ref()).map_err(at(path))?;
+    for (name, cooked) in &cooked {
+        fits(name, cooked).map_err(at(path))?;
+    }
+    Ok(cooked)
+}
+
+/// Refuses `cooked`, the asset `name`, if it is of more cooked bytes than a store under
+/// `IoBudget::STREAMED` has in flight: that store refuses each load of it. The bytes are the
+/// ones the store counts, a version's size, whatever length the pack compresses them to.
+fn fits(name: &str, cooked: &CookedAsset) -> Result<()> {
+    let window = IoBudget::STREAMED.in_flight_bytes;
+    let size = cooked.bytes.len() as u64;
+    if size > window {
+        return Err(invalid(format!(
+            "`{name}` is {size} cooked bytes, where a store has at most {window} in flight and \
+             so loads no larger asset"
+        )));
+    }
+    Ok(())
 }
 
 /// The assets of a source that names a mesh, and the textures its materials use.
@@ -698,6 +727,22 @@ fn claim(claimed: &mut BTreeMap<AssetId, String>, name: &str) -> Result<AssetId>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An asset of the window's cooked bytes is written, and one of a byte more is refused
+    /// naming the asset and both figures.
+    #[test]
+    fn an_asset_of_the_window_fits_and_one_a_byte_over_does_not() {
+        let window = usize::try_from(IoBudget::STREAMED.in_flight_bytes).unwrap();
+        let asset = |size| CookedAsset::new::<lactose_renderer::Texture>(vec![0; size], []);
+        fits("sky.srgb.texture", &asset(window)).unwrap();
+        let error = fits("sky.srgb.texture", &asset(window + 1)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        let says = format!(
+            "`sky.srgb.texture` is {} cooked bytes, where a store has at most {window} in flight",
+            window + 1
+        );
+        assert!(error.message().starts_with(&says), "{error}");
+    }
 
     #[test]
     fn a_name_is_claimed_once() {

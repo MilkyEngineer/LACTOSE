@@ -1,6 +1,7 @@
 //! The count the cook's density rule refuses a region's collision by (D174; the milestone 3
 //! plan's decision 5.12; `README.md`, "A region's collision", the count), with the rule's two
-//! figures. It is beside [`MeshSource::validate`] and not in it, so that the cook and the
+//! figures and the cook's bound on the same mesh's bytes. The count is beside
+//! [`MeshSource::validate`] and not in it, so that the cook and the
 //! solver's test in `lactose-physics-rapier` read one count and one pair of figures. Nothing a
 //! world runs calls it or reads a figure: no loader, no bind, no `validate` and no `encode`.
 //! It counts and refuses nothing. Its caller gives it the limit, so that it can stop at the
@@ -15,13 +16,20 @@ use crate::collision::MeshSource;
 
 /// The edge of the cube the cook's density rule places anywhere, in metres: 1.25, which
 /// holds what a body whose box is up to 1 m across reaches on Rapier. A figure of the cook's
-/// rule, provisional, and `budgets`' to set; nothing a world runs reads it.
+/// rule (D194); nothing a world runs reads it.
 pub const DENSITY_EDGE: Scalar = Scalar::from_f64(1.25);
 
 /// The most triangles' bounding boxes the cook's density rule lets a cube of edge
 /// [`DENSITY_EDGE`] meet: 32, the greatest count of a flat sheet of 0.5 m cells. A figure of
-/// the cook's rule, provisional, and `budgets`' to set; nothing a world runs reads it.
+/// the cook's rule (D194); nothing a world runs reads it.
 pub const DENSITY_LIMIT: u32 = 32;
+
+/// The most cooked bytes a region's collision has: 1 MiB (D194). The cook refuses a longer
+/// one, and a binary sets it as
+/// [`PhysicsConfig::region_collision_bytes`](crate::PhysicsConfig::region_collision_bytes),
+/// so no mesh a pack holds is one a bind refuses. It holds the sheet of 1 m cells of a region
+/// 128 m a side, 792,640 bytes, and about 10,000 triangles of scenery.
+pub const REGION_COLLISION_BYTES: u64 = 1 << 20;
 
 /// What [`density_count`] finds of a mesh.
 #[derive(Clone, Copy, PartialEq, Debug)]

@@ -372,7 +372,7 @@ leaves to this backend:
   0.02 to 0.035 or to 0.05, or with `DENSITY_EDGE` set to 1.22 m or to 0.875 m, the sheet's
   cells following it, the sheet still counts 18, a ball on one of its vertices holds 32, and
   the test fails. The test makes the cook's call, with `DENSITY_LIMIT`. The two figures are
-  provisional, and `budgets` sets them.
+  D194's.
 - **`structure_hash`** is `xxh64`, seed zero, of the `TriMesh`'s postcard encoding at the
   pin (`parry3d-f64` 0.31.1 with its `serde-serialize` feature), taken once at the build:
   the `Bvh` first, its nodes in storage order (each wide node's two halves, a node's
@@ -396,7 +396,7 @@ leaves to this backend:
   limit of the cook's density rule, 32 triangles' bounding boxes in a cube of edge
   1.25 m: fifty balls of radius 0.5 m at rest on a flat sheet at 0.5 m, which is at that
   limit, beside the same balls on a primitive (the milestone 3 plan's row
-  `collision-impl`). `budgets` sets the rule's two figures from that reading; the rule
+  `collision-impl`). D194 kept the rule's two figures from that reading; the rule
   is the cook's and its count `lactose-physics-api`'s, and the reading needs no count.
 
   On an Apple M1, in release (`--release`), at load
@@ -413,35 +413,34 @@ leaves to this backend:
   | 524,288 | 12,607,552 | 92,299,576 | 7.32 | 193.07 ms | 0.368 µs | 2.7 and 2.9 µs |
   | 1,048,352 | 25,195,264 | 184,545,016 | 7.32 | 392.69 ms | 0.375 µs | 3.0 and 3.2 µs |
 
-  About 7.3 host bytes a cooked byte, and 0.27 to 0.38 µs a triangle to build. No figure
-  is budgeted yet, so the largest mesh is the probe's largest; its free took 3.2 µs at the
-  most here, and the free on linux-x64 and windows-x64 is not measured yet. The take's
-  reading, three runs in release at load averages of 13 to 18 on the M1's eight cores,
-  which is not quiet, so a quiet reading may be under these figures: the balls settle and
-  are all awake from tick 11 to tick 32 and all asleep from tick 33, and the ring is full
-  from the first take. On the sheet, 3,200 triangles, each ball holds 32 manifolds, the
-  rule's limit, and 6 contact points: 1,600 manifolds and 300 points in 50 pairs, and
-  408,369 snapshot bytes. Awake, a take's median was 87.5, 103.6 and 83.6 µs and a step's
-  103.7, 151.6 and 99.6 µs; asleep, a take's 44.6, 44.2 and 44.5 µs and a step's 8.1, 7.7
-  and 8.0 µs. On a cuboid floor, 50 manifolds and 50 points, 95,991 bytes: awake, a take's
-  median 17.4, 16.6 and 16.5 µs and a step's 37.7, 37.7 and 37.5 µs; asleep, 16.0, 15.2
-  and 15.9 µs and 6.5, 6.4 and 6.7 µs. A first set at load averages of 38.20, 23.16 and
-  19.69 read an awake take of 100.1 to 105.8 µs on the sheet and 19.0 to 21.6 µs on the
-  floor, and a later set at 8.26, 6.47 and 9.84 one of 85.9, 85.9 and 88.5 µs on the sheet
-  and 16.3, 16.8 and 15.9 µs on the floor. So a slot's take over a sheet at the rule's
-  limit, while the balls are awake, is a median take of 84 to 104 µs at loads 8 to 18, and
-  100 to 106 at 38, none of them quiet, against architecture section 22's 100 µs: a
-  finding for `budgets`, which owes a quiet re-read, and the manifolds and not the contact
-  points carry it: 32 times the floor's manifolds and 6 times its points cost 5 to 6 times
-  its take. One write of the backend's bytes took at the median 195.8 to 208.5 µs awake
-  and 180.4 to 181.7 µs asleep on the sheet, 408,369 bytes, against 50.9 to 51.8 µs and
-  50.9 to 51.2 µs on the floor, 95,991 bytes: the gap follows the bytes, which the sheet's
-  1,600 manifolds against the floor's 50 make, a note for `budgets`. While a collision is
-  bound the write also clones the collider set once for the stand-in's slot, which shares
-  the mesh, so the clone costs about the same on both scenes: the later set timed one
-  clone a tick, 0.88 µs at the median on the sheet and 1.00 µs on the floor in each of its
-  three runs, under 1% of the write. A prediction slot is a copy (D143) and writes no
-  bytes.
+  About 7.3 host bytes a cooked byte, and 0.27 to 0.38 µs a triangle to build. The figure
+  budgeted is `REGION_COLLISION_BYTES` (D194), between the table's second row and its
+  third, and the largest mesh is the probe's largest; its free took 3.2 µs at the most here,
+  and the free on linux-x64 and windows-x64 is not measured yet. The take's reading, three runs
+  in release at load averages of 13 to 18 on the M1's eight cores, which is not quiet, so a
+  quiet reading may be under these figures: the balls settle and are all awake from tick 11 to
+  tick 32 and all asleep from tick 33, and the ring is full from the first take. On the sheet,
+  3,200 triangles, each ball holds 32 manifolds, the rule's limit, and 6 contact points: 1,600
+  manifolds and 300 points in 50 pairs, and 408,369 snapshot bytes. Awake, a take's median was
+  87.5, 103.6 and 83.6 µs and a step's 103.7, 151.6 and 99.6 µs; asleep, a take's 44.6, 44.2
+  and 44.5 µs and a step's 8.1, 7.7 and 8.0 µs. On a cuboid floor, 50 manifolds and 50 points,
+  95,991 bytes: awake, a take's median 17.4, 16.6 and 16.5 µs and a step's 37.7, 37.7 and 37.5
+  µs; asleep, 16.0, 15.2 and 15.9 µs and 6.5, 6.4 and 6.7 µs. A first set at load averages of
+  38.20, 23.16 and 19.69 read an awake take of 100.1 to 105.8 µs on the sheet and 19.0 to 21.6
+  µs on the floor, and a later set at 8.26, 6.47 and 9.84 one of 85.9, 85.9 and 88.5 µs on the
+  sheet and 16.3, 16.8 and 15.9 µs on the floor. So a slot's take over a sheet at the rule's
+  limit, while the balls are awake, is a median take of 84 to 104 µs at loads 8 to 18, and 100
+  to 106 at 38, none of them quiet, against architecture section 22's 100 µs: a finding whose
+  quiet re-read is a row of `docs/verification.md` (D194), and the manifolds and not the
+  contact points carry it: 32 times the floor's manifolds and 6 times its points cost 5 to 6
+  times its take. One write of the backend's bytes took at the median 195.8 to 208.5 µs awake
+  and 180.4 to 181.7 µs asleep on the sheet, 408,369 bytes, against 50.9 to 51.8 µs and 50.9 to
+  51.2 µs on the floor, 95,991 bytes: the gap follows the bytes, which the sheet's 1,600
+  manifolds against the floor's 50 make. While a collision is bound the write also clones the
+  collider set once for the stand-in's slot, which shares the mesh, so the clone costs about
+  the same on both scenes: the later set timed one clone a tick, 0.88 µs at the median on the
+  sheet and 1.00 µs on the floor in each of its three runs, under 1% of the write. A prediction
+  slot is a copy (D143) and writes no bytes.
 
   The concurrency review's earlier probe (one flat grid a row, built and dropped on a
   performance core of an Apple M1 at a load average of about 20):

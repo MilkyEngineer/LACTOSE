@@ -19,11 +19,13 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
+
 use crate::common;
 
 use common::{Env, Gltf, image, median_us, version_of};
-use lactose_asset_api::Loader as _;
-use lactose_cook::cook;
+use lactose_asset_api::{IoBudget, Loader as _};
+use lactose_cook::{cook, cook_in_memory};
 use lactose_core::{Error, ErrorKind};
 use lactose_renderer::{Texture, TextureFormat, TextureLoader};
 use serde_json::json;
@@ -146,6 +148,43 @@ fn resized(width: u32, height: u32) -> Vec<u8> {
     let crc = crc32(&png[12..29]);
     png[29..33].copy_from_slice(&crc.to_be_bytes());
     png
+}
+
+/// A PNG of one colour, `side` texels a side: a few kilobytes, whatever it cooks to.
+fn one_colour(side: u32) -> Vec<u8> {
+    let mut png = Vec::new();
+    let mut encoder = png::Encoder::new(&mut png, side, side);
+    encoder.set_color(png::ColorType::Rgba);
+    let mut writer = encoder.write_header().unwrap();
+    writer.write_image_data(&vec![255; 4 * (side * side) as usize]).unwrap();
+    writer.finish().unwrap();
+    png
+}
+
+/// An asset whose cooked bytes pass the window a store has in flight is refused by both
+/// entries, naming the source and both figures, whatever its source weighs: a square of 2,048
+/// texels with its mips, from a file a hundredth of the window. The unit test in `src/cook.rs`
+/// holds the figure to the byte.
+#[test]
+fn an_asset_over_the_stores_window_is_refused() {
+    let window = IoBudget::STREAMED.in_flight_bytes;
+    let image = one_colour(2048);
+    assert!((image.len() as u64) < window / 100, "{} bytes", image.len());
+    let texels: u64 = (0..12).map(|mip| (2048_u64 >> mip).pow(2)).sum();
+    let env = Env::new("over-the-window");
+    let error = refused_image(&env, "over", image.clone());
+    assert_eq!(error.kind(), ErrorKind::InvalidData, "{error}");
+    let says = format!(
+        "rgba8.png: `rgba8.linear.texture` is {} cooked bytes, where a store has at most \
+         {window} in flight",
+        20 + 4 * texels
+    );
+    assert!(error.message().starts_with(&says), "{error}");
+
+    let mut files: BTreeMap<String, Vec<u8>> = textured().into_iter().collect();
+    files.insert("rgba8.png".to_owned(), image);
+    let held = cook_in_memory(&files).unwrap_err();
+    assert_eq!((held.kind(), held.message()), (error.kind(), error.message()));
 }
 
 /// `rgba8.png` with its zlib stream's Adler-32 changed and its `IDAT` chunk's CRC written

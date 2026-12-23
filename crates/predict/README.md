@@ -235,45 +235,41 @@ step and rebuilds the world there ("Reconciliation" below).
   correction's re-take of slot *k*, "Reconciliation" below) keeps `None` when it had
   none: the physics was not restored to that tick, and a snapshot taken then would hold
   the present's solver state under an older tick.
-- `Ring::bytes()` and `slot_bytes(tick)` report the world snapshot's, the physics
-  snapshot's and the record's bytes. The physics part is what the backend would write of
-  the world the slot holds, not what the slot holds: the first call for a slot encodes its
-  copy once, the cost of one backend write, and later calls cost nothing more; nothing that
-  ships calls them. What a slot holds in memory is counted under `lactose-core`'s tagged
-  allocator (`crates/physics-rapier/tests/memory.rs`).
-  The budget is 100 µs for the world snapshot and the physics snapshot of one slot (section
-  22), and a prediction world holds at most 64 fixed colliders and proxies together as rows
-  (D139, architecture section 10), a content rule nothing here enforces. A region's cooked
-  scenery is not among them: it is the region's collision, of which a slot holds one `Arc`
-  clone and one fixed collider's state and no vertex, triangle or node, and whose size is
-  bounded by `PhysicsConfig::region_collision_bytes` (D174). What a slot holds of the
-  bodies' contacts against it is not fixed: it grows with the triangles within the
-  bodies' reach, about one manifold a triangle, as the step does, so a slot's take over a
-  finely cut mesh is a cost the 100 µs budget has not been measured against
-  (`crates/physics-api/README.md`, "A region's collision", what a bound collision costs),
-  and the density is bounded at the cook and by nothing here: the cook's density rule
-  refuses a region's collision of which a cube of edge 1.25 m, placed anywhere, meets more
-  than 32 triangles' bounding boxes. Lane `cook-collision` holds the rule, and its two
-  figures are provisional until `budgets` sets them. The rule bounds a body's share and
-  not a world's, so what a slot over a mesh is held to is `budgets`' to state from the
-  reading of a slot's take over a mesh at the rule's limit (`lactose-physics-rapier`'s
-  README, the measurements: on an M1, in release, fifty balls awake on a sheet at the
-  limit had a median take of 84 to 104 µs at loads 8 to 18, and 100 to 106 at 38, and
-  asleep 44.2 to 44.6 µs; no load was quiet, and a quiet reading may be under these). On a quiet
-  Apple M1 the slot of the spike's thrown scene at the bound of 64, its physics part as the
-  backend's bytes,
-  took 140.8 µs to snapshot, 135.2 µs of it the physics snapshot, and 193.0 µs to restore
-  (the byte form's first quiet window,
-  `1d8042e:docs/results/prediction-slot-apple-m1-2026-11-15.md`): over the budget. The
-  physics part of a slot is therefore a copy the backend makes (D143). Taken into a full ring,
-  each part's eviction inside its timer, the copied slot took 90.0 µs to snapshot, the sum of
-  its parts' medians over 200 rounds, and 76.5 µs to restore, the median of 200 rounds, in the
-  second quiet window
-  (`docs/results/prediction-slot-apple-m1-2026-11-15.md` at `c50b688`): criterion 5 is met.
-  `crates/predict/tests/cost.rs` times `World::snapshot` and `physics_api::snapshot` with the
-  physics test backend, for fifty claimed dynamic bodies plus 0 to 10,000 statics, and says
-  nothing of Rapier's cost. No signature holds a snapshot
-  and the slot is private, so what a slot holds changes nothing here.
+- `Ring::bytes()` and `slot_bytes(tick)` report the world snapshot's, the physics snapshot's
+  and the record's bytes. The physics part is what the backend would write of the world the
+  slot holds, not what the slot holds: the first call for a slot encodes its copy once, the
+  cost of one backend write, and later calls cost nothing more; nothing that ships calls them.
+  What a slot holds in memory is counted under `lactose-core`'s tagged allocator
+  (`crates/physics-rapier/tests/memory.rs`). The budget is 100 µs for the world snapshot and
+  the physics snapshot of one slot (section 22), and a prediction world holds at most 64 fixed
+  colliders and proxies together as rows (D139, architecture section 10), a content rule
+  nothing here enforces. A region's cooked scenery is not among them: it is the region's
+  collision, of which a slot holds one `Arc` clone and one fixed collider's state and no
+  vertex, triangle or node, and whose size is bounded by
+  `PhysicsConfig::region_collision_bytes` (D174). What a slot holds of the bodies' contacts
+  against it is not fixed: it grows with the triangles within the bodies' reach, about one
+  manifold a triangle, as the step does, so a slot's take over a finely cut mesh is a cost the
+  100 µs budget has not been measured against (`crates/physics-api/README.md`, "A region's
+  collision", what a bound collision costs), and the density is bounded at the cook and by
+  nothing here: the cook's density rule refuses a region's collision of which a cube of edge
+  1.25 m, placed anywhere, meets more than 32 triangles' bounding boxes. The cook holds the
+  rule, and its two figures are D194's. The rule bounds a body's share and not a world's, and
+  what a slot over a mesh is held to is a row of `docs/verification.md`, from the reading of a
+  slot's take over a mesh at the rule's limit (`lactose-physics-rapier`'s README, the
+  measurements: on an M1, in release, fifty balls awake on a sheet at the limit had a median
+  take of 84 to 104 µs at loads 8 to 18, and 100 to 106 at 38, and asleep 44.2 to 44.6 µs; no
+  load was quiet, and a quiet reading may be under these). On a quiet Apple M1 the slot of the
+  spike's thrown scene at the bound of 64, its physics part as the backend's bytes, took 140.8
+  µs to snapshot, 135.2 µs of it the physics snapshot, and 193.0 µs to restore (the byte form's
+  first quiet window, `1d8042e:docs/results/prediction-slot-apple-m1-2026-11-15.md`): over the
+  budget. The physics part of a slot is therefore a copy the backend makes (D143). Taken into a
+  full ring, each part's eviction inside its timer, the copied slot took 90.0 µs to snapshot,
+  the sum of its parts' medians over 200 rounds, and 76.5 µs to restore, the median of 200
+  rounds, in the second quiet window (`docs/results/prediction-slot-apple-m1-2026-11-15.md` at
+  `c50b688`): criterion 5 is met. `crates/predict/tests/cost.rs` times `World::snapshot` and
+  `physics_api::snapshot` with the physics test backend, for fifty claimed dynamic bodies plus
+  0 to 10,000 statics, and says nothing of Rapier's cost. No signature holds a snapshot and the
+  slot is private, so what a slot holds changes nothing here.
 
 **The hook** (architecture sections 6, 9.2 and 9.4; `crates/sim/README.md`, "The input
 sync point"; `crates/net-api/README.md`, "The staged frame")
