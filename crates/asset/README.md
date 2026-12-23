@@ -272,9 +272,9 @@ is this crate's (D136), written by `PackBuilder` alone and read by `Store::mount
   | `Io` | Anything else the open or a read reports: permissions, a directory at `path` |
   | `Cancelled` | The pool has stopped |
 
-- Nothing is unmounted. Every mounted pack holds one descriptor and its decoded index
-  until the last handle to the store is dropped, because an exact-version request may
-  name any version any mounted pack holds.
+- A mounted pack stays until `Store::retire` names its path ("Retiring a pack") or the last
+  handle to the store is dropped. It holds one descriptor and its decoded index until then,
+  because an exact-version request may name any version any mounted pack holds.
 - **The cooked pack set** of a fresh process in a cooked directory is every regular file
   directly in it whose name ends in `.pack`, mounted in ascending byte order of the
   names: `Io::read_dir`'s order, `OsStr`'s, the names' bytes on Unix and their WTF-8
@@ -836,7 +836,9 @@ is `NotFound` once it is unloaded. The pack's descriptor closes, and its decoded
 freed, when the last read on it has ended. `NotFound` if no pack is mounted from `path`,
 which a mount still in flight is not; nothing changes then. The step's cost follows the
 retired packs' indexes, as a mount's follows the mounted one's. One pack is replaced by
-mounting the new one and then retiring the old. The cooker does not keep cooked packs apart:
+one at another path by mounting the new one and then retiring the old. A pack written again at
+its own path is not replaced so: the retirement takes every pack mounted from that path, the
+new one with the old. The cooker does not keep cooked packs apart:
 `pack_set` names, where two packs hold one asset, the version of the pack whose name sorts
 last (D147), and `tools/cook/README.md`, "The cooked pack set", orders a base, its additions
 and a patch so. Replacing a set of overlapping packs one mount and one retirement at a time
