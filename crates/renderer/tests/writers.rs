@@ -1,13 +1,14 @@
 //! `ExtractSink::write` from several jobs (`README.md`, "Writers", "Concurrency"): the units
 //! of one graph node write disjoint rows of one pass through one sink at once, as extract's
 //! forked jobs do, and the pass is read back with every row once. A run in which no two
-//! writes overlapped shows nothing of that, so the test counts the writes in flight and runs
-//! again when it never saw two; it fails if no run of several did.
+//! writes overlapped shows nothing of that, so the test makes the overlap, counts the writes in
+//! flight, and runs again when it never saw two; it fails if no run of several did.
 
 use std::collections::BTreeSet;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use lactose_core::Tick;
 use lactose_ecs::WorldKind;
@@ -20,6 +21,10 @@ use crate::common::{executor, key, null, ok, row};
 const ROWS: u32 = 4096;
 const UNITS: u32 = 64;
 
+/// The longest a run's first write waits for a second. It bounds a run and is no measure of
+/// one: a run past it still reads every row once.
+const MEETING: Duration = Duration::from_secs(1);
+
 /// Each unit writes its share of the rows, in batches of a few rows.
 struct Writers {
     sink: Arc<ExtractSink>,
@@ -27,6 +32,38 @@ struct Writers {
     /// The writes in flight, and the most seen at once.
     in_flight: AtomicU32,
     most: AtomicU32,
+    /// The writes that have begun, and whether the first has seen the second.
+    begun: AtomicU32,
+    met: AtomicBool,
+}
+
+impl Writers {
+    /// Makes the overlap, once a run: the first write waits in flight for a second, and the
+    /// second until the first has seen it, so that both go on to the sink together, however
+    /// long the first was off its core. A worker makes its writes one after another, so the
+    /// second is another worker's.
+    ///
+    /// One can always come. The first write is made before any other unit has run, and the
+    /// worker that makes it has by then halved the node's range onto its empty deque and
+    /// woken a sleeper (`crates/task/README.md`, "How a range is executed"), so the other
+    /// three take units while it waits. It waits before it calls the sink, and so holds
+    /// nothing of the sink's.
+    fn meet(&self) {
+        let until = Instant::now() + MEETING;
+        let wait = |ready: &dyn Fn() -> bool| {
+            while !ready() && Instant::now() < until {
+                std::thread::yield_now();
+            }
+        };
+        match self.begun.fetch_add(1, Ordering::Relaxed) {
+            0 => {
+                wait(&|| self.begun.load(Ordering::Relaxed) > 1);
+                self.met.store(true, Ordering::Relaxed);
+            }
+            1 => wait(&|| self.met.load(Ordering::Relaxed)),
+            _ => {}
+        }
+    }
 }
 
 impl GraphNode for Writers {
@@ -45,6 +82,7 @@ impl GraphNode for Writers {
             for batch in mine.chunks(7) {
                 let now = self.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
                 self.most.fetch_max(now, Ordering::Relaxed);
+                self.meet();
                 self.sink.write(batch);
                 self.in_flight.fetch_sub(1, Ordering::Relaxed);
             }
@@ -81,6 +119,8 @@ fn writes_from_several_jobs_overlapped() -> bool {
         rows: rows.clone(),
         in_flight: AtomicU32::new(0),
         most: AtomicU32::new(0),
+        begun: AtomicU32::new(0),
+        met: AtomicBool::new(false),
     });
     builder.add_node(Arc::clone(&writers) as Arc<dyn GraphNode>);
     executor.block_on(executor.run_graph(builder.build().expect("one node"))).expect("the run");
