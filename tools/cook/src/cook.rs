@@ -9,8 +9,7 @@ use std::task::{Context, Poll, Waker};
 
 use lactose_asset::{PackBuilder, Storage};
 use lactose_asset_api::{
-    Asset, AssetId, AssetKind, AssetRef, AssetVersion, CookedAsset, CookedHeader, IoBudget, Loader,
-    Processor,
+    Asset, AssetId, AssetKind, AssetRef, AssetVersion, CookedAsset, CookedHeader, Loader, Processor,
 };
 use lactose_core::{Error, ErrorKind, Result};
 use lactose_io::{EntryKind, Io};
@@ -18,6 +17,7 @@ use lactose_presentation::{RenderClipLoader, RenderSkeletonLoader};
 use lactose_renderer::{MaterialLoader, Mesh, MeshLoader, TextureLoader};
 use lactose_rhi_api::COOKED_SHADER_VERSION;
 
+use crate::assets::Assets;
 use crate::collision::collision_export;
 use crate::geometry::{self, Geometry};
 use crate::gltf::{Document, invalid};
@@ -126,9 +126,8 @@ pub async fn cook(
             format!("no `{SOURCE}`, `{SLANG}` or `{SCENE}` file under {}", sources.display()),
         ));
     }
-    let mut gltf = gltf_assets(read, &listed).await?;
-    gltf.extend(scene_assets(read, &listed, &gltf).await?);
-    let mut assets: Vec<_> = gltf.into_iter().map(|(name, cooked)| (name, cooked, None)).collect();
+    let mut assets = source_assets(read, &listed).await?;
+    let mut code = BTreeMap::new();
     if let Some(first) = listed.shaders.first() {
         let Some(shaders) = shaders else {
             return Err(Error::new(
@@ -148,27 +147,23 @@ pub async fn cook(
                     header: CookedHeader::new(SHADER_KIND, COOKED_SHADER_VERSION, []),
                     bytes,
                 };
-                fits(&cooked.name, &asset).map_err(at(&source.path))?;
-                assets.push((cooked.name, asset, Some((cooked.shader.code, whole))));
+                assets.add(&source.path, cooked.name.clone(), asset)?;
+                code.insert(cooked.name, (cooked.shader.code, whole));
             }
         }
     }
-    assets.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    let ids = identify(assets.iter().map(|(name, cooked, _)| (name.as_str(), cooked)))?;
+    let assets = assets.sorted();
+    let ids = identify(assets.iter().map(|(name, cooked)| (name.as_str(), cooked)))?;
     let mut builder = PackBuilder::new();
     let mut published = Vec::with_capacity(assets.len());
-    let mut code = Vec::new();
-    for ((name, cooked, shader_code), id) in assets.into_iter().zip(ids) {
+    for ((name, cooked), id) in assets.into_iter().zip(ids) {
         let version = builder.add(id, &cooked, STORAGE)?;
-        if let Some((shader_code, whole)) = shader_code {
-            code.push((name.clone(), shader_code, whole));
-        }
         published.push(Published { name, id, version });
     }
     let bytes = builder.finish()?;
     let (code_dir, cooked_dir) =
         shaders.map_or((None, None), |shaders| (shaders.code, shaders.cooked));
-    for (name, shader_code, whole) in code {
+    for (name, (shader_code, whole)) in code {
         let written = [(code_dir, Some(shader_code)), (cooked_dir, whole)];
         for (directory, bytes) in written {
             let (Some(directory), Some(bytes)) = (directory, bytes) else { continue };
@@ -231,9 +226,7 @@ async fn cook_held(sources: &BTreeMap<String, Vec<u8>>) -> Result<Vec<(Published
             format!("no `{SOURCE}` or `{SCENE}` file among the sources"),
         ));
     }
-    let mut assets = gltf_assets(read, &listed).await?;
-    assets.extend(scene_assets(read, &listed, &assets).await?);
-    assets.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let assets = source_assets(read, &listed).await?.sorted();
     let ids = identify(assets.iter().map(|(name, cooked)| (name.as_str(), cooked)))?;
     let cooked = assets
         .into_iter()
@@ -261,12 +254,19 @@ impl Sources<'_> {
     }
 }
 
-/// The assets of every `.gltf` source of `listed`, each a name and the cooked asset, in no
-/// stated order: a skeleton, or a mesh, its materials and their textures, or both
-/// (`README.md`, "Several kinds from one source"). Each texture is cooked once, by name,
-/// however many materials of however many sources use it.
-async fn gltf_assets(read: Sources<'_>, listed: &Listed) -> Result<Vec<(String, CookedAsset)>> {
-    let mut assets = Vec::new();
+/// The assets of every source of `listed` but the shaders.
+async fn source_assets(read: Sources<'_>, listed: &Listed) -> Result<Assets> {
+    let mut assets = Assets::new();
+    gltf_assets(read, listed, &mut assets).await?;
+    scene_assets(read, listed, &mut assets).await?;
+    Ok(assets)
+}
+
+/// Adds to `assets` those of every `.gltf` source of `listed`, in no stated order: a skeleton,
+/// or a mesh, its materials and their textures, or both (`README.md`, "Several kinds from one
+/// source"). Each texture is cooked once, by name, however many materials of however many
+/// sources use it.
+async fn gltf_assets(read: Sources<'_>, listed: &Listed, assets: &mut Assets) -> Result<()> {
     let mut textures: BTreeMap<String, TextureRequest> = BTreeMap::new();
     for path in &listed.gltf {
         let bytes = read.read(path).await?;
@@ -274,15 +274,13 @@ async fn gltf_assets(read: Sources<'_>, listed: &Listed) -> Result<Vec<(String, 
         if !Geometry::names_a_mesh(&bytes).map_err(at(path))? {
             let cooked = SkeletonProcessor.process(&bytes).map_err(at(path))?;
             let name = format!("{}{SKELETON}", path.strip_suffix(SOURCE).expect("a source"));
-            fits(&name, &cooked).map_err(at(path))?;
-            assets.push((name, cooked));
+            assets.add(path, name, cooked)?;
             continue;
         }
         let source = mesh_source(read, &listed.files, path, &bytes).await.map_err(at(path))?;
-        for (name, cooked) in &source.assets {
-            fits(name, cooked).map_err(at(path))?;
+        for (name, cooked) in source.assets {
+            assets.add(path, name, cooked)?;
         }
-        assets.extend(source.assets);
         textures.extend(source.textures.into_iter().map(|request| (request.name(), request)));
     }
     for (name, request) in textures {
@@ -290,27 +288,22 @@ async fn gltf_assets(read: Sources<'_>, listed: &Listed) -> Result<Vec<(String, 
             read_listed(read, &listed.files, &request.image).await.map_err(at(&request.image))?;
         let texture = texture::texture(&bytes, request.format).map_err(at(&request.image))?;
         let cooked = checked(TextureLoader, &texture, texture.encode(), [])?;
-        fits(&name, &cooked).map_err(at(&request.image))?;
-        assets.push((name, cooked));
+        assets.add(&request.image, name, cooked)?;
     }
-    Ok(assets)
+    Ok(())
 }
 
-/// The assets of the scene source of `listed`, if it holds one: its regions' parts and
-/// baselines and the region layout (`README.md`, "The step from a scene source to its
-/// regions"), the meshes it names found among `assets`, the assets of the glTF sources. The
-/// heights file its `terrain` key names is read through [`read_listed`] and checked once for
-/// the scene (`region::heights`) before any region cooks.
-async fn scene_assets(
-    read: Sources<'_>,
-    listed: &Listed,
-    assets: &[(String, CookedAsset)],
-) -> Result<Vec<(String, CookedAsset)>> {
-    let Some(path) = &listed.scene else { return Ok(Vec::new()) };
+/// Adds to `assets`, which holds those of the glTF sources, the ones of `listed`'s scene source,
+/// if it has one: its regions' parts and baselines and the region layout (`README.md`, "The step
+/// from a scene source to its regions"), the meshes it names found among `assets`. The heights
+/// file its `terrain` key names is read through [`read_listed`] and checked once for the scene
+/// (`region::heights`) before any region cooks.
+async fn scene_assets(read: Sources<'_>, listed: &Listed, assets: &mut Assets) -> Result<()> {
+    let Some(path) = &listed.scene else { return Ok(()) };
     let bytes = read.read(path).await?;
     let scene = Scene::parse(&bytes).map_err(at(path))?;
     let mut meshes = BTreeMap::new();
-    for (name, cooked) in assets {
+    for (name, cooked) in assets.iter() {
         if cooked.header.kind() != Mesh::KIND {
             continue;
         }
@@ -332,23 +325,8 @@ async fn scene_assets(
         None => None,
     };
     let cooked = region::cook(&scene, &meshes, heights.as_ref()).map_err(at(path))?;
-    for (name, cooked) in &cooked {
-        fits(name, cooked).map_err(at(path))?;
-    }
-    Ok(cooked)
-}
-
-/// Refuses `cooked`, the asset `name`, if it is of more cooked bytes than a store under
-/// `IoBudget::STREAMED` has in flight: that store refuses each load of it. The bytes are the
-/// ones the store counts, a version's size, whatever length the pack compresses them to.
-fn fits(name: &str, cooked: &CookedAsset) -> Result<()> {
-    let window = IoBudget::STREAMED.in_flight_bytes;
-    let size = cooked.bytes.len() as u64;
-    if size > window {
-        return Err(invalid(format!(
-            "`{name}` is {size} cooked bytes, where a store has at most {window} in flight and \
-             so loads no larger asset"
-        )));
+    for (name, cooked) in cooked {
+        assets.add(path, name, cooked)?;
     }
     Ok(())
 }
@@ -727,22 +705,6 @@ fn claim(claimed: &mut BTreeMap<AssetId, String>, name: &str) -> Result<AssetId>
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// An asset of the window's cooked bytes is written, and one of a byte more is refused
-    /// naming the asset and both figures.
-    #[test]
-    fn an_asset_of_the_window_fits_and_one_a_byte_over_does_not() {
-        let window = usize::try_from(IoBudget::STREAMED.in_flight_bytes).unwrap();
-        let asset = |size| CookedAsset::new::<lactose_renderer::Texture>(vec![0; size], []);
-        fits("sky.srgb.texture", &asset(window)).unwrap();
-        let error = fits("sky.srgb.texture", &asset(window + 1)).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::InvalidData);
-        let says = format!(
-            "`sky.srgb.texture` is {} cooked bytes, where a store has at most {window} in flight",
-            window + 1
-        );
-        assert!(error.message().starts_with(&says), "{error}");
-    }
 
     #[test]
     fn a_name_is_claimed_once() {

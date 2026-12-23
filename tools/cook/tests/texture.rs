@@ -163,7 +163,7 @@ fn one_colour(side: u32) -> Vec<u8> {
 
 /// An asset whose cooked bytes pass the window a store has in flight is refused by both
 /// entries, naming the source and both figures, whatever its source weighs: a square of 2,048
-/// texels with its mips, from a file a hundredth of the window. The unit test in `src/cook.rs`
+/// texels with its mips, from a file a hundredth of the window. The unit test in `src/assets.rs`
 /// holds the figure to the byte.
 #[test]
 fn an_asset_over_the_stores_window_is_refused() {
