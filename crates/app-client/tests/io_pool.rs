@@ -33,7 +33,9 @@
 //! # The figures
 //!
 //! By arm and pass. A *load frame* is a step begun before every region the world should hold was
-//! drawn, from the join or a border on; the rest are *quiet*. *Drawn* is from a border's
+//! drawn, from the join or a border on; the rest are *quiet*. A *read frame* is a step some part
+//! of which ran while a pool's thread was in a read. Both are given for the join and for the
+//! borders apart. *Drawn* is from a border's
 //! `move_to_region`, or the call of the step whose input holds the join, to the return of the
 //! first step after which every region expected is on the scene with nothing of its arrival still
 //! to copy (`RegionStatus::pending`). A read's *wait* is from its submit to a pool's thread
@@ -49,18 +51,18 @@
 //! one second, are the coordinator's judgement: the first is the slice background work yields at
 //! (architecture section 5.1), and the second is there because a region is asked for two regions
 //! from the player and becomes active at one, so a whole region's side, 128 m at the least, is
-//! crossed in between. "P99" is of the load frames, both passes together.
+//! crossed in between.
 //!
 //! A rule is answered only where two runs an hour apart answer it alike. A run answers nothing
-//! from an arm whose two passes differ in P99 by more than 0.25 ms, nor from one not shown cold
-//! that should be; then there is no result and the row stays open. That holds for each arm a
-//! rule reads, whichever figure of it the rule reads.
+//! from an arm not shown cold that should be; then there is no result and the row stays open.
 //!
-//! 1. *The pool's size.* Contention is the P99 of four threads over that of one by more than
-//!    0.5 ms, cold (arms 3 and 1) or warm (6 and 4). With none, half the cores stays, for client
-//!    and server. With it the client takes two threads if their P99 is within 0.5 ms of one
-//!    thread's, cold and warm, and one if not, provided that many draw every region within a
-//!    second, cold; else a planner decides.
+//! 1. *The pool's size.* The figure is the 90th percentile of the borders' read frames, both
+//!    passes together. Contention is four threads' over one's by more than 0.5 ms, cold (arms 3
+//!    and 1) or warm (6 and 4). With none, half the cores stays, for client and server. With it
+//!    the client takes two threads if theirs is within 0.5 ms of one thread's, cold and warm, and
+//!    one if not, provided that many draw every region within a second, cold; else a planner
+//!    decides. No result if a pass of arms 1 to 6 has fewer than ten such frames, which it then
+//!    counts, or if an arm's two passes differ in the figure by more than 0.25 ms.
 //! 2. *The class.* Arm 8's longest time to drawn, the join's among them. Within a second, utility
 //!    stays. Over it, with arm 9's at most half of it, a planner decides the class; with arm 9 no
 //!    better than that, the throttle is not the cause and utility stays.
@@ -68,11 +70,15 @@
 //!    nothing beside them (1 to 3). Within a second in each, one FIFO queue stays; over it, a
 //!    planner decides.
 //!
-//! [`rules`] applies them to one run and prints its answers as `rule.*`.
+//! Rules 2 and 3 have no result either where an arm's two passes fall on different sides of the
+//! bound read: a second, and for arm 9 half of arm 8's. [`rules`] applies all three to one run
+//! and prints its answers as `rule.*`.
 //!
-//! A pass has some 126 load frames, so its P99 is its second longest: a step of the join's, which
-//! need not be one that ran beside a read. The steps that did are figures of their own
-//! (`read_frame`), which no rule reads.
+//! Rule 1 first read the 99th percentile of every load frame. Short runs showed that to be a
+//! step of the join's own work, run beside no read, so the rule was changed to the frames its
+//! question is about before the first full run, with no pool yet compared with another. A step
+//! here is about half a millisecond of work at the median, on the null device, and a client's
+//! whole frame does more: "no contention" is read at that load.
 
 mod disk;
 mod figures;
@@ -316,7 +322,8 @@ fn the_walks_reads_by_pool_and_class() {
         (arm.number, figures::judged(&format!("arm-{}", arm.number), &passes[&arm.number], warm))
     });
     let judged = judged.collect();
-    figure("rule.pool_size", rules::pool_size(&judged));
-    figure("rule.class", rules::class(&judged));
-    figure("rule.queue", rules::queue(&judged));
+    let said = |answer: rules::Answer| answer.unwrap_or_else(|why| format!("no result: {why}"));
+    figure("rule.pool_size", said(rules::pool_size(&judged)));
+    figure("rule.class", said(rules::class(&judged)));
+    figure("rule.queue", said(rules::queue(&judged)));
 }

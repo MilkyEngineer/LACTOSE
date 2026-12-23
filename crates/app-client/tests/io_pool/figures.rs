@@ -3,12 +3,10 @@
 
 use std::time::Duration;
 
-use crate::timing::{
-    PERCENTILE_SAMPLES, figure, median, median_and_worst, micros, percentile, spread_of_enough,
-};
+use crate::timing::{figure, median, median_and_worst, micros, spread_of_enough};
 
 use super::requests::Request;
-use super::rules::Judged;
+use super::rules::{Judged, Reading, p90};
 use super::walk::{Answered, Frame, Stage};
 
 /// The reads that tell a cold pack from a warm one, and how many times a cold one's median the
@@ -33,20 +31,27 @@ pub struct Pass {
 }
 
 impl Pass {
-    /// The steps begun while a region was still to be drawn, or the others.
-    fn steps(&self, load: bool) -> Vec<Duration> {
-        self.frames.iter().filter(|frame| frame.load == load).map(Frame::time).collect()
+    /// The steps that `of` keeps, the join's and then the borders'.
+    fn steps(&self, of: impl Fn(&Frame) -> bool) -> [Vec<Duration>; 2] {
+        let border = self.stages[1].asked;
+        let (join, borders): (Vec<_>, Vec<_>) =
+            self.frames.iter().filter(|frame| of(frame)).partition(|frame| frame.start < border);
+        [join, borders].map(|steps| steps.into_iter().map(Frame::time).collect())
+    }
+
+    /// The steps begun while a region was still to be drawn.
+    fn load_frames(&self) -> [Vec<Duration>; 2] {
+        self.steps(|frame| frame.load)
     }
 
     /// The steps some part of which ran while a pool's thread was reading.
-    fn steps_beside_a_read(&self) -> Vec<Duration> {
-        let beside = |frame: &&Frame| {
+    fn read_frames(&self) -> [Vec<Duration>; 2] {
+        self.steps(|frame| {
             self.requests
                 .iter()
                 .map(Request::worked)
                 .any(|(entered, left)| entered < frame.end && frame.start < left)
-        };
-        self.frames.iter().filter(beside).map(Frame::time).collect()
+        })
     }
 
     /// The pack's reads.
@@ -65,13 +70,17 @@ impl Pass {
         self.stages.iter().map(|stage| stage.drawn - stage.asked)
     }
 
+    /// What the rules read of the pass.
+    fn reading(&self) -> Reading {
+        let [_, read_frames] = self.read_frames();
+        let drawn = self.drawn().max().expect("a join");
+        Reading { read_frames, drawn, waited: self.joined.worst() }
+    }
+
     /// Prints the pass's figures under `prefix`.
     pub fn report(&self, prefix: &str) {
         let at = |name: &str| format!("{prefix}.{name}");
-        steps(prefix, self.steps(true), self.steps(false));
-        let beside = self.steps_beside_a_read();
-        figure(&at("read_frame.count"), beside.len());
-        median_and_worst(&at("read_frame"), beside);
+        steps(prefix, std::slice::from_ref(self));
 
         figure(&at("drawn.join_us"), micros(self.drawn().next().expect("a join")));
         median_and_worst(&at("drawn.border"), self.drawn().skip(1).collect());
@@ -100,9 +109,29 @@ impl Pass {
     }
 }
 
-/// The load frames' figures and the quiet ones', apart.
-fn steps(prefix: &str, load: Vec<Duration>, quiet: Vec<Duration>) {
-    for (name, steps) in [("load_frame", load), ("quiet_frame", quiet)] {
+/// The figures of the steps of `passes` together, by what each step ran beside.
+fn steps(prefix: &str, passes: &[Pass]) {
+    let all = |of: fn(&Pass) -> [Vec<Duration>; 2]| {
+        let [mut join, mut borders] = [Vec::new(), Vec::new()];
+        for [of_join, of_borders] in passes.iter().map(of) {
+            join.extend(of_join);
+            borders.extend(of_borders);
+        }
+        [join, borders]
+    };
+    let [quiet_join, quiet_borders] = all(|pass| pass.steps(|frame| !frame.load));
+    let [read_join, read_borders] = all(Pass::read_frames);
+    let [load_join, load_borders] = all(Pass::load_frames);
+    if !read_borders.is_empty() {
+        figure(&format!("{prefix}.read_frame.border.p90_us"), micros(p90(read_borders.clone())));
+    }
+    for (name, steps) in [
+        ("read_frame.border", read_borders),
+        ("read_frame.join", read_join),
+        ("load_frame.border", load_borders),
+        ("load_frame.join", load_join),
+        ("quiet_frame", [quiet_join, quiet_borders].concat()),
+    ] {
         figure(&format!("{prefix}.{name}.count"), steps.len());
         spread_of_enough(&format!("{prefix}.{name}"), steps);
     }
@@ -128,21 +157,10 @@ fn large(passes: &[Pass]) -> Duration {
     median(reads.map(Request::took).collect())
 }
 
-fn p99(mut steps: Vec<Duration>) -> Duration {
-    steps.sort_unstable();
-    percentile(&steps, 0.99)
-}
-
-/// The 99th percentile of one pass's load frames, where it has the samples for one.
-fn p99_of_enough(steps: Vec<Duration>) -> Option<Duration> {
-    (steps.len() >= PERCENTILE_SAMPLES).then(|| p99(steps))
-}
-
 /// Prints the figures of an arm's passes together under `prefix`, and gives what the rules read
 /// of them. `warm` is the passes its reads are held to where its pack is to be cold.
 pub fn judged(prefix: &str, passes: &[Pass], warm: Option<&[Pass]>) -> Judged {
-    let all = |load| -> Vec<_> { passes.iter().flat_map(|pass| pass.steps(load)).collect() };
-    steps(prefix, all(true), all(false));
+    steps(prefix, passes);
     let read = large(passes);
     figure(&format!("{prefix}.large_read.p50_us"), micros(read));
     let not_cold = warm.is_some_and(|warm| read < large(warm) * COLD);
@@ -150,17 +168,11 @@ pub fn judged(prefix: &str, passes: &[Pass], warm: Option<&[Pass]>) -> Judged {
         let shown = if not_cold { "not shown cold" } else { "shown cold" };
         figure(&format!("{prefix}.pack"), shown);
     }
-    let drawn = passes.iter().flat_map(Pass::drawn).max().expect("a join");
-    let waited = passes.iter().map(|pass| pass.joined.worst()).max().expect("a pass");
-    figure(&format!("{prefix}.drawn.max_us"), micros(drawn));
-    figure(&format!("{prefix}.caller.join.max_us"), micros(waited));
-    Judged {
-        not_cold,
-        passes: passes.iter().map(|pass| p99_of_enough(pass.steps(true))).collect(),
-        p99: p99(all(true)),
-        drawn,
-        waited,
-    }
+    let passes: Vec<_> = passes.iter().map(Pass::reading).collect();
+    let worst = |of: fn(&Reading) -> Duration| micros(passes.iter().map(of).max().expect("a pass"));
+    figure(&format!("{prefix}.drawn.max_us"), worst(|pass| pass.drawn));
+    figure(&format!("{prefix}.caller.join.max_us"), worst(|pass| pass.waited));
+    Judged { not_cold, passes }
 }
 
 #[cfg(test)]
@@ -216,22 +228,21 @@ mod tests {
     fn a_step_begun_before_the_regions_are_drawn_is_a_load_frame() {
         let pass = pass(1, 2);
         let [one, nine] = [1, 9].map(Duration::from_millis);
-        assert_eq!(pass.steps(true), [nine, one, one, one]);
-        assert_eq!(pass.steps(false), [one, one]);
-        // The rules read the load frames, and a percentile of too few is none.
-        let judged = judged("load", &[pass], None);
-        assert_eq!((judged.p99, &judged.passes[..]), (nine, &[None][..]));
-        assert_eq!(p99_of_enough(vec![one; PERCENTILE_SAMPLES]), Some(one));
-        assert_eq!(p99_of_enough(vec![one; PERCENTILE_SAMPLES - 1]), None);
+        assert_eq!(pass.load_frames(), [vec![nine, one], vec![one, one]]);
+        assert_eq!(pass.steps(|frame| !frame.load), [[one], [one]]);
     }
 
     #[test]
     fn a_frame_is_beside_a_read_that_a_thread_works_on_and_not_one_that_waits() {
         // Submitted at 5, 6 and 100: worked on over 6 to 9 and 101 to 103, so the frame that
         // ends as the last is entered is beside none.
-        assert_eq!(pass(1, 2).steps_beside_a_read(), [Duration::from_millis(9)]);
+        let [one, nine] = [1, 9].map(Duration::from_millis);
+        assert_eq!(pass(1, 2).read_frames(), [vec![nine], vec![]]);
         // Submitted in the first frame and worked on after it.
-        assert_eq!(pass(50, 1).steps_beside_a_read(), []);
+        assert_eq!(pass(50, 1).read_frames(), [[], []]);
+        // The rules read the borders' alone.
+        assert_eq!(pass(0, 2).read_frames(), [[nine], [one]]);
+        assert_eq!(pass(0, 2).reading().read_frames, [one]);
     }
 
     #[test]
@@ -258,8 +269,8 @@ mod tests {
         assert!(!cold.not_cold, "three times the warm read's median");
         assert!(read("lukewarm", 5).not_cold);
         assert!(!judged("warm", &of(2), None).not_cold, "a warm arm is held to nothing");
-        assert_eq!(cold.drawn, Duration::from_millis(18), "the border's, longer than the join's");
-        assert_eq!(cold.waited, Duration::from_millis(60), "the replace, longer than the read");
-        assert_eq!(cold.passes, [None, None]);
+        let [one, _] = &cold.passes[..] else { panic!("a reading for each pass") };
+        assert_eq!(one.drawn, Duration::from_millis(18), "the border's, longer than the join's");
+        assert_eq!(one.waited, Duration::from_millis(60), "the replace, longer than the read");
     }
 }
