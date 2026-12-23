@@ -136,7 +136,7 @@ impl Content {
     }
 
     /// The entries and the triangles of each pipeline the host's rule draws of the field
-    /// from the heaviest of `views`, plus a quarter: decision 5.6's provisional capacity.
+    /// from the heaviest of `views`, plus the quarter decision 5.6 asks.
     pub fn needed(&self, views: &[ViewData]) -> (u32, [u32; Pipeline::COUNT]) {
         let loads: Vec<Vec<Load>> = self.meshes.iter().map(|(_, mesh)| loads(mesh)).collect();
         let mut entries = 0;
@@ -168,7 +168,7 @@ impl Content {
                 *most = (*most).max(now);
             }
         }
-        // A quarter over, the provisional capacity of decision 5.6, which also holds the
+        // The quarter decision 5.6 asks over the reference's count, which also holds the
         // instances within a margin the device may draw finer.
         let room = |n: u32| n + n.div_ceil(4);
         (room(entries), triangles.map(|t| if t == 0 { 0 } else { room(t) }))

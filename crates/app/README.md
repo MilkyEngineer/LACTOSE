@@ -192,7 +192,7 @@ fn main() -> lactose_core::Result<()> {
         world: WorldConfig::headless(),
         start: Start::Fresh,
         saves: Some("saves".into()),
-                packs: None, // a cooked directory, for a world that streams ("Streaming")
+        packs: None, // a cooked directory, for a world that streams ("Streaming")
         budgets: Budgets::UNBOUNDED, // the store's over it: a binary's are `STREAMED`
     };
     let mut app = Headless::start(&GAME, config)?;
@@ -2239,9 +2239,9 @@ Without the third no frame is shed and `frame-pace` has no age at the display.
   thread is no worker and has no slot. This crate is its one caller, twice a frame at
   most.
 - `lactose-rhi-api`, by lane `swapchain`: an optional display-time report on `Swapchain`,
-  added with that lane's merge as an amendment of D158. The facade is unstable
-  (architecture section 20), and D162's change edits nothing in that crate. What the
-  report is, in its smallest form:
+  added with that lane's merge as an amendment of D158. The facade was unstable then
+  (architecture section 20) and is frozen since (D196), and D162's change edits nothing in
+  that crate. What the report is, in its smallest form:
   - *A present has an id.* Each present the swapchain takes, `Presented::Shown` or
     `Stale`, has an id the caller learns at that call's return, increasing by one from the
     swapchain's first; a `resize` does not restart it. The backend gives the driver that
