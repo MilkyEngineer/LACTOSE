@@ -9,7 +9,10 @@ run, in the module documentation of `tools/xtask/src/measure/dispatch.rs`. This 
 outcome in their words. It adopts nothing, declines nothing and recommends nothing.
 
 Read on an Apple M1 (macOS 27.2.1) on mains power, on native Metal and under MoltenVK 1.4.2.
-KosmicKrisp was not timed.
+KosmicKrisp was not timed. The cooks ran at `4c9831d1` and everything after them at `9b33b8af`,
+which differs from it in two READMEs alone, `tools/xtask/README.md` and
+`crates/app-client/README.md`. A later run's files say so themselves, in the row "Builds cooked at",
+which these were made before.
 
 ## Outcome
 
@@ -177,6 +180,34 @@ Its `away` differs by 0.278 ms between two builds that draw nothing there.
 | 16 | 4.961 | 5.402 | 3.887 | 0.198 | 0.315 | 0.004 |
 | 128 | 5.189 | 5.963 | 4.161 | 0.426 | 0.876 | 0.278 |
 
+## The review's control
+
+The review of these files put surfaces of its own through the same frames, on native Metal in one
+quiet hold of the same day. It is a shorter probe than the lane's: two sets of six short processes,
+each with 4 s of warming before a reading and 8 s idle, sixty frames a reading, unlit alone, each
+station read twice a process and the two medians averaged. The one-minute load was 2.4 to 3.4. A set
+is the build of one, two others, and the three again in reverse, and c and n are worked out as
+above. Its surfaces were written by hand for the review, but for the lane's sixteen, rebuilt from
+the generator's text. They are not in the generator, and no command here makes them.
+
+| Set | Build | c `near`, ms | c `far`, ms | The set's n |
+|---|---|---|---|---|
+| 1 | The lane's sixteen | 0.180 | 0.342 | 0.027 |
+| 1 | Sixteen light cases, two one-line operations each and no loop | 0.273 | 0.304 | 0.027 |
+| 2 | The lane's sixteen without their two kinds of fragment that loop | 0.225 | 0.268 | 0.044 |
+| 2 | Two cases: the standard surface, and the longest of the lane's first fifteen generated ones | 0.053 | 0.039 | 0.044 |
+
+What it shows, and no more:
+
+- The short probe gives the lane's two figures at sixteen again, 0.179 and 0.342 ms.
+- Three different sets of sixteen are each over the bound of 0.10 ms by more than n, at both
+  stations.
+- One heavy case alone is not shown to be real at either station.
+
+What it does not show is whether the count of the cases or the size of the code makes the cost, or
+what lies between two cases and sixteen. So neither a cost for each surface nor "lighter surfaces
+fit" can be read from this file.
+
 ## The creation
 
 58 pipelines, made on one thread; the switch is in 32 fragment functions, the G-buffer's sixteen and
@@ -227,8 +258,8 @@ The tests compile the MSL, so no run read a metallib.
   surface at a later case.
 - Creation from a metallib, and creation on more than one thread.
 - A second run of the frames under MoltenVK, and any on KosmicKrisp.
-- The device, in the creation's two files: `the_fields_pipelines` prints no adapter's name, so they
-  say "unreported". The frames' files, of the same machine and day, name it.
+- The device, in the creation's two files: `the_fields_pipelines` printed no adapter's name when
+  they were made, so they say "unreported". The frames' files, of the same machine and day, name it.
 - **Carried to milestone 5**: what surfaces that differ between neighbouring pixels cost, whether a
   sort by surface repays itself (on an RTX 3060-class GPU and on the M1), and this measurement on a
   discrete GPU under Vulkan.
