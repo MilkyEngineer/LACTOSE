@@ -28,3 +28,9 @@ slow-timeout = { period = "60s", terminate-after = 10 }
 [[profile.default.overrides]]
 filter = 'test(=io_pool::the_walks_reads_by_pool_and_class)'
 slow-timeout = { period = "60s", terminate-after = 10 }
+
+# What a wait of a millisecond lasts on the machine that runs it (`crates/net/README.md`, "What
+# a wait costs"): the test prints the figures, which the log of each platform's job is to show.
+[[profile.default.overrides]]
+filter = 'test(=transport::socket::tests::a_wait_of_a_millisecond_is_one)'
+success-output = "immediate"

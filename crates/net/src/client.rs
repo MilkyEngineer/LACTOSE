@@ -108,7 +108,7 @@ pub struct ClientNetworkCounters {
 
 /// The network half of a client end.
 pub struct ClientNetwork<T: Transport> {
-    transport: T,
+    pub(crate) transport: T,
 }
 
 impl<T: Transport> ClientNetwork<T> {

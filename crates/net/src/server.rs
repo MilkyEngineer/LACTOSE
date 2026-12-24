@@ -117,7 +117,7 @@ pub struct ServerBacklog {
 
 /// The network half of a server end.
 pub struct ServerNetwork<T: Transport> {
-    transport: T,
+    pub(crate) transport: T,
 }
 
 impl<T: Transport> ServerNetwork<T> {
