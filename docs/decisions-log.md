@@ -1308,7 +1308,8 @@ editorial pass rather than one taken from a review.
     after the step that carries it; the step that carries a zero, pending or the frame
     callback's own, is the last of its frame, and a frame with a pending zero and no tick owed
     runs that one tick; a zero set while an unpause is pending on a paused world cancels it
-    with no tick; on a client the fold sets the pacer before the poll.* A pause must reach the
+    with no tick; on a client the first step's fold sets the pacer before the poll, and a later
+    step's after it, the ticks already granted running past a pause.* A pause must reach the
     world before the ticks stop (the world's mirror reads it) and no tick may run after it,
     however many ticks the frame owed; an unpause must make a tick due before any tick can
     carry it; with one path for both, one direction cannot be proved. Rules out the pacer
@@ -13445,7 +13446,8 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
     hold, a priority, an urgency, a target, a budget's gauge, a counter, the store's generation,
     or the order work ended in. `StreamPace::Free` is what a binary runs: no step waits but the
     first of a world started from a save, the tick a region enters depends on the machine, and
-    the frames are the session's recorded input, which a journal replays with no store.
+    the frames are the session's recorded input, which a journal replays with no streaming
+    driver, the tables and baselines it names fetched from a store by version and hash.
     `StreamPace::Lockstep` is what a SOUR session and a test run: a step waits until the driver
     is settled, polling into the one frame and sleeping a millisecond on the executor's timer
     between polls, since the store gives a driver a generation to read and nothing that wakes

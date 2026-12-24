@@ -237,11 +237,11 @@ impl Client {
     ///
     /// 1. A pending clock resync (a `snap`, or the kept failure of the previous frame):
     ///    `pacer.resync(now)`, then `Predictor::resync` to the clock target with no hint.
-    /// 2. The fold, from `StagedInbox::due(next)` for `next = tick() + 1`: the newest due
-    ///    frame's `time_scale` that is `Some` goes into the input and to the pacer now,
-    ///    before the poll, times the estimate's `rate_thousandths / 1000`, so a replicated
-    ///    pause stops the ticks at once and an unpause makes them due; and the region
-    ///    changes as `crates/net-api/README.md` states (`Irrelevant` removes any pending
+    /// 2. The first step's fold, from `StagedInbox::due(next)` for `next = tick() + 1`: the
+    ///    newest due frame's `time_scale` that is `Some` goes into the input and to the
+    ///    pacer now, before the poll, times the estimate's `rate_thousandths / 1000`, so a
+    ///    replicated pause stops the ticks at once and an unpause makes them due; and the
+    ///    region changes as `crates/net-api/README.md` states (`Irrelevant` removes any pending
     ///    `loaded`, `assets` and `modes` entry and inserts `unloaded`; `Relevant` inserts
     ///    `loaded` through `RegionRelevance::to_bundle(baseline, None, table)` with
     ///    `baseline` from `RegionBaseline::lookup` over the store and `table` the message's
@@ -264,8 +264,14 @@ impl Client {
     ///    resyncs nothing.
     /// 3. `pacer.poll(now)`, preceded by `pacer.resync(now)` while the pacer is paced at
     ///    zero, its budget's ticks added to the estimate's granted count.
-    /// 4. One `Predictor::step` per due tick, with the fold's input in the first and an
-    ///    empty one after. The local player's sample for `next` is the history's if it
+    /// 4. One `Predictor::step` per due tick, each with the fold of the frames due at its
+    ///    tick, which are the frames its hook pops: step 2's in the first, and in each one
+    ///    after it a fold made as step 2's, just before the step. A scale a later step's
+    ///    fold reads enters that step and the pacer, from this frame's `next_deadline` on;
+    ///    the ticks already granted run, past a pause too. A later step's fold that fails
+    ///    is logged and remembered as step 2's is, and its content resync is step 8's: one
+    ///    made between two steps would drop the frames popped before it, which step 5 has
+    ///    yet to reconcile. The local player's sample for `next` is the history's if it
     ///    holds one (a tick predicted before a backward resync is predicted again with the
     ///    sample the server was sent), else `sample(next)`, inserted; `sample` runs on the
     ///    task that drives the frame and must not block.
@@ -281,9 +287,10 @@ impl Client {
     ///    (`StagedInbox::accepted_tick`, never before the reason's frame, which it
     ///    accepted), or `Behind`'s `server` or `TooOld`'s `frame` while it accepted none,
     ///    so one resync lands at or beyond every frame the inbox holds. Otherwise, if step
-    ///    5 reported a refused bundle or took an asset failure and no step resynced this
-    ///    frame, the world is resynced at its own tick with the pacer untouched: a content
-    ///    resync, as step 2's.
+    ///    5 reported a refused bundle or took an asset failure, or a fold of step 4 failed
+    ///    for a frame newer than the remembered one, and no step resynced this frame, the
+    ///    world is resynced at its own tick with the pacer untouched: a content resync, as
+    ///    step 2's.
     /// 9. If the budget was `behind`: `pacer.resync(now)`.
     ///
     /// Resolves with the client and a [`ClientOutput`], or with [`ClientError`]: the client
@@ -336,21 +343,15 @@ impl Client {
             resync = Some(target);
         }
 
-        // 2. The fold.
-        let mut input = core.fold(&predictor);
-        if let Some((tick, error)) = input.failed.take()
-            && core.content_failed.is_none_or(|remembered| tick.0 > remembered.0)
-        {
-            core.policy.decide(Source::Cooked, &error);
-            core.content_failed = Some(tick);
-            if resync.is_none() {
-                let own = predictor.tick();
-                if let Err(error) = predictor.resync(own) {
-                    return Err(core.kept(error, predictor));
-                }
-                core.reported.clear();
-                resync = Some(own);
+        // 2. The first step's fold, before the poll, which its scale paces.
+        let first = core.fold(&predictor);
+        if core.newly_failed(first.failed) && resync.is_none() {
+            let own = predictor.tick();
+            if let Err(error) = predictor.resync(own) {
+                return Err(core.kept(error, predictor));
             }
+            core.reported.clear();
+            resync = Some(own);
         }
 
         // 3. The poll. A paused pacer still pays out what it owed when it stopped (a new
@@ -358,14 +359,16 @@ impl Client {
         if core.paused {
             core.pacer.resync(now);
         }
-        let budget = core.pacer.poll(now);
+        let mut budget = core.pacer.poll(now);
         if let Some(estimate) = &mut core.estimate {
             estimate.granted += u64::from(budget.ticks);
         }
 
-        // 4. The steps.
+        // 4. The steps, each with the fold of the frames its own hook pops. The step before
+        // popped every frame due by then, so no frame is folded into two steps.
         let local = predictor.local().player;
-        let mut folded = Some(input.frame);
+        let mut first = Some(first.frame);
+        let mut fold_failed = false;
         for _ in 0..budget.ticks {
             let next = Tick(predictor.tick().0.wrapping_add(1));
             let player = match core.history.get(next) {
@@ -376,7 +379,21 @@ impl Client {
                     input
                 }
             };
-            let mut frame = folded.take().unwrap_or_default();
+            let mut frame = match first.take() {
+                Some(frame) => frame,
+                None => {
+                    let later = core.fold(&predictor);
+                    // Its resync waits for step 8: one here would drop what the steps
+                    // before it popped, which step 5 has yet to reconcile.
+                    fold_failed |= core.newly_failed(later.failed);
+                    if later.frame.time_scale.is_some() && !budget.behind {
+                        // The poll above left less than a tick owed at `now`, so this one
+                        // grants none: it reads the deadline at the new scale.
+                        budget.next_deadline = core.pacer.poll(now).next_deadline;
+                    }
+                    later.frame
+                }
+            };
             frame.inputs.insert(local, player.to_player_sample(next));
             predictor = match predictor.step(executor, frame).await {
                 Ok(predictor) => predictor,
@@ -403,7 +420,7 @@ impl Client {
         let events = predictor.simulation_mut().world_mut().take_present_events();
 
         // 8. A resync the reconciliation asked for, or the content resync a refused bundle
-        // asks for.
+        // or a later step's failed fold asks for.
         if let Some(reason) = reconciled.resync {
             core.pacer.resync(now);
             let hint = match reason {
@@ -424,7 +441,7 @@ impl Client {
             }
             core.reported.clear();
             resync = Some(target);
-        } else if refused && resync.is_none() {
+        } else if (refused || fold_failed) && resync.is_none() {
             let own = predictor.tick();
             if let Err(error) = predictor.resync(own) {
                 return Err(core.kept(error, predictor));
@@ -452,7 +469,7 @@ impl Client {
     }
 }
 
-/// What the fold produced: the input of the first step, and the newest failing frame's
+/// What the fold before a step produced: the step's input, and the newest failing frame's
 /// tick with its error.
 struct Fold {
     frame: TickInput,
@@ -484,8 +501,8 @@ impl Core {
         Tick(base.saturating_add(self.lead))
     }
 
-    /// Step 2 of the frame: the due frames folded into one input, and the scale into the
-    /// pacer.
+    /// The fold before each step (steps 2 and 4 of the frame): the frames due at the tick
+    /// the next step runs folded into its input, and the scale into the pacer.
     fn fold(&mut self, predictor: &Predictor) -> Fold {
         let world = predictor.simulation().world();
         let next = Tick(predictor.tick().0.wrapping_add(1));
@@ -535,6 +552,18 @@ impl Core {
             self.pace(scale);
         }
         Fold { frame, failed }
+    }
+
+    /// Whether `failed`, a fold's, is of a frame newer than the remembered one: it is then
+    /// logged and remembered, and asks for a content resync.
+    fn newly_failed(&mut self, failed: Option<(Tick, Error)>) -> bool {
+        let Some((tick, error)) = failed else { return false };
+        if self.content_failed.is_some_and(|remembered| tick.0 <= remembered.0) {
+            return false;
+        }
+        self.policy.decide(Source::Cooked, &error);
+        self.content_failed = Some(tick);
+        true
     }
 
     /// A `Relevant` region's bundle over the cooked baseline and its table pinned, loaded

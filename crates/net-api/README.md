@@ -119,8 +119,9 @@ which `build`'s `derived` check does not see.
   may be from earlier ones. The client's worlds are built at, or `set_tick` to (with the
   inbox `reset`), the tick of `JoinAccepted`, which is the tick of the first full frame;
   the replicated world then steps once per server tick in order under `Directed` control,
-  so the `tick` its hook receives is a server tick. The prediction world runs ahead of the server, so every
-  accepted frame is due at its next step.
+  so the `tick` its hook receives is a server tick. The prediction world runs ahead of the
+  server, so an accepted frame is due at its next step, or, in a client frame that catches
+  up, at a later one.
 - Which tick is which: the step for `tick` advances the world to `tick` and runs the hook
   with it; before that step, `Simulation::tick` is `tick - 1`. Every rule below that names
   a step's tick means the tick the hook receives.

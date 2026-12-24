@@ -385,13 +385,17 @@ root")
   `set_time_scale`. The passes still run once per frame while paused. A pause whose frame
   owed no tick runs its one tick ahead of the pacer's schedule, so the schedule drifts by
   at most one tick per pause, which nothing catches up.
-- On a client the scale is never decided: the fold reads the newest due frame's
-  `time_scale` that is `Some` into the first new tick's `TickInput` and into the pacer at
-  the fold, before the poll, times the clock estimate's `rate_thousandths / 1000`. So a
-  replicated pause stops the ticks at the frame that folds it (the frame carrying the
-  pause stays queued, since `StagedInbox::due` does not pop, and the hook applies it at
-  the next step's sync point), and a replicated unpause makes ticks due at the frame that
-  folds it, the first of which carries `Some(REAL_TIME)` and pops both frames.
+- On a client the scale is never decided: the fold before each step reads the newest due
+  frame's `time_scale` that is `Some` into that step's `TickInput` and into the pacer,
+  times the clock estimate's `rate_thousandths / 1000`; the first step's fold is made
+  before the poll. So a replicated pause due by the first step stops the ticks at the frame
+  that folds it (the frame carrying the pause stays queued, since `StagedInbox::due` does
+  not pop, and the hook applies it at the next step's sync point), and a replicated unpause
+  makes ticks due at the frame that folds it, the first of which carries `Some(REAL_TIME)`
+  and pops both frames. A scale first due at a later step of a frame that catches up enters
+  the world at that step and paces from the frame's `next_deadline` on. The ticks the poll
+  granted still run, past a pause too, where a server's frame ends at it: a client that
+  stopped there would stand at the server's paused tick with its lead gone.
 
 **The client's frame** (architecture sections 9.2, 9.4 and 14; `crates/predict/README.md`,
 "The loop `app` writes"; `crates/net-api/README.md`, "The staged frame")
@@ -419,9 +423,10 @@ root")
   1. A pending clock resync (a `snap` from `clock`, or the kept failure of the previous
      frame): `pacer.resync(now)`, then `Predictor::resync` to the clock target with no
      hint.
-  2. The fold, from `StagedInbox::due(next)` for `next = tick() + 1`: the newest due frame's
-     `time_scale` that is `Some` into the input and into the pacer ("Time scale" above), and
-     each due frame's `regions` as `crates/net-api/README.md` states: `Irrelevant` removes
+  2. The first step's fold, from `StagedInbox::due(next)` for `next = tick() + 1`: the
+     newest due frame's `time_scale` that is `Some` into the input and into the pacer
+     ("Time scale" above), and each due frame's `regions` as `crates/net-api/README.md`
+     states: `Irrelevant` removes
      any pending `loaded`, `assets` and `modes` entry and inserts `unloaded`; `Relevant`
      inserts `loaded` through `RegionRelevance::to_bundle(baseline, None, table)` with
      `baseline` from `RegionBaseline::lookup` over the store and `table` the message's
@@ -453,9 +458,17 @@ root")
      a pause does not send a `ResyncRequest` per frame.
   3. `pacer.poll(now)`, preceded by `pacer.resync(now)` while the pacer is paced at zero,
      as the server's frame does, its budget's ticks added to the estimate's granted count.
-  4. One `Predictor::step` per due tick, with the fold's input in the first and an empty
-     one after. The local player's sample for `next` is `history.get(next)` when the
-     history holds one, else `sample(next)`, inserted: a tick predicted before a backward
+  4. One `Predictor::step` per due tick, each with the fold of the frames due at its own
+     tick, which are the frames its hook pops: step 2's in the first, and in each one after
+     it a fold made as step 2's just before the step. Each step's hook leaves no due frame
+     queued, so no frame is folded into two steps and none is popped unread. When a later
+     step's fold read a scale and the budget is not `behind`, `next_deadline` is read again
+     at that scale, by a poll at the same `now`, which grants nothing. A later step's fold
+     that fails is logged and remembered as step 2's is, and its content resync is step 8's,
+     not one between two steps: `Predictor::resync` restarts the record, and with it would go
+     every frame the earlier steps popped and step 5 has yet to reconcile. The local
+     player's sample for `next` is `history.get(next)` when the history holds one, else
+     `sample(next)`, inserted: a tick predicted before a backward
      resync is predicted again with the sample the server was sent, since
      `SampleHistory::insert` keeps the first and the packet carries the history. `sample`
      runs on the task that drives the frame and must not block.
@@ -474,9 +487,10 @@ root")
   7. `take_present_events`.
   8. If `Reconciled::resync` is `Some`: `pacer.resync(now)`, then `Predictor::resync` to
      the clock target, with the hint the clock target names above. Otherwise, if step 5
-     reported a refused bundle or took an asset failure and neither step 1 nor step 2
-     resynced this frame, the world is resynced at its own tick with the pacer untouched: a
-     content resync, as step 2's, reported so the full frame that follows retries the region
+     reported a refused bundle or took an asset failure, or a fold of step 4 failed for a
+     frame newer than the remembered one, and neither step 1 nor step 2 resynced this
+     frame, the world is resynced at its own tick with the pacer untouched: a content
+     resync, as step 2's, reported so the full frame that follows retries the region
      (architecture section 14: a client-side asset failure requests a resync). It also
      restarts the ring after the refusal, so no later rollback re-applies it. No asset
      failure reaches a client today: the fold sets no `TickInput::failures`, and `predict`
@@ -3194,8 +3208,9 @@ D175" names what holds it.
   is in a frame.
   - Under `StreamPace::Free` the tick a region enters depends on the machine: on when its
     bundle is ready, and on how many more urgent ones wait with it (*What a step takes
-    in*). The frames are then the session's recorded input, and a replay of the journal's frames
-    reproduces the session with no store at all.
+    in*). The frames are then the session's recorded input, and a replay of the journal's
+    frames reproduces the session with no streaming driver, fetching the tables and the
+    baselines the journal names from a store, by version and by content hash.
   - Under `StreamPace::Lockstep` a step waits for `settled`, polling into the one frame.
     `settled` holds once no request waits that the next poll would start, every load
     that began has put its bundle into a frame or has ended, every hold answered `Ready`
@@ -4096,7 +4111,8 @@ timing:
 | A headless run is a function of its frames | `Headless::step` for N ticks and `Headless::run` for N ticks with the same frames hash equal; two executors with different worker counts hash equal; a SOUR run under workers, layout and chaos modes, of the sketch with player 1 as a dynamic body its input steers, which fails unless the last sample was applied and the body moved; `run` on a replay executor is `Unsupported` before any tick |
 | The frame | A frame callback that records the ticks it was asked for sees consecutive ticks; `None` stops the frame at its tick and the passes still run; `behind` is reported when more than the cap is owed; a poll at the build instant owes one tick and a run after a gap starts with none owed |
 | Time scale, server | With the real `TickPacer` over a stand-in clock, at 60 Hz frames, at 30 Hz frames and at a 2x scale (frames owing two ticks): after `set_time_scale(PAUSED)` the next frame runs exactly one tick whose `TickInput` carries `Some(PAUSED)`, the mirror reads `PAUSED`, `time_scale()` reads `PAUSED` after that step and not before, and the following frames run no tick; a callback's own `Some(PAUSED)` in the first of two due ticks ends the frame after that tick; after `set_time_scale(REAL_TIME)` `time_scale()` reads `REAL_TIME` at once, the next frame runs ticks and the first carries `Some(REAL_TIME)`; on a paused server, `set_time_scale(REAL_TIME)` then `set_time_scale(PAUSED)` in one gap runs no tick and leaves `time_scale()` and the mirror at `PAUSED`, and `PAUSED` then `REAL_TIME` in one gap on a running server runs ticks with the mirror at `REAL_TIME`; between runs with no scale pending `time_scale()` equals the mirror; the same through `step`; a pause carried by `step` on a new server, or in a frame that is behind, leaves the next frame no tick, and a pause pending on a frame owing nothing is carried by one tick; a repeated scale is dropped; over 50 pause cycles the schedule drifts by at most one tick per pause |
-| Time scale, client | A due frame carrying `Some(PAUSED)` pauses the pacer at the fold and the frame runs no tick and pops nothing; a later frame carrying `Some(REAL_TIME)` makes ticks due at its fold, the first step carries `Some(REAL_TIME)` and the hook pops both frames; a new client paced at rate zero, or whose first due frame carries a pause, runs no tick |
+| Time scale, client | A due frame carrying `Some(PAUSED)` pauses the pacer at the fold and the frame runs no tick and pops nothing; a later frame carrying `Some(REAL_TIME)` makes ticks due at its fold, the first step carries `Some(REAL_TIME)` and the hook pops both frames; a new client paced at rate zero, or whose first due frame carries a pause, runs no tick; a pause first due at the second, third or last step of a frame that catches up is that step's: the frame's granted ticks run, the mirror reads `PAUSED`, ten frames after it run no tick, and the server's next frame ends it, while one due at the first step (the control) runs none of the ticks owed; a half and a double scale due at the second or last step, alone or as the end of a pause at an earlier one, is the mirror's, and the frame's `next_deadline` is one period at that scale, before which no tick is due and at which one is |
+| The fold before each step | A client that runs no frame for four periods, or six with a lead of two, then takes the queued frames in one of `CATCH_UP_CAP` ticks: a region the server unloads or loads (its table resident) in the frame due at the first step (the control), the second, the third or the last is unloaded, or loaded `Simulated` with its table, with no resync then or in twenty frames after; an `Irrelevant` and a `Relevant` of one region at two steps apply in the steps' order, both ways round, with no bundle refused, a table one step after its region makes it `Simulated`, and a full frame at the second step loads exactly its regions; a fold that fails at the second or last step is logged once and resyncs the content once, at the world's own tick after the steps, the pacer's deadline unchanged, and the row the first step's frame corrected keeps its correction; two folds that fail in one frame, the first step's among them or not, are logged twice and resync once |
 | The store | A region unloaded under `Directed` is in `kept` after the step and not in `baselines`; a frame that loads it fresh loads the stored state with the frame's mode and table, `info` logged; a `save_point` after the unload holds it; under `Anchored`, a saved world of N regions with one pinned, started `Loaded`, loads the pinned region at the first step, reports no refusal, and after a `Join` into a saved region the lifecycle's `Load` is answered from the store at the next step and the region leaves `kept`; a world resumed that way matches the one that was never saved, counter and hash, at every tick; such a resume fails at `build_server` with `NotFound` when the pinned region has no table and with the pin's error when its pin fails, and under `Directed` a pin failure at the build fails it while a missing table loads the region with none; a save after K ticks holds every one of the N regions; join then leave: a saved world of 25 regions started `Loaded` under `Anchored`, a `Join` whose `Load`s the store answers, and the player's `Leave` in the step that loads the 25 bundles, so every bundle is accepted and its region unloaded again in one step: all 25 are in `kept` after that step, none in the baselines, and a save then holds all 25; under `Directed`, a region unloaded and reloaded in one frame whose reload bundle is refused is in `kept` with its export's records and not in the baselines, and one whose reload is accepted is loaded, not kept, with the reloading bundle's baseline; an unload whose diff fails (a region created through `Simulation::world_mut`, no baseline) fails the step with `NotFound` and `server: None`; a kept region whose table cannot be pinned at a store answer is no refusal: it loads `Frozen` with no table and takes one through `TickInput::assets`; a region is never both loaded and kept |
 | Baselines | A region loaded, unloaded and saved is diffed against the bundle it was loaded with, also when its reload in the same frame is refused; a refused bundle records nothing; a reload records the reloading bundle's baseline |
 | Save and load | `save_point`, `encode_save`, `Io::replace` into a temporary directory, `load`, a `Start::Loaded` headless app stepped K ticks against the original stepped K more: equal hashes; the same through a `SavedWorld` with no file; a `Start::Loaded` with a corrupt section fails at `load`; a failed replace leaves the previous file; `tests/proof/cross_section.rs`: a direct runtime spawn above the counter fails `encode_save` with nothing written and the last save still loads, and a splice of a section spawning a cooked entity from the baseline with a home section that leaves the row unchanged (frozen) or changes it (simulated) is refused by `load` naming both regions, while each play's own save loads |

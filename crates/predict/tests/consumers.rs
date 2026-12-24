@@ -155,9 +155,9 @@ fn fold_due(input: &mut TickInput, inbox: &StagedInbox, next: Tick) {
     }
 }
 
-/// The order of one frame: push, fold, poll (the cap is for catch-up alone, D122), step
-/// the new ticks (the first step's hook pops every due frame), reconcile what the hook
-/// popped, run the passes, take the presentation events. Every run that hands the
+/// The order of one frame: push, poll (the cap is for catch-up alone, D122), fold and step
+/// each new tick (its hook pops the frames due at it), reconcile what the hook popped, run
+/// the passes, take the presentation events. Every run that hands the
 /// predictor back is matched, never `?`ed, so the world is kept.
 #[expect(
     clippy::disallowed_types,
@@ -177,13 +177,11 @@ async fn frame(client: &mut Client, pacer: &mut TickPacer) -> Next {
     }
 
     let budget = pacer.poll(Instant::now());
-    for i in 0..budget.ticks {
+    for _ in 0..budget.ticks {
         let next = Tick(predictor.tick().0 + 1);
         let mut input = TickInput::default();
-        if i == 0 {
-            let inbox = predictor.simulation().world().service::<StagedInbox>().expect("setup");
-            fold_due(&mut input, inbox, next);
-        }
+        let inbox = predictor.simulation().world().service::<StagedInbox>().expect("setup");
+        fold_due(&mut input, inbox, next);
         input.inputs.insert(local.player, local_sample(next).to_player_sample(next));
         predictor = match predictor.step(&client.executor, input).await {
             Ok(predictor) => predictor,
