@@ -16125,3 +16125,24 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
 - Replaced: the plan's exit step 1's laptop's session and step 6's "met on the stand-in, for
   criterion 2"; its decision 5.3's "Criterion 2 is closed on the stand-in's file" as a thing
   milestone 3 does; section 22's reading of the Vulkan figure as one in hand.
+- Addendum (the exit, 24 December 2026): **milestone 3 has exited, and no criterion that was read is
+  "not met".** A `reviewer` and a `reviewer-gpu` read each criterion against its test and its file
+  at `40a579d7`, apart from each other, and their verdicts agree.
+  - *Met:* 1(a); the M1's halves of 1(b), 1(c) and 5(b), and 1(b) on lavapipe; 5(a); and 6 (D194).
+    *Met on the 8-core part:* 3, its medians 3.245, 3.588 and 1.564 ms against 4. *Met as restated:*
+    4, over the six kinds of overlay record an unload writes, since no diff writes `SetField`
+    (D129). *Not read, and carried to milestone 5:* 2, and the discrete GPU's halves of 1(b), 1(c)
+    and 5(b).
+  - *The nightly* that 4 and 5(a) waited for is 51558369525, at `2337c537`: its four `sour` jobs
+    passed, and both sessions' hashes are equal on the three platforms.
+  - *What the reviewers found in the proofs* was mended, and moved no verdict. The count of 1(a) is
+    now taken over the 500,000 instances of `field-500k` too. A test of the region's share that
+    raced its own loads, which held CI red after the record, fixes no order. The merge
+    `6912c0da` gives the recovery test over packs a scene its capacities hold; holds what the
+    walk's cull drew to the host's cull, where 95 of its 166 walkers could go missing unseen; and
+    holds the last frame of each timed loop of `scene-500k` to what its station's checked frame
+    drew. The record stays at `40a579d7`, since a file is the record at its own commit (D165).
+  - *The owner's rulings.* Nothing was "not met", so step 7 had nothing to rule on. The project
+    review it asks about was a focused one, of what milestone 4 builds on: 21 findings, none of
+    them on a criterion of this milestone. One was a defect of the client's catch-up, mended by
+    `2865c66c`; the rest are answered in milestone 4's plan. Step 8 is D154's addendum of this day.

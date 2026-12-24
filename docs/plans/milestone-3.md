@@ -29,6 +29,9 @@ files alone. A PC's two floors hold by the same sum as the Mac's, and the laptop
 `budgets-impl` sets the numbers in the binaries before the record and builds the one region a
 step takes in under the free pace, nine runs (section 3).
 
+Milestone 3 exited on 24 December 2026. The verdicts, the nightly and what is carried to milestone 5
+are D197's addendum of that day.
+
 Amended by D195, on the owner's ruling of 14 December 2026: lane `metal-loss` joins queue R, six
 runs, or seven with `reviewer-concurrency`, and the measurement commit holds it (sections 3 and
 7). It lets the window of a lost Metal device go where the device's drop leaks.
