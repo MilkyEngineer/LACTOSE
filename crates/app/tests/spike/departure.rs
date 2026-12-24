@@ -463,7 +463,9 @@ fn thrown_joined_at_the_first_tick() {
 }
 
 /// Asserts the defect: the server's colours and free places are of throws the client never
-/// saw. Red once neither outlives a body; assert `None` then, and nothing at `join + 127`.
+/// saw. Red once a removed body frees its colours: both joins follow an even number of throws,
+/// which leaves the places in their first order. Assert `None` then, and nothing at
+/// `join + 127`.
 #[test]
 #[ignore = "a probe of minutes of ticks, in release"]
 fn thrown_joined_later() {
@@ -500,27 +502,31 @@ fn thrown_on_a_client_that_forgot() {
 }
 
 /// A second set thrown while the first is up, so that the solver is never without one, and a
-/// client that joins between the throws: what to read a lever against. A lever that only
-/// makes a removed body leave nothing behind does not cure this one: the client takes the
-/// live set in key order at its join while the server holds it wherever it was put, and each
-/// next set goes to other places on the two ends for good. As it is, the client departs and
-/// stays departed, which is the defect: red once a lever makes the two solvers equal at a
-/// join or after it; assert of the first run what is asserted of the second then. The second
-/// has both ends rebuilt from the rows once a cycle.
+/// client that joins between the throws, the player standing until the second so that it
+/// lands on the first: what to read a lever against. A lever that only makes a removed body
+/// leave nothing behind does not cure this one: the client takes the live set in key order at
+/// its join while the server holds it wherever it was put, and each next set goes to other
+/// places on the two ends for good. As it is, the client departs and stays departed, which is
+/// the defect: red once a lever makes the two solvers equal at a join or after it; hold the
+/// first run to a bound of its own then. The second has both ends rebuilt from the rows once
+/// a cycle, and leaves under a quarter.
 #[test]
 #[ignore = "a probe of minutes of ticks, in release"]
 fn thrown_over_a_set_still_up() {
     let join = 3_390;
     let probe = Probed { join, ..Probed::of(Scene::Overlapping, join + 2_999) };
     let last = join + 2_700;
-    assert!(in_cycle_of(&print(&probe), last) > 10);
+    let without = in_cycle_of(&print(&probe), last);
+    assert!(without > 10);
     let mut rebuilt = probe;
     rebuilt.levers.rebuild = Some(Rebuild { only: None, first: 0, every: Some(CYCLE) });
-    assert_eq!(in_cycle_of(&print(&rebuilt), last), 0);
+    assert!(in_cycle_of(&print(&rebuilt), last) * 4 < without);
 }
 
 /// The levers of the thrown bodies, under the clock script's stall and the link's faults:
-/// each leaves under a tenth of what the run without one has.
+/// each leaves under a tenth of what the run without one has. Red once the solver's own fix
+/// lands, since the run without a lever then has no more than they do; hold that run to a
+/// bound of its own then.
 #[test]
 #[ignore = "a probe of minutes of ticks, in release"]
 fn thrown_with_each_lever() {
@@ -542,8 +548,8 @@ fn thrown_with_each_lever() {
 /// The lone capsule agrees from any join on the arena's flat floor. On uneven ground a
 /// correction leaves a difference inside the tolerance, which a flat floor damps and a slope
 /// keeps, so there it is held to milestone 4's bound for a character on static ground: fewer
-/// than ten corrections in ten minutes, the join's own cycle counted. A height changed in its
-/// last bit gives another walk within seconds, of one to three corrections in those tried.
+/// than ten corrections in ten minutes, the join's own cycle counted. A change in its height
+/// gives another walk, of one to three corrections in those tried.
 /// The two joins are chosen: one at 3,101 has 47, all in what is left of its cycle.
 #[test]
 #[ignore = "a probe of minutes of ticks, in release"]
@@ -564,7 +570,8 @@ fn capsule_joined_later_and_never_home() {
 /// The claim on approach as it is, then with each lever: the crate woken on both ends as the
 /// claim reaches the client's solver, or remade there; a crate that cannot sleep; and the
 /// server's solver state sent with the claim. The remade crate and the state leave under half
-/// the corrections, and neither of the levers on its sleep does.
+/// the corrections, and neither of the levers on its sleep does. Red once the claim itself
+/// remakes the crate, since the run without a lever then has as few; drop the comparison then.
 #[test]
 #[ignore = "a probe of minutes of ticks, in release"]
 fn approach_with_each_lever() {

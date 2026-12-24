@@ -501,14 +501,16 @@ impl Scene {
     /// The scripted sample of `tick`. The walk: idle, ahead, a turn right, a turn left,
     /// back, idle; the claim scenes walk ahead into the crates and stop; the thrown scenes
     /// hold `Throw` over phases 60 to 89 beside the walk, and the overlapping one over 160
-    /// to 189 too.
+    /// to 189 too, its player standing until then so that the second set lands on the first.
     fn input(self, tick: Tick) -> PlayerInput {
         let phase = tick.0 % CYCLE;
         let stick = |turn: f64, forward: f64| Axis2 {
             x: (turn * f64::from(AXIS_SCALE)) as i16,
             y: (forward * f64::from(AXIS_SCALE)) as i16,
         };
-        let movement = if matches!(self, Self::Claim | Self::Approach) {
+        let movement = if self == Self::Overlapping && phase <= 160 {
+            Axis2::ZERO
+        } else if matches!(self, Self::Claim | Self::Approach) {
             if (30..200).contains(&phase) { stick(0.0, 0.5) } else { Axis2::ZERO }
         } else {
             match phase {
