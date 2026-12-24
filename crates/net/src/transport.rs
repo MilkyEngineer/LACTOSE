@@ -23,9 +23,18 @@ use crate::random::Entropy;
 /// A transport the network thread can sleep in.
 pub trait Wait {
     /// Returns when a datagram may be ready for the next `poll`, or after `at_most`,
-    /// whichever is first; it may return early for no reason. The UDP transports block in
-    /// the socket, so a datagram wakes them; the loopback and a wrapper over it sleep
-    /// `at_most`. Never called by an owner that drives its end by instants of its own.
+    /// whichever is first; it may return early for no reason, and returns at once for an
+    /// `at_most` of zero and while a `poll` left datagrams unread. `at_most` is what is
+    /// asked: the platform's timer adds its own, and an implementation chooses the wait
+    /// that keeps closest to it. The UDP transports wait in the socket where the
+    /// platform's receive timeout is fine enough, so a datagram wakes them, and sleep
+    /// where it is not, so a datagram then waits for the sleep to end; the loopback and
+    /// a wrapper over it sleep. This is the only call of a transport that blocks: `poll`
+    /// and `send` never do. Never called by an owner that drives its end by instants of
+    /// its own.
+    ///
+    /// What each platform's wait costs is lane `net-transport`'s to measure and state:
+    /// the figures of [`MAX_WAIT`](crate::thread::MAX_WAIT) are macOS's alone.
     fn wait(&mut self, at_most: Duration);
 }
 
@@ -37,11 +46,17 @@ pub struct UdpServerConfig {
     /// `Refusal::Mismatch`.
     pub handshake: Handshake,
     /// The most connections held at once, the join cap of architecture section 9.7. One
-    /// more is refused with `Refusal::Full`.
+    /// more is refused with `Refusal::Full`, unless it presents the key of a live
+    /// connection that no other connection shares: the player whose link dropped takes
+    /// the seat back on a full server, where the dead connection counts until its
+    /// timeout. So a server holds at most twice this many, the second of a key for no
+    /// longer than a seat's trade takes.
     pub connections: usize,
     /// The most connections held from one address
     /// (`lactose_net_host::wire::DEFAULT_CONNECTIONS_PER_ADDRESS` unless the host says
-    /// otherwise). One more is refused with `Refusal::AddressFull`.
+    /// otherwise). One more is refused with `Refusal::AddressFull`, with the same
+    /// exception for a held key. An address is an IPv4 address whole or the first 64
+    /// bits of an IPv6 address; the port is no part of it.
     pub per_address: usize,
 }
 
@@ -56,6 +71,13 @@ pub struct UdpCounters {
     pub without_token: u64,
     /// Datagrams from an address that holds no connection and is making none.
     pub unknown: u64,
+    /// Connects that repeated one already answered: answered again with the same accept
+    /// for a live connection, dropped for one that ended.
+    pub repeated: u64,
+    /// What a client dropped of the handshake: a cookie, an accept or a refuse with
+    /// another nonce than its dial's or from another address or port, any of the three
+    /// after its accept, and a mismatch that states the client's own handshake.
+    pub stray: u64,
 }
 
 /// The server's end of the engine's own transport: one UDP socket, the handshake of
@@ -63,14 +85,21 @@ pub struct UdpCounters {
 ///
 /// It keeps nothing for an address before a connect returns its cookie, and until then
 /// sends that address nothing larger than the datagram it answers. Its memory is bounded
-/// by `connections`. No datagram makes it panic, read past the datagram or allocate.
+/// by `connections` and `MAX_CLOSED_REMEMBERED`. No datagram makes it panic, read past
+/// the datagram or allocate.
+///
+/// One `poll` reads at most `MAX_DATAGRAMS_PER_POLL` datagrams from the socket, whatever
+/// they hold, and yields their events in the order the socket gave them; the rest stay
+/// in the socket for the next, and [`Wait::wait`] returns at once while they do. A
+/// connection's ID is one more than the last this server gave.
 pub struct UdpServer {
     entropy: Box<dyn Entropy>,
 }
 
 impl UdpServer {
-    /// Binds `address`, non-blocking, and draws the cookie key from `entropy`. Fails with
-    /// `Network` if the socket cannot be bound and as `Entropy::fill` fails.
+    /// Binds `address` and draws the cookie key from `entropy`. `poll` and `send` never
+    /// block on the socket; [`Wait::wait`] is the one call that may. Fails with `Network`
+    /// if the socket cannot be bound and as `Entropy::fill` fails.
     pub fn bind(
         address: SocketAddr,
         config: UdpServerConfig,
@@ -126,7 +155,12 @@ impl Wait for UdpServer {
 /// The dial is the hello, the cookie's return and the connect, each resent every 250 ms
 /// of the instants `poll` is given until it is answered. It ends with `Connected`, with
 /// `Disconnected` and `Refused` if the server refuses, or with `Disconnected` and
-/// `TimedOut` after `lactose_net_host::transport::CONNECTION_TIMEOUT` with no answer.
+/// `TimedOut` after `lactose_net_host::transport::CONNECTION_TIMEOUT` with no answer. A
+/// refusal for a mismatch carries the server's handshake, which the client compares
+/// with its own (`Handshake::check`) to report the first hash that differs. What it
+/// drops of the handshake is `lactose_net_host::wire`'s ("The client") and is counted
+/// [`stray`](UdpCounters::stray). One `poll` reads at most `MAX_DATAGRAMS_PER_POLL`
+/// datagrams, as a server's does.
 pub struct UdpClient {
     entropy: Box<dyn Entropy>,
 }
@@ -181,6 +215,20 @@ impl Wait for UdpClient {
     }
 }
 
+/// Why a refuse datagram says the connect is refused, as the datagram carries it: reason
+/// `1` with the server's whole handshake, `2`, `3`. A parser cannot make a
+/// `transport::Refusal` of it, which names the first hash that differs from the
+/// client's own: the client does, with `Handshake::check`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UdpRefusal {
+    /// The handshakes differ: the server's, all of it.
+    Mismatch(Handshake),
+    /// The server holds as many connections as it accepts.
+    Full,
+    /// The server holds as many connections from this address as it accepts.
+    AddressFull,
+}
+
 /// One datagram of the engine's own transport, parsed: the rows of
 /// `lactose_net_host::wire`'s table, with what follows the first byte. What the UDP
 /// transports parse every datagram into, public so that a harness can reach the parser
@@ -221,8 +269,8 @@ pub enum UdpPacket<'a> {
     Refuse {
         /// The nonce answered.
         nonce: u64,
-        /// Why.
-        refusal: lactose_net_host::transport::Refusal,
+        /// Why, as the datagram states it.
+        refusal: UdpRefusal,
     },
     /// One datagram of the wire above.
     Data {
@@ -260,15 +308,22 @@ impl<'a> UdpPacket<'a> {
 pub struct LoopbackConfig {
     /// The handshake a dial must present, or it is refused with `Refusal::Mismatch`.
     pub handshake: Handshake,
-    /// The most connections held at once; one more is refused with `Refusal::Full`.
+    /// The most connections held at once; one more is refused with `Refusal::Full`,
+    /// unless it presents the key of a live connection that no other connection shares,
+    /// as [`UdpServerConfig::connections`] has it.
     pub connections: usize,
 }
 
 /// The server's end of a loopback: connections to the clients its [`LoopbackDialer`]
 /// made, inside one process, with no socket and no handshake's datagrams. Every datagram
 /// arrives once, whole, in the order sent, at the first `poll` of the receiving end after
-/// the `send`; a close arrives the same way. It has no timeout and reports a round trip
-/// of zero.
+/// the `send`; a close arrives the same way, behind every datagram sent before it, from
+/// either end. It has no timeout and reports a round trip of zero.
+///
+/// The order of one `poll` is fixed: the dials made since the last, in the order they
+/// were made, each given the next connection ID; then the connections in ascending ID
+/// order, each one's datagrams in the order sent and its close last. So a run over it is
+/// a function of the calls made, and no map of it is iterated in an order of its hasher.
 pub struct LoopbackServer {
     _private: (),
 }
@@ -310,8 +365,10 @@ impl Wait for LoopbackServer {
 }
 
 /// Makes the client ends of one [`LoopbackServer`]. Cloned freely and sent to whichever
-/// thread builds a client; a dial after the server's end was dropped yields a client
-/// whose one event is `Disconnected` with `Failed`.
+/// thread builds a client. A dial made after the server's end was dropped, and one still
+/// waiting for its answer when the server's end is dropped, yield `Disconnected` with
+/// `Failed` as the client's one event; a connection that was established when the
+/// server's end is dropped ends `Remote`, behind the datagrams sent before the drop.
 #[derive(Clone)]
 pub struct LoopbackDialer {
     _private: (),
@@ -390,12 +447,30 @@ pub struct ImpairedConfig {
 /// A datagram this end sends is dropped or handed to the inner transport at the first
 /// `poll` whose `now` has reached the time of its `send` (the `now` of the `poll` before
 /// it) plus its delay; one the inner transport yields is dropped or yielded at the first
-/// `poll` at or after its arrival plus its delay. `Connected` and `Disconnected` pass at
-/// once, and a datagram still held for a connection that ended is dropped. The draws are
-/// taken in the order of the calls, one stream a direction, so what the link does is a
-/// function of the seed and of the calls made and the instants given. `stats` are the
-/// inner transport's, with the datagrams and bytes counted as the caller sent them and as
-/// this end yielded them.
+/// `poll` at or after its arrival plus its delay. `Connected` passes at once.
+///
+/// **A close waits behind what was sent before it, both ways.** A `Disconnected` the
+/// inner transport yields is held until every datagram this end still holds for that
+/// connection, which the inner transport yielded before it, has been yielded or dropped
+/// by its draw, and is yielded then, last. A `disconnect` the caller makes is held until
+/// every datagram the caller sent on that connection before it has been handed to the
+/// inner transport or dropped by its draw, and reaches the inner transport then. To the
+/// caller the connection is closed from the call, as the trait has it: a `send` to it
+/// fails with `NotFound`, this end yields its `Disconnected` with `Local` at its next
+/// `poll`, once and last, and the one the inner transport yields later is not passed
+/// on. So the reason an end sends as its last datagrams crosses the link under the
+/// link's loss and its delay, and no close discards it.
+///
+/// The draws are taken in the order of the calls, one stream a direction, so what the
+/// link does is a function of the seed and of the calls made and the instants given. Of
+/// what one `poll` releases, the inner transport's order is kept among datagrams due at
+/// one instant. `stats` are the inner transport's, with the datagrams and bytes counted
+/// as the caller sent them and as this end yielded them, and with `rtt` answered `None`:
+/// the inner transport's round trip leaves this link's delay out, and the ends above
+/// measure their own.
+///
+/// Under the conformance suite it answers `Delivery::Unordered` with no loss and
+/// `Delivery::Lossy` with any: its jitter reorders.
 pub struct Impaired<T: Transport> {
     inner: PhantomData<T>,
 }

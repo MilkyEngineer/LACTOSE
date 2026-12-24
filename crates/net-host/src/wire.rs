@@ -43,7 +43,7 @@
 //! # The engine's own transport
 //!
 //! What `lactose-net`'s UDP transport puts in one UDP payload, of at most
-//! [`MAX_DATAGRAM_BYTES`](crate::transport::MAX_DATAGRAM_BYTES) +
+//! [`MAX_DATAGRAM_BYTES`] +
 //! [`TRANSPORT_HEADROOM_BYTES`]. Another backend defines its own; nothing above
 //! [`Transport`](crate::transport::Transport) reads these.
 //!
@@ -188,8 +188,11 @@
 //! no datagram and in no full frame: the packer holds it unnamed
 //! ([`ClientInterest::unnamed`](crate::interest::ClientInterest::unnamed)) and counts it.
 //! The client keeps what a region's document placed, as old as the document, and is sent
-//! the entity's destruction or its leaving by key. It is a registration to mend, which
-//! the count shows; nothing of the wire splits an entity.
+//! the entity's destruction or its leaving by key. An entity that comes to exceed the
+//! limit while named, by a component added, is sent a `Left` tombstone that names the
+//! region it resides in, which releases its handle and its slot and leaves the client's
+//! copy standing as it was last sent, and is held unnamed from then. It is a
+//! registration to mend, which the count shows; nothing of the wire splits an entity.
 //!
 //! **Input, [`DATAGRAM_INPUT`], to the server.** One per send interval.
 //!

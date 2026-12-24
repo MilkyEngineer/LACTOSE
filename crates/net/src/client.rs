@@ -26,6 +26,17 @@ use crate::clock::ClockConfig;
 use crate::receive::ReceiverCounters;
 use crate::wire::WireSchema;
 
+/// How many staged frames may wait for [`ClientSession::poll`] before the network half
+/// stops keeping them: two seconds of frames at sixty a second. A frame loop that does
+/// not poll for longer (a window being dragged, a debugger) is past what catching up
+/// recovers, and its frames are acknowledged already, so the server would not slow down.
+/// At one frame more the network half drops every frame that waits, counts them
+/// ([`ClientNetworkCounters::overrun`]) and asks for a resync as
+/// [`ClientSession::resync`] would, with `ResyncReason::BehindCatchUp`: the next frame
+/// the session reads is a full frame, which replaces what the dropped ones would have
+/// built. The other events that wait are kept.
+pub const MAX_FRAMES_UNREAD: usize = 120;
+
 /// What a client end is built with.
 #[derive(Clone, Debug)]
 pub struct ClientConfig {
@@ -58,6 +69,8 @@ pub enum ClientEvent {
     /// frame, and frames reported before it belong to no session.
     Accepted(JoinAccepted),
     /// One staged frame, for the inboxes of the client's worlds in the order reported.
+    /// A full frame (`StagedFrame::full`) may come at any time, asked for or not: it
+    /// replaces what the client holds.
     Frame(Arc<StagedFrame>),
     /// The connection is over: the last event. The end is closed.
     Ended(Ended),
@@ -72,6 +85,11 @@ pub struct ClientNetworkCounters {
     pub receiver: ReceiverCounters,
     /// Input datagrams sent.
     pub inputs_sent: u64,
+    /// Resync requests the session made while a full frame was awaited: dropped, since
+    /// the frame on its way answers them.
+    pub resyncs_dropped: u64,
+    /// Frames dropped unread because [`MAX_FRAMES_UNREAD`] waited.
+    pub overrun: u64,
     /// Datagrams the transport did not take.
     pub unsent: u64,
 }
@@ -83,18 +101,24 @@ pub struct ClientNetwork<T: Transport> {
 
 impl<T: Transport> ClientNetwork<T> {
     /// One pass, at `now`, which is never earlier than the `now` of the pass before:
-    /// polls the transport and parses every datagram it yields; gives state datagrams to
-    /// the estimator and the receiver and messages to the receiver, and what the
-    /// receiver staged to the session; sends the input datagram, the fragments and the
-    /// receipt that are due. Returns the earliest instant at which it will have
-    /// something due with no datagram arriving and nothing handed to it. Does nothing
-    /// once [`closed`](Self::closed).
+    /// polls the transport once and parses every datagram that poll yields; gives state
+    /// datagrams to the estimator and the receiver and messages to the receiver, and
+    /// what the receiver staged to the session; sends the input datagram, the fragments
+    /// and the receipt that are due.
+    ///
+    /// Returns the earliest instant, always after `now`, at which it will have something
+    /// due with no datagram arriving and nothing handed to it. The instant leaves out
+    /// the transport's own timers (a dial's resend, a timeout, what an impaired link
+    /// holds), which `Transport` has no call for: an owner that pumps by instants of its
+    /// own pumps at least every [`MAX_WAIT`](crate::thread::MAX_WAIT), as the thread
+    /// does. Does nothing once [`closed`](Self::closed).
     pub fn pump(&mut self, now: Instant) -> Instant {
         todo!()
     }
 
     /// Whether the end is over: the connection ended, by either side or by the session
-    /// half being dropped.
+    /// half being dropped. From then the mailbox this half reads is marked unread, as
+    /// its drop would mark it, and what the session half appends is freed at once.
     #[must_use]
     pub fn closed(&self) -> bool {
         todo!()
@@ -132,7 +156,8 @@ impl ClientSession {
     }
 
     /// The client's own sample for `tick`, once a tick, ascending: the value its
-    /// prediction world simulates.
+    /// prediction world simulates. Kept nowhere once the end is
+    /// [`closed`](Self::closed), so a frame loop that goes on calling it grows nothing.
     pub fn input(&mut self, tick: Tick, sample: PlayerInput) {
         todo!()
     }
@@ -143,8 +168,18 @@ impl ClientSession {
         todo!()
     }
 
-    /// Asks for a full frame. Frames the network half staged before it took the request
-    /// may still be reported; the first full frame after this call answers it.
+    /// Asks for a full frame. The network half sends the request at its next pass
+    /// unless its receiver awaits a full frame already (after an earlier request, or
+    /// before the join's): the request is then dropped and counted
+    /// ([`ClientNetworkCounters::resyncs_dropped`]), since the frame on its way answers
+    /// it, and a second frame would be cut for nothing. So a caller asks as often as it
+    /// has a reason and keeps no state of its own.
+    ///
+    /// Frames the network half staged before it took the request may still be reported,
+    /// a full frame among them, and are ordinary frames: every full frame replaces what
+    /// the client holds, whichever request it was cut for. What a caller may rely on is
+    /// that a full frame cut after the server took the request follows, unless the
+    /// connection ends first.
     pub fn resync(&mut self, request: ResyncRequest) {
         todo!()
     }
@@ -155,7 +190,10 @@ impl ClientSession {
         todo!()
     }
 
-    /// Whether the network half was dropped: nothing more will be reported.
+    /// Whether the network half is closed or was dropped. The events appended before
+    /// that are still there, [`ClientEvent::Ended`] with its reason among them: one more
+    /// [`poll`](Self::poll) after this is true returns the last of them, and a caller
+    /// reads it before it decides to dial again. Nothing is reported after it.
     #[must_use]
     pub fn closed(&self) -> bool {
         todo!()

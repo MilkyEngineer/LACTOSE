@@ -26,16 +26,25 @@ use lactose_sim::{AssetFailureEvent, RegionAtlas, TimeScale};
 
 use crate::wire::{Receipt, WireSchema};
 
-/// How many gathered frames pass before the packer asks again for a region the server
-/// could not cut a document of: one second.
+/// How many gathered frames pass before the packer asks again for a region it holds
+/// unavailable to a client: one the server could not cut a document of, one whose
+/// document was refused, and one whose message did not fit. One second.
 pub const CUT_RETRY_TICKS: u32 = 60;
+
+/// The least number of gathered frames between the cut of a connection's full frame and
+/// the cut of the next one its client asks for: five seconds, the time after which a
+/// client that hears nothing asks (architecture section 22). A `ResyncRequest` that
+/// arrives sooner waits for it and is never dropped. It does not delay the full frame of
+/// an admission or of a gather that started over.
+pub const RESYNC_SPACING_TICKS: u32 = 300;
 
 /// The budget full frames are sent under (decision 5.2).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct JoinBudget {
     /// The fragments a second one connection is sent while its full frame is in flight.
     pub packets_per_second: u16,
-    /// How many connections' full frames are asked for or in flight at once.
+    /// How many connections hold a place at once: have a full frame asked for or in
+    /// flight. Places are given in the order of asking.
     pub clients: usize,
 }
 
@@ -55,7 +64,8 @@ pub struct PackerConfig {
     pub policy: RelevancePolicy,
     /// Where each region sits, which the rule measures in.
     pub atlas: RegionAtlas,
-    /// Every connection's send budget.
+    /// Every connection's send budget: the state datagram's, and the rate of a
+    /// connection's fragments outside a join place.
     pub budget: SendBudget,
     /// The join budget.
     pub join: JoinBudget,
@@ -73,10 +83,11 @@ pub struct CutRequest {
     pub id: CutId,
     /// The connection the documents are for.
     pub connection: ConnectionId,
-    /// The regions, ascending, at least one.
+    /// The regions, ascending, at least one. A full frame's begin with none left out
+    /// that the client wants: the player's own region is always among them.
     pub regions: Vec<RegionId>,
-    /// Whether the documents are for a full frame (a join or a resync) and not for
-    /// regions entering a client's relevance.
+    /// Whether the documents are for a full frame (a join, a resync, a gather that
+    /// started over) and not for regions entering a client's relevance.
     pub full: bool,
 }
 
@@ -96,26 +107,37 @@ pub enum PackerInput {
         connection: ConnectionId,
     },
     /// The connection's player is in the session: the join applied, or the connection
-    /// took a held seat. The packer creates the connection's interest and asks for its
-    /// full frame. Ignored for a connection that is not established or is admitted
-    /// already. If another connection is admitted as `player`, that connection is ended
-    /// first with [`EndReason::SeatTaken`].
+    /// took a held seat. The packer creates the connection's interest, and the
+    /// connection wants a full frame from this input on. Ignored for a connection that
+    /// is not established or is admitted already. If another connection is admitted as
+    /// `player`, that connection is ended first with [`EndReason::SeatTaken`]: the rule
+    /// of a packer driven alone, since a server end's session half sends that end itself
+    /// ([`ServerSession::admit`](crate::server::ServerSession::admit)) and a second end
+    /// of one connection is ignored.
     Admit {
         /// The connection.
         connection: ConnectionId,
         /// Its player.
         player: PlayerId,
         /// The player's own entity, which `JoinAccepted` names and whose region the
-        /// relevance rule is measured from.
+        /// relevance rule is measured from. Its claim, like every claim, is what the
+        /// gathered frames state.
         entity: StableKey,
     },
-    /// The gather of one tick, in ascending tick order.
+    /// The gather of one tick, in ascending tick order. Beside its rows and its
+    /// structural log the packer reads from it who has claimed what
+    /// (`StagingFrame::claims`) and the `NetId` bound to each predicted spawn
+    /// (`StagingFrame::binds`), which lane `net-api-m4` adds: a spawn's `claimed`, its
+    /// `net` and its `origin` come from nowhere else.
     Gathered(StagingFrame),
     /// The answer to a [`CutRequest`]: its documents are cut at `tick`, which is the tick
     /// of the gathered frame given last. `unavailable` names the regions of the request
     /// the server holds no document for; the packer leaves them out and asks for them
     /// again after [`CUT_RETRY_TICKS`]. An answer whose tick is not that of the frame
     /// given last is void: it is counted, and the request is made again under a new id.
+    /// A server end's session half stamps the tick itself
+    /// ([`ServerSession::cut`](crate::server::ServerSession::cut)), so only a packer
+    /// driven by hand can give a wrong one.
     Cut {
         /// The request answered.
         request: CutId,
@@ -124,7 +146,12 @@ pub enum PackerInput {
         /// The regions left out.
         unavailable: Vec<RegionId>,
     },
-    /// One document of an answered request, cut at the answer's tick.
+    /// One document of an answered request, cut at the answer's tick. It counts only if
+    /// the connection's interest still holds its region, unopened, under the stamp it
+    /// was cut at, and for a full frame's only while no later full frame was cut for the
+    /// connection; any other is dropped and counted
+    /// ([`PackerCounters::stale_documents`]). Nobody tells the answerer that a request
+    /// was let go, so it hands over every document it finishes.
     Document {
         /// The request.
         request: CutId,
@@ -133,7 +160,9 @@ pub enum PackerInput {
     },
     /// A document of an answered request cannot be made after all. For a full frame the
     /// request is void and is made again without the region; for a region that was
-    /// entering, the region leaves the client's relevance as any region does.
+    /// entering, the region leaves the client's relevance as any region does. Either way
+    /// the region is unavailable to the client for [`CUT_RETRY_TICKS`]. Ignored, and
+    /// counted, where a document of the request would be dropped.
     Refused {
         /// The request.
         request: CutId,
@@ -141,10 +170,17 @@ pub enum PackerInput {
         region: RegionId,
     },
     /// Something other than relevance changed for a region, stamped with the tick it
-    /// holds from: `Assets` or, once `lactose-net-api` has it, `Mode`, sent to every
-    /// client the region is relevant to; or `Irrelevant`, which says the server no longer
-    /// holds the region, so that it leaves every client's relevance. A `Relevant` is
-    /// ignored and counted: relevance is the packer's to decide.
+    /// holds from: `Assets` or, once `lactose-net-api` has it, `Mode`; or `Irrelevant`,
+    /// which says the server no longer holds the region, so that it leaves every
+    /// client's relevance. The packer keeps each region's last `Assets` and last `Mode`
+    /// with their stamps. To a client whose interest holds the region under a stamp
+    /// before the change's, the change is queued at once if the message that carries the
+    /// region's document (its `Relevant`, or the connection's full frame) has been
+    /// queued, and otherwise waits and is queued directly behind that message, the last
+    /// `Assets` and the last `Mode` alone of several that wait. To a client whose
+    /// interest holds the region under the change's stamp or a later one it is not sent:
+    /// the document holds it. A `Relevant` is ignored and counted: relevance is the
+    /// packer's to decide.
     Region {
         /// The stamp.
         stamp: Tick,
@@ -153,14 +189,16 @@ pub enum PackerInput {
         /// The change.
         change: RegionChange,
     },
-    /// The time scale from a tick on, sent to every admitted client.
+    /// The time scale from a tick on, sent to every admitted client whose first full
+    /// frame has been cut.
     TimeScale {
         /// The tick it holds from.
         from: Tick,
         /// The scale.
         scale: TimeScale,
     },
-    /// A failure the server's sync point stamped, sent to every admitted client.
+    /// A failure the server's sync point stamped, sent to every admitted client whose
+    /// first full frame has been cut.
     Failure(AssetFailureEvent),
     /// What the input queue gave the connection's player at one tick.
     Applied {
@@ -189,6 +227,10 @@ pub enum PackerInput {
     Receipt {
         /// The connection.
         connection: ConnectionId,
+        /// When it arrived, as the network half's pass read it: what the connection's
+        /// sender measures its round trip by
+        /// ([`ChannelSender::receipt`](crate::channel::ChannelSender::receipt)).
+        at: Instant,
         /// The receipt.
         receipt: Receipt,
     },
@@ -199,7 +241,9 @@ pub enum PackerInput {
         /// The message.
         ready: ClientReady,
     },
-    /// A `ResyncRequest` arrived.
+    /// A `ResyncRequest` arrived: the connection wants a full frame, whose cut is not
+    /// asked for before [`RESYNC_SPACING_TICKS`] have passed since its last. A request
+    /// from a connection that wants one already changes nothing.
     Resync {
         /// The connection.
         connection: ConnectionId,
@@ -248,7 +292,7 @@ pub enum PackerOutput {
         region: RegionId,
     },
     /// The client asked for a resync, which the packer answers by itself; given for the
-    /// session's record of it.
+    /// session's record of it, once for each request that arrived.
     Resync {
         /// The connection.
         connection: ConnectionId,
@@ -270,9 +314,22 @@ pub struct PackerCounters {
     pub full_frames: u64,
     /// Answers to a cut that were void.
     pub void_cuts: u64,
+    /// Documents and refusals dropped because the interest no longer held the region as
+    /// it was cut, or a later full frame was cut.
+    pub stale_documents: u64,
     /// Entities left unnamed for a pass because a client was named
     /// `MAX_ENTITIES_PER_CLIENT` already.
     pub over_cap: u64,
+    /// Entities left unnamed for a pass because their largest send does not fit one
+    /// state datagram: a registration to mend.
+    pub oversize: u64,
+    /// Messages that did not fit `MAX_MESSAGE_BYTES` or `MAX_EXPANDED_MESSAGE_BYTES`: a
+    /// region's `Relevant` or `Assets`, which made the region unavailable to one client,
+    /// or a full frame, which was cut again with a region fewer.
+    pub too_large: u64,
+    /// Connections ended because they held a place in the join budget with no progress
+    /// for `UNREPORTED_STALL_SECONDS`.
+    pub stalled: u64,
     /// Inputs ignored: for a connection that is not established, or a `Relevant` given
     /// as a region's change.
     pub ignored: u64,
@@ -320,10 +377,18 @@ impl Packer {
         todo!()
     }
 
-    /// The connections whose full frame is asked for or in flight: at most
-    /// [`JoinBudget::clients`], ascending.
+    /// The connections that hold a place in the join budget, a full frame asked for or
+    /// in flight: at most [`JoinBudget::clients`], in the order their places were given.
     #[must_use]
     pub fn joining(&self) -> Vec<ConnectionId> {
+        todo!()
+    }
+
+    /// The connections that want a full frame and hold no place, in the order they will
+    /// be given one: the order of asking, and ascending `ConnectionId` among those one
+    /// input made ask.
+    #[must_use]
+    pub fn waiting(&self) -> Vec<ConnectionId> {
         todo!()
     }
 

@@ -97,10 +97,13 @@ pub enum EndReason {
     SeatTaken,
     /// The server ended the session for a cause another attempt would meet again: the
     /// region the join named cannot load, the join left the player without an entity, the
-    /// player's own region alone does not fit a message, or the connection held a place
-    /// in the join budget with no progress for
-    /// [`UNREPORTED_STALL_SECONDS`](crate::wire::UNREPORTED_STALL_SECONDS). A client told
-    /// this does not reconnect by itself.
+    /// player's own region alone does not fit a message, or the server could not make the
+    /// connection's full frame: its place in the join budget saw no cut answered and no
+    /// document arrive for
+    /// [`UNREPORTED_STALL_SECONDS`](crate::wire::UNREPORTED_STALL_SECONDS) before the
+    /// frame was queued. A frame that was queued and then stood still is the channel's
+    /// stall and ends with [`Protocol`](Self::Protocol). A client told this does not
+    /// reconnect by itself.
     JoinEnded,
     /// The peer broke the protocol: a datagram or a message that does not parse, a cap
     /// exceeded, a channel that stood still past its time (a partial message no fragment

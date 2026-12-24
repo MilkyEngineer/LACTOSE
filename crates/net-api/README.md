@@ -154,13 +154,16 @@ which `build`'s `derived` check does not see.
 - The fold, per step: `time_scale` is the last `Some` among the due frames. Region changes
   fold per region in frame order with the later change winning, except that an
   `Irrelevant` followed by a `Relevant` becomes an unload plus a load, which the sim
-  applies in that order within the step: `Irrelevant` removes a pending `loaded` and
-  `assets` entry and inserts `unloaded`; `Relevant` inserts `loaded` (through
+  applies in that order within the step: `Irrelevant` removes a pending `loaded`,
+  `assets` and `modes` entry and inserts `unloaded`; `Relevant` inserts `loaded` (through
   `RegionRelevance::to_bundle`) and leaves a pending `unloaded` in place; `Assets` inserts
-  `assets` unless the region is unloaded in the step. For a `full` frame, `app` first
-  clears the `loaded` and `assets` an earlier due frame of the same step folded, then
-  puts every region the world has loaded (`World::regions`) in `unloaded`, so that the
-  step loads exactly the regions the full frame names, each reloaded from its message.
+  `assets`, and with it the prediction world's `modes` entry. The sim applies an `assets`
+  or a `modes` entry if the region is loaded once the step's unloads and loads are done
+  and drops it otherwise, so one behind an `Irrelevant` is dropped only if no `Relevant`
+  follows the unload in the step. For a `full` frame, `app` first clears the `loaded`,
+  `assets` and `modes` an earlier due frame of the same step folded, then puts every
+  region the world has loaded (`World::regions`) in `unloaded`, so that the step loads
+  exactly the regions the full frame names, each reloaded from its message.
 - Who reads what: `app` reads `time_scale` and `regions`; the replicated world's hook
   (this crate's from lane `net-api-m4` on, D200; a model in each test tree until then)
   applies `spawns`, `moves`, `removed`, the rows and `despawns`; the
@@ -531,8 +534,14 @@ which `build`'s `derived` check does not see.
   rows the bundle loaded.
 - A `RegionChange::Irrelevant` becomes `TickInput::unloaded`, which despawns the region's
   entities; the tombstones sent beside it ("The staged frame") release their slots and
-  handles. `RegionChange::Assets(table)` is a table published or replaced after
-  relevance (a hot reload, section 9.3), pinned by `app` into `TickInput::assets`.
+  handles. For a region the world has not loaded it changes nothing, and the sim logs
+  it: a server sends one for a region that left before its `Relevant` was queued
+  (`crates/net/README.md`, "What waits behind a document"). `RegionChange::Assets(table)`
+  is a table published or replaced after relevance (a hot reload, section 9.3), pinned by
+  `app` into `TickInput::assets`. A server sends an `Assets` or a `Mode` of a region only
+  behind the message that carries the region's document, and none stamped at or before
+  that document's stamp, so a client never reads one for a region whose `Relevant` it has
+  not been handed.
 
 **Lag compensation** (architecture section 9.5)
 
@@ -557,10 +566,34 @@ lane `net-api-m4`. Each sentence is the contract that lane meets; none of it run
   `Simulated` where the server's mode is `Simulated` and the table is published, and
   `Frozen` otherwise, keeping both facts for each region it has loaded; a `Mode` change,
   like a table that arrives, folds into `TickInput::modes` for the prediction world and
-  into nothing for the replicated one. A `Mode` for a region unloaded in the
-  same step is dropped, as `Assets` is. So a region the server holds frozen is frozen in
-  the prediction world too, and a claimed entity there is not corrected at every frame
+  into nothing for the replicated one. The fold clears a pending `modes` entry wherever
+  it clears an `assets` entry (a later `Irrelevant`, a later full frame), and a `Mode`,
+  like an `Assets`, is dropped only if the region is not loaded once the step's unloads
+  and loads are done: one behind an `Irrelevant` and a `Relevant` of one step is newer
+  than the load and applies. So a region the server holds frozen is frozen in the
+  prediction world too, and a claimed entity there is not corrected at every frame
   (`docs/verification.md`, the row on `Frozen`).
+- `StagingFrame::claims: BTreeMap<StableKey, Option<PlayerId>>`, who has claimed what, by
+  origin key, as the gather found `ClaimedBy`: the fact and no rule about it. A full
+  frame states every entity that has the component, and an entity it does not state is
+  claimed by nobody. An incremental frame states, of the entities live at the gather,
+  each one whose `ClaimedBy` was added, removed or written since the previous gather, and
+  each one the structural log spawned since the cursor that has it, with the claim the
+  entity has at the gather, `None` for one that has none; an entity it does not state is
+  unclaimed if the log spawned it and unchanged otherwise. A statement may repeat the
+  claim an entity had. `merge` keeps the newer frame's statement of an entity, drops the
+  statement of one the newer frame despawned, takes a full newer frame's statements
+  alone, and leaves a full frame with no `None`. A claim is read by key, never by chunk
+  or row. `ClaimedBy` is derived and is in no row, so this is the only place a sender
+  learns of a claim: `lactose-net`'s packer sends an entity whole and exact to the player
+  the frames say has claimed it, from the frame that says so (architecture section 9.4).
+- `StagingFrame::binds: BTreeMap<PredictionKey, NetId>`, the `NetId` the server bound to
+  each entity whose origin key is `Predicted`. A full frame states every such entity
+  live at the gather; an incremental frame those the structural log spawned since the
+  cursor. A bind never changes while its entity lives, and `merge` keeps the union less
+  the entities the newer frame despawned, or a full newer frame's alone. It is what a
+  sender keys `StagedFrame::spawns` by for an entity whose rows and log entries name its
+  prediction key, and what `StagedSpawn::origin` is then stated beside, to every client.
 - `StagedFrame::failures: Vec<AssetFailureEvent>`, the failures the server stamped whose
   tick is not after the frame's and that no earlier frame carried, in the order the server
   sent them, each with the server's tick. `app` puts each `failure` in the

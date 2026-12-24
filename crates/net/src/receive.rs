@@ -33,9 +33,14 @@ pub enum Received {
 pub struct ReceiverCounters {
     /// Frames staged, full frames among them.
     pub staged: u64,
+    /// Full frames staged.
+    pub full_frames: u64,
     /// State datagrams dropped for a tick not after the newest staged, or while a full
-    /// frame was awaited.
+    /// frame the client asked for was awaited.
     pub late: u64,
+    /// State datagrams dropped for an epoch other than that of the last full frame
+    /// staged: packed for the handles of the frame before, or of one still on its way.
+    pub other_epoch: u64,
     /// State datagrams dropped whole because an entry broke the handle rules.
     pub malformed: u64,
     /// Frames staged with region changes alone, because one frame would have held two
@@ -54,9 +59,10 @@ pub struct Receiver {
 }
 
 impl Receiver {
-    /// A receiver that awaits a join's full frame and stages nothing before it. `writer`
-    /// is the writing end of the client's interpolation buffer, whose capacity is at
-    /// least `MAX_ENTITIES_PER_CLIENT` for a server that names that many.
+    /// A receiver that awaits a join's full frame and stages nothing before it: it has
+    /// no epoch until it stages one. `writer` is the writing end of the client's
+    /// interpolation buffer, whose capacity is at least `MAX_ENTITIES_PER_CLIENT` for a
+    /// server that names that many.
     #[must_use]
     pub fn new(schema: Arc<WireSchema>, writer: InterpolationWriter) -> Self {
         todo!()
@@ -65,16 +71,22 @@ impl Receiver {
     /// Takes one message of the reliable channel, in channel order. From its return the
     /// message is held: a region's change, a stamped failure and a time scale wait for
     /// the first frame staged whose tick is not before their stamp; a `JoinAccepted` and
-    /// a full frame are appended to what [`take`](Self::take) yields at once. Fails with
-    /// `InvalidData` for a full frame no join and no request asked for, and with
-    /// `ResourceExhausted` for a full frame with a spawn the buffer has no slot for; the
-    /// caller ends the connection, and nothing of the message is staged.
+    /// a full frame are appended to what [`take`](Self::take) yields at once.
+    ///
+    /// A full frame is staged whenever it arrives, asked for or not: it clears the
+    /// handle mirror and releases every slot, drops every pending entry stamped at or
+    /// before its tick, ends the wait of [`request_full`](Self::request_full), and makes
+    /// its epoch the one a state datagram must carry. Fails with `ResourceExhausted` for
+    /// a full frame with a spawn the buffer has no slot for; the caller ends the
+    /// connection, and nothing of the message is staged. There is no other failure.
     pub fn message(&mut self, message: ServerMessage) -> Result<()> {
         todo!()
     }
 
     /// Takes one state datagram. Returns whether it was staged, as one frame; a datagram
-    /// that is not staged changes nothing and is not acknowledged. Fails with
+    /// that is not staged changes nothing and is not acknowledged. It is staged only if
+    /// no full frame is awaited, its epoch is [`epoch`](Self::epoch), its tick is after
+    /// the newest staged, and every entry keeps the handle rules. Fails with
     /// `ResourceExhausted`, staging nothing, if a spawn of an entity the receiving
     /// player has not claimed gets no slot: the caller ends the connection, since a
     /// spawn staged without a slot would state a claim.
@@ -82,8 +94,10 @@ impl Receiver {
         todo!()
     }
 
-    /// The client asks for a full frame: from this call nothing is staged until one
-    /// arrives.
+    /// The client asks for a full frame: from this call no state datagram is staged
+    /// until a full frame arrives, of any epoch and whichever request it was cut for.
+    /// The network half calls it when it sends a `ResyncRequest`, and sends none while
+    /// [`awaiting_full`](Self::awaiting_full).
     pub fn request_full(&mut self) {
         todo!()
     }
@@ -101,9 +115,17 @@ impl Receiver {
         todo!()
     }
 
-    /// Whether a full frame is awaited.
+    /// Whether a full frame is awaited: since creation, or since
+    /// [`request_full`](Self::request_full).
     #[must_use]
     pub fn awaiting_full(&self) -> bool {
+        todo!()
+    }
+
+    /// The epoch of the last full frame staged, which a state datagram must carry to be
+    /// staged; `None` before the first.
+    #[must_use]
+    pub fn epoch(&self) -> Option<u8> {
         todo!()
     }
 

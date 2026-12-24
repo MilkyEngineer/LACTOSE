@@ -443,7 +443,7 @@ impl ClientInterest {
     /// the old handle when it stages the tombstone, so the old handle must never name the
     /// entity again. Returns the entity's current handle. Fails with `ResourceExhausted`
     /// if the interest holds
-    /// [`MAX_ENTITIES_PER_CLIENT`](crate::wire::MAX_ENTITIES_PER_CLIENT) entities already,
+    /// [`MAX_ENTITIES_PER_CLIENT`] entities already,
     /// tombstones owed among them: the key is then recorded in
     /// [`unnamed`](Self::unnamed) and nothing else changes. The packer leaves the entity
     /// unnamed and enters it again when the interest holds fewer, so a receiver whose
@@ -642,7 +642,7 @@ impl ClientInterest {
     ///   them at `tick`, each with whether the receiving player has claimed it, in the
     ///   order the frame is to name them. They replace the relevance set outright: the
     ///   handles and the packet ring start over, and each of the first
-    ///   [`MAX_ENTITIES_PER_CLIENT`](crate::wire::MAX_ENTITIES_PER_CLIENT) enters under a
+    ///   [`MAX_ENTITIES_PER_CLIENT`] enters under a
     ///   fresh handle, assigned in the order given, with `acked` at `tick`, since the
     ///   frame carries it whole on the reliable channel. A key given twice counts once.
     ///   Every tombstone owed is forgotten: the frame replaces what the client holds.

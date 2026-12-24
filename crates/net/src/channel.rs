@@ -35,7 +35,8 @@ pub struct ChannelCounters {
     pub outside: u64,
     /// Fragments resent.
     pub resent: u64,
-    /// Receipts older than one already applied.
+    /// Receipts whose `next` was before the first message not yet reported: a datagram
+    /// the link delayed.
     pub stale: u64,
 }
 
@@ -45,15 +46,23 @@ pub struct ChannelCounters {
 /// (its fragments become due) in sequence order, as soon as fewer than
 /// `MAX_MESSAGES_IN_FLIGHT` messages before it are unreported and its fragments, with
 /// those of every unreported message before it, fit `MAX_REASSEMBLY_BYTES` at
-/// `FRAGMENT_PAYLOAD_BYTES` a fragment. A fragment is due once when its message is begun,
-/// and again each time a round trip and a half has passed since it was last written with
-/// no receipt covering it.
+/// `FRAGMENT_PAYLOAD_BYTES` a fragment.
+///
+/// **The resend clock is the sender's own.** A fragment is due once when its message is
+/// begun, and again only when no receipt has covered it and one and a half of
+/// [`round_trip`](Self::round_trip) and one `RECEIPT_INTERVAL_MILLIS` have passed since
+/// [`next`](Self::next) last wrote it: never sooner, so the delay is never zero, and a
+/// fragment is not sent again before the receipt that would have covered it could arrive.
+/// The round trip is measured from the instants [`next`](Self::next) and
+/// [`receipt`](Self::receipt) are given, by the fragments written once alone; no caller
+/// supplies one, since a server has no other measure of a connection that is joining.
 pub struct ChannelSender {
     direction: Direction,
 }
 
 impl ChannelSender {
-    /// A sender whose first message is sequence zero.
+    /// A sender whose first message is sequence zero and whose round trip is
+    /// `INITIAL_ROUND_TRIP_MILLIS` until it has measured one.
     #[must_use]
     pub fn new(direction: Direction) -> Self {
         todo!()
@@ -74,25 +83,30 @@ impl ChannelSender {
     /// Appends the next fragment datagram that is due at `now` to `out`, beginning with
     /// its kind, and returns the message it belongs to; `None`, appending nothing, if
     /// none is due. The oldest message's fragments come first, a resend before a
-    /// fragment never sent. `round_trip` is the connection's current estimate. The
-    /// caller calls it as often as its send budget allows and no more.
-    pub fn next(
-        &mut self,
-        now: Instant,
-        round_trip: Duration,
-        out: &mut Vec<u8>,
-    ) -> Option<MessageSequence> {
+    /// fragment never sent. A fragment it writes is not due again at the same `now`, so a
+    /// caller that drains it at one instant ends. The caller calls it as often as its
+    /// send budget allows and no more. `now` is never earlier than the `now` of an
+    /// earlier call of this or of [`receipt`](Self::receipt).
+    pub fn next(&mut self, now: Instant, out: &mut Vec<u8>) -> Option<MessageSequence> {
         todo!()
     }
 
-    /// Applies a receipt: every fragment it covers is no longer due, and each message its
-    /// `next` has passed is dropped and appended to `delivered`, in sequence order, once
-    /// in the sender's life. A receipt whose `next` is before one already applied is
-    /// counted and changes nothing, so receipts may arrive duplicated and in any order.
-    /// Fails with `InvalidData`, changing nothing, if the receipt names a message this
-    /// sender has not begun: the caller ends the connection.
+    /// Applies a receipt that arrived at `now`: every fragment it covers is no longer
+    /// due, each fragment written once and covered here for the first time measures the
+    /// round trip (the newest measure taken an eighth into the estimate), and each
+    /// message its `next` has passed is dropped and appended to `delivered`, in sequence
+    /// order, once in the sender's life.
+    ///
+    /// A receipt whose `next` is before the first message not yet reported is counted
+    /// [`stale`](ChannelCounters::stale) and changes nothing, so receipts may arrive
+    /// duplicated and in any order. A receipt whose `next` is the sequence after the last
+    /// message begun names nothing and is an idle peer's. Fails with `InvalidData`,
+    /// changing nothing, for a receipt whose `next` is past that sequence, one with an
+    /// entry for a message not begun, and one whose entry states another fragment count
+    /// than its message has: the caller ends the connection.
     pub fn receipt(
         &mut self,
+        now: Instant,
         receipt: &Receipt,
         delivered: &mut Vec<MessageSequence>,
     ) -> Result<()> {
@@ -115,7 +129,24 @@ impl ChannelSender {
     /// The earliest instant a fragment will be due with no further call, or `None` if
     /// nothing is unreported.
     #[must_use]
-    pub fn due(&self, round_trip: Duration) -> Option<Instant> {
+    pub fn due(&self) -> Option<Instant> {
+        todo!()
+    }
+
+    /// The sender's estimate of its round trip, which includes the peer's wait for its
+    /// receipt interval: `INITIAL_ROUND_TRIP_MILLIS` before the first measure.
+    #[must_use]
+    pub fn round_trip(&self) -> Duration {
+        todo!()
+    }
+
+    /// Whether a message is begun and unreported and no receipt has covered a fragment
+    /// anew or passed a message for `UNREPORTED_STALL_SECONDS` at `now`, counted from the
+    /// later of the last such receipt and the instant the oldest unreported message was
+    /// begun: the caller ends the connection, which holds no place and no memory for a
+    /// peer that reports nothing.
+    #[must_use]
+    pub fn stalled(&self, now: Instant) -> bool {
         todo!()
     }
 
@@ -127,8 +158,10 @@ impl ChannelSender {
 }
 
 /// One direction's receiver. It holds at most `MAX_REASSEMBLY_BYTES` in messages it has
-/// not handed on, and nothing of a message outside the `MAX_MESSAGES_IN_FLIGHT` after the
-/// next it awaits.
+/// not handed on, counted as a sender counts them (every fragment of each message it
+/// holds any part of, as that message's fragments state their count, at
+/// `FRAGMENT_PAYLOAD_BYTES` a fragment), and nothing of a message outside the
+/// `MAX_MESSAGES_IN_FLIGHT` after the next it awaits.
 pub struct ChannelReceiver {
     direction: Direction,
 }
@@ -145,7 +178,9 @@ impl ChannelReceiver {
     /// `InvalidData`, and the caller ends the connection, for a fragment inside the
     /// window whose count differs from an earlier fragment's of the same message, whose
     /// piece is not the length its place requires, whose count exceeds what the direction
-    /// allows, or that would take what the receiver holds past `MAX_REASSEMBLY_BYTES`.
+    /// allows, or whose message would take what the receiver holds, counted as above,
+    /// past `MAX_REASSEMBLY_BYTES`: a sender that keeps the channel's rule sends none of
+    /// them.
     pub fn fragment(&mut self, now: Instant, fragment: Fragment<'_>) -> Result<()> {
         todo!()
     }
@@ -158,14 +193,18 @@ impl ChannelReceiver {
         todo!()
     }
 
-    /// What the receiver holds, as the receipt datagram states it.
+    /// What the receiver holds, as the receipt datagram states it: one entry for each
+    /// message of the window it holds any fragment of, the one `next` names included. At
+    /// most `RECEIPT_BYTES_MAX` once encoded.
     #[must_use]
     pub fn receipt(&self) -> Receipt {
         todo!()
     }
 
-    /// Whether a fragment has arrived since the receipt last marked sent
-    /// ([`receipt_sent`](Self::receipt_sent)).
+    /// Whether a fragment has arrived, a duplicate too, since the receipt last marked
+    /// sent ([`receipt_sent`](Self::receipt_sent)). The network half that owns the
+    /// receiver sends the receipt at its first pass at least `RECEIPT_INTERVAL_MILLIS`
+    /// after the last it sent, and keeps that instant itself.
     #[must_use]
     pub fn owes_receipt(&self) -> bool {
         todo!()
@@ -176,8 +215,10 @@ impl ChannelReceiver {
         todo!()
     }
 
-    /// Whether a message has been incomplete, or has waited behind an incomplete one,
-    /// for `PARTIAL_MESSAGE_SECONDS` at `now`: the caller ends the connection.
+    /// Whether the receiver holds part of a message and no fragment it lacked has arrived
+    /// for `PARTIAL_MESSAGE_SECONDS` at `now`: the caller ends the connection. The limit
+    /// is on standing still, not on a message's length: a fragment that fills a gap, of
+    /// any message held, starts the count over.
     #[must_use]
     pub fn expired(&self, now: Instant) -> bool {
         todo!()

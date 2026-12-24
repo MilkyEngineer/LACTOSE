@@ -4,9 +4,11 @@
 //! `lactose-app`, `swarm`), type-checked and never run, since every body of the crate is
 //! `todo!()`. They pin the surface the README promises: a change that breaks one is a
 //! signature change to list. Where a caller's own crate cannot be named from here (`app`
-//! sits above this crate), its part is a parameter.
+//! sits above this crate), its part is a parameter. There are nine: the sixth answers
+//! every cut in the frame that receives it, and the ninth is the same caller with
+//! documents that end frames later.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,26 +21,30 @@ use lactose_net::channel::{ChannelReceiver, ChannelSender, Direction};
 use lactose_net::client::{ClientConfig, ClientEvent, ClientNetwork, ClientSession, client};
 use lactose_net::clock::{ClockConfig, ClockEstimator, ClockSample};
 use lactose_net::input::{InputQueue, InputSender};
-use lactose_net::pack::{CutRequest, JoinBudget, Packer, PackerConfig, PackerInput, PackerOutput};
+use lactose_net::pack::{
+    CutId, CutRequest, JoinBudget, Packer, PackerConfig, PackerInput, PackerOutput,
+};
 use lactose_net::random::{Entropy, SeededEntropy, SystemEntropy, player_key};
 use lactose_net::receive::{Received, Receiver};
-use lactose_net::server::{PackerTask, ServerEvent, ServerNetwork, ServerSession, server};
+use lactose_net::server::{
+    PackerTask, ServerBacklog, ServerEvent, ServerNetwork, ServerSession, server,
+};
 use lactose_net::thread::NetworkThread;
 use lactose_net::transport::{
     Impaired, ImpairedConfig, Impairment, LoopbackClient, LoopbackConfig, LoopbackDialer,
-    LoopbackServer, UdpClient, UdpPacket, UdpServer, UdpServerConfig,
+    LoopbackServer, UdpClient, UdpPacket, UdpRefusal, UdpServer, UdpServerConfig,
 };
 use lactose_net::wire::{
     ClientMessage, FromClient, FromServer, ServerMessage, WireForm, WireSchema, compress, expand,
     parse_from_client,
 };
 use lactose_net_api::{RegionRelevance, StagedFrame, StagingFrame};
-use lactose_net_host::conformance::{self, Link};
+use lactose_net_host::conformance::{self, Delivery, Link};
 use lactose_net_host::interest::{RelevancePolicy, SendBudget};
 use lactose_net_host::message::{
     ClientReady, EndReason, JoinAccepted, ResyncReason, ResyncRequest,
 };
-use lactose_net_host::transport::{ConnectionId, PlayerKey, Transport, TransportEvent};
+use lactose_net_host::transport::{ConnectionId, PlayerKey, Refusal, Transport, TransportEvent};
 use lactose_net_host::wire::{DEFAULT_CONNECTIONS_PER_ADDRESS, MAX_ENTITIES_PER_CLIENT};
 use lactose_net_host::{ClockEstimate, Handshake, InterpolationBuffer, InterpolationReader};
 use lactose_reflect::Registry;
@@ -47,11 +53,12 @@ use lactose_task::Platform;
 
 // ---- 1. `net-transport`: the three transports under the conformance suite ----
 
-/// The loopback as the suite's link: one server's end and one client of its dialer a
-/// pair, every poll at one instant.
+/// The loopback as the suite's link: one server's end and the clients its dialer
+/// makes, every poll at one instant. It loses nothing and keeps order.
 struct LoopbackLink {
     handshake: Handshake,
     now: Instant,
+    dialer: Option<LoopbackDialer>,
 }
 
 impl Link for LoopbackLink {
@@ -59,28 +66,36 @@ impl Link for LoopbackLink {
     type Client = LoopbackClient;
 
     fn pair(&mut self, key: PlayerKey) -> (LoopbackServer, LoopbackClient) {
-        let config = LoopbackConfig { handshake: self.handshake, connections: 1 };
+        let config = LoopbackConfig { handshake: self.handshake, connections: 4 };
         let (server, dialer) = LoopbackServer::new(config);
         let client = dialer.dial(self.handshake, &key.0).expect("sixteen bytes");
+        self.dialer = Some(dialer);
         (server, client)
+    }
+
+    fn dial(&mut self, key: PlayerKey) -> LoopbackClient {
+        let dialer = self.dialer.as_ref().expect("a pair was made");
+        dialer.dial(self.handshake, &key.0).expect("sixteen bytes")
     }
 
     fn now(&mut self) -> Instant {
         self.now
     }
 
-    fn lossless(&self) -> bool {
-        true
+    fn delivery(&self) -> Delivery {
+        Delivery::Ordered
     }
 }
 
 /// The UDP transport as the suite's link, over the machine's own loopback address, with
 /// instants a fixed step apart: the transport reads no clock, so the test's time is the
-/// link's to give.
+/// link's to give. The loopback address loses nothing at these rates and may reorder, so
+/// the suite holds the transport that ships to every arrival.
 struct UdpLink {
     handshake: Handshake,
     now: Instant,
     seed: u64,
+    server: Option<SocketAddr>,
 }
 
 impl Link for UdpLink {
@@ -91,20 +106,22 @@ impl Link for UdpLink {
         let any: SocketAddr = "127.0.0.1:0".parse().expect("an address");
         let config = UdpServerConfig {
             handshake: self.handshake,
-            connections: 1,
+            connections: 4,
             per_address: DEFAULT_CONNECTIONS_PER_ADDRESS,
         };
-        self.seed += 2;
+        self.seed += 1;
         let server = UdpServer::bind(any, config, Box::new(SeededEntropy::new(self.seed)))
             .expect("a socket");
-        let client = UdpClient::dial(
-            server.local_address(),
-            self.handshake,
-            &key.0,
-            Box::new(SeededEntropy::new(self.seed + 1)),
-        )
-        .expect("a socket");
+        self.server = Some(server.local_address());
+        let client = self.dial(key);
         (server, client)
+    }
+
+    fn dial(&mut self, key: PlayerKey) -> UdpClient {
+        let server = self.server.expect("a pair was made");
+        self.seed += 1;
+        let entropy = Box::new(SeededEntropy::new(self.seed));
+        UdpClient::dial(server, self.handshake, &key.0, entropy).expect("a socket")
     }
 
     fn now(&mut self) -> Instant {
@@ -112,16 +129,29 @@ impl Link for UdpLink {
         self.now
     }
 
-    fn lossless(&self) -> bool {
-        false
+    fn delivery(&self) -> Delivery {
+        Delivery::Unordered
     }
 }
 
-/// The impaired wrapper as the suite's link: a loopback under a link that delays, with
-/// no loss, so that every check of the suite still applies to it.
+/// The impaired wrapper as the suite's link: a loopback under a link that delays and
+/// reorders, with no loss, so that every datagram still arrives and the close still
+/// comes behind what was sent before it.
 struct DelayedLink {
     handshake: Handshake,
     now: Instant,
+    dialer: Option<LoopbackDialer>,
+}
+
+impl DelayedLink {
+    fn delayed(client: LoopbackClient, seed: u64) -> Impaired<LoopbackClient> {
+        let delay = Impairment {
+            delay: Duration::from_millis(40),
+            jitter: Duration::from_millis(10),
+            loss_permille: 0,
+        };
+        Impaired::new(client, ImpairedConfig { send: delay, receive: delay, seed })
+    }
 }
 
 impl Link for DelayedLink {
@@ -129,16 +159,16 @@ impl Link for DelayedLink {
     type Client = Impaired<LoopbackClient>;
 
     fn pair(&mut self, key: PlayerKey) -> (LoopbackServer, Impaired<LoopbackClient>) {
-        let config = LoopbackConfig { handshake: self.handshake, connections: 1 };
+        let config = LoopbackConfig { handshake: self.handshake, connections: 4 };
         let (server, dialer) = LoopbackServer::new(config);
         let client = dialer.dial(self.handshake, &key.0).expect("sixteen bytes");
-        let delay = Impairment {
-            delay: Duration::from_millis(40),
-            jitter: Duration::from_millis(10),
-            loss_permille: 0,
-        };
-        let link = ImpairedConfig { send: delay, receive: delay, seed: 7 };
-        (server, Impaired::new(client, link))
+        self.dialer = Some(dialer);
+        (server, Self::delayed(client, 7))
+    }
+
+    fn dial(&mut self, key: PlayerKey) -> Impaired<LoopbackClient> {
+        let dialer = self.dialer.as_ref().expect("a pair was made");
+        Self::delayed(dialer.dial(self.handshake, &key.0).expect("sixteen bytes"), 8)
     }
 
     fn now(&mut self) -> Instant {
@@ -146,22 +176,32 @@ impl Link for DelayedLink {
         self.now
     }
 
-    fn lossless(&self) -> bool {
-        true
+    fn delivery(&self) -> Delivery {
+        Delivery::Unordered
     }
 }
 
 fn net_transport_runs_the_suite(handshake: Handshake, start: Instant) {
-    conformance::run(&mut LoopbackLink { handshake, now: start });
-    conformance::run(&mut UdpLink { handshake, now: start, seed: 0 });
-    conformance::run(&mut DelayedLink { handshake, now: start });
+    conformance::run(&mut LoopbackLink { handshake, now: start, dialer: None });
+    conformance::run(&mut UdpLink { handshake, now: start, seed: 0, server: None });
+    conformance::run(&mut DelayedLink { handshake, now: start, dialer: None });
 }
 
 /// The handshake's parser reached with no socket, as the mutation harness reaches it, and
 /// the proof that a datagram without its connection's token changes nothing read from
-/// the transport's own counters.
-fn net_transport_reaches_its_parser(bytes: &[u8], server: &UdpServer) -> Result<u64> {
+/// the transport's own counters. A refusal for a mismatch is parsed to the server's
+/// handshake, and the client makes the trait's `Refusal` of it against its own.
+fn net_transport_reaches_its_parser(
+    bytes: &[u8],
+    server: &UdpServer,
+    ours: Handshake,
+) -> Result<u64> {
     match UdpPacket::parse(bytes)? {
+        UdpPacket::Refuse { refusal: UdpRefusal::Mismatch(theirs), .. } => {
+            // Equal handshakes say nothing: the client drops the datagram and counts it.
+            let _refusal: Option<Refusal> = ours.check(theirs).err().map(Refusal::Mismatch);
+        }
+        UdpPacket::Refuse { refusal: UdpRefusal::Full | UdpRefusal::AddressFull, .. } => {}
         UdpPacket::Hello { nonce } => {
             let mut reply = Vec::new();
             UdpPacket::Cookie { nonce, cookie: &[0; 32] }.encode(&mut reply)?;
@@ -172,7 +212,8 @@ fn net_transport_reaches_its_parser(bytes: &[u8], server: &UdpServer) -> Result<
         }
         _ => {}
     }
-    Ok(server.counters().without_token + server.counters().bad_cookie)
+    let counters = server.counters();
+    Ok(counters.without_token + counters.bad_cookie + counters.repeated + counters.stray)
 }
 
 /// The network thread over each half, stopped and its half read afterwards.
@@ -240,9 +281,10 @@ fn net_wire_delivers_a_message(schema: &WireSchema, frame: Arc<[u8]>, now: Insta
     let mut sender = ChannelSender::new(Direction::ToClient);
     let mut receiver = ChannelReceiver::new(Direction::ToClient);
     let sequence = sender.queue(frame)?;
-    let round_trip = Duration::from_millis(80);
     let mut datagram = Vec::new();
-    while sender.next(now, round_trip, &mut datagram).is_some() {
+    // At one instant this ends: a fragment written is not due again at the same `now`,
+    // whatever the round trip.
+    while sender.next(now, &mut datagram).is_some() {
         if let FromServer::Fragment(fragment) = schema.parse_from_server(&datagram)? {
             receiver.fragment(now, fragment)?;
         }
@@ -253,10 +295,14 @@ fn net_wire_delivers_a_message(schema: &WireSchema, frame: Arc<[u8]>, now: Insta
         let _parsed = schema.parse_message(&expand(&message)?)?;
     }
     let mut delivered = Vec::new();
-    sender.receipt(&receiver.receipt(), &mut delivered)?;
+    let later = now + Duration::from_millis(30);
+    sender.receipt(later, &receiver.receipt(), &mut delivered)?;
     receiver.receipt_sent();
     assert_eq!(delivered, [sequence]);
-    assert!(!receiver.expired(now) && !receiver.owes_receipt() && sender.unreported() == 0);
+    assert!(!receiver.expired(later) && !receiver.owes_receipt() && sender.unreported() == 0);
+    // The sender's clock is its own: nobody gives it a round trip.
+    let _estimate: Duration = sender.round_trip();
+    assert!(sender.due().is_none() && !sender.stalled(later));
     Ok(())
 }
 
@@ -265,7 +311,7 @@ fn net_wire_delivers_a_message(schema: &WireSchema, frame: Arc<[u8]>, now: Insta
 fn packer_config(schema: Arc<WireSchema>, atlas: RegionAtlas) -> PackerConfig {
     PackerConfig {
         schema,
-        policy: RelevancePolicy { radius: 1, always: Default::default() },
+        policy: RelevancePolicy { radius: 1 },
         atlas,
         budget: SendBudget::default(),
         join: JoinBudget::default(),
@@ -320,9 +366,16 @@ fn net_pack_runs_a_model_tick(
 /// place in the join budget.
 fn net_pack_reads_an_interest(packer: &Packer, connection: ConnectionId, region: RegionId) -> bool {
     let named = packer.interest(connection).is_some_and(|interest| {
-        interest.regions.is_open(region) && !interest.regions.is_ready(region)
+        interest.regions.is_open(region)
+            && !interest.regions.is_ready(region)
+            && interest.unnamed.is_empty()
+            && interest.epoch == 1
     });
-    named && !packer.joining().contains(&connection) && packer.counters().void_cuts == 0
+    let counters = packer.counters();
+    named
+        && !packer.joining().contains(&connection)
+        && !packer.waiting().contains(&connection)
+        && counters.void_cuts + counters.stale_documents + counters.too_large == 0
 }
 
 // ---- 4. `net-client`: the receiver against a model packer's messages and datagrams ----
@@ -344,6 +397,9 @@ fn net_client_stages(
         }
     }
     let _acks = receiver.acks();
+    // `None` until a full frame was staged; a datagram of another epoch is counted.
+    let _epoch: Option<u8> = receiver.epoch();
+    let _dropped = receiver.counters().other_epoch;
     let mut received = Vec::new();
     receiver.take(&mut received);
     let frames = received
@@ -353,7 +409,7 @@ fn net_client_stages(
             Received::Accepted(JoinAccepted { .. }) => None,
         })
         .collect();
-    if receiver.counters().malformed > 0 {
+    if receiver.counters().malformed > 0 && !receiver.awaiting_full() {
         receiver.request_full();
     }
     Ok((frames, reader))
@@ -447,12 +503,82 @@ fn server_net_frame(
                 None => unavailable.push(region),
             }
         }
-        session.cut(request.id, tick, unavailable);
+        // The session stamps the answer with the tick it was last given a frame of.
+        let cut_at: Tick = session.cut(request.id, unavailable)?;
+        assert_eq!(cut_at, tick);
         for document in documents {
             session.document(request.id, document);
         }
     }
+    let ServerBacklog { gathered, datagrams } = session.backlog();
+    let _behind = gathered > 60 || datagrams > 4096;
+    // `now` was read just before this call, on the thread that makes it.
     let _next = packer.run(now);
+    Ok(())
+}
+
+/// What `app` keeps of one answered request: the documents it still waits for, each to
+/// be handed over once or refused once.
+struct CutInFlight {
+    request: CutId,
+    connection: ConnectionId,
+    waits: BTreeSet<RegionId>,
+}
+
+/// The part of a server's frame the sixth sketch leaves out: documents that end frames
+/// after their cut, one export shared by every client that asks at a tick, a refusal and
+/// a client that leaves meanwhile. `holds` says whether the server holds a region;
+/// `export` takes a region's export between runs, at the tick the cut returns, and
+/// starts its diff; `finished` yields a diff that has ended, with the tick its export was
+/// taken at; `gone` names the connections that ended since the last frame. `in_flight` is
+/// what `app` keeps for no other reason than this crate's calls.
+fn server_net_finishes_its_cuts(
+    session: &mut ServerSession,
+    requests: Vec<CutRequest>,
+    holds: &mut dyn FnMut(RegionId) -> bool,
+    export: &mut dyn FnMut(RegionId, Tick),
+    finished: &mut dyn FnMut() -> Option<(RegionId, Tick, Result<Arc<RegionRelevance>>)>,
+    in_flight: &mut Vec<(Tick, CutInFlight)>,
+    gone: &[ConnectionId],
+) -> Result<()> {
+    // A client that left waits for nothing; another client of the same tick may still.
+    in_flight.retain(|(_, cut)| !gone.contains(&cut.connection));
+    // After `gathered` and before the next: every answer here carries one tick, so one
+    // export serves all who ask.
+    let mut exported = BTreeSet::new();
+    for request in requests {
+        let mut waits = BTreeSet::new();
+        let mut unavailable = Vec::new();
+        for region in request.regions {
+            if holds(region) {
+                waits.insert(region);
+            } else {
+                unavailable.push(region);
+            }
+        }
+        let tick = session.cut(request.id, unavailable)?;
+        for &region in &waits {
+            if exported.insert(region) {
+                export(region, tick);
+            }
+        }
+        let cut = CutInFlight { request: request.id, connection: request.connection, waits };
+        in_flight.push((tick, cut));
+    }
+    // Whatever ended, whenever it began. Nothing tells `app` that the packer has let a
+    // request go (its region left, or a full frame overtook it), so it finishes and
+    // hands over every one, and the packer drops what is stale.
+    while let Some((region, cut_at, document)) = finished() {
+        for (stamp, cut) in in_flight.iter_mut() {
+            if *stamp == cut_at && cut.waits.remove(&region) {
+                match &document {
+                    Ok(document) => session.document(cut.request, Arc::clone(document)),
+                    Err(_) => session.refuse(cut.request, region),
+                }
+            }
+        }
+    }
+    in_flight.retain(|(_, cut)| !cut.waits.is_empty());
     Ok(())
 }
 
@@ -502,11 +628,23 @@ fn client_worlds_frame(
     while let Some((region, stamp)) = loaded() {
         session.ready(ClientReady { region, tick: stamp });
     }
-    if let Some(request) = failed() {
+    // As often as there is a reason: the network half drops a request while a full
+    // frame is awaited, so two failures in one hold ask once.
+    while let Some(request) = failed() {
         session.resync(request);
     }
     session.input(tick, sample);
     let _estimate: Option<ClockEstimate> = session.clock(now);
+    // Closed is not "nothing left to read": the reason may still wait, and a client
+    // reads it before it dials again.
+    if ended.is_none() && session.closed() {
+        let mut last = Vec::new();
+        session.poll(&mut last);
+        ended = last.into_iter().find_map(|event| match event {
+            ClientEvent::Ended(how) => Some(how),
+            _ => None,
+        });
+    }
     ended
 }
 

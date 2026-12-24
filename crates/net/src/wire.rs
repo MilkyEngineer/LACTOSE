@@ -13,7 +13,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use lactose_core::{ComponentKey, PredictionKey, Result, StableKey, Tick};
+use lactose_core::{ComponentKey, NetId, PredictionKey, Result, StableKey, Tick};
 use lactose_ecs::RegionId;
 use lactose_input::PlayerInput;
 use lactose_math::Vec3;
@@ -116,8 +116,9 @@ impl WireSchema {
     /// `InvalidData`, leaving `out` as it was, for a value the text does not allow: a
     /// component whose bytes are not its registered length, a quantised value for a
     /// component that is not the transform's, more substituted ticks than the cap, a list
-    /// longer than its count's type, a placeholder key, or more than
-    /// `MAX_DATAGRAM_BYTES` in all.
+    /// longer than its count's type, a list out of the one order the text gives it or
+    /// with an entry twice, two spawns of one `NetId` or one origin, a `NetId` of zero, a
+    /// placeholder key, or more than `MAX_DATAGRAM_BYTES` in all.
     pub fn encode_state(&self, datagram: &StateDatagram, out: &mut Vec<u8>) -> Result<()> {
         todo!()
     }
@@ -156,8 +157,9 @@ pub enum WireValue {
     Exact(Vec<u8>),
     /// Form `1`, of the transform's component alone.
     Quantised {
-        /// The translation, relative to the origin of the entity's region at the
-        /// datagram's tick.
+        /// The translation, relative to the origin of the region the receiver's mirror
+        /// has the entity in once the datagram's own spawns and moves are counted: a
+        /// row carries no region of its own.
         position: QuantisedPosition,
         /// The rotation.
         rotation: QuantisedRotation,
@@ -175,21 +177,36 @@ pub struct WireComponent {
     pub value: WireValue,
 }
 
-/// A spawn entry: an entity whole, under the handle the server assigned it.
+/// A spawn entry: an entity whole, under the handle the server assigned it. It names
+/// the entity twice over, and neither name is the other's.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct WireSpawn {
     /// The handle.
     pub handle: EntityHandle,
-    /// The entity's key.
-    pub key: StableKey,
+    /// The `NetId` the server bound to the entity, which every entity has and
+    /// `StagedFrame::spawns` is keyed by. Never zero.
+    pub net: NetId,
+    /// The predicted spawn the entity came from, for every entity that came from one,
+    /// whoever the player was and whoever receives the spawn: the key orders commands
+    /// and keys randomness on every machine.
+    pub origin: Option<PredictionKey>,
     /// The region it resides in at the datagram's tick.
     pub region: RegionId,
-    /// Whether the receiving player has claimed it.
+    /// Whether the receiving player has claimed it, as the gathered frames stated the
+    /// claim. Who may claim what is not decided here.
     pub claimed: bool,
-    /// The predicted key the receiving player spawned it under, if it did.
-    pub origin: Option<PredictionKey>,
     /// Every replicated component it holds, in ascending key order.
     pub components: Vec<WireComponent>,
+}
+
+impl WireSpawn {
+    /// The entity's origin key, which its rows, moves and tombstones are staged under
+    /// and the handle mirror holds: the origin if the spawn carries one, the `NetId` if
+    /// not.
+    #[must_use]
+    pub fn key(&self) -> StableKey {
+        todo!()
+    }
 }
 
 /// A row entry: one component of an entity the receiver holds.
@@ -209,8 +226,13 @@ pub struct WireRow {
 pub struct StateDatagram {
     /// The datagram's sequence and tick, and the input datagrams acknowledged.
     pub header: TickHeader,
-    /// The newest input tick of the receiving player the server has applied, and before
-    /// it has applied one, the tick of the player's last full frame.
+    /// How many full frames the server had cut for the connection when it packed this,
+    /// modulo 256 (`ClientInterest::epoch`): whose handles the entries name. A receiver
+    /// stages the datagram only under the epoch of the last full frame it staged.
+    pub epoch: u8,
+    /// The newest input tick the server has applied from a sample received on this
+    /// connection, and before it has applied one, the tick of the connection's last full
+    /// frame.
     pub applied_input: Tick,
     /// By how many ticks the newest sample received was ahead of the tick that will
     /// consume it, clamped.
@@ -261,29 +283,52 @@ pub struct Fragment<'a> {
     pub piece: &'a [u8],
 }
 
+/// One message a receiver of fragments holds part of, as a receipt states it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ReceiptEntry {
+    /// The message.
+    pub message: MessageSequence,
+    /// How many fragments the message has, as its fragments state it: 1 to
+    /// `MAX_FRAGMENTS_PER_MESSAGE` in a receipt from a client, which reports a server's
+    /// messages, and exactly `MAX_CLIENT_FRAGMENTS_PER_MESSAGE` in one from a server.
+    pub count: u16,
+    /// One bit for each fragment, in as few bytes as hold `count` bits: bit `i % 8` of
+    /// byte `i / 8` is set if the receiver holds fragment `i`. At least one bit is set
+    /// and none at or past `count`.
+    pub held: Vec<u8>,
+}
+
 /// What a receiver of fragments holds.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Receipt {
     /// The first message it has not handed on.
     pub next: MessageSequence,
-    /// Each later message it holds part of, ascending from `next`, with bit `i` of byte
-    /// `i / 8` set if it holds fragment `i`.
-    pub partial: Vec<(MessageSequence, [u8; 32])>,
+    /// Each message from `next` to `MAX_MESSAGES_IN_FLIGHT - 1` after it that the
+    /// receiver holds any fragment of, the message `next` names included, ascending by
+    /// distance from `next`. A message held whole behind one that is not has every bit
+    /// set.
+    pub partial: Vec<ReceiptEntry>,
 }
 
-/// The full frame of a join or a resync: one message.
+/// The full frame of a join, of a resync, or of a server whose gather started over: one
+/// message, which a client stages whenever it arrives.
 #[derive(Clone, PartialEq, Debug)]
 pub struct FullFrame {
     /// The frame's tick, which stamps every region in it.
     pub tick: Tick,
+    /// The epoch the frame begins (`ClientInterest::epoch` after the frame's cut), which
+    /// every state datagram packed from then until the next cut carries.
+    pub epoch: u8,
     /// The time scale at that tick.
     pub time_scale: TimeScale,
     /// As [`StateDatagram::applied_input`].
     pub applied_input: Tick,
-    /// Every region relevant to the client, each document cut at `tick`.
+    /// The regions the frame holds, ascending, each document cut at `tick`: the client's
+    /// relevant regions that the server could cut and that fit the message. After the
+    /// frame the client holds these regions and no other.
     pub regions: Vec<Arc<RegionRelevance>>,
-    /// Every entity of those regions and of the always-relevant set, whole, under fresh
-    /// handles.
+    /// Every entity of those regions the server names to the client, whole, under fresh
+    /// handles, ascending by handle index: at most `MAX_ENTITIES_PER_CLIENT`.
     pub spawns: Vec<WireSpawn>,
     /// The transient components those entities hold.
     pub statements: Vec<(EntityHandle, Vec<ComponentKey>)>,
@@ -365,7 +410,8 @@ pub enum FromClient<'a> {
 }
 
 /// Parses one datagram a server received. A state datagram, a fragment count other than
-/// one and an invalid sample are among what it refuses.
+/// one, a receipt entry whose count is over `MAX_FRAGMENTS_PER_MESSAGE` and an invalid
+/// sample are among what it refuses.
 pub fn parse_from_client(bytes: &[u8]) -> Result<FromClient<'_>> {
     todo!()
 }
@@ -385,9 +431,12 @@ pub fn encode_fragment(fragment: &Fragment<'_>, out: &mut Vec<u8>) -> Result<()>
     todo!()
 }
 
-/// Appends the receipt's bytes to `out`, beginning with its kind. Fails with
-/// `InvalidData`, leaving `out` as it was, for more entries than
-/// `MAX_MESSAGES_IN_FLIGHT`.
+/// Appends the receipt's bytes to `out`, beginning with its kind: at most
+/// `RECEIPT_BYTES_MAX` for what a receiver within its caps holds. Fails with
+/// `InvalidData`, leaving `out` as it was, for anything a parser refuses: more entries
+/// than `MAX_MESSAGES_IN_FLIGHT`, an entry outside the window, out of order or given
+/// twice, a fragment count of zero or over the cap, a bitmap of another length than its
+/// count needs, an entry with no bit set, and a bit set at or past the count.
 pub fn encode_receipt(receipt: &Receipt, out: &mut Vec<u8>) -> Result<()> {
     todo!()
 }
