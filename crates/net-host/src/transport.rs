@@ -41,7 +41,8 @@ impl core::fmt::Debug for PlayerKey {
 pub struct ConnectionId(pub u32);
 
 /// One datagram: whole or not at all, possibly reordered or duplicated, never corrupted
-/// (the transport's own checksum drops a damaged one).
+/// (the transport's own checksum drops a damaged one), never empty when it is one a
+/// transport yields.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Datagram {
     /// The connection it came from.
@@ -151,16 +152,27 @@ pub struct LinkStats {
 /// recorded test drives one by instants a fixed step apart.
 pub trait Transport: Send + 'static {
     /// Sends `payload` to `to` as one datagram, or drops it: the call never blocks and
-    /// never waits for delivery. Fails with `InvalidData` if `payload` is longer than
-    /// [`MAX_DATAGRAM_BYTES`] (nothing is sent), `NotFound` if `to` is not an established
-    /// connection, and `Network` if the socket failed.
+    /// never waits for delivery. Fails with `InvalidData` if `payload` is empty or longer
+    /// than [`MAX_DATAGRAM_BYTES`] (nothing is sent), `NotFound` if `to` is not an
+    /// established connection, and `Network` if the socket failed.
     fn send(&mut self, to: ConnectionId, payload: &[u8]) -> Result<()>;
 
-    /// Appends every event that is ready at `now`, in the order the transport observed
+    /// Appends the events that are ready at `now`, in the order the transport observed
     /// them, and returns at once. `now` is never earlier than the `now` of the call
-    /// before. For one connection, `Connected` comes first, `Received` only between it and
-    /// `Disconnected`, and `Disconnected` last. A dial the peer refuses yields
-    /// `Disconnected` with `Refused` alone.
+    /// before.
+    ///
+    /// - For one connection, `Connected` comes first, `Received` only between it and
+    ///   `Disconnected`, and `Disconnected` last. A dial the peer refuses yields
+    ///   `Disconnected` with `Refused` alone.
+    /// - A connection's ID is greater than the ID of every connection the transport
+    ///   yielded `Connected` for before it. Among the events of different connections
+    ///   that one call appends, the order is the implementation's, and it states it.
+    /// - A close does not overtake what was sent before it: on a link that loses nothing,
+    ///   every datagram the peer sent before it called `disconnect` is yielded before the
+    ///   `Disconnected` its close causes. A link that loses datagrams may lose those.
+    /// - One call appends a bounded number of events, which the implementation states;
+    ///   what is ready past the bound is yielded by the next call, and nothing is lost for
+    ///   it.
     fn poll(&mut self, now: Instant, events: &mut Vec<TransportEvent>);
 
     /// The key the peer of `connection` presented in the transport's handshake: on a
@@ -176,6 +188,9 @@ pub trait Transport: Send + 'static {
     /// fails with `NotFound`, and `stats` and `player_key` answer `None`. The next `poll`
     /// yields `Disconnected` with `Local` for it, once and last. Unknown connections and
     /// ones already closed are ignored. The peer's end yields `Disconnected` with `Remote`
-    /// if the transport's word of the close reaches it, and with `TimedOut` if not.
+    /// if the transport's word of the close reaches it, and with `TimedOut` if not. The
+    /// word of the close travels behind every datagram sent on the connection before the
+    /// call, as [`poll`](Self::poll) says: what an end sends last, its reason for ending,
+    /// is not overtaken by the close that follows it.
     fn disconnect(&mut self, connection: ConnectionId);
 }

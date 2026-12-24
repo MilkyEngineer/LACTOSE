@@ -20,14 +20,14 @@ use crate::transport::{ConnectionId, MAX_DATAGRAM_BYTES};
 use crate::wire::MAX_ENTITIES_PER_CLIENT;
 
 /// The deployment's relevance rule: region membership within a radius of the player's
-/// region, measured in regions as `RegionCell::distance` is, plus an always-relevant set.
-#[derive(Clone, PartialEq, Eq, Debug)]
+/// region, measured in regions as `RegionCell::distance` is. An entity is relevant to a
+/// client only through the region it resides in: a set of entities relevant wherever they
+/// are is not part of the rule, since naming an entity in a region the client has not
+/// loaded contradicts what opens a region (D200).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct RelevancePolicy {
     /// A region within this many regions of the player's is relevant.
     pub radius: u32,
-    /// Entities relevant to every client wherever they are (a world boss, a quest
-    /// object).
-    pub always: BTreeSet<StableKey>,
 }
 
 /// A relevant entity's send priority, accumulated per frame from distance and staleness
@@ -176,7 +176,7 @@ pub enum RegionLeft {
 /// fields are private.
 ///
 /// - A region enters by [`send`](Self::send), unopened and not ready, or by a full frame
-///   ([`include`](Self::include) then [`full`](Self::full)), open and not ready.
+///   ([`ClientInterest::resync`], which replaces the whole set), open and not ready.
 /// - It opens, and becomes ready, at a [`ClientReady`] that echoes its current stamp, and
 ///   by nothing else outside a full frame. An acknowledgement of an earlier stamp answers
 ///   a document the client no longer holds and changes nothing; one for a region that is
@@ -257,25 +257,20 @@ impl RegionInterest {
         Some((set.region, set.keys.into_iter().collect()))
     }
 
-    /// A full frame cut at `tick`: every set ends, and every relevant region is stamped
-    /// `tick`, open, and not ready. The frame's documents are all cut at `tick`, so what
-    /// leaves a region afterwards is named to the client under a handle.
-    pub fn full(&mut self, tick: Tick) {
+    /// A full frame cut at `tick` that holds the documents of `regions` and of no other:
+    /// every set ends, and the relevant regions are from now exactly `regions`, each
+    /// stamped `tick`, open, and not ready. A region that was relevant and is not in the
+    /// frame is relevant no longer, whatever its state was: the client that applies the
+    /// frame holds the frame's regions alone. The frame's documents are all cut at
+    /// `tick`, so what leaves a region afterwards is named to the client under a handle.
+    /// Reached through [`ClientInterest::resync`] alone, so that the regions, the
+    /// entities and the handles cannot start over apart.
+    pub(crate) fn full(&mut self, tick: Tick, regions: impl IntoIterator<Item = RegionId>) {
         self.sets.clear();
-        for state in self.regions.values_mut() {
-            *state = RegionState { stamp: tick, open: true, ready: false };
-        }
-    }
-
-    /// Makes `region` relevant ahead of a full frame, which stamps and opens it: what the
-    /// packer calls for each region of a join's or a resync's relevance before
-    /// [`ClientInterest::resync`]. A region already relevant keeps its state.
-    pub fn include(&mut self, region: RegionId) {
-        self.regions.entry(region).or_insert(RegionState {
-            stamp: Tick(0),
-            open: false,
-            ready: false,
-        });
+        self.regions = regions
+            .into_iter()
+            .map(|region| (region, RegionState { stamp: tick, open: true, ready: false }))
+            .collect();
     }
 
     /// An entity left `from`, destroyed or moved, having resided there since the tick
@@ -366,8 +361,10 @@ impl Iterator for RelevantRegions<'_> {
 /// The per-client bandwidth cap (architecture section 9.3).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct SendBudget {
-    /// The most payload bytes one packet carries, at most
-    /// [`MAX_DATAGRAM_BYTES`].
+    /// The most bytes one state datagram carries, at most [`MAX_DATAGRAM_BYTES`]. It is
+    /// the state datagram's alone: a fragment of a reliable message is a whole
+    /// `MAX_DATAGRAM_BYTES` whatever this says, and a receipt is as long as what it
+    /// states.
     pub bytes_per_packet: u32,
     /// The send rate, twenty to thirty.
     pub packets_per_second: u16,
@@ -397,6 +394,24 @@ pub struct ClientInterest {
     pub regions: RegionInterest,
     /// The relevance set, by origin key, with each entity's state.
     pub entities: BTreeMap<StableKey, EntityInterest>,
+    /// The entities the client may hold and the packer could not name, by origin key:
+    /// each was refused a handle for the cap ([`enter`](Self::enter),
+    /// [`resync`](Self::resync)) and has not been named, owed a tombstone or dropped by a
+    /// full frame since. The client holds such an entity, if it does, as a region's
+    /// document placed it, and is sent nothing of it until a handle is free. The set may
+    /// hold a key the client lacks, which costs nothing: a tombstone by key for an entity
+    /// the client lacks is skipped there, and a spawn of one it holds is an upsert. What
+    /// it must not do is lose a key the cap refused while the client may hold the entity,
+    /// since the tombstone that takes the entity back is found through it
+    /// ([`leave`](Self::leave)). It is bounded by the entities the server's own world
+    /// holds in the client's regions; no peer grows it.
+    pub unnamed: BTreeSet<StableKey>,
+    /// How many full frames have been cut for the connection, modulo 256:
+    /// [`resync`](Self::resync) counts one. Every state datagram packed from this
+    /// interest carries it, and so does the full frame the count was taken for; a
+    /// receiver stages a state datagram only under the epoch of the last full frame it
+    /// staged, since the handles of one frame's table name nothing of another's.
+    pub epoch: u8,
     /// The connection's handle table, the server's copy.
     pub handles: ConnectionHandles,
     /// The packets in flight.
@@ -413,6 +428,8 @@ impl ClientInterest {
             budget,
             regions: RegionInterest::new(),
             entities: BTreeMap::new(),
+            unnamed: BTreeSet::new(),
+            epoch: 0,
             handles: ConnectionHandles::new(),
             packets: PacketRing::new(PacketRing::DEFAULT_CAPACITY),
         }
@@ -424,11 +441,15 @@ impl ClientInterest {
     /// [`reentering`](EntityInterest::reentering) and keeps its handle until the
     /// tombstone is acknowledged, when it re-enters under a new one: the client releases
     /// the old handle when it stages the tombstone, so the old handle must never name the
-    /// entity again. Returns the entity's current handle. Fails with `ResourceExhausted`,
-    /// changing nothing, if the client is named
-    /// [`MAX_ENTITIES_PER_CLIENT`](crate::wire::MAX_ENTITIES_PER_CLIENT) entities already:
-    /// the packer then leaves the entity unnamed and tries again when a handle is
-    /// released, so a receiver whose buffer holds that many slots never lacks one.
+    /// entity again. Returns the entity's current handle. Fails with `ResourceExhausted`
+    /// if the interest holds
+    /// [`MAX_ENTITIES_PER_CLIENT`](crate::wire::MAX_ENTITIES_PER_CLIENT) entities already,
+    /// tombstones owed among them: the key is then recorded in
+    /// [`unnamed`](Self::unnamed) and nothing else changes. The packer leaves the entity
+    /// unnamed and enters it again when the interest holds fewer, so a receiver whose
+    /// buffer holds that many slots never lacks one; and what becomes of the entity
+    /// meanwhile is still owed to the client ([`leave`](Self::leave)). This is the only
+    /// failure: under the cap a handle is always free.
     pub fn enter(&mut self, key: StableKey) -> Result<EntityHandle> {
         if let Some(entity) = self.entities.get_mut(&key) {
             if entity.tombstone.is_some() {
@@ -437,12 +458,14 @@ impl ClientInterest {
             return Ok(entity.handle);
         }
         if self.entities.len() >= MAX_ENTITIES_PER_CLIENT {
+            self.unnamed.insert(key);
             return Err(Error::new(
                 ErrorKind::ResourceExhausted,
                 "the client is named as many entities as a connection may hold",
             ));
         }
         let handle = self.handles.assign(key)?;
+        self.unnamed.remove(&key);
         self.entities.insert(key, EntityInterest::entered(handle, false));
         Ok(handle)
     }
@@ -450,13 +473,50 @@ impl ClientInterest {
     /// Owes the client `tombstone` for `key`: the entity was destroyed, or left the
     /// client's set alive in `tombstone.region`; the handle is released once the
     /// tombstone is acknowledged. Clears `in_flight`, so the tombstone goes out with the
-    /// next packet. A key that is not relevant is ignored. One whose tombstone is already
-    /// owed stops [`reentering`](EntityInterest::reentering); `tombstone` replaces an owed
+    /// next packet. One whose tombstone is already owed stops
+    /// [`reentering`](EntityInterest::reentering); `tombstone` replaces an owed
     /// [`Left`](TombstoneCause::Left) one, so the tombstone owed names where the entity is
     /// now (a client whose hook kept the entity for the first despawns it at the second,
     /// which it stages under the handle the first released), and an owed
     /// [`Destroyed`](TombstoneCause::Destroyed) one is kept.
-    pub fn leave(&mut self, key: StableKey, tombstone: Tombstone) {
+    ///
+    /// A key held [`unnamed`](Self::unnamed) is owed the tombstone as [`owe`](Self::owe)
+    /// owes it, by key, and is unnamed no longer: the client may hold the copy a document
+    /// placed, and nothing else would take it back. A key that is neither relevant nor
+    /// unnamed is ignored. Fails as `ConnectionHandles::assign` does, for an unnamed key
+    /// alone; the key then stays unnamed.
+    pub fn leave(&mut self, key: StableKey, tombstone: Tombstone) -> Result<()> {
+        if !self.entities.contains_key(&key) {
+            return if self.unnamed.contains(&key) { self.owe(key, tombstone) } else { Ok(()) };
+        }
+        self.owed(key, tombstone);
+        Ok(())
+    }
+
+    /// Owes the client `tombstone` for `key` whether or not the entity is relevant: for an
+    /// entity with no state here, one the client holds only as a region's document placed
+    /// it, a handle is assigned to carry the tombstone through the packet ring, with
+    /// nothing acknowledged, so the tombstone travels by key
+    /// ([`EntityInterest::tombstone_by_key`]). Otherwise as [`leave`](Self::leave). The
+    /// key is [`unnamed`](Self::unnamed) no longer. The cap does not refuse it: a
+    /// tombstone takes no slot at the client, and the handle that carries it counts
+    /// against later [`enter`](Self::enter)s only until the tombstone is acknowledged.
+    /// Fails, changing nothing, as `ConnectionHandles::assign` does: with
+    /// `EntityHandle::CAPACITY` entities and tombstones held, which only a client that
+    /// acknowledges nothing reaches.
+    pub fn owe(&mut self, key: StableKey, tombstone: Tombstone) -> Result<()> {
+        if !self.entities.contains_key(&key) {
+            let handle = self.handles.assign(key)?;
+            self.entities.insert(key, EntityInterest::entered(handle, false));
+        }
+        self.unnamed.remove(&key);
+        self.owed(key, tombstone);
+        Ok(())
+    }
+
+    /// What [`leave`](Self::leave) and [`owe`](Self::owe) do to an entity the interest
+    /// holds.
+    fn owed(&mut self, key: StableKey, tombstone: Tombstone) {
         let Some(entity) = self.entities.get_mut(&key) else { return };
         entity.reentering = false;
         let replaces = entity.tombstone.is_none_or(|owed| owed.cause == TombstoneCause::Left);
@@ -466,29 +526,16 @@ impl ClientInterest {
         }
     }
 
-    /// Owes the client `tombstone` for `key` whether or not the entity is relevant: for an
-    /// entity with no state here, one the client holds only as a region's document placed
-    /// it, a handle is assigned to carry the tombstone through the packet ring, with
-    /// nothing acknowledged, so the tombstone travels by key
-    /// ([`EntityInterest::tombstone_by_key`]). Otherwise as [`leave`](Self::leave). Fails
-    /// as `ConnectionHandles::assign` does.
-    pub fn owe(&mut self, key: StableKey, tombstone: Tombstone) -> Result<()> {
-        if !self.entities.contains_key(&key) {
-            let handle = self.handles.assign(key)?;
-            self.entities.insert(key, EntityInterest::entered(handle, false));
-        }
-        self.leave(key, tombstone);
-        Ok(())
-    }
-
     /// Sends an entity of a set of departures that has ended what became of it, at `tick`.
     /// `resides` is the region the server has the entity in now, `None` if it was
     /// destroyed; `from` is the region of the set. Nothing if another set still holds the
     /// entity: it waits for that set. One that resides in an open region
     /// [`enter`](Self::enter)s there, whole beside its move, and if a tombstone is owed
     /// under an older handle it re-enters once that is acknowledged, so the old handle is
-    /// released before the entity has a new one. Any other is owed a tombstone:
-    /// `Destroyed`, or `Left` naming `resides`. Fails as `ConnectionHandles::assign` does.
+    /// released before the entity has a new one; one the cap refuses there is held
+    /// [`unnamed`](Self::unnamed), as [`enter`](Self::enter) records it, and that is not
+    /// a failure. Any other is owed a tombstone: `Destroyed`, or `Left` naming `resides`.
+    /// Fails as [`owe`](Self::owe) does, and for nothing else.
     pub fn settle(
         &mut self,
         key: StableKey,
@@ -500,7 +547,11 @@ impl ClientInterest {
             return Ok(());
         }
         match resides {
-            Some(region) if self.regions.is_open(region) => self.enter(key).map(drop),
+            Some(region) if self.regions.is_open(region) => {
+                // Refused for the cap alone, which `enter` has recorded.
+                let _ = self.enter(key);
+                Ok(())
+            }
             Some(region) => self.owe(key, Tombstone { region, tick, cause: TombstoneCause::Left }),
             None => {
                 self.owe(key, Tombstone { region: from, tick, cause: TombstoneCause::Destroyed })
@@ -511,7 +562,10 @@ impl ClientInterest {
     /// Records whether the receiving player has claimed `key`. A change is owed to the
     /// client as a spawn of the live entity (its interpolation slot set or removed), so it
     /// voids what was acknowledged, as [`resend_whole`](Self::resend_whole) does. A key
-    /// that is not relevant is ignored.
+    /// that is not relevant is ignored, and the interest remembers no claim for it: an
+    /// entity [`enter`](Self::enter)s unclaimed, so the packer says the claim again after
+    /// the `enter` that names an entity its mirror has claimed by this player. Who may
+    /// claim what is not decided here; the interest carries the fact it is told.
     pub fn set_claimed(&mut self, key: StableKey, claimed: bool) {
         let Some(entity) = self.entities.get_mut(&key) else { return };
         if entity.claimed != claimed {
@@ -574,27 +628,54 @@ impl ClientInterest {
         }
     }
 
-    /// The server's side of a resync: the handles and the packet ring start over, every
-    /// entity whose tombstone is owed is forgotten unless it is
-    /// [`reentering`](EntityInterest::reentering), and every other entity re-enters under
-    /// a fresh handle, assigned in ascending key order, with its claim kept and `acked`
-    /// at `tick`, the tick of the full frame, which carries each of them whole on the
-    /// reliable channel. The full frame names exactly the entities left in `entities`.
-    /// Every set of departures ends, and every relevant region is stamped `tick`, open
-    /// and not ready ([`RegionInterest::full`]): the frame's regions open with the frame,
-    /// and the client acknowledges each again under the new stamp.
-    pub fn resync(&mut self, tick: Tick) {
-        self.regions.full(tick);
+    /// The server's side of a full frame cut at `tick`, in one call, so that the regions,
+    /// the entities and the handles start over together and in no order of the caller's:
+    /// what the interest holds afterwards is what the frame holds, and nothing of what it
+    /// held before.
+    ///
+    /// - `regions` are the regions whose documents the frame carries. They replace the
+    ///   relevant regions outright, each stamped `tick`, open and not ready; every set of
+    ///   departures ends. A region that was relevant and is not given is relevant no
+    ///   longer: the client that applies the frame holds the frame's regions alone, and
+    ///   acknowledges each again under the new stamp.
+    /// - `entities` are the entities residing in those regions as the packer's mirror has
+    ///   them at `tick`, each with whether the receiving player has claimed it, in the
+    ///   order the frame is to name them. They replace the relevance set outright: the
+    ///   handles and the packet ring start over, and each of the first
+    ///   [`MAX_ENTITIES_PER_CLIENT`](crate::wire::MAX_ENTITIES_PER_CLIENT) enters under a
+    ///   fresh handle, assigned in the order given, with `acked` at `tick`, since the
+    ///   frame carries it whole on the reliable channel. A key given twice counts once.
+    ///   Every tombstone owed is forgotten: the frame replaces what the client holds.
+    /// - The entities past the cap are held [`unnamed`](Self::unnamed), which starts over
+    ///   too: the frame's documents place them and its spawns do not name them.
+    ///
+    /// - The [`epoch`](Self::epoch) advances by one, wrapping: the frame carries the new
+    ///   value, and so does every state datagram packed after it.
+    ///
+    /// The full frame names exactly the entities in `entities` after the call.
+    pub fn resync(
+        &mut self,
+        tick: Tick,
+        regions: impl IntoIterator<Item = RegionId>,
+        entities: impl IntoIterator<Item = (StableKey, bool)>,
+    ) {
+        self.regions.full(tick, regions);
+        self.epoch = self.epoch.wrapping_add(1);
         self.handles.clear();
         self.packets.clear();
-        self.entities.retain(|_, entity| entity.tombstone.is_none() || entity.reentering);
-        for (&key, entity) in &mut self.entities {
-            let handle =
-                self.handles.assign(key).expect("no more entities than handles held before");
-            *entity = EntityInterest {
-                acked: Some(tick),
-                ..EntityInterest::entered(handle, entity.claimed)
-            };
+        self.entities.clear();
+        self.unnamed.clear();
+        for (key, claimed) in entities {
+            if self.entities.contains_key(&key) {
+                continue;
+            }
+            if self.entities.len() >= MAX_ENTITIES_PER_CLIENT {
+                self.unnamed.insert(key);
+                continue;
+            }
+            let handle = self.handles.assign(key).expect("fewer entities than handles");
+            let entered = EntityInterest::entered(handle, claimed);
+            self.entities.insert(key, EntityInterest { acked: Some(tick), ..entered });
         }
     }
 

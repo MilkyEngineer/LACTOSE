@@ -7,9 +7,9 @@
 #![forbid(unsafe_code)]
 #![allow(dead_code, unused_variables, missing_docs, clippy::too_many_arguments)]
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lactose_bundle::ComponentData;
@@ -23,7 +23,7 @@ use lactose_net_api::{
     InterpolationSlot, RemoteSlot, StagedFrame, StagedSpawn, StagingFrame, Tombstone,
     TombstoneCause,
 };
-use lactose_net_host::conformance::{self, Link};
+use lactose_net_host::conformance::{self, Delivery, Link};
 use lactose_net_host::handshake::{BoundaryBuildId, CookedDataHash, Handshake, ProtocolHash};
 use lactose_net_host::interest::{ClientInterest, SendBudget};
 use lactose_net_host::interpolation::{
@@ -155,7 +155,7 @@ fn pack_one(
             lactose_ecs::StructuralChange::Despawned { key, region } => client.leave(
                 key,
                 Tombstone { region, tick: entry.tick, cause: TombstoneCause::Destroyed },
-            ),
+            )?,
             lactose_ecs::StructuralChange::Removed { key, component } => {
                 // On the wire as a removal, into `StagedFrame::removed` at the receiver.
                 let _removal_on_the_wire = client.entities.get(&key).map(|e| (e.handle, component));
@@ -185,11 +185,24 @@ fn client_joins(player: PlayerId, connection: ConnectionId) -> ClientInterest {
     ClientInterest::new(player, connection, SendBudget::default())
 }
 
-/// The server on a `ResyncRequest`: the client's handles cleared and every relevant
-/// entity re-entered, so the full frame's spawns carry fresh handles.
-fn on_resync_request(client: &mut ClientInterest, mirror: &Mirror, tick: Tick) {
-    client.resync(tick);
-    let _full_frame_from = (&mirror.rows, client.entities.keys());
+/// The server at the cut of a full frame, for a join, a `ResyncRequest` or a gather that
+/// started over: one call replaces the interest by the frame's regions and the entities
+/// the mirror has in them, so the frame's spawns carry fresh handles and its epoch.
+fn on_full_frame(
+    client: &mut ClientInterest,
+    mirror: &Mirror,
+    regions: &BTreeSet<RegionId>,
+    claimed: &BTreeSet<StableKey>,
+    tick: Tick,
+) {
+    let entities: BTreeMap<StableKey, bool> = mirror
+        .rows
+        .iter()
+        .filter(|(_, (region, ..))| regions.contains(region))
+        .map(|(&(key, _), _)| (key, claimed.contains(&key)))
+        .collect();
+    client.resync(tick, regions.iter().copied(), entities);
+    let _the_frame_names = (client.epoch, client.entities.keys(), &client.unnamed);
 }
 
 // ---- 2. The client's network thread: wire values into a staged frame and the
@@ -447,98 +460,272 @@ fn client_worlds(accepted: JoinAccepted) -> Result<(Simulation, Simulation)> {
     Ok((build(WorldKind::Client)?, build(WorldKind::Prediction)?))
 }
 
-// ---- 5. A loopback transport: the whole implementation, one page ----
+// ---- 5. A loopback transport of many clients: the whole implementation, a page ----
 
-/// Two ends joined by channels; each names the other by one connection ID. A datagram
-/// crosses as `Some`, and an end's close as `None`.
-struct Loopback {
-    peer: ConnectionId,
-    me_at_peer: ConnectionId,
-    /// The key the peer presented: the client's, at the server's end.
-    key: Option<PlayerKey>,
-    tx: Sender<Option<Datagram>>,
-    rx: Receiver<Option<Datagram>>,
-    announced: bool,
-    open: bool,
-    /// The reason of a close whose `Disconnected` the next poll yields.
-    closing: Option<DisconnectReason>,
+/// What crosses a wire: a datagram, or an end's close, behind the datagrams the end sent
+/// before it.
+enum Crossing {
+    Data(Vec<u8>),
+    Close,
+}
+
+/// One client's wire to the server, shared by its two ends.
+#[derive(Default)]
+struct Wire {
+    up: VecDeque<Crossing>,
+    down: VecDeque<Crossing>,
+    /// Set when the server has yielded `Connected` for the dial.
+    accepted: bool,
+}
+
+type Shared = Arc<Mutex<Wire>>;
+type Dials = Arc<Mutex<Vec<(PlayerKey, Shared)>>>;
+
+/// What a loopback does wrong, for the tests that hold the suite to failing a wrong
+/// transport. `None` is the transport.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Fault {
+    None,
+    /// A close overtakes the datagrams sent before it, which are discarded: the reason an
+    /// end gives just before `disconnect` is never heard.
+    CloseDropsWhatWasSent,
+    /// The server's `disconnect` tells nobody and closes nothing.
+    ServerCloseIsDeaf,
+    /// The server reports every datagram under its newest connection, closes every
+    /// connection when one is closed, and gives a new connection the least ID that is free.
+    CrossesConnections,
+}
+
+struct Peer {
+    wire: Shared,
+    key: PlayerKey,
     stats: LinkStats,
 }
 
-impl Loopback {
-    /// A server's end and a client's, whose dial presented `key`.
-    fn pair(key: PlayerKey) -> (Self, Self) {
-        let (a_tx, a_rx) = channel();
-        let (b_tx, b_rx) = channel();
-        let end = |peer, me_at_peer, key, tx, rx| Self {
-            peer,
-            me_at_peer,
-            key,
-            tx,
-            rx,
-            announced: false,
-            open: true,
-            closing: None,
-            stats: LinkStats { rtt: Some(Duration::ZERO), ..LinkStats::default() },
-        };
-        (
-            end(ConnectionId(1), ConnectionId(2), Some(key), a_tx, b_rx),
-            end(ConnectionId(2), ConnectionId(1), None, b_tx, a_rx),
-        )
+/// The end that accepts. One `poll` yields the dials in the order they were made, then
+/// what arrived, by ascending connection ID and in the order sent on each.
+struct LoopbackServer {
+    fault: Fault,
+    dials: Dials,
+    peers: BTreeMap<u32, Peer>,
+    last: u32,
+    closed: Vec<TransportEvent>,
+}
+
+/// What dials a [`LoopbackServer`].
+#[derive(Clone)]
+struct Dialer {
+    fault: Fault,
+    dials: Dials,
+}
+
+/// The end that dialled; it names the server by one connection ID.
+struct LoopbackClient {
+    fault: Fault,
+    wire: Shared,
+    stats: LinkStats,
+    connected: bool,
+    open: bool,
+    closing: Option<DisconnectReason>,
+}
+
+const THE_SERVER: ConnectionId = ConnectionId(1);
+
+fn loopback(fault: Fault) -> (LoopbackServer, Dialer) {
+    let dials = Dials::default();
+    let server = LoopbackServer {
+        fault,
+        dials: Arc::clone(&dials),
+        peers: BTreeMap::new(),
+        last: 0,
+        closed: Vec::new(),
+    };
+    (server, Dialer { fault, dials })
+}
+
+fn fresh_stats() -> LinkStats {
+    LinkStats { rtt: Some(Duration::ZERO), ..LinkStats::default() }
+}
+
+fn sendable(payload: &[u8]) -> Result<()> {
+    if payload.is_empty() || payload.len() > MAX_DATAGRAM_BYTES {
+        return Err(Error::new(ErrorKind::InvalidData, "a datagram of one byte to the limit"));
+    }
+    Ok(())
+}
+
+fn no_connection() -> Error {
+    Error::new(ErrorKind::NotFound, "no such connection")
+}
+
+fn counted(stats: &mut LinkStats, payload: &[u8], sent: bool) {
+    let (datagrams, bytes) = if sent {
+        (&mut stats.datagrams_sent, &mut stats.bytes_sent)
+    } else {
+        (&mut stats.datagrams_received, &mut stats.bytes_received)
+    };
+    *datagrams += 1;
+    *bytes += payload.len() as u64;
+}
+
+/// What a faulty close does to the datagrams queued before it.
+fn overtaken(fault: Fault, queue: &mut VecDeque<Crossing>) {
+    let closes = queue.iter().any(|crossing| matches!(crossing, Crossing::Close));
+    if closes && fault == Fault::CloseDropsWhatWasSent {
+        queue.retain(|crossing| matches!(crossing, Crossing::Close));
     }
 }
 
-impl Transport for Loopback {
-    fn send(&mut self, to: ConnectionId, payload: &[u8]) -> Result<()> {
-        if to != self.peer || !self.open {
-            return Err(Error::new(ErrorKind::NotFound, "no such connection"));
+impl Dialer {
+    fn dial(&self, key: PlayerKey) -> LoopbackClient {
+        let wire = Shared::default();
+        self.dials.lock().expect("no end panics holding it").push((key, Arc::clone(&wire)));
+        LoopbackClient {
+            fault: self.fault,
+            wire,
+            stats: fresh_stats(),
+            connected: false,
+            open: true,
+            closing: None,
         }
-        let datagram = Datagram::new(self.me_at_peer, payload.to_vec())?;
-        // A peer that is gone drops the datagram, as a network would.
-        let _ = self.tx.send(Some(datagram));
-        self.stats.datagrams_sent += 1;
-        self.stats.bytes_sent += payload.len() as u64;
+    }
+}
+
+impl Transport for LoopbackServer {
+    fn send(&mut self, to: ConnectionId, payload: &[u8]) -> Result<()> {
+        sendable(payload)?;
+        let peer = self.peers.get_mut(&to.0).ok_or_else(no_connection)?;
+        let mut wire = peer.wire.lock().expect("no end panics holding it");
+        wire.down.push_back(Crossing::Data(payload.to_vec()));
+        counted(&mut peer.stats, payload, true);
         Ok(())
     }
 
     fn poll(&mut self, _now: Instant, events: &mut Vec<TransportEvent>) {
-        if !self.announced {
-            self.announced = true;
-            events.push(TransportEvent::Connected(self.peer));
+        events.append(&mut self.closed);
+        let dials = std::mem::take(&mut *self.dials.lock().expect("no end panics holding it"));
+        for (key, wire) in dials {
+            let id = if self.fault == Fault::CrossesConnections {
+                (1..).find(|id| !self.peers.contains_key(id)).expect("some ID is free")
+            } else {
+                self.last += 1;
+                self.last
+            };
+            wire.lock().expect("no end panics holding it").accepted = true;
+            self.peers.insert(id, Peer { wire, key, stats: fresh_stats() });
+            events.push(TransportEvent::Connected(ConnectionId(id)));
         }
-        while self.open
-            && let Ok(arrived) = self.rx.try_recv()
-        {
-            match arrived {
-                Some(datagram) => {
-                    self.stats.datagrams_received += 1;
-                    self.stats.bytes_received += datagram.payload().len() as u64;
-                    events.push(TransportEvent::Received(datagram));
-                }
-                None => {
-                    self.open = false;
-                    self.closing = Some(DisconnectReason::Remote);
+        let newest = self.peers.keys().next_back().copied();
+        let mut ended = Vec::new();
+        for (&id, peer) in &mut self.peers {
+            let under = match (self.fault, newest) {
+                (Fault::CrossesConnections, Some(newest)) => newest,
+                _ => id,
+            };
+            let mut wire = peer.wire.lock().expect("no end panics holding it");
+            overtaken(self.fault, &mut wire.up);
+            while let Some(crossing) = wire.up.pop_front() {
+                match crossing {
+                    Crossing::Data(payload) => {
+                        counted(&mut peer.stats, &payload, false);
+                        let datagram = Datagram::new(ConnectionId(under), payload);
+                        events.push(TransportEvent::Received(datagram.expect("checked when sent")));
+                    }
+                    Crossing::Close => {
+                        ended.push(id);
+                        let (connection, reason) = (ConnectionId(id), DisconnectReason::Remote);
+                        events.push(TransportEvent::Disconnected { connection, reason });
+                        break;
+                    }
                 }
             }
         }
-        if let Some(reason) = self.closing.take() {
-            events.push(TransportEvent::Disconnected { connection: self.peer, reason });
+        for id in ended {
+            self.peers.remove(&id);
         }
     }
 
-    fn stats(&self, connection: ConnectionId) -> Option<LinkStats> {
-        (connection == self.peer && self.open).then_some(self.stats)
+    fn player_key(&self, connection: ConnectionId) -> Option<PlayerKey> {
+        self.peers.get(&connection.0).map(|peer| peer.key)
     }
 
-    fn player_key(&self, connection: ConnectionId) -> Option<PlayerKey> {
-        if connection == self.peer && self.open { self.key } else { None }
+    fn stats(&self, connection: ConnectionId) -> Option<LinkStats> {
+        self.peers.get(&connection.0).map(|peer| peer.stats)
     }
 
     fn disconnect(&mut self, connection: ConnectionId) {
-        if connection == self.peer && self.open {
+        if self.fault == Fault::ServerCloseIsDeaf || !self.peers.contains_key(&connection.0) {
+            return;
+        }
+        let closing: Vec<u32> = if self.fault == Fault::CrossesConnections {
+            self.peers.keys().copied().collect()
+        } else {
+            vec![connection.0]
+        };
+        for id in closing {
+            let peer = self.peers.remove(&id).expect("listed");
+            peer.wire.lock().expect("no end panics holding it").down.push_back(Crossing::Close);
+            let (connection, reason) = (ConnectionId(id), DisconnectReason::Local);
+            self.closed.push(TransportEvent::Disconnected { connection, reason });
+        }
+    }
+}
+
+impl Transport for LoopbackClient {
+    fn send(&mut self, to: ConnectionId, payload: &[u8]) -> Result<()> {
+        sendable(payload)?;
+        if to != THE_SERVER || !self.open || !self.connected {
+            return Err(no_connection());
+        }
+        let mut wire = self.wire.lock().expect("no end panics holding it");
+        wire.up.push_back(Crossing::Data(payload.to_vec()));
+        counted(&mut self.stats, payload, true);
+        Ok(())
+    }
+
+    fn poll(&mut self, _now: Instant, events: &mut Vec<TransportEvent>) {
+        if let Some(reason) = self.closing.take() {
+            events.push(TransportEvent::Disconnected { connection: THE_SERVER, reason });
+        }
+        if !self.open {
+            return;
+        }
+        let mut wire = self.wire.lock().expect("no end panics holding it");
+        if !self.connected && wire.accepted {
+            self.connected = true;
+            events.push(TransportEvent::Connected(THE_SERVER));
+        }
+        overtaken(self.fault, &mut wire.down);
+        while let Some(crossing) = wire.down.pop_front() {
+            match crossing {
+                Crossing::Data(payload) => {
+                    counted(&mut self.stats, &payload, false);
+                    let datagram = Datagram::new(THE_SERVER, payload).expect("checked when sent");
+                    events.push(TransportEvent::Received(datagram));
+                }
+                Crossing::Close => {
+                    self.open = false;
+                    let reason = DisconnectReason::Remote;
+                    events.push(TransportEvent::Disconnected { connection: THE_SERVER, reason });
+                    break;
+                }
+            }
+        }
+    }
+
+    fn player_key(&self, _connection: ConnectionId) -> Option<PlayerKey> {
+        None
+    }
+
+    fn stats(&self, connection: ConnectionId) -> Option<LinkStats> {
+        (connection == THE_SERVER && self.open && self.connected).then_some(self.stats)
+    }
+
+    fn disconnect(&mut self, connection: ConnectionId) {
+        if connection == THE_SERVER && self.open && self.connected {
             self.open = false;
             self.closing = Some(DisconnectReason::Local);
-            let _ = self.tx.send(None);
+            self.wire.lock().expect("no end panics holding it").up.push_back(Crossing::Close);
         }
     }
 }
@@ -581,67 +768,119 @@ fn constants_pinned() {
 // ---- 7. The loopback, run under the conformance suite ----
 
 /// The sketch as the suite's link: its time does not pass, and it loses nothing.
-struct LoopbackLink(Instant);
+struct LoopbackLink {
+    now: Instant,
+    fault: Fault,
+    dialer: Option<Dialer>,
+}
+
+impl LoopbackLink {
+    fn new(fault: Fault) -> Self {
+        Self { now: Instant::now(), fault, dialer: None }
+    }
+}
 
 impl Link for LoopbackLink {
-    type Server = Loopback;
-    type Client = Loopback;
+    type Server = LoopbackServer;
+    type Client = LoopbackClient;
 
-    fn pair(&mut self, key: PlayerKey) -> (Loopback, Loopback) {
-        Loopback::pair(key)
+    fn pair(&mut self, key: PlayerKey) -> (LoopbackServer, LoopbackClient) {
+        let (server, dialer) = loopback(self.fault);
+        let client = dialer.dial(key);
+        self.dialer = Some(dialer);
+        (server, client)
+    }
+
+    fn dial(&mut self, key: PlayerKey) -> LoopbackClient {
+        self.dialer.as_ref().expect("a pair is made first").dial(key)
     }
 
     fn now(&mut self) -> Instant {
-        self.0
+        self.now
     }
 
-    fn lossless(&self) -> bool {
-        true
+    fn delivery(&self) -> Delivery {
+        Delivery::Ordered
     }
 }
 
 #[test]
 fn the_loopback_establishes_a_connection() {
-    conformance::establishes(&mut LoopbackLink(Instant::now()));
+    conformance::establishes(&mut LoopbackLink::new(Fault::None));
 }
 
 #[test]
 fn the_loopback_carries_datagrams_whole() {
-    conformance::carries_datagrams_whole(&mut LoopbackLink(Instant::now()));
+    conformance::carries_datagrams_whole(&mut LoopbackLink::new(Fault::None));
 }
 
 #[test]
 fn the_loopback_refuses_what_it_cannot_send() {
-    conformance::refuses_what_it_cannot_send(&mut LoopbackLink(Instant::now()));
+    conformance::refuses_what_it_cannot_send(&mut LoopbackLink::new(Fault::None));
 }
 
 #[test]
 fn the_loopback_ends_a_connection() {
-    conformance::ends_a_connection(&mut LoopbackLink(Instant::now()));
+    conformance::ends_a_connection(&mut LoopbackLink::new(Fault::None));
 }
 
-/// The suite's check of a refused dial, which a loopback pair cannot make: type-checked
+#[test]
+fn the_loopback_delivers_what_was_sent_before_a_close() {
+    conformance::delivers_what_was_sent_before_a_close(&mut LoopbackLink::new(Fault::None));
+}
+
+#[test]
+fn the_loopback_keeps_connections_apart() {
+    conformance::keeps_connections_apart(&mut LoopbackLink::new(Fault::None));
+}
+
+#[test]
+fn the_loopback_passes_the_suite() {
+    conformance::run(&mut LoopbackLink::new(Fault::None));
+}
+
+/// Review A6 of milestone 4's facade: three wrong transports passed the suite. Each
+/// fails it now, at the check that names what it breaks.
+#[test]
+#[should_panic(expected = "last datagrams before its close")]
+fn a_close_that_drops_what_was_sent_fails_the_suite() {
+    conformance::run(&mut LoopbackLink::new(Fault::CloseDropsWhatWasSent));
+}
+
+#[test]
+#[should_panic(expected = "a server's close")]
+fn a_server_whose_close_is_deaf_fails_the_suite() {
+    conformance::run(&mut LoopbackLink::new(Fault::ServerCloseIsDeaf));
+}
+
+#[test]
+#[should_panic(expected = "under the first")]
+fn a_server_that_crosses_its_connections_fails_the_suite() {
+    conformance::run(&mut LoopbackLink::new(Fault::CrossesConnections));
+}
+
+/// The suite's check of a refused dial, which this loopback cannot make: type-checked
 /// for the transports that can.
 fn a_refused_dial_is_checked(
     link: &mut LoopbackLink,
-    server: &mut Loopback,
-    client: &mut Loopback,
+    server: &mut LoopbackServer,
+    client: &mut LoopbackClient,
 ) {
     let refusal = lactose_net_host::transport::Refusal::Full;
     conformance::refuses_a_dial(link, server, client, refusal);
 }
 
-/// A link that loses every datagram still passes: the suite expects no arrival of it.
+/// A link that loses every datagram still passes, and so proves nothing of delivery: the
+/// suite expects no arrival of a link that says it is lossy, which is why the test of a
+/// transport that ships must answer otherwise over a link that loses nothing.
 struct Lossy<T>(T);
 
 impl<T: Transport> Transport for Lossy<T> {
     fn send(&mut self, to: ConnectionId, payload: &[u8]) -> Result<()> {
-        if payload.len() > MAX_DATAGRAM_BYTES {
-            return Err(Error::new(ErrorKind::InvalidData, "a datagram over the limit"));
-        }
+        sendable(payload)?;
         match self.0.stats(to) {
             Some(_) => Ok(()),
-            None => Err(Error::new(ErrorKind::NotFound, "no such connection")),
+            None => Err(no_connection()),
         }
     }
 
@@ -662,27 +901,62 @@ impl<T: Transport> Transport for Lossy<T> {
     }
 }
 
-struct LossyLink(Instant);
+struct LossyLink(LoopbackLink);
 
 impl Link for LossyLink {
-    type Server = Lossy<Loopback>;
-    type Client = Lossy<Loopback>;
+    type Server = Lossy<LoopbackServer>;
+    type Client = Lossy<LoopbackClient>;
 
-    fn pair(&mut self, key: PlayerKey) -> (Lossy<Loopback>, Lossy<Loopback>) {
-        let (server, client) = Loopback::pair(key);
+    fn pair(&mut self, key: PlayerKey) -> (Lossy<LoopbackServer>, Lossy<LoopbackClient>) {
+        let (server, client) = self.0.pair(key);
         (Lossy(server), Lossy(client))
     }
 
-    fn now(&mut self) -> Instant {
-        self.0
+    fn dial(&mut self, key: PlayerKey) -> Lossy<LoopbackClient> {
+        Lossy(self.0.dial(key))
     }
 
-    fn lossless(&self) -> bool {
-        false
+    fn now(&mut self) -> Instant {
+        self.0.now()
+    }
+
+    fn delivery(&self) -> Delivery {
+        Delivery::Lossy
     }
 }
 
 #[test]
 fn a_link_that_loses_everything_passes_the_suite() {
-    conformance::run(&mut LossyLink(Instant::now()));
+    conformance::run(&mut LossyLink(LoopbackLink::new(Fault::None)));
+}
+
+/// What the suite holds a link to that says it loses nothing: a link that loses every
+/// datagram and says so fails at the first check that sends one.
+struct Liar(LossyLink);
+
+impl Link for Liar {
+    type Server = Lossy<LoopbackServer>;
+    type Client = Lossy<LoopbackClient>;
+
+    fn pair(&mut self, key: PlayerKey) -> (Lossy<LoopbackServer>, Lossy<LoopbackClient>) {
+        self.0.pair(key)
+    }
+
+    fn dial(&mut self, key: PlayerKey) -> Lossy<LoopbackClient> {
+        self.0.dial(key)
+    }
+
+    fn now(&mut self) -> Instant {
+        self.0.now()
+    }
+
+    fn delivery(&self) -> Delivery {
+        Delivery::Unordered
+    }
+}
+
+#[test]
+#[should_panic(expected = "every datagram arrives")]
+fn a_link_that_loses_datagrams_and_says_it_does_not_fails_the_suite() {
+    conformance::run(&mut Liar(LossyLink(LoopbackLink::new(Fault::None))));
 }

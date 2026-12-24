@@ -48,6 +48,13 @@ impl ReceivedPhase {
     /// forward and as less than one cycle, in integers, so the result depends on no
     /// float. `self` if the two are not phases of the same thing: nothing blends across a
     /// change of what is playing.
+    ///
+    /// The limit: two states a whole cycle or more apart blend as if less than one cycle
+    /// had passed, since the phase alone cannot say how many. So a cycle shorter than the
+    /// gap between two states of one entity plays at a wrong rate between them, and an
+    /// entity whose states arrive a second apart (a crowd under milestone 4's budget)
+    /// shows any cycle of a second or less so. Presentation that needs such a cycle right
+    /// advances it by its own clock and takes the received phase as a correction.
     #[must_use]
     pub const fn toward(self, later: Self, elapsed: u64, span: u64) -> Self {
         if self.of != later.of || span == 0 {

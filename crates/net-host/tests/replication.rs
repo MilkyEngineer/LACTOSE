@@ -88,12 +88,18 @@ fn the_mirror_equals_the_server_rows_and_a_full_gather_replaces_it() {
 #[test]
 fn a_malformed_packet_changes_nothing_and_is_not_acknowledged() {
     let mut receiver = ReceiverModel::new(sizes(types().registry()));
-    receiver.control(Control::Full { tick: Tick(10), regions: Vec::new(), spawns: Vec::new() });
+    receiver.control(Control::Full {
+        tick: Tick(10),
+        epoch: 1,
+        regions: Vec::new(),
+        spawns: Vec::new(),
+    });
     let staged = receiver.staged.len();
     let handle = EntityHandle { index: 0, generation: 1 };
     let spawn = |claimed: bool| WireSpawn {
         handle,
-        key: key(1),
+        net: net_of(key(1)),
+        origin: None,
         region: R1,
         claimed,
         components: vec![data(Position { x: 1, y: 2 }), data(Health(3))],
@@ -107,7 +113,7 @@ fn a_malformed_packet_changes_nothing_and_is_not_acknowledged() {
     };
     let health = data(Health(4)).bytes;
 
-    let mut packet = Packet::new(PacketSequence(1), Tick(11));
+    let mut packet = Packet::new(PacketSequence(1), Tick(11), 1);
     packet.spawns.push(spawn(false));
     // A row one byte short, of the entity the same packet spawns.
     packet.rows.push(row(handle, Health::KEY, health[..3].to_vec()));
@@ -115,7 +121,7 @@ fn a_malformed_packet_changes_nothing_and_is_not_acknowledged() {
         packet.clone(),
         // A row of a handle the receiver does not hold.
         {
-            let mut packet = Packet::new(PacketSequence(2), Tick(12));
+            let mut packet = Packet::new(PacketSequence(2), Tick(12), 1);
             packet.spawns.push(spawn(false));
             packet.rows.push(row(
                 EntityHandle { index: 5, generation: 1 },
@@ -126,7 +132,7 @@ fn a_malformed_packet_changes_nothing_and_is_not_acknowledged() {
         },
         // A spawn whose component has another length than the registry's.
         {
-            let mut packet = Packet::new(PacketSequence(3), Tick(13));
+            let mut packet = Packet::new(PacketSequence(3), Tick(13), 1);
             let mut whole = spawn(false);
             whole.components[1].bytes.push(0);
             packet.spawns.push(whole);
@@ -143,7 +149,7 @@ fn a_malformed_packet_changes_nothing_and_is_not_acknowledged() {
     }
 
     // The same packet whole: staged, the handle recorded, the slot allocated, acknowledged.
-    let mut packet = Packet::new(PacketSequence(4), Tick(14));
+    let mut packet = Packet::new(PacketSequence(4), Tick(14), 1);
     packet.spawns.push(spawn(false));
     receiver.packet(&packet);
     assert_eq!(receiver.staged.len(), staged + 1);
@@ -153,12 +159,12 @@ fn a_malformed_packet_changes_nothing_and_is_not_acknowledged() {
 
     // Claimed: the spawn releases the slot; then exact rows of every component, whole, or
     // with one malformed row nothing of them.
-    let mut packet = Packet::new(PacketSequence(5), Tick(15));
+    let mut packet = Packet::new(PacketSequence(5), Tick(15), 1);
     packet.spawns.push(spawn(true));
     receiver.packet(&packet);
     assert!(receiver.slots.is_empty());
     let whole = |sequence: u16, tick: u32, health: Vec<u8>| {
-        let mut packet = Packet::new(PacketSequence(sequence), Tick(tick));
+        let mut packet = Packet::new(PacketSequence(sequence), Tick(tick), 1);
         let position = data(Position { x: 9, y: 9 }).bytes;
         packet.rows.push(WireRow { tick: Tick(tick), ..row(handle, Position::KEY, position) });
         packet.rows.push(WireRow { tick: Tick(tick), ..row(handle, Health::KEY, health) });
@@ -771,7 +777,8 @@ fn a_reentering_entity_moving_into_a_named_region_owes_a_tombstone_naming_it() {
 }
 
 fn wire_spawn(handle: EntityHandle, n: u64) -> WireSpawn {
-    WireSpawn { handle, key: key(n), region: R1, claimed: false, components: Vec::new() }
+    let net = net_of(key(n));
+    WireSpawn { handle, net, origin: None, region: R1, claimed: false, components: Vec::new() }
 }
 
 /// Stages one packet of `spawns` and `tombstones` at `tick` and returns its despawns.
@@ -781,7 +788,7 @@ fn despawns(
     spawns: Vec<WireSpawn>,
     tombstones: Vec<(EntityHandle, Tombstone)>,
 ) -> Vec<(StableKey, Tombstone)> {
-    let mut packet = Packet::new(PacketSequence(tick as u16), Tick(tick));
+    let mut packet = Packet::new(PacketSequence(tick as u16), Tick(tick), 1);
     packet.spawns = spawns;
     packet.tombstones = tombstones;
     receiver.packet(&packet);
@@ -798,7 +805,7 @@ fn a_handle_released_by_a_left_tombstone_names_its_key_for_a_later_tombstone() {
     let (first, second) =
         (EntityHandle { index: 0, generation: 1 }, EntityHandle { index: 1, generation: 1 });
     let spawns = vec![wire_spawn(first, 1), wire_spawn(second, 2)];
-    receiver.control(Control::Full { tick: Tick(1), regions: Vec::new(), spawns });
+    receiver.control(Control::Full { tick: Tick(1), epoch: 1, regions: Vec::new(), spawns });
     let left = |region, tick| Tombstone { region, tick: Tick(tick), cause: TombstoneCause::Left };
     let destroyed =
         |tick| Tombstone { region: R3, tick: Tick(tick), cause: TombstoneCause::Destroyed };
@@ -817,7 +824,12 @@ fn a_handle_released_by_a_left_tombstone_names_its_key_for_a_later_tombstone() {
     assert_eq!(receiver.stats.unknown_tombstones, 3);
     assert_eq!(despawns(&mut receiver, 7, Vec::new(), vec![(reused, left(R2, 7))]).len(), 1);
     receiver.request_full();
-    receiver.control(Control::Full { tick: Tick(8), regions: Vec::new(), spawns: Vec::new() });
+    receiver.control(Control::Full {
+        tick: Tick(8),
+        epoch: 1,
+        regions: Vec::new(),
+        spawns: Vec::new(),
+    });
     receiver.staged.clear();
     assert!(despawns(&mut receiver, 9, Vec::new(), vec![(reused, destroyed(9))]).is_empty());
     assert_eq!(receiver.stats.unknown_tombstones, 4);
@@ -828,7 +840,12 @@ fn a_handle_released_by_a_left_tombstone_names_its_key_for_a_later_tombstone() {
 #[test]
 fn the_receiver_acknowledges_no_lost_packet_after_the_sequence_wraps() {
     let mut receiver = ReceiverModel::new(sizes(types().registry()));
-    receiver.control(Control::Full { tick: Tick(1), regions: Vec::new(), spawns: Vec::new() });
+    receiver.control(Control::Full {
+        tick: Tick(1),
+        epoch: 1,
+        regions: Vec::new(),
+        spawns: Vec::new(),
+    });
     let lost = PacketSequence(100);
     let mut tick = 2_u32;
     for lap in 0..2 {
@@ -837,7 +854,7 @@ fn the_receiver_acknowledges_no_lost_packet_after_the_sequence_wraps() {
             if lap == 1 && sequence == lost {
                 continue;
             }
-            receiver.packet(&Packet::new(sequence, Tick(tick)));
+            receiver.packet(&Packet::new(sequence, Tick(tick), 1));
             receiver.staged.clear();
             if lap == 1 && sequence == lost.next() {
                 let ack = receiver.ack().unwrap();

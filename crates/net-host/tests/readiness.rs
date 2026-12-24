@@ -343,6 +343,8 @@ struct Reached {
     refused_by_handle: usize,
     left_out: usize,
     stale_acknowledgements: u32,
+    /// Entries the client's hook refused in runs that converged.
+    refused: usize,
 }
 
 impl Reached {
@@ -356,21 +358,25 @@ impl Reached {
         self.refused_by_handle += replication.app.held_by_handle;
         self.left_out += replication.app.notes.lock().unwrap().left_out.len();
         self.stale_acknowledgements += replication.stale_acknowledgements;
+        self.refused += replication.skipped.lock().unwrap().len();
     }
 }
 
 /// Ends a seeded run: the script stops, the link settles, and the client must equal the
 /// server, with every full frame beyond the join's asked for by the script or by a load
 /// refused for an entity the client still held.
+///
+/// What the hook refused on the way is not asserted here (review M8 of milestone 4's
+/// facade): a full frame and a later `Relevant` whose document holds one of the frame's
+/// entities may be folded in one step, the frame's region is then the one refused, and
+/// the run converges after one resync. The count is each test's to bound, apart from
+/// convergence; `full_frames.rs` counts it over three hundred seeds more.
 fn settle(replication: &mut Replication, executor: &Executor, next: u64, what: &str) {
     calm(replication, executor, next);
     ticks(replication, executor, 30);
     replication.assert_converged(what);
     let stats = replication.receiver.stats;
     assert_eq!(stats.malformed, 0, "{what}: {stats:?}");
-    // Nothing the hook could not place: a region is named only once the client has it.
-    let skipped = replication.skipped.lock().unwrap().clone();
-    assert!(skipped.is_empty(), "{what}: {skipped:?}");
 }
 
 /// Many short runs with few entities and regions that flap every few ticks, over a link
@@ -399,6 +405,8 @@ fn short_runs_with_flapping_regions_and_late_loads_converge() {
     assert!(reached.departures > 0 && reached.unopened_checks > 0, "{reached:?}");
     assert!(reached.key_tombstones > 0 && reached.stale_acknowledgements > 0, "{reached:?}");
     assert!(reached.refused_by_document + reached.refused_by_handle > 0, "{reached:?}");
+    // A count of these seeds and no rule: fewer than one entry a run.
+    assert!(reached.refused < 64, "{reached:?}");
 }
 
 /// Long runs with the population of the replication tests, a poor link, the client six
@@ -430,4 +438,5 @@ fn long_runs_with_churn_loss_resyncs_and_late_loads_converge() {
     println!("{reached:?}");
     assert!(reached.kept_steps > 0 && reached.full_holds > 0, "{reached:?}");
     assert!(reached.departures > 0 && reached.key_tombstones > 0, "{reached:?}");
+    assert!(reached.refused < 3, "{reached:?}");
 }

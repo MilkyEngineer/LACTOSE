@@ -8,8 +8,10 @@
 
 mod common;
 
+mod channel;
 mod consumers;
 mod departures;
+mod full_frames;
 mod handles;
 mod handshake;
 mod interest;

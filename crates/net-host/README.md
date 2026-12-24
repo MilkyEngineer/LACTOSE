@@ -44,13 +44,13 @@ change to list.
 | `handshake::{Handshake, ProtocolHash, BoundaryBuildId, CookedDataHash, HandshakeMismatch, PROTOCOL_VERSION}` | What each side sends first and the rule that refuses a connection |
 | `transport::{Transport, ConnectionId, Datagram, TransportEvent, DisconnectReason, Refusal, PlayerKey, LinkStats, MAX_DATAGRAM_BYTES, CONNECTION_TIMEOUT}` | Unreliable, unordered datagrams with a connection identity, the key a peer presented in the transport's handshake, and why a dial was refused |
 | `packet::{EntityHandle, ConnectionHandles, AssignedHandles, PacketSequence, AckField, TickHeader, PacketRecord, PacketRing}` | The framing shapes, the per-connection handle table and the packet-to-entity ring; a header's field is `None` before anything was received and `AckField::received` builds it; a record holds the entity states and the tombstones a packet carried |
-| `interest::{ClientInterest, EntityInterest, Priority, SendBudget, RelevancePolicy}` | The per-client state the gather's frame and the packer share: `enter`, `leave`, `set_claimed`, `resend_whole`, `sent`, `acknowledge`, `resync`, and for an entity a region's document placed `owe` and `settle`; per entity `claimed`, `reentering`, `sends_whole` and `tombstone_by_key` |
-| `interest::{RegionInterest, RegionState, DepartureSet, ReadyOutcome, RegionLeft, RelevantRegions}` | A client's relevant regions, each with its stamp, whether it is open to the packer and whether the client acknowledged it, and the sets of what left a region before it opened: `send`, `include`, `full`, `leave`, `acknowledge`, `delivered`, `departed`, `withholds` |
+| `interest::{ClientInterest, EntityInterest, Priority, SendBudget, RelevancePolicy}` | The per-client state the gather's frame and the packer share: `enter`, `leave`, `set_claimed`, `resend_whole`, `sent`, `acknowledge`, the one call of a full frame's cut `resync(tick, regions, entities)`, and for an entity a region's document placed `owe` and `settle`; `epoch`, the count of full frames cut; `unnamed`, the keys the client holds that the cap left without a handle; per entity `claimed`, `reentering`, `sends_whole` and `tombstone_by_key` |
+| `interest::{RegionInterest, RegionState, DepartureSet, ReadyOutcome, RegionLeft, RelevantRegions}` | A client's relevant regions, each with its stamp, whether it is open to the packer and whether the client acknowledged it, and the sets of what left a region before it opened: `send`, `leave`, `acknowledge`, `delivered`, `departed`, `withholds`; a full frame replaces the set through `ClientInterest::resync` alone |
 | `interpolation::{InterpolationBuffer, InterpolationWriter, InterpolationReader, ReceivedState, ReceivedPhase, PresentationTime, RemoteSample, SampleStatus, STATES_PER_SLOT}` | The buffer of sequence-locked slots, its one writer and its readers, the batch sampling call, and the readers' count of retried reads and the slots' footprint |
 | `clock::{ClockEstimate, MAX_RATE_ADJUST_THOUSANDTHS}` | Named: what the timer root reads from clock sync |
 | `message::{JoinAccepted, ClientReady, OverlayRequest, ResyncRequest, ResyncReason, EndReason, MessageSequence}` | The control messages, named; why an end closes a connection; a message's place on the reliable channel |
 | `wire` | Milestone 4's wire as text: every datagram and message kind and the byte form of each field with its bound, the engine's own transport's handshake, the reliable channel's rules; and every cap as a constant |
-| `conformance::{Link, run, establishes, carries_datagrams_whole, refuses_what_it_cannot_send, ends_a_connection, refuses_a_dial, WAIT_ROUNDS}` | `Transport`'s contract as checks over a pair of ends, for every implementation's test |
+| `conformance::{Link, Delivery, run, establishes, carries_datagrams_whole, refuses_what_it_cannot_send, ends_a_connection, delivers_what_was_sent_before_a_close, keeps_connections_apart, refuses_a_dial, WAIT_ROUNDS}` | `Transport`'s contract as checks over a server's end and the clients a `Link` dials to it, for every implementation's test; `Delivery` is what the link says it keeps of what is sent |
 
 Hidden plumbing: none. The private fields of every type are the implementation's to
 reshape. The `loom` feature builds the loom models of the interpolation slot's sequence lock
@@ -108,10 +108,13 @@ and changes nothing the crate ships.
   `Quat::IDENTITY`. `IDENTITY` is `(0, 0, 0, 32767)` and the type's `Default`.
 - What is quantised and what is not: the packer quantises the translation and rotation of
   entities the receiving player has not claimed; every other field of theirs and every
-  field of claimed entities travels as the component's bytes. The wire states which region
-  each quantised position is relative to (the entity's region at the packet's tick), so the
-  receiver adds the right origin after a move. Which component holds the transform is
-  `physics-api`'s to say; this crate names no component of another crate.
+  field of claimed entities travels as the component's bytes. A quantised position is
+  relative to the origin of the region the receiver's mirror has the entity in once the
+  packet's own spawns and moves are counted. A spawn and a move state a region; a row
+  states none, so the packer sends an entity's move in the packet that carries its first
+  row from the region it moved to, which the whole send beside every move already does
+  ("Moves"). Which component holds the transform is `physics-api`'s to say; this crate names
+  no component of another crate.
 
 **The handshake** (architecture section 9.1)
 
@@ -158,15 +161,21 @@ and changes nothing the crate ships.
   the instants given and from their differences alone. So what a transport does is a
   function of its calls and of the datagrams that reach it, and a recorded test drives one
   by instants a fixed step apart (D200). `send` hands one payload to the link as one
-  datagram or drops it and never waits for delivery; it fails with `InvalidData` for a
-  payload over `MAX_DATAGRAM_BYTES` (1200, under the usual path MTU) and nothing is sent,
-  `NotFound` for a connection that is not established, `Network` for a failed socket.
-  `poll(now, events)` appends every event ready at `now` in the order observed and returns
-  at once.
+  datagram or drops it and never waits for delivery; it fails with `InvalidData` for an
+  empty payload and for one over `MAX_DATAGRAM_BYTES` (1200, under the usual path MTU) and
+  nothing is sent, `NotFound` for a connection that is not established, `Network` for a
+  failed socket. `poll(now, events)` appends the events ready at `now` and returns at
+  once: those of one connection in the order they happened, a bounded number a call (the
+  rest come at the next), and the order across connections is the implementation's, which
+  states it.
 - A datagram arrives whole or not at all, possibly reordered or duplicated, never
   corrupted; `net` builds reliability, ordering and acknowledgement on top. For one
   connection, `Connected` is the first event, `Received` comes only between it and
-  `Disconnected`, `Disconnected` is the last, and the transport never reuses the ID. A dial
+  `Disconnected`, `Disconnected` is the last, and the transport never reuses the ID: each
+  new connection's is greater than every earlier one's, so an ID orders connections by
+  when they were made and a closed one names nothing again. A datagram is reported under
+  the connection it arrived on and no other, and one connection's close ends that
+  connection alone. A dial
   the peer refuses yields `Disconnected` with `Refused(Refusal)` alone, with no `Connected`
   before it: `Mismatch` with the first hash that differed and the server's value, `Full`,
   or `AddressFull`. `disconnect` closes an established connection from that call on (`send`
@@ -175,7 +184,14 @@ and changes nothing the crate ships.
   one already closed, it does nothing. The peer's end yields `Remote` if the transport's
   word of the close reaches it, and `TimedOut` if not, after `CONNECTION_TIMEOUT`: ten
   seconds, longer than the five after which a cut-off client asks for a resync
-  (architecture section 22), so a client that recovers by a resync keeps its seat.
+  (architecture section 22), so a client that recovers by a resync keeps its seat. The word
+  of a close travels behind every datagram the closing end sent before it: on a link that
+  loses nothing and keeps order the peer is handed those datagrams and then the close, in
+  that order, whichever end closed; on any link a close discards nothing that was sent.
+  That is what lets an end say why it closes (`message::EndReason`) in its last datagrams.
+  A transport that wraps another (a link that delays) keeps it both ways: a `Disconnected`
+  from below waits behind the datagrams it still holds for that connection, and a
+  `disconnect` reaches the transport below after the sends it still holds.
 - `player_key(connection)` is the key the peer presented in the transport's own handshake:
   on a server's transport the player's `PlayerKey`, from `Connected` until `Disconnected`;
   `None` on a client's transport, whose peer is the server, and for a connection that is
@@ -189,12 +205,25 @@ and changes nothing the crate ships.
   acknowledgements), `Some(Duration::ZERO)` for a loopback. Its counts are of the caller's
   datagrams, one for each `send` that returned `Ok` and one for each `Received`; what a
   transport sends for itself (a handshake, a close) is not counted.
-- `conformance::run` is this contract as checks, over a pair of ends a `Link` makes and
-  whose time the `Link` passes; `conformance::refuses_a_dial` is the check for a pair made
-  so that the server refuses. The test of every implementation runs them, and the loopback
-  sketch of `tests/consumers.rs` does. What they do not reach is the implementation's own
-  test's: a timeout, and what a link that loses datagrams delivers beyond "whole, and
-  sent".
+- `conformance::run` is this contract as checks, over a server's end and the clients a
+  `Link` dials to it, whose time the `Link` passes; `conformance::refuses_a_dial` is the
+  check for a pair made so that the server refuses. A `Link` says what it keeps of what
+  is sent (`Delivery`): `Ordered`, every datagram and in order; `Unordered`, every
+  datagram; `Lossy`, neither. The suite expects of a link exactly what it says, so a
+  transport that ships is tested over a link that answers `Ordered` or `Unordered`, and a
+  run over a `Lossy` one proves only what arrives. Its checks: a connection is established
+  and each end learns of it once; datagrams of the least size and the greatest arrive
+  whole, in both directions, and under `Ordered` in order; an empty payload, one over the
+  limit and one to no connection are refused and send nothing; either end's close ends
+  the connection at both, a send after it fails, and a second close does nothing; the
+  datagrams sent before a close are handed over before it (under `Ordered`); and with two
+  clients, each has its own ID in ascending order and its own key, each one's datagrams
+  come under its connection, one's close leaves the other, and a client that dials after
+  a close gets a new ID. The test of every implementation runs them, and the loopback
+  sketch of `tests/consumers.rs` does, with three loopbacks that are wrong in one way each
+  (a close that drops what was sent, a server's close nobody hears, connections crossed),
+  which the suite fails. What it does not reach is the implementation's own test's: a
+  timeout, and what a link that loses datagrams delivers beyond "whole, and sent".
 
 **Handles and packets** (architecture section 9.3)
 
@@ -216,23 +245,31 @@ and changes nothing the crate ships.
   the slot's next entity; `clear` forgets every assignment and every generation, what the
   client does when it stages a full frame and only then; `key_of` and `release` give `None`
   for a stale or unassigned handle. `iter` is in ascending key order. After `clear` a
-  handle from before it may name a slot the full frame's inserts reused; the receiver never
-  looks one up, since every packet it stages after the full frame was packed after the
-  server's resync.
+  handle from before it may name a slot the full frame's inserts reused, and the tick of a
+  packet does not say which table its handles are of; the epoch does (the next bullet), so
+  the receiver never looks such a handle up.
 - The receiver's rules, which keep the mirror equal to the server's table and the inbox's
   newest-ever-accepted rule true by construction: the receiver stages a server packet only
   if its header tick is after the newest frame it has staged; any other packet (a late one,
   a reordered one, a duplicate) it drops whole and does not acknowledge, so the server
   resends what the packet carried, and no tombstone is applied before its spawn, no row
-  before the row it would replace. From a `ResyncRequest` or `JoinAccepted` until the full
-  frame is staged, it stages nothing and drops every packet whose tick is not after the
-  full frame's (the full frame travels on the reliable channel, and deltas sent after it
-  overtake it), and it clears its handle mirror and its interpolation slots when it stages
-  that frame, not when it asks. On a resync the server clears that client's
-  `ConnectionHandles` and re-enters every relevant entity, so the full frame's spawns carry
-  fresh handles and no handle from before the resync names anything after it. Hence the
-  frames the receiver hands `app` ascend strictly by tick and the full frame is the next
-  frame after the request, and `StagedInbox::push` never refuses one. A re-join's
+  before the row it would replace. A full frame is staged whenever it arrives, asked for
+  or not (a join's, a resync's, or one the server cut because its own gather started
+  over): the receiver clears its handle mirror and its interpolation slots when it stages
+  the frame, not when it asks, and drops every pending change the frame subsumes. Each full
+  frame and each state packet carries an epoch, the count of full frames the server has cut
+  for the connection (`ClientInterest::epoch`, a byte that wraps), and the receiver stages
+  a state packet only under the epoch of the last full frame it staged: one of another
+  epoch names the handles of another table, the frame before or the frame to come, and is
+  dropped whole, counted and not acknowledged. So a packet packed after a cut waits for its
+  frame however the link orders them (the full frame travels on the reliable channel, and
+  packets sent after it overtake it), and a client that asked twice, or was sent a frame
+  it did not ask for, stages nothing against the wrong table. From a `ResyncRequest` it
+  sent until a full frame is staged a receiver stages no state packet, and its network
+  half sends no second request. At a full frame's cut the server replaces that client's
+  interest in one call (`ClientInterest::resync`), so the frame's spawns carry fresh
+  handles and no handle from before names anything after it. Hence the frames the receiver
+  hands `app` ascend strictly by tick, and `StagedInbox::push` never refuses one. A re-join's
   `JoinAccepted` restarts the newest staged tick: the receiver forgets it and drops what it
   has not handed `app`, and `app` resets each client world's inbox (`StagedInbox::reset`).
 - The receiver stages a packet whole or not at all. Before it changes anything it checks
@@ -260,8 +297,9 @@ and changes nothing the crate ships.
   entity's tombstone or claim. A spawn is never staged without a slot for want of one: a
   missing slot is the statement of a claim and of nothing else (the project review's
   finding 20). A server names at most `wire::MAX_ENTITIES_PER_CLIENT` entities to one client
-  at once (`ClientInterest::enter` refuses one more, and the packer tries again when a
-  handle is released), a receiver's buffer holds that many slots, and the server releases a
+  at once (`ClientInterest::enter` refuses one more and remembers its key in `unnamed`,
+  and the packer tries again when a handle is released: "Interest and the packer", the
+  cap), a receiver's buffer holds that many slots, and the server releases a
   handle only once the client has staged the tombstone that released its slot; so a spawn
   the receiver has no slot for is a peer that broke the protocol, and it ends the
   connection (`EndReason::Protocol`).
@@ -298,8 +336,8 @@ and changes nothing the crate ships.
   bits }` acknowledges `latest` and, for bit `n` set, `latest - (n + 1)`, a window of 32
   before it; `covers` says so. `TickHeader { sequence, tick, ack }` begins every packet:
   `tick` is the server tick the rows are no newer than, or on a client the newest input
-  tick carried. Every entity entry a server packet carries names its handle and, for a
-  quantised position, the region it is relative to. `TickHeader::ack` is `None` until the
+  tick carried. Every entity entry a server packet carries names its handle; a spawn and a
+  move name a region as well, and a row names none ("Quantisation"). `TickHeader::ack` is `None` until the
   sender has received a packet, since a field always acknowledges its `latest`; a
   receiver acknowledges only packets it staged. The field is built one staged packet at a
   time (`AckField::received`): the first gives `latest` and no bits; a sequence after
@@ -325,7 +363,9 @@ and changes nothing the crate ships.
   whole in every packet that carries it (section 9.4: every simulation-read field at full
   precision on each update), whatever `acked` says; `sends_whole` says which. `leave(key,
   tombstone)` owes the client that `lactose_net_api::Tombstone`, with its region, tick and
-  cause, which the packer sends as it is; the entity stays until the tombstone is
+  cause, which the packer sends as it is (for a key held `unnamed` it assigns the handle
+  that carries the tombstone, as `owe` does, and so can fail as `assign` does); the entity
+  stays until the tombstone is
   acknowledged, then is forgotten and its handle released, so the client's mirror releases
   the same slot at the same point. A tombstone already owed is kept, unless it is `Left`
   and the new one `Destroyed`, which replaces it (see "Region leave" below). An entity entered again while its tombstone is owed is marked
@@ -340,11 +380,16 @@ and changes nothing the crate ships.
   to the carried tick if newer and clears `in_flight` if it names that packet; a tombstone
   it carried releases the handle if it is the one still owed; records older than `latest - 32`
   are expired and their entities' `in_flight` cleared, so they are sent again.
-  `resync(tick)` is the server's side of a resync: the handles and the ring start over,
-  every entity whose tombstone is owed is forgotten unless it is re-entering, and every
-  other entity re-enters under a fresh handle, assigned in ascending key order, with its
-  claim kept and `acked` at `tick`, the tick of the full frame that carries each of them
-  whole. `Priority` accumulates each frame from distance and staleness (the weights are
+  `resync(tick, regions, entities)` is the server's side of a full frame's cut, in one
+  call that cannot be put in a wrong order: the handles, the ring and `unnamed` start
+  over, `epoch` goes up by one, the regions become exactly `regions`, each stamped `tick`,
+  open and not ready, with every set of departures ended, and the entities become exactly
+  `entities`, each with the claim given, under a fresh handle assigned in the order
+  given, with `acked` at `tick`, the tick of the full frame that carries each of them
+  whole. What the interest held before is gone, a tombstone owed included: the frame
+  replaces what the client holds, so an entity it does not name is one the client does
+  not have. Past the cap the first `MAX_ENTITIES_PER_CLIENT` given are named and the rest
+  are held `unnamed`. `Priority` accumulates each frame from distance and staleness (the weights are
   `net`'s) and resets when the entity is sent, so an entity starved by the cap rises until
   it goes.
 - The packer keeps a mirror of every replicated row of every relevant region, built from
@@ -376,9 +421,22 @@ and changes nothing the crate ships.
   tick; else the rows changed and the components removed since its `acked` tick, if any. A
   row is sent stamped with the tick of the gathered frame that last changed it. The mirror
   keeps each removed component until the entity has a row of it again or is despawned.
+- The cap. `enter` fails with `ResourceExhausted` for one entity more than
+  `wire::MAX_ENTITIES_PER_CLIENT` and records the key in `unnamed`: the client may hold the
+  entity all the same, placed by a region's document, and is then owed its end. `leave`
+  for a key in `unnamed` owes the tombstone under a handle assigned for it, by key ("Rule
+  3"), and takes the key out; a tombstone takes no place under the cap, since it names
+  nothing the client keeps. `settle` records an entity it cannot enter the same way and
+  does not fail for the cap. The packer enters the keys of `unnamed` that reside in an
+  open region as handles come free, in ascending key order, and drops from it a key whose
+  region left the client's relevance, which that region's unload takes on the client. So a
+  server past the cap still converges: what is unnamed is stale on the client, as old as
+  its region's document, never a ghost. Without `unnamed` an entity refused at the cap and
+  then destroyed stood on the client for good (review S7 of milestone 4's facade).
 - `regions` is the client's `RegionInterest`: the regions relevant to it under
-  `RelevancePolicy` (region membership within `radius` regions of the player's, plus the
-  `always` set), each with the stamp of its current relevance, whether it is open to the
+  `RelevancePolicy` (region membership within `radius` regions of the player's; the set of
+  entities relevant everywhere that milestone 1 named went with D200, since no row of
+  milestone 4 fills it), each with the stamp of its current relevance, whether it is open to the
   packer, and whether the client has acknowledged it. A region entering is sent as a
   `RegionRelevance` on the reliable channel, stamped with the tick its document was cut at;
   the packer names no entity of it (no spawn, row or move into it) until the region opens,
@@ -503,10 +561,11 @@ and changes nothing the crate ships.
   client has acknowledged the region under this stamp.
 - A region enters in one of two ways. Outside a full frame, `send(region, stamp)` when its
   `Relevant` is queued: unopened, not ready, with an empty set of departures; `false`, and
-  nothing changed, for a region relevant already. By a full frame, `include(region)` for
-  each region of the join's or the resync's relevance and then
-  `ClientInterest::resync(tick)`, which stamps every relevant region `tick`, opens it and
-  readies none.
+  nothing changed, for a region relevant already. By a full frame,
+  `ClientInterest::resync(tick, regions, entities)`: the frame's regions and no other,
+  each stamped `tick`, open, and ready at none. A region the interest held that the frame
+  does not hold (its document could not be cut, or it did not fit) is out of the interest
+  from that call, named nothing of, and enters again as any region does.
 - Outside a full frame a region opens, and becomes ready, at
   `acknowledge(ClientReady { region, tick })` with `tick` its current stamp, and at nothing
   else. Not at the delivery of its `Relevant`: a client whose store has not answered holds
@@ -560,7 +619,13 @@ an open region would be spawned there and the load of the region it left then re
   owed already under an older handle, from a region that flapped: it stays owed, follows
   the entity ("Moves"), and is sent when the set ends.
 - **Rule 2: the opening.** `acknowledge` ends the set of the relevance it answers, and no
-  other: a set of the same region whose leave is not yet delivered stands. Each key of the
+  other: a set of the same region whose leave is not yet delivered stands. (The "no
+  other" is caution and no rule of convergence: the channel is ordered, so a client that
+  answers a document has taken every earlier `Irrelevant` of the region, and the other
+  sets belong to documents it has let go. It holds only while a region's messages are
+  queued in the order of their stamps, which `lactose-net`'s rule for a document that
+  arrives stale keeps. `departed`'s `since` is the same: without it a set only holds more
+  keys, and what it guards is the bound below.) Each key of the
   ended set that no other set holds is settled (`ClientInterest::settle`): one that
   resides in an open region enters there and is sent whole beside its move; one that was
   destroyed is owed a `Destroyed` tombstone, and one that resides in a region not open to
@@ -583,7 +648,10 @@ an open region would be spawned there and the load of the region it left then re
   region before the client had let go of the document would meet the load after all.
 - **The bound.** A set is no larger than the number of entities its document placed. A
   client has one set for each region sent and unopened, and one for each leave of such a
-  region not yet reported delivered, which `wire::MAX_MESSAGES_IN_FLIGHT` bounds.
+  region not yet reported delivered. `wire::MAX_MESSAGES_IN_FLIGHT` bounds the leaves
+  begun on the channel, not those queued behind them, which `wire::MAX_UNREPORTED_BYTES`
+  alone bounds: a connection that reports nothing is ended at that cap or at
+  `wire::UNREPORTED_STALL_SECONDS`, and its sets go with it.
 - The model packer asserts every tick that no entity of a standing set is held under a
   handle it would send state by, and the model's link that no packet names one
   (`tests/common`).
@@ -647,13 +715,19 @@ an open region would be spawned there and the load of the region it left then re
   the phase advances from the earlier state's toward the later's by the same part of the
   way, the advance taken forward and as less than one cycle, in integers
   (`ReceivedPhase::toward`), so no float decides it and it is the same on every target.
+  The limit: two states more than one cycle apart blend as if less than one had passed, so
+  a cycle no longer than the gap between two updates of an entity plays at a wrong rate
+  between them. An entity updated once a second, as a far one of a crowd is, shows it for
+  any cycle of a second or less; what such an entity is sent is `lactose-net`'s and the
+  game's to choose.
   Where the two states are phases of different things (`of` differs), and wherever the
   transform is held, the sample carries the phase of the state held, or of the earlier of
   the two: nothing blends across a change of what is playing. `Missing` carries `NONE`.
 - The presentation schedule learns which slot to sample from the `RemoteSlot` rows (through
   extract or the renderer's slot table), not from a lookup by key: there is no key-to-slot
   directory to lock, and a reused slot reads as missing under the old value. A slot is
-  about 600 bytes; five thousand remote entities are about 3 MB.
+  about 590 bytes (nine words a state, eight states, a count, a generation and a
+  sequence); five thousand remote entities are about 3 MB.
 
 **Clock sync and control messages** (architecture sections 9.2, 9.3 and 14)
 
@@ -668,13 +742,15 @@ an open region would be spawned there and the load of the region it left then re
   bytes are `wire`'s text. A full frame and an overlay exceed one datagram, so the channel
   fragments, and a server compresses each message first. A message's place is its
   `MessageSequence`, sixteen bits, wrapping; at most `wire::MAX_MESSAGES_IN_FLIGHT` are
-  undelivered at once, so two sequences in play are never half the range apart.
+  begun and unreported at once, and a sender keeps at most `wire::MAX_UNREPORTED_BYTES`
+  queued, so two sequences in play are never half the range apart.
 - The channel reports a message delivered to its sender when a receipt's `next` has passed
   it: the peer's consumer has then taken that message and every one before it. Two things
   wait on the report and nothing else does: the set of departures of a region that left
   unopened (`RegionInterest::delivered`), and a place in the join budget. A region's
   opening does not: it waits on `ClientReady`.
-- `JoinAccepted { player, tick, entity }` precedes the full frame of the join it answers:
+- `JoinAccepted { player, tick, entity }` is the first message a connection is sent and
+  the full frame of the join it answers the second:
   the client builds its worlds at `tick`, so the full frame for `tick` is due at their
   first sync point; `player` is what the prediction world's hook and the input datagrams
   name; and `entity` is the player's own entity by origin key, as the session applier
@@ -694,10 +770,10 @@ an open region would be spawned there and the load of the region it left then re
   `Left`, `SeatTaken`, `JoinEnded`, `Protocol`. A client told `SeatTaken` or `JoinEnded`
   does not reconnect by itself; one whose transport reports the connection over with no
   reason heard was cut off, and may.
-- The sequencing of a join or a resync is the receiver rule above: nothing staged from the
-  message until the full frame, every packet not after the full frame's tick dropped, the
-  mirror and slots cleared at the full frame, the server's handle table for the client
-  cleared and refilled.
+- The sequencing of a join or a resync is the receiver rule above: no state packet staged
+  from the request until the full frame, every packet of another epoch than the frame's
+  dropped, the mirror and slots cleared at the full frame, the server's interest for the
+  client replaced at the frame's cut.
 
 ## Not in this crate yet
 
@@ -743,10 +819,12 @@ an open region would be spawned there and the load of the region it left then re
 
 | What | How |
 |---|---|
-| The suite | `tests/consumers.rs`: each check of `conformance` over the loopback sketch, whose `poll` takes its time as a parameter; `refuses_a_dial` over a pair made to refuse; and `run` over a link that loses every datagram, which holds what arrives to the contract and expects no arrival |
-| What opens a region | `tests/interest.rs`: a region sent opens and is ready at the acknowledgement of its stamp alone; one that leaves and returns is ready at none until acknowledged again; a full frame opens every region, readies none and ends every set. `tests/readiness.rs`, over the model packer, the model receiver and a real client world whose store answers `Pending` for a seeded number of ticks: a region opens at the acknowledgement and not at the delivery, and nothing is named in it before (finding 18); a full frame and every frame behind it wait for its regions; an acknowledgement of another stamp or of no relevant region changes nothing, and one in flight does not open the region sent again; a `Relevant` kept for its store is cancelled by a full frame |
+| The suite | `tests/consumers.rs`: each check of `conformance` over the loopback sketch of many clients, whose `poll` takes its time as a parameter; `refuses_a_dial` over a pair made to refuse; `run` over a link that loses every datagram and says so, which holds what arrives to the contract and expects no arrival, and over the same link saying it loses nothing, which fails; and `run` over three loopbacks wrong in one way each (a close that drops what was sent before it, a server's close nobody hears, a server that crosses its connections), each of which fails at the check that names it |
+| What opens a region | `tests/interest.rs`: a region sent opens and is ready at the acknowledgement of its stamp alone; one that leaves and returns is ready at none until acknowledged again; a full frame replaces the regions by its own, readies none, ends every set and counts one epoch. `tests/readiness.rs`, over the model packer, the model receiver and a real client world whose store answers `Pending` for a seeded number of ticks: a region opens at the acknowledgement and not at the delivery, and nothing is named in it before (finding 18); a full frame and every frame behind it wait for its regions; an acknowledgement of another stamp or of no relevant region changes nothing, and one in flight does not open the region sent again; a `Relevant` kept for its store is cancelled by a full frame |
 | What leaves a region before it opens | `tests/interest.rs`: an entity joins the sets of the documents that placed it and stays; a set of a region that left unopened stands until its leave is delivered; what an entity of a set that ended is sent; one settled while a tombstone is owed under its handle re-enters after it. `tests/readiness.rs`: what left is settled at the opening, and at the delivery of the leave of a region that never opened. `tests/departures.rs`, each order the plan's reviewer found, written out: a tombstone that must name a key; an entity two documents placed; a full frame held back with a region that left and returned behind it; the two orders of a load refused for an entity the client still holds, each one resync |
-| The whole, under seeds | `tests/readiness.rs`: 64 short runs with regions that flap and stores that answer up to five ticks late, half over a link that loses, delays and reorders, and three long runs with churn, loss, resyncs and late loads; `tests/replication.rs` as at milestone 1 with the new rules. Each run ends with the client equal to the server, no entity of a standing set named, and no load refused but for an entity the client still held |
+| The whole, under seeds | `tests/readiness.rs`: 64 short runs with regions that flap and stores that answer up to five ticks late, half over a link that loses, delays and reorders, and three long runs with churn, loss, resyncs and late loads; `tests/replication.rs` as at milestone 1 with the new rules. Each run ends with the client equal to the server, each relevant region's asset table equal too, no entity of a standing set named, and no load refused but for an entity the client still held. The entries the hook refused on the way are counted apart from convergence |
+| Full frames and late documents (D200's fix round) | `tests/full_frames.rs`, 48 seeds a test over the same model with a document reaching the packer up to nine ticks after its cut and a full frame waiting up to eight for its place; each rule is a field a test unsets, and the test beside it asserts that some run then fails: a document that arrives stale is dropped; a request while a full frame is awaited is dropped; a second full frame in flight, and a gather that starts over under a joined client, are survived by the epoch and not without it; a table replaced after a cut waits behind the document and does not overtake it; a packer that carries ten to sixty hundredths of what is owed converges with every delay at once; 300 seeds more converge with the refused entries counted. By hand: a predicted spawn is staged under its `NetId` with its origin and named by the origin after; a packet of another epoch is dropped and not acknowledged, and a full frame moves the epoch |
+| The resend clock and the receipt | `tests/channel.rs`, a model of `wire`'s text for one message under a join budget: no fragment is sent twice on a link that loses nothing, at any round trip from none to 100 ms, and a delay of the round trip alone sends each three times over a loopback; the sender's estimate settles between the round trip and that with the receipt interval; the largest message arrives under loss without the receiver standing still; a receipt that leaves out the message `next` names never finishes a message of 47 fragments; the text's example receipt is its fourteen bytes; and a receipt of everything a receiver may hold is at most `RECEIPT_BYTES_MAX` |
 | A step that pops several frames | `tests/departures.rs`, over frames built by hand and the hook of `tests/common`: a spawn and a move into a region a later frame of the step takes out leave no ghost; a frame before a full frame of the same step writes nothing; a row and a tombstone of an earlier frame do not reach what a later frame of the step loaded. Each case runs with every frame popped in its own step and with all popped in one, and the two worlds are equal |
-| A client's entities | `tests/interest.rs`: `enter` refuses the entity past `MAX_ENTITIES_PER_CLIENT` and changes nothing. `src/lib.rs` asserts the cap is no more than the handles a connection has, and the other relations between the caps of `wire` |
+| A client's entities | `tests/interest.rs`: `enter` refuses the entity past `MAX_ENTITIES_PER_CLIENT`, changes nothing else and remembers the key; an entity so refused is owed its end by key when it is destroyed or leaves, is named when a handle comes free, and a full frame past the cap names the first it is given and holds the rest. `src/lib.rs` and `src/wire.rs` assert the cap is no more than the handles a connection has, and the other relations between the caps of `wire` |
 | The phase | `tests/interpolation.rs`: a phase blends forward between two states of the same thing, across the wrap, and nothing blends across a change of what it is of; the stress test derives the phase's word from its counter as it does the others, so a sample torn in that word is caught |

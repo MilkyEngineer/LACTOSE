@@ -14,9 +14,12 @@ use lactose_sim::AssetFailureEvent;
 
 /// A message's place on the reliable ordered channel in one direction: the sender numbers
 /// its messages from zero, wrapping, and the receiver hands them on in this order. At most
-/// [`MAX_MESSAGES_IN_FLIGHT`](crate::wire::MAX_MESSAGES_IN_FLIGHT) are undelivered at
-/// once, so two sequences in play are never half the range apart and a delivery report
-/// names one message. What the channel's report of a delivery carries, and what
+/// [`MAX_MESSAGES_IN_FLIGHT`](crate::wire::MAX_MESSAGES_IN_FLIGHT) are begun and unreported
+/// at once, and a sender keeps at most
+/// [`MAX_UNREPORTED_BYTES`](crate::wire::MAX_UNREPORTED_BYTES) queued, which is fewer than
+/// four thousand messages of the least size, so two sequences in play are never half the
+/// range apart and a delivery report names one message. What the channel's report of a
+/// delivery carries, and what
 /// [`RegionInterest::leave`](crate::interest::RegionInterest::leave) keeps a set by.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub struct MessageSequence(pub u16);
@@ -37,14 +40,14 @@ impl MessageSequence {
 }
 
 /// The server accepted the join: the player's identity for the session and the server
-/// tick the client's worlds start at. The first message after the handshake, before the
-/// full frame that is the late join: the client builds its replicated world at `tick`
-/// (`SimulationBuilder::tick`), or `set_tick`s one it has, so that the full frame for
-/// `tick` is due at its first sync point. From this message until the full frame for
-/// `tick` is staged the receiver stages nothing and drops every packet whose tick is not
-/// after `tick` (the full frame travels on the reliable channel and deltas sent after it
-/// overtake it), and it clears its handle mirror and slots when it stages that frame.
-/// Further fields (the player's region, the server's send rate) are milestone 4's.
+/// tick the client's worlds start at. The first message a connection is sent, and the
+/// full frame that is the late join the second: the client builds its replicated world at
+/// `tick` (`SimulationBuilder::tick`), or `set_tick`s one it has, so that the full frame
+/// for `tick` is due at its first sync point. Until that frame is staged the receiver
+/// stages no state datagram: each carries the epoch of the full frame its handles belong
+/// to, and the receiver has staged none (the full frame travels on the reliable channel
+/// and state datagrams packed after its cut overtake it). It clears its handle mirror and
+/// slots when it stages the frame.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct JoinAccepted {
     /// The player, as the server assigned it; what the prediction world's hook and the
@@ -93,13 +96,15 @@ pub enum EndReason {
     /// this does not reconnect by itself.
     SeatTaken,
     /// The server ended the session for a cause another attempt would meet again: the
-    /// region the join named cannot load, the join left the player without an entity, or
-    /// the client's full frame does not fit a message. A client told this does not
-    /// reconnect by itself.
+    /// region the join named cannot load, the join left the player without an entity, the
+    /// player's own region alone does not fit a message, or the connection held a place
+    /// in the join budget with no progress for
+    /// [`UNREPORTED_STALL_SECONDS`](crate::wire::UNREPORTED_STALL_SECONDS). A client told
+    /// this does not reconnect by itself.
     JoinEnded,
     /// The peer broke the protocol: a datagram or a message that does not parse, a cap
-    /// exceeded, a partial message kept past its time, a spawn the receiver had no slot
-    /// for.
+    /// exceeded, a channel that stood still past its time (a partial message no fragment
+    /// arrives for, messages no receipt reports), a spawn the receiver had no slot for.
     Protocol,
 }
 
@@ -121,10 +126,14 @@ pub enum ResyncReason {
 
 /// A request for a full relevance-set snapshot (a
 /// [`StagedFrame`](lactose_net_api::StagedFrame) with `full` set), the one path late join
-/// and resync share (architecture section 9.3). From the request until the full frame is
-/// staged the receiver stages nothing and drops every packet whose tick is not after the
-/// full frame's; the server, on receiving it, clears the client's `ConnectionHandles` and
-/// re-enters every relevant entity, so the full frame's spawns carry fresh handles.
+/// and resync share (architecture section 9.3). From the request until a full frame is
+/// staged the receiver stages no state datagram, and its network half sends no second
+/// request: one made meanwhile is dropped and counted, since the frame on its way answers
+/// it. The server, when the request's place in the join budget comes, replaces the
+/// client's interest in one call
+/// ([`ClientInterest::resync`](crate::interest::ClientInterest::resync)), so the full
+/// frame's spawns carry fresh handles and a new epoch. A full frame needs no request: a
+/// server sends one when its own gather starts over, and a client stages it as any other.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct ResyncRequest {
     /// The client's tick when it asked.

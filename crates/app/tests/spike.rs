@@ -1405,7 +1405,7 @@ impl Packer {
                 StructuralChange::Despawned { key, region } => {
                     self.mirror.remove(&key);
                     let cause = TombstoneCause::Destroyed;
-                    self.interest.leave(key, Tombstone { region, tick, cause });
+                    self.interest.leave(key, Tombstone { region, tick, cause })?;
                 }
                 StructuralChange::Removed { key, component } => {
                     if let Some(entity) = self.mirror.get_mut(&key)
@@ -1451,15 +1451,16 @@ impl Packer {
         Ok(WireSpawn { handle, key, net: net_of(world, key)?, claimed, components })
     }
 
-    /// A join or a resync at `tick`: every mirrored entity enters, the interest starts
-    /// over, and the full frame names each one whole. What was owed is superseded.
+    /// A join or a resync at `tick`: the interest is replaced by the one region and every
+    /// mirrored entity, each with its claim, and the full frame names each one whole. What
+    /// was owed is superseded.
     fn resync(&mut self, tick: Tick, world: &World) -> Result<Vec<WireSpawn>> {
-        let keys: Vec<StableKey> = self.mirror.keys().copied().collect();
-        for key in keys {
-            self.interest.enter(key)?;
-        }
-        self.sync_claims(world);
-        self.interest.resync(tick);
+        let claimed = |key: StableKey| {
+            world.get::<ClaimedBy>(key).is_some_and(|claim| claim.player == PLAYER)
+        };
+        let named: Vec<(StableKey, bool)> =
+            self.mirror.keys().map(|&key| (key, claimed(key))).collect();
+        self.interest.resync(tick, [REGION], named);
         self.joined = true;
         self.owed.clear();
         self.carried.clear();

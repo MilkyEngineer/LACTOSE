@@ -153,11 +153,13 @@ impl ConnectionHandles {
     }
 
     /// Forgets every assignment and every generation: what the client does when it stages
-    /// a full frame, whose spawns carry fresh handles, and only then. From the resync
-    /// request or the join until that frame the receiver stages nothing and drops every
-    /// packet whose tick is not after the full frame's, so no handle from before the
-    /// resync is looked up after the clear. On a resync the server clears the client's
-    /// table the same way and re-enters every relevant entity.
+    /// a full frame, whose spawns carry fresh handles, and only then. A state datagram
+    /// carries the count of full frames its handles belong to
+    /// ([`ClientInterest::epoch`](crate::interest::ClientInterest::epoch)), and a receiver
+    /// stages one only under the count of the last full frame it staged, so no handle of
+    /// one table is looked up in another, whether the frame was asked for or not. When it
+    /// cuts a full frame the server clears the client's table the same way and enters
+    /// every entity the frame names.
     pub fn clear(&mut self) {
         self.slots.clear();
         self.free.clear();

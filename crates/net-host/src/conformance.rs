@@ -1,16 +1,22 @@
 //! The conformance suite of [`Transport`]: the trait's contract as checks, which the test
-//! of every implementation runs over a pair of its ends. An implementation that passes
-//! is one `lactose-net` can run on with nothing else known of it; what an implementation
-//! promises beyond the trait (the handshake of the engine's own UDP transport, its caps,
-//! its timeout) is proved by that implementation's own tests.
+//! of every implementation runs over the ends a [`Link`] makes. An implementation that
+//! passes is one `lactose-net` can run on with nothing else known of it; what an
+//! implementation promises beyond the trait (the handshake of the engine's own UDP
+//! transport, its caps, its timeout) is proved by that implementation's own tests.
 //!
-//! Each check builds a fresh pair through [`Link::pair`], drives both ends by `poll`, and
+//! Each check builds a fresh pair through [`Link::pair`], drives the ends by `poll`, and
 //! panics with the rule it found broken: the functions are for tests, and nothing that
-//! ships calls them. [`run`] is every check that needs no more than a pair.
+//! ships calls them. [`run`] is every check that needs no more than a link.
+//!
+//! What the suite expects to arrive is the link's own answer, [`Link::delivery`]. A link
+//! that answers [`Delivery::Lossy`] is held only to "whatever arrives is whole and was
+//! sent", so the test of a transport that ships answers [`Delivery::Unordered`] at the
+//! least over a link that loses nothing (UDP on the loopback address), or the suite
+//! proves that a connection is made and never that a datagram crosses it.
 //!
 //! What the suite does not reach: a timeout, which an implementation's own test reaches
-//! by the instants it gives; and what a link that loses datagrams delivers, of which the
-//! suite checks only that whatever arrives is whole and was sent.
+//! by the instants it gives; and the order in which one `poll` yields the events of
+//! different connections, which each implementation states and its own test holds.
 
 use crate::transport::{
     ConnectionId, DisconnectReason, MAX_DATAGRAM_BYTES, PlayerKey, Refusal, Transport,
@@ -19,12 +25,27 @@ use crate::transport::{
 use lactose_core::ErrorKind;
 use std::time::Instant;
 
-/// How many times a check polls both ends, each poll at a [`Link::now`], before it says
+/// How many times a check polls its ends, each poll at a [`Link::now`], before it says
 /// that an event never came.
 pub const WAIT_ROUNDS: usize = 2_000;
 
-/// The implementation under test: how a pair of its ends is made, and how its time
-/// passes.
+/// What a link does with the datagrams it is given, which is what the checks then expect
+/// of it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Delivery {
+    /// Every datagram arrives once, in the order it was sent, and an end is told that its
+    /// peer closed: a loopback.
+    Ordered,
+    /// Every datagram arrives once, in any order, and an end is told that its peer
+    /// closed, after every datagram the peer sent before it closed: UDP on the loopback
+    /// address, and a link that delays without losing.
+    Unordered,
+    /// The link drops or duplicates. The checks expect no arrival, and hold whatever
+    /// arrives to the contract.
+    Lossy,
+}
+
+/// The implementation under test: how its ends are made, and how its time passes.
 pub trait Link {
     /// The end that accepts connections.
     type Server: Transport;
@@ -32,8 +53,12 @@ pub trait Link {
     type Client: Transport;
 
     /// A server's transport and a client's whose dial to it presents `key`, neither
-    /// polled yet. Called once by each check.
+    /// polled yet. Called once by each check, first.
     fn pair(&mut self, key: PlayerKey) -> (Self::Server, Self::Client);
+
+    /// Another client's transport, not polled yet, whose dial presents `key` to the server
+    /// the last [`pair`](Self::pair) made.
+    fn dial(&mut self, key: PlayerKey) -> Self::Client;
 
     /// The time of the next poll of an end, never earlier than the last it answered:
     /// called before every poll, and where the link's time passes. A loopback answers
@@ -41,11 +66,8 @@ pub trait Link {
     /// the clock; a link whose time is its test's advances it.
     fn now(&mut self) -> Instant;
 
-    /// Whether the link delivers every datagram once and in the order it was sent, and
-    /// tells an end that its peer closed. `false` for a link that drops, delays, reorders
-    /// or duplicates: the checks then hold what arrives to the contract and expect no
-    /// arrival.
-    fn lossless(&self) -> bool;
+    /// What the link does with the datagrams it is given.
+    fn delivery(&self) -> Delivery;
 }
 
 /// One end of a pair, with every event it has yielded.
@@ -60,13 +82,12 @@ impl<T: Transport> End<T> {
         self.transport.poll(now, &mut self.events);
     }
 
-    /// The payloads received from the peer, in the order they were yielded.
-    fn received(&self) -> Vec<&[u8]> {
+    /// The payloads received on `connection`, in the order they were yielded.
+    fn received_on(&self, connection: ConnectionId) -> Vec<&[u8]> {
         self.events
             .iter()
             .filter_map(|event| match event {
-                TransportEvent::Received(datagram) => {
-                    assert_eq!(datagram.connection, self.peer, "a datagram of no connection");
+                TransportEvent::Received(datagram) if datagram.connection == connection => {
                     Some(datagram.payload())
                 }
                 _ => None,
@@ -74,38 +95,78 @@ impl<T: Transport> End<T> {
             .collect()
     }
 
-    fn disconnected(&self) -> Option<DisconnectReason> {
+    /// The payloads received from the peer, in the order they were yielded.
+    fn received(&self) -> Vec<&[u8]> {
+        self.received_on(self.peer)
+    }
+
+    fn disconnected_on(&self, connection: ConnectionId) -> Option<DisconnectReason> {
         self.events.iter().find_map(|event| match event {
-            TransportEvent::Disconnected { connection, reason } if *connection == self.peer => {
+            TransportEvent::Disconnected { connection: ended, reason } if *ended == connection => {
                 Some(*reason)
             }
             _ => None,
         })
     }
 
-    /// The order of one connection's events: `Connected` first and once, `Received` only
-    /// after it and before `Disconnected`, `Disconnected` last and once.
+    fn disconnected(&self) -> Option<DisconnectReason> {
+        self.disconnected_on(self.peer)
+    }
+
+    /// Every connection the end has yielded `Connected` for, in the order yielded.
+    fn connections(&self) -> Vec<ConnectionId> {
+        self.events
+            .iter()
+            .filter_map(|event| match event {
+                TransportEvent::Connected(connection) => Some(*connection),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The order of the one connection's events.
     fn assert_ordered(&self, what: &str) {
-        let mut connected = false;
-        let mut ended = false;
-        for event in &self.events {
-            assert!(!ended, "{what}: {event:?} after `Disconnected`");
-            match event {
-                TransportEvent::Connected(connection) => {
-                    assert_eq!(*connection, self.peer, "{what}: a second connection");
-                    assert!(!connected, "{what}: `Connected` twice");
-                    connected = true;
-                }
-                TransportEvent::Received(datagram) => {
-                    assert_eq!(datagram.connection, self.peer, "{what}: a second connection");
-                    assert!(connected, "{what}: `Received` before `Connected`");
-                    assert!(datagram.payload().len() <= MAX_DATAGRAM_BYTES);
-                }
-                TransportEvent::Disconnected { connection, .. } => {
-                    assert_eq!(*connection, self.peer, "{what}: a second connection");
-                    assert!(connected, "{what}: `Disconnected` before `Connected`");
-                    ended = true;
-                }
+        assert_ordered(&self.events, &[self.peer], what);
+    }
+}
+
+/// The order of each connection's events: `Connected` first and once, `Received` only
+/// after it and before `Disconnected`, `Disconnected` last and once; no datagram over the
+/// limit or empty; and no event of a connection that is not one of `known`.
+fn assert_ordered(events: &[TransportEvent], known: &[ConnectionId], what: &str) {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Stage {
+        Unseen,
+        Connected,
+        Ended,
+    }
+    let mut stages = vec![Stage::Unseen; known.len()];
+    for event in events {
+        let connection = match event {
+            TransportEvent::Connected(connection) => *connection,
+            TransportEvent::Received(datagram) => datagram.connection,
+            TransportEvent::Disconnected { connection, .. } => *connection,
+        };
+        let Some(at) = known.iter().position(|known| *known == connection) else {
+            panic!("{what}: {event:?} names a connection the end never made");
+        };
+        assert!(stages[at] != Stage::Ended, "{what}: {event:?} after `Disconnected`");
+        match event {
+            TransportEvent::Connected(_) => {
+                assert!(stages[at] == Stage::Unseen, "{what}: `Connected` twice");
+                stages[at] = Stage::Connected;
+            }
+            TransportEvent::Received(datagram) => {
+                assert!(stages[at] == Stage::Connected, "{what}: `Received` before `Connected`");
+                let len = datagram.payload().len();
+                assert!((1..=MAX_DATAGRAM_BYTES).contains(&len), "{what}: a datagram of {len}");
+            }
+            TransportEvent::Disconnected { .. } => {
+                assert!(
+                    stages[at] == Stage::Connected,
+                    "{what}: `Disconnected` before `Connected`"
+                );
+                stages[at] = Stage::Ended;
             }
         }
     }
@@ -117,21 +178,34 @@ fn unknown(peer: ConnectionId) -> ConnectionId {
 }
 
 /// Polls both ends until `done` holds, at most [`WAIT_ROUNDS`] times.
-fn until<L: Link>(
-    link: &mut L,
-    server: &mut End<L::Server>,
-    client: &mut End<L::Client>,
+fn until<A: Transport, B: Transport>(
+    now: &mut dyn FnMut() -> Instant,
+    first: &mut End<A>,
+    second: &mut End<B>,
     what: &str,
-    done: impl Fn(&End<L::Server>, &End<L::Client>) -> bool,
+    done: impl Fn(&End<A>, &End<B>) -> bool,
 ) {
     for _ in 0..WAIT_ROUNDS {
-        server.poll(link.now());
-        client.poll(link.now());
-        if done(server, client) {
+        first.poll(now());
+        second.poll(now());
+        if done(first, second) {
             return;
         }
     }
     panic!("{what}: not after {WAIT_ROUNDS} polls");
+}
+
+/// Polls both ends a few times, for what a link that promises nothing may still deliver
+/// and for what must not follow.
+fn settle<A: Transport, B: Transport>(
+    now: &mut dyn FnMut() -> Instant,
+    first: &mut End<A>,
+    second: &mut End<B>,
+) {
+    for _ in 0..24 {
+        first.poll(now());
+        second.poll(now());
+    }
 }
 
 /// A pair whose two ends have each yielded `Connected`, as its first event.
@@ -154,7 +228,34 @@ fn established<L: Link>(link: &mut L, key: PlayerKey) -> (End<L::Server>, End<L:
     (server, client)
 }
 
+/// One more client of `server`, established: the server has yielded one more `Connected`
+/// and the client its own, first.
+fn joined<L: Link>(
+    link: &mut L,
+    server: &mut End<L::Server>,
+    key: PlayerKey,
+    what: &str,
+) -> (ConnectionId, End<L::Client>) {
+    let before = server.connections().len();
+    let mut client = End { transport: link.dial(key), peer: ConnectionId(0), events: Vec::new() };
+    for _ in 0..WAIT_ROUNDS {
+        server.poll(link.now());
+        client.poll(link.now());
+        if server.connections().len() > before && !client.events.is_empty() {
+            break;
+        }
+    }
+    client.peer = match client.events.first() {
+        Some(TransportEvent::Connected(connection)) => *connection,
+        other => panic!("{what}: the first event of a client is `Connected`, not {other:?}"),
+    };
+    let connections = server.connections();
+    assert_eq!(connections.len(), before + 1, "{what}: one `Connected` for one dial");
+    (connections[before], client)
+}
+
 const KEY: PlayerKey = PlayerKey([0x5c; 16]);
+const OTHER_KEY: PlayerKey = PlayerKey([0xa3; 16]);
 
 /// A payload of `len` bytes that no other `(direction, n)` yields.
 fn payload(direction: u8, n: u8, len: usize) -> Vec<u8> {
@@ -168,7 +269,27 @@ fn payload(direction: u8, n: u8, len: usize) -> Vec<u8> {
     bytes
 }
 
-/// Every check of the suite that needs no more than a pair.
+/// `received` against `sent` as the link's delivery has it: the same in the same order,
+/// the same in any order, or nothing that was not sent.
+fn assert_delivered(delivery: Delivery, received: &[&[u8]], sent: &[Vec<u8>], what: &str) {
+    let mut sent: Vec<&[u8]> = sent.iter().map(Vec::as_slice).collect();
+    match delivery {
+        Delivery::Ordered => assert_eq!(received, sent, "{what}: once each, in the order sent"),
+        Delivery::Unordered => {
+            let mut received = received.to_vec();
+            received.sort_unstable();
+            sent.sort_unstable();
+            assert_eq!(received, sent, "{what}: once each");
+        }
+        Delivery::Lossy => {
+            for payload in received {
+                assert!(sent.contains(payload), "{what}: received what no one sent");
+            }
+        }
+    }
+}
+
+/// Every check of the suite that needs no more than a link.
 ///
 /// # Panics
 /// With the rule the implementation broke.
@@ -177,6 +298,8 @@ pub fn run<L: Link>(link: &mut L) {
     carries_datagrams_whole(link);
     refuses_what_it_cannot_send(link);
     ends_a_connection(link);
+    delivers_what_was_sent_before_a_close(link);
+    keeps_connections_apart(link);
 }
 
 /// A connection begins with `Connected` on both ends; from then on each end answers
@@ -198,14 +321,15 @@ pub fn establishes<L: Link>(link: &mut L) {
     client.assert_ordered("client");
 }
 
-/// A datagram arrives whole and byte for byte or not at all, at every size up to
-/// [`MAX_DATAGRAM_BYTES`], in both directions; a lossless link delivers each once, in the
-/// order sent, and both ends count it.
+/// A datagram arrives whole and byte for byte or not at all, at every size from one byte
+/// to [`MAX_DATAGRAM_BYTES`], in both directions; a link that is not lossy delivers each
+/// once, in the order sent if it is ordered, and both ends count it.
 ///
 /// # Panics
 /// With the rule the implementation broke.
 pub fn carries_datagrams_whole<L: Link>(link: &mut L) {
     const SIZES: [usize; 6] = [1, 2, 3, 577, MAX_DATAGRAM_BYTES - 1, MAX_DATAGRAM_BYTES];
+    let delivery = link.delivery();
     let (mut server, mut client) = established(link, KEY);
     let down: Vec<Vec<u8>> = (0..).zip(SIZES).map(|(n, len)| payload(0xd0, n, len)).collect();
     let up: Vec<Vec<u8>> = (0..).zip(SIZES).map(|(n, len)| payload(0x0b, n, len)).collect();
@@ -213,18 +337,15 @@ pub fn carries_datagrams_whole<L: Link>(link: &mut L) {
         server.transport.send(server.peer, down).expect("a datagram within the limit");
         client.transport.send(client.peer, up).expect("a datagram within the limit");
     }
-    let whole = |received: &[&[u8]], sent: &[Vec<u8>], end: &str| {
-        for payload in received {
-            assert!(sent.iter().any(|sent| sent == payload), "the {end} received what no one sent");
-        }
-    };
-    if link.lossless() {
+    let mut now = || link.now();
+    if delivery == Delivery::Lossy {
+        settle(&mut now, &mut server, &mut client);
+    } else {
         let count = SIZES.len();
-        until(link, &mut server, &mut client, "every datagram arrives", |server, client| {
+        until(&mut now, &mut server, &mut client, "every datagram arrives", |server, client| {
             server.received().len() >= count && client.received().len() >= count
         });
-        assert_eq!(server.received(), up.iter().map(Vec::as_slice).collect::<Vec<_>>());
-        assert_eq!(client.received(), down.iter().map(Vec::as_slice).collect::<Vec<_>>());
+        settle(&mut now, &mut server, &mut client);
         let bytes: u64 = SIZES.iter().map(|&len| len as u64).sum();
         for (stats, end) in [
             (server.transport.stats(server.peer), "server"),
@@ -236,92 +357,242 @@ pub fn carries_datagrams_whole<L: Link>(link: &mut L) {
             assert_eq!(stats.bytes_sent, bytes, "{end}: payload bytes sent");
             assert_eq!(stats.bytes_received, bytes, "{end}: payload bytes received");
         }
-    } else {
-        for _ in 0..SIZES.len() * 4 {
-            server.poll(link.now());
-            client.poll(link.now());
-        }
     }
-    whole(&server.received(), &up, "server");
-    whole(&client.received(), &down, "client");
+    assert_delivered(delivery, &server.received(), &up, "the server");
+    assert_delivered(delivery, &client.received(), &down, "the client");
     server.assert_ordered("server");
     client.assert_ordered("client");
 }
 
-/// A payload over [`MAX_DATAGRAM_BYTES`] fails with `InvalidData` and a send to an ID
-/// that names no connection with `NotFound`; neither sends anything, counts as sent or
-/// disturbs the connection; `disconnect` of such an ID does nothing.
+/// At either end, a payload over [`MAX_DATAGRAM_BYTES`] and an empty one fail with
+/// `InvalidData`, and a send to an ID that names no connection with `NotFound`; none
+/// sends anything, counts as sent or disturbs the connection; `disconnect` of such an ID
+/// does nothing.
 ///
 /// # Panics
 /// With the rule the implementation broke.
 pub fn refuses_what_it_cannot_send<L: Link>(link: &mut L) {
-    let (mut server, mut client) = established(link, KEY);
-    let over = vec![0xee; MAX_DATAGRAM_BYTES + 1];
-    let error = client.transport.send(client.peer, &over).expect_err("over the limit");
-    assert_eq!(error.kind(), ErrorKind::InvalidData, "a payload over the limit");
-    let error = client.transport.send(unknown(client.peer), &[1]).expect_err("no connection");
-    assert_eq!(error.kind(), ErrorKind::NotFound, "an ID that names no connection");
-    let error = server.transport.send(unknown(server.peer), &[1]).expect_err("no connection");
-    assert_eq!(error.kind(), ErrorKind::NotFound, "an ID that names no connection");
-    let sent = client.transport.stats(client.peer).expect("established").datagrams_sent;
-    assert_eq!(sent, 0, "a refused send is not counted");
-    client.transport.disconnect(unknown(client.peer));
-    server.transport.disconnect(unknown(server.peer));
-
-    let marker = payload(0x0b, 9, 5);
-    client.transport.send(client.peer, &marker).expect("the connection stands");
-    if link.lossless() {
-        until(link, &mut server, &mut client, "the datagram after the refusals", |server, _| {
-            !server.received().is_empty()
-        });
-        assert_eq!(server.received(), [marker.as_slice()], "nothing of a refused send arrives");
-    } else {
-        server.poll(link.now());
-        client.poll(link.now());
+    fn refused<T: Transport>(end: &mut End<T>, what: &str) {
+        let over = vec![0xee; MAX_DATAGRAM_BYTES + 1];
+        let error = end.transport.send(end.peer, &over).expect_err("over the limit");
+        assert_eq!(error.kind(), ErrorKind::InvalidData, "{what}: a payload over the limit");
+        let error = end.transport.send(end.peer, &[]).expect_err("an empty payload");
+        assert_eq!(error.kind(), ErrorKind::InvalidData, "{what}: an empty payload");
+        let error = end.transport.send(unknown(end.peer), &[1]).expect_err("no connection");
+        assert_eq!(error.kind(), ErrorKind::NotFound, "{what}: an ID that names no connection");
+        let sent = end.transport.stats(end.peer).expect("established").datagrams_sent;
+        assert_eq!(sent, 0, "{what}: a refused send is not counted");
+        end.transport.disconnect(unknown(end.peer));
     }
+    let delivery = link.delivery();
+    let (mut server, mut client) = established(link, KEY);
+    refused(&mut client, "client");
+    refused(&mut server, "server");
+
+    let (up, down) = (payload(0x0b, 9, 5), payload(0xd0, 9, 6));
+    client.transport.send(client.peer, &up).expect("the connection stands");
+    server.transport.send(server.peer, &down).expect("the connection stands");
+    let mut now = || link.now();
+    if delivery == Delivery::Lossy {
+        settle(&mut now, &mut server, &mut client);
+    } else {
+        let what = "the datagrams after the refusals";
+        until(&mut now, &mut server, &mut client, what, |server, client| {
+            !server.received().is_empty() && !client.received().is_empty()
+        });
+        settle(&mut now, &mut server, &mut client);
+    }
+    assert_delivered(delivery, &server.received(), &[up], "nothing of a refused send arrives");
+    assert_delivered(delivery, &client.received(), &[down], "nothing of a refused send arrives");
     assert_eq!(server.disconnected(), None, "a refused send ends nothing");
     assert_eq!(client.disconnected(), None, "a refused send ends nothing");
     server.assert_ordered("server");
     client.assert_ordered("client");
 }
 
-/// `disconnect` ends the connection for the caller at once: `send` fails with
-/// `NotFound`, `stats` and `player_key` answer `None`, and the next `poll` yields
-/// `Disconnected` with `Local`, once and last, whatever is called after. On a lossless
-/// link the peer's end yields `Disconnected` with `Remote`, last, and is then as closed.
+/// What `disconnect` does at the end that calls it and, on a link that is not lossy, at
+/// its peer.
+fn closes<A: Transport, B: Transport>(
+    delivery: Delivery,
+    now: &mut dyn FnMut() -> Instant,
+    closer: &mut End<A>,
+    peer: &mut End<B>,
+    what: &str,
+) {
+    closer.transport.disconnect(closer.peer);
+    match closer.transport.send(closer.peer, &[1]) {
+        Err(error) => {
+            assert_eq!(error.kind(), ErrorKind::NotFound, "{what}: a send after `disconnect`");
+        }
+        Ok(()) => panic!("{what}: a send after `disconnect` was taken"),
+    }
+    assert!(closer.transport.stats(closer.peer).is_none(), "{what}: no statistics after it");
+    assert_eq!(closer.transport.player_key(closer.peer), None, "{what}: no key after it");
+    closer.transport.disconnect(closer.peer);
+    closer.poll(now());
+    assert_eq!(closer.disconnected(), Some(DisconnectReason::Local), "{what}: the next poll");
+    closer.assert_ordered(what);
+    let yielded = closer.events.len();
+    closer.transport.disconnect(closer.peer);
+
+    if delivery != Delivery::Lossy {
+        until(now, closer, peer, "the peer learns of the close", |_, peer| {
+            peer.disconnected().is_some()
+        });
+        assert_eq!(peer.disconnected(), Some(DisconnectReason::Remote), "{what}: at the peer");
+        let error = peer.transport.send(peer.peer, &[1]).expect_err("closed by the peer");
+        assert_eq!(error.kind(), ErrorKind::NotFound, "{what}: a send after `Disconnected`");
+        assert!(peer.transport.stats(peer.peer).is_none());
+        assert_eq!(peer.transport.player_key(peer.peer), None);
+    }
+    let ended = peer.disconnected().map(|_| peer.events.len());
+    settle(now, closer, peer);
+    assert_eq!(closer.events.len(), yielded, "{what}: nothing follows `Disconnected`");
+    if let Some(ended) = ended {
+        assert_eq!(peer.events.len(), ended, "{what}: nothing follows `Disconnected`");
+    }
+    closer.assert_ordered(what);
+    peer.assert_ordered(what);
+}
+
+/// `disconnect` ends the connection for the caller at once, at a client's end and at a
+/// server's: `send` fails with `NotFound`, `stats` and `player_key` answer `None`, and
+/// the next `poll` yields `Disconnected` with `Local`, once and last, whatever is called
+/// after. On a link that is not lossy the peer's end yields `Disconnected` with `Remote`,
+/// last, and is then as closed.
 ///
 /// # Panics
 /// With the rule the implementation broke.
 pub fn ends_a_connection<L: Link>(link: &mut L) {
+    let delivery = link.delivery();
     let (mut server, mut client) = established(link, KEY);
-    client.transport.disconnect(client.peer);
-    let error = client.transport.send(client.peer, &[1]).expect_err("disconnected");
-    assert_eq!(error.kind(), ErrorKind::NotFound, "a send after `disconnect`");
-    assert!(client.transport.stats(client.peer).is_none(), "no statistics after `disconnect`");
-    client.transport.disconnect(client.peer);
-    client.poll(link.now());
-    assert_eq!(client.disconnected(), Some(DisconnectReason::Local), "the next poll says so");
-    client.assert_ordered("client");
-    let yielded = client.events.len();
-    client.transport.disconnect(client.peer);
+    closes(delivery, &mut || link.now(), &mut client, &mut server, "a client's close");
+    let (mut server, mut client) = established(link, KEY);
+    closes(delivery, &mut || link.now(), &mut server, &mut client, "a server's close");
+}
 
-    if link.lossless() {
-        until(link, &mut server, &mut client, "the peer learns of the close", |server, _| {
-            server.disconnected().is_some()
+/// What a close does to the datagrams sent immediately before it.
+fn closes_after_sending<A: Transport, B: Transport>(
+    delivery: Delivery,
+    now: &mut dyn FnMut() -> Instant,
+    closer: &mut End<A>,
+    peer: &mut End<B>,
+    what: &str,
+) {
+    let last: Vec<Vec<u8>> = (0..3).map(|n| payload(0xe0, n, 2 + usize::from(n))).collect();
+    for payload in &last {
+        closer.transport.send(closer.peer, payload).expect("established");
+    }
+    closer.transport.disconnect(closer.peer);
+    if delivery == Delivery::Lossy {
+        settle(now, closer, peer);
+    } else {
+        until(now, closer, peer, "the peer learns of the close", |_, peer| {
+            peer.disconnected().is_some()
         });
-        assert_eq!(server.disconnected(), Some(DisconnectReason::Remote));
-        let error = server.transport.send(server.peer, &[1]).expect_err("closed by the peer");
-        assert_eq!(error.kind(), ErrorKind::NotFound, "a send after `Disconnected`");
-        assert!(server.transport.stats(server.peer).is_none());
-        assert_eq!(server.transport.player_key(server.peer), None);
+        assert_eq!(peer.disconnected(), Some(DisconnectReason::Remote), "{what}");
     }
-    for _ in 0..8 {
+    assert_delivered(delivery, &peer.received(), &last, what);
+    closer.assert_ordered(what);
+    peer.assert_ordered(what);
+}
+
+/// A close does not overtake what was sent before it. On a link that is not lossy, every
+/// datagram an end sent before it called `disconnect`, with no `poll` between, is yielded
+/// at its peer before `Disconnected`, from a client's end and from a server's: the reason
+/// an end gives for ending a connection is sent that way.
+///
+/// # Panics
+/// With the rule the implementation broke.
+pub fn delivers_what_was_sent_before_a_close<L: Link>(link: &mut L) {
+    let delivery = link.delivery();
+    let what = "a client's last datagrams before its close";
+    let (mut server, mut client) = established(link, KEY);
+    closes_after_sending(delivery, &mut || link.now(), &mut client, &mut server, what);
+    let what = "a server's last datagrams before its close";
+    let (mut server, mut client) = established(link, KEY);
+    closes_after_sending(delivery, &mut || link.now(), &mut server, &mut client, what);
+}
+
+/// Two clients of one server are two connections. The server names them by two IDs, the
+/// later the greater; each answers its own client's key; a datagram is yielded under the
+/// connection of the client that sent it and reaches the client it was sent to and no
+/// other; one client's close ends its connection alone; and a client that dials after it
+/// gets an ID no connection had.
+///
+/// # Panics
+/// With the rule the implementation broke.
+pub fn keeps_connections_apart<L: Link>(link: &mut L) {
+    let delivery = link.delivery();
+    let (mut server, mut first) = established(link, KEY);
+    let a = server.peer;
+    let (b, mut second) = joined(link, &mut server, OTHER_KEY, "a second client");
+    assert!(b.0 > a.0, "a later connection has the greater ID: {a:?}, then {b:?}");
+    assert_eq!(server.transport.player_key(a), Some(KEY), "the first client's key");
+    assert_eq!(server.transport.player_key(b), Some(OTHER_KEY), "the second client's key");
+
+    let up = [payload(0x0b, 1, 9), payload(0x0b, 2, 11)];
+    let down = [payload(0xd0, 1, 7), payload(0xd0, 2, 13)];
+    first.transport.send(first.peer, &up[0]).expect("established");
+    second.transport.send(second.peer, &up[1]).expect("established");
+    server.transport.send(a, &down[0]).expect("established");
+    server.transport.send(b, &down[1]).expect("established");
+    for _ in 0..WAIT_ROUNDS {
         server.poll(link.now());
-        client.poll(link.now());
+        first.poll(link.now());
+        second.poll(link.now());
+        let arrived = server.received_on(a).len()
+            + server.received_on(b).len()
+            + first.received().len()
+            + second.received().len();
+        if delivery == Delivery::Lossy || arrived >= 4 {
+            break;
+        }
     }
-    assert_eq!(client.events.len(), yielded, "nothing follows `Disconnected`");
-    server.assert_ordered("server");
-    client.assert_ordered("client");
+    settle(&mut || link.now(), &mut server, &mut first);
+    settle(&mut || link.now(), &mut server, &mut second);
+    let one = |sent: &Vec<u8>| vec![sent.clone()];
+    assert_delivered(delivery, &server.received_on(a), &one(&up[0]), "under the first");
+    assert_delivered(delivery, &server.received_on(b), &one(&up[1]), "under the second");
+    assert_delivered(delivery, &first.received(), &one(&down[0]), "at the first client");
+    assert_delivered(delivery, &second.received(), &one(&down[1]), "at the second client");
+
+    first.transport.disconnect(first.peer);
+    if delivery != Delivery::Lossy {
+        until(
+            &mut || link.now(),
+            &mut server,
+            &mut first,
+            "the first client's close",
+            |server, _| server.disconnected_on(a).is_some(),
+        );
+        assert_eq!(server.disconnected_on(a), Some(DisconnectReason::Remote));
+    }
+    settle(&mut || link.now(), &mut server, &mut second);
+    assert_eq!(server.disconnected_on(b), None, "one client's close ends one connection");
+    assert_eq!(second.disconnected(), None, "one client's close ends one connection");
+    assert!(server.transport.stats(b).is_some(), "the second connection stands");
+    let later = payload(0x0b, 3, 4);
+    second.transport.send(second.peer, &later).expect("the second connection stands");
+    if delivery != Delivery::Lossy {
+        until(
+            &mut || link.now(),
+            &mut server,
+            &mut second,
+            "the second's datagram",
+            |server, _| server.received_on(b).len() >= 2,
+        );
+    }
+    let sent = [up[1].clone(), later];
+    assert_delivered(delivery, &server.received_on(b), &sent, "under the second");
+
+    let (c, third) = joined(link, &mut server, KEY, "a client after a close");
+    assert!(c.0 > b.0, "an ID is never used again: {a:?}, {b:?}, then {c:?}");
+    assert_eq!(server.transport.player_key(c), Some(KEY));
+    assert_ordered(&server.events, &[a, b, c], "server");
+    first.assert_ordered("the first client");
+    second.assert_ordered("the second client");
+    third.assert_ordered("the third client");
 }
 
 /// A dial the server refuses yields one event on the client's end, `Disconnected` with
