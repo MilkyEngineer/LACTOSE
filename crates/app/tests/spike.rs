@@ -71,7 +71,7 @@ use lactose_net_host::packet::{
     AckField, ConnectionHandles, EntityHandle, PacketRecord, PacketSequence,
 };
 use lactose_net_host::transport::{
-    ConnectionId, Datagram, LinkStats, MAX_DATAGRAM_BYTES, Transport, TransportEvent,
+    ConnectionId, Datagram, LinkStats, MAX_DATAGRAM_BYTES, PlayerKey, Transport, TransportEvent,
 };
 use lactose_net_host::{ClockEstimate, InterpolationBuffer};
 use lactose_physics_api::{
@@ -772,7 +772,7 @@ impl Transport for Throwaway {
         Ok(())
     }
 
-    fn poll(&mut self, events: &mut Vec<TransportEvent>) {
+    fn poll(&mut self, _now: Instant, events: &mut Vec<TransportEvent>) {
         if !self.connected {
             self.connected = true;
             events.push(TransportEvent::Connected(CONNECTION));
@@ -788,6 +788,10 @@ impl Transport for Throwaway {
 
     fn stats(&self, connection: ConnectionId) -> Option<LinkStats> {
         (connection == CONNECTION).then_some(self.stats)
+    }
+
+    fn player_key(&self, _: ConnectionId) -> Option<PlayerKey> {
+        None
     }
 
     fn disconnect(&mut self, _: ConnectionId) {}
@@ -834,9 +838,13 @@ type Fragments = (u8, BTreeMap<u8, Vec<u8>>);
 
 /// What one poll delivered, reassembled: each message whose fragments all arrived, in the
 /// order its first fragment did. Fragments of one message share a delivery frame.
-fn receive(transport: &mut dyn Transport, events: &mut Vec<TransportEvent>) -> Vec<(u8, Vec<u8>)> {
+fn receive(
+    transport: &mut dyn Transport,
+    now: Instant,
+    events: &mut Vec<TransportEvent>,
+) -> Vec<(u8, Vec<u8>)> {
     events.clear();
-    transport.poll(events);
+    transport.poll(now, events);
     let mut partial: BTreeMap<(u8, u16), Fragments> = BTreeMap::new();
     let mut order = Vec::new();
     for event in events.drain(..) {
@@ -1434,7 +1442,7 @@ impl Packer {
                 StructuralChange::Despawned { key, region } => {
                     self.mirror.remove(&key);
                     let cause = TombstoneCause::Destroyed;
-                    self.interest.leave(key, Tombstone { region, tick, cause });
+                    self.interest.leave(key, Tombstone { region, tick, cause })?;
                 }
                 StructuralChange::Removed { key, component } => {
                     if let Some(entity) = self.mirror.get_mut(&key)
@@ -1480,15 +1488,16 @@ impl Packer {
         Ok(WireSpawn { handle, key, net: net_of(world, key)?, claimed, components })
     }
 
-    /// A join or a resync at `tick`: every mirrored entity enters, the interest starts
-    /// over, and the full frame names each one whole. What was owed is superseded.
+    /// A join or a resync at `tick`: the interest is replaced by the one region and every
+    /// mirrored entity, each with its claim, and the full frame names each one whole. What
+    /// was owed is superseded.
     fn resync(&mut self, tick: Tick, world: &World) -> Result<Vec<WireSpawn>> {
-        let keys: Vec<StableKey> = self.mirror.keys().copied().collect();
-        for key in keys {
-            self.interest.enter(key)?;
-        }
-        self.sync_claims(world);
-        self.interest.resync(tick);
+        let claimed = |key: StableKey| {
+            world.get::<ClaimedBy>(key).is_some_and(|claim| claim.player == PLAYER)
+        };
+        let named: Vec<(StableKey, bool)> =
+            self.mirror.keys().map(|&key| (key, claimed(key))).collect();
+        self.interest.resync(tick, [REGION], named);
         self.joined = true;
         self.owed.clear();
         self.carried.clear();
@@ -2244,7 +2253,7 @@ fn run(
 
         // The server's half: what arrived, the frame, the update.
         let current = server.take().expect("held between frames");
-        for (kind, body) in receive(&mut server_end, &mut events) {
+        for (kind, body) in receive(&mut server_end, base, &mut events) {
             match kind {
                 INPUT => {
                     let packet = InputPacket::decode(&body)?;
@@ -2373,14 +2382,14 @@ fn run(
             {
                 end.estimator.sent.clear();
             }
-            for (kind, body) in receive(&mut client_side, &mut events) {
+            for (kind, body) in receive(&mut client_side, base, &mut events) {
                 match kind {
                     FULL => {
                         let full = Full::decode(&body)?;
                         if end.is_none() {
                             let entity =
                                 full.join.ok_or_else(|| invalid("a resync before the join"))?;
-                            let accepted = JoinAccepted { player: PLAYER, tick: full.tick };
+                            let accepted = JoinAccepted { player: PLAYER, tick: full.tick, entity };
                             let shared = store.cooked.clone();
                             let config = world_config(layout);
                             let mut client = build_client(

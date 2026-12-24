@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 use common::*;
 use lactose_asset_api::AssetSet;
 use lactose_bundle::{AuthoredGuid, Baseline, BaselineRow, cooked_net_id};
-use lactose_core::{ComponentKey, ErrorKind, StableKey, Tick};
+use lactose_core::{ComponentKey, StableKey, Tick};
 use lactose_ecs::{Executor, LayoutConfig, RegionId};
 use lactose_net_api::{GatherState, RegionChange, StagedFrame, Tombstone, TombstoneCause};
 use lactose_net_host::packet::{EntityHandle, PacketSequence};
@@ -88,12 +88,18 @@ fn the_mirror_equals_the_server_rows_and_a_full_gather_replaces_it() {
 #[test]
 fn a_malformed_packet_changes_nothing_and_is_not_acknowledged() {
     let mut receiver = ReceiverModel::new(sizes(types().registry()));
-    receiver.control(Control::Full { tick: Tick(10), regions: Vec::new(), spawns: Vec::new() });
+    receiver.control(Control::Full {
+        tick: Tick(10),
+        epoch: 1,
+        regions: Vec::new(),
+        spawns: Vec::new(),
+    });
     let staged = receiver.staged.len();
     let handle = EntityHandle { index: 0, generation: 1 };
     let spawn = |claimed: bool| WireSpawn {
         handle,
-        key: key(1),
+        net: net_of(key(1)),
+        origin: None,
         region: R1,
         claimed,
         components: vec![data(Position { x: 1, y: 2 }), data(Health(3))],
@@ -107,7 +113,7 @@ fn a_malformed_packet_changes_nothing_and_is_not_acknowledged() {
     };
     let health = data(Health(4)).bytes;
 
-    let mut packet = Packet::new(PacketSequence(1), Tick(11));
+    let mut packet = Packet::new(PacketSequence(1), Tick(11), 1);
     packet.spawns.push(spawn(false));
     // A row one byte short, of the entity the same packet spawns.
     packet.rows.push(row(handle, Health::KEY, health[..3].to_vec()));
@@ -115,7 +121,7 @@ fn a_malformed_packet_changes_nothing_and_is_not_acknowledged() {
         packet.clone(),
         // A row of a handle the receiver does not hold.
         {
-            let mut packet = Packet::new(PacketSequence(2), Tick(12));
+            let mut packet = Packet::new(PacketSequence(2), Tick(12), 1);
             packet.spawns.push(spawn(false));
             packet.rows.push(row(
                 EntityHandle { index: 5, generation: 1 },
@@ -126,7 +132,7 @@ fn a_malformed_packet_changes_nothing_and_is_not_acknowledged() {
         },
         // A spawn whose component has another length than the registry's.
         {
-            let mut packet = Packet::new(PacketSequence(3), Tick(13));
+            let mut packet = Packet::new(PacketSequence(3), Tick(13), 1);
             let mut whole = spawn(false);
             whole.components[1].bytes.push(0);
             packet.spawns.push(whole);
@@ -143,7 +149,7 @@ fn a_malformed_packet_changes_nothing_and_is_not_acknowledged() {
     }
 
     // The same packet whole: staged, the handle recorded, the slot allocated, acknowledged.
-    let mut packet = Packet::new(PacketSequence(4), Tick(14));
+    let mut packet = Packet::new(PacketSequence(4), Tick(14), 1);
     packet.spawns.push(spawn(false));
     receiver.packet(&packet);
     assert_eq!(receiver.staged.len(), staged + 1);
@@ -153,12 +159,12 @@ fn a_malformed_packet_changes_nothing_and_is_not_acknowledged() {
 
     // Claimed: the spawn releases the slot; then exact rows of every component, whole, or
     // with one malformed row nothing of them.
-    let mut packet = Packet::new(PacketSequence(5), Tick(15));
+    let mut packet = Packet::new(PacketSequence(5), Tick(15), 1);
     packet.spawns.push(spawn(true));
     receiver.packet(&packet);
     assert!(receiver.slots.is_empty());
     let whole = |sequence: u16, tick: u32, health: Vec<u8>| {
-        let mut packet = Packet::new(PacketSequence(sequence), Tick(tick));
+        let mut packet = Packet::new(PacketSequence(sequence), Tick(tick), 1);
         let position = data(Position { x: 9, y: 9 }).bytes;
         packet.rows.push(WireRow { tick: Tick(tick), ..row(handle, Position::KEY, position) });
         packet.rows.push(WireRow { tick: Tick(tick), ..row(handle, Health::KEY, health) });
@@ -214,15 +220,15 @@ fn the_client_converges_under_churn_loss_reorder_resyncs_and_claims() {
         assert!(stats.late > 50, "seed {seed}: {stats:?}");
         assert!(stats.unknown_tombstones > 0, "seed {seed}: {stats:?}");
         assert!(replication.whole_checks > 200, "seed {seed}: {}", replication.whole_checks);
+        // The join, the two resyncs the script asks for, and one for each load the client
+        // refused because it still held one of the document's entities elsewhere.
         let fulls = replication.frames.iter().filter(|frame| frame.full).count();
-        assert_eq!(fulls, 3, "the join and two resyncs");
-        // Under region toggling the hook may skip a spawn or a move into a region a step
-        // folded into no load (the cases below); nothing else.
+        let held = replication.app.held_by_document + replication.app.held_by_handle;
+        assert!((3..=3 + held).contains(&fulls), "seed {seed}: {fulls} full frames, {held} held");
+        // A region is named only once the client has loaded it, so the hook meets no
+        // spawn or move it cannot place, under region toggling either.
         let skipped = replication.skipped.lock().unwrap().clone();
-        let region_not_loaded = |&(what, _, kind): &(&str, StableKey, ErrorKind)| {
-            matches!(what, "spawn" | "move") && kind == ErrorKind::NotFound
-        };
-        assert!(skipped.iter().all(region_not_loaded), "seed {seed}: {skipped:?}");
+        assert!(skipped.is_empty(), "seed {seed}: {skipped:?}");
     }
     assert!(
         returned_in_all > 0,
@@ -230,24 +236,39 @@ fn the_client_converges_under_churn_loss_reorder_resyncs_and_claims() {
     );
 }
 
-/// A replication of `entities`, keyed `1..`, all in `R1`, joined and settled with
-/// `relevant` relevant over a perfect link.
-fn settled(entities: &[(u64, RegionId)], relevant: &[RegionId]) -> (Replication, Executor) {
-    let executor = executor(1);
-    let mut replication = Replication::new(LayoutConfig::default(), 0, relevant, 9);
-    replication.lag = 1;
-    for &(n, region) in entities {
-        let at = i32::try_from(n).unwrap();
-        replication
-            .world_mut()
-            .spawn(key(n), region, (Position { x: at, y: 0 }, Health(at)))
-            .unwrap();
+/// The same churn without the two gates of milestone 3 (`CookedChurn`): the cooked
+/// region goes on flapping after its entities depart, and they depart whatever the client
+/// has of them, a region sent and not answered included. Under milestone 4's rules the
+/// client still converges, and every cooked entity it kept keeps its cooked rows.
+#[test]
+fn the_client_converges_under_cooked_churn_without_the_gates_of_milestone_3() {
+    let executor = executor(2);
+    for seed in [1_u64, 2, 3] {
+        let mut replication = Replication::new(LayoutConfig::default(), 40, &[R1, R2], seed);
+        let mut cooked = CookedChurn::new(&mut replication, 560..690);
+        cooked.gated = false;
+        replication.link = LinkConfig::POOR;
+        replication.lag = 6;
+        replication.app.store_delay = (0, 4);
+        let mut script = Rng::new(seed * 31);
+        let mut events = Rng::new(seed * 77 + 5);
+        let mut next = 41;
+        for n in 0..700 {
+            churn(replication.world_mut(), &mut script, &mut next);
+            cooked.step(&mut replication, &mut events, n);
+            change_interest(&mut replication, &mut script, next, cooked.fixed());
+            if n == 300 || n == 550 {
+                replication.change(Change::Resync);
+            }
+            replication.tick(&executor);
+        }
+        calm(&mut replication, &executor, next);
+        replication.assert_converged(&format!("seed {seed}"));
+        cooked.assert_cooked_rows(&replication, &format!("seed {seed}"));
+        assert!(cooked.departures > 0 && !cooked.frozen, "seed {seed}");
+        assert_eq!(replication.receiver.stats.malformed, 0, "seed {seed}");
+        assert!(replication.skipped.lock().unwrap().is_empty(), "seed {seed}");
     }
-    for _ in 0..12 {
-        replication.tick(&executor);
-    }
-    replication.assert_converged("settled");
-    (replication, executor)
 }
 
 /// The frames handed to `app` from `from` on, which one client step folds and pops.
@@ -255,14 +276,18 @@ fn frames_since(replication: &Replication, from: usize) -> &[std::sync::Arc<Stag
     &replication.frames[from..]
 }
 
+/// A region sent to the client and taken back before the client answers, with an entity
+/// the client holds moved into it meanwhile, all of it popped by one client step. No
+/// entity of the region was ever named, so the hook has nothing to skip: the entity
+/// leaves by its tombstone, which names the region the server has it in.
 #[test]
-fn an_entity_moved_into_a_region_relevant_and_irrelevant_again_in_one_step_leaves_with_it() {
+fn an_entity_moved_into_a_region_sent_and_taken_back_in_one_step_leaves_by_its_tombstone() {
     let (mut replication, executor) = settled(&[(1, R1), (2, R2)], &[R1]);
     replication.hold = true;
     replication.change(Change::Relevant(R2, true));
-    while !replication.model.named.contains(&R2) {
-        replication.tick(&executor);
-    }
+    replication.tick(&executor);
+    replication.tick(&executor);
+    assert!(!replication.model.opened(R2), "no client has answered");
     replication.world_mut().move_to_region(key(1), R2).unwrap();
     replication.tick(&executor);
     replication.change(Change::Relevant(R2, false));
@@ -275,8 +300,7 @@ fn an_entity_moved_into_a_region_relevant_and_irrelevant_again_in_one_step_leave
     replication.tick(&executor);
     assert_eq!(replication.client().tick().0, before.0 + 1, "one step pops them all");
 
-    // The step folded the region's load and unload into nothing, and the frames moved the
-    // entity into it and tombstoned it there.
+    // The step folded the region's load and unload into nothing.
     let frames = frames_since(&replication, from);
     let changes: Vec<bool> = frames
         .iter()
@@ -284,9 +308,10 @@ fn an_entity_moved_into_a_region_relevant_and_irrelevant_again_in_one_step_leave
         .map(|change| matches!(change, RegionChange::Relevant(_)))
         .collect();
     assert_eq!(changes, [true, false]);
-    assert!(frames.iter().any(|frame| frame.moves.get(&key(1)) == Some(&R2)));
-    // It left alive, named by the region it resides in on the server, which the client
-    // never loaded: the hook does not skip it.
+    // Nothing named an entity of the region: no spawn in it, no move into it.
+    assert!(frames.iter().all(|frame| frame.spawns.values().all(|spawn| spawn.region != R2)));
+    assert!(frames.iter().all(|frame| frame.moves.values().all(|&region| region != R2)));
+    // The entity left alive, named by the region it resides in on the server.
     let tombstone = frames.iter().find_map(|frame| frame.despawns.get(&key(1)));
     let left =
         Some(&Tombstone { region: R2, tick: tombstone.unwrap().tick, cause: TombstoneCause::Left });
@@ -295,15 +320,7 @@ fn an_entity_moved_into_a_region_relevant_and_irrelevant_again_in_one_step_leave
     assert!(world.region(R2).is_none());
     assert!(!world.contains(key(1)), "no ghost left in the region it came from");
     assert!(!world.contains(key(2)));
-    // What the hook skipped is what named the region the step never loaded: the moved
-    // entity's move, and the spawns of the entity residing there.
-    let skipped = replication.skipped.lock().unwrap().clone();
-    assert!(skipped.contains(&("move", key(1), ErrorKind::NotFound)), "{skipped:?}");
-    let named_the_region = |&(what, key, kind): &(&str, StableKey, ErrorKind)| {
-        kind == ErrorKind::NotFound && (what, key) == ("spawn", common::key(2))
-            || (what, key) == ("move", common::key(1))
-    };
-    assert!(skipped.iter().all(named_the_region), "{skipped:?}");
+    assert!(replication.skipped.lock().unwrap().is_empty(), "the hook skipped nothing");
     for _ in 0..10 {
         replication.tick(&executor);
     }
@@ -527,8 +544,11 @@ fn a_region_flap_over_separate_steps_keeps_the_cooked_rows() {
 }
 
 /// The flap of the first case with the entity destroyed while its Left tombstone is still
-/// owed: the Destroyed tombstone replaces it, and the client, which loaded the region
-/// again with the entity in it, despawns the entity instead of skipping the tombstone.
+/// owed and the region is not open again. The entity was in the region's new document, so
+/// it joins the region's set of departures and nothing of it is named, the tombstone it
+/// owed included, until the client answers; then the Destroyed tombstone, which replaced
+/// the owed one, goes out, and the client, which loaded the region again with the entity
+/// in it, despawns it.
 #[test]
 fn an_entity_destroyed_while_its_left_tombstone_is_owed_leaves_no_ghost() {
     let (mut replication, executor) = cooked();
@@ -536,19 +556,27 @@ fn an_entity_destroyed_while_its_left_tombstone_is_owed_leaves_no_ghost() {
     replication.change(Change::Relevant(R2, false));
     replication.tick(&executor);
     replication.change(Change::Relevant(R2, true));
-    while !replication.model.named.contains(&R2) {
-        replication.tick(&executor);
-    }
+    replication.tick(&executor);
+    assert!(!replication.model.opened(R2));
     let owed = replication.model.interest.entities[&cooked_key()];
     assert_eq!(owed.tombstone.map(|tombstone| tombstone.cause), Some(TombstoneCause::Left));
     replication.world_mut().despawn(cooked_key()).unwrap();
     replication.tick(&executor);
     let owed = replication.model.interest.entities[&cooked_key()];
     assert_eq!(owed.tombstone.map(|tombstone| tombstone.cause), Some(TombstoneCause::Destroyed));
+    assert!(replication.model.interest.regions.withholds(cooked_key()));
     replication.link.loss = 0;
+    let from = replication.frames.len();
     for _ in 0..30 {
         replication.tick(&executor);
     }
+    let destroyed = |frame: &std::sync::Arc<StagedFrame>| {
+        frame.despawns.get(&cooked_key()).is_some_and(|t| t.cause == TombstoneCause::Destroyed)
+    };
+    let frames = frames_since(&replication, from);
+    let reload = frames.iter().position(|frame| frame.regions.contains_key(&R2));
+    let tombstone = frames.iter().position(destroyed);
+    assert!(reload < tombstone, "the tombstone waited for the client's answer: {reload:?}");
     replication.assert_converged("after the flap and the destruction");
     assert!(!replication.client().world().contains(cooked_key()));
 }
@@ -558,20 +586,47 @@ fn owed(replication: &Replication) -> Option<Tombstone> {
     replication.model.interest.entities.get(&cooked_key()).and_then(|entity| entity.tombstone)
 }
 
-/// The flap of the first case, waited out until the packer names R2 again: the client has
-/// unloaded and reloaded R2 with the cooked entity in it, and the server owes `Left(R2)`
-/// and marks the entity reentering.
-fn flapped_and_named() -> (Replication, Executor) {
-    let (mut replication, executor) = cooked();
+/// Whether a frame handed over since `from` staged a `Left` tombstone of the cooked entity.
+fn left_staged(replication: &Replication, from: usize) -> bool {
+    frames_since(replication, from).iter().any(|frame| {
+        frame.despawns.get(&cooked_key()).is_some_and(|t| t.cause == TombstoneCause::Left)
+    })
+}
+
+/// Region R2 leaves and returns while no datagram arrives; then datagrams reach the client
+/// and none of its own reaches the server. The client unloads R2 and loads it again with
+/// the cooked entity in it, stages the `Left(R2)` tombstone beside the reload, where its
+/// hook keeps the entity, and answers the region on the reliable channel. So the packer
+/// opens R2 while the tombstone is still owed: the entity is reentering under it. The
+/// client's datagrams stay lost on return.
+fn flap_and_open(replication: &mut Replication, executor: &Executor) {
     replication.link.loss = 100;
     replication.change(Change::Relevant(R2, false));
-    replication.tick(&executor);
+    replication.tick(executor);
     replication.change(Change::Relevant(R2, true));
-    while !replication.model.named.contains(&R2) {
-        replication.tick(&executor);
+    for _ in 0..3 {
+        replication.tick(executor);
     }
-    assert_eq!(owed(&replication).map(|tombstone| tombstone.region), Some(R2));
+    let from = replication.frames.len();
+    replication.link.loss = 0;
+    replication.acks_lost = true;
+    for _ in 0..20 {
+        if replication.model.opened(R2) {
+            break;
+        }
+        replication.tick(executor);
+    }
+    assert!(replication.model.opened(R2), "the client answered the region");
+    assert!(left_staged(replication, from), "the Left tombstone was staged");
+    assert!(replication.client().world().contains(cooked_key()), "kept by its region");
+    assert!(cooked_mover(replication), "placed by the region's document");
+    assert_eq!(owed(replication).map(|tombstone| tombstone.region), Some(R2));
     assert!(replication.model.interest.entities[&cooked_key()].reentering);
+}
+
+fn flapped_and_named() -> (Replication, Executor) {
+    let (mut replication, executor) = cooked();
+    flap_and_open(&mut replication, &executor);
     (replication, executor)
 }
 
@@ -581,23 +636,10 @@ fn flapped_and_named() -> (Replication, Executor) {
 #[test]
 fn an_entity_destroyed_after_the_client_kept_it_for_its_left_tombstone_leaves_no_ghost() {
     let (mut replication, executor) = flapped_and_named();
-    replication.link.loss = 0;
-    let from = replication.frames.len();
-    let staged = |replication: &Replication| {
-        frames_since(replication, from).iter().any(|frame| {
-            frame.despawns.get(&cooked_key()).is_some_and(|t| t.cause == TombstoneCause::Left)
-        })
-    };
-    for _ in 0..20 {
-        if staged(&replication) {
-            break;
-        }
-        replication.tick(&executor);
-    }
-    assert!(staged(&replication), "the Left tombstone was staged");
-    assert!(replication.client().world().contains(cooked_key()), "kept by its region");
     assert_eq!(owed(&replication).map(|tombstone| tombstone.cause), Some(TombstoneCause::Left));
     replication.world_mut().despawn(cooked_key()).unwrap();
+    replication.tick(&executor);
+    replication.acks_lost = false;
     for _ in 0..30 {
         replication.tick(&executor);
     }
@@ -615,7 +657,7 @@ fn a_reentering_entity_that_moves_on_owes_a_tombstone_naming_where_it_went() {
     replication.world_mut().move_to_region(cooked_key(), R3).unwrap();
     replication.tick(&executor);
     assert_eq!(owed(&replication).map(|tombstone| tombstone.region), Some(R3));
-    replication.link.loss = 0;
+    replication.acks_lost = false;
     for _ in 0..30 {
         replication.tick(&executor);
     }
@@ -624,7 +666,9 @@ fn a_reentering_entity_that_moves_on_owes_a_tombstone_naming_where_it_went() {
 }
 
 /// Review r2, N2 (p7c): the same move before the packer names R2 again, the entity not
-/// held and owing `Left(R2)`. The packer issues the tombstone again, naming R3.
+/// held and owing `Left(R2)`. The tombstone it owes names R3 from then on, and is kept
+/// back with everything else of the entity, which was in R2's new document, until the
+/// client answers R2.
 #[test]
 fn an_entity_owing_a_tombstone_that_moves_owes_one_naming_where_it_went() {
     let (mut replication, executor) = cooked();
@@ -633,10 +677,11 @@ fn an_entity_owing_a_tombstone_that_moves_owes_one_naming_where_it_went() {
     replication.tick(&executor);
     replication.change(Change::Relevant(R2, true));
     replication.tick(&executor);
-    assert!(!replication.model.named.contains(&R2));
+    assert!(!replication.model.opened(R2));
     replication.world_mut().move_to_region(cooked_key(), R3).unwrap();
     replication.tick(&executor);
     assert_eq!(owed(&replication).map(|tombstone| tombstone.region), Some(R3));
+    assert!(replication.model.interest.regions.withholds(cooked_key()));
     replication.link.loss = 0;
     for _ in 0..30 {
         replication.tick(&executor);
@@ -662,6 +707,7 @@ fn out_and_back(replication: &mut Replication, executor: &Executor) {
 /// unreplicated `Mover`, which only the region's load gives it.
 fn back_with_its_cooked_rows(replication: &mut Replication, executor: &Executor, what: &str) {
     replication.link.loss = 0;
+    replication.acks_lost = false;
     for _ in 0..40 {
         replication.tick(executor);
     }
@@ -689,26 +735,15 @@ fn a_held_entity_that_moves_out_and_back_keeps_its_cooked_rows() {
     back_with_its_cooked_rows(&mut replication, &executor, "p8b");
 }
 
-/// Review r3, N5 (p8c): as p8a, after the client staged and skipped `Left(R2)`. The
-/// tombstone naming R2 again goes out under the handle the client released, which it
-/// stages, since it differs from the one it staged, and skips.
+/// Review r3, N5 (p8c): as p8a, said of what the client did before: it staged `Left(R2)`
+/// and its hook kept the entity. The tombstone naming R2 again goes out under the handle
+/// the client released; it stages it if it differs from the one it staged, and skips it.
 #[test]
 fn an_entity_kept_for_its_left_tombstone_that_moves_out_and_back_keeps_its_cooked_rows() {
     let (mut replication, executor) = flapped_and_named();
-    replication.link.loss = 0;
-    let from = replication.frames.len();
-    let staged = |replication: &Replication| {
-        frames_since(replication, from).iter().any(|frame| {
-            frame.despawns.get(&cooked_key()).is_some_and(|t| t.cause == TombstoneCause::Left)
-        })
-    };
-    for _ in 0..20 {
-        if staged(&replication) {
-            break;
-        }
+    for _ in 0..3 {
         replication.tick(&executor);
     }
-    assert!(staged(&replication), "the Left tombstone was staged");
     assert!(replication.client().world().contains(cooked_key()), "kept by its region");
     out_and_back(&mut replication, &executor);
     back_with_its_cooked_rows(&mut replication, &executor, "p8c");
@@ -723,22 +758,16 @@ fn an_entity_kept_for_its_left_tombstone_that_moves_out_and_back_keeps_its_cooke
 fn a_reentering_entity_moving_into_a_named_region_owes_a_tombstone_naming_it() {
     let (mut replication, executor) = cooked();
     replication.change(Change::Relevant(R3, true));
-    while !replication.model.named.contains(&R3) {
+    for _ in 0..20 {
         replication.tick(&executor);
     }
-    replication.link.loss = 100;
-    replication.change(Change::Relevant(R2, false));
-    replication.tick(&executor);
-    replication.change(Change::Relevant(R2, true));
-    while !replication.model.named.contains(&R2) {
-        replication.tick(&executor);
-    }
-    assert!(replication.model.interest.entities[&cooked_key()].reentering);
+    assert!(replication.model.opened(R3), "the client answered the region");
+    flap_and_open(&mut replication, &executor);
     replication.world_mut().move_to_region(cooked_key(), R3).unwrap();
     replication.tick(&executor);
     assert_eq!(owed(&replication).map(|tombstone| tombstone.region), Some(R3));
     assert!(replication.model.interest.entities[&cooked_key()].reentering);
-    replication.link.loss = 0;
+    replication.acks_lost = false;
     for _ in 0..40 {
         replication.tick(&executor);
     }
@@ -748,7 +777,8 @@ fn a_reentering_entity_moving_into_a_named_region_owes_a_tombstone_naming_it() {
 }
 
 fn wire_spawn(handle: EntityHandle, n: u64) -> WireSpawn {
-    WireSpawn { handle, key: key(n), region: R1, claimed: false, components: Vec::new() }
+    let net = net_of(key(n));
+    WireSpawn { handle, net, origin: None, region: R1, claimed: false, components: Vec::new() }
 }
 
 /// Stages one packet of `spawns` and `tombstones` at `tick` and returns its despawns.
@@ -758,7 +788,7 @@ fn despawns(
     spawns: Vec<WireSpawn>,
     tombstones: Vec<(EntityHandle, Tombstone)>,
 ) -> Vec<(StableKey, Tombstone)> {
-    let mut packet = Packet::new(PacketSequence(tick as u16), Tick(tick));
+    let mut packet = Packet::new(PacketSequence(tick as u16), Tick(tick), 1);
     packet.spawns = spawns;
     packet.tombstones = tombstones;
     receiver.packet(&packet);
@@ -775,7 +805,7 @@ fn a_handle_released_by_a_left_tombstone_names_its_key_for_a_later_tombstone() {
     let (first, second) =
         (EntityHandle { index: 0, generation: 1 }, EntityHandle { index: 1, generation: 1 });
     let spawns = vec![wire_spawn(first, 1), wire_spawn(second, 2)];
-    receiver.control(Control::Full { tick: Tick(1), regions: Vec::new(), spawns });
+    receiver.control(Control::Full { tick: Tick(1), epoch: 1, regions: Vec::new(), spawns });
     let left = |region, tick| Tombstone { region, tick: Tick(tick), cause: TombstoneCause::Left };
     let destroyed =
         |tick| Tombstone { region: R3, tick: Tick(tick), cause: TombstoneCause::Destroyed };
@@ -794,7 +824,12 @@ fn a_handle_released_by_a_left_tombstone_names_its_key_for_a_later_tombstone() {
     assert_eq!(receiver.stats.unknown_tombstones, 3);
     assert_eq!(despawns(&mut receiver, 7, Vec::new(), vec![(reused, left(R2, 7))]).len(), 1);
     receiver.request_full();
-    receiver.control(Control::Full { tick: Tick(8), regions: Vec::new(), spawns: Vec::new() });
+    receiver.control(Control::Full {
+        tick: Tick(8),
+        epoch: 1,
+        regions: Vec::new(),
+        spawns: Vec::new(),
+    });
     receiver.staged.clear();
     assert!(despawns(&mut receiver, 9, Vec::new(), vec![(reused, destroyed(9))]).is_empty());
     assert_eq!(receiver.stats.unknown_tombstones, 4);
@@ -805,7 +840,12 @@ fn a_handle_released_by_a_left_tombstone_names_its_key_for_a_later_tombstone() {
 #[test]
 fn the_receiver_acknowledges_no_lost_packet_after_the_sequence_wraps() {
     let mut receiver = ReceiverModel::new(sizes(types().registry()));
-    receiver.control(Control::Full { tick: Tick(1), regions: Vec::new(), spawns: Vec::new() });
+    receiver.control(Control::Full {
+        tick: Tick(1),
+        epoch: 1,
+        regions: Vec::new(),
+        spawns: Vec::new(),
+    });
     let lost = PacketSequence(100);
     let mut tick = 2_u32;
     for lap in 0..2 {
@@ -814,7 +854,7 @@ fn the_receiver_acknowledges_no_lost_packet_after_the_sequence_wraps() {
             if lap == 1 && sequence == lost {
                 continue;
             }
-            receiver.packet(&Packet::new(sequence, Tick(tick)));
+            receiver.packet(&Packet::new(sequence, Tick(tick), 1));
             receiver.staged.clear();
             if lap == 1 && sequence == lost.next() {
                 let ack = receiver.ack().unwrap();

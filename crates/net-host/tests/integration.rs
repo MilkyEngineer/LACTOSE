@@ -8,12 +8,16 @@
 
 mod common;
 
+mod channel;
 mod consumers;
+mod departures;
+mod full_frames;
 mod handles;
 mod handshake;
 mod interest;
 mod interpolation;
 mod quant;
+mod readiness;
 #[path = "sour.rs"]
 mod recorded;
 mod replication;

@@ -903,14 +903,17 @@ leaves the owner's machines.
 ### 9.2 Data in and out of the tick
 
 - Received packets are parsed on the dedicated network thread (section 5.1) into per-client
-  staging queues.
+  staging queues. An end's network half needs no thread of its own: a caller that pumps it, as a
+  simulated client's does, parses on its own thread, and nothing of an end is global to a
+  process (D200).
 - At the input sync point, and only there, staged inputs are applied to the server tick and staged
   state is applied to `Replicated` rows on the client. Nothing writes simulation rows concurrently
   with systems or extract. Staged state reaches each client world as one frame per server tick that
-  `app` queues in the world's inbox between runs; a frame's region relevance, time scale and asset
-  tables enter through the `TickInput` of the step whose sync point applies the frame, and the
-  client's worlds start at the tick the join acceptance names, the prediction world that tick plus
-  the lead `app` chooses until the first clock estimate arrives (D131).
+  `app` queues in the world's inbox between runs; a frame's region relevance, time scale, asset
+  tables and the failures the server stamped enter through the `TickInput` of the step whose sync
+  point applies the frame, and the client's worlds start at the tick the join acceptance names,
+  the prediction world that tick plus the lead `app` chooses until the first clock estimate
+  arrives (D131).
 - Each input packet carries the last eight ticks' samples (`lactose_input::REDUNDANT_SAMPLES`,
   amendable by `net`), so a single lost packet costs nothing. Inputs
   are quantised on the client before simulation, so the client simulates exactly the value the
@@ -935,17 +938,20 @@ leaves the owner's machines.
 - Per client, the server tracks the relevance set, a priority accumulator per relevant entity,
   a per-entity acked change tick, and a ring of packet-to-entity lists so an acknowledgement
   advances exactly the entities it covered. Bandwidth caps make sends partial, so a single
-  last-seen tick per client cannot work. Relevance is region membership within a radius plus
-  an always-relevant set; co-located clients share per-region dirty lists so packing cost is
-  proportional to clients times relevant rows, not clients squared. Each packet is filled by
-  priority (distance and staleness) up to the client's cap. Destroyed entities travel as
-  tombstones from the structural log, one for each entity of an owned tree, and a client applies
-  a tombstone or a move to the one entity it names, never to what its own `OwnedBy` edges say
-  that entity owns (D141).
+  last-seen tick per client cannot work. Relevance is region membership within a radius; an
+  entity is named to a client only in a region that client has loaded or that its full frame
+  carries, so no set of entities is relevant everywhere (D200). Co-located clients share
+  per-region dirty lists so packing cost is proportional to clients times relevant rows, not
+  clients squared. Each packet is filled by priority (distance and staleness) up to the client's
+  cap. Destroyed entities travel as tombstones from the structural log, one for each entity of an
+  owned tree, and a client applies a tombstone or a move to the one entity it names, never to
+  what its own `OwnedBy` edges say that entity owns (D141).
 - Entities are addressed on the wire by short per-connection handles (a sixteen-bit index and
   generation the server assigns and the client mirrors from the spawns, which carry them), not
-  by 64-bit keys. Positions are quantised relative to the origin of the region the wire names; a
-  region move travels as a frame entry applied to the one entity it names through
+  by 64-bit keys. A spawn carries the entity's `NetId` and, for an entity whose origin was a
+  predicted spawn, that origin, to every client. Positions are quantised relative to the origin
+  of the region the entity's spawn and moves last named to that client; a region move travels as
+  a frame entry applied to the one entity it names through
   `World::move_alone_to_region`, and so does a component removal through `World::remove`. Send
   rate 20 to 30 Hz.
 - When a region becomes relevant to a client, the server sends that region's overlay (or a
@@ -953,11 +959,14 @@ leaves the owner's machines.
   region resources beside it, and the client applies it to the cooked baseline before any
   static instance is uploaded to the GPU. The overlay is a region-scoped
   document, distinct from the row replication stream.
-- On the client, `net` owns an interpolation buffer per remote entity holding received states.
-  The presentation schedule samples it each frame, about two send intervals in the past,
-  through a `net-host` resource. It never feeds simulation rows. `Replicated` rows hold the latest received state for
+- On the client, `net` owns an interpolation buffer per remote entity holding received states,
+  each with the cyclic phase the wire's form names, if it names one. The presentation schedule
+  samples it each frame, about two send intervals in the past, through a `net-host` resource.
+  It never feeds simulation rows. `Replicated` rows hold the latest received state for
   simulation-side queries.
-- Late join and resync use the same path: a full relevance-set snapshot from the server.
+- Late join and resync use the same path: a full relevance-set snapshot from the server. A full
+  frame starts the connection's handles over, and each state datagram names the full frame whose
+  handles it uses, so a client stages a full frame whenever one arrives (D200).
 - Asset publish timing on the server is journaled as an input so replays reproduce it.
 
 ### 9.4 Prediction
@@ -978,18 +987,16 @@ leaves the owner's machines.
   Predicted entities collide with static geometry, other predicted entities and proxies, are
   pushed by proxies and never push them, and a predicted interaction with a proxy is
   presented tentatively until confirmed.
-- A prediction world's region is `Frozen` until its asset table is published and `Simulated`
-  after, never `Replicated`: kernels run and bodies step only in a `Simulated` region. The
-  client loads a region whose relevance carries no table `Frozen`, and the region change that
-  brings the table makes it `Simulated`. `app` directs these modes from the frames it folds;
-  the activation policy of section 9.7 runs on the server alone. A region the server holds
-  `Frozen` with its table published is simulated on the client all the same, because
-  `RegionChange` carries no mode, and only a frame that carries rows of an entity the client
-  predicts there corrects that entity. The server sends a claimed entity whole on each update,
-  changed or not (reconciliation, below), so each update corrects it while the server holds
-  the region `Frozen`; a sender of changed rows alone would leave it uncorrected until the
-  next full frame, since a `Frozen` region changes none. A mode variant is a `net-api` change,
-  decided before `net`'s packer sends region changes.
+- A prediction world's region is `Simulated` while its asset table is published and the
+  server's mode of the region is `Simulated`, and `Frozen` otherwise, never `Replicated`:
+  kernels run and bodies step only in a `Simulated` region. The client loads a region
+  `Frozen` if its relevance carries no table or the server holds it `Frozen`, and the
+  region change that brings the table, or the one that carries the server's change of
+  mode, makes it `Simulated` once both hold. `app` directs these modes from the frames it
+  folds; the activation policy of section 9.7 runs on the server alone. A relevance
+  carries the mode the server holds the region in, and a region change carries a change
+  of it (D200). The server sends a claimed entity whole on each update, changed or not
+  (reconciliation, below).
 - Systems declare the worlds they run in (section 6.1). The prediction world injects a
   predicted-only filter; game code never writes it. The local player exists in both client
   worlds, and the prediction world's copy shadows the replicated one for extract and the

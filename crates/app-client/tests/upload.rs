@@ -66,7 +66,7 @@ use lactose_math::{Quat, Scalar, Vec3};
 use lactose_net_api::InterpolationSlot;
 use lactose_net_host::InterpolationBuffer;
 use lactose_net_host::interpolation::{
-    InterpolationReader, PresentationTime, ReceivedState, RemoteSample, SampleStatus,
+    InterpolationReader, PresentationTime, ReceivedPhase, ReceivedState, RemoteSample, SampleStatus,
 };
 use lactose_physics_api::Transform;
 use lactose_present_api::{InstanceRow, RenderTransform};
@@ -227,7 +227,13 @@ fn criterion(
 fn state(tick: u32, n: u32) -> ReceivedState {
     let x = Scalar::from_f64(f64::from(n) + f64::from(tick) * 0.1);
     let position = Vec3::new(x, Scalar::ONE, Scalar::from_u32(n % 64));
-    ReceivedState { tick: Tick(tick), teleported: Tick(0), position, rotation: Quat::IDENTITY }
+    ReceivedState {
+        tick: Tick(tick),
+        teleported: Tick(0),
+        position,
+        rotation: Quat::IDENTITY,
+        phase: ReceivedPhase::NONE,
+    }
 }
 
 /// What the frame's job owns between frames, so that a steady frame allocates nothing.

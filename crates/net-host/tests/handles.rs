@@ -414,7 +414,7 @@ fn the_mirror_ends_equal_to_the_server_table_under_loss_and_reorder() {
                     if relevant {
                         let tombstone =
                             Tombstone { region: RegionId(1), tick, cause: TombstoneCause::Left };
-                        server.leave(entity, tombstone);
+                        server.leave(entity, tombstone).unwrap();
                         stats.0 += 1;
                     } else {
                         server.enter(entity).unwrap();
@@ -425,7 +425,13 @@ fn the_mirror_ends_equal_to_the_server_table_under_loss_and_reorder() {
                     // A resync: the client asks and waits; the server starts over and
                     // sends the full frame on the reliable channel.
                     receiver.awaiting_full = true;
-                    server.resync(tick);
+                    let held: Vec<(StableKey, bool)> = server
+                        .entities
+                        .iter()
+                        .filter(|(_, held)| held.tombstone.is_none() || held.reentering)
+                        .map(|(&key, held)| (key, held.claimed))
+                        .collect();
+                    server.resync(tick, [RegionId(1)], held);
                     let spawns =
                         server.entities.iter().map(|(&key, entity)| (entity.handle, key)).collect();
                     full_frame = Some((now + 6, tick, spawns));
