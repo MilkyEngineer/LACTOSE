@@ -460,15 +460,18 @@ agree. `cargo xtask sour matrix` prints the modes; `src/harness/mod.rs` holds th
 | chaos | three seeds | nightly |
 | architecture | the baseline of another machine | nightly |
 
-- `sour run --pr | --nightly | --mode <name>…` launches `cargo nextest run` over the packages
-  of `[harness]` once per configuration and reports, per test, the first tick whose hash
-  differs. It also reports a test whose stated configuration is not the one it was launched
-  with, and a chaos test that left no execution log. The first configuration, the baseline,
-  runs every test of those packages. Each later one runs the tests that opened a session in
-  it, which is a test's only way to its configuration: any other is the same program under
-  every mode. No list holds them, so a test that starts to read its configuration is tried
-  in every mode from the run in which it does, and one that a later run missed is a finding.
-  If the baseline run failed, each later run launches every test. The tests that recorded in
+- `sour run --pr | --nightly | --mode <name>…` launches `cargo nextest run` over the
+  packages of `[harness]` once per configuration and reports, per test, the first tick whose
+  hash differs. It also reports a test whose stated configuration is not the one it was
+  launched with, and a chaos test that left no execution log. The first configuration is the
+  baseline. Under `--nightly` and `--mode` every configuration runs every test of those
+  packages. Under `--pr` the baseline does, and each later configuration runs the tests that
+  opened a session in it, or every test if the baseline failed. A test that opens none has
+  the same inputs under every configuration but not the same schedule, so repeating it can
+  find a rare order: a push gives that repetition up for its time limit, and the nightly
+  keeps it. No list holds the tests that open one. A session is a test's only way to its
+  configuration, so a test that starts to read it is tried in every mode from the run in
+  which it does, and one that a later run missed is a finding. The tests that recorded in
   the baseline run must be exactly `[harness]` `tests`: one listed that recorded nothing was
   renamed, ignored, deleted or stopped recording, and one that recorded unlisted was added
   without the list. `--emit <file>` writes the baseline hashes. `--release` builds the tests

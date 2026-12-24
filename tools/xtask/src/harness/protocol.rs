@@ -29,10 +29,11 @@
 //!
 //! Opening a session under the runner writes a `reader` line that names the test, from
 //! nextest's own variables `NEXTEST_BINARY_ID` and `NEXTEST_TEST_NAME`. A session is the only
-//! way to the configuration, so a test that opened none is the same program under every
-//! configuration, and the runner launches it once, with the baseline. Without nextest's
-//! variables a session that has a hash file is an error: the runner could not tell the test
-//! from one that reads nothing.
+//! way to the configuration, so a test that opened none has the same inputs under every
+//! configuration, and a pull request launches it once, with the baseline. A nightly launches it
+//! under each, since its schedule still differs from run to run. Without nextest's variables a
+//! session that has a hash file is an error: the runner could not tell the test from one that
+//! reads nothing.
 //!
 //! # Records
 //!

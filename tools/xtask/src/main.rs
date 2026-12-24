@@ -1833,7 +1833,7 @@ fn harness_run(args: &[&str]) -> Checked {
         let outcome = harness::run(&plans, &dirs, &mut launch);
         eprintln!(
             "sour: {} mode(s), {} test run(s); {} test(s) read their configuration in the first",
-            plans.len(),
+            plans.modes.len(),
             outcome.launches,
             outcome.readers.len()
         );

@@ -10,10 +10,12 @@
 //! the tests recorded, so [`run`] is tested here with an in-process launcher.
 //!
 //! The first launch runs every test. A test's only way to its configuration is a session, and
-//! a test that opens one says so in the hash file, so one that did not would run the same
-//! program again under every other configuration: the launches after the first run the
-//! [readers](Outcome::readers) alone. Nothing lists them by hand, and a test that starts to
-//! read its configuration is among them in the run in which it does.
+//! a test that opens one says so in the hash file. One that opens none has the same inputs
+//! under every other configuration, though not the same schedule, so launching it again can
+//! still find a rare order. A pull request gives that up for its time limit: under a plan that
+//! [narrows](Plans::narrows), the launches after the first run the [readers](Outcome::readers)
+//! alone. Nothing lists them by hand, and a test that starts to read its configuration is among
+//! them in the run in which it does.
 //!
 //! Besides the hashes, the runner checks two things each test owes it: the configuration the
 //! test says it applied must be the one the run was launched with, and a test under a chaos
@@ -278,11 +280,22 @@ pub struct Plan<'a> {
     pub variants: Vec<&'a Variant>,
 }
 
+/// What a selection runs.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Plans<'a> {
+    /// The modes, in matrix order.
+    pub modes: Vec<Plan<'a>>,
+    /// Whether the launches after the first run only the tests that read their configuration
+    /// in it. A pull request's do, for its time limit; a nightly and a named mode repeat every
+    /// test, since one that reads nothing can still fail on a schedule.
+    pub narrows: bool,
+}
+
 /// Applies a selection to the matrix.
 ///
 /// # Errors
 /// If the selection names a mode the matrix does not have.
-pub fn plan<'a>(matrix: &'a [Mode], selection: &Selection) -> Result<Vec<Plan<'a>>, String> {
+pub fn plan<'a>(matrix: &'a [Mode], selection: &Selection) -> Result<Plans<'a>, String> {
     if let Selection::Modes(names) = selection {
         for name in names {
             if !matrix.iter().any(|mode| mode.name == name) {
@@ -291,7 +304,7 @@ pub fn plan<'a>(matrix: &'a [Mode], selection: &Selection) -> Result<Vec<Plan<'a
             }
         }
     }
-    let plans = matrix.iter().filter_map(|mode| {
+    let modes = matrix.iter().filter_map(|mode| {
         let variants: Vec<&Variant> = match selection {
             Selection::PullRequest => mode.variants.iter().filter(|v| v.pull_request).collect(),
             Selection::Nightly => mode.variants.iter().collect(),
@@ -302,7 +315,7 @@ pub fn plan<'a>(matrix: &'a [Mode], selection: &Selection) -> Result<Vec<Plan<'a
         };
         (!variants.is_empty()).then_some(Plan { mode, variants })
     });
-    Ok(plans.collect())
+    Ok(Plans { modes: modes.collect(), narrows: *selection == Selection::PullRequest })
 }
 
 /// A workspace that has a simulation and no harness package: every `sour` command would be
@@ -534,8 +547,8 @@ pub struct Outcome {
     /// The hashes of the first reference run, which is the baseline of every mode.
     pub baseline: Option<Hashes>,
     /// The tests that read their configuration in the first run, which the later ones launched
-    /// alone. Empty if that run failed, for it may not have reached every test: each later run
-    /// then launched them all.
+    /// alone if the plan [narrows](Plans::narrows). Empty if that run failed, for it may not
+    /// have reached every test: each later run then launched them all.
     pub readers: BTreeSet<TestId>,
 }
 
@@ -553,10 +566,10 @@ struct Run {
 ///
 /// A reference run that records nothing is itself a finding: with no hashes, a mode would
 /// pass without having checked anything.
-pub fn run(plans: &[Plan<'_>], dirs: &Dirs, launch: &mut Launcher<'_>) -> Outcome {
+pub fn run(plans: &Plans<'_>, dirs: &Dirs, launch: &mut Launcher<'_>) -> Outcome {
     let mut outcome = Outcome::default();
     let mut finished: Vec<Run> = Vec::new();
-    for plan in plans {
+    for plan in &plans.modes {
         let mut indices = Vec::new();
         for variant in &plan.variants {
             let reusable = finished.iter().position(|run| run.config == variant.config);
@@ -564,7 +577,15 @@ pub fn run(plans: &[Plan<'_>], dirs: &Dirs, launch: &mut Launcher<'_>) -> Outcom
                 Some(index) if !variant.fresh => index,
                 _ => {
                     let dir = dirs.out.join(plan.mode.name).join(variant.label);
-                    finished.push(launch_variant(variant, &dir, dirs, launch, &mut outcome));
+                    let narrows = plans.narrows;
+                    finished.push(launch_variant(
+                        variant,
+                        narrows,
+                        &dir,
+                        dirs,
+                        launch,
+                        &mut outcome,
+                    ));
                     finished.len() - 1
                 }
             };
@@ -607,6 +628,7 @@ pub fn run(plans: &[Plan<'_>], dirs: &Dirs, launch: &mut Launcher<'_>) -> Outcom
 
 fn launch_variant(
     variant: &Variant,
+    narrows: bool,
     dir: &Path,
     dirs: &Dirs,
     launch: &mut Launcher<'_>,
@@ -640,7 +662,7 @@ fn launch_variant(
     vars.push((ENV_LOG_DIR, log_dir.to_string_lossy().into_owned()));
     let first = outcome.launches == 0;
     outcome.launches += 1;
-    let only = (!outcome.readers.is_empty()).then_some(&outcome.readers);
+    let only = (narrows && !outcome.readers.is_empty()).then_some(&outcome.readers);
     let launched = launch(only, &vars);
     if let Err(e) = &launched {
         outcome.findings.push(Finding::new(
@@ -975,6 +997,7 @@ mod tests {
         let matrix = matrix();
         let plans = plan(&matrix, &Selection::PullRequest).unwrap();
         let shape: Vec<(&str, Vec<&str>)> = plans
+            .modes
             .iter()
             .map(|p| (p.mode.name, p.variants.iter().map(|v| v.label).collect()))
             .collect();
@@ -983,11 +1006,11 @@ mod tests {
             [("workers", vec!["baseline", "one-worker"]), ("layout", vec!["baseline", "rows-7"])]
         );
 
-        let nightly = plan(&matrix, &Selection::Nightly).unwrap();
+        let nightly = plan(&matrix, &Selection::Nightly).unwrap().modes;
         assert_eq!(nightly.len(), matrix.len());
         assert!(nightly.iter().zip(&matrix).all(|(p, m)| p.variants.len() == m.variants.len()));
 
-        let chaos = plan(&matrix, &only("chaos")).unwrap();
+        let chaos = plan(&matrix, &only("chaos")).unwrap().modes;
         assert_eq!(chaos.len(), 1);
         assert_eq!(chaos[0].variants.len(), 4);
         assert!(plan(&matrix, &only("speed")).is_err());
@@ -1270,18 +1293,19 @@ mod tests {
         assert_eq!(text.lines().count(), 2 + stand_in::TICKS as usize);
     }
 
-    /// Runs the pull-request modes over three tests, where `sim` records, `asks` reads its
-    /// configuration and records nothing, and `pure` reads nothing unless `pure_records`.
-    /// Gives the outcome, and per launch what the runner asked for and what ran.
+    /// Runs `selection` over three tests, where `sim` records, `asks` reads its configuration
+    /// and records nothing, and `pure` reads nothing unless `pure_records`. A launch of chosen
+    /// tests leaves out the one called `misses`. Gives the outcome, and what ran per launch.
     fn three_tests(
         name: &str,
+        selection: &Selection,
         pure_records: bool,
         misses: &str,
         status: &Result<(), String>,
     ) -> (Outcome, Vec<Vec<String>>) {
         let scratch = Scratch::new(name);
         let matrix = matrix();
-        let plans = plan(&matrix, &Selection::PullRequest).unwrap();
+        let plans = plan(&matrix, selection).unwrap();
         let mut ran = Vec::new();
         let outcome = run(&plans, &scratch.0, &mut |only, vars| {
             let wanted = |test: &&str| {
@@ -1302,21 +1326,39 @@ mod tests {
     }
 
     #[test]
-    fn the_runs_after_the_first_launch_the_tests_that_read_their_configuration() {
-        let (outcome, ran) = three_tests("readers", false, "", &Ok(()));
+    fn a_pull_requests_later_runs_launch_the_tests_that_read_their_configuration() {
+        let pull_request = &Selection::PullRequest;
+        let (outcome, ran) = three_tests("readers", pull_request, false, "", &Ok(()));
         assert_eq!(outcome.findings, []);
         assert_eq!(ran, [&["asks", "pure", "sim"][..], &["asks", "sim"], &["asks", "sim"]]);
         assert_eq!(outcome.readers, readers(&["asks", "sim"]));
 
         // No list names `pure`: the run in which it starts to record tries it in every mode.
-        let (outcome, ran) = three_tests("readers-more", true, "", &Ok(()));
+        let (outcome, ran) = three_tests("readers-more", pull_request, true, "", &Ok(()));
         assert_eq!(outcome.findings, []);
         assert_eq!(ran, [["asks", "pure", "sim"]; 3]);
     }
 
     #[test]
+    fn a_nightly_launches_every_test_in_every_configuration() {
+        let (outcome, ran) = three_tests("whole", &Selection::Nightly, false, "", &Ok(()));
+        assert_eq!(outcome.findings, []);
+        assert_eq!(ran, [["asks", "pure", "sim"]; 10]);
+    }
+
+    #[test]
+    fn a_named_mode_launches_every_test_in_every_configuration() {
+        // The pull request's own modes, named.
+        let named = Selection::Modes(vec!["workers".to_owned(), "layout".to_owned()]);
+        let (outcome, ran) = three_tests("named", &named, false, "", &Ok(()));
+        assert_eq!(outcome.findings, []);
+        assert_eq!(ran, [["asks", "pure", "sim"]; 6]);
+    }
+
+    #[test]
     fn a_reader_that_a_later_run_missed_is_a_finding() {
-        let (outcome, _) = three_tests("readers-missed", false, "asks", &Ok(()));
+        let pull_request = &Selection::PullRequest;
+        let (outcome, _) = three_tests("readers-missed", pull_request, false, "asks", &Ok(()));
         assert_eq!(
             lines(&outcome.findings),
             [
@@ -1325,14 +1367,16 @@ mod tests {
             ]
         );
         // One that records is missed twice over: `compare` has no record of it either.
-        let (outcome, _) = three_tests("recorder-missed", false, "sim", &Ok(()));
+        let (outcome, _) = three_tests("recorder-missed", pull_request, false, "sim", &Ok(()));
         assert_eq!(outcome.findings.len(), 4, "{:#?}", outcome.findings);
     }
 
     #[test]
     fn a_first_run_that_failed_narrows_nothing() {
         // nextest stops at the first failure, so tests that would have read had not run yet.
-        let (outcome, ran) = three_tests("readers-failed", false, "", &Err("failed".to_owned()));
+        let failed = Err("failed".to_owned());
+        let (outcome, ran) =
+            three_tests("readers-failed", &Selection::PullRequest, false, "", &failed);
         assert_eq!(ran, [["asks", "pure", "sim"]; 3]);
         assert_eq!(outcome.readers, BTreeSet::new());
     }
