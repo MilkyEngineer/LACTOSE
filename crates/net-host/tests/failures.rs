@@ -33,7 +33,7 @@ fn stamp(replication: &mut Replication, executor: &Executor, asset: u64) -> Tick
 fn carried(replication: &Replication) -> Vec<(Tick, AssetFailureEvent)> {
     let of = |frame: &std::sync::Arc<lactose_net_api::StagedFrame>| {
         let tick = frame.tick;
-        frame.failures.iter().map(move |event| (tick, event.clone())).collect::<Vec<_>>()
+        frame.failures.iter().map(move |event| (tick, *event)).collect::<Vec<_>>()
     };
     replication.frames.iter().flat_map(of).collect()
 }
@@ -50,7 +50,7 @@ fn a_failure_enters_at_its_tick_and_a_late_one_with_the_next_frame_under_the_ser
     let prompt = stamp(&mut replication, &executor, 1);
     ticks(&mut replication, &executor, 4);
     let event = AssetFailureEvent { tick: prompt, failure: failure(1) };
-    assert_eq!(carried(&replication), [(prompt, event.clone())], "the frame of its tick");
+    assert_eq!(carried(&replication), [(prompt, event)], "the frame of its tick");
     assert_eq!(replication.app.failures, [(prompt.0, event)], "the step of its tick");
 
     // The message takes six ticks and the datagrams behind it one: five frames for later

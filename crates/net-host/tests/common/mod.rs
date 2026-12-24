@@ -388,7 +388,7 @@ const LOCAL: LocalPlayer = LocalPlayer {
 /// ships with.
 pub enum ClientWorld {
     /// The replicated world, under `lactose-net-api`'s `ReplicatedHook`, reporting.
-    Replicated(Simulation),
+    Replicated(Box<Simulation>),
     /// The prediction world, under `lactose-predict`'s hook and reconciled after each step.
     Predicted(Box<Predictor>),
 }
@@ -400,7 +400,7 @@ impl ClientWorld {
             let hook = ReplicatedHook::new(move |unapplied| reports.take(unapplied));
             let builder = client_builder(kind, types(), start, layout);
             let built = builder.staged_state(Box::new(hook)).build();
-            return Self::Replicated(built.expect("the replicated world builds"));
+            return Self::Replicated(Box::new(built.expect("the replicated world builds")));
         }
         let mut types = types();
         lactose_input::register_types(&mut types).expect("the sample registers");
@@ -432,7 +432,7 @@ impl ClientWorld {
         match self {
             Self::Replicated(simulation) => {
                 let stepped = executor.block_on(simulation.step(executor, input));
-                Self::Replicated(stepped.expect("a client step"))
+                Self::Replicated(Box::new(stepped.expect("a client step")))
             }
             Self::Predicted(predictor) => {
                 let next = Tick(predictor.tick().0 + 1);
@@ -635,8 +635,8 @@ impl ClientApp {
                     input.unloaded.extend(present.iter().copied());
                     self.loaded.clear();
                 }
-                input.failures.extend(frame.failures.iter().map(|event| event.failure.clone()));
-                self.failures.extend(frame.failures.iter().map(|event| (next, event.clone())));
+                input.failures.extend(frame.failures.iter().map(|event| event.failure));
+                self.failures.extend(frame.failures.iter().map(|event| (next, *event)));
                 for (&region, change) in &frame.regions {
                     match change {
                         RegionChange::Relevant(relevance) => {
