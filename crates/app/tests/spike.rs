@@ -32,6 +32,7 @@ use crate::protocol;
 
 mod departure;
 mod solver;
+mod terrain;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZeroU32;
@@ -463,7 +464,8 @@ impl SessionApplier for Arena {
 }
 
 /// The four scenes, the measurement's claim on approach, the slot's thrown scene among
-/// proxies, and a probe's thrown scene with a second throw while the first set is up.
+/// proxies, and two scenes of the probes alone: a second throw while the first set is up,
+/// and the dynamic capsule round the terrain's outer cells.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Scene {
     Capsule,
@@ -473,6 +475,7 @@ enum Scene {
     Approach,
     Proxies,
     Overlapping,
+    Traversal,
 }
 
 impl Scene {
@@ -485,12 +488,13 @@ impl Scene {
             Self::Approach => "claim on approach",
             Self::Proxies => "fifty thrown bodies among proxies",
             Self::Overlapping => "fifty thrown bodies over fifty",
+            Self::Traversal => "dynamic capsule on terrain",
         }
     }
 
     fn game(self) -> &'static Game {
         match self {
-            Self::Capsule | Self::Thrown | Self::Overlapping => &DYNAMIC,
+            Self::Capsule | Self::Thrown | Self::Overlapping | Self::Traversal => &DYNAMIC,
             Self::Kinematic => &KINEMATIC,
             Self::Claim => &CRATES,
             Self::Approach => &APPROACH,
@@ -503,6 +507,9 @@ impl Scene {
     /// hold `Throw` over phases 60 to 89 beside the walk, and the overlapping one over 160
     /// to 189 too, its player standing until then so that the second set lands on the first.
     fn input(self, tick: Tick) -> PlayerInput {
+        if self == Self::Traversal {
+            return terrain::input(tick);
+        }
         let phase = tick.0 % CYCLE;
         let stick = |turn: f64, forward: f64| Axis2 {
             x: (turn * f64::from(AXIS_SCALE)) as i16,

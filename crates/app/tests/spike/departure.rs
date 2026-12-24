@@ -13,6 +13,7 @@
 //! spike::departure::<name>`.
 
 use super::solver::{self, End, Levers, Rebuild, Touch, watch};
+use super::terrain::Anchor;
 use super::*;
 
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -88,6 +89,51 @@ static SPIKE_WANDER: CrateRegistration = CrateRegistration {
     systems: register_wander_systems,
     migrations: None,
 };
+
+/// Steers the character as the spike does, and neither puts it back at home nor hops.
+#[system(name = "spike::traverse", worlds = [server, prediction])]
+fn traverse(
+    dt: Res<TickDelta>,
+    input: &PlayerInput,
+    body: &RigidBody,
+    hop: Mut<Hop>,
+    transform: Mut<Transform>,
+    velocity: Mut<Velocity>,
+) {
+    walk(*dt, input, body, hop, transform, velocity);
+}
+
+static SPIKE_TRAVERSE: CrateRegistration = CrateRegistration {
+    name: "spike",
+    types: register_types,
+    setup: None,
+    systems: |registration| {
+        registration.stage(Stage::Simulation).add(&TRAVERSE);
+    },
+    migrations: None,
+};
+
+/// The arena's character alone, at the start of the route: the ground is the solver's.
+struct OnTerrain(Arena);
+
+impl SessionApplier for OnTerrain {
+    fn apply(&mut self, world: &mut World, player: PlayerId, event: SessionEvent) -> Result<()> {
+        self.0.apply(world, player, event)?;
+        let keys: Vec<StableKey> = world.entities_in(REGION).collect();
+        for key in keys {
+            if world.get::<ClaimedBy>(key).is_some() {
+                world.insert(key, terrain::start())?;
+            } else {
+                world.despawn(key)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn on_terrain() -> Box<dyn SessionApplier> {
+    Box::new(OnTerrain(Arena { kinematic: false, crates: 0, proxies: 0 }))
+}
 
 /// A player that claims the crate as [`PLAYER`] does and never joins.
 const RIVAL: PlayerId = PlayerId(2);
@@ -194,6 +240,13 @@ static WATCHED_WANDER: Game = Game {
     order: None,
     sessions: Some(dynamic),
 };
+/// The character on the terrain throws nothing either.
+static WATCHED_TERRAIN: Game = Game {
+    name: "watched-terrain",
+    crates: &[SPIKE_TRAVERSE, WATCHED_ALONE],
+    order: None,
+    sessions: Some(on_terrain),
+};
 watched!(WATCHED_CONTESTED, contested, SPIKE_CONTESTED, lone_crate);
 
 /// One probe's run.
@@ -228,7 +281,7 @@ impl Probed {
             wander: false,
             contest: None,
             baseline: None,
-            levers: Levers { baseline: false, rebuild: None, at_phase: None, uneven: false },
+            levers: Levers::NONE,
         }
     }
 
@@ -305,6 +358,7 @@ fn probed(probe: &Probed) -> (Plan, Outcome, Looked) {
         (Scene::Capsule | Scene::Thrown | Scene::Proxies | Scene::Overlapping, _) => {
             &WATCHED_DYNAMIC
         }
+        (Scene::Traversal, _) => &WATCHED_TERRAIN,
         (Scene::Kinematic, _) => &WATCHED_KINEMATIC,
         (Scene::Claim, _) => &WATCHED_CRATES,
         (Scene::Approach, false) => &WATCHED_APPROACH,
@@ -316,7 +370,9 @@ fn probed(probe: &Probed) -> (Plan, Outcome, Looked) {
         probe: Probe { game: Some(game), lossless: probe.lossless, join: probe.join },
         ..Plan::recorded(probe.scene)
     };
-    solver::pull(probe.levers);
+    solver::pull(Levers { cells: probe.scene == Scene::Traversal, ..probe.levers });
+    terrain::begin();
+    let mut anchor = Anchor::default();
     for (slot, (phase, player)) in CONTEST.iter().zip(probe.contest.into_iter().flatten()) {
         slot[0].store(phase, Ordering::Relaxed);
         slot[1].store(player.0, Ordering::Relaxed);
@@ -334,6 +390,10 @@ fn probed(probe: &Probed) -> (Plan, Outcome, Looked) {
                 end.owe(tick.0);
             }
             looked.look(tick, server, client);
+            if probe.scene == Scene::Traversal {
+                let ends = [Side::Server, Side::Client].map(solver::end);
+                anchor.follow(tick.0, server, client, ends);
+            }
         }
         Ok(())
     };
@@ -565,6 +625,29 @@ fn capsule_joined_later_and_never_home() {
         probe.levers.uneven = true;
         assert!(print(&probe).len() < 10);
     }
+}
+
+/// The traversal of milestone 4 with a client that joins once the walk has crossed borders: the
+/// dynamic capsule round the terrain's outer cells, those three away let go and taken again as
+/// it goes. Asserts the defect. The server's solver took the capsule before the cells it met
+/// since, and a client's takes every cell first, so at the next border the capsule and the new
+/// cell are paired the other way round on the two ends: no lever that makes a removed collider
+/// leave nothing behind reaches it. From there the client corrects every second or so for a minute
+/// and more at a time, far past milestone 4's bound, fewer than ten corrections in ten minutes.
+/// Red once a lever makes the two solvers equal at a join or after it; hold the first run to the
+/// second's bound then. The second has both ends rebuilt from the rows once a cycle.
+#[test]
+#[ignore = "a probe of minutes of ticks, in release"]
+fn traversal_joined_past_a_border() {
+    let join = 3_101;
+    let probe = Probed { join, ..Probed::of(Scene::Traversal, join + MEASURED - 1) };
+    assert!(print(&probe).len() > 50);
+    // More than a lap, or the character is not where the route goes.
+    assert!(terrain::passed() > 4);
+    let mut rebuilt = probe;
+    rebuilt.levers.rebuild = Some(Rebuild { only: None, first: 0, every: Some(CYCLE) });
+    assert!(print(&rebuilt).len() < 10);
+    assert!(terrain::passed() > 4);
 }
 
 /// The claim on approach as it is, then with each lever: the crate woken on both ends as the

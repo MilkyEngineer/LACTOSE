@@ -4,6 +4,7 @@
 //! server's solver state into the client's at a rollback, or rebuild a solver from the rows
 //! it was given. No recorded scene uses it.
 
+use super::terrain::{Cell, Ground};
 use super::*;
 
 use std::any::Any;
@@ -54,6 +55,13 @@ pub(super) struct Levers {
     /// The arena's floor is a triangle mesh with a relief of four centimetres each way, as
     /// cooked terrain is a mesh, and not the scene's cuboid.
     pub(super) uneven: bool,
+    /// The solver holds the terrain's cells round each end's anchor.
+    pub(super) cells: bool,
+}
+
+impl Levers {
+    pub(super) const NONE: Self =
+        Self { baseline: false, rebuild: None, at_phase: None, uneven: false, cells: false };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -90,6 +98,8 @@ struct Seen {
     step_us: Vec<f64>,
     /// The ticks of the baselines sent and not yet taken.
     owed: BTreeSet<u32>,
+    /// The anchor's cell from a tick on, as this end knows it.
+    anchors: BTreeMap<u32, Cell>,
     /// The baselines taken: the tick the client went back to, and the bytes it was given.
     taken: Vec<(u32, usize)>,
 }
@@ -155,6 +165,16 @@ impl End {
         self.seen().owed.insert(tick);
     }
 
+    /// This end's anchor is in `cell` from the step of `tick` on.
+    pub(super) fn anchor(&self, tick: u32, cell: Cell) {
+        self.seen().anchors.insert(tick, cell);
+    }
+
+    /// The anchor's cell at the step of `tick`, if this end was told of one by then.
+    fn cell(&self, tick: u32) -> Option<Cell> {
+        self.seen().anchors.range(..=tick).next_back().map(|(_, &cell)| cell)
+    }
+
     /// The baselines this end took: the tick and the bytes.
     pub(super) fn taken(&self) -> Vec<(u32, usize)> {
         self.seen().taken.clone()
@@ -163,8 +183,7 @@ impl End {
 
 /// The two ends of the last run built: the server's, the client's.
 static ENDS: Mutex<[Option<Arc<End>>; 2]> = Mutex::new([None, None]);
-static LEVERS: Mutex<Levers> =
-    Mutex::new(Levers { baseline: false, rebuild: None, at_phase: None, uneven: false });
+static LEVERS: Mutex<Levers> = Mutex::new(Levers::NONE);
 
 pub(super) fn pull(levers: Levers) {
     *LEVERS.lock().unwrap_or_else(PoisonError::into_inner) = levers;
@@ -198,6 +217,7 @@ pub(super) fn watch(world: &mut World) -> Result<()> {
         levers,
         empty,
         ground,
+        cells: levers.cells.then(Ground::default),
         told: BTreeMap::new(),
     };
     let physics = WorldConfig::headless().physics;
@@ -245,6 +265,8 @@ struct Watched {
     empty: Vec<u8>,
     /// What the floor's row is bound to in place of its own collider.
     ground: Option<Arc<dyn BuiltMesh>>,
+    /// The terrain's cells it holds.
+    cells: Option<Ground>,
     told: BTreeMap<StableKey, Told>,
 }
 
@@ -252,6 +274,7 @@ struct Watched {
 struct Kept {
     tick: Option<Tick>,
     inner: Box<dyn BackendCopy>,
+    cells: Option<Ground>,
     told: BTreeMap<StableKey, Told>,
 }
 
@@ -284,6 +307,22 @@ impl Watched {
         }
     }
 
+    /// Binds and unbinds until the solver holds the cells of the step of `tick`. A client that
+    /// was told of no change yet has what its full frame named, the server's.
+    fn settle(&mut self, tick: u32) {
+        if let Some(cells) = &mut self.cells {
+            let told = self.end.cell(tick);
+            let cell = told.or_else(|| end(Side::Server)?.cell(u32::MAX));
+            cells.settle(cell, &mut *self.inner);
+        }
+    }
+
+    /// The solver as a new one.
+    fn empty(&mut self) {
+        self.inner.restore(&self.empty).expect("the empty solver's own bytes");
+        self.cells = self.levers.cells.then(Ground::default);
+    }
+
     fn put(&mut self, key: StableKey, told: &Told) {
         let desc = BodyDesc {
             body: told.body,
@@ -304,8 +343,12 @@ impl Watched {
 
     /// The levers that act before the step of `tick`; the wake commands they add to it.
     fn before(&mut self, tick: Tick) -> Vec<PhysicsCommand> {
-        if self.levers.rebuild.is_some_and(|rebuild| rebuild.is_due(self.side, tick.0)) {
-            self.inner.restore(&self.empty).expect("the empty solver's own bytes");
+        let rebuilt = self.levers.rebuild.is_some_and(|rebuild| rebuild.is_due(self.side, tick.0));
+        if rebuilt {
+            self.empty();
+        }
+        self.settle(tick.0);
+        if rebuilt {
             for (key, told) in self.told.clone() {
                 self.put(key, &told);
             }
@@ -332,6 +375,10 @@ impl Watched {
 
 impl PhysicsBackend for Watched {
     fn create_body(&mut self, key: StableKey, desc: &BodyDesc<'_>) -> Result<BodyHandle> {
+        if self.told.is_empty() {
+            // The regions' collision comes before any row, as `physics-api` binds it.
+            self.settle(u32::MAX);
+        }
         let handle = self.make(key, desc)?;
         let told = Told {
             body: desc.body,
@@ -461,12 +508,14 @@ impl PhysicsBackend for Watched {
     fn restore(&mut self, bytes: &[u8]) -> Result<()> {
         // `physics-api` restores the empty solver's bytes alone.
         self.told.clear();
+        self.cells = self.levers.cells.then(Ground::default);
         self.inner.restore(bytes)
     }
 
     fn copy(&self) -> Result<Box<dyn BackendCopy>> {
         let inner = self.inner.copy()?;
-        Ok(Box::new(Kept { tick: self.end.seen().tick, inner, told: self.told.clone() }))
+        let tick = self.end.seen().tick;
+        Ok(Box::new(Kept { tick, inner, cells: self.cells.clone(), told: self.told.clone() }))
     }
 
     fn restore_copy(&mut self, copy: &dyn BackendCopy) -> Result<()> {
@@ -474,6 +523,7 @@ impl PhysicsBackend for Watched {
         let kept =
             any.downcast_ref::<Kept>().ok_or_else(|| invalid("not a copy this wrapper took"))?;
         self.inner.restore_copy(&*kept.inner)?;
+        self.cells = kept.cells.clone();
         self.told = kept.told.clone();
         let mut seen = self.end.seen();
         seen.tick = kept.tick;
