@@ -103,8 +103,9 @@ cargo xtask <command>
                              Vulkan validation layer and the named driver (lavapipe,
                              moltenvk, kosmickrisp or system, whose device --adapter
                              names), with GPU-assisted validation for --gpu-assisted;
-                             with no --driver, on macOS, under moltenvk then kosmickrisp,
-                             or kosmickrisp alone with --gpu-assisted; with --client,
+                             with no --driver, on macOS, under kosmickrisp alone;
+                             moltenvk is run by name before the merges that
+                             tools/xtask/README.md, GPU runs, lists; with --client,
                              then the release client on a window under each driver's
                              environment, as shipped, with each present lagged,
                              given an adapter no device has, and over two cooked

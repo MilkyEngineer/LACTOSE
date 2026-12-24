@@ -958,13 +958,20 @@ of that driver. A measurement's drivers are a list of its own, which keeps both
 ("Measurements").
 
 MoltenVK is run by hand, `gpu --driver moltenvk --only vulkan`, before the merge of a change to
-`lactose-rhi-vulkan`, `lactose-render-graph`, or a pass or barrier `lactose-renderer` or
-`lactose-terrain` records; a failure there holds the merge as the gate's does. Each of the two
-drivers catches a missing barrier the other misses: MoltenVK the local read's, by its pixels,
-and KosmicKrisp the one between two dispatches, which Metal's serial compute encoder hides
-under MoltenVK. MoltenVK also runs under Metal API and shader validation, and it runs the cases
-of two queues, which KosmicKrisp skips, having one queue for graphics and compute. The
-layer's instrumented shaders fail in its SPIRV-Cross, so it is not run with `--gpu-assisted`.
+any of these, and a failure there holds the merge as the gate's does:
+
+- `lactose-rhi-vulkan`, its swapchain among it;
+- `lactose-render-graph`;
+- a pass or barrier `lactose-renderer` or `lactose-terrain` records.
+
+Each of the two drivers catches a missing barrier the other misses: MoltenVK the local read's,
+by its pixels, and KosmicKrisp the one between two dispatches, which Metal's serial compute
+encoder hides under MoltenVK. MoltenVK also runs under Metal API and shader validation, and it
+runs what KosmicKrisp skips, so the M1's gate runs none of it: the cases of two queues, since
+KosmicKrisp has one for graphics and compute, and the 21 cases of a swapchain on a headless
+surface (`VK_EXT_headless_surface`), 20 of `lactose-rhi-vulkan` and one of
+`lactose-app-client`. The layer's instrumented shaders fail in its SPIRV-Cross, so it is not
+run with `--gpu-assisted`.
 
 On another host a run names its driver, and on Windows it is `system` alone. `--driver <name>`
 runs one driver, and `--adapter` goes with `--driver system` alone, given once and not empty. Before anything runs, the Vulkan
