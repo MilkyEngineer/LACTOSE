@@ -184,8 +184,9 @@ and changes nothing the crate ships.
   one already closed, it does nothing. The peer's end yields `Remote` if the transport's
   word of the close reaches it, and `TimedOut` if not, after `CONNECTION_TIMEOUT`: ten
   seconds, longer than the five after which a cut-off client asks for a resync
-  (architecture section 22), so a client that recovers by a resync keeps its seat. The word
-  of a close travels behind every datagram the closing end sent before it: on a link that
+  (`docs/plans/milestone-4.md`, section 1), so a client that recovers by a resync keeps its
+  seat. The word of a close travels behind every datagram the closing end sent before it:
+  on a link that
   loses nothing and keeps order the peer is handed those datagrams and then the close, in
   that order, whichever end closed; on any link a close discards nothing that was sent.
   That is what lets an end say why it closes (`message::EndReason`) in its last datagrams.

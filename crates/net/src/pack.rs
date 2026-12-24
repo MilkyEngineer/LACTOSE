@@ -32,10 +32,13 @@ use crate::wire::{Receipt, WireSchema};
 pub const CUT_RETRY_TICKS: u32 = 60;
 
 /// The least number of gathered frames between the cut of a connection's full frame and
-/// the cut of the next one its client asks for: five seconds, the time after which a
-/// client that hears nothing asks (architecture section 22). A `ResyncRequest` that
-/// arrives sooner waits for it and is never dropped. It does not delay the full frame of
-/// an admission or of a gather that started over.
+/// the cut of the next one its client asks for: five seconds, which is both the time
+/// after which a client that was cut off asks and the limit of a client's hold of a
+/// frame for its loads (`docs/plans/milestone-4.md`, section 1 and decision 5.2), so a
+/// request made at either limit does not wait on a server that keeps its pace. A
+/// `ResyncRequest` that arrives sooner, as for a load that fails at once, waits out the
+/// rest and is never dropped. It does not delay the full frame of an admission or of a
+/// gather that started over.
 pub const RESYNC_SPACING_TICKS: u32 = 300;
 
 /// The budget full frames are sent under (decision 5.2).
@@ -75,8 +78,8 @@ pub struct PackerConfig {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct CutId(pub u64);
 
-/// The packer asks for a document of each of `regions`, all cut at one tick of the
-/// answerer's choosing.
+/// The packer asks for a document of each of `regions`, all cut at one tick: the tick of
+/// the frame gathered last when the request is answered.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct CutRequest {
     /// The request.

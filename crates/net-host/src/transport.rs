@@ -17,8 +17,8 @@ pub const MAX_DATAGRAM_BYTES: usize = 1200;
 
 /// How long a transport waits with nothing arriving from a peer before it reports the
 /// connection `TimedOut`: longer than the five seconds after which a cut-off client asks
-/// for a resync (architecture section 22), so a client that recovers by a resync keeps its
-/// seat.
+/// for a resync (`docs/plans/milestone-4.md`, section 1), so a client that recovers by a
+/// resync keeps its seat.
 pub const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Who a player is to a server, for as long as the server holds that player's seat: 128
