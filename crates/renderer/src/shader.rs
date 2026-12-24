@@ -194,8 +194,8 @@ pub const FORWARD_PUSH_BYTES: u32 = 88;
 pub const BIN_GROUP: u32 = 64;
 
 /// The bytes of the binning's push-constant block: the addresses of the view (0), the
-/// region's light buffer (8) and the bin table (16).
-pub const BIN_PUSH_BYTES: u32 = 24;
+/// region's light buffer (8), the bin table (16) and the cull's counters (24).
+pub const BIN_PUSH_BYTES: u32 = 32;
 
 /// The bytes of the lighting stage's push-constant block, which its fragment stage
 /// declares: the addresses of the view (0), the region's light buffer (8) and the bin

@@ -162,10 +162,82 @@ fn a_lit_frame_draws_each_pipeline_once_then_reads_locally_and_lights_once() {
             "push_address 0 CAMERA 0".to_owned(),
             format!("push_address 8 {} 0", lights_of(last)),
             format!("push_address 16 {} 0", named(&rig.device, "cheddar::bins")),
+            format!("push_address 24 {} 0", named(&rig.device, "cheddar::counters")),
             format!("dispatch {:?}", [groups, 1, 1]),
         ];
         assert_eq!(bin, want);
         assert!(before, "the binning is recorded before the geometry pass");
+    });
+}
+
+/// The counters' life in a lit frame, on the declarations alone: written by the cull's pass,
+/// which zeroes them, read by the compaction, written again by the binning, which adds the
+/// bins that overflow, and then copied into the region's report, before the geometry pass; a
+/// transition before each. Null runs no stage, so the report it reads back counts no bin; and
+/// a frame with no lighting copies them after the compaction.
+#[test]
+fn the_binning_adds_to_the_counters_between_the_compaction_and_the_report() {
+    run(|ctx| {
+        for lighting in [true, false] {
+            let mut rig = if lighting {
+                lit_rig(six(), 40)
+            } else {
+                let device = six();
+                let stages = g_buffer_stages(&*device);
+                Rig::made(device, every_pipeline, Some(&g_buffer(&stages)))
+            };
+            if lighting {
+                let forty = vec![(vec![light(0.0, 0.5); 40], 1.0)];
+                hand_over(&mut rig, forty, vec![Ok(stats(40, 40, 0, 0))]);
+            }
+            let frame = ok(rig.frame(ctx));
+            let counters = named(&rig.device, "cheddar::counters");
+            let states: Vec<&str> = frame
+                .lines
+                .iter()
+                .filter(|line| line.starts_with(&format!("transition_buffer {counters} ")))
+                .map(|line| {
+                    let to = line.rsplit_once("state: ").expect("a state").1;
+                    to.split_once(',').expect("a queue").0
+                })
+                .collect();
+            let want: &[&str] = if lighting {
+                &["ShaderWrite", "ShaderRead", "ShaderWrite", "CopySource", "ShaderRead"]
+            } else {
+                &["ShaderWrite", "ShaderRead", "CopySource", "ShaderRead"]
+            };
+            assert_eq!(states, want, "lighting {lighting}: {:?}", frame.lines);
+
+            let to = |state: &str| {
+                let state = format!("state: {state}, queue: Graphics }}");
+                frame.lines.iter().rposition(|line| {
+                    line.starts_with(&format!("transition_buffer {counters} "))
+                        && line.ends_with(&state)
+                })
+            };
+            let compaction =
+                frame.find("the compaction", |line| line.starts_with("dispatch_indirect "));
+            let copied = format!("copy_buffer {counters} ");
+            let report = frame.find("the report", |line| line.starts_with(&copied));
+            let geometry = frame.find("the geometry pass", |line| {
+                line.starts_with("begin_render_pass cheddar::geometry ")
+            });
+            let mut order = vec![compaction];
+            if lighting {
+                let pipeline = pipeline(&rig.device.computes(), "cheddar::bin");
+                let bind = format!("bind_compute_pipeline {pipeline}");
+                order.extend([
+                    to("ShaderWrite").expect("the binning's transition"),
+                    frame.find("the binning", |line| *line == bind),
+                ]);
+            }
+            order.extend([to("CopySource").expect("the copy's transition"), report, geometry]);
+            assert!(order.is_sorted(), "lighting {lighting}: {order:?} {:?}", frame.lines);
+
+            rig.open();
+            let read = rig.renderer.cull_report().expect("a report");
+            assert_eq!((read.frame, read.bins_overflowed), (1, 0), "lighting {lighting}");
+        }
     });
 }
 
@@ -508,7 +580,7 @@ fn a_lighting_stage_that_misses_its_row_is_refused_and_nothing_is_made() {
         ("forward fragment: an input", 3, |s| s.inputs = Target::G_BUFFER_MASK),
         ("forward fragment: a workgroup", 3, |s| s.workgroup = Some([1, 1, 1])),
         ("bin: kind", 4, |s| s.stage = ShaderStage::Vertex),
-        ("bin: push bytes", 4, |s| s.push_bytes = shader::LIGHTING_PUSH_BYTES),
+        ("bin: push bytes", 4, |s| s.push_bytes = shader::GEOMETRY_PUSH_BYTES),
         ("bin: no cell size", 4, |s| s.constants.clear()),
         ("bin: axes", 4, |s| s.constants.push(ConstantSlot { id: 1, ty: ConstantType::Uint })),
         ("bin: the cell size a uint", 4, |s| s.constants[0].ty = ConstantType::Uint),
@@ -523,7 +595,7 @@ fn a_lighting_stage_that_misses_its_row_is_refused_and_nothing_is_made() {
         }),
         ("lighting vertex: an output", 5, |s| s.outputs = 1),
         ("lighting fragment: kind", 6, |s| s.stage = ShaderStage::Vertex),
-        ("lighting fragment: push bytes", 6, |s| s.push_bytes = shader::BIN_PUSH_BYTES),
+        ("lighting fragment: push bytes", 6, |s| s.push_bytes = shader::GEOMETRY_PUSH_BYTES),
         ("lighting fragment: no cell size", 6, |s| s.constants.clear()),
         ("lighting fragment: axes", 6, |s| {
             s.constants.push(ConstantSlot { id: 1, ty: ConstantType::Uint });

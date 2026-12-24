@@ -1,7 +1,8 @@
 //! The lit frame on a device (`README.md`, "The G-buffer's proof" and "The lit image's
 //! reference"): the lit image of 16 lights against the reference shaded on the host at pixel
 //! centres, within `LIT_TOLERANCE`, with the bin table read back against `LightRecord::bins`;
-//! the frame with no light; an empty scene's clear; the overflow of a bin; a light and a
+//! the frame with no light; an empty scene's clear; the overflow of a bin, and the report of
+//! the bins that overflowed; a light and a
 //! surface `2^25` cells out; a surface nearer than the first slice's far end; the leaning
 //! quads lit on either face; criterion 1(c)'s reduced scene of 64 instances, emissive and
 //! exact; the plan's memory for the five targets and the depth with no target read back;
@@ -1155,6 +1156,68 @@ fn a_bin_of_40_lights_lights_by_the_first_31() {
         assert!(read.bins.iter().any(|bin| bin.count == 40), "a bin of 40");
         let (worst, compared) = compare("40 lights", &read.pixels, &want, LIT_TOLERANCE);
         eprintln!("40 lights: the largest difference {worst} at {compared} compared pixels");
+        rig.finish();
+    });
+}
+
+/// The report of the bins past what one holds, in one frame after another on one renderer:
+/// forty lights in one bin are one, 31 are none and 32 are one, sixty-four are one still, no
+/// light is none, and forty lights that reach many bins are each of those bins. Each frame's
+/// report is of that frame and equals what its bin table counts, whatever the frame before
+/// it overflowed; the frames alternate the renderer's two regions.
+#[test]
+#[ignore = "needs a GPU; run by `cargo xtask gpu`"]
+fn each_frame_reports_its_own_bins_past_31_lights() {
+    run("each_frame_reports_its_own_bins_past_31_lights", |ctx, _, rig| {
+        let view = ViewData::orbit(pivot(0), 0.0, 0.0, BOOM, PROJECTION, EXTENT, RANGE);
+        // The centre of the bin right of and above the target's centre, five metres from the
+        // eye, where a bin is a quarter of a metre across.
+        let half = 5.0 * f64::from(PROJECTION.fov_y / 2.0).tan();
+        let aspect = f64::from(EXTENT.width) / f64::from(EXTENT.height);
+        let across = half * aspect / f64::from(LightBin::COLUMNS);
+        let centre = [across, half / f64::from(LightBin::ROWS), f64::from(BOOM) - 5.0];
+        let lights = |count: usize, range: f64| -> Vec<PlacedLight> {
+            vec![light_at(centre, 0, point([1.0, 0.9, 0.8], 0.1, range)); count]
+        };
+        const ONE: f64 = 0.05;
+        const MANY: f64 = 1.5;
+        let reached = |range: f64| -> u32 {
+            let [record] = records(&lights(1, range)).try_into().expect("one record");
+            (0..LightBin::COUNT).filter(|&bin| record.bins(&view, bin)).count() as u32
+        };
+        assert_eq!(reached(ONE), 1, "a light inside one bin");
+        let many = reached(MANY);
+        assert!(many > 1, "a light in many bins");
+
+        let mut rig = lit_rig(ctx, rig, &SCENE[..1], 0, None);
+        rig.open();
+        let before = rig.renderer.cull_report().expect("a report").frame;
+        let frames = [
+            (40, ONE, 1),
+            (31, ONE, 0),
+            (32, ONE, 1),
+            (31, ONE, 0),
+            (64, ONE, 1),
+            (0, ONE, 0),
+            (40, MANY, many),
+            (40, ONE, 1),
+            (31, MANY, 0),
+            (32, MANY, many),
+        ];
+        for (at, (count, range, want)) in (1..).zip(frames) {
+            let what = format!("frame {at}, {count} lights of range {range}");
+            let lights = lights(count, range);
+            let records = records(&lights);
+            assert_eq!(records.len(), count, "{what}");
+            rig.set = Some(Set { lights, ambient: [0.0; 3], exposure: 1.0 });
+            let read = rig.frame(ctx, pivot(0), true);
+            check_bins(&what, &read.bins, &view, &records);
+            let past = read.bins.iter().filter(|bin| bin.count > LightBin::LIGHTS).count();
+            rig.open();
+            let report = rig.renderer.cull_report().expect("a report");
+            assert_eq!(report.frame, before + at, "{what}: the report is the frame's");
+            assert_eq!((report.bins_overflowed, past as u32), (want, want), "{what}");
+        }
         rig.finish();
     });
 }

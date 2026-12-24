@@ -629,10 +629,11 @@ impl Renderer {
         report
     }
 
-    /// The counters of the latest frame whose cull has been read back:
-    /// [`open`](Self::open) reads a region's report once the region's point is reached,
-    /// so the report is of a frame at least one behind the frame being prepared. `None`
-    /// until one has been read, and on a renderer with no cull.
+    /// The counters of the latest frame whose cull has been read back, with the light bins
+    /// that frame overflowed: [`open`](Self::open) reads a region's report once the region's
+    /// point is reached, so the report is of a frame at least one behind the frame being
+    /// prepared. `None` until one has been read, and on a renderer with no cull. Where one
+    /// `open` finds two regions' points reached, the earlier's report is replaced unseen.
     #[must_use]
     pub fn cull_report(&self) -> Option<CullReport> {
         self.scene.as_deref()?.cull_report()
