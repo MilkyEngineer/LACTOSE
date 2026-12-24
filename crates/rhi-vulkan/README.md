@@ -370,14 +370,14 @@ so a frame read in the bracket for a criterion is read with those rounds beside 
 says that no round was more than 3 ms short and no more: a driver short by less in every round
 holds, so the most it was short is read beside the budget. Neither M1 driver passes both. MoltenVK
 held every dispatch and read some render passes in 0.05 to 0.2 ms of their 100: 2 of 64 under the
-gate's validators, and with none 6, 7, 8 and 12 of 64 in four runs, the last the recorded hold's.
-Those are the old band's counts, before the 3 ms. Judged with it, and with no validator, on 23
-December 2026: at a load of 3.8 MoltenVK held the dispatch, at most 1.75 ms short, and failed 7
-render passes of 64; at 9 to 10 it failed 47, of which 45 read 9.5 to 12.4 ms short, which the band
-takes, and 9 dispatches that read their 100 ms on the GPU while the host was 3.4 to 11.6 ms late.
-KosmicKrisp held the render pass in both runs, at most 1.3 ms short. Under the gate's validators, at
-a load of 8 to 10, MoltenVK's rounds of both works were 3 to 5 ms short in 48 and 49 of 64, so a
-verdict beside a gate says nothing of the driver. A verdict is therefore one of a machine with
+validators `cargo xtask gpu` sets for it, and with none 6, 7, 8 and 12 of 64 in four runs, the last
+the recorded hold's. Those are the old band's counts, before the 3 ms. Judged with it, and with no
+validator, on 23 December 2026: at a load of 3.8 MoltenVK held the dispatch, at most 1.75 ms short,
+and failed 7 render passes of 64; at 9 to 10 it failed 47, of which 45 read 9.5 to 12.4 ms short,
+which the band takes, and 9 dispatches that read their 100 ms on the GPU while the host was 3.4 to
+11.6 ms late. KosmicKrisp held the render pass in both runs, at most 1.3 ms short. Under the
+validators `cargo xtask gpu` sets, at a load of 8 to 10, MoltenVK's rounds of both works were 3 to
+5 ms short in 48 and 49 of 64, so a verdict beside a gate says nothing of the driver. A verdict is therefore one of a machine with
 nothing else running, and is taken again where the rounds outside read the GPU's time as the others
 do and the host alone was late. A late host sends a driver to the bracket, which overstates a frame
 where its own rounds read right, as both M1 drivers' did, and it lets no short reading pass. At 16
@@ -396,7 +396,7 @@ large target weakens the band's catch of MoltenVK's latch with the second timest
 encoder: without Metal's validation, at 256 x 256 it latched at about a quarter of the pass and
 failed every run, and at 1024 x 1024 it reads mostly 0.85 to 0.99 of the host's time, with
 sporadic early latches, and failed the band in 3 of 5 runs; with Metal's API and shader validation
-on, as the gate's MoltenVK step runs, even 256 x 256 showed no quarter latch in 2 runs. Fixed at
+on, as `cargo xtask gpu --driver moltenvk` runs, even 256 x 256 showed no quarter latch in 2 runs. Fixed at
 about 21 ms on the M1, the pass ran in 4.3 to 7.5 ms on the desktop's RX 9060 XT under
 GPU-assisted validation, and with a band the first and slowest round set the fastest fell under
 it. The pair then reads the work with the queue's handoffs between the three submits, about 0.4 ms
@@ -439,8 +439,9 @@ nothing pending it tears down as any last holder does.
 Every test that makes a device is ignored by a plain run, which may have no driver;
 `cargo xtask gpu` runs each ignored test of the library's `canary` and `swapchain` modules and of the
 `integration` binary in a process of its own, under the pinned Khronos validation layer, by
-decision 5.10's rule (`tools/xtask/README.md`, "GPU runs"). On the M1 the gate is both
-drivers: MoltenVK under Metal API and shader validation as well, and KosmicKrisp without.
+decision 5.10's rule (`tools/xtask/README.md`, "GPU runs"). On the M1 the gate is KosmicKrisp,
+without Metal's validators. MoltenVK, under Metal API and shader validation as well, is run by
+hand before the merge of a change to this crate (D154).
 
 - `tests/conformance.rs`: every case of `lactose-rhi-api`'s suite, one test each, on the
   driver the loader finds. A case of a check null alone makes, a case that needs a device
@@ -624,8 +625,9 @@ drivers: MoltenVK under Metal API and shader validation as well, and KosmicKrisp
 ## Records
 
 The runs on the M1 (macOS 27.2.1, Vulkan SDK 1.4.363.1), each by `cargo xtask gpu` with every
-message counted; the first two are the gate, which fails on a failure of either. Under `system` the loader's first device is MoltenVK's, and the run is
-MoltenVK's; both drivers name the device `Apple M1`, so `--adapter` cannot choose between them.
+message counted; the first two were the gate, a failure of either failing it, until MoltenVK left
+it on 24 December 2026 (D154). Under `system` the loader's first device is MoltenVK's, and the run
+is MoltenVK's; both drivers name the device `Apple M1`, so `--adapter` cannot choose between them.
 
 | Driver | Passed | Skipped | Failed |
 |---|---|---|---|

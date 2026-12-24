@@ -118,7 +118,7 @@ sections named beside it; the bodies are `scene-impl`'s, `cull`'s, `skin`'s, `co
 | `InstancePlace`, `InstanceTurn`, `SceneInstance`, `DrawnInstance`, `TagEntry` | The instance record, split: the 64-byte line the cull reads, the rotations, and the base; the scatter's rule and the vertex stage's over them as functions of the host; a tag batch's entry ("The scene", "The swap") |
 | `MeshRecord`, `LevelRecord`, `PartRecord`, `ClusterRecord`, `MaterialRecord`, `Vertex`, `SkinVertex` | The tables' records and the pools' elements, in the bytes the shaders read ("The scene's shader interface") |
 | `ViewData`, `CullMargin` | What the latch writes for the cull beside the camera; `orbit`, the one statement of how it is computed; `cull`, the cull's rule for one instance; `margin`, the bound on that rule's 32-bit error, one for each plane and one for the distance ("The cull", "The margin") |
-| `DrawEntry`, `PipelineRange`, `CullCounts`, `CullReport`, `CullBuffers` | What the cull leaves: an entry for each surviving cluster, with the index form `DrawEntry::index`; a pipeline's range of the compacted buffer; the counters, with the overflow rule as functions of them; the latest report; the outputs as the device's buffers, for a test's canary ("The cull's outputs") |
+| `DrawEntry`, `PipelineRange`, `CullCounts`, `CullReport`, `CullBuffers` | What the cull leaves: an entry for each surviving cluster, with the index form `DrawEntry::index`; a pipeline's range of the compacted buffer; the counters, with the overflow rule as functions of them; the latest report, with the light bins its frame overflowed; the outputs as the device's buffers, for a test's canary ("The cull's outputs") |
 | `BoneTransform` | One bone of a palette; with `SkinVertex::apply`, the pre-pass's rule ("Skinning") |
 | `SceneFrame`, `CullFrame` | What a `declare` added for the scene and for the cull, by ids |
 | `SceneStats`, `MemoryReport`, `Pool`, `PoolUse` | What the scene did, in counts; the renderer's memory by pool and by class ("The memory report") |
@@ -346,7 +346,7 @@ queue, with `last` `ShaderRead` there, in every frame, which keeps its bytes (gr
 | The skinning pre-pass, `SceneFrame::skin`, where the renderer has the stage | compute | One dispatch for each palette skinned this frame, each split as above; none needs a barrier before the next, and the RHI orders them as it does any pass's (rhi-api, "States"); a frame with none records no dispatch ("Skinning") |
 | The cull, `CullFrame::cull`, where the renderer has the stages | compute | The reset, one group; the cull over the dynamic slots `[0, SlotTable::extent)` and over the static slots from `D` to the end of the highest run held, each split as above; the finish, one group ("The cull's outputs") |
 | The compaction, `CullFrame::compact` | compute | One `dispatch_indirect` over the counts the finish wrote |
-| The report, `CullFrame::reported` | copy | The counters into the region's report buffer, a `Readback` buffer the frame leaves in `HostRead` |
+| The report, `CullFrame::reported` | copy | The counters into the region's report buffer, a `Readback` buffer the frame leaves in `HostRead`. With the lighting it comes after the binning, which adds to the counters ("A frame with a G-buffer") |
 | The triangle pass, `DeclaredFrame::triangles` | render | As "The triangle pass", over the place and turn streams. Without the cull's stages it draws `D + h` instances, `h` the end of the highest static run held, so every `LIVE` slot draws its triangle; `h` is zero and the count is `SlotTable::extent` while no block is held. With them it is the same pass, of a renderer `with_scene` made: the cull's outputs are written and nothing draws them. A renderer `with_g_buffer` made has no triangle pass, and this id names its geometry pass ("A frame with a G-buffer") |
 | Each provider's passes | | As "Features" |
 
@@ -428,8 +428,10 @@ and set of providers:
 
 | Pass | Kind | Records |
 |---|---|---|
-| The scatter, the arrivals, the skinning pre-pass, the cull, the compaction, the report | | As "A frame with a scene" |
-| The binning, `LightingFrame::bin`, where the renderer has the lighting | compute | One dispatch of `(LightBin::COUNT / shader::BIN_GROUP, 1, 1)` groups, 216, over the frame's records ("The bins") |
+| The scatter, the arrivals, the skinning pre-pass, the cull, the compaction | | As "A frame with a scene" |
+| The passes a provider's `RenderFeature::geometry` declares | | As "Features" |
+| The binning, `LightingFrame::bin`, where the renderer has the lighting | compute | One dispatch of `(LightBin::COUNT / shader::BIN_GROUP, 1, 1)` groups, 216, over the frame's records ("The bins"); it adds the bins that overflow to the cull's counters |
+| The report, `CullFrame::reported` | copy | As "A frame with a scene", after the counters' last writer |
 | The geometry pass, `GBufferFrame::geometry`, which is `DeclaredFrame::triangles` | render | One indexed indirect draw for each pipeline; each provider's draws; with the lighting, the local read and the lighting's one draw; after it, a forward pipeline's draws, of which milestone 3 has none ("The geometry pass") |
 | Each provider's passes | | As "Features" |
 
@@ -1556,7 +1558,7 @@ makes, for nothing a frame reads.
 
 | Output | Size | Written by | Read by |
 |---|---|---|---|
-| The counters | `CullCounts::BYTES` | The reset, zero; the cull's atomic adds | The finish, the compaction, the report copy |
+| The counters | `CullCounts::BYTES` | The reset, zero; the cull's atomic adds; with the lighting, the binning's | The finish, the compaction, the report copy |
 | The entry table | `DrawEntry::BYTES` for each of `SceneDesc::entries`, and one entry more that no stage writes, so that a table of no entries is a buffer | The cull | The compaction; the vertex stage |
 | The arguments | `CullCounts::ARGUMENT_BYTES` | The finish | The compaction's `dispatch_indirect`; each pipeline's `draw_indexed_indirect` |
 | The compacted buffer | Four bytes for each index: three for each triangle of each pipeline's `SceneDesc::triangles`, the ranges end to end as `PipelineRange::table` gives them | The compaction | The index fetch of each pipeline's draw |
@@ -1621,7 +1623,10 @@ makes, for nothing a frame reads.
   reads a region's report when the region's point is reached, into `cull_report`, and
   adds a frame that dropped anything to `SceneStats::overflow_frames`,
   `triangles_dropped` and `clusters_dropped`, and to the `refused` of `Pool::Entries` and
-  of `MemoryReport::compacted`. A torn frame leaves no report.
+  of `MemoryReport::compacted`. A torn frame leaves no report. The report also carries the
+  frame's light bins past 31 lights, `CullReport::bins_overflowed` ("The bins"), which are
+  no overflow of the cull's and are in none of those counts: a frame with any is counted in
+  `SceneStats::bin_overflow_frames`.
 - **The canary** (decision 5.6). `cull_buffers` names the outputs as the device's
   buffers so that `cull`'s test fills them in a frame of its own, then reads a frame of
   the renderer's: below `3 * drawn` no index is the canary, and at or above it every
@@ -1629,7 +1634,8 @@ makes, for nothing a frame reads.
 
 ### The cull chain's hazards
 
-Decision 5.5 gives seven and leaves the list to the facade. The chain has sixteen. Each is
+Decision 5.5 gives seven and leaves the list to the facade. The chain has eighteen, the last
+two the binning's ("The bins"). Each is
 ordered by a declaration, from which the graph records the transition (graph,
 "Transitions and store actions"), or by rhi-api's barrier between two dispatches of one
 pass ("States"); every buffer is reached through a pushed address, which no validator
@@ -1642,7 +1648,8 @@ Rows 1, 2 and 16 are one encoder line, rhi-api's barrier between two dispatches 
 pass, so one build, run once for each row and told apart by which producer lags: the
 reset, the cull or the scatter's vacate. Rows 6 and 8 are one Vulkan transition, so one
 build: the arguments go to `Indirect` before the compaction and stay there through the
-geometry pass. So the sixteen rows are thirteen builds, one for each barrier dropped.
+geometry pass. So the first sixteen rows are thirteen builds, one for each barrier dropped,
+and rows 17 and 18 are one each.
 
 The last column says where each mutant can fail. *Lag* is a run of `cargo xtask gpu` on
 the desktop or the laptop with the producer made to lag. *Null* is a refusal of
@@ -1675,8 +1682,10 @@ milestone 2, so rows 1, 2 and 16 may fail there too; that is a record, not the p
 | 12 | The arrivals' copies into the vertex and the skin pools | The pre-pass's reads | Copy destinations of the arrivals, then `ShaderRead` in the pre-pass | Null: the same test as row 9's, the arrivals' copies into both pools and their transitions to `ShaderRead` before the pre-pass's dispatch. The M1, native Metal: `device::skin::a_mesh_is_skinned_in_the_frame_it_arrives`, each mesh skinned within the bound in the frame whose arrivals make it resident. Owed, the desktop: the transition dropped, against that test, in row 9's run. Otherwise review: a copy cannot be made to lag, and the output's import opens before the pre-pass |
 | 13 | The arrivals' copies into the material and the cluster tables | The geometry pass's vertex and fragment reads | Copy destinations of the arrivals, then `ShaderRead` in the geometry pass | Review: the chain. Row 4's copy-to-cull transitions, and the cull pass's other imports from `Undefined`, keep an execution dependency after every copy, and the cull's pass is before the geometry pass's, so the mutant drops a memory dependency alone (milestone 2's precedent); and a copy cannot be made to lag |
 | 14 | A texture's copy | Fragment sampling through the heap | The image's closing transition in the arrivals pass, `CopyDestination` to `SampledRead`; on native Metal the slot's image made resident by each encoder that declares the slot (D45) | Null, where the closing state is left out: `heap-layout` at the first draw that declares the slot. The dropped barrier, review: it is an image layout transition, which milestone 2's precedent, of buffer memory dependencies, does not cover, so it is held by review alone. The M1 cannot catch it dropped: reviewer-gpu's mutant of `scene-impl`, the transition removed from the encoder, passed the texture test under MoltenVK with core, synchronisation and Metal's validation, under KosmicKrisp with core and synchronisation, and under KosmicKrisp with GPU-AV, core off and on. The desktop sitting checks it |
-| 15 | The cull's counters | The report's copy, then the host's read at `open` | The counters, `ShaderWrite` then `CopySource`; the report buffer, copy destination then `HostRead`, read once the region's point is reached | Null, where the report is left outside `HostRead` or read before its point (`read_buffer`, `state` or `pending`). The counters' barrier, review: the report buffer's import opens before the report's pass |
+| 15 | The cull's counters | The report's copy, then the host's read at `open` | The counters, `ShaderWrite` then `CopySource`, or in a lit frame rows 17 and 18; the report buffer, copy destination then `HostRead`, read once the region's point is reached | Null, where the report is left outside `HostRead` or read before its point (`read_buffer`, `state` or `pending`). The counters' barrier, review: the report buffer's import opens before the report's pass |
 | 16 | The scatter's earlier dispatches: the first frame's vacate over every slot, the placements, the tags | Its later dispatches over the same lines | The barrier between two dispatches of the scatter's pass | Lag, in the vacate: a dynamic instance placed in the first frame reads back without `LIVE` |
+| 17 | The reset's zero of the bins' word, and the compaction's read of the counters | The binning's atomic adds | The zero: row 1's barrier, after the reset, whose second scope is every later dispatch's reads and writes. The read: the counters, `ShaderRead` in the compaction's pass and `ShaderWrite` in the binning's. On native Metal, for both, its hazard tracking of a tracked buffer each encoder declares | Review: the compaction reads other words than the binning adds to, and the zero is row 1's barrier's, which this row's mutant leaves. The compaction's transition would not do for the zero: it is to `ShaderRead`, which makes a write visible to reads alone, and an atomic add writes too |
+| 18 | The binning's atomic adds | The report's copy | The counters, `ShaderWrite` in the binning's pass, then `CopySource` | KosmicKrisp: the whole call dropped, this transition and the report's import, and no overflowed bin is read back. This transition alone dropped is row 15's case |
 
 **On the M1** (lane `cull`), under KosmicKrisp with the Khronos layer's core and
 synchronisation validation, row 16 is caught and rows 1 and 2 are not told apart. The
@@ -1693,6 +1702,28 @@ shown. Every control passes, judged on its mutants' named tests and the canaries
 validators say nothing in any run. The lagged rows' proof stays the desktop's and the
 laptop's (`tools/xtask/barrier-mutations.py`, `--run hazard-<row>`, which reads NOT BITTEN
 where the named test's process left no mark).
+
+**Rows 17 and 18 on the M1** (lane `bin-report`), by
+`device::lighting::each_frame_reports_its_own_bins_past_31_lights` with and without the
+binning made to lag, under each driver's validators as `cargo xtask gpu` sets them. No one
+driver sees every fault:
+
+| Taken away | Native Metal | KosmicKrisp | MoltenVK |
+|---|---|---|---|
+| The binning's declaration of the counters | Refused, `InvalidData` naming the pass | The same | The same |
+| Its `Write`, declared `Read` in its place | **Caught**: no bin is reported, and shader validation names the store to a buffer resident read-only | Missed | Missed |
+| Row 18's call of transitions | No transition to drop | **Caught**: no bin is reported, lagged or not | Missed |
+| Row 18's transition alone | The same | Missed, by the report's import beside it | Missed |
+| Row 17's call, and its transition alone | The same | Missed, as reviewed | Missed |
+
+A `Read` in place of the `Write` is also caught on null, by the transitions
+`the_binning_adds_to_the_counters_between_the_compaction_and_the_report` lists.
+
+Every cell is of patched builds of that one test, not of the script. Two of the rows are also
+runs of `tools/xtask/barrier-mutations.py`, the two that drop a whole call: `hazard-17`, row
+17's, and `hazard-18`, row 18's, each with the binning lagging. The change's GPU review ran
+both through the script, under KosmicKrisp alone: `hazard-17` missed, `hazard-18` caught at a
+count of 0 for 1, and their control passes.
 
 On native Metal hazard 10 rests on Metal's hazard tracking, not on a transition: every
 buffer of the scene is a tracked buffer, declared by each encoder that reaches it
@@ -2097,7 +2128,7 @@ pass's imageblock on a tile-based GPU, plus the depth.
 | Target | Format | Bytes | Holds | Why this format |
 |---|---|---|---|---|
 | 1, `Base` | `Rgba8Srgb` | 4 | The base colour in red, green and blue; the occlusion in alpha | A base colour is authored in eight bits through the sRGB function, and a target of that function keeps it in four bytes with no loss a texture did not have. Alpha is linear on every device |
-| 2, `Normal` | `Rgba8Unorm` | 4 | The shading normal, octahedral, as the four bytes of one word: `x` in bits 0 to 15, `y` in bits 16 to 31; red holds bits 0 to 7, green 8 to 15, blue 16 to 23 and alpha 24 to 31 | Sixteen bits a coordinate bounds the normal's error near `3e-5`, where eight bits a coordinate band a smooth highlight. The word is held as four bytes and not as `R32Uint`: MoltenVK 1.4.2 warns that blending is enabled on every pipeline with an integer attachment, though none is, and the suite and the gate fail on a driver's warning. The bytes are written and read by a rule that neither a rounding to nearest nor a truncation enters, below |
+| 2, `Normal` | `Rgba8Unorm` | 4 | The shading normal, octahedral, as the four bytes of one word: `x` in bits 0 to 15, `y` in bits 16 to 31; red holds bits 0 to 7, green 8 to 15, blue 16 to 23 and alpha 24 to 31 | Sixteen bits a coordinate bounds the normal's error near `3e-5`, where eight bits a coordinate band a smooth highlight. The word is held as four bytes and not as `R32Uint`: MoltenVK 1.4.2 warns that blending is enabled on every pipeline with an integer attachment, though none is, and the suite and `cargo xtask gpu` fail on a driver's warning. The bytes are written and read by a rule that neither a rounding to nearest nor a truncation enters, below |
 | 3, `Emissive` | `Rgba16Float` | 8 | The emissive radiance in red, green and blue; the roughness in alpha | Radiance has no upper bound an eight-bit channel holds. The roughness, squared twice by the model, takes the precision the fourth channel has |
 | 4, `Motion` | `Rgba16Float` | 8 | The motion in red and green; the metallic factor in blue; the shading model in alpha | A motion is signed and is read to a fraction of a pixel: a half float holds a sixteenth of a pixel at 2560 across for a motion under 64 pixels. Its two free channels spare a sixth target |
 | 5, `Distance` | `R32Float` | 4 | The clip position's `w`: the distance from the eye along the view's forward axis, in metres. Zero where no surface was drawn | A local read reaches colour attachments and never the depth, so the position is rebuilt from a colour target; 32 bits hold the `w` the vertex stage computed |
@@ -2430,9 +2461,10 @@ latch (architecture section 12.5): the binning is a compute pass that reads the 
   bin. An invocation walks the frame's records in order, tests each by
   `LightRecord::bins`, writes the index of each light listed while fewer than
   `LightBin::LIGHTS` are, and writes the count of all listed. So a bin's indices ascend,
-  no two invocations write one word, and the pass has no atomic and no order of its own.
-  The words of a bin from `min(count, 31)` on are not written and hold whatever an
-  earlier frame left.
+  and no two invocations write one word of the table. The words of a bin from
+  `min(count, 31)` on are not written and hold whatever an earlier frame left. The one word
+  two invocations reach is the count of the bins that overflowed (below), by an atomic add
+  whose order nothing depends on.
 - **The rule**, `LightRecord::bins`, tests the light's sphere, of its range, against each
   of the bin's six planes in turn, with no division by a computed value and no square
   root. A light is listed in every bin its sphere reaches and in some it does not, at a
@@ -2459,12 +2491,43 @@ latch (architecture section 12.5): the binning is a compute pass that reads the 
     square of it of zero and has no slope. This is why the window is the one it is.
   - **Overflow.** A bin the rule lists more than 31 lights in lights its pixels by the
     first 31 in the records' order and not by the rest. Its count says so:
-    `LightBin::count` above `LightBin::LIGHTS`. That is the overflow's count and there is
-    no other; a caller reads the table back through `LightingFrame::bins` by a copy pass
-    of its own, as `measure-m3` does for the frame under 256 lights. A bin's 31 is the
-    record's layout, 128 bytes, and no capacity chosen at load: no file can move it, so
-    decision 5.14 asks no counter of it, where it asks one of `GBufferDesc::lights`
-    ("Lights").
+    `LightBin::count` above `LightBin::LIGHTS`. How many bins of a frame did is reported
+    (below); which, and by how much, is the table's to say, which a caller reads back
+    through `LightingFrame::bins` by a copy pass of its own, as `measure-m3` does for the
+    frame under 256 lights. A bin's 31 is the record's layout, 128 bytes, and no capacity
+    chosen at load: no file can move it, so no pool of the memory report has it, where
+    `GBufferDesc::lights` has one ("Lights").
+- **The bins that overflowed are reported**, as `CullReport::bins_overflowed`, which D194
+  asks for. An invocation that lists more than 31 lights adds one, atomically, to a word of
+  the cull's counters (byte 136), so a bin counts once a frame whatever its lights past 31.
+  - *Whose bins.* One frame's, of its one view. The cull's reset, the first dispatch of the
+    cull's pass, zeroes the word with the other counters in every frame, whatever the frame
+    before it left, and each frame copies its own counters to its own region's report. So
+    no two frames add into one another, nor do two regions. A frame of two views, which
+    this crate does not have, would add both views' bins into one count unless each had
+    counters of its own.
+  - *When it is read.* `open` reads it with the cull's counters, once the region's point is
+    reached, with no wait of its own. It is then of a frame one to `RendererDesc::regions`
+    behind the frame being prepared. `cull_report` is the latest report, so where one `open`
+    finds two regions reached the earlier frame's count is not seen. On a renderer without
+    the lighting, and on null, which runs no stage, it is zero.
+  - *What is kept.* `SceneStats::bin_overflow_frames` counts the frames, not the bins, that
+    overflowed one since the renderer was made. It is added to where each region's report is
+    read, so an `open` that finds two counts both, and an overflow of one frame that no
+    caller polled for is still told: `lactose-app-client` logs `scene_stats` as its frames
+    end. The bins themselves have no sum, since the same bin past 31 in each of a thousand
+    frames would be a thousand.
+  - *Its order.* The binning declares the counters written, after the compaction's read and
+    before the report's copy, so the graph records the barriers ("The cull chain's hazards",
+    rows 17 and 18) and the renderer writes none. Among the adds none is needed either: each
+    is atomic, on one word, and nothing in the pass reads the sum. Slang emits it relaxed on
+    both backends: `atomic_fetch_add_explicit` with `memory_order_relaxed` in the MSL, and
+    `OpAtomicIAdd` of device scope with no memory semantics in the SPIR-V. So the add makes
+    nothing visible by itself. On Vulkan the transition to `CopySource` makes the sum visible
+    to the copy; on native Metal the hazard tracking of the counters does, a tracked buffer
+    that each encoder declares.
+  - *Its cost* is one atomic add for each bin that overflows, in a dispatch the frame has. It
+    takes no pass, no pipeline and no buffer.
 - **Its cost** is `LightBin::COUNT` times the frame's records in sphere tests: 3.5 million
   at 256 lights. The grid is coarser across the target than the plan's sketch, which
   binned by 16-pixel tiles, and has depth where the sketch had none; `lighting` reports the
@@ -2701,7 +2764,8 @@ surface that is lit with the scene: terrain first.
   region is open and read by the device in the frame it is sealed for, as the ring is
   ("Regions"). The bin table is written by the binning's pass and read by the geometry
   pass of the same frame, which the graph orders by the table's transition from
-  `ShaderWrite` to `ShaderRead` between the two.
+  `ShaderWrite` to `ShaderRead` between the two. The binning also adds to the cull's
+  counters, which the frame's report copy then reads, ordered the same way.
 - **The bin table is one buffer for every frame**, as the cull's outputs are, and the
   order in which frames are submitted orders nothing a device executes. The next
   frame's writes come after this frame's reads by the table's import: in every frame it
@@ -2748,7 +2812,8 @@ surface that is lit with the scene: terrain first.
 - What does not fit is a value and a count: a light beyond the frame's capacity is
   `LightStats::dropped`, and is counted in `Pool::Lights`' `refused` and in
   `SceneStats::lights_dropped`; a light handed over with no region open is `dropped`
-  and in neither of those two; a light beyond a bin's is in the bin's count.
+  and in neither of those two; a light beyond a bin's is in the bin's count, the bin in
+  `CullReport::bins_overflowed` and the frame in `SceneStats::bin_overflow_frames`.
 - A light is never an error: one that lights nothing is `unlit`.
 - `declare` and `latch` return for the G-buffer only what they return already.
 
@@ -2892,7 +2957,7 @@ assertions of `src/lib.rs` and `tests/scene_values.rs` hold each size.
 | `SkinVertex` | `uint joints` (0), `uint weights` (4): four bytes each, influence `i` in bits `8 * i` to `8 * i + 7` | 8 |
 | `BoneTransform` | `float rows[12]` (0), row by row | 48 |
 | `ViewData` | `CameraData` (0), `float eye[3]` (80), `float lod_scale` (92), `float planes[24]` (96), plane by plane, `float range` (192), `uint reserved[3]` (196) | 208 |
-| `CullCounts` | `uint reserved[16]` (0), `uint unplaced[16]` (64), `uint entries` (128), `uint instances` (132), `uint zero[2]` (136) | 144 |
+| `CullCounts` | `uint reserved[16]` (0), `uint unplaced[16]` (64), `uint entries` (128), `uint instances` (132), `uint bins_overflowed` (136), the binning's, which the host reads as `CullReport::bins_overflowed`, `uint zero` (140) | 144 |
 | The arguments | `uint groups[3]` (0), `uint zero` (12), then sixteen `IndexedIndirectArgs`, five `uint` each (16) | 336 |
 | The index pool | `uint` words: local index `i` of the pool is byte `i & 3` of word `i >> 2`, the low byte first | 4 |
 
@@ -2900,14 +2965,14 @@ assertions of `src/lib.rs` and `tests/scene_values.rs` hold each size.
   four `uint` and reinterprets: an index says which kind it is, never a tag in the record.
 - A mesh's index bytes are rounded up to four, and `SceneDesc::index_bytes` is a multiple
   of four, so that the word read is always the pool's.
-- The counters are added to with atomic operations on a `uint` reached through the
-  pushed address, and a group's sums are in workgroup-shared memory. `cull`'s shaders
-  consume every atomic's result: Slang 2026.20 binds a discarded one, in its MSL, to a
-  variable nothing reads, which the cook's `metal -Werror` refuses (`reviewer-gpu`'s
-  probe), and the cook's flags stay as they are. `cull`'s first cook shows that Slang
-  emits both for SPIR-V and for Metal from a pointer into a physical storage buffer, its
-  SPIR-V valid under `spirv-val` for Vulkan 1.2 and 1.3, with and without scalar block
-  layout ("The scene's calls").
+- The counters are added to with atomic operations on a `uint` reached through the pushed
+  address, and a group's sums are in workgroup-shared memory. `cull`'s shaders and the
+  binning consume every atomic's result: Slang 2026.20 binds a discarded one, in its MSL, to
+  a variable nothing reads, which the cook's `metal -Werror` refuses (`reviewer-gpu`'s
+  probe), and the cook's flags stay as they are. `cull`'s first cook shows that Slang emits
+  both for SPIR-V and for Metal from a pointer into a physical storage buffer, its SPIR-V
+  valid under `spirv-val` for Vulkan 1.2 and 1.3, with and without scalar block layout ("The
+  scene's calls").
 - No word of workgroup memory that a group reads after a barrier is written again before
   another barrier. Slang 2026.20's MSL moves a read of workgroup memory past the barrier
   that follows it, where its SPIR-V keeps the order, so on native Metal such a read can
@@ -2988,7 +3053,7 @@ interface" has it under "Metal's buffer index". A pipeline's block is its stages
 |---|---|
 | `GEOMETRY_PUSH_BYTES`, 64 | The head, as "The scene's shader interface" gives it. Both stages of the G-buffer and depth-only pass types declare it whole, and the forward's vertex stage |
 | `FORWARD_PUSH_BYTES`, 88 | The head. 64: the region's light buffer. 72: the bin table. 80: the target's width. 84: its height, each a `u32` |
-| `BIN_PUSH_BYTES`, 24 | 0: the view. 8: the region's light buffer. 16: the bin table, written |
+| `BIN_PUSH_BYTES`, 32 | 0: the view. 8: the region's light buffer. 16: the bin table, written. 24: the cull's counters, added to |
 | `LIGHTING_PUSH_BYTES`, 32 | 0: the view. 8: the region's light buffer. 16: the bin table. 24: the target's width. 28: its height, each a `u32` |
 
 **Records.** Each is stated once: the host's type gives the bytes and a shader declares it
@@ -3055,7 +3120,8 @@ here.
 **What a stage may not do.** No stage of these reads `SV_VertexID` or `SV_InstanceID`
 (rhi-api). No stage but a fragment stage of the three pass types uses the heap. The
 lighting's fragment stage and the binning read no `MaterialRecord`, no vertex and no
-instance. No stage writes a buffer but the binning, which writes the bin table alone.
+instance. No stage writes a buffer but the binning, which writes the bin table and adds to
+one word of the cull's counters.
 
 **For the G-buffer's sketch.** What `reviewer-gpu` changes in the milestone 3 plan's sketch
 (`frame.metal`) to hold this interface:
@@ -3256,8 +3322,8 @@ checked in either: this pass through rhi-api, at 64 by 64, on the M1's three bac
   five memoryless exactly on native Metal. It found the two things this facade's first
   fix round took: a one-channel input compiles to SPIR-V a validator refuses ("The
   G-buffer's shader interface"), and an integer target makes MoltenVK 1.4.2 warn that
-  blending is enabled on every pipeline that has one, on which the suite and the gate
-  fail ("The G-buffer"). It ran the normal as `R32Uint`. The review of the first fix
+  blending is enabled on every pipeline that has one, on which the suite and `cargo xtask
+  gpu` fail ("The G-buffer"). It ran the normal as `R32Uint`. The review of the first fix
   round ran the probe again on the M1 with the `Rgba8Unorm` target and its write rule,
   each byte at all of its 256 values: the normal exact on native Metal, under MoltenVK
   1.4.2 and under KosmicKrisp (SDK 1.4.363.1), the five inputs exact on all three, and
@@ -3394,13 +3460,6 @@ point here.
   refuses every surface but zero. A second model is not built, and that decision does
   not rule on one ("The standard surface").
 - **A tangent in the vertex.** "The standard surface".
-- **A count of the bins that overflowed, in a report.** A bin's own count word says it,
-  and a caller reads the table back ("The bins"). A report beside the cull's is a
-  counter the binning would add to atomically and a word of the region's report buffer.
-  A bin's 31 is the record's layout and no capacity of decision 5.14, so no counter is
-  owed: `measure-m3` records the largest count a bin holds under 256 lights and how many
-  bins hold more than 31, and since a bin held up to 160 the next plan asks for the report
-  (D194).
 - **A validator in the cook.** A module a validator refuses cooks clean today ("The
   G-buffer's shader interface"); whether the cook runs one is a row of the verification
   list and no lane's of milestone 3.
@@ -3582,7 +3641,7 @@ native Metal. The names are the lane's to choose; the mutation is what the lane 
 | The overflow rule | `cull`, device: the outputs filled with a canary, capacities below the station's count, for the entries and for a range; `drawn + dropped` against the reference. **Done** (`cull`): `device::cull::a_frame_past_its_capacities_keeps_the_canary_and_counts_what_it_drops`, the capacities half the need at `near`, and on null `scene_frames::the_cull_s_outputs_keep_a_canary_through_a_frame_null_runs_no_stage_over`. A compaction that writes one index past its range fails the first on native Metal, "pipeline 1: a triangle outside its entry's". A count taken before the clip is not run on the M1: its draw would fetch indices past the compacted buffer | A compaction that does not clip; a count taken before the clip |
 | The 32-bit check | On null, a mesh one triangle past the bound refused and one at it taken, without bones (`scene-impl`) and with them, where the bound is of `D` alone; and both kinds at their bounds over the client's ceiling of slots, whose entries stay below `2^32`; each refusal's message read for the mesh, its triangles and the bound | No check; the dynamic slots alone counted for every mesh; every slot counted for a mesh with bones |
 | The report | `cull`, device: `cull_report` one frame behind, none for a torn frame. **Done** (`cull`), on null: `scene_frames::a_frame_with_the_cull_records_its_passes_and_its_report_is_read_a_frame_behind`, which a report read before its point fails at null's `pending`; on a device the overflow test's report and `SceneStats` | A report read before the region's point |
-| The sixteen hazards | `cull`: each row of "The cull chain's hazards" where its last column says, a lagged run on the desktop or the laptop or a null test; a row marked review is held by review and not by a test, and under MoltenVK and native Metal the M1 fails none of the lagged mutants. **Done on the M1, owed on the desktop and the laptop** (`cull`): the null rows by `scene_frames`' tests; the thirteen builds in `tools/xtask/barrier-mutations.py`, whose runs under KosmicKrisp the paragraph after the hazards' table gives | Each dropped barrier, thirteen builds: rows 1, 2 and 16 one build, run with each producer lagging, and rows 6 and 8 one; a closing state left out (14); a report outside `HostRead` or read before its point (15) |
+| The eighteen hazards | Rows 17 and 18 are `bin-report`'s: "Rows 17 and 18 on the M1", after the hazards' table. The first sixteen, `cull`: each row of "The cull chain's hazards" where its last column says, a lagged run on the desktop or the laptop or a null test; a row marked review is held by review and not by a test, and under MoltenVK and native Metal the M1 fails none of the lagged mutants. **Done on the M1, owed on the desktop and the laptop** (`cull`): the null rows by `scene_frames`' tests; the thirteen builds in `tools/xtask/barrier-mutations.py`, whose runs under KosmicKrisp the paragraph after the hazards' table gives | Each dropped barrier, fifteen builds: rows 1, 2 and 16 one build, run with each producer lagging, and rows 6 and 8 one; a closing state left out (14); a report outside `HostRead` or read before its point (15) |
 | Skinning: the pre-pass's rule, the palettes dropped, the range's life | `skin`, device against `SkinVertex::apply` within its bound; null for the counts. **Done** (`skin`): on the host, `scene_values`' golden bytes of a bone and `SkinVertex::apply` worked by hand (the weights over 255, each sum left to right, a zero bone, a joint of weight zero outside the palette, and one case pinned to the bit at every step); on null, the seventeen tests of `scene_frames::skin` (each refusal, each cause dropped counted once and the palette skinned the last given, the range's life and its tags, a mesh record taken again in one frame by another mesh or by the same at another version, `unskinned`, the split at `compute_groups` with each mesh's own firsts in both pools, the flush, one plan, a held frame's region, a renderer made again, a device error at any create with the stage, a torn frame and a frame torn before the scene prepared it, a palette given to the next region kept across a torn frame and an undeclared submitted one, one key in two worlds, palettes that fill the region exactly, and the pre-pass between the arrivals' copies and the geometry pass's draws, the output's `ShaderWrite` to `ShaderRead` between); on the device, `device::skin::the_pre_pass_writes_the_host_s_rule_within_its_bound`, four walkers and two instances of a four-vertex mesh a frame under the walker's clip keys, seeded random and edge palettes, with a canary past every range, then a frame that gives two instances alone, the others reading back their bytes bit for bit and drawn, and a frame that gives one instance two palettes; `device::skin::a_mesh_is_skinned_in_the_frame_it_arrives`, the walker and the small mesh each skinned within the bound in the frame whose arrivals make it resident; `device::skin::a_skinned_vertex_s_motion_is_its_instance_s`, whose moved quad is drawn at the pixels its frame's palette puts it, against the host's projection; and `device::skin::a_held_frame_skins_its_own_region_s_palettes`, run again under Metal's API validation alone. On native Metal each device mutant fails: the bone's bytes with the translation first or transposed, "position 2 is 1, the host's 0" (and the golden bytes); the stage's fallback at zero length dropped, "no normal's sum, the vertex's own" read back NaN; the first palette of a frame skinned, at the two-palette frame; a dispatch's palette or output offset left at the first instance's; the stage's guard dropped, "the bytes before vertex 19592", the canary; one palette buffer for every region, the held frame's "frame N's vertex 0"; the pre-pass declared after the geometry pass, the motion test's "pixel 1628: this frame's pose" (and on null the order test); a range given back at a frame with no palette, "instance 2 is skinned", and on null the count of `unskinned` and the range test's tags. On null: the weights over 256 fail five host cases and the influences summed in reverse `each_sum_runs_left_to_right`; the host's fallback dropped, `a_zero_bone_keeps_the_vertexs_own_normal`; a palette skinned for another bone count, the count of its cause; a range kept after its slot is freed, `Pool::SkinnedVertices`' `used`; a range kept across a mesh change, the range test's change to a mesh of the same count; a range kept beside another mesh at its record, or the same mesh at another version, `a_record_taken_again_by_another_mesh_keeps_no_range`; the last palette chosen by key without its world, `one_key_in_two_worlds_is_two_instances`; palettes that fill the region refused, `palettes_that_fill_the_region_exactly_are_accepted`; the translation added first, the normal times its length's reciprocal, or the weight times 1/255's, `each_step_is_the_one_the_rule_names_to_the_bit`; the stage's pipeline left out of the drop or of a failed create's clean-up, `a_device_error_at_any_create_with_the_stage_leaves_nothing_made`; a frame torn before the scene prepared it keeping its palettes for the next, `a_frame_torn_before_the_scene_prepares_it_skins_its_palettes_nowhere`; the next region's palettes dropped with a torn frame, `a_palette_given_to_the_next_region_survives_the_torn_frame_before_it` and `a_palette_given_to_the_next_region_survives_an_undeclared_submitted_frame`; the vertex pool's and the skin pool's firsts swapped, the split test's firsts; `unskinned` not counted, four tests; no split, the wrapper's dispatches; no `ResourceExhausted`, the refusal test; the flush dropped, `unflushed`; each of the pass's three reads undeclared, the graph's refusal of an address the pass does not declare; its write undeclared, a pass that writes nothing and records no dispatch, which the dispatch tests read. The length check beside the mesh's identity fails no test: the same mesh at its version has the same count, so it is a defence | A bone's bytes in another order; the weights over 256 or the influences summed in another order; no fallback for a normal of zero length; a palette skinned for another bone count, or not the last of its frame; a dispatch's offset left at another's; no guard; one palette buffer for every region; a range kept after its slot is freed or across a mesh change, beside another mesh at its record or another version, or given back at a frame with no palette; the last palette chosen without the world; a full region refused; a step of the rule in another form; the stage's pipeline leaked; a torn frame's palettes kept; the next region's palettes dropped with the frame before it; the pre-pass after the geometry pass; two pools' firsts swapped; `unskinned` not counted; no split; no `ResourceExhausted`; no flush; a buffer of the pass undeclared |
 | The reach | `skin`, device: a character posed at its reach at the frustum's edge is drawn while a vertex is in view. **Done** (`skin`): `device::skin::a_vertex_past_the_rest_radius_keeps_its_instance_drawn`, the walker's chain from its top joint straightened toward its farthest vertex, which goes 2.27 m out, past its rest radius of 1.77 m and within `Mesh::radius`, 2.37 m; the instance is turned so that the vertex points into the view and stepped across the frustum's bottom plane in 13 placements, from the rest radius's sphere wholly outside with the vertex inside to every vertex outside, each clear of the cull's margin; at each of the 10 with a host-skinned vertex inside every plane the cull's counters, read back, count the instance drawn. With `Mesh::radius` at the rest radius (a ten-thousandth above it, which `admit` accepts) it fails on native Metal, "step 0: a vertex in view is drawn", the cull counting it culled | The rest pose's radius as the bound |
 | Recovery's entries | `recovery`: `regions` on a lost renderer, then `with_scene`, `admit` and a full extract on a new device. On null, `scene_frames::recovery::a_renderer_made_again_from_its_regions_holds_the_same_tables_and_streams`: `regions` makes no device call, and the new renderer's tables and streams equal the lost one's byte for byte. On native Metal, `device::recovery::a_renderer_made_again_after_the_watchdog_s_loss_draws_what_it_drew`: the frame read back after the watchdog's loss and the rebuild equals the frame before it, byte for byte, and each is the reference's, its static block drawn again. A region admitted, released and admitted again draws what it drew (D182): `device::recovery::a_region_released_and_admitted_again_draws_what_it_drew`, on native Metal and under MoltenVK and KosmicKrisp | A `regions` that calls the device |
@@ -3729,6 +3788,7 @@ nothing of the G-buffer is stored, which reads no target back.
 | A light's position is its cell and offset | `lighting`, device: one light and one surface `2^25` cells from the origin against the same pair at it, the lit bytes equal. **Done**: `device::lighting::a_light_far_from_the_origin_lights_as_at_it`; a record's cell ignored in the stages fails the lit image's bins | A light placed in absolute floats |
 | The binning: the rule, ascending indices, the count, one writer a word | `lighting`, device: the table read back by a copy pass and each bin compared with `LightRecord::bins` over the frame's records, masked at the count; host: `bins` against a 64-bit sphere test, never false where that is true by more than the rounding. **Done**: `lit_values::the_binning_s_rule_is_the_sphere_s` and the table of each lit device test; a bin that tests the centre alone fails the host's, and the binning leaving out the first light the device's | A bin that tests a light's centre alone; indices in another order; a count clipped at 31 |
 | The pixel's bin | This branch: `LightBin::slice` at 0.1 m, just below 0.125 m and each slice's two ends (`tests/lit_values.rs`, and `src/lib.rs` at compile time). `lighting`, host: `LightBin::of` and `depths` at each slice's ends and at each column's and row's; device, by the lit image at pixels beside a bin's edge, and by a lit surface between the near plane and 0.125 m. **Done**: `lit_values::a_pixel_s_bin_holds_its_centre` and `device::lighting::a_surface_nearer_than_the_first_slice_s_end_is_lit`; rows from the bottom fail the host's | A slice from a logarithm; rows from the bottom; a stage that subtracts 248 first in unsigned arithmetic, which leaves the nearest surface unlit |
+| The bins that overflowed, reported | `bin-report`, device: ten frames of one renderer in turn, each bin table read back against the rule and the report of the same frame against the table: forty lights in one bin are one, 31 none, 32 one, 64 one, no light none, and forty that reach many bins each of them; two frames in flight, in the two regions in turn: two that overflowed read by one `open`, then each let go and read alone with its own count; after each read, `SceneStats::bin_overflow_frames`. **Done** (`bin-report`): `device::lighting::each_frame_reports_its_own_bins_past_31_lights` and `device::lighting::frames_in_flight_report_each_its_own_bins`, on native Metal, MoltenVK and KosmicKrisp; `lactose-app-client`'s `scene-500k` holds the report to the table at each station, checked and at the end of each timed loop; null: `scene_frames::geometry::lighting::the_binning_adds_to_the_counters_between_the_compaction_and_the_report`, the counters' transitions in order, with and without the lighting, and the zero null reads back | No add; an add at 31 lights; an add for each light past 31; a reset that leaves the word; the report copied before the binning; the first region's report read for every region; no count of the frames; a count of the last frame an `open` read alone; a frame with no bin past 31 counted |
 | Overflow lights by the first 31 and counts the rest | `lighting`, device: 40 lights over one bin, the count 40, the image the reference's over the first 31 records. **Done**: `device::lighting::a_bin_of_40_lights_lights_by_the_first_31`, which a binning that keeps the last 31 fails | A bin that keeps the last 31 |
 | The standard model | `lighting`, host: `SurfaceSample::lit` against the terms in 64-bit floats for a dielectric, a metal, a grazing view, a light at its range and a spot at each cone angle, and each of its three floors reached: a roughness of zero, a normal facing away from the eye and a light half a centimetre from the surface; device, by the lit image. **Done**: `lit_values::the_standard_model_against_64_bit_floats`, which each of the first three mutations fails, and `lit_values::the_model_s_three_floors_against_64_bit_floats`, which each of the other three fails | A window without the square; a cone term without the clamp; an ambient scaled by the normal; `n·v`, the roughness or the distance's square left unclamped |
 | The lit image of 16 lights | `lighting`, device: "The lit image's reference", every compared pixel within `LIT_TOLERANCE`, with the reference's own assertions (each base-colour factor a texel's centre, a light outside the camera's cell, a compared pixel more than `2 * LIT_TOLERANCE + 1` from its neighbour along each axis); the five mutations beside. **Done**: `device::lighting::the_lit_image_of_16_lights_is_the_reference_s`. On native Metal the roughness read from the motion target's channel and the position a pixel off fail its image, and a light left out of a bin and a record's cell ignored its table Under MoltenVK 1.4.2 the local read dropped from the Vulkan encoder (`tools/xtask/barrier-mutations.py`, `--run lighting-local-read`) fails it at its first compared pixel, read black, as it fails six other tests of `device::lighting` and three of the suite's cases of the local read; under KosmicKrisp it passes, as "A local read left out" says | A light left out of a bin it reaches; a record's cell ignored; the roughness read from another channel; the position rebuilt a pixel off; the local read left out, under MoltenVK |

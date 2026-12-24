@@ -6940,9 +6940,12 @@ process state; the nightly Miri filters name modules that Miri compiles** (§20,
     A failure there holds the merge as the gate's does. The owner was asked with the nineteen tests
     and the lane's cost. The question left out the local read's catch and that this entry had kept
     both drivers for it, so the coordinator widened the hand run to the passes and told the owner.
-  - *Built by* the first lane of milestone 4 that changes a GPU crate, `bin-report`: `cargo xtask
-    gpu` with no `--driver` runs the two steps, and `--driver moltenvk` stays. Until then a merge
-    names its drivers.
+  - *Built* by milestone 4's `bin-report`: `cargo xtask gpu` with no `--driver` runs the two
+    steps, plain and GPU-assisted (`vulkan::MACOS_GATE`), and `--driver moltenvk` stays. A
+    measurement with no `--driver` keeps both Vulkan drivers, by a list of its own in
+    `measure.rs`. No CI job changes. The hand run is also the M1's only run of a swapchain on a
+    headless surface, 21 cases that KosmicKrisp skips and CI's lavapipe runs, so a change to the
+    swapchain owes it, as every change to `lactose-rhi-vulkan` does.
   - What would change it: a PC with a GPU in the gate, which takes the hand run's place too.
 
 **D155. Crash reporting until a build leaves the owner's machines is the panic hook's text report, shared by every engine binary through `lactose-app`; minidumps and symbol upload are decided at milestone 5** (§3, §5.1, §19, §21, §22.1, `lactose-app`, `lactose-app-headless`, `lactose-app-client`)
@@ -15781,6 +15784,47 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
     already started has decoded counts against the next, as `crates/app/README.md` says. 8 MiB
     refused no start in the record. A test that took the sentence at its word failed on CI's Linux
     runner, and no longer fixes which start is refused.
+- Addendum (lane `bin-report`, 24 December 2026): *a frame reports the light bins that
+  overflowed.* `CullReport::bins_overflowed` is the bins the report's frame listed more than 31
+  lights in, each once whatever its lights past 31. The binning adds one, atomically and
+  relaxed, to a word of the cull's counters that was reserved, so the frame gains no pass,
+  pipeline, buffer or wait. `SceneStats::bin_overflow_frames` is the frames that overflowed any
+  bin since the renderer was made.
+  - *Beside `CullReport`'s counts and not in `CullCounts`*, which is what the cull counts and
+    what the host's reference computes and compares whole. The word is the binning's.
+  - *One frame's.* The cull's reset zeroes the word in every frame, and each region has a report
+    of its own. `cull_report` is the latest report, so where one `open` finds two regions reached
+    the earlier frame's count is not seen there.
+  - *The frames are summed, and the bins are not.* The frame's count alone would lose an overflow
+    of one frame, likeliest a slow one, that a caller did not poll for, and outside tests nothing
+    calls `cull_report`. `lactose-app-client` logs `SceneStats` as its frames end, so the sum
+    tells a person as it is. It is added to where each region's report is read, so an `open` that
+    reads two counts both; the newest frames, submitted and not yet read, are not in it. A sum of
+    bins would count one bin that stays past 31 once a frame, and says nothing the frames do not.
+  - *The report's copy moves behind the binning*, which declares the counters written, and the
+    graph makes both barriers.
+  - *A barrier or an access taken away.* With the transitions before the copy dropped KosmicKrisp
+    reads back no bin and MoltenVK misses it. With the counters declared `Read` native Metal
+    catches it, by the count and by shader validation, and both Vulkan drivers miss it. With no
+    declaration every backend refuses the recording. MoltenVK caught none that KosmicKrisp and
+    Metal did not. These were patched builds of the one test; the script's `hazard-17` and
+    `hazard-18` were run by the GPU review under KosmicKrisp, missed and caught.
+  - *The measured inputs it changes (D165).* `crates/renderer` and two files of `shaders/`, which
+    twenty measurements build or cook. Twelve run the renderer or cook the shaders:
+    `extract-50k`, `remote-upload-5k`, `record-stall`, `io-pool`, `triangle`, `gpu-cost`,
+    `frame-pace`, `scene-500k`, `scene-frame`, `memory-m3`, `surface-dispatch` and
+    `rhi-conformance`, which also gains two device tests and calls `cargo xtask gpu`. Eight only
+    build it, `lactose-app`'s, whose test target names the renderer for `tests/shown.rs`:
+    `physics-phase`, `composed-tick`, `reload-100k`, `region-cycle`, `bone-bodies`,
+    `prediction-slot`, `rollback-seven-ticks` and `spike-net`. `tools/xtask`, which runs all
+    twenty-five, moved the list of a measurement's drivers and not its value. And
+    `crates/app-client/tests/gpu/scene.rs`, the test of `scene-500k` and `surface-dispatch`. So a
+    file of any of them taken after this merge is an earlier commit's record, as
+    `-at-<commit>`, only by the owner's ruling. A frame with no bin past 31 does the work it
+    did, and one with such bins adds once for each. No time was measured.
+  - Rules out: a buffer and a copy of the report's own, which cost a pass; the count of the
+    lights past 31, which the bin table holds; a sum of the bins.
+  - What would change it: a frame of more than one view, whose bins would add into one count.
 
 **D195. A Metal device whose last drop leaks lets its surface go first: the layer out of its view, then its count of the layer and the window's, on the main thread, with everything a command buffer can reach still leaked; lane `metal-loss` builds it before milestone 3's record, with the unwinding test's own panic; a `VkDevice` lost under MoltenVK and `lactose-rhi-vulkan`'s `wait_timeline` after a loss are not in it** (§12.1, §19, §20, `lactose-rhi-metal`, `lactose-platform`, `lactose-rhi-api`, `lactose-rhi-vulkan`)
 - Why: the owner ruled on 14 December 2026 that a later backend lane mends the window a leaking

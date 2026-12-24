@@ -1,11 +1,13 @@
 // `lactose-renderer`'s binning: one invocation for each bin of the table, which walks the frame's
 // records in order, tests each by `LightRecord::bins`, writes the index of each light listed
 // while fewer than `LightBin::LIGHTS` are, and writes the count of all listed (the README, "The
-// bins"). No two invocations write one word, so the pass has no atomic and no order of its own.
+// bins"). No two invocations write one word of the table. A bin that lists more than
+// `LightBin::LIGHTS` adds one, atomically, to the frame's count of such bins, the pass's one
+// word that two invocations reach; nothing here reads it, so its order is free.
 import lactose.renderer;
 import lactose.light;
 
-// `BIN_PUSH_BYTES`, 24 bytes. An entry-point parameter, never a global, so that Metal takes it
+// `BIN_PUSH_BYTES`, 32 bytes. An entry-point parameter, never a global, so that Metal takes it
 // at `[[buffer(0)]]` (the README, "Metal's buffer index").
 struct BinPush
 {
@@ -15,6 +17,8 @@ struct BinPush
     LightHeader* lights;
     // The bin table, written.
     LightBin* bins;
+    // The cull's counters, `CullCounts`, of which this adds to `COUNTS_BINS_OVERFLOWED` alone.
+    uint* counters;
 };
 
 // `CELL_SIZE_CONSTANT`: the cell size in metres, which the renderer sets to
@@ -40,6 +44,13 @@ void cs_main(uint3 id : SV_DispatchThreadID, uniform BinPush push)
         if (listed < BIN_LIGHTS)
             push.bins[bin].lights[listed] = at;
         listed++;
+    }
+    if (listed > BIN_LIGHTS)
+    {
+        // The result is consumed, as `cull.slang` says.
+        uint seen = 0;
+        InterlockedAdd(push.counters[COUNTS_BINS_OVERFLOWED], 1u, seen);
+        listed += seen & 0u;
     }
     push.bins[bin].count = listed;
 }

@@ -1087,18 +1087,18 @@ pub(crate) struct LightingDraw {
 
 /// Declares the binning's pass (`README.md`, "The bins"): one dispatch of
 /// [`BIN_DISPATCH`] groups over the latched view at `camera` and the records of `lights`,
-/// which writes every bin of `bins`.
+/// which writes every bin of `bins` and adds each that overflows to the cull's `counters`.
+/// The cull's pass zeroed them, so it is declared before this one.
 pub(crate) fn declare_bin<'f>(
     frame: &mut FrameDecl<'f>,
     pipeline: ComputePipelineHandle,
-    camera: BufferId,
-    lights: BufferId,
-    bins: BufferId,
+    [camera, lights, bins, counters]: [BufferId; 4],
 ) -> PassId {
     let buffers = [
         BufferUse { buffer: camera, access: BufferAccess::Read },
         BufferUse { buffer: lights, access: BufferAccess::Read },
         BufferUse { buffer: bins, access: BufferAccess::Write },
+        BufferUse { buffer: counters, access: BufferAccess::Write },
     ];
     let pass =
         ComputePassDecl { label: "cheddar::bin", sampled: &[], buffers: &buffers, slots: &[] };
@@ -1107,6 +1107,7 @@ pub(crate) fn declare_bin<'f>(
         recorder.push_address(0, camera, 0);
         recorder.push_address(8, lights, 0);
         recorder.push_address(16, bins, 0);
+        recorder.push_address(24, counters, 0);
         recorder.dispatch([BIN_DISPATCH, 1, 1]);
     })
 }

@@ -1093,7 +1093,7 @@ impl Renderer {
             });
 
         let groups = self.per_dispatch / SCATTER_GROUP;
-        let cull = imported.and_then(|(scene, _, _, _, tables, _)| {
+        let culled = imported.and_then(|(scene, _, _, _, tables, _)| {
             let objects = scene.objects.cull?;
             let stages = scene.objects.cull_stages?;
             let report = scene.regions_buffers[prepared.region as usize].report?;
@@ -1104,15 +1104,16 @@ impl Renderer {
             let runs = [dynamic, statics];
             let work =
                 CullWork { stages, runs, groups, fraction: view.fraction, capacity: scene.entries };
-            Some(cull::declare(frame, objects, report, inputs, work))
+            Some((cull::declare(frame, objects, inputs, work), report))
         });
+        let cull;
 
         let mut feature_view = FeatureView::new(view.target, depth, camera, extent);
         let mut g_buffer_frame = None;
         let triangles = if let Some(objects) = &self.g_buffer {
             let (scene, _, _, _, tables, skinned) =
                 imported.expect("a renderer with a G-buffer has a scene");
-            let cull = cull.expect("a renderer with a G-buffer has the cull");
+            let (passes, report) = culled.expect("a renderer with a G-buffer has the cull");
             let targets = gbuffer::transients(frame, extent, objects.lit);
             feature_view = feature_view.with_g_buffer(targets);
             let mut draws = GeometryDraws::new();
@@ -1122,15 +1123,15 @@ impl Renderer {
             let [_, clusters, vertices, _, _, materials] = tables;
             let inputs = GeometryInputs {
                 view: feature_view,
-                entries: cull.entries,
+                entries: passes.entries,
                 places,
                 turns,
                 vertices,
                 skinned,
                 clusters,
                 materials,
-                compacted: cull.compacted,
-                arguments: cull.arguments,
+                compacted: passes.compacted,
+                arguments: passes.arguments,
                 drawn: scene.drawn_pipelines(),
                 fraction: view.fraction,
             };
@@ -1141,9 +1142,12 @@ impl Renderer {
                 let lights = import_buffer(frame, "cheddar::lights", buffer, Undefined, ShaderRead);
                 let bins =
                     import_buffer(frame, "cheddar::bins", objects.bins, Undefined, ShaderRead);
-                let bin = gbuffer::declare_bin(frame, objects.bin, camera, lights, bins);
+                let buffers = [camera, lights, bins, passes.counters];
+                let bin = gbuffer::declare_bin(frame, objects.bin, buffers);
                 (LightingDraw { pipeline: objects.lighting, lights, bins }, bin)
             });
+            // After the binning, which adds to the counters the report copies.
+            cull = Some(cull::declare_report(frame, passes, report));
             let draw = lighting.map(|(draw, _)| draw);
             let geometry =
                 gbuffer::declare_geometry(frame, inputs, objects.pipelines, slots, draws, draw);
@@ -1155,6 +1159,7 @@ impl Renderer {
             g_buffer_frame = Some(GBufferFrame { targets, geometry, lighting });
             geometry
         } else {
+            cull = culled.map(|(passes, report)| cull::declare_report(frame, passes, report));
             let mut buffers = Vec::new();
             match drawn {
                 Some((vertices, indices, args)) => buffers.extend([

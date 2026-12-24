@@ -1354,8 +1354,8 @@ fn timestamps_around_a_lagging_dispatch_read_its_lag() {
 /// written in the pass's encoder. Without Metal's validation, at 256 x 256 that layout latched
 /// at about a quarter of the pass and failed every run; at 1024 x 1024 it reads mostly 0.85 to
 /// 0.99 of the host's time, with sporadic early latches, and failed the band in 3 of 5 runs.
-/// With Metal's API and shader validation on, as the gate's MoltenVK step runs, even 256 x 256
-/// showed no quarter latch in 2 runs.
+/// With Metal's API and shader validation on, as `cargo xtask gpu --driver moltenvk` runs, even
+/// 256 x 256 showed no quarter latch in 2 runs.
 struct LagPass {
     image: ImageHandle,
     pipeline: GraphicsPipelineHandle,

@@ -14,6 +14,7 @@ use lactose_rhi_api::{Extent, IndexedIndirectArgs};
 
 use lactose_render_graph::{
     BufferAccess, BufferId, BufferImport, BufferUse, ComputePassDecl, CopyPassDecl, FrameDecl,
+    PassId,
 };
 use lactose_rhi_api::{
     BufferCopy, BufferHandle, BufferState, ComputePipelineHandle, QueueRole, Sharing, StateOn,
@@ -238,7 +239,9 @@ pub struct CullMargin {
 ///
 /// 144 bytes, little-endian `u32`s: the triangles reserved for each pipeline (0), the
 /// triangles left unplaced for each pipeline (64), the entries asked for (128), the
-/// instances drawn (132), and eight reserved bytes written as zero (136).
+/// instances drawn (132), the light bins that overflowed (136), which are the binning's and
+/// not the cull's, so [`CullReport::bins_overflowed`] holds them and this type does not, and
+/// four reserved bytes written as zero (140).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct CullCounts {
     /// For each pipeline, by [`Pipeline::index`], the triangles of every cluster that
@@ -258,6 +261,9 @@ pub struct CullCounts {
 impl CullCounts {
     /// The bytes of the counters.
     pub const BYTES: u32 = 144;
+
+    /// Where the count of the light bins that overflowed is in the counters' bytes.
+    pub(crate) const BINS_OVERFLOWED: usize = 136;
 
     /// The bytes of the arguments buffer: the compaction's dispatch counts as three `u32`
     /// (0), four bytes of zero (12), then an `IndexedIndirectArgs` for each pipeline.
@@ -342,8 +348,8 @@ impl CullCounts {
     }
 }
 
-/// The counters of the latest frame whose cull the host has read back, and what the
-/// overflow rule made of them.
+/// The counters of the latest frame whose cull the host has read back, what the overflow
+/// rule made of them, and the light bins the same frame overflowed.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct CullReport {
     /// Which frame the counters are of: the count of frames the renderer had submitted
@@ -357,6 +363,21 @@ pub struct CullReport {
     pub dropped: [u32; Pipeline::COUNT],
     /// [`CullCounts::clusters_dropped`] against the renderer's entry table.
     pub clusters_dropped: u32,
+    /// The bins the frame's binning listed more than [`LightBin::LIGHTS`] lights in, whose
+    /// pixels are therefore lit by the first 31 of them alone. A bin counts once, whatever its
+    /// lights past that. The bins are of `frame`'s one view, and of no other frame or
+    /// region. Zero on a renderer without the lighting, which bins nothing, and always on
+    /// null, which runs no stage.
+    ///
+    /// It is the frame's, so it is as late as the rest of the report: from one frame behind
+    /// the frame being prepared to [`RendererDesc::regions`] behind it. Only the latest
+    /// report is kept, so a frame's count may be replaced before a caller reads it;
+    /// [`SceneStats::bin_overflow_frames`] counts every frame whose bins overflowed.
+    ///
+    /// [`LightBin::LIGHTS`]: crate::LightBin::LIGHTS
+    /// [`RendererDesc::regions`]: crate::RendererDesc::regions
+    /// [`SceneStats::bin_overflow_frames`]: crate::SceneStats::bin_overflow_frames
+    pub bins_overflowed: u32,
 }
 
 /// What the cull's passes read that the frame imported before them.
@@ -390,34 +411,51 @@ pub(crate) struct CullWork {
     pub(crate) capacity: u32,
 }
 
-/// Declares the cull's three passes into `frame`, as "A frame with a scene" orders them:
-/// the cull (the reset, the cull's dispatches, the finish), the compaction, and the copy of
-/// the counters into the region's report. Every output and the report are imported here,
-/// from `Undefined` on the graphics queue; the report is left in `HostRead`.
+/// What [`declare`] added, by ids: a [`CullFrame`] but for its report.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CullPasses {
+    pub(crate) counters: BufferId,
+    pub(crate) entries: BufferId,
+    pub(crate) arguments: BufferId,
+    pub(crate) compacted: BufferId,
+    cull: PassId,
+    compact: PassId,
+}
+
+/// `buffer` imported as each of the cull's is: from `Undefined`, and left in `last`, both on
+/// the graphics queue.
+fn import(
+    frame: &mut FrameDecl<'_>,
+    label: &str,
+    buffer: BufferHandle,
+    last: BufferState,
+) -> BufferId {
+    frame.import_buffer(&BufferImport {
+        label,
+        buffer,
+        sharing: Sharing::Exclusive,
+        initial: StateOn { state: BufferState::Undefined, queue: QueueRole::Graphics },
+        last: StateOn { state: last, queue: QueueRole::Graphics },
+        ready: None,
+    })
+}
+
+/// Declares the cull's two passes into `frame`, as "A frame with a scene" orders them: the
+/// cull (the reset, the cull's dispatches, the finish) and the compaction. Every output is
+/// imported here. The counters' last writer may come after them, so
+/// [`declare_report`] copies them.
 pub(crate) fn declare(
     frame: &mut FrameDecl<'_>,
     objects: CullObjects,
-    report: BufferHandle,
     inputs: CullInputs,
     work: CullWork,
-) -> CullFrame {
-    use BufferState::{HostRead, ShaderRead, Undefined};
-    let mut import = |label, buffer, last| {
-        frame.import_buffer(&BufferImport {
-            label,
-            buffer,
-            sharing: Sharing::Exclusive,
-            initial: StateOn { state: Undefined, queue: QueueRole::Graphics },
-            last: StateOn { state: last, queue: QueueRole::Graphics },
-            ready: None,
-        })
-    };
-    let counters = import("cheddar::counters", objects.counters, ShaderRead);
-    let entries = import("cheddar::entry-table", objects.entries, ShaderRead);
-    let arguments = import("cheddar::arguments", objects.arguments, ShaderRead);
-    let compacted = import("cheddar::compacted", objects.compacted, ShaderRead);
-    let ranges = import("cheddar::ranges", objects.ranges, ShaderRead);
-    let report = import("cheddar::report", report, HostRead);
+) -> CullPasses {
+    use BufferState::ShaderRead;
+    let counters = import(frame, "cheddar::counters", objects.counters, ShaderRead);
+    let entries = import(frame, "cheddar::entry-table", objects.entries, ShaderRead);
+    let arguments = import(frame, "cheddar::arguments", objects.arguments, ShaderRead);
+    let compacted = import(frame, "cheddar::compacted", objects.compacted, ShaderRead);
+    let ranges = import(frame, "cheddar::ranges", objects.ranges, ShaderRead);
     let read = |buffer| BufferUse { buffer, access: BufferAccess::Read };
     let write = |buffer| BufferUse { buffer, access: BufferAccess::Write };
 
@@ -434,7 +472,7 @@ pub(crate) fn declare(
     ];
     let pass =
         ComputePassDecl { label: "cheddar::cull", sampled: &[], buffers: &buffers, slots: &[] };
-    let [reset, cull_stage, finish, compact] = work.stages;
+    let [reset, cull_stage, finish, compact_stage] = work.stages;
     let capacity = work.capacity.to_le_bytes();
     let cull = frame.compute_pass(&pass, move |recorder| {
         recorder.bind_pipeline(reset);
@@ -484,8 +522,8 @@ pub(crate) fn declare(
     ];
     let pass =
         ComputePassDecl { label: "cheddar::compact", sampled: &[], buffers: &buffers, slots: &[] };
-    let compact_pass = frame.compute_pass(&pass, move |recorder| {
-        recorder.bind_pipeline(compact);
+    let compact = frame.compute_pass(&pass, move |recorder| {
+        recorder.bind_pipeline(compact_stage);
         recorder.push_address(0, entries, 0);
         recorder.push_address(8, clusters, 0);
         recorder.push_address(16, indices, 0);
@@ -497,7 +535,19 @@ pub(crate) fn declare(
         recorder.push_bytes(48, &tail);
         recorder.dispatch_indirect(arguments, 0);
     });
+    CullPasses { counters, entries, arguments, compacted, cull, compact }
+}
 
+/// Declares the copy of `passes`' counters into `report`, the region's, which it imports and
+/// leaves in `HostRead`: after every pass of the frame that writes a counter, the cull's and,
+/// where the renderer has the lighting, the binning's.
+pub(crate) fn declare_report(
+    frame: &mut FrameDecl<'_>,
+    passes: CullPasses,
+    report: BufferHandle,
+) -> CullFrame {
+    let CullPasses { counters, entries, arguments, compacted, cull, compact } = passes;
+    let report = import(frame, "cheddar::report", report, BufferState::HostRead);
     let pass = CopyPassDecl {
         label: "cheddar::report",
         image_sources: &[],
@@ -510,14 +560,5 @@ pub(crate) fn declare(
         let region = BufferCopy { source_offset: 0, destination_offset: 0, size };
         recorder.copy_buffer(counters, report, &[region]);
     });
-    CullFrame {
-        counters,
-        entries,
-        arguments,
-        compacted,
-        report,
-        cull,
-        compact: compact_pass,
-        reported,
-    }
+    CullFrame { counters, entries, arguments, compacted, report, cull, compact, reported }
 }

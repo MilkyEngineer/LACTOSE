@@ -1164,7 +1164,8 @@ local read restarts the Metal pass, so it does not carry the GPU-driven path as 
 It is the interim path, with KosmicKrisp measured beside it: KosmicKrisp is built on Metal 4,
 which needs macOS 26 or later (D154). Native Metal lands in milestone 3 as `lactose-rhi-metal`
 and is the client's backend on macOS from then. Both Vulkan drivers stay in the development
-Mac's merge gate through milestone 3 (D170).
+Mac's merge gate through milestone 3 (D170); from its exit KosmicKrisp alone does, and MoltenVK is
+run by hand before the merges D154 names.
 
 ### 12.2 Shader toolchain
 

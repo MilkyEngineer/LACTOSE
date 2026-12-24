@@ -1,9 +1,10 @@
 //! The lit frame on a device (`README.md`, "The G-buffer's proof" and "The lit image's
 //! reference"): the lit image of 16 lights against the reference shaded on the host at pixel
 //! centres, within `LIT_TOLERANCE`, with the bin table read back against `LightRecord::bins`;
-//! the frame with no light; an empty scene's clear; the overflow of a bin; a light and a
-//! surface `2^25` cells out; a surface nearer than the first slice's far end; the leaning
-//! quads lit on either face; criterion 1(c)'s reduced scene of 64 instances, emissive and
+//! the frame with no light; an empty scene's clear; the overflow of a bin, and the report of
+//! the bins that overflowed, of a frame alone and of two in flight; a light and a surface
+//! `2^25` cells out; a surface nearer than the first slice's far end; the leaning quads lit
+//! on either face; criterion 1(c)'s reduced scene of 64 instances, emissive and
 //! exact; the plan's memory for the five targets and the depth with no target read back;
 //! and the pipelines made at load, cold and warm, and none after. The binning's time is a
 //! measurement, run by name.
@@ -420,6 +421,8 @@ pub(super) struct Rig {
     next: Option<Vec<InstanceRow>>,
     /// The set each frame hands over between its `open` and its `prepare`, if any.
     set: Option<Set>,
+    /// The point the next frame's submit waits for, if any.
+    gate: Option<TimelinePoint>,
 }
 
 /// What a frame read back: the latched view, the lit target's pixels and the bin table
@@ -525,7 +528,7 @@ impl Rig {
             })
             .expect("a target");
         let input = LatestSample::new();
-        Self { renderer, graph, input, target, extent, tick: 0, next: None, set: None }
+        Self { renderer, graph, input, target, extent, tick: 0, next: None, set: None, gate: None }
     }
 
     pub(super) fn device(&self) -> &Arc<dyn Device> {
@@ -602,7 +605,7 @@ impl Rig {
             initial: on(ImageState::Undefined),
             last: on(last),
             handoff: None,
-            ready: None,
+            ready: self.gate.take(),
         });
         let view = FrameView { target, extent: self.extent, fraction: 1.0 };
         let declared = self.renderer.declare(&mut decl, &view).expect("the frame declares");
@@ -1156,6 +1159,142 @@ fn a_bin_of_40_lights_lights_by_the_first_31() {
         let (worst, compared) = compare("40 lights", &read.pixels, &want, LIT_TOLERANCE);
         eprintln!("40 lights: the largest difference {worst} at {compared} compared pixels");
         rig.finish();
+    });
+}
+
+/// The range of [`stacked`] lights that reach one bin, and of those that reach many.
+const ONE: f64 = 0.05;
+const MANY: f64 = 1.5;
+
+/// `count` lights of `range` at the centre of the bin right of and above the target's
+/// centre, five metres from the eye, where a bin is a quarter of a metre across.
+fn stacked(count: usize, range: f64) -> Vec<PlacedLight> {
+    let half = 5.0 * f64::from(PROJECTION.fov_y / 2.0).tan();
+    let aspect = f64::from(EXTENT.width) / f64::from(EXTENT.height);
+    let across = half * aspect / f64::from(LightBin::COLUMNS);
+    let centre = [across, half / f64::from(LightBin::ROWS), f64::from(BOOM) - 5.0];
+    vec![light_at(centre, 0, point([1.0, 0.9, 0.8], 0.1, range)); count]
+}
+
+/// The bins [`stacked`] lights of `range` reach from `view`, by the host's rule.
+fn reached(view: &ViewData, range: f64) -> u32 {
+    let [record] = records(&stacked(1, range)).try_into().expect("one record");
+    (0..LightBin::COUNT).filter(|&bin| record.bins(view, bin)).count() as u32
+}
+
+/// The report of the bins past what one holds, in one frame after another on one renderer:
+/// forty lights in one bin are one, 31 are none and 32 are one, sixty-four are one still, no
+/// light is none, and forty lights that reach many bins are each of those bins. Each frame's
+/// report is of that frame and equals what its bin table counts, whatever the frame before
+/// it overflowed, and `SceneStats` counts the frames that overflowed any, each once.
+#[test]
+#[ignore = "needs a GPU; run by `cargo xtask gpu`"]
+fn each_frame_reports_its_own_bins_past_31_lights() {
+    run("each_frame_reports_its_own_bins_past_31_lights", |ctx, _, rig| {
+        let view = ViewData::orbit(pivot(0), 0.0, 0.0, BOOM, PROJECTION, EXTENT, RANGE);
+        assert_eq!(reached(&view, ONE), 1, "a light inside one bin");
+        let many = reached(&view, MANY);
+        assert!(many > 1, "a light in many bins");
+
+        let mut rig = lit_rig(ctx, rig, &SCENE[..1], 0, None);
+        rig.open();
+        let before = rig.renderer.cull_report().expect("a report").frame;
+        let mut overflowed = 0;
+        assert_eq!(rig.renderer.scene_stats().bin_overflow_frames, 0, "no light yet");
+        let frames = [
+            (40, ONE, 1),
+            (31, ONE, 0),
+            (32, ONE, 1),
+            (31, ONE, 0),
+            (64, ONE, 1),
+            (0, ONE, 0),
+            (40, MANY, many),
+            (40, ONE, 1),
+            (31, MANY, 0),
+            (32, MANY, many),
+        ];
+        for (at, (count, range, want)) in (1..).zip(frames) {
+            let what = format!("frame {at}, {count} lights of range {range}");
+            let lights = stacked(count, range);
+            let records = records(&lights);
+            assert_eq!(records.len(), count, "{what}");
+            rig.set = Some(Set { lights, ambient: [0.0; 3], exposure: 1.0 });
+            let read = rig.frame(ctx, pivot(0), true);
+            check_bins(&what, &read.bins, &view, &records);
+            let past = read.bins.iter().filter(|bin| bin.count > LightBin::LIGHTS).count();
+            rig.open();
+            let report = rig.renderer.cull_report().expect("a report");
+            assert_eq!(report.frame, before + at, "{what}: the report is the frame's");
+            assert_eq!((report.bins_overflowed, past as u32), (want, want), "{what}");
+            overflowed += u64::from(want > 0);
+            let counted = rig.renderer.scene_stats().bin_overflow_frames;
+            assert_eq!(counted, overflowed, "{what}: the frames that overflowed a bin");
+        }
+        rig.finish();
+    });
+}
+
+/// Frames in flight two at a time, in the renderer's two regions in turn, each held behind a
+/// point the host signals once the next is submitted, and each of another count than the one
+/// before. The first two, which both overflowed, are let go before one `open`: `cull_report`
+/// is the later's, with the count of its own region's report, and
+/// `SceneStats::bin_overflow_frames` counts both. Each later one but the last is let go and
+/// read alone, with its own count, while the other region's frame is in flight.
+#[test]
+#[ignore = "needs a GPU; run by `cargo xtask gpu`"]
+fn frames_in_flight_report_each_its_own_bins() {
+    run("frames_in_flight_report_each_its_own_bins", |ctx, device, rig| {
+        let view = ViewData::orbit(pivot(0), 0.0, 0.0, BOOM, PROJECTION, EXTENT, RANGE);
+        let many = reached(&view, MANY);
+        assert!(many > 1, "a light in many bins");
+        let frames =
+            [(40, MANY, many), (40, ONE, 1), (31, MANY, 0), (32, MANY, many), (31, ONE, 0)];
+        let last = frames.len() as u64;
+
+        let mut rig = lit_rig(ctx, rig, &SCENE[..1], 0, None);
+        rig.open();
+        let before = rig.renderer.cull_report().expect("a report").frame;
+        let gates = device.create_timeline(0).expect("a timeline");
+        let gate = |value: u64| TimelinePoint { timeline: gates, value };
+        let mut send = |rig: &mut Rig, at: u64| {
+            let (count, range, _) = frames[at as usize - 1];
+            rig.set = Some(Set { lights: stacked(count, range), ambient: [0.0; 3], exposure: 1.0 });
+            rig.gate = Some(gate(at));
+            let recorded = rig.record(ctx, false).0;
+            rig.send(recorded, pivot(0)).0
+        };
+        let in_flight = |point: TimelinePoint| {
+            device.timeline_value(point.timeline).expect("the value") < point.value
+        };
+        // Lets every frame up to `at` go, waits for it at `point`, and reads what is reached.
+        let let_go = |rig: &mut Rig, at: u64, point: TimelinePoint| {
+            device.signal_timeline(gate(at)).expect("the gate's signal");
+            assert!(device.wait_timeline(point, PATIENCE).expect("a wait"), "frame {at}");
+            rig.open();
+            let report = rig.renderer.cull_report().expect("a report");
+            let want = (before + at, frames[at as usize - 1].2);
+            assert_eq!((report.frame, report.bins_overflowed), want, "frame {at}'s report");
+            let counted = rig.renderer.scene_stats().bin_overflow_frames;
+            let want = frames[..at as usize].iter().filter(|frame| frame.2 > 0).count() as u64;
+            assert_eq!(counted, want, "the frames of the first {at} that overflowed a bin");
+        };
+
+        let (first, second) = (send(&mut rig, 1), send(&mut rig, 2));
+        assert!(in_flight(first) && in_flight(second), "frames 1 and 2");
+        let_go(&mut rig, 2, second);
+
+        let mut held = send(&mut rig, 3);
+        for at in 3..last {
+            let next = send(&mut rig, at + 1);
+            assert!(in_flight(held) && in_flight(next), "frames {at} and {}", at + 1);
+            let_go(&mut rig, at, held);
+            held = next;
+        }
+        // The last frame is not read: it was in flight while the one before it was.
+        device.signal_timeline(gate(last)).expect("the gate's signal");
+        assert!(device.wait_timeline(held, PATIENCE).expect("a wait"), "frame {last}");
+        rig.finish();
+        device.destroy_timeline(gates).expect("a destroy");
     });
 }
 
