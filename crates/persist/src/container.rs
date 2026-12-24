@@ -113,9 +113,9 @@ pub struct ContainerHeader {
     pub format: u16,
     /// The engine that wrote it.
     pub engine: EngineVersion,
-    /// [`SchemaHash::of`] the writing build's registry: equal to the loading build's means
-    /// every type every section carries is at the registry's version and layout and no
-    /// migration runs.
+    /// [`SchemaHash::of`] the registry of the build that wrote the container, which says
+    /// nothing of a section carried from an earlier save: each section's own schemas decide
+    /// whether it migrates.
     pub schema_hash: SchemaHash,
     /// The tick the save point was taken at: what `SimulationBuilder::tick` takes on a
     /// load.
