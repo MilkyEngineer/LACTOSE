@@ -11,6 +11,23 @@
 //! most needs to hear of, so a long message was never done. Each is a rule of the model
 //! here that a test unsets.
 //!
+//! The second review found the clock that fix round wrote deaf above its own delay (N2
+//! of its first part). Only a fragment sent once was measured, so on a link whose round
+//! trip, with the peer's wait for its receipt interval, passes a round trip and a half
+//! of the estimate, every fragment was sent again before its receipt, none was measured,
+//! and the estimate stood still for as long as the link stayed so: twice the datagrams
+//! into a link that had just slowed down. The measure is from a fragment's first send
+//! now, sent again or not, and the estimate has a cap.
+//!
+//! What that measure costs. For a fragment the link lost, the first send was never
+//! answered: the measure runs from it to the receipt of a later send, so it reads the
+//! resend delay too long, at least. Under loss the estimate therefore sits above the
+//! link's round trip, by more the more is lost, and a fragment lost then waits longer
+//! for its resend. It never reads short, so it never sends a fragment before its receipt
+//! could arrive, which is the defect the clock is there to prevent; and it is bounded by
+//! `MAX_ROUND_TRIP_MILLIS`, without which heavy loss feeds each long measure into the
+//! next delay and the estimate runs away.
+//!
 //! The model is of the text and not of `lactose-net`'s sender, which does not exist yet:
 //! `net-channel` builds to the same text and is held to these figures by its own tests.
 
@@ -20,23 +37,36 @@ use std::collections::BinaryHeap;
 use crate::common::Rng;
 use lactose_net_host::wire::{
     DATAGRAM_RECEIPT, FRAGMENT_PAYLOAD_BYTES, INITIAL_ROUND_TRIP_MILLIS, MAX_FRAGMENTS_PER_MESSAGE,
-    MAX_MESSAGES_IN_FLIGHT, MAX_REASSEMBLY_BYTES, PARTIAL_MESSAGE_SECONDS, RECEIPT_BYTES_MAX,
-    RECEIPT_INTERVAL_MILLIS,
+    MAX_MESSAGES_IN_FLIGHT, MAX_REASSEMBLY_BYTES, MAX_ROUND_TRIP_MILLIS, PARTIAL_MESSAGE_SECONDS,
+    RECEIPT_BYTES_MAX, RECEIPT_INTERVAL_MILLIS,
 };
 
 /// What the model does of the text.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Text {
     /// The resend delay counts the peer's receipt interval, and the round trip is the
-    /// sender's own estimate from the fragments it sent once. Unset, the delay is a round
-    /// trip and a half of the link's true round trip and nothing more.
+    /// sender's own estimate. Unset, the delay is a round trip and a half of the link's
+    /// true round trip and nothing more.
     counts_the_interval: bool,
     /// A receipt has an entry for the message `next` names.
     states_next: bool,
+    /// A round trip is measured from a fragment's first send to the first receipt that
+    /// covers it, sent again or not. Unset, only a fragment sent once is measured.
+    measures_from_the_first_send: bool,
+    /// The estimate is at most `MAX_ROUND_TRIP_MILLIS`.
+    caps_the_estimate: bool,
 }
 
 impl Text {
-    const AS_WRITTEN: Self = Self { counts_the_interval: true, states_next: true };
+    const AS_WRITTEN: Self = Self {
+        counts_the_interval: true,
+        states_next: true,
+        measures_from_the_first_send: true,
+        caps_the_estimate: true,
+    };
+    /// The fix round's first text: a fragment sent twice measures nothing.
+    const SENT_ONCE_ALONE: Self =
+        Self { measures_from_the_first_send: false, caps_the_estimate: false, ..Self::AS_WRITTEN };
 }
 
 /// A link, in microseconds and thousandths.
@@ -72,11 +102,23 @@ fn jittered(rng: &mut Rng, link: Link) -> u64 {
 /// One message of `fragments` under `text` over `link`; `None` if it is not whole after
 /// two minutes.
 fn run(text: Text, fragments: usize, link: Link, seed: u64) -> Option<Outcome> {
+    run_on(text, fragments, &|_| link, seed)
+}
+
+/// The same over a link that changes: `link_at` answers what the link is at an instant,
+/// in microseconds from the first send.
+fn run_on(
+    text: Text,
+    fragments: usize,
+    link_at: &dyn Fn(u64) -> Link,
+    seed: u64,
+) -> Option<Outcome> {
     let mut rng = Rng::new(seed);
     let slot = 1_000_000 / PER_SECOND;
     let interval = RECEIPT_INTERVAL_MILLIS * MICROS;
     // The sender.
     let mut last_sent: Vec<Option<u64>> = vec![None; fragments];
+    let mut first_sent: Vec<Option<u64>> = vec![None; fragments];
     let mut sends = vec![0_u32; fragments];
     let mut covered = vec![false; fragments];
     let mut estimate = INITIAL_ROUND_TRIP_MILLIS * MICROS;
@@ -92,6 +134,7 @@ fn run(text: Text, fragments: usize, link: Link, seed: u64) -> Option<Outcome> {
 
     let mut now = 0_u64;
     while now < 120_000_000 {
+        let link = link_at(now);
         while to_client.peek().is_some_and(|Reverse((at, ..))| *at <= now) {
             let Reverse((_, _, index)) = to_client.pop().expect("peeked");
             if !held[index] {
@@ -128,10 +171,14 @@ fn run(text: Text, fragments: usize, link: Link, seed: u64) -> Option<Outcome> {
             for (index, holds) in bits.into_iter().enumerate() {
                 if holds && !covered[index] {
                     covered[index] = true;
-                    if sends[index] == 1 {
-                        // Sent once, so the measure is of this send and no other.
-                        let measure = now - last_sent[index].expect("sent");
+                    if text.measures_from_the_first_send || sends[index] == 1 {
+                        // From the first send: of a fragment sent again it reads long,
+                        // by the wait for the resend, and never short.
+                        let measure = now - first_sent[index].expect("sent");
                         estimate = estimate - estimate / 8 + measure / 8;
+                        if text.caps_the_estimate {
+                            estimate = estimate.min(MAX_ROUND_TRIP_MILLIS * MICROS);
+                        }
                     }
                 }
             }
@@ -151,6 +198,7 @@ fn run(text: Text, fragments: usize, link: Link, seed: u64) -> Option<Outcome> {
             let fresh = (0..fragments).find(|&index| last_sent[index].is_none());
             if let Some(index) = again.or(fresh) {
                 last_sent[index] = Some(now);
+                first_sent[index].get_or_insert(now);
                 sends[index] += 1;
                 sent += 1;
                 if rng.below(1000) >= link.loss {
@@ -236,6 +284,115 @@ fn the_largest_message_arrives_under_loss_without_standing_still() {
         assert!(outcome.stalled < 2_000_000, "seed {seed}: {outcome:?}");
         assert!(outcome.stalled < PARTIAL_MESSAGE_SECONDS * 1_000_000);
     }
+}
+
+// ---- A round trip the clock must learn (the second review's N2) ----
+
+/// A link that is `first` until `at`, in microseconds, and `then` from there.
+fn stepped(first: Link, at: u64, then: Link) -> impl Fn(u64) -> Link {
+    move |now| if now < at { first } else { then }
+}
+
+const HOME: Link = Link { round_trip: 50_000, jitter: 10_000, loss: 10 };
+const HOME_FULL: Link = Link { round_trip: 250_000, ..HOME };
+
+/// How many fragment datagrams a run sent for each fragment of its message, in
+/// hundredths.
+fn sent_per_fragment(outcome: &Outcome, fragments: usize) -> u64 {
+    outcome.sent * 100 / fragments as u64
+}
+
+/// A round trip of 450 ms from the start, longer than the first delay of a round trip
+/// and a half of `INITIAL_ROUND_TRIP_MILLIS` and an interval: the first fragments go
+/// twice, their receipts are measured from their first sends, and the clock has learnt
+/// the link within a second. Measured by the fragments sent once alone, none is ever
+/// measured, the estimate stands at its first value, and the whole message goes twice.
+#[test]
+fn a_round_trip_longer_than_the_first_delay_is_learnt() {
+    let largest = MAX_FRAGMENTS_PER_MESSAGE;
+    let slow = Link { round_trip: 450_000, jitter: 0, loss: 0 };
+    let outcome = run(Text::AS_WRITTEN, largest, slow, 77).expect("whole");
+    assert!(sent_per_fragment(&outcome, largest) <= 110, "{outcome:?}");
+    assert!(outcome.estimate >= slow.round_trip, "{outcome:?}");
+    assert!(outcome.took < 19_000_000, "{outcome:?}");
+
+    let deaf = run(Text::SENT_ONCE_ALONE, largest, slow, 77).expect("whole, in the end");
+    println!("from the first send {outcome:?}, by the fragments sent once {deaf:?}");
+    assert!(sent_per_fragment(&deaf, largest) >= 190, "{deaf:?}");
+    assert_eq!(deaf.estimate, INITIAL_ROUND_TRIP_MILLIS * MICROS, "nothing was measured");
+    assert!(deaf.took > 30_000_000, "{deaf:?}");
+}
+
+/// A link that slows from 50 ms to 250 ms three seconds into a message, as a home uplink
+/// does when its buffer fills: the clock follows it. Measured by the fragments sent once
+/// alone, the estimate is stuck near what the fast link taught it, and from the step on
+/// every fragment is sent again before its receipt, into the link that just slowed.
+#[test]
+fn a_link_that_slows_down_is_followed() {
+    let largest = MAX_FRAGMENTS_PER_MESSAGE;
+    for seed in 0..6 {
+        let link = stepped(HOME, 3_000_000, HOME_FULL);
+        let outcome = run_on(Text::AS_WRITTEN, largest, &link, seed).expect("whole");
+        assert!(sent_per_fragment(&outcome, largest) <= 110, "seed {seed}: {outcome:?}");
+        assert!(outcome.estimate >= HOME_FULL.round_trip, "seed {seed}: {outcome:?}");
+
+        let deaf = run_on(Text::SENT_ONCE_ALONE, largest, &link, seed).expect("whole");
+        println!("seed {seed}: from the first send {outcome:?}, sent once {deaf:?}");
+        assert!(sent_per_fragment(&deaf, largest) >= 150, "seed {seed}: {deaf:?}");
+        assert!(deaf.estimate < HOME_FULL.round_trip / 2, "seed {seed}: {deaf:?}");
+    }
+}
+
+/// The same link when it speeds up again ten seconds later: the estimate comes back down
+/// to the fast link's, so a fragment lost after it does not wait the slow link's delay.
+/// Measured by the fragments sent once alone, the ten slow seconds were sent twice.
+#[test]
+fn a_link_that_slows_down_and_recovers_is_followed_both_ways() {
+    let largest = MAX_FRAGMENTS_PER_MESSAGE;
+    let interval = RECEIPT_INTERVAL_MILLIS * MICROS;
+    for seed in 0..6 {
+        let slow = stepped(HOME, 3_000_000, HOME_FULL);
+        let link = move |now| if now < 13_000_000 { slow(now) } else { HOME };
+        let outcome = run_on(Text::AS_WRITTEN, largest, &link, seed).expect("whole");
+        assert!(sent_per_fragment(&outcome, largest) <= 110, "seed {seed}: {outcome:?}");
+        // Back where a run over the fast link alone ends, with the resends' long measures.
+        let most = 2 * (HOME.round_trip + 2 * HOME.jitter + interval + 2 * STEP);
+        assert!(outcome.estimate <= most, "seed {seed}: {outcome:?}");
+
+        let deaf = run_on(Text::SENT_ONCE_ALONE, largest, &link, seed).expect("whole");
+        println!("seed {seed}: from the first send {outcome:?}, sent once {deaf:?}");
+        assert!(sent_per_fragment(&deaf, largest) >= 120, "seed {seed}: {deaf:?}");
+    }
+}
+
+/// What the measure from the first send costs, and what bounds it. At half the datagrams
+/// lost, most fragments are covered by a later send, so most measures hold a resend
+/// delay: the estimate reads far above the link's 80 ms, never above the cap, and the
+/// message is still whole, in half a minute, with its receiver never standing still for
+/// `PARTIAL_MESSAGE_SECONDS`. With no cap each long measure lengthens the next delay,
+/// the estimate passes the cap, and no run is whole in two minutes.
+#[test]
+fn under_heavy_loss_the_estimate_reads_long_and_the_cap_bounds_it() {
+    let cap = MAX_ROUND_TRIP_MILLIS * MICROS;
+    let link = Link { round_trip: 80_000, jitter: 10_000, loss: 500 };
+    let uncapped = Text { caps_the_estimate: false, ..Text::AS_WRITTEN };
+    let mut past = 0;
+    for seed in 0..6 {
+        let outcome = run(Text::AS_WRITTEN, 512, link, seed).expect("whole");
+        assert!(outcome.estimate > link.round_trip, "seed {seed}: {outcome:?}");
+        assert!(outcome.estimate <= cap, "seed {seed}: {outcome:?}");
+        assert!(outcome.took < 40_000_000, "seed {seed}: {outcome:?}");
+        assert!(outcome.stalled < PARTIAL_MESSAGE_SECONDS * 1_000_000, "seed {seed}: {outcome:?}");
+        println!("seed {seed}: capped {outcome:?}");
+        if let Some(outcome) = run(uncapped, 512, link, seed) {
+            println!("seed {seed}: no cap {outcome:?}");
+            past += u32::from(outcome.estimate > cap);
+        } else {
+            println!("seed {seed}: no cap, not whole in two minutes");
+            past += 1;
+        }
+    }
+    assert_eq!(past, 6, "a run kept its estimate under the cap without it");
 }
 
 /// Review A13. A receipt states the message `next` names when the receiver holds part of

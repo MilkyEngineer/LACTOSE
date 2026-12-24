@@ -10,6 +10,14 @@
 //! does not. The seeds, the population and the links are those of the short runs of
 //! `readiness.rs`, with the delays this file is about put in: a document reaches the
 //! packer some ticks after its cut, and a full frame waits some ticks for its place.
+//!
+//! The second review found what the first round's rules did between them, and the last
+//! section holds each as a run with its rule and one without: a spacing of requests that
+//! counted the join's frame, so the first request after a join waited five seconds; a
+//! connection sent nothing while its request waited; frames dropped unread that asked
+//! for a frame each time, with nobody to read it; a key the cap held unnamed that was
+//! forgotten when its region left; and a full frame too large for its message, whose
+//! cuts had no bound.
 
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -21,6 +29,7 @@ use lactose_core::{PlayerId, PredictionKey, StableKey, Tick};
 use lactose_ecs::{LayoutConfig, RegionId};
 use lactose_net_api::{Tombstone, TombstoneCause};
 use lactose_net_host::packet::{EntityHandle, PacketSequence};
+use lactose_task::Executor;
 
 const R1: RegionId = REGIONS[0];
 
@@ -101,12 +110,27 @@ struct Sum {
     tables_dropped: u32,
     /// Entries the client's hook refused, in runs that converged.
     refused: usize,
+    /// Full frames not queued for their size, and the runs whose connection ended because
+    /// the player's own region alone did not fit: those have nothing left to compare.
+    too_large: u32,
+    ended: u32,
 }
 
 /// Runs each seed of `seeds` under `script`, with `set` applied before its first tick.
 /// A run fails by an assertion of the model, by a datagram dropped as malformed, or by a
 /// client that does not equal the server once the script has stopped.
 fn sweep(seeds: Range<u64>, script: Script, set: impl Fn(&mut Replication, u64)) -> Sum {
+    sweep_then(seeds, script, set, |_| {})
+}
+
+/// [`sweep`], with `stopped` applied when the script has stopped and before the run
+/// settles.
+fn sweep_then(
+    seeds: Range<u64>,
+    script: Script,
+    set: impl Fn(&mut Replication, u64),
+    stopped: impl Fn(&mut Replication),
+) -> Sum {
     let executor = executor(1);
     let mut sum = Sum::default();
     for seed in seeds {
@@ -122,7 +146,11 @@ fn sweep(seeds: Range<u64>, script: Script, set: impl Fn(&mut Replication, u64))
                 script.step(&mut replication, &mut rng, &mut next);
                 replication.tick(&executor);
             }
+            if replication.join_ended {
+                return;
+            }
             replication.model.starve = None;
+            stopped(&mut replication);
             calm(&mut replication, &executor, next);
             for _ in 0..40 {
                 replication.tick(&executor);
@@ -139,6 +167,8 @@ fn sweep(seeds: Range<u64>, script: Script, set: impl Fn(&mut Replication, u64))
         sum.other_epoch += stats.other_epoch;
         sum.malformed += stats.malformed;
         sum.tables_dropped += stats.tables_dropped;
+        sum.too_large += replication.too_large;
+        sum.ended += u32::from(replication.join_ended);
         match ran {
             Ok(()) => sum.refused += replication.skipped.lock().unwrap().len(),
             Err(why) => {
@@ -425,4 +455,401 @@ fn a_datagram_of_another_epoch_is_dropped_and_a_full_frame_moves_the_epoch() {
     receiver.packet(&Packet::new(PacketSequence(4), Tick(15), 255));
     assert_eq!((receiver.stats.other_epoch, receiver.staged.len()), (3, 4));
     assert_eq!(receiver.stats.malformed, 0);
+}
+
+// ---- What the second review found between the rules ----
+
+/// As `lactose-net`'s `RESYNC_SPACING_TICKS`, which this crate cannot name.
+const SPACING: u32 = 300;
+
+/// The plan's bound on a client that reports a load that failed: two seconds.
+const BOUND: u32 = 120;
+
+const R2: RegionId = REGIONS[1];
+const R3: RegionId = REGIONS[2];
+const R4: RegionId = REGIONS[3];
+
+/// A replication over a perfect link, not yet joined: `each` entities that never change
+/// in each of the four regions, keyed from one in the order of the regions, with
+/// `relevant` relevant and the client one tick behind.
+fn still(each: u64, relevant: &[RegionId]) -> (Replication, Executor) {
+    let mut replication = Replication::new(LayoutConfig::default(), 0, relevant, 2);
+    replication.lag = 1;
+    let mut n = 0;
+    for &region in &REGIONS {
+        for _ in 0..each {
+            n += 1;
+            let at = i32::try_from(n).expect("small");
+            replication
+                .world_mut()
+                .spawn(key(n), region, (Position { x: at, y: 0 }, Health(at)))
+                .expect("a fresh key");
+        }
+    }
+    (replication, executor(1))
+}
+
+fn run(replication: &mut Replication, executor: &Executor, ticks: u32) {
+    for _ in 0..ticks {
+        replication.tick(executor);
+    }
+}
+
+/// A client joins, runs `after` ticks and asks for a full frame, as for a region of the
+/// join's frame whose load failed: the most ticks it then goes without staging a frame,
+/// over ten seconds.
+fn stands_after_a_join(after: u32, set: impl Fn(&mut Replication)) -> u32 {
+    let (mut replication, executor) = still(2, &[R1]);
+    replication.spacing = SPACING;
+    set(&mut replication);
+    run(&mut replication, &executor, after);
+    replication.longest_unstaged = 0;
+    replication.change(Change::Resync);
+    run(&mut replication, &executor, 600);
+    assert_eq!(replication.cuts, 2, "the join's frame and the one asked for");
+    replication.assert_converged("asked after a join");
+    replication.longest_unstaged
+}
+
+/// Review N1 of the second round. The spacing counts between the frames a client asked
+/// for, and a join's is none of them: the first request after a join is cut at once,
+/// and the client stands for the frame's own time, far inside the plan's two seconds.
+#[test]
+fn the_first_request_after_a_join_does_not_wait_out_the_spacing() {
+    for after in [30, 60, 120, 240] {
+        let stood = stands_after_a_join(after, |_| {});
+        println!("asked {after} ticks after the join began: stood {stood} ticks");
+        assert!(stood <= 8, "asked {after} ticks in: stood {stood}, of the {BOUND} allowed");
+    }
+}
+
+/// The same with the spacing counted from the connection's last cut of any kind, as the
+/// first fix round's text had it: a region that fails a second after the join leaves the
+/// client standing for four seconds, twice the plan's bound.
+#[test]
+fn a_spacing_that_counts_the_joins_frame_makes_the_first_request_wait() {
+    let stood = stands_after_a_join(60, |replication| {
+        replication.rules.asked_frames_alone_are_spaced = false;
+    });
+    println!("asked 60 ticks after the join began: stood {stood} ticks");
+    assert!(stood > 2 * BOUND - 20, "stood {stood}");
+}
+
+/// What the spacing is for: a client that asks at every tick for twenty-five seconds is
+/// cut a frame at its first request and one every `SPACING` ticks after, and each
+/// request that waits is kept and not dropped.
+#[test]
+fn a_client_that_asks_without_end_is_cut_one_frame_a_spacing() {
+    let (mut replication, executor) = still(2, &[R1]);
+    replication.spacing = SPACING;
+    run(&mut replication, &executor, 12);
+    let joined = replication.cuts;
+    for _ in 0..1500 {
+        // A client that is not this model's, which would drop a request while it awaits.
+        replication.send_up(Upward::Resync);
+        replication.tick(&executor);
+    }
+    let cut = replication.cuts - joined;
+    assert_eq!(cut, 5, "one at once and one every {SPACING} ticks of 1,500");
+    // The request that waits when the asking stops is answered too.
+    run(&mut replication, &executor, SPACING + 20);
+    assert_eq!(replication.cuts - joined, 6);
+    replication.assert_converged("asked without end");
+}
+
+/// A second request inside the spacing waits, and the connection is sent its state
+/// datagrams meanwhile: how many the awaiting client heard, each of which its clock
+/// observes.
+fn heard_while_a_request_waits(set: impl Fn(&mut Replication)) -> u32 {
+    let (mut replication, executor) = still(2, &[R1]);
+    replication.spacing = SPACING;
+    set(&mut replication);
+    run(&mut replication, &executor, 20);
+    replication.change(Change::Resync);
+    run(&mut replication, &executor, 30);
+    let before = replication.receiver.stats.heard_awaiting;
+    replication.change(Change::Resync);
+    run(&mut replication, &executor, SPACING + 100);
+    assert_eq!(replication.cuts, 3, "the join's, the first asked and the one that waited");
+    replication.assert_converged("a request that waited");
+    replication.receiver.stats.heard_awaiting - before
+}
+
+/// Review N2 of the second round, its second half. A client that awaits a frame stages
+/// nothing, and its clock goes by the datagrams it drops: they are sent until the cut.
+#[test]
+fn a_client_whose_request_waits_still_hears_the_server() {
+    let heard = heard_while_a_request_waits(|_| {});
+    println!("heard {heard} datagrams while the request waited");
+    assert!(heard >= SPACING - 50, "heard {heard}");
+}
+
+/// The same with a connection sent nothing from the arrival of its request, as the first
+/// fix round's text had it: nearly five seconds in which the clock observes nothing.
+#[test]
+fn a_connection_silent_while_its_request_waits_starves_the_clock() {
+    let heard = heard_while_a_request_waits(|replication| {
+        replication.rules.sent_until_the_cut = false;
+    });
+    println!("heard {heard} datagrams while the request waited");
+    assert!(heard <= 4, "heard {heard}");
+}
+
+/// The client asks; a full gather cuts it a frame; its request reaches the server just
+/// after that cut and waits out the spacing behind a frame it asked for earlier. The
+/// client has staged the gather's frame and awaits nothing: the most ticks it goes
+/// without staging a frame, and how many frames are cut from the gather on.
+fn a_request_crosses_a_gathers_frame(set: impl Fn(&mut Replication)) -> (u32, u32) {
+    let (mut replication, executor) = still(2, &[R1]);
+    replication.spacing = SPACING;
+    set(&mut replication);
+    run(&mut replication, &executor, 100);
+    // A frame the client asked for: what the next request is spaced from.
+    replication.change(Change::Resync);
+    run(&mut replication, &executor, 50);
+    assert_eq!(replication.cuts, 2);
+    replication.change(Change::FullGather);
+    replication.tick(&executor);
+    // Sent in the tick that cuts the gather's frame, so the two cross.
+    replication.change(Change::Resync);
+    replication.longest_unstaged = 0;
+    run(&mut replication, &executor, SPACING + 100);
+    replication.assert_converged("a request that crossed a gather's frame");
+    (replication.longest_unstaged, replication.cuts - 2)
+}
+
+/// Review N2 of the second round, its first half. The request that crossed costs one
+/// frame more, a spacing later, and no silence: the client stages every tick meanwhile.
+#[test]
+fn a_request_that_crosses_a_gathers_frame_silences_nobody() {
+    let (longest, cuts) = a_request_crosses_a_gathers_frame(|_| {});
+    println!("longest without a frame {longest} ticks, {cuts} cuts");
+    assert!(longest <= 4, "longest {longest}");
+    assert_eq!(cuts, 2, "the gather's frame and the request's, a spacing after");
+}
+
+/// The same with a connection sent nothing while it wants a frame: a client that awaits
+/// nothing is sent nothing for what is left of the spacing, here 249 ticks of the 300
+/// and at most all of them, which is the five seconds after which a client that was cut
+/// off asks.
+#[test]
+fn silent_while_wanting_a_frame_a_crossed_request_cuts_a_client_off() {
+    let (longest, cuts) = a_request_crosses_a_gathers_frame(|replication| {
+        replication.rules.sent_until_the_cut = false;
+    });
+    println!("longest without a frame {longest} ticks, {cuts} cuts");
+    assert!(longest > 2 * BOUND - 20, "longest {longest}");
+}
+
+/// As `lactose-net`'s `MAX_FRAMES_UNREAD`.
+const UNREAD: usize = 120;
+
+/// A window held for ten minutes: nobody reads the client's frames, and at one more than
+/// the bound they are dropped. How many frames the server cut while it was held, how
+/// many when it was let go, and how many frames were dropped.
+fn a_window_held_ten_minutes(set: impl Fn(&mut Replication)) -> (u32, u32, u32) {
+    let (mut replication, executor) = still(2, &[R1]);
+    (replication.spacing, replication.unread_cap) = (SPACING, UNREAD);
+    set(&mut replication);
+    run(&mut replication, &executor, 12);
+    assert_eq!(replication.cuts, 1);
+    replication.hold = true;
+    run(&mut replication, &executor, 36_000);
+    let held = replication.cuts - 1;
+    replication.hold = false;
+    run(&mut replication, &executor, SPACING + 100);
+    replication.assert_converged("a window let go");
+    (held, replication.cuts - 1 - held, replication.overrun)
+}
+
+/// The first review's N4 of the second round, with the second's N1: the request that
+/// dropped frames cause goes when the session reads again, so a held window costs the
+/// server no frame while it is held and one when it is let go, and that one is not
+/// spaced behind the join's.
+#[test]
+fn frames_dropped_unread_ask_once_the_session_reads_again() {
+    let (held, after, dropped) = a_window_held_ten_minutes(|_| {});
+    println!("{held} frames cut while held, {after} after, {dropped} frames dropped");
+    assert_eq!((held, after), (0, 1));
+    assert_eq!(dropped, u32::try_from(UNREAD).expect("small") + 1);
+}
+
+/// The same with the request sent at the drop: each frame cut arrives unread, a hundred
+/// and twenty more follow it, and the half asks again, a frame every spacing for as long
+/// as the window is held.
+#[test]
+fn frames_dropped_unread_that_ask_at_the_drop_ask_in_a_loop() {
+    let (held, _, dropped) = a_window_held_ten_minutes(|replication| {
+        replication.rules.asks_once_read = false;
+    });
+    println!("{held} frames cut while held, {dropped} frames dropped");
+    assert!(held >= 100, "{held} frames cut for a window nobody read");
+}
+
+/// A gather that starts over under a held window sends a frame nobody asked for. It is
+/// staged, which ends the wait, and dropped with the frames behind it at the bound; the
+/// one request still goes when the session reads again.
+#[test]
+fn a_gathers_frame_under_a_held_window_is_no_reason_to_ask_twice() {
+    let (mut replication, executor) = still(2, &[R1]);
+    (replication.spacing, replication.unread_cap) = (SPACING, UNREAD);
+    run(&mut replication, &executor, 12);
+    replication.hold = true;
+    run(&mut replication, &executor, 400);
+    replication.change(Change::FullGather);
+    run(&mut replication, &executor, 400);
+    assert_eq!(replication.cuts, 2, "the join's and the gather's");
+    replication.hold = false;
+    run(&mut replication, &executor, SPACING + 100);
+    assert_eq!(replication.cuts, 3);
+    replication.assert_converged("a held window and a gather");
+}
+
+/// Six entities in the first region, the cap at five, and the second region relevant:
+/// the sixth is placed by the first region's document and held unnamed. It moves to the
+/// second region, of which the client is told nothing, and then the second region leaves.
+/// Whether the client still holds the sixth afterwards.
+fn the_sixth_stands(set: impl Fn(&mut Replication)) -> bool {
+    let executor = executor(1);
+    let mut replication = Replication::new(LayoutConfig::default(), 0, &[R1, R2], 2);
+    replication.lag = 1;
+    replication.model.cap = 5;
+    set(&mut replication);
+    for n in 1..=6 {
+        let at = i32::try_from(n).expect("small");
+        replication
+            .world_mut()
+            .spawn(key(n), R1, (Position { x: at, y: 0 }, Health(at)))
+            .expect("a fresh key");
+    }
+    run(&mut replication, &executor, 12);
+    assert!(replication.model.interest.unnamed.contains(&key(6)));
+    assert!(replication.client().world().contains(key(6)), "the document placed it");
+    replication.world_mut().move_to_region(key(6), R2).expect("a live entity moves");
+    run(&mut replication, &executor, 6);
+    assert_eq!(replication.client().world().region_of(key(6)), Some(R1), "told nothing");
+    replication.change(Change::Relevant(R2, false));
+    run(&mut replication, &executor, 12);
+    replication.client().world().contains(key(6))
+}
+
+/// Review N3 of the second round. A key held unnamed whose region leaves the client's
+/// relevance is given to `ClientInterest::leave`: the tombstone, by key, names the
+/// region the server has the entity in, and takes the copy the client holds in another.
+#[test]
+fn an_unnamed_entity_that_moved_is_taken_back_when_its_region_leaves() {
+    assert!(!the_sixth_stands(|_| {}));
+}
+
+/// The same with the key dropped from the set, as the sentence the review found had it:
+/// the region's unload takes nothing the client holds elsewhere, and the copy stands.
+#[test]
+fn an_unnamed_key_dropped_when_its_region_leaves_stands_for_good() {
+    assert!(the_sixth_stands(|replication| replication.model.drops_unnamed = true));
+}
+
+/// The short runs with the cap at five, so that entities are held unnamed through every
+/// move, leave and resync of the script; the cap is lifted when the script stops, so
+/// that every entity is named and the runs can be compared whole.
+fn capped(seeds: Range<u64>, drops: bool) -> Sum {
+    let set = move |replication: &mut Replication, seed: u64| {
+        replication.model.cap = 5;
+        replication.model.drops_unnamed = drops;
+        replication.doc_delay = (0, small(seed % 5));
+    };
+    sweep_then(seeds, Script::SHORT, set, |replication| replication.model.cap = usize::MAX)
+}
+
+#[test]
+fn the_runs_converge_with_entities_held_unnamed_by_a_cap() {
+    let sum = capped(0..200, false);
+    assert!(sum.failed.is_empty(), "{sum:#?}");
+}
+
+#[test]
+fn with_unnamed_keys_dropped_some_capped_run_keeps_a_ghost() {
+    let sum = capped(0..200, true);
+    let ghosts = sum.failed.iter().filter(|(_, why)| why.contains("missing [], extra [(")).count();
+    println!("{ghosts} of 200 runs kept an entity the server had taken away");
+    assert!(ghosts > 0, "no run kept a ghost: {sum:#?}");
+    assert_eq!(ghosts, sum.failed.len(), "a run failed by something else: {sum:#?}");
+}
+
+/// Review N6 of the second round. Two entities in each of four regions and a message
+/// that holds six spawns: the join's frame is cut again without the farthest region,
+/// which enters afterwards as any region does.
+#[test]
+fn a_full_frame_too_large_is_cut_again_without_its_farthest_region() {
+    let (mut replication, executor) = still(2, &REGIONS);
+    replication.frame_cap = 6;
+    run(&mut replication, &executor, 24);
+    assert_eq!((replication.cuts, replication.too_large), (2, 1));
+    let cut: Vec<Vec<RegionId>> =
+        replication.cut_regions.iter().map(|cut| cut.iter().copied().collect()).collect();
+    assert_eq!(cut, [vec![R1, R2, R3, R4], vec![R1, R2, R3]]);
+    assert!(!replication.join_ended);
+    assert_eq!(replication.model.relevant.len(), 4, "the region left out entered again");
+    replication.assert_converged("a frame cut again");
+}
+
+/// The bound. A message that holds the player's own region and no more, and two cuts
+/// again allowed: the first leaves out the farthest region, and the second, the last,
+/// asks for the player's own region alone, whatever is still wanted. The frame is cut
+/// three times, and every region left out enters afterwards.
+#[test]
+fn the_last_cut_allowed_is_of_the_players_own_region_alone() {
+    let (mut replication, executor) = still(2, &REGIONS);
+    (replication.frame_cap, replication.max_recuts) = (2, 2);
+    run(&mut replication, &executor, 40);
+    assert_eq!((replication.cuts, replication.too_large), (3, 2));
+    let cut: Vec<Vec<RegionId>> =
+        replication.cut_regions.iter().map(|cut| cut.iter().copied().collect()).collect();
+    assert_eq!(cut, [vec![R1, R2, R3, R4], vec![R1, R2, R3], vec![R1]]);
+    assert!(!replication.join_ended);
+    assert_eq!(replication.model.relevant.len(), 4);
+    replication.assert_converged("a frame cut down to the player's own region");
+}
+
+/// With no bound but the regions, a frame of four regions is cut once for each: the
+/// rounds grow with what a client wants.
+#[test]
+fn without_the_bound_a_frame_is_cut_once_a_region() {
+    let (mut replication, executor) = still(2, &REGIONS);
+    (replication.frame_cap, replication.max_recuts) = (2, u32::MAX);
+    run(&mut replication, &executor, 40);
+    assert_eq!((replication.cuts, replication.too_large), (4, 3));
+    replication.assert_converged("a frame cut once a region");
+}
+
+/// The end. The player's own region alone does not fit: the connection ends, after one
+/// cut and as many again as are allowed, and nothing was queued to it.
+#[test]
+fn a_frame_whose_own_region_does_not_fit_ends_the_connection_at_the_bound() {
+    let (mut replication, executor) = still(2, &REGIONS);
+    replication.frame_cap = 1;
+    run(&mut replication, &executor, 40);
+    assert!(replication.join_ended);
+    assert_eq!(replication.cuts, 1 + replication.max_recuts);
+    assert_eq!(replication.too_large, replication.cuts);
+    assert!(replication.frames.is_empty(), "no frame reached the client");
+    // Nothing more is cut for a connection that has ended.
+    run(&mut replication, &executor, 40);
+    assert_eq!(replication.cuts, 1 + replication.max_recuts);
+}
+
+/// A full frame is cut again while the script goes on: the regions it asks for wait,
+/// through every cut, until the frame is queued, and the runs converge. A message holds
+/// four to eight spawns of a population that roams, so in a run or two the player's own
+/// region alone outgrows it: that connection ends, as the rule says, and its run has
+/// nothing left to compare.
+#[test]
+fn the_short_runs_converge_with_frames_cut_again() {
+    let sum = sweep(SEEDS, Script::SHORT, |replication, seed| {
+        replication.frame_cap = 4 + usize::try_from(seed % 5).expect("small");
+        replication.doc_delay = (0, small(seed % 6));
+    });
+    println!("{} frames cut again, {} connections ended of 48", sum.too_large, sum.ended);
+    assert!(sum.failed.is_empty(), "{sum:#?}");
+    assert!(sum.too_large > 20, "few frames were cut again: {sum:#?}");
+    assert!(sum.ended > 0 && sum.ended < 8, "{sum:#?}");
 }

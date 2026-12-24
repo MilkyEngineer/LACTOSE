@@ -396,7 +396,8 @@ pub struct ClientInterest {
     pub entities: BTreeMap<StableKey, EntityInterest>,
     /// The entities the client may hold and the packer could not name, by origin key:
     /// each was refused a handle for the cap ([`enter`](Self::enter),
-    /// [`resync`](Self::resync)) and has not been named, owed a tombstone or dropped by a
+    /// [`resync`](Self::resync)), or was put here by the packer because its largest send
+    /// does not fit a datagram, and has not been named, owed a tombstone or dropped by a
     /// full frame since. The client holds such an entity, if it does, as a region's
     /// document placed it, and is sent nothing of it until a handle is free. The set may
     /// hold a key the client lacks, which costs nothing: a tombstone by key for an entity

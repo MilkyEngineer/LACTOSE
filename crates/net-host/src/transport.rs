@@ -98,9 +98,11 @@ pub enum Refusal {
     /// The handshakes differ: the first hash that did, with the server's value as the
     /// peer's.
     Mismatch(HandshakeMismatch),
-    /// The server holds as many connections as it accepts.
+    /// The server's connections have as many keys as it accepts, or two of them have
+    /// this key already.
     Full,
-    /// The server holds as many connections from this address as it accepts.
+    /// The server's connections from this address have as many keys as it accepts from
+    /// one address.
     AddressFull,
 }
 
@@ -167,12 +169,14 @@ pub trait Transport: Send + 'static {
     /// - A connection's ID is greater than the ID of every connection the transport
     ///   yielded `Connected` for before it. Among the events of different connections
     ///   that one call appends, the order is the implementation's, and it states it.
-    /// - A close does not overtake what was sent before it: on a link that loses nothing,
-    ///   every datagram the peer sent before it called `disconnect` is yielded before the
-    ///   `Disconnected` its close causes. A link that loses datagrams may lose those.
-    /// - One call appends a bounded number of events, which the implementation states;
-    ///   what is ready past the bound is yielded by the next call, and nothing is lost for
-    ///   it.
+    /// - A close does not overtake what was sent before it: on a link that loses nothing
+    ///   and keeps the order of what it carries, every datagram the peer sent before it
+    ///   called `disconnect` is yielded before the `Disconnected` its close causes. A
+    ///   link that loses datagrams may lose those, and one that reorders them may hand
+    ///   the close over first.
+    /// - One call of a transport that reads a socket reads a bounded number of datagrams,
+    ///   which the implementation states; what is ready past the bound is yielded by the
+    ///   next call, and nothing is lost for it.
     fn poll(&mut self, now: Instant, events: &mut Vec<TransportEvent>);
 
     /// The key the peer of `connection` presented in the transport's handshake: on a

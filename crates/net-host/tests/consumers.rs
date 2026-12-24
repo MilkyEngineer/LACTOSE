@@ -132,8 +132,10 @@ fn pack_one(
             if row.component == Position::KEY {
                 let value: Position = decode(row.bytes)?;
                 let relative = Vec3::new(value.x, value.y, value.z) - origin;
-                // The wire names the handle and the region the position is relative to.
-                let _on_the_wire = (interest.handle, region, QuantisedPosition::quantise(relative));
+                // The wire names the handle and the quantised value. A row carries no
+                // region: the position is relative to the origin of the region the
+                // client's mirror has the entity in, which spawns and moves keep.
+                let _on_the_wire = (interest.handle, QuantisedPosition::quantise(relative));
             }
             record.entities.push((interest.handle, row.tick));
         }
@@ -214,9 +216,12 @@ struct ClientReceiver {
     newest: BTreeMap<(StableKey, ComponentKey), Tick>,
     /// The tick of the newest frame staged: a packet is staged only if its tick is after.
     staged: Option<Tick>,
-    /// Set from a `ResyncRequest` or `JoinAccepted` until the full frame for that tick is
-    /// staged: nothing else is staged meanwhile.
-    awaiting_full: Option<Tick>,
+    /// The epoch of the last full frame staged, which a state datagram must carry: one of
+    /// another epoch names the handles of another frame's table.
+    epoch: u8,
+    /// Set from creation and from a `ResyncRequest` until a full frame is staged: no
+    /// state datagram is staged meanwhile.
+    awaiting_full: bool,
     writer: InterpolationWriter,
     to_app: Sender<Arc<StagedFrame>>,
 }
@@ -237,30 +242,32 @@ impl ClientReceiver {
             slots: BTreeMap::new(),
             newest: BTreeMap::new(),
             staged: None,
-            awaiting_full: None,
+            epoch: 0,
+            // A join's full frame is awaited from the start.
+            awaiting_full: true,
             writer,
             to_app,
         };
         (receiver, reader)
     }
 
-    /// A `JoinAccepted` or a `ResyncRequest` sent: from now until the full frame for
-    /// `tick` nothing is staged, and every packet not after `tick` is dropped.
-    fn expect_full(&mut self, tick: Tick) {
-        self.awaiting_full = Some(tick);
+    /// A `ResyncRequest` sent: from now until a full frame is staged, no state datagram
+    /// is.
+    fn expect_full(&mut self) {
+        self.awaiting_full = true;
     }
 
-    /// The gate every server packet passes first: a delta packet is staged only if its
-    /// header tick is after the newest frame staged and no full frame is awaited; a full
-    /// frame only if it is the awaited one.
-    fn admit(&self, header: &TickHeader, full: bool) -> Admission {
+    /// The gate every server packet passes first. A full frame is staged whenever it
+    /// arrives, asked for or not: a full gather cuts one for every client, and it ends a
+    /// wait as the awaited one does. A state datagram is staged only if no full frame is
+    /// awaited, its epoch is that of the last full frame staged and its header tick is
+    /// after the newest frame staged.
+    fn admit(&self, header: &TickHeader, epoch: u8, full: bool) -> Admission {
         let after_newest = self.staged.is_none_or(|newest| header.tick > newest);
         match (self.awaiting_full, full) {
-            (Some(awaited), true) if header.tick == awaited => Admission::Stage,
-            (Some(_), _) => Admission::Drop,
-            (None, true) => Admission::Drop,
-            (None, false) if after_newest => Admission::Stage,
-            (None, false) => Admission::Drop,
+            (_, true) => Admission::Stage,
+            (false, false) if epoch == self.epoch && after_newest => Admission::Stage,
+            (_, false) => Admission::Drop,
         }
     }
 
@@ -270,11 +277,12 @@ impl ClientReceiver {
         StagedFrame::new(header.tick)
     }
 
-    /// The awaited full frame, admitted: the mirror and the slots start over now, not
-    /// when the request was sent, since packets from before it were still being staged.
-    fn begin_full(&mut self, tick: Tick) -> Result<StagedFrame> {
-        debug_assert_eq!(self.awaiting_full, Some(tick));
-        self.awaiting_full = None;
+    /// A full frame, admitted: the mirror and the slots start over now, not when a
+    /// request was sent, since packets from before it were still being staged; and its
+    /// epoch is from now the one a state datagram must carry.
+    fn begin_full(&mut self, tick: Tick, epoch: u8) -> Result<StagedFrame> {
+        self.awaiting_full = false;
+        self.epoch = epoch;
         self.staged = Some(tick);
         self.handles.clear();
         for (_, slot) in std::mem::take(&mut self.slots) {
@@ -494,6 +502,11 @@ enum Fault {
     /// The server reports every datagram under its newest connection, closes every
     /// connection when one is closed, and gives a new connection the least ID that is free.
     CrossesConnections,
+    /// The server's `disconnect` of one connection ends every connection, and nothing else
+    /// of the transport is wrong.
+    ServerCloseEndsAll,
+    /// Once the server has closed one connection, what it sends on the others is lost.
+    ServerCloseMutesOthers,
 }
 
 struct Peer {
@@ -510,6 +523,8 @@ struct LoopbackServer {
     peers: BTreeMap<u32, Peer>,
     last: u32,
     closed: Vec<TransportEvent>,
+    /// Set by `Fault::ServerCloseMutesOthers` at the server's first close.
+    muted: bool,
 }
 
 /// What dials a [`LoopbackServer`].
@@ -539,6 +554,7 @@ fn loopback(fault: Fault) -> (LoopbackServer, Dialer) {
         peers: BTreeMap::new(),
         last: 0,
         closed: Vec::new(),
+        muted: false,
     };
     (server, Dialer { fault, dials })
 }
@@ -596,7 +612,9 @@ impl Transport for LoopbackServer {
         sendable(payload)?;
         let peer = self.peers.get_mut(&to.0).ok_or_else(no_connection)?;
         let mut wire = peer.wire.lock().expect("no end panics holding it");
-        wire.down.push_back(Crossing::Data(payload.to_vec()));
+        if !self.muted {
+            wire.down.push_back(Crossing::Data(payload.to_vec()));
+        }
         counted(&mut peer.stats, payload, true);
         Ok(())
     }
@@ -657,11 +675,10 @@ impl Transport for LoopbackServer {
         if self.fault == Fault::ServerCloseIsDeaf || !self.peers.contains_key(&connection.0) {
             return;
         }
-        let closing: Vec<u32> = if self.fault == Fault::CrossesConnections {
-            self.peers.keys().copied().collect()
-        } else {
-            vec![connection.0]
-        };
+        let all = matches!(self.fault, Fault::CrossesConnections | Fault::ServerCloseEndsAll);
+        let closing: Vec<u32> =
+            if all { self.peers.keys().copied().collect() } else { vec![connection.0] };
+        self.muted |= self.fault == Fault::ServerCloseMutesOthers;
         for id in closing {
             let peer = self.peers.remove(&id).expect("listed");
             peer.wire.lock().expect("no end panics holding it").down.push_back(Crossing::Close);
@@ -857,6 +874,20 @@ fn a_server_whose_close_is_deaf_fails_the_suite() {
 #[should_panic(expected = "under the first")]
 fn a_server_that_crosses_its_connections_fails_the_suite() {
     conformance::run(&mut LoopbackLink::new(Fault::CrossesConnections));
+}
+
+/// The second review of the facade: two more passed, since the suite closed one connection
+/// of several from the client's end alone. The server's close of one is checked now too.
+#[test]
+#[should_panic(expected = "the server's close of one connection leaves another")]
+fn a_server_whose_close_ends_every_connection_fails_the_suite() {
+    conformance::run(&mut LoopbackLink::new(Fault::ServerCloseEndsAll));
+}
+
+#[test]
+#[should_panic(expected = "what the server sends the second after it closed the third")]
+fn a_server_whose_close_mutes_its_other_connections_fails_the_suite() {
+    conformance::run(&mut LoopbackLink::new(Fault::ServerCloseMutesOthers));
 }
 
 /// The suite's check of a refused dial, which this loopback cannot make: type-checked

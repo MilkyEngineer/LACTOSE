@@ -1134,6 +1134,14 @@ pub struct ServerModel {
     /// The share of the entities owed that one packet carries, in hundredths, drawn for
     /// each: a budget smaller than what is owed.
     pub starve: Option<(Rng, u64)>,
+    /// The most entities the packer names to the client, in place of
+    /// `MAX_ENTITIES_PER_CLIENT`, which no run reaches: one more is held in
+    /// `interest.unnamed`, as `ClientInterest::enter` holds it at the real cap.
+    pub cap: usize,
+    /// Unset, the rule: a key held unnamed whose region leaves the client's relevance is
+    /// given to `ClientInterest::leave`. Set, the key is dropped from the set, as the
+    /// sentence the second review of the facade found wrong had it.
+    pub drops_unnamed: bool,
     baselines: Baselines,
 }
 
@@ -1151,6 +1159,8 @@ impl ServerModel {
             joined: false,
             void: false,
             starve: None,
+            cap: usize::MAX,
+            drops_unnamed: false,
             baselines,
         }
     }
@@ -1213,7 +1223,16 @@ impl ServerModel {
         }
     }
 
+    /// Whether the model's cap refuses `key` a handle.
+    fn refuses(&self, key: StableKey) -> bool {
+        !self.interest.entities.contains_key(&key) && self.interest.entities.len() >= self.cap
+    }
+
     fn enter(&mut self, key: StableKey) {
+        if self.refuses(key) {
+            self.interest.unnamed.insert(key);
+            return;
+        }
         self.interest.enter(key).expect("far fewer entities than handles");
         self.interest.set_claimed(key, self.claimed.contains(&key));
     }
@@ -1233,6 +1252,11 @@ impl ServerModel {
     /// Sends an entity of a set that ended what became of it.
     fn settle(&mut self, key: StableKey, from: RegionId, tick: Tick) {
         let resides = self.mirror.get(&key).map(|entity| entity.region);
+        let enters = resides.is_some_and(|region| self.opened(region));
+        if enters && self.refuses(key) && !self.interest.regions.withholds(key) {
+            self.interest.unnamed.insert(key);
+            return;
+        }
         self.interest.settle(key, resides, from, tick).expect("far fewer entities than handles");
         if self.holds(key) {
             self.interest.set_claimed(key, self.claimed.contains(&key));
@@ -1298,6 +1322,10 @@ impl ServerModel {
                         self.leave(key, to, tick, TombstoneCause::Left);
                     } else if open {
                         self.enter(key);
+                    } else if self.interest.unnamed.contains(&key) {
+                        // The client may hold the copy a document placed, in whichever
+                        // region; nothing else would take it back.
+                        self.leave(key, to, tick, TombstoneCause::Left);
                     }
                 }
                 StructuralChange::Removed { key, component } => {
@@ -1358,7 +1386,10 @@ impl ServerModel {
                             .map(|(&key, _)| key)
                             .collect();
                         for key in leaving {
-                            if self.holds(key) {
+                            let unnamed = self.interest.unnamed.contains(&key);
+                            if unnamed && self.drops_unnamed {
+                                self.interest.unnamed.remove(&key);
+                            } else if self.holds(key) || unnamed {
                                 self.leave(key, region, tick, TombstoneCause::Left);
                             }
                         }
@@ -1426,7 +1457,11 @@ impl ServerModel {
             .filter(|(_, entity)| self.relevant.contains(&entity.region))
             .map(|(&key, _)| (key, self.claimed.contains(&key)))
             .collect();
+        let named = entering.len().min(self.cap);
+        let past: Vec<StableKey> = entering[named..].iter().map(|&(key, _)| key).collect();
+        let entering = entering.into_iter().take(named);
         self.interest.resync(tick, self.relevant.iter().copied(), entering);
+        self.interest.unnamed.extend(past);
         self.joined = true;
         self.void = false;
         assert_eq!(documents.keys().copied().collect::<BTreeSet<_>>(), self.relevant);
@@ -1469,6 +1504,14 @@ impl ServerModel {
             return None;
         }
         self.assert_sets_are_silent();
+        // What the cap held unnamed enters as handles come free, in ascending key order.
+        let waiting: Vec<StableKey> = self.interest.unnamed.iter().copied().collect();
+        for key in waiting {
+            let open = self.mirror.get(&key).is_some_and(|entity| self.opened(entity.region));
+            if open && !self.interest.regions.withholds(key) {
+                self.enter(key);
+            }
+        }
         let mut packet = Packet::new(self.sequence, tick, self.interest.epoch);
         let mut record = PacketRecord { sequence: self.sequence, tick, ..PacketRecord::default() };
         for (&key, entity) in &self.interest.entities {
@@ -1557,6 +1600,9 @@ pub struct ReceiverStats {
     pub unasked_full: u32,
     /// Tables staged for a region the client was not sent, which its world drops.
     pub tables_dropped: u32,
+    /// State datagrams that arrived while a full frame was awaited. Each is dropped, and
+    /// each is one the client's clock observes: all it has to go by until the frame.
+    pub heard_awaiting: u32,
 }
 
 /// `lactose-net`'s receiver for one connection on the network thread.
@@ -1730,6 +1776,7 @@ impl ReceiverModel {
 
     /// A datagram: staged whole as one frame, or dropped whole and not acknowledged.
     pub fn packet(&mut self, packet: &Packet) {
+        self.stats.heard_awaiting += u32::from(self.awaiting_full);
         if self.keeps_epochs && self.epoch != Some(packet.epoch) {
             // Its handles are another table's.
             self.stats.other_epoch += 1;
@@ -1924,11 +1971,28 @@ pub struct Rules {
     /// A table replaced after a region's cut is queued behind the region's `Relevant`,
     /// and one replaced after a full frame's cut behind that frame.
     pub changes_wait: bool,
+    /// A request waits for `spacing` ticks after the cut of the last frame the client
+    /// asked for. Unset, after the cut of the connection's last frame of any kind, an
+    /// admission's and a gather's included.
+    pub asked_frames_alone_are_spaced: bool,
+    /// A connection whose request waits is sent its state datagrams until the frame's
+    /// cut. Unset, it is sent none from the request's arrival.
+    pub sent_until_the_cut: bool,
+    /// The request that frames dropped unread cause is sent at the network half's first
+    /// pass after the session reads again, and only if a full frame is still awaited.
+    /// Unset, at the drop.
+    pub asks_once_read: bool,
 }
 
 impl Rules {
-    pub const ALL: Self =
-        Self { drop_stale_documents: true, one_request_awaited: true, changes_wait: true };
+    pub const ALL: Self = Self {
+        drop_stale_documents: true,
+        one_request_awaited: true,
+        changes_wait: true,
+        asked_frames_alone_are_spaced: true,
+        sent_until_the_cut: true,
+        asks_once_read: true,
+    };
 }
 
 /// What the harness keeps of a region sent to the client and not open, from the server's
@@ -1966,6 +2030,14 @@ pub struct Replication {
     /// sent by datagram, while the reliable channel still carries both ways.
     pub acks_lost: bool,
     held: Vec<StagedFrame>,
+    /// The most frames that wait unread while `hold` is set, as `lactose-net`'s
+    /// `MAX_FRAMES_UNREAD`: at one more, every frame that waits is dropped and the
+    /// receiver awaits a full frame. No run sets one but those that hold a window.
+    pub unread_cap: usize,
+    /// How many frames were dropped unread.
+    pub overrun: u32,
+    /// Whether frames were dropped unread and the request for them has not been sent.
+    owes_request: bool,
     /// How many ticks the client's replicated world runs behind the server.
     pub lag: u32,
     /// Every frame handed to `app`.
@@ -1996,6 +2068,40 @@ pub struct Replication {
     pub cut_delay: (u32, u32),
     /// When the full frame that is wanted is cut.
     wanted: Option<u32>,
+    /// Whether the frame that is wanted is one the client asked for: a request made it
+    /// wanted, and no gather has started over since.
+    asked: bool,
+    /// Whether the frame that is wanted waits for the spacing.
+    spaced: bool,
+    /// How many ticks pass between the cuts of two frames the client asks for, as
+    /// `lactose-net`'s `RESYNC_SPACING_TICKS`; the short runs set none.
+    pub spacing: u32,
+    /// The tick of the connection's last cut, and of the last one the client asked for.
+    last_cut: Option<u32>,
+    asked_cut: Option<u32>,
+    /// The tick the client last staged a frame at, and the most ticks it has gone since
+    /// its first without staging one; a test sets the second to zero where it starts to
+    /// measure.
+    last_staged: Option<u32>,
+    pub longest_unstaged: u32,
+    /// The most spawns a full frame's message holds, as the cap of a message's size: one
+    /// that names more is not queued and is cut again.
+    pub frame_cap: usize,
+    /// How many times one full frame is cut again, as `lactose-net`'s
+    /// `MAX_FULL_FRAME_RECUTS`: each time but the last without its farthest region, the
+    /// last time of the player's own region alone.
+    pub max_recuts: u32,
+    /// How many times the frame that is wanted has been cut again, and the regions left
+    /// out of it, which stay out until it is queued and then enter as any region does.
+    recuts: u32,
+    left_out: Vec<RegionId>,
+    /// How many full frames were not queued for their size.
+    pub too_large: u32,
+    /// The regions of each cut, in the order of the cuts.
+    pub cut_regions: Vec<BTreeSet<RegionId>>,
+    /// Set when the player's own region alone did not fit: the connection has ended with
+    /// `JoinEnded`, and nothing more is cut, queued or sent.
+    pub join_ended: bool,
     /// Whether the next step's gather starts over.
     regather: bool,
     /// How many documents arrived stale: after their region left, was cut again or was
@@ -2030,6 +2136,9 @@ impl Replication {
             hold: false,
             acks_lost: false,
             held: Vec::new(),
+            unread_cap: usize::MAX,
+            overrun: 0,
+            owes_request: false,
             lag: 2,
             frames: Vec::new(),
             history: BTreeMap::new(),
@@ -2044,6 +2153,20 @@ impl Replication {
             doc_delay: (0, 0),
             cut_delay: (0, 0),
             wanted: None,
+            asked: false,
+            spaced: false,
+            spacing: 0,
+            last_cut: None,
+            asked_cut: None,
+            last_staged: None,
+            longest_unstaged: 0,
+            frame_cap: usize::MAX,
+            max_recuts: 3,
+            recuts: 0,
+            left_out: Vec::new(),
+            too_large: 0,
+            cut_regions: Vec::new(),
+            join_ended: false,
             regather: false,
             stale_docs: 0,
             requests_dropped: 0,
@@ -2109,12 +2232,55 @@ impl Replication {
         least + u32::try_from(self.rng.below(u64::from(most - least) + 1)).expect("small")
     }
 
-    /// The connection wants a full frame: a join, a request, or a gather that started
-    /// over. It is cut when its place comes, and one that is wanted already stands.
-    fn want_full(&mut self, now: u32) {
-        if self.wanted.is_none() {
+    /// The connection wants a full frame: a join or a gather that started over, or, with
+    /// `asked`, the client's request. It is cut when its place comes. A request waits
+    /// for the spacing and changes nothing for a connection that wants a frame already.
+    /// A join's frame and a gather's are not delayed and do not count for the spacing,
+    /// and a gather's answers a request that waits.
+    fn want_full(&mut self, now: u32, asked: bool) {
+        if asked {
+            if self.wanted.is_none() {
+                let counted = self.rules.asked_frames_alone_are_spaced;
+                let last = if counted { self.asked_cut } else { self.last_cut };
+                let free = last.map_or(0, |cut| cut + self.spacing);
+                let at = now + self.between(self.cut_delay);
+                (self.wanted, self.asked, self.spaced) = (Some(at.max(free)), true, free > at);
+            }
+            return;
+        }
+        if self.wanted.is_none() || self.spaced {
             self.wanted = Some(now + self.between(self.cut_delay));
         }
+        (self.asked, self.spaced) = (false, false);
+    }
+
+    /// The home region of the model's player: the one no full frame goes out without.
+    pub const OWN: RegionId = REGIONS[0];
+
+    /// A full frame that does not fit its message is not queued. Its request is made
+    /// again without the region farthest from the player's own, here the greatest, and
+    /// the last time allowed with the player's own alone; if that does not fit, the
+    /// connection ends. A region left out stays out until the frame is queued: it leaves
+    /// the model's relevant set at the next cut, whose interest is the first without it.
+    fn cut_again(&mut self, now: u32) {
+        self.too_large += 1;
+        let others: Vec<RegionId> = self
+            .model
+            .relevant
+            .iter()
+            .copied()
+            .filter(|region| *region != Self::OWN && !self.left_out.contains(region))
+            .collect();
+        if others.is_empty() || self.recuts >= self.max_recuts {
+            self.join_ended = true;
+            return;
+        }
+        self.recuts += 1;
+        let last = self.recuts == self.max_recuts;
+        let leaving = if last { others } else { vec![*others.last().expect("not empty")] };
+        self.left_out.extend(leaving);
+        // The connection keeps its place: the cut is asked again at once.
+        self.wanted = Some(now);
     }
 
     /// Whether the connection's full frame is cut and its documents not yet with the
@@ -2176,6 +2342,22 @@ impl Replication {
                 return;
             }
         }
+        if let Control::Full { spawns, .. } = &control
+            && current
+        {
+            if spawns.len() > self.frame_cap {
+                self.cut_again(now);
+                return;
+            }
+            // Queued: what was left out of it enters as any region does, ahead of what
+            // the script asked meanwhile.
+            self.recuts = 0;
+            let entering = std::mem::take(&mut self.left_out);
+            let mut changes: Vec<Change> =
+                entering.into_iter().map(|region| Change::Relevant(region, true)).collect();
+            changes.append(&mut self.changes);
+            self.changes = changes;
+        }
         let documents = control.documents();
         self.control_down.send(now, control, &self.link, &mut self.rng);
         if self.rules.changes_wait {
@@ -2233,12 +2415,16 @@ impl Replication {
             }
         }
 
+        if self.join_ended {
+            return;
+        }
         if self.model.void || !self.model.joined {
-            self.want_full(now);
+            self.want_full(now, false);
         }
         // Between the cut of the connection's full frame and the queueing of the frame
-        // nothing of its relevance changes: what the script asks waits.
-        let held = self.awaits_frame();
+        // nothing of its relevance changes: what the script asks waits, through every
+        // cut of a frame that is cut again.
+        let held = self.awaits_frame() || self.recuts > 0;
         let mut waiting = Vec::new();
         for change in std::mem::take(&mut self.changes) {
             let control = match change {
@@ -2318,11 +2504,21 @@ impl Replication {
                     });
                     self.model.ready(ready, tick);
                 }
-                Upward::Resync => self.want_full(now),
+                Upward::Resync => self.want_full(now, true),
             }
         }
         if self.wanted.is_some_and(|at| at <= now) {
             self.wanted = None;
+            self.last_cut = Some(now);
+            // A frame cut again for its size is the frame it was: asked for or not.
+            if self.asked {
+                self.asked_cut = Some(now);
+            }
+            self.spaced = false;
+            for region in &self.left_out {
+                self.model.relevant.remove(region);
+            }
+            self.cut_regions.push(self.model.relevant.clone());
             let regions: Vec<RegionId> = self.model.relevant.iter().copied().collect();
             let documents =
                 regions.into_iter().map(|region| (region, self.document(region))).collect();
@@ -2340,7 +2536,8 @@ impl Replication {
         }
         self.history.insert(tick, claimed);
         self.model.assert_owed_tombstones_follow();
-        if let Some(packet) = self.model.pack(tick) {
+        let silent = !self.rules.sent_until_the_cut && self.wanted.is_some();
+        if !silent && let Some(packet) = self.model.pack(tick) {
             self.check_unopened(&packet);
             self.down.send(now, packet, &self.link, &mut self.rng);
         }
@@ -2362,8 +2559,31 @@ impl Replication {
         for frame in &staged {
             self.check_whole(frame);
         }
+        if !staged.is_empty() {
+            self.last_staged = Some(now);
+        }
+        if let Some(last) = self.last_staged {
+            self.longest_unstaged = self.longest_unstaged.max(now - last);
+        }
         self.held.extend(staged);
+        if self.hold && self.held.len() > self.unread_cap {
+            // Nobody reads. The frames that wait are dropped, and from here the receiver
+            // awaits a full frame, which replaces what they would have built.
+            self.overrun += u32::try_from(self.held.len()).expect("small");
+            self.held.clear();
+            self.receiver.request_full();
+            if self.rules.asks_once_read {
+                self.owes_request = true;
+            } else {
+                self.control_up.send(now, Upward::Resync, &self.link, &mut self.rng);
+            }
+        }
         if !self.hold {
+            // The session read: the request owed goes now, unless a frame the server
+            // sent unasked has ended the wait meanwhile.
+            if std::mem::take(&mut self.owes_request) && self.receiver.awaiting_full {
+                self.control_up.send(now, Upward::Resync, &self.link, &mut self.rng);
+            }
             self.hand_over();
         }
         self.step_client(executor, now.saturating_sub(self.lag));

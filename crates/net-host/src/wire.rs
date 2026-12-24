@@ -83,15 +83,18 @@
 //! - A connect from an address and a port that hold a live connection, under another
 //!   nonce, is a new connect like any other. The two connections are told apart by their
 //!   tokens, and the older ends by its own close or its timeout.
-//! - The caps. A connect over the server's cap of connections is refused `2`, and one
-//!   over its cap for one address `3`. An address is an IPv4 address whole, or the first
-//!   64 bits of an IPv6 address, since a host that holds a /64 holds every address in it;
-//!   the port is not part of it. A connect whose credential is the key of a live
-//!   connection is refused by neither cap while no more than one other connection holds
-//!   that key: the player whose link dropped takes the seat back on a full server, where
-//!   the dead connection still counts until its timeout (decision 5.8). So a server holds
-//!   at most twice its cap of connections, and the second of a key is one a seat's trade
-//!   ends within a timeout.
+//! - The caps. The caps count keys: two live connections of one key count as one, and a
+//!   third is refused `2`. A connect whose key no live connection has is refused `2` if
+//!   the server's live connections have as many keys as its cap, and else `3` if those
+//!   from its address have as many as the cap for one address; a connect whose key a
+//!   live connection from its address has is refused by neither. An address is an IPv4
+//!   address whole, or the first 64 bits of an IPv6 address, since a host that holds a
+//!   /64 holds every address in it; the port is not part of it. So the player whose link
+//!   dropped takes the seat back on a full server, where the dead connection still
+//!   stands until its timeout (decision 5.8), and an address gains nothing by dialling
+//!   twice with each of its keys: its second connections take nobody's place. A server
+//!   holds at most twice its cap of connections, and the second of a key is one a
+//!   seat's trade ends within a timeout.
 //! - A connect the server accepts creates the connection and draws its token from the
 //!   source of randomness.
 //!
@@ -286,10 +289,18 @@
 //!   and is no error. Any other receipt covers the fragments its bits name and reports
 //!   every message before `next`.
 //! - A sender's round trip is its own measure, since only a client's clock has another:
-//!   the time from the send of a fragment it has sent once to the first receipt that
+//!   the time from the first send of a fragment to the first receipt that
 //!   covers it, the newest measure taken an eighth into the estimate, which is
-//!   [`INITIAL_ROUND_TRIP_MILLIS`] until the first. A fragment sent twice measures
-//!   nothing. The measure includes the peer's wait for its receipt interval.
+//!   [`INITIAL_ROUND_TRIP_MILLIS`] until the first and never more than
+//!   [`MAX_ROUND_TRIP_MILLIS`]. A fragment sent again is measured from its first send,
+//!   which reads long and never short. Left out, a link whose round trip passes the
+//!   resend delay would have every fragment sent again before its receipt, and the
+//!   sender would never learn it. The measure includes the peer's wait for its receipt
+//!   interval. What it costs: a fragment the link lost is measured to the receipt of a
+//!   later send, at least a resend delay too long, so under loss the estimate stands
+//!   above the link's round trip and a lost fragment waits longer for its resend; the
+//!   cap bounds that, and without it heavy loss would feed each long measure into the
+//!   next delay.
 //! - A sender resends a fragment no receipt has covered once a round trip and a half and
 //!   one `RECEIPT_INTERVAL_MILLIS` have passed since it last sent it, never sooner, so the
 //!   delay is never zero and a fragment is not sent again before the receipt that would
@@ -396,7 +407,8 @@ pub const DEFAULT_CONNECTIONS_PER_ADDRESS: usize = 4;
 /// How many ended connections a server remembers the address, the port and the nonce of,
 /// each for two [`COOKIE_SECONDS`], to drop a connect that repeats one. A server that
 /// ends more than this many in that time forgets the oldest, and a connect replayed for a
-/// forgotten one makes a connection that ends at its timeout.
+/// forgotten one makes a connection nobody holds, which takes its key's seat and ends at
+/// its timeout.
 pub const MAX_CLOSED_REMEMBERED: usize = 1024;
 
 /// The most datagrams one `poll` of the engine's own transport reads from its socket,
@@ -521,12 +533,20 @@ pub const RECEIPT_INTERVAL_MILLIS: u64 = 50;
 /// A sender's round trip before its first measure, in milliseconds.
 pub const INITIAL_ROUND_TRIP_MILLIS: u64 = 250;
 
+/// The most a sender's estimate of its round trip is, in milliseconds. A measure is
+/// taken from a fragment's first send, so one of a fragment the link lost holds a resend
+/// delay; the cap keeps those from lengthening the delay without end. It puts the
+/// longest resend delay at a second and a half and one receipt interval, far inside the
+/// twenty seconds either end stands still for.
+pub const MAX_ROUND_TRIP_MILLIS: u64 = 1000;
+
 const _: () = {
     assert!(STATE_FIXED_BYTES_MAX == 86);
     assert!(MAX_MESSAGE_BYTES == 1_221_632);
     assert!(RECEIPT_BYTES_MAX == 384);
     assert!(RECEIPT_BYTES_MAX <= MAX_DATAGRAM_BYTES);
     assert!(2 * MAX_REASSEMBLY_BYTES <= MAX_UNREPORTED_BYTES);
+    assert!(INITIAL_ROUND_TRIP_MILLIS <= MAX_ROUND_TRIP_MILLIS);
     assert!(MAX_FRAGMENTS_PER_MESSAGE <= u16::MAX as usize);
     assert!(MAX_MESSAGES_IN_FLIGHT <= u8::MAX as usize);
     assert!(RECEIPT_INTERVAL_MILLIS > 0);

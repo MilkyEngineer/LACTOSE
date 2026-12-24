@@ -517,8 +517,9 @@ pub fn delivers_what_was_sent_before_a_close<L: Link>(link: &mut L) {
 /// Two clients of one server are two connections. The server names them by two IDs, the
 /// later the greater; each answers its own client's key; a datagram is yielded under the
 /// connection of the client that sent it and reaches the client it was sent to and no
-/// other; one client's close ends its connection alone; and a client that dials after it
-/// gets an ID no connection had.
+/// other; one client's close ends its connection alone; a client that dials after it gets
+/// an ID no connection had; and the server's close of one connection ends that one alone,
+/// and what the server sends on another after it still arrives.
 ///
 /// # Panics
 /// With the rule the implementation broke.
@@ -586,9 +587,27 @@ pub fn keeps_connections_apart<L: Link>(link: &mut L) {
     let sent = [up[1].clone(), later];
     assert_delivered(delivery, &server.received_on(b), &sent, "under the second");
 
-    let (c, third) = joined(link, &mut server, KEY, "a client after a close");
+    let (c, mut third) = joined(link, &mut server, KEY, "a client after a close");
     assert!(c.0 > b.0, "an ID is never used again: {a:?}, {b:?}, then {c:?}");
     assert_eq!(server.transport.player_key(c), Some(KEY));
+
+    // A server's close ends one connection too, and what it sends on another still arrives.
+    server.transport.disconnect(c);
+    let last = payload(0xd0, 3, 5);
+    server.transport.send(b, &last).expect("the server's close of one connection leaves another");
+    if delivery != Delivery::Lossy {
+        let what = "the server's close of the third";
+        until(&mut || link.now(), &mut server, &mut third, what, |_, third| {
+            third.disconnected().is_some()
+        });
+        let what = "what the server sends the second after it closed the third";
+        until(&mut || link.now(), &mut server, &mut second, what, |_, second| {
+            second.received().len() >= 2
+        });
+    }
+    settle(&mut || link.now(), &mut server, &mut second);
+    assert_eq!(server.disconnected_on(b), None, "a server's close ends one connection");
+    assert_eq!(second.disconnected(), None, "a server's close ends one connection");
     assert_ordered(&server.events, &[a, b, c], "server");
     first.assert_ordered("the first client");
     second.assert_ordered("the second client");
