@@ -88,6 +88,10 @@ disallowed-methods = [
   { path = "f64::is_sign_positive", reason = "observes NaN sign" },
   { path = "f64::rem_euclid", reason = "goes through `%`, the platform fmod; use lactose_math" },
   { path = "f64::div_euclid", reason = "goes through `%`, the platform fmod; use lactose_math" },
+  # D149: `%` and `%=` called by name, on a scalar or on a vector. The operator on `f32` and
+  # `f64` is refused by `clippy::modulo_arithmetic`, which every crate root turns on.
+  { path = "core::ops::Rem::rem", reason = "on a float the platform fmod; use lactose_math's Scalar, or rem_euclid on an integer" },
+  { path = "core::ops::RemAssign::rem_assign", reason = "on a float the platform fmod; use lactose_math's Scalar, or rem_euclid on an integer" },
   { path = "f64::mul_add", reason = "result depends on the caller's target features; use lactose_math::Scalar::mul_add" },
   { path = "f32::asinh", reason = "platform libm, through ln_1p and hypot; use lactose_math" },
   { path = "f32::acosh", reason = "platform libm, through ln; use lactose_math" },
@@ -118,8 +122,9 @@ disallowed-methods = [
   # `enhanced-determinism` turns on) or, under its `scalar-math` feature, by
   # compare-and-select, except these: the sign tests read the sign bit and `copysign` copies
   # it, NaN's included, and the Euclidean division and remainder call the platform `fmod`, as
-  # `%` does. Section 8.2 bans the scalar Euclidean forms and these follow it; `%` itself, on a
-  # scalar or through glam's `Rem`, is an operator no lint sees.
+  # `%` does. Section 8.2 bans the scalar Euclidean forms and these follow it. The operator `%`
+  # through glam's `Rem` no lint sees: `cargo xtask boundary` refuses it in the sources of a
+  # crate that can name glam (D149).
   { path = "glam::Vec2::copysign", reason = "observes NaN sign", allow-invalid = true },
   { path = "glam::Vec2::is_negative_bitmask", reason = "observes NaN sign", allow-invalid = true },
   { path = "glam::Vec2::is_negative_mask", reason = "observes NaN sign", allow-invalid = true },

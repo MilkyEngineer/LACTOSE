@@ -10,6 +10,7 @@
 //! holds of the host and how long its build and its free take.
 
 #![forbid(unsafe_code)]
+#![deny(clippy::modulo_arithmetic)]
 // A binary that installs `TaggedAlloc` runs under Miri only with Tree Borrows
 // (`crates/core/SAFETY.md`).
 #![cfg(not(miri))]

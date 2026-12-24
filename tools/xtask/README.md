@@ -110,8 +110,8 @@ already shows after its first step is not reported twice.
   `[lint_file_carriers]` or a crate of `[boundary_internal] any`, `allow`, `expect` or
   `warn` of `clippy::disallowed_methods`, `clippy::disallowed_types`,
   `clippy::disallowed_macros`, the first two's old names
-  `clippy::disallowed_method` and `clippy::disallowed_type`, `clippy::all`, `clippy::style`
-  or `warnings` is a finding as an inner attribute anywhere or as an outer attribute on a
+  `clippy::disallowed_method` and `clippy::disallowed_type`, `clippy::all`, `clippy::style`,
+  `clippy::modulo_arithmetic`, its group `clippy::restriction` or `warnings` is a finding as an inner attribute anywhere or as an outer attribute on a
   `mod`, and `allow` or `warn` of them is a finding on any item, since only an `expect`
   fails once it is no longer needed. Comments inside an attribute are ignored.
   `#[expect(..., reason = "...")]` on one item that is not a module is the sanctioned form.
@@ -121,6 +121,19 @@ already shows after its first step is not reported twice.
   crate directory or above it, those lints weakened in `[lints]` or `[workspace.lints]`, and
   `CLIPPY_CONF_DIR` or an `-A` flag for those lints in a workflow, script or cargo
   configuration file.
+- A float remainder is `lactose_math`'s (D149), since the primitive one calls the platform
+  `fmod`. Every crate root of a boundary crate and of a `[lint_file_carriers]` crate, its tests'
+  included, has `#![deny(clippy::modulo_arithmetic)]` before its first item, which refuses `%`
+  and `%=` on `f32` and `f64`, and on signed integers with them: an integer's is written on an
+  unsigned type or as `rem_euclid`. The lint file bans `Rem::rem` and `RemAssign::rem_assign`
+  by path. Neither sees the operator on glam's vectors or simba's SIMD types, so a crate that
+  carries the lint file and has a normal or build dependency on `glam`, `glamx`, `nalgebra`,
+  `simba` or the solver (`VECTOR_MATH` in `src/boundary.rs`; today `lactose-physics-rapier`
+  alone) ships no `%` or `%=` at all, its operands' types not being in the text. Shipped code
+  is read as for D99 below; a `%` after `(`, `[`, `{`, `,`, `=` or `;` is `tracing`'s sigil.
+  Left to review: a float `%` whose left operand is a reference, a generic `T: Rem` used at a
+  float, and the operator on a vector in that crate's tests. `tests/boundary_lints.rs` holds
+  what clippy refuses and what it does not see.
 - `[unsafe_crates]` equals the table of architecture section 21 (found by its heading,
   `## <n>. Unsafe policy`): each backticked name in a row's first cell is a crate, its last
   path segment the role, so `tools/cook` is `lactose-cook`. A missing document, heading or

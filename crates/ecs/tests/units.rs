@@ -7,6 +7,7 @@
 //! events of its own system or component.
 
 #![forbid(unsafe_code)]
+#![deny(clippy::modulo_arithmetic)]
 
 mod common;
 

@@ -283,14 +283,14 @@ fn program(at: u32) -> (Vec<Observation>, Vec<Observation>) {
     let mut runner = Runner::new(at);
     let mut first = Vec::new();
     let mut snapshot = None;
-    for step in 0..14 {
+    for step in 0..14_u32 {
         first.push(runner.step(&executor, step % 2 == 1));
         if step == 3 {
             snapshot = Some(runner.world.as_ref().unwrap().snapshot());
         }
     }
     runner.world.as_mut().unwrap().restore(&snapshot.unwrap()).unwrap();
-    let second = (4..14).map(|step| runner.step(&executor, step % 2 == 1)).collect();
+    let second = (4..14_u32).map(|step| runner.step(&executor, step % 2 == 1)).collect();
     (first, second)
 }
 

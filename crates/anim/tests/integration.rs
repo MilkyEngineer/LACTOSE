@@ -4,6 +4,7 @@
 //! is `sour.rs`.
 
 #![forbid(unsafe_code)]
+#![deny(clippy::modulo_arithmetic)]
 
 mod common;
 

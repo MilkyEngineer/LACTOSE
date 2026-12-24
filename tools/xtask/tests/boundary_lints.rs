@@ -10,6 +10,11 @@
 //! for refused under `disallowed-macros` (section 8.2), by the root path as by `std::arch`, and
 //! on x86-64 CPUID read directly, by its `core` path, its `std::arch` re-export, a rename and
 //! `__get_cpuid_max`.
+//!
+//! It carries the attribute every boundary crate root carries (D149), and proves the float
+//! remainder refused: the operator on a scalar by `clippy::modulo_arithmetic`, and `Rem::rem`
+//! and `RemAssign::rem_assign` called on a scalar, on glam's vectors and on simba's SIMD types
+//! by path. The forms neither lint sees are held as [`UNSEEN`].
 
 #![forbid(unsafe_code)]
 
@@ -33,7 +38,7 @@ fn write(path: &Path, contents: &str) {
 /// per route of D119 banned by trait path, inherent method of a dependency or type, and the
 /// feature detection macro of the target. A line whose path is empty compiles to nothing on
 /// this target.
-const REFUSED: [(&str, &str); 106] = [
+const REFUSED: [(&str, &str); 113] = [
     ("use num_traits::Float;", "num_traits::Float"),
     ("pub fn generic<T: num_traits::real::Real>(x: T) -> T { x.sin() }", "num_traits::real::Real"),
     (
@@ -300,6 +305,47 @@ const REFUSED: [(&str, &str); 106] = [
         "#[cfg(target_arch = \"x86_64\")] pub fn max7() -> u32 { core::arch::x86_64::__get_cpuid_max(7).1 }",
         if X86_64 { "core::arch::x86_64::__get_cpuid_max" } else { "" },
     ),
+    ("pub fn call_rem(x: f64, y: f64) -> f64 { core::ops::Rem::rem(x, y) }", REM),
+    ("pub fn method_rem(x: f32, y: f32) -> f32 { use std::ops::Rem; x.rem(y) }", REM),
+    ("pub fn dvec3_rem(v: glam::DVec3) -> glam::DVec3 { core::ops::Rem::rem(v, v) }", REM),
+    ("pub fn simd_rem<T: simba::simd::SimdRealField>(x: T, y: T) -> T { x.rem(y) }", REM),
+    ("pub fn call_assign(x: &mut f64) { core::ops::RemAssign::rem_assign(x, 2.0) }", REM_ASSIGN),
+    (
+        "pub fn vec2_assign(v: &mut glam::Vec2) { core::ops::RemAssign::rem_assign(v, 2.0) }",
+        REM_ASSIGN,
+    ),
+    (
+        "pub fn dvec3_assign(v: &mut glam::DVec3) { use std::ops::RemAssign; v.rem_assign(*v) }",
+        REM_ASSIGN,
+    ),
+];
+
+const REM: &str = "core::ops::Rem::rem";
+const REM_ASSIGN: &str = "core::ops::RemAssign::rem_assign";
+
+/// The attribute `cargo xtask boundary` requires of every boundary crate root, which the probe
+/// carries on its first line.
+const ROOT_ATTRIBUTE: &str = "#![deny(clippy::modulo_arithmetic)]";
+
+/// The lines of the probe after [`REFUSED`] that `clippy::modulo_arithmetic` must refuse: the
+/// operator on a scalar float.
+const REFUSED_OPERATORS: [&str; 5] = [
+    "pub fn operator(x: f64, y: f64) -> f64 { x % y }",
+    "pub fn operator_f32(x: f32, y: f32) -> f32 { x % y }",
+    "pub fn operator_constant(x: f64) -> f64 { x % 2.0 }",
+    "pub fn operator_assign(x: &mut f64, y: f64) { *x %= y }",
+    "pub fn operator_on_a_lane(v: glam::DVec3) -> f64 { v.x % v.y }",
+];
+
+/// The lines after those, float remainders that no lint sees. The operator on glam's vectors is
+/// refused in the one crate that can name them by `cargo xtask boundary`, which reads its
+/// sources; the other two stay with review (architecture section 8.2). A line clippy starts to
+/// refuse fails here, so the document that says so is corrected.
+const UNSEEN: [&str; 4] = [
+    "pub fn unseen_vector(v: glam::DVec3) -> glam::DVec3 { v % v }",
+    "pub fn unseen_vector_assign(v: &mut glam::DVec3) { *v %= *v }",
+    "pub fn unseen_reference(x: &f64, y: f64) -> f64 { x % y }",
+    "pub fn unseen_generic<T: core::ops::Rem<Output = T>>(x: T, y: T) -> T { x % y }",
 ];
 
 const X86_64: bool = cfg!(target_arch = "x86_64");
@@ -327,8 +373,9 @@ fn the_routes_to_the_platform_float_library_are_refused() {
     write(&ws.join("Cargo.lock"), &lock);
     let reference = fs::read_to_string(repository.join("crates/core/clippy.toml")).unwrap();
     write(&ws.join("clippy.toml"), &reference);
-    let source: Vec<&str> = REFUSED.iter().map(|(line, _)| *line).collect();
-    write(&ws.join("src/lib.rs"), &format!("{}\n{HELPERS}", source.join("\n")));
+    let source: Vec<&str> =
+        REFUSED.iter().map(|(line, _)| *line).chain(REFUSED_OPERATORS).chain(UNSEEN).collect();
+    write(&ws.join("src/lib.rs"), &format!("{ROOT_ATTRIBUTE} {}\n{HELPERS}", source.join("\n")));
 
     let output = Command::new(cargo())
         .args(["clippy", "--offline", "--quiet", "--message-format", "short", "--"])
@@ -340,13 +387,25 @@ fn the_routes_to_the_platform_float_library_are_refused() {
         .unwrap_or_else(|e| panic!("cannot run cargo clippy: {e}"));
     let text = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "clippy refused nothing:\n{text}");
+    // Windows writes the path with a backslash.
+    let findings: Vec<String> = text.lines().map(|finding| finding.replace('\\', "/")).collect();
+    let refused = |line: usize, by: &dyn Fn(&str) -> bool| {
+        let at = format!("src/lib.rs:{line}:");
+        findings.iter().any(|finding| finding.starts_with(&at) && by(finding))
+    };
     for (at, (line, path)) in REFUSED.iter().enumerate().filter(|(_, (_, path))| !path.is_empty()) {
-        // Windows writes the path with a backslash.
-        let finding = text.lines().map(|finding| finding.replace('\\', "/")).any(|finding| {
-            finding.starts_with(&format!("src/lib.rs:{}:", at + 1))
-                && finding.contains("disallowed")
-                && finding.contains(&format!("`{path}`"))
+        let finding = refused(at + 1, &|finding| {
+            finding.contains("disallowed") && finding.contains(&format!("`{path}`"))
         });
         assert!(finding, "line {}, `{line}`, is not refused for `{path}`:\n{text}", at + 1);
+    }
+    for (at, line) in REFUSED_OPERATORS.iter().enumerate() {
+        let finding =
+            refused(REFUSED.len() + at + 1, &|finding| finding.contains("modulo operator"));
+        assert!(finding, "`{line}` is not refused for its operator:\n{text}");
+    }
+    for (at, line) in UNSEEN.iter().enumerate() {
+        let finding = refused(REFUSED.len() + REFUSED_OPERATORS.len() + at + 1, &|_| true);
+        assert!(!finding, "clippy now refuses `{line}`:\n{text}");
     }
 }

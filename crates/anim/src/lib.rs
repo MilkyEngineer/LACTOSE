@@ -49,6 +49,7 @@
 //! ```
 
 #![forbid(unsafe_code)]
+#![deny(clippy::modulo_arithmetic)]
 
 mod assets;
 mod codec;

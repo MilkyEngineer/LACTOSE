@@ -370,7 +370,7 @@ fn the_policy_on_a_large_atlas_requests_the_union_of_the_rings() {
     let mut frame = TickInput::default();
     let mut expected = BTreeSet::new();
     for p in 0..64_i32 {
-        let (x, y) = ((p * 7) % side, (p * 13) % side);
+        let (x, y) = ((p * 7).rem_euclid(side), (p * 13).rem_euclid(side));
         let region = RegionId(1 + (y * side + x) as u64);
         frame.sessions.insert(PlayerId(p as u32 + 1), SessionEvent::Join { region });
         for dy in -2..=2 {

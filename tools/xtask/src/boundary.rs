@@ -63,7 +63,7 @@ const PIN_FLAGS: [&str; 2] = ["-C", "target-cpu=x86-64-v3"];
 /// reference and every copy is reported, and so is one moved to another table, where clippy
 /// no longer applies it, or one added without being pinned here. `allow-invalid` keeps clippy
 /// quiet about an entry whatever happens to it, and no test uses most of them.
-const REQUIRED_LINT_PATHS: [&str; 284] = [
+const REQUIRED_LINT_PATHS: [&str; 286] = [
     "f32::min",
     "f32::max",
     "f32::clamp",
@@ -149,6 +149,8 @@ const REQUIRED_LINT_PATHS: [&str; 284] = [
     "f64::is_sign_positive",
     "f64::rem_euclid",
     "f64::div_euclid",
+    "core::ops::Rem::rem",
+    "core::ops::RemAssign::rem_assign",
     "f64::mul_add",
     "f32::asinh",
     "f32::acosh",
@@ -572,11 +574,22 @@ const LINT_TABLES: [&str; 3] = ["disallowed-methods", "disallowed-types", "disal
 /// Lint levels that leave a lint weaker than `deny`.
 const WEAK_LEVELS: [&str; 3] = ["allow", "expect", "warn"];
 
+/// D149: a remainder on a float calls the platform `fmod`. This lint refuses the operator on
+/// `f32` and `f64`, and on signed integers with them. It is off by default and a lint file
+/// sets no level, so each crate root that carries the boundary rules turns it on.
+const REMAINDER_LINT: &str = "clippy::modulo_arithmetic";
+
+/// The crates whose vector and SIMD types implement `Rem` over the platform `fmod`, or whose
+/// re-exports name such types. [`REMAINDER_LINT`] does not see the operator on them.
+const VECTOR_MATH: [&str; 6] =
+    ["glam", "glamx", "nalgebra", "parry3d-f64", "rapier3d-f64", "simba"];
+
 /// Whether `lint` is one of the lints that carry the boundary rules, or a group that contains
 /// them. `clippy::disallowed_methods`, `clippy::disallowed_types` and
 /// `clippy::disallowed_macros` are in `clippy::style` and `clippy::all`, and CI turns every
 /// warning into an error through `warnings`. Clippy still honours the first two lints' old
-/// names, `disallowed_method` and `disallowed_type`.
+/// names, `disallowed_method` and `disallowed_type`. [`REMAINDER_LINT`] is in
+/// `clippy::restriction`.
 fn is_boundary_lint(lint: &str) -> bool {
     matches!(
         lint.replace('-', "_").as_str(),
@@ -587,6 +600,8 @@ fn is_boundary_lint(lint: &str) -> bool {
             | "clippy::disallowed_type"
             | "clippy::all"
             | "clippy::style"
+            | REMAINDER_LINT
+            | "clippy::restriction"
             | "warnings"
     )
 }
@@ -608,6 +623,8 @@ pub fn check(tiers: &TierFile, policy: &Policy, ws: &Workspace, files: &Files) -
         let internal = !carrier && tiers.boundary_internal.any.contains(&package.name);
         if carrier {
             lint_file_copy(package, files, &mut findings);
+            remainder_lint(package, files, &mut findings);
+            vector_remainders(tiers, package, files, &mut findings);
         } else if internal {
             outside_world_lint_file(package, files, &mut findings);
         }
@@ -673,7 +690,9 @@ fn unsafe_policy(policy: &Policy, package: &Package, files: &Files, findings: &m
     }
     for root in &package.crate_roots {
         let forbids = files.text(root).is_some_and(|source| {
-            attributes(&source).iter().any(|a| a.leading && forbids_unsafe(&a.body))
+            attributes(&source)
+                .iter()
+                .any(|a| a.leading && names_lint(&a.body, "forbid", "unsafe_code"))
         });
         if !forbids {
             findings.push(Finding::new(
@@ -775,12 +794,67 @@ fn unsafe_list(policy: &Policy, files: &Files, findings: &mut Vec<Finding>) {
     }
 }
 
-/// Whether an attribute body is `forbid(unsafe_code)`, alone or among other lints. A
-/// `cfg_attr` does not count: it forbids only sometimes.
-fn forbids_unsafe(body: &str) -> bool {
-    body.strip_prefix("forbid(")
-        .and_then(|rest| rest.strip_suffix(')'))
-        .is_some_and(|lints| lints.split(',').any(|lint| lint == "unsafe_code"))
+/// Whether an attribute body is `level(lint)`, alone or among other lints. A `cfg_attr` does
+/// not count: it sets the level only sometimes.
+fn names_lint(body: &str, level: &str, lint: &str) -> bool {
+    body.strip_prefix(level)
+        .and_then(|rest| rest.strip_prefix('(')?.strip_suffix(')'))
+        .is_some_and(|lints| lints.split(',').any(|named| named == lint))
+}
+
+/// D149: every crate root of a crate that carries the boundary lint file denies
+/// [`REMAINDER_LINT`], ahead of its first item, its tests' roots included.
+fn remainder_lint(package: &Package, files: &Files, findings: &mut Vec<Finding>) {
+    for root in &package.crate_roots {
+        let denies = files.text(root).is_some_and(|source| {
+            attributes(&source).iter().any(|a| {
+                a.leading
+                    && ["deny", "forbid"]
+                        .iter()
+                        .any(|level| names_lint(&a.body, level, REMAINDER_LINT))
+            })
+        });
+        if !denies {
+            findings.push(Finding::new(
+                root,
+                format!(
+                    "`{}` carries the boundary lint file, so this crate root needs \
+                     `#![deny({REMAINDER_LINT})]` before its first item: a float `%` calls the \
+                     platform fmod (D149)",
+                    package.name
+                ),
+            ));
+        }
+    }
+}
+
+/// D149: a crate that carries the boundary lint file and depends on one of [`VECTOR_MATH`]
+/// ships no `%` or `%=` at all, since on those crates' types no lint sees it. The operands'
+/// types are not in the text, so an integer's is refused with them; `rem_euclid` writes it.
+/// Shipped code is read as [`simulation_assets`] reads it.
+fn vector_remainders(
+    tiers: &TierFile,
+    package: &Package,
+    files: &Files,
+    findings: &mut Vec<Finding>,
+) {
+    let named = |dep: &&crate::workspace::Dep| {
+        dep.kind != DepKind::Dev && VECTOR_MATH.contains(&dep.name.as_str())
+    };
+    let Some(dep) = package.deps.iter().find(named) else {
+        return;
+    };
+    for (file, line) in shipped(tiers, package, files).remainders {
+        findings.push(Finding::new(
+            file,
+            format!(
+                "line {line}: `%` in `{}`, which can name the vector types of `{}`: on those it \
+                 calls the platform fmod and no lint sees it (D149); use `lactose_math`'s \
+                 `Scalar` for a float and `rem_euclid` for an integer",
+                package.name, dep.name
+            ),
+        ));
+    }
 }
 
 /// Whether one of the three lists pins `path`.
@@ -1106,8 +1180,8 @@ fn lint_attributes(package: &Package, kind: &str, files: &Files, findings: &mut 
                     format!(
                         "line {}: `{weakened}` {what} {kind} `{}`; the only sanctioned form is \
                          `#[expect(clippy::disallowed_methods, reason = \"...\")]` (or \
-                         `disallowed_types` or `disallowed_macros`) on the one item that needs \
-                         it",
+                         `disallowed_types`, `disallowed_macros` or `modulo_arithmetic`) on the \
+                         one item that needs it",
                         attribute.line, package.name
                     ),
                 ));
@@ -1242,7 +1316,7 @@ fn registered_outside_the_lint_file(
         !tiers.in_boundary(&package.name) && !policy.lint_file_carriers.contains(&package.name)
     });
     for package in unlinted {
-        let Shipped { impls, declarations } = shipped(tiers, package, files);
+        let Shipped { impls, declarations, .. } = shipped(tiers, package, files);
         let declared =
             declarations.into_iter().filter(|(_, found)| !found.derived).map(|(file, found)| {
                 let what = match found.attribute {
@@ -1321,10 +1395,12 @@ struct Shipped {
     impls: Vec<(String, Impl)>,
     /// Each declaring attribute, with its file.
     declarations: Vec<(String, Declaration)>,
+    /// The line of each remainder operator, with its file.
+    remainders: BTreeSet<(String, usize)>,
 }
 
-/// Every trait implementation and declaring attribute `package` ships, with its file, each
-/// once: the walk of [`simulation_assets`] over the package's module tree, without the
+/// Every trait implementation, declaring attribute and remainder operator `package` ships, with
+/// its file, each once: the walk of [`simulation_assets`] over the package's module tree, without the
 /// features `[dev_only_features]` lists for it.
 fn shipped(tiers: &TierFile, package: &Package, files: &Files) -> Shipped {
     let listed = tiers.dev_only_features.get(&package.name).map_or(&[][..], Vec::as_slice);
@@ -1342,6 +1418,7 @@ fn shipped(tiers: &TierFile, package: &Package, files: &Files) -> Shipped {
     let mut read: BTreeMap<(String, String), bool> = BTreeMap::new();
     let mut impls: BTreeMap<(String, usize), Impl> = BTreeMap::new();
     let mut declarations: BTreeMap<(String, usize), Declaration> = BTreeMap::new();
+    let mut remainders = BTreeSet::new();
     let mut sweep = true;
     loop {
         while let Some((file, dir, test_only)) = queue.pop_front() {
@@ -1367,6 +1444,9 @@ fn shipped(tiers: &TierFile, package: &Package, files: &Files) -> Shipped {
             for declaration in items.declarations.into_iter().filter(|d| !d.test_only) {
                 declarations.insert((file.clone(), declaration.line), declaration);
             }
+            for remainder in items.remainders.into_iter().filter(|r| !r.test_only) {
+                remainders.insert((file.clone(), remainder.line));
+            }
         }
         if !std::mem::take(&mut sweep) {
             break;
@@ -1385,6 +1465,7 @@ fn shipped(tiers: &TierFile, package: &Package, files: &Files) -> Shipped {
     Shipped {
         impls: impls.into_iter().map(|((file, _), found)| (file, found)).collect(),
         declarations: declarations.into_iter().map(|((file, _), found)| (file, found)).collect(),
+        remainders,
     }
 }
 
@@ -1893,7 +1974,10 @@ mod tests {
     use DepKind::{Build, Dev, Normal};
 
     const PIN: &str = "[target.'cfg(target_arch = \"x86_64\")']\nrustflags = [\"-C\", \"target-cpu=x86-64-v3\"]\nrustdocflags = [\"-C\", \"target-cpu=x86-64-v3\"]\n";
-    const FORBID: &str = "//! Docs.\n#![forbid(unsafe_code)]\n";
+    /// What every fixture crate root of a boundary crate on the unsafe list carries.
+    const DENY: &str = "#![deny(clippy::modulo_arithmetic)]\n";
+    /// What every other fixture crate root of a boundary crate carries, on one line.
+    const FORBID: &str = "//! Docs.\n#![forbid(unsafe_code)] #![deny(clippy::modulo_arithmetic)]\n";
     const MANIFEST: &str = "[package]\nname = \"x\"\n[lints]\nworkspace = true\n";
 
     /// The line a fixture lint file holds for `path`: a type as a plain string, anything else
@@ -1975,7 +2059,7 @@ mod tests {
         }
         files.insert("crates/core/SAFETY.md", "# safety\n");
         files.insert("crates/task/SAFETY.md", "# safety\n");
-        files.insert("crates/core/src/lib.rs", "pub fn f() {}\n");
+        files.insert("crates/core/src/lib.rs", format!("{DENY}pub fn f() {{}}\n"));
         files.insert("crates/task/src/lib.rs", "pub fn f() {}\n");
         files.insert("crates/math/src/lib.rs", FORBID);
         (ws, files)
@@ -2034,7 +2118,7 @@ mod tests {
             "mod quarantine {\n    #![forbid(unsafe_code)]\n}\npub unsafe fn f() {}\n",
             "pub unsafe fn f() {}\nmod m { #![forbid(unsafe_code)] }\n",
         ] {
-            files.insert("crates/math/src/lib.rs", source);
+            files.insert("crates/math/src/lib.rs", format!("{DENY}{source}"));
             let found = run(&ws, &files);
             assert_eq!(found.len(), 1, "{source:?} gave {found:?}");
             assert!(
@@ -2049,9 +2133,69 @@ mod tests {
             "#![forbid(missing_docs, unsafe_code)]\n",
             "//! Docs.\n#![allow(dead_code, reason = \"a ] bracket\")]\n#![forbid(unsafe_code)]\nfn f() {}\n",
         ] {
-            files.insert("crates/math/src/lib.rs", source);
+            files.insert("crates/math/src/lib.rs", format!("{DENY}{source}"));
             assert_eq!(run(&ws, &files), NONE, "{source:?}");
         }
+    }
+
+    #[test]
+    fn a_crate_that_carries_the_lint_file_must_deny_the_remainder_lint_in_every_root() {
+        // docs/verification.md, the row on float `%`; D149.
+        let (mut ws, mut files) = conforming();
+        for source in [
+            "#![forbid(unsafe_code)]\n",
+            "#![forbid(unsafe_code)]\n#![warn(clippy::modulo_arithmetic)]\n",
+            "#![forbid(unsafe_code)]\n// #![deny(clippy::modulo_arithmetic)]\n",
+            "#![forbid(unsafe_code)]\n#![cfg_attr(test, deny(clippy::modulo_arithmetic))]\n",
+            "#![forbid(unsafe_code)]\nmod m {\n    #![deny(clippy::modulo_arithmetic)]\n}\n",
+        ] {
+            files.insert("crates/math/src/lib.rs", source);
+            let found = run(&ws, &files);
+            assert!(
+                found.iter().any(|f| f
+                    == "crates/math/src/lib.rs: `lactose-math` carries the boundary lint file, so \
+                        this crate root needs `#![deny(clippy::modulo_arithmetic)]` before its \
+                        first item: a float `%` calls the platform fmod (D149)"),
+                "{source:?} gave {found:?}"
+            );
+        }
+        files.insert("crates/math/src/lib.rs", FORBID);
+        assert_eq!(run(&ws, &files), NONE);
+        // A test target is a crate of its own; one of a crate that carries no lint file is free.
+        for role in ["math", "task"] {
+            let at = if role == "math" { 1 } else { 2 };
+            ws.packages[at].crate_roots.push(format!("crates/{role}/tests/t.rs"));
+            files.insert(format!("crates/{role}/tests/t.rs"), "#![forbid(unsafe_code)]\n");
+        }
+        let found = run(&ws, &files);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert!(found[0].starts_with("crates/math/tests/t.rs: `lactose-math` carries"));
+    }
+
+    #[test]
+    fn a_remainder_operator_is_refused_where_a_crate_can_name_the_solvers_vectors() {
+        let (mut ws, mut files) = conforming();
+        let source = format!(
+            "{FORBID}mod inner;\n#[cfg(test)]\nmod cost;\n\
+             fn wrap(v: DVec3, w: DVec3) -> DVec3 {{ v % w }}\n\
+             fn log(e: E) {{ tracing::warn!(%e, error = %e, \"100 % sure\"); }}\n\
+             #[cfg(test)]\nmod tests {{ fn t(n: u32) -> u32 {{ n % 2 }} }}\n"
+        );
+        files.insert("crates/math/src/lib.rs", source);
+        files.insert("crates/math/src/inner.rs", "fn f(v: &mut DVec3) {\n    *v %= *v;\n}\n");
+        files.insert("crates/math/src/cost.rs", "fn f(n: u32) -> u32 { n % 2 }\n");
+        assert_eq!(run(&ws, &files), NONE, "no vector type to name");
+        ws.packages[1].deps.extend(package("x", &[("rapier3d-f64", Normal)]).deps);
+        let found: Vec<String> =
+            run(&ws, &files).into_iter().filter(|f| f.contains("fmod")).collect();
+        let finding = |at: &str| {
+            format!(
+                "crates/math/src/{at}: `%` in `lactose-math`, which can name the vector types of \
+                 `rapier3d-f64`: on those it calls the platform fmod and no lint sees it (D149); \
+                 use `lactose_math`'s `Scalar` for a float and `rem_euclid` for an integer"
+            )
+        };
+        assert_eq!(found, [finding("inner.rs: line 2"), finding("lib.rs: line 6")]);
     }
 
     #[test]
@@ -2061,7 +2205,7 @@ mod tests {
         let roots = ["build.rs", "benches/b.rs", "examples/e.rs", "src/bin/tool.rs", "tests/t.rs"];
         for root in roots {
             ws.packages[1].crate_roots.push(format!("crates/math/{root}"));
-            files.insert(format!("crates/math/{root}"), "fn main() {}\n");
+            files.insert(format!("crates/math/{root}"), format!("{DENY}fn main() {{}}\n"));
         }
         let found = run(&ws, &files);
         assert_eq!(found.len(), roots.len(), "{found:#?}");
@@ -2118,7 +2262,7 @@ mod tests {
         assert_eq!(
             run(&ws, &files),
             [
-                "crates/reflect-macros/src/lib.rs: line 3: `allow(clippy::disallowed_methods)` never goes stale, on an item of [lint_file_carriers] crate `lactose-reflect-macros`; the only sanctioned form is `#[expect(clippy::disallowed_methods, reason = \"...\")]` (or `disallowed_types` or `disallowed_macros`) on the one item that needs it"
+                "crates/reflect-macros/src/lib.rs: line 3: `allow(clippy::disallowed_methods)` never goes stale, on an item of [lint_file_carriers] crate `lactose-reflect-macros`; the only sanctioned form is `#[expect(clippy::disallowed_methods, reason = \"...\")]` (or `disallowed_types`, `disallowed_macros` or `modulo_arithmetic`) on the one item that needs it"
             ]
         );
     }
@@ -2411,6 +2555,10 @@ mod tests {
             "#[allow(\n    clippy::disallowed_types, // ]\n)]\nstruct S;",
             "#[allow(renamed_and_removed_lints, clippy::disallowed_method)]\nfn f() {}",
             "#[allow(renamed_and_removed_lints, clippy::disallowed_type)]\nfn f() {}",
+            "#![allow(clippy::modulo_arithmetic)]",
+            "#![allow(clippy::restriction)]",
+            "#[expect(clippy::modulo_arithmetic, reason = \"x\")]\nmod wraps {}",
+            "#[allow(clippy::modulo_arithmetic)]\nfn f() {}",
         ];
         for attribute in reported {
             let mut files = files.clone();
@@ -2425,6 +2573,7 @@ mod tests {
             // The sanctioned form, and attributes that weaken nothing.
             "#[expect(clippy::disallowed_methods, reason = \"x\")]\nfn f() {}",
             "#[expect(clippy::disallowed_types, reason = \"x\")]\nimpl S {}",
+            "#[expect(clippy::modulo_arithmetic, reason = \"x\")]\nfn f() {}",
             "#![deny(warnings)]",
             "#![allow(dead_code, reason = \"not warnings, not clippy::all\")]",
             "#![allow(unused_warnings)]",
@@ -2514,6 +2663,7 @@ mod tests {
         files.insert("crates/ecs/SAFETY.md", "");
         files.insert("crates/ecs/Cargo.toml", MANIFEST);
         files.insert("crates/ecs/clippy.toml", lint_file());
+        files.insert("crates/ecs/src/lib.rs", DENY);
         let ws = workspace(vec![
             package(
                 "lactose-core",
@@ -2706,6 +2856,7 @@ mod tests {
         }
         files.insert("crates/ecs/Cargo.toml", MANIFEST);
         files.insert("crates/ecs/clippy.toml", lint_file());
+        files.insert("crates/ecs/src/lib.rs", DENY);
         for role in ["reflect", "future"] {
             files.insert(format!("crates/{role}/README.md"), "");
             files.insert(format!("crates/{role}/src/lib.rs"), FORBID);
@@ -2771,6 +2922,7 @@ mod tests {
         files.insert("crates/ecs/SAFETY.md", "");
         files.insert("crates/ecs/Cargo.toml", MANIFEST);
         files.insert("crates/ecs/clippy.toml", lint_file());
+        files.insert("crates/ecs/src/lib.rs", DENY);
         files.insert("crates/future/README.md", "");
         files.insert("crates/future/src/lib.rs", FORBID);
         // Round 2, R14: the same holds when only `math`'s tests name `ecs`. A boundary crate
@@ -2829,7 +2981,7 @@ mod tests {
         let unread = "which is not a source file in the repository, so the lint attributes of \
                       boundary crate `lactose-math` in it cannot be checked";
         let sanctioned = "the only sanctioned form is `#[expect(clippy::disallowed_methods, \
-                          reason = \"...\")]` (or `disallowed_types` or `disallowed_macros`) on \
+                          reason = \"...\")]` (or `disallowed_types`, `disallowed_macros` or `modulo_arithmetic`) on \
                           the one item that needs it";
         assert_eq!(
             run(&ws, &files),
@@ -3334,7 +3486,7 @@ mod tests {
         files.insert("crates/task/tests/game.rs", game);
         files.insert("crates/math/src/lib.rs", format!("{FORBID}{game}"));
         assert_eq!(run(&ws, &files), NONE);
-        files.insert("crates/task/src/lib.rs", "mod game;\n");
+        files.insert("crates/task/src/lib.rs", format!("{DENY}mod game;\n"));
         files.insert("crates/task/clippy.toml", lint_file());
         let mut carriers = policy();
         carriers.lint_file_carriers.push("lactose-task".to_owned());

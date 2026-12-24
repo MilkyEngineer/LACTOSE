@@ -28,6 +28,8 @@
 //! - [`World::snapshot`] and [`World::restore`] serve the prediction world; the bulk-copy
 //!   methods move region rows to and from `lactose_bundle` documents.
 
+#![deny(clippy::modulo_arithmetic)]
+
 // The `#[system]` expansion names `::lactose_ecs`; the crate's own tests declare systems.
 #[cfg(test)]
 extern crate self as lactose_ecs;

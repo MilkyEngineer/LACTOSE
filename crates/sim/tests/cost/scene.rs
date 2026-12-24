@@ -247,8 +247,8 @@ fn populate(world: &mut World, rows: u64) {
         world.insert_region_resource(id, Gusts(0)).unwrap();
     }
     for n in 1..=rows {
-        let at = Position { x: Scalar::from_i32(n as i32), y: Scalar::from_i32(-(n as i32 % 7)) };
-        let moving = Velocity { x: Scalar::ONE, y: Scalar::from_i32(n as i32 % 3) };
+        let at = Position { x: Scalar::from_i32(n as i32), y: Scalar::from_i32(-((n % 7) as i32)) };
+        let moving = Velocity { x: Scalar::ONE, y: Scalar::from_i32((n % 3) as i32) };
         let result = match n % 10 {
             0..4 => world.spawn(key(n), region(n), (at, moving, Health(100), Contacts(0))),
             4..7 => world.spawn(key(n), region(n), (at, moving, Timer(n as u32 % 600))),

@@ -13,6 +13,7 @@
 //! does not check it.
 
 #![forbid(unsafe_code)]
+#![deny(clippy::modulo_arithmetic)]
 
 // Architecture section 8.2. Fused multiply-add is correctly rounded, so it is safe to use; the
 // hazard is a build in which it is sometimes a hardware instruction and sometimes a call into

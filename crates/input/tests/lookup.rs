@@ -5,6 +5,7 @@
 //! is measured by an ignored test, run by hand, and reported, never asserted.
 
 #![forbid(unsafe_code)]
+#![deny(clippy::modulo_arithmetic)]
 
 mod common;
 

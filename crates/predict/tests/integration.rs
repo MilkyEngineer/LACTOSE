@@ -4,6 +4,7 @@
 //! a codename is a module named for what it holds (CLAUDE.md, Names): `recorded` is `sour.rs`.
 
 #![forbid(unsafe_code)]
+#![deny(clippy::modulo_arithmetic)]
 
 mod common;
 

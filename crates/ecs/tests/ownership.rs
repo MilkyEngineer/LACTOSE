@@ -23,6 +23,7 @@
 //! runs a binary's tests on parallel threads, they would otherwise read each other's lines.
 
 #![forbid(unsafe_code)]
+#![deny(clippy::modulo_arithmetic)]
 
 mod common;
 

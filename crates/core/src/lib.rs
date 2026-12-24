@@ -3,6 +3,8 @@
 //!
 //! Foundation tier, inside the determinism boundary. See `README.md` and `SAFETY.md`.
 
+#![deny(clippy::modulo_arithmetic)]
+
 pub mod alloc;
 pub mod arena;
 pub mod array;

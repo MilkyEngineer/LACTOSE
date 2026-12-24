@@ -4,6 +4,7 @@
 //! Names): `recorded` is `sour.rs` and `readme_glue` is `sour_glue.rs`.
 
 #![forbid(unsafe_code)]
+#![deny(clippy::modulo_arithmetic)]
 
 mod common;
 mod glue;

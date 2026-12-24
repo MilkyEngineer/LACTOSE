@@ -392,6 +392,15 @@ pub(crate) struct Declaration {
 /// The attributes [`Declaration`] reads, by the last segment of their path.
 const DECLARING: [&str; 3] = ["system", "component", "resource"];
 
+/// A `%` or `%=` between two operands, whatever their types.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Remainder {
+    /// The line it is on, from 1.
+    pub(crate) line: usize,
+    /// Whether it is compiled only for tests.
+    pub(crate) test_only: bool,
+}
+
 /// What [`items`] finds in one file.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub(crate) struct Items {
@@ -407,10 +416,12 @@ pub(crate) struct Items {
     pub(crate) inline_modules: Vec<Module>,
     /// Each `include!` of a string literal, in order.
     pub(crate) includes: Vec<Include>,
+    /// Each remainder operator, `%` or `%=`, in order.
+    pub(crate) remainders: Vec<Remainder>,
 }
 
-/// The trait implementations, declaring attributes, modules and literal `include!`s of
-/// `source`. An item is compiled only for tests if a `cfg` on it, on an item around it or at
+/// The trait implementations, declaring attributes, modules, literal `include!`s and
+/// remainder operators of `source`. An item is compiled only for tests if a `cfg` on it, on an item around it or at
 /// the top of the file holds only under `test` or a feature of `features` (`any` of such, or
 /// `all` with one).
 ///
@@ -433,6 +444,8 @@ pub(crate) fn items(source: &str, features: &[String]) -> Items {
     let mut declaring: Vec<Declaration> = Vec::new();
     // Open parentheses and brackets in the item, inside which a `;` ends nothing.
     let mut nesting = 0usize;
+    // The last byte that is no part of whitespace, a comment or an attribute.
+    let mut last = b'{';
     let mut i = 0;
     while i < bytes.len() {
         let enclosing = levels.last().is_some_and(|level| level.test_only);
@@ -533,6 +546,7 @@ pub(crate) fn items(source: &str, features: &[String]) -> Items {
                 }
             }
             (header, impl_at, gated, path, miri) = (Vec::new(), None, false, None, None);
+            last = byte;
             i += 1;
         } else if let Some(end) = skip_literal(source, i).or_else(|| {
             (byte == b'b' && bytes.get(i + 1) == Some(&b'r'))
@@ -540,6 +554,7 @@ pub(crate) fn items(source: &str, features: &[String]) -> Items {
                 .flatten()
         }) {
             header.push(Token { start: i, end, kind: Kind::Literal });
+            last = bytes[end - 1];
             i = end;
         } else if is_ident(byte) {
             let end = bytes[i..].iter().position(|b| !is_ident(*b)).map_or(bytes.len(), |n| i + n);
@@ -547,15 +562,22 @@ pub(crate) fn items(source: &str, features: &[String]) -> Items {
                 impl_at = Some(header.len());
             }
             header.push(Token { start: i, end, kind: Kind::Word });
+            last = bytes[end - 1];
             i = end;
         } else {
             let end = i + source[i..].chars().next().map_or(1, char::len_utf8);
             match byte {
                 b'(' | b'[' => nesting += 1,
                 b')' | b']' => nesting = nesting.saturating_sub(1),
+                // After one of these it has no left operand: it is `tracing`'s sigil.
+                b'%' if !matches!(last, b'(' | b'[' | b'{' | b',' | b'=' | b';') => {
+                    let line = source[..i].matches('\n').count() + 1;
+                    found.remainders.push(Remainder { line, test_only: enclosing || gated });
+                }
                 _ => {}
             }
             header.push(Token { start: i, end, kind: Kind::Punct });
+            last = byte;
             i = end;
         }
     }
@@ -1145,6 +1167,23 @@ mod tests {
             found(source, &[]).includes,
             [include("a.rs", false), include("b.rs", true), include("c.rs", false)]
         );
+    }
+
+    #[test]
+    fn a_remainder_operator_is_found_with_its_gate_and_a_tracing_sigil_is_not() {
+        let source = "#![doc = \"50 % 7\"]\n\
+                      fn f() { let a = x % y; }\n\
+                      fn g() { a.b() % c[0]; v[0] % 2.0; x %= y; 9 % /* % */ 4 }\n\
+                      fn h() { { a } % b; a? % b; let _ = ('%', \"a % b\", b'%'); } // a % b\n\
+                      fn i() { info!(%e, k = %e, \"{e}\", %e); warn![%e]; error! { %e } }\n\
+                      macro_rules! m { ($a:expr, $b:expr) => { $a % $b }; }\n\
+                      #[cfg(test)]\nfn t() { x % y }\n\
+                      #[cfg(test)]\nconst C: u8 = 9 % 4;\n\
+                      const D: u8 = X\n    % 4;\n";
+        let found: Vec<(usize, bool)> =
+            found(source, &[]).remainders.iter().map(|r| (r.line, r.test_only)).collect();
+        let shipped = [2, 3, 3, 3, 3, 4, 4, 6].map(|line| (line, false));
+        assert_eq!(found, [&shipped[..], &[(8, true), (10, true), (12, false)]].concat());
     }
 
     #[test]

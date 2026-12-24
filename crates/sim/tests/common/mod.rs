@@ -183,7 +183,8 @@ pub fn cell_of(region: RegionId) -> RegionCell {
         return PINNED_CELL;
     }
     let index = region.0 as i32 - 100;
-    RegionCell { x: index % GRID, y: index / GRID }
+    let y = index / GRID;
+    RegionCell { x: index - y * GRID, y }
 }
 
 /// The grid and the pinned region.

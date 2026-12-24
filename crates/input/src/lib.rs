@@ -53,6 +53,7 @@
 //! ```
 
 #![forbid(unsafe_code)]
+#![deny(clippy::modulo_arithmetic)]
 
 // The sample's byte image is its memory image, which is little-endian on every supported
 // target (x86-64 and aarch64); on any other the image would differ from what the wire and

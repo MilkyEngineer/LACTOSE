@@ -6,6 +6,7 @@
 //! a binary of its own so that no other test shares one.
 
 #![forbid(unsafe_code)]
+#![deny(clippy::modulo_arithmetic)]
 
 mod common;
 

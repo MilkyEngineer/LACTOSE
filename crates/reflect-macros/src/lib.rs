@@ -6,6 +6,7 @@
 //! other than tokens. See `README.md`.
 
 #![forbid(unsafe_code)]
+#![deny(clippy::modulo_arithmetic)]
 
 use proc_macro::TokenStream;
 

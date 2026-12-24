@@ -10,6 +10,7 @@
 //! `CrateRegistration` and `Game` values.
 
 #![forbid(unsafe_code)]
+#![deny(clippy::modulo_arithmetic)]
 
 mod sketch;
 pub mod walk;

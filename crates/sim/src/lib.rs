@@ -45,6 +45,7 @@
 //! ```
 
 #![forbid(unsafe_code)]
+#![deny(clippy::modulo_arithmetic)]
 
 pub mod harness;
 mod hash;

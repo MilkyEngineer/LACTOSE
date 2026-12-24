@@ -420,7 +420,7 @@ fn sheets() -> [(RegionId, lactose_asset_api::PinnedTable); 2] {
 /// Balls rolling along z on both sheets, eight on each.
 fn rolling(h: &mut Harness) {
     for (region, x0) in [(REGION, 0), (OTHER_REGION, 8)] {
-        for n in 0..8_i32 {
+        for n in 0..8_u32 {
             let place = Vec3::new(
                 f(f64::from(x0 + 1 + n % 4 * 2)),
                 f(0.5 + f64::from(n % 3)),
@@ -429,7 +429,7 @@ fn rolling(h: &mut Harness) {
             let rolling =
                 Velocity { linear: Vec3::new(f(0.0), f(0.0), f(1.5)), angular: Vec3::ZERO };
             let ball = Collider::new(Shape::sphere(Scalar::HALF));
-            let k = key(100 + 10 * region.0 + u64::try_from(n).unwrap());
+            let k = key(100 + 10 * region.0 + u64::from(n));
             h.world_mut()
                 .spawn(k, region, (Transform::at(place), rolling, RigidBody::dynamic(), ball))
                 .unwrap();

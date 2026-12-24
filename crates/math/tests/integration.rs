@@ -2,6 +2,7 @@
 //! a module of it, named after the file. `common`, the support they share, is declared once here.
 
 #![forbid(unsafe_code)]
+#![deny(clippy::modulo_arithmetic)]
 
 mod common;
 
