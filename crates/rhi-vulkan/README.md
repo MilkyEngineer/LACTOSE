@@ -191,12 +191,12 @@ images are colour attachments and nothing else, and nothing that ships turns it 
   last drop, once the surface is destroyed, the layer made for an AppKit view is taken out of
   the view (`removeFromSuperlayer`) and the surface's retain of it released on the main
   thread: at once on it, and otherwise from the main queue (`dispatch`), which runs once
-  that thread returns to its run loop. A presented drawable's retain may be the layer's
-  last, which MoltenVK releases on Metal's completion thread, so the layer's observers of
-  the view's layer may be removed there. A view whose own layer is a `CAMetalLayer` keeps
-  it. A device leaked on the leak path leaves the layer in the view, alive. `ash` 0.38
-  names neither `KHR` form; their structures and values are the `EXT` form's, which the
-  backend uses for both. The backend calls no
+  that thread returns to its run loop. Core Animation keeps a layer it was given a change of
+  until the transaction is committed, so the layer's last release, which removes its
+  observers of the view's layer, may come after that one and on another thread. A view
+  whose own layer is a `CAMetalLayer` keeps it. A device leaked on the leak path leaves the
+  layer in the view, alive. `ash` 0.38 names neither `KHR` form; their structures and values
+  are the `EXT` form's, which the backend uses for both. The backend calls no
   `vkReleaseSwapchainImagesEXT`, which the `KHR` form names otherwise.
 - **The images** are `FIFO`, of the first of `B8G8R8A8_UNORM`, `R8G8B8A8_UNORM` and their
   `SRGB` forms the surface offers in `SRGB_NONLINEAR`, three where the surface allows,
