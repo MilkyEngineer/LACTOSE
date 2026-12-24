@@ -65,8 +65,10 @@
 //!   counted. `disconnect` sends close [`CLOSE_REPEATS`] times and forgets the connection;
 //!   the peer reports `Remote` at the first it hears, and `TimedOut` after
 //!   [`CONNECTION_TIMEOUT`](crate::transport::CONNECTION_TIMEOUT) of silence if it hears
-//!   none. The wire above sends at least one datagram each way every send interval, so the
-//!   transport has no keep-alive of its own.
+//!   none. The wire above sends at least one datagram each way every
+//!   [`IDLE_RECEIPT_MILLIS`] (state and input every send interval while both ends tick, a
+//!   receipt from an end that has sent nothing else), so the transport has no keep-alive
+//!   of its own.
 //!
 //! # The datagrams above the transport
 //!
@@ -81,7 +83,7 @@
 //! | applied input | `u32`: the newest input tick of the receiving player the server has applied (`StagedFrame::acked_input`) | |
 //! | margin | `i8`: by how many ticks the newest sample received was ahead of the tick that will consume it, clamped; what the client's clock estimator steers its lead by | |
 //! | held | `u8`: milliseconds from the arrival of the acknowledged input datagram to this send, saturating; taken off the round trip | |
-//! | substituted | count `u8`, then a `u32` each: the input ticks substituted and not yet acknowledged | at most [`MAX_SUBSTITUTED_TICKS`] |
+//! | substituted | count `u8`, then a `u32` each: the input ticks substituted and not yet acknowledged, oldest first; a server keeps the newest [`MAX_SUBSTITUTED_OWED`] and forgets older ones | at most [`MAX_SUBSTITUTED_TICKS`] |
 //! | sections | until the datagram ends: tag `u8`, count `u16`, the entries | each tag at most once, in ascending order |
 //!
 //! | Section | Entry | Least size |
@@ -134,7 +136,10 @@
 //! before which it has handed to its consumer in order; count `u8`, at most
 //! [`MAX_MESSAGES_IN_FLIGHT`]; then for each later message it holds part of, its sequence
 //! `u16` and thirty-two bytes, bit `i` of which is set if it holds fragment `i`. Sent
-//! after any fragment arrives, at most once a send interval.
+//! after any fragment arrives, at most once a send interval, and by an end that has sent
+//! its peer no datagram for [`IDLE_RECEIPT_MILLIS`], so that a connection stays alive
+//! while an end does not tick (a client that holds a full frame for its loads, a server
+//! whose time scale is zero).
 //!
 //! **End, [`DATAGRAM_END`], both ways.** One byte after the kind, the
 //! [`EndReason`](crate::message::EndReason): `1` left, `2` seat taken, `3` join ended,
@@ -147,7 +152,9 @@
 //!   [`MessageSequence`](crate::message::MessageSequence) from zero. It begins no message
 //!   while [`MAX_MESSAGES_IN_FLIGHT`] before it are unreported, and none whose fragments,
 //!   added to those of every unreported message before it, would pass
-//!   [`MAX_REASSEMBLY_BYTES`] counted at `FRAGMENT_PAYLOAD_BYTES` a fragment. A server
+//!   [`MAX_REASSEMBLY_BYTES`] counted at `FRAGMENT_PAYLOAD_BYTES` a fragment. It keeps at
+//!   most [`MAX_UNREPORTED_BYTES`] of messages queued and not reported, counted the same
+//!   way, and ends the connection at one more: its peer has stopped reporting. A server
 //!   compresses each message before it fragments it, as one zstd frame at level 3 that
 //!   states its content size and carries no checksum and no dictionary; a client
 //!   compresses nothing, and each of its messages is one fragment.
@@ -188,12 +195,15 @@
 //! |---|---|---|
 //! | `0x21` | `ClientReady` | region `u64`; the stamp answered `u32` |
 //! | `0x22` | `ResyncRequest` | tick `u32`; reason `u8`: `1` an asset failure, then tick `u32` and `AssetFailure::to_bytes`; `2` behind the catch-up cap; `3` divergence, then region `u64` |
-//! | `0x23` | `OverlayRequest` | region `u64` |
+//!
+//! Kind `0x23` is reserved for `OverlayRequest` and is a parse error: no digest is sent at
+//! milestone 4 (decision 5.2), so no client has one to answer.
 //!
 //! A relevance (`lactose_net_api::RegionRelevance`, whose region and stamp its message
 //! gives) is: seed `u64`; baseline hash `u64`; mode `u8`, `0` simulated or `1` frozen;
 //! overlay tag `u8`: `0` cooked, `1` full, then length `u32` and `Overlay::encode`'s
-//! bytes, `2` a digest `u64`; resource count `u16`, each a component key, length `u16` and
+//! bytes (tag `2` is reserved for a digest and is a parse error, and an encoder refuses an
+//! `OverlayPayload::Digest`); resource count `u16`, each a component key, length `u16` and
 //! bytes; transient resource count `u16`, each a component key; table flag `u8`, then if
 //! `1` a version table. A version table is count `u32`, then an asset ID and a version, a
 //! `u64` each, in ascending ID order; a version of zero is a parse error.
@@ -294,3 +304,25 @@ pub const MAX_ENTITIES_PER_CLIENT: usize = 4096;
 /// The most substituted input ticks one state datagram names; older ones the server
 /// still owes travel in later datagrams.
 pub const MAX_SUBSTITUTED_TICKS: usize = 16;
+
+/// The most substituted input ticks a server keeps for one client until a state datagram
+/// that named them is acknowledged. A client further behind than this is told of the
+/// newest alone, and what it loses is a re-simulation: the state it is sent corrects it
+/// all the same.
+pub const MAX_SUBSTITUTED_OWED: usize = 256;
+
+/// The most bytes of messages a sender keeps queued and not reported delivered, counted
+/// at [`FRAGMENT_PAYLOAD_BYTES`] a fragment: 4 MiB, four times what may be in flight. A
+/// sender that would pass it ends the connection.
+pub const MAX_UNREPORTED_BYTES: usize = 4 << 20;
+
+/// The most parsed datagrams of one connection that wait for the tick or the packer to
+/// take them. One more input datagram or receipt is dropped and counted, as a datagram
+/// lost on the link is; a reliable message stays in its channel's receiver, unreported,
+/// until there is room.
+pub const MAX_QUEUED_DATAGRAMS_PER_CONNECTION: usize = 64;
+
+/// How long an end sends its peer nothing before it sends its receipt, in milliseconds:
+/// a tenth of the transport's timeout, so that nine in a row must be lost before a quiet
+/// connection times out.
+pub const IDLE_RECEIPT_MILLIS: u64 = 1000;
