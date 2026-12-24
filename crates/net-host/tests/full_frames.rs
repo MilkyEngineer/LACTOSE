@@ -155,6 +155,11 @@ fn sweep_then(
             for _ in 0..40 {
                 replication.tick(&executor);
             }
+            // A frame cut while the run settles may end the connection as one cut
+            // during the script does: the same rule, and nothing left to compare.
+            if replication.join_ended {
+                return;
+            }
             replication.assert_converged(&format!("seed {seed}"));
             let stats = replication.receiver.stats;
             assert_eq!(stats.malformed, 0, "seed {seed}: malformed, {stats:?}");
@@ -852,4 +857,126 @@ fn the_short_runs_converge_with_frames_cut_again() {
     assert!(sum.failed.is_empty(), "{sum:#?}");
     assert!(sum.too_large > 20, "few frames were cut again: {sum:#?}");
     assert!(sum.ended > 0 && sum.ended < 8, "{sum:#?}");
+}
+
+// ---- What the third review found without a test, and its sweep ----
+
+/// A request waits out its spacing; a gather starts over; a request follows. The cuts
+/// are counted at each step, and the run must converge.
+fn a_gather_under_a_request_that_waits(set: impl Fn(&mut Replication)) {
+    let (mut replication, executor) = still(2, &[R1]);
+    replication.spacing = SPACING;
+    set(&mut replication);
+    run(&mut replication, &executor, 20);
+    replication.change(Change::Resync);
+    run(&mut replication, &executor, 30);
+    assert_eq!(replication.cuts, 2, "the join's and the one asked for");
+    replication.change(Change::Resync);
+    run(&mut replication, &executor, 100);
+    assert_eq!(replication.cuts, 2, "the second request waits");
+    replication.change(Change::FullGather);
+    run(&mut replication, &executor, 10);
+    assert_eq!(replication.cuts, 3, "the gather's frame does not wait for the spacing");
+    run(&mut replication, &executor, SPACING - 110);
+    assert_eq!(replication.cuts, 3, "and it answered the request");
+    replication.change(Change::Resync);
+    run(&mut replication, &executor, 10);
+    assert_eq!(replication.cuts, 4, "it did not count for the next");
+    replication.assert_converged("a gather under a request that waits");
+}
+
+/// Review M8 of the third round, the reviewer's test. A request that waits out the
+/// spacing when a gather starts over is answered by the gather's frame, which goes at
+/// once and does not count: the next request is spaced from the last frame the client
+/// asked for.
+#[test]
+fn a_gathers_frame_answers_a_request_that_waits_and_does_not_count() {
+    a_gather_under_a_request_that_waits(|_| {});
+}
+
+/// The same with the gather's frame waiting behind the request it finds.
+#[test]
+#[should_panic(expected = "the gather's frame does not wait for the spacing")]
+fn a_gathers_frame_that_waits_with_a_request_is_late() {
+    a_gather_under_a_request_that_waits(|replication| {
+        replication.rules.a_gather_answers_at_once = false;
+    });
+}
+
+/// The same with the gather's frame counted as one the client asked for: the request
+/// after it waits out a spacing it does not owe.
+#[test]
+#[should_panic(expected = "it did not count for the next")]
+fn a_gathers_frame_that_counts_delays_the_next_request() {
+    a_gather_under_a_request_that_waits(|replication| {
+        replication.rules.a_gathers_frame_does_not_count = false;
+    });
+}
+
+/// A window is held until frames are dropped unread; a gather starts over and its frame
+/// is not dropped; the window is let go.
+fn a_gathers_frame_read_after_the_drop(set: impl Fn(&mut Replication)) {
+    let (mut replication, executor) = still(2, &[R1]);
+    (replication.spacing, replication.unread_cap) = (SPACING, UNREAD);
+    set(&mut replication);
+    run(&mut replication, &executor, 12);
+    replication.hold = true;
+    run(&mut replication, &executor, 200);
+    assert!(replication.overrun > 0);
+    replication.change(Change::FullGather);
+    run(&mut replication, &executor, 50);
+    replication.hold = false;
+    run(&mut replication, &executor, SPACING + 100);
+    assert_eq!(replication.cuts, 2, "the join's and the gather's");
+    replication.assert_converged("a gather's frame read after the drop");
+}
+
+/// Review M8 of the third round, the reviewer's test. A gather's frame that a held
+/// window has not dropped when it is let go ends the wait: nothing is asked for.
+#[test]
+fn a_gathers_frame_read_after_the_drop_leaves_nothing_to_ask_for() {
+    a_gathers_frame_read_after_the_drop(|_| {});
+}
+
+/// The same with the request sent whatever was staged since the drop: a frame more.
+#[test]
+#[should_panic(expected = "the join's and the gather's")]
+fn a_request_owed_whatever_was_staged_costs_a_frame_nobody_needs() {
+    a_gathers_frame_read_after_the_drop(|replication| {
+        replication.rules.asks_only_if_awaited = false;
+    });
+}
+
+/// Every kind of change at once, as the third review's volume runs had them: regions
+/// that flap, requests, gathers that start over and tables replaced.
+const BUSY: Script = Script { flap: 150, resync: 30, regather: 10, assets: 20 };
+
+/// Frames cut again under [`BUSY`], with one to three cuts allowed, a message of five to
+/// ten spawns, and every delay and spacing varied by the seed: the third review's sweep
+/// of re-cuts, which found two faults of this model and none of the rules. A region the
+/// script changed more than once behind a frame cut again entered, left and entered in
+/// the tick the frame was queued, which queued two documents of one stamp; the packer
+/// decides a region's relevance once a gathered frame. And a connection ended for size
+/// while a run settled was compared as if it stood. Of the review's seeds these are 140
+/// that hold four which failed by the first fault (1077, 1154, 1188, 1207) and ten round
+/// the one that failed by the second (1980).
+#[test]
+fn the_busy_runs_converge_with_frames_cut_again() {
+    let set = |replication: &mut Replication, seed: u64| {
+        replication.frame_cap = 5 + usize::try_from(seed % 6).expect("small");
+        replication.max_recuts = 1 + small(seed % 3);
+        replication.doc_delay = (0, small(seed % 7));
+        replication.cut_delay = (0, small(seed % 9));
+        replication.spacing = small(seed % 40);
+    };
+    let first = sweep(1070..1210, BUSY, set);
+    let second = sweep(1975..1985, BUSY, set);
+    let cut_again = first.too_large + second.too_large;
+    println!(
+        "{cut_again} frames cut again, {} connections ended of 150",
+        first.ended + second.ended
+    );
+    assert!(first.failed.is_empty() && second.failed.is_empty(), "{first:#?} {second:#?}");
+    assert!(cut_again > 60, "the sweep cuts few frames again: {cut_again}");
+    assert!(second.ended > 0, "no run of the second range ended: {second:#?}");
 }

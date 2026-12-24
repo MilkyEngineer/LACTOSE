@@ -65,10 +65,11 @@ pub const MAX_FULL_FRAME_RECUTS: u32 = 3;
 /// The budget full frames are sent under (decision 5.2).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct JoinBudget {
-    /// The fragments a second one connection is sent while its full frame is in flight.
+    /// The fragments a second one connection is sent while it holds a place and its full
+    /// frame is in flight.
     pub packets_per_second: u16,
     /// How many connections hold a place at once: have a full frame asked for or in
-    /// flight. Places are given in the order of asking.
+    /// flight, and have not outlasted the place. Places are given in the order of asking.
     pub clients: usize,
 }
 
@@ -359,9 +360,9 @@ pub struct PackerCounters {
     /// Connections ended because they held a place in the join budget with no progress
     /// for `UNREPORTED_STALL_SECONDS`.
     pub stalled: u64,
-    /// Places in the join budget given back because a frame was in flight for longer
-    /// than a place is held; the connection stayed, and the rest of its frame left at
-    /// its send rate.
+    /// Places in the join budget given back because a frame stood queued, sent or not,
+    /// for longer than a place is held; the connection stayed, and the rest of its frame
+    /// left at its send rate.
     pub places_outlasted: u64,
     /// Inputs ignored: for a connection that is not established, or a `Relevant` given
     /// as a region's change.

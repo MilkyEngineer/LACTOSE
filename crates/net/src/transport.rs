@@ -455,7 +455,7 @@ pub struct ImpairedConfig {
 /// it) plus its delay; one the inner transport yields is dropped or yielded at the first
 /// `poll` at or after its arrival plus its delay. `Connected` passes at once.
 ///
-/// **A close waits behind what was sent before it, both ways.** A `Disconnected` the
+/// **A close follows what was sent before it, both ways.** A `Disconnected` the
 /// inner transport yields is held until every datagram this end still holds for that
 /// connection, which the inner transport yielded before it, has been yielded or dropped
 /// by its draw, and is yielded then, last. A `disconnect` the caller makes hands the

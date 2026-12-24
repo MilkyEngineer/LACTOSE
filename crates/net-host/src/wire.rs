@@ -86,15 +86,16 @@
 //! - The caps. The caps count keys: two live connections of one key count as one, and a
 //!   third is refused `2`. A connect whose key no live connection has is refused `2` if
 //!   the server's live connections have as many keys as its cap, and else `3` if those
-//!   from its address have as many as the cap for one address; a connect whose key a
-//!   live connection from its address has is refused by neither. An address is an IPv4
-//!   address whole, or the first 64 bits of an IPv6 address, since a host that holds a
-//!   /64 holds every address in it; the port is not part of it. So the player whose link
-//!   dropped takes the seat back on a full server, where the dead connection still
-//!   stands until its timeout (decision 5.8), and an address gains nothing by dialling
-//!   twice with each of its keys: its second connections take nobody's place. A server
-//!   holds at most twice its cap of connections, and the second of a key is one a
-//!   seat's trade ends within a timeout.
+//!   from its address have as many as the cap for one address; a connect whose key a live
+//!   connection from its address has is refused by neither; and one whose key is live from
+//!   another address alone is refused `3` if its own address is full, and never `2` for
+//!   the server's cap. An address is an IPv4 address whole, or the first 64 bits of an
+//!   IPv6 address, since a host that holds a /64 holds every address in it; the port is
+//!   not part of it. So the player whose link dropped takes the seat back on a full
+//!   server, where the dead connection still stands until its timeout (decision 5.8), and
+//!   an address gains nothing by dialling twice with each of its keys: its second
+//!   connections take nobody's place. A server holds at most twice its cap of connections,
+//!   and the second of a key is one a seat's trade ends within a timeout.
 //! - A connect the server accepts creates the connection and draws its token from the
 //!   source of randomness.
 //!
@@ -289,18 +290,21 @@
 //!   and is no error. Any other receipt covers the fragments its bits name and reports
 //!   every message before `next`.
 //! - A sender's round trip is its own measure, since only a client's clock has another:
-//!   the time from the first send of a fragment to the first receipt that
-//!   covers it, the newest measure taken an eighth into the estimate, which is
+//!   the time from the first send of a fragment to the first receipt that covers it, the
+//!   newest measure taken an eighth into the estimate, which is
 //!   [`INITIAL_ROUND_TRIP_MILLIS`] until the first and never more than
 //!   [`MAX_ROUND_TRIP_MILLIS`]. A fragment sent again is measured from its first send,
-//!   which reads long and never short. Left out, a link whose round trip passes the
-//!   resend delay would have every fragment sent again before its receipt, and the
-//!   sender would never learn it. The measure includes the peer's wait for its receipt
+//!   which reads long and, under the cap, never short. Left out, a link whose round trip
+//!   passes the resend delay would have every fragment sent again before its receipt, and
+//!   the sender would never learn it. The measure includes the peer's wait for its receipt
 //!   interval. What it costs: a fragment the link lost is measured to the receipt of a
-//!   later send, at least a resend delay too long, so under loss the estimate stands
-//!   above the link's round trip and a lost fragment waits longer for its resend; the
-//!   cap bounds that, and without it heavy loss would feed each long measure into the
-//!   next delay.
+//!   later send, at least a resend delay too long, so under loss the estimate stands above
+//!   the link's round trip and a lost fragment waits longer for its resend; the cap bounds
+//!   that, and without it heavy loss would feed each long measure into the next delay. A
+//!   round trip above the cap reads short. Up to a second and a half the delay still
+//!   covers it; above that each fragment is sent twice for as long as the link stays so,
+//!   and the message still arrives. Before its first receipt a sender knows nothing of the
+//!   link and resends at its first delay.
 //! - A sender resends a fragment no receipt has covered once a round trip and a half and
 //!   one `RECEIPT_INTERVAL_MILLIS` have passed since it last sent it, never sooner, so the
 //!   delay is never zero and a fragment is not sent again before the receipt that would

@@ -1982,6 +1982,15 @@ pub struct Rules {
     /// pass after the session reads again, and only if a full frame is still awaited.
     /// Unset, at the drop.
     pub asks_once_read: bool,
+    /// The request owed for frames dropped unread goes only if a full frame is still
+    /// awaited when the session reads again. Unset, it goes whatever was staged since.
+    pub asks_only_if_awaited: bool,
+    /// A gather's frame goes at once though a request of the connection waits out its
+    /// spacing, and so answers it. Unset, the gather's frame waits with the request.
+    pub a_gather_answers_at_once: bool,
+    /// A gather's frame that answered a request is none the client asked for: the next
+    /// request is spaced from the last frame that was. Unset, it counts as asked for.
+    pub a_gathers_frame_does_not_count: bool,
 }
 
 impl Rules {
@@ -1992,6 +2001,9 @@ impl Rules {
         asked_frames_alone_are_spaced: true,
         sent_until_the_cut: true,
         asks_once_read: true,
+        asks_only_if_awaited: true,
+        a_gather_answers_at_once: true,
+        a_gathers_frame_does_not_count: true,
     };
 }
 
@@ -2248,10 +2260,13 @@ impl Replication {
             }
             return;
         }
-        if self.wanted.is_none() || self.spaced {
+        if self.wanted.is_none() || (self.spaced && self.rules.a_gather_answers_at_once) {
             self.wanted = Some(now + self.between(self.cut_delay));
         }
-        (self.asked, self.spaced) = (false, false);
+        if self.rules.a_gathers_frame_does_not_count {
+            self.asked = false;
+        }
+        self.spaced = false;
     }
 
     /// The home region of the model's player: the one no full frame goes out without.
@@ -2350,12 +2365,23 @@ impl Replication {
                 return;
             }
             // Queued: what was left out of it enters as any region does, ahead of what
-            // the script asked meanwhile.
+            // the script asked meanwhile. The packer decides a region's relevance once a
+            // gathered frame: of the changes of one region that waited, the last stands.
+            // Applied one after another they made a region enter, leave and enter in
+            // one tick, and queued two documents of one stamp.
             self.recuts = 0;
             let entering = std::mem::take(&mut self.left_out);
             let mut changes: Vec<Change> =
                 entering.into_iter().map(|region| Change::Relevant(region, true)).collect();
-            changes.append(&mut self.changes);
+            for change in std::mem::take(&mut self.changes) {
+                if let Change::Relevant(region, _) = &change {
+                    let region = *region;
+                    changes.retain(|earlier| {
+                        !matches!(earlier, Change::Relevant(other, _) if *other == region)
+                    });
+                }
+                changes.push(change);
+            }
             self.changes = changes;
         }
         let documents = control.documents();
@@ -2581,7 +2607,8 @@ impl Replication {
         if !self.hold {
             // The session read: the request owed goes now, unless a frame the server
             // sent unasked has ended the wait meanwhile.
-            if std::mem::take(&mut self.owes_request) && self.receiver.awaiting_full {
+            let awaited = self.receiver.awaiting_full || !self.rules.asks_only_if_awaited;
+            if std::mem::take(&mut self.owes_request) && awaited {
                 self.control_up.send(now, Upward::Resync, &self.link, &mut self.rng);
             }
             self.hand_over();

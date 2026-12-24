@@ -57,9 +57,10 @@ pub struct ChannelCounters {
 /// [`receipt`](Self::receipt) are given, from each fragment's first write, and is never
 /// more than `MAX_ROUND_TRIP_MILLIS`; no caller supplies one, since a server has no other
 /// measure of a connection that is joining. A fragment written again is measured from its
-/// first write, which reads long and never short: so a link whose round trip passes the
-/// resend delay is learnt, and a fragment the link lost is measured at least a resend
-/// delay too long, which the cap bounds.
+/// first write, which reads long and, under the cap, never short: so a link whose round
+/// trip passes the resend delay is learnt, and a fragment the link lost is measured at
+/// least a resend delay too long, which the cap bounds. A round trip above the cap reads
+/// short, and above a second and a half each fragment is written twice (`wire`).
 pub struct ChannelSender {
     direction: Direction,
 }

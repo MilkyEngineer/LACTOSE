@@ -648,7 +648,9 @@ impl ClientInterest {
     ///   frame carries it whole on the reliable channel. A key given twice counts once.
     ///   Every tombstone owed is forgotten: the frame replaces what the client holds.
     /// - The entities past the cap are held [`unnamed`](Self::unnamed), which starts over
-    ///   too: the frame's documents place them and its spawns do not name them.
+    ///   too: the frame's documents place them and its spawns do not name them. A key
+    ///   the packer held there for its entity's size is not in `entities` and is the
+    ///   packer's to put back after the call.
     ///
     /// - The [`epoch`](Self::epoch) advances by one, wrapping: the frame carries the new
     ///   value, and so does every state datagram packed after it.
