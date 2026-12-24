@@ -3205,8 +3205,9 @@ D175" names what holds it.
   is in a frame.
   - Under `StreamPace::Free` the tick a region enters depends on the machine: on when its
     bundle is ready, and on how many more urgent ones wait with it (*What a step takes
-    in*). The frames are then the session's recorded input, and a replay of the journal's frames
-    reproduces the session with no store at all.
+    in*). The frames are then the session's recorded input, and a replay of the journal's
+    frames reproduces the session with no streaming driver, fetching the tables and the
+    baselines the journal names from a store, by version and by content hash.
   - Under `StreamPace::Lockstep` a step waits for `settled`, polling into the one frame.
     `settled` holds once no request waits that the next poll would start, every load
     that began has put its bundle into a frame or has ended, every hold answered `Ready`
