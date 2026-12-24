@@ -28,7 +28,7 @@ use crate::scene::{REGION_SIDE, TERRAIN_SURFACE, TILES};
 /// The characters of the walk that must be seen: have a pixel of theirs compared. Most of a
 /// walker's pixels lie within the margin of an edge, and some walkers stand behind others, so
 /// the picture does not hold every one; [`skin::held`] holds the vertices of each, and
-/// [`cull::held`] how many are drawn. The least at any instant a fixed run ends on is 65
+/// [`cull::held`] how much of them is drawn. The least at any instant a fixed run ends on is 65
 /// (`README.md`, "The walk's picture").
 pub const SEEN: usize = 48;
 
@@ -161,8 +161,8 @@ impl Walk {
 }
 
 /// Holds `last`, a frame of the walk, to the host's: its skinning pre-pass's output to
-/// [`skin::held`], how many of its characters the cull drew to [`cull::held`], and its image to
-/// the [`Picture`] of its terrain, its characters and its lights.
+/// [`skin::held`], what its cull drew of the characters to [`cull::held`], and its image to the
+/// [`Picture`] of its terrain, its characters and its lights.
 ///
 /// # Errors
 ///

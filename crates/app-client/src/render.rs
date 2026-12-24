@@ -25,7 +25,7 @@ use lactose_render_graph::{
 };
 use lactose_renderer::{
     BoneTransform, CameraData, CameraLatch, CullCounts, FrameStats, FrameView, InstancePlace,
-    InstanceTurn, LightSet, LightStats, Opened, PlacedLight, Projection, RegionArrival,
+    InstanceTurn, LightSet, LightStats, Opened, PlacedLight, Pool, Projection, RegionArrival,
     RegionStatus, Renderer, RendererDesc, SceneDesc, SceneInstance, SceneStats, Shaders, SlotRun,
     Vertex, ViewData,
 };
@@ -194,6 +194,10 @@ pub struct StreamedFrame {
     /// What the frame's cull counted: copied by the frame whose pixels [`LastFrame::pixels`]
     /// are, from the counters its own draws were made from.
     pub cull: CullCounts,
+    /// The frames of the run whose cull had no room for all it drew, this one among them:
+    /// `SceneStats::overflow_frames` and what [`cull`](Self::cull) says of this one, whose own
+    /// report no later frame has read.
+    pub overflow_frames: u64,
     /// What the renderer did with the frame's lights.
     pub lights: Option<LightStats>,
     /// The lights it was handed, in their keys' order.
@@ -584,7 +588,12 @@ impl ClientRender {
         };
         let Copied { view, lights, .. } = *copied;
         let placed = copied.lines.placed.clone();
-        Ok(StreamedFrame { view, cull, lights, placed, crowd, regions })
+        let memory = self.renderer.memory();
+        let mut ranges = cull.reserved.iter().zip(&memory.compacted);
+        let over = u64::from(cull.entries) > memory.pool(Pool::Entries).capacity
+            || ranges.any(|(&asked, range)| u64::from(asked) > range.capacity);
+        let overflow_frames = self.renderer.scene_stats().overflow_frames + u64::from(over);
+        Ok(StreamedFrame { view, cull, overflow_frames, lights, placed, crowd, regions })
     }
 
     /// The image of `draw.target` at `draw.extent`, and whether it is new. A retired image is

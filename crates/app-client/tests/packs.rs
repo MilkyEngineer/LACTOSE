@@ -482,19 +482,28 @@ fn the_reduced_scene_s_lines_are_its_block_s_and_its_reference_draws_every_insta
     let gone = altered(|frame| frame.regions.clear());
     assert_eq!(scene::held_to_blocks(&gone).unwrap(), 0, "no region, no instance");
 
-    // Null culls nothing, so its count is given here: every instance is in the view.
-    let counted = |instances| {
+    // Null culls nothing, so its counts are given here: every quad is in the view, one cluster
+    // of two triangles each.
+    let counted = |alter: &dyn Fn(&mut StreamedFrame)| {
         let mut frame = frame.clone();
-        frame.cull.instances = instances;
+        (frame.cull.instances, frame.cull.entries, frame.cull.reserved[0]) = (64, 64, 128);
+        alter(&mut frame);
         scene::held_to_cull(&frame, FIXED_FRACTION)
     };
-    let whole = Culled { instances: 64, sure: 64, within: 0 };
-    assert_eq!(counted(64).expect("the host's count"), whole);
-    for count in [0, 63, 65] {
-        let error = counted(count).expect_err("another count");
+    let whole = Culled { instances: 64, sure: 64, within: 0, clusters: 64, triangles: 128 };
+    assert_eq!(counted(&|_| {}).expect("the host's counts"), whole);
+    let refused = |why: &str, alter: &dyn Fn(&mut StreamedFrame)| {
+        let error = counted(alter).expect_err(why);
         assert_eq!(error.kind(), ErrorKind::InvalidData);
-        assert!(error.to_string().contains(&format!("drew {count} instances of 64")), "{error}");
+        assert!(error.to_string().contains(why), "{error}");
+    };
+    for count in [0, 63, 65] {
+        let why = format!("drew {count} instances of 64");
+        refused(&why, &|frame| frame.cull.instances = count);
     }
+    refused("wrote 63 clusters", &|frame| frame.cull.entries = 63);
+    refused("wrote 126 triangles of pipeline 0", &|frame| frame.cull.reserved[0] = 126);
+    refused("for want of room in 1 of", &|frame| frame.overflow_frames = 1);
 }
 
 /// The fixed-frame mode's copies are one pass after the frame's own work: a readback adds them to

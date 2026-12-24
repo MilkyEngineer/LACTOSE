@@ -255,14 +255,13 @@ pub fn held_to_blocks(frame: &StreamedFrame) -> Result<usize> {
     Ok(held)
 }
 
-/// Holds how many of the static instances of `frame`'s regions its cull drew at `fraction` to
+/// Holds what `frame`'s cull drew of the static instances of its regions at `fraction` to
 /// [`cull::held`], each placed by the line the device has of it. A frame with a live dynamic
 /// instance, or with one of a mesh with bones, is not one it counts.
 ///
 /// # Errors
 ///
-/// `InvalidData` for a count that is not the host's, and for an asset the region's set does not
-/// hold.
+/// [`cull::held`]'s, and `InvalidData` for an asset the region's set does not hold.
 pub fn held_to_cull(frame: &StreamedFrame, fraction: f32) -> Result<Culled> {
     let mut instances = Vec::new();
     for region in &frame.regions {

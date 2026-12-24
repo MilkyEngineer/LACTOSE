@@ -464,6 +464,11 @@ fn checked(
 /// whose frames drew something else timed something else. The loop has returned, so each of its
 /// frames has completed and its time is taken: the open that reads the report is in no interval,
 /// and it is the one the next frame would make.
+///
+/// The timed frames alternate two sets of the moving rows a centimetre apart, the checked frame
+/// drew the first, and which the last one drew follows from how many the warm-up fitted in: on a
+/// device that draws an instance within a margin in one set alone, this fails in some runs and
+/// passes in others.
 fn drew(rig: &mut Rig, name: &str, counts: &CullCounts) {
     rig.open();
     let last = rig.reported.expect("a report");

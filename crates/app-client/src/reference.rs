@@ -5,8 +5,8 @@
 //! CPU reference", is the same method on its own scenes. A frame over the GPU scene, which
 //! draws cooked meshes and no triangle of the renderer's own, has its reference in [`scene`],
 //! and one of the walk, whose characters are skinned on the device and stand on its terrain
-//! under its lights, in [`walk`] and [`skin`]; and how many instances either's cull drew is held to
-//! the host's count in [`cull`].
+//! under its lights, in [`walk`] and [`skin`]; and how much either's cull drew is held to the
+//! host's in [`cull`].
 
 pub mod cull;
 pub mod scene;

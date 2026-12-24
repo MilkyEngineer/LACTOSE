@@ -1262,10 +1262,11 @@ fn compare_last(last: &LastFrame, options: &Options, outcome: &mut Outcome) -> R
 /// instance surely drawn somewhere in it; and the pixels compared. Without packs the live
 /// records are the sketch's `game_sim::SCENE_ROWS`, and the reference is rasterised from
 /// their placements. With them no record is live, since no row of such a run has a mesh, the
-/// static lines are held to the blocks of the regions on the device, `joined` among them, how
-/// many of them the cull drew to the host's count, and the reference is rasterised from those
-/// lines. Over the walk the live records are its crowd's, held with the skinning pre-pass, the
-/// cull's count and the pixels by [`reference::walk::held`].
+/// static lines are held to the blocks of the regions on the device, `joined` among them, what
+/// the cull drew of them to the host's, and the reference is rasterised from those lines. Over
+/// the walk the live records are its crowd's, held with the skinning pre-pass, the cull's counts
+/// and the pixels by [`reference::walk::held`]. In both a run whose cull once had no room for
+/// all it drew is refused, whatever its last frame shows.
 fn compared(
     last: &LastFrame,
     joined: Option<RegionId>,
