@@ -17,6 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
+use std::ops::Range;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -59,6 +60,8 @@ const REFUSED_TOKENS: [&str; 12] = [
 ];
 /// The finding's name for a `path` attribute among a hunk's added lines.
 const PATH_ATTRIBUTE: &str = "a path attribute";
+/// The finding's name for `path = "..."` outside an attribute the added lines hold whole.
+const PATH_STRING: &str = "`path` set to a string, as in an attribute a context line opens,";
 /// The finding's name for an added `mod name;`, which compiles a file the patch need not
 /// show.
 const OUT_OF_LINE_MODULE: &str = "an out-of-line module";
@@ -1032,7 +1035,8 @@ fn identifiers<'a>(line: &'a str, token: &'a str) -> impl Iterator<Item = &'a st
 }
 
 /// The `path` attributes and out-of-line modules among one hunk's added lines, each at the
-/// patch line where it starts. Either can span lines, so the hunk's added lines are read
+/// patch line where it starts. A `path` set to a string is refused wherever it stands, since a
+/// context line can open the attribute that holds it. Either can span lines, so the hunk's added lines are read
 /// joined, once as written and once lexed ([`lexed`]), since a comment can sit inside
 /// an attribute; a comment or a literal left open within the added lines is read as text, so
 /// one closed by a context line hides nothing. Either reading's find is refused, so a
@@ -1040,7 +1044,8 @@ fn identifiers<'a>(line: &'a str, token: &'a str) -> impl Iterator<Item = &'a st
 ///
 /// The context lines are not lexed: an added line that closes a literal or a comment a context
 /// line opened is read from the wrong state, and a declaration split by a comment after it is
-/// not seen. A patch's review reads that line.
+/// not seen. Nor is a module whose `;` a macro or a context line supplies. A patch's review
+/// reads those.
 fn structure(added: &[(usize, &str)]) -> Vec<(usize, &'static str)> {
     let mut joined = String::new();
     let mut starts = Vec::new();
@@ -1051,14 +1056,18 @@ fn structure(added: &[(usize, &str)]) -> Vec<(usize, &'static str)> {
     }
     let line_at = |offset: usize| added[starts.partition_point(|s| *s <= offset) - 1].0;
     let mut found = BTreeSet::new();
+    let (mut attributes, mut strings) = (Vec::new(), Vec::new());
     for text in [joined.clone(), lexed(&joined)] {
-        for at in path_attributes(&text) {
-            found.insert((line_at(at), PATH_ATTRIBUTE));
-        }
+        attributes.extend(path_attributes(&text));
+        strings.extend(path_strings(&text));
         for at in out_of_line_modules(&text) {
             found.insert((line_at(at), OUT_OF_LINE_MODULE));
         }
     }
+    // One in an attribute that either reading found is that finding.
+    strings.retain(|at| !attributes.iter().any(|attribute| attribute.contains(at)));
+    found.extend(attributes.iter().map(|attribute| (line_at(attribute.start), PATH_ATTRIBUTE)));
+    found.extend(strings.iter().map(|at| (line_at(*at), PATH_STRING)));
     found.into_iter().collect()
 }
 
@@ -1069,8 +1078,22 @@ fn is_space(c: char) -> bool {
     c.is_whitespace() || matches!(c, '\u{200e}' | '\u{200f}')
 }
 
-/// The offsets of each `#`, optionally `!`, then `[` whose attribute holds `path =`.
-fn path_attributes(text: &str) -> Vec<usize> {
+/// The offsets of each `path`, as a whole identifier, that `=` and a string literal follow.
+fn path_strings(text: &str) -> Vec<usize> {
+    let string = |rest: &&str| {
+        let Some(value) = rest.trim_start_matches(is_space).strip_prefix('=') else {
+            return false;
+        };
+        let value = value.trim_start_matches(is_space);
+        let raw = value.strip_prefix('r').map(|raw| raw.trim_start_matches('#'));
+        raw.unwrap_or(value).starts_with('"')
+    };
+    let offset = |rest: &str| text.len() - rest.len() - "path".len();
+    identifiers(text, "path").filter(string).map(offset).collect()
+}
+
+/// The span of each `#`, optionally `!`, then `[` whose attribute holds `path =`.
+fn path_attributes(text: &str) -> Vec<Range<usize>> {
     let bytes = text.as_bytes();
     let skip_space = |at: usize| text.len() - text[at..].trim_start_matches(is_space).len();
     let mut found = Vec::new();
@@ -1101,7 +1124,7 @@ fn path_attributes(text: &str) -> Vec<usize> {
         if identifiers(attribute, "path")
             .any(|rest| rest.trim_start_matches(is_space).starts_with('='))
         {
-            found.push(hash);
+            found.push(hash..end);
         }
     }
     found
@@ -2189,12 +2212,44 @@ deleted file mode 100644
         // Read as written too, so a commented declaration is refused with the rest.
         assert_eq!(adding(&["// mod payload;"]), [module(13)]);
         for clean in [
-            &["let path = \"x\";"][..],
-            &["#[cfg(feature = \"path\")]", "mod inline {}"],
+            &["#[cfg(feature = \"path\")]", "mod inline {}"][..],
             &["let module = 1; // a mod;"],
             &["fn f<'a>(x: &'a str) -> char { '#' }"],
         ] {
             assert_eq!(adding(clean), Vec::<String>::new(), "{clean:?}");
+        }
+    }
+
+    #[test]
+    fn step_7_refuses_a_path_set_to_a_string_wherever_it_stands() {
+        // A context line opens the attribute, `#[cfg_attr(x,`, and the added one sets its file.
+        for line in [
+            "path = \"p.rs\")]",
+            "path=\"p.rs\"",
+            "path = r\"p.rs\",",
+            "path = r##\"p.rs\"##]",
+            "path /* a */ = /* b */ \"p.rs\"]",
+            "], path = \"p.rs\")]",
+            // Not told from an attribute's, and no patch needs it.
+            "let path = \"x\";",
+        ] {
+            assert_eq!(adding(&[line]), [adds(PATH_STRING, 13)], "{line}");
+        }
+        assert_eq!(adding(&["x,", "path", "= // a", "\"p.rs\")]"]), [adds(PATH_STRING, 14)]);
+        // Beside a whole attribute, which is reported as one.
+        assert_eq!(
+            adding(&["#[", "path = \"p.rs\"]", "path = \"q.rs\")]"]),
+            [adds(PATH_ATTRIBUTE, 13), adds(PATH_STRING, 15)]
+        );
+        for clean in [
+            "let path = file.path();",
+            "if path == \"x\" {}",
+            "let my_path = \"x\";",
+            "let paths = \"x\";",
+            "path = raw;",
+            "path => \"x\",",
+        ] {
+            assert_eq!(adding(&[clean]), Vec::<String>::new(), "{clean}");
         }
     }
 
