@@ -4,6 +4,7 @@
 //! whatever its size (the graph, the per-chunk buffers) cancels out.
 
 #![forbid(unsafe_code)]
+#![deny(clippy::modulo_arithmetic)]
 // A binary that installs `TaggedAlloc` runs under Miri only with Tree Borrows
 // (`crates/core/SAFETY.md`), and the crate's Miri run uses Stacked Borrows.
 #![cfg(not(miri))]

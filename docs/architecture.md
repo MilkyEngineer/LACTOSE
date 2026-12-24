@@ -652,7 +652,7 @@ that adds a pass system proves it with a recorded test (D152).
 
 - Floating point only through `math`, which is self-contained and does not depend on glam.
   `Scalar` is a newtype, so no inherent float method such as `sin` or `powf` can reach the
-  platform library by accident. Transcendentals come from the `libm` crate, and so does a float remainder, as `Scalar`'s `%` and `rem_euclid`: the primitive `%` and `%=` on `f32` and `f64`, and the `Rem` and `RemAssign` of glam's vectors and simba's SIMD types, call the platform `fmod` and are banned inside the boundary, by review until a lint holds them (D149). `math` owns `min`, `max` and `clamp` as explicit
+  platform library by accident. Transcendentals come from the `libm` crate, and so does a float remainder, as `Scalar`'s `%` and `rem_euclid`: the primitive `%` and `%=` on `f32` and `f64`, and the `Rem` and `RemAssign` of glam's vectors and simba's SIMD types, call the platform `fmod` and are banned inside the boundary, by `clippy::modulo_arithmetic` and `cargo xtask boundary` (D149), and by review for a reference as left operand, a generic `T: Rem`, and the solver's vectors in `physics-rapier`'s tests. `math` owns `min`, `max` and `clamp` as explicit
   compare-and-select with defined signed-zero and NaN results, because the standard library
   versions are documented as nondeterministic on signed zero. `f32::min`, `f32::max`, `clamp`, `powi`, `total_cmp`,
   `to_bits`, `copysign`, `is_sign_negative`, `is_sign_positive`, `rem_euclid`, `div_euclid` and
@@ -746,7 +746,8 @@ that adds a pass system proves it with a recorded test (D152).
   never touches a file that holds `unsafe`; no added line exceeds 200 characters or holds, as
   a whole identifier, `no_mangle`, `export_name`, `link_section`, `link_name`, `naked`, `asm`,
   `global_asm`, `naked_asm`, `include`, `include_str` or `include_bytes`, and no patch adds a
-  `path` attribute or an out-of-line `mod name;`; every change carries a `LACTOSE patch:`
+  `path` attribute, or `path` set to a string anywhere else, or an out-of-line `mod name;`;
+  every change carries a `LACTOSE patch:`
   comment, the notice Apache-2.0 asks of a modified file, and names none of those words.
   Inside the boundary a patch is reviewed as a determinism review, like a new allowlist
   name. The owner

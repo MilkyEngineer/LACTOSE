@@ -2,6 +2,7 @@
 //! patched-baseline rule and decoder robustness.
 
 #![forbid(unsafe_code)]
+#![deny(clippy::modulo_arithmetic)]
 
 use core::num::NonZeroU64;
 

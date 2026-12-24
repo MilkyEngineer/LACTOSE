@@ -5,6 +5,7 @@
 //! holds (CLAUDE.md, Names): `recorded` is `sour.rs`.
 
 #![forbid(unsafe_code)]
+#![deny(clippy::modulo_arithmetic)]
 
 #[path = "../../physics-api/tests/common/mod.rs"]
 mod common;

@@ -63,6 +63,7 @@
 //! ```
 
 #![forbid(unsafe_code)]
+#![deny(clippy::modulo_arithmetic)]
 
 mod components;
 mod debug;

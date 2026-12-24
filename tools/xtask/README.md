@@ -110,8 +110,8 @@ already shows after its first step is not reported twice.
   `[lint_file_carriers]` or a crate of `[boundary_internal] any`, `allow`, `expect` or
   `warn` of `clippy::disallowed_methods`, `clippy::disallowed_types`,
   `clippy::disallowed_macros`, the first two's old names
-  `clippy::disallowed_method` and `clippy::disallowed_type`, `clippy::all`, `clippy::style`
-  or `warnings` is a finding as an inner attribute anywhere or as an outer attribute on a
+  `clippy::disallowed_method` and `clippy::disallowed_type`, `clippy::all`, `clippy::style`,
+  `clippy::modulo_arithmetic`, its group `clippy::restriction` or `warnings` is a finding as an inner attribute anywhere or as an outer attribute on a
   `mod`, and `allow` or `warn` of them is a finding on any item, since only an `expect`
   fails once it is no longer needed. Comments inside an attribute are ignored.
   `#[expect(..., reason = "...")]` on one item that is not a module is the sanctioned form.
@@ -121,6 +121,19 @@ already shows after its first step is not reported twice.
   crate directory or above it, those lints weakened in `[lints]` or `[workspace.lints]`, and
   `CLIPPY_CONF_DIR` or an `-A` flag for those lints in a workflow, script or cargo
   configuration file.
+- A float remainder is `lactose_math`'s (D149), since the primitive one calls the platform
+  `fmod`. Every crate root of a boundary crate and of a `[lint_file_carriers]` crate, its tests'
+  included, has `#![deny(clippy::modulo_arithmetic)]` before its first item, which refuses `%`
+  and `%=` on `f32` and `f64`, and on signed integers with them: an integer's is written on an
+  unsigned type or as `rem_euclid`. The lint file bans `Rem::rem` and `RemAssign::rem_assign`
+  by path. Neither sees the operator on glam's vectors or simba's SIMD types, so a crate that
+  carries the lint file and has a normal or build dependency on `glam`, `glamx`, `nalgebra`,
+  `simba` or the solver (`VECTOR_MATH` in `src/boundary.rs`; today `lactose-physics-rapier`
+  alone) ships no `%` or `%=` at all, its operands' types not being in the text. Shipped code
+  is read as for D99 below; a `%` after `(`, `[`, `{`, `,`, `=` or `;` is `tracing`'s sigil.
+  Left to review: a float `%` whose left operand is a reference, a generic `T: Rem` used at a
+  float, and the operator on a vector in that crate's tests. `tests/boundary_lints.rs` holds
+  what clippy refuses and what it does not see.
 - `[unsafe_crates]` equals the table of architecture section 21 (found by its heading,
   `## <n>. Unsafe policy`): each backticked name in a row's first cell is a crate, its last
   path segment the role, so `tools/cook` is `lactose-cook`. A missing document, heading or
@@ -154,6 +167,11 @@ already shows after its first step is not reported twice.
 - The packages whose sources include the harness protocol (`src/harness/protocol.rs`) by
   `#[path]` are exactly `[harness]` `packages`: a package that records and is not listed
   is never launched, and one listed that does not record proves nothing.
+- No source of a `[harness]` package but the protocol holds `LACTOSE_SOUR_`, `from_vars`,
+  `ENV_WORKERS`, `ENV_LAYOUT` or `ENV_CHAOS`, comments included. A test reads its run
+  configuration through `Session::from_env`, which tells the runner; one that read it by
+  another way would be tried in one configuration by a push, and nothing would say so. A name
+  put together from parts, or read by a crate that is not listed, is not seen.
 - D99: outside the boundary, `impl SimulationAsset` and a `Loader` for a kind the
   simulation reads appear only in code compiled for tests, so a kind is declared, and
   decoded, where section 8.2 holds its loader. The kinds are the implementing types of the
@@ -347,10 +365,13 @@ and the feature `loom = ["dep:loom"]`, and nothing more.
   may change one. Its added lines hold none of `unsafe`, `no_mangle`, `export_name`,
   `link_section`, `link_name`, `naked`, `asm`, `global_asm`, `naked_asm`, `include`,
   `include_str` or `include_bytes` as a whole identifier, comments included, and each
-  hunk's added lines, read joined as written and with comments blanked, hold no `path`
-  attribute and no out-of-line `mod <name>;`. The files and the counts are git's
-  (`git apply --numstat -z`), and the check's own reading must agree with git's file by
-  file.
+  hunk's added lines, read joined as written and with their comments, and the brackets in
+  their literals, blanked, hold no `path` attribute, no `path = "..."` anywhere else, since a
+  context line can open its attribute, and no out-of-line `mod <name>;` or `mod $name;`. The
+  context lines are not lexed, so review reads an added line that closes a literal or a
+  comment a context line opened, and a `mod` whose `;` a macro or a context line supplies.
+  The files and the counts are git's (`git apply --numstat -z`), and the check's own reading
+  must agree with git's file by file.
 - Reversing the patch on a copy under `target/vendor/` gives exactly the files and sha256
   hashes the record holds: nothing changed, added or missing. Applying it forward to that
   tree gives the copy byte for byte. Each hunk must apply where it says, in both
@@ -445,23 +466,33 @@ agree. `cargo xtask sour matrix` prints the modes; `src/harness/mod.rs` holds th
 | chaos | three seeds | nightly |
 | architecture | the baseline of another machine | nightly |
 
-- `sour run --pr | --nightly | --mode <name>…` launches `cargo nextest run` over the packages
-  of `[harness]` once per configuration and reports, per test, the first tick whose hash
-  differs. It also reports a test whose stated configuration is not the one it was launched
-  with, and a chaos test that left no execution log. The tests that recorded in the baseline
-  run must be exactly `[harness]` `tests`: one listed that recorded nothing was renamed,
-  ignored, deleted or stopped recording, and one that recorded unlisted was added without
-  the list. `--emit <file>` writes the baseline hashes. `--release` builds the tests with
-  the release profile (`--cargo-profile release`), which drops debug assertions and overflow
-  checks, and writes to `target/sour-release`.
+- `sour run --pr | --nightly | --mode <name>…` launches `cargo nextest run` over the
+  packages of `[harness]` once per configuration and reports, per test, the first tick whose
+  hash differs. It also reports a test whose stated configuration is not the one it was
+  launched with, and a chaos test that left no execution log. The first configuration is the
+  baseline. Under `--nightly` and `--mode` every configuration runs every test of those
+  packages. Under `--pr` the baseline does, and each later configuration runs the tests that
+  opened a session in it, or every test if the baseline failed. A test that opens none has
+  the same inputs under every configuration but not the same schedule, so repeating it can
+  find a rare order: a push gives that repetition up for its time limit, and the nightly
+  keeps it. No list holds the tests that open one. A session is a test's only way to its
+  configuration, so a test that starts to read it is tried in every mode from the run in
+  which it does, and one that a later run missed is a finding. The tests that recorded in
+  the baseline run must be exactly `[harness]` `tests`: one listed that recorded nothing was
+  renamed, ignored, deleted or stopped recording, and one that recorded unlisted was added
+  without the list. `--emit <file>` writes the baseline hashes. `--release` builds the tests
+  with the release profile (`--cargo-profile release`), which drops debug assertions and
+  overflow checks, and writes to `target/sour-release`.
 - `sour compare <reference> <file>` compares two emitted files. Architecture mode is each
   machine emitting and one job comparing. A missing file, or a reference with no hashes, fails.
   Nightly also compares each platform's dev baseline with its release one, from
   `sour run --mode architecture --release` (project review 2, X5).
 - `sour self-test` proves the runner through nextest on the stand-in simulations in
-  `src/harness/stand_in.rs`: a sound one must pass every mode, and one flawed stand-in per
-  mode must be reported by that mode at the tick its flaw starts. The nested build uses its
-  own target directory, `target/xtask-self-test`, so it never replaces the running binary.
+  `src/harness/stand_in.rs`: a sound one must pass every mode, one flawed stand-in per mode
+  must be reported by that mode at the tick its flaw starts, and one that opens no session
+  must run in every configuration of a nightly and in a push's baseline alone. The nested
+  build uses its own target directory, `target/xtask-self-test`, so it never replaces the
+  running binary.
 
 While `[harness]` is empty, `sour run` and `sour compare` say so and exit 0. Once
 `lactose-sim` exists in the workspace an empty `[harness]` is a finding.
@@ -474,7 +505,7 @@ the execution logs of a chaos run, which are deleted if the run agreed with its 
 
 `src/harness/protocol.rs` is the contract, and its module documentation is the schema: six
 `LACTOSE_SOUR_*` environment variables (schema version 1) and a tab-separated record file
-(format version 2). A test:
+(format version 3). A test:
 
 1. calls `Session::from_env()` and builds its world and executor from `Session::config()`;
 2. opens `Session::recorder(name, &applied)`, where `applied` is the configuration the

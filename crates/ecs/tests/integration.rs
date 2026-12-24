@@ -3,6 +3,8 @@
 //! `alloc.rs`, `channel_skip.rs`, `ownership.rs` and `units.rs` are targets of their own, for the
 //! reasons `Cargo.toml` gives.
 
+#![deny(clippy::modulo_arithmetic)]
+
 mod common;
 
 mod binds;

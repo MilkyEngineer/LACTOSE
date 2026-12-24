@@ -19,6 +19,7 @@
 //! identical.
 
 #![forbid(unsafe_code)]
+#![deny(clippy::modulo_arithmetic)]
 
 mod backend;
 mod book;

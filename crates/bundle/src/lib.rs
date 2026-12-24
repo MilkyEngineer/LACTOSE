@@ -36,6 +36,7 @@
 //! that carries schemas beside its documents.
 
 #![forbid(unsafe_code)]
+#![deny(clippy::modulo_arithmetic)]
 
 mod baseline;
 mod codec;

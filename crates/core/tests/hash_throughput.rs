@@ -7,6 +7,7 @@
 //! --no-capture`.
 
 #![forbid(unsafe_code)]
+#![deny(clippy::modulo_arithmetic)]
 
 use std::hint::black_box;
 use std::time::Duration;

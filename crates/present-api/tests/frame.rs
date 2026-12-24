@@ -97,7 +97,7 @@ fn each_emission_reaches_one_frame() {
         let mut rig = chirping();
         let mut ledger = Ledger::default();
         let mut saved = BTreeMap::new();
-        let mut rollbacks = 0;
+        let mut rollbacks = 0u32;
         for frame in 0..48u32 {
             if frame % 8 == 7 {
                 // A rollback of two ticks; the second time, row 1 stops chirping.

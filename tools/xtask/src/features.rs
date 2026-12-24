@@ -42,8 +42,12 @@ use crate::workspace::Workspace;
 use crate::{Finding, POLICY_FILE};
 
 /// The platforms CI builds for. Each has its own feature resolution.
-pub const TRIPLES: [&str; 3] =
-    ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "aarch64-apple-darwin"];
+pub const TRIPLES: [&str; 4] = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "aarch64-apple-darwin",
+];
 
 /// What a package of the tree is compiled for.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]

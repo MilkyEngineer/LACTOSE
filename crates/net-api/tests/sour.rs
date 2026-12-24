@@ -179,7 +179,7 @@ fn populate(world: &mut World) -> Result<()> {
         let at = i32::try_from(n).expect("small");
         world.spawn(key(n), region, (Position { x: at, y: -at }, Health(at)))?;
         if n % 2 == 1 {
-            world.insert(key(n), Mover(at % 5 - 2))?;
+            world.insert(key(n), Mover(i32::try_from(n % 5).expect("small") - 2))?;
         }
         if n % 4 == 0 {
             world.insert(key(n), Secret(0))?;

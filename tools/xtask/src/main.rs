@@ -18,6 +18,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::io;
@@ -27,6 +28,7 @@ use std::process::{self, Command, ExitCode, Stdio};
 use std::time::Instant;
 
 use lactose_xtask::client::{self, CLIENT, FixedRun};
+use lactose_xtask::harness::protocol::TestId;
 use lactose_xtask::harness::{self, Dirs, stand_in};
 use lactose_xtask::heavy;
 use lactose_xtask::measure::{self, METAL_BACKEND};
@@ -1820,13 +1822,21 @@ fn harness_run(args: &[&str]) -> Checked {
     let mut baseline = harness::Hashes::new();
     if !nothing_to_run {
         let packages = &context.policy.harness_packages;
-        let mut launch = |vars: &[(&'static str, String)]| {
-            context.nextest(packages, profile.nextest_args(), vars)
+        let mut launch = |only: Option<&BTreeSet<TestId>>, vars: &[(&'static str, String)]| {
+            let filter = only.map(harness::filterset);
+            let mut args = profile.nextest_args().to_vec();
+            args.extend(filter.iter().flat_map(|filter| ["-E", filter]));
+            context.nextest(packages, &args, vars)
         };
         let dirs =
             Dirs { out: context.target_dir.join(profile.out_dir()), ..context.harness_dirs() };
         let outcome = harness::run(&plans, &dirs, &mut launch);
-        eprintln!("sour: {} mode(s), {} test run(s)", plans.len(), outcome.launches);
+        eprintln!(
+            "sour: {} mode(s), {} test run(s); {} test(s) read their configuration in the first",
+            plans.modes.len(),
+            outcome.launches,
+            outcome.readers.len()
+        );
         findings.extend(outcome.findings);
         baseline = outcome.baseline.unwrap_or_default();
         findings.extend(harness::recording_tests(&baseline, &context.policy.harness_tests));
@@ -1861,17 +1871,23 @@ fn harness_self_test() -> Checked {
     let target_dir = context.target_dir.join(SELF_TEST_TARGET_DIR);
     let target_dir = target_dir.to_string_lossy();
     let mut launches = 0;
-    let mut launch = |test: &str, vars: &[(&'static str, String)]| {
-        launches += 1;
-        let filter = format!("test(={test})");
-        let extra = ["--target-dir", &*target_dir, "--test", STAND_IN_TARGET, "-E", &filter];
-        context.nextest(&packages, &extra, vars)
-    };
+    let mut launch =
+        |tests: &[&str], only: Option<&BTreeSet<TestId>>, vars: &[(&'static str, String)]| {
+            launches += 1;
+            let every = || {
+                let tests: Vec<String> = tests.iter().map(|t| format!("test(={t})")).collect();
+                tests.join(" | ")
+            };
+            let filter = only.map_or_else(every, harness::filterset);
+            let extra = ["--target-dir", &*target_dir, "--test", STAND_IN_TARGET, "-E", &filter];
+            context.nextest(&packages, &extra, vars)
+        };
     let findings = harness::self_test(&context.harness_dirs(), &mut launch);
     if findings.is_empty() {
         eprintln!(
             "sour: over {launches} nextest runs the runner passed the sound stand-in in every \
-             mode and reported each of the {} flawed ones in the mode that exists to catch it",
+             mode, repeated the one that opens no session under the nightly's modes alone, and \
+             reported each of the {} flawed ones in the mode that exists to catch it",
             stand_in::STAND_INS.len() - 1
         );
     }
