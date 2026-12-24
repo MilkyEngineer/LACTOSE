@@ -323,10 +323,13 @@ What this crate adds:
   the region, open or not, stamped as given. `Irrelevant` from the session says the server
   no longer holds the region: it leaves every client's relevance as above and is marked
   unavailable for `CUT_RETRY_TICKS`.
-- **A send interval.** Each admitted connection is sent one state datagram every
-  `1 / SendBudget::packets_per_second` of the instants given, whether or not a new frame
-  was gathered: its header's tick is the tick of the frame given last, and its sequence is
-  new.
+- **A send interval.** Each admitted connection is sent at most one state datagram every
+  `1 / SendBudget::packets_per_second` of the instants given, and one only when a frame
+  was gathered since its last: a state datagram's tick is the tick of the frame given
+  last, and a client stages none whose tick is not after the newest it staged. What did
+  not fit, and what was lost, goes in a later tick's datagram by its priority. A server
+  that does not tick sends no state datagram, and the idle receipt keeps its connections
+  (`IDLE_RECEIPT_MILLIS`).
 - **What ends a connection.** A full frame that does not fit a message ends it with
   `JoinEnded`. A receipt that names a message never begun, and a sender past
   `MAX_UNREPORTED_BYTES`, end it with `Protocol`.
@@ -337,31 +340,39 @@ What this crate adds:
 
 - **Events.** `Connected`, then `Accepted`, then frames, then `Ended`, which is last. A
   dial the server refuses yields `Ended(Ended::Transport(Refused(..)))` alone.
-- **The receiver** keeps `crates/net-host/README.md`'s "Handles and packets" and "The
-  interpolation buffer". What this crate adds:
-  - It stages nothing from its creation, and from `request_full`, until a full frame
-    arrives. A full frame clears the handle mirror and releases every slot, then is staged
-    as one frame; reliable content stamped at or before its tick is dropped, being in it.
-  - A region's change, a stamped failure and a time scale are *pending* from the return of
-    `Receiver::message`, in arrival order. A state datagram of tick `T` that is staged
-    takes with it every pending entry stamped at or before `T`: changes into
-    `StagedFrame::regions`, each `Relevant` with its stamp; failures into
-    `StagedFrame::failures`; the last time scale into `StagedFrame::time_scale`. If that
-    would put two changes of one region in one frame, the changes before the second are
-    staged alone, at `T`, and the datagram is dropped and counted `split`.
-  - A state datagram is staged only if its tick is after the newest staged and every
-    entry keeps the handle rules. Only a staged datagram is acknowledged.
-  - A spawn of an entity the receiving player has not claimed is given a slot, and a spawn
-    is never staged with `slot: None` for want of one: `Receiver::state` fails and the
-    connection ends (`MAX_ENTITIES_PER_CLIENT`).
-  - A quantised transform is staged as the component's exact bytes, with the region's
-    origin added, and pushed to the entity's slot as a `ReceivedState`, with the phase the
-    `PhaseForm` reads from the same entity's phase component as last received.
 - **A resync.** `ClientSession::resync` reaches the receiver at the network half's next
   pass. Frames staged before that are still reported and are ordinary frames; the first
   full frame reported after the call answers it.
 - **Leaving.** `ClientSession::leave`, and dropping the session half, send
   `EndReason::Left` and close the end.
+- **The receiver** is stated below. The network half gives it each message the channel
+  hands on and each state datagram that parses, and reports what it took.
+
+### The receiver
+
+It keeps `crates/net-host/README.md`'s "Handles and packets" and "The interpolation
+buffer", which `crates/net-host/tests` runs a model of. What this crate adds:
+
+- It stages nothing from its creation, and from `request_full`, until a full frame
+  arrives. A full frame clears the handle mirror and releases every slot, then is staged
+  as one frame; reliable content stamped at or before its tick is dropped, being in it.
+- A region's change, a stamped failure and a time scale are *pending* from the return of
+  `Receiver::message`, in arrival order. A state datagram of tick `T` that is staged
+  takes with it every pending entry stamped at or before `T`: changes into
+  `StagedFrame::regions`, each `Relevant` with its stamp; failures into
+  `StagedFrame::failures`; the last time scale into `StagedFrame::time_scale`. If that
+  would put two changes of one region in one frame, the changes before the second are
+  staged alone, at `T`, and the datagram is dropped and counted `split`.
+- A state datagram is staged only if its tick is after the newest staged and every entry
+  keeps the handle rules. Only a staged datagram is acknowledged.
+- A spawn of an entity the receiving player has not claimed is given a slot, and a spawn
+  is never staged with `slot: None` for want of one: `Receiver::state` fails and the
+  connection ends (`MAX_ENTITIES_PER_CLIENT`; the project review's finding 20).
+- A tombstone by key is staged in every case and does to the mirror and the released
+  handles what `crates/net-host/README.md` states.
+- A quantised transform is staged as the component's exact bytes, with the region's
+  origin added, and pushed to the entity's slot as a `ReceivedState`, with the phase the
+  `PhaseForm` reads from the same entity's phase component as last received.
 
 ### What each error does to a connection
 
