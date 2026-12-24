@@ -152,8 +152,8 @@ pub enum PackerInput {
     /// The gather of one tick, in ascending tick order. Beside its rows and its
     /// structural log the packer reads from it who has claimed what
     /// (`StagingFrame::claims`) and the `NetId` bound to each predicted spawn
-    /// (`StagingFrame::binds`), which lane `net-api-m4` adds: a spawn's `claimed`, its
-    /// `net` and its `origin` come from nowhere else.
+    /// (`StagingFrame::binds`): a spawn's `claimed`, its `net` and its `origin` come from
+    /// nowhere else.
     Gathered(StagingFrame),
     /// The answer to a [`CutRequest`]: its documents are cut at `tick`, which is the tick
     /// of the gathered frame given last. `unavailable` names the regions of the request

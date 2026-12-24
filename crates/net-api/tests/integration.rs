@@ -8,10 +8,14 @@
 
 mod common;
 
+mod claims;
 mod consumers;
+mod cost;
 mod fold;
 mod gather;
+mod hook;
 #[path = "sour.rs"]
 mod recorded;
+mod registration;
 mod relevance;
 mod staged;

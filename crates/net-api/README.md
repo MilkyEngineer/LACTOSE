@@ -22,8 +22,7 @@ names the test that holds each. Architecture sections 4, 5.3, 6, 7, 8.1, 8.2, 9.
 disagree, the architecture wins and this file is wrong. Decision D121 records the choices
 those sections left open, for this crate and for `lactose-net-host` together, and what the
 first design review changed. Decision D200 records what milestone 4's wire asks of this
-crate; "Milestone 4's additions" states it as the contract lane `net-api-m4` builds to, and
-nothing under that heading runs yet.
+crate; "Proof for D200" names the test that holds each part of it.
 
 `crates/sim/README.md` is the contract the hook and the pass here meet ("The input sync
 point": `StagedState`; "Runs": `run_passes` and `Pass::Gather`; "Regions": `RegionExport`
@@ -42,12 +41,15 @@ change that breaks it is a signature change to list.
 
 | Item | Purpose |
 |---|---|
-| `StagedFrame`, `StagedSpawn`, `Tombstone`, `TombstoneCause`, `StagedRow`, `StagedRows` | What a client received for one server tick, as the sync point applies it: spawns (or upserts) with the server's key and origin, the transient components of claimed entities by key, moves, component removals, rows by (origin key, component) with their server tick and precision, tombstones, the time scale, the processed-input acknowledgement, substituted inputs and region changes |
+| `StagedFrame`, `StagedSpawn`, `Tombstone`, `TombstoneCause`, `StagedRow`, `StagedRows` | What a client received for one server tick, as the sync point applies it: spawns (or upserts) with the server's key and origin, the transient components of claimed entities by key, moves, component removals, rows by (origin key, component) with their server tick and precision, tombstones, the time scale, the processed-input acknowledgement, substituted inputs, stamped asset failures and region changes |
+| `ReplicatedHook`, `Unapplied`, `FrameEntry`, `UnappliedReason` | The replicated world's `StagedState` hook, and what it reports of an entry it did not apply |
+| `StepChanges` | The rule for a step that pops several frames, which this crate's hook and `lactose-predict`'s both keep |
 | `StagedInbox`, `DueFrames` | The service resource `app` fills between runs and a client world's `StagedState` hook drains inside the tick, without a lock; `due` is what `app` folds into the step's `TickInput` |
 | `RemoteSlot`, `InterpolationSlot` | The one component this crate adds to a client world: the entity's slot in `lactose-net-host`'s interpolation buffer, written by the hook from the staged spawn |
-| `StagingFrame`, `GatheredRow`, `GatheredRows` | What the replication gather produced: every replicated row changed since the last gather, grouped by region, the structural log since the last gather, and which entities have which unreplicated transient components |
-| `GatherState` | The gather's mark, cursor and frame under construction: the service resource the `net::gather` system takes and `app` takes the frame from |
-| `RegionRelevance`, `OverlayPayload`, `RegionChange` | The message a region's relevance sends (overlay or digest, seed, resources, table), built from a `RegionExport`, and what the client builds its `RegionBundle` from |
+| `StagingFrame`, `GatheredRow`, `GatheredRows` | What the replication gather produced: every replicated row changed since the last gather, grouped by region, the structural log since the last gather, which entities have which unreplicated transient components, who has claimed what, and which `NetId` each predicted key is bound to |
+| `GatherState`, `gather_state` | The gather's mark, cursor, last claims and frame under construction, and the access by which `app` takes the frame between runs |
+| `sets::GATHER` | The gather's `SystemSet`, for `app` to order another crate's pass system against |
+| `RegionRelevance`, `OverlayPayload`, `RegionChange` | The message a region's relevance sends (its stamp and the server's mode, overlay or digest, seed, resources, table), built from a `RegionExport`, and what the client builds its `RegionBundle` from |
 | `register_types`, `setup`, `register_systems` | The registration triple `app` calls for every world kind |
 | `lag::{LagCompensationHistory, LAG_COMPENSATION_MAX_TICKS}` | Named: the server's hit-validation history |
 
@@ -61,15 +63,16 @@ and its source is part of the boundary build ID.
 
 | Consumer | Needs | Where |
 |---|---|---|
-| `app` (client, milestone 1 spike and 4) | Frames from the network thread into the inbox of each client world, and the due frames' time scale and region changes into the step's `TickInput` | `StagedInbox::push` (first, `#[must_use]`), then `StagedInbox::due(Tick(simulation.tick().0 + 1))`, the tick the next step runs, into `TickInput::{time_scale, loaded, unloaded, assets}` through `RegionRelevance::to_bundle`; the fold rule under "The staged frame" |
+| `app` (client, milestone 1 spike and 4) | Frames from the network thread into the inbox of each client world, and the due frames' time scale and region changes into the step's `TickInput` | `StagedInbox::push` (first, `#[must_use]`), then `StagedInbox::due(Tick(simulation.tick().0 + 1))`, the tick the next step runs, into `TickInput::{time_scale, failures, loaded, unloaded, assets, modes}` through `RegionRelevance::to_bundle`; the fold rule under "The staged frame" |
 | | The client worlds at the server's tick | `SimulationBuilder::tick(accepted.tick)`, or on a re-join `World::set_tick` with `StagedInbox::reset` beside it, from `lactose-net-host`'s `JoinAccepted` |
-| `app` (server) | Register the gather and take its frame | `register_systems`, `setup`; `GatherState::take` between runs, the frame to the packer |
-| | The relevance message on a region entering a client's set | `lactose-persist`'s `RegionRecords::from_export` over the `RegionExport`, then `to_relevance(table)` (D129); `with_digest` for a client that caches |
-| `lactose-net` (milestone 4) | The client's `StagedState` hook's input and output | `StagedInbox::pop_through`, `StagedFrame`'s fields, `RemoteSlot`; rows written and `removed` applied through `lactose-ecs`'s `World::insert_erased` and `World::remove_erased`, spawns through `World::spawn_erased`, moves and tombstones through `World::move_alone_to_region` and `World::despawn_alone` |
+| `app` (server) | Register the gather and take its frame | `register_systems`, `setup`; `gather_state(&mut simulation)`, then `GatherState::take`, between runs, the frame to the packer |
+| | The relevance message on a region entering a client's set | `lactose-persist`'s `RegionRecords::from_export` over the `RegionExport`, then `to_relevance(stamp, mode, table)` (D129, D200); `with_digest` for a client that caches |
+| `app` (client, milestone 4) | The replicated world's hook | `ReplicatedHook::new(report)` into `SimulationBuilder::staged_state`, `report` logging what it is told |
+| `lactose-net` (milestone 4) | Who an entity is sent to whole and exact, and what a predicted entity is sent as | `StagingFrame::claims`; `StagingFrame::binds`, the key of `StagedFrame::spawns`, with the prediction key as `StagedSpawn::origin` |
 | | What to state of a claimed entity's transient components | `StagingFrame::transient` from the gather, kept in the packer's mirror; `StagedFrame::transient` beside every claimed spawn and every claimed entity's exact rows ("Transient presence") |
 | | Resync and late join as one path | `StagedFrame::resync`, `full` |
-| The milestone 1 spike | The same, typed by hand for its few components | `tests/consumers.rs`: the client hook, the prediction hook, `app` between runs on both ends, the gather |
-| `lactose-predict` | Binds for its own predicted spawns; which entities the local player has claimed, as claims and releases arrive; the proxies' per-tick history; the reconciliation record; the processed-input acknowledgement; substituted ticks; moves and removals | `StagedSpawn::origin` with the local player; `StagedSpawn::slot` on a spawn of a live key (`None`: claimed, start predicting it; `Some`: released, stop); `StagedRow` with `exact: false` by `(key, tick)`; `StagedRow` with `exact: true` for claimed entities; `StagedFrame::{acked_input, substituted, moves, removed}`; `StagedFrame::transient` for the transient components it spawns or corrects a claimed entity with; `StagedInbox::oldest_after` for `Behind`, `StagedInbox::reset` on a re-join |
+| The milestone 1 spike | A hook typed by hand for its few components | `tests/consumers.rs`: the prediction hook, `app` between runs on both ends, the gather |
+| `lactose-predict` | Binds for its own predicted spawns; which entities the local player has claimed, as claims and releases arrive; the proxies' per-tick history; the reconciliation record; the processed-input acknowledgement; substituted ticks; moves and removals | `StagedSpawn::origin` with the local player; `StagedSpawn::slot` on a spawn of a live key (`None`: claimed, start predicting it; `Some`: released, stop); `StagedRow` with `exact: false` by `(key, tick)`; `StagedRow` with `exact: true` for claimed entities; `StagedFrame::{acked_input, substituted, moves, removed}`; `StagedFrame::transient` for the transient components it spawns or corrects a claimed entity with; `StepChanges` for a step that pops several frames; `StagedInbox::oldest_after` for `Behind`, `StagedInbox::reset` on a re-join |
 | `lactose-presentation` (milestone 2) | Which slot to sample per remote entity | `RemoteSlot` rows through extract, into `lactose-net-host`'s `InterpolationReader::sample_batch` |
 | `lactose-persist` | The message's fields, `pub`, which its `RegionRecords::to_relevance` fills from a region's records (D129) | `RegionRelevance`, `OverlayPayload` |
 | Game crates | Nothing: no game system names this crate | `RemoteSlot` is never a system parameter |
@@ -90,7 +93,8 @@ fn build(kind: WorldKind, start: Tick, hook: Option<Box<dyn StagedState>>) -> Re
         .setup(lactose_net_api::setup)
         .systems(lactose_net_api::register_systems);
     if let Some(hook) = hook {
-        builder = builder.staged_state(hook); // `net`'s on the client, `predict`'s in prediction
+        // `ReplicatedHook` on the client; the predictor installs its own in prediction.
+        builder = builder.staged_state(hook);
     }
     builder.build()
 }
@@ -98,8 +102,12 @@ fn build(kind: WorldKind, start: Tick, hook: Option<Box<dyn StagedState>>) -> Re
 
 The same three calls serve the server (where `register_systems` places the gather and the
 inbox is unused), the client (where the gather is skipped by its `worlds`) and the
-prediction world. `setup` inserts `StagedInbox` and `GatherState` as service resources,
-which `build`'s `derived` check does not see.
+prediction world. `setup` inserts `StagedInbox` and the gather's state as service resources,
+which `build`'s `derived` check does not see. The gather's is of a type private to this
+crate (D157's rule for a pass's state), so no system can take it as `Res` or `ResMut`: a
+tick system that read it would read what a pass left, and a gather run inside a tick would
+move the mark. `app` orders another crate's exclusive system of `Pass::Gather` against
+`net::gather` by naming `sets::GATHER`, the set it is in.
 
 ## Behaviour the signatures cannot express
 
@@ -135,8 +143,8 @@ which `build`'s `derived` check does not see.
   nothing is staged) every frame the network thread hands over is accepted, and a refusal is
   a defect in the receiver, logged. `due(tick)` is the queued frames whose tick is not after
   `tick`, oldest first; `pop_through(tick)` hands the hook the same frames, one at a time,
-  removing each. A frame's time scale and region changes go in the `TickInput` of the step
-  whose hook pops that frame: `app` pushes every frame it received, then folds
+  removing each. A frame's time scale, failures and region changes go in the `TickInput` of
+  the step whose hook pops that frame: `app` pushes every frame it received, then folds
   `due(Tick(simulation.tick().0 + 1))`, the frames due at the tick the next step runs, into
   that step's `TickInput`, and only accepted frames are ever folded. Folding
   `due(simulation.tick())` instead leaves out every frame that arrived in time, and its
@@ -157,16 +165,19 @@ which `build`'s `derived` check does not see.
   applies in that order within the step: `Irrelevant` removes a pending `loaded`,
   `assets` and `modes` entry and inserts `unloaded`; `Relevant` inserts `loaded` (through
   `RegionRelevance::to_bundle`) and leaves a pending `unloaded` in place; `Assets` inserts
-  `assets`, and with it the prediction world's `modes` entry. The sim applies an `assets`
+  `assets`, and with it the prediction world's `modes` entry; `Mode` inserts the prediction
+  world's `modes` entry and nothing for the replicated world ("The relevance message", the
+  mode). The sim applies an `assets`
   or a `modes` entry if the region is loaded once the step's unloads and loads are done
   and drops it otherwise, so one behind an `Irrelevant` is dropped only if no `Relevant`
-  follows the unload in the step. For a `full` frame, `app` first clears the `loaded`,
-  `assets` and `modes` an earlier due frame of the same step folded, then puts every
-  region the world has loaded (`World::regions`) in `unloaded`, so that the step loads
-  exactly the regions the full frame names, each reloaded from its message.
-- Who reads what: `app` reads `time_scale` and `regions`; the replicated world's hook
-  (this crate's from lane `net-api-m4` on, D200; a model in each test tree until then)
-  applies `spawns`, `moves`, `removed`, the rows and `despawns`; the
+  follows the unload in the step. The due frames' `failures` go in `TickInput::failures` of
+  both client worlds, in frame order and each frame's in its own. For a `full` frame, `app`
+  first clears the `loaded`, `assets` and `modes` an earlier due frame of the same step
+  folded, then puts every region the world has loaded (`World::regions`) in `unloaded`, so
+  that the step loads exactly the regions the full frame names, each reloaded from its
+  message.
+- Who reads what: `app` reads `time_scale`, `failures` and `regions`; the replicated world's hook,
+  `ReplicatedHook`, applies `spawns`, `moves`, `removed`, the rows and `despawns`; the
   prediction world's hook (`lactose-predict`'s) reads `spawns` whose `origin` names the
   local player (binds) and spawns of a live key, whose `slot` says whether the local
   player now has the entity claimed (`None`: start predicting it) or released it (`Some`:
@@ -180,8 +191,10 @@ which `build`'s `derived` check does not see.
   has claimed ("Transient presence" below; D141).
   `TimeScale` is a replicated world resource, and resources are not gathered: the
   server's `app` puts its own value in the frame.
-- What the replicated world's hook does, in this order and nothing else, for each frame
-  `pop_through` hands it: each spawn in ascending `NetId` order, as an upsert if
+- What the replicated world's hook does. It is a type of this crate, since `lactose-net` is
+  outside the determinism boundary and applies nothing to a world (D200). It takes every
+  frame `pop_through` hands it before it applies any, then does this for each, oldest first,
+  in this order and nothing else: each spawn in ascending `NetId` order, as an upsert if
   `StagedSpawn::key(net)` is live (each component written whole so that an equal value
   does not dirty the row, through `World::insert_erased`, or `Mut::set_if_neq` in a hook
   typed by hand, added if the row lacks it; `RemoteSlot` set to `slot` or removed when
@@ -201,12 +214,16 @@ which `build`'s `derived` check does not see.
   else: it applies each move and each tombstone to the one entity named, never to what
   that entity owns ("One entity per entry" below). It writes replicated components alone:
   a component of a spawn, or a row, that the registry lacks or holds as unreplicated is a
-  defect of the sender, logged and skipped with the rest of the spawn applied (D141),
+  defect of the sender, reported and skipped with the rest of the spawn applied (D141),
   and it does not read `transient`. An entry that fails (a spawn into a region
-  the world has not loaded, a move or a decode the world refuses) is logged and skipped,
+  the world has not loaded, a move or a decode the world refuses) is reported and skipped,
   never returned as the hook's error: the frame is already popped, and the rest of it
-  applies. A frame never names a key both in `spawns` and in `despawns`, never names a
-  tombstoned key in `removed`, and never holds a row for a key it tombstones.
+  applies. This crate writes no log, so the hook hands each entry it did not apply to the
+  function it was made with, as an `Unapplied` that says which frame, which entry and why;
+  whoever builds the world logs it, an entry left out for a later frame of the step below
+  warning and any other at warning. The function is told of the world and cannot reach it. A
+  frame never names a key both in `spawns` and in `despawns`, never names a tombstoned key
+  in `removed`, and never holds a row for a key it tombstones.
 - A row whose entity does not exist. A spawn lost on the link costs nothing: the server
   holds nothing of the entity acknowledged, sends it whole again, and no row of it
   travels without its spawn. A row finds no entity only where a spawn that was staged was
@@ -269,20 +286,19 @@ which `build`'s `derived` check does not see.
   and a statement of one is ignored. The bound: a statement names a component once at most
   (it is a set) and names only registered components that are transient and not
   replicated, at most as many as the registry holds; the receiver refuses a packet whose
-  statement names any other, as it refuses a row of another length, and a hook skips such
-  a key with a log. On the wire one bit per such component is enough, in the registry's
-  ascending key order, which is the same on both ends because the protocol hash covers
-  every transient type's key, persistence and tracking; the encoding is `lactose-net`'s.
-  No registered type changes, so the protocol hash does not move. The prediction world's
-  hook and corrections apply a statement (`crates/predict/README.md`, "What a row built
-  from the stream has"). The replicated world's hook does not read it, since no kernel
-  runs there: a replicated-world row that the stream built lacks the transient components
-  a document would have given it, as it lacks every other unreplicated one. A frame with
-  no statement for an entity says nothing of its unreplicated transient components, and
-  they are left as they are. A replicated transient component needs no statement: it is
-  among a spawn's
-  components and among a claimed entity's exact rows. A derived component is never
-  stated: the system that owns it rebuilds it.
+  statement names any other, as it refuses a row of another length, and `lactose-predict`'s
+  hook skips such a key with a log. On the wire one bit per such component is enough, in the
+  registry's ascending key order, which is the same on both ends because the protocol hash
+  covers every transient type's key, persistence and tracking; the encoding is
+  `lactose-net`'s. No registered type changes, so the protocol hash does not move. The
+  prediction world's hook and corrections apply a statement (`crates/predict/README.md`,
+  "What a row built from the stream has"). The replicated world's hook does not read it,
+  since no kernel runs there: a replicated-world row that the stream built lacks the
+  transient components a document would have given it, as it lacks every other unreplicated
+  one. A frame with no statement for an entity says nothing of its unreplicated transient
+  components, and they are left as they are. A replicated transient component needs no
+  statement: it is among a spawn's components and among a claimed entity's exact rows. A
+  derived component is never stated: the system that owns it rebuilds it.
 - `moves` come from the gather's `Moved` entries. Positions on the wire are relative to the
   region the entity resides in, and the wire states which region each quantised position
   is relative to, so the network thread adds the right origin after a move; an entity
@@ -311,13 +327,17 @@ which `build`'s `derived` check does not see.
   destination), or of the region `World::region_of` places its entity in when the hook
   reaches the entry. A frame changes a region's relevance if it holds
   `RegionChange::Relevant` or `RegionChange::Irrelevant` for it, and a full frame changes
-  every region's. With one frame a step the rule leaves nothing out. What it leaves out is
-  logged below warning. The prediction world's hook keeps the same rule for the entries it
-  applies as the replicated world's does. Built by lane `net-api-m4` for the replicated
-  world's hook and by the lane that holds `crates/predict/src/hook.rs` for the prediction
-  world's. Until both land the rule is kept by the hook of `crates/net-host/tests/common`
-  alone, and `crates/net-host/tests/departures.rs` runs each case twice, a frame a step and
-  every frame in one step, and holds the two worlds equal.
+  every region's; a table or a mode changes none. With one frame a step the rule leaves
+  nothing out. `StepChanges` is the rule, built once: `StepChanges::of` over the step's
+  frames, then `left_out` when a hook reaches an entry, which answers with the region.
+  Both hooks call it. A left-out spawn binds nothing in the replicated world. The
+  prediction world's hook keeps it for a claimed entity as for a proxy, and an entry it
+  leaves out is no reconciliation fact either: a fact is compared, or kept, at a tick that
+  holds the region as the newer document placed it (`crates/predict/README.md`, "The
+  hook"). The rule asks for the step's frames and the world alone, so a step run again over
+  the same frames leaves out the same entries. `crates/net-host/tests/departures.rs` runs
+  each case over both worlds twice, a frame a step and every frame in one step, and holds
+  the two equal.
 - A region leaving a client's set is sent as `Irrelevant` beside a tombstone, at the tick
   it leaves, for every entity of the client's set residing in it (D121, the decision on
   region leave); a region that leaves before it opened to the client's packer is sent no
@@ -369,6 +389,14 @@ which `build`'s `derived` check does not see.
   extract learns the slot and the renderer samples by it, and removes it when a later
   spawn carries `None`; the slot is released by the network thread when it stages the
   tombstone or the claim.
+- `failures` holds the asset failures the server stamped (`TickInput::failures` of its own
+  tick) whose tick is not after the frame's and that no earlier frame carried, in the order
+  the server sent them, each with the server's tick. `app` puts each `failure` in the
+  `TickInput::failures` of both client worlds at the step that pops the frame. A failure
+  whose message arrives before a frame at or after its tick is staged enters at its tick,
+  and one that arrives later enters with the next frame staged; the event's `tick` is the
+  server's either way. A full frame carries none, and a failure stamped at or before a full
+  frame's tick is not sent after it: a failure is an event of its tick and no state.
 - `full` marks the full relevance-set snapshot, the one message late join and resync share
   (section 9.3): `regions` names every relevant region as `Relevant`, `spawns` names every
   relevant entity with every replicated component, `time_scale` and `acked_input` are
@@ -404,8 +432,9 @@ which `build`'s `derived` check does not see.
 **The gather** (architecture sections 5.3, 6 and 9.3; `crates/sim/README.md`, "Runs")
 
 - `net::gather` is an exclusive system in `Pass::Gather`, `worlds = [server]`, taking
-  `Job` and `ResMut<GatherState>`; `register_systems` places it and `app` orders any other
-  exclusive system of that pass against it with `Registration::order`. It runs once per
+  `Job` and the resource that holds `GatherState`; `register_systems` places it, in
+  `sets::GATHER`, and `app` orders any other exclusive system of that pass against that set
+  with `Registration::order`. It runs once per
   frame after the frame's ticks, so one frame covers every tick since the previous
   gather, up to the catch-up cap, and never runs against a discarded tick.
 - `GatherState::gather(world, job)` first decides full or incremental, before any row is
@@ -450,6 +479,40 @@ which `build`'s `derived` check does not see.
   despawned, takes a full newer frame's statements alone, and leaves a full frame with no
   empty set (a full frame states an entity that has none by not stating it), so a merged
   frame states what one gather over both windows would.
+- Claims (D200). `StagingFrame::claims` says who has claimed what, by origin key, as the
+  gather found `ClaimedBy`: the fact and no rule about it. `ClaimedBy` is derived and is in
+  no row, so this is the only place a sender learns of a claim: `lactose-net`'s packer sends
+  an entity whole and exact to the player the frames say has claimed it, from the frame that
+  says so (architecture section 9.4). A full frame states every entity that has the
+  component, and an entity it does not state is claimed by nobody. An incremental frame
+  states, of the entities live at the gather, each one whose claim at the gather is not the
+  claim it had at the gather before, and each one the structural log spawned since the
+  cursor that has the component, with the claim the entity has at the gather, `None` for one
+  that has none; an entity it does not state is unclaimed if the log spawned it and
+  unchanged otherwise. A statement may repeat the claim an entity had.
+  The gather reads `ClaimedBy` itself, of every entity that has the component, at every
+  gather, and compares by key with what it read at the gather before, which it keeps beside
+  its mark and its cursor. It learns of no write of a claim from the structural log or from
+  a stamp, because neither records a claim written over another: a write of a component the
+  entity already has logs nothing, and `ClaimedBy` is derived and has no stamp. A gather
+  built on them would miss that write, and the packer would send the old claimant exact rows
+  for good and the new one quantised ones. Reading the world holds for a claim written by
+  any system by any path, asks nothing of `lactose-ecs` and nothing of the component's
+  declaration, and costs a read of the entities that are claimed, which are few: MEASURED
+  That a game's rules never write one claim over another is that game's policy, and
+  this does not rest on it. `merge` keeps the newer frame's statement of an entity, drops
+  the statement of one the newer frame despawned, takes a full newer frame's statements
+  alone, and leaves a full frame with no `None`. A merged frame may state an entity whose
+  claim went and came back between two gathers, which one gather over both windows would
+  leave unstated; it states the claim the entity has. Claims are keyed by origin key and
+  the same under every chunk layout. A frame that holds a claim alone is not empty.
+- Binds (D200). `StagingFrame::binds` is the `NetId` the server bound to each entity whose
+  origin key is `Predicted`. A full frame states every such entity live at the gather; an
+  incremental frame those the structural log spawned since the cursor. A bind never changes
+  while its entity lives, and `merge` keeps the union less the entities the newer frame
+  despawned, or a full newer frame's alone. It is what a sender keys `StagedFrame::spawns`
+  by for an entity whose rows and log entries name its prediction key, and what
+  `StagedSpawn::origin` is then stated beside, to every client.
 - The cost, measured in the first design review (release, 100k rows by 20 replicated
   components, 4,000 changed rows per tick, load about 5): skipping chunks by column tick
   and forking over the rest, about 0.8 ms per gather; forking over every one of the
@@ -476,9 +539,9 @@ which `build`'s `derived` check does not see.
   gather over both windows would have produced; a full older frame stays full and keeps
   `structural` empty; `take` moves it out between runs,
   leaving an empty frame at the same tick, and the packer owns and drops it. Nothing else
-  clears it. `app`'s between-run access is `Simulation::world_mut().service_mut::<
-  GatherState>()`, an access to `net`'s output and not to the world's state (the sim README
-  sentence on `world_mut` is amended by D121 to say so).
+  clears it. `app`'s between-run access is `gather_state(&mut simulation)`, an access to the
+  gather's output and not to the world's state (the sim README sentence on `world_mut` is
+  amended by D121 to say so); it is `None` in a world `setup` was not run on.
 - `StagingFrame::region(r)` is the per-region dirty list of section 9.3: the rows residing
   in `r`, found by binary search over the sorted rows, in ascending (key, component)
   order; every client to whom `r` is relevant reads the same slice, so packing cost is
@@ -499,15 +562,24 @@ which `build`'s `derived` check does not see.
 - When a region enters a client's set, the server's `app` exports it between runs
   (`World::export_region`, the same export a save or an unload makes), runs
   `lactose_persist::RegionRecords::from_export(export, &baseline, &schemas)` and builds the
-  message with `RegionRecords::to_relevance(table)`, which fills the fields `from_export`
-  here fills: the seed, the resources (canonical, as a save holds them) and the transient
-  keys from the records, the overlay `Full`, or `Cooked` when the diff was empty (D129), the
-  table is the region's resolved `VersionTable` if it has one. Co-located clients entering
-  the same region in one frame share one export and one overlay. `with_digest` replaces a
-  `Full` overlay by `Digest(overlay.digest())` for a client the server knows holds a copy
-  (it was sent earlier in the session, or the client said so on join); the client's cache
-  policy is `net`'s. The message travels on `net`'s reliable ordered channel, with the time
-  scale and the other control messages.
+  message with `RegionRecords::to_relevance(stamp, mode, table)`, which fills the fields
+  `from_export` here fills: the stamp and the mode as given, the seed, the resources
+  (canonical, as a save holds them) and the transient keys from the records, the overlay
+  `Full`, or `Cooked` when the diff was empty (D129), the table is the region's resolved
+  `VersionTable` if it has one. Co-located clients entering the same region in one frame
+  share one export and one overlay. `with_digest` replaces a `Full` overlay by
+  `Digest(overlay.digest())` for a client the server knows holds a copy (it was sent earlier
+  in the session, or the client said so on join); the client's cache policy is `net`'s. The
+  message travels on `net`'s reliable ordered channel, with the time scale and the other
+  control messages.
+- `stamp` is the server tick the document was cut at, the tick between runs of the export;
+  for a region of a full frame it is the frame's tick. The client's `app` reads it from the
+  `Relevant` it loaded and echoes it as `ClientReady::tick`. Two clients share one document
+  only if it was cut at one stamp. It is no part of what `to_bundle` loads and no part of
+  the overlay's digest.
+- `mode` is the server's mode of the region at the stamp, `Simulated` or `Frozen`, and
+  `RegionChange::Mode` a change of it while the region stays relevant, stamped as every
+  region change is.
 - `to_bundle(baseline, cached, assets)` on the client gives the `RegionBundle` for
   `TickInput::loaded`: `baseline`, fetched from the store by `baseline_hash`, which must
   equal its content hash (`VersionMismatch` otherwise); the overlay, `Full(overlay)` or for
@@ -516,22 +588,21 @@ which `build`'s `derived` check does not see.
   `Overlay::check_against(baseline)` (`VersionMismatch` if made against another baseline),
   or `None` for `Cooked`; `resources` and `transient_resources` as carried; `assets` as the
   client's `app` pinned it from the table, or `None` if the table has not arrived; `mode:
-  RegionMode::Replicated`, the replicated world's mode. A prediction world's regions are
-  `Simulated` instead once their table is published, since it runs its kernels and steps its
-  bodies only there: `app` sets `RegionBundle::mode` to `Simulated` on the bundle it folds
-  into the prediction world when `assets` is `Some`, `Frozen` when it is `None` (the
-  `RegionChange::Assets` that brings the table sets it `Simulated`), and builds that world
-  under `RegionControl::Directed` so the lifecycle loads the mode the bundle names. A region
-  the server holds `Frozen` with its table published is simulated by the client's
-  prediction world, because `RegionChange` carries no mode. Each update corrects a claimed
-  entity there, since the server sends a claimed entity whole in every packet
-  (`lactose-net-host`'s whole-send rule, architecture section 9.4); a sender of changed rows
-  alone would leave it uncorrected until the next full frame. D200 decides the mode
-  variant ("Milestone 4's additions"): the message and a region's change carry the
-  server's mode, and the prediction world simulates a region only where the server does.
-  The sim's load path then validates everything before `create_region`, as it does a save.
-  The region's entities then arrive as spawns, which the hook applies as upserts over the
-  rows the bundle loaded.
+  RegionMode::Replicated`, the replicated world's mode. A
+  prediction world runs its kernels and steps its bodies only in a region that is
+  `Simulated`, so for that world `app` sets `RegionBundle::mode` itself, `Simulated` where
+  the server's mode is `Simulated` and the table is published and `Frozen` otherwise, and
+  builds the world under `RegionControl::Directed` so the lifecycle loads the mode the
+  bundle names. It keeps both facts for each region it has loaded, and a change of either,
+  an `Assets` or a `Mode`, folds into `TickInput::modes` as the two then say. The fold
+  clears a pending `modes` entry wherever it clears an `assets` entry (a later
+  `Irrelevant`, a later full frame), and a `Mode`, like an `Assets`, is dropped only if the
+  region is not loaded once the step's unloads and loads are done: one behind an
+  `Irrelevant` and a `Relevant` of one step is newer than the load and applies. So a region
+  the server holds frozen is frozen in the prediction world too, and a claimed entity there
+  is not corrected at every frame. The sim's load path then validates everything before
+  `create_region`, as it does a save. The region's entities then arrive as spawns, which the
+  hook applies as upserts over the rows the bundle loaded.
 - A `RegionChange::Irrelevant` becomes `TickInput::unloaded`, which despawns the region's
   entities; the tombstones sent beside it ("The staged frame") release their slots and
   handles. For a region the world has not loaded it changes nothing, and the sim logs
@@ -548,76 +619,6 @@ which `build`'s `derived` check does not see.
 - `LAG_COMPENSATION_MAX_TICKS` is `TICK_RATE_HZ / 4`, 15 ticks, 250 milliseconds;
   `LagCompensationHistory` is the named place of the history, shaped at milestone 4 with
   `physics-api`'s types.
-
-## Milestone 4's additions
-
-Decided in D200 with `lactose-net`'s facade, which is written against them, and built by
-lane `net-api-m4`. Each sentence is the contract that lane meets; none of it runs yet.
-
-- `RegionRelevance::stamp: Tick`, the server tick the document was cut at. The server's
-  `app` sets it when it builds the message; for a region of a full frame it is the frame's
-  tick. It is what `ClientReady::tick` echoes, and the client's `app` reads it from the
-  `Relevant` it loaded. Two clients share one document only if it was cut at one stamp. It
-  is no part of what `to_bundle` loads and no part of the overlay's digest.
-- `RegionRelevance::mode: RegionMode`, the server's mode of the region at the stamp,
-  `Simulated` or `Frozen`, and `RegionChange::Mode(RegionMode)` for a change of it while
-  the region stays relevant, stamped as every region change is. `to_bundle` still gives
-  `RegionMode::Replicated`, the replicated world's. For the prediction world `app` sets
-  `Simulated` where the server's mode is `Simulated` and the table is published, and
-  `Frozen` otherwise, keeping both facts for each region it has loaded; a `Mode` change,
-  like a table that arrives, folds into `TickInput::modes` for the prediction world and
-  into nothing for the replicated one. The fold clears a pending `modes` entry wherever
-  it clears an `assets` entry (a later `Irrelevant`, a later full frame), and a `Mode`,
-  like an `Assets`, is dropped only if the region is not loaded once the step's unloads
-  and loads are done: one behind an `Irrelevant` and a `Relevant` of one step is newer
-  than the load and applies. So a region the server holds frozen is frozen in the
-  prediction world too, and a claimed entity there is not corrected at every frame
-  (`docs/verification.md`, the row on `Frozen`).
-- `StagingFrame::claims: BTreeMap<StableKey, Option<PlayerId>>`, who has claimed what,
-  by origin key, as the gather found `ClaimedBy`: the fact and no rule about it. A full
-  frame states every entity that has the component, and an entity it does not state is
-  claimed by nobody. An incremental frame states, of the entities live at the gather,
-  each one whose claim at the gather is not the claim it had at the gather before, and
-  each one the structural log spawned since the cursor that has the component, with the
-  claim the entity has at the gather, `None` for one that has none; an entity it does
-  not state is unclaimed if the log spawned it and unchanged otherwise. A statement may
-  repeat the claim an entity had. The gather reads `ClaimedBy` itself: of every entity
-  that has the component, at every gather. It states them all, or those that differ by
-  key from what it read at the gather before, which it then keeps beside its mark and
-  its cursor; and `None` for one that had a claim then and has none now. It learns of no
-  write of a claim from the structural log or from a stamp, because neither records a
-  claim written over another: a write of a component the entity already has logs
-  nothing, and `ClaimedBy` is derived and has no stamp. A gather built on them would
-  miss that write, and the packer would send the old claimant exact rows for good and
-  the new one quantised ones. Reading the world holds for a claim written by any system
-  by any path, asks nothing of `lactose-ecs` and nothing of the component's declaration,
-  and costs a read of the entities that are claimed, which are few. That a game's rules
-  never write one claim over another is that game's policy, and this does not rest on
-  it. `merge` keeps the newer frame's statement of an entity, drops the statement of one
-  the newer frame despawned, takes a full newer frame's statements alone, and leaves a
-  full frame with no `None`. A claim is read by key, never by chunk or row. `ClaimedBy`
-  is derived and is in no row, so this is the only place a sender learns of a claim:
-  `lactose-net`'s packer sends an entity whole and exact to the player the frames say
-  has claimed it, from the frame that says so (architecture section 9.4).
-- `StagingFrame::binds: BTreeMap<PredictionKey, NetId>`, the `NetId` the server bound to
-  each entity whose origin key is `Predicted`. A full frame states every such entity
-  live at the gather; an incremental frame those the structural log spawned since the
-  cursor. A bind never changes while its entity lives, and `merge` keeps the union less
-  the entities the newer frame despawned, or a full newer frame's alone. It is what a
-  sender keys `StagedFrame::spawns` by for an entity whose rows and log entries name its
-  prediction key, and what `StagedSpawn::origin` is then stated beside, to every client.
-- `StagedFrame::failures: Vec<AssetFailureEvent>`, the failures the server stamped whose
-  tick is not after the frame's and that no earlier frame carried, in the order the server
-  sent them, each with the server's tick. `app` puts each `failure` in the
-  `TickInput::failures` of both client worlds at the step that pops the frame. A failure
-  whose message arrives before a frame at or after its tick is staged enters at its tick,
-  and one that arrives later enters with the next frame staged; the event's `tick` is the
-  server's either way. A full frame carries none, and a failure stamped at or before a
-  full frame's tick is not sent after it: a failure is an event of its tick and no state.
-- The replicated world's hook as a type of this crate, `impl StagedState`, doing what "The
-  staged frame" states, with the rule for a step that pops several frames. `lactose-net`
-  is outside the boundary and holds no `impl StagedState`, so `cargo xtask boundary` has
-  nothing of it to report (`docs/verification.md`, the row on what a world registers).
 
 ## Not in this crate yet
 
@@ -644,7 +645,7 @@ that every path of the hook ran, and records both worlds' hashes.
 | What | How | Held by |
 |---|---|---|
 | The gather | Under SOUR's layout mode: a world with replicated rows changed on several ticks gives the same `StagingFrame` (rows, order, bytes, structural entries) under every chunk capacity and order and with one or many workers; a second gather with nothing changed is empty; a `world_mut` write between gathers appears exactly once; a `set_tick`-driven stamp rebase or a restore makes the next frame `full` with `structural` empty; a retention below the catch-up cap makes every gather after a catch-up frame full; a frame not taken merges with the next and holds one value per row, the newer; `region(r)` equals the rows of `r` in `rows()`; a `Moved` entry is in `structural` | `gather.rs` |
-| The staged frame | `push_row` keeps the newest tick and returns `false` otherwise, also for a row after the frame's tick or of another length, and the arena does not grow; `rows` ascend by (key, component); `is_empty` is exact, `removed` included; `StagedInbox::push` refuses a frame not after the newest ever accepted, also after a pop, `due` and `pop_through` agree and hand frames up to a tick oldest first; `oldest_after` names the first frame `due` leaves out, also with a frame for the present still queued; after `set_tick` back to an earlier tick, `reset` lets the full frame and the next one in, which are refused without it; the sketch hook applied to a world leaves spawns bound, `RemoteSlot` set, a live entity upserted with its slot set or removed, moves applied once, removed components gone (and re-added by a row of the same frame), rows written and tombstoned entities gone, a `Left` tombstone skipped only for an entity residing in the region it names, an equal row leaves the row's stamp alone, and a failing entry leaves the rest of the frame applied; a region loaded by its bundle and then spawned by the stream ends with `RemoteSlot` set; a full frame over a client that holds stale rows ends with the frame's values and slots | `staged.rs` |
+| The staged frame | `push_row` keeps the newest tick and returns `false` otherwise, also for a row after the frame's tick or of another length, and the arena does not grow; `rows` ascend by (key, component); `is_empty` is exact, `removed` included; `StagedInbox::push` refuses a frame not after the newest ever accepted, also after a pop, `due` and `pop_through` agree and hand frames up to a tick oldest first; `oldest_after` names the first frame `due` leaves out, also with a frame for the present still queued; after `set_tick` back to an earlier tick, `reset` lets the full frame and the next one in, which are refused without it; the hook applied to a world leaves spawns bound, `RemoteSlot` set, a live entity upserted with its slot set or removed, moves applied once, removed components gone (and re-added by a row of the same frame), rows written and tombstoned entities gone, a `Left` tombstone skipped only for an entity residing in the region it names, an equal row leaves the row's stamp alone, and a failing entry leaves the rest of the frame applied; a region loaded by its bundle and then spawned by the stream ends with `RemoteSlot` set; a full frame over a client that holds stale rows ends with the frame's values and slots | `staged.rs` |
 | The fold | Under the real sim: a frame for the tick the next step runs is folded and popped in that step (worlds built at 10, a full frame for 10, a delta for 12 loading a region and spawning into it: the region is loaded and the entity live after the step for 12); Relevant then Irrelevant in one step leaves the region unloaded; Irrelevant then Relevant unloads and loads it; a refused frame enters nothing; a full frame unloads every loaded region and reloads the relevant ones; a delta then a full frame due in one step load exactly the full frame's regions | `fold.rs` |
 | The gather's decision | A stale cursor with a current mark gives a full frame with every row, none skipped; a current cursor with a stale mark the same | `gather.rs` (stale cursor), `src/staging.rs` (stale mark, which no public call reaches: every epoch change also resets the structural log) |
 | The relevance message | `from_export` copies the seed, resources and transient keys; `to_bundle` builds the bundle the sim loads, and refuses the wrong baseline, a digest without a cache or with another digest, and an overlay against another baseline, carried or cached, each as `VersionMismatch` | `relevance.rs` |
@@ -652,17 +653,36 @@ that every path of the hook ran, and records both worlds' hashes.
 ## Proof for D141
 
 Each row is a test and the sentence it holds; the first two are the whole-project review's
-S3 probe as a test of this crate's hook sketch (`tests/common/mod.rs`, `ClientHook`), which
-applies moves and tombstones through `World::move_alone_to_region` and
-`World::despawn_alone`, as the sketches of `tests/consumers.rs` do.
+S3 probe as a test of this crate's hook (`ReplicatedHook`), which applies moves and
+tombstones through `World::move_alone_to_region` and `World::despawn_alone`.
 
 | Test | What it holds | File |
 |---|---|---|
 | `a_released_item_survives_its_former_owners_tombstone` | A `Client` world loads a region document in which an item is `OwnedBy` an owner. The server then releases the item, which no frame carries, and destroys the owner: one frame, one tombstone, the owner's. After the step the owner is gone and the item is live in its region with every component the document gave it, its `OwnedBy` as written; the server's next row of the item is written. With `World::despawn` in the hook the item is gone and the row skipped, which is the failure the test names | `staged.rs` |
 | `a_released_item_stays_when_its_former_owner_moves` | The same document; the frame moves the owner to another loaded region. The owner resides there and the item where it was; a later frame's move of the item moves it | `staged.rs` |
 | `every_entity_of_a_destroyed_tree_leaves_by_its_own_tombstone` | An owner and what it owns, both destroyed on the server, their tombstones in two frames: the owned entity is live between them, its owner not, and gone after its own; the structural log holds one `Despawned` entry for each | `staged.rs` |
-| `the_hook_writes_replicated_components_alone` | A spawn that carries, beside its replicated components, a derived one and an unreplicated transient one as values gives the row neither, logs both and applies the rest; a row of an unreplicated component is skipped; a frame's `transient` statements change nothing in a `Client` world | `staged.rs` |
+| `the_hook_writes_replicated_components_alone` | A spawn that carries, beside its replicated components, a derived one and an unreplicated transient one as values gives the row neither, reports both and applies the rest; a row of an unreplicated component is skipped; a frame's `transient` statements change nothing in a `Client` world | `staged.rs` |
 | `a_statement_is_part_of_a_frame` | Two frames that differ in one statement are unequal; a frame that holds a statement alone is not empty | `staged.rs` |
 | `the_gather_states_what_it_spawned_and_what_changed` | Under every layout and with one and several workers, equal frames: an incremental gather states an entity spawned in its window that has such a component, with its set, and states nothing of one spawned without any; it restates an entity that gained or lost one (the empty set after the last), states nothing of an entity whose rows alone changed, and never names a replicated, persistent or derived component; an entity spawned and despawned in one window is not stated, and one despawned and spawned again without any leaves no statement | `gather.rs` |
 | `a_full_gather_states_every_entity_that_has_one` | After a stale mark: every entity with an unreplicated transient component is stated with its set, and no other entity | `gather.rs` |
 | `a_merged_frame_states_what_one_gather_would` | Two frames not taken: the newer statement of an entity wins, the statement of an entity the newer frame despawned is gone, a full newer frame's statements stand alone, an empty set merged into a full frame leaves no statement, and the result equals one gather over both windows | `gather.rs` |
+
+## Proof for D200
+
+Each row is a test and the sentence it holds. The parts that need more than this crate are
+proved where they meet: the rule over both hooks in `crates/net-host/tests/departures.rs`
+and through a re-simulation in `crates/predict/tests/steps.rs`, the late failure in
+`crates/net-host/tests/failures.rs`, and the fold of a mode in `crates/app/tests/proof/client.rs`.
+
+| Test | What it holds | File |
+|---|---|---|
+| `a_full_frame_a_leave_and_a_return_leave_the_same_rows_in_one_step_as_in_three` | A full frame places an entity in a region, the region leaves with it, and returns from a newer document that lacks it: a client that pops the three in one step holds what a client that pops one a step holds | `hook.rs` |
+| `every_entry_a_later_frame_of_the_step_unmakes_is_left_out` | A spawn, a move, a removal, a row and a tombstone of an earlier frame, each left out and each reported with the region that decided it, the document's entity as the document placed it | `hook.rs` |
+| `a_left_out_spawn_binds_nothing` | The alias of a predicted key is not made for an entity that did not enter | `hook.rs` |
+| `a_mode_or_an_earlier_change_leaves_nothing_out`, `the_rule_names_the_region_a_later_frame_changes` | `StepChanges` alone: a table, a mode, a change of the same frame and a change of an earlier one leave nothing out; a later `Relevant`, `Irrelevant` or full frame does, by the region an entry names or the one its entity resides in | `hook.rs` |
+| `every_claim_is_stated_at_the_gather_after_it_whoever_wrote_it` | A claim made, written over another player's and withdrawn, by an exclusive system, by a command and by the session applier, each stated by the gather that follows it, with no row and no log entry of it; an entity despawned and spawned again claimed; the binds beside them; equal frames under every layout and with one and four workers | `claims.rs` |
+| `a_reader_of_the_frames_knows_every_claim_whatever_frames_were_merged` | A reader that folds the frames as this file states holds exactly the world's claims at every frame it takes, whichever frames were left to merge | `claims.rs` |
+| `a_merge_keeps_the_newer_statement_of_each_entity`, `a_claim_or_a_bind_alone_makes_a_frame_that_is_not_empty` | The merge by hand: the newer statement kept, a despawned entity's claim and bind gone, a full newer frame's alone, no `None` in a full frame | `claims.rs` |
+| `no_system_reaches_the_gathers_state`, `another_crates_pass_system_is_ordered_against_the_gather_by_its_set` | A system that names `GatherState` is refused at `build` in every kind; `sets::GATHER` orders another crate's pass system before or after the gather | `registration.rs` |
+| `a_scene_replicated_to_a_client` | Under SOUR, and beside what the row above says of it: the packer learns of every claim and bind from the gathered frames alone, a claim written over another among them; the world's hash and each region's are the same before the passes, after them and after passes that follow no tick (D152) | `sour.rs` |
+| `cost_of_reading_every_claim` | Ignored, run by hand: the figure "The gather" gives | `cost.rs` |

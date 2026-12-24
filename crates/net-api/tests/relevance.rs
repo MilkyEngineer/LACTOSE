@@ -43,18 +43,28 @@ fn from_export_copies_the_seed_the_resources_and_the_transient_keys() {
     let overlay = overlay_against(base.content_hash(), vec![]);
     let message = RegionRelevance::from_export(
         &export,
+        Tick(7),
+        RegionMode::Frozen,
         base.content_hash(),
         Some(Arc::clone(&overlay)),
         None,
     );
     assert_eq!(message.region, REGION);
+    assert_eq!((message.stamp, message.mode), (Tick(7), RegionMode::Frozen));
     assert_eq!(message.seed, seed_of(REGION));
     assert_eq!(message.baseline_hash, base.content_hash());
     assert_eq!(message.resources, export.rows.resources);
     assert_eq!(message.transient_resources, vec![Status::KEY]);
     assert_eq!(message.overlay, OverlayPayload::Full(Arc::clone(&overlay)));
     assert_eq!(message.assets, None);
-    let cooked = RegionRelevance::from_export(&export, base.content_hash(), None, None);
+    let cooked = RegionRelevance::from_export(
+        &export,
+        Tick(7),
+        RegionMode::Frozen,
+        base.content_hash(),
+        None,
+        None,
+    );
     assert_eq!(cooked.overlay, OverlayPayload::Cooked);
     assert_eq!(cooked.with_digest(), cooked);
     let digested = message.with_digest();
@@ -77,6 +87,8 @@ fn to_bundle_builds_the_bundle_the_sim_loads() {
     let overlay = overlay_against(base.content_hash(), records);
     let message = RegionRelevance {
         region: REGION,
+        stamp: Tick(7),
+        mode: RegionMode::Frozen,
         seed: seed_of(REGION),
         baseline_hash: base.content_hash(),
         overlay: OverlayPayload::Full(Arc::clone(&overlay)),
@@ -133,6 +145,8 @@ fn to_bundle_refuses_each_mismatch_as_version_mismatch() {
     );
     let message = RegionRelevance {
         region: REGION,
+        stamp: Tick(7),
+        mode: RegionMode::Frozen,
         seed: 1,
         baseline_hash: base.content_hash(),
         overlay: OverlayPayload::Full(Arc::clone(&overlay)),

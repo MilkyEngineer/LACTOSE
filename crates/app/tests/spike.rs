@@ -1201,6 +1201,8 @@ impl Full {
         out.u32(self.acked_input.0);
         let relevance = &self.relevance;
         out.u64(relevance.region.0);
+        out.u32(relevance.stamp.0);
+        out.u8(u8::from(relevance.mode == RegionMode::Simulated));
         out.u64(relevance.seed);
         out.u64(relevance.baseline_hash);
         match &relevance.overlay {
@@ -1250,6 +1252,11 @@ impl Full {
         let time_scale = TimeScale { thousandths: input.u32()? };
         let acked_input = input.tick()?;
         let region = RegionId(input.u64()?);
+        let stamp = input.tick()?;
+        let mode = match input.u8()? {
+            0 => RegionMode::Frozen,
+            _ => RegionMode::Simulated,
+        };
         let seed = input.u64()?;
         let baseline_hash = input.u64()?;
         let overlay = match input.u8()? {
@@ -1281,6 +1288,8 @@ impl Full {
         input.done()?;
         let relevance = RegionRelevance {
             region,
+            stamp,
+            mode,
             seed,
             baseline_hash,
             overlay,

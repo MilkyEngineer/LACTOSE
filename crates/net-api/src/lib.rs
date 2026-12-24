@@ -14,16 +14,18 @@
 //! - [`StagedFrame`] is what a client received for one server tick, [`StagedInbox`] where
 //!   `app` puts it between runs, and the client worlds' `StagedState` hooks apply it at
 //!   the input sync point; [`RemoteSlot`] is the component a staged spawn leaves behind.
+//! - [`ReplicatedHook`] is the replicated world's hook, and [`StepChanges`] the rule both
+//!   client worlds' hooks keep for a step that pops several frames.
 //! - [`StagingFrame`] is what the server's replication gather produces per frame and
-//!   [`GatherState`] the resource that holds it; [`register_systems`] places the gather in
-//!   `Pass::Gather`.
+//!   [`GatherState`] what holds it, reached through [`gather_state`]; [`register_systems`]
+//!   places the gather in `Pass::Gather`.
 //! - [`RegionRelevance`] is the message a region's relevance sends, built from a
 //!   `RegionExport`, and what the client builds its `RegionBundle` from.
 //! - [`lag`] is a named place.
 //!
 //! ```no_run
 //! use lactose_ecs::WorldKind;
-//! use lactose_net_api::{GatherState, StagedFrame, StagedInbox};
+//! use lactose_net_api::{StagedFrame, StagedInbox, gather_state};
 //! use lactose_sim::{SimulationBuilder, TypeTable};
 //!
 //! # fn main() -> lactose_core::Result<()> {
@@ -50,7 +52,7 @@
 //! }
 //!
 //! // Between runs on the server: the gathered frame out, to the packer.
-//! let gathered = simulation.world_mut().service_mut::<GatherState>().expect("setup").take();
+//! let gathered = gather_state(&mut simulation).expect("setup inserted it").take();
 //! # let _ = gathered;
 //! # Ok(()) }
 //! ```
@@ -58,20 +60,33 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::modulo_arithmetic)]
 
+pub mod hook;
 pub mod lag;
 pub mod relevance;
 pub mod staged;
 pub mod staging;
+pub mod step;
 
+pub use hook::{FrameEntry, ReplicatedHook, Unapplied, UnappliedReason};
 use lactose_core::Result;
 use lactose_ecs::World;
-use lactose_sim::{Pass, Registration, TypeTable};
+use lactose_sim::{Pass, Registration, Simulation, TypeTable};
 pub use relevance::{OverlayPayload, RegionChange, RegionRelevance};
 pub use staged::{
     DueFrames, InterpolationSlot, RemoteSlot, StagedFrame, StagedInbox, StagedRow, StagedRows,
     StagedSpawn, Tombstone, TombstoneCause,
 };
 pub use staging::{GatherState, GatheredRow, GatheredRows, StagingFrame};
+pub use step::StepChanges;
+
+/// The system set this crate's pass system is in, for `app` to order against another
+/// crate's with `Registration::order`.
+pub mod sets {
+    use lactose_ecs::SystemSet;
+
+    /// The replication gather, in `Pass::Gather`.
+    pub static GATHER: SystemSet = SystemSet::new("net_api::gather");
+}
 
 /// Registers this crate's one component, [`RemoteSlot`], so a client world can hold it;
 /// harmless in every other kind. `app` calls it on the one `TypeTable` beside every other
@@ -81,21 +96,29 @@ pub fn register_types(types: &mut TypeTable) -> Result<()> {
 }
 
 /// Inserts the two service resources this crate's consumers reach between runs: a
-/// [`StagedInbox`] for the frames a client world applies, and a [`GatherState`] for the
-/// frames the server's gather produces. Both are inserted in every kind, since a service
-/// resource that no system names costs nothing; `app` adds it with
+/// [`StagedInbox`] for the frames a client world applies, and the [`GatherState`] of the
+/// server's gather, which [`gather_state`] hands out. Both are inserted in every kind, since a
+/// service resource that no system names costs nothing; `app` adds it with
 /// `SimulationBuilder::setup`.
 pub fn setup(world: &mut World) -> Result<()> {
     world.insert_service::<StagedInbox>(Box::new(StagedInbox::new()));
-    world.insert_service::<GatherState>(Box::new(GatherState::new()));
+    let gather = staging::GatherService(GatherState::new());
+    world.insert_service::<staging::GatherService>(Box::new(gather));
     Ok(())
 }
 
-/// Places the replication gather (`net::gather`, `worlds = [server]`) in `Pass::Gather`;
-/// `StageBuilder::add` skips it in every other kind. `app` adds it with
-/// `SimulationBuilder::systems`.
+/// The gather's state, between runs: how the server's `app` takes the gathered frame.
+/// `None` in a world [`setup`] was not run on. It is no part of the world's state, so
+/// taking the frame is no write of it.
+pub fn gather_state(simulation: &mut Simulation) -> Option<&mut GatherState> {
+    simulation.world_mut().service_mut::<staging::GatherService>().map(|service| &mut service.0)
+}
+
+/// Places the replication gather (`net::gather`, `worlds = [server]`, in
+/// [`sets::GATHER`]) in `Pass::Gather`; `StageBuilder::add` skips it in every other kind. `app`
+/// adds it with `SimulationBuilder::systems`.
 pub fn register_systems(registration: &mut Registration) {
-    registration.pass(Pass::Gather).add(&staging::GATHER);
+    registration.pass(Pass::Gather).sets(&[&sets::GATHER]).add(&staging::GATHER);
 }
 
 /// What the contract promises at the type level, pinned so the implementation cannot lose
@@ -110,11 +133,12 @@ const _: () = {
     use lactose_ecs::OwnedBy;
     use lactose_reflect::bytemuck::{CheckedBitPattern, NoUninit};
     use lactose_reflect::{Component, Persistence, Reflect};
-    use lactose_sim::TICK_RATE_HZ;
+    use lactose_sim::{StagedState, TICK_RATE_HZ};
 
     const fn send_sync<T: Send + Sync>() {}
     const fn plain<T: NoUninit + CheckedBitPattern + Copy + Send + Sync + 'static>() {}
     const fn component<T: Component>() {}
+    const fn staged_state<T: StagedState>() {}
 
     send_sync::<StagedFrame>();
     send_sync::<StagedInbox>();
@@ -127,6 +151,7 @@ const _: () = {
     send_sync::<RegionChange>();
     send_sync::<lag::LagCompensationHistory>();
 
+    staged_state::<ReplicatedHook>();
     plain::<InterpolationSlot>();
     component::<RemoteSlot>();
 

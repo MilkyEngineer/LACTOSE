@@ -1,10 +1,10 @@
 //! What the replication tests share: a game with replicated and unreplicated components,
-//! the server and client builds, the client hook and the fold of `lactose-net-api`'s
-//! README (written as that crate's tests write them), and a model of `lactose-net`'s
-//! packer and receiver for one client, built on this crate's types and held to the rules
-//! of the README's "Handles and packets" and "Interest and the packer": datagrams over a
-//! link that loses, delays, reorders and duplicates them, control messages over a reliable
-//! ordered channel, both in logical time measured in server ticks.
+//! the server and client builds, each client world with the hook it ships with, the fold
+//! of `lactose-net-api`'s README (written as that crate's tests write it), and a model of
+//! `lactose-net`'s packer and receiver for one client, built on this crate's types and held to
+//! the rules of the README's "Handles and packets" and "Interest and the packer": datagrams
+//! over a link that loses, delays, reorders and duplicates them, control messages over a
+//! reliable ordered channel, both in logical time measured in server ticks.
 
 #![allow(dead_code, reason = "each test file uses part of the shared module")]
 
@@ -13,7 +13,7 @@ use std::num::NonZeroU64;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
-use lactose_asset_api::{AssetId, AssetSet, AssetVersion, VersionTable};
+use lactose_asset_api::{AssetFailure, AssetId, AssetSet, AssetVersion, VersionTable};
 use lactose_bundle::{
     AuthoredGuid, Baseline, BaselineRow, ComponentData, ComponentSchema, Overlay, Record,
     cooked_net_id,
@@ -25,10 +25,12 @@ use lactose_ecs::{
     Executor, LayoutConfig, Mut, RegionConfig, RegionId, RegionMode, StructuralChange, World,
     WorldKind, system,
 };
+use lactose_input::{PlayerInput, PlayerInputApplier};
 use lactose_math::{Quat, Scalar, Vec3};
 use lactose_net_api::{
-    GatherState, InterpolationSlot, OverlayPayload, RegionChange, RegionRelevance, RemoteSlot,
-    StagedFrame, StagedInbox, StagedSpawn, StagingFrame, Tombstone, TombstoneCause,
+    FrameEntry, GatherState, InterpolationSlot, OverlayPayload, RegionChange, RegionRelevance,
+    RemoteSlot, ReplicatedHook, StagedFrame, StagedInbox, StagedSpawn, StagingFrame, Tombstone,
+    TombstoneCause, Unapplied, UnappliedReason, gather_state,
 };
 use lactose_net_host::InterpolationBuffer;
 use lactose_net_host::interest::{ClientInterest, ReadyOutcome, RegionLeft, SendBudget};
@@ -40,10 +42,11 @@ use lactose_net_host::packet::{
     AckField, ConnectionHandles, EntityHandle, PacketRecord, PacketSequence,
 };
 use lactose_net_host::transport::ConnectionId;
+use lactose_predict::{DEFAULT_DEPTH, LocalPlayer, Predictor};
 use lactose_reflect::{Reflect, Registry, component};
 use lactose_sim::{
-    RegionBundle, RegionControl, Registration, Simulation, SimulationBuilder, Stage, StagedState,
-    TickInput, TimeScale, TypeTable,
+    AssetFailureEvent, RegionBundle, RegionControl, Registration, Simulation, SimulationBuilder,
+    Stage, TickInput, TimeScale, TypeTable,
 };
 
 // ---- The game ----
@@ -173,10 +176,12 @@ pub fn seed_of(region: RegionId) -> u64 {
     region.0 + 100
 }
 
-/// The message of a region whose state is its cooked baseline.
-pub fn relevance(region: RegionId, baseline: &Baseline) -> RegionRelevance {
+/// The message of a region whose state at `stamp` is its cooked baseline.
+pub fn relevance(region: RegionId, baseline: &Baseline, stamp: Tick) -> RegionRelevance {
     RegionRelevance {
         region,
+        stamp,
+        mode: RegionMode::Simulated,
         seed: seed_of(region),
         baseline_hash: baseline.content_hash(),
         overlay: OverlayPayload::Cooked,
@@ -248,6 +253,8 @@ pub fn document(world: &World, region: RegionId, baseline: &Arc<Baseline>) -> Re
         .expect("an overlay of the region's rows");
     RegionRelevance {
         region,
+        stamp: world.tick(),
+        mode: world.region_mode(region).expect("a loaded region"),
         seed: rows.seed,
         baseline_hash: baseline.content_hash(),
         overlay: OverlayPayload::Full(Arc::new(overlay)),
@@ -301,23 +308,34 @@ pub fn spawn_entity(world: &mut World, n: u64) {
     }
 }
 
-pub fn client_builder(start: Tick, layout: LayoutConfig, hook: ClientHook) -> SimulationBuilder {
-    SimulationBuilder::new(WorldKind::Client, types())
+/// What a client's hook reported of the frames it applied, shared with the harness.
+#[derive(Clone, Default)]
+pub struct Reports {
+    pub skipped: Skipped,
+    pub notes: Notes,
+}
+
+fn client_builder(
+    kind: WorldKind,
+    types: TypeTable,
+    start: Tick,
+    layout: LayoutConfig,
+) -> SimulationBuilder {
+    SimulationBuilder::new(kind, types)
         .tick(start)
         .layout(layout)
         .regions(RegionControl::Directed)
         .setup(lactose_net_api::setup)
         .systems(register_game)
         .systems(lactose_net_api::register_systems)
-        .staged_state(Box::new(hook))
 }
 
-// ---- The client hook and the fold, as `lactose-net-api`'s README states them ----
+// ---- The client worlds ----
 
-/// One frame entry the hook skipped: what, for which key, and the error's kind.
+/// One frame entry the replicated world refused: what, for which key, and the error's kind.
 pub type Skipped = Arc<Mutex<Vec<(&'static str, StableKey, ErrorKind)>>>;
 
-/// What the hook notes beside the entries it skipped for an error.
+/// What the hook reports beside the entries the world refused.
 #[derive(Default, Debug)]
 pub struct HookNotes {
     /// Each entry the hook left out because a later frame of the same step changes the
@@ -330,193 +348,108 @@ pub struct HookNotes {
 
 pub type Notes = Arc<Mutex<HookNotes>>;
 
-/// The replicated world's hook through the erased writes: spawns (upserts for live keys),
-/// moves, removals, rows, tombstones, in that order, each failing entry logged and
-/// skipped; and the rule of milestone 4 for a step that pops several frames. The step's
-/// sync point has run before the hook: it unloaded every region a frame of the step
-/// takes out and loaded every region a frame of the step brings in whose lookup
-/// answered, each from a document newer than the frames ahead of the one that brought
-/// it. So an entry of a frame is not applied when a later frame of the same step changes
-/// the relevance of the region the entry would put its entity in (a spawn's region, a
-/// move's destination), or of the region its entity resides in when the hook reaches the
-/// entry: the first would raise an entity the newer document does not hold, and the
-/// second would write older state over an entity the newer document placed, or despawn
-/// it.
-#[derive(Default)]
-pub struct ClientHook {
-    pub skipped: Skipped,
-    pub notes: Notes,
-}
-
-impl StagedState for ClientHook {
-    fn apply(&mut self, world: &mut World, tick: Tick) -> Result<()> {
-        let mut due = Vec::new();
-        while let Some(frame) =
-            world.service_mut::<StagedInbox>().expect("setup inserted it").pop_through(tick)
-        {
-            due.push(frame);
+impl Reports {
+    fn take(&self, unapplied: Unapplied) {
+        let (what, into) = match unapplied.entry {
+            FrameEntry::Spawn(region) => ("spawn", Some(region)),
+            FrameEntry::Move(region) => ("move", Some(region)),
+            FrameEntry::Removal(_) => ("remove", None),
+            FrameEntry::Row(_) => ("row", None),
+            FrameEntry::Tombstone => ("tombstone", None),
+        };
+        let key = unapplied.key;
+        let mut notes = self.notes.lock().expect("never poisoned");
+        match unapplied.reason {
+            UnappliedReason::LeftOut(region) => notes.left_out.push((what, key, region)),
+            UnappliedReason::Refused(error) => {
+                notes.refused_into.extend(into.map(|region| (key, region)));
+                self.skipped.lock().expect("never poisoned").push((what, key, error.kind()));
+            }
+            UnappliedReason::Unreplicated(component) => {
+                panic!("the model sends {component:?} of {key:?}, which is not replicated")
+            }
         }
-        for (at, frame) in due.iter().enumerate() {
-            let out = Changed::by(&due[at + 1..]);
-            apply_frame(world, frame, &out, &self.skipped, &self.notes);
-        }
-        Ok(())
     }
 }
 
-/// The regions whose relevance the later frames of one step change. A frame that holds
-/// `Relevant` or `Irrelevant` for a region changes it, and a full frame changes every
-/// region.
-struct Changed {
-    all: bool,
-    regions: BTreeSet<RegionId>,
+/// The player of the model's one client, and the entity its prediction world is built for,
+/// which no script spawns: a prediction world that predicts nothing holds what the frames
+/// say, as the replicated world does.
+const LOCAL: LocalPlayer = LocalPlayer {
+    player: PlayerId(1),
+    entity: StableKey::Predicted(PredictionKey {
+        player: PlayerId(1),
+        input_tick: Tick(0),
+        ordinal: 0,
+    }),
+};
+
+/// One of a client's two worlds, stepped by the model's `app` with the hook that world
+/// ships with.
+pub enum ClientWorld {
+    /// The replicated world, under `lactose-net-api`'s `ReplicatedHook`, reporting.
+    Replicated(Simulation),
+    /// The prediction world, under `lactose-predict`'s hook and reconciled after each step.
+    Predicted(Box<Predictor>),
 }
 
-impl Changed {
-    fn by(later: &[Arc<StagedFrame>]) -> Self {
-        let mut changed = Self { all: false, regions: BTreeSet::new() };
-        for frame in later {
-            changed.all |= frame.full;
-            for (&region, change) in &frame.regions {
-                if matches!(change, RegionChange::Relevant(_) | RegionChange::Irrelevant) {
-                    changed.regions.insert(region);
+impl ClientWorld {
+    pub fn build(kind: WorldKind, start: Tick, layout: LayoutConfig, reports: &Reports) -> Self {
+        if kind == WorldKind::Client {
+            let reports = reports.clone();
+            let hook = ReplicatedHook::new(move |unapplied| reports.take(unapplied));
+            let builder = client_builder(kind, types(), start, layout);
+            let built = builder.staged_state(Box::new(hook)).build();
+            return Self::Replicated(built.expect("the replicated world builds"));
+        }
+        let mut types = types();
+        lactose_input::register_types(&mut types).expect("the sample registers");
+        lactose_predict::register_types(&mut types).expect("the placement registers");
+        let built = client_builder(kind, types, start, layout)
+            .systems(lactose_input::register_systems)
+            .inputs(Box::new(PlayerInputApplier::new()))
+            .build()
+            .expect("the prediction world builds");
+        let predictor = Predictor::new(built, LOCAL, DEFAULT_DEPTH).expect("a predictor");
+        Self::Predicted(Box::new(predictor))
+    }
+
+    pub fn simulation(&self) -> &Simulation {
+        match self {
+            Self::Replicated(simulation) => simulation,
+            Self::Predicted(predictor) => predictor.simulation(),
+        }
+    }
+
+    fn simulation_mut(&mut self) -> &mut Simulation {
+        match self {
+            Self::Replicated(simulation) => simulation,
+            Self::Predicted(predictor) => predictor.simulation_mut(),
+        }
+    }
+
+    fn step(self, executor: &Executor, mut input: TickInput) -> Self {
+        match self {
+            Self::Replicated(simulation) => {
+                let stepped = executor.block_on(simulation.step(executor, input));
+                Self::Replicated(stepped.expect("a client step"))
+            }
+            Self::Predicted(predictor) => {
+                let next = Tick(predictor.tick().0 + 1);
+                input.inputs.insert(LOCAL.player, PlayerInput::IDLE.to_player_sample(next));
+                for bundle in input.loaded.values_mut() {
+                    bundle.mode = RegionMode::Frozen;
                 }
-            }
-        }
-        changed
-    }
-
-    fn holds(&self, region: RegionId) -> bool {
-        self.all || self.regions.contains(&region)
-    }
-
-    /// The region that voids an entry for `key`, if one does: the one the entry names,
-    /// `into`, or the one `key` resides in.
-    fn voids(&self, world: &World, key: StableKey, into: Option<RegionId>) -> Option<RegionId> {
-        let resides = world.region_of(key);
-        into.filter(|&region| self.holds(region)).or(resides.filter(|&region| self.holds(region)))
-    }
-}
-
-fn apply_frame(
-    world: &mut World,
-    frame: &StagedFrame,
-    out: &Changed,
-    skipped: &Skipped,
-    notes: &Notes,
-) {
-    let skip = |what: &'static str, key: StableKey, error: Error| {
-        skipped.lock().expect("never poisoned").push((what, key, error.kind()));
-    };
-    let void = |what: &'static str, key: StableKey, region: RegionId| {
-        notes.lock().expect("never poisoned").left_out.push((what, key, region));
-    };
-    let refused = |key: StableKey, region: RegionId| {
-        notes.lock().expect("never poisoned").refused_into.push((key, region));
-    };
-    for (&net, spawn) in &frame.spawns {
-        let key = spawn.key(net);
-        if let Some(region) = out.voids(world, key, Some(spawn.region)) {
-            void("spawn", key, region);
-            continue;
-        }
-        if let Err(error) = apply_spawn(world, key, net, spawn) {
-            refused(key, spawn.region);
-            skip("spawn", key, error);
-        }
-    }
-    for (&key, &region) in &frame.moves {
-        if let Some(region) = out.voids(world, key, Some(region)) {
-            void("move", key, region);
-            continue;
-        }
-        if world.contains(key)
-            && world.region_of(key) != Some(region)
-            && let Err(error) = world.move_alone_to_region(key, region)
-        {
-            refused(key, region);
-            skip("move", key, error);
-        }
-    }
-    for &(key, component) in &frame.removed {
-        if let Some(region) = out.voids(world, key, None) {
-            void("remove", key, region);
-            continue;
-        }
-        if world.contains(key)
-            && let Err(error) = world.remove_erased(key, component)
-        {
-            skip("remove", key, error);
-        }
-    }
-    for row in frame.rows() {
-        if let Some(region) = out.voids(world, row.key, None) {
-            void("row", row.key, region);
-            continue;
-        }
-        if world.contains(row.key) {
-            let data = ComponentData { component: row.component, bytes: row.bytes.to_vec() };
-            if let Err(error) = world.insert_erased(row.key, &data) {
-                skip("row", row.key, error);
+                let stepped = executor.block_on(predictor.step(executor, input));
+                let run = stepped.expect("a predicted step").reconcile(executor);
+                let (predictor, _) = executor.block_on(run).expect("a reconciliation");
+                Self::Predicted(Box::new(predictor))
             }
         }
     }
-    for (&key, tombstone) in &frame.despawns {
-        if let Some(region) = out.voids(world, key, None) {
-            void("tombstone", key, region);
-            continue;
-        }
-        // A Left tombstone of an entity its region holds again: the region was loaded
-        // after the entity left, or its unload is still to come; either settles it.
-        let settled = tombstone.cause == TombstoneCause::Left
-            && world.region_of(key) == Some(tombstone.region);
-        if world.contains(key)
-            && !settled
-            && let Err(error) = world.despawn_alone(key)
-        {
-            skip("tombstone", key, error);
-        }
-    }
-}
-
-fn apply_spawn(world: &mut World, key: StableKey, net: NetId, spawn: &StagedSpawn) -> Result<()> {
-    if world.contains(key) {
-        for data in &spawn.components {
-            world.insert_erased(key, data)?;
-        }
-        match spawn.slot {
-            Some(slot) => world.insert_erased(key, &data(RemoteSlot { slot })).map(|_| ())?,
-            None => world.remove::<RemoteSlot>(key).map(|_| ())?,
-        }
-        return Ok(());
-    }
-    world.spawn_erased(key, spawn.region, &spawn.components)?;
-    if let Some(origin) = spawn.origin {
-        world.bind(origin, net)?;
-    }
-    if let Some(slot) = spawn.slot {
-        world.insert(key, RemoteSlot { slot })?;
-    }
-    Ok(())
 }
 
 // ---- The client's `app`: the store, the hold of a full frame, the fold ----
-
-/// A frame the network thread hands to `app`, with the stamp of each `Relevant` it holds:
-/// the tick its document was cut at, which `RegionRelevance` gains as a field with
-/// milestone 4's `lactose-net-api` and the model carries beside the frame until then.
-pub struct Handed {
-    pub frame: Arc<StagedFrame>,
-    pub stamps: BTreeMap<RegionId, Tick>,
-}
-
-impl Handed {
-    /// A frame built by hand, each of whose documents is stamped with the frame's tick.
-    pub fn stamped_by_its_tick(frame: StagedFrame) -> Self {
-        let stamps = frame.regions.keys().map(|&region| (region, frame.tick)).collect();
-        Self { frame: Arc::new(frame), stamps }
-    }
-}
 
 /// The keys a region's document places: its baseline's rows, less those its overlay
 /// destroys, and the rows its overlay spawns.
@@ -547,15 +480,17 @@ pub fn placed(relevance: &RegionRelevance, baseline: &Baseline) -> BTreeSet<Stab
 /// frame, and every frame behind it, held until each of its regions answers; a `Relevant`
 /// outside a full frame kept until its lookup answers, loaded in the first step after,
 /// and cancelled by a later `Irrelevant` or full frame; a `ClientReady` only for a region
-/// that loaded, echoing its stamp; and one resync for a load the world refused because it
+/// that loaded, echoing its stamp; each failure a frame holds put into the step that pops
+/// the frame; and one resync for a load the world refused because it
 /// still holds one of the document's entities elsewhere, counted apart by its two orders.
 pub struct ClientApp {
-    pub client: Option<Simulation>,
-    queue: VecDeque<Handed>,
-    /// The stamps of the `Relevant`s of the frames in the inbox, by frame tick.
-    stamps: BTreeMap<(Tick, RegionId), Tick>,
-    /// Each `Relevant` outside a full frame whose lookup has not answered, and its stamp.
-    kept: BTreeMap<RegionId, (RegionRelevance, Tick)>,
+    /// Which of a client's worlds the model steps: `WorldKind::Client` unless a test sets
+    /// `WorldKind::Prediction` before the join.
+    pub kind: WorldKind,
+    pub client: Option<ClientWorld>,
+    queue: VecDeque<Arc<StagedFrame>>,
+    /// Each `Relevant` outside a full frame whose lookup has not answered.
+    kept: BTreeMap<RegionId, RegionRelevance>,
     /// The client tick at which each lookup answers `Ready`, by region and stamp.
     lookups: BTreeMap<(RegionId, Tick), u32>,
     /// The stamp each loaded region was loaded from.
@@ -567,9 +502,10 @@ pub struct ClientApp {
     pub store_delay: (u32, u32),
     store: Rng,
     pub baselines: Baselines,
-    pub skipped: Skipped,
-    pub notes: Notes,
+    pub reports: Reports,
     noted: usize,
+    /// Each failure the client's steps were given, with the tick of the step.
+    pub failures: Vec<(u32, AssetFailureEvent)>,
     /// What the client sends on the reliable channel, oldest first.
     pub outbox: Vec<Upward>,
     /// Loads the world refused for another cause than an entity held elsewhere.
@@ -593,9 +529,9 @@ pub struct ClientApp {
 impl ClientApp {
     pub fn new(baselines: Baselines, seed: u64) -> Self {
         Self {
+            kind: WorldKind::Client,
             client: None,
             queue: VecDeque::new(),
-            stamps: BTreeMap::new(),
             kept: BTreeMap::new(),
             lookups: BTreeMap::new(),
             loaded: BTreeMap::new(),
@@ -603,9 +539,9 @@ impl ClientApp {
             store_delay: (0, 0),
             store: Rng::new(seed ^ 0x5707e),
             baselines,
-            skipped: Skipped::default(),
-            notes: Notes::default(),
+            reports: Reports::default(),
             noted: 0,
+            failures: Vec::new(),
             outbox: Vec::new(),
             load_failures: 0,
             held_by_document: 0,
@@ -618,18 +554,20 @@ impl ClientApp {
 
     /// Builds the world at `start`, where the join's full frame is due first.
     pub fn build(&mut self, start: Tick, layout: LayoutConfig) {
-        let hook =
-            ClientHook { skipped: Arc::clone(&self.skipped), notes: Arc::clone(&self.notes) };
-        self.client = Some(client_builder(start, layout, hook).build().expect("the client builds"));
+        self.client = Some(ClientWorld::build(self.kind, start, layout, &self.reports));
+    }
+
+    pub fn simulation(&self) -> &Simulation {
+        self.client.as_ref().expect("built, and present between steps").simulation()
     }
 
     pub fn world(&self) -> &World {
-        self.client.as_ref().expect("built, and present between steps").world()
+        self.simulation().world()
     }
 
     /// Takes a frame from the network thread.
-    pub fn hand(&mut self, handed: Handed) {
-        self.queue.push_back(handed);
+    pub fn hand(&mut self, frame: Arc<StagedFrame>) {
+        self.queue.push_back(frame);
     }
 
     /// Whether the store answers `Ready` at `tick` for the document of `region` stamped
@@ -655,14 +593,14 @@ impl ClientApp {
     /// One step per tick up to `through`.
     pub fn step(&mut self, executor: &Executor, through: u32) {
         let Some(mut client) = self.client.take() else { return };
-        while client.tick().0 < through {
-            let next = client.tick().0 + 1;
+        while client.simulation().tick().0 < through {
+            let next = client.simulation().tick().0 + 1;
             // A full frame waits, with every frame behind it, until each of its regions
             // has answered; nothing of it is applied before.
             while let Some(front) = self.queue.front() {
-                if front.frame.full {
-                    let asked: Vec<RegionId> = front.frame.regions.keys().copied().collect();
-                    let stamp = front.frame.tick;
+                if front.full {
+                    let asked: Vec<RegionId> = front.regions.keys().copied().collect();
+                    let stamp = front.tick;
                     let mut answered = true;
                     for region in asked {
                         answered &= self.answers(region, stamp, next);
@@ -672,23 +610,20 @@ impl ClientApp {
                         break;
                     }
                 }
-                let handed = self.queue.pop_front().expect("peeked");
-                for (&region, &stamp) in &handed.stamps {
-                    self.stamps.insert((handed.frame.tick, region), stamp);
-                }
-                let inbox = client.world_mut().service_mut::<StagedInbox>().expect("setup");
-                assert!(inbox.push(handed.frame), "the receiver rules keep the inbox rule");
+                let frame = self.queue.pop_front().expect("peeked");
+                let world = client.simulation_mut().world_mut();
+                let inbox = world.service_mut::<StagedInbox>().expect("setup");
+                assert!(inbox.push(frame), "the receiver rules keep the inbox rule");
             }
             self.kept_steps += u32::from(!self.kept.is_empty());
 
             // The fold of the frames due in this step.
-            let present: Vec<RegionId> = client.world().regions().collect();
+            let world = client.simulation().world();
+            let present: Vec<RegionId> = world.regions().collect();
             let mut input = TickInput::default();
-            let mut asked: BTreeMap<RegionId, (RegionRelevance, Tick)> = BTreeMap::new();
-            let due: Vec<Arc<StagedFrame>> = {
-                let inbox = client.world().service::<StagedInbox>().expect("setup");
-                inbox.due(Tick(next)).cloned().collect()
-            };
+            let mut asked: BTreeMap<RegionId, RegionRelevance> = BTreeMap::new();
+            let inbox = world.service::<StagedInbox>().expect("setup");
+            let due: Vec<Arc<StagedFrame>> = inbox.due(Tick(next)).cloned().collect();
             for frame in &due {
                 if let Some(scale) = frame.time_scale {
                     input.time_scale = Some(scale);
@@ -700,17 +635,15 @@ impl ClientApp {
                     input.unloaded.extend(present.iter().copied());
                     self.loaded.clear();
                 }
+                input.failures.extend(frame.failures.iter().map(|event| event.failure.clone()));
+                self.failures.extend(frame.failures.iter().map(|event| (next, event.clone())));
                 for (&region, change) in &frame.regions {
                     match change {
                         RegionChange::Relevant(relevance) => {
-                            let stamp = self
-                                .stamps
-                                .remove(&(frame.tick, region))
-                                .expect("every Relevant is handed over with its stamp");
                             if frame.full {
-                                asked.insert(region, (relevance.clone(), stamp));
+                                asked.insert(region, relevance.clone());
                             } else {
-                                self.kept.insert(region, (relevance.clone(), stamp));
+                                self.kept.insert(region, relevance.clone());
                             }
                         }
                         RegionChange::Irrelevant => {
@@ -720,16 +653,15 @@ impl ClientApp {
                             input.assets.remove(&region);
                             input.unloaded.insert(region);
                         }
-                        RegionChange::Assets(_) => {}
+                        RegionChange::Assets(_) | RegionChange::Mode(_) => {}
                     }
                 }
             }
             let kept: Vec<(RegionId, Tick)> =
-                self.kept.iter().map(|(&region, &(_, stamp))| (region, stamp)).collect();
+                self.kept.iter().map(|(&region, message)| (region, message.stamp)).collect();
             for (region, stamp) in kept {
                 if self.answers(region, stamp, next) {
-                    let (relevance, stamp) = self.kept.remove(&region).expect("listed");
-                    asked.insert(region, (relevance, stamp));
+                    asked.insert(region, self.kept.remove(&region).expect("listed"));
                 }
             }
 
@@ -738,8 +670,7 @@ impl ClientApp {
             // another document of this step places.
             let mut meets: BTreeMap<RegionId, bool> = BTreeMap::new();
             let mut placing: BTreeMap<StableKey, RegionId> = BTreeMap::new();
-            for (&region, (relevance, _)) in &asked {
-                let world = client.world();
+            for (&region, relevance) in &asked {
                 let mut clash = None;
                 for key in placed(relevance, self.baselines.of(region)) {
                     let held = world
@@ -766,10 +697,10 @@ impl ClientApp {
             }
             let full = due.iter().any(|frame| frame.full);
 
-            client = executor.block_on(client.step(executor, input)).expect("a client step");
+            client = client.step(executor, input);
 
             let mut refused = BTreeSet::new();
-            for failure in client.lifecycle_mut().take_load_failures() {
+            for failure in client.simulation_mut().lifecycle_mut().take_load_failures() {
                 refused.insert(failure.region);
                 match meets.get(&failure.region) {
                     // No fault of the region's: one resync, and nothing counted against it.
@@ -790,9 +721,10 @@ impl ClientApp {
             if full {
                 self.by_document.clear();
             }
-            for (region, (relevance, stamp)) in asked {
+            for (region, relevance) in asked {
                 if !refused.contains(&region) {
-                    assert!(client.world().regions().any(|loaded| loaded == region));
+                    let stamp = relevance.stamp;
+                    assert!(client.simulation().world().regions().any(|loaded| loaded == region));
                     self.by_document.extend(placed(&relevance, self.baselines.of(region)));
                     self.loaded.insert(region, stamp);
                     self.outbox.push(Upward::Ready(ClientReady { region, tick: stamp }));
@@ -803,7 +735,7 @@ impl ClientApp {
                     self.by_document.remove(&spawn.key(net));
                 }
             }
-            let notes = self.notes.lock().expect("never poisoned");
+            let notes = self.reports.notes.lock().expect("never poisoned");
             for &(_, region) in &notes.refused_into[self.noted..] {
                 self.pending_refusals += usize::from(self.kept.contains_key(&region));
             }
@@ -813,7 +745,7 @@ impl ClientApp {
     }
 }
 
-/// A client's replicated world with no network: frames built by hand, handed to its `app`
+/// One of a client's worlds with no network: frames built by hand, handed to its `app`
 /// and folded by its steps, to show what one step does with the frames due in it. Its
 /// store answers at once.
 pub struct LoneClient {
@@ -821,9 +753,10 @@ pub struct LoneClient {
 }
 
 impl LoneClient {
-    /// A world at `start` with nothing loaded.
-    pub fn new(start: Tick) -> Self {
+    /// A world of `kind` at `start` with nothing loaded.
+    pub fn new(kind: WorldKind, start: Tick) -> Self {
         let mut app = ClientApp::new(Baselines::default(), 0);
+        app.kind = kind;
         app.build(start, LayoutConfig::default());
         Self { app }
     }
@@ -834,7 +767,7 @@ impl LoneClient {
 
     /// Hands `frame` over, as the network thread does with a frame it staged.
     pub fn push(&mut self, frame: StagedFrame) {
-        self.app.hand(Handed::stamped_by_its_tick(frame));
+        self.app.hand(Arc::new(frame));
     }
 
     pub fn step_to(&mut self, executor: &Executor, through: u32) {
@@ -846,9 +779,10 @@ impl LoneClient {
         self.app.baselines.cooked.insert(region, Arc::new(baseline));
     }
 
-    /// What the hook left out for a region a later frame of its step changed.
+    /// What the replicated world's hook left out for a region a later frame of its step
+    /// changed. The prediction world's logs what it leaves out and reports nothing.
     pub fn left_out(&self) -> Vec<(&'static str, StableKey, RegionId)> {
-        self.app.notes.lock().expect("never poisoned").left_out.clone()
+        self.app.reports.notes.lock().expect("never poisoned").left_out.clone()
     }
 }
 
@@ -1061,6 +995,8 @@ pub enum Control {
         regions: Vec<(RegionId, RegionRelevance)>,
         spawns: Vec<WireSpawn>,
     },
+    /// A failure the server's world stamped.
+    Failure(AssetFailureEvent),
 }
 
 impl Control {
@@ -1072,7 +1008,7 @@ impl Control {
             Self::Region { region, change: RegionChange::Relevant(document), .. } => {
                 vec![(*region, table(document))]
             }
-            Self::Region { .. } => Vec::new(),
+            Self::Region { .. } | Self::Failure(_) => Vec::new(),
             Self::Full { regions, .. } => {
                 regions.iter().map(|(region, document)| (*region, table(document))).collect()
             }
@@ -1629,13 +1565,12 @@ pub struct ReceiverModel {
     pub tables: BTreeMap<RegionId, VersionTable>,
     /// Region changes that arrived and are not yet in a staged frame, in arrival order.
     pending: VecDeque<(Tick, RegionId, RegionChange)>,
+    /// Failures that arrived and are not yet in a staged frame, in arrival order.
+    pending_failures: VecDeque<AssetFailureEvent>,
     sizes: BTreeMap<ComponentKey, usize>,
     ack: Option<AckField>,
     /// The frames staged and not yet handed to `app`.
     pub staged: Vec<StagedFrame>,
-    /// The stamp of each `Relevant` a staged frame holds, by the frame's tick and the
-    /// region, until the frame is handed over.
-    pub stamps: BTreeMap<(Tick, RegionId), Tick>,
     pub stats: ReceiverStats,
 }
 
@@ -1654,10 +1589,10 @@ impl ReceiverModel {
             keeps_epochs: true,
             tables: BTreeMap::new(),
             pending: VecDeque::new(),
+            pending_failures: VecDeque::new(),
             sizes,
             ack: None,
             staged: Vec::new(),
-            stamps: BTreeMap::new(),
             stats: ReceiverStats::default(),
         }
     }
@@ -1696,7 +1631,6 @@ impl ReceiverModel {
                 }
                 let mut frame = StagedFrame::resync(tick);
                 for (region, message) in regions {
-                    self.stamps.insert((tick, region), tick);
                     frame.regions.insert(region, RegionChange::Relevant(message));
                 }
                 self.note_tables(&frame.regions);
@@ -1708,9 +1642,14 @@ impl ReceiverModel {
                 frame.acked_input = Some(tick);
                 // Changes stamped at or before the full frame are in it.
                 self.pending.retain(|&(stamp, _, _)| stamp.0 > tick.0);
+                self.pending_failures.retain(|event| event.tick.0 > tick.0);
                 self.newest = Some(tick);
                 self.staged.push(frame);
                 self.stats.staged += 1;
+                None
+            }
+            Control::Failure(event) => {
+                self.pending_failures.push_back(event);
                 None
             }
         }
@@ -1735,6 +1674,7 @@ impl ReceiverModel {
                     Some(held) => *held = table.clone(),
                     None => self.stats.tables_dropped += 1,
                 },
+                RegionChange::Mode(_) => {}
             }
         }
     }
@@ -1800,9 +1740,6 @@ impl ReceiverModel {
                 break;
             }
             regions.insert(*region, change.clone());
-            if matches!(change, RegionChange::Relevant(_)) {
-                self.stamps.insert((packet.tick, *region), *stamp);
-            }
         }
         if split {
             let mut frame = StagedFrame::new(packet.tick);
@@ -1822,6 +1759,11 @@ impl ReceiverModel {
         self.pending.drain(..regions.len());
         self.note_tables(&regions);
         frame.regions = regions;
+        while let Some(event) =
+            self.pending_failures.pop_front_if(|event| event.tick <= packet.tick)
+        {
+            frame.failures.push(event);
+        }
         for spawn in &packet.spawns {
             // The server reassigns a slot only once the tombstone it owed is acknowledged.
             self.released.retain(|released, _| released.index != spawn.handle.index);
@@ -1944,7 +1886,7 @@ fn state(tick: Tick, bytes: &[u8]) -> ReceivedState {
 // ---- The whole: server, links, receiver, client ----
 
 /// A change the script asks of the packer, applied after the next step's gather.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum Change {
     Relevant(RegionId, bool),
     Claimed(StableKey, bool),
@@ -1956,6 +1898,8 @@ pub enum Change {
     FullGather,
     /// The region's asset table is replaced.
     Assets(RegionId),
+    /// The server's world stamped a failure in this tick.
+    Failure(AssetFailure),
 }
 
 /// The rules of the packer and of the client's network half that a test may unset, to
@@ -2036,6 +1980,9 @@ pub struct Replication {
     control_down: Reliable<Control>,
     control_up: Reliable<Upward>,
     changes: Vec<Change>,
+    /// The failures stamped since the cut of a full frame that is not queued, which go
+    /// behind it.
+    stamped: Vec<AssetFailureEvent>,
     /// While set, staged frames wait on the network thread instead of reaching `app`.
     pub hold: bool,
     /// While set, every datagram of the client's is lost: the server learns of nothing it
@@ -2134,7 +2081,7 @@ impl Replication {
             server: Some(server(layout, entities)),
             model: ServerModel::new(relevant, baselines.clone()),
             receiver: ReceiverModel::new(sizes(types().registry())),
-            skipped: Arc::clone(&app.skipped),
+            skipped: Arc::clone(&app.reports.skipped),
             app,
             layout,
             baselines,
@@ -2145,6 +2092,7 @@ impl Replication {
             control_down: Reliable::new(),
             control_up: Reliable::new(),
             changes: Vec::new(),
+            stamped: Vec::new(),
             hold: false,
             acks_lost: false,
             held: Vec::new(),
@@ -2203,7 +2151,7 @@ impl Replication {
     }
 
     pub fn client(&self) -> &Simulation {
-        self.app.client.as_ref().expect("joined")
+        self.app.simulation()
     }
 
     pub fn now(&self) -> u32 {
@@ -2350,6 +2298,7 @@ impl Replication {
                 state.is_some_and(|state| state.stamp == *tick && !state.open)
             }
             Control::Full { epoch, .. } => *epoch == self.model.interest.epoch,
+            Control::Failure(_) => unreachable!("a failure waits for no document"),
         };
         if !current {
             self.stale_docs += 1;
@@ -2385,7 +2334,13 @@ impl Replication {
             self.changes = changes;
         }
         let documents = control.documents();
+        let full = matches!(control, Control::Full { .. });
         self.control_down.send(now, control, &self.link, &mut self.rng);
+        if full {
+            for event in std::mem::take(&mut self.stamped) {
+                self.control_down.send(now, Control::Failure(event), &self.link, &mut self.rng);
+            }
+        }
         if self.rules.changes_wait {
             for (region, stated) in documents {
                 if self.table(region) != stated {
@@ -2419,14 +2374,11 @@ impl Replication {
     pub fn tick(&mut self, executor: &Executor) {
         let mut server = self.server.take().expect("present between ticks");
         if std::mem::take(&mut self.regather) {
-            let gather =
-                server.world_mut().service_mut::<GatherState>().expect("setup inserted it");
-            *gather = GatherState::new();
+            *gather_state(&mut server).expect("setup inserted it") = GatherState::new();
         }
         server = executor.block_on(server.step(executor, TickInput::default())).expect("a step");
         server = executor.block_on(server.run_passes(executor)).expect("the passes");
-        let gathered =
-            server.world_mut().service_mut::<GatherState>().expect("setup inserted it").take();
+        let gathered = gather_state(&mut server).expect("setup inserted it").take();
         let tick = server.tick();
         let now = tick.0;
         self.model.absorb(&gathered);
@@ -2502,6 +2454,17 @@ impl Replication {
                     let queued = sent && !(waits && self.rules.changes_wait);
                     queued.then(|| self.assets(region, tick))
                 }
+                Change::Failure(failure) => {
+                    // One message to a client whose first full frame is cut, behind the
+                    // frame if it is not queued; an earlier failure is not sent.
+                    let event = AssetFailureEvent { tick, failure };
+                    if held {
+                        self.stamped.push(event);
+                        None
+                    } else {
+                        self.model.joined.then_some(Control::Failure(event))
+                    }
+                }
             };
             if let Some(control) = control {
                 self.control_down.send(now, control, &self.link, &mut self.rng);
@@ -2551,6 +2514,8 @@ impl Replication {
             let full = self.model.resync(tick, documents);
             self.cuts += 1;
             self.watches.clear();
+            // What was stamped by the cut is not sent after the frame.
+            self.stamped.clear();
             self.await_documents(now, full);
         }
         self.documents_due(now);
@@ -2686,25 +2651,16 @@ impl Replication {
         }
     }
 
-    /// Hands every held frame to `app` with the stamps of its documents: the first, a full
-    /// frame, builds the client at its tick.
+    /// Hands every held frame to `app`: the first, a full frame, builds the client at its
+    /// tick.
     fn hand_over(&mut self) {
         for frame in std::mem::take(&mut self.held) {
-            let stamps = frame
-                .regions
-                .iter()
-                .filter(|(_, change)| matches!(change, RegionChange::Relevant(_)))
-                .map(|(&region, _)| {
-                    let stamp = self.receiver.stamps.remove(&(frame.tick, region));
-                    (region, stamp.expect("the receiver kept the stamp of every Relevant"))
-                })
-                .collect();
             let frame = Arc::new(frame);
             if self.app.client.is_none() {
                 assert!(frame.full, "the first frame is the join's");
                 self.app.build(frame.tick, self.layout);
             }
-            self.app.hand(Handed { frame: Arc::clone(&frame), stamps });
+            self.app.hand(Arc::clone(&frame));
             self.frames.push(frame);
         }
     }
@@ -2762,6 +2718,10 @@ impl Replication {
         let mirror: Vec<_> = self.receiver.handles.iter().collect();
         assert_eq!(mirror, table, "{what}: handles");
         let keys: BTreeSet<StableKey> = held.keys().map(|&(key, _)| key).collect();
+        if self.app.kind == WorldKind::Prediction {
+            // It holds no `RemoteSlot`: it presents what is claimed.
+            return;
+        }
         let mut unclaimed = 0;
         for &key in &keys {
             let slot = client.get::<RemoteSlot>(key).map(|remote| remote.slot);
@@ -3023,8 +2983,18 @@ impl CookedChurn {
 /// joined and settled with `relevant` relevant over a perfect link, the client one tick
 /// behind and its store answering at once.
 pub fn settled(entities: &[(u64, RegionId)], relevant: &[RegionId]) -> (Replication, Executor) {
+    settled_in(WorldKind::Client, entities, relevant)
+}
+
+/// [`settled`], the client's world being its `kind`.
+pub fn settled_in(
+    kind: WorldKind,
+    entities: &[(u64, RegionId)],
+    relevant: &[RegionId],
+) -> (Replication, Executor) {
     let executor = executor(1);
     let mut replication = Replication::new(LayoutConfig::default(), 0, relevant, 9);
+    replication.app.kind = kind;
     replication.lag = 1;
     for &(n, region) in entities {
         let at = i32::try_from(n).expect("small");

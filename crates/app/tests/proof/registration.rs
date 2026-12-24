@@ -10,7 +10,7 @@ use lactose_app::{
 use lactose_core::{Error, ErrorKind, NetId, PlayerId, Result, StableKey, Tick};
 use lactose_ecs::{RegionId, World};
 use lactose_input::{PlayerInput, Yaw};
-use lactose_net_api::GatherState;
+use lactose_net_api::StagedInbox;
 use lactose_net_host::handshake::ProtocolHash;
 use lactose_net_host::message::JoinAccepted;
 use lactose_physics_api::Physics;
@@ -31,8 +31,8 @@ fn take() -> Vec<String> {
 /// What a setup sees of the engine's setups, which run before every crate's.
 fn engine(world: &World) -> String {
     let physics = world.service::<Physics>().is_some();
-    let gather = world.service::<GatherState>().is_some();
-    format!("physics={physics} gather={gather}")
+    let net = world.service::<StagedInbox>().is_some();
+    format!("physics={physics} net={net}")
 }
 
 fn refused(what: &str) -> Result<()> {
@@ -152,8 +152,8 @@ fn types_setups_and_systems_run_in_the_stated_order_in_every_kind() {
         "a.types",
         "b.types",
         "c.types",
-        "a.setup physics=true gather=true",
-        "c.setup physics=true gather=true",
+        "a.setup physics=true net=true",
+        "c.setup physics=true net=true",
         "a.systems",
         "b.systems",
         "c.systems",

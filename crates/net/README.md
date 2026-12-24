@@ -72,9 +72,8 @@ changeable item is the private trait behind `NetworkHalf`.
 `client-worlds` reads a `Relevant`'s stamp from `RegionRelevance::stamp` and a stamped
 failure from `StagedFrame::failures`, and the packer reads who has claimed what from
 `StagingFrame::claims` and the `NetId` bound to each predicted spawn from
-`StagingFrame::binds`, all of which lane `net-api-m4` adds to `lactose-net-api` (D200; its
-README states each). No signature here changes when they land: the bodies read and fill
-them. So `net-pack` builds on `net-api-m4`, as `net-client` does.
+`StagingFrame::binds` (`crates/net-api/README.md`, "The gather" and "The staged frame";
+D200). The bodies here read and fill them.
 
 ## Behaviour the signatures cannot express
 

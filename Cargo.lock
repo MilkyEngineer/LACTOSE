@@ -1031,6 +1031,7 @@ dependencies = [
  "lactose-math",
  "lactose-net-api",
  "lactose-physics-api",
+ "lactose-predict",
  "lactose-reflect",
  "lactose-sim",
  "lactose-task",

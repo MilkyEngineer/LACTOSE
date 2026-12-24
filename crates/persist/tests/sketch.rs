@@ -139,15 +139,18 @@ async fn save(
 /// The relevance message for a region that became relevant to a client: the same records
 /// a save would hold, built by the server's `app` on the export it takes for the region,
 /// handed to `net` to send. One `Cooked` rule and one canonicalisation, both
-/// `from_export`'s.
+/// `from_export`'s. The export is of the world between runs, at `stamp` and with the region
+/// in `mode`.
 fn relevance(
     export: &RegionExport,
+    stamp: Tick,
+    mode: RegionMode,
     assets: Option<VersionTable>,
     context: &SaveContext,
 ) -> Result<RegionRelevance> {
     let records =
         RegionRecords::from_export(export, &context.baseline(export.region), &context.schemas)?;
-    Ok(records.to_relevance(assets))
+    Ok(records.to_relevance(stamp, mode, assets))
 }
 
 // ---- 3. The server's `app`: loads ----

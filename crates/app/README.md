@@ -317,8 +317,8 @@ root")
   `None`, the due ticks not run being forgotten (the pacer counted them) and nothing else
   changing, and the same end after a step that carried a zero scale, pending or the
   callback's own, so no tick runs with the world paused; `Simulation::run_passes` once,
-  whether or not a tick ran and whether or not the scale is zero; then `GatherState::take`
-  into the `FrameOutput`. The caller sleeps until
+  whether or not a tick ran and whether or not the scale is zero; then `GatherState::take`,
+  through `lactose_net_api::gather_state`, into the `FrameOutput`. The caller sleeps until
   `next_deadline` with `Executor::sleep_until` and calls again. The frame callback runs on
   the task that drives the frame, a frame-critical worker, between steps, so what it
   drains (a jitter buffer, a session queue) is read in tick order and never concurrently
@@ -430,23 +430,21 @@ root")
      any pending `loaded`, `assets` and `modes` entry and inserts `unloaded`; `Relevant`
      inserts `loaded` through `RegionRelevance::to_bundle(baseline, None, table)` with
      `baseline` from `RegionBaseline::lookup` over the store and `table` the message's
-     table through `PinnedTable::pin`, or `None`, its `mode` then set to `Simulated` with
-     a table and `Frozen` without one: `to_bundle` gives the replicated world's mode, the
-     prediction world runs its kernels and steps its bodies only in a `Simulated` region,
-     and a region enters `Simulated` only once its table is published (architecture section
-     14; `build_client` requires `Directed`, under which the lifecycle loads the mode the
-     bundle names); `Assets` inserts the table pinned and the region's mode `Simulated`; a
-     `full` frame first clears what earlier due frames folded and puts every region of
-     `World::regions` in `unloaded`. A region the server holds `Frozen` while it has its
-     table (inactive under `Anchored`, or by a `Directed` frame's mode) is simulated by the
-     client's prediction world all the same, because `RegionChange` carries no mode: the
-     client runs kernels and steps bodies there that the server does not. Each update
-     corrects a claimed entity there, since the server sends a claimed entity whole in
-     every packet (`lactose-net-host`'s whole-send rule, architecture section 9.4; 58
-     corrections in 60 frames in the proof below, whose harness follows that rule); a
-     sender of changed rows alone would leave it uncorrected until the next full frame. A
-     mode variant is a `lactose-net-api` change, decided before `lactose-net`'s packer sends
-     region changes. A region whose baseline the store answers `Pending` is left out of
+     table through `PinnedTable::pin`, or `None`, its `mode` then set to `Simulated` where the
+     message's `mode` is `Simulated` and it carries a table, and `Frozen` otherwise:
+     `to_bundle` gives the replicated world's mode, the prediction world runs its kernels
+     and steps its bodies only in a `Simulated` region, and a region enters `Simulated` only
+     once its table is published (architecture section 14; `build_client` requires
+     `Directed`, under which the lifecycle loads the mode the bundle names); `Assets`
+     inserts the table pinned; `Mode` changes the server's mode of the region, which the
+     client keeps for every region the frames made relevant, and is dropped for a region the
+     step leaves unloaded; after either, the region's mode is `Simulated` where the
+     server's last one is and a table is published by then, whichever of the two came
+     first, and `Frozen` otherwise; a `full` frame first clears what earlier due frames
+     folded and puts every region of `World::regions` in `unloaded`. A region the server
+     holds `Frozen` while it has its table (inactive under `Anchored`, or by a `Directed`
+     frame's mode) is therefore frozen in the client's prediction world too, and nothing the
+     server sends of it corrects anything there. A region whose baseline the store answers `Pending` is left out of
      the fold; one it answers `Failed` fails the fold (`Source::Cooked`).
      The client remembers the newest frame tick whose fold failed and resyncs once per
      failing frame tick: when the newest failing due frame is newer than the remembered
@@ -3563,8 +3561,9 @@ facade changes no manifest.
 **Relevance** (architecture section 9.3; `crates/net-api/README.md`)
 
 - `Server::relevance(executor, region)` is `World::export_region(region)`, then
-  `RegionRecords::from_export(&export, &baseline, &schemas)?.to_relevance(assets)` with
-  the region's `Server::baseline` and `assets` the table the world holds for the region
+  `RegionRecords::from_export(&export, &baseline, &schemas)?.to_relevance(stamp, mode,
+  assets)` with the region's `Server::baseline`, `stamp` the world's tick, `mode` the
+  region's (`World::region_mode`) and `assets` the table the world holds for the region
   (`World::region_assets(region).map(|pinned| pinned.table().clone())`), or `None` if none
   has entered: the client builds the region over the assets the server simulates it with,
   never over a table the caller resolved separately. On the calling thread, between runs,
@@ -3830,7 +3829,8 @@ game's crates, so the first step an engine type needs adds that registration poi
   `ResyncReason::AssetFailure` for a content resync: the spike sends `BehindCatchUp` for
   every resync at milestone 1.
 - The replicated world (`WorldKind::Client`) beside the prediction world: built by
-  `build_client` once `lactose-net` provides its `StagedState` hook (milestone 4);
+  `build_client` with `lactose_net_api::ReplicatedHook` as its hook (milestone 4), whose
+  reports `app` logs;
   `Client::push` then pushes into both inboxes and `Client::frame` steps both, the
   replicated world first. `build_client` loses its `entity` parameter when
   `JoinAccepted::entity` lands (proposed with D122).
@@ -4118,7 +4118,7 @@ timing:
 | Save and load | `save_point`, `encode_save`, `Io::replace` into a temporary directory, `load`, a `Start::Loaded` headless app stepped K ticks against the original stepped K more: equal hashes; the same through a `SavedWorld` with no file; a `Start::Loaded` with a corrupt section fails at `load`; a failed replace leaves the previous file; `tests/proof/cross_section.rs`: a direct runtime spawn above the counter fails `encode_save` with nothing written and the last save still loads, and a splice of a section spawning a cooked entity from the baseline with a home section that leaves the row unchanged (frozen) or changes it (simulated) is refused by `load` naming both regions, while each play's own save loads |
 | Refusals | A bundle for a loaded region is a `LoadFailure` in `StepOutput::failures` and in `FrameOutput::failures`; a session event the applier refuses, or a `Join` for a region the atlas lacks under `Anchored`, and an asset failure the frame carries appear the same way; `is_empty` otherwise |
 | The client's frame | Over the proof's game: a full frame folded loads exactly its regions; a kept failure keeps the client and the next frame resyncs on entry and reports it; `clock` with `snap` resyncs at the next frame; a fold whose `Cooked` fails resyncs at the world's own tick with the pacer's deadline unchanged, and a failing frame that stays queued through a 120-frame pause resyncs once, not per frame, while a newer failing frame resyncs again; `build_client` under `Anchored` is `InvalidData`; after a backward resync the re-predicted ticks step with the history's samples and the sampler is not called; a stale estimate with `Behind` resyncs to at least `server + lead`, and `TooOld` to at least its `frame + lead`; an estimate taken, then a replicated pause of 120 frames and an unpause, then a resync with no hint lands at the estimate plus the ticks the pacer granted plus the lead, not the pause's length further; the history holds the last eight samples |
-| The fold's mode | A server and a client in one process, the server sent each tick the claimed entity's exact rows and the samples the client predicted with: after the join's full frame is folded the region is `Simulated`, the claimed counter stands ahead of the server's by exactly the ticks the client leads by, and the only correction in 60 frames is the first frame of the fold's tick restoring that tick (the full frame carries the join's rows, which the fold places `lead` ticks later); the same over 240 frames with the player a dynamic body falling onto a fixed slab, which rests at the server's height; a relevance message with no table folds the region `Frozen`, and the frame that brings the table as `RegionChange::Assets` makes it `Simulated`; a full frame after the table, or an `Irrelevant` between the table and a `Relevant` with none, in one fold, leaves the region `Frozen` with no table; today's cost, pinned by a test named for it: a region the server holds `Frozen` with its table published folds `Simulated`, the client's counter runs ahead of the server's and at least 55 of 60 frames correct it, each at its own tick, with no resync |
+| The fold's mode | A server and a client in one process, the server sent each tick the claimed entity's exact rows and the samples the client predicted with: after the join's full frame is folded the region is `Simulated`, the claimed counter stands ahead of the server's by exactly the ticks the client leads by, and the only correction in 60 frames is the first frame of the fold's tick restoring that tick (the full frame carries the join's rows, which the fold places `lead` ticks later); the same over 240 frames with the player a dynamic body falling onto a fixed slab, which rests at the server's height; a relevance message with no table folds the region `Frozen`, and the frame that brings the table as `RegionChange::Assets` makes it `Simulated`; a full frame after the table, or an `Irrelevant` between the table and a `Relevant` with none, in one fold, leaves the region `Frozen` with no table; a region the server holds `Frozen` with its table published folds `Frozen`, the client's counter stands where the server's does and no frame of 60 corrects it; a `Mode` behind an `Irrelevant` and a `Relevant` of one step applies, one for a region not loaded or behind an `Irrelevant` alone is dropped, and one ahead of a full frame of the step gives way to that frame's document; the mode is the same whichever of the table and the server's mode comes first |
 | The resync hint | A client that misses 12, and 25, frame periods while their frames queue, then takes them all: exactly one resync, to at or beyond the newest queued frame plus the lead, and the world at or beyond each later frame's tick plus the lead for twenty frames after |
 | A refused bundle on the client | A frame naming the loaded region `Relevant` again, older than the world and with a row the prediction did not make: the step refuses the bundle and the rollback re-applies it, one `warn` is logged and the frame reports a content resync at the world's own tick; the frame runs half a period late and the next, on the period, still owes its tick (the content resync left the pacer); five later frames each roll back and log nothing; a refusal in a frame whose fold failed for another region is not resynced twice, and a later frame's rollback from the restart re-applies it without a second `warn`; two loaded regions refused at one tick log two `warn`s; a refusal kept from a frame whose fold failed, a clock resync back before its tick and the same region refused at the same tick again log a second `warn` and resync, and so do a refusal reported in a frame older than a ring of depth two, the reason's resync back before its tick and the same region refused at the same tick again; a refusal only a rollback makes (a correction makes live, before the tick a region's bundle loaded at, an entity that bundle's overlay holds) logs one `warn` and resyncs the content; an asset failure stepped into the prediction world by hand resyncs the content once (a unit test in `src/client.rs`: the fold sets no `TickInput::failures`, so no frame reaches this path today) |
 | Relevance | The message's `assets` is the world's table for the region, and `None` before one entered |

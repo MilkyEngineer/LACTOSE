@@ -1,9 +1,8 @@
 //! The staged frame, the inbox and the client hook (README, "The staged frame"; proof row
 //! "The staged frame"): `push_row` keeps the newest row, the inbox accepts ascending ticks
-//! only and hands the hook exactly what `due` showed `app`, and the README's hook, written
-//! through the erased writes, leaves a client world as the frame says: each move and
-//! tombstone applied to the one entity it names, and replicated components alone written
-//! (proof for D141).
+//! only and hands the hook exactly what `due` showed `app`, and the crate's hook leaves a
+//! client world as the frame says: each move and tombstone applied to the one entity it names,
+//! and replicated components alone written (proof for D141).
 
 #![forbid(unsafe_code)]
 
@@ -13,6 +12,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use common::*;
+use lactose_asset_api::{AssetFailure, AssetId};
 use lactose_bundle::BaselineRow;
 use lactose_core::{EntityRef, ErrorKind, NetId, PlayerId, PredictionKey, StableKey, Tick};
 use lactose_ecs::{OwnedBy, RegionConfig, RegionMode, StructuralChange};
@@ -20,7 +20,7 @@ use lactose_net_api::{
     RegionChange, RemoteSlot, StagedFrame, StagedInbox, StagedSpawn, Tombstone, TombstoneCause,
 };
 use lactose_reflect::Reflect;
-use lactose_sim::{Simulation, TickInput, TimeScale};
+use lactose_sim::{AssetFailureEvent, Simulation, TickInput, TimeScale};
 
 // ---- The frame ----
 
@@ -119,6 +119,11 @@ fn is_empty_is_exact() {
     frame.substituted.insert(Tick(0));
     each.push(frame);
     let mut frame = StagedFrame::new(Tick(1));
+    let failure =
+        AssetFailure { id: AssetId::from_bits(1), version: None, kind: ErrorKind::NotFound };
+    frame.failures.push(AssetFailureEvent { tick: Tick(1), failure });
+    each.push(frame);
+    let mut frame = StagedFrame::new(Tick(1));
     frame.regions.insert(REGION, RegionChange::Irrelevant);
     each.push(frame);
     let mut frame = StagedFrame::new(Tick(1));
@@ -139,9 +144,10 @@ fn is_empty_is_exact() {
     let mut frame = StagedFrame::new(Tick(1));
     assert!(frame.push_row(key(1), Health::KEY, Tick(1), false, bytes(&Health(1))));
     each.push(frame);
-    assert_eq!(each.len(), 10);
+    assert_eq!(each.len(), 11);
     for frame in &each {
         assert!(!frame.is_empty(), "{frame:?}");
+        assert_ne!(*frame, empty);
     }
 }
 

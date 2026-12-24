@@ -1,0 +1,294 @@
+//! A step that pops several frames (`lactose_net_api::StepChanges`; `crates/net-api/
+//! README.md`, "The staged frame"): what one step leaves of them is what a step for each
+//! leaves, for a proxy and for an entity the local player has claimed, and a re-simulation
+//! of that one step leaves out what its first run left out.
+
+#![forbid(unsafe_code)]
+
+use crate::common;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use common::*;
+use lactose_asset_api::AssetSet;
+use lactose_bundle::{Baseline, BaselineRow, ComponentData};
+use lactose_core::{PlayerId, StableKey, Tick};
+use lactose_ecs::{RegionId, RegionMode};
+use lactose_input::PlayerInput;
+use lactose_net_api::{
+    OverlayPayload, RegionChange, RegionRelevance, StagedFrame, StagedInbox, Tombstone,
+    TombstoneCause,
+};
+use lactose_predict::Reconciled;
+use lactose_reflect::Reflect;
+use lactose_sim::TickInput;
+
+/// The region whose relevance the frames change.
+const R: RegionId = RegionId(3);
+
+/// A joined client and the baselines its store holds, folding the due frames' region
+/// changes into each step as `app` does.
+struct Client {
+    rig: Rig,
+    baselines: BTreeMap<u64, Arc<Baseline>>,
+}
+
+/// What a client holds: each entity with its region, its rows and who has claimed it.
+type Held = BTreeMap<StableKey, (RegionId, Option<Position>, Option<Health>, Option<PlayerId>)>;
+
+impl Client {
+    /// Joined, with `R` loaded from an empty document, at tick 20; and holding [`it`] there if
+    /// `held` says whose it is, claimed for the local player or a proxy.
+    fn new(held: Option<bool>) -> Self {
+        let mut client = Self { rig: Rig::joined(), baselines: BTreeMap::new() };
+        let mut entry = StagedFrame::new(Tick(10));
+        client.relevant(&mut entry, Vec::new());
+        client.rig.push(entry);
+        if let Some(mine) = held {
+            let mut spawn = StagedFrame::new(Tick(12));
+            spawn_it(&mut spawn, mine, 1);
+            client.rig.push(spawn);
+        }
+        client.step_to(20);
+        assert!(client.rig.world().region_mode(R).is_some());
+        assert_eq!(client.rig.world().region_of(it()), held.map(|_| R));
+        client
+    }
+
+    /// Makes `R` relevant in `frame`, from a document of `rows`.
+    fn relevant(&mut self, frame: &mut StagedFrame, rows: Vec<BaselineRow>) {
+        let schemas = schemas(self.rig.world());
+        let baseline = Baseline::from_rows(AssetSet::new(), schemas, rows).expect("a baseline");
+        let message = self.message(R, frame.tick, baseline);
+        frame.regions.insert(R, message);
+    }
+
+    fn message(&mut self, region: RegionId, stamp: Tick, baseline: Baseline) -> RegionChange {
+        let baseline_hash = baseline.content_hash();
+        self.baselines.insert(baseline_hash, Arc::new(baseline));
+        RegionChange::Relevant(RegionRelevance {
+            region,
+            stamp,
+            mode: RegionMode::Simulated,
+            seed: region.0,
+            baseline_hash,
+            overlay: OverlayPayload::Cooked,
+            resources: Vec::new(),
+            transient_resources: Vec::new(),
+            assets: None,
+        })
+    }
+
+    /// One tick standing still, reconciled.
+    fn step(&mut self) -> Reconciled {
+        let next = Tick(self.rig.tick().0 + 1);
+        let mut input = TickInput::default();
+        input.inputs.insert(PLAYER, PlayerInput::IDLE.to_player_sample(next));
+        let world = self.rig.world();
+        for frame in world.service::<StagedInbox>().expect("the setup").due(next) {
+            if frame.full {
+                input.loaded.clear();
+                input.unloaded.extend(world.regions());
+            }
+            for (&region, change) in &frame.regions {
+                match change {
+                    RegionChange::Relevant(message) => {
+                        let baseline = Arc::clone(&self.baselines[&message.baseline_hash]);
+                        let mut bundle = message.to_bundle(baseline, None, None).expect("a bundle");
+                        bundle.mode = message.mode;
+                        input.loaded.insert(region, bundle);
+                    }
+                    RegionChange::Irrelevant => {
+                        input.loaded.remove(&region);
+                        input.unloaded.insert(region);
+                    }
+                    RegionChange::Assets(_) | RegionChange::Mode(_) => {}
+                }
+            }
+        }
+        self.rig.try_step_with(input).expect("the step");
+        let reconciled = self.rig.reconcile();
+        assert_eq!(reconciled.resync, None);
+        reconciled
+    }
+
+    fn step_to(&mut self, tick: u32) {
+        while self.rig.tick().0 < tick {
+            self.step();
+        }
+    }
+
+    fn held(&self) -> Held {
+        let world = self.rig.world();
+        let mut held = Held::new();
+        for column in world.columns_erased(Position::KEY) {
+            for (&key, &region) in column.keys().iter().zip(column.regions()) {
+                let health = world.get::<Health>(key).copied();
+                held.insert(key, (region, self.rig.position(key), health, claim(world, key)));
+            }
+        }
+        held
+    }
+}
+
+/// The entity the frames name: cooked, so that a document can place it.
+fn it() -> StableKey {
+    cooked_key()
+}
+
+fn left(tick: u32) -> Tombstone {
+    Tombstone { region: R, tick: Tick(tick), cause: TombstoneCause::Left }
+}
+
+fn components(x: i32) -> Vec<ComponentData> {
+    vec![data(at(x, 0)), data(Health(x))]
+}
+
+/// Stages the spawn of [`it`] into `R`, claimed for the local player if `mine`.
+fn spawn_it(frame: &mut StagedFrame, mine: bool, x: i32) {
+    let spawn = if mine { claimed(R, components(x)) } else { remote(R, 9, components(x)) };
+    let StableKey::Net(net) = it() else { panic!("a NetId") };
+    frame.spawns.insert(net, spawn);
+}
+
+/// `R` leaves at 16 with the entity in it, and returns at 17 from a document of `rows`.
+fn leave_and_return(client: &mut Client, rows: Vec<BaselineRow>) -> [StagedFrame; 2] {
+    let mut leave = StagedFrame::new(Tick(16));
+    leave.regions.insert(R, RegionChange::Irrelevant);
+    leave.despawns.insert(it(), left(16));
+    let mut back = StagedFrame::new(Tick(17));
+    client.relevant(&mut back, rows);
+    [leave, back]
+}
+
+/// The document's own entity, which no frame's value equals.
+fn cooked_row() -> BaselineRow {
+    let StableKey::Net(id) = it() else { panic!("a NetId") };
+    BaselineRow { id, components: vec![data(at(7, 7)), data(Health(7)), data(Diary(42))] }
+}
+
+/// The frames for 15, 16 and 17 as `build` makes them, and `later`, one for 18, through two
+/// clients `Client::new(held)` makes: one that pops a frame a step at 21, 22 and 23, and one
+/// that pops the three at 23. Both then run on for 36 ticks. Returns the second and what its step at 24, which
+/// pops `later`, reconciled, having checked that the two hold the same after 23, after 24
+/// and at the end.
+fn one_step_leaves_what_three_do(
+    held: Option<bool>,
+    build: &dyn Fn(&mut Client) -> Vec<StagedFrame>,
+    later: &dyn Fn() -> StagedFrame,
+) -> (Client, Reconciled) {
+    let mut apart = Client::new(held);
+    for frame in build(&mut apart) {
+        apart.rig.push(frame);
+        apart.step();
+    }
+    let mut together = Client::new(held);
+    let frames = build(&mut together);
+    together.step_to(22);
+    for frame in frames {
+        together.rig.push(frame);
+    }
+    together.step();
+    assert_eq!((apart.rig.tick(), together.rig.tick()), (Tick(23), Tick(23)));
+    assert_eq!(together.held(), apart.held(), "after the step that popped them");
+    let mut reconciled = None;
+    for client in [&mut apart, &mut together] {
+        client.rig.push(later());
+        reconciled = Some(client.step());
+    }
+    assert_eq!(together.held(), apart.held(), "after a later frame");
+    apart.step_to(60);
+    together.step_to(60);
+    assert_eq!(together.held(), apart.held(), "36 ticks on");
+    (together, reconciled.expect("two clients"))
+}
+
+fn nothing() -> StagedFrame {
+    StagedFrame::new(Tick(18))
+}
+
+/// The cart one unit off the prediction at 18: a rollback through every tick after it.
+fn cart_off() -> StagedFrame {
+    let mut frame = StagedFrame::new(Tick(18));
+    exact(&mut frame, cart(), &at(51, 0));
+    exact(&mut frame, cart(), &Health(10));
+    frame
+}
+
+/// The review's case. A full frame places the entity in `R`; `R` leaves with it and returns
+/// from a newer document that lacks it. One step pops all three: it loads `R` from the newer
+/// document before the full frame's spawn, which then must not enter it.
+#[test]
+fn a_full_frames_spawn_into_a_region_that_left_and_returned_behind_it_leaves_no_ghost() {
+    for mine in [false, true] {
+        let build = |client: &mut Client| {
+            let mut full = join_frame(Tick(15));
+            let empty = || Baseline::from_rows(AssetSet::new(), [], []).expect("a baseline");
+            for region in [REGION, R] {
+                let message = client.message(region, Tick(15), empty());
+                full.regions.insert(region, message);
+            }
+            spawn_it(&mut full, mine, 1);
+            let mut frames = vec![full];
+            frames.extend(leave_and_return(client, Vec::new()));
+            frames
+        };
+        let (client, _) = one_step_leaves_what_three_do(None, &build, &nothing);
+        assert!(!client.rig.world().contains(it()), "a ghost, claimed: {mine}");
+        assert!(client.rig.world().contains(cart()), "in a region nothing changed");
+    }
+}
+
+/// The same behind a frame's spawn, and through a rollback: the re-simulated tick replays
+/// the three frames over the step's own loads, and leaves the spawn out as its first run
+/// did.
+#[test]
+fn a_re_simulated_step_leaves_out_the_spawn_its_first_run_left_out() {
+    for mine in [false, true] {
+        let build = |client: &mut Client| {
+            let mut first = StagedFrame::new(Tick(15));
+            spawn_it(&mut first, mine, 1);
+            let mut frames = vec![first];
+            frames.extend(leave_and_return(client, Vec::new()));
+            frames
+        };
+        let (client, reconciled) = one_step_leaves_what_three_do(None, &build, &cart_off);
+        assert_eq!(reconciled.resimulated, 6, "19 to 24, the step at 23 among them");
+        assert!(!client.rig.world().contains(it()), "a ghost, claimed: {mine}");
+        assert_eq!(client.rig.position(cart()), Some(at(51, 0)));
+    }
+}
+
+/// The rows, the removal and the tombstone an older frame holds of an entity in `R` do not
+/// reach the entity the newer document places there, at the first run or at a
+/// re-simulation.
+#[test]
+fn what_a_frame_states_of_an_entity_does_not_reach_the_one_a_later_document_placed() {
+    for mine in [false, true] {
+        for gone in [false, true] {
+            let build = |client: &mut Client| {
+                let mut first = StagedFrame::new(Tick(15));
+                if gone {
+                    let cause = TombstoneCause::Destroyed;
+                    let destroyed = Tombstone { region: R, tick: Tick(15), cause };
+                    first.despawns.insert(it(), destroyed);
+                } else if mine {
+                    exact(&mut first, it(), &at(5, 0));
+                    first.removed.insert((it(), Health::KEY));
+                } else {
+                    dequantised(&mut first, it(), &at(5, 0));
+                    first.removed.insert((it(), Health::KEY));
+                }
+                let mut frames = vec![first];
+                frames.extend(leave_and_return(client, vec![cooked_row()]));
+                frames
+            };
+            let (client, reconciled) = one_step_leaves_what_three_do(Some(mine), &build, &cart_off);
+            assert!(reconciled.resimulated >= 6, "through the step that popped them");
+            let placed = (R, Some(at(7, 7)), Some(Health(7)), None);
+            assert_eq!(client.held().get(&it()), Some(&placed), "claimed: {mine}, gone: {gone}");
+            assert!(client.rig.world().get::<Diary>(it()).is_some(), "as the document has it");
+        }
+    }
+}
