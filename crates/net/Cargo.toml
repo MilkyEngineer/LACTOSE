@@ -1,0 +1,45 @@
+[package]
+name = "lactose-net"
+description = "Networking: the server end and the client end, the network thread and its staging queues, the packer and the receiver, the reliable ordered channel, input queues, clock sync, and the UDP, loopback and impaired transports."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+autotests = false
+
+[dependencies]
+# `VersionTable` and `AssetFailure`, which the relevance message and a stamped failure
+# carry; types only.
+lactose-asset-api.workspace = true
+# The overlay a relevance message carries, encoded and decoded by its own format.
+lactose-bundle.workspace = true
+lactose-core.workspace = true
+# `RegionId`, named by every region message; types only.
+lactose-ecs.workspace = true
+# The input sample's wire size and the redundancy count; types only.
+lactose-input.workspace = true
+# `Vec3`: a region's origin, which a quantised position is relative to, and the transform
+# the receiver hands the interpolation buffer.
+lactose-math.workspace = true
+# What crosses into a world: the gather's frame the packer reads and the staged frame the
+# receiver builds.
+lactose-net-api.workspace = true
+# The wire's shapes and rules: the transport, the handshake, packets and handles, the
+# per-client interest, the interpolation buffer, the control messages and the caps.
+lactose-net-host.workspace = true
+# The registry, for each replicated component's size and schema; metadata only.
+lactose-reflect.workspace = true
+# `PlayerSample`, `SessionEvent` and `AssetFailureEvent`, which the ends hand to a tick.
+lactose-sim.workspace = true
+# `Platform::spawn_thread`, which starts the network thread at its class.
+lactose-task.workspace = true
+
+# The integration tests as one test binary, whose root declares the files of tests/ as
+# modules (D150).
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
+
+[lints]
+workspace = true
