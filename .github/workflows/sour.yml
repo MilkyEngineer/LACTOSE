@@ -26,16 +26,18 @@ env:
 # nightly.yml, and by the development Mac at every merge.
 #
 # Where the budget of fifteen minutes goes (section 20; the header of ci.yml has the other jobs'),
-# in minutes, each warm:
-# - linux-x64, 9.5 to 13.5, median 10.6, in the eleven runs of main from 51253677025 to
-#   51592954680 (23 and 24 December 2026), as ci.yml's job `sour`: the pull-request modes 8.4 to
-#   12.3 of it, the driver and the self-test 0.6 to 0.8.
-# - windows-x64 runs the baseline alone, as decision 5.6 has it for a Windows leg that passes 10.
-#   In the nightlies 50775322568, 51297978116 and 51558369525 the baseline was recorded 10.8, 11.4
-#   and 11.5 into the job, and the pull-request modes would have ended at 13.2, 15.5 and 17.9. It
-#   skips the self-test, 0.9 to 1.2 of that, which proves that each mode catches its flaw: this
-#   leg compares no modes, and the nightly runs both on Windows.
-# - linux-arm64 is not measured: its first run is the first anywhere, and builds cold.
+# in minutes, read from the logs of runs of 21 to 24 December 2026 and sized for the slowest
+# runner among them. Each leg builds the tests and runs the baseline over all of them; a mode
+# after it launches only the tests that read their configuration (tools/xtask/README.md, SOUR),
+# 116 of 1,553, whose times in those logs come to under 20 s on four cores.
+# - linux-x64: 9 on a slow runner and 6 to 6.5 on most. The baseline ended 8.3 into run
+#   51595629919, which was cut at 15 because each mode ran every test, and 5.4 to 5.8 into two
+#   others of that day.
+# - windows-x64: 10 to 10.6 for the baseline alone, and 12 if the slowest build and the slowest
+#   baseline seen met in one run. It passes 10, so by decision 5.6 it runs no other mode. It skips
+#   the self-test, which proves that each mode catches its flaw: the nightly runs both there.
+# - linux-arm64: not measured. With linux-x64's figures, 9, and 12 for a first run, whose cold
+#   dependencies took the nightly 3 more.
 #
 # The job is named `sour` here and in nightly.yml, so rust-cache, which keys by the job ID and
 # the host, gives each leg the dependencies the nightly's leg of that platform saved, or the
