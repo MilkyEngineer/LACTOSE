@@ -462,8 +462,8 @@ impl SessionApplier for Arena {
     }
 }
 
-/// The four scenes, the measurement's claim on approach, and the slot's thrown scene among
-/// proxies.
+/// The four scenes, the measurement's claim on approach, the slot's thrown scene among
+/// proxies, and a probe's thrown scene with a second throw while the first set is up.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Scene {
     Capsule,
@@ -472,6 +472,7 @@ enum Scene {
     Claim,
     Approach,
     Proxies,
+    Overlapping,
 }
 
 impl Scene {
@@ -483,12 +484,13 @@ impl Scene {
             Self::Claim => "claim in contact",
             Self::Approach => "claim on approach",
             Self::Proxies => "fifty thrown bodies among proxies",
+            Self::Overlapping => "fifty thrown bodies over fifty",
         }
     }
 
     fn game(self) -> &'static Game {
         match self {
-            Self::Capsule | Self::Thrown => &DYNAMIC,
+            Self::Capsule | Self::Thrown | Self::Overlapping => &DYNAMIC,
             Self::Kinematic => &KINEMATIC,
             Self::Claim => &CRATES,
             Self::Approach => &APPROACH,
@@ -498,7 +500,8 @@ impl Scene {
 
     /// The scripted sample of `tick`. The walk: idle, ahead, a turn right, a turn left,
     /// back, idle; the claim scenes walk ahead into the crates and stop; the thrown scenes
-    /// hold `Throw` over phases 60 to 89 beside the walk.
+    /// hold `Throw` over phases 60 to 89 beside the walk, and the overlapping one over 160
+    /// to 189 too.
     fn input(self, tick: Tick) -> PlayerInput {
         let phase = tick.0 % CYCLE;
         let stick = |turn: f64, forward: f64| Axis2 {
@@ -517,15 +520,20 @@ impl Scene {
             }
         };
         let mut input = PlayerInput { movement, ..PlayerInput::IDLE };
-        if matches!(self, Self::Thrown | Self::Proxies) {
+        let throws: &[u32] = match self {
+            Self::Thrown | Self::Proxies => &[60],
+            Self::Overlapping => &[60, 160],
+            _ => &[],
+        };
+        for &start in throws {
             let throw = Actions::EMPTY.with(Action::Throw);
-            if (60..90).contains(&phase) {
+            if (start..start + 30).contains(&phase) {
                 input.held = throw;
             }
-            if phase == 60 {
+            if phase == start {
                 input.pressed = throw;
             }
-            if phase == 90 {
+            if phase == start + 30 {
                 input.released = throw;
             }
         }

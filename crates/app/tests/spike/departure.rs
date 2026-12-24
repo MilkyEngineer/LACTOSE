@@ -2,6 +2,15 @@
 //! the spike's scenes run on a link that loses nothing, from a later join, or with a lever of
 //! `solver` pulled. None is recorded, and each long run is ignored and prints its figures as
 //! one JSON object.
+//!
+//! Some of them assert a departure, the defect they probe, and say so: such a test turns red
+//! when a lever that cures it lands, and says what it asserts then.
+//!
+//! They are run by hand in release. Nextest kills a test after five minutes, but for those
+//! its configuration names, and on a loaded machine the longest here take that long, so run
+//! the test binary itself:
+//! `cargo test --release -p lactose-app --test integration -- --ignored --exact --nocapture
+//! spike::departure::<name>`.
 
 use super::solver::{self, End, Levers, Rebuild, Touch, watch};
 use super::*;
@@ -219,7 +228,7 @@ impl Probed {
             wander: false,
             contest: None,
             baseline: None,
-            levers: Levers { baseline: false, rebuild: None, at_phase: None },
+            levers: Levers { baseline: false, rebuild: None, at_phase: None, uneven: false },
         }
     }
 
@@ -293,7 +302,9 @@ fn probed(probe: &Probed) -> (Plan, Outcome, Looked) {
     let game = match (probe.scene, probe.sleepless) {
         (Scene::Approach, false) if probe.contest.is_some() => &WATCHED_CONTESTED,
         (Scene::Capsule, _) if probe.wander => &WATCHED_WANDER,
-        (Scene::Capsule | Scene::Thrown | Scene::Proxies, _) => &WATCHED_DYNAMIC,
+        (Scene::Capsule | Scene::Thrown | Scene::Proxies | Scene::Overlapping, _) => {
+            &WATCHED_DYNAMIC
+        }
         (Scene::Kinematic, _) => &WATCHED_KINEMATIC,
         (Scene::Claim, _) => &WATCHED_CRATES,
         (Scene::Approach, false) => &WATCHED_APPROACH,
@@ -350,7 +361,8 @@ fn figures(probe: &Probed, plan: Plan, outcome: &Outcome, looked: &Looked) -> St
             *count += 1;
         }
     }
-    // By the phases with the most corrections, and only the scenes of one contact have few.
+    // The twelve phases with the most corrections, and how many corrections the others hold:
+    // only the scenes of one contact have so few phases.
     let mut phases: BTreeMap<u32, (u32, [f64; 4])> = BTreeMap::new();
     for tick in own.iter().filter(|&&tick| tick >= probe.join + CYCLE) {
         let phase = phases.entry(tick % CYCLE).or_default();
@@ -359,6 +371,9 @@ fn figures(probe: &Probed, plan: Plan, outcome: &Outcome, looked: &Looked) -> St
             *worst = worst.max(*here);
         }
     }
+    let mut phases: Vec<_> = phases.into_iter().collect();
+    phases.sort_by_key(|&(phase, (count, _))| (std::cmp::Reverse(count), phase));
+    let elsewhere: u32 = phases.iter().skip(12).map(|&(_, (count, _))| count).sum();
     let phases = phases.iter().take(12).map(|(phase, (count, [t, r, l, a]))| {
         format!("{{\"phase\":{phase},\"count\":{count},\"over\":[{t:.3},{r:.3},{l:.3},{a:.3}]}}")
     });
@@ -371,8 +386,9 @@ fn figures(probe: &Probed, plan: Plan, outcome: &Outcome, looked: &Looked) -> St
             "{{\"probe\":\"{}\",\"clock_script\":{},\"lossless\":{},\"ticks\":{},\"join\":{},",
             "\"sleepless\":{},\"wander\":{},\"baseline\":\"{:?}\",\"rebuild\":\"{:?}\",",
             "\"at_phase\":\"{:?}\",\"contest\":\"{:?}\",",
-            "\"mismatches\":{},\"mismatches_per_minute\":{:.2},\"first_after_join_cycle\":{},",
-            "\"mismatches_per_cycle\":{:?},\"by_phase\":[{}],\"crate\":[{}],",
+            "\"uneven\":{},\"mismatches\":{},\"mismatches_per_minute\":{:.2},",
+            "\"in_join_cycle\":{},\"first_after_join_cycle\":{},\"mismatches_per_cycle\":{:?},",
+            "\"by_phase\":[{}],\"at_other_phases\":{},\"crate\":[{}],",
             "\"compared\":{},\"agreed\":{},\"lever_us\":{:.1},\"step_us\":{:.1},",
             "\"baselines_taken\":{},\"baseline_bytes_max\":{},\"resyncs\":{},",
             "\"update_bytes_max\":{},\"full_bytes_max\":{},\"physics_bytes\":{}}}"
@@ -388,8 +404,10 @@ fn figures(probe: &Probed, plan: Plan, outcome: &Outcome, looked: &Looked) -> St
         probe.levers.rebuild,
         probe.levers.at_phase,
         probe.contest,
+        probe.levers.uneven,
         own.len(),
         own.len() as f64 / minutes,
+        own.iter().filter(|&&tick| tick < probe.join + CYCLE).count(),
         own.iter()
             .copied()
             .filter(|&tick| tick >= probe.join + CYCLE)
@@ -397,6 +415,7 @@ fn figures(probe: &Probed, plan: Plan, outcome: &Outcome, looked: &Looked) -> St
             .map_or_else(|| "null".to_string(), |tick| tick.to_string()),
         per_cycle,
         phases,
+        elsewhere,
         looked.crates(),
         outcome.compared,
         outcome.agreed,
@@ -418,13 +437,24 @@ fn print(probe: &Probed) -> Vec<u32> {
     outcome.mismatches.iter().map(|tick| tick.0).collect()
 }
 
-/// The corrections after the join's own cycle: none while the two solvers agree.
+/// The first correction after the 300 ticks from the join, or `None`: none while the two
+/// solvers agree. Those of the join's own cycle, which a body moving at the full frame makes,
+/// are in the figures as `in_join_cycle` and bounded by the tests that expect few.
 fn departed(mismatches: &[u32], join: u32) -> Option<u32> {
     mismatches.iter().copied().find(|&tick| tick >= join + CYCLE)
 }
 
+/// How many corrections fell in the 300 ticks from `tick`.
+fn in_cycle_of(mismatches: &[u32], tick: u32) -> usize {
+    mismatches.iter().filter(|at| (tick..tick + CYCLE).contains(at)).count()
+}
+
 const PROBED: u32 = 12_000;
 
+/// Asserts the defect: the colours that removed bodies leave taken fill up on both ends in the
+/// second half of this run, and the contacts that find none are solved in an order that
+/// follows the broad phase's frame counter, which the client's solver starts at its join. Red
+/// once either is cured; assert `None` then.
 #[test]
 #[ignore = "a probe of minutes of ticks, in release"]
 fn thrown_joined_at_the_first_tick() {
@@ -432,6 +462,8 @@ fn thrown_joined_at_the_first_tick() {
     assert!(departed(&print(&probe), 1).is_some_and(|tick| tick > PROBED / 2));
 }
 
+/// Asserts the defect: the server's colours and free places are of throws the client never
+/// saw. Red once neither outlives a body; assert `None` then, and nothing at `join + 127`.
 #[test]
 #[ignore = "a probe of minutes of ticks, in release"]
 fn thrown_joined_later() {
@@ -451,11 +483,13 @@ fn thrown_joined_later() {
 fn thrown_joined_later_on_a_server_that_forgot() {
     let mut probe = Probed { join: 3_001, ..Probed::of(Scene::Thrown, 6_000) };
     probe.levers.rebuild = Some(Rebuild { only: Some(Side::Server), first: 3_000, every: None });
-    assert_eq!(departed(&print(&probe), 3_001), None);
+    let mismatches = print(&probe);
+    assert!(in_cycle_of(&mismatches, 3_001) <= 2);
+    assert_eq!(departed(&mismatches, 3_001), None);
 }
 
 /// The client's solver alone emptied of its past: a client that agreed departs at the next
-/// throw.
+/// throw. Asserts the defect: red once a solver's past changes no result; assert `None` then.
 #[test]
 #[ignore = "a probe of minutes of ticks, in release"]
 fn thrown_on_a_client_that_forgot() {
@@ -465,49 +499,92 @@ fn thrown_on_a_client_that_forgot() {
     assert!(departure.is_some_and(|tick| (3_060..3_300).contains(&tick)));
 }
 
-/// The levers of the thrown bodies, under the clock script's stall and the link's faults.
+/// A second set thrown while the first is up, so that the solver is never without one, and a
+/// client that joins between the throws: what to read a lever against. A lever that only
+/// makes a removed body leave nothing behind does not cure this one: the client takes the
+/// live set in key order at its join while the server holds it wherever it was put, and each
+/// next set goes to other places on the two ends for good. As it is, the client departs and
+/// stays departed, which is the defect: red once a lever makes the two solvers equal at a
+/// join or after it; assert of the first run what is asserted of the second then. The second
+/// has both ends rebuilt from the rows once a cycle.
+#[test]
+#[ignore = "a probe of minutes of ticks, in release"]
+fn thrown_over_a_set_still_up() {
+    let join = 3_390;
+    let probe = Probed { join, ..Probed::of(Scene::Overlapping, join + 2_999) };
+    let last = join + 2_700;
+    assert!(in_cycle_of(&print(&probe), last) > 10);
+    let mut rebuilt = probe;
+    rebuilt.levers.rebuild = Some(Rebuild { only: None, first: 0, every: Some(CYCLE) });
+    assert_eq!(in_cycle_of(&print(&rebuilt), last), 0);
+}
+
+/// The levers of the thrown bodies, under the clock script's stall and the link's faults:
+/// each leaves under a tenth of what the run without one has.
 #[test]
 #[ignore = "a probe of minutes of ticks, in release"]
 fn thrown_with_each_lever() {
     let link = |probe| Probed { lossless: false, clock: ClockScript::Drifting, ..probe };
     let plain = Probed::of(Scene::Thrown, PROBED);
-    print(&link(plain));
+    let without = print(&link(plain)).len();
     // One baseline after the stall's resync, and one a second.
-    print(&link(plain.with_baseline(PROBED, 600)));
-    print(&link(plain.with_baseline(60, 60)));
+    let once = link(plain.with_baseline(PROBED, 600));
+    let often = link(plain.with_baseline(60, 60));
     let mut rebuilt = link(plain);
     rebuilt.levers.rebuild = Some(Rebuild { only: None, first: 0, every: Some(CYCLE) });
-    print(&rebuilt);
+    for lever in [once, often, rebuilt] {
+        // A baseline makes the correction that takes it, at its own tick.
+        let own = print(&lever).into_iter().filter(|&tick| !is_baseline(tick)).count();
+        assert!(own * 10 < without, "{own} of {without}");
+    }
 }
 
+/// The lone capsule agrees from any join on the arena's flat floor. On uneven ground a
+/// correction leaves a difference inside the tolerance, which a flat floor damps and a slope
+/// keeps, so there it is held to milestone 4's bound for a character on static ground: fewer
+/// than ten corrections in ten minutes, the join's own cycle counted. A height changed in its
+/// last bit gives another walk within seconds, of one to three corrections in those tried.
+/// The two joins are chosen: one at 3,101 has 47, all in what is left of its cycle.
 #[test]
 #[ignore = "a probe of minutes of ticks, in release"]
 fn capsule_joined_later_and_never_home() {
     for (join, wander) in [(6_001, false), (1, true), (6_001, true)] {
         let probe = Probed { join, wander, ..Probed::of(Scene::Capsule, MEASURED) };
-        assert_eq!(departed(&print(&probe), join), None);
+        let mismatches = print(&probe);
+        assert!(in_cycle_of(&mismatches, join) <= 1);
+        assert_eq!(departed(&mismatches, join), None);
+    }
+    for join in [1, 6_001] {
+        let mut probe = Probed { join, wander: true, ..Probed::of(Scene::Capsule, MEASURED) };
+        probe.levers.uneven = true;
+        assert!(print(&probe).len() < 10);
     }
 }
 
 /// The claim on approach as it is, then with each lever: the crate woken on both ends as the
 /// claim reaches the client's solver, or remade there; a crate that cannot sleep; and the
-/// server's solver state sent with the claim.
+/// server's solver state sent with the claim. The remade crate and the state leave under half
+/// the corrections, and neither of the levers on its sleep does.
 #[test]
 #[ignore = "a probe of minutes of ticks, in release"]
 fn approach_with_each_lever() {
     let plain = Probed::of(Scene::Approach, PROBED);
-    print(&plain);
-    for touch in [Touch::Wake, Touch::Remake] {
+    let without = print(&plain).len();
+    let touched = |touch| {
         let mut touched = plain;
         touched.levers.at_phase = Some((CLAIM_APPROACH + 1, touch));
-        print(&touched);
-    }
-    print(&Probed { sleepless: true, ..plain });
-    print(&plain.with_baseline(CYCLE, CYCLE + CLAIM_APPROACH));
+        print(&touched).len()
+    };
+    assert!(touched(Touch::Wake) * 2 > without);
+    assert!(touched(Touch::Remake) * 2 < without);
+    assert!(print(&Probed { sleepless: true, ..plain }).len() * 2 > without);
+    let sent = print(&plain.with_baseline(CYCLE, CYCLE + CLAIM_APPROACH));
+    assert!(sent.into_iter().filter(|&tick| !is_baseline(tick)).count() * 2 < without);
 }
 
 /// Two players that claim one crate in one tick, in each order, and a tick apart. The client
-/// is the first player's: the second's is what it would see in the other order.
+/// is the first player's: the second's is what it would see in the other order. The last
+/// claim holds the crate on the server, and the client holds it if that claim was its own.
 #[test]
 #[ignore = "a probe of minutes of ticks, in release"]
 fn approach_claimed_by_two() {
@@ -515,7 +592,16 @@ fn approach_claimed_by_two() {
         [(PLAYER, RIVAL, 0), (RIVAL, PLAYER, 0), (PLAYER, RIVAL, 1), (RIVAL, PLAYER, 1)]
     {
         let contest = Some([(CLAIM_APPROACH, first), (CLAIM_APPROACH + apart, second)]);
-        print(&Probed { contest, ..Probed::of(Scene::Approach, 900) });
+        let probe = Probed { contest, ..Probed::of(Scene::Approach, 900) };
+        let (plan, outcome, looked) = probed(&probe);
+        println!("{}", figures(&probe, plan, &outcome, &looked));
+        // Well into the contact, and before the claim is let go.
+        let owner = |side| {
+            let at = 2 * CYCLE + 100;
+            looked.crates.iter().rev().find(|seen| seen.0 == side && seen.1 <= at)?.2
+        };
+        assert_eq!(owner(Side::Server), Some(second));
+        assert_eq!(owner(Side::Client) == Some(PLAYER), second == PLAYER);
     }
 }
 
@@ -524,7 +610,9 @@ fn approach_claimed_by_two() {
 /// lifted apart before it was removed or removed as it lay. Prints the first step at which
 /// each differs from the first solver, counted from the drop. A body put in takes the place
 /// freed last, so one removed pile turns the order of the places round and a second turns it
-/// back.
+/// back; a pile removed as it lay leaves its colours taken. The two it asserts to differ are
+/// the defect: the first is `None` once places are given out in one order whatever was
+/// removed, the last once a removed body frees its colours.
 #[test]
 #[ignore = "a probe, in release"]
 fn a_pile_after_a_pile() {
@@ -549,19 +637,23 @@ fn a_pile_after_a_pile() {
     let fresh = run(0, false);
     let differs = |piles: u32, lying: bool| {
         let other = run(piles, lying);
-        let at = fresh.iter().zip(&other).position(|(a, b)| a != b);
-        at.map_or_else(|| "null".to_string(), |step| step.to_string())
+        fresh.iter().zip(&other).position(|(a, b)| a != b)
     };
+    let [one, two, ten, lying] =
+        [differs(1, false), differs(2, false), differs(10, false), differs(10, true)];
+    let shown = |at: Option<usize>| at.map_or_else(|| "null".to_string(), |step| step.to_string());
     println!(
         concat!(
             "{{\"probe\":\"a pile after a pile\",\"after_one_lifted\":{},",
             "\"after_two_lifted\":{},\"after_ten_lifted\":{},\"after_ten_lying\":{}}}"
         ),
-        differs(1, false),
-        differs(2, false),
-        differs(10, false),
-        differs(10, true),
+        shown(one),
+        shown(two),
+        shown(ten),
+        shown(lying),
     );
+    assert!(one.is_some() && lying.is_some());
+    assert_eq!((two, ten), (None, None));
 }
 
 /// A solver on its own over a fixed floor.

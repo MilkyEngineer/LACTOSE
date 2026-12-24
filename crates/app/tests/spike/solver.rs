@@ -11,9 +11,9 @@ use std::any::Any;
 use lactose_ecs::WorldKind;
 use lactose_math::Quat;
 use lactose_physics_api::{
-    BackendCopy, BodyDesc, BodyHandle, BuiltMesh, Joint, JointHandle, MeshSurface, MeshVersion,
-    Physics, PhysicsBackend, PhysicsCommand, QueryFilter, Ray, RayHit, ShapeHit, StepInput,
-    StepOutput, setup,
+    BackendCopy, BodyDesc, BodyHandle, BuiltMesh, Joint, JointHandle, MeshSource, MeshSurface,
+    MeshVersion, Physics, PhysicsBackend, PhysicsCommand, QueryFilter, Ray, RayHit, ShapeHit,
+    StepInput, StepOutput, collision_asset, setup,
 };
 use lactose_sim::SimulationBuilder;
 
@@ -51,6 +51,9 @@ pub(super) struct Levers {
     /// At this phase of every cycle, before its step, what both ends do to each body that
     /// may sleep.
     pub(super) at_phase: Option<(u32, Touch)>,
+    /// The arena's floor is a triangle mesh with a relief of four centimetres each way, as
+    /// cooked terrain is a mesh, and not the scene's cuboid.
+    pub(super) uneven: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -161,7 +164,7 @@ impl End {
 /// The two ends of the last run built: the server's, the client's.
 static ENDS: Mutex<[Option<Arc<End>>; 2]> = Mutex::new([None, None]);
 static LEVERS: Mutex<Levers> =
-    Mutex::new(Levers { baseline: false, rebuild: None, at_phase: None });
+    Mutex::new(Levers { baseline: false, rebuild: None, at_phase: None, uneven: false });
 
 pub(super) fn pull(levers: Levers) {
     *LEVERS.lock().unwrap_or_else(PoisonError::into_inner) = levers;
@@ -187,8 +190,16 @@ pub(super) fn watch(world: &mut World) -> Result<()> {
     inner.snapshot(&mut empty)?;
     let end = Arc::new(End::default());
     let levers = *LEVERS.lock().unwrap_or_else(PoisonError::into_inner);
-    let watched =
-        Watched { inner, side, end: Arc::clone(&end), levers, empty, told: BTreeMap::new() };
+    let ground = if levers.uneven { Some(uneven_ground()?) } else { None };
+    let watched = Watched {
+        inner,
+        side,
+        end: Arc::clone(&end),
+        levers,
+        empty,
+        ground,
+        told: BTreeMap::new(),
+    };
     let physics = WorldConfig::headless().physics;
     let mut beside = SimulationBuilder::new(world.kind(), TypeTable::new())
         .setup(move |world| setup(world, Box::new(watched), physics))
@@ -201,6 +212,30 @@ pub(super) fn watch(world: &mut World) -> Result<()> {
     Ok(())
 }
 
+/// The arena's floor as 48 by 48 cells of half a metre, two triangles each, over the same
+/// square: a height of up to four centimetres each way, so that neighbouring triangles have
+/// normals of their own.
+fn uneven_ground() -> Result<Arc<dyn BuiltMesh>> {
+    const CELLS: u32 = 48;
+    let at = |index: u32| Scalar::from_u32(index) * Scalar::HALF - scalar(12.0);
+    let mut source =
+        MeshSource { vertices: Vec::new(), triangles: Vec::new(), surface: MeshSurface::default() };
+    for z in 0..=CELLS {
+        for x in 0..=CELLS {
+            let wave = (Scalar::from_u32(x) * scalar(0.9)).sin();
+            let height = wave * (Scalar::from_u32(z) * scalar(0.7)).cos() * scalar(0.04);
+            // A mesh holds no negative zero.
+            source.vertices.push(Vec3::new(at(x), height + Scalar::ZERO, at(z)));
+            if x < CELLS && z < CELLS {
+                let [v00, v01] = [z * (CELLS + 1) + x, (z + 1) * (CELLS + 1) + x];
+                source.triangles.push([v00, v01 + 1, v00 + 1]);
+                source.triangles.push([v00, v01, v01 + 1]);
+            }
+        }
+    }
+    lactose_physics_rapier::mesh_builder().build(source)
+}
+
 struct Watched {
     inner: Box<dyn PhysicsBackend>,
     side: Side,
@@ -208,6 +243,8 @@ struct Watched {
     levers: Levers,
     /// The bytes of the empty solver.
     empty: Vec<u8>,
+    /// What the floor's row is bound to in place of its own collider.
+    ground: Option<Arc<dyn BuiltMesh>>,
     told: BTreeMap<StableKey, Told>,
 }
 
@@ -225,6 +262,28 @@ impl BackendCopy for Kept {
 }
 
 impl Watched {
+    /// Whether a row of `collider` with or without a body is the floor the ground replaces.
+    fn is_ground(&self, has_body: bool, collider: Option<&Collider>) -> bool {
+        self.ground.is_some()
+            && !has_body
+            && collider.is_some_and(|c| c.shape.half_extents.x == scalar(12.0))
+    }
+
+    /// Puts a body into the solver, or the ground where the body is the arena's floor.
+    fn make(&mut self, key: StableKey, desc: &BodyDesc<'_>) -> Result<BodyHandle> {
+        match &self.ground {
+            Some(ground) if self.is_ground(desc.body.is_some(), desc.collider) => {
+                let version = MeshVersion {
+                    asset: collision_asset(REGION).id(),
+                    version: AssetVersion::from_bits(1).ok_or_else(|| invalid("a version"))?,
+                };
+                self.inner.bind_collision(key, version, MeshSurface::default(), ground)?;
+                Ok(BodyHandle::new(u32::MAX, 0))
+            }
+            _ => self.inner.create_body(key, desc),
+        }
+    }
+
     fn put(&mut self, key: StableKey, told: &Told) {
         let desc = BodyDesc {
             body: told.body,
@@ -233,7 +292,7 @@ impl Watched {
             velocity: Some(&told.velocity),
             frozen: told.frozen,
         };
-        self.inner.create_body(key, &desc).expect("a body the backend held before");
+        self.make(key, &desc).expect("a body the backend held before");
     }
 
     fn sleepers(&self) -> Vec<StableKey> {
@@ -273,7 +332,7 @@ impl Watched {
 
 impl PhysicsBackend for Watched {
     fn create_body(&mut self, key: StableKey, desc: &BodyDesc<'_>) -> Result<BodyHandle> {
-        let handle = self.inner.create_body(key, desc)?;
+        let handle = self.make(key, desc)?;
         let told = Told {
             body: desc.body,
             collider: desc.collider.copied(),
@@ -286,8 +345,12 @@ impl PhysicsBackend for Watched {
     }
 
     fn remove_body(&mut self, key: StableKey) {
-        self.told.remove(&key);
-        self.inner.remove_body(key);
+        let told = self.told.remove(&key);
+        if told.is_some_and(|told| self.is_ground(told.body.is_some(), told.collider.as_ref())) {
+            self.inner.unbind_collision(key);
+        } else {
+            self.inner.remove_body(key);
+        }
     }
 
     fn set_body(&mut self, key: StableKey, body: Option<&RigidBody>) {
