@@ -14447,6 +14447,10 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
   neither. So the drop that leaks takes the layer out of its view, releases the surface's count of
   it and lets the window go, on the main thread, as the drop that leaks nothing does, and still
   waits for nothing. The drop that leaks while a panic unwinds does the same.
+- Addendum (lane `metal-loss`, D195's addendum; 24 December 2026): *the drop that leaks keeps its
+  count of the layer.* A drawable does not keep its layer, so what was taken here unproved is false,
+  and "releases the surface's count of it" does not hold of a drop that leaks: the layer's count
+  stays leaked with the device, and the view and the window alone are let go.
 
 **D181. A scene source's region is named by its authored GUID, and its `RegionId` is the xxh64, seed zero, of the GUID's sixteen bytes; a placement is in the region of its cell, the floor of its x and of its z over the region's side in 64-bit floats; a region's spawnable set is declared by the scene source; what a region cooks to beside its baseline is a list of parts, each a module under the cook's step; and the cook refuses a region whose asset set omits an asset a resident's component names, read back through each component's reflection** (§7, §14, §15, `tools/cook`, `tools/scene-gen`, `lactose-bundle`, `lactose-asset`, `lactose-renderer`)
 - Why: D175 gave `cook-region` the baseline's format 3, the region layout and the cook's
@@ -15621,15 +15625,15 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
     there a border's worst step is the one in which regions leave, and the lane read 10.2 to
     14.0 ms for it as a walk's median and 16.4 at most, on a machine that was not idle (the
     verification row on that step). The join has no leavers, and the lane read 5.5 to 6.0 ms.
-    The cost is time to arrive. A border's regions were all drawn after ten steps and not seven, and the last of a
-    join's 24 enters 23 steps later, 0.4 s, the region the player stands in first. A region is
-    asked for a region's side of travel before it is active, 128 m here, so the delay is the
-    difference between there and not there only for a join or a jump that lands at a border,
-    and for eight steps at most for one anchor. The number counts regions and no time. It does
-    not bound a region's own rows, of which 100,000 take 198 ms: that stays with the row on a
-    step of the store. It does not bound the step in which regions leave, 11 to 15 ms at the
-    slower clock and 16.3 at most: the tick a region leaves is state, a bound there moves
-    hashes, and it is a new row's. A frame that runs two steps takes in two.
+    The cost is time to arrive. A border's regions were all drawn after ten steps and not seven, and
+    the last of a join's 24 enters 23 steps later, 0.4 s, the region the player stands in first. A
+    region is asked for a region's side of travel before it is active, 128 m here, so the delay is
+    the difference between there and not there only for a join or a jump that lands at a border, and
+    for eight steps at most for one anchor. The number counts regions and no time. It does not bound
+    a region's own rows, of which 100,000 take 198 ms: that stays with the row on a step of the
+    store. It does not bound the step in which regions leave, 11 to 15 ms at the slower clock and
+    16.3 at most: the tick a region leaves is state, a bound there moves hashes, and it is a new
+    row's. A frame that runs two steps takes in two.
   - *The diff keeps whole components.* On `region-cycle`'s section of 323,198 bytes `SetField`
     saves 30,000 where one of a transform's two fields changed and costs 21,000 where both did,
     15,325 and 2,987 compressed, beside a baseline of 7,201,214. No per-component rule is
@@ -15843,6 +15847,39 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
   `crates/platform/README.md`, "Shutdown"; `crates/rhi-api/README.md`, "Device loss".
 - Replaced: D179's "the loss leak stays whole", by its addendum; in the verification rows, "the
   backend lane held for the backends' watchdog losses" and "the next lane that edits that file".
+- Addendum (lane `metal-loss`, and the planner's ruling on what it found; 24 December 2026): *a
+  drawable does not keep its layer, so a drop that leaks keeps its count of the layer.* "What would
+  change it" named the case, and it is taken as written. On the M1 under macOS 27.2.1, with Metal's
+  API and shader validation, a present's command buffer keeps its drawable until it has ended, and a
+  drawable does not keep its layer: the layer went with the surface while a present was unended
+  (`an_unended_present_keeps_its_drawable_and_not_its_layer`; on a window, by a probe since removed,
+  0.4 ms after the surface's release with the present about 0.3 s from its end). Nothing was
+  reported, and releasing the layer ran clean in every run anyone made, the reviewers' among them:
+  the kept layer rests on Apple documenting neither what a present does with a layer that is gone
+  nor that it is safe, and not on a failure seen. So at both places the drop that leaks takes the
+  layer out of its view and lets the window go, on the main thread, and forgets its count of the
+  layer. A present left unended then ends on a live layer no view shows, as `MetalDevice::headless`
+  presents. One rule holds for both places and every layer: the client's present waits for its
+  frame's point, so a loss that leaves the frame unended leaves the present unended, and a rule that
+  kept the layer for an unended present alone would free it in tests only. The cost is the layer and
+  the drawables it pools, for each drop that leaks, beside a device leaked whole. The pool is as
+  many as were out at once, which `maximumDrawableCount` does not bound and the client's four
+  presents pending do (`ENCODERS` in `lactose-app-client`); `reviewer-gpu`'s probe at 3840 by 2160
+  read 102 MB for three, 135 MB for four and 203 MB for six, and the pool stays that size while the
+  layer lives. `lactose-rhi-vulkan`'s leak path already leaks its layer. The layer stays an observer
+  of its view's layer while that lives, which `raw-window-metal` 1.0.0 allows for (its
+  `observer.rs`: the view's layer may go first), and the lane's window cases resize and close under
+  it: the leaked layer took the view's new bounds, and the view's own layer went at the close with
+  the leaked one alive, in a process that AppKit's `NSApplicationCrashOnExceptions` ends at an
+  exception. The watchdog fails the buffers behind the failed one together: two and six of them
+  ended in error 10.00 to 10.01 s after the commit of one that failed at 5.04 to 5.10 s. Replaced,
+  for a drop that leaks: the title's "then its count of the layer" and "then the surface's count of
+  the layer is released"; "that a drawable keeps its layer"; and "about five seconds a submit".
+- `rhi-api`'s contract is amended under D196's second rule, a change to what a backend must do: no
+  drop after a loss keeps the window (`crates/rhi-api/README.md`, "Device loss", three lines). Done
+  for it: null and both device backends pass the suite in the change, this entry and its addendum
+  give the reason, and `reviewer-gpu` was at the first review. `rhi-metal` is shown to hold it.
+  `rhi-vulkan` is not, since no test loses a `VkDevice`, and the sentence says so.
 
 **D196. `rhi-api` is frozen: it froze by section 20's rule at `vulkan`'s merge, what was amended since is listed with its reason, the native Metal spike's three conflicts stay as D158 settled them, and a later amendment is made in the change that needs it under three rules** (§12.1, §20, §22, `lactose-rhi-api`, `lactose-rhi-null`, `lactose-rhi-vulkan`, `lactose-rhi-metal`)
 - Why: the milestone 2 plan's decision 5.13 and its exit's step 5 owed a planner's decision that

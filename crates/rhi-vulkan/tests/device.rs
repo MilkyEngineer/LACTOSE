@@ -1103,15 +1103,20 @@ fn a_drop_while_unwinding_with_a_submit_pending_keeps_the_messengers_sink() {
         );
         return;
     }
+    const PANIC: &str = "the test's panic, with a submit pending";
     let sink = Arc::new(Counting::default());
+    // Made before the closure, and the closure's panic held to the test's own text, so that a
+    // device or a submit refused fails by its own name and not as a sink freed.
+    let device = device(&sink);
     let unwound = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        let device = device(&sink);
+        let device = device;
         let timeline = device.create_timeline(0).expect("a timeline");
         let _encoders = held(&device, TimelinePoint { timeline, value: 1 });
         assert_eq!(Arc::strong_count(&sink), 2, "the device's count of the sink");
-        panic!("the test's panic, with a submit pending");
+        std::panic::panic_any(PANIC);
     }));
-    assert!(unwound.is_err());
+    let unwound = unwound.expect_err("the closure panics");
+    assert_eq!(unwound.downcast_ref::<&str>(), Some(&PANIC), "a panic not the test's own");
     assert_eq!(Arc::strong_count(&sink), 2, "the leaked messengers' sink was freed");
     assert_eq!(sink.count(), 0, "{:?}", sink.texts());
 }
@@ -1122,9 +1127,12 @@ fn a_drop_while_unwinding_with_a_submit_pending_keeps_the_messengers_sink() {
 #[test]
 #[ignore = "needs a Vulkan driver: cargo xtask gpu"]
 fn a_drop_while_unwinding_with_nothing_pending_destroys_everything() {
+    const PANIC: &str = "the test's panic, with nothing pending";
     let sink = Arc::new(Counting::default());
+    // As above: a device or a submit refused is not the test's own panic.
+    let device = device(&sink);
     let unwound = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        let device = device(&sink);
+        let device = device;
         let desc = SamplerDesc {
             magnify: Filter::Linear,
             minify: Filter::Linear,
@@ -1135,9 +1143,10 @@ fn a_drop_while_unwinding_with_nothing_pending_destroys_everything() {
         device.create_sampler(&desc).expect("a sampler");
         // A dispatch the run waits for: how long it runs is not the test's.
         run(&device, lagging(&device, QueueRole::Graphics, 1));
-        panic!("the test's panic, with nothing pending");
+        std::panic::panic_any(PANIC);
     }));
-    assert!(unwound.is_err());
+    let unwound = unwound.expect_err("the closure panics");
+    assert_eq!(unwound.downcast_ref::<&str>(), Some(&PANIC), "a panic not the test's own");
     assert_eq!(Arc::strong_count(&sink), 1, "the device's count of the sink was kept");
     assert_eq!(sink.count(), 0, "{:?}", sink.texts());
 }

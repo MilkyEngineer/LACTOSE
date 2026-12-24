@@ -208,7 +208,7 @@ fn a_present_lost_to_the_watchdog_stops_the_run_and_the_recovered_run_presents()
         }
     });
     for _ in 0..3 {
-        assert_eq!(run.settled(Some(E1)), "drawn");
+        run.drawn();
     }
     armed.store(true, Ordering::Release);
     assert_eq!(run.settled(Some(E1)), "drawn", "the frame whose present is lost");
@@ -223,7 +223,7 @@ fn a_present_lost_to_the_watchdog_stops_the_run_and_the_recovered_run_presents()
     assert!(run.recover(failure).is_ok(), "recovered");
     assert_eq!(run.devices.recoveries(), 1);
     for _ in 0..3 {
-        assert_eq!(run.settled(Some(E1)), "drawn", "on the new device");
+        run.drawn();
     }
     let watch = Arc::clone(run.made.borrow().watches.last().expect("a device"));
     assert_eq!(lock(&watch.answers)[..], [Presented::Shown; 3], "the new device's presents");

@@ -444,10 +444,10 @@ The crate's documentation carries this as a doctest, and `tests/consumers.rs` in
   returns: what is made from the window is made and dropped on the main thread, the old
   before the new. Where step 4's bound expires no device is made again
   (`crates/app-client/README.md`, "Recovery"). A lost Metal device whose drop leaks (D179)
-  keeps its layer in the view and its hold on the window: in a hand run on the M1 with a
-  command buffer left unended behind the failed submit, the new device was made beside the
-  lost one's layer and presented, and `run` did not return after `exit` (`docs/verification.md`,
-  the row on a lost Metal device whose drop leaks).
+  lets its window go all the same (D195): its layer leaves the view and its hold on the
+  window ends in that call, so the new device is made in a view with no layer of the lost
+  one's, and `run` returns after `exit` as it would otherwise ("Proof"). The layer is
+  leaked, and observes the view's own layer until the window closes.
 - `run` returns once `exit` has been called and the window is let go: every `Arc<Window>`
   that `MainThread::window` returned, and every clone, has been dropped. Until both hold
   it pumps events and drains calls as before, and a later `MainThread::window` gives the
@@ -707,9 +707,34 @@ destroy is caught too.
   device was made and the view holds no Metal layer, then makes the new device and its
   swapchain, one layer in the view; a present on them is shown, and no driver line is
   written. The lost device's one unended command buffer is the gated one, which the watchdog
-  ends, so its drop leaks nothing. On the M1 the loss came about 5 s after the gated submit.
-  Under a Vulkan driver the case prints its reason and returns: Vulkan's suite loses no
-  device. (`window`: `a_device_lost_on_the_window_is_made_again_on_it_and_presents`.)
+  ends, so its drop leaks nothing: its layer is released too, once the new device's is in the
+  view. On the M1 the loss came about 5 s after the gated submit. Under a Vulkan driver the
+  case prints its reason and returns: Vulkan's suite loses no device. (`window`: `a_device_lost_on_the_window_is_made_again_on_it_and_presents`.)
+- On native Metal, a device whose last drop leaks lets its window go (D195), and the pump
+  returns by itself. The layer leaves the view and is kept, leaked with the device, so that
+  a present left unended ends on a live layer. The two cases skip under a Vulkan driver, and
+  each says what it found wrong with the window's strong count, its view's layers, the
+  leaked layer and the pump in one message. Each then finds the view's own layer gone once
+  the pump has returned, though the leaked layer observes it still, and the leaked one
+  alive. Every case's child runs with AppKit's `NSApplicationCrashOnExceptions` set, so an
+  exception raised in the event loop, by an observer as by anything else, ends the child
+  where AppKit would swallow it.
+  - After a loss: as the case above, with a submit of no encoders left unended behind the
+    gated one, so that the drop leaks the device. The call finds the same counts, and the
+    new device then presents until 6.5 s after the loss, across a resize, every present
+    shown. The leaked layer takes the view's new bounds, so its observer ran, and is alive
+    at the end, by when the watchdog has ended the submit left behind, about five seconds
+    after the loss (`lactose-rhi-metal`'s README, "Loss"), and no driver line is written.
+    (`window`: `a_lost_device_that_leaks_lets_the_window_go`.)
+  - While a panic unwinds: the device is dropped by a thread that is not the main one, with
+    a gated submit pending and a present on the GPU behind a lagging clear. The layer leaves
+    the view and the window's count is what it was, the window is resized at once, and the
+    pump goes on until twice the lag has passed, with the leaked layer alive. On the M1,
+    unloaded, the layer had left within 7 ms of the present's commit, and a present waited for
+    ended 0.3 to 0.4 s after its own, so the present was unended when the layer left. Under
+    load it may not be, and the case says so and passes: the proof of what an unended present
+    keeps is `lactose-rhi-metal`'s `an_unended_present_keeps_its_drawable_and_not_its_layer`.
+    (`window`: `a_device_dropped_while_its_thread_unwinds_lets_the_window_go`.)
 - `ClientPlatform` reports `StdPlatform`'s topology and hardware threads, and enters the
   class of each thread it makes. (`integration`: `threads::`; the present class read back,
   in `opens_pumps_and_closes`.)
