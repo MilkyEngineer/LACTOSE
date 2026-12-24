@@ -1,24 +1,27 @@
 # Milestone 4 plan: Network
 
-Status: third draft, not approved and not on main. It revises the second draft (`9e64d6bd`)
-after its second review. The first review changed how criterion 1 is judged, what is claimed of
-the M1's cores, what a server owes a stranger's packets, how the transport is weighed, and
-where the claim policy is built. The second corrected the libraries' records, which are now
-read by one measure, the rules that void a run, a walker's size on the wire, and the reason the
-claim policy is not `net`'s. Written at main `a8bf5bc4`, architecture revision 3.5, on 24 December
-2026, before milestone 3's exit closes: lane `metal-loss` is in review, the four files of the
-record are not read, and steps 3 to 8 of that exit follow (`docs/plans/milestone-3.md`, section
-7). Nothing of this plan reaches main before that exit closes, and no lane starts before then.
-Where a decision rests on a figure of the record or on an answer of the exit, decision 5.12
-names it and says what the plan does on either side. This plan maps each milestone 4 criterion
-of architecture section 22, what sections 19 and 22.1 leave to milestone 4, and every
-`docs/verification.md` row that gates milestone 4, to a lane, the coordinator or the owner. It
-orders the lanes and takes the decisions that order needs. It carries architecture revision 3.6
-and proposes two `docs/decisions-log.md` entries and the verification row text that goes with
-them (section 6). Section 8 says what it could not verify. Section 9 holds what is decided and
-put in no question, and the three choices that are the owner's.
+Status: accepted, and not on main. The third draft (`9a88b68a`) was accepted after its two
+reviews, and on 24 December 2026 the owner answered its questions, each with the option the
+plan recommended (section 9). This text is that draft with the answers filled in, checked
+against main at `2337c537`, architecture revision 3.5, which holds milestone 3's record: the
+measurement commit `40a579d7`, the M1's files, and the rows read against them. It is no new
+draft. The record changed no criterion's reading. It added one lane, `bin-report`, for a
+report D194 asked of this plan, and it settled how `server-regions` is briefed (decision
+5.12). Milestone 3's exit has not closed: the nightly's id, the reviewers' verdicts and the
+owner's rulings are to come, steps 3 and 6 to 8 of `docs/plans/milestone-3.md`, section 7.
+Nothing of this plan reaches main before that exit closes, and no lane starts before then.
+Decision 5.12 says what still waits on it, and section 6 which of its lines each ruling
+changes. This plan maps each milestone 4 criterion of architecture section 22, what sections
+19 and 22.1 leave to milestone 4, and every `docs/verification.md` row that gates milestone 4,
+to a lane, the coordinator or the owner. It orders the lanes and takes the decisions that
+order needs. It carries architecture revision 3.6 and proposes two `docs/decisions-log.md`
+entries and the verification row text that goes with them (section 6). Section 8 says what it
+could not verify. Section 9 holds the owner's answers, and what the owner was told and did not
+rule on.
 
-What the tree holds at `a8bf5bc4`, read from the code:
+What the tree holds at `2337c537`, read from the code at `a8bf5bc4`. Between the two only lane
+`metal-loss` changed code, in the Metal and Vulkan backends, `lactose-platform` and the client
+binary's tests:
 
 - **Exists.** `lactose-net-api`: the staged frame, the gather, the client's `StagedState` hook's
   types. `lactose-net-host`: the quantised wire values, `Handshake`, the `Transport` trait, packet
@@ -39,8 +42,9 @@ What the tree holds at `a8bf5bc4`, read from the code:
 
 Conventions:
 
-- A verification row is cited by its line number in `docs/verification.md` at `a8bf5bc4` and by
-  its opening words, since line numbers move.
+- A verification row is cited by its line number in `docs/verification.md` at `2337c537` and by
+  its opening words, since line numbers move. The record moved none: it changed rows where
+  they stood and appended row 323.
 - A name in code font such as `net-pack` is this plan's handle for a lane (section 3).
 - Cost is counted in agent runs, as `docs/plans/milestone-3.md` counts it. An implementation lane
   is seven. `reviewer-gpu` or `reviewer-concurrency` beside the first review adds one. A third
@@ -52,7 +56,9 @@ Conventions:
   machine is available, and no date is known. "The laptop" and "the desktop" are the PCs of
   milestone 3's plan; neither reads anything here.
 - "CI" is the hosted linux-x64, windows-x64 and macos-arm64 runners. By the coordinator's record
-  on 24 December 2026, most macOS jobs of the last pushes were never given a runner.
+  on 24 December 2026, most macOS jobs of the pushes before that day were never given a runner.
+  The run at milestone 3's measurement commit was given all fifteen of its jobs (row 323), so
+  the shortage does not hold of every push, and this plan waits on no macOS runner either way.
 - "The session" is the workload of decision 5.2, "the link" its injected latency and loss, and
   "the swarm" the thirty-two simulated clients of decision 5.1.
 - "Not read, and carried to milestone N" is D197's wording for a criterion no machine at hand can
@@ -61,8 +67,8 @@ Conventions:
 ## 1. The criteria
 
 Section 22 gives milestone 4 three criteria. D153 places the networked client and the server
-binary here. Decisions 5.1 to 5.5 say how each is read, and questions 2 and 3 of section 9 put
-two of those readings to the owner.
+binary here. Decisions 5.1 to 5.5 say how each is read. Two of those readings were put to the
+owner, who took the plan's on 24 December 2026 (section 9).
 
 | # | Criterion | What proves it | Machine | File or run | Closed by |
 |---|---|---|---|---|---|
@@ -88,7 +94,9 @@ two of those readings to the owner.
 
 ## 2. The verification rows
 
-Every row whose gate names 4 at `a8bf5bc4`, and the two others this plan reads.
+Every row whose gate names 4 at `2337c537`, and the two others this plan reads. Milestone 3's
+record changed three of them. Row 298 gained its gate at 4. Rows 137 and 288 are Done at 3 on
+the M1, their laptop's readings went to 5, and each keeps a part at 4.
 
 | Row | Opening words | Owner | What closes it |
 |---|---|---|---|
@@ -112,7 +120,7 @@ Every row whose gate names 4 at `a8bf5bc4`, and the two others this plan reads.
 | 129 | Windows pack reads (D130) | The coordinator | Read at a PC's first session if one is at hand before the exit; otherwise not read, and carried to 5 |
 | 133 | The store's frame-entry rule | `client-worlds` | Read again where `lactose-net` drives relevance, by test |
 | 136 | `Server::relevance` on a background task | `server-net` | The task, the resync's reason in `ClientOutput`, and `Server::forget`, which drops the binds |
-| 137 | SILO's load call against section 5.1's 0.5 ms slice | `hold` | A region that arrives late holds the player at the border, by test; the 1 MiB half stays with the cook's bound |
+| 137 | SILO's load call against section 5.1's 0.5 ms slice | `hold`, `client-bin` | The part at 4 is a region's collision over 1 MiB, or a file in which a region arrives late for the player. A region that arrives late holds the player at the border, by test, and `net-solo` counts the holds its lap meets, which is that file. The record's longest call is 24.2 ms, and a region is asked for one region's side ahead, 32 s at the route's pace, so none is expected after the join; one reopens the decode, as the row says. The 1 MiB half stays with the cook, which refuses over it (D194) |
 | 141 | Mount cost (D136) | `session-ci` | Linux: the server binary's mount beside its stepping world on the hosted runner, a runner's figure. Windows: not read, and carried to 5 |
 | 146 | The lookup path's linearisation point (D136) | `session-ci` | As row 85 |
 | 147 | The Haswell-masked linux-x64 run of architecture mode | `session-ci` | The nightly job, its cost and its first comparison |
@@ -126,13 +134,14 @@ Every row whose gate names 4 at `a8bf5bc4`, and the two others this plan reads.
 | 169 | The frame re-simulation budget has no figure | `predict-budget` | The budget, its statistic, the derived depth and the ring's memory (decision 5.13) |
 | 192 | A pass system leaves the world hash as it found it (D152) | `net-api-m4` | The gather's half of the test |
 | 198 | `lactose-net-api`'s `GatherState` is inserted | `net-api-m4` | The crate-private newtype, its accessor and the registration test |
-| 202 | Device-lost recovery (architecture section 19) | `vk-loss`, or this plan | A lane if MoltenVK stays in the M1's gate; otherwise re-gated to 5 (decision 5.12) |
+| 202 | Device-lost recovery (architecture section 19) | `vk-loss`, or no lane | A lane if MoltenVK stays in the M1's gate. If it leaves, the row's own gate sends that loss to 5 and nothing is built (decision 5.12) |
 | 204 | The prediction world's copy of the local player | `client-worlds`, `client-bin` | The shadowing for extract and the slot table, by test and in the window test |
 | 205 | `cargo xtask boundary`'s check of what a world registers | `net-facade` | Where the client's `impl StagedState` sits |
 | 232 | A frame that waits, for a region | This plan | Re-gated to 5: no shown server with clients is built (decision 5.11) |
-| 288 | A step of the store is setup and teardown | `server-regions` | A load that enters over several steps is decided from that lane's measure |
+| 288 | A step of the store is setup and teardown | `server-regions` | The part at 4 is a region whose own rows pass a frame. A load that enters over several steps is decided from that lane's measure, beside the record's 200 ms to apply a region of 100,000 rows and 39 ms to let it go. This plan's worlds hold regions of a few hundred rows, where the row puts a frame at about 4,300 |
 | 289 | `AssetResidency::pinned` builds a hold's table | `session-ci` | As row 85 |
 | 292 | A hold is on an `AssetSet` and follows the current version | `client-worlds` | Whether `AssetResidency` gains a hold on an exact `VersionTable`, decided by the first caller |
+| 298 | A light bin's overflow has no counter | `bin-report` | The renderer's report of the bins a frame listed more than 31 lights in, beside the cull's, which D194 asks of this plan (decision 5.12) |
 | 302 | A streamed region's bodies leave the solver | `predict-budget` | Section 15.5's fourth test for one region, in the traversal |
 | 317 | What outlives a region under no budget (D194) | `server-regions` | Read on a ten-minute server with thirty-two anchors |
 | 318 | The host budget against what is no region's (D194) | `server-regions` | The server's share, set by the binary that sets the tag |
@@ -160,7 +169,7 @@ second `reviewer` briefed as decision 5.8 says, and adds one run as any second r
 
 | Lane | What it does | Needs | Proof it owes | Runs |
 |---|---|---|---|---|
-| `net-facade` | `architect`. `lactose-net`'s facade: the server end and the client end, the network thread and its staging queues, a client end its caller drives with no thread of its own, the packer and the receiver, the reliable ordered channel and its named caps, the input queue and its jitter window, the clock estimator, the UDP, loopback and impaired transports, the source of randomness as a parameter. In `lactose-net-host`: the `Transport` conformance suite, the byte form of every wire type, the handshake of decision 5.8 behind `Transport`, `JoinAccepted`'s entity, the message for a failure the server stamps, the repeat of decision 5.2, the interpolation of a phase. Decides rows 157 and 205. With `reviewer-concurrency` | The owner's answer to question 1 | Rows 156, 157, 205; the suite compiles against the loopback sketch; the three things decision 5.7 owes a later backend | 7 |
+| `net-facade` | `architect`. `lactose-net`'s facade: the server end and the client end, the network thread and its staging queues, a client end its caller drives with no thread of its own, the packer and the receiver, the reliable ordered channel and its named caps, the input queue and its jitter window, the clock estimator, the UDP, loopback and impaired transports, the source of randomness as a parameter. In `lactose-net-host`: the `Transport` conformance suite, the byte form of every wire type, the handshake of decision 5.8 behind `Transport`, `JoinAccepted`'s entity, the message for a failure the server stamps, the repeat of decision 5.2, the interpolation of a phase. Decides rows 157 and 205. With `reviewer-concurrency` | Nothing | Rows 156, 157, 205; the suite compiles against the loopback sketch; the three things decision 5.7 owes a later backend | 7 |
 | `net-transport` | The UDP transport over the standard library's socket, the loopback pair, the impaired wrapper that delays and drops by a seed, the handshake of decision 5.8 (the padded first datagram, the cookie, the connection token, the caps), the network thread. With `reviewer-concurrency` and the parsers' second reader | `net-facade` | The suite passes on three platforms; before the cookie returns a server keeps no state and sends nothing larger than it was sent; a datagram without its connection's token changes nothing; no input makes the handshake's parser panic; `net-host` freezes | 9 |
 | `net-wire` | The byte encodings and their round trips, the reliable channel with fragmentation and delivery acks under its named caps, the seeded mutation harness of decision 5.8 and the corpus CI replays. With the parsers' second reader | `net-transport` | Every type round-trips; no input makes a parser panic, in the test profile or in release, read past its datagram or allocate beyond a named cap | 8 |
 | `net-pack` | The server's sender: relevance sets, the priority accumulator, the per-client mirror, delta coding against the acknowledged tick, a claimed entity whole, the full frame of a join or a resync with its repeat and its join budget, a stamped failure, region relevance with its digest. Its first figure is the session's full frame, in bytes and in ticks to its last fragment, alone and with eight joining at once (decision 5.2). With `reviewer-concurrency`; a third round expected | `net-wire`, `net-api-m4` | Interest management and prioritisation of section 1; rows 101, 120, 159; the models' `assert_converged`, with the quantiser, over the real packer | 10 |
@@ -170,7 +179,7 @@ second `reviewer` briefed as decision 5.8 says, and adds one run as any second r
 | `server-bin` | `lactose-app-server`: the binary, its deployment parameters (the join cap, the cap for one address, the send budget, the join budget and how many clients hold it at once, the region policy), the journal on, the foreground task role taken and printed, its place in `crate-tiers.toml` and `[feature_roots]`, a short session on every pull request | `server-net`, `journal` | The binary runs the session's short form on linux-x64 in CI; the denylist holds | 7 |
 | `client-worlds` | `Client` holds the replicated world beside the prediction world, built by `build_client` from the hook, with the solver pool `session-design` decides; streaming in a client world from the tables it is sent; a failure the server stamped, fed to both worlds' `TickInput::failures` at its tick; the spike's four scenes re-based on `lactose-net`, with the spike's own packer, input task, estimator and link deleted and its scripted claim systems kept in the test; the count of corrections that follow a join or a resync (decision 5.4). With `reviewer-concurrency`; a third round expected | `net-client`, `net-input`, `session-design`; `predict-claims`' spike merged | Rows 104 (catch-up), 133, 164, 204, 292; `net-replay`'s eight replays; a stamped failure applied by both worlds with no correction | 10 |
 | `hold` | The readiness hold: `SessionEvent::Ready` in `lactose-sim`, the server's hold at a border, the client's acknowledgement once its region is loaded | `server-net`, `client-worlds`, `net-scene` | Criterion 1(a)'s `session`; rows 104 (hold), 137 | 7 |
-| `client-bin` | `lactose-app-client` connects: the network thread, both worlds through one render side, remote entities from the interpolation buffer, the blend of a correction, reconnect. `net-solo`, and the whole client that joins beside thirty-one bots (decision 5.1). With `reviewer-gpu` | `client-worlds`, `hold`; `swarm` merged | Client `app` of section 1; row 204; the reconnect path | 8 |
+| `client-bin` | `lactose-app-client` connects: the network thread, both worlds through one render side, remote entities from the interpolation buffer, the blend of a correction, reconnect. `net-solo`, with its count of the holds a lap meets, and the whole client that joins beside thirty-one bots (decision 5.1). With `reviewer-gpu` | `client-worlds`, `hold`; `swarm` merged | Client `app` of section 1; rows 137 (the count), 204; the reconnect path | 8 |
 | `predict-budget` | The ring's depth from the re-simulation budget, the slot's record, prediction over a bound collision, the tolerance's defaults, the two traversals in `net-replay`, and `measure.yml`'s legs that read their count on linux-x64 and windows-x64, a workflow change pushed alone | `client-bin`, `net-scene`, `session-ci` | Criterion 3; rows 112 (the defaults), 148, 163, 169, 302 | 7 |
 
 **Track S: CI, the session's pieces, and what waits on nothing of the network.**
@@ -182,9 +191,10 @@ second `reviewer` briefed as decision 5.8 says, and adds one run as any second r
 | `session-design` | `architect`. What `lactose-app` and `lactose-sim` gain: the journal's byte form, its writer, reader and replay driver, `Journal::services`, `SessionEvent::Ready`, `Server` with clients and `Server::forget`, `Client` with two worlds and whether they share one solver pool, how `app` computes the boundary build ID, `ErrorPolicy::MILESTONE_4`, who a returning player is (decision 5.8) | `net-facade` | The facade; the decision text for rows 104, 109, 116 and for the pool | 6 |
 | `journal` | `Journal::services` and the physics snapshot's byte form, the journal's bytes, the writer on the IO pool, the reader, the replay driver in `lactose-app`, `cargo xtask session replay`. Crosses four crates; a third round expected | `session-design` | Row 116; criterion 2's test in process | 9 |
 | `save-paths` | The disk-full and corrupt-save paths in `lactose-app`'s policy, and what a damaged section binds | `journal` | Section 19's two paths; rows 44, 160 (2) | 7 |
-| `server-regions` | A server with thirty-two scripted anchors in the headless binary: what a resident region and a step that takes one in or lets one go cost it, the server's two budget numbers, the host budget's share, and the bound of decision 5.10 if its figure asks for one. A third round expected if the bound is built | `save-paths` merged | Rows 288, 317, 318, 319, 321; result file `server-regions` | 9 |
+| `server-regions` | A server with thirty-two scripted anchors in the headless binary: what a resident region and a step that takes one in or lets one go cost it, the server's two budget numbers, the host budget's share, and the bound of decision 5.10 if its figure asks for one. The measure tool cuts `--out`'s directory and the build's target directory from what a file quotes. A third round expected if the bound is built | `save-paths` merged | Rows 288, 317, 318, 319, 321; result file `server-regions`, which no hand edits | 9 |
 | `net-scene` | `game-sim`: a player's character moved by its input over the terrain's collision, in the walk's form, and a dynamic capsule for the solo traversal (decision 5.4); a session applier that spawns the crowd once, gives each join a character and takes it away at the leave; the seeded routes the swarm and the traversals walk | Nothing | A recorded test of thirty-two characters walking their routes, joining and leaving; the routes cross every border of `walkers` | 7 |
 | `predict-claims` | A spike that names what makes a client's solver history depart and reads the claimed body's sleep state, with a result file. Then the planner's decision: the lever of row 113, the sleep-state rule, and the claim policy's rules and the crate that declares it (decision 5.11). It builds nothing. Off every criterion's chain | Nothing | Rows 113 and 114, their decisions; the text of the claim policy's row | 10 |
+| `bin-report` | `lactose-renderer`'s report of a light bin's overflow, which D194 asks of this plan: a counter the binning adds to atomically for each bin it lists more than 31 lights in, and a word of the region's report buffer beside the cull's counts, read where the cull's report is read (`crates/renderer/README.md`). Small, with `reviewer-gpu`. Off every criterion's chain (decision 5.12) | Nothing | Row 298: the device test of forty lights over one bin reports that bin, a frame of 31 reports none, and a frame under `scene-500k`'s 256 lights reports what its bin table read back counts. The M1's gate and CI's lavapipe | 6 |
 | `swarm` | `tools/swarm`, package `lactose-swarm`, a leaf: the bots of decision 5.1 with their scripted resync, failure report and change of pace, `cargo xtask measure net-32`, and a reader of a process's performance-core time and of its runnable time in `lactose-task`'s `measure` module, since a leaf forbids `unsafe`; the server binary reads it once a tick under the measurement (decision 5.2). Its first figure is a bot's cost for a datagram | `net-client`, `net-input`, `net-scene`, `server-bin` | Criteria 1(b) and 1(c) in short form on the M1 under load; row 99's span; the two figures that void a run, printed; a tick's runnable time shown to rise by a scripted pause and to stay low without one | 7 |
 | `session-ci` | The nightly's `session` jobs, record on linux-x64 and replay on linux-arm64; the Haswell-masked run, nightly, over the baseline of the recording tests; `measure.yml`'s legs for the server's x86 figures. A workflow change, pushed alone | `sour-arch`, `journal`, `server-bin`, `swarm` | Criterion 2 across machines; row 147; rows 85, 141, 146, 289 as a runner's figures | 7 |
 | `vk-loss` | D195's lane for a `VkDevice` lost under MoltenVK, with `reviewer-gpu`. Only if MoltenVK stays in the M1's gate | Milestone 3's exit, step 8 | Row 202 | 8 |
@@ -194,20 +204,26 @@ second `reviewer` briefed as decision 5.8 says, and adds one run as any second r
 | Track | Lanes, in order | Runs |
 |---|---|---|
 | N | `net-facade`, `net-transport`, `net-wire`, `net-pack`, `net-client`, `net-input`, `server-net`, `server-bin`, `client-worlds`, `hold`, `client-bin`, `predict-budget` | 97 |
-| S | `sour-arch`, `net-api-m4`, `session-design`, `journal`, `save-paths`, `server-regions`, `net-scene`, `predict-claims`, `swarm`, `session-ci` | 74 |
+| S | `sour-arch`, `net-api-m4`, `session-design`, `journal`, `save-paths`, `server-regions`, `net-scene`, `predict-claims`, `bin-report`, `swarm`, `session-ci` | 80 |
 | S, conditional | `vk-loss` | 8 |
 
-The floor is 171 runs, and 179 with `vk-loss`. Milestone 2 spent about 2.3 times its plan's
-floor, which makes this plan expect about 390, and about 410 with `vk-loss`. The first draft's
-floor was 178. The first review took seven runs out of `predict-claims` and folded `haswell`
-into `session-ci`, and put in a second reader for two lanes' parsers and `reviewer-concurrency`
-for `client-worlds`. The second review moved no run. The join budget is in `net-pack`'s scope
-from the start (decision 5.2), and by the plan's count that is no run: it is a rate and a count
-in the packer's schedule, inside a lane already sized at ten.
+The floor is 177 runs, and 185 with `vk-loss`. Milestone 2 spent about 2.3 times its plan's
+floor, which makes this plan expect about 410, and about 430 with `vk-loss`. The owner was told
+171 and about 390 on 24 December 2026, the third draft's figures. The six runs since are
+`bin-report`, which the check against milestone 3's record brought (decision 5.12), and the
+owner has not been told of them. The first draft's floor was 178. The first review took seven
+runs out of `predict-claims` and folded `haswell` into `session-ci`, and put in a second reader
+for two lanes' parsers and `reviewer-concurrency` for `client-worlds`. The second review moved
+no run. The join budget is in `net-pack`'s scope from the start (decision 5.2), and by the
+plan's count that is no run: it is a rate and a count in the packer's schedule, inside a lane
+already sized at ten.
 
 The longest chain is track N itself. Criterion 1's timing is read after `server-bin`, 65 runs
 in, once `swarm` has merged on track S. Criterion 3 is read at the track's end. Track S reaches
-`swarm` after its run 60, so neither track waits long for the other.
+`swarm` after its run 66, so neither track waits long for the other. `bin-report` sits before
+`swarm` for that reason. Without it track S would reach `swarm` five runs before `server-bin`
+merges and wait there. So five of the lane's six runs fill a wait, `swarm` merges one run
+later than it would, and `client-bin`, which needs it, starts no later.
 
 **`net-facade` is one facade and not two.** The wire's bytes and the crate's surface are decided
 together, because the packer's delta baseline, the ack field and the reliable channel are one
@@ -240,7 +256,10 @@ dropping it re-gates that sentence. `server-regions` cannot be moved by re-gatin
 world for longer than a recorded session", and `net-32` admits thirty-two players for ten
 minutes. Moving those rows to milestone 5 overrides the rows' own conditions, and D199 would
 have to say that it does: the server of `net-32` then runs on one anchor's budget numbers with
-its regions unmeasured. This plan keeps all three.
+its regions unmeasured. The owner was asked on 24 December 2026, with the floor and the
+expected runs, and chose the full plan: all three stay. `bin-report` is a fourth lane on no
+criterion's chain and came after that answer. Decision 5.12 gives its reason and what dropping
+it would change.
 
 **Rules that bind every lane.**
 
@@ -255,6 +274,16 @@ its regions unmeasured. This plan keeps all three.
   track N that adds a measurement, `client-worlds` for `net-replay` and `client-bin` for
   `net-solo`, says so in its brief, and the coordinator holds one of the two if both tracks
   would be in that directory.
+- A lane that changes a GPU crate or a window test runs the M1's gate before its merge, as
+  milestone 3's lanes did (`docs/plans/milestone-3.md`, section 3): `bin-report`, `client-bin`,
+  and `vk-loss` if it runs. The gate is the Metal step and whichever Vulkan drivers milestone
+  3's exit leaves in it (decision 5.12). Its runs hold the session's GPU lock and never overlap
+  a window test.
+- A result file quotes no path of the machine that wrote it. The tool cuts them, and milestone
+  3's record still had two directories cut by hand after the run, `--out`'s and the build's
+  target directory (`docs/results/README.md`). `server-regions`, the first lane of this plan to
+  add a measurement, has the tool cut both, so no file of this plan's quiet window is edited
+  after its run.
 - A system that writes hashed state is declared in a library and runs in a recorded test (D152).
   A new recording test joins `[harness]`'s list in the merge that brings it.
 - `lactose-net` is outside the boundary, forbids `unsafe`, and is in `crate-tiers.toml` already.
@@ -279,12 +308,14 @@ its regions unmeasured. This plan keeps all three.
 | The hosted linux-arm64 runner | The pull request's aarch64 leg and the nightly's replay of the journal. A standard runner for public repositories, by the host's reference page (section 8) | A timing. That its job builds is shown by its first run and by nothing before it |
 
 The M1's quiet window runs once, on a measurement commit named as D165 names one. It holds every
-lane that changes a measured input: all of track N, `server-regions`, `net-scene` and `swarm`.
+lane that changes a measured input: all of track N, `server-regions`, `net-scene`, `swarm`, and
+`bin-report`, whose report is in the whole client's frame. Its row is written as milestone 3's
+is, row 323.
 
 | Measurement | Workload | Read against |
 |---|---|---|
 | `net-32` | The session: the server binary on `walkers`, the swarm's thirty-two bots, the link, ten minutes, each bot leaving and joining again at least three times, and once each asking for a resync, reporting an asset failure and shifting its pace. Records each tick and its spans (inputs and sessions, the step, the gather, the hand-off), which ticks applied a join or a leave, the server's runnable time over each tick, each join's time, the packer's send intervals, each bot's lateness, both processes' CPU time and the swarm's on performance cores, and each process's task role and thread count. Then five minutes with thirty-one bots and one whole client on the null device | Criterion 1(b): P99 of the tick under 16 ms, and every tick that applied a join or a leave under 16 ms, with the one repeat decision 5.2 allows. The plan's hold: P99 of the tick less its step under 9 ms. Criterion 1(c): the longest join under 2 s, the whole client's among them. Recorded: the maximum, each tick over 16 ms with its spans, the same session with one bot that never leaves, and the tick beside the whole client, held to nothing |
-| `net-solo` | The server binary and one whole client on the null device, the link in the client's transport, the region policy of decision 5.2, the traversal for ten minutes, three runs for each of the two characters. Ten joins of the whole client | Criterion 3: fewer than ten corrections in each run. Criterion 1(c): the longest join under 2 s |
+| `net-solo` | The server binary and one whole client on the null device, the link in the client's transport, the region policy of decision 5.2, the traversal for ten minutes, three runs for each of the two characters. Ten joins of the whole client. Records the holds each lap met and the longest | Criterion 3: fewer than ten corrections in each run. Criterion 1(c): the longest join under 2 s. Row 137: a hold after the join is a region that arrived late, recorded and held to nothing here |
 | `net-replay` | In one process over the loopback pair under the link: `spike-net`'s eight replays re-based on `lactose-net`, and the two traversals on the server's clock and under the clock script | Criterion 3's bound for the traversals. The baseline `docs/results/spike-net-apple-m1-2026-11-16.md` at `8941997` for the eight |
 | `server-regions` | The headless binary with thirty-two scripted anchors walking `field-500k` apart and together, ten minutes, no network | Decision 5.10's figure; the server's two budget numbers |
 
@@ -517,10 +548,11 @@ for about 0.7 s, and about 1.1 Mbit/s with four. A host whose line carries less 
 budget, and a join then takes longer in proportion. The 2 s is read at the defaults, and a new
 row carries what a home line bears.
 
-What would change it: a network's part between 6 and 9 ms, which goes to the owner with its
-spans before the exit and not at it; a join over one and a half seconds in `net-32`, which is
-reported the same way; a runnable time that does not move with a scripted pause, which drops
-the exception for a held tick; the owner's answer to question 2.
+The two readings of the tick, and the repeat a held tick may earn, are the owner's answer of
+24 December 2026 (section 9). What would change the rest: a network's part between 6 and 9 ms,
+which goes to the owner with its spans before the exit and not at it; a join over one and a
+half seconds in `net-32`, which is reported the same way; a runnable time that does not move
+with a scripted pause, which drops the exception for a held tick.
 
 ### 5.3 Criterion 2: the recording
 
@@ -590,10 +622,11 @@ touched nor released.
 transport. `net-replay` reads it in one process, where the count is a function of the seeds and
 is the same number on every platform, which is how its x86 half is read without an x86 machine.
 
-What would change it: the owner's answer to question 3; a count at or over ten for the dynamic
-capsule alone, which is a finding about the solver's history in the prediction world (row 113)
-and brings that lever's build into milestone 4; a count at or over ten for the kinematic
-character, which the exit reports as it finds it.
+That both characters are held is the owner's answer of 24 December 2026 (section 9). What
+would change the rest: a count at or over ten for the dynamic capsule alone, which is a finding
+about the solver's history in the prediction world (row 113) and brings that lever's build
+into milestone 4; a count at or over ten for the kinematic character, which the exit reports
+as it finds it.
 
 ### 5.5 Machines: what is read, and what is carried
 
@@ -720,16 +753,17 @@ needed. A year in which that record moved sixteen times is the reason not to cho
 ahead.
 
 **So the transport is the engine's own, over UDP and unencrypted, and an encrypted session is
-never the engine's own protocol.** The recommendation stands and what carries it has changed.
-It no longer rests on either library's record. It rests on nothing being exposed at this
-milestone, on the seam, and on the cost now: five or ten runs, twelve or forty crates, and for
-QUIC a C toolchain for every target of the cross lint. `lactose-net` implements `Transport`
-over the standard library's socket, on the network thread. `lactose-net-host` already holds
-the model: datagrams of at most 1,200 bytes, a packet sequence, an ack field, a ring from
-packets to entities. It adds `hmac` and no `unsafe`, and `lactose-net` stays out of section
-21's table. When a session is encrypted, it is by a library reviewed outside this project,
-chosen then, as a second backend. Until then the engine's own transport is for players a host
-trusts, and decision 5.8's row holds every build on the owner's machines.
+never the engine's own protocol.** The owner chose it on 24 December 2026, with the two
+libraries and their costs beside it (section 9). It does not rest on either library's record.
+It rests on nothing being exposed at this milestone, on the seam, and on the cost now: five or
+ten runs, twelve or forty crates, and for QUIC a C toolchain for every target of the cross
+lint. `lactose-net` implements `Transport` over the standard library's socket, on the network
+thread. `lactose-net-host` already holds the model: datagrams of at most 1,200 bytes, a packet
+sequence, an ack field, a ring from packets to entities. It adds `hmac` and no `unsafe`, and
+`lactose-net` stays out of section 21's table. When a session is encrypted, it is by a library
+reviewed outside this project, chosen then, as a second backend. Until then the engine's own
+transport is for players a host trusts, and decision 5.8's row holds every build on the
+owner's machines.
 
 That backend is an addition and no second build, because of where the seam is.
 `lactose-net-host`'s `Transport` already carries connection identity, events and disconnect
@@ -741,8 +775,8 @@ same conformance suite and nothing above it is built again.
 
 It rules out a C or C++ library behind FFI, which would add `lactose-net` to section 21.
 
-What would change it: the owner's answer to question 1; a build that is to leave the owner's
-machines, which brings the encrypted backend's choice due; the owner knowing now that strangers
+What would change it: a build that is to leave the owner's machines, which brings the
+encrypted backend's choice due; the owner knowing, before `net-facade` starts, that strangers
 will join a server. QUIC now is about 27 runs for the transport and the wire, and the engine's
 own with a backend after it is about 29 to 32, so on that knowledge QUIC now is no dearer.
 
@@ -807,7 +841,8 @@ client that cheats within its inputs beyond the server's authority over the simu
 row holds these open, decided before a build leaves the owner's machines. No document states a
 guard as met until it is.
 
-What would change it: the owner's answer to question 1.
+What would change it: an encrypted backend, which moves the token and the key out of the
+clear and leaves the rest of the row open.
 
 ### 5.9 The journal and the hold
 
@@ -837,9 +872,16 @@ Over 4 ms, a tick lets go of at most one region, as a step takes in one (D194), 
 `RegionId`. That is inside the boundary and moves every recorded stream that unloads two regions
 in a tick, so the lane merges alone.
 
-What would change it: `region-cycle`'s file of milestone 3's record showing an unload that
-costs under a millisecond for its 100,000 rows, which makes the bound unlikely and lets the lane
-be briefed at seven runs.
+The third draft would have briefed the lane at seven runs if milestone 3's record showed an
+unload under a millisecond for `region-cycle`'s region of 100,000 rows. The record has read it
+(`docs/results/region-cycle-apple-m1-2026-12-24.md`, row 288): the step that lets that region
+go takes 39.2 ms at the median and 47.0 ms at the worst, and the step that applies it 200 ms.
+So the bound stays in the lane's scope and the lane is briefed at nine runs, as section 3
+counts it. That figure is one region's, on a headless world with one anchor. The figure that
+decides, six regions of `field-500k` on a server, is still the lane's own.
+
+What would change it: the lane's figure at or under 4 ms, which closes row 321 with no bound
+and saves the third round.
 
 ### 5.11 What is cut, and what is re-gated
 
@@ -880,16 +922,48 @@ be briefed at seven runs.
   despawn or region move.
 - **No facade is planned for milestone 5's crates.**
 
-### 5.12 What waits on milestone 3's exit
+### 5.12 What milestone 3's record settled, and what waits on its exit
+
+The record is on main at `2337c537`: `scene-500k`, `scene-frame`, `region-cycle` and `memory-m3`
+on the M1 at the measurement commit `40a579d7`, and the rows read against them. It changed this
+plan in four places and no criterion's reading in any.
+
+- **A region's unload is read, and `server-regions` is briefed at nine runs** (decision 5.10).
+- **The renderer's report of a light bin's overflow is a lane, `bin-report`.** D194 says that
+  under 256 lights a bin held up to 160 where it keeps 31, "so the next plan asks the renderer
+  for a report of a bin's overflow". The record read the same counts again: 2,496, 8 and 2,496
+  bins past 31 at `scene-500k`'s three stations. So row 298 is gated 4, and
+  `crates/renderer/README.md` lists the report as not built and asked of this plan. The third
+  draft did not carry it, since the row's gate then named 3. It is a counter the binning adds
+  to and a word of the region's report: a small lane with `reviewer-gpu`, six runs. No
+  criterion of milestone 4 reads it, and this milestone's own frames cannot pass a bin, since
+  `walkers` holds sixteen lights. The reason to build it is D194's, of 23 December 2026, and
+  nothing since has changed it: a frame may be handed 256 lights, a bin lights its pixels by
+  the first 31, and nothing tells the caller. The alternative is to carry the report to
+  milestone 5, which saves the six runs and replaces D194's sentence, the row's gate and the
+  README's. Section 6 gives that text. This plan builds it. What would change it: the owner
+  holding the plan to the 171 runs they were told.
+- **Rows 137 and 288 keep a part at 4,** and section 2 says which lane holds each. The record
+  put the load call of a region's collision at 24.2 ms at the most, longer than a frame, on a
+  `Background` worker. No tick waits on it. It delays its own region, so `net-solo` counts the
+  holds a lap meets.
+- **The laptop's readings went to milestone 5** in rows 137, 139, 269, 286, 288, 291 and 301
+  (D197). None was this plan's. Row 286 also names the first lane whose scene fills a pool
+  with two contents, if that comes first. No lane of this plan does: each of its worlds runs
+  one content, `walkers` or `field-500k`. Row 139 sends a zstd pack and a loop that cancels
+  loads to milestone 5 as well, and this plan asks neither of any lane.
+
+What still waits on that exit:
 
 | What | Where | On one side | On the other |
 |---|---|---|---|
-| Whether MoltenVK stays in the M1's gate | The exit's step 8 | It stays: `vk-loss` runs, eight runs, last on track S | It leaves: row 202 is re-gated to 5 and no lane is built |
-| A region's unload | `region-cycle`'s file of the record | Under a millisecond for its 100,000 rows: decision 5.10's bound is unlikely, and `server-regions` is briefed at seven runs | Otherwise it is briefed at nine, with the bound in its scope |
-| A criterion ruled "not met" with another lane | The exit's step 7 | That lane runs first, on the track its crate is on | Nothing |
+| Whether MoltenVK leaves the M1's gate | The exit's step 8, not asked yet (row 270) | It stays: `vk-loss` runs, eight runs, last on track S, and the floor is 185 | It leaves: no lane is built, the floor is 177, and row 202's part at 4 lapses by its own words |
+| Whether KosmicKrisp leaves the M1's gate | The same question | It stays: the gate of `bin-report`, `client-bin` and `vk-loss` runs its step | It leaves: that step is not run. No line of this plan changes |
+| A criterion ruled "not met" with another lane | The exit's steps 6 and 7 | That lane runs first, on the track its crate is on, and its runs are added there | Nothing |
+| A ruling recorded as a decision before this plan's two | The exit's steps 7 and 8 | It takes D198, and this plan's entries move up by one | Nothing |
 
-No other decision of this plan reads the record. Its four files are of the GPU scene, the
-picture, a region's cycle and memory, and this milestone's server draws nothing.
+Section 6 lists the lines each of these changes. No lane starts before the exit closes, so
+none starts on a side a ruling then reverses.
 
 ### 5.13 The ring's depth
 
@@ -915,12 +989,41 @@ first on its track because every later lane merges under it.
 
 ## 6. Text for the coordinator (exact)
 
-Every OLD below occurs exactly once in its file at `a8bf5bc4`. Revision 3.6's entry is D198 and
-the plan's is D199. Only section 6 cites either number. If another decision is applied first,
-each moves up by one. All of it is documents. It is applied at the owner's approval of this
-plan, in one step, with the owner's three answers, and after milestone 3's exit has closed.
-The texts are written for the recommended answers. Where another answer changes a text, the
-change is given beside it.
+Every OLD below occurs exactly once in its file at `2337c537`, and no NEW is in that tree.
+Revision 3.6's entry is D198 and the plan's is D199, the next two free numbers there. All of it
+is documents. It is applied in one step, after milestone 3's exit has closed. The owner's four
+answers of 24 December 2026 are written in: each took the plan's recommendation, so the texts
+the third draft gave for the other answers are gone.
+
+**What would still change these texts.** Four things, all of milestone 3's exit, and one of
+this plan's own.
+
+- *A decision recorded before these two.* A restatement at the exit's step 7, or the ruling of
+  step 8, may be entered in the decisions log first. It takes D198 and each of these moves up
+  by one. The numbers then change in the two entries' titles, in D198's "writes in D199" and
+  D199's "beyond D198's amendments", in the NEW of the status, of sections 8.3 and 9.1, of
+  section 22, twice, and of the table's row 5, and in every row text below that cites D199.
+  Outside section 6 this plan names D199 in sections 3 and 9, and D198 in decision 5.12.
+- *An amendment of the architecture by that exit.* Three OLD blocks sit in sentences a
+  restatement of a milestone 3 criterion could touch: the status's second, section 22's "the
+  row that carries each of the others." and the table's row 5. They are read again against
+  the file if the exit amends it. The other seven are in sentences that exit does not read.
+- *Whether MoltenVK leaves the M1's gate.* It changes no text of section 6 as it stands. The
+  lines of this plan that hang on it are `vk-loss`'s: row 202 in section 2; in section 3 the
+  lane's row, the order's third row, the totals' 185 and 430 and the GPU rule's "`vk-loss` if
+  it runs"; the first row of decision 5.12's table; and section 9's last sentence on what the
+  owner has not been told. If MoltenVK stays they stand and the floor is 185. If it leaves
+  they go, the floor is 177, and row 202's gate cell is replaced by the text marked "only if
+  MoltenVK leaves" below, so that no gate names 4 on a condition that failed.
+- *Whether KosmicKrisp leaves it.* No line of this plan changes. The M1's gate for
+  `bin-report`, `client-bin` and `vk-loss` runs one step fewer.
+- *The owner holding the plan to the 171 runs they were told.* `bin-report` is then carried to
+  milestone 5 and its lines go: the status's sentence on it; row 298 in section 2; in section
+  3 the lane's row, its place in the order, the totals, the chain's and the cuts' sentences on
+  it and its name in the GPU rule; its name in section 4 and in the exit's step 1; decision
+  5.12's second point; and sections 8 and 9 where they name it. The floors are 171 and 179
+  again. Three texts of D199 and row 298's gate cell change as the texts marked "only if the
+  report is carried" say, and `crates/renderer/README.md` changes one sentence.
 
 ### Architecture revision 3.6
 
@@ -1015,12 +1118,6 @@ join owes, is a row of `docs/verification.md`, decided before a build leaves the
 machines.
 ~~~
 
-If question 1 is answered with a library of the netcode kind, the first sentence names it,
-"Nothing is encrypted" becomes "A session is sealed under a key the host shares with its
-players", and the sentence on an encrypted session goes. `net-transport` is then planned again,
-at about five runs more. If it is answered with QUIC, the same holds with "under the host's
-certificate", and `net-transport` and `net-wire` are planned again, at about ten runs more.
-
 **Section 20.** OLD:
 
 ~~~
@@ -1083,14 +1180,6 @@ machine are not read in it and are carried to milestone 5, and neither is called
 runner's figures are recorded as a runner's and held to no budget.
 ~~~
 
-If question 2 is answered with every tick, "Over a ten-minute session its 99th percentile is
-held to 16 ms, and so is every tick that applies a join or a leave. One such tick" becomes
-"Every tick of a ten-minute session is held to 16 ms. One tick", and decision 5.2's exception
-reads every tick where it reads a held one. If question 3 is answered with one
-character, "once as the kinematic character and once as a dynamic capsule that rests by the
-solver's contacts" names that character alone, "for each character" goes, and the other is
-recorded and held to nothing.
-
 **Section 22, the table's row 5.** OLD:
 
 ~~~
@@ -1134,12 +1223,12 @@ rest" gains architecture mode in `sour-arch`'s merge, not here, and on the owner
 
 ```
 **D198. Architecture revision 3.6: how milestone 4's criteria are read, the transport, what a server defends and what it does not, and architecture mode's legs on a pull request** (§8.1, §8.3, §9.1, §20, §22, §22.1, `CLAUDE.md`, `docs/plans/milestone-4.md`)
-- Why: at `a8bf5bc4` section 22 gave milestone 4 three proofs and named no world, no link, no
+- Why: at `2337c537` section 22 gave milestone 4 three proofs and named no world, no link, no
   statistic for the tick, no meaning for "converged" or "a correction", and no machine. Section
   9 named no transport and said nothing of what a server is exposed to. Section 8.3 moved
   architecture mode to every pull request without saying which platforms a pull request
-  compares, while the hosted macOS runners went without machines. Milestone 4's lanes read those
-  sentences. This entry writes in D199 where it touches them.
+  compares, while hosted macOS runners were on some days given no machine. Milestone 4's lanes
+  read those sentences. This entry writes in D199 where it touches them.
   - *The marker moves with the status and section 8.1's sentence, as one unit.*
   - *Section 8.3 names a hosted linux-arm64 runner as the pull request's aarch64 leg.* The host
     offers one to public repositories as a standard runner. The job's first run is the proof
@@ -1158,7 +1247,7 @@ rest" gains architecture mode in `sour-arch`'s merge, not here, and on the owner
 ```
 **D199. The milestone 4 plan: how its criteria are read, what a simulated client is, which machine proves each, the transport, what a server defends, where the claim policy is built, the order the network is built in, and what is re-gated** (§5.1, §8.3, §9, §14, §15.5, §19, §20, §22, §22.1, `docs/plans/milestone-4.md`)
 - Why: section 22 gives milestone 4 three proofs. The Apple M1 is the only machine at hand. At
-  `a8bf5bc4` `lactose-net` and the server binary do not exist, the packer and the receiver are
+  `2337c537` `lactose-net` and the server binary do not exist, the packer and the receiver are
   models in tests, `Client` is the prediction world alone and the journal has no bytes.
   - *A simulated client is `net`'s client end with no world, and thirty-two run in a second
     process.* It sends every kind of message a client sends, by a script, and steps and predicts
@@ -1179,7 +1268,7 @@ rest" gains architecture mode in `sour-arch`'s merge, not here, and on the owner
     process's runnable time for that tick less the run's median; that figure sums over threads
     and bounds a tick's delay from above, so it can refute a pause and not prove one, and the
     repeat is the proof. A second held tick over the bound, in either run and for whatever
-    cause, is the miss. The owner's answer of <date>.
+    cause, is the miss. The owner's answer of 24 December 2026.
   - *The tick less its step is held to 9 ms, as the plan's own mark.* The session's step is
     light; 9 ms leaves a step the 7 ms of milestone 1's two budgets, which were set for eight
     performance cores. A miss of the mark with the tick under 16 ms is no miss of the criterion.
@@ -1203,7 +1292,7 @@ rest" gains architecture mode in `sour-arch`'s merge, not here, and on the owner
     criterion is held for a kinematic character in the walk's form (D190) and for a dynamic
     capsule: D1 calls it the test that determinism is doing its job, and a character placed by
     a ray asks nothing of the solver. It is read in two processes on the M1 and in a replay
-    whose count is a function of its seeds. The owner's answer of <date>.
+    whose count is a function of its seeds. The owner's answer of 24 December 2026.
   - *Milestone 4 exits on the M1's files and on CI.* The server tick and a join on x86-64 are
     not read and are carried to milestone 5; neither is called met. No step waits on a hosted
     macOS runner.
@@ -1225,7 +1314,7 @@ rest" gains architecture mode in `sour-arch`'s merge, not here, and on the owner
     `Transport` is an addition of 12 to 15 runs, chosen on that day's record; a library now
     costs 5 or 10 runs, twelve or forty crates, and for QUIC a C toolchain on every target of
     the cross lint. Were a library taken now it would be QUIC. Rules out a C library behind
-    our own FFI. The owner's answer of <date>.
+    our own FFI. The owner's answer of 24 December 2026.
   - *A server is for players its host trusts, and says what it does not defend.* It keeps no
     state before a keyed cookie returns and until then sends nothing larger than it was sent,
     holds a connection to a random token, caps its connections, and requires its parsers not
@@ -1240,6 +1329,9 @@ rest" gains architecture mode in `sour-arch`'s merge, not here, and on the owner
     re-simulated tick, sixty at most.* A depth under twenty goes to a planner's decision.
   - *A tick lets go of at most one region if the step that lets six go costs a server over
     4 ms* on the quiet M1; otherwise no bound is built.
+  - *The renderer reports a light bin's overflow.* D194 asked it of this plan, and milestone
+    3's record read bins past their 31 at every station under 256 lights. One small lane, with
+    `reviewer-gpu`. No criterion reads it, and milestone 4's own frames hold sixteen lights.
   - *The claim policy is no system of `net`'s. It is decided at milestone 4 and built at
     milestone 5.* A policy is a `#[system]`, which section 8.1 gives to a boundary crate or a
     lint-file carrier whatever it writes (D152), and `lactose-net` is neither. `ClaimedBy` is
@@ -1251,6 +1343,15 @@ rest" gains architecture mode in `sour-arch`'s merge, not here, and on the owner
     portability; the gather split from extract; lag compensation's history; region resources
     corrected in the prediction world; the build of the claim policy, the sleep-state rule and
     the solver's baseline.
+  - *The plan is built whole.* `predict-claims`, `server-regions` and `save-paths` are on no
+    criterion's chain, 26 runs of the floor, and stay: the owner's answer of 24 December 2026,
+    given the floor of 171 runs and about 390 expected. `bin-report`, which the check against
+    milestone 3's record brought after that answer, makes the floor 177.
+  - *What the owner was told and did not rule on.* Before the questions the owner was told in
+    text that the server's speed is read on the M1 alone, with its x86-64 half not measured
+    yet and carried to milestone 5, and that player profile portability, the overload ladder
+    and the build of the claim policy go to milestone 5. The owner raised no objection. They
+    are this plan's choices and no ruling of the owner's.
 - Rules out: a facade for a crate no lane of milestone 4 writes against; a criterion called met
   on a hosted runner's timing.
 - What would change it: a second machine at hand; a network's part of the tick over 6 ms; a
@@ -1260,16 +1361,36 @@ rest" gains architecture mode in `sour-arch`'s merge, not here, and on the owner
   not move with a scripted pause, which drops the held tick's exception; the dynamic capsule
   missing criterion 3's bound, which brings the solver's baseline into milestone 4.
 - Driven by: architecture section 22; D1, D124, D139, D143, D151, D152, D153, D156, D167, D174,
-  D190, D194, D197; the two reviews of the plan's drafts; the rows of
-  `docs/plans/milestone-4.md`, section 2; the owner's three answers of <date>.
+  D190, D194, D197; milestone 3's record at `40a579d7`; the two reviews of the plan's drafts;
+  the rows of `docs/plans/milestone-4.md`, section 2; the owner's four answers of 24 December
+  2026.
 - Replaced: D124's "`net`'s policy at milestone 4", by a policy that a boundary crate or the
   game declares and milestone 5 builds. Nothing of the architecture beyond D198's amendments.
 ```
 
+Only if the report is carried, three texts of that entry change. Its point on the report
+becomes:
+
+```
+  - *The renderer's report of a light bin's overflow goes to milestone 5.* D194 asked it of
+    this plan. No criterion of milestone 4 reads a light, and its own frames hold sixteen
+    where a bin keeps 31. The owner's ruling, with its date.
+```
+
+"The plan is built whole" ends at "about 390 expected." And "Replaced" gains:
+
+```
+  D194's "the next plan asks the renderer for a report of a bin's overflow", by the milestone
+  5 plan's.
+```
+
 ### Verification rows
 
-New rows are appended to the table that holds row 321. Every other row of section 2 changes
-when its lane merges.
+New rows are appended after row 323, the table's last at `2337c537`. Every other row of section
+2 changes when its lane merges. The seven gate cells replaced in the first block are of rows
+the record left as they were. Of the two conditional blocks after it, row 202's cell is as
+D195 left it, and row 298's is the cell the record wrote, which that block's text is written
+against.
 
 ~~~
 --- new row ---
@@ -1321,6 +1442,23 @@ when its lane merges.
 4 (the rule, by the planner's decision after `predict-claims`' spike, with the claim policy's rules); 5 (the build, re-gated by D199)
 ~~~
 
+Only if MoltenVK leaves the M1's gate at milestone 3's exit:
+
+~~~
+--- the row "Device-lost recovery (architecture section 19)": replace its gate cell ---
+5 (the figure on other Apple GPUs; and a `VkDevice` lost, the wait after it and the drop, on the first driver a test can lose one on: MoltenVK left the M1's gate at milestone 3's exit, so no lane of milestone 4 builds them, D195)
+~~~
+
+Only if the report is carried:
+
+~~~
+--- the row "A light bin's overflow has no counter": replace its gate cell ---
+3. **Done** (the counts); 5 (the renderer's report of a bin's overflow. Re-gated from 4 by D199: D194 asked it of the milestone 4 plan, whose frames hold sixteen lights where a bin keeps 31; or with the first content that hands a frame more than 31 lights within one bin's reach, if that comes first)
+~~~
+
+`crates/renderer/README.md`'s "the next plan asks for the report" then becomes "the milestone
+5 plan asks for the report", with D199 beside its D194.
+
 ### Other text
 
 `crates/app/README.md`, `crates/net-host/README.md`, `crates/net-api/README.md`,
@@ -1328,16 +1466,18 @@ when its lane merges.
 what this plan gives a lane. Each sentence changes in that lane's merge and not here.
 `crates/presentation/README.md` and `crates/anim/README.md` name the interpolation of a remote
 phase as `lactose-net-host`'s for milestone 4: `net-facade` shapes it and `client-bin` shows it.
+`crates/renderer/README.md` lists a count of the bins that overflowed as not built, and its
+sentence changes in `bin-report`'s merge.
 
 ## 7. The exit
 
 Milestone 4 exits when these have happened, in this order.
 
 1. A measurement commit exists, named as D165 names one, and holds every lane of track N,
-   `server-regions`, `net-scene` and `swarm`. The M1's quiet window has run on it, and `net-32`,
-   `net-solo`, `net-replay` and `server-regions` are on main for the M1, each from a run that
-   section 4 does not void, or with the verdict section 4 gives where no run is a reading.
-   Every void run's figures are in its file.
+   `server-regions`, `net-scene`, `bin-report` and `swarm`. The M1's quiet window has run on it,
+   and `net-32`, `net-solo`, `net-replay` and `server-regions` are on main for the M1, each from
+   a run that section 4 does not void, or with the verdict section 4 gives where no run is a
+   reading. Every void run's figures are in its file.
 2. Every queue of section 3 has drained, so section 22's delivers are on main, and the spike's
    own packer, input task, estimator and link are gone from the tree.
 3. A push at or after the measurement commit has a green `sour (architecture)` over linux-x64,
@@ -1371,6 +1511,22 @@ Milestone 4 exits when these have happened, in this order.
 
 - This plan ran nothing and built nothing. Every figure in it is a row's, a result file's, a
   decision entry's, a size the code asserts, or a public page's.
+- The check against main at `2337c537` ran nothing either. It read the fourteen rows the record
+  changed in `docs/verification.md` and the row it appended, the two addenda of the decisions
+  log, `docs/results/README.md`, and `region-cycle`'s file for the unload. The record's other
+  files were read only through the figures those rows quote.
+- What milestone 3's exit still decides. Its reviewers' verdicts, the owner's rulings on them
+  and the ruling on the M1's gate are not in the tree. Decision 5.12 and section 6 say what each
+  would change here, and nothing else of this plan was shown to depend on them.
+- That `bin-report` is six runs. `crates/renderer/README.md` prices the report at a counter and
+  a word. Nobody has written the atomic add in the binning's stage, and what it asks of each
+  backend's barriers is `reviewer-gpu`'s to find.
+- That a frame of milestone 4 hands the renderer sixteen lights. The count is `LIGHTS` in
+  `game/game-sim/src/walk.rs`. What a client with two worlds extracts was not read from a
+  frame.
+- That no hold is met after the join in `net-solo`. It follows from the record's 24.2 ms and a
+  region's side of travel at the route's pace. Nothing has measured a client's `Background`
+  workers while it predicts, or a server's under thirty-two anchors.
 - No finding of either review was shown wrong from the code or from a page. Each was read
   against the file or the page it names and stands. The second review's count of QUIC's
   advisories was read again on the project's page: eleven in 2026, five of them in full.
@@ -1424,22 +1580,44 @@ Milestone 4 exits when these have happened, in this order.
   dynamic capsule over terrain whose regions enter and leave the solver.
 - That the lap of decision 5.4 holds collision all the way round. The grid's cells and the
   walk's cell were read, and the terrain of the twelve outer cells was not walked.
-- The client's frame time, which decision 5.13 reads in `net-solo`. This plan found no file of
-  milestone 3's record that holds it.
+- The client's frame time, which decision 5.13 reads in `net-solo`. No file of milestone 3's
+  record holds it: the four read the GPU's time for a frame, the picture, a region's cycle and
+  memory.
 - That `walkers` holds thirty-two input-driven characters. `game-sim` has no player's character,
   and `net-scene` builds the first.
 - That a server steps `field-500k` for `server-regions`' measure. The plan read that scene's
   parameters and not who moves its rows.
 - The shortage of hosted macOS runners is the coordinator's record of recent pushes, in no file.
-- Of the decisions log, D194's addendum and D195 to D197 were read whole. D1, D124 and D167
-  were read at their entries, and the other entries cited at the lines that name milestone 4.
+  Row 323 records one run that was given every job, at `40a579d7`.
+- Of the decisions log, D194's addendum and D195 to D197 were read whole, and at `2337c537`
+  D195's addendum of 24 December 2026 and D194's sentence on lights. D1, D124 and D167 were
+  read at their entries, and the other entries cited at the lines that name milestone 4.
 - The sizes of section 3 are floors by the plan's rule. `net-facade` is the widest facade the
   project has asked for, and `net-pack` the lane most likely to pass ten.
 
-## 9. Questions for the owner
+## 9. The owner's answers
 
-**Decided, and in no question.** Each of these follows from a fact and not from a preference.
-The paragraph is written to be put before the questions as it stands.
+The owner answered four questions on 24 December 2026, through the coordinator, and took the
+plan's recommendation in each.
+
+| Question | The owner's answer | What it settles |
+|---|---|---|
+| Transport | "Our own, unencrypted" | Decision 5.7. The transport is the engine's own, over UDP and unencrypted. An encrypted session is a second backend from a library, decided before a build leaves the owner's machines |
+| Server tick | "Most ticks, every join" | Decision 5.2. The tick's 99th percentile is under 16 ms, and so is every tick that applies a join or a leave, with the one repeat a held tick may earn |
+| Corrections | "Both must pass" | Decision 5.4. The kinematic character and the dynamic capsule are each held to fewer than one correction a minute |
+| The plan's size | "The full plan" | Section 3. `predict-claims`, `server-regions` and `save-paths` stay. The owner was told the floor of 171 runs and about 390 expected |
+
+The first three were this plan's questions and are kept below as it wrote them. The fourth was
+put by the coordinator, on the three lanes section 3 names as on no criterion's chain. Its
+words are the coordinator's and are not in this plan.
+
+**Told, and not ruled on.** Before the questions the coordinator told the owner, in text, that
+the server's speed is read on the M1 alone, with its x86-64 half "not measured yet" and
+carried to milestone 5, and that player profile portability, the overload ladder and the claim
+policy go to milestone 5. The owner raised no objection. These are this plan's own choices,
+which the owner was told of. They are no ruling of the owner's, and D199 records them so. The
+paragraph this plan wrote for that telling is kept below. The words the owner read were the
+coordinator's.
 
 > Two things are settled in the plan and are not asked below. First, the server's speed is
 > measured on the Apple M1 only. The server will ship for Linux on Intel and AMD processors,
@@ -1454,8 +1632,14 @@ The paragraph is written to be put before the questions as it stands.
 > pick up. None of the three moves costs one of the milestone's criteria. If you disagree with
 > any of this, say so with your answers, and the plan is revised before any lane starts.
 
-Each question stands alone. The first option of each is the plan's recommendation. In question
-1 the second option is a library of the netcode kind and the third is QUIC (decision 5.7).
+**Not yet told.** Two things stand after the answers. The check against milestone 3's record
+added `bin-report`, six runs, for a report D194 asked of this plan (decision 5.12). The floor
+is 177 runs and about 410 expected, where the owner was told 171 and about 390. If the owner
+holds the plan to what they were told, the report is carried to milestone 5 by the texts
+section 6 marks. And milestone 3's exit has not yet asked whether MoltenVK and KosmicKrisp
+leave the M1's gate: `vk-loss`, eight runs, runs only if MoltenVK stays.
+
+The three questions as this plan wrote them, each answered by its first option:
 
 ```json
 {
