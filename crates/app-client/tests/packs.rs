@@ -19,6 +19,7 @@ use lactose_app::{
     CookedWorld, Draw, Game, Region, RegionScene, RenderSide, TargetIndex, WorldConfig,
     start_executor,
 };
+use lactose_app_client::reference::cull::Culled;
 use lactose_app_client::reference::{Expected, scene};
 use lactose_app_client::{
     ClientRender, ClientScene, FIXED_EXTENT, FIXED_FRACTION, LastFrame, PACKS_GAME, Play,
@@ -480,6 +481,61 @@ fn the_reduced_scene_s_lines_are_its_block_s_and_its_reference_draws_every_insta
     });
     let gone = altered(|frame| frame.regions.clear());
     assert_eq!(scene::held_to_blocks(&gone).unwrap(), 0, "no region, no instance");
+
+    // Null culls nothing, so its counts are given here: every quad is in the view, one cluster
+    // of two triangles each.
+    let counted = |alter: &dyn Fn(&mut StreamedFrame)| {
+        let mut frame = frame.clone();
+        (frame.cull.instances, frame.cull.entries, frame.cull.reserved[0]) = (64, 64, 128);
+        alter(&mut frame);
+        scene::held_to_cull(&frame, FIXED_FRACTION)
+    };
+    let whole = Culled { instances: 64, sure: 64, within: 0, clusters: 64, triangles: 128 };
+    assert_eq!(counted(&|_| {}).expect("the host's counts"), whole);
+    let refused = |why: &str, alter: &dyn Fn(&mut StreamedFrame)| {
+        let error = counted(alter).expect_err(why);
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert!(error.to_string().contains(why), "{error}");
+    };
+    for count in [0, 63, 65] {
+        let why = format!("drew {count} instances of 64");
+        refused(&why, &|frame| frame.cull.instances = count);
+    }
+    refused("wrote 63 clusters", &|frame| frame.cull.entries = 63);
+    refused("wrote 126 triangles of pipeline 0", &|frame| frame.cull.reserved[0] = 126);
+    refused("for want of room in 1 of", &|frame| frame.overflow_frames = 1);
+}
+
+/// The fixed-frame mode's copies are one pass after the frame's own work: a readback adds them to
+/// a frame's recording and changes nothing else of it, and a frame with none, or at another extent
+/// than the readback's, has no copy of theirs, the cull's counters among them.
+#[test]
+fn a_readback_adds_its_copies_to_a_frame_and_nothing_else() {
+    let regions = regions("packs_readback");
+    let recorded = |readback| {
+        let mut alone = Alone::new(&ClientScene::PACKS, readback);
+        for region in &regions {
+            alone.admit(region).expect("admitted");
+        }
+        for _ in 0..3 {
+            assert!(alone.frame());
+        }
+        let work = lock(&alone.watch.work).clone();
+        assert_eq!(work.len(), 3);
+        work
+    };
+    let without = recorded(None);
+    assert_eq!(recorded(Some(FIXED_EXTENT)), without, "a readback at another extent");
+    let mut with = recorded(Some(E1));
+    for (frame, without) in with.iter_mut().zip(&without) {
+        let added: Vec<_> = frame.split_off(without.len());
+        assert_eq!(frame, without);
+        let labels = added.iter().map(|work| match work {
+            Work::Copy(to, _) => to.as_str(),
+            other => panic!("not a copy: {other:?}"),
+        });
+        assert_eq!(labels.collect::<Vec<_>>(), ["places", "turns", "counters"]);
+    }
 }
 
 /// What the reference does not draw it refuses, and draws no picture without it: a region with a

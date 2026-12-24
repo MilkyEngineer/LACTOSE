@@ -26,8 +26,9 @@
 //!   the same layout. Its submit is shorter, so it is no measure of what the bracket adds to a
 //!   loaded frame.
 //!
-//! After the last timed frame the renderer's own counts give the cull's high-water marks
-//! ([`marks`]).
+//! After each loop, its every frame completed, the cull's report of the last one is held to the
+//! counts of the station's checked frame ([`drew`]), and after the last loop the renderer's own
+//! counts give the cull's high-water marks ([`marks`]).
 //!
 //! The pipelines are read apart, [`the_fields_pipelines`], in a process of their own for a cold
 //! cache and another for a warm one.
@@ -46,7 +47,9 @@ use lactose_present_api::InstanceRow;
 use lactose_render_graph::{
     ColourUse, FrameDecl, FrameEdge, ImageImport, RecordedFrame, RenderPassDecl, TransientMemory,
 };
-use lactose_renderer::{InstancePlace, LightBin, MemoryReport, Pool, RegionArrival, Target};
+use lactose_renderer::{
+    CullCounts, InstancePlace, LightBin, MemoryReport, Pool, RegionArrival, Target,
+};
 #[cfg(target_os = "macos")]
 use lactose_rhi_api::ComputePipelineHandle;
 use lactose_rhi_api::{
@@ -96,8 +99,9 @@ const SETTINGS: [(&str, u32); 2] = [("unlit", 0), ("lit", LIGHTS)];
 
 /// `field-500k`'s frame through the store, timed. Asserts on counts alone: every region
 /// admitted and nothing left pending, each station's triangles and instances the host's own,
-/// the cull's verdict, a light in some bin of every lit frame and in none of the others, no
-/// overflow, no frame without a time, no pipeline made after the load, and no message.
+/// the cull's verdict, a light in some bin of every lit frame and in none of the others, the
+/// same draw at the end of each timed loop, no overflow, no frame without a time, no pipeline
+/// made after the load, and no message.
 #[test]
 #[ignore = "needs a device: cargo xtask measure scene-500k"]
 fn the_fields_frame_at_each_station() {
@@ -123,8 +127,11 @@ fn the_fields_frame_at_each_station() {
     figure("scene.moving", content.field.moving);
     figure("scene.arrival_frames", frames);
     figure("scene.carried_bytes", rig.renderer.scene_stats().carried);
+    let mut drawn = Vec::new();
     for (name, pose) in STATIONS.into_iter().zip(poses) {
-        rig = checked(&executor, rig, &content, &sets[0], name, pose);
+        let counts;
+        (rig, counts) = checked(&executor, rig, &content, &sets[0], name, pose);
+        drawn.push(counts);
     }
 
     let mut loops = Loops::start(&gpu);
@@ -135,7 +142,7 @@ fn the_fields_frame_at_each_station() {
     }
     let began = Instant::now();
     for (setting, lights) in SETTINGS {
-        for (name, pose) in STATIONS.into_iter().zip(poses) {
+        for ((name, pose), counts) in STATIONS.into_iter().zip(poses).zip(&drawn) {
             rig.lights = Some(lights_about(pose.pivot, lights));
             let (sets, mut held) = (Arc::clone(&sets), loops);
             let serial;
@@ -149,6 +156,7 @@ fn the_fields_frame_at_each_station() {
                 (rig, held, serial)
             });
             untimed += report(&format!("{name}.{setting}"), &serial);
+            drew(&mut rig, &format!("{name}.{setting}"), counts);
             let lit = rig.renderer.memory().pool(Pool::Lights).used;
             assert_eq!(lit, u64::from(lights), "{name}.{setting}: the last frame's lights");
         }
@@ -158,8 +166,6 @@ fn the_fields_frame_at_each_station() {
     (rig, floor) = loops.end(&executor, rig);
     untimed += floor;
 
-    // The last frames' report is read as the next frame opens.
-    rig.open();
     assert_eq!(rig.renderer.scene_stats().overflow_frames, 0, "within the capacities");
     marks(&rig.renderer.memory());
     rig.renderer.prepare().expect("the frame prepares");
@@ -398,7 +404,8 @@ fn arrived(
 
 /// Station `name` drawn with no light and then lit, untimed: the first frame held to the host's
 /// reference and to the field's own count of what the station draws, and the second's largest
-/// bin read. Prints both, and at the first station the plan's memory.
+/// bin read. Prints both, and at the first station the plan's memory; returns what the cull
+/// counted, the same in the two frames.
 fn checked(
     executor: &Executor,
     mut rig: Rig,
@@ -406,7 +413,7 @@ fn checked(
     rows: &[InstanceRow],
     name: &str,
     pose: Pose,
-) -> Rig {
+) -> (Rig, CullCounts) {
     let written = rows.to_vec();
     rig.lights = Some(Vec::new());
     let (back, unlit) = in_job(executor, move |ctx| {
@@ -450,7 +457,23 @@ fn checked(
     assert!(largest > 0, "{name}: a light is in some bin of a lit frame");
     figure(&format!("{name}.largest_bin"), largest);
     figure(&format!("{name}.bins_past_{}", LightBin::LIGHTS), past);
-    rig
+    (rig, lit.counts)
+}
+
+/// Holds the last frame of the loop `name` to `counts`, its station's checked frame's: a loop
+/// whose frames drew something else timed something else. The loop has returned, so each of its
+/// frames has completed and its time is taken: the open that reads the report is in no interval,
+/// and it is the one the next frame would make.
+///
+/// The timed frames alternate two sets of the moving rows a centimetre apart, the checked frame
+/// drew the first, and which the last one drew follows from how many the warm-up fitted in: on a
+/// device that draws an instance within a margin in one set alone, this fails in some runs and
+/// passes in others.
+fn drew(rig: &mut Rig, name: &str, counts: &CullCounts) {
+    rig.open();
+    let last = rig.reported.expect("a report");
+    assert_eq!(last.frame, rig.culled, "{name}: the report is the last frame's");
+    assert_eq!(last.counts, *counts, "{name}: drawn otherwise than the checked frame");
 }
 
 /// The most lights a bin of `read`'s table counts, and the bins that count more than one holds.

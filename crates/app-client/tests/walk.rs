@@ -21,6 +21,7 @@ use lactose_app::{
     CookedWorld, Draw, FrameCounts, FrameTime, PresentSide, Region, RegionScene, RenderSide,
     Rendered, Shown, Start, Submitted, TICK_PERIOD, build_shown, start_executor,
 };
+use lactose_app_client::reference::cull::{self, Culled};
 use lactose_app_client::reference::skin;
 use lactose_app_client::reference::walk::{
     self as crowd_picture, Picture, SEEN, Shown as Held, compare, picture,
@@ -593,7 +594,30 @@ fn skinned(walked: &Walked) -> LastFrame {
         let vertices = mesh.vertices.iter().zip(&mesh.skin);
         crowd.vertices.extend(vertices.map(|(vertex, skin)| skin.apply(vertex, &pose.bones)));
     }
+    count(frame, drawn(frame, &last.records, last.fraction).len() as u32);
     last
+}
+
+/// The counters of `frame` as a cull that drew `walkers` whole walkers leaves them.
+fn count(frame: &mut StreamedFrame, walkers: u32) {
+    let mesh = crowd_mesh();
+    let triangles = mesh.clusters.iter().map(|cluster| cluster.triangles).sum::<u32>();
+    frame.cull.instances = walkers;
+    frame.cull.entries = walkers * mesh.clusters.len() as u32;
+    frame.cull.reserved[mesh.parts[0].pipeline.index() as usize] = walkers * triangles;
+}
+
+/// The numbers of the characters of `frame` the cull draws, by the rule's own 32-bit floats: a
+/// device's count, but for how it rounds.
+fn drawn(frame: &StreamedFrame, records: &[SceneInstance], fraction: f32) -> Vec<usize> {
+    let mesh = crowd_mesh();
+    let switches: Vec<f32> = mesh.levels.iter().map(|level| level.switch).collect();
+    let poses = frame.crowd.iter().flat_map(|crowd| &crowd.poses);
+    let places = poses.map(|pose| records[pose.slot.expect("a slot") as usize].place);
+    let drawn = |(_, place): &(usize, InstancePlace)| {
+        frame.view.cull(place, fraction, mesh.radius, &switches).is_some()
+    };
+    places.enumerate().filter(drawn).map(|(at, _)| at).collect()
 }
 
 /// Holds `last`'s output to the host's, after `alter`.
@@ -814,7 +838,9 @@ fn the_picture_tells_a_wrong_crowd_and_a_missing_terrain() {
 /// refuses one whose output is another pose's, and each that would hold the device to too little,
 /// whose image agrees: with the ground dark, with hardly any light, with every light in the
 /// camera's cell, with lights past the display's limit, with a region without its tile, and with
-/// too few walkers.
+/// too few walkers. So is one whose cull drew a walker fewer than the host's does, or one more, or
+/// none but those the picture holds, or counted the host's walkers and wrote the clusters of one
+/// fewer or of one twice, or had no room for them, whatever the image shows.
 #[test]
 fn the_walk_s_comparison_holds_its_vertices_and_its_floors() {
     let held = |alter: &dyn Fn(&mut LastFrame)| {
@@ -829,6 +855,10 @@ fn the_walk_s_comparison_holds_its_vertices_and_its_floors() {
     }
     let walk = held(&|_| {}).expect("the host's own frame");
     assert_eq!(walk.skinned.characters, CROWD as usize);
+    println!("{:?}", walk.culled);
+    let Culled { instances, sure, within, clusters, triangles } = walk.culled;
+    assert!(walk.seen < sure as usize && instances < CROWD, "{:?}", walk.culled);
+    assert_eq!((clusters, triangles), (instances * 112, u64::from(instances) * 7_168));
     let refused = |what: &str, why: &str, alter: &dyn Fn(&mut LastFrame)| {
         let error = held(alter).expect_err(what).to_string();
         assert!(error.contains(why), "{what}: {error}");
@@ -871,7 +901,108 @@ fn the_walk_s_comparison_holds_its_vertices_and_its_floors() {
             at % 2 == 0
         });
         crowd.counts.palettes = u64::from(CROWD / 2);
+        let walkers = drawn(streamed(last), &last.records, last.fraction).len();
+        count(frame(last), walkers as u32);
     });
+    for (what, walkers) in [
+        ("a walker not drawn", sure - 1),
+        ("a walker drawn that is outside", sure + within + 1),
+        ("the picture's walkers alone", walk.seen as u32),
+        ("no walker", 0),
+    ] {
+        let why = format!(
+            "the cull drew {walkers} instances of {CROWD}, where the host's rule draws {sure} and \
+             may draw {within} more within its margin"
+        );
+        refused(what, &why, &|last| count(frame(last), walkers));
+    }
+    // The instances counted are the host's in each of these, and what was written for them not.
+    let written = |walkers: u32| {
+        move |last: &mut LastFrame| {
+            let frame = frame(last);
+            let counted = frame.cull.instances;
+            count(frame, walkers);
+            frame.cull.instances = counted;
+        }
+    };
+    let clusters = |walkers: u32| format!("the cull wrote {} clusters for its", walkers * 112);
+    let fewer = instances - 1;
+    refused("a walker counted and not written", &clusters(fewer), &written(fewer));
+    let twice = instances + 1;
+    refused("a walker counted once and written twice", &clusters(twice), &written(twice));
+    let skinned = crowd_mesh().parts[0].pipeline.index() as usize;
+    refused("a cluster's triangles left out", "triangles of pipeline", &|last| {
+        frame(last).cull.reserved[skinned] -= 64;
+    });
+    refused("a walker's triangles in another pipeline", "triangles of pipeline 0", &|last| {
+        frame(last).cull.reserved[skinned] -= 7_168;
+        frame(last).cull.reserved[0] += 7_168;
+    });
+    refused("a full entry table", "no entry for 64 triangles", &|last| {
+        frame(last).cull.unplaced[skinned] = 64;
+    });
+    refused("a frame of the run without room", "for want of room in 1 of", &|last| {
+        frame(last).overflow_frames = 1;
+    });
+}
+
+/// An instance within a margin has two outcomes, and the cull's counts are together one of them,
+/// never one's instance with the other's clusters: one at the switch between two levels is drawn
+/// at the finer or at the coarser, one at the last level's switch or at a plane is drawn or not,
+/// and one away from each has one outcome.
+#[test]
+fn an_instance_within_a_margin_is_held_to_its_two_outcomes() {
+    let last = skinned(crowd());
+    let mut mesh = Mesh::clone(&crowd_mesh());
+    // Two levels, of the walker's clusters: all but one, and that one.
+    let level = mesh.levels[0];
+    mesh.levels = vec![level, level];
+    (mesh.levels[0].switch, mesh.levels[1].switch) = (0.5, 0.25);
+    let part = mesh.parts[0];
+    mesh.parts = vec![part, part];
+    let finer = mesh.clusters.len() as u32 - 1;
+    (mesh.parts[0].clusters, mesh.parts[1].clusters) = (finer, 1);
+    let one = mesh.clusters.last().expect("a cluster").triangles;
+    let all = mesh.clusters.iter().map(|cluster| cluster.triangles).sum::<u32>() - one;
+    let radius = mesh.radius;
+    let of = crowd_mesh();
+    let mesh = UntypedHandle::new(of.id(), of.version(), mesh).downcast::<Mesh>();
+    let mesh = mesh.unwrap_or_else(|_| panic!("a mesh"));
+
+    let pipeline = part.pipeline.index() as usize;
+    let mut frame = streamed(&last).clone();
+    frame.view.eye = [0.0; 3];
+    frame.view.range = 1.0e6;
+    // The first switch is 16 metres from the eye and the second 32; every plane is behind all.
+    frame.view.lod_scale = 8.0 / radius;
+    frame.view.planes = [[0.0, 0.0, 0.0, 1.0e3]; 6];
+    let mut place = last.records[0].place;
+    place.scale = 1.0;
+    let mut held = |x: f32, plane: Option<f32>, outcome: (u32, u32, u32)| {
+        let at = RenderPosition { cell: frame.view.camera.cell, offset: [x, 0.0, 0.0] };
+        (place.previous, place.current) = (at, at);
+        frame.view.planes[0] = plane.map_or([0.0, 0.0, 0.0, 1.0e3], |d| [-1.0, 0.0, 0.0, d]);
+        (frame.cull.instances, frame.cull.entries) = (outcome.0, outcome.1);
+        frame.cull.reserved[pipeline] = outcome.2;
+        cull::held(&frame, 0.5, [Ok((place, mesh.clone()))]).ok().map(|held| held.within)
+    };
+    let (none, fine, coarse) = ((0, 0, 0), (1, finer, all), (1, 1, one));
+    // A walker's radius past the plane at `d` is outside it.
+    let edge = Some(8.0 - radius);
+    for (what, x, plane, allowed, within) in [
+        ("near", 8.0, None, vec![fine], 0),
+        ("at the first switch", 16.0, None, vec![fine, coarse], 0),
+        ("between the switches", 24.0, None, vec![coarse], 0),
+        ("at the last switch", 32.0, None, vec![coarse, none], 1),
+        ("past it", 40.0, None, vec![none], 0),
+        ("at a plane", 8.0, edge, vec![fine, none], 1),
+        ("past a plane", 9.0, edge, vec![none], 0),
+    ] {
+        for outcome in [none, fine, coarse] {
+            let expected = allowed.contains(&outcome).then_some(within);
+            assert_eq!(held(x, plane, outcome), expected, "{what}: {outcome:?}");
+        }
+    }
 }
 
 /// A line that scales a character, one that is not live and one too far off for the bound of a

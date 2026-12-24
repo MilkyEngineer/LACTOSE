@@ -24,9 +24,10 @@ use lactose_render_graph::{
     BufferImport, CopyPassDecl, FrameDecl, GraphDesc, ImageImport, RecordedFrame, RenderGraph,
 };
 use lactose_renderer::{
-    BoneTransform, CameraData, CameraLatch, FrameStats, FrameView, InstancePlace, InstanceTurn,
-    LightSet, LightStats, Opened, PlacedLight, Projection, RegionArrival, RegionStatus, Renderer,
-    RendererDesc, SceneDesc, SceneInstance, SceneStats, Shaders, SlotRun, Vertex, ViewData,
+    BoneTransform, CameraData, CameraLatch, CullCounts, FrameStats, FrameView, InstancePlace,
+    InstanceTurn, LightSet, LightStats, Opened, PlacedLight, Pool, Projection, RegionArrival,
+    RegionStatus, Renderer, RendererDesc, SceneDesc, SceneInstance, SceneStats, Shaders, SlotRun,
+    Vertex, ViewData,
 };
 use lactose_rhi_api::{
     BufferCopy, BufferDesc, BufferHandle, BufferImageCopy, BufferState, BufferUsage, Device,
@@ -111,6 +112,8 @@ struct Readback {
     skinned: Option<[BufferHandle; TARGETS]>,
     /// The vertices of that output.
     skinned_vertices: u32,
+    /// On a render side with a scene, a buffer for the cull's counters.
+    counters: Option<[BufferHandle; TARGETS]>,
     /// What each target's buffers were last copied from, `None` where the last frame that
     /// drew the target was at another extent and copied nothing.
     drawn: [Option<Copied>; TARGETS],
@@ -188,6 +191,13 @@ pub struct LastFrame {
 pub struct StreamedFrame {
     /// The view the frame latched: its camera is [`LastFrame::camera`].
     pub view: ViewData,
+    /// What the frame's cull counted: copied by the frame whose pixels [`LastFrame::pixels`]
+    /// are, from the counters its own draws were made from.
+    pub cull: CullCounts,
+    /// The frames of the run whose cull had no room for all it drew, this one among them:
+    /// `SceneStats::overflow_frames` and what [`cull`](Self::cull) says of this one, whose own
+    /// report no later frame has read.
+    pub overflow_frames: u64,
     /// What the renderer did with the frame's lights.
     pub lights: Option<LightStats>,
     /// The lights it was handed, in their keys' order.
@@ -333,8 +343,8 @@ impl Drop for Images {
             let _ = self.device.destroy_image(retired.image);
         }
         if let Some(readback) = &self.readback {
-            let skinned = readback.skinned.iter().flatten();
-            let streams = readback.records.as_flattened().iter().chain(skinned);
+            let scene = readback.skinned.iter().chain(&readback.counters).flatten();
+            let streams = readback.records.as_flattened().iter().chain(scene);
             for buffer in readback.pixels.iter().chain(streams) {
                 let _ = self.device.destroy_buffer(*buffer);
             }
@@ -363,8 +373,8 @@ impl ClientRender {
     /// lighting (`Renderer::with_g_buffer`) and the terrain registered on it, so that the
     /// render side admits and releases regions as the streaming driver's scene and lights
     /// each frame with the snapshot's lights. With `scene.rigs` each frame's characters are
-    /// posed and skinned too, and a `readback` also copies the skinning pre-pass's output. The
-    /// stages are `shaders.scene`'s.
+    /// posed and skinned too. A `readback` also copies the cull's counters, and with rigs the
+    /// skinning pre-pass's output. The stages are `shaders.scene`'s.
     ///
     /// # Errors
     ///
@@ -413,7 +423,8 @@ impl ClientRender {
                 let statics = scene.map_or(0, |scene| scene.capacities.static_instances);
                 let skinned = scene.filter(|_| rigs.is_some());
                 let skinned = skinned.map(|scene| scene.capacities.skinned_vertices);
-                Some(Readback::new(&**device, extent, instances, statics, skinned)?)
+                let culled = scene.is_some();
+                Some(Readback::new(&**device, extent, instances, statics, skinned, culled)?)
             }
             None => None,
         };
@@ -518,22 +529,31 @@ impl ClientRender {
         streams[2].resize(lines * SceneInstance::BASE_BYTES as usize, 0);
         let mut records = Readback::lines(&streams);
         let statics = records.split_off(expected.len());
-        let streamed = match &self.lights {
-            Some(_) => Some(self.streamed(readback, at, copied, statics)?),
+        let streamed = match &readback.counters {
+            Some(counters) => {
+                let mut cull = None;
+                read(&**device, counters[at], u64::from(CullCounts::BYTES), |bytes| {
+                    cull = bytes.first_chunk().map(CullCounts::from_bytes);
+                })?;
+                let cull = cull.expect("a read lends the bytes it was asked for");
+                Some(self.streamed(readback, at, copied, cull, statics)?)
+            }
             None => None,
         };
         let (extent, camera, fraction) = (readback.extent, copied.view.camera, copied.fraction);
         Ok(Some(LastFrame { extent, pixels, records, expected, camera, fraction, streamed }))
     }
 
-    /// What the frame `copied` of target `at` drew of the GPU scene, `lines` its static lines,
-    /// run after run. The regions the renderer holds now are the ones the frame drew, whole, or the
-    /// call is refused: a frame that drew a part of a region has nothing to be held to.
+    /// What the frame `copied` of target `at` drew of the GPU scene, `cull` its counters and
+    /// `lines` its static lines, run after run. The regions the renderer holds now are the ones
+    /// the frame drew, whole, or the call is refused: a frame that drew a part of a region has
+    /// nothing to be held to.
     fn streamed(
         &self,
         readback: &Readback,
         at: usize,
         copied: &Copied,
+        cull: CullCounts,
         lines: Vec<SceneInstance>,
     ) -> Result<StreamedFrame> {
         let invalid = |what: String| Error::new(ErrorKind::InvalidData, what);
@@ -567,7 +587,13 @@ impl ClientRender {
             _ => None,
         };
         let Copied { view, lights, .. } = *copied;
-        Ok(StreamedFrame { view, lights, placed: copied.lines.placed.clone(), crowd, regions })
+        let placed = copied.lines.placed.clone();
+        let memory = self.renderer.memory();
+        let mut ranges = cull.reserved.iter().zip(&memory.compacted);
+        let over = u64::from(cull.entries) > memory.pool(Pool::Entries).capacity
+            || ranges.any(|(&asked, range)| u64::from(asked) > range.capacity);
+        let overflow_frames = self.renderer.scene_stats().overflow_frames + u64::from(over);
+        Ok(StreamedFrame { view, cull, overflow_frames, lights, placed, crowd, regions })
     }
 
     /// The image of `draw.target` at `draw.extent`, and whether it is new. A retired image is
@@ -716,6 +742,14 @@ impl ClientRender {
                 let whole = BufferCopy { source_offset: 0, destination_offset: 0, size };
                 copies.push((scene.skinned, to, vec![whole]));
             }
+            // The cull's counters, as its finish made the frame's draws from them.
+            let culled = declared.scene.as_ref().and_then(|scene| scene.cull.as_ref());
+            if let (Some(counters), Some(cull)) = (&readback.counters, culled) {
+                let to = decl.import_buffer(&host(counters[at], "counters"));
+                let size = u64::from(CullCounts::BYTES);
+                let whole = BufferCopy { source_offset: 0, destination_offset: 0, size };
+                copies.push((cull.counters, to, vec![whole]));
+            }
             let sources: Vec<_> = copies.iter().map(|copy| copy.0).collect();
             let mut destinations = vec![pixels];
             destinations.extend(copies.iter().map(|copy| copy.1));
@@ -792,13 +826,15 @@ fn static_runs(renderer: &Renderer) -> Runs {
 
 impl Readback {
     /// The buffers of a readback at `extent` of a renderer with `instances` dynamic slots
-    /// and `statics` static ones, and of a pre-pass's output of `skinned` vertices.
+    /// and `statics` static ones, of a pre-pass's output of `skinned` vertices, and of the
+    /// counters of a cull where `culled`.
     fn new(
         device: &dyn Device,
         extent: Extent,
         instances: u32,
         statics: u32,
         skinned: Option<u32>,
+        culled: bool,
     ) -> Result<Self> {
         let buffer = |label, size| {
             device.create_buffer(&BufferDesc {
@@ -821,12 +857,15 @@ impl Readback {
         let skinned_vertices = skinned.unwrap_or(0);
         let output = || buffer("skinned", skinned_bytes(skinned_vertices));
         let skinned = skinned.map(|_| Ok::<_, Error>([output()?, output()?])).transpose()?;
+        let counts = || buffer("counters", u64::from(CullCounts::BYTES));
+        let counters = culled.then(|| Ok::<_, Error>([counts()?, counts()?])).transpose()?;
         Ok(Self {
             extent,
             pixels: [buffer("pixels", pixel_bytes)?, buffer("pixels", pixel_bytes)?],
             records: [streams()?, streams()?],
             skinned,
             skinned_vertices,
+            counters,
             drawn: core::array::from_fn(|_| None),
             extracted: Extracted::new(),
             held: BTreeMap::new(),

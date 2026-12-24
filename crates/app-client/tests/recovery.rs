@@ -28,8 +28,8 @@ use std::time::{Duration, Instant};
 
 use game_sim::{Orbit, SCENE_PERIOD, SCENE_ROWS};
 use lactose_app::{
-    FrameTime, Game, PresentSide, RegionScene, Rendered, Shown, ShownError, ShownKept, Stopped,
-    StreamPace, TICK_PERIOD, WorldConfig, start_executor,
+    FrameTime, Game, PresentSide, Region, RegionScene, RenderSide, Rendered, Shown, ShownError,
+    ShownKept, Stopped, StreamPace, TICK_PERIOD, WorldConfig, start_executor,
 };
 use lactose_app_client::rigs::{self, WALKER};
 use lactose_app_client::{
@@ -364,15 +364,25 @@ impl Recovering {
     }
 
     /// The shutdown's order, reading the fixed-frame mode's last frame and what `read` reads
-    /// between `Shown::stop` and the render side's drop, as the binary does.
+    /// between `Shown::stop` and the render side's drop, as the binary does. No frame of the
+    /// render side's was past its scene's capacities: which triangles such a frame drops is not
+    /// determined, so two runs of it need not agree.
     fn stop_reading<T>(mut self, read: impl FnOnce(&ClientRender) -> T) -> (Option<LastFrame>, T) {
         let shown = self.shown.take().expect("a shown world");
         let stopped = bounded(&self.executor, shown.stop(), "the stop").expect("stopped");
-        let render: &dyn std::any::Any = &*stopped.render;
-        let render = render.downcast_ref::<ClientRender>().expect("the client's render side");
+        let Stopped { server, render } = stopped;
+        let render: Box<dyn std::any::Any> = render;
+        let mut render = render.downcast::<ClientRender>().expect("the client's render side");
         let last = render.last_frame().expect("the last frame");
-        let read = read(render);
-        self.finish(Some(stopped));
+        let read = read(&render);
+        // What a frame's cull counted is read as a later frame opens: this reads the last's.
+        let job = self.executor.run_job(move |ctx| (render.open(ctx), render));
+        let (opened, render) = bounded(&self.executor, job, "an open").expect("the open's job");
+        assert!(matches!(opened, Ok(Region::Ready)), "every frame has ended: {opened:?}");
+        let stats = render.renderer().scene_stats();
+        let dropped = (stats.overflow_frames, stats.triangles_dropped, stats.clusters_dropped);
+        assert_eq!(dropped, (0, 0, 0), "frames past the capacities; triangles, clusters dropped");
+        self.finish(Some(Stopped { server, render }));
         (last, read)
     }
 
@@ -652,10 +662,11 @@ fn lit() -> Box<dyn SessionApplier> {
     Box::new(Lit(mesh.expect("a mesh").0.id))
 }
 
-/// What a recovered run over a scene is made with: an executor, [`ClientScene::PACKS`] and
-/// [`LIT_GAME`] over `packs.rs`'s ground, cooked in memory and mounted at `name`, its two
-/// regions pinned, each with a block and a tile, and its stream in lockstep, so that a region
-/// is loaded at the same tick in every run.
+/// What a recovered run over a scene is made with: an executor, a scene and [`LIT_GAME`] over
+/// `packs.rs`'s ground, cooked in memory and mounted at `name`, its two regions pinned, each
+/// with a block and a tile, and its stream in lockstep, so that a region is loaded at the same
+/// tick in every run. The scene is [`ClientScene::PACKS`] with room for the triangles of every
+/// quad here, the blocks' 65 and the rows': that scene's room is `reduced`'s 64 quads.
 fn grounded(name: &str) -> (Executor, ClientScene<'static>, Play) {
     let executor = start_executor(workers()).expect("an executor");
     let (cooked, _io) = cooked_scene(&executor, ground(), &directory(name));
@@ -667,7 +678,9 @@ fn grounded(name: &str) -> (Executor, ClientScene<'static>, Play) {
         pinned: regions.into_iter().collect(),
     };
     let play = Play { game: &LIT_GAME, world, cooked, frames: Frames::joined(regions[0]) };
-    (executor, ClientScene::PACKS, play)
+    let mut scene = ClientScene::PACKS;
+    scene.capacities.triangles[0] = 2 * (65 + SCENE_ROWS);
+    (executor, scene, play)
 }
 
 /// [`the_frames_from_the_second_after_a_recovery_are_a_control_runs`] over the client's scene

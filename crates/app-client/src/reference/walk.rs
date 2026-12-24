@@ -18,6 +18,7 @@ use lactose_renderer::{
 use lactose_rhi_api::Extent;
 use lactose_terrain::{HeightTile, TerrainSurface, clipmap};
 
+use super::cull::{self, Culled};
 use super::scene::{Assets, Triangle, display, hit, record_of, sample_of};
 use super::skin::{self, Skinned};
 use super::{CLEAR, Counts, MARGIN, NEAREST, invalid, window_area};
@@ -26,8 +27,9 @@ use crate::scene::{REGION_SIDE, TERRAIN_SURFACE, TILES};
 
 /// The characters of the walk that must be seen: have a pixel of theirs compared. Most of a
 /// walker's pixels lie within the margin of an edge, and some walkers stand behind others, so
-/// the picture does not hold every one; [`skin::held`] does. The least at any instant a fixed run
-/// ends on is 65 (`README.md`, "The walk's picture").
+/// the picture does not hold every one; [`skin::held`] holds the vertices of each, and
+/// [`cull::held`] how much of them is drawn. The least at any instant a fixed run ends on is 65
+/// (`README.md`, "The walk's picture").
 pub const SEEN: usize = 48;
 
 /// The most compared pixels of a surface at the display's limit, where a difference past it does
@@ -129,6 +131,8 @@ pub struct Walk {
     /// The greatest difference in a channel between a compared pixel of a surface and the one
     /// beside it, across and down.
     pub steps: [u8; 2],
+    /// The characters the device's cull drew, against the host's.
+    pub culled: Culled,
 }
 
 impl Walk {
@@ -157,8 +161,8 @@ impl Walk {
 }
 
 /// Holds `last`, a frame of the walk, to the host's: its skinning pre-pass's output to
-/// [`skin::held`], and its image to the [`Picture`] of its terrain, its characters and its
-/// lights.
+/// [`skin::held`], what its cull drew of the characters to [`cull::held`], and its image to the
+/// [`Picture`] of its terrain, its characters and its lights.
 ///
 /// # Errors
 ///
@@ -171,8 +175,13 @@ pub fn held(last: &LastFrame) -> Result<Walk> {
     let streamed = last.streamed.as_ref().ok_or_else(|| invalid("no scene".to_owned()))?;
     let crowd = streamed.crowd.as_ref().ok_or_else(|| invalid("no characters".to_owned()))?;
     let skinned = skin::held(crowd, &last.records, |id| asset(streamed, id))?;
+    let characters = crowd.poses.iter().enumerate().map(|(at, pose)| {
+        let slot = skin::slot_of(at, pose, &last.records)?;
+        Ok((last.records[slot].place, asset(streamed, pose.mesh)?))
+    });
+    let culled = cull::held(streamed, last.fraction, characters)?;
     let shown = picture(last, &last.records)?.shown(&streamed.placed)?;
-    let walk = Walk { skinned, ..compare(&last.pixels, &shown, last.extent)? };
+    let walk = Walk { skinned, culled, ..compare(&last.pixels, &shown, last.extent)? };
     let cell = streamed.view.camera.cell;
     let elsewhere = streamed.placed.iter().any(|placed| placed.transform.position.cell != cell);
     let tiled = streamed.regions.iter().filter(|region| tiles(region).next().is_some()).count();
