@@ -1,23 +1,24 @@
 # Milestone 4 plan: Network
 
 Status: accepted, and not on main. The third draft (`9a88b68a`) was accepted after its two
-reviews, and on 24 December 2026 the owner answered its questions, each with the option the
-plan recommended (section 9). This text is that draft with the answers filled in, checked
-against main at `2337c537`, architecture revision 3.5, which holds milestone 3's record: the
-measurement commit `40a579d7`, the M1's files, and the rows read against them. It is no new
-draft. The record changed no criterion's reading. It added one lane, `bin-report`, for a
-report D194 asked of this plan, and it settled how `server-regions` is briefed (decision
-5.12). Milestone 3's exit has not closed: the nightly's id, the reviewers' verdicts and the
-owner's rulings are to come, steps 3 and 6 to 8 of `docs/plans/milestone-3.md`, section 7.
-Nothing of this plan reaches main before that exit closes, and no lane starts before then.
-Decision 5.12 says what still waits on it, and section 6 which of its lines each ruling
-changes. This plan maps each milestone 4 criterion of architecture section 22, what sections
-19 and 22.1 leave to milestone 4, and every `docs/verification.md` row that gates milestone 4,
-to a lane, the coordinator or the owner. It orders the lanes and takes the decisions that
-order needs. It carries architecture revision 3.6 and proposes two `docs/decisions-log.md`
-entries and the verification row text that goes with them (section 6). Section 8 says what it
-could not verify. Section 9 holds the owner's answers, and what the owner was told and did not
-rule on.
+reviews, and on 24 December 2026 the owner answered its questions, each with the option the plan
+recommended (section 9). This text is that draft with the answers filled in, checked against
+main at `2337c537`, architecture revision 3.5, which holds milestone 3's record: the measurement
+commit `40a579d7`, the M1's files, and the rows read against them. It is no new draft. The
+record changed no criterion's reading. It added one lane, `bin-report`, for a report D194 asked
+of this plan, which the owner approved the same day, and it settled how `server-regions` is
+briefed (decision 5.12). The owner also ruled that day on the M1's gate, step 8 of milestone 3's
+exit (`docs/plans/milestone-3.md`, section 7): MoltenVK leaves it and KosmicKrisp stays, so no
+lane is built for a `VkDevice` lost under MoltenVK. The exit's other steps, the nightly's id and
+the reviewers' verdicts among them, were not in the tree this plan was checked against. Nothing
+of this plan reaches main before that exit closes, and no lane starts before then. Decision 5.12
+says what still waits on it, and section 6 what would still change its texts. This plan maps
+each milestone 4 criterion of architecture section 22, what sections 19 and 22.1 leave to
+milestone 4, and every `docs/verification.md` row that gates milestone 4, to a lane, the
+coordinator or the owner. It orders the lanes and takes the decisions that order needs. It
+carries architecture revision 3.6 and proposes two `docs/decisions-log.md` entries and the
+verification row text that goes with them (section 6). Section 8 says what it could not verify.
+Section 9 holds the owner's answers, and what the owner was told and did not rule on.
 
 What the tree holds at `2337c537`, read from the code at `a8bf5bc4`. Between the two only lane
 `metal-loss` changed code, in the Metal and Vulkan backends, `lactose-platform` and the client
@@ -94,9 +95,10 @@ owner, who took the plan's on 24 December 2026 (section 9).
 
 ## 2. The verification rows
 
-Every row whose gate names 4 at `2337c537`, and the two others this plan reads. Milestone 3's
-record changed three of them. Row 298 gained its gate at 4. Rows 137 and 288 are Done at 3 on
-the M1, their laptop's readings went to 5, and each keeps a part at 4.
+Every row whose gate names 4 at `2337c537`, and one other this plan reads, row 164. Milestone
+3's record changed three of them. Row 298 gained its gate at 4. Rows 137 and 288 are Done at 3 on
+the M1, their laptop's readings went to 5, and each keeps a part at 4. Row 202 names 4 on a
+condition that the owner's ruling on the M1's gate has since failed.
 
 | Row | Opening words | Owner | What closes it |
 |---|---|---|---|
@@ -134,7 +136,7 @@ the M1, their laptop's readings went to 5, and each keeps a part at 4.
 | 169 | The frame re-simulation budget has no figure | `predict-budget` | The budget, its statistic, the derived depth and the ring's memory (decision 5.13) |
 | 192 | A pass system leaves the world hash as it found it (D152) | `net-api-m4` | The gather's half of the test |
 | 198 | `lactose-net-api`'s `GatherState` is inserted | `net-api-m4` | The crate-private newtype, its accessor and the registration test |
-| 202 | Device-lost recovery (architecture section 19) | `vk-loss`, or no lane | A lane if MoltenVK stays in the M1's gate. If it leaves, the row's own gate sends that loss to 5 and nothing is built (decision 5.12) |
+| 202 | Device-lost recovery (architecture section 19) | This plan | The row names 4 only if MoltenVK stays in the M1's gate, and by the owner's ruling of 24 December 2026 it leaves. No lane is built. The loss of a `VkDevice` goes to 5 by the row's own words, and section 6 replaces the gate cell (decision 5.12) |
 | 204 | The prediction world's copy of the local player | `client-worlds`, `client-bin` | The shadowing for extract and the slot table, by test and in the window test |
 | 205 | `cargo xtask boundary`'s check of what a world registers | `net-facade` | Where the client's `impl StagedState` sits |
 | 232 | A frame that waits, for a region | This plan | Re-gated to 5: no shown server with clients is built (decision 5.11) |
@@ -194,10 +196,9 @@ second `reviewer` briefed as decision 5.8 says, and adds one run as any second r
 | `server-regions` | A server with thirty-two scripted anchors in the headless binary: what a resident region and a step that takes one in or lets one go cost it, the server's two budget numbers, the host budget's share, and the bound of decision 5.10 if its figure asks for one. The measure tool cuts `--out`'s directory and the build's target directory from what a file quotes. A third round expected if the bound is built | `save-paths` merged | Rows 288, 317, 318, 319, 321; result file `server-regions`, which no hand edits | 9 |
 | `net-scene` | `game-sim`: a player's character moved by its input over the terrain's collision, in the walk's form, and a dynamic capsule for the solo traversal (decision 5.4); a session applier that spawns the crowd once, gives each join a character and takes it away at the leave; the seeded routes the swarm and the traversals walk | Nothing | A recorded test of thirty-two characters walking their routes, joining and leaving; the routes cross every border of `walkers` | 7 |
 | `predict-claims` | A spike that names what makes a client's solver history depart and reads the claimed body's sleep state, with a result file. Then the planner's decision: the lever of row 113, the sleep-state rule, and the claim policy's rules and the crate that declares it (decision 5.11). It builds nothing. Off every criterion's chain | Nothing | Rows 113 and 114, their decisions; the text of the claim policy's row | 10 |
-| `bin-report` | `lactose-renderer`'s report of a light bin's overflow, which D194 asks of this plan: a counter the binning adds to atomically for each bin it lists more than 31 lights in, and a word of the region's report buffer beside the cull's counts, read where the cull's report is read (`crates/renderer/README.md`). Small, with `reviewer-gpu`. Off every criterion's chain (decision 5.12) | Nothing | Row 298: the device test of forty lights over one bin reports that bin, a frame of 31 reports none, and a frame under `scene-500k`'s 256 lights reports what its bin table read back counts. The M1's gate and CI's lavapipe | 6 |
+| `bin-report` | `lactose-renderer`'s report of a light bin's overflow, which D194 asks of this plan: a counter the binning adds to atomically for each bin it lists more than 31 lights in, and a word of the region's report buffer beside the cull's counts, read where the cull's report is read (`crates/renderer/README.md`). Before it, as the lane's first commit, the M1's gate as the owner ruled it on 24 December 2026: `cargo xtask gpu` with no `--driver` runs the Metal step and the Vulkan step under KosmicKrisp, `--driver moltenvk` stays, the drivers a measurement runs under stay as they are, and `tools/xtask/README.md`'s texts on the gate follow. Small, with `reviewer-gpu`. Off every criterion's chain (decision 5.12) | The ruling's record on main, D154's addendum of 24 December 2026 | Row 298: the device test of forty lights over one bin reports that bin, a frame of 31 reports none, and a frame under `scene-500k`'s 256 lights reports what its bin table read back counts. The tool's unit test of what a run with no `--driver` gates on. The M1's gate as the lane leaves it, the Vulkan step under MoltenVK by hand, since the lane changes the binning's pass, and CI's lavapipe | 6 |
 | `swarm` | `tools/swarm`, package `lactose-swarm`, a leaf: the bots of decision 5.1 with their scripted resync, failure report and change of pace, `cargo xtask measure net-32`, and a reader of a process's performance-core time and of its runnable time in `lactose-task`'s `measure` module, since a leaf forbids `unsafe`; the server binary reads it once a tick under the measurement (decision 5.2). Its first figure is a bot's cost for a datagram | `net-client`, `net-input`, `net-scene`, `server-bin` | Criteria 1(b) and 1(c) in short form on the M1 under load; row 99's span; the two figures that void a run, printed; a tick's runnable time shown to rise by a scripted pause and to stay low without one | 7 |
 | `session-ci` | The nightly's `session` jobs, record on linux-x64 and replay on linux-arm64; the Haswell-masked run, nightly, over the baseline of the recording tests; `measure.yml`'s legs for the server's x86 figures. A workflow change, pushed alone | `sour-arch`, `journal`, `server-bin`, `swarm` | Criterion 2 across machines; row 147; rows 85, 141, 146, 289 as a runner's figures | 7 |
-| `vk-loss` | D195's lane for a `VkDevice` lost under MoltenVK, with `reviewer-gpu`. Only if MoltenVK stays in the M1's gate | Milestone 3's exit, step 8 | Row 202 | 8 |
 
 **Order.**
 
@@ -205,18 +206,17 @@ second `reviewer` briefed as decision 5.8 says, and adds one run as any second r
 |---|---|---|
 | N | `net-facade`, `net-transport`, `net-wire`, `net-pack`, `net-client`, `net-input`, `server-net`, `server-bin`, `client-worlds`, `hold`, `client-bin`, `predict-budget` | 97 |
 | S | `sour-arch`, `net-api-m4`, `session-design`, `journal`, `save-paths`, `server-regions`, `net-scene`, `predict-claims`, `bin-report`, `swarm`, `session-ci` | 80 |
-| S, conditional | `vk-loss` | 8 |
 
-The floor is 177 runs, and 185 with `vk-loss`. Milestone 2 spent about 2.3 times its plan's
-floor, which makes this plan expect about 410, and about 430 with `vk-loss`. The owner was told
-171 and about 390 on 24 December 2026, the third draft's figures. The six runs since are
-`bin-report`, which the check against milestone 3's record brought (decision 5.12), and the
-owner has not been told of them. The first draft's floor was 178. The first review took seven
-runs out of `predict-claims` and folded `haswell` into `session-ci`, and put in a second reader
-for two lanes' parsers and `reviewer-concurrency` for `client-worlds`. The second review moved
-no run. The join budget is in `net-pack`'s scope from the start (decision 5.2), and by the
-plan's count that is no run: it is a rate and a count in the packer's schedule, inside a lane
-already sized at ten.
+The floor is 177 runs. Milestone 2 spent about 2.3 times its plan's floor, which makes this
+plan expect about 410. The owner was told 171 and about 390 on 24 December 2026, the third
+draft's figures. The six runs since are `bin-report`, which the check against milestone 3's
+record brought and the owner approved the same day (decision 5.12). No lane is counted for a
+`VkDevice` lost under MoltenVK, which that day's ruling on the M1's gate took out. The first
+draft's floor was 178. The first review took seven runs out of `predict-claims` and folded
+`haswell` into `session-ci`, and put in a second reader for two lanes' parsers and
+`reviewer-concurrency` for `client-worlds`. The second review moved no run. The join budget is
+in `net-pack`'s scope from the start (decision 5.2), and by the plan's count that is no run: it
+is a rate and a count in the packer's schedule, inside a lane already sized at ten.
 
 The longest chain is track N itself. Criterion 1's timing is read after `server-bin`, 65 runs
 in, once `swarm` has merged on track S. Criterion 3 is read at the track's end. Track S reaches
@@ -258,8 +258,8 @@ minutes. Moving those rows to milestone 5 overrides the rows' own conditions, an
 have to say that it does: the server of `net-32` then runs on one anchor's budget numbers with
 its regions unmeasured. The owner was asked on 24 December 2026, with the floor and the
 expected runs, and chose the full plan: all three stay. `bin-report` is a fourth lane on no
-criterion's chain and came after that answer. Decision 5.12 gives its reason and what dropping
-it would change.
+criterion's chain. It came after that answer, and the owner approved it the same day (decision
+5.12).
 
 **Rules that bind every lane.**
 
@@ -275,10 +275,18 @@ it would change.
   `net-solo`, says so in its brief, and the coordinator holds one of the two if both tracks
   would be in that directory.
 - A lane that changes a GPU crate or a window test runs the M1's gate before its merge, as
-  milestone 3's lanes did (`docs/plans/milestone-3.md`, section 3): `bin-report`, `client-bin`,
-  and `vk-loss` if it runs. The gate is the Metal step and whichever Vulkan drivers milestone
-  3's exit leaves in it (decision 5.12). Its runs hold the session's GPU lock and never overlap
-  a window test.
+  milestone 3's lanes did (`docs/plans/milestone-3.md`, section 3): `bin-report` and
+  `client-bin`. By the owner's ruling of 24 December 2026 the gate is the Metal step and the
+  Vulkan step under KosmicKrisp. MoltenVK has left it (decision 5.12).
+- One condition goes with that ruling, since each driver catches a removed barrier the other
+  misses (D154's addendum of 19 November 2026). The Vulkan step is run under MoltenVK by
+  hand, `cargo xtask gpu --driver moltenvk --only vulkan`, before the merge of a lane that
+  changes `lactose-rhi-vulkan`, `lactose-render-graph`, or a pass or a barrier that
+  `lactose-renderer` or `lactose-terrain` records. A failure there holds the merge. Of this
+  plan's lanes that is `bin-report` alone: its counter is a write the binning's pass gains,
+  and the report's copy reads it (`crates/renderer/README.md`, "The cull's outputs").
+  `client-bin` changes no pass by its scope, and takes the run if its diff changes one.
+- Every GPU run holds the session's GPU lock and never overlaps a window test.
 - A result file quotes no path of the machine that wrote it. The tool cuts them, and milestone
   3's record still had two directories cut by hand after the run, `--out`'s and the build's
   target directory (`docs/results/README.md`). `server-regions`, the first lane of this plan to
@@ -939,10 +947,8 @@ plan in four places and no criterion's reading in any.
   criterion of milestone 4 reads it, and this milestone's own frames cannot pass a bin, since
   `walkers` holds sixteen lights. The reason to build it is D194's, of 23 December 2026, and
   nothing since has changed it: a frame may be handed 256 lights, a bin lights its pixels by
-  the first 31, and nothing tells the caller. The alternative is to carry the report to
-  milestone 5, which saves the six runs and replaces D194's sentence, the row's gate and the
-  README's. Section 6 gives that text. This plan builds it. What would change it: the owner
-  holding the plan to the 171 runs they were told.
+  the first 31, and nothing tells the caller. The owner approved the lane on 24 December 2026,
+  its six runs inside the floor of 177 (section 9).
 - **Rows 137 and 288 keep a part at 4,** and section 2 says which lane holds each. The record
   put the load call of a region's collision at 24.2 ms at the most, longer than a frame, on a
   `Background` worker. No tick waits on it. It delays its own region, so `net-solo` counts the
@@ -953,16 +959,45 @@ plan in four places and no criterion's reading in any.
   one content, `walkers` or `field-500k`. Row 139 sends a zstd pack and a loop that cancels
   loads to milestone 5 as well, and this plan asks neither of any lane.
 
+The owner ruled on the M1's gate on 24 December 2026, at step 8 of that exit: MoltenVK leaves
+it and KosmicKrisp stays. The coordinator records the ruling on main as an addendum to D154,
+whose addendum of 19 November 2026 held both drivers in the gate. Three things follow here.
+
+- **No lane is built for a `VkDevice` lost under MoltenVK.** D195 owed this plan a lane of
+  about eight runs if MoltenVK stayed, and says that if it leaves "none of it is built there".
+  The loss, `wait_timeline`'s mend and the drop of a lost device wait for the first driver a
+  test can lose a `VkDevice` on, a PC's, at milestone 5. Row 202 named 4 on MoltenVK staying,
+  and section 6 replaces its gate cell.
+- **The Vulkan step still runs under MoltenVK, by hand, where a merge changes what MoltenVK
+  alone catches.** The earlier addendum kept both drivers because each catches a removed
+  barrier the other misses: MoltenVK the one on a pass's local read, by its pixels, and
+  KosmicKrisp the one between two dispatches. So the ruling carries a condition, which section
+  3 states as a rule: the run before the merge of a lane that changes `lactose-rhi-vulkan`,
+  `lactose-render-graph`, or a pass or a barrier that `lactose-renderer` or `lactose-terrain`
+  records. Of this plan's lanes it touches `bin-report` alone.
+- **`bin-report` changes the tool's gate, inside its six runs.** `cargo xtask gpu` with no
+  `--driver` gates on one constant, `MACOS_GATE` in `tools/xtask/src/vulkan.rs`, which holds
+  both drivers. `main.rs` reads it for the gate, and two unit tests assert the pair.
+  `tools/xtask/README.md` states the gate in its command table and in "GPU runs", and its note
+  on what is run by hand on the M1 gains the MoltenVK run. That is the whole change, in files
+  the report does not touch, and `reviewer-gpu` is on the lane already. One thing the lane is
+  told: `measure.rs` reads the same constant, in `drivers` and `backends`, for the drivers a
+  measurement runs under. Those stay both. The ruling is on the gate, and `gpu-cost` and
+  `rhi-conformance` name a file for each driver. So the measurements get a list of their own.
+  The change is the lane's first commit, so that the gate the lane runs at its merge is the
+  gate as ruled. It puts `bin-report` under section 3's rule on `tools/xtask/src`. What would
+  change it: the first review finding that the change reaches past the constant, into what a
+  measurement runs under or into a CI job. It is then a small lane of its own, five runs,
+  before `bin-report`.
+
 What still waits on that exit:
 
 | What | Where | On one side | On the other |
 |---|---|---|---|
-| Whether MoltenVK leaves the M1's gate | The exit's step 8, not asked yet (row 270) | It stays: `vk-loss` runs, eight runs, last on track S, and the floor is 185 | It leaves: no lane is built, the floor is 177, and row 202's part at 4 lapses by its own words |
-| Whether KosmicKrisp leaves the M1's gate | The same question | It stays: the gate of `bin-report`, `client-bin` and `vk-loss` runs its step | It leaves: that step is not run. No line of this plan changes |
 | A criterion ruled "not met" with another lane | The exit's steps 6 and 7 | That lane runs first, on the track its crate is on, and its runs are added there | Nothing |
-| A ruling recorded as a decision before this plan's two | The exit's steps 7 and 8 | It takes D198, and this plan's entries move up by one | Nothing |
+| A restatement recorded as a decision before this plan's two | The exit's step 7. Step 8's ruling took no number: it is an addendum to D154 | It takes D198, and this plan's entries move up by one | Nothing |
 
-Section 6 lists the lines each of these changes. No lane starts before the exit closes, so
+Section 6 says what each would change in its texts. No lane starts before the exit closes, so
 none starts on a side a ruling then reverses.
 
 ### 5.13 The ring's depth
@@ -991,39 +1026,35 @@ first on its track because every later lane merges under it.
 
 Every OLD below occurs exactly once in its file at `2337c537`, and no NEW is in that tree.
 Revision 3.6's entry is D198 and the plan's is D199, the next two free numbers there. All of it
-is documents. It is applied in one step, after milestone 3's exit has closed. The owner's four
-answers of 24 December 2026 are written in: each took the plan's recommendation, so the texts
-the third draft gave for the other answers are gone.
+is documents. It is applied in one step, after milestone 3's exit has closed. The owner's
+answers and rulings of 24 December 2026 are written in. Each took the recommended option, so
+the texts the third draft gave for the other answers are gone, and so are the texts this
+section held for MoltenVK staying in the M1's gate and for carrying `bin-report`.
 
-**What would still change these texts.** Four things, all of milestone 3's exit, and one of
-this plan's own.
+**What would still change these texts.** Two things, both of milestone 3's exit.
 
-- *A decision recorded before these two.* A restatement at the exit's step 7, or the ruling of
-  step 8, may be entered in the decisions log first. It takes D198 and each of these moves up
-  by one. The numbers then change in the two entries' titles, in D198's "writes in D199" and
-  D199's "beyond D198's amendments", in the NEW of the status, of sections 8.3 and 9.1, of
-  section 22, twice, and of the table's row 5, and in every row text below that cites D199.
-  Outside section 6 this plan names D199 in sections 3 and 9, and D198 in decision 5.12.
+- *A decision recorded before these two.* A restatement at the exit's step 7 may be entered in
+  the decisions log first. It takes D198 and each of these moves up by one. The ruling of step
+  8 took no number: it is an addendum to D154. If a number is taken, the numbers change in the
+  two entries' titles, in D198's "writes in D199" and D199's "beyond D198's amendments", in
+  the NEW of the status, of sections 8.3 and 9.1, of section 22, twice, and of the table's row
+  5, and in every row text below that cites D199. Outside section 6 this plan names D199 in
+  sections 3 and 9, and D198 in decision 5.12.
 - *An amendment of the architecture by that exit.* Three OLD blocks sit in sentences a
   restatement of a milestone 3 criterion could touch: the status's second, section 22's "the
   row that carries each of the others." and the table's row 5. They are read again against
   the file if the exit amends it. The other seven are in sentences that exit does not read.
-- *Whether MoltenVK leaves the M1's gate.* It changes no text of section 6 as it stands. The
-  lines of this plan that hang on it are `vk-loss`'s: row 202 in section 2; in section 3 the
-  lane's row, the order's third row, the totals' 185 and 430 and the GPU rule's "`vk-loss` if
-  it runs"; the first row of decision 5.12's table; and section 9's last sentence on what the
-  owner has not been told. If MoltenVK stays they stand and the floor is 185. If it leaves
-  they go, the floor is 177, and row 202's gate cell is replaced by the text marked "only if
-  MoltenVK leaves" below, so that no gate names 4 on a condition that failed.
-- *Whether KosmicKrisp leaves it.* No line of this plan changes. The M1's gate for
-  `bin-report`, `client-bin` and `vk-loss` runs one step fewer.
-- *The owner holding the plan to the 171 runs they were told.* `bin-report` is then carried to
-  milestone 5 and its lines go: the status's sentence on it; row 298 in section 2; in section
-  3 the lane's row, its place in the order, the totals, the chain's and the cuts' sentences on
-  it and its name in the GPU rule; its name in section 4 and in the exit's step 1; decision
-  5.12's second point; and sections 8 and 9 where they name it. The floors are 171 and 179
-  again. Three texts of D199 and row 298's gate cell change as the texts marked "only if the
-  report is carried" say, and `crates/renderer/README.md` changes one sentence.
+
+One amendment is known. The coordinator's document pass of 24 December 2026 changes section
+22's "in a recorded session whose region holds each kind of overlay record." to end "each kind
+of overlay record an unload writes (D129)." and nothing else of the file. No OLD and no NEW
+below holds that sentence. The nearest OLD, "the row that carries each of the others.", closes
+the paragraph after it. Each OLD was counted again in a copy of the file with the change made:
+once each, as before, and no NEW is in the copy.
+
+Row 202's gate cell is replaced below on the ruling that took MoltenVK out of the M1's gate.
+If the record of that ruling on main has changed the cell already, that one replacement is
+dropped.
 
 ### Architecture revision 3.6
 
@@ -1330,8 +1361,17 @@ rest" gains architecture mode in `sour-arch`'s merge, not here, and on the owner
   - *A tick lets go of at most one region if the step that lets six go costs a server over
     4 ms* on the quiet M1; otherwise no bound is built.
   - *The renderer reports a light bin's overflow.* D194 asked it of this plan, and milestone
-    3's record read bins past their 31 at every station under 256 lights. One small lane, with
-    `reviewer-gpu`. No criterion reads it, and milestone 4's own frames hold sixteen lights.
+    3's record read bins past their 31 at every station under 256 lights. One small lane,
+    `bin-report`, with `reviewer-gpu`, which the owner approved on 24 December 2026. No
+    criterion reads it, and milestone 4's own frames hold sixteen lights.
+  - *No lane is built for a `VkDevice` lost under MoltenVK, and `bin-report` changes the
+    tool's gate.* By the owner's ruling of 24 December 2026 MoltenVK left the M1's gate and
+    KosmicKrisp stays (D154's addendum of that day). So the lane D195 owed if MoltenVK stayed
+    is not built, and the gate of the row "Device-lost recovery" goes to 5 by its own words.
+    `bin-report` makes `cargo xtask gpu` with no `--driver` the Metal step and the Vulkan step
+    under KosmicKrisp, and keeps `--driver moltenvk` and the drivers a measurement runs under.
+    Of milestone 4's lanes it alone changes a pass, so its merge alone runs the Vulkan step
+    under MoltenVK by hand.
   - *The claim policy is no system of `net`'s. It is decided at milestone 4 and built at
     milestone 5.* A policy is a `#[system]`, which section 8.1 gives to a boundary crate or a
     lint-file carrier whatever it writes (D152), and `lactose-net` is neither. `ClaimedBy` is
@@ -1345,8 +1385,8 @@ rest" gains architecture mode in `sour-arch`'s merge, not here, and on the owner
     the solver's baseline.
   - *The plan is built whole.* `predict-claims`, `server-regions` and `save-paths` are on no
     criterion's chain, 26 runs of the floor, and stay: the owner's answer of 24 December 2026,
-    given the floor of 171 runs and about 390 expected. `bin-report`, which the check against
-    milestone 3's record brought after that answer, makes the floor 177.
+    given the floor of 171 runs and about 390 expected. `bin-report` came after that answer
+    and makes the floor 177, about 410 expected.
   - *What the owner was told and did not rule on.* Before the questions the owner was told in
     text that the server's speed is read on the M1 alone, with its x86-64 half not measured
     yet and carried to milestone 5, and that player profile portability, the overload ladder
@@ -1360,37 +1400,19 @@ rest" gains architecture mode in `sour-arch`'s merge, not here, and on the owner
   join a server, which makes QUIC now no dearer than a backend later; a runnable time that does
   not move with a scripted pause, which drops the held tick's exception; the dynamic capsule
   missing criterion 3's bound, which brings the solver's baseline into milestone 4.
-- Driven by: architecture section 22; D1, D124, D139, D143, D151, D152, D153, D156, D167, D174,
-  D190, D194, D197; milestone 3's record at `40a579d7`; the two reviews of the plan's drafts;
-  the rows of `docs/plans/milestone-4.md`, section 2; the owner's four answers of 24 December
-  2026.
+- Driven by: architecture section 22; D1, D124, D139, D143, D151, D152, D153, D154, D156, D167,
+  D174, D190, D194, D195, D197; milestone 3's record at `40a579d7`; the two reviews of the
+  plan's drafts; the rows of `docs/plans/milestone-4.md`, section 2; the owner's four answers
+  and two rulings of 24 December 2026.
 - Replaced: D124's "`net`'s policy at milestone 4", by a policy that a boundary crate or the
   game declares and milestone 5 builds. Nothing of the architecture beyond D198's amendments.
-```
-
-Only if the report is carried, three texts of that entry change. Its point on the report
-becomes:
-
-```
-  - *The renderer's report of a light bin's overflow goes to milestone 5.* D194 asked it of
-    this plan. No criterion of milestone 4 reads a light, and its own frames hold sixteen
-    where a bin keeps 31. The owner's ruling, with its date.
-```
-
-"The plan is built whole" ends at "about 390 expected." And "Replaced" gains:
-
-```
-  D194's "the next plan asks the renderer for a report of a bin's overflow", by the milestone
-  5 plan's.
 ```
 
 ### Verification rows
 
 New rows are appended after row 323, the table's last at `2337c537`. Every other row of section
-2 changes when its lane merges. The seven gate cells replaced in the first block are of rows
-the record left as they were. Of the two conditional blocks after it, row 202's cell is as
-D195 left it, and row 298's is the cell the record wrote, which that block's text is written
-against.
+2 changes when its lane merges. The eight gate cells replaced below are of rows that milestone
+3's record left as they were.
 
 ~~~
 --- new row ---
@@ -1440,24 +1462,10 @@ against.
 
 --- the row "A claimed body's sleep state": replace its gate cell ---
 4 (the rule, by the planner's decision after `predict-claims`' spike, with the claim policy's rules); 5 (the build, re-gated by D199)
-~~~
 
-Only if MoltenVK leaves the M1's gate at milestone 3's exit:
-
-~~~
 --- the row "Device-lost recovery (architecture section 19)": replace its gate cell ---
-5 (the figure on other Apple GPUs; and a `VkDevice` lost, the wait after it and the drop, on the first driver a test can lose one on: MoltenVK left the M1's gate at milestone 3's exit, so no lane of milestone 4 builds them, D195)
+5 (the figure on other Apple GPUs; and a `VkDevice` lost, the wait after it and the drop, on the first driver a test can lose one on, a PC's: MoltenVK left the M1's gate by the owner's ruling of 24 December 2026, so no lane of milestone 4 builds them, D154's addendum of that day, D195, D199)
 ~~~
-
-Only if the report is carried:
-
-~~~
---- the row "A light bin's overflow has no counter": replace its gate cell ---
-3. **Done** (the counts); 5 (the renderer's report of a bin's overflow. Re-gated from 4 by D199: D194 asked it of the milestone 4 plan, whose frames hold sixteen lights where a bin keeps 31; or with the first content that hands a frame more than 31 lights within one bin's reach, if that comes first)
-~~~
-
-`crates/renderer/README.md`'s "the next plan asks for the report" then becomes "the milestone
-5 plan asks for the report", with D199 beside its D194.
 
 ### Other text
 
@@ -1467,7 +1475,8 @@ what this plan gives a lane. Each sentence changes in that lane's merge and not 
 `crates/presentation/README.md` and `crates/anim/README.md` name the interpolation of a remote
 phase as `lactose-net-host`'s for milestone 4: `net-facade` shapes it and `client-bin` shows it.
 `crates/renderer/README.md` lists a count of the bins that overflowed as not built, and its
-sentence changes in `bin-report`'s merge.
+sentence changes in `bin-report`'s merge. So do `tools/xtask/README.md`'s texts on the M1's
+gate: the command table's row, "GPU runs", and the note on what is run by hand on the M1.
 
 ## 7. The exit
 
@@ -1515,12 +1524,23 @@ Milestone 4 exits when these have happened, in this order.
   changed in `docs/verification.md` and the row it appended, the two addenda of the decisions
   log, `docs/results/README.md`, and `region-cycle`'s file for the unload. The record's other
   files were read only through the figures those rows quote.
-- What milestone 3's exit still decides. Its reviewers' verdicts, the owner's rulings on them
-  and the ruling on the M1's gate are not in the tree. Decision 5.12 and section 6 say what each
-  would change here, and nothing else of this plan was shown to depend on them.
+- What milestone 3's exit still decides. Its reviewers' verdicts and the owner's rulings on
+  them are not in the tree. Decision 5.12 and section 6 say what each would change here, and
+  nothing else of this plan was shown to depend on them.
+- The record of the ruling on the M1's gate. The coordinator gave this plan the ruling, its
+  condition and the two answers' words. D154's addendum of 24 December 2026, which records
+  them on main, was not in the tree and was not read. Section 3's rule and row 202's gate cell
+  in section 6 are read against it when they are applied.
+- The coordinator's change to section 22's sentence on overlay records was not in the tree
+  either. Section 6's count with it is of a copy this plan changed by the coordinator's words.
 - That `bin-report` is six runs. `crates/renderer/README.md` prices the report at a counter and
   a word. Nobody has written the atomic add in the binning's stage, and what it asks of each
-  backend's barriers is `reviewer-gpu`'s to find.
+  backend's barriers is `reviewer-gpu`'s to find. The tool's change was read in
+  `tools/xtask/src` and its README and was not built: the constant, its reader in `main.rs`,
+  its two in `measure.rs`, and the tests that assert it. That a measurement keeps both
+  drivers is this plan's reading of a ruling that names the gate alone.
+- That `bin-report` is the only lane the run under MoltenVK touches. It is so by the lanes'
+  scopes in section 3. A lane's diff decides, and `client-bin`'s is the one to watch.
 - That a frame of milestone 4 hands the renderer sixteen lights. The count is `LIGHTS` in
   `game/game-sim/src/walk.rs`. What a client with two worlds extracts was not read from a
   frame.
@@ -1597,8 +1617,9 @@ Milestone 4 exits when these have happened, in this order.
 
 ## 9. The owner's answers
 
-The owner answered four questions on 24 December 2026, through the coordinator, and took the
-plan's recommendation in each.
+The owner answered six questions on 24 December 2026, through the coordinator, and took the
+recommended option in each. Four were on the third draft. Two came after the check against
+milestone 3's record.
 
 | Question | The owner's answer | What it settles |
 |---|---|---|
@@ -1606,10 +1627,13 @@ plan's recommendation in each.
 | Server tick | "Most ticks, every join" | Decision 5.2. The tick's 99th percentile is under 16 ms, and so is every tick that applies a join or a leave, with the one repeat a held tick may earn |
 | Corrections | "Both must pass" | Decision 5.4. The kinematic character and the dynamic capsule are each held to fewer than one correction a minute |
 | The plan's size | "The full plan" | Section 3. `predict-claims`, `server-regions` and `save-paths` stay. The owner was told the floor of 171 runs and about 390 expected |
+| The M1's gate | "Keep only KosmicKrisp" | Decision 5.12 and section 3's rules. MoltenVK leaves the M1's gate and KosmicKrisp stays. No lane is built for a `VkDevice` lost under MoltenVK, and that loss is first tested on a PC at milestone 5. The Vulkan step is run under MoltenVK by hand before the merge of a lane that changes a pass |
+| `bin-report` | "Include it" | Decision 5.12. The lane is built, its six runs inside the floor of 177 |
 
-The first three were this plan's questions and are kept below as it wrote them. The fourth was
-put by the coordinator, on the three lanes section 3 names as on no criterion's chain. Its
-words are the coordinator's and are not in this plan.
+The first three were this plan's questions and are kept below as it wrote them. The other
+three were put by the coordinator: the fourth on the three lanes section 3 names as on no
+criterion's chain, the fifth at step 8 of milestone 3's exit, the sixth on this plan's
+recommendation in decision 5.12. Their words are the coordinator's and are not in this plan.
 
 **Told, and not ruled on.** Before the questions the coordinator told the owner, in text, that
 the server's speed is read on the M1 alone, with its x86-64 half "not measured yet" and
@@ -1631,13 +1655,6 @@ coordinator's.
 > a short experiment, and built there, since this milestone's world holds nothing a player can
 > pick up. None of the three moves costs one of the milestone's criteria. If you disagree with
 > any of this, say so with your answers, and the plan is revised before any lane starts.
-
-**Not yet told.** Two things stand after the answers. The check against milestone 3's record
-added `bin-report`, six runs, for a report D194 asked of this plan (decision 5.12). The floor
-is 177 runs and about 410 expected, where the owner was told 171 and about 390. If the owner
-holds the plan to what they were told, the report is carried to milestone 5 by the texts
-section 6 marks. And milestone 3's exit has not yet asked whether MoltenVK and KosmicKrisp
-leave the M1's gate: `vk-loss`, eight runs, runs only if MoltenVK stays.
 
 The three questions as this plan wrote them, each answered by its first option:
 
