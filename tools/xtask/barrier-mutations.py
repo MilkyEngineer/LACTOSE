@@ -59,14 +59,14 @@ Usage, from anywhere, under the GPU lock the host uses:
 
 with `<out dir>` a directory outside the checkout (or under its `target` or `.scratchpad`),
 made if it is not there, and the gpu arguments what `cargo xtask gpu` takes, such as
-`--driver system --adapter "<the GPU's name>"`; with none on macOS the gate runs MoltenVK and
-KosmicKrisp both, and under `--gpu-assisted` the driver must be named. `--run` runs the named
-runs and their controls alone, in the order below. It writes each run's log,
-`<out>/<run>.log`, and the verdicts as lines of tab-separated values to standard output and to
-`<out>/barrier-mutations.tsv`: the run, its control, the driver, the gate's exit status, the
-verdict and what the report says of it. It exits 1 where a control failed or a mutant was
-killed, not bitten, not judged or not run, 2 where a patch does not apply, and 0 otherwise: a mutant
-missed is the record, not a failure of the script.
+`--driver system --adapter "<the GPU's name>"`; with none on macOS the gate runs KosmicKrisp
+alone. A mutant that MoltenVK alone catches, `lighting-local-read`, is run with `--driver
+moltenvk`. `--run` runs the named runs and their controls alone, in the order below. It
+writes each run's log, `<out>/<run>.log`, and the verdicts as lines of tab-separated values to
+standard output and to `<out>/barrier-mutations.tsv`: the run, its control, the driver, the
+gate's exit status, the verdict and what the report says of it. It exits 1 where a control
+failed or a mutant was killed, not bitten, not judged or not run, 2 where a patch does not
+apply, and 0 otherwise: a mutant missed is the record, not a failure of the script.
 """
 
 import glob
@@ -485,12 +485,7 @@ def drivers(gpu_args):
     if sys.platform != "darwin":
         sys.exit("barrier-mutations: on this host the gate takes a driver: pass "
                  "`-- --driver system`")
-    if "--gpu-assisted" in gpu_args:
-        # The gate's GPU-assisted form leaves MoltenVK out, and the absence of its report
-        # would read as a control's failure.
-        sys.exit("barrier-mutations: under `--gpu-assisted` on macOS name the driver: pass "
-                 "`-- --gpu-assisted --driver kosmickrisp`")
-    return ["moltenvk", "kosmickrisp"]
+    return ["kosmickrisp"]
 
 
 def entry(report, test):

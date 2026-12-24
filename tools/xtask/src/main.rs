@@ -534,19 +534,12 @@ impl<'a> GpuArgs<'a> {
             };
         }
         if parsed.drivers.is_empty() {
-            // The M1's gate: both drivers, MoltenVK's run under Metal's validation and
-            // KosmicKrisp's without. GPU-assisted validation fails in MoltenVK's SPIRV-Cross,
-            // so its form runs under KosmicKrisp alone.
+            // The M1's gate, in the plain form and the GPU-assisted one alike: every driver of
+            // it takes both (`the_macs_gate_takes_gpu_assisted_validation`).
             if !cfg!(target_os = "macos") {
                 return Err(format!("{}: on this host, name the driver", usage()));
             }
-            parsed.drivers = match parsed.validators {
-                vulkan::Validators::Plain => vulkan::MACOS_GATE.to_vec(),
-                vulkan::Validators::GpuAssisted => vulkan::MACOS_GATE
-                    .into_iter()
-                    .filter(|driver| driver.takes_gpu_assisted())
-                    .collect(),
-            };
+            parsed.drivers = vulkan::MACOS_GATE.to_vec();
         }
         if parsed.adapter.is_some() && parsed.drivers != [vulkan::Driver::System] {
             return Err("`--adapter` selects a device under `--driver system` alone".to_owned());
@@ -575,7 +568,7 @@ impl<'a> GpuArgs<'a> {
 /// `gpu [--driver <name>] [--adapter <name>] [--only <metal|vulkan>] [--gpu-assisted]
 /// [--cooked <dir>] [--client]`: cooks the engine's shaders with the pinned Slang, or takes
 /// the code another runner cooked to `<dir>`, then runs the Metal step on macOS and the
-/// Vulkan step under the named driver, or under each of the M1's gate with none, the client's
+/// Vulkan step under the named driver, or under the M1's gate's with none, the client's
 /// runs in each step for `--client` (`README.md`, "GPU runs"). Each step writes its report to
 /// `target/gpu/` and to standard error, and every step runs before a failure of any fails
 /// the run; where the client runs a locked screen kept from running are its only failures, it
@@ -2231,13 +2224,16 @@ mod tests {
     }
 
     #[test]
-    fn with_no_driver_the_mac_gates_on_both_and_gpu_assisted_on_kosmickrisp() {
+    fn with_no_driver_the_mac_gates_on_metal_and_on_kosmickrisp() {
         use vulkan::Driver::{KosmicKrisp, MoltenVk, System};
         let drivers = |args: &[&str]| GpuArgs::parse(args).map(|parsed| parsed.drivers);
         if cfg!(target_os = "macos") {
-            assert_eq!(drivers(&[]).unwrap(), [MoltenVk, KosmicKrisp]);
-            assert_eq!(drivers(&["--only", "vulkan"]).unwrap(), [MoltenVk, KosmicKrisp]);
-            assert_eq!(drivers(&["--gpu-assisted"]).unwrap(), [KosmicKrisp]);
+            for args in [&[][..], &["--client"], &["--gpu-assisted"]] {
+                let gate = GpuArgs::parse(args).unwrap();
+                assert!(gate.metal && gate.vulkan, "{args:?}");
+                assert_eq!(gate.drivers, [KosmicKrisp], "{args:?}");
+            }
+            assert_eq!(drivers(&["--only", "vulkan"]).unwrap(), [KosmicKrisp]);
         } else {
             assert!(drivers(&["--only", "vulkan"]).unwrap_err().contains("name the driver"));
         }
@@ -2253,6 +2249,12 @@ mod tests {
         if cfg!(target_os = "macos") {
             assert!(adapter.unwrap_err().contains("--driver system"));
         }
+    }
+
+    /// `gpu --gpu-assisted` with no `--driver` runs the gate's drivers as they are.
+    #[test]
+    fn the_macs_gate_takes_gpu_assisted_validation() {
+        assert!(vulkan::MACOS_GATE.into_iter().all(vulkan::Driver::takes_gpu_assisted));
     }
 
     #[test]
