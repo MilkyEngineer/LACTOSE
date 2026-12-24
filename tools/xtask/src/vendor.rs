@@ -1033,10 +1033,14 @@ fn identifiers<'a>(line: &'a str, token: &'a str) -> impl Iterator<Item = &'a st
 
 /// The `path` attributes and out-of-line modules among one hunk's added lines, each at the
 /// patch line where it starts. Either can span lines, so the hunk's added lines are read
-/// joined, once as written and once with comments blanked, since a comment can sit inside
+/// joined, once as written and once lexed ([`lexed`]), since a comment can sit inside
 /// an attribute; a comment or a literal left open within the added lines is read as text, so
 /// one closed by a context line hides nothing. Either reading's find is refused, so a
 /// commented-out declaration is refused as well.
+///
+/// The context lines are not lexed: an added line that closes a literal or a comment a context
+/// line opened is read from the wrong state, and a declaration split by a comment after it is
+/// not seen. A patch's review reads that line.
 fn structure(added: &[(usize, &str)]) -> Vec<(usize, &'static str)> {
     let mut joined = String::new();
     let mut starts = Vec::new();
@@ -1047,7 +1051,7 @@ fn structure(added: &[(usize, &str)]) -> Vec<(usize, &'static str)> {
     }
     let line_at = |offset: usize| added[starts.partition_point(|s| *s <= offset) - 1].0;
     let mut found = BTreeSet::new();
-    for text in [joined.clone(), blank_comments(&joined)] {
+    for text in [joined.clone(), lexed(&joined)] {
         for at in path_attributes(&text) {
             found.insert((line_at(at), PATH_ATTRIBUTE));
         }
@@ -1058,15 +1062,17 @@ fn structure(added: &[(usize, &str)]) -> Vec<(usize, &'static str)> {
     found.into_iter().collect()
 }
 
+/// Whether Rust reads `c` as whitespace, or refuses it: the language's `Pattern_White_Space`
+/// holds the two direction marks, which `char::is_whitespace` does not, and the other spaces
+/// that takes compile nowhere outside a literal or a comment.
+fn is_space(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '\u{200e}' | '\u{200f}')
+}
+
 /// The offsets of each `#`, optionally `!`, then `[` whose attribute holds `path =`.
 fn path_attributes(text: &str) -> Vec<usize> {
     let bytes = text.as_bytes();
-    let skip_space = |mut at: usize| {
-        while bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
-            at += 1;
-        }
-        at
-    };
+    let skip_space = |at: usize| text.len() - text[at..].trim_start_matches(is_space).len();
     let mut found = Vec::new();
     for (hash, _) in text.match_indices('#') {
         let mut at = skip_space(hash + 1);
@@ -1092,61 +1098,77 @@ fn path_attributes(text: &str) -> Vec<usize> {
             }
         }
         let attribute = &text[at..end];
-        if identifiers(attribute, "path").any(|rest| rest.trim_start().starts_with('=')) {
+        if identifiers(attribute, "path")
+            .any(|rest| rest.trim_start_matches(is_space).starts_with('='))
+        {
             found.push(hash);
         }
     }
     found
 }
 
-/// The offsets of each `mod <name>;`.
+/// The offsets of each `mod <name>;`, the name a word, `r#` and a word, or a macro's `$name`.
 fn out_of_line_modules(text: &str) -> Vec<usize> {
-    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '#';
+    let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '#' | '$');
     let mut found = Vec::new();
     for (at, _) in text.match_indices("mod") {
         let before = text[..at].chars().next_back();
         let rest = &text[at + 3..];
-        if before.is_some_and(|c| c.is_alphanumeric() || c == '_')
-            || !rest.starts_with(char::is_whitespace)
-        {
+        if before.is_some_and(|c| c.is_alphanumeric() || c == '_') || !rest.starts_with(is_space) {
             continue;
         }
-        let rest = rest.trim_start();
+        let rest = rest.trim_start_matches(is_space);
         let name = rest.len() - rest.trim_start_matches(word).len();
-        if name > 0 && rest[name..].trim_start().starts_with(';') {
+        if name > 0 && rest[name..].trim_start_matches(is_space).starts_with(';') {
             found.push(at);
         }
     }
     found
 }
 
-/// `text` with every comment that closes within it replaced by spaces, byte for byte, so
-/// offsets stay put. String, raw string and character literals are skipped over when they
-/// close within `text`; an opener that does not close is read as plain text.
-fn blank_comments(text: &str) -> String {
+/// `text` with every comment that closes within it replaced by spaces, and every bracket in a
+/// string, raw string or character literal that does, byte for byte, so offsets stay put: a
+/// comment may split a declaration, and a bracket in a literal closes no attribute. The rest of
+/// a literal stays. An opener that does not close within `text` is read as plain text.
+fn lexed(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = bytes.to_vec();
+    let word_end = |at: usize| {
+        let word = |b: &&u8| b.is_ascii_alphanumeric() || **b == b'_' || !b.is_ascii();
+        at + bytes[at..].iter().take_while(word).count()
+    };
     let mut at = 0;
     while at < bytes.len() {
         let rest = &bytes[at..];
-        let end = if rest.starts_with(b"//") {
-            let end = rest.iter().position(|b| *b == b'\n').map_or(bytes.len(), |n| at + n);
-            out[at..end].fill(b' ');
-            Some(end)
+        let word = word_end(at);
+        let comment = if rest.starts_with(b"//") {
+            Some(rest.iter().position(|b| *b == b'\n').map_or(bytes.len(), |n| at + n))
         } else if rest.starts_with(b"/*") {
-            block_comment_end(bytes, at).inspect(|end| out[at..*end].fill(b' '))
-        } else if rest[0] == b'"' {
-            string_end(bytes, at + 1)
-        } else if rest[0] == b'r'
-            && !bytes[..at].last().is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
-        {
-            raw_string_end(bytes, at + 1)
-        } else if rest[0] == b'\'' {
-            char_end(text, at + 1)
+            block_comment_end(bytes, at)
         } else {
             None
         };
-        at = end.unwrap_or(at + 1);
+        let literal = match rest[0] {
+            b'"' => string_end(bytes, at + 1),
+            b'\'' => char_end(text, at + 1),
+            // The prefix of a raw string is a whole word: `for"..."` opens a plain one.
+            _ if matches!(&bytes[at..word], b"r" | b"br" | b"cr") => raw_string_end(bytes, word),
+            _ => None,
+        };
+        at = if let Some(end) = comment {
+            out[at..end].fill(b' ');
+            end
+        } else if let Some(end) = literal {
+            for byte in out[at..end].iter_mut().filter(|b| matches!(b, b'[' | b']')) {
+                *byte = b' ';
+            }
+            end
+        } else if rest[0] == b'\'' {
+            // A lifetime or a label, whole: the `r` of `'r` opens no raw string.
+            word_end(at + 1)
+        } else {
+            word.max(at + 1)
+        };
     }
     // A comment starts and ends at ASCII bytes and is blanked whole, so the text stays UTF-8.
     String::from_utf8(out).unwrap_or_else(|_| text.to_owned())
@@ -1205,9 +1227,14 @@ fn raw_string_end(bytes: &[u8], at: usize) -> Option<usize> {
 /// lifetime or a label.
 fn char_end(text: &str, at: usize) -> Option<usize> {
     let rest = text.get(at..)?;
-    if let Some(escaped) = rest.strip_prefix('\\') {
-        let (close, _) = escaped.char_indices().take(10).find(|(_, c)| *c == '\'')?;
-        return Some(at + 1 + close + 1);
+    if let Some(escape) = rest.strip_prefix('\\') {
+        // `\u{...}` and `\xHH`; any other escape is one character, a quote included.
+        let width = match escape.as_bytes().first()? {
+            b'u' => escape.find('}')? + 1,
+            b'x' => 3,
+            _ => escape.chars().next()?.len_utf8(),
+        };
+        return escape.get(width..)?.starts_with('\'').then_some(at + 1 + width + 1);
     }
     let width = rest.chars().next()?.len_utf8();
     rest[width..].starts_with('\'').then_some(at + width + 1)
@@ -2109,6 +2136,11 @@ deleted file mode 100644
         checked(&with_patch(&patch)).into_iter().filter(|f| f != notice).collect()
     }
 
+    /// [`adding`] over `text`, whose further lines each start with the patch's `+`.
+    fn adding_text(text: &str) -> Vec<String> {
+        adding(&text.split("\n+").collect::<Vec<_>>())
+    }
+
     fn adds(what: &str, line: usize) -> String {
         format!("vendor/cfg-if-1.0.5.patch: adds {what} at line {line}")
     }
@@ -2163,6 +2195,110 @@ deleted file mode 100644
             &["fn f<'a>(x: &'a str) -> char { '#' }"],
         ] {
             assert_eq!(adding(clean), Vec::<String>::new(), "{clean:?}");
+        }
+    }
+
+    /// Every literal and comment form that can stand beside a declaration split by a comment,
+    /// which the raw reading of [`structure`] does not see: only the reading that lexes the
+    /// form does. Each line holds one such declaration after the form, and a quote after its
+    /// comment, with which a form read wrongly would pair to hide it.
+    #[test]
+    fn step_7_reads_a_split_declaration_past_every_literal_and_comment_form() {
+        let mut missed = Vec::new();
+        for form in [
+            // Strings: escapes, a comment's openers, and the prefixes.
+            r#"let a = "x";"#,
+            r#"let a = "\"";"#,
+            r#"let a = "\\";"#,
+            r#"let a = "/*";"#,
+            r#"let a = "//";"#,
+            r#"let a = b"\"/*";"#,
+            r#"let a = c"\\";"#,
+            // Raw strings: a backslash escapes nothing, and hashes count.
+            r##"let a = r"\";"##,
+            r###"let a = r#"" /* "#;"###,
+            r####"let a = r##""# /* "##;"####,
+            r##"let a = br"\";"##,
+            r###"let a = br#"" /* \"#;"###,
+            r##"let a = cr"\";"##,
+            r###"let a = cr#"" /* \"#;"###,
+            // `r` and `br` end a longer word, and `r#` starts a name.
+            r##"m!(for"\"", 1);"##,
+            r#"let r#type = "\"";"#,
+            // Characters and bytes, the quotes and the backslash among them.
+            r#"let a = '"';"#,
+            r#"let a = '\'';"#,
+            r#"let a = '\\';"#,
+            r#"let a = ('\'','"');"#,
+            r#"let a = ('\\','"');"#,
+            r#"let a = [b'\'',b'"',b'/',b'*'];"#,
+            r#"let a = ('\x27','\u{27}','"');"#,
+            r#"let a = ('\u{0_0_0_0_2_7}','"');"#,
+            r#"let a = ('é','"','語');"#,
+            // Lifetimes and labels beside them.
+            r#"fn f<'a>(x: &'a str) -> char { '"' }"#,
+            r#"fn f<'r>(x: &'r str) { g::<'r>('"') }"#,
+            r#"m!('r"\"", 1);"#,
+            r#"m!('br"\"", 'a', '_', 'x);"#,
+            r#"'a: loop { break 'a; } let b = 'a';"#,
+            // Comments: nested, and holding what would open a literal.
+            "/* a /* b */ c */",
+            "/* /* /**/ */ */",
+            "/*/ */",
+            "/* \" ' r#\" */",
+            "/* // */",
+            "/** doc ' */",
+        ] {
+            for (declaration, what) in [
+                ("#[path/**/= \"p.rs\"]", PATH_ATTRIBUTE),
+                ("#[path /* a /* b */ c */ = \"p.rs\"]", PATH_ATTRIBUTE),
+                ("#/**/[path = \"p.rs\"]", PATH_ATTRIBUTE),
+                ("mod/**/payload; m!(\"\");", OUT_OF_LINE_MODULE),
+                ("mod payload/* ; /* */ */; m!(\"\");", OUT_OF_LINE_MODULE),
+                ("mod // a\n+payload // b\n+; m!(\"\");", OUT_OF_LINE_MODULE),
+            ] {
+                let line = format!("{form} {declaration}");
+                if adding_text(&line) != [adds(what, 13)] {
+                    missed.push(line);
+                }
+            }
+        }
+        assert_eq!(missed, Vec::<String>::new());
+    }
+
+    #[test]
+    fn step_7_reads_an_attribute_past_a_bracket_in_a_literal_or_a_comment() {
+        for attribute in [
+            "#[cfg_attr(x, doc = \"]\", path = \"p.rs\")]",
+            "#[cfg_attr(x, doc = r#\"\"]\"#, path = \"p.rs\")]",
+            "#[cfg_attr(x, m(']'), path = \"p.rs\")]",
+            "#[cfg_attr(x, m(b']'), path = \"p.rs\")]",
+            "#[cfg_attr(x, /* ] */ path = \"p.rs\")]",
+        ] {
+            assert_eq!(adding(&[attribute]), [adds(PATH_ATTRIBUTE, 13)], "{attribute}");
+        }
+    }
+
+    #[test]
+    fn step_7_reads_a_module_a_macro_names_and_every_whitespace_rust_does() {
+        assert_eq!(
+            adding(&["macro_rules! m { ($n:ident) => { mod $n; } }"]),
+            [adds(OUT_OF_LINE_MODULE, 13)]
+        );
+        // The language's `Pattern_White_Space`, which is not ASCII's or Unicode's White_Space.
+        for space in ['\t', '\u{b}', '\u{c}', '\u{85}', '\u{200e}', '\u{200f}', '\u{2028}'] {
+            let line = format!("#{space}[{space}path{space}= \"p.rs\"]");
+            assert_eq!(adding(&[&line]), [adds(PATH_ATTRIBUTE, 13)], "{space:?}");
+            let line = format!("mod{space}payload{space};");
+            assert_eq!(adding(&[&line]), [adds(OUT_OF_LINE_MODULE, 13)], "{space:?}");
+        }
+    }
+
+    #[test]
+    fn step_7_reads_a_literal_or_a_comment_the_added_lines_leave_open_as_text() {
+        for open in ["let a = \"x", "let a = r#\"x\"", "let a = br\"x", "/* a /* b */"] {
+            let line = format!("{open} #[path/**/= 1]");
+            assert_eq!(adding(&[&line]), [adds(PATH_ATTRIBUTE, 13)], "{line}");
         }
     }
 

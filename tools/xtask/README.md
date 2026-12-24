@@ -360,8 +360,10 @@ and the feature `loom = ["dep:loom"]`, and nothing more.
   may change one. Its added lines hold none of `unsafe`, `no_mangle`, `export_name`,
   `link_section`, `link_name`, `naked`, `asm`, `global_asm`, `naked_asm`, `include`,
   `include_str` or `include_bytes` as a whole identifier, comments included, and each
-  hunk's added lines, read joined as written and with comments blanked, hold no `path`
-  attribute and no out-of-line `mod <name>;`. The files and the counts are git's
+  hunk's added lines, read joined as written and with their comments, and the brackets in
+  their literals, blanked, hold no `path` attribute and no out-of-line `mod <name>;` or
+  `mod $name;`. The context lines are not lexed, so review reads an added line that closes a
+  literal or a comment a context line opened. The files and the counts are git's
   (`git apply --numstat -z`), and the check's own reading must agree with git's file by
   file.
 - Reversing the patch on a copy under `target/vendor/` gives exactly the files and sha256
