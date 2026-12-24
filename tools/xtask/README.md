@@ -1284,8 +1284,9 @@ so each writes its report.
    extent. The directory holds two packs, both written before the client is built: the scene's, as
    `reduced`'s is written and cooked, and `scene-gen --pack`'s, of the walker's simulation assets,
    which no source holds. The client holds its last frame's skinned vertices to the host's within
-   the pre-pass's bound and its image to its lit reference (`crates/app-client/README.md`, "The
-   walk's picture"), and exits 1 on a difference; the run passes where it ended well with both packs
+   the pre-pass's bound, the walkers its cull drew to the host's count and its image to its lit
+   reference (`crates/app-client/README.md`, "The walk's picture"), and exits 1 on a difference; the
+   run passes where it ended well with both packs
    mounted, at least 150 frames run from the join's tick on, beside those before it, a frame
    compared and 256 walkers held (`measure::walk_failures`), and its entry keeps the `Outcome` line,
    with the counts, the worst differences and `joined`, the join's tick within the crowd's schedule,

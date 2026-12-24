@@ -21,6 +21,7 @@ use lactose_app::{
     CookedWorld, Draw, FrameCounts, FrameTime, PresentSide, Region, RegionScene, RenderSide,
     Rendered, Shown, Start, Submitted, TICK_PERIOD, build_shown, start_executor,
 };
+use lactose_app_client::reference::cull::Culled;
 use lactose_app_client::reference::skin;
 use lactose_app_client::reference::walk::{
     self as crowd_picture, Picture, SEEN, Shown as Held, compare, picture,
@@ -593,7 +594,21 @@ fn skinned(walked: &Walked) -> LastFrame {
         let vertices = mesh.vertices.iter().zip(&mesh.skin);
         crowd.vertices.extend(vertices.map(|(vertex, skin)| skin.apply(vertex, &pose.bones)));
     }
+    frame.cull.instances = drawn(frame, &last.records, last.fraction).len() as u32;
     last
+}
+
+/// The numbers of the characters of `frame` the cull draws, by the rule's own 32-bit floats: a
+/// device's count, but for how it rounds.
+fn drawn(frame: &StreamedFrame, records: &[SceneInstance], fraction: f32) -> Vec<usize> {
+    let mesh = crowd_mesh();
+    let switches: Vec<f32> = mesh.levels.iter().map(|level| level.switch).collect();
+    let poses = frame.crowd.iter().flat_map(|crowd| &crowd.poses);
+    let places = poses.map(|pose| records[pose.slot.expect("a slot") as usize].place);
+    let drawn = |(_, place): &(usize, InstancePlace)| {
+        frame.view.cull(place, fraction, mesh.radius, &switches).is_some()
+    };
+    places.enumerate().filter(drawn).map(|(at, _)| at).collect()
 }
 
 /// Holds `last`'s output to the host's, after `alter`.
@@ -814,7 +829,8 @@ fn the_picture_tells_a_wrong_crowd_and_a_missing_terrain() {
 /// refuses one whose output is another pose's, and each that would hold the device to too little,
 /// whose image agrees: with the ground dark, with hardly any light, with every light in the
 /// camera's cell, with lights past the display's limit, with a region without its tile, and with
-/// too few walkers.
+/// too few walkers. So is one whose cull drew a walker fewer than the host's does, or one more, or
+/// none but those the picture holds, whatever the image shows.
 #[test]
 fn the_walk_s_comparison_holds_its_vertices_and_its_floors() {
     let held = |alter: &dyn Fn(&mut LastFrame)| {
@@ -829,6 +845,9 @@ fn the_walk_s_comparison_holds_its_vertices_and_its_floors() {
     }
     let walk = held(&|_| {}).expect("the host's own frame");
     assert_eq!(walk.skinned.characters, CROWD as usize);
+    println!("{:?}", walk.culled);
+    let Culled { instances, sure, within } = walk.culled;
+    assert!(walk.seen < sure as usize && instances < CROWD, "{:?}", walk.culled);
     let refused = |what: &str, why: &str, alter: &dyn Fn(&mut LastFrame)| {
         let error = held(alter).expect_err(what).to_string();
         assert!(error.contains(why), "{what}: {error}");
@@ -871,7 +890,21 @@ fn the_walk_s_comparison_holds_its_vertices_and_its_floors() {
             at % 2 == 0
         });
         crowd.counts.palettes = u64::from(CROWD / 2);
+        let walkers = drawn(streamed(last), &last.records, last.fraction).len();
+        frame(last).cull.instances = walkers as u32;
     });
+    for (what, count) in [
+        ("a walker not drawn", sure - 1),
+        ("a walker drawn that is outside", sure + within + 1),
+        ("the picture's walkers alone", walk.seen as u32),
+        ("no walker", 0),
+    ] {
+        let why = format!(
+            "the cull drew {count} instances of {CROWD}, where the host's rule draws {sure} and \
+             may draw {within} more within its margin"
+        );
+        refused(what, &why, &|last| frame(last).cull.instances = count);
+    }
 }
 
 /// A line that scales a character, one that is not live and one too far off for the bound of a

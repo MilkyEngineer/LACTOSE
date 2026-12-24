@@ -15,6 +15,7 @@ use lactose_renderer::{
 use lactose_rhi_api::Extent;
 use lactose_terrain::HeightTile;
 
+use super::cull::{self, Culled};
 use super::{Expected, Side, bits, invalid, project, side, window_area};
 use crate::render::{RegionLines, StreamedFrame};
 
@@ -252,6 +253,27 @@ pub fn held_to_blocks(frame: &StreamedFrame) -> Result<usize> {
         held += count;
     }
     Ok(held)
+}
+
+/// Holds how many of the static instances of `frame`'s regions its cull drew at `fraction` to
+/// [`cull::held`], each placed by the line the device has of it. A frame with a live dynamic
+/// instance, or with one of a mesh with bones, is not one it counts.
+///
+/// # Errors
+///
+/// `InvalidData` for a count that is not the host's, and for an asset the region's set does not
+/// hold.
+pub fn held_to_cull(frame: &StreamedFrame, fraction: f32) -> Result<Culled> {
+    let mut instances = Vec::new();
+    for region in &frame.regions {
+        let assets = Assets(region);
+        let Some(block) = assets.block()? else { continue };
+        for (instance, record) in block.instances.iter().zip(&region.records) {
+            let mesh = assets.get::<Mesh>(block.meshes[instance.mesh as usize].id());
+            instances.push(mesh.map(|mesh| (record.place, mesh)));
+        }
+    }
+    cull::held(frame, fraction, instances)
 }
 
 /// The reference image of `frame` over `extent`, drawn at `fraction`: every triangle of every
