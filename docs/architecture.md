@@ -1686,7 +1686,8 @@ and a 7-core part's is carried with it. The frame under MoltenVK and KosmicKrisp
 meets no criterion. One indexed indirect draw for each pipeline is counted on the null backend,
 and the compacted buffers are compared as multisets with a reference cull on the host. A region
 persists when its persistent columns, compared after an unload and a reload through the store,
-equal those before, in a recorded session whose region holds each kind of overlay record.
+equal those before, in a recorded session whose region holds each kind of overlay record an
+unload writes (D129).
 Skinned characters on terrain are 256 characters walking a cooked terrain's collision in a
 recorded session, drawn through the skinning pre-pass.
 

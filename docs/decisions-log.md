@@ -6917,6 +6917,32 @@ process state; the nightly Miri filters name modules that Miri compiles** (§20,
   GPU-assisted validation runs under KosmicKrisp alone (`gpu --gpu-assisted`), since it fails
   in MoltenVK's SPIRV-Cross. Rules out: KosmicKrisp alone as the gate; KosmicKrisp under
   Metal's validation.
+- Addendum (the owner's ruling, 24 December 2026, at step 8 of milestone 3's exit): **MoltenVK
+  leaves the M1's gate, and KosmicKrisp stays in it.** The gate is the Metal step and the Vulkan
+  step under KosmicKrisp. This replaces "the M1's gate is both drivers" above, and its "Rules out:
+  KosmicKrisp alone as the gate".
+  - *What changed since.* Native Metal is the Apple path, so MoltenVK ships in nothing, and Metal's
+    validators run over the engine's own Metal backend. At `40a579d7` the gate's steps took 406 s on
+    Metal, 341 s under MoltenVK and 335 s under KosmicKrisp. By their reports 259 device tests
+    passed under MoltenVK and 44 were skipped by name, 212 and 90 under KosmicKrisp, and 239 and 59
+    under CI's lavapipe. MoltenVK's staying also owed a lane for a `VkDevice` lost under it (D195),
+    eight runs, which is not built. The loss is first tested where a PC's driver can lose a device,
+    at milestone 5.
+  - *What leaves with it.* Nineteen tests ran under MoltenVK alone, nearly all of two queues, since
+    KosmicKrisp and lavapipe share one between graphics and compute. So did the catch of the local
+    read's removed barrier, by its pixels, and Metal's validators over `lactose-rhi-vulkan`. Until
+    a PC with a GPU runs the frame, KosmicKrisp and lavapipe are the only places a merge's gate runs
+    that backend (D197).
+  - *What stands in for it.* The Vulkan step is run under MoltenVK by hand, `cargo xtask gpu
+    --driver moltenvk --only vulkan`, before the merge of a lane that changes `lactose-rhi-vulkan`,
+    `lactose-render-graph`, or a pass or barrier `lactose-renderer` or `lactose-terrain` records.
+    A failure there holds the merge as the gate's does. The owner was asked with the nineteen tests
+    and the lane's cost. The question left out the local read's catch and that this entry had kept
+    both drivers for it, so the coordinator widened the hand run to the passes and told the owner.
+  - *Built by* the first lane of milestone 4 that changes a GPU crate, `bin-report`: `cargo xtask
+    gpu` with no `--driver` runs the two steps, and `--driver moltenvk` stays. Until then a merge
+    names its drivers.
+  - What would change it: a PC with a GPU in the gate, which takes the hand run's place too.
 
 **D155. Crash reporting until a build leaves the owner's machines is the panic hook's text report, shared by every engine binary through `lactose-app`; minidumps and symbol upload are decided at milestone 5** (§3, §5.1, §19, §21, §22.1, `lactose-app`, `lactose-app-headless`, `lactose-app-client`)
 - Why: section 22.1 asks for crash reporting, minidumps and symbol upload, by milestone 2, and
@@ -15734,6 +15760,25 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
     through one check of its size; the ceiling's tiles are written from
     `StreamBudget::ONE_ANCHOR`; and a test holds the ceiling to this entry's figures, which it
     writes a second time, the one exception to a constant once.
+- Addendum (milestone 3's record, 24 December 2026, at `40a579d7`; the exit's two reviewers): *no
+  reading is over a budget, so no number moves, and five sentences above are corrected.* The files
+  are `memory-m3` on the M1's three drivers and `region-cycle`, each run under these numbers.
+  - *The loader's call.* A collision mesh's took 20.5 to 24.2 ms in the record's three files, over
+    the 14.7 to 22.4 ms of the six runs above. By the same scaling one at 1 MiB is about 32 ms on
+    the M1 and not about 30. The waiver stands for the reason given: no frame waits on the call.
+  - *The readmission.* The turn that took it was 2.00 ms at the longest on native Metal, and 0.77
+    and 0.78 ms under the two Vulkan drivers, so "under a millisecond" holds of those two alone. It
+    left no frame undrawn on any, and the next plan still does not ask for the entry.
+  - *The rest of the process* read 167.4 MB on Metal by the same subtraction, not 159 MB, under the
+    stated 256 MiB. The accounting uses the stated figure and does not move.
+  - *A pool at its mark.* The terrain's staged tiles, four, are one more exception to "at least
+    twice its mark": `walkers` staged up to three at once in the record and four in runs before it.
+    A full staging pool makes a tile wait for the next frame, and refuses nothing.
+  - *The region's share is read at each start,* not once for a poll as "every start of one poll
+    against the same live bytes" says. Each start of a poll reads the probe again, so what a load
+    already started has decoded counts against the next, as `crates/app/README.md` says. 8 MiB
+    refused no start in the record. A test that took the sentence at its word failed on CI's Linux
+    runner, and no longer fixes which start is refused.
 
 **D195. A Metal device whose last drop leaks lets its surface go first: the layer out of its view, then its count of the layer and the window's, on the main thread, with everything a command buffer can reach still leaked; lane `metal-loss` builds it before milestone 3's record, with the unwinding test's own panic; a `VkDevice` lost under MoltenVK and `lactose-rhi-vulkan`'s `wait_timeline` after a loss are not in it** (§12.1, §19, §20, `lactose-rhi-metal`, `lactose-platform`, `lactose-rhi-api`, `lactose-rhi-vulkan`)
 - Why: the owner ruled on 14 December 2026 that a later backend lane mends the window a leaking
