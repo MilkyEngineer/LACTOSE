@@ -707,16 +707,18 @@ destroy is caught too.
   device was made and the view holds no Metal layer, then makes the new device and its
   swapchain, one layer in the view; a present on them is shown, and no driver line is
   written. The lost device's one unended command buffer is the gated one, which the watchdog
-  ends, so its drop leaks nothing. On the M1 the loss came about 5 s after the gated submit.
-  Under a Vulkan driver the case prints its reason and returns: Vulkan's suite loses no
-  device. (`window`: `a_device_lost_on_the_window_is_made_again_on_it_and_presents`.)
+  ends, so its drop leaks nothing: its layer is released too, once the new device's is in the
+  view. On the M1 the loss came about 5 s after the gated submit. Under a Vulkan driver the
+  case prints its reason and returns: Vulkan's suite loses no device. (`window`: `a_device_lost_on_the_window_is_made_again_on_it_and_presents`.)
 - On native Metal, a device whose last drop leaks lets its window go (D195), and the pump
   returns by itself. The layer leaves the view and is kept, leaked with the device, so that
   a present left unended ends on a live layer. The two cases skip under a Vulkan driver, and
   each says what it found wrong with the window's strong count, its view's layers, the
   leaked layer and the pump in one message. Each then finds the view's own layer gone once
   the pump has returned, though the leaked layer observes it still, and the leaked one
-  alive, with no word from Foundation of an observer left.
+  alive. Every case's child runs with AppKit's `NSApplicationCrashOnExceptions` set, so an
+  exception raised in the event loop, by an observer as by anything else, ends the child
+  where AppKit would swallow it.
   - After a loss: as the case above, with a submit of no encoders left unended behind the
     gated one, so that the drop leaks the device. The call finds the same counts, and the
     new device then presents until 6.5 s after the loss, across a resize, every present
@@ -727,10 +729,12 @@ destroy is caught too.
   - While a panic unwinds: the device is dropped by a thread that is not the main one, with
     a gated submit pending and a present on the GPU behind a lagging clear. The layer leaves
     the view and the window's count is what it was, the window is resized at once, and the
-    pump goes on until twice the lag has passed, with the leaked layer alive. On the M1 the
-    layer had left within 7 ms of the present's commit, and a present waited for ended about
-    0.3 s after its own. (`window`:
-    `a_device_dropped_while_its_thread_unwinds_lets_the_window_go`.)
+    pump goes on until twice the lag has passed, with the leaked layer alive. On the M1,
+    unloaded, the layer had left within 7 ms of the present's commit, and a present waited for
+    ended 0.3 to 0.4 s after its own, so the present was unended when the layer left. Under
+    load it may not be, and the case says so and passes: the proof of what an unended present
+    keeps is `lactose-rhi-metal`'s `an_unended_present_keeps_its_drawable_and_not_its_layer`.
+    (`window`: `a_device_dropped_while_its_thread_unwinds_lets_the_window_go`.)
 - `ClientPlatform` reports `StdPlatform`'s topology and hardware threads, and enters the
   class of each thread it makes. (`integration`: `threads::`; the present class read back,
   in `opens_pumps_and_closes`.)

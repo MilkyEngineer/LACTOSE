@@ -175,7 +175,7 @@ counts every line.
   in another buffer, none of which Metal keeps for the command buffer, so the narrower set is
   the device's live resources again; and a wait for the unended buffers instead would hold the
   drop for the watchdog's five seconds more after each loss. The watchdog fails every buffer
-  behind the failed one, and all of them together: 2 and 6 submits behind one that failed 5.00
+  behind the failed one, and all of them together: 2 and 6 submits behind one that failed 5.04
   to 5.10 s after its commit each ended in error 10.00 to 10.01 s after it (the M1, macOS
   27.2.1).
 - **The window is not leaked, and the layer is** (D195). A drop that leaks, after a loss or
@@ -183,8 +183,11 @@ counts every line.
   its view and the window is let go, on the main thread, as where nothing leaks ("The layer's
   threads"), and the drop still waits for nothing. The surface's count of the layer alone is
   kept, leaked with the device, at both places and for every layer: the layer and the
-  drawables it pools, three at most, for each drop that leaks. An unended command buffer
-  reaches nothing else of the surface:
+  drawables it pools, for each drop that leaks. The pool is as many as were out at once,
+  which `maximumDrawableCount` does not bound ("The swapchain") and the client's four
+  presents pending do (`ENCODERS` in `lactose-app-client`), and stays that size while the
+  layer lives: a probe at 3840 by 2160 read 102 MB for three, 135 MB for four and 203 MB for
+  six (the M1, macOS 27.2.1). An unended command buffer reaches nothing else of the surface:
   - No heap slot names a drawable's image. Its usage is `COLOUR`, with the two copies' under
     the `swapchain-copies` feature, and `write_heap_slot` refuses an image whose usage does not
     hold `SAMPLED`. A command buffer that draws or copies into one was given it as a pass's

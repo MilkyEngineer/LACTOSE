@@ -1910,8 +1910,9 @@ fn lose(device: &Gpu, behind: bool) -> Result<Instant> {
 /// before the first device was made and the view holds no Metal layer, and then makes a new
 /// device on the same window and its swapchain, one layer in the view; and a present on the
 /// new swapchain is `Shown`. The lost device's one unended command buffer is the gated one,
-/// which the watchdog ends, so its drop leaks nothing and lets the window go;
-/// `a_lost_device_that_leaks_lets_the_window_go` is the case of a drop that leaks.
+/// which the watchdog ends, so its drop leaks nothing, and its layer is released too, once the
+/// new device's is in the view; `a_lost_device_that_leaks_lets_the_window_go` is the case of a
+/// drop that leaks, whose layer stays.
 #[cfg(target_os = "macos")]
 pub(crate) fn a_device_lost_on_the_window_is_made_again_on_it_and_presents() -> Result<()> {
     const CASE: &str = "a_device_lost_on_the_window_is_made_again_on_it_and_presents";
@@ -1943,6 +1944,7 @@ pub(crate) fn a_device_lost_on_the_window_is_made_again_on_it_and_presents() -> 
         let Cleared { swapchain, kept, device: clone, .. } = cleared;
         drop((kept, clone));
 
+        wait(main.run(|main| os::watch_layers(&main.window())))?;
         let lost = lose(&device, false)?.elapsed();
         println!("stage: the watchdog lost the device {lost:?} after the gated submit");
 
@@ -1974,6 +1976,10 @@ pub(crate) fn a_device_lost_on_the_window_is_made_again_on_it_and_presents() -> 
         assert_eq!(count, before, "the lost device's drop let the window go");
         assert_eq!(layers, 0, "the lost device's layer left the view on the main thread");
         assert_eq!(layered, 1, "the new device's layer is in the view");
+        // Core Animation may keep it until a transaction is committed.
+        poll_until(ANSWER, "the lost device's layer released", || {
+            watched_layers(&main).is_ok_and(|layers| layers.metal.is_none())
+        });
         let (device, swapchain) = made?;
         let device = Arc::new(device);
         let shown = device.create_timeline(0)?;
@@ -2184,13 +2190,16 @@ pub(crate) fn a_lost_device_that_leaks_lets_the_window_go() -> Result<()> {
 }
 
 /// A device dropped on a thread that unwinds a panic with submits pending leaks, and lets its
-/// window go (D195), on native Metal: a graphics submit gated on a point nothing signals keeps
-/// one pending, so that the drop leaks however slow the machine is, and a present whose encoder
-/// lags is on the GPU, its drawable with it. The thread is not the main one, so the layer
-/// leaves the view through the main queue; the window's strong count is then what it was
-/// before the device. The window is resized at once, while the present's command buffer may
-/// still keep the drawable; the pump runs until that has ended, on a layer that is alive then,
-/// and then returns by itself.
+/// window go (D195), on native Metal: a present whose encoder lags is on the GPU, its drawable
+/// with it, and a graphics submit made behind it, gated on a point nothing signals, is pending
+/// at the drop, whether or not the present has ended by then, so that the drop leaks. The thread
+/// is not the main one, so the layer leaves the view through the main queue; the window's strong
+/// count is then what it was before the device. The window is resized at once, while the
+/// present's command buffer may still keep the drawable; the pump runs until that has ended, on
+/// a layer that is alive then, and then returns by itself. That the present was unended when the
+/// layer left is the times' to say, and on a slow machine it may not have been: the case prints
+/// so and passes. `lactose-rhi-metal`'s `an_unended_present_keeps_its_drawable_and_not_its_layer`
+/// is what shows what such a present keeps.
 #[cfg(target_os = "macos")]
 pub(crate) fn a_device_dropped_while_its_thread_unwinds_lets_the_window_go() -> Result<()> {
     const CASE: &str = "a_device_dropped_while_its_thread_unwinds_lets_the_window_go";
@@ -2226,11 +2235,13 @@ pub(crate) fn a_device_dropped_while_its_thread_unwinds_lets_the_window_go() -> 
         let lagged = committed.elapsed();
 
         wait(main.run(|main| os::watch_layers(&main.window())))?;
-        let gate = TimelinePoint { timeline: device.create_timeline(0)?, value: 1 };
-        device.submit(G, Submit { encoders: &mut [], waits: &[gate], signals: &[] })?;
         let shown = cleared.present_lagging(lag)?;
         let committed = Instant::now();
         assert!(!device.wait_timeline(shown, Duration::ZERO)?, "the lagging present ended early");
+        // Gated last: the watchdog's time runs from here, and a slow machine's present is not in
+        // it.
+        let gate = TimelinePoint { timeline: device.create_timeline(0)?, value: 1 };
+        device.submit(G, Submit { encoders: &mut [], waits: &[gate], signals: &[] })?;
         let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             let _holders = (cleared, device);
             std::panic::panic_any(PANIC);
@@ -2263,7 +2274,8 @@ pub(crate) fn a_device_dropped_while_its_thread_unwinds_lets_the_window_go() -> 
             "stage: a lagging present ended {lagged:?} after its commit; {left:?} after the \
              commit of one left unended, whose device its unwinding thread dropped, the window \
              had {count} strong references, {before} before the device, and its view {layers} \
-             Metal layers; the window was resized {resized:?} after that commit"
+             Metal layers; the window was resized {resized:?} after that commit{}",
+            if left < lagged { "" } else { "; the present may have ended before the layer left" }
         );
         if !let_go {
             wrong.push(format!(

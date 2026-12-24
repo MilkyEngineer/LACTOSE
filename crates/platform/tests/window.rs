@@ -281,10 +281,6 @@ const DRIVER_LINES: [&str; 7] = [
     "failed assertion",
 ];
 
-/// What Foundation says of an object deallocated under an observer it does not clean up, as the
-/// view's layer is under a leaked device's: no case expects it.
-const OBSERVED: &str = "key value observers";
-
 /// Runs `case`'s child under its deadline. It reads the child's output while it waits, so a
 /// child that writes more than a pipe holds is not blocked into a false hang; past the
 /// deadline it kills the child and fails, naming the last stage the child printed. It
@@ -295,6 +291,9 @@ fn parent(case: &Case) {
     const DEADLINE: Duration = Duration::from_secs(60);
     let mut child = Command::new(std::env::current_exe().expect("this binary's path"))
         .env(CHILD, case.name)
+        // AppKit's event loop swallows an exception raised in it, and the case would pass: this
+        // makes it end the process. Read as a default on macOS, and by nothing elsewhere.
+        .args(["-NSApplicationCrashOnExceptions", "YES"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -335,8 +334,6 @@ fn parent(case: &Case) {
         .filter(|line| !expected.iter().any(|words| line.contains(words)))
         .collect();
     assert!(driver.is_empty(), "the driver or Metal's validation said: {driver:?}");
-    let observed = stderr.lines().find(|line| line.contains(OBSERVED));
-    assert!(observed.is_none(), "Foundation said: {observed:?}");
     let Some(status) = status else {
         panic!(
             "the subprocess passed its deadline of {DEADLINE:?} after the stage {:?}",
