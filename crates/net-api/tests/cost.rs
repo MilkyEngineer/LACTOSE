@@ -20,10 +20,10 @@ fn gathered(executor: &lactose_ecs::Executor, entities: u64, claimed: u64) -> Si
     let mut simulation = server(LayoutConfig::default());
     let world = simulation.world_mut();
     create_regions(world, &[REGION]);
-    for n in 0..entities {
+    for n in 1..=entities {
         world.spawn(key(n), REGION, (Position { x: 1, y: 2 }, Health(3))).expect("spawn");
-        if n < claimed {
-            let player = PlayerId(u32::try_from(n + 1).expect("few"));
+        if n <= claimed {
+            let player = PlayerId(u32::try_from(n).expect("few"));
             world.insert(key(n), ClaimedBy { player }).expect("live");
         }
     }

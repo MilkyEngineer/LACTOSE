@@ -444,8 +444,8 @@ root")
      folded and puts every region of `World::regions` in `unloaded`. A region the server
      holds `Frozen` while it has its table (inactive under `Anchored`, or by a `Directed`
      frame's mode) is therefore frozen in the client's prediction world too, and nothing the
-     server sends of it corrects anything there. A region whose baseline the store answers `Pending` is left out of
-     the fold; one it answers `Failed` fails the fold (`Source::Cooked`).
+     server sends of it corrects anything there. A region whose baseline the store answers
+     `Pending` is left out of the fold; one it answers `Failed` fails the fold (`Source::Cooked`).
      The client remembers the newest frame tick whose fold failed and resyncs once per
      failing frame tick: when the newest failing due frame is newer than the remembered
      tick, the failure is logged (`Source::Cooked`, `Resync`), its tick remembered, and

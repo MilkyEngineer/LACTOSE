@@ -176,8 +176,8 @@ move the mark. `app` orders another crate's exclusive system of `Pass::Gather` a
   folded, then puts every region the world has loaded (`World::regions`) in `unloaded`, so
   that the step loads exactly the regions the full frame names, each reloaded from its
   message.
-- Who reads what: `app` reads `time_scale`, `failures` and `regions`; the replicated world's hook,
-  `ReplicatedHook`, applies `spawns`, `moves`, `removed`, the rows and `despawns`; the
+- Who reads what: `app` reads `time_scale`, `failures` and `regions`; the replicated world's
+  hook, `ReplicatedHook`, applies `spawns`, `moves`, `removed`, the rows and `despawns`; the
   prediction world's hook (`lactose-predict`'s) reads `spawns` whose `origin` names the
   local player (binds) and spawns of a live key, whose `slot` says whether the local
   player now has the entity claimed (`None`: start predicting it) or released it (`Some`:
@@ -498,7 +498,10 @@ move the mark. `app` orders another crate's exclusive system of `Pass::Gather` a
   built on them would miss that write, and the packer would send the old claimant exact rows
   for good and the new one quantised ones. Reading the world holds for a claim written by
   any system by any path, asks nothing of `lactose-ecs` and nothing of the component's
-  declaration, and costs a read of the entities that are claimed, which are few: MEASURED
+  declaration, and costs a read of the entities that are claimed, which are few: with 32
+  claimed, among 500 entities and among 4,096 alike, 1.5 to 1.7 µs more than the 6.1 to
+  6.4 µs of a gather pass that finds nothing changed (`cost_of_reading_every_claim`:
+  medians, release, an Apple M1, load average 12 to 13).
   That a game's rules never write one claim over another is that game's policy, and
   this does not rest on it. `merge` keeps the newer frame's statement of an entity, drops
   the statement of one the newer frame despawned, takes a full newer frame's statements
@@ -672,7 +675,8 @@ tombstones through `World::move_alone_to_region` and `World::despawn_alone`.
 Each row is a test and the sentence it holds. The parts that need more than this crate are
 proved where they meet: the rule over both hooks in `crates/net-host/tests/departures.rs`
 and through a re-simulation in `crates/predict/tests/steps.rs`, the late failure in
-`crates/net-host/tests/failures.rs`, and the fold of a mode in `crates/app/tests/proof/client.rs`.
+`crates/net-host/tests/failures.rs`, and the fold of a mode in
+`crates/app/tests/proof/client.rs`.
 
 | Test | What it holds | File |
 |---|---|---|
