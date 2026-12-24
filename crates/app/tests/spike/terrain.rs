@@ -138,8 +138,9 @@ pub(super) struct Anchor {
 }
 
 impl Anchor {
-    /// After frame `n`: the walk goes on from the server's row, and a change of cell takes effect on the server at its next step, and on the client
-    /// at the step after the update that carries it has arrived.
+    /// After frame `n`: the walk goes on from the server's row. A change of cell takes effect on
+    /// the server at its next step, and on the client at the step after the update that carries
+    /// it has arrived.
     pub(super) fn follow(
         &mut self,
         n: u32,
