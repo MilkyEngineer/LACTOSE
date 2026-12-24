@@ -9,6 +9,10 @@ license.workspace = true
 autotests = false
 
 [dependencies]
+# `SystemEntropy`: the operating system's source of randomness.
+getrandom.workspace = true
+# The keyed MAC of the UDP transport's cookie, whose comparison is constant in time.
+hmac.workspace = true
 # `VersionTable` and `AssetFailure`, which the relevance message and a stamped failure
 # carry; types only.
 lactose-asset-api.workspace = true
@@ -34,6 +38,8 @@ lactose-reflect.workspace = true
 lactose-sim.workspace = true
 # `Platform::spawn_thread`, which starts the network thread at its class.
 lactose-task.workspace = true
+# The hash under the cookie's MAC.
+sha2.workspace = true
 
 # The integration tests as one test binary, whose root declares the files of tests/ as
 # modules (D150).
