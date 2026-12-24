@@ -17,10 +17,13 @@ mod paced;
 mod vulkan;
 
 use std::cell::RefCell;
+use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
+use std::task::{Context, Waker};
 use std::time::{Duration, Instant};
 
 use game_sim::{Orbit, SCENE_PERIOD, SCENE_ROWS};
@@ -161,7 +164,7 @@ struct Recovering {
     /// The run's reference to its device, which [`Lost`] carries.
     device: Option<Arc<dyn Device>>,
     shown: Option<Shown>,
-    present: Option<PresentThread<Box<dyn PresentSide>>>,
+    present: Presenting,
     frames: Option<Frames>,
     input: Arc<LatestSample>,
     barrier: PresentBarrier,
@@ -170,6 +173,22 @@ struct Recovering {
     step_bound: (Duration, &'static str),
     start: Instant,
     steps: u32,
+}
+
+/// A run's present thread, which only a test that unwinds drops: every other end takes it. The
+/// drop waits, within [`WAIT_BOUND`], for the thread to hand its state back, since a process
+/// that exits after a failed test ends the validation layer under a thread still in a
+/// swapchain's drop, and a fault there hides the failure.
+struct Presenting(Option<PresentThread<Box<dyn PresentSide>>>);
+
+impl Drop for Presenting {
+    fn drop(&mut self) {
+        let Some(mut stop) = self.0.take().map(PresentThread::stop) else { return };
+        let (until, mut cx) = (Instant::now() + WAIT_BOUND, Context::from_waker(Waker::noop()));
+        while Pin::new(&mut stop).poll(&mut cx).is_pending() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
 }
 
 impl Recovering {
@@ -231,7 +250,7 @@ impl Recovering {
             readback,
             device: Some(device),
             shown: Some(shown),
-            present: Some(present),
+            present: Presenting(Some(present)),
             frames: Some(frames),
             input,
             barrier,
@@ -272,7 +291,10 @@ impl Recovering {
 
     /// [`Self::settled`] at E1 where the step is to draw, and then the wait of the fixed-frame
     /// mode for the frame's point, so that the renderer has a region free at the next step
-    /// however long a device takes to draw one.
+    /// however long a device takes to draw one. A device's steps whose name is asserted take
+    /// it, save one whose device is lost before the wait: the present calls `settled` waits for
+    /// do not wait for the GPU, and a third frame behind two not yet drawn is "waited".
+    #[track_caller]
     fn drawn(&mut self) {
         let rendered = self.settle(Some(E1));
         let Rendered::Drew { point, .. } = rendered else { panic!("not drawn: {rendered:?}") };
@@ -315,7 +337,7 @@ impl Recovering {
         let lost = Lost {
             error: failure.error,
             shown,
-            present: self.present.take().expect("the present thread"),
+            present: self.present.0.take().expect("the present thread"),
             frames: self.frames.take().expect("the frames"),
             input: Arc::clone(&self.input),
             device: self.device.take().expect("the device"),
@@ -334,7 +356,7 @@ impl Recovering {
             recovered.map_err(Box::new)?;
         assert!(Arc::ptr_eq(&input, &self.input), "the sample is kept");
         self.shown = Some(shown);
-        self.present = Some(present);
+        self.present = Presenting(Some(present));
         self.frames = Some(frames);
         self.barrier = barrier;
         self.device = Some(device);
@@ -361,7 +383,7 @@ impl Recovering {
     }
 
     fn finish(mut self, stopped: Option<Stopped>) {
-        if let Some(present) = self.present.take() {
+        if let Some(present) = self.present.0.take() {
             drop(bounded(&self.executor, present.stop(), "the present thread's stop"));
         }
         if let Some(Stopped { server, render }) = stopped {
@@ -812,26 +834,27 @@ fn on_device(
 /// No device said anything.
 fn a_stale_present_resizes_and_a_refused_one_is_skipped(mut run: Recovering, on: &str) {
     for _ in 0..3 {
-        assert_eq!(run.settled(Some(E1)), "drawn", "{on}");
+        run.drawn();
     }
     let watch = Arc::clone(run.made.borrow().watches.last().expect("a device"));
     let answers = |watch: &Watch| lock(&watch.answers).clone();
     assert!(answers(&watch).iter().all(|answer| *answer == Presented::Shown), "{on}");
     let resizes = lock(&watch.resizes).len();
     watch.stale.store(true, Ordering::Release);
-    assert_eq!(run.settled(Some(E1)), "drawn", "{on}");
+    run.drawn();
     assert_eq!(answers(&watch).last(), Some(&Presented::Stale), "{on}: the present answered");
     assert_eq!(lock(&watch.resizes).len(), resizes, "{on}: no resize before the stale answer");
-    assert_eq!(run.settled(Some(E1)), "drawn", "{on}");
+    run.drawn();
     assert_eq!(lock(&watch.resizes)[resizes..], [E1], "{on}: one resize after the stale answer");
     assert_eq!(answers(&watch).last(), Some(&Presented::Shown), "{on}: after the resize");
 
     let presented = answers(&watch).len();
     *lock(&watch.refuse_present) = Some(Rule::State);
-    assert_eq!(run.settled(Some(E1)), "drawn", "{on}: the frame goes on");
+    // The frame goes on.
+    run.drawn();
     assert_eq!(answers(&watch).len(), presented, "{on}: the refused present is skipped");
     for _ in 0..2 {
-        assert_eq!(run.settled(Some(E1)), "drawn", "{on}");
+        run.drawn();
     }
     assert_eq!(answers(&watch)[presented..], [Presented::Shown; 2], "{on}: the next presents");
     assert!(lock(&watch.refuse_present).is_none(), "{on}: the refusal was met");
