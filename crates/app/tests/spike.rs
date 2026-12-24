@@ -30,6 +30,9 @@
 use crate::packed::packed;
 use crate::protocol;
 
+mod departure;
+mod solver;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZeroU32;
 use std::ops::Range;
@@ -167,6 +170,18 @@ fn steer(
         hop.set_if_neq(Hop(HOP_IDLE));
         return;
     }
+    walk(*dt, input, body, hop, transform, velocity);
+}
+
+/// One tick of the character by its input, wherever it stands.
+fn walk(
+    dt: TickDelta,
+    input: &PlayerInput,
+    body: &RigidBody,
+    mut hop: Mut<Hop>,
+    mut transform: Mut<Transform>,
+    mut velocity: Mut<Velocity>,
+) {
     let axis = Scalar::from_i32(i32::from(AXIS_SCALE));
     let turn = Scalar::from_i32(i32::from(input.movement.x)) / axis * Scalar::TWO;
     let forward = Scalar::from_i32(i32::from(input.movement.y)) / axis * Scalar::from_i32(4);
@@ -521,7 +536,7 @@ impl Scene {
     /// from the second loses the client's datagrams over the frames that carry the press,
     /// and every fourth from the third cuts both directions for forty frames around it.
     fn faults(self) -> Faults {
-        Faults { thrown: self == Self::Thrown }
+        Faults { thrown: self == Self::Thrown, ..Faults::NONE }
     }
 }
 
@@ -605,10 +620,12 @@ enum Side {
 #[derive(Clone, Copy, Debug)]
 struct Faults {
     thrown: bool,
+    /// Whether the link loses no message at all, which a probe alone asks for.
+    lossless: bool,
 }
 
 impl Faults {
-    const NONE: Self = Self { thrown: false };
+    const NONE: Self = Self { thrown: false, lossless: false };
 
     /// The window `frame` lies in for datagrams leaving `from`, if any.
     fn window(self, from: Side, frame: u32) -> Option<Range<u32>> {
@@ -680,7 +697,10 @@ impl Link {
                 return;
             }
             at = window.end + DELAY;
-        } else if !control && self.draw(DRAW_LOSS, from, message, 0) % 1000 < LOSS_PERMILLE {
+        } else if !control
+            && !self.faults.lossless
+            && self.draw(DRAW_LOSS, from, message, 0) % 1000 < LOSS_PERMILLE
+        {
             self.dropped += 1;
             return;
         }
@@ -1975,6 +1995,25 @@ struct Plan {
     flip: Option<(Side, u32)>,
     /// The tick after which the stream hash so far is kept.
     prefix: Option<u32>,
+    /// What only the probes change (`departure`).
+    probe: Probe,
+}
+
+/// What a probe changes of a run; [`Probe::NONE`], which every recorded scene and every
+/// measurement of one runs with, changes nothing.
+#[derive(Clone, Copy, Debug)]
+struct Probe {
+    /// The game run in place of the scene's.
+    game: Option<&'static Game>,
+    /// Whether the link loses nothing, by chance or by the scene's faults.
+    lossless: bool,
+    /// The tick of the full frame the client joins on. Before a later one than the first
+    /// the server applies the scene's script itself, until the client's own samples arrive.
+    join: u32,
+}
+
+impl Probe {
+    const NONE: Self = Self { game: None, lossless: false, join: 1 };
 }
 
 impl Plan {
@@ -1986,6 +2025,19 @@ impl Plan {
             link_seed: LINK_SEED,
             flip: None,
             prefix: None,
+            probe: Probe::NONE,
+        }
+    }
+
+    fn game(self) -> &'static Game {
+        self.probe.game.unwrap_or(self.scene.game())
+    }
+
+    fn faults(self) -> Faults {
+        if self.probe.lossless {
+            Faults { lossless: true, ..Faults::NONE }
+        } else {
+            self.scene.faults()
         }
     }
 }
@@ -2146,7 +2198,7 @@ fn run(
     observe: &mut Observe<'_>,
 ) -> Result<Outcome> {
     let cooked = Arc::new(InMemory::new()?);
-    let game = plan.scene.game();
+    let game = plan.game();
     let store = packed([(REGION.0, 0, 0, &*cooked.baseline)], |id, version| {
         UntypedHandle::new(id, version, Blob)
     });
@@ -2157,7 +2209,7 @@ fn run(
     server.resync(base);
     let mut server = Some(server);
 
-    let link = Arc::new(Mutex::new(Link::new(plan.link_seed, plan.scene.faults())));
+    let link = Arc::new(Mutex::new(Link::new(plan.link_seed, plan.faults())));
     let mut server_end = Throwaway::new(Arc::clone(&link), Side::Server);
     let mut client_side = Throwaway::new(Arc::clone(&link), Side::Client);
     let (mut to_client, mut to_server) = (Messenger::default(), Messenger::default());
@@ -2204,6 +2256,10 @@ fn run(
                         owed.push(tick);
                     }
                     input.inputs.insert(PLAYER, sample);
+                } else if plan.probe.join > 1 {
+                    let sample = plan.scene.input(tick).to_sample_bytes().to_vec();
+                    let sample = PlayerSample { input_tick: tick, substituted: false, sample };
+                    input.inputs.insert(PLAYER, sample);
                 }
                 Some(input)
             };
@@ -2224,8 +2280,8 @@ fn run(
         outcome.server_frozen_ticks += u32::from(frozen);
         packer.sync_claims(world);
         let tick = current.tick();
-        if n == 1 || resync_requested {
-            let join = if n == 1 {
+        if n == plan.probe.join || resync_requested {
+            let join = if n == plan.probe.join {
                 Some(player_entity(world, PLAYER).ok_or_else(|| invalid("the join did not run"))?)
             } else {
                 None
@@ -2245,7 +2301,7 @@ fn run(
             outcome.full_bytes.push(body.len());
             to_client.send(&mut server_end, FULL, &body)?;
             resync_requested = false;
-        } else if n % SEND_INTERVAL == 0 {
+        } else if n > plan.probe.join && n % SEND_INTERVAL == 0 {
             let mut delta = packer.pack(world, tick, inputs.echo.take(), inputs.consumed)?;
             outcome.whole_checks += packer.check_whole(&delta, world)?;
             if plan.flip == Some((Side::Server, n))
@@ -2257,7 +2313,7 @@ fn run(
             outcome.delta_bytes.push(body.len());
             to_client.send(&mut server_end, DELTA, &body)?;
         }
-        if n % 60 == 0 {
+        if n > plan.probe.join && n % 60 == 0 {
             packer.check_mirror(world)?;
             outcome.mirror_checks += 1;
         }
@@ -2546,8 +2602,8 @@ fn client_frame(
 fn planned_substitution(plan: Plan, tick: Tick) -> bool {
     let t = tick.0;
     let stall = plan.clock == ClockScript::Drifting && (STALL.start..STALL.end + 40).contains(&t);
-    let faulted = (t.saturating_sub(24)..=t)
-        .any(|frame| plan.scene.faults().window(Side::Client, frame).is_some());
+    let faulted =
+        (t.saturating_sub(24)..=t).any(|frame| plan.faults().window(Side::Client, frame).is_some());
     stall || faulted
 }
 
