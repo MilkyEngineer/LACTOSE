@@ -199,6 +199,8 @@ jobs:
             platform: windows-x64
           - os: macos-latest
             platform: macos-arm64
+          - os: ubuntu-24.04-arm
+            platform: linux-arm64
     steps:
       - uses: actions/checkout@v5
       - run: rustup show active-toolchain || rustup toolchain install
@@ -213,7 +215,11 @@ jobs:
         continue-on-error: true
         shell: bash
         run: |
-          if [ "$RUNNER_OS" = Linux ]; then
+          if [ "$RUNNER_OS" = Linux ] && [ "$RUNNER_ARCH" = ARM64 ]; then
+            # An aarch64 kernel lists features there and no model name.
+            model=$(lscpu | sed -n 's/^Model name: *//p')
+            flags=$(grep -m1 '^Features' /proc/cpuinfo | cut -d: -f2-)
+          elif [ "$RUNNER_OS" = Linux ]; then
             model=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2-)
             flags=$(grep -m1 '^flags' /proc/cpuinfo | cut -d: -f2-)
           else
@@ -303,6 +309,9 @@ jobs:
       - name: linux-x64 against macos-arm64
         if: ${{ !cancelled() }}
         run: cargo xtask sour compare sour-hashes-linux-x64.tsv sour-hashes-macos-arm64.tsv
+      - name: linux-x64 against linux-arm64
+        if: ${{ !cancelled() }}
+        run: cargo xtask sour compare sour-hashes-linux-x64.tsv sour-hashes-linux-arm64.tsv
 
   # docs/verification.md section 1, the milestone 0 spike "io_uring on CI runners": records
   # whether the Linux runner lets a process create a ring. It reports and never fails; the

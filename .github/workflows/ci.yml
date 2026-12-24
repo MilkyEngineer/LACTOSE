@@ -60,9 +60,10 @@ env:
 #   lld) and 4.0 to 8.4 on macOS (the test step 4.9 to 5.4, the release golden vectors 1.6 to
 #   2.1, clippy 0.5 to 0.6).
 # - policy, 0.5 to 0.6: building the CI driver 0.1, the checks under 0.1 each.
-# - sour, 3.2 to 4.3: the pull-request modes 2.4 to 2.7, building the harness packages' tests
-#   most of it.
 # A job that passes 10 of its 15 warm is the signal to split it, before a cold run times out.
+#
+# SOUR, the determinism harness, is a workflow of its own, sour.yml: `concurrency` above cancels
+# a run whole, and a push's hashes on main must outlive the next push.
 #
 # rust-cache keys every cache by job ID (its default add-job-id-key), so each job restores and
 # saves only its own. No job here may set `shared-key`, which drops the job ID: the Windows
@@ -218,36 +219,6 @@ jobs:
       - name: Vendored crates
         if: success() || failure()
         run: cargo xtask vendor
-
-  # SOUR, the determinism harness (architecture section 8.3): workers mode and one layout
-  # capacity on every pull request, over every package listed under [harness] in
-  # tools/xtask/ci-policy.toml. The self-test first proves the runner itself on stand-in
-  # simulations.
-  sour:
-    name: sour
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v5
-      - run: rustup show active-toolchain || rustup toolchain install
-      - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest@0.9.151
-      - name: Build the CI driver
-        run: cargo build --locked -p lactose-xtask
-      - name: Runner self-test
-        run: cargo xtask sour self-test
-      - name: Pull-request modes
-        run: cargo xtask sour run --pr
-      # Hash files of every run, and the execution log of any chaos test that failed.
-      - name: Keep SOUR output
-        if: failure()
-        uses: actions/upload-artifact@v6
-        with:
-          name: sour-output
-          path: target/sour
-          if-no-files-found: ignore
 
   # The shader runner of criterion 7 (milestone 2 plan, decision 5.8): the engine's shaders
   # cooked with the pinned Slang on each of the three hosts, their SPIR-V and MSL compared, and
