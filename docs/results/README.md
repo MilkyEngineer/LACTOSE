@@ -34,6 +34,11 @@ command but `edit-to-playing` builds what it runs before the window opens, so th
 the run and not its build). Times are printed and written, never asserted: a file states where
 its threshold is, and the reader compares.
 
+The tool cuts a machine's own paths in what a file quotes. The files of milestone 3's record, of 24
+December 2026 at `40a579d7`, had two directories cut by hand after the run, `--out`'s to
+`.../files` and the build's target directory to `.../target`, in their command, environment and path
+lines; no line that holds a figure differs from what the tool wrote.
+
 N, the frame workers of the plan's decision 5.1, follows its section 4: the performance cores
 the platform reports or, on a part that reports no core types, its physical cores, at most
 eight. `LACTOSE_MEASURE_WORKERS=<n>` sets it instead, and the file's header says so;
