@@ -23,7 +23,7 @@ use crate::display::{Reports, Timing};
 use crate::raw::Mtl;
 use crate::records::ImageRec;
 use crate::submit::{self, Staging};
-use crate::surface::DRAWABLES;
+use crate::surface::{DRAWABLES, Surface};
 
 /// The bound of a present's wait for its submit's release and of a `resize`'s wait for the
 /// swapchain's presents: `nextDrawable`'s own, which bounds an acquire.
@@ -53,6 +53,10 @@ struct Acquisition {
 
 pub(crate) struct MetalSwapchain {
     shared: Arc<Shared>,
+    /// The surface it presents to, counted for the swapchain's life, so that no frame takes the
+    /// device's lock on it. The drop gives it up before the swapchain's hold of the device, so
+    /// that the device's count is the last.
+    surface: Option<Arc<Surface>>,
     /// The extent its drawables are made at; 0×0 until the layer's drawables are first
     /// sized.
     extent: Extent,
@@ -77,7 +81,7 @@ impl MetalSwapchain {
         if extent.width == 0 || extent.height == 0 {
             return Err(Rule::Bounds.refuse("a swapchain extent with a zero dimension"));
         }
-        let surface = shared.surface.as_ref().expect("a swapchain is made on a surface alone");
+        let surface = shared.surface().expect("a swapchain is made on a surface alone");
         {
             let mut records = shared.records();
             alive(&records)?;
@@ -89,6 +93,7 @@ impl MetalSwapchain {
         let timing = if surface.shown { host_clock() } else { None };
         let mut made = Self {
             shared: shared.hold(),
+            surface: Some(surface),
             extent: Extent { width: 0, height: 0 },
             stale: true,
             usage: ImageUsage::COLOUR,
@@ -99,6 +104,11 @@ impl MetalSwapchain {
         };
         made.size(extent);
         Ok(made)
+    }
+
+    /// The surface it presents to.
+    fn surface(&self) -> &Surface {
+        self.surface.as_deref().expect("the surface is given up at the drop alone")
     }
 
     /// The queue the present role is served by.
@@ -114,8 +124,7 @@ impl MetalSwapchain {
             height: extent.height.min(TEXTURE_SIDE_MAX),
         };
         let copies = self.shared.copies();
-        let surface = self.shared.surface.as_ref().expect("a swapchain is made on a surface alone");
-        if surface.resize(extent, copies) {
+        if self.surface().resize(extent, copies) {
             self.extent = extent;
             self.stale = false;
             self.usage = if copies {
@@ -203,7 +212,6 @@ impl Swapchain for MetalSwapchain {
             if self.stale {
                 return Ok(Acquired::Stale);
             }
-            let surface = self.shared.surface.as_ref().expect("a swapchain has a surface");
             #[cfg(feature = "swapchain-copies")]
             if let Some(hook) = self.shared.acquire_hook() {
                 hook();
@@ -211,7 +219,7 @@ impl Swapchain for MetalSwapchain {
             // With no lock held: `nextDrawable` blocks until a drawable is free, for about a
             // second at most while `allowsNextDrawableTimeout` is true, and then returns nil.
             // SAFETY: a call of a live layer, whose device and size are set.
-            let Some(drawable) = (unsafe { surface.layer().nextDrawable() }) else {
+            let Some(drawable) = (unsafe { self.surface().layer().nextDrawable() }) else {
                 return Ok(Acquired::None);
             };
             // SAFETY: a property read of a live drawable.
@@ -372,6 +380,7 @@ impl Drop for MetalSwapchain {
         // the drawable it presents is Core Animation's from its commit.
         objc2::rc::autoreleasepool(|_| self.give_up());
         self.shared.records().swapchain = false;
+        self.surface = None;
         self.shared.let_go();
     }
 }
@@ -427,7 +436,7 @@ mod tests {
     fn the_layer_holds_the_drawable_cap_the_swapchain_reports() {
         let device = headless();
         let swapchain = device.create_swapchain(&DESC).expect("a swapchain");
-        let surface = device.shared().surface.as_ref().expect("a headless device's layer");
+        let surface = device.shared().surface().expect("a headless device's layer");
         assert_eq!(surface.drawables(), DRAWABLES, "the cap, read back from the layer");
         assert_eq!(swapchain.image_count() as usize, surface.drawables());
     }
@@ -465,7 +474,8 @@ mod tests {
         let image = acquire(&mut *swapchain);
         let none = Submit { encoders: &mut [], waits: &[], signals: &[] };
         assert_eq!(swapchain.present(image, none).expect("a present"), Presented::Shown);
-        let layer = device.shared().surface.as_ref().expect("a headless device's layer").layer();
+        let surface = device.shared().surface().expect("a headless device's layer");
+        let layer = surface.layer();
         // SAFETY: a property set of a live layer, which no other thread uses: with no device
         // the layer makes no drawable, and `nextDrawable` returns nil.
         unsafe { layer.setDevice(None) };
@@ -484,8 +494,73 @@ mod tests {
     #[ignore = "needs a Metal device: cargo xtask gpu"]
     fn the_layer_is_colour_matched_from_srgb() {
         let device = headless();
-        let surface = device.shared().surface.as_ref().expect("a headless device's layer");
+        let surface = device.shared().surface().expect("a headless device's layer");
         assert!(surface.srgb(), "the layer's colour space, read back, is not sRGB");
+    }
+
+    /// What a leaked device's unended present keeps once the surface is dropped (D195), which
+    /// Apple does not document. A drawable does not keep its layer, which goes with the surface;
+    /// a present's command buffer, here one held by a wait, keeps its drawable until it has
+    /// ended, and lets it go then, though the buffer itself is still counted, as a leaked
+    /// device counts it for good.
+    #[test]
+    #[ignore = "needs a Metal device: cargo xtask gpu"]
+    fn an_unended_present_keeps_its_drawable_and_not_its_layer() {
+        use std::time::{Duration, Instant};
+
+        use objc2::Message;
+        use objc2::rc::{Weak, autoreleasepool};
+        use objc2::runtime::ProtocolObject;
+        use objc2_metal::{
+            MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandQueue, MTLDrawable, MTLSharedEvent,
+        };
+        use objc2_quartz_core::CATransaction;
+
+        use crate::raw::{Event, as_event};
+        use crate::surface::Surface;
+
+        /// Whether the object goes, within ten seconds. This thread has no run loop, and the
+        /// implicit transaction a new layer opens on it holds the layer until a flush.
+        fn gone<T: Message>(object: &Weak<T>) -> bool {
+            let until = Instant::now() + Duration::from_secs(10);
+            loop {
+                CATransaction::flush();
+                if autoreleasepool(|_| object.load().is_none()) {
+                    return true;
+                }
+                if Instant::now() >= until {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        let device = headless();
+        let timeline = device.create_timeline(0).expect("a timeline");
+        let gate = device.shared().timelines.resolve(timeline).expect("the timeline's event");
+        let event: &Event = &gate.event;
+        let (buffer, layer, drawable) = autoreleasepool(|_| {
+            let surface = Surface::headless(&device.shared().device);
+            assert!(surface.resize(DESC.extent, false), "the drawables are sized");
+            // SAFETY: a call of a live layer, whose device and size are set.
+            let drawable = unsafe { surface.layer().nextDrawable() }.expect("a drawable");
+            let buffer = device.shared().raw_queues[2].commandBuffer().expect("a command buffer");
+            buffer.encodeWaitForEvent_value(as_event(event), 1);
+            let presented: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(&*drawable);
+            buffer.presentDrawable(presented);
+            buffer.commit();
+            (buffer, Weak::new(surface.layer()), Weak::new(&*drawable))
+        });
+        assert!(gone(&layer), "a drawable keeps its layer");
+        assert_ne!(buffer.status(), MTLCommandBufferStatus::Completed, "the wait held nothing");
+        let kept = autoreleasepool(|_| drawable.load().is_some());
+        assert!(kept, "an unended present does not keep its drawable");
+        // SAFETY: a host signal of a live event to a value past the one it holds.
+        unsafe { event.setSignaledValue(1) };
+        // SAFETY: a committed buffer; a wait blocks this thread alone.
+        unsafe { buffer.waitUntilCompleted() };
+        assert_eq!(buffer.status(), MTLCommandBufferStatus::Completed);
+        assert!(gone(&drawable), "a present that has ended keeps its drawable while counted");
     }
 
     /// A present whose submit waits, through a graphics submit H, for a point x whose promise,

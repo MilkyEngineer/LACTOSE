@@ -6,6 +6,7 @@
 use core::ffi::c_void;
 use core::ptr::NonNull;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use lactose_core::{Error, ErrorKind, Result};
 use lactose_rhi_api::{Extent, SurfaceSource};
@@ -136,6 +137,8 @@ pub(crate) struct Surface {
     pub(crate) shown: bool,
     /// The window, let go after the layer has left its view, on the main thread (`detach`).
     source: Option<Arc<dyn SurfaceSource>>,
+    /// Whether the drop keeps its count of the layer, leaked ([`Self::keep_layer`]).
+    layer_kept: AtomicBool,
 }
 
 impl Surface {
@@ -146,9 +149,7 @@ impl Surface {
         // SAFETY: the view is the window's `NSView`, live while its source is, which the
         // surface keeps; the call is made on the main thread, as `read` checked.
         let layer = unsafe { Layer::from_ns_view(view.view) };
-        let surface = Self { layer: Some(layer), shown: true, source: Some(view.source) };
-        surface.configure(device);
-        surface
+        Self::new(layer, true, Some(view.source), device)
     }
 
     /// Makes a layer no view shows, on any thread, and sets its properties for `device`: it
@@ -158,9 +159,29 @@ impl Surface {
         let made = unsafe { CAMetalLayer::new() };
         // SAFETY: the pointer is of the live `CAMetalLayer` just made, which the call retains.
         let layer = unsafe { Layer::from_ca_layer(NonNull::from(&*made).cast()) };
-        let surface = Self { layer: Some(layer), shown: false, source: None };
+        Self::new(layer, false, None, device)
+    }
+
+    fn new(
+        layer: Layer,
+        shown: bool,
+        source: Option<Arc<dyn SurfaceSource>>,
+        device: &raw::Device,
+    ) -> Self {
+        let layer_kept = AtomicBool::new(false);
+        let surface = Self { layer: Some(layer), shown, source, layer_kept };
         surface.configure(device);
         surface
+    }
+
+    /// Has the drop, whichever count of the surface is the last, keep its count of the layer,
+    /// leaked: for the last holder of a device that leaks, a present of which may be unended. A
+    /// present's drawable does not keep its layer, and Apple documents neither what a present
+    /// does whose layer is gone nor that it is safe (D195). The layer leaves its view and the
+    /// window is let go all the same.
+    pub(crate) fn keep_layer(&self) {
+        // The release of this count orders the write before the last count's drop reads it.
+        self.layer_kept.store(true, Ordering::Relaxed);
     }
 
     /// The layer.
@@ -260,7 +281,7 @@ fn commit<T>(sets: impl FnOnce() -> T) -> T {
 impl Drop for Surface {
     fn drop(&mut self) {
         if let Some(layer) = self.layer.take() {
-            detach(layer, self.source.take());
+            detach(layer, *self.layer_kept.get_mut(), self.source.take());
         }
     }
 }
@@ -269,15 +290,20 @@ impl Drop for Surface {
 /// tree is changed: at once on it, or later from its queue, which runs once the thread
 /// returns to its run loop. The window's source is let go there after the layer has left
 /// the view, so that the view outlives the layer in it. The surface's retain of the layer is
-/// released there too, but it need not be the last: a drawable retains its layer, and Metal
-/// releases a presented one on a thread of its own once the display is done with it. So the
-/// layer's drop, which removes its observers of the view's layer, may run on that thread, as
-/// `raw-window-metal`'s drop allows. A view's own layer, and a layer no view shows
-/// (`pre_existing` both), stay as they are.
-fn detach(layer: Layer, source: Option<Arc<dyn SurfaceSource>>) {
+/// released there too, but it need not be the last: Core Animation keeps a layer it was given
+/// a change of until the transaction is committed. So the layer's drop, which removes its
+/// observers of the view's layer, may run later and on another thread, as `raw-window-metal`'s
+/// drop allows. A view's own layer, and a layer no view shows (`pre_existing` both), stay as
+/// they are. With `kept` that retain is leaked instead, for every layer
+/// ([`Surface::keep_layer`]), and a layer made for a view observes the view's layer for as long
+/// as that lives, which `raw-window-metal` allows to go first.
+fn detach(layer: Layer, kept: bool, source: Option<Arc<dyn SurfaceSource>>) {
+    let let_go = move |layer: Layer| {
+        if kept { core::mem::forget(layer) } else { drop(layer) }
+    };
     if layer.pre_existing() {
-        // Dropped in this order, not the parameters' reverse one: the window outlives the layer.
-        drop(layer);
+        // Let go in this order, not the parameters' reverse one: the window outlives the layer.
+        let_go(layer);
         drop(source);
         return;
     }
@@ -288,7 +314,7 @@ fn detach(layer: Layer, source: Option<Arc<dyn SurfaceSource>>) {
             let object: &AnyObject = layer.as_ptr().cast().as_ref();
             let () = objc2::msg_send![object, removeFromSuperlayer];
         }
-        drop(layer);
+        let_go(layer);
         drop(source);
     };
     if main_thread() { remove() } else { dispatch::Queue::main().exec_async(remove) }

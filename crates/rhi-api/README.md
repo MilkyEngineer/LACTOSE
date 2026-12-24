@@ -1105,6 +1105,9 @@ asks of other crates")
   otherwise; `acquire` and `present` return `DeviceLost`; every `destroy_*`, every
   `Encoder::reset` and every drop succeeds, so a caller tears down as it would otherwise;
   `info`, `capabilities`, `is_lost` and `pipeline_stats` never fail.
+- No drop after a loss keeps the window: a backend that leaks what the lost device left
+  unended lets its surface go first (D195). `rhi-metal` is shown to. `rhi-vulkan` is not: no
+  test loses a `VkDevice` (`docs/verification.md`, the row "Device-lost recovery").
 - Recovery is a new device from the backend's constructor, called again by the closure that
   called it first (D183; `crates/app-client/README.md`, "Recovery"). Nothing of the lost
   device means anything to it: every handle, encoder and swapchain is made again, and the
