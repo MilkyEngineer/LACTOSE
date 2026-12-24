@@ -21,7 +21,9 @@ names the test that holds each. Architecture sections 4, 5.3, 6, 7, 8.1, 8.2, 9.
 9.4, 9.5, 10, 11, 14 and 15.2 are the design; where this file and the architecture
 disagree, the architecture wins and this file is wrong. Decision D121 records the choices
 those sections left open, for this crate and for `lactose-net-host` together, and what the
-first design review changed.
+first design review changed. Decision D200 records what milestone 4's wire asks of this
+crate; "Milestone 4's additions" states it as the contract lane `net-api-m4` builds to, and
+nothing under that heading runs yet.
 
 `crates/sim/README.md` is the contract the hook and the pass here meet ("The input sync
 point": `StagedState`; "Runs": `run_passes` and `Pass::Gather`; "Regions": `RegionExport`
@@ -160,7 +162,8 @@ which `build`'s `derived` check does not see.
   puts every region the world has loaded (`World::regions`) in `unloaded`, so that the
   step loads exactly the regions the full frame names, each reloaded from its message.
 - Who reads what: `app` reads `time_scale` and `regions`; the replicated world's hook
-  (`lactose-net`'s) applies `spawns`, `moves`, `removed`, the rows and `despawns`; the
+  (this crate's from lane `net-api-m4` on, D200; a model in each test tree until then)
+  applies `spawns`, `moves`, `removed`, the rows and `despawns`; the
   prediction world's hook (`lactose-predict`'s) reads `spawns` whose `origin` names the
   local player (binds) and spawns of a live key, whose `slot` says whether the local
   player now has the entity claimed (`None`: start predicting it) or released it (`Some`:
@@ -188,8 +191,7 @@ which `build`'s `derived` check does not see.
   the entity or the component is absent; then each row in ascending (key, component)
   order, written as an upsert writes a component (so a row for a pair
   removed in the same frame re-adds the component with the newer value), nothing if the
-  entity does not exist (its spawn was lost and the server resends it, since nothing of
-  it is acknowledged); then each tombstone in ascending key order, `World::despawn_alone`
+  entity does not exist; then each tombstone in ascending key order, `World::despawn_alone`
   if the entity exists (D141), nothing otherwise, since a region that became
   irrelevant took its rows with it, and nothing for a `TombstoneCause::Left` tombstone of an
   entity that `World::region_of` places in the tombstone's region. The hook despawns nothing
@@ -202,6 +204,17 @@ which `build`'s `derived` check does not see.
   never returned as the hook's error: the frame is already popped, and the rest of it
   applies. A frame never names a key both in `spawns` and in `despawns`, never names a
   tombstoned key in `removed`, and never holds a row for a key it tombstones.
+- A row whose entity does not exist. A spawn lost on the link costs nothing: the server
+  holds nothing of the entity acknowledged, sends it whole again, and no row of it
+  travels without its spawn. A row finds no entity only where a spawn that was staged was
+  not applied, and a staged spawn is acknowledged, so the server does not send it again.
+  That is why the packer names no entity of a region, outside a full frame, before the
+  client has loaded the region and said so (`crates/net-host/README.md`, "What opens a
+  region"): a spawn into a region whose load was still pending would be refused by the
+  world and the entity would be missing until a full frame (the project review's finding
+  18). What is left is a spawn into a region that has since left the client, or whose
+  relevance a later frame of the same step changes ("A step that pops several frames"
+  below), and in both the region's own change settles the entity.
 - Why an upsert: a region becoming relevant loads its baseline and overlay rows through
   the bundle, and the stream then spawns those same entities; a full frame spawns entities
   the client holds; a change of claim is sent as a spawn of the live entity with `slot`
@@ -228,9 +241,10 @@ which `build`'s `derived` check does not see.
   client exports nothing. An owner that comes back, by a re-entry spawn or a region's next
   document, owns again what the client's stale edge says it owns, so a released entity can
   again be taken by a prediction system's cascade (`docs/verification.md`), never by the
-  hook. An entity a region's document placed whose handle the client does not hold has
-  no tombstone coming, owned or not (`crates/net-host/README.md`, "Interest and the
-  packer", the open item). A game that needs the server's ownership on a client needs
+  hook. An entity a region's document placed whose handle the client does not hold is
+  sent its tombstone by key, owned or not, as an entry of its own
+  (`crates/net-host/README.md`, "Handles and packets" and "What leaves a region before it
+  opens"). A game that needs the server's ownership on a client needs
   `OwnedBy` replicated: a change to this contract, which must first settle how a client
   applies a row that closes a cycle against an edge it has not yet seen removed
   (`docs/verification.md`).
@@ -272,15 +286,40 @@ which `build`'s `derived` check does not see.
   moving into a region the client does not have leaves the client's set with a tombstone,
   and one moving into a relevant region from one the client does not have arrives as a
   spawn.
-- A frame names an entity in a region only if that region is relevant to the client as of
-  that frame, at the latest by its own region changes; the client loads a frame's region
-  changes in the step that pops it. The packer names no entity of a region until the
-  reliable channel has delivered the region's `RegionRelevance`, and the receiver puts
-  each region change into the first frame it stages at or after the change's tick
-  (`crates/net-host/README.md`, "Interest and the packer" and "Handles and packets").
+- A frame outside a full frame names an entity in a region only if the client has loaded
+  that region from the document the server holds it under: the packer names no entity of a
+  region until the client's `ClientReady` echoes the stamp of the region's
+  `RegionRelevance`, which the client sends once the region is loaded in both of its
+  worlds. A full frame names the entities of its own regions, and a client applies nothing
+  of a full frame before every region of it has answered. The receiver puts each region
+  change into the first frame it stages at or after the change's tick
+  (`crates/net-host/README.md`, "What opens a region" and "Handles and packets").
+- A step that pops several frames (D200). `app` folds the region changes of every frame
+  due in a step into one `TickInput`, and the step's sync point unloads and loads before
+  the hook writes: by then the world holds each region as the newest of those frames left
+  it. An entry of an earlier frame of the step that named such a region would be applied
+  to a state it was not packed against. A spawn, or a move, into a region that left and
+  came back behind it would raise an entity the newer document does not hold, which no
+  later entry takes out, since the server owes the client nothing of it. A row, a removal
+  or a tombstone would overwrite or despawn what the newer document placed. So the hook
+  pops every frame due before it applies any, and leaves out an entry of a frame, applying
+  nothing and reporting no error, when a later frame of the same step changes the
+  relevance of the region the entry would put its entity in (a spawn's region, a move's
+  destination), or of the region `World::region_of` places its entity in when the hook
+  reaches the entry. A frame changes a region's relevance if it holds
+  `RegionChange::Relevant` or `RegionChange::Irrelevant` for it, and a full frame changes
+  every region's. With one frame a step the rule leaves nothing out. What it leaves out is
+  logged below warning. The prediction world's hook keeps the same rule for the entries it
+  applies as the replicated world's does. Built by lane `net-api-m4` for the replicated
+  world's hook and by the lane that holds `crates/predict/src/hook.rs` for the prediction
+  world's. Until both land the rule is kept by the hook of `crates/net-host/tests/common`
+  alone, and `crates/net-host/tests/departures.rs` runs each case twice, a frame a step and
+  every frame in one step, and holds the two worlds equal.
 - A region leaving a client's set is sent as `Irrelevant` beside a tombstone, at the tick
   it leaves, for every entity of the client's set residing in it (D121, the decision on
-  region leave). Of the two ways to stop an entity moved into a region made relevant and
+  region leave); a region that leaves before it opened to the client's packer is sent no
+  tombstone, since none of its entities was named and the unload takes what the load
+  placed. Of the two ways to stop an entity moved into a region made relevant and
   irrelevant again in one step from staying where it was in both client worlds until a
   full frame (review round 4 of `lactose-predict`, N1), `lactose-net-host`'s packer sends
   the tombstones, and the fold is unchanged: the step that folds a region's `Relevant` and
@@ -484,11 +523,12 @@ which `build`'s `derived` check does not see.
   prediction world, because `RegionChange` carries no mode. Each update corrects a claimed
   entity there, since the server sends a claimed entity whole in every packet
   (`lactose-net-host`'s whole-send rule, architecture section 9.4); a sender of changed rows
-  alone would leave it uncorrected until the next full frame. A mode variant is a change to
-  this crate, decided before `lactose-net`'s packer sends region changes. The sim's load
-  path then validates everything before `create_region`, as it does a save. The region's
-  entities then arrive as spawns, which the hook applies as upserts over the rows the
-  bundle loaded.
+  alone would leave it uncorrected until the next full frame. D200 decides the mode
+  variant ("Milestone 4's additions"): the message and a region's change carry the
+  server's mode, and the prediction world simulates a region only where the server does.
+  The sim's load path then validates everything before `create_region`, as it does a save.
+  The region's entities then arrive as spawns, which the hook applies as upserts over the
+  rows the bundle loaded.
 - A `RegionChange::Irrelevant` becomes `TickInput::unloaded`, which despawns the region's
   entities; the tombstones sent beside it ("The staged frame") release their slots and
   handles. `RegionChange::Assets(table)` is a table published or replaced after
@@ -500,13 +540,49 @@ which `build`'s `derived` check does not see.
   `LagCompensationHistory` is the named place of the history, shaped at milestone 4 with
   `physics-api`'s types.
 
+## Milestone 4's additions
+
+Decided in D200 with `lactose-net`'s facade, which is written against them, and built by
+lane `net-api-m4`. Each sentence is the contract that lane meets; none of it runs yet.
+
+- `RegionRelevance::stamp: Tick`, the server tick the document was cut at. The server's
+  `app` sets it when it builds the message; for a region of a full frame it is the frame's
+  tick. It is what `ClientReady::tick` echoes, and the client's `app` reads it from the
+  `Relevant` it loaded. Two clients share one document only if it was cut at one stamp. It
+  is no part of what `to_bundle` loads and no part of the overlay's digest.
+- `RegionRelevance::mode: RegionMode`, the server's mode of the region at the stamp,
+  `Simulated` or `Frozen`, and `RegionChange::Mode(RegionMode)` for a change of it while
+  the region stays relevant, stamped as every region change is. `to_bundle` still gives
+  `RegionMode::Replicated`, the replicated world's. For the prediction world `app` sets
+  `Simulated` where the server's mode is `Simulated` and the table is published, and
+  `Frozen` otherwise, keeping both facts for each region it has loaded; a `Mode` change,
+  like a table that arrives, folds into `TickInput::modes` for the prediction world and
+  into nothing for the replicated one. A `Mode` for a region unloaded in the
+  same step is dropped, as `Assets` is. So a region the server holds frozen is frozen in
+  the prediction world too, and a claimed entity there is not corrected at every frame
+  (`docs/verification.md`, the row on `Frozen`).
+- `StagedFrame::failures: Vec<AssetFailureEvent>`, the failures the server stamped whose
+  tick is not after the frame's and that no earlier frame carried, in the order the server
+  sent them, each with the server's tick. `app` puts each `failure` in the
+  `TickInput::failures` of both client worlds at the step that pops the frame. A failure
+  whose message arrives before a frame at or after its tick is staged enters at its tick,
+  and one that arrives later enters with the next frame staged; the event's `tick` is the
+  server's either way. A full frame carries none, and a failure stamped at or before a
+  full frame's tick is not sent after it: a failure is an event of its tick and no state.
+- The replicated world's hook as a type of this crate, `impl StagedState`, doing what "The
+  staged frame" states, with the rule for a step that pops several frames. `lactose-net`
+  is outside the boundary and holds no `impl StagedState`, so `cargo xtask boundary` has
+  nothing of it to report (`docs/verification.md`, the row on what a world registers).
+
 ## Not in this crate yet
 
 - The readiness hold (architecture section 14): holding a player at a region boundary
-  moves simulation state, so readiness enters the server tick as a journaled input at
-  milestone 4, a `lactose-sim` addition (`SessionEvent::Ready { region }` or a `TickInput`
-  field); `lactose-net-host`'s `ClientReady` is the message and `ClientInterest::ready`
-  the network's copy only.
+  moves simulation state, so readiness enters the server tick through `TickInput`'s
+  readiness field, a `lactose-sim` addition of milestone 4 (the plan's decision 5.9);
+  `lactose-net-host`'s `ClientReady` is the message and `RegionInterest::is_ready` the
+  network's copy only.
+- A digest in place of an overlay on the wire: `with_digest` and the `Digest` arm of
+  `to_bundle` stand, and no lane of milestone 4 sends one (the plan's decision 5.2).
 - The packer, the byte encodings, the jitter window and the per-client input queue, the
   clock-sync estimator, the region-origin table: `lactose-net` and `lactose-net-host`.
 - The interpolation of anything but a translation and a rotation: `lactose-net-host`.
