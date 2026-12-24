@@ -1,9 +1,11 @@
 # Milestone 4 plan: Network
 
-Status: second draft, not approved and not on main. It revises the first draft (`9b81411e`)
-after its review. The review changed how criterion 1 is judged, what is claimed of the M1's
-cores, what a server owes a stranger's packets, how the transport is weighed, and where the
-claim policy is built. Written at main `a8bf5bc4`, architecture revision 3.5, on 24 December
+Status: third draft, not approved and not on main. It revises the second draft (`9e64d6bd`)
+after its second review. The first review changed how criterion 1 is judged, what is claimed of
+the M1's cores, what a server owes a stranger's packets, how the transport is weighed, and
+where the claim policy is built. The second corrected the libraries' records, which are now
+read by one measure, the rules that void a run, a walker's size on the wire, and the reason the
+claim policy is not `net`'s. Written at main `a8bf5bc4`, architecture revision 3.5, on 24 December
 2026, before milestone 3's exit closes: lane `metal-loss` is in review, the four files of the
 record are not read, and steps 3 to 8 of that exit follow (`docs/plans/milestone-3.md`, section
 7). Nothing of this plan reaches main before that exit closes, and no lane starts before then.
@@ -13,8 +15,8 @@ of architecture section 22, what sections 19 and 22.1 leave to milestone 4, and 
 `docs/verification.md` row that gates milestone 4, to a lane, the coordinator or the owner. It
 orders the lanes and takes the decisions that order needs. It carries architecture revision 3.6
 and proposes two `docs/decisions-log.md` entries and the verification row text that goes with
-them (section 6). Section 8 says what it could not verify. Section 9 holds the three choices
-that are the owner's.
+them (section 6). Section 8 says what it could not verify. Section 9 holds what is decided and
+put in no question, and the three choices that are the owner's.
 
 What the tree holds at `a8bf5bc4`, read from the code:
 
@@ -65,10 +67,10 @@ two of those readings to the owner.
 | # | Criterion | What proves it | Machine | File or run | Closed by |
 |---|---|---|---|---|---|
 | 1(a) | Thirty-two clients join and leave under injected latency and loss, each converged within 2 s, as ticks | A recorded test, `session`, in `lactose-app`'s integration target: the server and thirty-two client ends of `lactose-net`, each with a replicated world, in one process over the link, joining and leaving by a seeded script. Every join's full frame is staged within 120 ticks of the tick that applied the join. At that moment the client's replicated rows equal the server's rows of its relevance set at the frame's tick: passed through `lactose-net-host`'s quantiser where the wire quantises them, exact everywhere else (decision 5.2). The server's hash, each client's and a hash of every datagram are recorded under SOUR | CI's three platforms and the M1's merge gate, compared by architecture mode | The nightly's `sour` jobs, and the pull request's if its job holds its budget (decision 5.6) | `hold`, the last lane the test needs |
-| 1(b) | The server tick under 16 ms | `net-32`: the server binary in release and the swarm in a second process, UDP over loopback, ten minutes. The tick's 99th percentile over all ticks is under 16 ms, and so is the longest tick that applies a join or a leave or follows one. The plan's own hold: the tick less its step under 9 ms at the 99th percentile (decision 5.2) | The M1, in its quiet window. On x86-64: not read, and carried to milestone 5 (decision 5.5) | `docs/results/net-32-apple-m1-<date>.md` | `swarm`, then the quiet window |
+| 1(b) | The server tick under 16 ms | `net-32`: the server binary in release and the swarm in a second process, UDP over loopback, ten minutes. The tick's 99th percentile over all ticks is under 16 ms, and so is every tick that applies a join or a leave, with the one repeat decision 5.2 allows. The plan's own hold: the tick less its step under 9 ms at the 99th percentile (decision 5.2) | The M1, in its quiet window. On x86-64: not read, and carried to milestone 5 (decision 5.5) | `docs/results/net-32-apple-m1-<date>.md` | `swarm`, then the quiet window |
 | 1(c) | Each joining client converged within 2 s, on its own clock | The same run: at least 128 joins, each timed from the bot's first datagram to its full frame decoded whole; the longest is under 2 s. A whole client's join, with its regions loaded from its pack and its full frame applied, is timed ten times in `net-solo` and once beside thirty-one bots, and held to the same | The M1 | `net-32` and `net-solo` | `swarm`, `client-bin` |
 | 2 | A recorded server session replayed on aarch64 hashes equal | The server binary's journal of a session with eight bots, 3,600 ticks, written on linux-x64 with the world hash of every tick, and replayed from its start on aarch64: equal at every tick. In process, `journal`'s recorded test replays one from its start and from a checkpoint taken with contacts live (row 116) | Recorded on CI's linux-x64 runner, which is an x86 recording (decision 5.3). Replayed on the hosted linux-arm64 runner nightly and on the M1 at the exit | The nightly's `session` jobs; the M1's replay of that run's artifact, its run id in the row | `journal`, `session-ci` |
-| 3 | Solo traversal over static geometry at 100 ms round trip with 1% loss: fewer than one correction a minute | `net-solo`: the server binary and one whole client, both worlds, in two processes over the link, the player's character running `walkers`' cooked terrain across at least twelve region borders for ten minutes. Fewer than ten reconciliations that re-simulate, counted from the tick the join's full frame is applied, in each of three runs, for a kinematic character and for a dynamic capsule (decision 5.4). `net-replay` holds the same traversals in one process, on the server's clock and under the spike's clock script, with the same bound outside the script's one stall; its count is a function of its seeds | The M1 for `net-solo`. The M1 and CI's x86 runners for `net-replay`'s count, which is no timing | `net-solo`, `net-replay`; `net-replay`'s short form is a recorded test | `client-bin`, `predict-budget` |
+| 3 | Solo traversal over static geometry at 100 ms round trip with 1% loss: fewer than one correction a minute | `net-solo`: the server binary and one whole client, both worlds, in two processes over the link, the player's character running `walkers`' cooked terrain around its twelve outer regions for ten minutes, across at least twelve borders. Fewer than ten reconciliations that re-simulate, counted from the tick the join's full frame is applied, in each of three runs, for a kinematic character and for a dynamic capsule (decision 5.4). `net-replay` holds the same traversals in one process, on the server's clock and under the spike's clock script, with the same bound outside the script's one stall; its count is a function of its seeds | The M1 for `net-solo`. The M1 and CI's x86 runners for `net-replay`'s count, which is no timing | `net-solo`, `net-replay`; `net-replay`'s short form is a recorded test | `client-bin`, `predict-budget` |
 
 | Delivered (section 22, and sections 19 and 22.1) | The proof it owes | Closed by |
 |---|---|---|
@@ -161,21 +163,21 @@ second `reviewer` briefed as decision 5.8 says, and adds one run as any second r
 | `net-facade` | `architect`. `lactose-net`'s facade: the server end and the client end, the network thread and its staging queues, a client end its caller drives with no thread of its own, the packer and the receiver, the reliable ordered channel and its named caps, the input queue and its jitter window, the clock estimator, the UDP, loopback and impaired transports, the source of randomness as a parameter. In `lactose-net-host`: the `Transport` conformance suite, the byte form of every wire type, the handshake of decision 5.8 behind `Transport`, `JoinAccepted`'s entity, the message for a failure the server stamps, the repeat of decision 5.2, the interpolation of a phase. Decides rows 157 and 205. With `reviewer-concurrency` | The owner's answer to question 1 | Rows 156, 157, 205; the suite compiles against the loopback sketch; the three things decision 5.7 owes a later backend | 7 |
 | `net-transport` | The UDP transport over the standard library's socket, the loopback pair, the impaired wrapper that delays and drops by a seed, the handshake of decision 5.8 (the padded first datagram, the cookie, the connection token, the caps), the network thread. With `reviewer-concurrency` and the parsers' second reader | `net-facade` | The suite passes on three platforms; before the cookie returns a server keeps no state and sends nothing larger than it was sent; a datagram without its connection's token changes nothing; no input makes the handshake's parser panic; `net-host` freezes | 9 |
 | `net-wire` | The byte encodings and their round trips, the reliable channel with fragmentation and delivery acks under its named caps, the seeded mutation harness of decision 5.8 and the corpus CI replays. With the parsers' second reader | `net-transport` | Every type round-trips; no input makes a parser panic, in the test profile or in release, read past its datagram or allocate beyond a named cap | 8 |
-| `net-pack` | The server's sender: relevance sets, the priority accumulator, the per-client mirror, delta coding against the acknowledged tick, a claimed entity whole, the full frame of a join or a resync with its repeat, a stamped failure, region relevance with its digest. Its first figure is the session's full frame, in bytes and in ticks to its last fragment (decision 5.2). With `reviewer-concurrency`; a third round expected | `net-wire`, `net-api-m4` | Interest management and prioritisation of section 1; rows 101, 120, 159; the models' `assert_converged`, with the quantiser, over the real packer | 10 |
+| `net-pack` | The server's sender: relevance sets, the priority accumulator, the per-client mirror, delta coding against the acknowledged tick, a claimed entity whole, the full frame of a join or a resync with its repeat and its join budget, a stamped failure, region relevance with its digest. Its first figure is the session's full frame, in bytes and in ticks to its last fragment, alone and with eight joining at once (decision 5.2). With `reviewer-concurrency`; a third round expected | `net-wire`, `net-api-m4` | Interest management and prioritisation of section 1; rows 101, 120, 159; the models' `assert_converged`, with the quantiser, over the real packer | 10 |
 | `net-client` | The client's receiver: decode to `StagedFrame`, a stamped failure among it, the inbox, the resync request, the interpolation buffer's writer. With `reviewer-concurrency` | `net-wire` | The receiver against the model packer; resync of section 1 | 8 |
 | `net-input` | Both ends of input: the packet of eight samples, the server's per-client queue, the jitter window, substitution, the client's clock estimator. With `reviewer-concurrency` | `net-wire` | Row 97; an input reaches the tick it names or is substituted, never applied twice | 8 |
 | `server-net` | `lactose-app`'s `Server` over `lactose-net`: the staged buffer handed to the packer, relevance on a background task, joins, leaves, timeouts and `Server::forget`, the handshake's three values, the join cap, the network-drop path. With `reviewer-concurrency` | `net-pack`, `net-input`, `session-design`; `server-regions` merged | Rows 109, 136, 160 (3); a leave returns every table to its size | 8 |
-| `server-bin` | `lactose-app-server`: the binary, its deployment parameters (the join cap, the cap for one address, the send budget, the region policy), the journal on, the foreground task role taken and printed, its place in `crate-tiers.toml` and `[feature_roots]`, a short session on every pull request | `server-net`, `journal` | The binary runs the session's short form on linux-x64 in CI; the denylist holds | 7 |
+| `server-bin` | `lactose-app-server`: the binary, its deployment parameters (the join cap, the cap for one address, the send budget, the join budget and how many clients hold it at once, the region policy), the journal on, the foreground task role taken and printed, its place in `crate-tiers.toml` and `[feature_roots]`, a short session on every pull request | `server-net`, `journal` | The binary runs the session's short form on linux-x64 in CI; the denylist holds | 7 |
 | `client-worlds` | `Client` holds the replicated world beside the prediction world, built by `build_client` from the hook, with the solver pool `session-design` decides; streaming in a client world from the tables it is sent; a failure the server stamped, fed to both worlds' `TickInput::failures` at its tick; the spike's four scenes re-based on `lactose-net`, with the spike's own packer, input task, estimator and link deleted and its scripted claim systems kept in the test; the count of corrections that follow a join or a resync (decision 5.4). With `reviewer-concurrency`; a third round expected | `net-client`, `net-input`, `session-design`; `predict-claims`' spike merged | Rows 104 (catch-up), 133, 164, 204, 292; `net-replay`'s eight replays; a stamped failure applied by both worlds with no correction | 10 |
 | `hold` | The readiness hold: `SessionEvent::Ready` in `lactose-sim`, the server's hold at a border, the client's acknowledgement once its region is loaded | `server-net`, `client-worlds`, `net-scene` | Criterion 1(a)'s `session`; rows 104 (hold), 137 | 7 |
 | `client-bin` | `lactose-app-client` connects: the network thread, both worlds through one render side, remote entities from the interpolation buffer, the blend of a correction, reconnect. `net-solo`, and the whole client that joins beside thirty-one bots (decision 5.1). With `reviewer-gpu` | `client-worlds`, `hold`; `swarm` merged | Client `app` of section 1; row 204; the reconnect path | 8 |
-| `predict-budget` | The ring's depth from the re-simulation budget, the slot's record, prediction over a bound collision, the tolerance's defaults, the two traversals in `net-replay` | `client-bin`, `net-scene` | Criterion 3; rows 112 (the defaults), 148, 163, 169, 302 | 7 |
+| `predict-budget` | The ring's depth from the re-simulation budget, the slot's record, prediction over a bound collision, the tolerance's defaults, the two traversals in `net-replay`, and `measure.yml`'s legs that read their count on linux-x64 and windows-x64, a workflow change pushed alone | `client-bin`, `net-scene`, `session-ci` | Criterion 3; rows 112 (the defaults), 148, 163, 169, 302 | 7 |
 
 **Track S: CI, the session's pieces, and what waits on nothing of the network.**
 
 | Lane | What it does | Needs | Proof it owes | Runs |
 |---|---|---|---|---|
-| `sour-arch` | Architecture mode on every pull request with its linux-arm64 leg, a push to main whose `sour` legs the next push does not cancel (decision 5.6), the float `%` lint, the unit cases of `cargo xtask vendor`'s scan. A workflow change, pushed alone | Nothing | Rows 90, 111; the job's time on each leg; the linux-arm64 leg's first run | 7 |
+| `sour-arch` | Architecture mode on every pull request with its linux-arm64 leg, a push to main whose `sour` legs the next push does not cancel (decision 5.6), `aarch64-unknown-linux-gnu` among `deny.toml`'s graph targets, the float `%` lint, the unit cases of `cargo xtask vendor`'s scan. A workflow change, pushed alone | Nothing | Rows 90, 111; the job's time on each leg; the linux-arm64 leg's first run; `cargo deny check` over the new target | 7 |
 | `net-api-m4` | `lactose-net-api`: `RegionChange`'s mode variant, `GatherState` under a private newtype, the gather in a `SystemSet`, the gather's half of the pass test, `StagedFrame`'s field for the failures the server stamped | `net-facade` | Rows 157, 192, 198 | 5 |
 | `session-design` | `architect`. What `lactose-app` and `lactose-sim` gain: the journal's byte form, its writer, reader and replay driver, `Journal::services`, `SessionEvent::Ready`, `Server` with clients and `Server::forget`, `Client` with two worlds and whether they share one solver pool, how `app` computes the boundary build ID, `ErrorPolicy::MILESTONE_4`, who a returning player is (decision 5.8) | `net-facade` | The facade; the decision text for rows 104, 109, 116 and for the pool | 6 |
 | `journal` | `Journal::services` and the physics snapshot's byte form, the journal's bytes, the writer on the IO pool, the reader, the replay driver in `lactose-app`, `cargo xtask session replay`. Crosses four crates; a third round expected | `session-design` | Row 116; criterion 2's test in process | 9 |
@@ -183,8 +185,8 @@ second `reviewer` briefed as decision 5.8 says, and adds one run as any second r
 | `server-regions` | A server with thirty-two scripted anchors in the headless binary: what a resident region and a step that takes one in or lets one go cost it, the server's two budget numbers, the host budget's share, and the bound of decision 5.10 if its figure asks for one. A third round expected if the bound is built | `save-paths` merged | Rows 288, 317, 318, 319, 321; result file `server-regions` | 9 |
 | `net-scene` | `game-sim`: a player's character moved by its input over the terrain's collision, in the walk's form, and a dynamic capsule for the solo traversal (decision 5.4); a session applier that spawns the crowd once, gives each join a character and takes it away at the leave; the seeded routes the swarm and the traversals walk | Nothing | A recorded test of thirty-two characters walking their routes, joining and leaving; the routes cross every border of `walkers` | 7 |
 | `predict-claims` | A spike that names what makes a client's solver history depart and reads the claimed body's sleep state, with a result file. Then the planner's decision: the lever of row 113, the sleep-state rule, and the claim policy's rules and the crate that declares it (decision 5.11). It builds nothing. Off every criterion's chain | Nothing | Rows 113 and 114, their decisions; the text of the claim policy's row | 10 |
-| `swarm` | `tools/swarm`, package `lactose-swarm`, a leaf: the bots of decision 5.1 with their scripted resync, failure report and change of pace, `cargo xtask measure net-32`, and a reader of a process's performance-core time in `lactose-task`'s `measure` module, since a leaf forbids `unsafe`. Its first figure is a bot's cost for a datagram | `net-client`, `net-input`, `net-scene`, `server-bin` | Criteria 1(b) and 1(c) in short form on the M1 under load; row 99's span; the two figures that void a run, printed | 7 |
-| `session-ci` | The nightly's `session` jobs, record on linux-x64 and replay on linux-arm64; the Haswell-masked run, nightly, over the baseline of the recording tests; `measure.yml`'s legs for `net-replay`'s count and the server's x86 figures. A workflow change, pushed alone | `sour-arch`, `journal`, `server-bin`, `swarm` | Criterion 2 across machines; row 147; rows 85, 141, 146, 289 as a runner's figures | 7 |
+| `swarm` | `tools/swarm`, package `lactose-swarm`, a leaf: the bots of decision 5.1 with their scripted resync, failure report and change of pace, `cargo xtask measure net-32`, and a reader of a process's performance-core time and of its runnable time in `lactose-task`'s `measure` module, since a leaf forbids `unsafe`; the server binary reads it once a tick under the measurement (decision 5.2). Its first figure is a bot's cost for a datagram | `net-client`, `net-input`, `net-scene`, `server-bin` | Criteria 1(b) and 1(c) in short form on the M1 under load; row 99's span; the two figures that void a run, printed; a tick's runnable time shown to rise by a scripted pause and to stay low without one | 7 |
+| `session-ci` | The nightly's `session` jobs, record on linux-x64 and replay on linux-arm64; the Haswell-masked run, nightly, over the baseline of the recording tests; `measure.yml`'s legs for the server's x86 figures. A workflow change, pushed alone | `sour-arch`, `journal`, `server-bin`, `swarm` | Criterion 2 across machines; row 147; rows 85, 141, 146, 289 as a runner's figures | 7 |
 | `vk-loss` | D195's lane for a `VkDevice` lost under MoltenVK, with `reviewer-gpu`. Only if MoltenVK stays in the M1's gate | Milestone 3's exit, step 8 | Row 202 | 8 |
 
 **Order.**
@@ -197,9 +199,11 @@ second `reviewer` briefed as decision 5.8 says, and adds one run as any second r
 
 The floor is 171 runs, and 179 with `vk-loss`. Milestone 2 spent about 2.3 times its plan's
 floor, which makes this plan expect about 390, and about 410 with `vk-loss`. The first draft's
-floor was 178. The review took seven runs out of `predict-claims` and folded `haswell` into
-`session-ci`, and put in a second reader for two lanes' parsers and `reviewer-concurrency` for
-`client-worlds`.
+floor was 178. The first review took seven runs out of `predict-claims` and folded `haswell`
+into `session-ci`, and put in a second reader for two lanes' parsers and `reviewer-concurrency`
+for `client-worlds`. The second review moved no run. The join budget is in `net-pack`'s scope
+from the start (decision 5.2), and by the plan's count that is no run: it is a rate and a count
+in the packer's schedule, inside a lane already sized at ten.
 
 The longest chain is track N itself. Criterion 1's timing is read after `server-bin`, 65 runs
 in, once `swarm` has merged on track S. Criterion 3 is read at the track's end. Track S reaches
@@ -225,13 +229,28 @@ interaction two players share (decision 5.11). What would change it: the dynamic
 criterion 3's bound by its solver history, which brings the lever's build into milestone 4 as a
 lane of its own.
 
+**What a smaller plan drops first, and what each costs.** Three lanes of track S are on no
+criterion's chain: `predict-claims`, ten runs, `server-regions`, nine, and `save-paths`, seven.
+Dropping all three takes 26 runs from the floor and costs no criterion of section 22. Each has
+a price of its own. `predict-claims` is free only while the dynamic capsule passes criterion 3:
+if it misses, the lever is built with no decision behind it. `save-paths` is section 19's
+commitment that disk full and a corrupt save each have a defined path at milestone 4, and
+dropping it re-gates that sentence. `server-regions` cannot be moved by re-gating alone. Row
+319 is gated "before a server admits a second player" and row 317 "before a server runs a
+world for longer than a recorded session", and `net-32` admits thirty-two players for ten
+minutes. Moving those rows to milestone 5 overrides the rows' own conditions, and D199 would
+have to say that it does: the server of `net-32` then runs on one anchor's budget numbers with
+its regions unmeasured. This plan keeps all three.
+
 **Rules that bind every lane.**
 
 - One lane at a time edits `lactose-app`: in order `journal`, `save-paths`, `server-regions`,
   `server-net`, `client-worlds`, `hold`, `predict-budget`. `server-net` waits for
   `server-regions`' merge.
-- `predict-claims`' spike instruments `crates/app/tests/spike.rs` and merges before
-  `client-worlds` starts, which re-bases that file.
+- `predict-claims`' spike is the one exception to that rule. It instruments one file of
+  `lactose-app`, the test `crates/app/tests/spike.rs`, while `server-net` is in the crate. If
+  `server-net` must edit that file too, the later of the two to merge rebases on the other, and
+  both briefs say so. The spike merges before `client-worlds` starts, which re-bases the file.
 - One lane at a time edits `tools/xtask/src`. On track S that is the track's order. A lane of
   track N that adds a measurement, `client-worlds` for `net-replay` and `client-bin` for
   `net-solo`, says so in its brief, and the coordinator holds one of the two if both tracks
@@ -239,8 +258,10 @@ lane of its own.
 - A system that writes hashed state is declared in a library and runs in a recorded test (D152).
   A new recording test joins `[harness]`'s list in the merge that brings it.
 - `lactose-net` is outside the boundary, forbids `unsafe`, and is in `crate-tiers.toml` already.
-  It declares no system that writes hashed state, a claim among them (decision 5.11).
-  `lactose-app-server` joins `[feature_roots]` with its first commit.
+  It declares no `#[system]`: section 8.1 gives every system, whatever it writes, to a
+  `[boundary]` crate or a crate of `[lint_file_carriers]` (D152), and `lactose-net` is neither.
+  So the claim policy is not `net`'s (decision 5.11). `lactose-app-server` joins
+  `[feature_roots]` with its first commit.
 - A recorded test passes a seeded source of randomness to both ends of `lactose-net`, so no
   recorded stream holds a cookie or a token the operating system drew (decision 5.8).
 - An amendment of `lactose-net-host` after `net-transport` freezes it is an addition, and is
@@ -262,17 +283,28 @@ lane that changes a measured input: all of track N, `server-regions`, `net-scene
 
 | Measurement | Workload | Read against |
 |---|---|---|
-| `net-32` | The session: the server binary on `walkers`, the swarm's thirty-two bots, the link, ten minutes, each bot leaving and joining again at least three times, and once each asking for a resync, reporting an asset failure and shifting its pace. Records each tick and its spans (inputs and sessions, the step, the gather, the hand-off), which ticks applied a join or a leave, each join's time, the packer's send intervals, each bot's lateness, both processes' CPU time and the swarm's on performance cores, and each process's task role and thread count. Then five minutes with thirty-one bots and one whole client on the null device | Criterion 1(b): P99 of the tick under 16 ms, and the longest tick that applied a join or a leave or followed one under 16 ms. The plan's hold: P99 of the tick less its step under 9 ms. Criterion 1(c): the longest join under 2 s, the whole client's among them. Recorded: the maximum, each tick over 16 ms with its spans, the same session with one bot that never leaves, and the tick beside the whole client, held to nothing |
+| `net-32` | The session: the server binary on `walkers`, the swarm's thirty-two bots, the link, ten minutes, each bot leaving and joining again at least three times, and once each asking for a resync, reporting an asset failure and shifting its pace. Records each tick and its spans (inputs and sessions, the step, the gather, the hand-off), which ticks applied a join or a leave, the server's runnable time over each tick, each join's time, the packer's send intervals, each bot's lateness, both processes' CPU time and the swarm's on performance cores, and each process's task role and thread count. Then five minutes with thirty-one bots and one whole client on the null device | Criterion 1(b): P99 of the tick under 16 ms, and every tick that applied a join or a leave under 16 ms, with the one repeat decision 5.2 allows. The plan's hold: P99 of the tick less its step under 9 ms. Criterion 1(c): the longest join under 2 s, the whole client's among them. Recorded: the maximum, each tick over 16 ms with its spans, the same session with one bot that never leaves, and the tick beside the whole client, held to nothing |
 | `net-solo` | The server binary and one whole client on the null device, the link in the client's transport, the region policy of decision 5.2, the traversal for ten minutes, three runs for each of the two characters. Ten joins of the whole client | Criterion 3: fewer than ten corrections in each run. Criterion 1(c): the longest join under 2 s |
 | `net-replay` | In one process over the loopback pair under the link: `spike-net`'s eight replays re-based on `lactose-net`, and the two traversals on the server's clock and under the clock script | Criterion 3's bound for the traversals. The baseline `docs/results/spike-net-apple-m1-2026-11-16.md` at `8941997` for the eight |
 | `server-regions` | The headless binary with thirty-two scripted anchors walking `field-500k` apart and together, ten minutes, no network | Decision 5.10's figure; the server's two budget numbers |
 
 A run of `net-32` or `net-solo` is no reading in four cases. The machine was loaded. A process
-did not hold the foreground task role. A bot sent more than one in a hundred of its packets
-over a tick late: a swarm that fell behind gave the server less to do. Or the swarm's process
-spent more time on performance cores than one core's over the run: a tick the swarm slowed is
-no finding against the server. The last two figures are printed for every run, void or not, and
-the file says which case voided a run.
+did not hold the foreground task role. The other two are the swarm's, and each voids one
+verdict only, so that a slow server cannot void its own miss. A server whose ticks run long
+holds the performance cores, the swarm is pushed off them and sends late: late bots are what a
+miss looks like. So a bot that sent more than one in a hundred of its packets over a tick late
+voids a run that passed, since a swarm that fell behind gave the server less to do, and never
+a run that missed. And a swarm whose process spent more time on performance cores than one
+core's over the run voids a run that missed, since a tick the swarm slowed is no finding
+against the server, and never a run that passed.
+
+A void run is kept. Its tick figures, both readings of criterion 1(b) among them, go in the
+file with the case that voided it, and the two swarm figures are printed for every run. A void
+run is repeated, and a measurement repeats at most twice. A miss in a void run is told to the
+owner at the exit's step 8, whatever the runs after it showed. If a measurement ends with no
+reading and one of its runs missed, the verdict is "not met" with the void case named, and the
+owner rules on it; it is never "not read". "Not read" is for a measurement none of whose runs
+showed a miss.
 
 ## 5. Decisions this plan takes
 
@@ -309,8 +341,9 @@ filter.
 Whether the swarm disturbs the tick is measured in every run and not assumed. The file prints
 each bot's send lateness and the swarm's time on performance cores, read from the process's
 resource usage (`proc_pid_rusage`: `ri_user_ptime` and `ri_system_ptime`), and section 4 voids
-a run on either. Thirty-two bots that each send sixty datagrams a second and receive thirty
-handle 2,880 a second, so one core's time, the bound, is about 350 microseconds a datagram.
+a run on either, each for one verdict only. Thirty-two bots that each send sixty datagrams a
+second and receive thirty handle 2,880 a second, so one core's time, the bound, is about 350
+microseconds a datagram.
 `swarm`'s first figure is a bot's cost for one. The server's own background work, its packer
 among it, is of the swarm's class and competes with it for whatever cores macOS gives that
 class. The file records the packer's send intervals, so a packer the swarm starved shows.
@@ -335,9 +368,10 @@ one whole client on the null device joins beside thirty-one bots, walks and leav
 held to 2 s and its corrections are recorded. The server's tick in those minutes is recorded
 and held to nothing, since the whole client's frame workers are on the server's cores.
 
-If the swarm cannot hold its pace, or every run is void, the M1 cannot read criterion 1(b) at
-thirty-two. The verdict is then "not read", the figure at sixteen bots is recorded, and the
-criterion is carried with its x86 half. A smaller swarm is not passed as the criterion.
+If the swarm cannot hold its pace in any run and no run shows a miss, the M1 cannot read
+criterion 1(b) at thirty-two. The verdict is then "not read", the figure at sixteen bots is
+recorded, and the criterion is carried with its x86 half. A smaller swarm is not passed as the
+criterion. Where a void run shows a miss, section 4 gives the verdict, and it is not this one.
 
 What would change it: a second machine at hand, which takes the swarm off the M1 and lets whole
 clients join; a bot's cost for a datagram over 100 microseconds, which `swarm` reports before
@@ -370,11 +404,34 @@ ticks of the ten minutes it is read at its 99th percentile, as D156 reads tick s
 to 16 ms. That alone is not the row's reading. A percentile over 36,000 ticks sets 360 aside,
 and the session's 128 joins and 96 leaves are applied in about 224 ticks, so every one of them
 could be over the bound and the percentile still pass. The row says "joining and leaving", so
-those ticks are held by their maximum: the longest tick whose sync point applies a
-`SessionEvent::Join` or `Leave`, or that follows such a tick and so gathers the rows the event
-spawned or took away, is under 16 ms. The first join's tick spawns the walk's 273 entities and
-is not exempt. The maximum over all ticks, and each tick over 16 ms with its spans, are
-recorded.
+those ticks are held one by one: every tick whose sync point applies a `SessionEvent::Join` or
+`Leave` is under 16 ms. Such a tick is a held tick. The gather runs after the frame's ticks,
+back to back (`crates/app/src/server.rs`, `run_frame`), and this reading counts it in the
+tick, so the rows a join spawned are gathered in the join's own tick and no later tick is
+held. The first join's tick spawns the walk's 273 entities and is not exempt. The maximum over
+all ticks, and each tick over 16 ms with its spans, are recorded.
+
+**A held tick over 16 ms is a miss, with one exception that is earned by a repeat.** One pause
+of the operating system on one of about 224 held ticks would otherwise fail a ten-minute run on
+a machine that is also the development machine. The server reads its process's runnable time
+once a tick: the time its threads were ready to run and had no core (`proc_pid_rusage`,
+`ri_runnable_time`), so every tick has the figure as a difference of two readings. A tick
+spans several threads, the four frame workers and whatever else of the process was ready, and
+the figure is their sum. For such a tick it bounds the delay from above and does not measure
+it: four workers kept off their cores for the same 2 ms show 8 ms and delayed the tick by 2,
+and a background thread that waited delayed it by nothing. So the figure can show that an
+excess was not a pause, and it cannot show that one was. It is read that way only. A held tick
+is set aside, and not yet a miss, when it is the only held tick over the bound in its run and
+its excess over 16 ms is no more than its figure less the median figure of the run's other
+held ticks. Every other held tick over the bound is a miss at once. A run with a tick set
+aside is no reading and is repeated with the same script and seeds, so each join asks the same
+work of its tick and a tick slow by its own work is slow again. A second held tick over the
+bound, in that run or in a repeat, for whatever cause and whatever its figure, is the miss.
+The repeats are section 4's two at most, and if neither is a reading the tick set aside
+stands as the miss. `swarm` owes the proof that the figure moves: a run in which a scripted
+process takes the performance cores for 20 ms shows the figure of the tick it hits rise by at
+least that, and a run without it shows the figure low. If it does not show that, the exception
+is dropped and a held tick over the bound is a miss.
 
 **The tick less its step is held to 9 ms, and that hold is the plan's own.** The session's step
 is light, and section 9.1 bounds a server's cost by its active entities, so 16 ms over this
@@ -411,44 +468,59 @@ In `net-32` a join is judged by the receiver's books and timed on the bot's cloc
 first datagram to its full frame decoded whole, so the handshake and its cookie are inside the
 2 s. A leave is half by message and half by silence.
 
-**The full frame of a join is too large as the wire stands, so it codes a repeat.** A walker's
-replicated rows are 400 bytes in memory and 364 with its pose quantised: `Walker` 40,
-`Transform` 56, `MeshInstance` 8, `AnimRig` 16, `AnimState` 24, `AnimParams` 72, `RigidBody` 40
-and `Collider` 144, by their size assertions. `RootMotion` and `SimPose` are transient. 256
-walkers are about 93 kB before keys and headers, and the lights, the camera target and
-thirty-one characters bring a join's full frame to about 100 kB. `SendBudget`'s default is
+**The full frame of a join is too large as the wire stands, so it codes a repeat and has a
+budget of its own.** A walker's replicated rows are 448 bytes in memory and 412 with its pose
+quantised: `Walker` 40, `Transform` 56, `Velocity` 48, `MeshInstance` 8, `AnimRig` 16,
+`AnimState` 24, `AnimParams` 72, `RigidBody` 40 and `Collider` 144, by their size assertions.
+A body gains its `Velocity` at the first write-back (`crates/physics-api/src/components.rs`),
+it is replicated, and the wire does not quantise it. `RootMotion` and `SimPose` are transient.
+256 walkers are about 105 kB before keys and headers, and the lights, the camera target and
+thirty-one characters bring a join's full frame to about 115 kB. `SendBudget`'s default is
 1,100 bytes a packet and thirty packets a second, 33 kB a second. The frame then takes about
-three seconds, and the criterion is missed before the handshake is counted.
+three and a half seconds, and the criterion is missed before the handshake is counted.
 
-Of a walker's 400 bytes, 280 are equal from one walker to the next as the walk spawns them: the
-collider, the body, the rig, the mesh and the parameters. So in a full frame a component's
-record that equals the same component's record of the entity before it is coded as a repeat,
-in a bit. That leaves about 100 bytes a walker and about 30 kB for the frame, twenty-eight
-datagrams. The packer gives a full frame the client's whole budget until it is staged, since the
-receiver stages nothing before it, so it takes about a second. The handshake adds two round trips,
-0.2 s. With one datagram in a hundred lost, about one join in four loses a fragment and about
-one in thirty loses two. The longest of 128 joins therefore waits on two resends, and
-`net-facade` states the reliable channel's resend delay with that in view. The repeat is
-decided with row 120's question, on the same figures.
+Of a walker's bytes, 208 are equal from one walker to the next as the walk spawns them: the
+collider, the body, the rig and the mesh. The parameters' 72 are equal for about three
+neighbours in four, since their walking flag differs between the others. A walker's velocity
+seldom equals its neighbour's. So in a full frame a component's record that equals the same
+component's record of the entity before it is coded as a repeat, in a bit. That leaves about
+150 bytes a walker and, by the second review's model with 4 to 16 bytes of header an entity,
+45 to 49 kB for the frame, about forty-five datagrams. At the default budget that is about
+1.4 s. The handshake adds two round trips, 0.2 s. With one datagram in a hundred lost, about
+one join in three loses a fragment, and in nearly half of all sessions some join of the 128
+loses a fragment's resend as well, so the longest join waits on two resend delays. The repeat
+alone leaves no margin under 2 s.
 
-`net-pack`'s first figure is the session's full frame under the link, in bytes and in ticks
-from the join to its last fragment handed off. If the longest join of `session` passes 90 of
-its 120 ticks, or the frame passes 40 kB, the lane builds a join budget: a full frame is sent
-at the tick's rate, sixty packets a second, to at most four clients at once. A larger budget
-with no repeat would have to be three times the default to carry 100 kB in a second.
+So the join budget is in `net-pack`'s scope from the start, and is no fallback. The packer
+sends a full frame at the tick's rate, sixty packets a second and 66 kB a second, to at most
+four clients at once, until the frame is staged, since the receiver stages nothing before it.
+The frame then takes about 0.7 s. A client that joins while four others hold the join budget
+is sent its frame at the default until one of them is staged. Both numbers are deployment
+parameters of the server binary. `net-pack`'s first figure is the session's full frame under
+the link, in bytes and in ticks from the join to its last fragment handed off, alone and with
+eight clients joining at once, and the count of four moves on that figure if it must.
+`net-facade` states the reliable channel's resend delay with two resends in view. The repeat is
+decided with row 120's question, on the same figures. A budget with no repeat would have to be
+three and a half times the default to carry 115 kB in a second.
+
+No quantiser for an unclaimed entity's `Velocity` is built in this milestone. Coded in 12
+bytes, as a position is, it would take 36 of a walker's 150 bytes in a full frame, and 36 of
+the 92 or so that change in a walker each tick: its pose, its velocity and its animation
+state. It is an addition to `lactose-net-host`, and a new row carries it, decided from
+`net-pack`'s figures.
 
 For a host at home the figures are these. Thirty-two players at the default budget are 1,056 kB
 a second, about 8.4 Mbit/s of upstream before headers. The session fills it: at whole records a
 client's budget carries about one update of the crowd a second, and the priority accumulator
-spreads it. A join budget adds about 0.26 Mbit/s for each client that is joining, for half a
-second, and three times the default without the repeat would add about 0.53 Mbit/s for a
-second. A host whose line carries less lowers the budget, a deployment parameter of the server
-binary, and a join then takes longer in proportion. The 2 s is read at the default, and a new
+spreads it. The join budget adds about 0.26 Mbit/s for each client that is joining,
+for about 0.7 s, and about 1.1 Mbit/s with four. A host whose line carries less lowers either
+budget, and a join then takes longer in proportion. The 2 s is read at the defaults, and a new
 row carries what a home line bears.
 
 What would change it: a network's part between 6 and 9 ms, which goes to the owner with its
-spans before the exit and not at it; a join over one second in `net-32`, which is reported the
-same way; the owner's answer to question 2.
+spans before the exit and not at it; a join over one and a half seconds in `net-32`, which is
+reported the same way; a runnable time that does not move with a scripted pause, which drops
+the exception for a held tick; the owner's answer to question 2.
 
 ### 5.3 Criterion 2: the recording
 
@@ -502,13 +574,17 @@ baseline's corrections under the script fall in the stall's cycle, for either ch
 the server's clock and in `net-solo` nothing is set apart.
 
 **Static geometry is `walkers`' cooked terrain,** bound into the prediction world's solver by
-reference (D174). The character runs at 4 m/s, which crosses a region of 128 m in 32 s, and its
-route crosses at least twelve borders in its ten minutes. Under decision 5.2's region policy
-the regions three away from it are released and loaded again as it goes, on the client and,
-with one anchor, on the server. So regions enter and leave the prediction world's solver on the
-path, and the hold is on it. A walker is no static geometry, and a touch against one is a
-misprediction section 9.4 expects. So `net-scene` lays the solo route outside the walkers'
-region and never three regions from it: the crowd is neither touched nor released.
+reference (D174). The character runs at 4 m/s, which crosses a region of 128 m in 32 s. The
+grid is four regions by four, its cells from -2 to 1 (`tools/scene-gen/src/terrain.rs`), and
+the crowd walks circles of two metres inside the cell at (0, 0) (`game/game-sim/src/walk.rs`).
+`net-scene` lays the solo route around the twelve outer cells: a lap is twelve borders and
+1,536 m, 384 s, so ten minutes are a lap and a half and at least twelve borders. Under decision
+5.2's region policy the cells three away, on the far side of the grid, are released and loaded
+again as the lap goes, on the client and, with one anchor, on the server. So regions enter and
+leave the prediction world's solver on the path, and the hold is on it. A walker is no static
+geometry, and a touch against one is a misprediction section 9.4 expects. The route never
+enters the crowd's cell, and no outer cell is more than two from it, so the crowd is neither
+touched nor released.
 
 **The criterion is read twice.** `net-solo` reads it with real clocks, two processes and the UDP
 transport. `net-replay` reads it in one process, where the count is a function of the seeds and
@@ -553,7 +629,9 @@ linux-arm64. The third is the host's `ubuntu-24.04-arm`, a standard runner for p
 repositories by the host's reference page (section 8). Each leg runs the pull-request modes and
 emits its baseline hashes, and `sour (architecture)` compares them. The nightly keeps every mode
 on the three platforms of section 20 and adds the linux-arm64 leg. The x86-64-v3 pin of
-`.cargo/config.toml` is a rustflag of x86-64 targets and does not reach the new leg. That the
+`.cargo/config.toml` is a rustflag of x86-64 targets and does not reach the new leg.
+`deny.toml`'s graph targets name no aarch64 Linux, so `sour-arch` adds
+`aarch64-unknown-linux-gnu` and `cargo deny check` then reads what that leg builds. That the
 job builds there is shown by its first run and by nothing before it.
 
 The M1 holds the comparison whether or not a hosted aarch64 leg ran. The merge gate already
@@ -582,54 +660,76 @@ comparison until the leg is mended.
 
 ### 5.7 The transport, weighed three ways
 
-The first draft chose the engine's own transport because it brought no dependency. The review
-showed that reason gone. A server that listens on an open port owes a keyed cookie, a secret
-each connection holds and a source of randomness, however it is built (decision 5.8). So three
-ways are weighed afresh: what each costs in runs, what it leaves the project to maintain, what
-encryption then costs, what `deny.toml` must admit, and what can be said of the server's
-exposure in D167's manner. The libraries' records are from their public pages, read on 24
-December 2026 (section 8 lists the pages). None was built.
+The first draft chose the engine's own transport because it brought no dependency, and the
+first review showed that reason gone. A server that listens on an open port owes a keyed
+cookie, a secret each connection holds and a source of randomness, however it is built
+(decision 5.8). The second draft called one library's record sound without reading its
+advisories, and the second review showed that false. So the three ways are weighed here by one
+measure. For the cost: runs, what the project maintains, what `deny.toml` must admit, what
+encryption then costs. For the record: how many security advisories each published in 2026, of
+what kind, how fast each was fixed and by whom. And what each is exposed to, in D167's manner.
+The records are from the projects' public pages, read on 24 December 2026 (section 8 lists
+them). None was built.
 
 | | The engine's own, over UDP | A library of the netcode kind | QUIC, through `quinn-proto` |
 |---|---|---|---|
 | What it is | `Transport` over the standard library's socket, with the handshake of decision 5.8. Nothing is encrypted | A sans-IO implementation of the netcode protocol: connect tokens, a challenge, every packet sealed under ChaCha20-Poly1305. `renetcode` 2.0.0, or its fork `renetcode2` 1.0.2 | A sans-IO QUIC state machine with TLS 1.3 through rustls, with streams and unreliable datagrams |
 | Runs | In section 3: `net-transport` 9, `net-wire` 8 | About 5 more: an adapter in place of the handshake, a read of the library's parser, the dependency's review, and how a host's key reaches its players | About 10 more: those, certificates minted and pinned, and `net-wire`'s reliable channel built again over streams |
-| Crates added | `hmac` and `subtle`. `sha2` and `getrandom` are in the lock already | About twelve, of the RustCrypto tree | About forty, `ring` among them |
-| Licences against `deny.toml` | MIT or Apache-2.0, and BSD-3-Clause for `subtle`: all allowed | The same | Not checked. `ring`'s licence, and its C and assembly on every target the merge gate lints, are what a probe must show first |
-| Ours to maintain | The handshake and the reliable channel, which no one outside reads | The pin, and a read of a small crate at every release | The pin of a large tree, and a C toolchain for each target |
-| The record | None: it is new code | Below | `quinn-proto` 0.11.19 of 30 September 2026, five releases from June to September, and by far the most used of the three |
-| Exposure | Decision 5.8 states what is defended and what is not. A reader on the path reads everything and can speak as a player | Traffic and the player key are sealed under a key the host shares with its players, and a stranger without it reaches no parser of ours | The strongest: no reader on the path reads a session, and none joins without the host's certificate |
+| Crates added | `hmac` 0.12.1 and `subtle`. `sha2`, `digest` and `getrandom` are in the lock already | About twelve, of the RustCrypto tree | About forty, `ring` among them |
+| Licences against `deny.toml` | MIT or Apache-2.0, and BSD-3-Clause for `subtle`: all allowed | The same | `ring` 0.17.14 is "Apache-2.0 AND ISC", and both are allowed. The rest of the tree was not read |
+| Ours to maintain | The handshake and the reliable channel, which no one outside reads | The pin, and a read of a small crate at every release | The pin of a large tree, moved on the day of each advisory. A C toolchain for each target of the merge gate's cross lint, since `ring` builds C and assembly (`docs/agents.md`, section 4) |
+| Advisories in 2026, and their kind | None, which says nothing of code not yet written | Five. Three of high severity on the protocol's reference implementation, each a reuse of a nonce under one key. Two on the fork: one moderate, a malformed packet that panics the server before authentication, and one low | Eleven: ten of high severity and one moderate, on five days from March to September. By their titles, five are a remote peer's panic, four its exhaustion of memory, one a stream limit passed and one a receive loop that spins. Five were read in full, and one of those panics a server with a single packet, before the handshake |
+| Fixed how fast, and by whom | Nothing yet. When there is, by this project alone | The reference's three in the versions their advisories name, by its author. In `renetcode`, none: its last release is of January, and an issue that reports two of the reference's three and the fork's two has had no maintainer's reply since 16 October. In the fork, four of the five: the reference's first two by that date, its own two on the day, by one maintainer. November's is not established | Each of the four read in full on `quinn-proto` is fixed in a release of the day it was published, by more than one maintainer. The advisories' five dates are those of five of the year's six releases. By far the most used of the three |
+| Exposed to, by kind | A remote panic and memory exhaustion, in parsers and a reassembly that are new and that few will read. Decision 5.8's requirements, harness and second reader hold them, and nothing proves them. No nonce reuse, only because nothing is encrypted | All three, as its record shows. A stranger without the host's key reaches no parser of ours | A remote panic and memory exhaustion, as its record shows, some before the handshake. Its nonces are TLS's. A peer who completes the handshake reaches our parsers above it |
+| What a reader on the path gets | Everything: the session, the token and the player key, and with them a player's voice | Nothing, under a key the host shares with its players | Nothing, under the host's certificate |
 | Encryption | Later, as a second backend behind `Transport`: about 12 to 15 runs | Built | Built |
 
-**The netcode kind's record in 2026 decides against it for now.** The protocol's reference
-implementation published three advisories of high severity in the year, each a reuse of an
-AEAD nonce: GHSA-3x95-24j9-7448 in July, GHSA-v29p-3vj4-vg4f in September and
-GHSA-8mrq-q9c6-h23v in November, the last fixed by a new version of the protocol. `renetcode`'s
-repository has held an open issue since 16 October 2026 that lists the first two and, since
-December, two more, GHSA-p4vx-8g65-v56q and GHSA-35rr-vvh3-mj56, as fixed in the fork and not in
-`renetcode`. It has no maintainer's reply. One of the two is of potential panics, and a panic
-aborts this server (architecture section 5.1). The fork has fixed four of the five, over about
-thirty releases in two years by one maintainer, and it extends the protocol beyond the
-standard. Whether it carries November's fix was not established. A library taken for its
-security, whose line needed five fixes in six months and whose upstream has not answered, is a
-dependency to choose in the month it is needed, on that month's record, and not a year ahead.
+**The advisories, by project.** The netcode protocol's reference implementation published
+GHSA-3x95-24j9-7448 in July, GHSA-v29p-3vj4-vg4f in September and GHSA-8mrq-q9c6-h23v in
+November, the last fixed by a new version of the protocol. `renetcode`'s open issue lists the
+first two and, since December, the fork's GHSA-p4vx-8g65-v56q and GHSA-35rr-vvh3-mj56, as fixed
+in the fork and not in `renetcode`. The fork has made about thirty releases in two years and
+extends the protocol beyond the standard. QUIC's eleven are on the project's advisories page,
+dated 9 March, 22 June, 17 August, 14 September and 30 September: ten on `quinn-proto` and one
+on `quinn-udp`. The five read in full are GHSA-6xvm-j4wr-6v98, GHSA-4w2j-m93h-cj5j,
+GHSA-2hv7-gw8g-gpq5, GHSA-465w-v9q3-7j98 and GHSA-6pp4-4cxf-xf88. Whether each reaches a server
+that sends datagrams and limits its streams was not checked.
 
-**QUIC's record is sound and its cost is in the build.** It asks a C toolchain for every target
-of the cross lint, forty crates through `deny`, certificates, and a second scheme of
-acknowledgement and congestion under a packer that budgets bytes and codes deltas against what
-was acknowledged.
+**The records do not separate the three as the second draft said.** Sixteen advisories in one
+year across the two libraries say one thing. A transport that many people read still has
+packets that crash it or fill its memory, and a protocol that encrypts still finds ways to
+reuse a nonce. The engine's own transport is exposed to the first two kinds in the same
+places, a parser and a reassembly buffer, and has fewer readers. It is spared the third only
+because what a nonce protects is not built. Writing it ourselves makes none of them go away.
+Decision 5.8's guards are requirements on code not yet written: the parsers are required not
+to crash the server, and no test proves that they cannot. A panic aborts this server
+(architecture section 5.1), whichever code panicked.
 
-**Encryption would defend nothing that exists at milestone 4.** No build leaves the owner's
-machines before decision 5.8's row is decided. With one machine at hand, every session of this
-milestone is over loopback.
+**What the records do separate is who answers.** Each of QUIC's advisories read in full came
+with its fix, from a project with more than one maintainer, and a pin moved on that day closes
+it. `renetcode` has released nothing since January and has not answered the issue. Its fork is
+one person's and is not shown to carry November's fix. If a library were taken today it would
+be QUIC, at twice the runs of the netcode kind and with a C toolchain at the merge gate. The
+netcode kind is not recommended on this record at any date.
+
+**Encryption would defend nothing that exists at milestone 4, and the seam makes waiting
+cheap.** No build leaves the owner's machines before decision 5.8's row is decided. With one
+machine at hand, every session of this milestone is over loopback. An encrypted backend behind
+`Transport` is an addition of about 12 to 15 runs, chosen on the record of the month it is
+needed. A year in which that record moved sixteen times is the reason not to choose a year
+ahead.
 
 **So the transport is the engine's own, over UDP and unencrypted, and an encrypted session is
-never the engine's own protocol.** `lactose-net` implements `Transport` over the standard
-library's socket, on the network thread. `lactose-net-host` already holds the model: datagrams
-of at most 1,200 bytes, a packet sequence, an ack field, a ring from packets to entities. It
-adds `hmac` and no `unsafe`, and `lactose-net` stays out of section 21's table. The reference's
-advisories are the lesson for the second half. When a session is encrypted, it is by a library
-reviewed outside this project, chosen then, as a second backend.
+never the engine's own protocol.** The recommendation stands and what carries it has changed.
+It no longer rests on either library's record. It rests on nothing being exposed at this
+milestone, on the seam, and on the cost now: five or ten runs, twelve or forty crates, and for
+QUIC a C toolchain for every target of the cross lint. `lactose-net` implements `Transport`
+over the standard library's socket, on the network thread. `lactose-net-host` already holds
+the model: datagrams of at most 1,200 bytes, a packet sequence, an ack field, a ring from
+packets to entities. It adds `hmac` and no `unsafe`, and `lactose-net` stays out of section
+21's table. When a session is encrypted, it is by a library reviewed outside this project,
+chosen then, as a second backend. Until then the engine's own transport is for players a host
+trusts, and decision 5.8's row holds every build on the owner's machines.
 
 That backend is an addition and no second build, because of where the seam is.
 `lactose-net-host`'s `Transport` already carries connection identity, events and disconnect
@@ -642,7 +742,9 @@ same conformance suite and nothing above it is built again.
 It rules out a C or C++ library behind FFI, which would add `lactose-net` to section 21.
 
 What would change it: the owner's answer to question 1; a build that is to leave the owner's
-machines, which brings the encrypted backend's choice due.
+machines, which brings the encrypted backend's choice due; the owner knowing now that strangers
+will join a server. QUIC now is about 27 runs for the transport and the wire, and the engine's
+own with a backend after it is about 29 to 32, so on that knowledge QUIC now is no dearer.
 
 ### 5.8 What a server owes a stranger's packets, and who a player is
 
@@ -653,9 +755,10 @@ this is what it defends and what it does not.
 **Defended.**
 
 - *Its memory.* A server keeps no state for an address before that address returns a cookie.
-  The cookie is an HMAC-SHA-256, through the `hmac` crate over the `sha2` the workspace pins, of
-  the address and a coarse time, under a key the server draws at its start. It is checked
-  without state.
+  The cookie is an HMAC-SHA-256 of the address and a coarse time, under a key the server draws
+  at its start, and is checked without state. It is computed through `hmac` 0.12.1, which
+  takes the `digest` 0.10 and `sha2` 0.10 the lock already holds and adds `subtle` alone.
+  `hmac` 0.13 asks for `digest` 0.11 and is not taken.
 - *Amplification.* Before the cookie returns, a server sends nothing larger than the datagram
   it answers. `Handshake` alone is 24 bytes, less than a cookie's reply, so a client's first
   datagram is padded to that reply's size and a shorter one is dropped unanswered. An address
@@ -668,11 +771,13 @@ this is what it defends and what it does not.
   join cap, and for one address. The second is a deployment parameter, four by default. A host
   whose players share an address behind a NAT raises it. `net-32` sets it to thirty-two, since
   every bot is on the loopback address, and prints it.
-- *Hostile bytes.* No input makes a parser panic, read past its datagram or allocate beyond a
-  named cap. A panic aborts the server, so one datagram that panics a parser ends every
-  player's session. The caps are named constants of `lactose-net-host`: the fragments of a
-  message, the bytes a connection may hold in reassembly, the messages in flight, and the time
-  a partial message is kept.
+- *Hostile bytes.* The parsers are required to hold under any input: none may panic, read past
+  its datagram or allocate beyond a named cap. A panic aborts the server, so one datagram that
+  panics a parser ends every player's session. This is a requirement on code not yet written,
+  and both libraries of decision 5.7 published flaws of exactly this kind in 2026. The caps
+  are named constants of `lactose-net-host`: the fragments of a message, the bytes a
+  connection may hold in reassembly, the messages in flight, and the time a partial message is
+  kept.
 - *Hostile inputs.* Inputs are validated as `lactose-input` already validates every received
   image.
 
@@ -747,9 +852,13 @@ be briefed at seven runs.
   at milestone 5.** D124 says `net`'s policy at milestone 4 claims a thrown object with its
   throw, releases it once it rests or touches an unclaimed body, and never claims a body in
   contact with another dynamic one. Two facts move the build. `walkers` holds nothing a player
-  can claim, and no criterion reads a claimed body. And `lactose-net` is outside the boundary,
-  so a policy that writes `ClaimedBy`, which is hashed state, cannot be a system of `net`'s
-  (D152): a boundary crate or the game declares it. The mechanism is built here. A claim is a
+  can claim, and no criterion reads a claimed body. And a policy is a `#[system]`, which
+  section 8.1 gives to a `[boundary]` crate or a crate of `[lint_file_carriers]` whatever it
+  writes (D152). `lactose-net` is neither, so a boundary crate or the game declares it.
+  `ClaimedBy` itself is declared `derived`: it is not saved, hashed or replicated
+  (`crates/ecs/src/region.rs`). A claim still decides the keys of what its player's systems
+  spawn and which rows a prediction world steps, so one written between ticks and not journaled
+  would part a replay from its recording. The mechanism is built here. A claim is a
   `ClaimedBy` row (`crates/ecs/src/region.rs`), `net-pack` sends a claimed entity whole (row
   101), and the re-based spike's scripted claim systems are its first callers. `predict-claims`'
   spike names what departs the solver's history and reads a claimed body's sleep state. The
@@ -895,13 +1004,15 @@ keeps no state for an address before that address has returned a cookie, a keyed
 checks without state, and until the cookie returns it answers no datagram with a larger one.
 Every later datagram of a connection carries a token the server drew at random, so a sender who
 cannot read the path cannot speak for a player. A server caps the connections it holds in all
-and for one address, and no input makes a parser panic, read past its datagram or allocate
-beyond a named cap. That is what a server owes at milestone 4, whose players are people its host
-trusts. Nothing is encrypted and no account exists. A join names a player key the client keeps,
-knowing the key is being the player, and anyone who can read the path can read it. An encrypted
-session is a second transport, from a library reviewed outside the project, and never the
-engine's own protocol. It, and what else a server that strangers may join owes, is a row of
-`docs/verification.md`, decided before a build leaves the owner's machines.
+and for one address. Its parsers are required to hold under any input: none may panic, read
+past its datagram or allocate beyond a named cap. That is a requirement and no proof, and a
+panic aborts the server (section 5.1). That is what a server owes at milestone 4, whose players
+are people its host trusts. Nothing is encrypted and no account exists. A join names a player
+key the client keeps, knowing the key is being the player, and anyone who can read the path can
+read it. An encrypted session is a second transport, from a library reviewed outside the
+project, and never the engine's own protocol. It, and what else a server that strangers may
+join owes, is a row of `docs/verification.md`, decided before a build leaves the owner's
+machines.
 ~~~
 
 If question 1 is answered with a library of the netcode kind, the first sentence names it,
@@ -943,11 +1054,16 @@ a scripted player's inputs, decodes and acknowledges what it is sent, and by its
 for a resync, reports an asset failure and shifts its pace. It steps and predicts nothing, so
 it shows what a server pays for clients that behave and not what thirty-two whole clients would
 ask of it. Thirty-two of them run in a second process beside the server binary, on an Apple M1.
-A run in which a bot sent more than one packet in a hundred over a tick late, or in which the
-swarm took more than one performance core's time, is no reading. The server tick is the wall
-time from a tick's start to the end of its last pass. Over a ten-minute session its 99th
-percentile is held to 16 ms, and so is the longest tick that applies a join or a leave or
-follows one. The plan's own hold is 9 ms for the tick less its step. A joining client is
+Two rules void a run, each for one verdict only, so that a slow server cannot void its own
+miss. A run that passed while a bot sent more than one packet in a hundred over a tick late is
+no reading. A run that missed while the swarm took more than one performance core's time is no
+reading. A void run's figures are kept, and a miss among them is the owner's to rule on and is
+never called not read. The server tick is the wall time from a tick's start to the end of its
+last pass, the gather. Over a ten-minute session its 99th percentile is held to 16 ms, and so
+is every tick that applies a join or a leave. One such tick over the bound has the session run
+again, if its excess is no more than the time the run records the server's threads as ready
+and without a core; a second, in either run and for whatever cause, is the miss. The plan's
+own hold is 9 ms for the tick less its step. A joining client is
 converged when it has staged the full frame of its join: within 2 s on its own clock in that
 run, and within 120 ticks in a recorded session of thirty-two client ends in one process. There
 its replicated rows are compared with the server's rows of the frame's tick, passed through the
@@ -968,8 +1084,9 @@ runner's figures are recorded as a runner's and held to no budget.
 ~~~
 
 If question 2 is answered with every tick, "Over a ten-minute session its 99th percentile is
-held to 16 ms, and so is the longest tick that applies a join or a leave or follows one" becomes
-"Every tick of a ten-minute session is held to 16 ms". If question 3 is answered with one
+held to 16 ms, and so is every tick that applies a join or a leave. One such tick" becomes
+"Every tick of a ten-minute session is held to 16 ms. One tick", and decision 5.2's exception
+reads every tick where it reads a held one. If question 3 is answered with one
 character, "once as the kinematic character and once as a dynamic capsule that rests by the
 solver's contacts" names that character alone, "for each character" goes, and the other is
 recorded and held to nothing.
@@ -1047,13 +1164,22 @@ rest" gains architecture mode in `sour-arch`'s merge, not here, and on the owner
     process.* It sends every kind of message a client sends, by a script, and steps and predicts
     nothing. Thirty-two whole clients do not fit on an M1 beside a server whose tick is
     measured; one whole client joins beside thirty-one bots, recorded. Nothing is claimed of
-    which cores run the swarm: a run is void on a bot's send lateness and on the swarm's
-    performance-core time, both printed. What a client's state converges to is shown in ticks,
-    by a recorded session of thirty-two client ends with replicated worlds in one process.
-    Rules out a smaller swarm passed as the criterion.
+    which cores run the swarm. What a client's state converges to is shown in ticks, by a
+    recorded session of thirty-two client ends with replicated worlds in one process. Rules
+    out a smaller swarm passed as the criterion.
+  - *Two figures of the swarm void a run, each for one verdict only.* A bot's send lateness
+    voids a run that passed, and the swarm's performance-core time a run that missed, so a slow
+    server cannot void its own miss. A void run's figures are kept. A miss in one goes to the
+    owner, and a measurement that ends with no reading and a miss is "not met" with its case
+    named, never "not read".
   - *The session is `walkers`. The tick is held to 16 ms at its 99th percentile over all ticks,
-    and by its maximum over the ticks that apply a join or a leave or follow one.* A percentile
-    alone could pass with every join's tick over the bound. The owner's answer of <date>.
+    and at every tick that applies a join or a leave.* A percentile alone could pass with every
+    join's tick over the bound. The gather is in the join's own tick, so no later tick is held.
+    One held tick over the bound has the session run again, if its excess is within the
+    process's runnable time for that tick less the run's median; that figure sums over threads
+    and bounds a tick's delay from above, so it can refute a pause and not prove one, and the
+    repeat is the proof. A second held tick over the bound, in either run and for whatever
+    cause, is the miss. The owner's answer of <date>.
   - *The tick less its step is held to 9 ms, as the plan's own mark.* The session's step is
     light; 9 ms leaves a step the 7 ms of milestone 1's two budgets, which were set for eight
     performance cores. A miss of the mark with the tick under 16 ms is no miss of the criterion.
@@ -1064,9 +1190,11 @@ rest" gains architecture mode in `sour-arch`'s merge, not here, and on the owner
     claimed entities and every other field.* The wire quantises the pose of an unclaimed
     entity, so an exact comparison cannot pass. The quantiser's own tests and the server's hash
     see what the comparison may hide.
-  - *A full frame codes a record equal to the one before it as a repeat.* 256 walkers whole are
-    about three seconds of the default budget. A join budget is built only if the session's
-    longest join passes 90 ticks.
+  - *A full frame codes a record equal to the one before it as a repeat, and is sent under a
+    join budget.* 256 walkers whole are about three and a half seconds of the default budget,
+    and with the repeat about 1.4 s, which leaves the handshake and two resends no margin. The
+    join budget is sixty packets a second for at most four clients at once. An unclaimed
+    entity's `Velocity` travels whole; its quantiser is a row.
   - *A hosted linux-x64 runner's journal is the x86 recording.* The criterion asks that x86-64
     code computed the hashes, at the pinned baseline. It is replayed on a hosted linux-arm64
     runner and on the M1. Rules out waiting for an x86 machine to record on.
@@ -1083,16 +1211,27 @@ rest" gains architecture mode in `sour-arch`'s merge, not here, and on the owner
     compared with each push's linux-x64 file,* whose run the next push does not cancel. The
     Haswell-masked run is nightly.
   - *The transport is the engine's own, over UDP and unencrypted, and an encrypted session is
-    never the engine's own protocol.* Weighed against a library of the netcode kind, whose line
-    needed five security fixes in six months of 2026, and against QUIC, whose cost is a C
-    toolchain on every target. Encryption is a second backend behind `Transport`, from a library
-    reviewed outside the project, chosen when a build is to leave the owner's machines. Rules
-    out a C library behind FFI. The owner's answer of <date>.
+    never the engine's own protocol.* Weighed by one measure against a library of the netcode
+    kind and against QUIC through `quinn-proto`. In 2026 the netcode line published five
+    advisories: three of high severity, each a nonce reused, fixed by the reference's author;
+    two on the fork, one a remote panic. `renetcode` has released nothing since January and
+    left a report of four of them unanswered, and its fork, one maintainer's, fixed those four.
+    QUIC published eleven, ten of high severity, mostly a remote panic or memory exhaustion;
+    each of the four read in full on `quinn-proto` was fixed in a release of its day, by the
+    project's maintainers. The engine's own transport is exposed to a remote panic and to
+    memory exhaustion as they are, with fewer readers, and to no nonce reuse only because it
+    encrypts nothing. So the records do not carry the choice. What carries it: nothing is
+    exposed at milestone 4, whose sessions are over loopback; an encrypted backend behind
+    `Transport` is an addition of 12 to 15 runs, chosen on that day's record; a library now
+    costs 5 or 10 runs, twelve or forty crates, and for QUIC a C toolchain on every target of
+    the cross lint. Were a library taken now it would be QUIC. Rules out a C library behind
+    our own FFI. The owner's answer of <date>.
   - *A server is for players its host trusts, and says what it does not defend.* It keeps no
     state before a keyed cookie returns and until then sends nothing larger than it was sent,
-    holds a connection to a random token, caps its connections, and no input makes a parser
-    panic. A join names a player key sent in clear, which a reader on the path can take. Rules
-    out a password and accounts at milestone 4.
+    holds a connection to a random token, caps its connections, and requires its parsers not
+    to panic on any input, which is a requirement and no proof. A join names a player key sent
+    in clear, which a reader on the path can take. Rules out a password and accounts at
+    milestone 4.
   - *`net`'s parsers have a second reader at their first review and a seeded mutation harness
     in CI.* A panic aborts the server.
   - *Readiness is `SessionEvent::Ready`.* Rules out a `TickInput` field.
@@ -1102,9 +1241,12 @@ rest" gains architecture mode in `sour-arch`'s merge, not here, and on the owner
   - *A tick lets go of at most one region if the step that lets six go costs a server over
     4 ms* on the quiet M1; otherwise no bound is built.
   - *The claim policy is no system of `net`'s. It is decided at milestone 4 and built at
-    milestone 5.* `lactose-net` is outside the boundary and `ClaimedBy` is hashed state (D152),
-    and the session holds nothing a player can claim. A spike and a planner's decision set the
-    policy's rules, the sleep-state rule and the solver's baseline.
+    milestone 5.* A policy is a `#[system]`, which section 8.1 gives to a boundary crate or a
+    lint-file carrier whatever it writes (D152), and `lactose-net` is neither. `ClaimedBy` is
+    `derived` and unhashed, but a claim decides predicted spawn keys, so one written between
+    ticks and not journaled would part a replay. The session holds nothing a player can claim.
+    A spike and a planner's decision set the policy's rules, the sleep-state rule and the
+    solver's baseline.
   - *Re-gated to milestone 5:* the overload ladder's climb and `decimate`; player profile
     portability; the gather split from extract; lag compensation's history; region resources
     corrected in the prediction world; the build of the claim policy, the sleep-state rule and
@@ -1113,10 +1255,12 @@ rest" gains architecture mode in `sour-arch`'s merge, not here, and on the owner
   on a hosted runner's timing.
 - What would change it: a second machine at hand; a network's part of the tick over 6 ms; a
   tick's P99 over 12 ms, which brings the ladder back; a build that is to leave the owner's
-  machines, which brings the encrypted transport due; the dynamic capsule missing criterion 3's
-  bound, which brings the solver's baseline into milestone 4.
+  machines, which brings the encrypted transport due; the owner knowing that strangers will
+  join a server, which makes QUIC now no dearer than a backend later; a runnable time that does
+  not move with a scripted pause, which drops the held tick's exception; the dynamic capsule
+  missing criterion 3's bound, which brings the solver's baseline into milestone 4.
 - Driven by: architecture section 22; D1, D124, D139, D143, D151, D152, D153, D156, D167, D174,
-  D190, D194, D197; the review of the plan's first draft; the rows of
+  D190, D194, D197; the two reviews of the plan's drafts; the rows of
   `docs/plans/milestone-4.md`, section 2; the owner's three answers of <date>.
 - Replaced: D124's "`net`'s policy at milestone 4", by a policy that a boundary crate or the
   game declares and milestone 5 builds. Nothing of the architecture beyond D198's amendments.
@@ -1138,13 +1282,16 @@ when its lane merges.
 | A server's capacity at the game's weight (D199): milestone 4 holds the tick less its step to 9 ms on `walkers`, whose step is light, as the plan's own mark. Milestone 1's two budgets, which the mark leaves room for, were set for eight performance cores. Open: the tick of a server that steps the game's world with thirty-two clients, the gather's share of it as changed rows grow (the row "`lactose-net-api` is implemented"), and whether `columns_erased` needs an iterator that allocates nothing | 5 |
 
 --- new row ---
-| What a server that strangers may join owes (D199): milestone 4's server keeps no state before a keyed cookie returns and until then sends nothing larger than it was sent, holds every connection to a random token, caps its connections, and holds its parsers to no panic and to named caps. Not defended: its traffic, the token and the player key travel in clear, so anyone who can read the path can read a session and speak as a player, and a player is whoever holds their key. Open: the encrypted transport, a second backend behind `Transport` from a library reviewed outside the project and chosen on that date's record of it; a password, accounts, bans, a client that cheats within its inputs. No document states a guard as met until it is | 5 (before a build leaves the owner's machines) |
+| What a server that strangers may join owes (D199): milestone 4's server keeps no state before a keyed cookie returns and until then sends nothing larger than it was sent, holds every connection to a random token, caps its connections, and requires its parsers not to panic and to keep to named caps, which a harness and a second reader hold and nothing proves. Not defended: its traffic, the token and the player key travel in clear, so anyone who can read the path can read a session and speak as a player, and a player is whoever holds their key. Open: the encrypted transport, a second backend behind `Transport` from a library reviewed outside the project and chosen on that date's record of it, read by one measure (advisories, their kind, how fast each was fixed and by whom); the parsers' own record by then, since a remote panic and memory exhaustion are theirs to have as they were both libraries' in 2026; a password, accounts, bans, a client that cheats within its inputs. No document states a guard as met until it is | 5 (before a build leaves the owner's machines) |
 
 --- new row ---
-| The claim policy (D124; D199): D124 gave `net` a policy at milestone 4. `lactose-net` is outside the boundary and `ClaimedBy` is hashed state, so the policy is a system of a boundary crate or of the game (D152). Milestone 4's session holds nothing a player can claim, and the claim systems that exist are scripted in the spike's test. Decided at milestone 4, by the planner's decision after `predict-claims`' spike: the policy's rules, two players at one body among them, and the crate that declares it. Open: the build, with the sleep-state rule (the row "A claimed body's sleep state") and the solver's baseline (the row "Solver history departure in the prediction world") | 5 (with the first interaction two players share) |
+| The claim policy (D124; D199): D124 gave `net` a policy at milestone 4. A policy is a `#[system]`, which section 8.1 gives to a `[boundary]` crate or a crate of `[lint_file_carriers]` whatever it writes (D152), and `lactose-net` is neither, so the policy is a system of a boundary crate or of the game. `ClaimedBy` is `derived`, not saved, hashed or replicated, but a claim decides predicted spawn keys, so one written between ticks and not journaled would part a replay. Milestone 4's session holds nothing a player can claim, and the claim systems that exist are scripted in the spike's test. Decided at milestone 4, by the planner's decision after `predict-claims`' spike: the policy's rules, two players at one body among them, and the crate that declares it. Open: the build, with the sleep-state rule (the row "A claimed body's sleep state") and the solver's baseline (the row "Solver history departure in the prediction world") | 5 (with the first interaction two players share) |
 
 --- new row ---
-| A host's upstream at thirty-two players (D199): `SendBudget`'s default is 33 kB a second for a client, about 8.4 Mbit/s for thirty-two before headers, and milestone 4's session fills it. Open: the budget a home line bears, and what a lower one costs a join's time and the interval at which a crowd is updated | 5 |
+| A host's upstream at thirty-two players (D199): `SendBudget`'s default is 33 kB a second for a client, about 8.4 Mbit/s for thirty-two before headers, and milestone 4's session fills it. A join budget adds 33 kB a second for each of at most four clients that are joining. Open: the budget a home line bears, and what a lower one costs a join's time and the interval at which a crowd is updated | 5 |
+
+--- new row ---
+| An unclaimed entity's `Velocity` travels whole (D199): the wire quantises an unclaimed entity's translation and rotation and nothing else, and `Velocity`, 48 bytes, is replicated and gained by every body at its first write-back. In milestone 4's session it is about a third of a walker's bytes in a full frame after the repeat, and about half of what changes in a walker each tick. Open: a quantiser for it in `lactose-net-host`, an addition after that crate's freeze, decided from `net-pack`'s figures with the row "Whole-component records against a field-level diff (D129)" | 5 |
 
 --- new row ---
 | The overload ladder's climb (D199): section 9.7's ladder is not built at milestone 4, whose criterion is read with it idle. The activation radius and the join cap are deployment parameters of the server binary. Open: the climb by a tick over budget, which must enter the tick as a journaled input, and `decimate` | 5 |
@@ -1189,7 +1336,8 @@ Milestone 4 exits when these have happened, in this order.
 1. A measurement commit exists, named as D165 names one, and holds every lane of track N,
    `server-regions`, `net-scene` and `swarm`. The M1's quiet window has run on it, and `net-32`,
    `net-solo`, `net-replay` and `server-regions` are on main for the M1, each from a run that
-   section 4 does not void.
+   section 4 does not void, or with the verdict section 4 gives where no run is a reading.
+   Every void run's figures are in its file.
 2. Every queue of section 3 has drained, so section 22's delivers are on main, and the spike's
    own packer, input task, estimator and link are gone from the tree.
 3. A push at or after the measurement commit has a green `sour (architecture)` over linux-x64,
@@ -1208,10 +1356,14 @@ Milestone 4 exits when these have happened, in this order.
    not read and carried to milestone 5; or not met. The x86 halves of criteria 1(b) and 1(c)
    get the third and no other. A hold of the plan's own that was missed, decision 5.2's 9 ms
    among them, is reported beside the verdict and does not change it. They check that no run
-   was a reading section 4 rules out, and they re-run what they can on the M1.
+   was a reading section 4 rules out, that each void run was voided for the verdict its rule
+   names, and that a held tick set aside met decision 5.2's terms, and they re-run what they
+   can on the M1. A measurement that ended with no reading and a miss among its runs gets "not
+   met", with the void case named, and never "not read".
 8. The owner rules on every "not met": another lane, or a restatement recorded in the decisions
-   log. The owner is told of every hold of the plan's own that was missed. A criterion not read
-   is no miss and is not ruled on here.
+   log. The owner is told of every hold of the plan's own that was missed, of every miss in a
+   void run whatever later runs showed, and of every held tick that was set aside, with its
+   figures. A criterion not read is no miss and is not ruled on here.
 9. The owner is asked whether a project review reads the seams at that commit.
 10. The planner writes the milestone 5 plan.
 
@@ -1219,16 +1371,25 @@ Milestone 4 exits when these have happened, in this order.
 
 - This plan ran nothing and built nothing. Every figure in it is a row's, a result file's, a
   decision entry's, a size the code asserts, or a public page's.
-- No finding of the first draft's review was shown wrong from the code. Each was read against
-  the file it names and stands.
+- No finding of either review was shown wrong from the code or from a page. Each was read
+  against the file or the page it names and stands. The second review's count of QUIC's
+  advisories was read again on the project's page: eleven in 2026, five of them in full.
 - Where macOS runs a swarm at utility class beside the server, and what that costs the tick. No
   figure exists for a bot, for the packer or for the session's step. The review's probe is a C
   model on a loaded machine. `net-32` prints the two figures that void a run; whether a run
   passes them is not known.
-- A full frame's encoded size. Decision 5.2's 100 kB and 30 kB are sums of the components'
-  asserted sizes, with keys and headers guessed. The repeat's saving rests on five components
-  being equal from walker to walker as `walk.rs` spawns them, which was read and not shown for
-  later ticks. `net-pack`'s first figure replaces both.
+- That a process's runnable time reads what decision 5.2 asks of it on the M1. The SDK's
+  header declares `ri_runnable_time` beside the two fields the swarm's figure uses. No run has
+  shown that it rises with a pause and stays low without one, or what the server's background
+  threads add to it in an ordinary tick. `swarm` owes that proof, and without it the held
+  tick's exception is dropped. The figure is the process's and sums over threads; macOS gives
+  no such figure for one thread that this plan found.
+- A full frame's encoded size. Decision 5.2's 115 kB is a sum of the components' asserted
+  sizes with keys and headers guessed, and its 45 to 49 kB is the second review's model of the
+  repeat, not this plan's. The repeat's saving rests on four components being equal from
+  walker to walker and a fifth for three neighbours in four as `walk.rs` spawns them, which
+  was read and not shown for later ticks. `net-pack`'s first figure replaces both, and shows
+  whether four clients at once is the right count for the join budget.
 - That the linux-arm64 job builds: the pinned toolchain, nextest and the vendored Rapier on
   that runner. The host's page,
   `https://docs.github.com/en/actions/reference/runners/github-hosted-runners`, lists the runner
@@ -1237,14 +1398,18 @@ Milestone 4 exits when these have happened, in this order.
   none was built: `https://crates.io/crates/renetcode`,
   `https://github.com/lucaspoffo/renet/issues/207`,
   `https://github.com/mas-bandwidth/netcode/security/advisories`,
-  `https://crates.io/crates/renetcode2` and the changelog of `https://github.com/UkoeHB/renet2`,
-  `https://crates.io/crates/quinn-proto`. Not established: whether `renetcode2` 1.0.2 carries
-  the fix of GHSA-8mrq-q9c6-h23v; whether a datagram can reach the `unreachable!` in
-  `renetcode`'s packet path; `ring`'s licence against `deny.toml` and its need of a C toolchain
-  for each target the merge gate lints. The crate counts are estimates and no lock's, and the
-  runs for the two libraries and for a later encrypted backend are this planner's estimates.
-- That `hmac` resolves against the `sha2` and `digest` the lock already holds without a second
-  version of either.
+  `https://crates.io/crates/renetcode2`, the changelog and
+  `https://github.com/UkoeHB/renet2/security/advisories`,
+  `https://crates.io/crates/quinn-proto`, `https://github.com/quinn-rs/quinn/security/advisories`
+  and `https://crates.io/crates/ring`. Not established: whether `renetcode2` 1.0.2 carries the
+  fix of GHSA-8mrq-q9c6-h23v, or whether that flaw reaches `renetcode`; whether a datagram can
+  reach the `unreachable!` in `renetcode`'s packet path; which of QUIC's eleven reach a server
+  that sends datagrams and limits its streams; that each of the six not read in full was fixed
+  on its day, which their dates suggest and their pages would show; the licences of QUIC's
+  tree beyond `ring`. The crate counts are estimates and no lock's, and the runs for the two
+  libraries and for a later encrypted backend are this planner's estimates.
+- That `hmac` 0.12.1 resolves as its manifest says. Its page asks for `digest` ^0.10.3 with
+  the `mac` feature, the lock holds `digest` 0.10.7 and `sha2` 0.10.9, and no lock was written.
 - That hosted runners deliver UDP over loopback, and how long the Windows leg of the pull
   request's `sour` job takes.
 - Which emulator runs the Haswell-masked baseline correctly and in what time, and under what
@@ -1257,9 +1422,8 @@ Milestone 4 exits when these have happened, in this order.
   at the bound. Nine of each are in the stall's cycle and decision 5.4 counts the stall apart;
   no run shows the count that leaves. None shows either character on cooked collision, nor a
   dynamic capsule over terrain whose regions enter and leave the solver.
-- That a route exists on `walkers`' grid that stays outside the walkers' region, never goes
-  three regions from it, and still crosses twelve borders with regions released on the way.
-  The grid's place of the walk's cell was not read.
+- That the lap of decision 5.4 holds collision all the way round. The grid's cells and the
+  walk's cell were read, and the terrain of the twelve outer cells was not walked.
 - The client's frame time, which decision 5.13 reads in `net-solo`. This plan found no file of
   milestone 3's record that holds it.
 - That `walkers` holds thirty-two input-driven characters. `game-sim` has no player's character,
@@ -1274,63 +1438,78 @@ Milestone 4 exits when these have happened, in this order.
 
 ## 9. Questions for the owner
 
-Each stands alone. The first option of each is the plan's recommendation. The first draft's
-third question, which x86 machine reads the tick, is answered by the coordinator's ruling and
-decision 5.5: the M1 now, and x86 carried.
+**Decided, and in no question.** Each of these follows from a fact and not from a preference.
+The paragraph is written to be put before the questions as it stands.
+
+> Two things are settled in the plan and are not asked below. First, the server's speed is
+> measured on the Apple M1 only. The server will ship for Linux on Intel and AMD processors,
+> no such machine is at hand, and a shared hosted machine cannot give a timing anyone should
+> trust. So that half of the first criterion is recorded as not read and is carried to
+> milestone 5. It is not called met. Second, three pieces the documents placed at milestone 4
+> move to milestone 5. Carrying a player's profile from one host to another needs a proof of
+> who a player is, which this milestone does not build. The steps a server takes to shed load
+> when it falls behind are measured by nothing in this milestone, and the first of them waits
+> on game systems. The rules for which player controls a thrown object are decided here, from
+> a short experiment, and built there, since this milestone's world holds nothing a player can
+> pick up. None of the three moves costs one of the milestone's criteria. If you disagree with
+> any of this, say so with your answers, and the plan is revised before any lane starts.
+
+Each question stands alone. The first option of each is the plan's recommendation. In question
+1 the second option is a library of the netcode kind and the third is QUIC (decision 5.7).
 
 ```json
 {
   "questions": [
     {
       "header": "Transport",
-      "question": "Milestone 4 builds the network, and nothing in the engine opens a socket yet. The architecture says neither what carries a session's packets nor who a server must be safe against. These turned out to be one choice: any server on an open port needs a keyed handshake, so the real question is whether we write the transport ourselves and leave it unencrypted for now, or take a library that encrypts. No build leaves your machines at this milestone either way. What should carry a session?",
+      "question": "Milestone 4 builds the network: nothing in the engine sends a packet yet. One choice is yours. We can write the part that carries packets ourselves and leave it unencrypted for now, or adopt a library that encrypts. No build leaves your machines in this milestone either way, so nothing is exposed yet. All three choices share one weakness: a hostile packet that crashes the server or fills its memory. In 2026 the two libraries published sixteen security flaws between them, most of that kind, and ours would be new code that few people read. What should carry a session?",
       "multiSelect": false,
       "options": [
         {
-          "label": "Own UDP, unencrypted (Recommended)",
-          "description": "The engine writes its own transport over plain UDP: about 17 agent runs, already in the plan, and two small new dependencies. It resists strangers' packets: no memory spent on an address until it answers a keyed challenge, no reply bigger than the request, a random token on every packet, connection limits, and parsers that cannot crash the server, attacked by a second reviewer. It hides nothing: someone on the same network or along the route can read a session and pose as a player. That is harmless while every build stays on your machines, and a verification row blocks any build leaving them until encryption is chosen. Encryption then arrives as a second, library-backed transport behind the same interface, about 12 to 15 runs, chosen on that day's record of the libraries."
+          "label": "Our own, unencrypted (Recommended)",
+          "description": "We write it: 17 agent runs, already planned. Its packet readers are required not to crash the server; a second reviewer and automated hostile input attack them, but nothing proves they hold. Nothing is hidden: anyone on the network path can read a session and pose as a player. A recorded rule keeps builds on your machines until encryption is decided; adding it then costs about 12 to 15 runs."
         },
         {
-          "label": "Netcode library, shared key",
-          "description": "A small Rust library of the 'netcode' kind does the handshake and encrypts every packet under a key the host gives its players. About 5 more runs and about twelve new cryptography crates. Its record is the cost: the protocol's reference implementation had three high-severity advisories in 2026, the main Rust crate has left them unanswered since October, and the fork that fixed them is one person's, with about thirty releases in two years."
+          "label": "Small library, shared key",
+          "description": "A small library (the netcode design) encrypts every packet under a key the host gives its players. 5 more runs, twelve added packages. In 2026 three serious flaws in the design's reference version could break its encryption. A report that two of the three, and two newer flaws, also affect the main version has gone unanswered by its author since October. A one-person copy fixed those four; the third is unknown."
         },
         {
-          "label": "QUIC library, TLS",
-          "description": "The most widely used option: QUIC with TLS, driven by the engine's own loop. The strongest protection and a sound record. About 10 more runs, about forty new crates, a C toolchain for every platform the builds target (not yet checked), certificates to create and pin, and the reliable channel rebuilt around the library's streams."
+          "label": "Widely used encrypting library",
+          "description": "The most used choice (QUIC). 10 more runs, forty added packages, a C-language compiler for every platform we build, and part of our design rebuilt around it. Eleven security flaws in 2026, mostly a stranger crashing the program or filling its memory; each one checked was fixed the day it was published. If strangers will ever join, its total cost is about that of the first option plus encryption later."
         }
       ]
     },
     {
       "header": "Server tick",
-      "question": "The network criterion says: thirty-two simulated clients joining and leaving, 'with the server tick under 16 ms'. It does not say how often. A ten-minute session is 36,000 ticks. The plan reads the sentence two ways at once: 99 ticks in every 100 are under 16 ms, and every tick that handles a join or a leave is under 16 ms with no exception, since those are the ticks the sentence is about. A single slow tick elsewhere, such as the operating system pausing the server once, is recorded with its timings and does not fail the run. The simulated clients are network-only bots, because thirty-two full game clients cannot run on the one Apple M1 beside the server they are measuring; one full client also joins beside thirty-one bots and is recorded. Is that the right reading?",
+      "question": "The first criterion says the server must finish each step of the simulation, called a tick, in under 16 thousandths of a second while thirty-two clients join and leave. It does not say how many of a ten-minute session's 36,000 ticks. The plan reads it two ways together: 99 ticks in every 100 are under the limit, and so is every tick that handles a join or a leave, about 224 of them. The clients are network-only stand-ins, because thirty-two full game clients cannot run on the one Apple M1 beside the server being measured; one full client also joins beside thirty-one stand-ins. Is that the right reading?",
       "multiSelect": false,
       "options": [
         {
           "label": "Most ticks, every join (Recommended)",
-          "description": "As described. An unexplained slow tick outside a join or a leave is recorded and does not fail the milestone; a slow join or leave does. No extra cost."
+          "description": "As described. A slow tick away from any join or leave is recorded and does not fail the run. If one join or leave tick runs over the limit, and the server's own record shows its threads waited for a processor at least as long as the overrun, the session is run again; a second such tick, for any reason, fails it. Cost: at most two repeated ten-minute runs."
         },
         {
           "label": "Every tick under 16 ms",
-          "description": "All 36,000 ticks must be under 16 ms. Simpler to state and stricter. One pause by the operating system then fails a ten-minute run on a machine that is also the development machine, so runs are repeated until one is clean, which costs measurement time and says little about the server."
+          "description": "All 36,000 ticks must be under the limit, with the same rule: one slow tick that the record puts down to waiting for a processor earns a repeat, and a second fails. Simpler to state and stricter. On a machine that is also the development machine, a pause anywhere in ten minutes costs a repeated run, and two pauses fail a server that may be sound."
         }
       ]
     },
     {
       "header": "Corrections",
-      "question": "The third criterion says a lone player crossing static ground, on a link with a 100 ms round trip and 1% loss, is corrected by the server less than once a minute. The original decision calls this 'the test that determinism is doing its job'. The first draft read it with a character that is placed on the ground by a downward ray. That character never touches the physics solver, so it could pass without testing the solver at all. The plan now also runs a character that stands on the ground by physics contact, the harder case; the netcode spike measured it at 0.1 corrections a minute on a flat arena. For both, the count starts when the join completes and includes the one correction that can follow a join. Which character must meet the bound?",
+      "question": "The third criterion: a lone player crossing fixed ground, on a connection with a tenth of a second of delay and 1% of packets lost, is put right by the server less than once a minute. One test character is placed on the ground by measuring straight down and never uses the physics engine. The other stands by physics contact: the harder case, the only one that tests physics. An earlier experiment put the physics character at 0.1 corrections a minute on a steady clock, and at 1.0, the limit, when the player's clock ran slightly slow, woke late and froze once. Nine of those ten corrections came around the freeze. Corrections in and just after it are counted apart, since the criterion's connection never freezes. Which character must pass?",
       "multiSelect": false,
       "options": [
         {
           "label": "Both must pass (Recommended)",
-          "description": "Both characters are held to under one correction a minute. No extra lane: both are measured anyway. The risk: if the physics character fails over streamed terrain, the fix (sending the server's solver state with a join) is pulled from milestone 5 into this one, roughly 10 to 17 more runs, and the milestone waits for it."
+          "description": "Both characters must stay under one correction a minute. No extra cost if they pass, since both are measured anyway. The risk is the physics character, which sat at the limit in the unsteady-clock test. If it fails, the likely fix, sending the server's physics state to a player who joins, moves from milestone 5 into this one: roughly 10 to 17 more runs, and the milestone waits for it."
         },
         {
-          "label": "Ray character only",
-          "description": "Only the ray-placed character must pass; the physics character is recorded and held to nothing. The solver cannot delay the milestone, and a solver problem in prediction would surface at milestone 5, under a game, where it costs more to find."
+          "label": "Simple character only",
+          "description": "Only the character placed by measuring down must pass; the physics character is measured, recorded and held to nothing. Physics then cannot delay the milestone. A fault in predicting physics would show at milestone 5 instead, under a real game, where it costs more to find, and this criterion would pass without testing physics at all."
         },
         {
           "label": "Physics character only",
-          "description": "Only the physics character must pass, the strictest reading of the original decision, with the same risk as the first option. The crowd and the thirty-two-client session keep the ray-placed form either way."
+          "description": "Only the physics character must pass: the strictest reading, with the same risk and cost as the first option. The simple character is still measured and recorded. The crowd and the thirty-two-client session use the simple character either way."
         }
       ]
     }
