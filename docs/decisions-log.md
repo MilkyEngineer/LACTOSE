@@ -16403,3 +16403,39 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
   message it sends; the overlay's bytes are `Overlay::encode`'s as before, and the cost D129
   accepted is read again by the row on whole components. Nothing of the architecture beyond
   D198's amendments.
+
+**D202. Only a push narrows: a SOUR mode after its baseline launches the tests that opened a session in it, a nightly and a named mode launch every test, and a session is a harness test's only way to its configuration** (§8.3, `tools/xtask`, `.github/workflows/nightly.yml`, `CLAUDE.md`, `docs/agents.md`)
+- Why: SOUR launched every test of the harness packages in every configuration. 116 of 1,553 open a
+  session, and run 51595629919 was cut at a push's 15 minutes repeating the rest.
+  - *Opening a session names the test to the runner.* It writes a `reader` line in the hash file,
+    from nextest's own names, and the record format is 3. Under `--pr` the baseline runs every
+    test and each later configuration the readers of that baseline, or every test if the baseline
+    failed. No list is kept: a test that starts to read its configuration is tried in every mode
+    from the run in which it does. A reader that a later run missed is a finding.
+  - *A test that opens no session has the same inputs under every configuration, not the same
+    schedule.* Repeating it can find a rare order, and has: the nightly 47262004392 found a race
+    in a test of `app` that opens none, which `b195650` mended. So `--nightly` and `--mode <name>`
+    launch every test in every configuration, eleven launches a platform with the release run, 33
+    on three platforms and 44 on four.
+  - *What a push loses.* It keeps its 6 launches of such a test, now over three legs' baselines and
+    the three `check` jobs, where it had three SOUR launches on one leg and those jobs. It gives
+    up the repetition on its two Linux legs, which would make them 10, and leaves a rare order to
+    the nightly.
+  - *A test that reads its configuration by another way is refused.* A session under the runner is
+    an error without the hash file or nextest's names, and `cargo xtask boundary` refuses the
+    prefix of the runner's variables, the constants of the three that hold the configuration, and
+    `from_vars`, in every source of a `[harness]` package but the protocol. A name put together
+    from parts or found by listing the environment, or read by a crate that is not listed, is
+    left to review. `sour self-test` launches a test that opens no session and requires it in every
+    configuration of a nightly and in the baseline alone of a push.
+  - *The nightly's SOUR legs have 90 minutes, not 60.* The windows-x64 leg took 23, 32, 33, 40 and
+    49 over the last nightlies.
+- Rules out: a kept list of the tests to repeat; a longer limit for a push; a nightly that narrows
+  too, which leaves such a test 8 launches, or 12 with `repeat` whole. In the review's probe, on
+  one machine, a test of a rare order was red in 4 of 20 nightly runs that launched it once and
+  in 14 of 20 that launched it ten times.
+- What would change it: a nightly leg past 75 minutes, and then the configurations narrow and
+  `repeat` stays whole; a push whose legs have room for every test in every configuration.
+- Driven by: D198, D199; decision 5.6 of `docs/plans/milestone-4.md`; the review of
+  `sour-arch`, findings 1, 2 and 5.
+- Replaced: the runner's launch of every test in every configuration of a push.

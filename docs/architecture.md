@@ -792,10 +792,15 @@ The harness, named SOUR, runs every simulation test in these modes and fails on 
 | Repeat | same configuration twice | uninitialised memory, time, randomness |
 | Layout | test-only chunk capacities (1, 7, 64 rows, 16 KiB), random row permutation at every sync point, reversed and shuffled chunk iteration, random batch splits; identities preserved | storage-order dependence |
 | Chaos | seeded steal order, injected yields, forced split-on-steal | ordering bugs invisible on 4-vCPU CI |
-| Architecture | linux-x64 (including a Haswell-masked run), windows-x64, macos-arm64 | float library and SIMD divergence |
+| Architecture | linux-x64 (including a Haswell-masked run), windows-x64, macos-arm64, linux-arm64 | float library and SIMD divergence |
 
 Layout and chaos modes gate milestone 1. A pull request runs workers mode and one layout
-capacity; the rest of the matrix runs nightly. From milestone 4 a pull request also runs
+capacity; the rest of the matrix runs nightly. A nightly launches every test of the harness
+packages in every configuration. A push or pull request launches every test in the baseline, and
+in a later configuration those that opened a session in it, or every test if the baseline
+failed. A test that opens none has the same inputs under every configuration but not the same
+schedule, so repeating it can find a rare order: a push gives that repetition up for its time
+limit, and the nightly keeps it (D202). From milestone 4 a pull request also runs
 architecture mode over those modes' baseline: linux-x64 against windows-x64 and against
 aarch64, on a hosted linux-arm64 runner (D199). The nightly compares macos-arm64 as well. The
 development Mac's run at every merge is compared with that push's linux-x64 file, so every
@@ -848,7 +853,8 @@ records its hashes through it, whichever package holds it. So every system that 
 column is declared in a library, and runs on rows in at least one test that links that library and
 records through the session; that test's package is listed under `[harness]`. A copy of a system in
 test code is not that system, and a test can run a binary's system only as a copy. A test that
-steps a world and records nothing runs once, under one configuration, and proves no determinism. No
+steps a world and opens no session runs under one configuration however often it is launched, and
+one that records nothing proves no determinism. No
 tool reports a system that no recorded test runs: the review of the lane that adds the system does
 (D152).
 No custom lint crate. Miri runs on nightly as the one exception to the stable-toolchain rule.

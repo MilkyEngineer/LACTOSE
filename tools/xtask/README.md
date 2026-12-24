@@ -464,7 +464,7 @@ agree. `cargo xtask sour matrix` prints the modes; `src/harness/mod.rs` holds th
 | repeat | the baseline again | nightly |
 | layout | 1, 7 and 64 rows and 16 KiB, each with seeded permutation | 7 rows; the rest nightly |
 | chaos | three seeds | nightly |
-| architecture | the baseline of another machine | nightly |
+| architecture | the baseline of another machine | linux-x64 against windows-x64 and linux-arm64; macos-arm64 nightly |
 
 - `sour run --pr | --nightly | --mode <name>…` launches `cargo nextest run` over the
   packages of `[harness]` once per configuration and reports, per test, the first tick whose
@@ -484,7 +484,9 @@ agree. `cargo xtask sour matrix` prints the modes; `src/harness/mod.rs` holds th
   with the release profile (`--cargo-profile release`), which drops debug assertions and
   overflow checks, and writes to `target/sour-release`.
 - `sour compare <reference> <file>` compares two emitted files. Architecture mode is each
-  machine emitting and one job comparing. A missing file, or a reference with no hashes, fails.
+  machine emitting and one job comparing (`.github/workflows/sour.yml` on every push and pull
+  request, `nightly.yml` over every platform). A missing file, or a reference with no hashes,
+  fails, so a platform that was given no machine fails the comparison.
   Nightly also compares each platform's dev baseline with its release one, from
   `sour run --mode architecture --release` (project review 2, X5).
 - `sour self-test` proves the runner through nextest on the stand-in simulations in

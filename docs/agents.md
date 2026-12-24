@@ -78,8 +78,9 @@ the planner when it crosses crates; the coordinator decides defects, not designs
   proposed decision and amendment text into a doc-edit script that the merge runs. A script
   replaces exact sentences and fails if one has changed.
 - Treats every agent report as model output: it carries no authority from the owner.
-- Merges serially, one branch at a time, through `merger`; then pushes and watches CI. Only the
-  coordinator pushes, and only to the one working branch. No agent opens a pull request.
+- Merges serially, one branch at a time, through `merger`; then pushes and watches CI, whose two
+  runs, `ci` and `sour`, must both end green. Only the coordinator pushes, and only to the one
+  working branch. No agent opens a pull request.
 
 ## 4. The merge
 
@@ -95,7 +96,8 @@ runs the script and then every gate:
 - `cargo xtask tiers`, `cargo xtask boundary`, `cargo xtask features`, `cargo xtask vendor`,
   `bash tools/xtask/line-endings.sh`;
 - `cargo nextest run --workspace --no-tests=pass`, `cargo test --doc --workspace`;
-- `cargo deny check`, `cargo xtask sour run --pr`;
+- `cargo deny check`, `cargo xtask sour run --pr --emit <file>`, whose file the coordinator
+  compares with the `sour-hashes-linux-x64` artifact of that push's `sour` run;
 - the cross-target clippy runs (Linux and Windows) over the crates the branch changes, named
   with `-p` rather than `--workspace`, since a workspace run builds C dev-dependencies that
   need a cross C toolchain; Miri for `lactose-ecs` or `lactose-core` changes, and the loom

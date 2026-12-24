@@ -47,8 +47,9 @@ as elsewhere; a test or bench target may carry one.
   never an `EntityId`.
 - x86-64 builds pin the x86-64-v3 baseline through `.cargo/config.toml` target rustflags;
   never set `RUSTFLAGS` in the environment.
-- Every simulation test runs under SOUR; a pull request runs workers mode and one layout
-  capacity, nightly runs the rest. Hashes must match.
+- Every simulation test runs under SOUR; a push or pull request runs workers mode and one layout
+  capacity on linux-x64 and linux-arm64, and architecture mode over the baselines of those two and
+  windows-x64; nightly runs the rest. Hashes must match.
 - Components use `#[component(key = "...")]`, are `NoUninit + CheckedBitPattern`, carry
   explicit field IDs, typed reference fields and a persistence policy.
 - Panics abort in binaries. Tests run under nextest, one process per test, with no abort hook.

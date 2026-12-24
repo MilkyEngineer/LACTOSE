@@ -128,7 +128,8 @@ fn every_cargo_command_ci_runs_is_locked() {
     // Review item 20. `cargo fmt` reads no lock file; `cargo xtask` is locked by its alias.
     let alias = repository_file(".cargo/config.toml");
     assert!(alias.contains("xtask = \"run --quiet --locked -p lactose-xtask --\""), "{alias}");
-    for workflow in [".github/workflows/ci.yml", ".github/workflows/nightly.yml"] {
+    for workflow in ["ci.yml", "nightly.yml", "sour.yml"] {
+        let workflow = &format!(".github/workflows/{workflow}");
         let text = repository_file(workflow);
         assert!(text.contains("\npermissions:\n  contents: read\n"), "{workflow}");
         let commands = text

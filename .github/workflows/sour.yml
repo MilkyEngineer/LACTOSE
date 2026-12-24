@@ -1,0 +1,142 @@
+name: sour
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+# Decision 5.6 of the milestone 4 plan: a push to main never cancels the run of the push before
+# it, since the development Mac's hashes of each merge are compared with that push's linux-x64
+# file. GitHub cancels a run whole and no job of it can stay out, so these jobs are a workflow
+# apart from ci.yml, whose runs on main do cancel. The commit is in main's group: with the branch
+# alone and no cancelling, a third push would still cancel the second's run while it waited.
+concurrency:
+  group: sour-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+# SOUR, the determinism harness (architecture section 8.3), over every package listed under
+# [harness] in tools/xtask/ci-policy.toml: workers mode and one layout capacity on the two Linux
+# legs, and on every leg the baseline, whose hashes the last job compares across platforms. No
+# leg waits on a macOS runner, which GitHub does not always have: macos-arm64 is compared by
+# nightly.yml, and by the development Mac at every merge.
+#
+# Where the budget of fifteen minutes goes (section 20; the header of ci.yml has the other jobs'),
+# in minutes, read from the logs of runs of 21 to 24 December 2026 and sized for the slowest
+# runner among them. Each leg builds the tests and runs the baseline over all of them; a mode
+# after it launches only the tests that read their configuration (tools/xtask/README.md, SOUR),
+# 116 of 1,553, whose times in those logs come to under 20 s on four cores.
+# - linux-x64: 9 on a slow runner and 6 to 6.5 on most. The baseline ended 8.3 into run
+#   51595629919, which was cut at 15 because each mode ran every test, and 5.4 to 5.8 into two
+#   others of that day.
+# - windows-x64: 10 to 10.6 for the baseline alone, and 12 if the slowest build and the slowest
+#   baseline seen met in one run. It passes 10, so by decision 5.6 it runs no other mode. It skips
+#   the self-test, which proves that each mode catches its flaw: the nightly runs both there.
+# - linux-arm64: not measured. With linux-x64's figures, 9, and 12 for a first run, whose cold
+#   dependencies took the nightly 3 more.
+#
+# The job is named `sour` here and in nightly.yml, so rust-cache, which keys by the job ID and
+# the host, gives each leg the dependencies the nightly's leg of that platform saved, or the
+# other way round. The two build the same packages; the release build of the nightly's last step
+# is cold when this workflow saved first.
+jobs:
+  sour:
+    name: sour (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux-x64
+            selection: --pr
+          - os: windows-latest
+            platform: windows-x64
+            selection: --mode architecture
+          - os: ubuntu-24.04-arm
+            platform: linux-arm64
+            selection: --pr
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup show active-toolchain || rustup toolchain install
+      # A cold leg that times out in its tests still saves the dependencies it built.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.151
+      - name: Build the CI driver
+        run: cargo build --locked -p lactose-xtask
+      # Proves the runner itself on stand-in simulations, before the modes it runs.
+      - name: Runner self-test
+        if: matrix.selection == '--pr'
+        run: cargo xtask sour self-test
+      - name: Record the baseline and compare this leg's modes
+        run: cargo xtask sour run ${{ matrix.selection }} --emit sour-hashes-${{ matrix.platform }}.tsv
+      # Uploaded whenever the run got far enough to write them, findings or not, so the
+      # comparison below sees every platform that produced a file.
+      - name: Keep the baseline hashes
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: sour-hashes-${{ matrix.platform }}
+          path: sour-hashes-${{ matrix.platform }}.tsv
+      # Hash files of every run, and the execution log of any chaos test that failed.
+      - name: Keep SOUR output
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: sour-output-${{ matrix.platform }}
+          path: target/sour
+          if-no-files-found: ignore
+
+  # Architecture mode: the baseline hashes of every leg must be identical. It runs whatever the
+  # legs concluded, and a leg that left no file fails it, so no leg can drop out of the comparison
+  # quietly. GitHub gives up on a leg it finds no machine for after fifteen minutes and calls the
+  # leg cancelled, which leaves `cancelled()` false, so this job runs, as ci.yml's `shaders
+  # (hashes)` did under the same condition in run 51576298586. The legs that did run are still
+  # compared. Only a run that is itself cancelled skips this job, and that run is not green.
+  sour-architecture:
+    name: sour (architecture)
+    needs: sour
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: sour-hashes-*
+          merge-multiple: true
+      # `sour compare` fails on a file that is not there; this says what its absence means.
+      - name: Every leg left its hashes
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          missing=false
+          for platform in linux-x64 windows-x64 linux-arm64; do
+            if [ ! -f "sour-hashes-$platform.tsv" ]; then
+              echo "::error::the $platform leg left no hashes, so nothing was compared with it: see its job, which has no steps if no machine took it"
+              missing=true
+            fi
+          done
+          if $missing; then
+            exit 1
+          fi
+      - name: Build the CI driver
+        if: ${{ !cancelled() }}
+        run: cargo build --locked -p lactose-xtask
+      - name: linux-x64 against windows-x64
+        if: ${{ !cancelled() }}
+        run: cargo xtask sour compare sour-hashes-linux-x64.tsv sour-hashes-windows-x64.tsv
+      - name: linux-x64 against linux-arm64
+        if: ${{ !cancelled() }}
+        run: cargo xtask sour compare sour-hashes-linux-x64.tsv sour-hashes-linux-arm64.tsv
