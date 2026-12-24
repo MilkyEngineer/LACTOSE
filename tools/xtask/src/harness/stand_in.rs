@@ -7,15 +7,18 @@
 //! harness tests: the order in which entities are visited depends on the run configuration,
 //! as it does under a different worker count, layout or steal order. The sound stand-in
 //! combines per-entity hashes with an order-independent sum, as `world_hash` does. Each
-//! flawed one has the bug that one mode exists to catch, from [`FLAW_STARTS_AT`] on.
+//! flawed one has the bug that one mode exists to catch, from [`FLAW_STARTS_AT`] on. One more
+//! opens no session, so that the runner's choice of tests can be seen.
 //!
 //! `tests/harness_stand_in.rs` wraps them in tests that `cargo xtask sour self-test` runs
 //! through nextest.
 
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::protocol::{Capacity, Layout, ProtocolError, RunConfig, Session};
+use super::protocol::{Capacity, ENV_HASH_FILE, Layout, ProtocolError, RunConfig, Session};
 
 /// How many ticks a stand-in runs, recording one hash each.
 pub const TICKS: u32 = 8;
@@ -50,6 +53,29 @@ pub const STAND_INS: [(&str, Flaw); 6] = [
     ("unrepeatable", Flaw::Unrepeatable),
     ("ignores_configuration", Flaw::IgnoresConfiguration),
 ];
+
+/// The nextest name of the stand-in that opens no session.
+pub const NO_SESSION: &str = "no_session";
+
+/// Runs the stand-in that opens no session. Under the runner it leaves its [`witness`], which
+/// says that it was launched; the runner itself learns nothing of it.
+///
+/// # Errors
+/// If the witness cannot be written.
+pub fn run_without_session(lookup: &dyn Fn(&str) -> Option<String>) -> Result<(), String> {
+    let Some(hash_file) = lookup(ENV_HASH_FILE) else {
+        return Ok(());
+    };
+    let witness = witness(Path::new(&hash_file));
+    fs::write(&witness, "").map_err(|e| format!("{}: {e}", witness.display()))
+}
+
+/// The file [`run_without_session`] leaves in the directory of the run whose records go to
+/// `hash_file`.
+#[must_use]
+pub fn witness(hash_file: &Path) -> PathBuf {
+    hash_file.with_file_name(NO_SESSION)
+}
 
 /// The test name of the stand-in with `flaw`.
 #[must_use]

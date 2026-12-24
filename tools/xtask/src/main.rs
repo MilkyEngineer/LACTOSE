@@ -1872,9 +1872,13 @@ fn harness_self_test() -> Checked {
     let target_dir = target_dir.to_string_lossy();
     let mut launches = 0;
     let mut launch =
-        |test: &str, only: Option<&BTreeSet<TestId>>, vars: &[(&'static str, String)]| {
+        |tests: &[&str], only: Option<&BTreeSet<TestId>>, vars: &[(&'static str, String)]| {
             launches += 1;
-            let filter = only.map_or_else(|| format!("test(={test})"), harness::filterset);
+            let every = || {
+                let tests: Vec<String> = tests.iter().map(|t| format!("test(={t})")).collect();
+                tests.join(" | ")
+            };
+            let filter = only.map_or_else(every, harness::filterset);
             let extra = ["--target-dir", &*target_dir, "--test", STAND_IN_TARGET, "-E", &filter];
             context.nextest(&packages, &extra, vars)
         };
@@ -1882,7 +1886,8 @@ fn harness_self_test() -> Checked {
     if findings.is_empty() {
         eprintln!(
             "sour: over {launches} nextest runs the runner passed the sound stand-in in every \
-             mode and reported each of the {} flawed ones in the mode that exists to catch it",
+             mode, repeated the one that opens no session under the nightly's modes alone, and \
+             reported each of the {} flawed ones in the mode that exists to catch it",
             stand_in::STAND_INS.len() - 1
         );
     }

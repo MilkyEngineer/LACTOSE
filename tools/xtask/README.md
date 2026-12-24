@@ -482,9 +482,11 @@ agree. `cargo xtask sour matrix` prints the modes; `src/harness/mod.rs` holds th
   Nightly also compares each platform's dev baseline with its release one, from
   `sour run --mode architecture --release` (project review 2, X5).
 - `sour self-test` proves the runner through nextest on the stand-in simulations in
-  `src/harness/stand_in.rs`: a sound one must pass every mode, and one flawed stand-in per
-  mode must be reported by that mode at the tick its flaw starts. The nested build uses its
-  own target directory, `target/xtask-self-test`, so it never replaces the running binary.
+  `src/harness/stand_in.rs`: a sound one must pass every mode, one flawed stand-in per mode
+  must be reported by that mode at the tick its flaw starts, and one that opens no session
+  must run in every configuration of a nightly and in a push's baseline alone. The nested
+  build uses its own target directory, `target/xtask-self-test`, so it never replaces the
+  running binary.
 
 While `[harness]` is empty, `sour run` and `sour compare` say so and exit 0. Once
 `lactose-sim` exists in the workspace an empty `[harness]` is a finding.

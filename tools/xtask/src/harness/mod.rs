@@ -741,9 +741,9 @@ fn launch_variant(
     run
 }
 
-/// Launches one named stand-in test, or the tests given, which are then that one, with the
-/// given variables; see [`self_test`].
-pub type StandInLauncher<'a> = dyn FnMut(&str, Option<&BTreeSet<TestId>>, &[(&'static str, String)]) -> Result<(), String>
+/// Launches the named stand-in tests, or of them the ones given, with the given variables; see
+/// [`self_test`].
+pub type StandInLauncher<'a> = dyn FnMut(&[&str], Option<&BTreeSet<TestId>>, &[(&'static str, String)]) -> Result<(), String>
     + 'a;
 
 /// What the runner must report for one flawed stand-in, run under one mode.
@@ -760,45 +760,68 @@ struct Expectation {
 /// Proves the runner on the stand-in simulations of [`stand_in`], through whatever `launch`
 /// does (in the binary, a real `cargo nextest run` per configuration):
 ///
-/// - the sound stand-in passes every mode of the nightly matrix, and no execution log of it
-///   survives;
+/// - the sound stand-in passes every mode of the nightly matrix and of a pull request's, and no
+///   execution log of it survives;
+/// - the stand-in that opens no session, launched beside the sound one, runs in every
+///   configuration of a nightly, and in the baseline alone of a pull request;
 /// - each flawed stand-in is reported by the mode that exists to catch it, in every varied
 ///   configuration, at the tick its flaw starts, and a chaos divergence keeps its logs;
 /// - a stand-in that ignores its configuration is reported for that, though its hashes agree.
 ///
 /// Returns the reasons the proof failed; none means it held.
 pub fn self_test(dirs: &Dirs, launch: &mut StandInLauncher<'_>) -> Vec<Finding> {
-    use stand_in::{FLAW_STARTS_AT, Flaw, TICKS, test_name};
+    use stand_in::{FLAW_STARTS_AT, Flaw, NO_SESSION, TICKS, test_name};
 
     let matrix = matrix();
     let mut findings = Vec::new();
     let under =
         |name: &str| Dirs { root: dirs.root.clone(), out: dirs.out.join("self-test").join(name) };
 
-    let sound = under(test_name(Flaw::None));
-    let plans = plan(&matrix, &Selection::Nightly).unwrap_or_default();
-    let outcome = run(&plans, &sound, &mut |only, vars| launch(test_name(Flaw::None), only, vars));
-    let recorded = outcome.baseline.as_ref().map_or(0, BTreeMap::len);
-    if recorded != TICKS as usize {
-        findings.push(Finding::new(
-            dirs.shown(&sound.out),
-            format!(
-                "the sound stand-in recorded {recorded} hashes under the baseline, expected {TICKS}"
-            ),
-        ));
-    }
-    findings.extend(outcome.findings.into_iter().map(|finding| {
-        Finding::new(
-            finding.path,
-            format!("the runner reported the sound stand-in: {}", finding.message),
-        )
-    }));
-    let kept = kept_logs(&sound.out);
-    if !kept.is_empty() {
-        findings.push(Finding::new(
-            dirs.shown(&kept[0]),
-            "the runner kept an execution log of a chaos run that agreed with its reference",
-        ));
+    for (selection, name, repeats) in
+        [(Selection::Nightly, "sound", true), (Selection::PullRequest, "sound-pr", false)]
+    {
+        let here = under(name);
+        let plans = plan(&matrix, &selection).unwrap_or_default();
+        let mut ran = Vec::new();
+        let outcome = run(&plans, &here, &mut |only, vars| {
+            let launched = launch(&[test_name(Flaw::None), NO_SESSION], only, vars);
+            let hash_file = vars.iter().find(|(name, _)| *name == ENV_HASH_FILE);
+            ran.push(hash_file.is_some_and(|(_, file)| stand_in::witness(file.as_ref()).exists()));
+            launched
+        });
+        let recorded = outcome.baseline.as_ref().map_or(0, BTreeMap::len);
+        if recorded != TICKS as usize {
+            findings.push(Finding::new(
+                dirs.shown(&here.out),
+                format!(
+                    "the sound stand-in recorded {recorded} hashes under the baseline, expected \
+                     {TICKS}"
+                ),
+            ));
+        }
+        findings.extend(outcome.findings.into_iter().map(|finding| {
+            Finding::new(
+                finding.path,
+                format!("the runner reported the sound stand-in: {}", finding.message),
+            )
+        }));
+        let expected: Vec<bool> = (0..ran.len()).map(|launch| launch == 0 || repeats).collect();
+        if ran != expected {
+            findings.push(Finding::new(
+                dirs.shown(&here.out),
+                format!(
+                    "the stand-in `{NO_SESSION}` should run in the launches {expected:?} of \
+                     `{name}`; it ran in {ran:?}"
+                ),
+            ));
+        }
+        let kept = kept_logs(&here.out);
+        if !kept.is_empty() {
+            findings.push(Finding::new(
+                dirs.shown(&kept[0]),
+                "the runner kept an execution log of a chaos run that agreed with its reference",
+            ));
+        }
     }
 
     let differs =
@@ -848,7 +871,7 @@ pub fn self_test(dirs: &Dirs, launch: &mut StandInLauncher<'_>) -> Vec<Finding> 
         let here = under(name);
         let selection = Selection::Modes(vec![expected.mode.to_owned()]);
         let plans = plan(&matrix, &selection).unwrap_or_default();
-        let outcome = run(&plans, &here, &mut |only, vars| launch(name, only, vars));
+        let outcome = run(&plans, &here, &mut |only, vars| launch(&[name], only, vars));
         let caught = outcome.findings.len() == expected.findings
             && outcome.findings.iter().all(|f| f.message.contains(&expected.needle));
         if !caught {
@@ -899,7 +922,7 @@ fn kept_logs(dir: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::protocol::{ENV_BINARY_ID, ENV_TEST_NAME, Session};
-    use super::stand_in::{Flaw, STAND_INS};
+    use super::stand_in::{Flaw, NO_SESSION, STAND_INS};
     use super::*;
     use crate::workspace::fixture::{package, workspace};
 
@@ -923,8 +946,16 @@ mod tests {
 
     /// The session of `test` as nextest would name it to its process.
     fn session(test: &str, vars: &[(&'static str, String)]) -> Result<Session, String> {
+        session_in("stand-ins", test, vars)
+    }
+
+    fn session_in(
+        binary: &str,
+        test: &str,
+        vars: &[(&'static str, String)],
+    ) -> Result<Session, String> {
         let lookup = |name: &str| match name {
-            ENV_BINARY_ID => Some("stand-ins".to_owned()),
+            ENV_BINARY_ID => Some(binary.to_owned()),
             ENV_TEST_NAME => Some(test.to_owned()),
             _ => vars.iter().find(|(n, _)| *n == name).map(|(_, v)| v.clone()),
         };
@@ -942,8 +973,22 @@ mod tests {
         stand_in::run(&session(test, vars)?, test, flaw).map_err(|e| e.to_string())
     }
 
-    /// What `tests/harness_stand_in.rs` does: the stand-in the test name stands for.
-    fn honest(test: &str, vars: &[(&'static str, String)]) -> Result<(), String> {
+    /// What `tests/harness_stand_in.rs` does under nextest: of the stand-ins named, the ones
+    /// asked for, each run as its name says.
+    fn honest(
+        tests: &[&str],
+        only: Option<&BTreeSet<TestId>>,
+        vars: &[(&'static str, String)],
+    ) -> Result<(), String> {
+        let wanted = |test: &&&str| only.is_none_or(|only| only.is_superset(&readers(&[**test])));
+        tests.iter().filter(wanted).try_for_each(|test| stand_in(test, vars))
+    }
+
+    fn stand_in(test: &str, vars: &[(&'static str, String)]) -> Result<(), String> {
+        if test == NO_SESSION {
+            let lookup = |name: &str| vars.iter().find(|(n, _)| *n == name).map(|(_, v)| v.clone());
+            return stand_in::run_without_session(&lookup);
+        }
         let flaw = STAND_INS.iter().find(|(name, _)| *name == test).map(|(_, flaw)| *flaw);
         simulate(test, flaw.ok_or("no such stand-in")?, vars)
     }
@@ -1295,7 +1340,9 @@ mod tests {
 
     /// Runs `selection` over three tests, where `sim` records, `asks` reads its configuration
     /// and records nothing, and `pure` reads nothing unless `pure_records`. A launch of chosen
-    /// tests leaves out the one called `misses`. Gives the outcome, and what ran per launch.
+    /// tests leaves out the one called `misses`. Every launch runs the tests of the same names
+    /// in a second binary, each of which reads its configuration. Gives the outcome, and what
+    /// ran of the first binary per launch.
     fn three_tests(
         name: &str,
         selection: &Selection,
@@ -1312,6 +1359,9 @@ mod tests {
                 only.is_none_or(|only| only.is_superset(&readers(&[*test])) && *test != misses)
             };
             let tests: Vec<&str> = ["asks", "pure", "sim"].into_iter().filter(wanted).collect();
+            for test in ["asks", "pure", "sim"] {
+                drop(session_in("namesakes", test, vars)?);
+            }
             for &test in &tests {
                 match test {
                     "asks" => drop(session(test, vars)?),
@@ -1331,7 +1381,9 @@ mod tests {
         let (outcome, ran) = three_tests("readers", pull_request, false, "", &Ok(()));
         assert_eq!(outcome.findings, []);
         assert_eq!(ran, [&["asks", "pure", "sim"][..], &["asks", "sim"], &["asks", "sim"]]);
-        assert_eq!(outcome.readers, readers(&["asks", "sim"]));
+        let of = |binary| outcome.readers.iter().filter(move |test| test.binary == binary);
+        assert_eq!(of("stand-ins").cloned().collect::<BTreeSet<_>>(), readers(&["asks", "sim"]));
+        assert_eq!(of("namesakes").count(), 3);
 
         // No list names `pure`: the run in which it starts to record tries it in every mode.
         let (outcome, ran) = three_tests("readers-more", pull_request, true, "", &Ok(()));
@@ -1395,17 +1447,39 @@ mod tests {
     fn the_self_test_holds_only_when_the_runner_tells_the_stand_ins_apart() {
         let scratch = Scratch::new("self-test");
         let mut launches = 0;
-        let held = self_test(&scratch.0, &mut |test, _, vars| {
+        let held = self_test(&scratch.0, &mut |tests, only, vars| {
             launches += 1;
-            honest(test, vars)
+            honest(tests, only, vars)
         });
         assert_eq!(held, []);
-        // The nightly matrix for the sound stand-in, then workers, repeat, layout, chaos and
-        // workers again for the flawed ones.
-        assert_eq!(launches, 10 + 2 + 2 + 5 + 4 + 2);
+        // The nightly matrix and a pull request's for the sound stand-in, then workers, repeat,
+        // layout, chaos and workers again for the flawed ones.
+        assert_eq!(launches, 10 + 3 + 2 + 2 + 5 + 4 + 2);
+
+        // A launcher that runs what it was not asked for, and one that never repeats a test
+        // that opens no session.
+        let ran = |name: &str, expected: [bool; 3], ran: [bool; 3]| {
+            format!(
+                "target/sour/self-test/{name}: the stand-in `no_session` should run in the \
+                 launches {expected:?} of `{name}`; it ran in {ran:?}"
+            )
+        };
+        let whole = self_test(&scratch.0, &mut |tests, _, vars| honest(tests, None, vars));
+        assert_eq!(lines(&whole), [ran("sound-pr", [true, false, false], [true; 3])]);
+        let mut launches = 0;
+        let once = self_test(&scratch.0, &mut |tests, only, vars| {
+            launches += 1;
+            let sound = readers(&["sound"]);
+            honest(tests, only.or((2..=10).contains(&launches).then_some(&sound)), vars)
+        });
+        assert_eq!(once.len(), 1, "{once:?}");
+        assert!(once[0].message.starts_with("the stand-in `no_session` should run"), "{once:?}");
 
         // A runner that could not see any flaw would be handed six sound simulations.
-        let blind = self_test(&scratch.0, &mut |test, _, vars| simulate(test, Flaw::None, vars));
+        let blind = self_test(&scratch.0, &mut |tests, only, vars| match tests {
+            [flawed] => simulate(flawed, Flaw::None, vars),
+            both => honest(both, only, vars),
+        });
         let reasons = lines(&blind);
         assert_eq!(reasons.len(), 6, "{reasons:#?}");
         for (mode, name) in [
@@ -1423,8 +1497,9 @@ mod tests {
         assert!(reasons.iter().any(|r| r.contains("chaos mode should keep the execution log")));
 
         // A sound stand-in that mismatches fails the proof too.
-        let noisy =
-            self_test(&scratch.0, &mut |test, _, vars| simulate(test, Flaw::WorkerOrder, vars));
+        let noisy = self_test(&scratch.0, &mut |tests, _, vars| {
+            simulate(tests[0], Flaw::WorkerOrder, vars)
+        });
         assert!(
             noisy.iter().any(|f| f.message.starts_with("the runner reported the sound stand-in")),
             "{noisy:?}"
