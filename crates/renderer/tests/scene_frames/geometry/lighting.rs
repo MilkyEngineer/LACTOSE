@@ -237,6 +237,8 @@ fn the_binning_adds_to_the_counters_between_the_compaction_and_the_report() {
             rig.open();
             let read = rig.renderer.cull_report().expect("a report");
             assert_eq!((read.frame, read.bins_overflowed), (1, 0), "lighting {lighting}");
+            let counted = rig.renderer.scene_stats().bin_overflow_frames;
+            assert_eq!(counted, 0, "lighting {lighting}: a frame that overflowed no bin");
         }
     });
 }

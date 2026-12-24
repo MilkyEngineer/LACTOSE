@@ -364,15 +364,19 @@ pub struct CullReport {
     /// [`CullCounts::clusters_dropped`] against the renderer's entry table.
     pub clusters_dropped: u32,
     /// The bins the frame's binning listed more than [`LightBin::LIGHTS`] lights in, whose
-    /// pixels are therefore lit by the first of them alone. A bin counts once, whatever its
+    /// pixels are therefore lit by the first 31 of them alone. A bin counts once, whatever its
     /// lights past that. The bins are of `frame`'s one view, and of no other frame or
-    /// region. Zero on a renderer without the lighting, which bins nothing.
+    /// region. Zero on a renderer without the lighting, which bins nothing, and always on
+    /// null, which runs no stage.
     ///
     /// It is the frame's, so it is as late as the rest of the report: from one frame behind
-    /// the frame being prepared to [`RendererDesc::regions`] behind it.
+    /// the frame being prepared to [`RendererDesc::regions`] behind it. Only the latest
+    /// report is kept, so a frame's count may be replaced before a caller reads it;
+    /// [`SceneStats::bin_overflow_frames`] counts every frame whose bins overflowed.
     ///
     /// [`LightBin::LIGHTS`]: crate::LightBin::LIGHTS
     /// [`RendererDesc::regions`]: crate::RendererDesc::regions
+    /// [`SceneStats::bin_overflow_frames`]: crate::SceneStats::bin_overflow_frames
     pub bins_overflowed: u32,
 }
 

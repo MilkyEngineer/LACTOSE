@@ -1625,7 +1625,8 @@ makes, for nothing a frame reads.
   `triangles_dropped` and `clusters_dropped`, and to the `refused` of `Pool::Entries` and
   of `MemoryReport::compacted`. A torn frame leaves no report. The report also carries the
   frame's light bins past 31 lights, `CullReport::bins_overflowed` ("The bins"), which are
-  no overflow of the cull's and are in none of those counts.
+  no overflow of the cull's and are in none of those counts: a frame with any is counted in
+  `SceneStats::bin_overflow_frames`.
 - **The canary** (decision 5.6). `cull_buffers` names the outputs as the device's
   buffers so that `cull`'s test fills them in a frame of its own, then reads a frame of
   the renderer's: below `3 * drawn` no index is the canary, and at or above it every
@@ -1683,7 +1684,7 @@ milestone 2, so rows 1, 2 and 16 may fail there too; that is a record, not the p
 | 14 | A texture's copy | Fragment sampling through the heap | The image's closing transition in the arrivals pass, `CopyDestination` to `SampledRead`; on native Metal the slot's image made resident by each encoder that declares the slot (D45) | Null, where the closing state is left out: `heap-layout` at the first draw that declares the slot. The dropped barrier, review: it is an image layout transition, which milestone 2's precedent, of buffer memory dependencies, does not cover, so it is held by review alone. The M1 cannot catch it dropped: reviewer-gpu's mutant of `scene-impl`, the transition removed from the encoder, passed the texture test under MoltenVK with core, synchronisation and Metal's validation, under KosmicKrisp with core and synchronisation, and under KosmicKrisp with GPU-AV, core off and on. The desktop sitting checks it |
 | 15 | The cull's counters | The report's copy, then the host's read at `open` | The counters, `ShaderWrite` then `CopySource`, or in a lit frame rows 17 and 18; the report buffer, copy destination then `HostRead`, read once the region's point is reached | Null, where the report is left outside `HostRead` or read before its point (`read_buffer`, `state` or `pending`). The counters' barrier, review: the report buffer's import opens before the report's pass |
 | 16 | The scatter's earlier dispatches: the first frame's vacate over every slot, the placements, the tags | Its later dispatches over the same lines | The barrier between two dispatches of the scatter's pass | Lag, in the vacate: a dynamic instance placed in the first frame reads back without `LIVE` |
-| 17 | The reset's zero of the bins' word, and the compaction's read of the counters | The binning's atomic adds | The counters, `ShaderWrite` in the cull's pass, `ShaderRead` in the compaction's and `ShaderWrite` in the binning's; on native Metal, its hazard tracking of a tracked buffer both encoders declare | Review: the compaction reads other words than the binning adds to, and its own barrier has the reset's zero before every later dispatch |
+| 17 | The reset's zero of the bins' word, and the compaction's read of the counters | The binning's atomic adds | The zero: row 1's barrier, after the reset, whose second scope is every later dispatch's reads and writes. The read: the counters, `ShaderRead` in the compaction's pass and `ShaderWrite` in the binning's. On native Metal, for both, its hazard tracking of a tracked buffer each encoder declares | Review: the compaction reads other words than the binning adds to, and the zero is row 1's barrier's, which this row's mutant leaves. The compaction's transition would not do for the zero: it is to `ShaderRead`, which makes a write visible to reads alone, and an atomic add writes too |
 | 18 | The binning's atomic adds | The report's copy | The counters, `ShaderWrite` in the binning's pass, then `CopySource` | KosmicKrisp: the whole call dropped, this transition and the report's import, and no overflowed bin is read back. This transition alone dropped is row 15's case |
 
 **On the M1** (lane `cull`), under KosmicKrisp with the Khronos layer's core and
@@ -1716,8 +1717,13 @@ driver sees every fault:
 | Row 17's call, and its transition alone | The same | Missed, as reviewed | Missed |
 
 A `Read` in place of the `Write` is also caught on null, by the transitions
-`the_binning_adds_to_the_counters_between_the_compaction_and_the_report` lists. The runs are
-`hazard-17` and `hazard-18` of `tools/xtask/barrier-mutations.py`.
+`the_binning_adds_to_the_counters_between_the_compaction_and_the_report` lists.
+
+Every cell is of patched builds of that one test, not of the script. Two of the rows are also
+runs of `tools/xtask/barrier-mutations.py`, the two that drop a whole call: `hazard-17`, row
+17's, and `hazard-18`, row 18's, each with the binning lagging. The change's GPU review ran
+both through the script, under KosmicKrisp alone: `hazard-17` missed, `hazard-18` caught at a
+count of 0 for 1, and their control passes.
 
 On native Metal hazard 10 rests on Metal's hazard tracking, not on a transition: every
 buffer of the scene is a tracked buffer, declared by each encoder that reaches it
@@ -2122,7 +2128,7 @@ pass's imageblock on a tile-based GPU, plus the depth.
 | Target | Format | Bytes | Holds | Why this format |
 |---|---|---|---|---|
 | 1, `Base` | `Rgba8Srgb` | 4 | The base colour in red, green and blue; the occlusion in alpha | A base colour is authored in eight bits through the sRGB function, and a target of that function keeps it in four bytes with no loss a texture did not have. Alpha is linear on every device |
-| 2, `Normal` | `Rgba8Unorm` | 4 | The shading normal, octahedral, as the four bytes of one word: `x` in bits 0 to 15, `y` in bits 16 to 31; red holds bits 0 to 7, green 8 to 15, blue 16 to 23 and alpha 24 to 31 | Sixteen bits a coordinate bounds the normal's error near `3e-5`, where eight bits a coordinate band a smooth highlight. The word is held as four bytes and not as `R32Uint`: MoltenVK 1.4.2 warns that blending is enabled on every pipeline with an integer attachment, though none is, and the suite and the gate fail on a driver's warning. The bytes are written and read by a rule that neither a rounding to nearest nor a truncation enters, below |
+| 2, `Normal` | `Rgba8Unorm` | 4 | The shading normal, octahedral, as the four bytes of one word: `x` in bits 0 to 15, `y` in bits 16 to 31; red holds bits 0 to 7, green 8 to 15, blue 16 to 23 and alpha 24 to 31 | Sixteen bits a coordinate bounds the normal's error near `3e-5`, where eight bits a coordinate band a smooth highlight. The word is held as four bytes and not as `R32Uint`: MoltenVK 1.4.2 warns that blending is enabled on every pipeline with an integer attachment, though none is, and the suite and `cargo xtask gpu` fail on a driver's warning. The bytes are written and read by a rule that neither a rounding to nearest nor a truncation enters, below |
 | 3, `Emissive` | `Rgba16Float` | 8 | The emissive radiance in red, green and blue; the roughness in alpha | Radiance has no upper bound an eight-bit channel holds. The roughness, squared twice by the model, takes the precision the fourth channel has |
 | 4, `Motion` | `Rgba16Float` | 8 | The motion in red and green; the metallic factor in blue; the shading model in alpha | A motion is signed and is read to a fraction of a pixel: a half float holds a sixteenth of a pixel at 2560 across for a motion under 64 pixels. Its two free channels spare a sixth target |
 | 5, `Distance` | `R32Float` | 4 | The clip position's `w`: the distance from the eye along the view's forward axis, in metres. Zero where no surface was drawn | A local read reaches colour attachments and never the depth, so the position is rebuilt from a colour target; 32 bits hold the `w` the vertex stage computed |
@@ -2503,8 +2509,14 @@ latch (architecture section 12.5): the binning is a compute pass that reads the 
   - *When it is read.* `open` reads it with the cull's counters, once the region's point is
     reached, with no wait of its own. It is then of a frame one to `RendererDesc::regions`
     behind the frame being prepared. `cull_report` is the latest report, so where one `open`
-    finds two regions reached the earlier frame's count is not seen; no sum is kept. On a
-    renderer without the lighting, and on null, which runs no stage, it is zero.
+    finds two regions reached the earlier frame's count is not seen. On a renderer without
+    the lighting, and on null, which runs no stage, it is zero.
+  - *What is kept.* `SceneStats::bin_overflow_frames` counts the frames, not the bins, that
+    overflowed one since the renderer was made. It is added to where each region's report is
+    read, so an `open` that finds two counts both, and an overflow of one frame that no
+    caller polled for is still told: `lactose-app-client` logs `scene_stats` as its frames
+    end. The bins themselves have no sum, since the same bin past 31 in each of a thousand
+    frames would be a thousand.
   - *Its order.* The binning declares the counters written, after the compaction's read and
     before the report's copy, so the graph records the barriers ("The cull chain's hazards",
     rows 17 and 18) and the renderer writes none. Among the adds none is needed either: each
@@ -2800,8 +2812,8 @@ surface that is lit with the scene: terrain first.
 - What does not fit is a value and a count: a light beyond the frame's capacity is
   `LightStats::dropped`, and is counted in `Pool::Lights`' `refused` and in
   `SceneStats::lights_dropped`; a light handed over with no region open is `dropped`
-  and in neither of those two; a light beyond a bin's is in the bin's count, and the bin
-  in `CullReport::bins_overflowed`.
+  and in neither of those two; a light beyond a bin's is in the bin's count, the bin in
+  `CullReport::bins_overflowed` and the frame in `SceneStats::bin_overflow_frames`.
 - A light is never an error: one that lights nothing is `unlit`.
 - `declare` and `latch` return for the G-buffer only what they return already.
 
@@ -3310,8 +3322,8 @@ checked in either: this pass through rhi-api, at 64 by 64, on the M1's three bac
   five memoryless exactly on native Metal. It found the two things this facade's first
   fix round took: a one-channel input compiles to SPIR-V a validator refuses ("The
   G-buffer's shader interface"), and an integer target makes MoltenVK 1.4.2 warn that
-  blending is enabled on every pipeline that has one, on which the suite and the gate
-  fail ("The G-buffer"). It ran the normal as `R32Uint`. The review of the first fix
+  blending is enabled on every pipeline that has one, on which the suite and `cargo xtask
+  gpu` fail ("The G-buffer"). It ran the normal as `R32Uint`. The review of the first fix
   round ran the probe again on the M1 with the `Rgba8Unorm` target and its write rule,
   each byte at all of its 256 values: the normal exact on native Metal, under MoltenVK
   1.4.2 and under KosmicKrisp (SDK 1.4.363.1), the five inputs exact on all three, and
@@ -3776,7 +3788,7 @@ nothing of the G-buffer is stored, which reads no target back.
 | A light's position is its cell and offset | `lighting`, device: one light and one surface `2^25` cells from the origin against the same pair at it, the lit bytes equal. **Done**: `device::lighting::a_light_far_from_the_origin_lights_as_at_it`; a record's cell ignored in the stages fails the lit image's bins | A light placed in absolute floats |
 | The binning: the rule, ascending indices, the count, one writer a word | `lighting`, device: the table read back by a copy pass and each bin compared with `LightRecord::bins` over the frame's records, masked at the count; host: `bins` against a 64-bit sphere test, never false where that is true by more than the rounding. **Done**: `lit_values::the_binning_s_rule_is_the_sphere_s` and the table of each lit device test; a bin that tests the centre alone fails the host's, and the binning leaving out the first light the device's | A bin that tests a light's centre alone; indices in another order; a count clipped at 31 |
 | The pixel's bin | This branch: `LightBin::slice` at 0.1 m, just below 0.125 m and each slice's two ends (`tests/lit_values.rs`, and `src/lib.rs` at compile time). `lighting`, host: `LightBin::of` and `depths` at each slice's ends and at each column's and row's; device, by the lit image at pixels beside a bin's edge, and by a lit surface between the near plane and 0.125 m. **Done**: `lit_values::a_pixel_s_bin_holds_its_centre` and `device::lighting::a_surface_nearer_than_the_first_slice_s_end_is_lit`; rows from the bottom fail the host's | A slice from a logarithm; rows from the bottom; a stage that subtracts 248 first in unsigned arithmetic, which leaves the nearest surface unlit |
-| The bins that overflowed, reported | `bin-report`, device: ten frames of one renderer in turn, each bin table read back against the rule and the report of the same frame against the table: forty lights in one bin are one, 31 none, 32 one, 64 one, no light none, and forty that reach many bins each of them. **Done** (`bin-report`): `device::lighting::each_frame_reports_its_own_bins_past_31_lights`, on native Metal, MoltenVK and KosmicKrisp; `lactose-app-client`'s `scene-500k` holds the report to the table at each station, checked and at the end of each timed loop; null: `scene_frames::geometry::lighting::the_binning_adds_to_the_counters_between_the_compaction_and_the_report`, the counters' transitions in order, with and without the lighting, and the zero null reads back | No add; an add at 31 lights; an add for each light past 31; a reset that leaves the word; the report copied before the binning |
+| The bins that overflowed, reported | `bin-report`, device: ten frames of one renderer in turn, each bin table read back against the rule and the report of the same frame against the table: forty lights in one bin are one, 31 none, 32 one, 64 one, no light none, and forty that reach many bins each of them; two frames in flight, in the two regions in turn: two that overflowed read by one `open`, then each let go and read alone with its own count; after each read, `SceneStats::bin_overflow_frames`. **Done** (`bin-report`): `device::lighting::each_frame_reports_its_own_bins_past_31_lights` and `device::lighting::frames_in_flight_report_each_its_own_bins`, on native Metal, MoltenVK and KosmicKrisp; `lactose-app-client`'s `scene-500k` holds the report to the table at each station, checked and at the end of each timed loop; null: `scene_frames::geometry::lighting::the_binning_adds_to_the_counters_between_the_compaction_and_the_report`, the counters' transitions in order, with and without the lighting, and the zero null reads back | No add; an add at 31 lights; an add for each light past 31; a reset that leaves the word; the report copied before the binning; the first region's report read for every region; no count of the frames; a count of the last frame an `open` read alone; a frame with no bin past 31 counted |
 | Overflow lights by the first 31 and counts the rest | `lighting`, device: 40 lights over one bin, the count 40, the image the reference's over the first 31 records. **Done**: `device::lighting::a_bin_of_40_lights_lights_by_the_first_31`, which a binning that keeps the last 31 fails | A bin that keeps the last 31 |
 | The standard model | `lighting`, host: `SurfaceSample::lit` against the terms in 64-bit floats for a dielectric, a metal, a grazing view, a light at its range and a spot at each cone angle, and each of its three floors reached: a roughness of zero, a normal facing away from the eye and a light half a centimetre from the surface; device, by the lit image. **Done**: `lit_values::the_standard_model_against_64_bit_floats`, which each of the first three mutations fails, and `lit_values::the_model_s_three_floors_against_64_bit_floats`, which each of the other three fails | A window without the square; a cone term without the clamp; an ambient scaled by the normal; `n·v`, the roughness or the distance's square left unclamped |
 | The lit image of 16 lights | `lighting`, device: "The lit image's reference", every compared pixel within `LIT_TOLERANCE`, with the reference's own assertions (each base-colour factor a texel's centre, a light outside the camera's cell, a compared pixel more than `2 * LIT_TOLERANCE + 1` from its neighbour along each axis); the five mutations beside. **Done**: `device::lighting::the_lit_image_of_16_lights_is_the_reference_s`. On native Metal the roughness read from the motion target's channel and the position a pixel off fail its image, and a light left out of a bin and a record's cell ignored its table Under MoltenVK 1.4.2 the local read dropped from the Vulkan encoder (`tools/xtask/barrier-mutations.py`, `--run lighting-local-read`) fails it at its first compared pixel, read black, as it fails six other tests of `device::lighting` and three of the suite's cases of the local read; under KosmicKrisp it passes, as "A local read left out" says | A light left out of a bin it reaches; a record's cell ignored; the roughness read from another channel; the position rebuilt a pixel off; the local read left out, under MoltenVK |

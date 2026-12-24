@@ -396,7 +396,9 @@ RUNS = [
      "control-unpatched", True),
     # The binning's adds to the cull's counters. Row 17 cannot fail: the compaction, which
     # reads the counters just before, reads other words of them than the binning adds to, and
-    # its own barrier has the reset's zero before every later dispatch.
+    # row 1's barrier, which this run leaves, has the reset's zero before the reads and writes
+    # of every later dispatch. The compaction's transition would not do for the zero: it makes
+    # a write visible to reads alone.
     ("hazard-17", [drop_call("ShaderRead", "ShaderWrite"), LAG_BIN, LAG_BIN_END], REPORTED,
      "control-lag-bin", True),
     ("hazard-18", [drop_call("ShaderWrite", "CopySource"), LAG_BIN, LAG_BIN_END], REPORTED,

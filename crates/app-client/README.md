@@ -211,8 +211,8 @@ of 255, so that the G-buffer's sRGB target stores it exactly, and a roughness of
 quarter below which the lit image's reference is not held (`crates/renderer/README.md`, "The lit
 image's reference").
 
-A run over packs logs, at `info` as its frames end, the renderer's `SceneStats` and
-`MemoryReport`, the last frame's `LightStats`, and the terrain's `TerrainStats` and
+A run over packs logs, at `info` as its frames end, the renderer's `SceneStats` (the frames that
+overflowed a light bin among them, `bin_overflow_frames`) and `MemoryReport`, the last frame's `LightStats`, and the terrain's `TerrainStats` and
 `TerrainMemory`, of the device in use at the end; and with rigs its `CharacterStats`.
 
 ## The boom

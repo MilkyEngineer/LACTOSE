@@ -1643,8 +1643,8 @@ impl Scene {
     }
 
     /// Reads the report region `region` holds unread, its point reached, into the latest
-    /// report and the counts of a frame that dropped anything (`README.md`, "The cull's
-    /// outputs").
+    /// report and the counts of a frame that dropped anything or overflowed a light bin
+    /// (`README.md`, "The cull's outputs").
     pub(crate) fn read_report(&mut self, device: &dyn Device, region: u32) -> Result<()> {
         let Some(frame) = self.unread[region as usize] else { return Ok(()) };
         let Some(report) = self.regions_buffers[region as usize].report else { return Ok(()) };
@@ -1682,6 +1682,7 @@ impl Scene {
             self.stats.triangles_dropped += triangles;
             self.stats.clusters_dropped += u64::from(clusters_dropped);
         }
+        self.stats.bin_overflow_frames += u64::from(bins_overflowed > 0);
         // Regions are read in the order their points are reached, which is the order the
         // frames were submitted in, but a later report is never replaced by an earlier.
         if self.latest.is_none_or(|latest| latest.frame < frame) {
