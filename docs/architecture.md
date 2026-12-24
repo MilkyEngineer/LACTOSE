@@ -4,13 +4,15 @@ LACTOSE: Lock-free Asynchronous Chunked Task-Oriented Simulation Engine.
 Its deterministic simulation core is CURD: Concurrent Unified Runtime, Deterministic.
 LACTOSE sets the CURD.
 
-Status: design baseline, revision 3.5, after three adversarial reviews and an editorial pass;
+Status: design baseline, revision 3.6, after three adversarial reviews and an editorial pass;
 revision 3.3 settles what the whole-project review of milestone 1 found against this document
 and writes in the rulings of `docs/plans/milestone-1.md`: how milestone 1's criteria are read,
 what moves to later milestones, and the workflow in force; revision 3.4 follows milestone 1's
 exit and states where what a world registers may be declared (D152); revision 3.5 writes in the
 Apple path, the present thread and the crash report as the milestone 2 plan ruled them (D153 to
-D155) and how milestone 3's criteria are read (D170). Every section is a decision,
+D155) and how milestone 3's criteria are read (D170); revision 3.6 writes in how milestone 4's
+criteria are read, the transport and what a server is exposed to (D199). Every section is a
+decision,
 not a suggestion. Change a decision by editing this file in the same change that implements it, and record why
 in `docs/decisions-log.md`.
 This file states what is decided. `docs/decisions-log.md` records why, which review finding
@@ -622,7 +624,7 @@ to other bytes than its export read (D142).
 
 ### 8.1 The boundary
 
-Inside: the `[boundary]` list in `crate-tiers.toml`, which is authoritative. At revision 3.5
+Inside: the `[boundary]` list in `crate-tiers.toml`, which is authoritative. At revision 3.6
 that is `core`, `math`, `ecs`, `sim`, `anim`, `predict`, `nav-query`, `physics-api`,
 `physics-rapier`, `bundle`, `input`, `net-api`, `game-sim`, `game-ai` and `game-content`. Gameplay
 particles that
@@ -792,9 +794,13 @@ The harness, named SOUR, runs every simulation test in these modes and fails on 
 | Architecture | linux-x64 (including a Haswell-masked run), windows-x64, macos-arm64 | float library and SIMD divergence |
 
 Layout and chaos modes gate milestone 1. A pull request runs workers mode and one layout
-capacity; the rest of the matrix and architecture mode run nightly, and architecture mode
-moves to every PR from milestone 4. The Haswell-masked run gates milestone 4 as well, wired
-under an emulator that hides every CPU feature newer than the x86-64-v3 baseline. Until then
+capacity; the rest of the matrix runs nightly. From milestone 4 a pull request also runs
+architecture mode over those modes' baseline: linux-x64 against windows-x64 and against
+aarch64, on a hosted linux-arm64 runner (D199). The nightly compares macos-arm64 as well. The
+development Mac's run at every merge is compared with that push's linux-x64 file, so every
+merge has an aarch64 comparison whether or not a hosted runner was given a machine. The
+Haswell-masked run gates milestone 4 and runs nightly, wired under an emulator that hides
+every CPU feature newer than the x86-64-v3 baseline. Until then
 the nightly prints each runner's CPU model and feature flags beside its hashes, and a
 comparison that differs between two x86 hosts wires the run at once.
 Layout and chaos are runtime options on the world and
@@ -869,6 +875,23 @@ refuses (presentation types differ between client and server by design), a bound
 every crate built from `vendor/`, since the lock entry of a patched crate names neither a source
 nor a checksum), and the hash of simulation-relevant cooked data. Mismatches refuse connection.
 Section 9.7 gives the capacity model.
+
+The transport is the engine's own, over UDP datagrams of at most 1,200 bytes, with a reliable
+ordered channel beside the unreliable one, behind `net-host`'s `Transport` (D199). A server
+keeps no state for an address before that address has returned a cookie, a keyed MAC the server
+checks without state, and until the cookie returns it answers no datagram with a larger one.
+Every later datagram of a connection carries a token the server drew at random, so a sender who
+cannot read the path cannot speak for a player. A server caps the connections it holds in all
+and for one address. Its parsers are required to hold under any input: none may panic, read
+past its datagram or allocate beyond a named cap. That is a requirement and no proof, and a
+panic aborts the server (section 5.1). That is what a server owes at milestone 4, whose players
+are people its host trusts. Nothing is encrypted and no account exists. A join names a player
+key the client keeps. While the server holds that player's seat, knowing the key is being the
+player, and anyone who can read the path can read it. A server of milestone 4 keeps nothing
+of a player past its leave. An encrypted session is a second transport, from a library
+reviewed outside the project, and never the engine's own protocol. It, and what else a server
+that strangers may join owes, is a row of `docs/verification.md`, decided before a build
+leaves the owner's machines.
 
 ### 9.2 Data in and out of the tick
 
@@ -1014,15 +1037,19 @@ interaction keep it possible later. No system may hold a direct reference across
   co-located players share. Because chunks belong to archetypes, scattered players add rows,
   not mostly-empty chunks. A deployment may pin regions, which are always simulated whatever
   the players' positions; world-global persistent state lives in their resources. A loaded
-  region is released only outside a release radius larger than the streaming radius, so a
-  player on a border does not thrash the ring.
+  region is released only outside a release radius of at least the streaming radius (D118). A
+  larger one is the hysteresis that keeps a player on a border from thrashing the ring. A
+  deployment that sets the two equal has none, and a row's region must then not follow a
+  position that rests on a border (D199).
 - **Overload ladder**, climbed when the tick exceeds budget and descended with hysteresis:
   shrink the activation radius; decimate non-player systems in the outer activation ring to
   alternate ticks, selected by tick parity so it stays deterministic; refuse new joins. Server
   time is never slowed. The radius and the join cap are the deployment parameters.
-- **Cross-boundary movement.** An entity entering a `Frozen` or unloaded region is frozen at
-  the boundary and becomes part of that region's state; its body is a fixed collider until the
-  region activates.
+- **Cross-boundary movement.** An entity entering a `Frozen` region is frozen at the boundary
+  and becomes part of that region's state; its body is a fixed collider until the region
+  activates. A region within the streaming radius is requested and may not be loaded yet
+  (D175, D194). A move into a region that is not loaded is not made, and the game holds the
+  entity at the border, row and position both, until the region loads (D199).
 - **Server IO** uses `io`'s pool sized to half the cores (`IoConfig::for_platform`, the client's
   rule too, which milestone 5 reads again), separate from the background workers, so region publish
   latency does not grow with player count.
@@ -1533,7 +1560,8 @@ The policy is in section 3.
   next milestone needs; the interface crate is the place for extension points, not the
   implementation.
 - CI budget: a pull request run finishes in fifteen minutes and its cost is recorded per run.
-  Miri, loom, the full SOUR matrix and architecture mode run nightly. Bare-metal performance
+  Miri, loom and the full SOUR matrix run nightly, and architecture mode on every pull request
+  from milestone 4 (section 8.3). Bare-metal performance
   measurements run on a developer M-series Mac and an x86 desktop and are checked in as
   results, since CI has no hybrid hardware. Milestone 1's are the Mac's; the desktop's first
   sitting is milestone 2's, and it measures milestones 0 and 1 there too (D151). A measurement
@@ -1624,7 +1652,7 @@ in the expansion against the final type, never by what the macro parsed;
 | 2 | Pixels | `platform`, `rhi-api`, `rhi-null`, `rhi-vulkan`, `render-graph`, minimal `renderer`, Slang toolchain, `present-api`, presentation snapshot and schedule | A triangle through the graph on Windows and macOS. MoltenVK, KosmicKrisp and native Metal spikes recorded, and `rhi-api` frozen or amended on their findings. Overlap with exclusive extract; extract at most 1 ms for 50k dirty rows; remote transform upload at most 1 ms for 5k entities at 144 Hz. lavapipe CI; macOS shader runner. |
 | 3 | GPU-driven | GPU scene with cell-plus-offset, cluster submission, culling, deferred tile-local lighting, streaming regions with `persist` overlay against the cooked baseline, `terrain`, pose evaluation, `rhi-metal` | 500k instances through compacted index buffers with one indexed indirect draw per pipeline, at most 2 ms GPU on RTX 3060-class and 4 ms on M1-class at 1440p, on Vulkan and Metal. Regions persist across unload and reload. Skinned characters on terrain. |
 | 4 | Network | `net`, interest management, bandwidth prioritisation, reconciliation, resync, late join, client and server `app`, SOUR architecture mode on every PR | Thirty-two simulated clients joining and leaving under injected latency and loss, with the server tick under 16 ms and each joining client converged within 2 s. A recorded server session replayed on aarch64 hashes equal. Solo traversal over static geometry at 100 ms round trip with 1% loss produces fewer than one correction per minute. |
-| 5 | Game | `game-sim`, `game-present`, `audio`, `ui`, `nav`, input mapping, `debug-ui` | A playable slice: terrain, climbing, physics objects, co-op interaction, gamepad, sound. Milestone 3's criteria on a discrete GPU, carried (D197). |
+| 5 | Game | `game-sim`, `game-present`, `audio`, `ui`, `nav`, input mapping, `debug-ui` | A playable slice: terrain, climbing, physics objects, co-op interaction, gamepad, sound. Milestone 3's criteria on a discrete GPU, carried (D197). Milestone 4's server tick and a join on an x86-64 machine, carried (D199). |
 
 Milestone 1 exited on 16 November 2026, with milestone 0's carried criteria, on the Apple M1's
 files under macOS 14.7.4 (`docs/plans/milestone-1.md`, section 7); the x86 half of both is read
@@ -1699,6 +1727,44 @@ the terrain there. None of them is called met. The row "The classes' own figures
 3's GPU budgets" of `docs/verification.md` holds the figure and the comparison itself, and names
 the row that carries each of the others.
 
+Milestone 4's criteria are read as follows (D199). The session is one cooked world, `walkers`:
+sixteen regions of cooked terrain, its 256 walkers, and a character for each player that joins,
+a kinematic capsule its input moves over the terrain's collision. Its link gives a round trip of
+100 ms, loses one datagram in a hundred, jitters by less than a tick and reorders within a
+frame. A simulated client is `net`'s client end with no world: it performs the handshake, sends
+a scripted player's inputs, decodes and acknowledges what it is sent, and by its script asks
+for a resync, reports an asset failure and shifts its pace. It steps and predicts nothing, so
+it shows what a server pays for clients that behave and not what thirty-two whole clients would
+ask of it. Thirty-two of them run in a second process beside the server binary, on an Apple M1.
+Two rules void a run, each for one verdict only, so that a slow server cannot void its own
+miss. A run that passed while a bot sent more than one packet in a hundred over a tick late is
+no reading. A run that missed while the swarm took more than one performance core's time is no
+reading. A void run's figures are kept, and a miss among them is the owner's to rule on and is
+never called not read. The server tick is the wall time from a tick's start to the end of its
+last pass, the gather. Over a ten-minute session its 99th percentile is held to 16 ms, and so
+is every tick that applies a join or a leave. One such tick over the bound has the session run
+again, if its excess is no more than the time the run records the server's threads as ready
+and without a core; a second, in either run and for whatever cause, is the miss. The plan's
+own hold is 9 ms for the tick less its step. A joining client is
+converged when it has staged the full frame of its join, and one with worlds when it has also
+applied it, with the regions it names loaded: within 2 s on its own clock in that run, and
+within 120 ticks in a recorded session of thirty-two client ends in one process. There its
+replicated rows are compared with the server's rows of the frame's tick, passed through the
+wire's quantiser where the wire quantises them and exact everywhere else, the player's own
+character among the exact. A recorded server session is the server binary's journal, written on
+a hosted linux-x64 runner, which is an x86-64 host at the pinned baseline, and replayed from
+its start on aarch64, on a hosted runner and on the M1, with the world hash equal at every
+tick. Solo traversal is one whole client, both worlds, crossing region borders of the terrain
+for ten minutes, once as the kinematic character and once as a dynamic capsule that rests by
+the solver's contacts. A correction is a reconciliation that re-simulates, counted from the
+tick the join's full frame is applied, and a resync after the join counts as one whether or not
+it re-simulates: fewer than ten for each character, in two processes on the M1, and in a replay
+in one process whose count is a function of its seeds and the same on every platform.
+
+No x86 machine is at hand for milestone 4 (D197, D199). The server tick and a join on an x86-64
+machine are not read in it and are carried to milestone 5, and neither is called met. A hosted
+runner's figures are recorded as a runner's and held to no budget.
+
 ### 22.1 Decided later, by milestone
 
 | Decision | By |
@@ -1713,7 +1779,7 @@ the row that carries each of the others.
 | Navigation and AI behaviour model | 5 |
 | UI framework and text rendering | 5 |
 | Localisation | 5 |
-| Player profile portability between hosts | 4 |
+| Player profile portability between hosts | 5 |
 | Network drop, reconnect, disk-full and corrupt-save paths | 4 |
 
 ## 23. Glossary of names

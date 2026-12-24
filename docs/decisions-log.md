@@ -16146,3 +16146,260 @@ build leaves the owner's machines** (§3, §12.1, §20, §21, `lactose-rhi-api`,
     review it asks about was a focused one, of what milestone 4 builds on: 21 findings, none of
     them on a criterion of this milestone. One was a defect of the client's catch-up, mended by
     `2865c66c`; the rest are answered in milestone 4's plan. Step 8 is D154's addendum of this day.
+
+**D198. Architecture revision 3.6: how milestone 4's criteria are read, the transport, what a server defends and what it does not, the release radius and a border whose region is not loaded, and architecture mode's legs on a pull request** (§8.1, §8.3, §9.1, §9.7, §20, §22, §22.1, `CLAUDE.md`, `docs/plans/milestone-4.md`)
+- Why: at `2337c537` section 22 gave milestone 4 three proofs and named no world, no link, no
+  statistic for the tick, no meaning for "converged" or "a correction", and no machine. Section
+  9 named no transport and said nothing of what a server is exposed to. Section 9.7 asked more
+  of the release radius than D118 does, and gave an entity that enters an unloaded region a rule
+  nothing built. Section 8.3 moved architecture mode to every pull request without saying which
+  platforms a pull request compares, while hosted macOS runners were on some days given no
+  machine. Milestone 4's lanes read those sentences. This entry writes in D199 where it touches
+  them.
+  - *The marker moves with the status and section 8.1's sentence, as one unit.*
+  - *Section 8.3 names a hosted linux-arm64 runner as the pull request's aarch64 leg.* The host
+    offers one to public repositories as a standard runner. The job's first run is the proof
+    that the pinned toolchain builds there, and the development Mac's comparison holds every
+    merge without it.
+  - *Section 9.1 says what a server defends and what it does not,* in D167's manner, and that
+    an encrypted session is never the engine's own protocol.
+  - *Section 9.7 gives the release radius as D118 does: at least the streaming radius.* It said
+    larger. The build check asks at least equal, and milestone 4's session sets the two equal,
+    since on a grid of four by four a larger one releases nothing. With no gap, a row's region
+    does not follow a position that rests on a border.
+  - *Section 9.7 no longer freezes an entity into a region that is not loaded.* Nothing built
+    that. A region within the streaming radius is requested and may be late (D175, D194), a move
+    into a region that is not loaded is not made, and the game holds the entity at the border
+    until the region loads.
+- Driven by: `docs/plans/milestone-4.md`, section 6; D118, D153, D167, D175, D194, D197.
+- Replaced: section 8.3's "architecture mode moves to every PR from milestone 4", by the legs;
+  section 9.7's release radius "larger than the streaming radius", by at least it; section 9.7's
+  entity frozen at the boundary of an unloaded region as part of that region's state, by the
+  game's hold at the border; section 20's "architecture mode run nightly"; section 22.1's player
+  profile portability at milestone 4.
+
+**D199. The milestone 4 plan: how its criteria are read, what a simulated client is, which machine proves each, the transport, what a server defends, who a player is, where the claim policy is built, the order the network is built in, and what is re-gated** (§5.1, §8.3, §9, §14, §15.3, §15.5, §19, §20, §22, §22.1, `docs/plans/milestone-4.md`)
+- Why: section 22 gives milestone 4 three proofs. The Apple M1 is the only machine at hand. At
+  `2337c537` `lactose-net` and the server binary do not exist, the packer and the receiver are
+  models in tests, `Client` is the prediction world alone and the journal has no bytes.
+  - *A simulated client is `net`'s client end with no world, and thirty-two run in a second
+    process.* It sends every kind of message a client sends, by a script, and steps and predicts
+    nothing. Thirty-two whole clients do not fit on an M1 beside a server whose tick is
+    measured; one whole client joins beside thirty-one bots, recorded. Nothing is claimed of
+    which cores run the swarm. What a client's state converges to is shown in ticks, by a
+    recorded session of thirty-two client ends with replicated worlds in one process. Rules
+    out a smaller swarm passed as the criterion.
+  - *Two figures of the swarm void a run, each for one verdict only.* A bot's send lateness
+    voids a run that passed, and the swarm's performance-core time a run that missed, so a slow
+    server cannot void its own miss. A void run's figures are kept. A miss in one goes to the
+    owner, and a measurement that ends with no reading and a miss is "not met" with its case
+    named, never "not read".
+  - *The session is `walkers`. The tick is held to 16 ms at its 99th percentile over all ticks,
+    and at every tick that applies a join or a leave.* A percentile alone could pass with every
+    join's tick over the bound. The gather is in the join's own tick, so no later tick is held.
+    One held tick over the bound has the session run again, if its excess is within the
+    process's runnable time for that tick less the run's median; that figure sums over threads
+    and bounds a tick's delay from above, so it can refute a pause and not prove one, and the
+    repeat is the proof. A second held tick over the bound, in either run and for whatever
+    cause, is the miss. The owner's answer of 24 December 2026.
+  - *The tick less its step is held to 9 ms, as the plan's own mark.* The session's step is
+    light; 9 ms leaves a step the 7 ms of milestone 1's two budgets, which were set for eight
+    performance cores. A miss of the mark with the tick under 16 ms is no miss of the criterion.
+    A server's capacity at the game's weight is milestone 5's. Rules out a ballast world built
+    for the criterion.
+  - *Converged is the join's full frame staged, with the client's rows equal to the server's
+    rows of the frame's tick: through the wire's quantiser where the wire quantises, exact for
+    claimed entities and every other field.* The wire quantises the pose of an unclaimed entity,
+    so an exact comparison cannot pass. The quantiser's own tests and the server's hash see what
+    the comparison may hide. A client with worlds is converged when it has also applied the
+    frame, with the regions it names loaded.
+  - *A full frame is sent under a join budget, and the server's reliable channel compresses a
+    message before it fragments it.* A join's frame carries each relevant region's document
+    whole beside its spawns, and for 256 walkers each is about 115 kB: seven seconds of the
+    default budget as the wire stands. No digest is sent at milestone 4, since `Client` keeps no
+    overlay to check one against and a region whose entities move has another at every tick; the
+    cache and `OverlayRequest` are a row. `net-facade` reads the frame's bytes compressed, with
+    and without a repeat for a record equal to the one before it, and builds the repeat only if
+    it saves a tenth. A server expands nothing a client sent. The join budget is sixty packets a
+    second for at most four clients at once, which counts on a frame under 50 kB; a larger one
+    raises the budget in proportion. An unclaimed entity's `Velocity` travels whole; its
+    quantiser is a row.
+  - *A hosted linux-x64 runner's journal is the x86 recording.* The criterion asks that x86-64
+    code computed the hashes, at the pinned baseline. It is replayed on a hosted linux-arm64
+    runner and on the M1. Rules out waiting for an x86 machine to record on.
+  - *A correction is a reconciliation that re-simulates, counted from the tick the join's full
+    frame is applied, and the one that follows a join or a resync is accepted and counted.* A
+    resync after the join counts as one correction whether or not a tick is re-simulated, since
+    a character that stood through it re-simulates nothing and is set back all the same. The
+    criterion is held for a kinematic character in the walk's form (D190) and for a dynamic
+    capsule: D1 calls it the test that determinism is doing its job, and a character placed by a
+    ray asks nothing of the solver. It is read in two processes on the M1 and in a replay whose
+    count is a function of its seeds. The owner's answer of 24 December 2026.
+  - *Milestone 4 exits on the M1's files and on CI.* The server tick and a join on x86-64 are
+    not read and are carried to milestone 5; neither is called met. No step waits on a hosted
+    macOS runner.
+  - *A pull request compares linux-x64, windows-x64 and linux-arm64, and the M1's merge run is
+    compared with each push's linux-x64 file,* whose run the next push does not cancel. The
+    Haswell-masked run is nightly.
+  - *The transport is the engine's own, over UDP and unencrypted, and an encrypted session is
+    never the engine's own protocol.* Weighed by one measure against a library of the netcode
+    kind and against QUIC through `quinn-proto`. In 2026 the netcode line published five
+    advisories: three of high severity, each a nonce reused, fixed by the reference's author;
+    two on the fork, one a remote panic. `renetcode` has released nothing since January and
+    left a report of four of them unanswered, and its fork, one maintainer's, fixed those four.
+    QUIC published eleven, ten of high severity, mostly a remote panic or memory exhaustion;
+    each of the four read in full on `quinn-proto` was fixed in a release of its day, by the
+    project's maintainers. The engine's own transport is exposed to a remote panic and to
+    memory exhaustion as they are, with fewer readers, and to no nonce reuse only because it
+    encrypts nothing. So the records do not carry the choice. What carries it: nothing is
+    exposed at milestone 4, whose sessions are over loopback; an encrypted backend behind
+    `Transport` is an addition of 12 to 15 runs, chosen on that day's record; a library now
+    costs 5 or 10 runs, twelve or forty crates, and for QUIC a C toolchain on every target of
+    the cross lint. Were a library taken now it would be QUIC. Rules out a C library behind
+    our own FFI. The owner's answer of 24 December 2026.
+  - *A server is for players its host trusts, and says what it does not defend.* It keeps no
+    state before a keyed cookie returns and until then sends nothing larger than it was sent,
+    holds a connection to a random token, caps its connections, and requires its parsers not
+    to panic on any input, which is a requirement and no proof. A join names a player key sent
+    in clear, which a reader on the path can take. Rules out a password and accounts at
+    milestone 4.
+  - *A player is a seat, and milestone 4 keeps nothing of one.* D118 has a session applier spawn
+    a player's entity or re-claim one the game keeps across saves. Milestone 4's game keeps
+    none. A leave or a timeout despawns the player's character. A key names a seat only while
+    the server holds it. A connection that presents the key of a held seat takes it with no
+    session event in the tick: the old connection ends in that moment without a `Leave`, its
+    client is told and does not reconnect by itself, the new one is answered as a join is, and
+    the player's readiness is withdrawn through the frame. Of two live clients with one key the
+    later holds the seat. The server binary writes a journal and no save, and a world started
+    from a save despawns a character no player claims. So a player who comes back starts as a
+    new character. The owner's ruling of 24 December 2026: asked what becomes of the character
+    of a player who leaves or loses the connection for too long, the owner chose a fresh start,
+    and was told that a quick reconnect keeps the character. Rules out a map from a key to a
+    region in the save container, and an identity in `Join`, at milestone 4. The returning
+    player is a row.
+  - *`net`'s parsers have a second reader at their first review and a seeded mutation harness
+    in CI.* A panic aborts the server.
+  - *Readiness is a field of `TickInput`, keyed by player and region and applied after the
+    sessions.* `TickInput::sessions` holds one event a player a tick, a client readies several
+    regions in one, and a `Ready` there could displace a `Leave`. The server withdraws an entry
+    when the region leaves that client's relevance, at a resync, and when a new connection takes
+    the seat. Rules out `SessionEvent::Ready`.
+  - *The journal is numbered segment files, each written once by `Io::replace`, and its header
+    records what its world was built with.* The region policy, the pinned set, the layout's
+    content hash, gravity and the region collision budget decide hashed state and are in no
+    frame. A replay builds from the header alone and fetches tables and baselines from a store,
+    so a recording's packs travel with it. A journal ends before its first missing number or its
+    first segment of another session, each segment carries its session's identity, and a process
+    that aborts loses the ticks not yet in a whole segment. Rules out an appending writer in
+    `lactose-io` at milestone 4.
+  - *A `Leave` that cancels a held join also reaches the applier, and a checkpoint records every
+    `ClaimedBy`, `StreamingAnchor` and `StreamingTarget` row.* A player with a row and a held
+    join otherwise keeps the row, and a checkpoint of one row a player loses a target.
+  - *A region opens to a client's packer at that client's `ClientReady`, a full frame's regions
+    open with the frame, and a client holds a full frame until its regions have answered.* A
+    client whose store answers `Pending` has not loaded a region whose relevance the channel
+    delivered, and refuses its spawns. The server keeps no frame back for a client's load: a
+    receiver stages nothing before its full frame, so a frame that waited for acknowledgements
+    would wait for good. `Client` keeps a full frame, and the frames staged behind it, out of
+    its worlds until each region the frame names has answered `Ready` or `Failed`, for five
+    seconds at the most. A region fails by its lookup, by that limit, by a bundle that cannot be
+    built or by a world's sync point, and one rule holds for all four: one resync for the
+    region, counted by region across the resync, and out at the second, which is `Stop` for the
+    region of the player's own character. A region the limit left out asks once more when its
+    lookup answers. A load refused for an entity the client still holds elsewhere is no fault of
+    the region's file and is not counted, unless a document of the same stamp placed the entity.
+    A resync takes the same path, with `ready` cleared and the player's readiness withdrawn
+    through the frame. For each region sent and not yet open the packer keeps the entities its
+    document placed that have left it since. It names none of them to that client while the set
+    stands. The set ends at the opening or at the delivery of the region's leave, and each
+    entity that no other set holds is then sent whole beside its move, or a tombstone that names
+    its key. A full frame ends every set with nothing owed. An acknowledgement of an earlier
+    stamp opens nothing. A tombstone names the key as well for an entity whose whole send is not
+    yet acknowledged. The receiver's rule, `JoinAccepted`, `ResyncRequest` and
+    `StagedFrame::full` stand. A whole client's load follows its frame, inside its 2 s. Rules
+    out a full frame kept on the server for a client's acknowledgements, and region changes
+    staged ahead of a full frame. Open: an entity the client still holds elsewhere when a
+    document that places it loads, whether an earlier document placed it or a handle names it,
+    which costs that client a resync.
+  - *The session's region policy is activation 1, streaming 2, release 2.* A larger release
+    radius releases nothing on a grid of four by four. With no gap, a character's row moves to
+    the neighbour region only a margin past the border, and a character whose neighbour is not
+    loaded is held at the border, row and position both, by a test of the region under its
+    position: one already past is not moved back, goes no further and changes no row.
+  - *A region load that ended is not tried again at milestone 4.* The driver's rule stands
+    (D175). A join held in such a region is ended by a `Leave` in the next frame and its client
+    told. The retry is a row.
+  - *The re-simulation budget is half of what a whole client's frame leaves of 16.67 ms at its
+    99th percentile, 5 ms at most, and the ring's depth is that over the running median of a
+    re-simulated tick, sixty at most.* A depth under twenty goes to a planner's decision.
+  - *A tick lets go of at most one region if the step that lets six go costs a server over
+    4 ms* on the quiet M1; otherwise no bound is built.
+  - *The renderer reports a light bin's overflow.* D194 asked it of this plan, and milestone
+    3's record read bins past their 31 at every station under 256 lights. One small lane,
+    `bin-report`, with `reviewer-gpu`, which the owner approved on 24 December 2026. No
+    criterion reads it, and milestone 4's own frames hold sixteen lights.
+  - *No lane is built for a `VkDevice` lost under MoltenVK, and `bin-report` changes the
+    tool's gate.* By the owner's ruling of 24 December 2026 MoltenVK left the M1's gate and
+    KosmicKrisp stays (D154's addendum of that day). So the lane D195 owed if MoltenVK stayed
+    is not built, and the gate of the row "Device-lost recovery" goes to 5 by its own words.
+    `bin-report` makes `cargo xtask gpu` with no `--driver` the Metal step and the Vulkan step
+    under KosmicKrisp, and keeps `--driver moltenvk` and the drivers a measurement runs under.
+    Of milestone 4's lanes it alone changes a pass, so its merge alone runs the Vulkan step
+    under MoltenVK by hand.
+  - *The claim policy is no system of `net`'s. It is decided at milestone 4 and built at
+    milestone 5.* A policy is a `#[system]`, which section 8.1 gives to a boundary crate or a
+    lint-file carrier whatever it writes (D152), and `lactose-net` is neither. `ClaimedBy` is
+    `derived` and unhashed, but a claim decides predicted spawn keys, so one written between
+    ticks and not journaled would part a replay. The session holds nothing a player can claim.
+    A spike and a planner's decision set the policy's rules, the sleep-state rule and the
+    solver's baseline.
+  - *Re-gated to milestone 5:* the overload ladder's climb and `decimate`; player profile
+    portability; the gather split from extract; lag compensation's history; region resources
+    corrected in the prediction world; the build of the claim policy, the sleep-state rule and
+    the solver's baseline.
+  - *The plan is built whole.* `predict-claims`, `server-regions` and `save-paths` are on no
+    criterion's chain, 26 runs of the floor, and stay: the owner's answer of 24 December 2026,
+    given the floor of 171 runs and about 390 expected. `bin-report` came after that answer and
+    made the floor 177, about 410 expected, which the owner was told. A project review's
+    findings then added a third round to `net-scene`: the floor was 179, and the expected count
+    still about 410, which the owner was told in text. A third round in `net-facade`, for what
+    the packer keeps of a region before it opens, then made the floor 181 and the expected count
+    about 415, which the owner was told in text.
+  - *What the owner was told and did not rule on.* Before the questions the owner was told in
+    text that the server's speed is read on the M1 alone, with its x86-64 half not measured yet
+    and carried to milestone 5, and that player profile portability, the overload ladder and the
+    build of the claim policy go to milestone 5. The owner raised no objection. After the
+    answers the owner was told that a resync after the join counts as one correction of
+    criterion 3, which is stricter than the reading answered on. They are this plan's choices
+    and no ruling of the owner's.
+- Rules out: a facade for a crate no lane of milestone 4 writes against; a criterion called met
+  on a hosted runner's timing.
+- What would change it: a second machine at hand; a network's part of the tick over 6 ms; a
+  tick's P99 over 12 ms, which brings the ladder back; a build that is to leave the owner's
+  machines, which brings the encrypted transport due; the owner knowing that strangers will join
+  a server, which makes QUIC now no dearer than a backend later; a runnable time that does not
+  move with a scripted pause, which drops the held tick's exception; a full frame over 100 kB
+  compressed, which takes a region's document apart from the save's records; the dynamic capsule
+  missing criterion 3's bound, which brings the solver's baseline into milestone 4; the owner
+  wanting a character found where its player left it, which brings a server that saves into
+  milestone 4, at least eleven runs and about 25 expected, with where a return joins still to be
+  designed.
+- Driven by: architecture section 22; D1, D118, D121, D124, D129, D130, D131, D139, D143, D151,
+  D152, D153, D154, D156, D167, D174, D175, D190, D194, D195, D197; milestone 3's record at
+  `40a579d7`; the two reviews of the plan's drafts; the project review of 24 December 2026,
+  twenty-one findings on what milestone 4 builds on, the review of the plan's pass on them and
+  the review of its answer; the rows of `docs/plans/milestone-4.md`, section 2; the owner's four
+  answers and three rulings of 24 December 2026.
+- Replaced: D124's "`net`'s policy at milestone 4", by a policy that a boundary crate or the
+  game declares and milestone 5 builds. D118's journal that "records the joined players" at its
+  checkpoint, by one that records every row a session wrote, with the held joins and the
+  requested regions as before. D121's packer that names an entity of a region "only once the
+  reliable channel has delivered that region's `RegionRelevance`", by one that names it from the
+  client's `ClientReady`, a full frame's regions apart. D131's content resync "once per failing
+  frame tick", by one for a region, not asked again until the region has loaded or left the
+  client's relevance. D175's "`Pending` leaves the region out of the fold", by a change kept
+  until its lookup answers and a full frame held until its regions have. D129's relevance
+  message "which `net` sends uncompressed", by a server's reliable channel that compresses each
+  message it sends; the overlay's bytes are `Overlay::encode`'s as before, and the cost D129
+  accepted is read again by the row on whole components. Nothing of the architecture beyond
+  D198's amendments.
