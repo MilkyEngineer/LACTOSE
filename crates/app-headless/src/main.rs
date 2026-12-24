@@ -360,12 +360,14 @@ mod tests {
     }
 
     /// The region share refuses through the binary's own probe over the allocator the binary
-    /// installs, which this process has as its own: a byte a region, against what the first
-    /// player's regions left resident, refuses the second's.
+    /// installs, which this process has as its own: a byte a region refuses a later start for
+    /// what the regions started before it hold, and the budget of regions refuses none. Which
+    /// start is not fixed: the share is read at each, while the workers decode for the ones
+    /// before, so it is one of the first player's own or the second's first.
     #[test]
     fn the_share_of_a_region_refuses_through_the_binarys_probe() {
         let stats = streamed(Some(1), |stats| stats.refused_host_bytes > 0);
-        assert_eq!((stats.entered, stats.refused_regions), (3, 0), "{stats:?}");
+        assert_eq!(stats.refused_regions, 0, "{stats:?}");
     }
 
     /// Under the binary's own share the same world is refused nothing.

@@ -14,7 +14,7 @@ use crate::protocol;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, PoisonError, mpsc};
 use std::time::Duration;
 
 use game_sim::Counter;
@@ -887,7 +887,8 @@ fn headless_start_refuses_a_probe_under_lockstep() {
 
 /// The store's budgets are set before the store is asked for anything: the layout, the first
 /// load a start asks for, is refused by a budget a byte under its size, and is not by one at
-/// it.
+/// it. A store that lets a load over its window wait for ever leaves the start stuck, so each
+/// start is on a thread of its own and is waited for within a bound.
 #[test]
 fn headless_start_sets_the_budgets_before_the_layouts_load() {
     use lactose_asset::{PackBuilder, Storage};
@@ -902,6 +903,8 @@ fn headless_start_sets_the_budgets_before_the_layouts_load() {
     std::fs::write(dir.join("a.pack"), pack.finish().unwrap()).unwrap();
     let size = cooked.bytes.len() as u64;
 
+    // The bound of a failure alone: a start takes milliseconds.
+    const BOUND: Duration = Duration::from_secs(20);
     let started = |budgets: Budgets| {
         let config = HeadlessConfig {
             workers: with_workers(2),
@@ -911,7 +914,12 @@ fn headless_start_sets_the_budgets_before_the_layouts_load() {
             packs: Some(dir.clone()),
             budgets,
         };
-        Headless::start(&GAME, config).map(Headless::shutdown)
+        let (ended, end) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = ended.send(Headless::start(&GAME, config).map(Headless::shutdown));
+        });
+        end.recv_timeout(BOUND)
+            .unwrap_or_else(|error| panic!("a start under {budgets:?} did not end: {error}"))
     };
     let memory = |resident_bytes| Budgets {
         memory: MemoryBudget { resident_bytes },

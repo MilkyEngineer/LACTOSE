@@ -109,7 +109,9 @@ fn make_over(
     let [scatter, vertex, fragment] = null_shaders();
     let shaders =
         Shaders { scatter: &scatter, vertex: &vertex, fragment: &fragment, target: TARGET };
-    let desc = RendererDesc { instances: dynamic, rows: 64, regions: 2, shaders: Some(shaders) };
+    // One full pass of every dynamic slot, and the few rows more that a test of `D` writes.
+    let rows = dynamic + 56;
+    let desc = RendererDesc { instances: dynamic, rows, regions: 2, shaders: Some(shaders) };
     let [tag, vacate] = stages();
     let mut scene = capacities(4096);
     scene.shaders = Some(SceneShaders { tag: &tag, vacate: &vacate, skin: None, cull: None });
@@ -373,12 +375,23 @@ impl Rig {
         edit: impl FnOnce(&mut SceneDesc<'_>),
         g_buffer: Option<&GBufferDesc<'_>>,
     ) -> Self {
+        Self::made_over(device, D, edit, g_buffer)
+    }
+
+    /// A rig of `make_over`'s renderer.
+    fn made_over(
+        device: Arc<Logged>,
+        dynamic: u32,
+        edit: impl FnOnce(&mut SceneDesc<'_>),
+        g_buffer: Option<&GBufferDesc<'_>>,
+    ) -> Self {
         let mut sized = [0; TABLES];
-        let made = make_with(
+        let made = make_over(
             device.clone(),
+            dynamic,
             |desc| {
                 edit(desc);
-                sized = sizes(desc);
+                sized = sizes(dynamic, desc);
             },
             g_buffer,
         );
@@ -632,9 +645,9 @@ fn record(
     Ok((graph.record(compiled, ctx)?, fresh))
 }
 
-/// The bytes of each of [`TABLES`] for the capacities of `scene`.
-fn sizes(scene: &SceneDesc<'_>) -> [u64; TABLES] {
-    let lines = u64::from(D + scene.static_instances);
+/// The bytes of each of [`TABLES`] for `dynamic` slots and the capacities of `scene`.
+fn sizes(dynamic: u32, scene: &SceneDesc<'_>) -> [u64; TABLES] {
+    let lines = u64::from(dynamic + scene.static_instances);
     // A table of no capacity is four bytes, the seed's ("A frame with a scene").
     [
         (u64::from(scene.mesh_records) * 16).max(4),

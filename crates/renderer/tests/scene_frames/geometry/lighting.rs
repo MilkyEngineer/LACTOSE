@@ -1,10 +1,11 @@
 //! The lit frame on null (`README.md`, "The G-buffer's proof"): the binning's pass and the
 //! geometry pass's declaration with the local read and the lights, criterion 1(a)'s count
-//! with the lighting's one draw after the scene's and the providers', the plan's memory
-//! for the five targets and the depth, the 50 pipelines made at load and none after, each
-//! stage of the lighting held to its row, `with_g_buffer`'s and `lights`' refusals, the
-//! light buffer and `Pool::Lights` after each hand-over, a region's own light buffer, and
-//! its flush on memory that is not coherent.
+//! with the lighting's one draw after the scene's and the providers', the same count over
+//! the instances of `field-500k` without the lighting and with it, the plan's memory for
+//! the five targets and the depth, the 50 pipelines made at load and none after, each stage
+//! of the lighting held to its row, `with_g_buffer`'s and `lights`' refusals, the light
+//! buffer and `Pool::Lights` after each hand-over, a region's own light buffer, and its
+//! flush on memory that is not coherent.
 
 use lactose_math::{Scalar, Vec3};
 use lactose_present_api::Light;
@@ -13,8 +14,10 @@ use lactose_renderer::{
     LightBin, LightHeader, LightSet, LightStats, LightingShaders, PlacedLight, Pool,
 };
 use lactose_rhi_api::{Compare, Cull, DepthDesc};
+use lactose_scene_gen::Field;
 
 use super::*;
+use crate::shared::field::{Content, moving_rows};
 
 /// The lighting's seven stages as null takes them, each meeting its row of "The G-buffer's
 /// shader interface": the depth-only pair, the forward pair, the binning, and the
@@ -163,6 +166,59 @@ fn a_lit_frame_draws_each_pipeline_once_then_reads_locally_and_lights_once() {
         ];
         assert_eq!(bin, want);
         assert!(before, "the binning is recorded before the geometry pass");
+    });
+}
+
+/// Criterion 1(a) over its own scene: the 500,000 instances of `field-500k` are held, 450,000
+/// static ones of one arrival and 50,000 moving rows of a server's pass, each of a resident
+/// mesh, and the frame draws one indexed indirect draw of a count of one for each pipeline
+/// of the field and no other; in a lit frame, the lighting's one draw beside them.
+#[test]
+fn a_frame_over_the_field_s_instances_draws_once_for_each_pipeline() {
+    run(|ctx| {
+        let content = Content::new(Field::field_500k());
+        let block = content.cooked.block(&content.placements).expect("the field's block");
+        let mut assets = content.cooked.handles().to_vec();
+        assets.push(handle("field/block", 1, block));
+        let rows = moving_rows(&content);
+        let (dynamic, statics) = (50_000, 450_000);
+        let parts = content.meshes.iter().flat_map(|(_, mesh)| &mesh.parts);
+        let axes: BTreeSet<u32> = parts.map(|part| part.pipeline.index()).collect();
+        let axes: Vec<u32> = axes.into_iter().collect();
+        assert_eq!(axes, [0, 1, 2, 3], "opaque and alpha-tested, one-sided and two-sided");
+
+        for lights in [None, Some(4)] {
+            let device = six();
+            let stages = g_buffer_stages(&*device);
+            let lighting = lighting_stages(&*device);
+            let desc = match lights {
+                Some(lights) => lit(&stages, &lighting, lights),
+                None => g_buffer(&stages),
+            };
+            let capacities = |scene: &mut SceneDesc<'_>| {
+                culled(scene);
+                let shaders = scene.shaders.expect("the scene's stages");
+                *scene = content.scene(shaders, statics, 1 << 17, [1 << 16; Pipeline::COUNT]);
+            };
+            let mut rig = Rig::made_over(device, dynamic, capacities, Some(&desc));
+            ok(rig.renderer.admit(&arrival(1, &assets)));
+            rig.rows = Some((1, rows.clone()));
+            let frames = rig.carry(ctx, 8);
+            let last = frames.last().expect("a frame");
+            let memory = rig.renderer.memory();
+            let held = [Pool::DynamicSlots, Pool::StaticSlots].map(|pool| memory.pool(pool).used);
+            assert_eq!(held, [dynamic, statics].map(u64::from), "the instances held");
+            assert_eq!(rig.renderer.scene_stats().unresolved, 0, "each moving row has its mesh");
+
+            let pipelines = g_buffer_pipelines(&rig.device);
+            let mut want = scene_draws(&rig.device, &pipelines, &axes, 1.0);
+            if lights.is_some() {
+                want.extend(lighting_draw(&rig.device, last));
+            }
+            assert_eq!(draws_of(last.pass("cheddar::geometry")), want, "lights: {lights:?}");
+            let drawn = last.lines.iter().filter(|line| line.starts_with("draw"));
+            assert_eq!(drawn.count(), axes.len() + usize::from(lights.is_some()));
+        }
     });
 }
 
