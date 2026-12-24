@@ -5,7 +5,9 @@
 use std::num::NonZeroU64;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use lactose_app::{Client, ClientOutput, Start, TICK_PERIOD, WorldConfig, build_client};
+use lactose_app::{
+    CATCH_UP_CAP, Client, ClientOutput, Start, TICK_PERIOD, WorldConfig, build_client,
+};
 use lactose_asset::RegionBaseline;
 use lactose_asset_api::{LoadPriority, Readiness};
 use lactose_bundle::ComponentData;
@@ -1117,5 +1119,393 @@ fn a_refusal_after_a_backward_reason_resync_is_reported_again() {
     assert_eq!(logged(&log, tracing::Level::WARN, REFUSED), 2, "reported again");
     assert_eq!(out.resync, Some(client.tick()), "with a content resync");
     client.shutdown();
+    executor.shutdown();
+}
+
+// ---- What the frames due at a later step of a frame that catches up carry ----
+
+/// A client after the frame that took a stall's queued frames ([`caught_up`]).
+struct CaughtUp {
+    client: Client,
+    out: ClientOutput,
+    /// The period that frame ran at.
+    at: u32,
+}
+
+/// The tick step `step` (from one) of [`caught_up`]'s frame runs, for a client `lead` ahead.
+fn tick_of(lead: u32, step: u32) -> Tick {
+    Tick(10 + lead + step)
+}
+
+/// A frame of `tick` with `change` to region `region`.
+fn changing(tick: Tick, region: u64, change: RegionChange) -> StagedFrame {
+    let mut frame = StagedFrame::new(tick);
+    frame.regions.insert(RegionId(region), change);
+    frame
+}
+
+/// A frame of `tick` with `scale`.
+fn scaling(tick: Tick, scale: TimeScale) -> StagedFrame {
+    let mut frame = StagedFrame::new(tick);
+    frame.time_scale = Some(scale);
+    frame
+}
+
+fn scale_of(client: &Client) -> Option<TimeScale> {
+    world(client).resource::<TimeScale>().copied()
+}
+
+/// A client `lead` ahead that holds `held`, with the local player's counter in the first of
+/// them, and receives one empty frame per period for ten periods; then it runs no frame for
+/// `periods` while the server's queue, `frames` in place of the empty ones of their ticks,
+/// and takes them all in one. A server that `frames` leaves paused sends none after its
+/// pause.
+fn caught_up(
+    executor: &Executor,
+    content: &Arc<Content>,
+    clock: Clock,
+    (lead, periods): (u32, u32),
+    held: &[RegionRelevance],
+    frames: Vec<StagedFrame>,
+) -> CaughtUp {
+    let mut client = built(executor, content, lead);
+    client.clock(paced(0, lead, 1000, true));
+    client = frame(executor, client, clock, 0, &mut sampled).0;
+    let StableKey::Net(net) = client.predictor().local().entity else { panic!("a NetId") };
+    let mut full = StagedFrame::resync(Tick(1));
+    for message in held {
+        full.regions.insert(message.region, RegionChange::Relevant(message.clone()));
+    }
+    let (region, components) = (held[0].region, vec![data(Counter(0))]);
+    full.spawns.insert(net, StagedSpawn { origin: None, region, slot: None, components });
+    push(&mut client, full);
+    for period in 1..=10 {
+        if period > 1 {
+            push(&mut client, StagedFrame::new(Tick(period)));
+        }
+        client = frame(executor, client, clock, period, &mut sampled).0;
+    }
+    assert_eq!(client.tick(), tick_of(lead, 0));
+    assert_eq!(regions(&client), held.iter().map(|m| m.region.0).collect::<Vec<_>>());
+
+    let at = 10 + periods;
+    let newest = match frames.last() {
+        Some(last) if last.time_scale == Some(TimeScale::PAUSED) => last.tick.0,
+        _ => at,
+    };
+    let mut frames = frames.into_iter().peekable();
+    for tick in 11..=newest {
+        let staged = frames.next_if(|staged| staged.tick == Tick(tick));
+        push(&mut client, staged.unwrap_or_else(|| StagedFrame::new(Tick(tick))));
+    }
+    assert!(frames.next().is_none(), "a frame the server has not sent yet");
+    let (client, out) = frame(executor, client, clock, at, &mut sampled);
+    assert_eq!((out.ticks, out.behind), (periods.min(CATCH_UP_CAP), periods > CATCH_UP_CAP));
+    if out.behind {
+        assert_eq!(out.next_deadline, clock.at(at), "a frame behind is due again at once");
+    }
+    CaughtUp { client, out, at }
+}
+
+/// Twenty more periods, each with its empty frame: one tick each and no resync.
+fn run_on(executor: &Executor, clock: Clock, caught: CaughtUp) -> Client {
+    let CaughtUp { mut client, at, .. } = caught;
+    for period in at + 1..=at + 20 {
+        push(&mut client, StagedFrame::new(Tick(period)));
+        let out;
+        (client, out) = frame(executor, client, clock, period, &mut sampled);
+        assert_eq!((out.ticks, out.resync), (1, None), "at period {period}");
+    }
+    client
+}
+
+/// The lead, the stall and the step a change is first due at: every step of a frame that
+/// runs its cap and is not behind, and the first, second and last step of a client `LEAD`
+/// ahead, whose last step has a frame of its own only when the client frame is behind.
+const DUE: [((u32, u32), u32); 7] = [
+    ((0, CATCH_UP_CAP), 1),
+    ((0, CATCH_UP_CAP), 2),
+    ((0, CATCH_UP_CAP), 3),
+    ((0, CATCH_UP_CAP), CATCH_UP_CAP),
+    ((LEAD, CATCH_UP_CAP), 1),
+    ((LEAD, CATCH_UP_CAP), 2),
+    ((LEAD, CATCH_UP_CAP + LEAD), CATCH_UP_CAP),
+];
+
+fn leaves_at_step(control: bool) {
+    let executor = executor(2);
+    let content = Content::new();
+    let held = relevance(&executor, &content, &[1, 2]);
+    for (stall, step) in DUE.into_iter().filter(|&(_, step)| (step == 1) == control) {
+        let clock = Clock::new();
+        let leaves = changing(tick_of(stall.0, step), 2, RegionChange::Irrelevant);
+        let caught = caught_up(&executor, &content, clock, stall, &held, vec![leaves]);
+        assert_eq!(regions(&caught.client), [1], "{stall:?}, due at step {step}");
+        assert_eq!(caught.out.resync, None);
+        let client = run_on(&executor, clock, caught);
+        assert_eq!(regions(&client), [1]);
+        client.shutdown();
+    }
+    executor.shutdown();
+}
+
+/// The control: what the first step's fold did already.
+#[test]
+fn a_region_that_leaves_at_the_first_step_of_a_frame_is_unloaded() {
+    leaves_at_step(true);
+}
+
+#[test]
+fn a_region_that_leaves_at_a_later_step_of_a_frame_is_unloaded() {
+    leaves_at_step(false);
+}
+
+fn enters_at_step(control: bool) {
+    let executor = executor(2);
+    let content = Content::new();
+    let mut held = relevance(&executor, &content, &[1, 2]);
+    let message = held.pop().expect("region 2's");
+    for (stall, step) in DUE.into_iter().filter(|&(_, step)| (step == 1) == control) {
+        let clock = Clock::new();
+        let enters = RegionChange::Relevant(message.clone());
+        let enters = changing(tick_of(stall.0, step), 2, enters);
+        let caught = caught_up(&executor, &content, clock, stall, &held, vec![enters]);
+        assert_eq!(regions(&caught.client), [1, 2], "{stall:?}, due at step {step}");
+        let entered = world(&caught.client);
+        assert_eq!(entered.region_mode(RegionId(2)), Some(RegionMode::Simulated));
+        assert_eq!(
+            entered.region_assets(RegionId(2)).map(|pinned| pinned.table().clone()),
+            Some(table_of(RegionId(2)))
+        );
+        assert_eq!(caught.out.resync, None);
+        let client = run_on(&executor, clock, caught);
+        assert_eq!(regions(&client), [1, 2]);
+        client.shutdown();
+    }
+    executor.shutdown();
+}
+
+/// The control: what the first step's fold did already.
+#[test]
+fn a_region_that_enters_at_the_first_step_of_a_frame_is_loaded() {
+    enters_at_step(true);
+}
+
+#[test]
+fn a_region_that_enters_at_a_later_step_of_a_frame_is_loaded() {
+    enters_at_step(false);
+}
+
+/// The changes of one region at two steps of one frame, in both orders; a table one step
+/// after its region; and a full frame at a later step. Each step's input holds its own
+/// frame's changes, so no bundle is refused, and each tick has its own sample.
+#[test]
+fn changes_due_at_two_steps_of_a_frame_apply_in_the_order_of_the_steps() {
+    let log = capture();
+    let executor = executor(2);
+    let content = Content::new();
+    let messages = relevance(&executor, &content, &[1, 2, 3]);
+    let held = &messages[..2];
+    let (second, third) = (tick_of(0, 2), tick_of(0, 3));
+    let relevant = |message: &RegionRelevance| RegionChange::Relevant(message.clone());
+    let mut without = messages[2].clone();
+    let table = without.assets.take().expect("the server's region has its table");
+    let mut full = StagedFrame::resync(second);
+    full.regions.insert(RegionId(1), relevant(&messages[0]));
+    let cases: [(Vec<StagedFrame>, &[u64]); 4] = [
+        (
+            vec![
+                changing(second, 2, RegionChange::Irrelevant),
+                changing(third, 2, relevant(&messages[1])),
+            ],
+            &[1, 2],
+        ),
+        (
+            vec![
+                changing(second, 3, relevant(&messages[2])),
+                changing(third, 3, RegionChange::Irrelevant),
+            ],
+            &[1, 2],
+        ),
+        (
+            vec![
+                changing(second, 3, relevant(&without)),
+                changing(third, 3, RegionChange::Assets(table)),
+            ],
+            &[1, 2, 3],
+        ),
+        (vec![full], &[1]),
+    ];
+    for (n, (frames, expected)) in cases.into_iter().enumerate() {
+        let clock = Clock::new();
+        let of = (0, CATCH_UP_CAP);
+        let caught = caught_up(&executor, &content, clock, of, held, frames);
+        assert_eq!(regions(&caught.client), expected, "case {n}");
+        for &region in expected {
+            let mode = world(&caught.client).region_mode(RegionId(region));
+            assert_eq!(mode, Some(RegionMode::Simulated), "case {n}, region {region}");
+        }
+        assert_eq!(caught.out.resync, None);
+        let history = caught.client.history();
+        for step in 1..=CATCH_UP_CAP {
+            let tick = tick_of(0, step);
+            assert_eq!(history.get(tick), Some(&sampled(tick)));
+        }
+        caught.client.shutdown();
+    }
+    assert_eq!(logged(&log, tracing::Level::WARN, REFUSED), 0);
+    executor.shutdown();
+}
+
+/// A pause first due at a later step enters the world at that step. The ticks already
+/// granted run, and no later frame runs one until the server's next frame ends the pause.
+#[test]
+fn a_pause_due_at_a_later_step_of_a_frame_pauses_the_client() {
+    let executor = executor(2);
+    let content = Content::new();
+    let held = relevance(&executor, &content, &[1]);
+    for (stall, step) in DUE.into_iter().filter(|&(_, step)| step > 1) {
+        let clock = Clock::new();
+        let pause = tick_of(stall.0, step);
+        let frames = vec![scaling(pause, TimeScale::PAUSED)];
+        let caught = caught_up(&executor, &content, clock, stall, &held, frames);
+        let CaughtUp { mut client, out, at } = caught;
+        assert_eq!(scale_of(&client), Some(TimeScale::PAUSED), "{stall:?}, due at step {step}");
+        assert_eq!(out.resync, None);
+        let present = client.tick();
+        for period in at + 1..=at + 10 {
+            let out;
+            (client, out) = frame(&executor, client, clock, period, &mut sampled);
+            assert_eq!((out.ticks, out.resync), (0, None), "{stall:?}, due at step {step}");
+        }
+        assert_eq!(client.tick(), present);
+
+        push(&mut client, scaling(Tick(pause.0 + 1), TimeScale::REAL_TIME));
+        for period in at + 11..=at + 12 {
+            let out;
+            (client, out) = frame(&executor, client, clock, period, &mut sampled);
+            assert_eq!((out.ticks, out.resync), (1, None), "{stall:?}, due at step {step}");
+        }
+        assert_eq!(scale_of(&client), Some(TimeScale::REAL_TIME), "the pause's end");
+        client.shutdown();
+    }
+    executor.shutdown();
+}
+
+/// The control: a pause due at the first step stops the ticks before the poll, however many
+/// the frame owed, and nothing is popped.
+#[test]
+fn a_pause_due_at_the_first_step_of_a_frame_runs_none_of_its_ticks() {
+    let executor = executor(2);
+    let content = Content::new();
+    let clock = Clock::new();
+    let mut client = client(&executor, &content, clock);
+    let present = client.tick();
+    push(&mut client, scaling(present, TimeScale::PAUSED));
+    let (client, out) = frame(&executor, client, clock, CATCH_UP_CAP, &mut sampled);
+    assert_eq!((out.ticks, out.resync), (0, None));
+    assert_eq!((client.tick(), queued(&client)), (present, 1));
+    client.shutdown();
+    executor.shutdown();
+}
+
+/// A scale at a later step, alone or as the end of a pause at an earlier one: the last is
+/// the world's and the pacer's, and the frame's deadline is the next tick's at that scale,
+/// so a loop that sleeps to it is neither early nor late.
+#[test]
+fn a_scale_due_at_a_later_step_of_a_frame_paces_from_the_frames_deadline() {
+    let executor = executor(2);
+    let content = Content::new();
+    let held = relevance(&executor, &content, &[1]);
+    let half = TimeScale { thousandths: 500 };
+    let double = TimeScale { thousandths: 2000 };
+    let at = |step, scale| scaling(tick_of(0, step), scale);
+    let cases = [
+        vec![at(2, half)],
+        vec![at(CATCH_UP_CAP, half)],
+        vec![at(CATCH_UP_CAP, double)],
+        vec![at(2, TimeScale::PAUSED), at(3, half)],
+        vec![at(3, TimeScale::PAUSED), at(CATCH_UP_CAP, half)],
+        vec![at(2, TimeScale::PAUSED), at(CATCH_UP_CAP, double)],
+    ];
+    for (n, frames) in cases.into_iter().enumerate() {
+        let clock = Clock::new();
+        let scale = frames.last().and_then(|frame| frame.time_scale).expect("a scale");
+        let of = (0, CATCH_UP_CAP);
+        let caught = caught_up(&executor, &content, clock, of, &held, frames);
+        let CaughtUp { client, out, at } = caught;
+        assert_eq!(scale_of(&client), Some(scale), "case {n}");
+        assert_eq!(out.resync, None);
+        let period = TICK_PERIOD * 1000 / scale.thousandths;
+        assert_eq!(out.next_deadline, clock.at(at) + period, "case {n}");
+        let run = |client: Client, now| {
+            executor.block_on(client.frame(&executor, now, &mut sampled)).expect("the frame")
+        };
+        let (client, early) = run(client, clock.at(at) + period / 2);
+        assert_eq!(early.ticks, 0, "case {n}");
+        let (client, due) = run(client, clock.at(at) + period + TICK_PERIOD / 100);
+        assert_eq!(due.ticks, 1, "case {n}");
+        client.shutdown();
+    }
+    executor.shutdown();
+}
+
+/// A fold that fails before a later step does what one before the first does: one report,
+/// one content resync at the world's own tick, the pacer untouched, the region left out.
+/// The resync follows the frame's reconciliation, so the row the first step popped is
+/// corrected and the correction outlives it.
+#[test]
+fn a_fold_that_fails_before_a_later_step_resyncs_the_content_after_the_reconciliation() {
+    let log = capture();
+    let executor = executor(2);
+    let content = Content::new();
+    let held = relevance(&executor, &content, &[1]);
+    for (n, step) in [2, CATCH_UP_CAP].into_iter().enumerate() {
+        let clock = Clock::new();
+        let entity = StableKey::Net(NetId::runtime(NonZeroU64::MIN).expect("a runtime id"));
+        let mut wrong = StagedFrame::new(tick_of(0, 1));
+        let bytes = lactose_reflect::bytemuck::bytes_of(&Counter(900)).to_vec();
+        assert!(wrong.push_row(entity, Counter::KEY, wrong.tick, true, &bytes));
+        let failing = changing(tick_of(0, step), 5, unresolvable(&content, 5));
+        let of = (0, CATCH_UP_CAP);
+        let caught = caught_up(&executor, &content, clock, of, &held, vec![wrong, failing]);
+        let CaughtUp { client, out, at } = &caught;
+        assert_eq!(client.predictor().local().entity, entity);
+        assert_eq!(logged(&log, tracing::Level::WARN, "Cooked"), n + 1, "reported once");
+        assert_eq!(out.resync, Some(client.tick()), "at the world's own tick");
+        assert_eq!(client.predictor().stats().resyncs, 2, "the first frame's and this one");
+        assert_eq!(out.next_deadline, clock.at(at + 1), "the pacer is untouched");
+        assert_eq!(out.reconciled.resimulated, CATCH_UP_CAP - 1, "the first step's row");
+        let counter = world(client).get::<Counter>(entity).map(|counter| counter.0);
+        assert_eq!(counter, Some(900 + CATCH_UP_CAP - 1), "the correction outlives the resync");
+        assert_eq!(regions(client), [1], "a region that cannot be built is left out");
+        let client = run_on(&executor, clock, caught);
+        assert_eq!(logged(&log, tracing::Level::WARN, "Cooked"), n + 1);
+        client.shutdown();
+    }
+    executor.shutdown();
+}
+
+/// Two folds of one client frame fail: each is reported and the content resyncs once, also
+/// when the first is the first step's, whose resync precedes the steps.
+#[test]
+fn two_folds_that_fail_in_one_frame_resync_the_content_once() {
+    let log = capture();
+    let executor = executor(2);
+    let content = Content::new();
+    let held = relevance(&executor, &content, &[1]);
+    for (n, (first, second)) in [(2, 3), (1, CATCH_UP_CAP)].into_iter().enumerate() {
+        let clock = Clock::new();
+        let failing =
+            |step, region| changing(tick_of(0, step), region, unresolvable(&content, region));
+        let frames = vec![failing(first, 5), failing(second, 6)];
+        let of = (0, CATCH_UP_CAP);
+        let caught = caught_up(&executor, &content, clock, of, &held, frames);
+        let at = if first == 1 { tick_of(0, 0) } else { caught.client.tick() };
+        assert_eq!(caught.out.resync, Some(at));
+        assert_eq!(caught.client.predictor().stats().resyncs, 2, "the first frame's and this one");
+        assert_eq!(logged(&log, tracing::Level::WARN, "Cooked"), 2 * (n + 1));
+        run_on(&executor, clock, caught).shutdown();
+    }
     executor.shutdown();
 }

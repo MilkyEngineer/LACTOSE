@@ -83,19 +83,23 @@ keeping the predictor on every path that hands it back:
 ```rust
 loop {
     // 1. Every frame the network thread delivered, into both inboxes; a refused frame
-    //    enters nothing. Then the due frames' time scale and region changes folded into
-    //    the first new tick's `TickInput`, as for the replicated world except that each
-    //    `RegionRelevance::to_bundle` bundle's `mode` is set to `Simulated` with a table
-    //    and `Frozen` without one (an `Assets` change sets it `Simulated`): a prediction
-    //    world runs its kernels and steps its bodies only in a `Simulated` region, and it
-    //    is built under `RegionControl::Directed`, so the lifecycle loads that mode.
-    // 2. The pacer. The cap is for catch-up; re-simulation is bounded by the ring depth
-    //    and does not count against it (D122).
+    //    enters nothing.
+    // 2. The pacer, at the time scale of the frames due at the first new tick. The cap is
+    //    for catch-up; re-simulation is bounded by the ring depth and does not count
+    //    against it (D122).
     let budget = pacer.poll(Instant::now());
-    // 3. The new ticks, each with the local player's sample for that tick.
-    for i in 0..budget.ticks {
+    // 3. The new ticks, each with the local player's sample for that tick and the fold of
+    //    the frames due at it, which its hook pops: their time scale and region changes, as
+    //    for the replicated world except that each `RegionRelevance::to_bundle` bundle's
+    //    `mode` is set to `Simulated` with a table and `Frozen` without one (an `Assets`
+    //    change sets it `Simulated`): a prediction world runs its kernels and steps its
+    //    bodies only in a `Simulated` region, and it is built under
+    //    `RegionControl::Directed`, so the lifecycle loads that mode. The fold is made
+    //    before every step: a frame first due at a later one is popped there, and what no
+    //    fold read of it is lost with no resync.
+    for _ in 0..budget.ticks {
         let next = Tick(predictor.tick().0 + 1);
-        let mut input = if i == 0 { folded } else { TickInput::default() };
+        let mut input = fold(inbox.due(next));
         input.inputs.insert(local.player, sample(next).to_player_sample(next));
         predictor = match predictor.step(&executor, input).await {
             Ok(p) => p,
@@ -167,9 +171,10 @@ step and rebuilds the world there ("Reconciliation" below).
   fold, takes the presentation events and the lifecycle's load and asset failures. Any other
   write to simulation state there is an unjournaled edit the ring does not hold: the next
   rollback undoes it.
-- The order within a frame is push, fold, step the new ticks, reconcile, passes. Frames
-  pushed after the last step of a frame are popped by the next frame's first step and
-  reconciled after it. `reconcile` reconciles every frame the hook popped since the last
+- The order within a frame is push, the new ticks, each folded then stepped, reconcile,
+  passes. `resync` drops the frames popped and not yet reconciled, so a content resync a
+  later tick's fold asks for waits for `reconcile`. Frames pushed after the last step of a
+  frame are popped by the next frame's first step and reconciled after it. `reconcile` reconciles every frame the hook popped since the last
   call and nothing else; it never pops the inbox itself. `passes` runs after `reconcile`,
   so extract never sees a tick a rollback discarded (re-simulation calls `step` alone).
 - `set_local(local)` replaces the player and entity between runs: from the next tick the
