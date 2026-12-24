@@ -1,30 +1,38 @@
 # Milestone 4 plan: Network
 
-Status: accepted at `2739726e`, changed since by one pass that a reviewer has yet to read, and
-not on main. The third draft (`9a88b68a`) was accepted after its two reviews, and on 24 December
-2026 the owner answered its questions, each with the option the plan recommended (section 9).
-This text is that draft with the answers filled in, checked against main at `2337c537`,
-architecture revision 3.5, which holds milestone 3's record: the measurement commit `40a579d7`,
-the M1's files, and the rows read against them. It is no new draft. The record changed no
-criterion's reading. It added one lane, `bin-report`, for a report D194 asked of this plan,
-which the owner approved the same day, and it settled how `server-regions` is briefed (decision
-5.12). The owner also ruled that day on the M1's gate, step 8 of milestone 3's exit
-(`docs/plans/milestone-3.md`, section 7): MoltenVK leaves it and KosmicKrisp stays, so no lane
-is built for a `VkDevice` lost under MoltenVK. A project review of what milestone 4 builds on,
-which the owner chose at step 7 of that exit, then reported twenty-one findings, none refuted.
-This text carries its pass (decision 5.15). It settles two contradictions, in decisions 5.2 and
-5.8, changes decision 5.9 in two places, gives each lane the finding it owes (section 3), and
-moves the floor from 177 runs to 179. It was checked again against main at `9f771d19`, which
-holds the record of the ruling on the M1's gate. The exit's other steps, the nightly's id and
-the reviewers' verdicts among them, were in the tree at neither commit. Nothing of this plan
-reaches main before that exit closes, and no lane starts before then. Decision 5.12 says what
-still waits on it, and section 6 what would still change its texts. This plan maps each
-milestone 4 criterion of architecture section 22, what sections 19 and 22.1 leave to milestone
-4, and every `docs/verification.md` row that gates milestone 4, to a lane, the coordinator or
-the owner. It orders the lanes and takes the decisions that order needs. It carries architecture
-revision 3.6 and proposes two `docs/decisions-log.md` entries and the verification row text that
-goes with them (section 6). Section 8 says what it could not verify. Section 9 holds the owner's
-answers, and what the owner was told and did not rule on.
+Status: accepted at `2739726e`, changed since by two passes, the second of which a reviewer has
+yet to read, and not on main. The third draft (`9a88b68a`) was accepted after its two reviews,
+and on 24 December 2026 the owner answered its questions, each with the option the plan
+recommended (section 9). This text is that draft with the answers filled in, checked against
+main at `2337c537`, architecture revision 3.5, which holds milestone 3's record: the measurement
+commit `40a579d7`, the M1's files, and the rows read against them. It is no new draft. The
+record changed no criterion's reading. It added one lane, `bin-report`, for a report D194 asked
+of this plan, which the owner approved the same day, and it settled how `server-regions` is
+briefed (decision 5.12). The owner also ruled that day on the M1's gate, step 8 of milestone 3's
+exit (`docs/plans/milestone-3.md`, section 7): MoltenVK leaves it and KosmicKrisp stays, so no
+lane is built for a `VkDevice` lost under MoltenVK. A project review of what milestone 4 builds
+on, which the owner chose at step 7 of that exit, then reported twenty-one findings, none
+refuted. This text carries its pass (decision 5.15). It settles two contradictions, in decisions
+5.2 and 5.8, changes decision 5.9 in two places, gives each lane the finding it owes (section
+3), and moves the floor from 177 runs to 179. That pass (`266bbfe3`) was reviewed: one blocking
+finding, three serious and five minor, all of the text. This text answers them. It withdraws the
+pass's wait on the server for a client's regions, which no join could end, and has the client
+hold its full frame until its regions answer (decision 5.2). It says what a reconnect does to
+the old connection (decision 5.8). It writes in the owner's ruling of 24 December 2026 on a
+player who leaves (section 9). The answer moved no lane's count and no order. Of the criteria's
+readings it makes one exact: a client with worlds is converged when it has applied its full
+frame, which criterion 1(c) said of a whole client already. It was checked again against main at
+`2865c66c`, which holds the record of the ruling on the M1's gate and the merge of lane
+`client-fold`. The exit's other steps, the nightly's id and the reviewers' verdicts among them,
+were in the tree at neither commit. Nothing of this plan reaches main before that exit closes,
+and no lane starts before then. Decision 5.12 says what still waits on it, and section 6 what
+would still change its texts. This plan maps each milestone 4 criterion of architecture section
+22, what sections 19 and 22.1 leave to milestone 4, and every `docs/verification.md` row that
+gates milestone 4, to a lane, the coordinator or the owner. It orders the lanes and takes the
+decisions that order needs. It carries architecture revision 3.6 and proposes two
+`docs/decisions-log.md` entries and the verification row text that goes with them (section 6).
+Section 8 says what it could not verify. Section 9 holds the owner's answers, and what the owner
+was told and did not rule on.
 
 What the tree holds at `2337c537`, read from the code at `a8bf5bc4`. Between the two only lane
 `metal-loss` changed code, in the Metal and Vulkan backends, `lactose-platform` and the client
@@ -79,7 +87,7 @@ owner, who took the plan's on 24 December 2026 (section 9).
 
 | # | Criterion | What proves it | Machine | File or run | Closed by |
 |---|---|---|---|---|---|
-| 1(a) | Thirty-two clients join and leave under injected latency and loss, each converged within 2 s, as ticks | A recorded test, `session`, in `lactose-app`'s integration target: the server and thirty-two client ends of `lactose-net`, each with a replicated world, in one process over the link, joining and leaving by a seeded script. Every join's full frame is staged within 120 ticks of the tick that applied the join. At that moment the client's replicated rows equal the server's rows of its relevance set at the frame's tick: passed through `lactose-net-host`'s quantiser where the wire quantises them, exact everywhere else (decision 5.2). The server's hash, each client's and a hash of every datagram are recorded under SOUR | CI's three platforms and the M1's merge gate, compared by architecture mode | The nightly's `sour` jobs, and the pull request's if its job holds its budget (decision 5.6) | `hold`, the last lane the test needs |
+| 1(a) | Thirty-two clients join and leave under injected latency and loss, each converged within 2 s, as ticks | A recorded test, `session`, in `lactose-app`'s integration target: the server and thirty-two client ends of `lactose-net`, each with a replicated world, in one process over the link, joining and leaving by a seeded script. Every join's full frame is staged, and applied by the client's replicated world, within 120 ticks of the tick that applied the join. At that step the client's replicated rows equal the server's rows of its relevance set at the frame's tick: passed through `lactose-net-host`'s quantiser where the wire quantises them, exact everywhere else (decision 5.2). The server's hash, each client's and a hash of every datagram are recorded under SOUR | CI's three platforms and the M1's merge gate, compared by architecture mode | The nightly's `sour` jobs, and the pull request's if its job holds its budget (decision 5.6) | `hold`, the last lane the test needs |
 | 1(b) | The server tick under 16 ms | `net-32`: the server binary in release and the swarm in a second process, UDP over loopback, ten minutes. The tick's 99th percentile over all ticks is under 16 ms, and so is every tick that applies a join or a leave, with the one repeat decision 5.2 allows. The plan's own hold: the tick less its step under 9 ms at the 99th percentile (decision 5.2) | The M1, in its quiet window. On x86-64: not read, and carried to milestone 5 (decision 5.5) | `docs/results/net-32-apple-m1-<date>.md` | `swarm`, then the quiet window |
 | 1(c) | Each joining client converged within 2 s, on its own clock | The same run: at least 128 joins, each timed from the bot's first datagram to its full frame decoded whole; the longest is under 2 s. A whole client's join, with its regions loaded from its pack and its full frame applied, is timed ten times in `net-solo` and once beside thirty-one bots, and held to the same | The M1 | `net-32` and `net-solo` | `swarm`, `client-bin` |
 | 2 | A recorded server session replayed on aarch64 hashes equal | The server binary's journal of a session with eight bots, 3,600 ticks, written on linux-x64 with the world hash of every tick, and replayed from its start on aarch64: equal at every tick. In process, `journal`'s recorded test replays one from its start and from a checkpoint taken with contacts live (row 116) | Recorded on CI's linux-x64 runner, which is an x86 recording (decision 5.3). Replayed on the hosted linux-arm64 runner nightly and on the M1 at the exit | The nightly's `session` jobs; the M1's replay of that run's artifact, its run id in the row | `journal`, `session-ci` |
@@ -117,7 +125,7 @@ condition that the owner's ruling on the M1's gate has since failed.
 | 99 | `lactose-net-api` is implemented | `swarm` | The gather's span in `net-32`. The session's gather is small, so the iterator is decided at the game's weight: the decision is re-gated to 5 with the figure |
 | 101 | `net`'s packer must send a claimed spawn whole | `net-pack` | A test in which the frame of the input tick carries the spawn whole |
 | 102 | Region resources mutated after relevance | This plan | Re-gated to 5: decided before a game predicts an owner's despawn or region move, as the row says |
-| 104 | The client's replicated world steps once per server tick | `client-worlds`, `hold` | The catch-up after a stall is measured against the frame and decided, and the replicated world's catch-up loop folds before every step; readiness is a field of `TickInput` keyed by player and region, journaled (decision 5.9) |
+| 104 | The client's replicated world steps once per server tick | `client-worlds`, `hold` | The catch-up after a stall is measured against the frame and decided, and the replicated world's catch-up loop folds before every step, as `Client::frame` does since lane `client-fold`; readiness is a field of `TickInput` keyed by player and region, journaled (decision 5.9) |
 | 109 | The boundary build ID hashes every vendored directory | `server-net` | `lactose-app` computes the ID; a test prints it and architecture mode holds it equal on every platform |
 | 111 | `cargo xtask vendor`'s structural scan | `sour-arch` | The unit cases, since that lane is the one in `tools/xtask/src` |
 | 112 | The reconciliation tolerance (D124) | `predict-budget` | The defaults re-set from `net-replay`'s `absorbed` figures. The doubling is re-gated to 5 with the sleep-state rule's build (decision 5.11) |
@@ -177,17 +185,17 @@ second `reviewer` briefed as decision 5.8 says, and adds one run as any second r
 
 | Lane | What it does | Needs | Proof it owes | Runs |
 |---|---|---|---|---|
-| `net-facade` | `architect`. `lactose-net`'s facade: the server end and the client end, the network thread and its staging queues, a client end its caller drives with no thread of its own, the packer and the receiver, the reliable ordered channel and its named caps, the input queue and its jitter window, the clock estimator, the UDP, loopback and impaired transports, the source of randomness as a parameter. In `lactose-net-host`: the `Transport` conformance suite, the byte form of every wire type, the handshake of decision 5.8 behind `Transport`, `JoinAccepted`'s entity, the message for a failure the server stamps, the repeat of decision 5.2, the interpolation of a phase. Three rules the project review found open (decision 5.15). A region opens to a client's packer at that client's `ClientReady`: no entity of a region is named to a client before it has acknowledged the region's current relevance, in a full frame as in any other, and a join's full frame is sent once every region of its relevance is acknowledged; `crates/net-host/README.md`, the model's `delivered` and `crates/net-api/README.md`'s sentence on a lost spawn are restated to it. `ClientInterest::ready` is the crate's to keep: a region leaves it when it leaves `regions`, `resync` clears it, a `ClientReady` counts only for a region in `regions`, and it echoes the stamp tick of the `RegionRelevance` it answers. A missing slot stays the statement of a claim, so the facade names the most entities a server names to one client at once, a receiver's buffer holds that many slots, and a spawn that gets no slot ends the connection and is never staged. Decides rows 157 and 205. With `reviewer-concurrency` | Nothing | Rows 156, 157, 205; the suite compiles against the loopback sketch; the three things decision 5.7 owes a later backend; in `crates/net-host/tests`, the model packer names no entity of a region before the model receiver's `ClientReady` for it, a region that leaves and returns is not ready until it is acknowledged again, and an acknowledgement of an earlier relevance or of a region outside the set changes nothing | 7 |
+| `net-facade` | `architect`. `lactose-net`'s facade: the server end and the client end, the network thread and its staging queues, a client end its caller drives with no thread of its own, the packer and the receiver, the reliable ordered channel and its named caps, the input queue and its jitter window, the clock estimator, the UDP, loopback and impaired transports, the source of randomness as a parameter. In `lactose-net-host`: the `Transport` conformance suite, the byte form of every wire type, the handshake of decision 5.8 behind `Transport`, `JoinAccepted`'s entity, the message for a failure the server stamps, the repeat of decision 5.2, the interpolation of a phase. Three rules the project review found open (decision 5.15). A region opens to a client's packer at that client's `ClientReady`: outside a full frame, no entity of a region is named to a client before it has acknowledged the region's current relevance. A full frame's regions open with the frame, since a client applies nothing of a full frame before its regions have answered, and the server keeps no frame back for a client's load (decision 5.2). The receiver's rule, `JoinAccepted`, `ResyncRequest` and `StagedFrame::full` stand as merged, and a join needs no new type. Restated to it: in `crates/net-host/README.md`, the rule on what opens a region, the full frame's regions that count as delivered, the bullet on `ready` and what the channel's report of a delivery is for; `ClientReady`'s doc; the model's `delivered`; `crates/net-api/README.md`'s sentence on a lost spawn. `ClientInterest::ready` is the crate's to keep, and is a second set beside what is open: a full frame opens its regions and readies none, a region leaves `ready` when it leaves `regions`, `resync` clears it, a `ClientReady` counts only for a region in `regions`, and it echoes the stamp tick of the `RegionRelevance` it answers, which for a full frame's region is the frame's tick. A missing slot stays the statement of a claim, so the facade names the most entities a server names to one client at once, a receiver's buffer holds that many slots, and a spawn that gets no slot ends the connection and is never staged. Two more are of that pass's review. A client holds a place in the join budget from its frame's first fragment to the channel's report of the frame's delivery, and for no client's load. The message that ends a connection says why: a seat taken by another connection, or a join ended (decisions 5.8 and 5.15). Decides rows 157 and 205. With `reviewer-concurrency` | Nothing | Rows 156, 157, 205; the suite compiles against the loopback sketch; the three things decision 5.7 owes a later backend; in `crates/net-host/tests`, a model client that loads before it acknowledges: its store answers `Pending` for a seeded number of ticks, it holds a full frame until the frame's regions are loaded, and it acknowledges a region only once loaded. Over joins, resyncs and regions that leave and return, `assert_converged` holds, no spawn is refused for a region whose load was pending, the model packer names no entity of a region that entered outside a full frame before its `ClientReady`, a region that leaves and returns is not ready until it is acknowledged again, and an acknowledgement of an earlier relevance or of a region outside the set changes nothing | 7 |
 | `net-transport` | The UDP transport over the standard library's socket, the loopback pair, the impaired wrapper that delays and drops by a seed, the handshake of decision 5.8 (the padded first datagram, the cookie, the connection token, the caps), the network thread. With `reviewer-concurrency` and the parsers' second reader | `net-facade` | The suite passes on three platforms; before the cookie returns a server keeps no state and sends nothing larger than it was sent; a datagram without its connection's token changes nothing; no input makes the handshake's parser panic; `net-host` freezes | 9 |
 | `net-wire` | The byte encodings and their round trips, the reliable channel with fragmentation and delivery acks under its named caps, the seeded mutation harness of decision 5.8 and the corpus CI replays. With the parsers' second reader | `net-transport` | Every type round-trips; no input makes a parser panic, in the test profile or in release, read past its datagram or allocate beyond a named cap | 8 |
-| `net-pack` | The server's sender: relevance sets, the priority accumulator, the per-client mirror, delta coding against the acknowledged tick, a claimed entity whole, the full frame of a join or a resync with its repeat and its join budget, a stamped failure, region relevance with its digest, a region's entities named to a client only from its `ClientReady` on, and no more entities named to one client at once than the cap `net-facade` names (decision 5.15). Its first figure is the session's full frame, in bytes and in ticks from the join to its last fragment, the readiness round trip among them, alone and with eight joining at once (decision 5.2). With `reviewer-concurrency`; a third round expected | `net-wire`, `net-api-m4` | Interest management and prioritisation of section 1; rows 101, 120, 159; the models' `assert_converged`, with the quantiser, over the real packer; no entity of a region reaches a receiver before its `ClientReady`, over the real packer | 10 |
+| `net-pack` | The server's sender: relevance sets, the priority accumulator, the per-client mirror, delta coding against the acknowledged tick, a claimed entity whole, the full frame of a join or a resync with its repeat and its join budget, a stamped failure, region relevance with its digest, outside a full frame a region's entities named to a client only from its `ClientReady` on, a place in the join budget held from a frame's first fragment to its delivery, and no more entities named to one client at once than the cap `net-facade` names (decision 5.15). Its first figure is the session's full frame, in bytes and in ticks from the join to its last fragment, alone and with eight joining at once (decision 5.2). With `reviewer-concurrency`; a third round expected | `net-wire`, `net-api-m4` | Interest management and prioritisation of section 1; rows 101, 120, 159; the models' `assert_converged`, with the quantiser, over the real packer; `net-facade`'s model client that loads before it acknowledges, over the real packer, through joins, resyncs and regions that leave and return: converged, no spawn refused for a region whose load was pending, and no entity of a region that entered outside a full frame named before its `ClientReady`; four clients whose frames are delivered and whose regions are not yet acknowledged hold no place in the join budget | 10 |
 | `net-client` | The client's receiver: decode to `StagedFrame`, a stamped failure among it, the inbox, the resync request, the interpolation buffer's writer, with the buffer sized from the cap `net-facade` names and a spawn that gets no slot never staged as a claim (decision 5.15). With `reviewer-concurrency` | `net-wire` | The receiver against the model packer; resync of section 1; a test that fills the buffer, in which no claim is made and the connection ends | 8 |
 | `net-input` | Both ends of input: the packet of eight samples, the server's per-client queue, the jitter window, substitution, the client's clock estimator. With `reviewer-concurrency` | `net-wire` | Row 97; an input reaches the tick it names or is substituted, never applied twice | 8 |
-| `server-net` | `lactose-app`'s `Server` over `lactose-net`: the staged buffer handed to the packer, relevance on a background task, joins, leaves, timeouts and `Server::forget`, the handshake's three values, the join cap, the network-drop path. A player key names a seat while the server holds it: a timeout is a `Leave` in the next frame, and a client that presents the key of a held seat takes its `PlayerId` and its character with no event in the tick (decision 5.8). A join held in a region whose load ended is ended by a `Leave` in the next frame and its client told why, and the driver gains a query of a request's state, so that a later join into such a region is ended too (decision 5.15). With `reviewer-concurrency` | `net-pack`, `net-input`, `session-design`; `server-regions` merged | Rows 109, 136, 160 (3); a leave returns every table to its size; a reconnect inside the timeout keeps its character and one after it joins as a new player; a join into a region whose set names an asset no pack holds is ended and its client told, and once a pack that holds it is mounted a second join loads the region | 8 |
+| `server-net` | `lactose-app`'s `Server` over `lactose-net`: the staged buffer handed to the packer, relevance on a background task, joins, leaves, timeouts and `Server::forget`, the handshake's three values, the join cap, the network-drop path. A player key names a seat while the server holds it: a timeout is a `Leave` in the next frame, and a connection that presents the key of a held seat takes its `PlayerId` and its character with no session event in the tick. The old connection ends in that moment, with its input queue, clock, handles and interest, without a `Leave` and with no timeout to come, and its client is told why; the new one is answered as a join is, and the player's readiness is withdrawn through the frame (decision 5.8). A join held in a region whose load ended is ended by a `Leave` in the next frame and its client told why, and the driver gains a query of a request's state, so that a later join into such a region is ended too (decision 5.15). With `reviewer-concurrency` | `net-pack`, `net-input`, `session-design`; `server-regions` merged | Rows 109, 136, 160 (3); a leave returns every table to its size; a reconnect inside the timeout keeps its character, which still stands once the old connection's timeout has passed, and one after the timeout joins as a new player; of two clients that present one key the later holds the seat and the earlier is told; a join into a region whose set names an asset no pack holds is ended and its client told, and once a pack that holds it is mounted a second join loads the region | 8 |
 | `server-bin` | `lactose-app-server`: the binary, its deployment parameters (the join cap, the cap for one address, the send budget, the join budget and how many clients hold it at once, the region policy), the journal on and no save written, so that its next start is a new world (decision 5.8), the foreground task role taken and printed, its place in `crate-tiers.toml` and `[feature_roots]`, a short session on every pull request | `server-net`, `journal` | The binary runs the session's short form on linux-x64 in CI; the denylist holds | 7 |
-| `client-worlds` | `Client` holds the replicated world beside the prediction world, built by `build_client` from the hook, with the solver pool `session-design` decides; streaming in a client world from the tables it is sent; a failure the server stamped, fed to both worlds' `TickInput::failures` at its tick; the spike's four scenes re-based on `lactose-net`, with the spike's own packer, input task, estimator and link deleted and its scripted claim systems kept in the test; the count of corrections that follow a join or a resync, and beside it the distance each sets the player's own character back, at the join budget's delay (decision 5.4). Two rules of the fold (decision 5.15): the replicated world's catch-up loop folds before every step, as lane `client-fold` mends the prediction world's on main, and `Client` keeps a `Relevant` or `Assets` change whose lookup answers `Pending` and folds it at the first step whose lookup answers `Ready`, unless a later `Irrelevant` or a full frame cancels it. With `reviewer-concurrency`; a third round expected | `net-client`, `net-input`, `session-design`; `predict-claims`' spike merged | Rows 104 (catch-up), 133, 164, 204, 292; `net-replay`'s eight replays; a stamped failure applied by both worlds with no correction; a frame whose `Irrelevant` is due at the second tick of a two-tick client frame unloads its region in the replicated world; over a store with nothing resident, a `Relevant` loads its region in both worlds | 10 |
-| `hold` | The readiness hold: `TickInput`'s readiness field applied in `lactose-sim`, keyed by player and region (decision 5.9); the server's hold at a border, by the clamp `net-scene` builds for a region the server has not loaded; the client's acknowledgement once its region is loaded. The world's readiness follows `ClientInterest::ready`'s rule through the frame: the server withdraws a region when it leaves that client's relevance and at a resync (decision 5.15) | `server-net`, `client-worlds`, `net-scene` | Criterion 1(a)'s `session`; rows 104 (hold), 137; a recorded test in which a region leaves a client's relevance and returns, and its player is held at the border until the client acknowledges it again | 7 |
-| `client-bin` | `lactose-app-client` connects: the network thread, both worlds through one render side, remote entities from the interpolation buffer, the blend of a correction, reconnect. `net-solo`, with its count of the holds a lap meets, and the whole client that joins beside thirty-one bots (decision 5.1). With `reviewer-gpu` | `client-worlds`, `hold`; `swarm` merged | Client `app` of section 1; rows 137 (the count), 204; the reconnect path | 8 |
+| `client-worlds` | `Client` holds the replicated world beside the prediction world, built by `build_client` from the hook, with the solver pool `session-design` decides; streaming in a client world from the tables it is sent; a failure the server stamped, fed to both worlds' `TickInput::failures` at its tick; the spike's four scenes re-based on `lactose-net`, with the spike's own packer, input task, estimator and link deleted and its scripted claim systems kept in the test; the count of corrections that follow a join or a resync, and beside it the distance each sets the player's own character back, at the join budget's delay (decision 5.4). Two rules of the fold (decision 5.15): the replicated world's catch-up loop folds before every step, as lane `client-fold` mended the prediction world's on main, and `Client` keeps a `Relevant` or `Assets` change whose lookup answers `Pending` and folds it at the first step whose lookup answers `Ready`, unless a later `Irrelevant` or a full frame cancels it. And the hold of decision 5.2: `Client` keeps a full frame, and the frames staged behind it, out of both inboxes until each region the frame names has answered, loads them from those answers, acknowledges each once it is in both worlds, and asks for a resync once for a region that failed. With `reviewer-concurrency`; a third round expected | `net-client`, `net-input`, `session-design`; `predict-claims`' spike merged | Rows 104 (catch-up), 133, 164, 204, 292; `net-replay`'s eight replays; a stamped failure applied by both worlds with no correction; a frame whose `Irrelevant` is due at the second tick of a two-tick client frame unloads its region in the replicated world; over a store with nothing resident, a `Relevant` loads its region in both worlds, and a join and a resync each converge, the hold's length recorded; a client whose store fails one region is sent two full frames and no third, and plays without the region; the distance a join and a resync set the player's own character back, recorded in `net-replay` | 10 |
+| `hold` | The readiness hold: `TickInput`'s readiness field applied in `lactose-sim`, keyed by player and region (decision 5.9); the server's hold at a border, by the clamp `net-scene` builds for a region the server has not loaded; the client's acknowledgement once its region is loaded. The world's readiness follows `ClientInterest::ready`'s rule through the frame: the server withdraws a region when it leaves that client's relevance, at a resync, and when a new connection takes the player's seat (decisions 5.8 and 5.15) | `server-net`, `client-worlds`, `net-scene` | Criterion 1(a)'s `session`; rows 104 (hold), 137; a recorded test in which a region leaves a client's relevance and returns, and its player is held at the border until the client acknowledges it again; a `Leave` and a readiness entry for one player in one tick, after which the player is gone and the world holds no readiness of it; a player whose seat a new connection took stands where it is until that connection's client acknowledges | 7 |
+| `client-bin` | `lactose-app-client` connects: the network thread, both worlds through one render side, remote entities from the interpolation buffer, the blend of a correction, a reconnect after a drop and none after its seat was taken (decision 5.8). `net-solo`, with its count of the holds a lap meets, and the whole client that joins beside thirty-one bots (decision 5.1). With `reviewer-gpu` | `client-worlds`, `hold`; `swarm` merged | Client `app` of section 1; rows 137 (the count), 204; the reconnect path | 8 |
 | `predict-budget` | The ring's depth from the re-simulation budget, the slot's record, prediction over a bound collision, the tolerance's defaults, the two traversals in `net-replay`, and `measure.yml`'s legs that read their count on linux-x64 and windows-x64, a workflow change pushed alone | `client-bin`, `net-scene`, `session-ci` | Criterion 3; rows 112 (the defaults), 148, 163, 169, 302 | 7 |
 
 **Track S: CI, the session's pieces, and what waits on nothing of the network.**
@@ -196,11 +204,11 @@ second `reviewer` briefed as decision 5.8 says, and adds one run as any second r
 |---|---|---|---|---|
 | `sour-arch` | Architecture mode on every pull request with its linux-arm64 leg, a push to main whose `sour` legs the next push does not cancel (decision 5.6), `aarch64-unknown-linux-gnu` among `deny.toml`'s graph targets, the float `%` lint, the unit cases of `cargo xtask vendor`'s scan. A workflow change, pushed alone | Nothing | Rows 90, 111; the job's time on each leg; the linux-arm64 leg's first run; `cargo deny check` over the new target | 7 |
 | `net-api-m4` | `lactose-net-api`: `RegionChange`'s mode variant, `GatherState` under a private newtype, the gather in a `SystemSet`, the gather's half of the pass test, `StagedFrame`'s field for the failures the server stamped | `net-facade` | Rows 157, 192, 198 | 5 |
-| `session-design` | `architect`. What `lactose-app` and `lactose-sim` gain: the journal's byte form, its writer, reader and replay driver, `Journal::services`, `TickInput`'s readiness field, `Server` with clients, seats and `Server::forget`, `Client` with two worlds and whether they share one solver pool, how `app` computes the boundary build ID, `ErrorPolicy::MILESTONE_4`. `lactose-persist` gains nothing: who a player is is decided (decision 5.8), and the facade writes it as the session's contract. It states what the project review found open (decisions 5.3, 5.9 and 5.15). The journal's header records what a replay builds with, beside the build ID: the region policy, the pinned set, the layout's content hash, gravity and the region collision budget. The driver builds from the header alone, refuses what it cannot honour, and fetches tables and baselines from a store. The journal is numbered segment files, each written once by `Io::replace`, and the facade names the ticks a segment holds. A `Leave` that cancels a held join also reaches the applier. A checkpoint records every `ClaimedBy`, `StreamingAnchor` and `StreamingTarget` row and the readiness the world holds. Readiness is withdrawn through the frame, and the facade says which worlds hold at all | `net-facade` | The facade; the decision text for rows 104, 109, 116 and for the pool; each rule here as a sentence of `crates/sim/README.md` or `crates/app/README.md` that the test of the lane building it names | 6 |
-| `journal` | `Journal::services` and the physics snapshot's byte form, the journal's bytes with their header, the writer that hands each segment to `Io::replace` on the IO pool, the reader, the replay driver in `lactose-app` with its store step, `cargo xtask session replay`. In `lactose-sim`, the two session rules `session-design` states: a `Leave` that cancels a held join also reaches the applier, and a checkpoint records every row a session wrote (decision 5.9). Crosses four crates, and `lactose-io` is not one of them; a third round expected | `session-design` | Row 116; criterion 2's test in process; a session recorded under decision 5.2's policy with a pinned region replays equal from its header alone, and a journal whose header the driver cannot honour is refused; a join, a second join held and a leave end with no claimed row; a checkpoint taken with a `StreamingTarget` live replays equal | 9 |
+| `session-design` | `architect`. What `lactose-app` and `lactose-sim` gain: the journal's byte form, its writer, reader and replay driver, `Journal::services`, `TickInput`'s readiness field, `Server` with clients, seats and `Server::forget`, `Client` with two worlds and whether they share one solver pool, how `app` computes the boundary build ID, `ErrorPolicy::MILESTONE_4`. `lactose-persist` gains nothing: who a player is is decided (decision 5.8), and the facade writes it as the session's contract. It states what the project review found open (decisions 5.3, 5.9 and 5.15). The journal's header records what a replay builds with, beside the build ID: the region policy, the pinned set, the layout's content hash, gravity and the region collision budget. The driver builds from the header alone, refuses what it cannot honour, and fetches tables and baselines from a store. The journal is numbered segment files, each written once by `Io::replace`, and the facade names the ticks a segment holds. A `Leave` that cancels a held join also reaches the applier. A checkpoint records every `ClaimedBy`, `StreamingAnchor` and `StreamingTarget` row and the readiness the world holds. Readiness is withdrawn through the frame, and the facade says which worlds hold at all. And what the review of that pass asked (decisions 5.2, 5.8 and 5.9). `Client` keeps a full frame and the frames behind it until the frame's regions have answered, for five seconds at the most, and resyncs once for a region that failed, with `Stop` at a second failure of the region that holds the player's own character. A seat taken ends the old connection without a `Leave`. A journal ends before its first missing segment, each segment carries its session's identity, a clean stop writes a short last one, and a failed write goes to the policy | `net-facade` | The facade; the decision text for rows 104, 109, 116 and for the pool; each rule here as a sentence of `crates/sim/README.md` or `crates/app/README.md` that the test of the lane building it names | 6 |
+| `journal` | `Journal::services` and the physics snapshot's byte form, the journal's bytes with their header, the writer that hands each segment to `Io::replace` on the IO pool and a short last one at a clean stop, the reader, which ends a journal before its first missing number and refuses a segment of another session, the replay driver in `lactose-app` with its store step, `cargo xtask session replay`. In `lactose-sim`, the two session rules `session-design` states: a `Leave` that cancels a held join also reaches the applier, and a checkpoint records every row a session wrote (decision 5.9). Crosses four crates, and `lactose-io` is not one of them; a third round expected | `session-design` | Row 116; criterion 2's test in process; a session recorded under decision 5.2's policy with a pinned region replays equal from its header alone, and a journal whose header the driver cannot honour is refused; a join, a second join held and a leave end with no claimed row; a checkpoint taken with a `StreamingTarget` live replays equal; a journal with one segment missing replays to the tick before it and reads nothing past the gap; a segment of another session among a journal's files is refused | 9 |
 | `save-paths` | The disk-full and corrupt-save paths in `lactose-app`'s policy, and what a damaged section binds. Since D175 a saved section that cannot load is the refusal of its region's load, found when the region is wanted, and it reaches no source of the policy. So a `StreamRefusal::Load` of a saved section gets a `Source` of its own, and `crates/app/README.md`, "Saves and loads", and `ErrorPolicy`'s doc, which still describe a `load` that fails, are rewritten to D175 (decision 5.15) | `journal` | Section 19's two paths; rows 44, 160 (2); a join into a region whose saved section cannot load: the refusal reaches the policy once, the region stays out, and the section is carried unchanged into the next save | 7 |
 | `server-regions` | A server with thirty-two scripted anchors in the headless binary: what a resident region and a step that takes one in or lets one go cost it, the server's two budget numbers, the host budget's share, and the bound of decision 5.10 if its figure asks for one. The measure tool cuts `--out`'s directory and the build's target directory from what a file quotes. A third round expected if the bound is built | `save-paths` merged | Rows 288, 317, 318, 319, 321; result file `server-regions`, which no hand edits | 9 |
-| `net-scene` | `game-sim`: a player's character moved by its input over the terrain's collision, in the walk's form, and a dynamic capsule for the solo traversal (decision 5.4); a session applier that spawns the crowd once, gives each join a new character, fails a `Join` for a player who has one and despawns the character at the leave; a `Server`-world system that despawns a character no player claims, so that a world started from a save doubles none (decision 5.8); the mover's two border rules: a character's row moves to the neighbour region only once its position is a margin past the border (decision 5.2), and a character whose destination region is not loaded is stopped at the border, row and position both, until the region enters (decision 5.15); `RegionPolicy`'s doc and `crates/sim/README.md`, which say a neighbour within the streaming radius is loaded, corrected to requested; the seeded routes the swarm and the traversals walk. A third round expected | `session-design` | A recorded test of thirty-two characters walking their routes, joining and leaving, in which a leave leaves no row of its player; the routes cross every border of `walkers`; a character that stands on a border moves no row; a character whose neighbour is withheld stops at the border and crosses once it enters; a world started from a save point taken with players joined holds none of their characters after the first tick their regions are simulated | 9 |
+| `net-scene` | `game-sim`: a player's character moved by its input over the terrain's collision, in the walk's form, and a dynamic capsule for the solo traversal (decision 5.4); a session applier that spawns the crowd once, gives each join a new character, fails a `Join` for a player who has one and despawns the character at the leave; a `Server`-world system that despawns a character no player claims, so that a world started from a save doubles none (decision 5.8); the mover's two border rules: a character's row moves to the neighbour region only once its position is a margin past the border (decision 5.2), and a character whose destination region is not loaded is stopped at the border, row and position both, until the region enters (decision 5.15), by a test of the region under its position, so that one already past the border is not moved back, goes no further and changes no row (decision 5.2); `RegionPolicy`'s doc and `crates/sim/README.md`, which say a neighbour within the streaming radius is loaded, corrected to requested; the seeded routes the swarm and the traversals walk. A third round expected | `session-design` | A recorded test of thirty-two characters walking their routes, joining and leaving, in which a leave leaves no row of its player; the routes cross every border of `walkers`; a character that stands on a border moves no row; a character whose neighbour is withheld stops at the border and crosses once it enters; one that stands past the border, inside the margin, when its region is withheld is not moved back, goes no further and changes no row; a world started from a save point taken with players joined holds none of their characters after the first tick their regions are simulated | 9 |
 | `predict-claims` | A spike that names what makes a client's solver history depart and reads the claimed body's sleep state, with a result file. Then the planner's decision: the lever of row 113, the sleep-state rule, and the claim policy's rules and the crate that declares it (decision 5.11). It builds nothing. Off every criterion's chain | Nothing | Rows 113 and 114, their decisions; the text of the claim policy's row | 10 |
 | `bin-report` | `lactose-renderer`'s report of a light bin's overflow, which D194 asks of this plan: a counter the binning adds to atomically for each bin it lists more than 31 lights in, and a word of the region's report buffer beside the cull's counts, read where the cull's report is read (`crates/renderer/README.md`). Before it, as the lane's first commit, the M1's gate as the owner ruled it on 24 December 2026: `cargo xtask gpu` with no `--driver` runs the Metal step and the Vulkan step under KosmicKrisp, `--driver moltenvk` stays, the drivers a measurement runs under stay as they are, and `tools/xtask/README.md`'s texts on the gate follow. Small, with `reviewer-gpu`. Off every criterion's chain (decision 5.12) | The ruling's record on main, D154's addendum of 24 December 2026 | Row 298: the device test of forty lights over one bin reports that bin, a frame of 31 reports none, and a frame under `scene-500k`'s 256 lights reports what its bin table read back counts. The tool's unit test of what a run with no `--driver` gates on. The M1's gate as the lane leaves it, the Vulkan step under MoltenVK by hand, since the lane changes the binning's pass, and CI's lavapipe | 6 |
 | `swarm` | `tools/swarm`, package `lactose-swarm`, a leaf: the bots of decision 5.1 with their scripted resync, failure report and change of pace, `cargo xtask measure net-32`, and a reader of a process's performance-core time and of its runnable time in `lactose-task`'s `measure` module, since a leaf forbids `unsafe`; the server binary reads it once a tick under the measurement (decision 5.2). Its first figure is a bot's cost for a datagram | `net-client`, `net-input`, `net-scene`, `server-bin` | Criteria 1(b) and 1(c) in short form on the M1 under load; row 99's span; the two figures that void a run, printed; a tick's runnable time shown to rise by a scripted pause and to stay low without one | 7 |
@@ -219,16 +227,18 @@ figures, and then 177 and about 410 with `bin-report`, which the check against m
 record brought and the owner approved the same day (decision 5.12). The two runs since are a
 third round in `net-scene`, which the project review's findings ask of it (decision 5.15): the
 border rule, the margin, the system that despawns an unclaimed character, and their tests. They
-move the floor and not the expected count, which 2.3 times 179 still puts at about 410. No other
-lane's count moved. Each takes its findings as sentences of a contract or as tests inside a lane
-already sized, and `server-net`, which takes two, is after `net-pack` the lane most likely to
-pass its floor. No lane is counted for a `VkDevice` lost under MoltenVK, which that day's ruling
-on the M1's gate took out. The first draft's floor was 178. The first review took seven runs out
-of `predict-claims` and folded `haswell` into `session-ci`, and put in a second reader for two
-lanes' parsers and `reviewer-concurrency` for `client-worlds`. The second review moved no run.
-The join budget is in `net-pack`'s scope from the start (decision 5.2), and by the plan's count
-that is no run: it is a rate and a count in the packer's schedule, inside a lane already sized
-at ten.
+move the floor and not the expected count, which 2.3 times 179 still puts at about 410. The
+owner was told 179 in text the same day. No other lane's count moved, in that pass or in the
+answer to its review. Each takes its findings as sentences of a contract or as tests inside a
+lane already sized. `server-net`, which takes two findings and the end of an old connection, and
+`client-worlds`, which takes the hold of a full frame, are after `net-pack` the lanes most
+likely to pass their floors. No lane is counted for a `VkDevice` lost under MoltenVK, which that
+day's ruling on the M1's gate took out. The first draft's floor was 178. The first review took
+seven runs out of `predict-claims` and folded `haswell` into `session-ci`, and put in a second
+reader for two lanes' parsers and `reviewer-concurrency` for `client-worlds`. The second review
+moved no run. The join budget is in `net-pack`'s scope from the start (decision 5.2), and by the
+plan's count that is no run: it is a rate and a count in the packer's schedule, inside a lane
+already sized at ten.
 
 The longest chain is track N itself. Criterion 1's timing is read after `server-bin`, 65 runs
 in, once `swarm` has merged on track S. Criterion 3 is read at the track's end. Track S reaches
@@ -475,7 +485,13 @@ the policy is the region its row is in. So `net-scene`'s mover moves a character
 neighbour region only once its position is a margin past the border, and back only once it is
 the same margin past it the other way. The margin is two metres, half a second at the route's
 pace, unless the lane's test asks for another. A character that stands on a border then moves no
-row, held or not, and the routes still cross borders squarely.
+row, held or not, and the routes still cross borders squarely. The stop at a border, for a
+region the server has not loaded or the player's client has not acknowledged (decisions 5.9 and
+5.15), tests the region under the character's position and not the region its row would move to.
+A stop that tested the row's next region would let a character walk the margin's two metres over
+collision that is not loaded. A character already past the border when its region is withheld,
+as when readiness is withdrawn while it stands inside the margin, is not moved back, goes no
+further, and changes no row.
 
 **The tick is read two ways.** It is the wall time from a tick's start to the end of the last
 pass that must finish before the next begins: the input sync point, the step and the gather.
@@ -526,16 +542,20 @@ its figure at 100,000 rows is row 99's. A server's capacity at the game's weight
 5's to read, and a new row carries it.
 
 **Converged** means the client has staged the full frame of its join, which replaces its mirror
-outright (`crates/net-host/README.md`), and that what it then holds is what the server held. In
-`session` that is judged by state, at the moment the full frame is staged and within 120 ticks
-of the tick that applied the join. For every entity of the client's relevance set, each
-replicated row equals the server's row at the frame's tick. The wire quantises the translation
-and the rotation of an entity the receiving player has not claimed, to about a millimetre and
-to one part in 32,767, so an exact comparison cannot pass. For those two values the server's
-side is passed through `lactose-net-host`'s own quantiser and back. Every other field, and
-every field of an entity the player has claimed, its own character among them, is compared
-exact. It is judged at the full frame and not later: under a budget that cannot carry every
-change, a client's rows after it are of several ticks, by design.
+outright (`crates/net-host/README.md`), and that what it then holds is what the server held. A
+client with worlds has also applied it: it holds the frame until the regions it names have
+answered, and the step that pops the frame loads them and applies its rows (the sequence below).
+In `session` that is judged by state, at the step of the replicated world that applies the full
+frame, within 120 ticks of the tick that applied the join. The test holds the session's sixteen
+regions resident in the client ends' store before the first join, so no hold's length is the
+machine's and each client's hash is a function of the seeds. For every entity of the client's
+relevance set, each replicated row equals the server's row at the frame's tick. The wire
+quantises the translation and the rotation of an entity the receiving player has not claimed, to
+about a millimetre and to one part in 32,767, so an exact comparison cannot pass. For those two
+values the server's side is passed through `lactose-net-host`'s own quantiser and back. Every
+other field, and every field of an entity the player has claimed, its own character among them,
+is compared exact. It is judged at the full frame and not later: under a budget that cannot
+carry every change, a client's rows after it are of several ticks, by design.
 
 What the quantiser may hide is a server's value wrong by less than a quantum that lands in the
 same cell, and any fault of the quantiser itself, since both sides pass through it. Three tests
@@ -546,7 +566,8 @@ under SOUR in the same test, is of the state at full precision.
 
 In `net-32` a join is judged by the receiver's books and timed on the bot's clock, from its
 first datagram to its full frame decoded whole, so the handshake and its cookie are inside the
-2 s. A leave is half by message and half by silence.
+2 s. A whole client's join is timed to the step that applies the frame, so its load is
+inside its 2 s (criterion 1(c)). A leave is half by message and half by silence.
 
 **The full frame of a join is too large as the wire stands, so it codes a repeat and has a
 budget of its own.** A walker's replicated rows are 448 bytes in memory and 412 with its pose
@@ -571,34 +592,160 @@ one join in three loses a fragment, and in nearly half of all sessions some join
 loses a fragment's resend as well, so the longest join waits on two resend delays. The repeat
 alone leaves no margin under 2 s.
 
-So the join budget is in `net-pack`'s scope from the start, and is no fallback. The packer
-sends a full frame at the tick's rate, sixty packets a second and 66 kB a second, to at most
-four clients at once, until the frame is staged, since the receiver stages nothing before it.
-The frame then takes about 0.7 s. A client that joins while four others hold the join budget
-is sent its frame at the default until one of them is staged. Both numbers are deployment
-parameters of the server binary. `net-pack`'s first figure is the session's full frame under
-the link, in bytes and in ticks from the join to its last fragment handed off, alone and with
-eight clients joining at once, and the count of four moves on that figure if it must.
-`net-facade` states the reliable channel's resend delay with two resends in view. The repeat is
-decided with row 120's question, on the same figures. A budget with no repeat would have to be
-three and a half times the default to carry 115 kB in a second.
+So the join budget is in `net-pack`'s scope from the start, and is no fallback. The packer sends
+a full frame at the tick's rate, sixty packets a second and 66 kB a second, to at most four
+clients at once, each from its frame's first fragment until the channel reports the frame
+delivered, since the receiver stages nothing before the frame is whole. The frame then takes
+about 0.7 s. A client that joins while four others hold the join budget is sent its frame at the
+default until one of them is delivered. Both numbers are deployment parameters of the server
+binary. `net-pack`'s first figure is the session's full frame under the link, in bytes and in
+ticks from the join to its last fragment handed off, alone and with eight clients joining at
+once, and the count of four moves on that figure if it must. `net-facade` states the reliable
+channel's resend delay with two resends in view. The repeat is decided with row 120's question,
+on the same figures. A budget with no repeat would have to be three and a half times the default
+to carry 115 kB in a second.
 
-**A join's full frame waits for the client's regions.** As the documents stood, the packer named
-a region's entities once the reliable channel had delivered the region's relevance
-(`crates/net-host/README.md`). The project review showed what that loses (decision 5.15). A
-client whose store answers `Pending` has not loaded the region, refuses the spawns of a frame it
-has already acknowledged, and is never sent them whole again. So a region opens to a client's
-packer at that client's `ClientReady` for it, and a join's full frame is sent once every region
-of the join's relevance is acknowledged. That puts one more round trip, 0.1 s, and the client's
-load of its regions ahead of the frame. A bot acknowledges after a seeded delay of at most six
-ticks. A join that holds the join budget is then about 0.2 s of handshake, 0.1 to 0.2 s of
-readiness and 0.7 s of frame: 1.0 to 1.1 s before any resend. A join sent at the default budget
-throughout is 1.7 to 1.8 s before any resend, which is no margin at all, so the count of four is
-read on `net-pack`'s first figure with the readiness round trip in it. A whole client's load was
-inside its 2 s already (criterion 1(c)). It is now ahead of the frame and no longer beside it,
-and `net-solo`'s ten joins read it. What would change it: a whole client's load of its regions
-over half a second, which sends the frame with the regions that are ready and the rest as they
-are acknowledged, and has "converged" read again by a planner's decision.
+**A client holds a full frame until its regions answer, and the server waits for no client.** As
+the documents stood, the packer named a region's entities once the reliable channel had
+delivered the region's relevance (`crates/net-host/README.md`). The project review showed what
+that loses (decision 5.15). A client whose store answers `Pending` has not loaded the region,
+refuses the spawns of a frame its receiver has already acknowledged, and is never sent them
+whole again. The pass that answered the review kept a join's full frame on the server until the
+client had acknowledged every region of it. That pass's own review showed that such a join never
+ends. From `JoinAccepted` until the full frame is staged the receiver stages nothing
+(`crates/net-host/README.md`, "Handles and packets"), so no region change reaches `app`, nothing
+loads and nothing is acknowledged. A bot, which acknowledges when it is told, hides that. So the
+server's wait is withdrawn, and two rules stand in its place. Outside a full frame, the packer
+names no entity of a region to a client before that client's `ClientReady` for it. A full
+frame's regions open with the frame, and `Client` keeps a staged full frame, and every frame
+staged behind it, out of its worlds' inboxes until each region the frame names has answered from
+the store. A client loads nothing before its first full frame: it learns its regions from it.
+
+The review proposed another mend: the receiver stages region changes alone while a full frame is
+awaited, the worlds step on them, and `JoinAccepted`'s tick parts from the frame's. That
+restates the receiver's rule, `JoinAccepted`, `ResyncRequest` and `StagedFrame::full`, which
+`lactose-predict` and the models are written against. It also leaves a frame on the server that
+waits on a client's load, and needs a bound to end the wait. The hold restates one bullet of the
+packer's rule and two sentences of `Client`'s frame, and every rule of the receiver stands. The
+review's mend is not taken.
+
+*A join.*
+
+1. The handshake ends and the `Join` enters the next frame (decision 5.8). The server sends
+   `JoinAccepted`, whose tick is the full frame's, and cuts the full frame for that tick: every
+   relevant region as a `Relevant` stamped with it, and every entity that resides in one. As
+   merged.
+2. The frame goes out on the reliable channel under the join budget. The client holds one of the
+   budget's four places from the frame's first fragment until the channel reports the frame
+   delivered. Nothing on the server waits for a client's load, so no client waits in a place.
+3. The receiver stages nothing until the frame is whole, then stages it and each frame after it.
+   As merged.
+4. `Client` asks its store for the baseline and the table of each `Relevant` in the frame. It
+   keeps the frame, and the frames staged after it, in order, out of both inboxes until each
+   lookup has answered `Ready` or `Failed`. To both worlds that is more of the frame's flight,
+   which is forty-two ticks at the join budget before any hold. `crates/predict/README.md`,
+   "Reconciliation", rules 1 and 2, take a full frame popped late together with the frames
+   between its tick and the restart, and the replicated world catches up as after a stall (row
+   104).
+5. `Client` then pushes the frame and the frames behind it. The step that pops the full frame
+   loads each region from the answer the hold took and asks the store nothing again, so no
+   region falls out between its answer and its load. The hooks apply the frame's spawns. A
+   region that answered `Failed` is left out (below).
+6. The client sends `ClientReady` for each region once it is in both worlds, echoing the frame's
+   tick as the stamp. The server sets the player's readiness for the region through the frame
+   (decision 5.9). Until the region it stands in is acknowledged, the character stands where the
+   join put it.
+
+*A resync.* The same path (section 9.3), from the client's `ResyncRequest`.
+`ClientInterest::resync` starts the handles and the ring over, as merged, and clears `ready`,
+and the server withdraws the player's readiness through the frame (decision 5.9). The full frame
+is cut at once and sent as a join's is. Until it is staged the receiver stages nothing and the
+worlds step on with what they hold, as merged. `Client` holds the frame as at a join. A region
+it has loaded answers at once, since a client keeps resident what its loaded regions were built
+from, by the hold row 292 decides, so a resync's hold is over the regions the client lacked. The
+step that pops the frame unloads every region and loads each relevant one from its message, as
+`StagedFrame::full` says, and the client acknowledges each again under the new stamp. No
+`Relevant` travels apart from the frame, so no loaded region is asked to load again and refuses.
+The character stands from the withdrawal to the acknowledgements, about the frame's flight and a
+round trip, and its client is set back by what it predicted meanwhile. `client-worlds` records
+that distance (decision 5.4). What would change that cost: a set-back felt in play. `ready` is
+then kept across a resync for a region the client reloads from what it holds, which needs a
+message by which a client withdraws a region whose reload failed, and that is milestone 5's.
+
+*A region the client can never load.* Its lookup answers `Failed`, or has not answered when the
+hold has lasted its limit, and a lookup still `Pending` then is taken as failed. The limit is
+five seconds unless `session-design` finds a reason for another. `Client` pushes the frame
+without the region. The region's spawns are refused and skipped, a cost
+`crates/net-host/README.md` accepts already for a region that a step folds into no load. The
+failure goes to the policy (`Source::Cooked`) and the client asks for a resync, as section 14
+has it. It asks once for a region, and not again until that region has loaded or left its
+relevance. Today it asks once for each failing frame (`crates/app/README.md`, "The client's
+frame"), and the full frame that answers is a new frame, so a region that fails again would ask
+without end. The full frame that answers tries the region again, under the same limit. If it
+fails again the policy logs it and nothing more is asked. The client plays without the region,
+no `ClientReady` is sent for it, and the server holds the player at its border. If it is the
+region the player's own character stands in, the second failure is `Stop`: that client has no
+character to show, and its seat goes by its leave or its timeout. The packer goes on naming the
+region's entities to that client, and they go on being refused. That is accepted at milestone 4.
+The handshake compared the hash of the cooked data (section 9.1), so what fails here is a file
+damaged on one machine. A `Relevant` outside a full frame whose lookup answers `Failed` is
+dropped, with the same one resync.
+
+*A relevance that changes during the hold.* The hold is over the regions the full frame names,
+the client's relevance as it stood when the frame was cut, and nothing later lengthens or
+shortens it. A region that leaves after the frame's tick is an `Irrelevant` in a later staged
+frame, which waits behind the full frame. When one step pops both, the fold makes no load of the
+region (`crates/net-api/README.md`, "The staged frame"). Where two steps pop them the region
+loads and unloads, and an acknowledgement sent between is for a region no longer relevant and
+changes nothing. A region that enters after the frame's tick is a `Relevant` in a later frame
+and is folded as any change outside a full frame: kept while its lookup answers `Pending`,
+loaded at the first step it answers `Ready`, and acknowledged then, which opens it to the
+packer. An acknowledgement that echoes an earlier stamp changes nothing either. A character that
+stands, at a join or after a resync's withdrawal, moves no row, so a relevance seldom changes
+during a hold. The sequence does not rest on that.
+
+*What ends each wait.* A client's hold ends when every lookup has answered or the limit has
+passed. A change kept outside a full frame ends at its lookup's answer, at an `Irrelevant` or at
+a full frame, and keeps no frame back. The server keeps no frame back at all. Its one wait is
+the hold of a player at a border, which ends at a `ClientReady`, a leave or a timeout.
+
+*What it restates, and who does.* The receiver's rule, `JoinAccepted`, `ResyncRequest`,
+`StagedFrame::full` and the fold stand as merged. So do the model receiver's `awaiting_full` and
+the model packer's `resync`, which names every relevant region at a full frame. `net-facade`
+restates four texts of `crates/net-host/README.md`: the rule that the packer names a region's
+entities once the channel has delivered its relevance; "A full frame's regions count as
+delivered", which becomes regions that open with the frame, on the client's hold; the bullet on
+`ready`; and the sentence that the channel's report of a delivery is what the region rule waits
+on, which the join budget now reads. It restates `ClientReady`'s doc in
+`crates/net-host/src/message.rs`, whose tick becomes the stamp it answers, the model's
+`delivered` in `crates/net-host/tests/common/mod.rs`, and the sentence of
+`crates/net-api/README.md` on a spawn that was lost. `session-design` restates three texts of
+`crates/app/README.md`, and `client-worlds` builds them: `Client::push`, which enters every
+frame at once; step 2 of "The client's frame", which leaves a `Pending` region out of the fold
+and resyncs once for each failing frame; and "Streaming", *The remote client*. D199 replaces the
+sentences of D121, D131 and D175 that say the same (section 6).
+
+*The times.* A bot's join that holds the join budget is 0.2 s of handshake and 0.7 s of frame,
+0.9 s before any resend. One sent at the default budget throughout is 1.6 s, which leaves
+little, so the count of four is read on `net-pack`'s first figure. A bot holds nothing. It
+acknowledges after a seeded delay of at most six ticks, which the hold at the border reads and
+the join's time does not. A whole client's join is longer by its load, which follows the frame
+and does not run beside it. `client-worlds` records a join's hold over `walkers` with nothing
+resident, and `net-solo`'s ten joins read it under the link. What would change it: a hold over
+half a second. The join's relevance is then sent ahead of the frame, after `JoinAccepted`, as a
+notice that a client warms its store from and nothing else reads, so the load runs during the
+frame's flight. That is one message more of `lactose-net-host`'s, an addition after its freeze,
+and it changes no rule above.
+
+*What shows it.* A bot that acknowledges when it is told cannot. The model client of
+`crates/net-host/tests` gains a store that answers `Pending` for a seeded number of ticks. It
+holds a full frame until the frame's regions are loaded, loads a later region when its store
+answers, and acknowledges only what it has loaded. Over joins, resyncs and regions that leave
+and return, `assert_converged` holds, no spawn is refused for a region whose load was pending,
+and no entity of a region that entered outside a full frame is named before its `ClientReady`.
+`net-facade` owes that against the model packer and `net-pack` against the real one.
+`client-worlds` owes a join and a resync over a store with nothing resident, and a client whose
+store fails one region, which is sent two full frames and no third.
 
 No quantiser for an unclaimed entity's `Velocity` is built in this milestone. Coded in 12
 bytes, as a position is, it would take 36 of a walker's 150 bytes in a full frame, and 36 of
@@ -946,12 +1093,28 @@ player earned, so this plan takes D118's first course and withdraws the return a
   and sets longer than the five seconds a cut-off client resyncs after (section 1). The server
   puts the same `Leave` in the next frame. Until then the character moves by substituted input
   (section 9.2).
-- *A reconnect.* The key names a seat only while the server holds one for it. A client that
-  presents the key of a held seat takes that seat, its `PlayerId` and its character, and is sent
-  its regions and a full frame as at a resync. Nothing enters the tick, so the journal holds no
-  event for it. The table from a key to a seat is `lactose-app`'s, outside the boundary, and a
-  leave or a timeout removes the entry. After that the key names no one, and a client that
-  presents it joins as a new player.
+- *A reconnect.* The key names a seat only while the server holds one for it. A connection that
+  presents the key of a held seat takes that seat, its `PlayerId` and its character. The old
+  connection ends in that moment, with its input queue, its clock, its handles and its
+  `ClientInterest`. Its end is no leave and no timeout: no `Leave` enters a frame for it, then
+  or when its timeout would have passed. Its client is sent the reason, and a client told that
+  its seat was taken does not reconnect by itself. The new connection is answered as a join is,
+  with `JoinAccepted` and a full frame by decision 5.2's sequence, and without a `Join`. So no
+  session event enters the tick, and the journal holds none for it. Readiness does enter the
+  tick. The new connection has acknowledged nothing, so the server withdraws the player's
+  readiness through the frame, as at a resync (decision 5.9), and the character stands until the
+  new client acknowledges. Its input is substituted until the new connection's first samples
+  arrive. The table from a key to a seat is `lactose-app`'s, outside the boundary, and a leave
+  or a timeout removes the entry. After that the key names no one, and a client that presents it
+  joins as a new player.
+- *Two live clients with one key.* The later takes the seat and the earlier is told. The earlier
+  does not come back by itself, so the two do not trade the seat without end. A person who
+  starts the earlier again by hand takes the seat back, at the price of a full frame each time,
+  and that is theirs to stop: a server of milestone 4 is for players its host trusts. The reason
+  travels as the old connection's last datagrams, sent a number of times `net-facade` names, and
+  nothing acknowledges it. A client that heard none of them sees a drop and reconnects, takes
+  the seat back, and the other is told in its turn. The trade ends at the first reason that is
+  heard.
 - *A crash, or a stop.* The server binary of milestone 4 writes no save, so its next start is a
   new world and every player in it a new player.
 - *A start from a save.* The library can start a world from a save (`Start::Loaded`), and a save
@@ -966,17 +1129,28 @@ digest of the key either. A journal replays on the build that wrote it, so its b
 reserves nothing for milestone 5. `net-scene`'s applier is written against the session's
 contract, and so the lane needs `session-design` (section 3).
 
-**What a player sees.** One sentence, for the coordinator to put to the owner: "When a player
-leaves, or drops for longer than the timeout, their character is removed from the world, and
-when they come back they start again as a new character, where a new player starts." Nothing of
-a player is kept between visits at milestone 4, and no character stands in the world after its
-player has gone.
+**What a player sees, and the owner's ruling.** The pass after the project review left one
+sentence for the owner: "When a player leaves, or drops for longer than the timeout, their
+character is removed from the world, and when they come back they start again as a new
+character, where a new player starts." The coordinator asked on 24 December 2026, "When a player
+leaves the server, or loses connection for too long, what should happen to their character?",
+and the owner answered "Start fresh", the option this plan recommended (section 9). The question
+also said that a player who reconnects quickly gets the same character back, so the reconnect
+inside the timeout is something the owner was told. Nothing of a player is kept between visits
+at milestone 4. A character whose player has dropped is not gone at once: it stands in the
+world, and moves by substituted input, until the timeout removes it.
 
 What would change it: the owner wanting a character found where it was left. That is a server
 binary that saves and starts from its save, a lane of seven runs; a digest of the key in a
 journaled `Join`, 128 bits of its SHA-256 and never the key, since a journal and a save are
-files a host shares; and a third round in `net-scene` and in `server-net`, two runs each. About
-eleven runs in all. A new row holds it for milestone 5, with the first state a player keeps.
+files a host shares; a fourth round in `net-scene`, whose third is in the floor already, and a
+third in `server-net`, two runs each; and the region a return joins in, which the server must
+know before the kept row's region is loaded and which nothing here designs. That is at least
+eleven runs on the floor and about 25 expected at milestone 2's ratio, with where a return joins
+still to be designed. The owner was told about eleven beside the plan's expected count of about
+410, a floor set against an expected count. The coordinator corrects that in words, and the
+ruling stands on what the option is. A new row holds the option for milestone 5, with the first
+state a player keeps.
 
 ### 5.9 The journal and the hold
 
@@ -990,12 +1164,17 @@ append a tick's frame through `lactose-io`. `lactose-io` writes a file one way, 
 whole and atomically (`crates/io/src/io.rs`), and its README leaves an appending writer, with a
 sync and rename story of its own, to the first caller that wants one. Milestone 4 does not want
 one. The writer gathers the frames of a fixed number of ticks off the tick and hands them to
-`Io::replace` on the IO pool as one file. So `lactose-io` gains nothing, a journal on disk never
-ends inside a frame, and a reader takes a journal to end at its last whole segment. A process
-that aborts loses the ticks not yet in a whole segment. A segment is sixty ticks unless
-`session-design` finds a reason for another number. Criterion 2's journal is of a session that
-ended and loses nothing. What would change it: a need to read the last ticks before an abort,
-which is an appending writer in `lactose-io` and a change to D130's facade.
+`Io::replace` on the IO pool as one file. So `lactose-io` gains nothing, and a journal on disk
+never ends inside a frame. A reader takes a journal to end before its first missing number: one
+segment's replace may fail with a later one written, and what lies past that gap is not read.
+Each segment carries its session's identity, which the header holds and `session-design` says
+the source of, so a second run into one directory does not read the first run's higher numbers
+as its own. A clean stop writes the last segment short. A write that fails goes to the error
+policy, which logs it as it logs a failed save; the writer hands over no later segment, and the
+server runs on. A process that aborts loses the ticks not yet in a whole segment. A segment is
+sixty ticks unless `session-design` finds a reason for another number. Criterion 2's journal is
+of a session that ended and loses nothing. What would change it: a need to read the last ticks
+before an abort, which is an appending writer in `lactose-io` and a change to D130's facade.
 
 **Readiness is a field of `TickInput`, keyed by player and region.** The third draft made it
 `SessionEvent::Ready { region }` and ruled a field out. That is reversed. `TickInput::sessions`
@@ -1005,11 +1184,12 @@ reliable channel delivers a burst after a loss, and a `Ready` in that map could 
 same player's `Leave`. So readiness is a map of its own, from a player and a region to ready or
 withdrawn, applied after the sessions, so that a `Leave` in the same tick takes the player out
 first. It is journaled as every field is (section 14, row 104). The server's `app` sets an entry
-at a client's `ClientReady` and withdraws it when the region leaves that client's relevance and
-at a resync, which is `ClientInterest::ready`'s rule carried through the frame. What a world
-keeps of it is session state, like a claim: not saved, not hashed, and recorded by a checkpoint.
-Rules out `SessionEvent::Ready`. `session-design` says which worlds hold at all, so that the
-headless binary and the tests recorded before `hold` move no stream.
+at a client's `ClientReady` and withdraws it when the region leaves that client's relevance, at
+a resync, and when a new connection takes the player's seat (decision 5.8), which is
+`ClientInterest::ready`'s rule carried through the frame. What a world keeps of it is session
+state, like a claim: not saved, not hashed, and recorded by a checkpoint. Rules out
+`SessionEvent::Ready`. `session-design` says which worlds hold at all, so that the headless
+binary and the tests recorded before `hold` move no stream.
 
 **Two session rules are `session-design`'s to state and `journal`'s to build.** A `Leave` that
 finds a held join cancels it and also reaches the applier, where a `Leave` that finds no row
@@ -1190,7 +1370,10 @@ table and its findings are the coordinator's files and are in no tree. They are 
 output, so each finding was read here against the lines it names before a sentence was rested on
 it, and section 8 says which were not. Two were contradictions between this plan and a merged
 contract, and the plan settles them. Two showed decision 5.9 wrong, and the decision is changed
-here and left to no lane. The rest are owed by lanes, each with a test that section 3 names.
+here and left to no lane. The rest are owed by lanes, each with a test that section 3 names. The
+review of this pass found three without one, and section 3 now names them: the rules of a
+journal's segments in `journal`, the distance a resync sets a player back in `client-worlds`,
+and a `Leave` beside a readiness entry in `hold`.
 
 | Finding | What it found | Where it went |
 |---|---|---|
@@ -1207,14 +1390,15 @@ here and left to no lane. The rest are owed by lanes, each with a test that sect
 | 12 | A load that ended is not tried again, and a held join keeps it requested | Below. `server-net`, `save-paths`; a new row |
 | 13 | A border whose neighbour the server has not loaded | Revision 3.6; `net-scene`, `hold` |
 | 17 | A client frame of several ticks folds once | Lane `client-fold` for today's client; `client-worlds` for the replicated world |
-| 18 | A change whose lookup answers `Pending` is dropped, and the packer does not wait | Decision 5.2. `net-facade`, `net-pack`, `client-worlds` |
+| 18 | A change whose lookup answers `Pending` is dropped, and the packer does not wait | Decision 5.2's sequence. `net-facade`, `net-pack`, `session-design`, `client-worlds` |
 | 19 | `ClientInterest::ready` is kept by no one | `net-facade`, `hold` |
 | 20 | A missing slot is the only statement of a claim, and the buffer has no size | `net-facade`, `net-pack`, `net-client` |
 | 21 | A resync sets a moving player back by the frame's age | Decision 5.4. `client-worlds` |
 
-`client-fold` is a small lane the coordinator started from main, outside this plan. It mends
-finding 17 in today's client, with finding 11 and the sentence of `crates/app/README.md` that
-finding 16 shows wrong. It is counted on no track and in no total here.
+`client-fold` is a small lane the coordinator started from main, outside this plan, and it
+merged on 24 December 2026 (main at `2865c66c`). It mends finding 17 in today's client, with
+finding 11 and the sentence of `crates/app/README.md` that finding 16 shows wrong. It is counted
+on no track and in no total here.
 
 **A load that ended is not tried again at milestone 4.** The rule of D175's driver stands: a
 request that ended is asked for again only when its region leaves the ring and enters it again
@@ -1230,14 +1414,17 @@ second try changes neither. A new row carries the retry to milestone 5: under th
 that cover the grid no region leaves the ring, so a region that failed once is missing for the
 session.
 
-**What it did not move.** No criterion's reading changed: a join gained a round trip and its
-client's load ahead of its frame, inside criterion 1(c)'s 2 s (decision 5.2). The order of the
-lanes did not change. `net-scene` gained a third round, and the floor is 179 (section 3). One
-thing a player sees changed, and it waits on the owner (decision 5.8, section 9).
+**What it did not move.** No criterion's reading changed. The pass's first answer to finding 18
+kept a join's full frame on the server until the client had acknowledged its regions. Its review
+showed that such a join never ends, and decision 5.2 now has the client hold the frame: a whole
+client's load of its regions was inside criterion 1(c)'s 2 s already, and now follows the frame.
+The order of the lanes did not change. `net-scene` gained a third round, and the floor is 179
+(section 3). One thing a player sees changed, and the owner ruled on it on 24 December 2026
+(decision 5.8, section 9).
 
 ## 6. Text for the coordinator (exact)
 
-Every OLD below occurs exactly once in its file at `2337c537` and on main at `9f771d19`, and no
+Every OLD below occurs exactly once in its file at `2337c537` and on main at `2865c66c`, and no
 NEW is in either tree. Revision 3.6's entry is D198 and the plan's is D199, the next two free
 numbers in both. All of it is documents. It is applied in one step, after milestone 3's exit has
 closed. The owner's answers and rulings of 24 December 2026 are written in. Each took the
@@ -1245,32 +1432,39 @@ recommended option, so the texts the third draft gave for the other answers are 
 the texts this section held for MoltenVK staying in the M1's gate and for carrying `bin-report`.
 The project review's pass is written in as well (decision 5.15): two replacements in section
 9.7, one sentence of section 9.1's NEW, bullets of both entries, two new rows and the gate cell
-of the row on player portability.
+of the row on player portability. So is the answer to that pass's review: a clause of section
+22's NEW on a client with worlds, D199's bullets on what converged is, on a seat, on readiness,
+on the journal, on a region's opening and on the region policy, three sentences of its
+"Replaced", and the owner's ruling on a player who leaves.
 
-**What would still change these texts.** Three things, two of them of milestone 3's exit.
+**What would still change these texts.** Two things, both of milestone 3's exit.
 
 - *A decision recorded before these two.* A restatement at the exit's step 7 may be entered in
-  the decisions log first. It takes D198 and each of these moves up by one. The ruling of step
-  8 took no number: it is an addendum to D154. If a number is taken, the numbers change in the
-  two entries' titles, in D198's "writes in D199" and D199's "beyond D198's amendments", in
-  the NEW of the status, of sections 8.3 and 9.1, of section 22, twice, and of the table's row
-  5, and in every row text below that cites D199. Outside section 6 this plan names D199 in
-  sections 3 and 9, and D198 in decision 5.12.
+  the decisions log first. It takes D198 and each of these moves up by one. The ruling of step 8
+  took no number: it is an addendum to D154. If a number is taken, the numbers change in the two
+  entries' titles, in D198's "writes in D199" and D199's "beyond D198's amendments", in the NEW
+  of the status, of sections 8.3 and 9.1, of section 9.7, twice, of section 22, twice, and of
+  the table's row 5, and in every row text below that cites D199. Outside section 6 this plan
+  names D199 in sections 3 and 9, and D198 in decision 5.12.
 - *An amendment of the architecture by that exit.* Three OLD blocks sit in sentences a
   restatement of a milestone 3 criterion could touch: the status's second, section 22's "the row
   that carries each of the others." and the table's row 5. They are read again against the file
   if the exit amends it. The other nine are in sentences that exit does not read.
-- *The owner wanting a character found where it was left.* The coordinator puts decision 5.8's
-  sentence to the owner (section 9). If the owner wants the character kept, decision 5.8
-  changes, and with it D199's bullet on a player, the new row "A returning player" and the gate
-  cell of "Player portability between hosts". No text of the architecture moves on it.
+
+A third was the owner wanting a character found where it was left. The owner ruled on 24
+December 2026 that it is not kept (section 9). So D199's bullet on a player, the new row "A
+returning player" and the gate cell of "Player portability between hosts" stand as written.
 
 One amendment has been made. Main at `9f771d19` holds the coordinator's document pass of 24
 December 2026, which changed section 22's "in a recorded session whose region holds each kind of
 overlay record." to end "each kind of overlay record an unload writes (D129)." and nothing else
 of the file. No OLD and no NEW below holds that sentence. The nearest OLD, "the row that carries
 each of the others.", closes the paragraph after it. Each OLD was counted in main's file: once
-each, and no NEW is in it.
+each, and no NEW is in it. Main at `2865c66c` adds the merge of lane `client-fold`. It changes
+no line of `docs/architecture.md` or `CLAUDE.md`. In the decisions log it changes a sentence of
+D131 on a client's pacer and one of D175 on a journal's replay, and in `docs/verification.md` a
+clause of row 104. No text below quotes any of the three. The sentences of D131 and D175 that
+D199 replaces are others, and stand on main as they were.
 
 Row 202's gate cell is replaced below on the ruling that took MoltenVK out of the M1's gate.
 Main at `9f771d19` records the ruling, as D154's addendum of 24 December 2026, and leaves the
@@ -1449,9 +1643,10 @@ is every tick that applies a join or a leave. One such tick over the bound has t
 again, if its excess is no more than the time the run records the server's threads as ready
 and without a core; a second, in either run and for whatever cause, is the miss. The plan's
 own hold is 9 ms for the tick less its step. A joining client is
-converged when it has staged the full frame of its join: within 2 s on its own clock in that
-run, and within 120 ticks in a recorded session of thirty-two client ends in one process. There
-its replicated rows are compared with the server's rows of the frame's tick, passed through the
+converged when it has staged the full frame of its join, and one with worlds when it has also
+applied it, with the regions it names loaded: within 2 s on its own clock in that run, and
+within 120 ticks in a recorded session of thirty-two client ends in one process. There its
+replicated rows are compared with the server's rows of the frame's tick, passed through the
 wire's quantiser where the wire quantises them and exact everywhere else, the player's own
 character among the exact. A recorded server session is the server binary's journal, written on
 a hosted linux-x64 runner, which is an x86-64 host at the pinned baseline, and replayed from
@@ -1576,9 +1771,10 @@ rest" gains architecture mode in `sour-arch`'s merge, not here, and on the owner
     for the criterion.
   - *Converged is the join's full frame staged, with the client's rows equal to the server's
     rows of the frame's tick: through the wire's quantiser where the wire quantises, exact for
-    claimed entities and every other field.* The wire quantises the pose of an unclaimed
-    entity, so an exact comparison cannot pass. The quantiser's own tests and the server's hash
-    see what the comparison may hide.
+    claimed entities and every other field.* The wire quantises the pose of an unclaimed entity,
+    so an exact comparison cannot pass. The quantiser's own tests and the server's hash see what
+    the comparison may hide. A client with worlds is converged when it has also applied the
+    frame, with the regions it names loaded.
   - *A full frame codes a record equal to the one before it as a repeat, and is sent under a
     join budget.* 256 walkers whole are about three and a half seconds of the default budget,
     and with the repeat about 1.4 s, which leaves the handshake and two resends no margin. The
@@ -1624,35 +1820,52 @@ rest" gains architecture mode in `sour-arch`'s merge, not here, and on the owner
   - *A player is a seat, and milestone 4 keeps nothing of one.* D118 has a session applier spawn
     a player's entity or re-claim one the game keeps across saves. Milestone 4's game keeps
     none. A leave or a timeout despawns the player's character. A key names a seat only while
-    the server holds it, so a reconnect inside the timeout takes the seat with no event in the
-    tick. The server binary writes a journal and no save, and a world started from a save
-    despawns a character no player claims. So a player who comes back starts as a new character.
-    Rules out a map from a key to a region in the save container, and an identity in `Join`, at
-    milestone 4. The returning player is a row.
+    the server holds it. A connection that presents the key of a held seat takes it with no
+    session event in the tick: the old connection ends in that moment without a `Leave`, its
+    client is told and does not reconnect by itself, the new one is answered as a join is, and
+    the player's readiness is withdrawn through the frame. Of two live clients with one key the
+    later holds the seat. The server binary writes a journal and no save, and a world started
+    from a save despawns a character no player claims. So a player who comes back starts as a
+    new character. The owner's ruling of 24 December 2026: asked what becomes of the character
+    of a player who leaves or loses the connection for too long, the owner chose a fresh start,
+    and was told that a quick reconnect keeps the character. Rules out a map from a key to a
+    region in the save container, and an identity in `Join`, at milestone 4. The returning
+    player is a row.
   - *`net`'s parsers have a second reader at their first review and a seeded mutation harness
     in CI.* A panic aborts the server.
   - *Readiness is a field of `TickInput`, keyed by player and region and applied after the
     sessions.* `TickInput::sessions` holds one event a player a tick, a client readies several
     regions in one, and a `Ready` there could displace a `Leave`. The server withdraws an entry
-    when the region leaves that client's relevance and at a resync. Rules out
-    `SessionEvent::Ready`.
+    when the region leaves that client's relevance, at a resync, and when a new connection takes
+    the seat. Rules out `SessionEvent::Ready`.
   - *The journal is numbered segment files, each written once by `Io::replace`, and its header
     records what its world was built with.* The region policy, the pinned set, the layout's
     content hash, gravity and the region collision budget decide hashed state and are in no
     frame. A replay builds from the header alone and fetches tables and baselines from a store,
-    so a recording's packs travel with it. A process that aborts loses the ticks not yet in a
-    whole segment. Rules out an appending writer in `lactose-io` at milestone 4.
+    so a recording's packs travel with it. A journal ends before its first missing number, each
+    segment carries its session's identity, and a process that aborts loses the ticks not yet in
+    a whole segment. Rules out an appending writer in `lactose-io` at milestone 4.
   - *A `Leave` that cancels a held join also reaches the applier, and a checkpoint records every
     `ClaimedBy`, `StreamingAnchor` and `StreamingTarget` row.* A player with a row and a held
     join otherwise keeps the row, and a checkpoint of one row a player loses a target.
-  - *A region opens to a client's packer at that client's `ClientReady`, and a join's full frame
-    waits for its regions.* A client whose store answers `Pending` has not loaded a region whose
-    relevance the channel delivered, and refuses its spawns. The join gains a round trip and the
-    client's load ahead of its frame, inside its 2 s.
+  - *A region opens to a client's packer at that client's `ClientReady`, a full frame's regions
+    open with the frame, and a client holds a full frame until its regions have answered.* A
+    client whose store answers `Pending` has not loaded a region whose relevance the channel
+    delivered, and refuses its spawns. The server keeps no frame back for a client's load: a
+    receiver stages nothing before its full frame, so a frame that waited for acknowledgements
+    would wait for good. `Client` keeps a full frame, and the frames staged behind it, out of
+    its worlds until each region the frame names has answered `Ready` or `Failed`, for five
+    seconds at the most. A region that failed is left out, and the client asks for a resync once
+    for it, until it loads or leaves the client's relevance. A resync takes the same path, with
+    `ready` cleared and the player's readiness withdrawn through the frame. The receiver's rule,
+    `JoinAccepted`, `ResyncRequest` and `StagedFrame::full` stand. A whole client's load follows
+    its frame, inside its 2 s. Rules out a full frame kept on the server for a client's
+    acknowledgements, and region changes staged ahead of a full frame.
   - *The session's region policy is activation 1, streaming 2, release 2.* A larger release
     radius releases nothing on a grid of four by four. With no gap, a character's row moves to
     the neighbour region only a margin past the border, and a character whose neighbour is not
-    loaded is held at the border, row and position both.
+    loaded is held at the border, row and position both, by a test of the region under its
+    position: one already past is not moved back, goes no further and changes no row.
   - *A region load that ended is not tried again at milestone 4.* The driver's rule stands
     (D175). A join held in such a region is ended by a `Leave` in the next frame and its client
     told. The retry is a row.
@@ -1686,10 +1899,10 @@ rest" gains architecture mode in `sour-arch`'s merge, not here, and on the owner
     the solver's baseline.
   - *The plan is built whole.* `predict-claims`, `server-regions` and `save-paths` are on no
     criterion's chain, 26 runs of the floor, and stay: the owner's answer of 24 December 2026,
-    given the floor of 171 runs and about 390 expected. `bin-report` came after that answer
-    and made the floor 177, about 410 expected, which the owner was told. A project review's
-    findings then added a third round to `net-scene`: the floor is 179, and the expected
-    count is still about 410.
+    given the floor of 171 runs and about 390 expected. `bin-report` came after that answer and
+    made the floor 177, about 410 expected, which the owner was told. A project review's
+    findings then added a third round to `net-scene`: the floor is 179, and the expected count
+    is still about 410, which the owner was told in text.
   - *What the owner was told and did not rule on.* Before the questions the owner was told in
     text that the server's speed is read on the M1 alone, with its x86-64 half not measured
     yet and carried to milestone 5, and that player profile portability, the overload ladder
@@ -1699,26 +1912,33 @@ rest" gains architecture mode in `sour-arch`'s merge, not here, and on the owner
   on a hosted runner's timing.
 - What would change it: a second machine at hand; a network's part of the tick over 6 ms; a
   tick's P99 over 12 ms, which brings the ladder back; a build that is to leave the owner's
-  machines, which brings the encrypted transport due; the owner knowing that strangers will
-  join a server, which makes QUIC now no dearer than a backend later; a runnable time that does
-  not move with a scripted pause, which drops the held tick's exception; the dynamic capsule
-  missing criterion 3's bound, which brings the solver's baseline into milestone 4; the owner
-  wanting a character found where its player left it, which brings a server that saves, and
-  about eleven runs, into milestone 4.
-- Driven by: architecture section 22; D1, D118, D124, D130, D139, D143, D151, D152, D153, D154,
-  D156, D167, D174, D175, D190, D194, D195, D197; milestone 3's record at `40a579d7`; the two
-  reviews of the plan's drafts; the project review of 24 December 2026, twenty-one findings on
-  what milestone 4 builds on; the rows of `docs/plans/milestone-4.md`, section 2; the owner's
-  four answers and two rulings of 24 December 2026.
+  machines, which brings the encrypted transport due; the owner knowing that strangers will join
+  a server, which makes QUIC now no dearer than a backend later; a runnable time that does not
+  move with a scripted pause, which drops the held tick's exception; the dynamic capsule missing
+  criterion 3's bound, which brings the solver's baseline into milestone 4; the owner wanting a
+  character found where its player left it, which brings a server that saves into milestone 4,
+  at least eleven runs and about 25 expected, with where a return joins still to be designed.
+- Driven by: architecture section 22; D1, D118, D121, D124, D130, D131, D139, D143, D151, D152,
+  D153, D154, D156, D167, D174, D175, D190, D194, D195, D197; milestone 3's record at
+  `40a579d7`; the two reviews of the plan's drafts; the project review of 24 December 2026,
+  twenty-one findings on what milestone 4 builds on, and the review of the plan's pass on them;
+  the rows of `docs/plans/milestone-4.md`, section 2; the owner's four answers and three rulings
+  of 24 December 2026.
 - Replaced: D124's "`net`'s policy at milestone 4", by a policy that a boundary crate or the
   game declares and milestone 5 builds. D118's journal that "records the joined players" at its
   checkpoint, by one that records every row a session wrote, with the held joins and the
-  requested regions as before. Nothing of the architecture beyond D198's amendments.
+  requested regions as before. D121's packer that names an entity of a region "only once the
+  reliable channel has delivered that region's `RegionRelevance`", by one that names it from the
+  client's `ClientReady`, a full frame's regions apart. D131's content resync "once per failing
+  frame tick", by one for a region, not asked again until the region has loaded or left the
+  client's relevance. D175's "`Pending` leaves the region out of the fold", by a change kept
+  until its lookup answers and a full frame held until its regions have. Nothing of the
+  architecture beyond D198's amendments.
 ```
 
 ### Verification rows
 
-New rows are appended after row 323, the table's last at `2337c537` and at `9f771d19`. Every
+New rows are appended after row 323, the table's last at `2337c537` and at `2865c66c`. Every
 other row of section 2 changes when its lane merges. The eight gate cells replaced below are of
 rows that milestone 3's record left as they were.
 
@@ -1751,7 +1971,7 @@ rows that milestone 3's record left as they were.
 | Lag compensation's history and the input sample's schema version 2 (section 9.5; D199): `LagCompensationHistory` is a named place with no shape | 5 (with the first system that asks for a past pose) |
 
 --- new row ---
-| A returning player (D118; D199): D118 has a session applier re-claim the entity the game keeps for a player across saves, found by a persistent component of the game's. `SessionApplier::apply` is given a `PlayerId`, an identity for one session, and a `Join` carries a region alone, so nothing a save could hold reaches the applier. Milestone 4 keeps nothing of a player: a leave or a timeout despawns the character, a player key names a seat only while the server holds it, and the server binary writes no save. Open: the saved identity a journaled `Join` carries, a digest of the key and never the key, since a journal and a save are files a host shares; the row the game keeps, and what a leave does with it; the region a return joins in, which the server must know before that row's region is loaded; a row saved while claimed, re-claimed and never doubled; a server binary that saves and starts from its save | 5 (with the first state a player keeps) |
+| A returning player (D118; D199): D118 has a session applier re-claim the entity the game keeps for a player across saves, found by a persistent component of the game's. `SessionApplier::apply` is given a `PlayerId`, an identity for one session, and a `Join` carries a region alone, so nothing a save could hold reaches the applier. Milestone 4 keeps nothing of a player, by the owner's ruling of 24 December 2026: a leave or a timeout despawns the character, a player key names a seat only while the server holds it, and the server binary writes no save. Open: the saved identity a journaled `Join` carries, a digest of the key and never the key, since a journal and a save are files a host shares; the row the game keeps, and what a leave does with it; the region a return joins in, which the server must know before that row's region is loaded; a row saved while claimed, re-claimed and never doubled; a server binary that saves and starts from its save | 5 (with the first state a player keeps) |
 
 --- new row ---
 | A region load that ended is not asked for again while an anchor keeps its region in the ring (D175; D199): the driver ends a region's load on any failure but a refusal by the store's own budget, which it tries again (`crates/app/README.md`, "Streaming"), and the lifecycle asks again only when the region leaves the ring and enters it again. Milestone 4's server ends a join held in such a region and tells its client, and a character beside the region is held at its border. Under thirty-two routes that cover the grid no region leaves the ring, so the region is missing for the session. Open: a retry by the driver for the kinds of failure a second try can change, its interval, and what a player beside the region is told | 5 (before a server runs for longer than a session) |
@@ -1786,17 +2006,21 @@ rows that milestone 3's record left as they were.
 `crates/app/README.md`, `crates/net-host/README.md`, `crates/net-api/README.md`,
 `crates/predict/README.md` and `crates/sim/README.md` each list under "Not in this crate yet"
 what this plan gives a lane. Each sentence changes in that lane's merge and not here. So do the
-texts the project review showed wrong (decision 5.15): `crates/net-host/README.md`'s rule on
-what opens a region to the packer and `crates/net-api/README.md`'s sentence on a lost spawn, in
-`net-facade`'s merge; `crates/sim/README.md`'s `Leave` that is all of the leave for a held join,
-in `journal`'s; `crates/app/README.md`, "Saves and loads", and `ErrorPolicy`'s doc, in
-`save-paths`'; `RegionPolicy`'s doc and `crates/sim/README.md`'s neighbour that is loaded, in
-`net-scene`'s. `crates/presentation/README.md` and `crates/anim/README.md` name the
-interpolation of a remote phase as `lactose-net-host`'s for milestone 4: `net-facade` shapes it
-and `client-bin` shows it. `crates/renderer/README.md` lists a count of the bins that overflowed
-as not built, and its sentence changes in `bin-report`'s merge. So do `tools/xtask/README.md`'s
-texts on the M1's gate: the command table's row, "GPU runs", and the note on what is run by hand
-on the M1.
+texts the project review and the review of its pass showed wrong or short (decisions 5.2 and
+5.15): `crates/net-host/README.md`'s rule on what opens a region to the packer, its full frame's
+regions that count as delivered, its bullet on `ready` and its sentence on what the channel's
+report of a delivery is for, `ClientReady`'s doc in `crates/net-host/src/message.rs`, the
+model's `delivered` and `crates/net-api/README.md`'s sentence on a lost spawn, in `net-facade`'s
+merge; `crates/app/README.md`'s `Client::push`, step 2 of "The client's frame" and "Streaming",
+*The remote client*, in `client-worlds`' merge, on `session-design`'s contract;
+`crates/sim/README.md`'s `Leave` that is all of the leave for a held join, in `journal`'s;
+`crates/app/README.md`, "Saves and loads", and `ErrorPolicy`'s doc, in `save-paths`';
+`RegionPolicy`'s doc and `crates/sim/README.md`'s neighbour that is loaded, in `net-scene`'s.
+`crates/presentation/README.md` and `crates/anim/README.md` name the interpolation of a remote
+phase as `lactose-net-host`'s for milestone 4: `net-facade` shapes it and `client-bin` shows it.
+`crates/renderer/README.md` lists a count of the bins that overflowed as not built, and its
+sentence changes in `bin-report`'s merge. So do `tools/xtask/README.md`'s texts on the M1's
+gate: the command table's row, "GPU runs", and the note on what is run by hand on the M1.
 
 ## 7. The exit
 
@@ -1851,9 +2075,9 @@ Milestone 4 exits when these have happened, in this order.
   D154's addendum of 24 December 2026. It names the hand run that section 3's rule names, and
   gives the tool's change to `bin-report`. Row 202's gate cell is there as it was, so section 6
   replaces it.
-- The coordinator's change to section 22's sentence on overlay records is on main at `9f771d19`
-  and not in this branch's tree. Section 6's counts were run over both files: each OLD once in
-  each, and no NEW in either.
+- The coordinator's change to section 22's sentence on overlay records is on main since
+  `9f771d19` and not in this branch's tree. Section 6's counts were run over both files, main's
+  at `2865c66c`: each OLD once in each, and no NEW in either.
 - That `bin-report` is six runs. `crates/renderer/README.md` prices the report at a counter and
   a word. Nobody has written the atomic add in the binning's stage, and what it asks of each
   backend's barriers is `reviewer-gpu`'s to find. The tool's change was read in
@@ -1875,13 +2099,29 @@ Milestone 4 exits when these have happened, in this order.
 - The project review's probes were not run again, and its pass through this plan built nothing.
   Findings 1 to 6, 8 to 10 and 12 to 19 were read against the lines they name, in this tree.
   Findings 20 and 21 were read through the lines the review quotes from
-  `crates/net-api/src/staged.rs` and `crates/predict/src`. Finding 11 and lane `client-fold` are
-  the coordinator's, and neither was read.
-- A join's time with the readiness round trip in it. The 0.1 s is arithmetic on the link, a
-  bot's six ticks are this plan's bound, and a whole client's load of its regions at a join has
-  no figure. `net-pack`'s first figure and `net-solo`'s ten joins read them. Whether every
-  region of a join's relevance gates its frame is `net-facade`'s to confirm against the wire it
-  shapes.
+  `crates/net-api/src/staged.rs` and `crates/predict/src`. Finding 11 is the coordinator's and
+  was not read. Lane `client-fold`'s merge was read on main at `2865c66c`, in the documents it
+  changed and in the fold of `crates/app/src/client.rs`, and not in its tests.
+- That a client can hold a full frame as decision 5.2 has it. The review of the project review's
+  pass ran no probe, and neither did the answer to it. The sequence was read against
+  `crates/net-host/README.md`, `crates/net-api/README.md` and `crates/net-api/src/staged.rs`,
+  the models in `crates/net-host/tests/common/mod.rs`, `crates/predict/README.md`'s
+  "Reconciliation", and `Client::push` and the fold in `crates/app/src/client.rs` on main at
+  `2865c66c`. Not shown: that the prediction world takes a full frame popped late by a load as
+  it takes one late by its flight; what the frames kept behind a held frame cost the step that
+  pops them; that a store's lookup always answers, which the limit stands in for; that a client
+  keeps a loaded region's content resident across a resync, which is row 292's to decide; how a
+  client knows that a region that failed holds its own character, which is `session-design`'s to
+  state.
+- A join's time. A bot's 0.9 s and 1.6 s are arithmetic on the link and the two budgets. A whole
+  client's load of a join's regions follows its frame and has no figure: the record's 24.2 ms is
+  one region's collision. `client-worlds` records the hold and `net-solo`'s ten joins read it,
+  both after `lactose-net-host` freezes, so the notice that would shorten it is an addition
+  after the freeze.
+- What a resync costs a player with `ready` cleared: the character stands for about the frame's
+  flight and a round trip. `client-worlds` records the distance. Nothing shows it yet.
+- That a client told its seat was taken hears it. The reason travels unacknowledged, and
+  decision 5.8 says what follows when none arrives.
 - That `net-scene`'s mover can ask whether a region is loaded. `World::region_mode` answers a
   system that takes the world whole, and no per-entity parameter does
   (`crates/ecs/src/param.rs`). Whether the border rule costs the mover its parallel form is the
@@ -1891,8 +2131,6 @@ Milestone 4 exits when these have happened, in this order.
 - The size of `walkers`' cooked packs as a nightly artifact beside the journal, and what a
   segment a second, each an atomic replace with its syncs on the IO pool, costs beside a
   measured tick. `net-32` runs with the journal on and would show the second.
-- What the owner says to a character that is removed when its player leaves. The coordinator
-  asks (section 9).
 - Where macOS runs a swarm at utility class beside the server, and what that costs the tick. No
   figure exists for a bot, for the packer or for the session's step. The review's probe is a C
   model on a loaded machine. `net-32` prints the two figures that void a run; whether a run
@@ -1956,15 +2194,17 @@ Milestone 4 exits when these have happened, in this order.
   D195's addendum of 24 December 2026 and D194's sentence on lights. D1, D124 and D167 were read
   at their entries, and the other entries cited at the lines that name milestone 4. For the
   project review's pass D118 was read whole, and on main at `9f771d19` D154's and D194's addenda
-  of 24 December 2026.
+  of 24 December 2026. For the answer to that pass's review, D121's note on its implementation,
+  D131's bullet on a client's resync and D175's on the remote client were read at the sentences
+  D199 replaces, in this tree and on main at `2865c66c`.
 - The sizes of section 3 are floors by the plan's rule. `net-facade` is the widest facade the
   project has asked for, and `net-pack` the lane most likely to pass ten.
 
 ## 9. The owner's answers
 
-The owner answered six questions on 24 December 2026, through the coordinator, and took the
+The owner answered seven questions on 24 December 2026, through the coordinator, and took the
 recommended option in each. Four were on the third draft. Two came after the check against
-milestone 3's record.
+milestone 3's record, and one after the project review's pass.
 
 | Question | The owner's answer | What it settles |
 |---|---|---|
@@ -1974,19 +2214,29 @@ milestone 3's record.
 | The plan's size | "The full plan" | Section 3. `predict-claims`, `server-regions` and `save-paths` stay. The owner was told the floor of 171 runs and about 390 expected |
 | The M1's gate | "Keep only KosmicKrisp" | Decision 5.12 and section 3's rules. MoltenVK leaves the M1's gate and KosmicKrisp stays. No lane is built for a `VkDevice` lost under MoltenVK, and that loss is first tested on a PC at milestone 5. The Vulkan step is run under MoltenVK by hand before the merge of a lane that changes a pass |
 | `bin-report` | "Include it" | Decision 5.12. The lane is built, its six runs inside the floor, which was then 177 |
+| A player who leaves | "Start fresh" | Decision 5.8. A leave or a timeout removes the character, a player who comes back starts as a new character where a new player starts, and a restart of the server is a new world. A reconnect inside the timeout keeps the character, which the question said. Keeping a character is milestone 5's, with the first state a player keeps |
 
-The first three were this plan's questions and are kept below as it wrote them. The other
-three were put by the coordinator: the fourth on the three lanes section 3 names as on no
-criterion's chain, the fifth at step 8 of milestone 3's exit, the sixth on this plan's
-recommendation in decision 5.12. Their words are the coordinator's and are not in this plan.
+The first three were this plan's questions and are kept below as it wrote them. The other four
+were put by the coordinator: the fourth on the three lanes section 3 names as on no criterion's
+chain, the fifth at step 8 of milestone 3's exit, the sixth on this plan's recommendation in
+decision 5.12, the seventh on decision 5.8's sentence. Their words are the coordinator's. Those
+of the seventh are given below as the coordinator reported them, and the others' are not in this
+plan.
 
-**To be put to the owner.** The project review's pass changed one thing a player sees, and the
-owner has not been asked. The sentence is decision 5.8's: "When a player leaves, or drops for
-longer than the timeout, their character is removed from the world, and when they come back they
-start again as a new character, where a new player starts." The option beside it is a character
-found where its player left it, at about eleven runs more, and decision 5.8 and section 6 say
-what that changes. The owner is also to be told the floor: 179 runs where they were told 177,
-with the expected count still about 410.
+**The ruling on a player who leaves.** The project review's pass changed one thing a player
+sees, and the owner was asked: "When a player leaves the server, or loses connection for too
+long, what should happen to their character?" The owner chose "Start fresh (Recommended)", which
+the question described so: "The character is removed from the world. When the player comes back,
+they get a new character at the starting point. Restarting the server also starts a new world.
+Keeping characters would be planned for milestone 5, when players may have something worth
+keeping." The question also said that someone who reconnects quickly gets the same character
+back, so decision 5.8's reconnect inside the timeout is something the owner was told. The option
+beside it was a character found where its player left it. The owner was told its price as about
+eleven runs beside about 410 expected for the plan. Eleven is a floor: the option is at least
+eleven runs on the floor of 179 and about 25 expected, with where a return joins still to be
+designed (decision 5.8). The coordinator corrects the figure in words, and the ruling stands on
+what the option is. The owner was also told the floor in text: 179 runs where they had been told
+177, with the expected count still about 410.
 
 **Told, and not ruled on.** Before the questions the coordinator told the owner, in text, that
 the server's speed is read on the M1 alone, with its x86-64 half "not measured yet" and
