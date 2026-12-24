@@ -317,7 +317,7 @@ impl core::fmt::Debug for InterpolationWriter {
 /// schedule holds one and samples every frame. Cloneable; any number of threads may
 /// sample at once without waiting on one another, and no sample allocates. A sample of a
 /// slot the writer is writing retries until the write ends: a write stores at most the
-/// slot's 64 state words and its count, but a network thread preempted inside one stalls
+/// slot's 72 state words and its count, but a network thread preempted inside one stalls
 /// the samples of that slot for as long as it is preempted.
 #[derive(Clone)]
 pub struct InterpolationReader {

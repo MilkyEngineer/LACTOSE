@@ -272,8 +272,8 @@ fn a_batch_is_the_sample_of_each_slot() {
     assert_eq!(batch[4], RemoteSample::MISSING);
     assert_eq!(reader.retried_reads(), 0, "no write overlapped a read on this thread");
     assert!(
-        reader.bytes() >= 8 * STATES_PER_SLOT * 8 * 8,
-        "eight slots of eight states of eight words"
+        reader.bytes() >= 8 * STATES_PER_SLOT * 9 * 8,
+        "eight slots of eight states of nine words"
     );
 }
 
@@ -291,16 +291,23 @@ fn checked(counter: u64) -> ReceivedState {
         teleported: Tick(0),
         position: Vec3::new(Scalar::from_i64(c), word(7), word(13)),
         rotation: Quat::new(word(17), word(19), word(23), word(29)),
-        phase: ReceivedPhase::NONE,
+        phase: ReceivedPhase { of: part(counter, 31), phase: part(counter, 37) },
     }
 }
 
-/// Whether a held sample is exactly one pushed state.
+/// A word of the phase at `counter`.
+fn part(counter: u64, k: u64) -> u32 {
+    u32::try_from(counter.wrapping_mul(k) % 1_000_003).expect("below 2^32")
+}
+
+/// Whether a held sample is exactly one pushed state, its phase word included.
 fn is_pushed(sample: &RemoteSample) -> bool {
     let counter = sample.position.x.to_i64();
     let Ok(counter) = u64::try_from(counter) else { return false };
     let state = checked(counter);
-    sample.position == state.position && sample.rotation == state.rotation
+    sample.position == state.position
+        && sample.rotation == state.rotation
+        && sample.phase == state.phase
 }
 
 /// One writer pushing `pushes` states round four slots, reallocating one every
