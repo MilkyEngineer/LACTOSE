@@ -192,7 +192,7 @@ base = [
   "lactose-asset", "lactose-input", "lactose-input-host", "lactose-sim", "lactose-net-api",
   "lactose-net-host", "lactose-persist", "lactose-xtask", "lactose-rhi-api",
   "lactose-platform", "lactose-render-graph", "lactose-rhi-null", "lactose-rhi-vulkan",
-  "lactose-rhi-metal",
+  "lactose-rhi-metal", "lactose-net",
 ]
 physics = [
   "lactose-physics-api", "lactose-physics-rapier", "lactose-anim", "lactose-predict",
