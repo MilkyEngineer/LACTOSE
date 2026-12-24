@@ -1,5 +1,5 @@
 //! The contract between the SOUR mode runner and a simulation test (architecture section
-//! 8.3): environment schema version 1, record format version 2.
+//! 8.3): environment schema version 1, record format version 3.
 //!
 //! This module depends on nothing but `std` and on nothing else in this crate, so that it can
 //! move unchanged into the library the harness test crate will depend on; `README.md` records
@@ -25,12 +25,22 @@
 //! that does not parse is an error. A test must fail on that error and never fall back to
 //! the production configuration, or a mode would pass without having run.
 //!
+//! # Which tests a mode runs
+//!
+//! Opening a session under the runner writes a `reader` line that names the test, from
+//! nextest's own variables `NEXTEST_BINARY_ID` and `NEXTEST_TEST_NAME`. A session is the only
+//! way to the configuration, so a test that opened none is the same program under every
+//! configuration, and the runner launches it once, with the baseline. Without nextest's
+//! variables a session that has a hash file is an error: the runner could not tell the test
+//! from one that reads nothing.
+//!
 //! # Records
 //!
 //! The hash file is lines of tab-separated fields; the first field says what the line is.
 //!
 //! | Line | Fields after the first |
 //! |---|---|
+//! | `reader` | the nextest binary ID and test name of a test that opened a session |
 //! | `applied` | test name, then workers, layout and chaos in the spelling of the variables above |
 //! | `hash` | test name, tick, world hash as sixteen lowercase hexadecimal digits |
 //!
@@ -72,7 +82,7 @@ use std::path::{Path, PathBuf};
 /// The version of the environment schema.
 pub const SCHEMA_VERSION: u32 = 1;
 /// The version of the record format.
-pub const RECORD_VERSION: u32 = 2;
+pub const RECORD_VERSION: u32 = 3;
 
 /// Names the schema version; its presence means the test runs under the runner.
 pub const ENV_SCHEMA: &str = "LACTOSE_SOUR_SCHEMA";
@@ -86,6 +96,10 @@ pub const ENV_CHAOS: &str = "LACTOSE_SOUR_CHAOS";
 pub const ENV_HASH_FILE: &str = "LACTOSE_SOUR_HASH_FILE";
 /// Names the directory execution logs are written into.
 pub const ENV_LOG_DIR: &str = "LACTOSE_SOUR_LOG_DIR";
+/// nextest's name for the test binary it runs, which it sets itself.
+pub const ENV_BINARY_ID: &str = "NEXTEST_BINARY_ID";
+/// nextest's name for the test inside that binary, which it sets itself.
+pub const ENV_TEST_NAME: &str = "NEXTEST_TEST_NAME";
 
 /// A violation of the protocol: a malformed variable, record or file.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -212,12 +226,14 @@ pub struct Session {
 }
 
 impl Session {
-    /// Reads the session from the process environment. Outside the runner this is the
-    /// production configuration with nothing recorded, so a simulation test also runs under
-    /// a plain `cargo nextest run`.
+    /// Reads the session from the process environment and names the test to the runner as one
+    /// that reads its configuration. Outside the runner this is the production configuration
+    /// with nothing recorded, so a simulation test also runs under a plain
+    /// `cargo nextest run`.
     ///
     /// # Errors
-    /// If the runner's variables are present but malformed or of another schema version.
+    /// If the runner's variables are present but malformed or of another schema version, if
+    /// nextest's are missing beside a hash file, or if that file cannot be written.
     #[expect(
         clippy::disallowed_methods,
         reason = "the runner passes the mode in the environment and collects hashes in a file (architecture section 8.3)"
@@ -246,11 +262,38 @@ impl Session {
         };
         let (workers, layout, chaos) =
             (required(ENV_WORKERS)?, required(ENV_LAYOUT)?, required(ENV_CHAOS)?);
-        Ok(Self {
+        let session = Self {
             config: RunConfig::from_fields(&workers, &layout, &chaos)?,
             hash_file: lookup(ENV_HASH_FILE).map(PathBuf::from),
             log_dir: lookup(ENV_LOG_DIR).map(PathBuf::from),
-        })
+        };
+        if let Some(mut file) = session.open_hash_file()? {
+            let named = |name: &str| {
+                lookup(name).ok_or_else(|| {
+                    ProtocolError(format!(
+                        "{ENV_HASH_FILE} is set but {name} is not, so the runner cannot be told \
+                         that this test reads its configuration; launch it through nextest"
+                    ))
+                })
+            };
+            let test = TestId { binary: named(ENV_BINARY_ID)?, name: named(ENV_TEST_NAME)? };
+            check_test_name(&test.binary)?;
+            check_test_name(&test.name)?;
+            append(&mut file, &Line::Reader(test))?;
+        }
+        Ok(session)
+    }
+
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the runner passes the mode in the environment and collects hashes in a file (architecture section 8.3)"
+    )]
+    fn open_hash_file(&self) -> Result<Option<File>, ProtocolError> {
+        let Some(path) = &self.hash_file else {
+            return Ok(None);
+        };
+        let opened = OpenOptions::new().create(true).append(true).open(path);
+        opened.map(Some).map_err(|e| ProtocolError(format!("{}: {e}", path.display())))
     }
 
     /// The configuration to build the world and the executor with.
@@ -268,23 +311,9 @@ impl Session {
     ///
     /// # Errors
     /// If the name contains a tab or a line break, or the hash file cannot be written.
-    #[expect(
-        clippy::disallowed_types,
-        reason = "the runner passes the mode in the environment and collects hashes in a file (architecture section 8.3)"
-    )]
     pub fn recorder(&self, test: &str, applied: &RunConfig) -> Result<Recorder, ProtocolError> {
         check_test_name(test)?;
-        let file = match &self.hash_file {
-            None => None,
-            Some(path) => Some(
-                OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(path)
-                    .map_err(|e| ProtocolError(format!("{}: {e}", path.display())))?,
-            ),
-        };
-        let mut recorder = Recorder { test: test.to_owned(), file };
+        let mut recorder = Recorder { test: test.to_owned(), file: self.open_hash_file()? };
         recorder.write(&Line::Applied { test: test.to_owned(), config: *applied })?;
         Ok(recorder)
     }
@@ -367,13 +396,27 @@ impl Recorder {
     }
 
     fn write(&mut self, line: &Line) -> Result<(), ProtocolError> {
-        let Some(file) = &mut self.file else {
-            return Ok(());
-        };
-        // One write per line: appends from concurrent test processes must not interleave.
-        file.write_all(format!("{line}\n").as_bytes())
-            .map_err(|e| ProtocolError(format!("cannot append a record: {e}")))
+        self.file.as_mut().map_or(Ok(()), |file| append(file, line))
     }
+}
+
+/// Appends one line in one write: appends from concurrent test processes must not interleave.
+#[expect(
+    clippy::disallowed_types,
+    reason = "the runner passes the mode in the environment and collects hashes in a file (architecture section 8.3)"
+)]
+fn append(file: &mut File, line: &Line) -> Result<(), ProtocolError> {
+    file.write_all(format!("{line}\n").as_bytes())
+        .map_err(|e| ProtocolError(format!("cannot append a record: {e}")))
+}
+
+/// A test as nextest names it, which is not the name it records under.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct TestId {
+    /// The binary ID, such as `lactose-sim::integration`.
+    pub binary: String,
+    /// The path of the test inside the binary.
+    pub name: String,
 }
 
 /// One world hash.
@@ -392,6 +435,8 @@ pub struct Record {
 /// One line of a hash file.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Line {
+    /// A test that opened a session, and so may do something else under each configuration.
+    Reader(TestId),
     /// The configuration a test says it applied.
     Applied {
         /// The test.
@@ -406,6 +451,7 @@ pub enum Line {
 impl fmt::Display for Line {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Reader(test) => write!(f, "reader\t{}\t{}", test.binary, test.name),
             Self::Applied { test, config } => {
                 let [workers, layout, chaos] = config.fields();
                 write!(f, "applied\t{test}\t{workers}\t{layout}\t{chaos}")
@@ -420,7 +466,7 @@ impl fmt::Display for Line {
 /// Parses the text of a hash file. Blank lines and `#` comments are skipped.
 ///
 /// # Errors
-/// If a line is neither kind of record. The message names the line.
+/// If a line is no kind of record. The message names the line.
 pub fn parse_lines(text: &str) -> Result<Vec<Line>, ProtocolError> {
     let mut lines = Vec::new();
     for (index, line) in text.lines().enumerate() {
@@ -429,6 +475,11 @@ pub fn parse_lines(text: &str) -> Result<Vec<Line>, ProtocolError> {
         }
         let fields: Vec<&str> = line.split('\t').collect();
         let parsed = match fields[..] {
+            ["reader", binary, name]
+                if check_test_name(binary).is_ok() && check_test_name(name).is_ok() =>
+            {
+                Some(Line::Reader(TestId { binary: binary.to_owned(), name: name.to_owned() }))
+            }
             ["applied", test, workers, layout, chaos] if check_test_name(test).is_ok() => {
                 RunConfig::from_fields(workers, layout, chaos)
                     .ok()
@@ -562,6 +613,8 @@ mod tests {
             (ENV_LAYOUT, "production"),
             (ENV_CHAOS, "7"),
             (ENV_HASH_FILE, path.to_str().unwrap()),
+            (ENV_BINARY_ID, "game-sim::sour"),
+            (ENV_TEST_NAME, "falls"),
         ])
         .unwrap();
         assert_eq!(session.config().chaos_seed, Some(7));
@@ -581,22 +634,53 @@ mod tests {
         let text = fs::read_to_string(&path).unwrap();
         assert_eq!(
             text,
-            "applied\tgame_sim::falling\t2\trows:7:9\toff\n\
+            "reader\tgame-sim::sour\tfalls\n\
+             applied\tgame_sim::falling\t2\trows:7:9\toff\n\
              applied\tgame_sim::rolling\tdefault\tproduction\t7\n\
              hash\tgame_sim::falling\t0\t00000000deadbeef\n\
              hash\tgame_sim::rolling\t0\tffffffffffffffff\n\
              hash\tgame_sim::falling\t1\t0000000000000000\n"
         );
         let lines = parse_lines(&format!("# a comment\n\n{text}")).unwrap();
-        assert_eq!(lines.len(), 5);
+        assert_eq!(lines.len(), 6);
+        let reader = TestId { binary: "game-sim::sour".to_owned(), name: "falls".to_owned() };
+        assert_eq!(lines[0], Line::Reader(reader));
         assert_eq!(
-            lines[0],
+            lines[1],
             Line::Applied { test: "game_sim::falling".to_owned(), config: applied }
         );
         assert_eq!(
-            lines[3],
+            lines[4],
             Line::Hash(Record { test: "game_sim::rolling".to_owned(), tick: 0, hash: u64::MAX })
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the runner passes the mode in the environment and collects hashes in a file (architecture section 8.3)"
+    )]
+    fn a_session_names_its_test_to_the_runner_or_is_an_error() {
+        let dir = scratch("reader");
+        let path = dir.join("hashes.tsv");
+        let good = [
+            (ENV_SCHEMA, "1"),
+            (ENV_WORKERS, "4"),
+            (ENV_LAYOUT, "production"),
+            (ENV_CHAOS, "off"),
+            (ENV_HASH_FILE, path.to_str().unwrap()),
+            (ENV_BINARY_ID, "sim::sour"),
+            (ENV_TEST_NAME, "a::b"),
+        ];
+        // A test that reads its configuration and records nothing is named as one that records.
+        session(&good).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "reader\tsim::sour\ta::b\n");
+        for missing in [ENV_BINARY_ID, ENV_TEST_NAME] {
+            let vars: Vec<_> = good.iter().copied().filter(|(n, _)| *n != missing).collect();
+            let message = session(&vars).unwrap_err().to_string();
+            assert!(message.contains(missing), "{message}");
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -617,6 +701,9 @@ mod tests {
             "applied\tt\t0\tproduction\toff",
             "applied\tt\t4\trows:7\toff",
             "launched\tt\t4\tproduction\toff",
+            "reader\tb",
+            "reader\tb\t",
+            "reader\tb\tt\textra",
         ] {
             let message = parse_lines(&format!("# header\n{text}\n")).unwrap_err().to_string();
             assert!(message.starts_with("line 2 "), "{message}");

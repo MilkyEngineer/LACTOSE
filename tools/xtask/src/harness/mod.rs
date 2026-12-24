@@ -9,6 +9,12 @@
 //! binary, `cargo nextest run` over the packages listed in the policy file) and reads what
 //! the tests recorded, so [`run`] is tested here with an in-process launcher.
 //!
+//! The first launch runs every test. A test's only way to its configuration is a session, and
+//! a test that opens one says so in the hash file, so one that did not would run the same
+//! program again under every other configuration: the launches after the first run the
+//! [readers](Outcome::readers) alone. Nothing lists them by hand, and a test that starts to
+//! read its configuration is among them in the run in which it does.
+//!
 //! Besides the hashes, the runner checks two things each test owes it: the configuration the
 //! test says it applied must be the one the run was launched with, and a test under a chaos
 //! seed must have left its execution log.
@@ -43,7 +49,7 @@ use std::path::{Path, PathBuf};
 use crate::workspace::Workspace;
 use crate::{Finding, POLICY_FILE};
 use protocol::{
-    Capacity, ENV_HASH_FILE, ENV_LOG_DIR, Layout, Line, RECORD_VERSION, Record, RunConfig,
+    Capacity, ENV_HASH_FILE, ENV_LOG_DIR, Layout, Line, RECORD_VERSION, Record, RunConfig, TestId,
     execution_log_path, parse_lines,
 };
 
@@ -365,6 +371,8 @@ pub type Hashes = BTreeMap<(String, u32), u64>;
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 struct Recorded {
     hashes: Hashes,
+    /// Every test that opened a session.
+    readers: BTreeSet<TestId>,
     /// Every configuration each test said it applied.
     applied: BTreeMap<String, BTreeSet<RunConfig>>,
 }
@@ -376,6 +384,9 @@ fn collect(lines: Vec<Line>, path: &str, findings: &mut Vec<Finding>) -> Recorde
     let mut recorded = Recorded::default();
     for line in lines {
         match line {
+            Line::Reader(test) => {
+                recorded.readers.insert(test);
+            }
             Line::Applied { test, config } => {
                 recorded.applied.entry(test).or_default().insert(config);
             }
@@ -493,9 +504,25 @@ impl Dirs {
     }
 }
 
-/// Launches the simulation tests once with the given environment variables set, and reports
-/// whether the launch itself succeeded (for `cargo nextest run`, whether every test passed).
-pub type Launcher<'a> = dyn FnMut(&[(&'static str, String)]) -> Result<(), String> + 'a;
+/// Launches the simulation tests once, or only those given, with the given environment
+/// variables set, and reports whether the launch itself succeeded (for `cargo nextest run`,
+/// whether every test passed).
+pub type Launcher<'a> =
+    dyn FnMut(Option<&BTreeSet<TestId>>, &[(&'static str, String)]) -> Result<(), String> + 'a;
+
+/// The nextest filterset that selects exactly `tests`.
+#[must_use]
+pub fn filterset(tests: &BTreeSet<TestId>) -> String {
+    let mut binaries: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for test in tests {
+        binaries.entry(&test.binary).or_default().push(format!("test(={})", test.name));
+    }
+    let binaries: Vec<String> = binaries
+        .iter()
+        .map(|(binary, tests)| format!("(binary_id(={binary}) & ({}))", tests.join(" | ")))
+        .collect();
+    binaries.join(" | ")
+}
 
 /// What [`run`] did.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
@@ -506,6 +533,10 @@ pub struct Outcome {
     pub launches: usize,
     /// The hashes of the first reference run, which is the baseline of every mode.
     pub baseline: Option<Hashes>,
+    /// The tests that read their configuration in the first run, which the later ones launched
+    /// alone. Empty if that run failed, for it may not have reached every test: each later run
+    /// then launched them all.
+    pub readers: BTreeSet<TestId>,
 }
 
 /// One finished run of a variant.
@@ -607,8 +638,11 @@ fn launch_variant(
     let mut vars = variant.config.to_vars();
     vars.push((ENV_HASH_FILE, hash_path.to_string_lossy().into_owned()));
     vars.push((ENV_LOG_DIR, log_dir.to_string_lossy().into_owned()));
+    let first = outcome.launches == 0;
     outcome.launches += 1;
-    if let Err(e) = launch(&vars) {
+    let only = (!outcome.readers.is_empty()).then_some(&outcome.readers);
+    let launched = launch(only, &vars);
+    if let Err(e) = &launched {
         outcome.findings.push(Finding::new(
             dirs.shown(dir),
             format!("the tests failed under `{}` ({e})", variant.label),
@@ -630,6 +664,24 @@ fn launch_variant(
             return run;
         }
     };
+
+    if launched.is_ok() {
+        if first {
+            outcome.readers = recorded.readers;
+        } else {
+            // A reader need not record, so `compare` would not miss it.
+            for test in outcome.readers.difference(&recorded.readers) {
+                outcome.findings.push(Finding::new(
+                    &hash_file,
+                    format!(
+                        "test `{}` of `{}` read its configuration in the first run and not \
+                         under `{}`, so this configuration was not tried on it",
+                        test.name, test.binary, variant.label
+                    ),
+                ));
+            }
+        }
+    }
 
     let tests: BTreeSet<&str> = recorded.hashes.keys().map(|(test, _)| test.as_str()).collect();
     for test in tests {
@@ -667,9 +719,10 @@ fn launch_variant(
     run
 }
 
-/// Launches one named stand-in test with the given variables; see [`self_test`].
-pub type StandInLauncher<'a> =
-    dyn FnMut(&str, &[(&'static str, String)]) -> Result<(), String> + 'a;
+/// Launches one named stand-in test, or the tests given, which are then that one, with the
+/// given variables; see [`self_test`].
+pub type StandInLauncher<'a> = dyn FnMut(&str, Option<&BTreeSet<TestId>>, &[(&'static str, String)]) -> Result<(), String>
+    + 'a;
 
 /// What the runner must report for one flawed stand-in, run under one mode.
 struct Expectation {
@@ -702,7 +755,7 @@ pub fn self_test(dirs: &Dirs, launch: &mut StandInLauncher<'_>) -> Vec<Finding> 
 
     let sound = under(test_name(Flaw::None));
     let plans = plan(&matrix, &Selection::Nightly).unwrap_or_default();
-    let outcome = run(&plans, &sound, &mut |vars| launch(test_name(Flaw::None), vars));
+    let outcome = run(&plans, &sound, &mut |only, vars| launch(test_name(Flaw::None), only, vars));
     let recorded = outcome.baseline.as_ref().map_or(0, BTreeMap::len);
     if recorded != TICKS as usize {
         findings.push(Finding::new(
@@ -773,7 +826,7 @@ pub fn self_test(dirs: &Dirs, launch: &mut StandInLauncher<'_>) -> Vec<Finding> 
         let here = under(name);
         let selection = Selection::Modes(vec![expected.mode.to_owned()]);
         let plans = plan(&matrix, &selection).unwrap_or_default();
-        let outcome = run(&plans, &here, &mut |vars| launch(name, vars));
+        let outcome = run(&plans, &here, &mut |only, vars| launch(name, only, vars));
         let caught = outcome.findings.len() == expected.findings
             && outcome.findings.iter().all(|f| f.message.contains(&expected.needle));
         if !caught {
@@ -823,7 +876,7 @@ fn kept_logs(dir: &Path) -> Vec<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::protocol::Session;
+    use super::protocol::{ENV_BINARY_ID, ENV_TEST_NAME, Session};
     use super::stand_in::{Flaw, STAND_INS};
     use super::*;
     use crate::workspace::fixture::{package, workspace};
@@ -846,15 +899,25 @@ mod tests {
         }
     }
 
-    fn session(vars: &[(&'static str, String)]) -> Result<Session, String> {
-        let lookup = |name: &str| vars.iter().find(|(n, _)| *n == name).map(|(_, v)| v.clone());
+    /// The session of `test` as nextest would name it to its process.
+    fn session(test: &str, vars: &[(&'static str, String)]) -> Result<Session, String> {
+        let lookup = |name: &str| match name {
+            ENV_BINARY_ID => Some("stand-ins".to_owned()),
+            ENV_TEST_NAME => Some(test.to_owned()),
+            _ => vars.iter().find(|(n, _)| *n == name).map(|(_, v)| v.clone()),
+        };
         Session::from_vars(&lookup).map_err(|e| e.to_string())
+    }
+
+    fn readers(tests: &[&str]) -> BTreeSet<TestId> {
+        let id = |test: &&str| TestId { binary: "stand-ins".to_owned(), name: (*test).to_owned() };
+        tests.iter().map(id).collect()
     }
 
     /// Runs a stand-in in this process, as a test process would after reading its
     /// environment.
     fn simulate(test: &str, flaw: Flaw, vars: &[(&'static str, String)]) -> Result<(), String> {
-        stand_in::run(&session(vars)?, test, flaw).map_err(|e| e.to_string())
+        stand_in::run(&session(test, vars)?, test, flaw).map_err(|e| e.to_string())
     }
 
     /// What `tests/harness_stand_in.rs` does: the stand-in the test name stands for.
@@ -994,7 +1057,7 @@ mod tests {
         let linux = emit(&hashes(&[("a", 0, 1), ("a", 1, 2)]));
         assert_eq!(
             linux,
-            "# lactose-sour-hashes 2\nhash\ta\t0\t0000000000000001\nhash\ta\t1\t0000000000000002\n"
+            "# lactose-sour-hashes 3\nhash\ta\t0\t0000000000000001\nhash\ta\t1\t0000000000000002\n"
         );
         assert_eq!(compare_files("linux", &linux, "macos", &linux), Ok(vec![]));
 
@@ -1054,7 +1117,7 @@ mod tests {
         let scratch = Scratch::new("sound");
         let matrix = matrix();
         let plans = plan(&matrix, &Selection::Nightly).unwrap();
-        let outcome = run(&plans, &scratch.0, &mut |vars| simulate("sim", Flaw::None, vars));
+        let outcome = run(&plans, &scratch.0, &mut |_, vars| simulate("sim", Flaw::None, vars));
         assert_eq!(outcome.findings, []);
         // Ten launches: the baseline once, one-worker, the fresh repeat, four layouts and
         // three chaos seeds. Architecture mode reuses the baseline.
@@ -1081,7 +1144,7 @@ mod tests {
         for (flaw, selection, mode, count) in cases {
             let scratch = Scratch::new(mode);
             let plans = plan(&matrix, &selection).unwrap();
-            let outcome = run(&plans, &scratch.0, &mut |vars| simulate("sim", flaw, vars));
+            let outcome = run(&plans, &scratch.0, &mut |_, vars| simulate("sim", flaw, vars));
             let found = lines(&outcome.findings);
             assert_eq!(found.len(), count, "{flaw:?}: {found:#?}");
             let start = format!("target/sour/{mode}/");
@@ -1100,8 +1163,8 @@ mod tests {
         let matrix = matrix();
         let plans = plan(&matrix, &only("chaos")).unwrap();
         // Diverges under seed 2 only.
-        let outcome = run(&plans, &scratch.0, &mut |vars| {
-            let seed = session(vars)?.config().chaos_seed;
+        let outcome = run(&plans, &scratch.0, &mut |_, vars| {
+            let seed = session("sim::t", vars)?.config().chaos_seed;
             simulate("sim::t", if seed == Some(2) { Flaw::StealOrder } else { Flaw::None }, vars)
         });
         assert_eq!(outcome.findings.len(), 1, "{:#?}", outcome.findings);
@@ -1117,7 +1180,7 @@ mod tests {
         let scratch = Scratch::new("chaos-no-log");
         let matrix = matrix();
         let plans = plan(&matrix, &only("chaos")).unwrap();
-        let outcome = run(&plans, &scratch.0, &mut |vars| {
+        let outcome = run(&plans, &scratch.0, &mut |_, vars| {
             simulate("sim", Flaw::None, vars)?;
             let log_dir = &vars.iter().find(|(n, _)| *n == ENV_LOG_DIR).unwrap().1;
             fs::remove_dir_all(log_dir).map_err(|e| e.to_string())
@@ -1137,8 +1200,9 @@ mod tests {
         let scratch = Scratch::new("ignored");
         let matrix = matrix();
         let plans = plan(&matrix, &only("workers")).unwrap();
-        let outcome =
-            run(&plans, &scratch.0, &mut |vars| simulate("sim", Flaw::IgnoresConfiguration, vars));
+        let outcome = run(&plans, &scratch.0, &mut |_, vars| {
+            simulate("sim", Flaw::IgnoresConfiguration, vars)
+        });
         assert_eq!(
             lines(&outcome.findings),
             [
@@ -1148,7 +1212,7 @@ mod tests {
         );
 
         // Hashes with no `applied` line at all, as a version 1 recorder would have written.
-        let outcome = run(&plans, &scratch.0, &mut |vars| {
+        let outcome = run(&plans, &scratch.0, &mut |_, vars| {
             let file = &vars.iter().find(|(n, _)| *n == ENV_HASH_FILE).unwrap().1;
             fs::write(file, "hash\tsim\t0\t0000000000000001\n").map_err(|e| e.to_string())
         });
@@ -1163,7 +1227,7 @@ mod tests {
         let matrix = matrix();
         let plans = plan(&matrix, &only("workers")).unwrap();
 
-        let outcome = run(&plans, &scratch.0, &mut |_| Ok(()));
+        let outcome = run(&plans, &scratch.0, &mut |_, _| Ok(()));
         assert_eq!(
             lines(&outcome.findings),
             ["target/sour/workers/baseline/hashes.tsv: workers mode recorded no hashes, so it \
@@ -1171,7 +1235,7 @@ mod tests {
               tools/xtask/src/harness/protocol.rs"]
         );
 
-        let outcome = run(&plans, &scratch.0, &mut |vars| {
+        let outcome = run(&plans, &scratch.0, &mut |_, vars| {
             simulate("sim", Flaw::None, vars)?;
             Err("exit status 100".to_owned())
         });
@@ -1183,12 +1247,12 @@ mod tests {
             ]
         );
 
-        let outcome = run(&plans, &scratch.0, &mut |vars| {
+        let outcome = run(&plans, &scratch.0, &mut |_, vars| {
             let file = &vars.iter().find(|(n, _)| *n == ENV_HASH_FILE).unwrap().1;
             fs::write(file, "not a record\n").map_err(|e| e.to_string())
         });
         assert!(lines(&outcome.findings)[0].starts_with(
-            "target/sour/workers/baseline/hashes.tsv: line 1 is not a version 2 record"
+            "target/sour/workers/baseline/hashes.tsv: line 1 is not a version 3 record"
         ));
     }
 
@@ -1198,19 +1262,96 @@ mod tests {
         let matrix = matrix();
         let plans = plan(&matrix, &only("workers")).unwrap();
         for _ in 0..2 {
-            let outcome = run(&plans, &scratch.0, &mut |vars| simulate("sim", Flaw::None, vars));
+            let outcome = run(&plans, &scratch.0, &mut |_, vars| simulate("sim", Flaw::None, vars));
             assert_eq!(outcome.findings, []);
         }
         let text = fs::read_to_string(scratch.0.out.join("workers/baseline/hashes.tsv")).unwrap();
-        // One `applied` line and one hash per tick.
-        assert_eq!(text.lines().count(), 1 + stand_in::TICKS as usize);
+        // One `reader` line, one `applied` line and one hash per tick.
+        assert_eq!(text.lines().count(), 2 + stand_in::TICKS as usize);
+    }
+
+    /// Runs the pull-request modes over three tests, where `sim` records, `asks` reads its
+    /// configuration and records nothing, and `pure` reads nothing unless `pure_records`.
+    /// Gives the outcome, and per launch what the runner asked for and what ran.
+    fn three_tests(
+        name: &str,
+        pure_records: bool,
+        misses: &str,
+        status: &Result<(), String>,
+    ) -> (Outcome, Vec<Vec<String>>) {
+        let scratch = Scratch::new(name);
+        let matrix = matrix();
+        let plans = plan(&matrix, &Selection::PullRequest).unwrap();
+        let mut ran = Vec::new();
+        let outcome = run(&plans, &scratch.0, &mut |only, vars| {
+            let wanted = |test: &&str| {
+                only.is_none_or(|only| only.is_superset(&readers(&[*test])) && *test != misses)
+            };
+            let tests: Vec<&str> = ["asks", "pure", "sim"].into_iter().filter(wanted).collect();
+            for &test in &tests {
+                match test {
+                    "asks" => drop(session(test, vars)?),
+                    "pure" if !pure_records => {}
+                    _ => simulate(test, Flaw::None, vars)?,
+                }
+            }
+            ran.push(tests.into_iter().map(str::to_owned).collect());
+            status.clone()
+        });
+        (outcome, ran)
+    }
+
+    #[test]
+    fn the_runs_after_the_first_launch_the_tests_that_read_their_configuration() {
+        let (outcome, ran) = three_tests("readers", false, "", &Ok(()));
+        assert_eq!(outcome.findings, []);
+        assert_eq!(ran, [&["asks", "pure", "sim"][..], &["asks", "sim"], &["asks", "sim"]]);
+        assert_eq!(outcome.readers, readers(&["asks", "sim"]));
+
+        // No list names `pure`: the run in which it starts to record tries it in every mode.
+        let (outcome, ran) = three_tests("readers-more", true, "", &Ok(()));
+        assert_eq!(outcome.findings, []);
+        assert_eq!(ran, [["asks", "pure", "sim"]; 3]);
+    }
+
+    #[test]
+    fn a_reader_that_a_later_run_missed_is_a_finding() {
+        let (outcome, _) = three_tests("readers-missed", false, "asks", &Ok(()));
+        assert_eq!(
+            lines(&outcome.findings),
+            [
+                "target/sour/workers/one-worker/hashes.tsv: test `asks` of `stand-ins` read its configuration in the first run and not under `one-worker`, so this configuration was not tried on it",
+                "target/sour/layout/rows-7/hashes.tsv: test `asks` of `stand-ins` read its configuration in the first run and not under `rows-7`, so this configuration was not tried on it",
+            ]
+        );
+        // One that records is missed twice over: `compare` has no record of it either.
+        let (outcome, _) = three_tests("recorder-missed", false, "sim", &Ok(()));
+        assert_eq!(outcome.findings.len(), 4, "{:#?}", outcome.findings);
+    }
+
+    #[test]
+    fn a_first_run_that_failed_narrows_nothing() {
+        // nextest stops at the first failure, so tests that would have read had not run yet.
+        let (outcome, ran) = three_tests("readers-failed", false, "", &Err("failed".to_owned()));
+        assert_eq!(ran, [["asks", "pure", "sim"]; 3]);
+        assert_eq!(outcome.readers, BTreeSet::new());
+    }
+
+    #[test]
+    fn a_filterset_names_each_test_in_its_binary() {
+        let id = |binary: &str, name: &str| TestId { binary: binary.into(), name: name.into() };
+        let tests = BTreeSet::from([id("b", "x"), id("a::t", "m::y"), id("a::t", "m::x")]);
+        assert_eq!(
+            filterset(&tests),
+            "(binary_id(=a::t) & (test(=m::x) | test(=m::y))) | (binary_id(=b) & (test(=x)))"
+        );
     }
 
     #[test]
     fn the_self_test_holds_only_when_the_runner_tells_the_stand_ins_apart() {
         let scratch = Scratch::new("self-test");
         let mut launches = 0;
-        let held = self_test(&scratch.0, &mut |test, vars| {
+        let held = self_test(&scratch.0, &mut |test, _, vars| {
             launches += 1;
             honest(test, vars)
         });
@@ -1220,7 +1361,7 @@ mod tests {
         assert_eq!(launches, 10 + 2 + 2 + 5 + 4 + 2);
 
         // A runner that could not see any flaw would be handed six sound simulations.
-        let blind = self_test(&scratch.0, &mut |test, vars| simulate(test, Flaw::None, vars));
+        let blind = self_test(&scratch.0, &mut |test, _, vars| simulate(test, Flaw::None, vars));
         let reasons = lines(&blind);
         assert_eq!(reasons.len(), 6, "{reasons:#?}");
         for (mode, name) in [
@@ -1239,14 +1380,14 @@ mod tests {
 
         // A sound stand-in that mismatches fails the proof too.
         let noisy =
-            self_test(&scratch.0, &mut |test, vars| simulate(test, Flaw::WorkerOrder, vars));
+            self_test(&scratch.0, &mut |test, _, vars| simulate(test, Flaw::WorkerOrder, vars));
         assert!(
             noisy.iter().any(|f| f.message.starts_with("the runner reported the sound stand-in")),
             "{noisy:?}"
         );
 
         // So do tests that never ran.
-        let absent = self_test(&scratch.0, &mut |_, _| Ok(()));
+        let absent = self_test(&scratch.0, &mut |_, _, _| Ok(()));
         assert!(
             absent[0].message.starts_with("the sound stand-in recorded 0 hashes"),
             "{absent:?}"

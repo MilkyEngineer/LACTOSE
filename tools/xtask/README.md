@@ -463,12 +463,17 @@ agree. `cargo xtask sour matrix` prints the modes; `src/harness/mod.rs` holds th
 - `sour run --pr | --nightly | --mode <name>…` launches `cargo nextest run` over the packages
   of `[harness]` once per configuration and reports, per test, the first tick whose hash
   differs. It also reports a test whose stated configuration is not the one it was launched
-  with, and a chaos test that left no execution log. The tests that recorded in the baseline
-  run must be exactly `[harness]` `tests`: one listed that recorded nothing was renamed,
-  ignored, deleted or stopped recording, and one that recorded unlisted was added without
-  the list. `--emit <file>` writes the baseline hashes. `--release` builds the tests with
-  the release profile (`--cargo-profile release`), which drops debug assertions and overflow
-  checks, and writes to `target/sour-release`.
+  with, and a chaos test that left no execution log. The first configuration, the baseline,
+  runs every test of those packages. Each later one runs the tests that opened a session in
+  it, which is a test's only way to its configuration: any other is the same program under
+  every mode. No list holds them, so a test that starts to read its configuration is tried
+  in every mode from the run in which it does, and one that a later run missed is a finding.
+  If the baseline run failed, each later run launches every test. The tests that recorded in
+  the baseline run must be exactly `[harness]` `tests`: one listed that recorded nothing was
+  renamed, ignored, deleted or stopped recording, and one that recorded unlisted was added
+  without the list. `--emit <file>` writes the baseline hashes. `--release` builds the tests
+  with the release profile (`--cargo-profile release`), which drops debug assertions and
+  overflow checks, and writes to `target/sour-release`.
 - `sour compare <reference> <file>` compares two emitted files. Architecture mode is each
   machine emitting and one job comparing. A missing file, or a reference with no hashes, fails.
   Nightly also compares each platform's dev baseline with its release one, from
@@ -489,7 +494,7 @@ the execution logs of a chaos run, which are deleted if the run agreed with its 
 
 `src/harness/protocol.rs` is the contract, and its module documentation is the schema: six
 `LACTOSE_SOUR_*` environment variables (schema version 1) and a tab-separated record file
-(format version 2). A test:
+(format version 3). A test:
 
 1. calls `Session::from_env()` and builds its world and executor from `Session::config()`;
 2. opens `Session::recorder(name, &applied)`, where `applied` is the configuration the
