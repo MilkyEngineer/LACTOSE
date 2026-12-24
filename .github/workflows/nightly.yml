@@ -185,10 +185,15 @@ jobs:
   # gated at milestone 4 (docs/verification.md, D139). Until then each platform prints its
   # CPU model and feature flags beside its hashes, so the history shows which feature sets
   # have agreed; a comparison that differs between two x86 hosts wires it at once.
+  #
+  # Every configuration runs every test, those that read nothing of it included, since another
+  # launch is another schedule (tools/xtask/README.md, SOUR). The windows-x64 leg took 23, 32,
+  # 33, 40 and 49 minutes over the nightlies before 24 December 2026. If a leg passes 75, narrow
+  # the configurations and keep `repeat` whole.
   sour:
     name: sour (${{ matrix.platform }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
