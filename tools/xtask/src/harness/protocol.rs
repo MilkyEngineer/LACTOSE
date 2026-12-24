@@ -18,12 +18,12 @@
 //! | `LACTOSE_SOUR_WORKERS` | `default` or a count from 1 | Frame-critical workers. `default` leaves the executor builder's choice alone |
 //! | `LACTOSE_SOUR_LAYOUT` | `production`, `rows:<n>:<seed>` or `bytes:<n>:<seed>` | Chunk capacity as a row count or a slab size in bytes. The seed drives row permutation at every sync point, chunk iteration order and batch splits |
 //! | `LACTOSE_SOUR_CHAOS` | `off` or a seed | The seed of chaos scheduling: seeded steal order, injected yields, forced split-on-steal, with the execution log recorded |
-//! | `LACTOSE_SOUR_HASH_FILE` | a path, optional | Where [`Recorder`] appends its records |
+//! | `LACTOSE_SOUR_HASH_FILE` | a path | Where [`Recorder`] appends its records |
 //! | `LACTOSE_SOUR_LOG_DIR` | a path, optional | The directory a chaos run writes its execution log into |
 //!
-//! With the schema variable set, the three configuration variables are required and a value
-//! that does not parse is an error. A test must fail on that error and never fall back to
-//! the production configuration, or a mode would pass without having run.
+//! With the schema variable set, the three configuration variables and the hash file are
+//! required, and a value that does not parse is an error. A test must fail on that error and
+//! never fall back to the production configuration, or a mode would pass without having run.
 //!
 //! # Which tests a mode runs
 //!
@@ -31,9 +31,10 @@
 //! nextest's own variables `NEXTEST_BINARY_ID` and `NEXTEST_TEST_NAME`. A session is the only
 //! way to the configuration, so a test that opened none has the same inputs under every
 //! configuration, and a pull request launches it once, with the baseline. A nightly launches it
-//! under each, since its schedule still differs from run to run. Without nextest's variables a
-//! session that has a hash file is an error: the runner could not tell the test from one that
-//! reads nothing.
+//! under each, since its schedule still differs from run to run. Without the hash file or
+//! nextest's variables a session under the runner is an error: the runner could not tell the
+//! test from one that reads nothing. `cargo xtask boundary` keeps the packages of `[harness]`
+//! from reaching the variables by another way.
 //!
 //! # Records
 //!
@@ -233,8 +234,8 @@ impl Session {
     /// `cargo nextest run`.
     ///
     /// # Errors
-    /// If the runner's variables are present but malformed or of another schema version, if
-    /// nextest's are missing beside a hash file, or if that file cannot be written.
+    /// If the runner's variables are present but incomplete, malformed or of another schema
+    /// version, if nextest's are missing beside them, or if the hash file cannot be written.
     #[expect(
         clippy::disallowed_methods,
         reason = "the runner passes the mode in the environment and collects hashes in a file (architecture section 8.3)"
@@ -243,7 +244,7 @@ impl Session {
         Self::from_vars(&|name| std::env::var(name).ok())
     }
 
-    /// [`Session::from_env`] over any source of variables.
+    /// [`Session::from_env`] over any source of variables, for the runner's own tests.
     ///
     /// # Errors
     /// As [`Session::from_env`].
@@ -265,14 +266,14 @@ impl Session {
             (required(ENV_WORKERS)?, required(ENV_LAYOUT)?, required(ENV_CHAOS)?);
         let session = Self {
             config: RunConfig::from_fields(&workers, &layout, &chaos)?,
-            hash_file: lookup(ENV_HASH_FILE).map(PathBuf::from),
+            hash_file: Some(PathBuf::from(required(ENV_HASH_FILE)?)),
             log_dir: lookup(ENV_LOG_DIR).map(PathBuf::from),
         };
         if let Some(mut file) = session.open_hash_file()? {
             let named = |name: &str| {
                 lookup(name).ok_or_else(|| {
                     ProtocolError(format!(
-                        "{ENV_HASH_FILE} is set but {name} is not, so the runner cannot be told \
+                        "{ENV_SCHEMA} is set but {name} is not, so the runner cannot be told \
                          that this test reads its configuration; launch it through nextest"
                     ))
                 })
@@ -552,7 +553,17 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the runner passes the mode in the environment and collects hashes in a file (architecture section 8.3)"
+    )]
     fn every_configuration_round_trips_through_its_variables() {
+        let dir = scratch("round-trip");
+        let runner = [
+            (ENV_HASH_FILE, dir.join("hashes.tsv").to_string_lossy().into_owned()),
+            (ENV_BINARY_ID, "sim::sour".to_owned()),
+            (ENV_TEST_NAME, "a::b".to_owned()),
+        ];
         let configs = [
             RunConfig::default(),
             RunConfig {
@@ -567,16 +578,31 @@ mod tests {
             },
         ];
         for config in configs {
-            let vars = config.to_vars();
+            let mut vars = config.to_vars();
+            vars.extend(runner.clone());
             let session = Session::from_vars(&lookup(&vars)).unwrap();
             assert_eq!(*session.config(), config, "{vars:?}");
         }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the runner passes the mode in the environment and collects hashes in a file (architecture section 8.3)"
+    )]
     fn a_malformed_environment_is_an_error_not_a_default() {
-        let good =
-            [(ENV_SCHEMA, "1"), (ENV_WORKERS, "4"), (ENV_LAYOUT, "rows:7:9"), (ENV_CHAOS, "off")];
+        let dir = scratch("malformed");
+        let path = dir.join("hashes.tsv");
+        let good = [
+            (ENV_SCHEMA, "1"),
+            (ENV_WORKERS, "4"),
+            (ENV_LAYOUT, "rows:7:9"),
+            (ENV_CHAOS, "off"),
+            (ENV_HASH_FILE, path.to_str().unwrap()),
+            (ENV_BINARY_ID, "sim::sour"),
+            (ENV_TEST_NAME, "a::b"),
+        ];
         assert!(session(&good).is_ok());
         for (name, value) in [
             (ENV_SCHEMA, "2"),
@@ -593,11 +619,13 @@ mod tests {
             vars.iter_mut().find(|(n, _)| *n == name).unwrap().1 = value;
             assert!(session(&vars).is_err(), "{name}={value}");
         }
-        for missing in [ENV_WORKERS, ENV_LAYOUT, ENV_CHAOS] {
+        // Without a hash file a session could not say that its test read the configuration.
+        for missing in [ENV_WORKERS, ENV_LAYOUT, ENV_CHAOS, ENV_HASH_FILE] {
             let vars: Vec<_> = good.iter().copied().filter(|(n, _)| *n != missing).collect();
             let message = session(&vars).unwrap_err().to_string();
             assert!(message.contains(missing), "{message}");
         }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -738,7 +766,10 @@ mod tests {
             (ENV_WORKERS, "4"),
             (ENV_LAYOUT, "production"),
             (ENV_CHAOS, "1"),
+            (ENV_HASH_FILE, dir.join("hashes.tsv").to_str().unwrap()),
             (ENV_LOG_DIR, logs.to_str().unwrap()),
+            (ENV_BINARY_ID, "sim::sour"),
+            (ENV_TEST_NAME, "t"),
         ])
         .unwrap();
         session.write_execution_log("sim::t", b"schedule").unwrap();

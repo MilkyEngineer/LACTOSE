@@ -167,6 +167,11 @@ already shows after its first step is not reported twice.
 - The packages whose sources include the harness protocol (`src/harness/protocol.rs`) by
   `#[path]` are exactly `[harness]` `packages`: a package that records and is not listed
   is never launched, and one listed that does not record proves nothing.
+- No source of a `[harness]` package but the protocol holds `LACTOSE_SOUR_`, `from_vars`,
+  `ENV_WORKERS`, `ENV_LAYOUT` or `ENV_CHAOS`, comments included. A test reads its run
+  configuration through `Session::from_env`, which tells the runner; one that read it by
+  another way would be tried in one configuration by a push, and nothing would say so. A name
+  put together from parts, or read by a crate that is not listed, is not seen.
 - D99: outside the boundary, `impl SimulationAsset` and a `Loader` for a kind the
   simulation reads appear only in code compiled for tests, so a kind is declared, and
   decoded, where section 8.2 holds its loader. The kinds are the implementing types of the

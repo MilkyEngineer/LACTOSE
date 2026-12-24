@@ -26,6 +26,11 @@ const ROOT_MANIFEST: &str = "Cargo.toml";
 
 /// The harness protocol, which every simulation test includes by `#[path]` (section 8.3).
 const HARNESS_PROTOCOL: &str = "tools/xtask/src/harness/protocol.rs";
+/// What reaches a run's configuration without telling the runner so: the prefix of its
+/// variables, the constants that name the three of the configuration, and the session's
+/// constructor over variables of the caller's choice.
+const HARNESS_BYPASSES: [&str; 5] =
+    ["LACTOSE_SOUR_", "ENV_WORKERS", "ENV_LAYOUT", "ENV_CHAOS", "from_vars"];
 
 /// The trait that declares an asset kind the simulation reads (D99).
 const SIMULATION_ASSET: &str = "SimulationAsset";
@@ -1194,6 +1199,12 @@ fn lint_attributes(package: &Package, kind: &str, files: &Files, findings: &mut 
 /// protocol, by `#[path]` from their tests. A package that records hashes but is not listed is
 /// never launched by `sour run`, so its simulation is never compared; a listed package that
 /// does not compile the protocol records nothing. The protocol's own package is neither.
+///
+/// A push launches a later configuration on the tests that opened a session, so one that read
+/// its configuration by another way would be tried in one configuration and nothing would say
+/// so. No source of a listed package but the protocol holds one of [`HARNESS_BYPASSES`], in
+/// code or in a comment. A name put together from parts, or read by a crate that is not
+/// listed, is not seen.
 fn harness_packages(policy: &Policy, ws: &Workspace, files: &Files, findings: &mut Vec<Finding>) {
     let listed = &policy.harness_packages;
     for name in listed.iter().filter(|name| ws.package(name).is_none()) {
@@ -1206,9 +1217,25 @@ fn harness_packages(policy: &Policy, ws: &Workspace, files: &Files, findings: &m
         if HARNESS_PROTOCOL.starts_with(&format!("{}/", package.dir)) {
             continue;
         }
-        let records =
-            compiled_sources(package, files).iter().any(|(path, _)| path == HARNESS_PROTOCOL);
-        let message = match (records, listed.contains(&package.name)) {
+        let sources = compiled_sources(package, files);
+        let records = sources.iter().any(|(path, _)| path == HARNESS_PROTOCOL);
+        let is_listed = listed.contains(&package.name);
+        for (path, _) in sources.iter().filter(|(path, _)| is_listed && path != HARNESS_PROTOCOL) {
+            let text = files.text(path).unwrap_or_default();
+            for bypass in HARNESS_BYPASSES.iter().filter(|bypass| text.contains(**bypass)) {
+                findings.push(Finding::new(
+                    path,
+                    format!(
+                        "names `{bypass}`, and `{}` is in [harness] `packages`: a test reads its \
+                         run configuration through `Session::from_env` alone, which tells the \
+                         runner that it did, or `cargo xtask sour run --pr` tries it in one \
+                         configuration and reports nothing",
+                        package.name
+                    ),
+                ));
+            }
+        }
+        let message = match (records, is_listed) {
             (true, false) => format!(
                 "`{}` compiles the harness protocol ({HARNESS_PROTOCOL}), so its tests record \
                  hashes, but [harness] `packages` in {POLICY_FILE} does not list it and `cargo \
@@ -3300,6 +3327,55 @@ mod tests {
                 "crates/task/Cargo.toml: `lactose-task` is listed in [harness] `packages` of tools/xtask/ci-policy.toml, but no source of it includes the harness protocol (tools/xtask/src/harness/protocol.rs) by `#[path]`, so it records nothing; remove it from that list, or record through the protocol",
             ]
         );
+    }
+
+    #[test]
+    fn a_harness_package_reads_its_configuration_through_a_session_alone() {
+        // Review of the lane `sour-arch`, finding 2: such a test is launched once by a push, and
+        // nothing reports it.
+        let (ws, mut files) = conforming();
+        let include = "#[path = \"../../../tools/xtask/src/harness/protocol.rs\"]\nmod protocol;\n";
+        // The protocol holds every one of them, and is every package's.
+        files.insert(HARNESS_PROTOCOL, HARNESS_BYPASSES.join("\n"));
+        files.insert("crates/math/tests/sour.rs", format!("{FORBID}{include}"));
+        let session = "fn t() { protocol::Session::from_env().unwrap(); }\n";
+        files.insert("crates/task/tests/sour.rs", format!("{include}{session}"));
+        // A package that records nothing is launched under no configuration.
+        files.insert("crates/core/src/env.rs", "// LACTOSE_SOUR_WORKERS\n");
+        let listed = Policy {
+            harness_packages: vec!["lactose-math".to_owned(), "lactose-task".to_owned()],
+            ..policy()
+        };
+        assert_eq!(run_with(&listed, &ws, &files), NONE);
+
+        for (bypass, code) in [
+            ("LACTOSE_SOUR_", "std::env::var(\"LACTOSE_SOUR_CHAOS\")"),
+            ("ENV_WORKERS", "std::env::var(protocol::ENV_WORKERS)"),
+            ("ENV_LAYOUT", "std::env::var(protocol::ENV_LAYOUT)"),
+            ("ENV_CHAOS", "std::env::var(protocol::ENV_CHAOS)"),
+            ("from_vars", "Session::from_vars(&|name| std::env::var(name).ok())"),
+        ] {
+            // In a test, in the library, and in a file outside the package that it compiles.
+            for (path, text) in [
+                ("crates/task/tests/sour.rs", format!("{include}{session}fn u() {{ {code}; }}\n")),
+                ("crates/task/src/config.rs", format!("fn u() {{ {code}; }}\n")),
+                ("shared/config.rs", format!("fn u() {{ {code}; }}\n")),
+            ] {
+                let mut files = files.clone();
+                files.insert(path, text);
+                if path.starts_with("shared/") {
+                    let module = "#[path = \"../../../shared/config.rs\"]\nmod config;\n";
+                    files.insert("crates/task/tests/config.rs", module);
+                }
+                let expected = format!(
+                    "{path}: names `{bypass}`, and `lactose-task` is in [harness] `packages`: a \
+                     test reads its run configuration through `Session::from_env` alone, which \
+                     tells the runner that it did, or `cargo xtask sour run --pr` tries it in one \
+                     configuration and reports nothing"
+                );
+                assert_eq!(run_with(&listed, &ws, &files), [expected], "{path}: {code}");
+            }
+        }
     }
 
     #[test]
